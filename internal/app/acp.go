@@ -221,6 +221,7 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 	defer cancel()
 
 	pool := newACPWorkerPool(w, instance, lock, workspaces, bg, cancel)
+	pool.wg.Go(func() { w.Runtime.retryUnavailableBindings(workersCtx) })
 	pool.supervise(workersCtx)
 	pool.wait()
 	return pool.fatalErr()

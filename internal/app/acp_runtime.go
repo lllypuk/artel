@@ -34,6 +34,7 @@ func (e *runtimeAdmissionError) Unwrap() error { return e.err }
 // Consumers read the current pointer lock-free and must never mutate maps or
 // slices exposed by a snapshot.
 type ACPRuntimeSnapshot struct {
+	bindingGeneration    uint64 // unchanged when only live repository mappings advance
 	Generation           uint64
 	ACPLoaded            bool
 	BaseConfig           acp.Config
@@ -403,9 +404,10 @@ func buildACPRuntimeSnapshot(
 	}
 
 	return &ACPRuntimeSnapshot{
-		Generation: generation,
-		ACPLoaded:  acpLoaded,
-		BaseConfig: acp.CloneConfig(baseConfig),
+		bindingGeneration: generation,
+		Generation:        generation,
+		ACPLoaded:         acpLoaded,
+		BaseConfig:        acp.CloneConfig(baseConfig),
 		Resolved: acp.ResolvedConfig{
 			Config:        cfg,
 			BoundProjects: maps.Clone(resolved.BoundProjects),

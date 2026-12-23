@@ -264,7 +264,7 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 	if len(spec.originalCommand) == 0 || len(spec.targetCommand) == 0 {
 		return ResolvedLaunch{}, errExecInvalid
 	}
-	envState := launchEnvState{scope: opts.scope, path: opts.path, blocked: opts.blockedPaths}
+	envState := launchEnvState{boundProfile: opts.boundProfile, scope: opts.scope, path: opts.path, blocked: opts.blockedPaths}
 	if envState.path == "" {
 		envState.path = researchFixedPATH
 	}
@@ -345,10 +345,11 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 }
 
 type launchEnvState struct {
-	scope     launchScope
-	path      string
-	codexPath string
-	blocked   []string
+	boundProfile bool
+	scope        launchScope
+	path         string
+	codexPath    string
+	blocked      []string
 }
 
 func (s *launchEnvState) applyAssignments(assignments []envAssignment) error {
@@ -719,6 +720,35 @@ func verifyCodexCLIDependency(codexPath string, envState launchEnvState) ([]Laun
 	return append([]LaunchDependency{dep}, shebangDeps...), nil
 }
 
+// Linux passes a direct shebang argument as one token before the script
+// path. An entrypoint there would replace the already verified script.
+func safeShebangArg(configured, resolved, arg string, bound bool) bool {
+	if arg == "" {
+		return true
+	}
+	if isNodeExecutable(configured, resolved) {
+		return false
+	}
+	if !bound || !isScriptInterpreter(configured, resolved) {
+		return true
+	}
+	if arg == "--" {
+		return true
+	}
+	name := filepath.Base(resolved)
+	if strings.HasPrefix(name, "python") || strings.HasPrefix(name, "pypy") {
+		switch arg {
+		case "-u", "-I", "-B", "-E", "-s", "-S", "-O", "-OO":
+			return true
+		}
+	}
+	switch name {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash":
+		return arg == "-e" || arg == "-u" || arg == "-eu" || arg == "-ue"
+	}
+	return false
+}
+
 func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, allowCodexUpdate bool) ([]LaunchDependency, bool, error) {
 	line, hasShebang, err := readShebangLine(resolvedPath)
 	if err != nil || !hasShebang {
@@ -742,7 +772,7 @@ func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, all
 		if filepath.Base(resolvedInterp) == "env" {
 			return nil, true, errEnvAmbiguous
 		}
-		if interpArg != "" && isNodeExecutable(interpPath, resolvedInterp) {
+		if !safeShebangArg(interpPath, resolvedInterp, interpArg, envState.boundProfile) {
 			return nil, true, errShebangInvalid
 		}
 		if err := verifyNoNestedShebang(resolvedInterp); err != nil {

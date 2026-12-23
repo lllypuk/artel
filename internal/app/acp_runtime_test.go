@@ -1826,6 +1826,17 @@ func assertHungNeighborSnapshotIsolated(t *testing.T, snap *app.ACPRuntimeSnapsh
 	}
 }
 
+func assertBindingRecovery(t *testing.T, snap *app.ACPRuntimeSnapshot, healthy, replaced string) {
+	t.Helper()
+	if _, ok := snap.Resolved.BoundProjects[healthy]; !ok {
+		t.Fatal("resumed without a verified binding")
+	}
+
+	if _, ok := snap.Resolved.Config.Projects[replaced]; ok {
+		t.Fatal("restored a binding whose Git identity changed during the outage")
+	}
+}
+
 func assertOwnershipLossStopsWorkers(t *testing.T, rt *app.ACPRuntime, admissionErr *atomic.Pointer[error], done <-chan error) {
 	t.Helper()
 	errLost := errors.New("ownership lost")
@@ -1870,6 +1881,7 @@ func TestACPRuntimeHungGitNeighborsIsolatedWithinRefreshDeadline(t *testing.T) {
 	}
 	bindProjectInStore(t, f.s, makeFullProjectBinding(projActive, filepath.Join(projActive.RootPath, ".git"), "sha1", cat, false, false, 1))
 
+	var recoverGit atomic.Bool
 	var admissionErr atomic.Pointer[error]
 	checkAdmission := func() error {
 		if p := admissionErr.Load(); p != nil {
@@ -1914,10 +1926,14 @@ func TestACPRuntimeHungGitNeighborsIsolatedWithinRefreshDeadline(t *testing.T) {
 	reqActive := decode[domain.Request](t, mustMutateReq(t, f.s, projActive.ID, "Active turn during hung refresh")).ID
 	waitTurnEntered(t, entered, reqActive)
 
+	mismatchedRoot := rt.Snapshot().ProjectRoots[hungBoundIDs[1]]
 	// Now hang ALL 6 neighbor Git repositories (4 bound + 2 static) until their per-inspection context expires,
 	// bind projHealthy, and call RefreshAfterCommit with a 450ms deadline (strictly shorter than 6 * 200ms).
 	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
-		if hungRoots[root] {
+		if root == mismatchedRoot && recoverGit.Load() {
+			return worktree.RepoIdentity{CommonDir: filepath.Join(root, "replacement.git"), ObjectFormat: "sha1"}, nil
+		}
+		if hungRoots[root] && !recoverGit.Load() {
 			<-ctx.Done()
 			return worktree.RepoIdentity{}, ctx.Err()
 		}
@@ -1935,6 +1951,14 @@ func TestACPRuntimeHungGitNeighborsIsolatedWithinRefreshDeadline(t *testing.T) {
 	reqHealthy := decode[domain.Request](t, mustMutateReq(t, f.s, projHealthy.ID, "Healthy dispatch during hung neighbors")).ID
 	waitTurnEntered(t, entered, reqHealthy)
 	waitRequestTurnClosedUnblocked(t, f.s, reqHealthy)
+
+	// A transiently excluded project must resume on its own. No new
+	// attach, manual refresh or global recovery should be necessary.
+	queued := decode[domain.Request](t, mustMutateReq(t, f.s, hungBoundIDs[0], "Resume after Git recovers")).ID
+	recoverGit.Store(true)
+	waitTurnEntered(t, entered, queued)
+	waitRequestTurnClosedUnblocked(t, f.s, queued)
+	assertBindingRecovery(t, rt.Snapshot(), hungBoundIDs[0], hungBoundIDs[1])
 
 	turnsActive, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqActive})
 	if err != nil || len(turnsActive) != 1 || turnsActive[0].Status != "open" || turnsActive[0].Phase != "running" {

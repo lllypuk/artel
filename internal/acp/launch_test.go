@@ -623,6 +623,36 @@ func TestVerifyLaunchRejectionsAndPrivacy(t *testing.T) {
 	}
 }
 
+func TestBoundShebangRejectsAlternateInterpreterEntrypoints(t *testing.T) {
+	root := t.TempDir()
+	ext := t.TempDir()
+	python := writeLaunchFixtureFile(t, filepath.Join(ext, "python3"), "binary", 0o700)
+	alias := filepath.Join(ext, "interp")
+	if err := os.Symlink(python, alias); err != nil {
+		t.Fatal(err)
+	}
+	cli := writeLaunchFixtureFile(t, filepath.Join(ext, "cli"), "binary", 0o700)
+	target := writeLaunchFixtureFile(t, filepath.Join(root, "script.py"), "pass", 0o600)
+	env := requireSystemEnvBinary(t)
+	for _, arg := range []string{"script.py", target, "-c", "-m", "-"} {
+		launcher := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "launcher"), "#!"+alias+" "+arg+"\n", 0o700)
+		for _, cmd := range [][]string{{launcher}, {env, "CODEX_PATH=" + launcher, cli}} {
+			if _, err := VerifyRoleLaunchWithBlockedPaths(cmd, cli, root); err == nil {
+				t.Errorf("accepted alternate shebang entrypoint %q", arg)
+			}
+		}
+		if _, err := VerifyRoleLaunch([]string{launcher}, cli); err != nil {
+			t.Fatalf("unbound compatibility: %v", err)
+		}
+	}
+	for _, arg := range []string{"", " -u", " -I"} {
+		launcher := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "launcher"), "#!"+alias+arg+"\n", 0o700)
+		if _, err := VerifyRoleLaunchWithBlockedPaths([]string{launcher}, cli, root); err != nil {
+			t.Errorf("safe shebang %q: %v", arg, err)
+		}
+	}
+}
+
 func TestVerifyLaunchDirectNodeShebangNBSPAndPathResolution(t *testing.T) {
 	envBin := requireSystemEnvBinary(t)
 	root := t.TempDir()
