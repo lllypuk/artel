@@ -152,7 +152,7 @@ func handleEnqueueEpicResearch(
 		publicError(w, domain.Conflict(msg))
 		return
 	}
-	binding, err := readiness.ResearchBinding(projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot)
+	binding, err := readiness.ResearchBinding(projectID, projectRoot, insp)
 	if err != nil {
 		publicError(w, err)
 		return
@@ -163,6 +163,7 @@ func handleEnqueueEpicResearch(
 		ExpectedVersion: body.ExpectedVersion,
 		ProjectRoot:     projectRoot,
 		RepoCommonDir:   insp.RepoCommonDir,
+		ObjectFormat:    insp.ObjectFormat,
 		BaseSHA:         insp.HeadRevision,
 		Binding:         binding,
 	})

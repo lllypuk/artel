@@ -59,6 +59,9 @@ func repositoryBoundaryRoots(projectRoot, repoCommonDir string, extraRoots ...st
 // trailing components it checks the joined unresolved tail against roots; on
 // unexpected filesystem errors or symlink loops it fails closed.
 func pathOverlapsAnyRoot(target string, roots []string) bool {
+	return pathOverlapsRoots(target, roots, true)
+}
+func pathOverlapsRoots(target string, roots []string, checkPointers bool) bool {
 	if target == "" || len(roots) == 0 {
 		return false
 	}
@@ -69,14 +72,14 @@ func pathOverlapsAnyRoot(target string, roots []string) bool {
 	if !filepath.IsAbs(clean) || clean == "/" {
 		return overlapsAnyPath(clean, roots)
 	}
-	resolved, hit := walkPathAgainstRoots(clean, roots)
+	resolved, hit := walkPathAgainstRoots(clean, roots, checkPointers)
 	if hit {
 		return true
 	}
 	return overlapsAnyPath(resolved, roots)
 }
 
-func walkPathAgainstRoots(clean string, roots []string) (string, bool) {
+func walkPathAgainstRoots(clean string, roots []string, checkPointers bool) (string, bool) {
 	resolved := "/"
 	remaining := splitRawPathComponents(clean)
 	linksFollowed := 0
@@ -97,10 +100,13 @@ func walkPathAgainstRoots(clean string, roots []string) (string, bool) {
 		}
 		info, err := os.Lstat(next)
 		if err != nil {
-			if isMissingPathError(err) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
 				tail := append([]string{next}, remaining...)
 				return filepath.Join(tail...), false
 			}
+			return next, true
+		}
+		if checkPointers && info.IsDir() && local.CheckoutAt(next, roots) {
 			return next, true
 		}
 		if info.Mode()&os.ModeSymlink == 0 {

@@ -50,6 +50,7 @@ type EnqueueEpicResearchInput struct {
 	ExpectedVersion int64               `json:"expected_version"`
 	ProjectRoot     string              `json:"-"`
 	RepoCommonDir   string              `json:"-"`
+	ObjectFormat    string              `json:"-"`
 	BaseSHA         string              `json:"-"`
 	Binding         EpicResearchBinding `json:"-"`
 }
@@ -203,10 +204,19 @@ func checkResearchRepositoryTx(ctx context.Context, tx *sql.Tx, in EnqueueEpicRe
 	if err != nil || !hasBindings {
 		return err
 	}
+	// The pinned full revision is authoritative even for callers without
+	// an explicit inspection result. Only 40 and 64 hex digits are valid.
+	format := "sha1"
+	if len(in.BaseSHA) == 64 {
+		format = "sha256"
+	}
+	if in.ObjectFormat != "" && in.ObjectFormat != format {
+		return domain.Conflict("research revision does not match repository object format")
+	}
 	var mismatch bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM project_acp_bindings WHERE project_id=? AND (canonical_root<>? OR repo_common_dir<>?)
- )`, in.ProjectID, in.ProjectRoot, in.RepoCommonDir).Scan(&mismatch)
+ SELECT 1 FROM project_acp_bindings WHERE project_id=? AND (canonical_root<>? OR repo_common_dir<>? OR (object_format<>'' AND object_format<>?))
+ )`, in.ProjectID, in.ProjectRoot, in.RepoCommonDir, format).Scan(&mismatch)
 	if err != nil {
 		return err
 	}

@@ -416,8 +416,14 @@ func researchModeInSnapshot(snap *ACPRuntimeSnapshot, projectID string) (acp.Res
 
 // ResearchBinding pins the private launch settings verified at enqueue or
 // claim. Only the resulting digest is persisted.
-func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot, repoCommonDir, worktreesRoot string) (store.EpicResearchBinding, error) {
-	launch, err := r.researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot)
+func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot string, insp worktree.ProjectInspection) (store.EpicResearchBinding, error) {
+	snap := r.snapshot()
+	if snap != nil {
+		if binding, bound := snap.Resolved.BoundProjects[projectID]; bound && binding.ObjectFormat != "" && binding.ObjectFormat != insp.ObjectFormat {
+			return store.EpicResearchBinding{}, domain.Conflict("research object format does not match the bound repository")
+		}
+	}
+	launch, err := r.researchLaunchWithSnapshot(context.Background(), snap, projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot)
 	return launch.binding, err
 }
 
@@ -428,10 +434,6 @@ type researchLaunch struct {
 	dependencies       []acp.LaunchDependency
 	sandbox            *acp.Option
 	blockedLaunchPaths []string
-}
-
-func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
-	return r.researchLaunchWithSnapshot(context.Background(), r.snapshot(), projectID, projectRoot, repoCommonDir, worktreesRoot)
 }
 
 func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) (boundaryRoots, blockedLaunchPaths []string, err error) {
@@ -1079,7 +1081,9 @@ func overlapsAnyPath(candidate string, protected []string) bool {
 }
 
 func homeOverlapsProject(home, projectRoot, repoCommonDir string) bool {
-	return pathOverlapsAnyRoot(home, nonEmptyPaths(projectRoot, repoCommonDir))
+	// This check covers the entire catalog, including unselected profiles.
+	// Selected profiles are checked against every checkout and Git pointer.
+	return pathOverlapsRoots(home, nonEmptyPaths(projectRoot, repoCommonDir), false)
 }
 
 func nonEmptyPaths(paths ...string) []string {

@@ -505,6 +505,30 @@ func TestTrustedDeliveryUnitCheckRunnerRejectsLinkedWorktreeAndSeparateGitDirExe
 			_ = exec.CommandContext(context.Background(), "git", "-C", linkedProjectRoot, "worktree", "remove", "--force", verifyCheckout).Run()
 		})
 
+		t.Run("profile_and_peer_identity", func(t *testing.T) {
+			blocked := []string{linkedProjectRoot, gitDir}
+			adapter := writeTestFixtureFile(t, filepath.Join(mainCheckout, "adapter"), "fixture", 0o700)
+			tools := t.TempDir()
+			external := writeTestFixtureFile(t, filepath.Join(tools, "adapter"), "fixture", 0o700)
+			hop := filepath.Join(mainCheckout, "link")
+			link := filepath.Join(tools, "external-link")
+			replaceSymlinkTarget(t, hop, external)
+			replaceSymlinkTarget(t, link, hop)
+			for _, cmd := range []string{adapter, link} {
+				if _, err := acp.VerifyRoleLaunchWithBlockedPaths([]string{cmd}, external, blocked...); err == nil {
+					t.Errorf("role allowed repository-controlled dependency %s", cmd)
+				}
+			}
+			if !app.ProfileHomeOverlapsForTest(filepath.Join(mainCheckout, "private-home"), blocked) {
+				t.Error("accepted a role HOME inside the separate main checkout")
+			}
+			if _, err := acp.VerifyRoleLaunchWithBlockedPaths([]string{external}, external, blocked...); err != nil {
+				t.Errorf("rejected external adapter: %v", err)
+			}
+			if disjoint, err := app.ProbePeerForTest(t.Context(), linkedProjectRoot, gitDir, mainCheckout); err != nil || disjoint {
+				t.Errorf("main checkout omitted from capacity calculation: disjoint=%v err=%v", disjoint, err)
+			}
+		})
 		assertSeparateGitDirMainCheckoutBlocked(t, mainCheckout, gitDir, linkedProjectRoot, verifyCheckout, baseSHA, headSHA)
 	})
 }

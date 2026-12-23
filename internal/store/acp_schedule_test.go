@@ -1577,6 +1577,11 @@ func TestResearchEnqueueChecksDurableProjectIdentity(t *testing.T) {
 	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
 		t.Fatal("queued research after repository identity changed")
 	}
+	stale = in
+	stale.BaseSHA = strings.Repeat("e", 64)
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
+		t.Fatal("queued research after changing the bound Git object format")
+	}
 	mustEnqueueEpicResearch(t, s, goal.ID, "", in)
 }
 

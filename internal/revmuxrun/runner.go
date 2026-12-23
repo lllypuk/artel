@@ -219,6 +219,15 @@ func pathOverlapsProtectedRoots(target string, protected []string) bool {
 	return false
 }
 
+func withinProtectedRoot(next string, protected []string) bool {
+	for _, root := range protected {
+		if root != "" && withinOrEqual(root, next) {
+			return true
+		}
+	}
+	return false
+}
+
 func walkPathAgainstProtectedRoots(clean string, protected []string) (string, bool) {
 	resolved := "/"
 	var remaining []string
@@ -240,16 +249,17 @@ func walkPathAgainstProtectedRoots(clean string, protected []string) (string, bo
 			continue
 		}
 		next := filepath.Join(resolved, part)
-		for _, root := range protected {
-			if root != "" && withinOrEqual(root, next) {
-				return next, true
-			}
+		if withinProtectedRoot(next, protected) {
+			return next, true
 		}
 		info, err := os.Lstat(next)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				return filepath.Join(append([]string{next}, remaining...)...), false
 			}
+			return next, true
+		}
+		if info.IsDir() && local.CheckoutAt(next, protected) {
 			return next, true
 		}
 		if info.Mode()&os.ModeSymlink == 0 {

@@ -93,3 +93,12 @@ func SetRepoIdentityInspectorForTest(
 		repoInspectHookMu.Unlock()
 	}
 }
+
+func ProbePeerForTest(ctx context.Context, workspace, common, peer string) (bool, error) {
+	state := liveClaimRepoState{verifiedWorkspaces: map[string]string{workspace: common}, checkedUnresolved: map[string]bool{peer: true}}
+	disjoint, err := state.proveDisjointRoots(ctx, []string{workspace})
+	return disjoint[common][peer], err
+}
+func ProfileHomeOverlapsForTest(home string, roots []string) bool {
+	return pathOverlapsAnyRoot(home, roots)
+}

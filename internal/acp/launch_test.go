@@ -153,6 +153,20 @@ func TestVerifyRoleLaunchWithBlockedPathsRejectsInRepoSymlinksAndAllowsExternal(
 		})
 	}
 
+	t.Run("bound interpreter script", func(t *testing.T) {
+		python := writeLaunchFixtureFile(t, filepath.Join(extDir, "python3.14"), "synthetic-python", 0o700)
+		alias := makeLink(filepath.Join(extDir, "alias"), python)
+		for _, cmd := range [][]string{{python, repoNodeScriptLink}, {alias, "--", extTwoHopLink}, {envBin, python, "relative.py"}, {python, "-m", "module"}, {python, "-c", "pass"}, {python}} {
+			if _, err := VerifyRoleLaunchWithBlockedPaths(cmd, extArtelctl, blocked...); err == nil {
+				t.Errorf("accepted ambiguous or repository-controlled script %v", cmd)
+			}
+		}
+		got, err := VerifyRoleLaunchWithBlockedPaths([]string{alias, extScript}, extArtelctl, blocked...)
+		if err != nil || len(got.Dependencies) != 2 || got.Dependencies[1].Resolved != extScript {
+			t.Errorf("external script missing from launch dependencies: %+v %v", got, err)
+		}
+	})
+
 	// Normal external commands pass with the exact same blocked roots.
 	for _, cmd := range [][]string{
 		{fakeNode, extScript},

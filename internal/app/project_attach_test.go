@@ -20,6 +20,7 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/revmuxrun"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 func initCleanGitRepoDir(t *testing.T, parent, name string) (string, string) {
@@ -1642,7 +1643,7 @@ func makeNativeResearchProfile(t *testing.T, baseDir, name string, cmd []string)
 
 func enqueueBoundNativeResearchGoal(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, commonDir, sha, brief string) domain.EpicGoal {
 	t.Helper()
-	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, commonDir, s.DataDir()+".worktrees")
+	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: s.DataDir() + ".worktrees"})
 	if err != nil {
 		t.Fatalf("ResearchBinding(%s): %v", brief, err)
 	}
@@ -1749,11 +1750,14 @@ func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testi
 		t.Fatalf("expected attached linkedWT with external native research ready, got %+v err=%v", rep, err)
 	}
 
+	if _, err := readiness.ResearchBinding(rec.Project.ID, linkedWT, worktree.ProjectInspection{ObjectFormat: "sha256", RepoCommonDir: commonDir, WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
+		t.Fatal("bound research accepted a different Git object format")
+	}
 	// During an in-flight refresh the project ID can still resolve to the old profile.
-	if _, err := readiness.ResearchBinding(rec.Project.ID, siblingWT, commonDir, paths.DataDir+".worktrees"); err == nil {
+	if _, err := readiness.ResearchBinding(rec.Project.ID, siblingWT, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
 		t.Fatal("bound research accepted another checkout of the same repository")
 	}
-	if _, err := readiness.ResearchBinding(rec.Project.ID, linkedWT, filepath.Join(extDir, "other.git"), paths.DataDir+".worktrees"); err == nil {
+	if _, err := readiness.ResearchBinding(rec.Project.ID, linkedWT, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: filepath.Join(extDir, "other.git"), WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
 		t.Fatal("bound research accepted another common directory")
 	}
 
@@ -1764,7 +1768,7 @@ func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testi
 	inLateSiblingScript := writeTestFixtureFile(t, filepath.Join(lateSiblingWT, "late-res.mjs"), "console.log('bad')\n", 0o600)
 	replaceSymlinkTarget(t, resScriptLink, inLateSiblingScript)
 
-	if _, err := readiness.ResearchBinding(rec.Project.ID, rec.Project.RootPath, commonDir, paths.DataDir+".worktrees"); err == nil {
+	if _, err := readiness.ResearchBinding(rec.Project.ID, rec.Project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
 		t.Fatal("expected ResearchBinding to reject redirected native research symlink into late sibling worktree")
 	}
 
@@ -2170,7 +2174,7 @@ func TestBoundProjectUnifiedWorktreeBoundariesRoleHomeReviewNativeAndSkill(t *te
 
 func enqueueBoundResearchAtCommonDirForTest(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, commonDir, sha string) domain.EpicGoal {
 	t.Helper()
-	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, commonDir, s.DataDir()+".worktrees")
+	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: s.DataDir() + ".worktrees"})
 	if err != nil {
 		t.Fatalf("ResearchBinding(%s): %v", proj.Name, err)
 	}
@@ -2195,7 +2199,7 @@ func enqueueBoundResearchAtCommonDirForTest(t *testing.T, s *store.Store, readin
 
 func assertResearchBindingBlockedNoLeak(t *testing.T, readiness *app.ProjectReadiness, proj domain.Project, commonDir, worktreesRoot string, sensitive ...string) {
 	t.Helper()
-	_, err := readiness.ResearchBinding(proj.ID, proj.RootPath, commonDir, worktreesRoot)
+	_, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: worktreesRoot})
 	if err == nil {
 		t.Fatalf("expected ResearchBinding to fail closed for %s, got nil", proj.ID)
 	}

@@ -756,7 +756,7 @@ func (live liveClaimRepoState) proveDisjointRoots(ctx context.Context, candidate
 		}
 		disjoint[dir] = make(map[string]bool)
 		for path := range live.checkedUnresolved {
-			if !registeredRootMatchesWorktrees(path, roots) {
+			if !registeredRootMatchesWorktrees(path, roots) && !local.CheckoutAt(path, []string{dir}) {
 				disjoint[dir][path] = true
 			}
 		}

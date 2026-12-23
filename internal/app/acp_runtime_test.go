@@ -1461,7 +1461,7 @@ func makeResearchEnabledRuntimeCatalog(t *testing.T) (runtimeTestCatalog, acp.Re
 
 func enqueueBoundResearchForTest(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, sha string) domain.EpicGoal {
 	t.Helper()
-	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, filepath.Join(proj.RootPath, ".git"), s.DataDir()+".worktrees")
+	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: filepath.Join(proj.RootPath, ".git"), WorktreesRoot: s.DataDir() + ".worktrees"})
 	if err != nil {
 		t.Fatalf("ResearchBinding(%s): %v", proj.Name, err)
 	}

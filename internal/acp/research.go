@@ -318,6 +318,7 @@ func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 		scope:        launchScopeResearch,
 		path:         researchFixedPATH,
 		blockedPaths: launchBlocked,
+		boundProfile: len(t.BlockedLaunchPaths) > 0,
 		landlock:     landlockPolicy,
 	})
 	if err != nil {
@@ -502,6 +503,7 @@ func ValidateResearchLaunch(command []string, opts ResearchLaunchOptions) (Resol
 	return verifyLaunch(command, launchOptions{
 		scope:        launchScopeResearch,
 		path:         researchFixedPATH,
+		boundProfile: len(opts.BlockedLaunchPaths) > 0,
 		blockedPaths: launchBlocked,
 		landlock:     landlockPolicy,
 	})

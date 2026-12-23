@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/lllypuk/artel/internal/local"
 )
 
 // binprmBufSize matches Linux BINPRM_BUF_SIZE (/usr/include/linux/binfmts.h).
@@ -103,6 +105,7 @@ type launchLandlockPolicy struct {
 }
 
 type launchOptions struct {
+	boundProfile bool
 	scope        launchScope
 	path         string
 	blockedPaths []string
@@ -154,6 +157,7 @@ func VerifyRoleLaunchWithBlockedPaths(command []string, artelctl string, blocked
 		scope:        launchScopeRole,
 		path:         launchPATH,
 		blockedPaths: blocked,
+		boundProfile: len(blocked) > 0,
 	})
 }
 
@@ -314,8 +318,8 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 		deps = append(deps, shebangDeps...)
 	}
 
-	if isNodeExecutable(spec.targetCommand[0], resolvedTarget) {
-		scriptDep, err := verifyNodeScriptDependency(spec.targetCommand[1:], envState.blocked)
+	if requiresScript(spec.targetCommand[0], resolvedTarget, opts.boundProfile) {
+		scriptDep, err := verifyScriptDependency(spec.targetCommand[1:], envState.blocked)
 		if err != nil {
 			return ResolvedLaunch{}, err
 		}
@@ -442,6 +446,9 @@ func evalSymlinksNoMagicLinks(path string, blocked []string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if info.IsDir() && local.CheckoutAt(next, blocked) {
+			return "", errPathBlocked
+		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			if len(parts) > 0 && !info.IsDir() {
 				return "", unix.ENOTDIR
@@ -488,6 +495,28 @@ func isValidEnvName(name string) bool {
 		}
 	}
 	return true
+}
+
+func requiresScript(configured, resolved string, bound bool) bool {
+	return isNodeExecutable(configured, resolved) || (bound && isScriptInterpreter(configured, resolved))
+}
+
+// A bound interpreter can execute a file from the request checkout even
+// when the interpreter itself is trusted. Require an explicit entrypoint.
+func isScriptInterpreter(configured, resolved string) bool {
+	for _, path := range []string{configured, resolved} {
+		name := filepath.Base(path)
+		switch name {
+		case "sh", "bash", "dash", "zsh", "ksh", "fish", "ash", "bun":
+			return true
+		}
+		for _, prefix := range []string{"python", "pypy", "ruby", "perl", "lua", "php"} {
+			if suffix, ok := strings.CutPrefix(name, prefix); ok && strings.Trim(suffix, "0123456789.t") == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isNodeExecutable(configured, resolved string) bool {
@@ -622,7 +651,7 @@ var fileErrSpecs = map[string]fileErrSpec{
 	"launch_script": {
 		label:       "adapter script",
 		invalidCode: "launch_script_invalid",
-		invalidMsg:  "configured Node command must specify a clean absolute script path without pre-script flags",
+		invalidMsg:  "configured interpreter command must specify a clean absolute script path without pre-script flags",
 	},
 }
 
@@ -645,7 +674,7 @@ func fileErr(prefix, kind string) *LaunchError {
 	}
 }
 
-func verifyNodeScriptDependency(args, blocked []string) (LaunchDependency, error) {
+func verifyScriptDependency(args, blocked []string) (LaunchDependency, error) {
 	if len(args) == 0 {
 		return LaunchDependency{}, fileErr("launch_script", "invalid")
 	}

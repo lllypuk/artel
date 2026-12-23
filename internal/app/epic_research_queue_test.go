@@ -106,7 +106,7 @@ func (rq *researchQueueFixture) enqueueResearch(goalID string, expectedVersion i
 	rq.t.Helper()
 	paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
 	readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
-	binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+	binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
 	if err != nil {
 		rq.t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestEpicResearchNativePreflightProtectedPaths(t *testing.T) {
 			rq.cfg.Projects[rq.project.ID] = project
 			paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
 			readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
-			binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+			binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
 			if (err != nil) != wantError || (!wantError && binding.Mode != string(acp.ResearchNative)) {
 				t.Fatalf("unexpected preflight result: %v, %v", binding, err)
 			}
@@ -1525,7 +1525,7 @@ func testEpicResearchFixedPATH(t *testing.T) {
 	}
 	// Research binding rejects specifically because interpreter is missing on researchFixedPATH
 	// (not merely because of Landlock allow-list coverage).
-	_, err = readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+	_, err = readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
 	if err == nil || !strings.Contains(err.Error(), "not available on launch PATH") {
 		t.Fatalf("expected research binding interpreter-not-found on researchFixedPATH, got %v", err)
 	}
@@ -1535,7 +1535,7 @@ func testEpicResearchFixedPATH(t *testing.T) {
 	project.Research = native
 	rq.cfg.Projects[rq.project.ID] = project
 	readinessNative := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
-	_, err = readinessNative.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+	_, err = readinessNative.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
 	if err == nil || !strings.Contains(err.Error(), "not available on launch PATH") {
 		t.Fatalf("expected native research binding interpreter-not-found on researchFixedPATH, got %v", err)
 	}
