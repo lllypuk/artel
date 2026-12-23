@@ -1,0 +1,2472 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const codexResearchPolicyTOML = "default_permissions = \"artel-research\"\napproval_policy = \"never\"\n\n[permissions.artel-research.filesystem]\n\":minimal\" = \"read\"\n\":workspace_roots\" = \"read\"\n\n[permissions.artel-research.network]\nenabled = false\n"
+
+var agentRecommendationOrder = []string{"codex", "agy", "claude", "pi"}
+
+func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
+	report := initReport{
+		Mode:           "preview",
+		Status:         "preview",
+		Applied:        false,
+		Installation:   env.installation,
+		Workspace:      env.workspace,
+		Daemon:         env.daemon,
+		ExistingConfig: env.existingCfg,
+		Agents:         env.agents,
+		Dependencies:   env.dependencies,
+		Roles:          buildInitRoleCapabilities(env),
+		CurrentProject: env.currentProject,
+		Readiness:      env.currentReadiness,
+		Blockers:       []initIssue{},
+		MissingInputs:  []initMissingInput{},
+		Limitations:    buildInitLimitations(env),
+		Unverified:     buildInitUnverified(opts, env),
+		NextSteps:      []string{},
+	}
+
+	switch env.daemon.State {
+	case "discovery_error":
+		if env.daemon.Issue != nil {
+			appendUniqueInitIssue(&report.Blockers, env.daemon.Issue.Code, env.daemon.Issue.Message)
+		} else {
+			appendUniqueInitIssue(&report.Blockers, "daemon_discovery_error", "verified daemon discovery failed")
+		}
+		report.Team = emptyInitTeam("daemon_catalog", opts)
+		report.NextSteps = append(report.NextSteps, "Verify running arteld endpoint/version and discovery metadata before connecting; do not start a second daemon.")
+	case "running":
+		planLiveDaemonInit(opts, env, &report)
+	default:
+		planOfflineInit(opts, env, &report)
+	}
+	if report.Team.Mode == "indeterminate" {
+		report.Limitations = append(report.Limitations, "team adapter mix is indeterminate because at least one selected catalog profile uses an unrecognized adapter command")
+	}
+	report.Isolation = buildInitIsolationInfo(opts, env, report.Team, report.CurrentProject)
+	return report
+}
+
+func isExplicitIdempotentLiveAttach(opts initCLIOptions) bool {
+	return opts.apply && opts.approveAttach && opts.requestID != ""
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func buildInitIsolationInfo(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, cur *initCurrentProjectInfo) initIsolationInfo {
+	notes := []string{
+		"native agent sandboxes are enabled by default where supported (agy --sandbox, Codex workspace/research policy)",
+		"Landlock research isolation is strictly opt-in (--isolation landlock) and never weakens existing policies",
+	}
+	effective := resolveEffectiveIsolation(opts, env, team, cur)
+	landlockOptIn := opts.isolation == initIsolationLandloc
+	if cur != nil && cur.Attached && cur.Configured != nil {
+		landlockOptIn = cur.Configured.ResearchMode != nil && *cur.Configured.ResearchMode == acp.ResearchLandlock
+	}
+	if opts.isolation == initIsolationLandloc && !env.dependencies.LandlockSupported {
+		notes = append(notes, "host lacks Linux Landlock ABI >= 9 or seccomp-BPF; --isolation landlock fails closed")
+	}
+	return initIsolationInfo{
+		RequestedMode:           opts.isolation,
+		EffectiveMode:           effective,
+		NativeSandboxDefault:    true,
+		LandlockOptIn:           landlockOptIn,
+		LandlockSupported:       env.dependencies.LandlockSupported,
+		PreservesExistingPolicy: true,
+		Notes:                   notes,
+	}
+}
+
+func resolveEffectiveIsolation(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, cur *initCurrentProjectInfo) string {
+	if env.daemon.State == "running" && cur != nil && cur.Attached {
+		if cur.Configured != nil && cur.Configured.ResearchMode != nil {
+			return string(*cur.Configured.ResearchMode)
+		}
+		return initIsolationNative
+	}
+	if env.daemon.State == "running" {
+		if opts.isolation == initIsolationLandloc || daemonResearchProfileIsLandlock(env.daemon.Catalog, team.ResearchProfile) {
+			if !env.dependencies.LandlockSupported || !daemonResearchProfileIsLandlock(env.daemon.Catalog, team.ResearchProfile) {
+				return "unavailable"
+			}
+			if opts.hasIsolation && opts.isolation == initIsolationNative {
+				return "unavailable"
+			}
+			return initIsolationLandloc
+		}
+		return initIsolationNative
+	}
+	offlineLandlock := opts.isolation == initIsolationLandloc || offlineResearchProfileIsLandlock(env, team.ResearchProfile)
+	if offlineLandlock {
+		if !env.dependencies.LandlockSupported {
+			return "unavailable"
+		}
+		if opts.hasIsolation && opts.isolation == initIsolationNative {
+			return "unavailable"
+		}
+		return initIsolationLandloc
+	}
+	return initIsolationNative
+}
+
+func offlineResearchProfileIsLandlock(env *initEnvironment, name string) bool {
+	if !env.hasLoadedCfg || name == "" {
+		return false
+	}
+	res, ok := env.loadedExisting.ResearchProfiles[name]
+	return ok && res.EffectiveMode() == acp.ResearchLandlock
+}
+
+func daemonResearchProfileIsLandlock(cat *app.ACPProfileCatalogResponse, name string) bool {
+	if cat == nil || name == "" {
+		return false
+	}
+	for _, r := range cat.ResearchProfiles {
+		if r.Name == name {
+			return r.Mode == acp.ResearchLandlock
+		}
+	}
+	return false
+}
+
+func hasAnyCatalogReview(env *initEnvironment) bool {
+	return (env.daemon.Catalog != nil && len(env.daemon.Catalog.ReviewProfiles) > 0) ||
+		(env.existingCfg.Catalog != nil && len(env.existingCfg.Catalog.ReviewProfiles) > 0)
+}
+
+func hasAnyCatalogResearch(env *initEnvironment) bool {
+	return (env.daemon.Catalog != nil && len(env.daemon.Catalog.ResearchProfiles) > 0) ||
+		(env.existingCfg.Catalog != nil && len(env.existingCfg.Catalog.ResearchProfiles) > 0)
+}
+
+func hasAnyCatalogDeliveryChecks(env *initEnvironment) bool {
+	return (env.daemon.Catalog != nil && len(env.daemon.Catalog.DeliveryCheckProfiles) > 0) ||
+		(env.existingCfg.Catalog != nil && len(env.existingCfg.Catalog.DeliveryCheckProfiles) > 0)
+}
+
+func buildInitRoleCapabilities(env *initEnvironment) initRoleCapabilities {
+	roles := []string{"coordinator", "developer"}
+	if env.dependencies.RevmuxInstalled || hasAnyCatalogReview(env) {
+		roles = append(roles, "review")
+	}
+	if env.dependencies.LandlockSupported || canCreateNativeResearchProfile(env) || hasAnyCatalogResearch(env) {
+		roles = append(roles, "research")
+	}
+	if hasAnyCatalogDeliveryChecks(env) {
+		roles = append(roles, "delivery_checks")
+	}
+
+	profiles := collectInitAvailableProfileNames(env)
+	availAgents := make([]string, 0, len(env.agents))
+	for _, a := range env.agents {
+		if a.ACPReady {
+			availAgents = append(availAgents, a.ID)
+		}
+	}
+
+	return initRoleCapabilities{
+		AvailableRoles:      roles,
+		AvailableProfiles:   profiles,
+		AvailableAgents:     availAgents,
+		ManualModeAvailable: true,
+	}
+}
+
+func collectInitAvailableProfileNames(env *initEnvironment) []string {
+	profiles := make([]string, 0, 8)
+	if env.daemon.State == "running" && env.daemon.Catalog != nil {
+		for _, p := range env.daemon.Catalog.Profiles {
+			profiles = append(profiles, p.Name)
+		}
+		return profiles
+	}
+	if env.existingCfg.Catalog != nil {
+		for _, p := range env.existingCfg.Catalog.Profiles {
+			profiles = append(profiles, p.Name)
+		}
+	}
+	return profiles
+}
+
+func buildInitLimitations(env *initEnvironment) []string {
+	out := []string{
+		"artelctl init never starts or restarts arteld, never enables autostart, and never runs models, adapters, research, or revmux",
+		"local init and projects readiness never verify provider login, API keys, quotas, or model availability",
+		"autonomous requests stay within local verified Git revisions (no git push, remote PR, publish, or deploy)",
+	}
+	if !env.dependencies.LandlockSupported {
+		out = append(out, "host kernel does not support Linux Landlock ABI >= 9 + seccomp research isolation")
+	}
+	return out
+}
+
+func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.UnverifiedItem {
+	items := []app.UnverifiedItem{
+		{
+			Code:    "adapter_execution_not_run",
+			Message: "ACP adapter processes were not launched; startup and ACP protocol handshake are unverified",
+		},
+		{
+			Code:    "adapter_auth_and_model_not_checked",
+			Message: "Adapter sign-in, credentials, quotas, and model availability were not checked or guessed",
+		},
+		{
+			Code:    "live_session_not_checked",
+			Message: "No model turn, research run, or live agent session was started during init",
+		},
+		{
+			Code:    "worktree_creation_not_executed",
+			Message: "No trial project, request, branch, or Git worktree was created during init",
+		},
+	}
+	if opts.reviewMode == string(domain.ReviewModeRevmux) || opts.review != "" ||
+		(env.currentProject != nil && env.currentProject.Project.ReviewMode == domain.ReviewModeRevmux) {
+		items = append(items, app.UnverifiedItem{
+			Code:    "revmux_execution_not_run",
+			Message: "External revmux review process, profiles, and reviewer model backends were not executed",
+		})
+	}
+	return items
+}
+
+func planLiveDaemonInit(opts initCLIOptions, env *initEnvironment, report *initReport) {
+	if env.daemon.Issue != nil {
+		appendUniqueInitIssue(&report.Blockers, env.daemon.Issue.Code, env.daemon.Issue.Message)
+	}
+	if !env.daemon.OwnerAuthOK {
+		report.Team = emptyInitTeam("daemon_catalog", opts)
+		return
+	}
+	if env.currentReadinessErr != nil {
+		appendUniqueInitIssue(&report.Blockers, "readiness_check_failed", env.currentReadinessErr.Error())
+		report.Team = emptyInitTeam("daemon_catalog", opts)
+		return
+	}
+	if opts.projectID != "" && env.currentProject == nil {
+		appendUniqueInitIssue(&report.Blockers, "unknown_project", "specified --project UUID was not found in running arteld")
+		report.Team = emptyInitTeam("daemon_catalog", opts)
+		return
+	}
+	if env.currentProject != nil && env.currentProject.Attached && !isExplicitIdempotentLiveAttach(opts) {
+		planLiveAlreadyConfigured(opts, env, report)
+		return
+	}
+	if !env.daemon.ACPConfigLoaded {
+		appendUniqueInitIssue(&report.Blockers, "daemon_manual_mode", "running arteld has no --acp-config loaded (manual mode preserved; stop arteld manually and restart with --acp-config to enable live project attachment)")
+		report.Team = emptyInitTeam("daemon_catalog", opts)
+		report.NextSteps = append(report.NextSteps, "Stop the manual arteld instance explicitly when ready, prepare private config offline with artelctl init --apply, then start arteld manually with --acp-config.")
+		return
+	}
+	planLiveUnattachedProject(opts, env, report)
+}
+
+func emptyInitTeam(source string, opts initCLIOptions) initTeamRecommendation {
+	return initTeamRecommendation{
+		Mode:                     "unavailable",
+		Source:                   source,
+		ReviewMode:               opts.reviewMode,
+		MaxConcurrentRequests:    opts.maxConcurrent,
+		CanCustomizeRoles:        true,
+		SeparateSessionsEnforced: true,
+	}
+}
+
+func planLiveAlreadyConfigured(opts initCLIOptions, env *initEnvironment, report *initReport) {
+	cur := env.currentProject
+	report.Status = "already_configured"
+	team := initTeamRecommendation{
+		Mode:                     "existing_catalog",
+		Source:                   "daemon_catalog",
+		ReviewMode:               string(cur.Project.ReviewMode),
+		MaxConcurrentRequests:    1,
+		CanCustomizeRoles:        false,
+		SeparateSessionsEnforced: true,
+	}
+	populateTeamFromConfigured(cur.Configured, &team)
+	report.Team = team
+
+	checkLiveRepeatConflicts(opts, env, cur, &report.Blockers)
+	if env.currentReadiness != nil && !env.currentReadiness.Ready {
+		report.NextSteps = append(report.NextSteps, "Inspect readiness issues above; local readiness is separate from provider login and model checks.")
+	} else {
+		report.NextSteps = append(report.NextSteps, "Project is already configured in the running arteld instance (no duplicate registration or rebind needed).")
+	}
+}
+
+func populateTeamFromConfigured(cfg *app.ProjectConfiguredSummary, team *initTeamRecommendation) {
+	if cfg == nil {
+		return
+	}
+	if cfg.MaxConcurrentRequests != nil {
+		team.MaxConcurrentRequests = *cfg.MaxConcurrentRequests
+	}
+	if cfg.CoordinatorProfile != nil {
+		team.Coordinator = initRolePlan{
+			Selection:       cfg.CoordinatorProfile.Name,
+			ProfileName:     cfg.CoordinatorProfile.Name,
+			ProfileVersion:  cfg.CoordinatorProfile.Version,
+			ReusesExisting:  true,
+			IsolatedSession: true,
+		}
+	}
+	if cfg.DeveloperProfile != nil {
+		team.Developer = initRolePlan{
+			Selection:       cfg.DeveloperProfile.Name,
+			ProfileName:     cfg.DeveloperProfile.Name,
+			ProfileVersion:  cfg.DeveloperProfile.Version,
+			ReusesExisting:  true,
+			IsolatedSession: true,
+		}
+	}
+	if cfg.ReviewProfile != nil {
+		team.ReviewProfile = cfg.ReviewProfile.Name
+		team.ReviewProfileVersion = cfg.ReviewProfile.Version
+	}
+	if cfg.ResearchProfile != nil {
+		team.ResearchProfile = cfg.ResearchProfile.Name
+		team.ResearchProfileVersion = cfg.ResearchProfile.Version
+	}
+	if cfg.DeliveryChecksProfile != nil {
+		team.DeliveryChecksProfile = cfg.DeliveryChecksProfile.Name
+		team.DeliveryChecksVersion = cfg.DeliveryChecksProfile.Version
+	}
+}
+
+func checkLiveRepeatConflicts(opts initCLIOptions, env *initEnvironment, cur *initCurrentProjectInfo, blockers *[]initIssue) {
+	if opts.hasRoot && (!env.workspace.GitRepository || env.workspace.GitRoot != cur.Project.RootPath) {
+		appendUniqueInitIssue(blockers, "project_root_mismatch", "specified --root does not match registered project root")
+	}
+	if opts.expectedHead != "" && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
+		appendUniqueInitIssue(blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
+	}
+	if cur.BindingSource == app.BindingSourceDurableInvalid {
+		appendUniqueInitIssue(blockers, "existing_binding_invalid", "project has an existing durable ACP binding that failed catalog verification; restore matching profile versions before continuing")
+		return
+	}
+	if opts.hasReviewMode && domain.ReviewMode(opts.reviewMode) != cur.Project.ReviewMode {
+		if cur.Project.ReviewMode == domain.ReviewModeRevmux && domain.ReviewMode(opts.reviewMode) == domain.ReviewModeCoordinator {
+			appendUniqueInitIssue(blockers, "policy_weakening_rejected", "cannot weaken existing project review_mode from revmux to coordinator")
+		} else {
+			appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already attached with a different review_mode and cannot be silently altered")
+		}
+	}
+	if cur.Configured == nil {
+		return
+	}
+	if opts.hasMaxConcurrent && cur.Configured.MaxConcurrentRequests != nil && opts.maxConcurrent != *cur.Configured.MaxConcurrentRequests {
+		appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already attached with a different max_concurrent_requests")
+	}
+	checkLiveRepeatIsolationConflict(opts, env, cur.Configured, blockers)
+	checkLiveProfileRefConflict(opts.coordinator, opts.coordinatorVersion, cur.Configured.CoordinatorProfile, "coordinator", blockers)
+	checkLiveProfileRefConflict(opts.developer, opts.developerVersion, cur.Configured.DeveloperProfile, "developer", blockers)
+	checkLiveProfileRefConflict(opts.review, opts.reviewVersion, cur.Configured.ReviewProfile, "review", blockers)
+	checkLiveProfileRefConflict(opts.research, opts.researchVersion, cur.Configured.ResearchProfile, "research", blockers)
+	checkLiveProfileRefConflict(opts.deliveryChecks, opts.deliveryChecksVersion, cur.Configured.DeliveryChecksProfile, "delivery_checks", blockers)
+}
+
+func checkLiveRepeatIsolationConflict(opts initCLIOptions, env *initEnvironment, cfg *app.ProjectConfiguredSummary, blockers *[]initIssue) {
+	if !opts.hasIsolation {
+		return
+	}
+	actualLandlock := cfg.ResearchMode != nil && *cfg.ResearchMode == acp.ResearchLandlock
+	switch opts.isolation {
+	case initIsolationLandloc:
+		if !env.dependencies.LandlockSupported {
+			appendUniqueInitIssue(blockers, "landlock_unavailable", "requested --isolation landlock is unavailable on this host")
+		}
+		if !actualLandlock {
+			appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already configured without landlock research isolation")
+		}
+	case initIsolationNative:
+		if actualLandlock {
+			appendUniqueInitIssue(blockers, "policy_weakening_rejected", "cannot weaken existing project research isolation from landlock to native")
+		}
+	}
+}
+
+func checkLiveProfileRefConflict(name, version string, current *domain.ProfileRef, role string, blockers *[]initIssue) {
+	if name == "" {
+		return
+	}
+	if current == nil || current.Name != name || (version != "" && current.Version != version) {
+		appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already configured; cannot replace active "+role+" binding via init")
+	}
+}
+
+func planLiveUnattachedProject(opts initCLIOptions, env *initEnvironment, report *initReport) {
+	switch {
+	case !env.workspace.GitRepository:
+		appendUniqueInitIssue(&report.Blockers, "not_git_repository", "target directory must be inside a non-bare local Git repository to attach")
+	case !env.workspace.HeadPresent:
+		appendUniqueInitIssue(&report.Blockers, "head_commit_missing", "Git repository must have a committed HEAD before attaching")
+	case !env.workspace.WorktreeConstraintsOK:
+		appendUniqueInitIssue(&report.Blockers, "worktree_constraints_failed", "repository failed local worktree or protected path readiness checks")
+	}
+	if opts.expectedHead != "" && !isExplicitIdempotentLiveAttach(opts) && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
+		appendUniqueInitIssue(&report.Blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
+	}
+
+	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
+	if env.currentProject != nil && (opts.projectID != "" || !opts.apply) {
+		if opts.hasRoot && env.workspace.GitRoot != env.currentProject.Project.RootPath {
+			appendUniqueInitIssue(&report.Blockers, "project_root_mismatch", "specified --root does not match registered project root")
+		}
+		if env.currentProject.Project.Archived {
+			appendUniqueInitIssue(&report.Blockers, "project_archived", "registered project is archived and cannot be attached")
+		}
+		switch {
+		case !opts.hasReviewMode:
+			effectiveReviewMode = env.currentProject.Project.ReviewMode
+		case env.currentProject.Project.ReviewMode == domain.ReviewModeRevmux && effectiveReviewMode == domain.ReviewModeCoordinator:
+			appendUniqueInitIssue(&report.Blockers, "policy_weakening_rejected", "cannot weaken existing project review_mode from revmux to coordinator")
+		case env.currentProject.Project.ReviewMode != effectiveReviewMode:
+			appendUniqueInitIssue(&report.Blockers, "review_mode_mismatch", "requested --review-mode does not match existing registered project review_mode")
+		}
+	}
+
+	cat := env.daemon.Catalog
+	team := selectDaemonTeam(opts, env, cat, effectiveReviewMode, &report.Blockers, &report.MissingInputs)
+	report.Team = team
+	if len(report.Blockers) > 0 {
+		report.NextSteps = append(report.NextSteps, "Resolve the reported blockers above and re-run artelctl init to preview before attaching.")
+		return
+	}
+	report.NextSteps = append(report.NextSteps, "To attach this repository to the running arteld with explicit owner permission: "+buildLiveAttachCommand(opts, env, team, false))
+}
+
+func selectDaemonTeam(
+	opts initCLIOptions,
+	env *initEnvironment,
+	cat *app.ACPProfileCatalogResponse,
+	reviewMode domain.ReviewMode,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) initTeamRecommendation {
+	team := initTeamRecommendation{
+		Mode:                     "unavailable",
+		Source:                   "daemon_catalog",
+		ReviewMode:               string(reviewMode),
+		MaxConcurrentRequests:    opts.maxConcurrent,
+		CanCustomizeRoles:        true,
+		SeparateSessionsEnforced: true,
+	}
+	if cat == nil || len(cat.Profiles) == 0 {
+		appendUniqueInitIssue(blockers, "no_daemon_profiles", "running arteld catalog has no trusted named role profiles available")
+		return team
+	}
+
+	byName := make(map[string]acp.SafeRoleProfileSummary, len(cat.Profiles))
+	for _, p := range cat.Profiles {
+		byName[p.Name] = p
+	}
+	defaultCoord, defaultDev := recommendDaemonRolePair(cat.Profiles)
+	coord, coordOK := resolveDaemonRoleProfile(opts.coordinator, opts.coordinatorVersion, defaultCoord, byName, "coordinator", blockers)
+	dev, devOK := resolveDaemonRoleProfile(opts.developer, opts.developerVersion, defaultDev, byName, "developer", blockers)
+	if coordOK {
+		team.Coordinator = initRolePlan{
+			Selection:       coord.Name,
+			ProfileName:     coord.Name,
+			ProfileVersion:  coord.Version,
+			Agent:           derefString(coord.Adapter),
+			ReusesExisting:  true,
+			IsolatedSession: true,
+			ModelProvided:   coord.Model != nil && *coord.Model != "",
+		}
+	}
+	if devOK {
+		team.Developer = initRolePlan{
+			Selection:       dev.Name,
+			ProfileName:     dev.Name,
+			ProfileVersion:  dev.Version,
+			Agent:           derefString(dev.Adapter),
+			ReusesExisting:  true,
+			IsolatedSession: true,
+			ModelProvided:   dev.Model != nil && *dev.Model != "",
+		}
+	}
+	if coordOK && devOK {
+		team.Mode = classifyInitTeamMode(team.Coordinator, team.Developer)
+	}
+
+	resolveDaemonOptionalProfiles(opts, env, cat, reviewMode, &team, blockers, missing)
+	return team
+}
+
+func recommendDaemonRolePair(profiles []acp.SafeRoleProfileSummary) (acp.SafeRoleProfileSummary, acp.SafeRoleProfileSummary) {
+	if len(profiles) == 1 {
+		return profiles[0], profiles[0]
+	}
+	coordIdx := -1
+	for i, p := range profiles {
+		if strings.Contains(strings.ToLower(p.Name), "coord") {
+			coordIdx = i
+			break
+		}
+	}
+	if coordIdx < 0 {
+		coordIdx = 0
+	}
+	devIdx := pickDaemonDevIndex(profiles, coordIdx)
+	return profiles[coordIdx], profiles[devIdx]
+}
+
+func pickDaemonDevIndex(profiles []acp.SafeRoleProfileSummary, coordIdx int) int {
+	coordAdapter := derefString(profiles[coordIdx].Adapter)
+	devNameDiffAdapter := -1
+	anyDiffAdapter := -1
+	devNameIdx := -1
+	fallbackIdx := -1
+	for i, p := range profiles {
+		if i == coordIdx {
+			continue
+		}
+		if fallbackIdx < 0 {
+			fallbackIdx = i
+		}
+		isDevName := strings.Contains(strings.ToLower(p.Name), "dev")
+		if isDevName && devNameIdx < 0 {
+			devNameIdx = i
+		}
+		pAdapter := derefString(p.Adapter)
+		diffAdapter := coordAdapter != "" && pAdapter != "" && pAdapter != coordAdapter
+		if diffAdapter && anyDiffAdapter < 0 {
+			anyDiffAdapter = i
+		}
+		if diffAdapter && isDevName && devNameDiffAdapter < 0 {
+			devNameDiffAdapter = i
+		}
+	}
+	for _, idx := range []int{devNameDiffAdapter, anyDiffAdapter, devNameIdx, fallbackIdx} {
+		if idx >= 0 {
+			return idx
+		}
+	}
+	return coordIdx
+}
+
+func resolveDaemonRoleProfile(
+	selectedName, selectedVersion string,
+	fallback acp.SafeRoleProfileSummary,
+	byName map[string]acp.SafeRoleProfileSummary,
+	role string,
+	blockers *[]initIssue,
+) (acp.SafeRoleProfileSummary, bool) {
+	if selectedName == "" {
+		return fallback, true
+	}
+	prof, ok := byName[selectedName]
+	if !ok {
+		appendUniqueInitIssue(blockers, "unknown_"+role+"_profile", role+" profile is not available in running arteld catalog")
+		return acp.SafeRoleProfileSummary{}, false
+	}
+	if selectedVersion != "" && selectedVersion != prof.Version {
+		appendUniqueInitIssue(blockers, role+"_profile_version_mismatch", role+" profile version does not match running arteld catalog")
+		return acp.SafeRoleProfileSummary{}, false
+	}
+	return prof, true
+}
+
+func matchCatalogVersion(name, wantVersion, role string, lookup func() (string, bool), blockers *[]initIssue) (string, string, bool) {
+	gotVer, ok := lookup()
+	if !ok {
+		appendUniqueInitIssue(blockers, "unknown_"+role+"_profile", role+" profile is not available in running arteld catalog")
+		return "", "", false
+	}
+	if wantVersion != "" && wantVersion != gotVer {
+		appendUniqueInitIssue(blockers, role+"_profile_version_mismatch", role+" profile version does not match running arteld catalog")
+		return "", "", false
+	}
+	return name, gotVer, true
+}
+
+func resolveDaemonOptionalProfiles(
+	opts initCLIOptions,
+	env *initEnvironment,
+	cat *app.ACPProfileCatalogResponse,
+	reviewMode domain.ReviewMode,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) {
+	resolveDaemonReviewSelection(opts, cat, reviewMode, team, blockers, missing)
+	resolveDaemonResearchSelection(opts, env, cat, team, blockers, missing)
+	if opts.deliveryChecks != "" {
+		name, ver, ok := matchCatalogVersion(opts.deliveryChecks, opts.deliveryChecksVersion, "delivery_checks", func() (string, bool) {
+			for _, d := range cat.DeliveryCheckProfiles {
+				if d.Name == opts.deliveryChecks {
+					return d.Version, true
+				}
+			}
+			return "", false
+		}, blockers)
+		if ok {
+			team.DeliveryChecksProfile = name
+			team.DeliveryChecksVersion = ver
+		}
+	}
+}
+
+func selectNamedDaemonResearch(
+	opts initCLIOptions,
+	env *initEnvironment,
+	cat *app.ACPProfileCatalogResponse,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+) {
+	var matched *acp.SafeResearchProfileSummary
+	for i := range cat.ResearchProfiles {
+		if cat.ResearchProfiles[i].Name == opts.research {
+			matched = &cat.ResearchProfiles[i]
+			break
+		}
+	}
+	if matched == nil {
+		appendUniqueInitIssue(blockers, "unknown_research_profile", "research profile is not available in running arteld catalog")
+		return
+	}
+	if opts.researchVersion != "" && opts.researchVersion != matched.Version {
+		appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match running arteld catalog")
+		return
+	}
+	if matched.Mode == acp.ResearchLandlock {
+		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
+			appendInitResearchHostBlocker(err, blockers)
+			return
+		}
+	} else if err := probeInitResearchMode(acp.ResearchNative); err != nil {
+		appendInitResearchHostBlocker(err, blockers)
+		return
+	}
+	if opts.isolation == initIsolationLandloc && matched.Mode != acp.ResearchLandlock {
+		appendUniqueInitIssue(blockers, "research_isolation_conflict", "selected --research profile does not use landlock isolation")
+		return
+	}
+	if opts.hasIsolation && opts.isolation == initIsolationNative && matched.Mode == acp.ResearchLandlock {
+		appendUniqueInitIssue(blockers, "research_isolation_conflict", "selected --research profile uses landlock which conflicts with --isolation native")
+		return
+	}
+	team.ResearchProfile = matched.Name
+	team.ResearchProfileVersion = matched.Version
+}
+
+func appendInitResearchHostBlocker(err error, blockers *[]initIssue) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, acp.ErrResearchSupervisionUnavailable) {
+		appendUniqueInitIssue(blockers, "research_supervision_unavailable", "research supervision is unavailable on this host; continue without a research profile")
+		return
+	}
+	appendUniqueInitIssue(blockers, "landlock_unavailable", "requested --isolation landlock or Landlock research profile is unavailable on this host")
+}
+
+func resolveDaemonResearchSelection(
+	opts initCLIOptions,
+	env *initEnvironment,
+	cat *app.ACPProfileCatalogResponse,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) {
+	if opts.isolation == initIsolationLandloc {
+		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
+			appendInitResearchHostBlocker(err, blockers)
+		}
+	}
+	if opts.research != "" {
+		selectNamedDaemonResearch(opts, env, cat, team, blockers)
+		return
+	}
+	if opts.isolation != initIsolationLandloc {
+		return
+	}
+	landlockProfiles := make([]acp.SafeResearchProfileSummary, 0, len(cat.ResearchProfiles))
+	for _, r := range cat.ResearchProfiles {
+		if r.Mode == acp.ResearchLandlock {
+			landlockProfiles = append(landlockProfiles, r)
+		}
+	}
+	switch len(landlockProfiles) {
+	case 0:
+		appendUniqueInitIssue(blockers, "missing_landlock_research_profile", "requested --isolation landlock requires a landlock research profile in running arteld catalog")
+	case 1:
+		team.ResearchProfile = landlockProfiles[0].Name
+		team.ResearchProfileVersion = landlockProfiles[0].Version
+	default:
+		*missing = append(*missing, initMissingInput{
+			Flag:        "--research",
+			Description: "select one landlock research profile from running arteld catalog",
+		})
+	}
+}
+
+func resolveDaemonReviewSelection(
+	opts initCLIOptions,
+	cat *app.ACPProfileCatalogResponse,
+	reviewMode domain.ReviewMode,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) {
+	if opts.review != "" {
+		name, ver, ok := matchCatalogVersion(opts.review, opts.reviewVersion, "review", func() (string, bool) {
+			for _, r := range cat.ReviewProfiles {
+				if r.Name == opts.review {
+					return r.Version, true
+				}
+			}
+			return "", false
+		}, blockers)
+		if ok {
+			team.ReviewProfile = name
+			team.ReviewProfileVersion = ver
+		}
+		return
+	}
+	if reviewMode != domain.ReviewModeRevmux {
+		return
+	}
+	switch len(cat.ReviewProfiles) {
+	case 0:
+		appendUniqueInitIssue(blockers, "missing_review_profile", "review_mode revmux requires a trusted review profile in arteld catalog")
+	case 1:
+		team.ReviewProfile = cat.ReviewProfiles[0].Name
+		team.ReviewProfileVersion = cat.ReviewProfiles[0].Version
+	default:
+		*missing = append(*missing, initMissingInput{
+			Flag:        "--review",
+			Description: "select one trusted review profile from daemon catalog for review_mode revmux",
+		})
+	}
+}
+
+func appendCommandFlag(args *[]string, flagName, value string) {
+	if value == "" {
+		return
+	}
+	*args = append(*args, flagName, shellQuote(value))
+}
+
+func buildLiveAttachCommand(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, afterPrepare bool) string {
+	args := []string{shellQuote(preferredArtelctlBin(env)), "init", "--apply", "--approve-attach"}
+	appendLiveAttachTargetFlags(&args, opts, env)
+	appendLiveAttachRoleFlags(&args, opts, team, afterPrepare)
+	return strings.Join(args, " ")
+}
+
+func buildLivePreviewCommand(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, afterPrepare bool) string {
+	args := []string{shellQuote(preferredArtelctlBin(env)), "init"}
+	appendLiveAttachTargetFlags(&args, opts, env)
+	appendLiveAttachRoleFlags(&args, opts, team, afterPrepare)
+	return strings.Join(args, " ")
+}
+
+func buildOfflineLiveFollowUpStep(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) string {
+	if env.workspace.GitRoot == "" && opts.projectID == "" {
+		return ""
+	}
+	if opts.projectID == "" && env.workspace.GitRepository && env.workspace.HeadPresent && env.workspace.HeadRevision != "" {
+		return "Once arteld is running, attach this repository explicitly with: " + buildLiveAttachCommand(opts, env, team, true)
+	}
+	return "Once arteld is running, run live preview to inspect the target repository and its committed HEAD before attaching: " + buildLivePreviewCommand(opts, env, team, true)
+}
+
+func appendLiveAttachTargetFlags(args *[]string, opts initCLIOptions, env *initEnvironment) {
+	switch {
+	case opts.projectID != "":
+		appendCommandFlag(args, "--project", opts.projectID)
+	case env.currentProject != nil:
+		appendCommandFlag(args, "--project", env.currentProject.Project.ID)
+	default:
+		appendCommandFlag(args, "--name", opts.name)
+		if opts.hasDescription {
+			*args = append(*args, "--description", shellQuote(opts.description))
+		}
+	}
+	if env.workspace.GitRoot != "" {
+		appendCommandFlag(args, "--root", env.workspace.GitRoot)
+	} else if opts.hasRoot {
+		appendCommandFlag(args, "--root", opts.root)
+	}
+	if env.workspace.HeadRevision != "" && (opts.projectID == "" || env.daemon.State == "running") {
+		appendCommandFlag(args, "--expected-head", env.workspace.HeadRevision)
+	} else if opts.expectedHead != "" {
+		appendCommandFlag(args, "--expected-head", opts.expectedHead)
+	}
+	appendCommandFlag(args, "--endpoint", opts.endpoint)
+	appendCommandFlag(args, "--token-file", opts.tokenPath)
+	appendCommandFlag(args, "--data-dir", opts.dataDir)
+}
+
+func appendCommandProfileFlags(args *[]string, role, name, version, explicitVersion string, afterPrepare bool) {
+	appendCommandFlag(args, "--"+role, name)
+	if version != "" && (!afterPrepare || explicitVersion != "") {
+		appendCommandFlag(args, "--"+role+"-version", version)
+	}
+}
+
+func appendLiveAttachRoleFlags(args *[]string, opts initCLIOptions, team initTeamRecommendation, afterPrepare bool) {
+	appendCommandProfileFlags(args, "coordinator", team.Coordinator.ProfileName, team.Coordinator.ProfileVersion, opts.coordinatorVersion, afterPrepare)
+	appendCommandProfileFlags(args, "developer", team.Developer.ProfileName, team.Developer.ProfileVersion, opts.developerVersion, afterPrepare)
+	if team.ReviewMode == string(domain.ReviewModeRevmux) || opts.hasReviewMode {
+		appendCommandFlag(args, "--review-mode", team.ReviewMode)
+	}
+	appendCommandProfileFlags(args, "review", team.ReviewProfile, team.ReviewProfileVersion, opts.reviewVersion, afterPrepare)
+	appendCommandProfileFlags(args, "research", team.ResearchProfile, team.ResearchProfileVersion, opts.researchVersion, afterPrepare)
+	appendCommandProfileFlags(args, "delivery-checks", team.DeliveryChecksProfile, team.DeliveryChecksVersion, opts.deliveryChecksVersion, afterPrepare)
+	if team.MaxConcurrentRequests > 1 || opts.hasMaxConcurrent {
+		appendCommandFlag(args, "--max-concurrent", strconv.Itoa(team.MaxConcurrentRequests))
+	}
+	if opts.isolation == initIsolationLandloc || opts.hasIsolation {
+		appendCommandFlag(args, "--isolation", opts.isolation)
+	}
+}
+
+func checkOfflineArtelctlPreflight(env *initEnvironment, blockers *[]initIssue) {
+	if effectiveArtelctl := effectiveInitArtelctlPath(env); effectiveArtelctl != "" &&
+		strings.ContainsRune(filepath.Dir(effectiveArtelctl), os.PathListSeparator) {
+		appendUniqueInitIssue(blockers, "artelctl_path_invalid", "artelctl executable directory must not contain PATH separator ':'")
+		return
+	}
+	if !env.installation.ArtelctlOK && !env.hasLoadedCfg {
+		appendUniqueInitIssue(blockers, "artelctl_unavailable", "artelctl executable path could not be verified")
+	}
+}
+
+func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, report *initReport) {
+	if opts.approveAttach || opts.requestID != "" {
+		appendUniqueInitIssue(&report.Blockers, "daemon_not_running", "live attach flags (--approve-attach / --request-id) require a running verified arteld; refusing offline config preparation")
+	}
+	if env.existingCfg.Exists && !env.existingCfg.Valid {
+		appendUniqueInitIssue(&report.Blockers, "existing_config_invalid", "existing ACP config file is invalid or unsafe; fix or relocate it manually instead of overwriting")
+	}
+	checkOfflineArtelctlPreflight(env, &report.Blockers)
+	if opts.isolation == initIsolationLandloc {
+		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
+			appendInitResearchHostBlocker(err, &report.Blockers)
+		}
+	}
+	if opts.expectedHead != "" && (env.workspace.GitRepository || opts.hasRoot) && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
+		appendUniqueInitIssue(&report.Blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
+	}
+	if env.installation.ArtelctlPath != "" && len(env.repoBoundaryRoots) > 0 &&
+		app.PathOverlapsAnyRoot(env.installation.ArtelctlPath, env.repoBoundaryRoots) {
+		report.Limitations = append(report.Limitations, "detected artelctl binary lies inside this repository; pass --artelctl pointing to an installed binary outside the repository before attaching this repo")
+	}
+}
+
+func daemonPathsForHomeCheck(env *initEnvironment) []string {
+	if env == nil {
+		return nil
+	}
+	paths := appendNonEmptyPaths(make([]string, 0, 5),
+		env.paths.DataDir,
+		env.paths.TokenFile,
+		app.ReviewsRoot(env.paths.DataDir),
+		env.installation.ACPConfigPath,
+	)
+	if env.paths.DataDir != "" {
+		paths = append(paths, filepath.Clean(env.paths.DataDir)+".worktrees")
+	}
+	return paths
+}
+
+func validateExistingOfflineRoleProfile(role, name string, prof acp.Profile, env *initEnvironment, blockers *[]initIssue) {
+	if env == nil {
+		return
+	}
+	if ok, lerr := verifyInitRoleLaunch(prof.Command, effectiveInitArtelctlPath(env), env.launchBlocked); !ok && lerr != nil {
+		appendUniqueInitIssue(blockers, "existing_"+role+"_launch_invalid", "existing "+role+" profile "+name+" failed launch verification: "+lerr.Message)
+	}
+	daemonBlocked := daemonPathsForHomeCheck(env)
+	if local.ValidatePrivateDir(prof.Home) != nil ||
+		app.PathOverlapsAnyRoot(prof.Home, env.repoBoundaryRoots) ||
+		app.PathOverlapsAnyRoot(prof.Home, daemonBlocked) {
+		appendUniqueInitIssue(blockers, "existing_"+role+"_home_invalid", "existing "+role+" profile "+name+" HOME must be a private 0700 directory outside the repository and daemon state")
+	}
+	if prof.PlanningSkill != nil && prof.PlanningSkill.File != "" {
+		if app.PathOverlapsAnyRoot(prof.PlanningSkill.File, env.repoBoundaryRoots) ||
+			app.PathOverlapsAnyRoot(prof.PlanningSkill.File, daemonBlocked) {
+			appendUniqueInitIssue(blockers, "existing_"+role+"_skill_invalid", "existing "+role+" profile "+name+" planning skill file overlaps repository or daemon state")
+		}
+	}
+}
+
+func planOfflineExistingTeam(env *initEnvironment, opts initCLIOptions, blockers *[]initIssue) initTeamRecommendation {
+	coordRef, devRef := recommendDaemonRolePair(env.existingCfg.Catalog.Profiles)
+	if coordProf, ok := env.loadedExisting.Profiles[coordRef.Name]; ok {
+		checkExistingOfflineProfileConflict("coordinator", coordRef.Name, coordProf, opts.coordinatorModel, opts.coordinatorLevel, blockers)
+		validateExistingOfflineRoleProfile("coordinator", coordRef.Name, coordProf, env, blockers)
+	}
+	if devProf, ok := env.loadedExisting.Profiles[devRef.Name]; ok {
+		checkExistingOfflineProfileConflict("developer", devRef.Name, devProf, opts.developerModel, opts.developerLevel, blockers)
+		validateExistingOfflineRoleProfile("developer", devRef.Name, devProf, env, blockers)
+	}
+	coordPlan := initRolePlan{
+		Selection:       coordRef.Name,
+		ProfileName:     coordRef.Name,
+		ProfileVersion:  coordRef.Version,
+		Agent:           derefString(coordRef.Adapter),
+		ReusesExisting:  true,
+		IsolatedSession: true,
+		ModelProvided:   true,
+	}
+	devPlan := initRolePlan{
+		Selection:       devRef.Name,
+		ProfileName:     devRef.Name,
+		ProfileVersion:  devRef.Version,
+		Agent:           derefString(devRef.Adapter),
+		ReusesExisting:  true,
+		IsolatedSession: true,
+		ModelProvided:   true,
+	}
+	return initTeamRecommendation{
+		Mode:                     classifyInitTeamMode(coordPlan, devPlan),
+		Source:                   "existing_config",
+		Coordinator:              coordPlan,
+		Developer:                devPlan,
+		ReviewMode:               opts.reviewMode,
+		MaxConcurrentRequests:    opts.maxConcurrent,
+		CanCustomizeRoles:        true,
+		SeparateSessionsEnforced: true,
+	}
+}
+
+func classifyInitTeamMode(coordPlan, devPlan initRolePlan) string {
+	if coordPlan.ProfileName == "" || devPlan.ProfileName == "" {
+		return "unavailable"
+	}
+	if coordPlan.Agent != "" && devPlan.Agent != "" {
+		if coordPlan.Agent != devPlan.Agent {
+			return "mixed"
+		}
+		return "single_agent_isolated_sessions"
+	}
+	if coordPlan.ProfileName == devPlan.ProfileName {
+		return "single_agent_isolated_sessions"
+	}
+	return "indeterminate"
+}
+
+func planOfflineInit(opts initCLIOptions, env *initEnvironment, report *initReport) {
+	checkOfflinePreflightIssues(opts, env, report)
+
+	var team initTeamRecommendation
+	if env.hasLoadedCfg && len(env.loadedExisting.Profiles) > 0 && opts.coordinator == "" && opts.developer == "" {
+		team = planOfflineExistingTeam(env, opts, &report.Blockers)
+	} else {
+		readyAgents := make([]string, 0, len(agentRecommendationOrder))
+		for _, id := range agentRecommendationOrder {
+			if env.agentByID[id].ACPReady {
+				readyAgents = append(readyAgents, id)
+			}
+		}
+		fallbackCoord, fallbackDev := recommendOfflineAgents(readyAgents)
+		coordPlan := resolveOfflineRolePlan(env, "coordinator", opts.coordinator, opts.coordinatorModel, opts.coordinatorLevel, opts.coordinatorVersion, fallbackCoord, &report.Blockers, &report.MissingInputs)
+		devPlan := resolveOfflineRolePlan(env, "developer", opts.developer, opts.developerModel, opts.developerLevel, opts.developerVersion, fallbackDev, &report.Blockers, &report.MissingInputs)
+		team = initTeamRecommendation{
+			Mode:                     classifyInitTeamMode(coordPlan, devPlan),
+			Source:                   "local_agents",
+			Coordinator:              coordPlan,
+			Developer:                devPlan,
+			ReviewMode:               opts.reviewMode,
+			MaxConcurrentRequests:    opts.maxConcurrent,
+			CanCustomizeRoles:        true,
+			SeparateSessionsEnforced: true,
+		}
+		if team.Mode == "unavailable" && len(readyAgents) == 0 && !env.hasLoadedCfg {
+			appendUniqueInitIssue(&report.Blockers, "no_acp_ready_agents", "no ACP-ready agent adapter found (need codex+codex-acp, claude-agent-acp, agy, or openma-pi-acp)")
+		}
+	}
+
+	planOfflineOptionalProfiles(opts, env, &team, &report.Blockers, &report.MissingInputs)
+	report.Team = team
+	if len(report.Blockers) > 0 {
+		report.NextSteps = append(report.NextSteps, "Resolve the reported blockers above and re-run artelctl init to preview before applying.")
+		return
+	}
+	report.NextSteps = append(report.NextSteps, buildOfflineNextSteps(opts, env, team)...)
+}
+
+func recommendOfflineAgents(ready []string) (string, string) {
+	switch len(ready) {
+	case 0:
+		return "", ""
+	case 1:
+		return ready[0], ready[0]
+	default:
+		return ready[0], ready[1]
+	}
+}
+
+func resolveOfflineRolePlan(
+	env *initEnvironment,
+	role, explicitSel, explicitModel, explicitLevel, explicitVersion, fallbackAgent string,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) initRolePlan {
+	sel := explicitSel
+	if sel == "" {
+		sel = fallbackAgent
+	}
+	if sel == "" {
+		return initRolePlan{IsolatedSession: true}
+	}
+
+	if env.hasLoadedCfg {
+		if existingProf, ok := env.loadedExisting.Profiles[sel]; ok {
+			checkExistingOfflineProfileConflict(role, sel, existingProf, explicitModel, explicitLevel, blockers)
+			validateExistingOfflineRoleProfile(role, sel, existingProf, env, blockers)
+			ver := existingProf.Version()
+			adapter := derefString(acp.SafeCommandAdapter(existingProf.Command))
+			if explicitVersion != "" && explicitVersion != ver {
+				appendUniqueInitIssue(blockers, role+"_profile_version_mismatch", role+" profile version does not match existing ACP config")
+				return initRolePlan{Selection: sel, ProfileName: sel, Agent: adapter, ReusesExisting: true, IsolatedSession: true}
+			}
+			return initRolePlan{
+				Selection:       sel,
+				ProfileName:     sel,
+				ProfileVersion:  ver,
+				Agent:           adapter,
+				ReusesExisting:  true,
+				IsolatedSession: true,
+				ModelProvided:   true,
+			}
+		}
+	}
+
+	agent, isAgent := env.agentByID[sel]
+	if !isAgent {
+		appendUniqueInitIssue(blockers, "unknown_"+role+"_selection", role+" selection is neither an existing profile nor a supported agent (codex, claude, agy, pi)")
+		return initRolePlan{Selection: sel, IsolatedSession: true}
+	}
+	if !agent.ACPReady {
+		msg := fmt.Sprintf("%s agent %s is missing required dependencies (%s)", role, agent.DisplayName, strings.Join(agent.MissingDependencies, ", "))
+		appendUniqueInitIssue(blockers, role+"_agent_unavailable", msg)
+		return initRolePlan{Selection: sel, Agent: agent.ID, IsolatedSession: true}
+	}
+
+	profileName := agent.ID + "-" + role
+	if env.hasLoadedCfg {
+		if existingProf, exists := env.loadedExisting.Profiles[profileName]; exists {
+			checkExistingOfflineProfileConflict(role, profileName, existingProf, explicitModel, explicitLevel, blockers)
+			validateExistingOfflineRoleProfile(role, profileName, existingProf, env, blockers)
+			ver := existingProf.Version()
+			adapter := derefString(acp.SafeCommandAdapter(existingProf.Command))
+			if explicitVersion != "" && explicitVersion != ver {
+				appendUniqueInitIssue(blockers, role+"_profile_version_mismatch", role+" profile version does not match existing ACP config")
+				return initRolePlan{Selection: sel, ProfileName: profileName, Agent: adapter, ReusesExisting: true, IsolatedSession: true}
+			}
+			return initRolePlan{
+				Selection:       sel,
+				ProfileName:     profileName,
+				ProfileVersion:  ver,
+				Agent:           adapter,
+				ReusesExisting:  true,
+				IsolatedSession: true,
+				ModelProvided:   true,
+			}
+		}
+	}
+
+	plan := initRolePlan{
+		Selection:       sel,
+		ProfileName:     profileName,
+		Agent:           agent.ID,
+		ReusesExisting:  false,
+		IsolatedSession: true,
+		ModelRequired:   true,
+		ModelProvided:   explicitModel != "",
+	}
+	if explicitModel == "" {
+		*missing = append(*missing, initMissingInput{
+			Flag:        "--" + role + "-model",
+			Description: "explicit model ID for new " + role + " profile (" + agent.DisplayName + "); Artel never guesses models or logins",
+		})
+		if explicitVersion != "" {
+			appendUniqueInitIssue(blockers, role+"_profile_version_mismatch", "cannot verify explicit --"+role+"-version without an existing profile or complete candidate")
+		}
+		return plan
+	}
+	if explicitVersion != "" {
+		cand, _, _, err := buildRoleProfileCandidate(env, plan, explicitModel, explicitLevel)
+		if err != nil || cand.Version() != explicitVersion {
+			appendUniqueInitIssue(blockers, role+"_profile_version_mismatch", role+" candidate profile version does not match --"+role+"-version")
+		} else {
+			plan.ProfileVersion = cand.Version()
+		}
+	}
+	return plan
+}
+
+func checkExistingOfflineProfileConflict(role, name string, existing acp.Profile, explicitModel, explicitLevel string, blockers *[]initIssue) {
+	if explicitModel != "" && explicitModel != existing.Model {
+		appendUniqueInitIssue(blockers, "existing_"+role+"_model_conflict", "existing profile "+name+" already declares a different model; refusing to overwrite or weaken existing configuration")
+	}
+	if explicitLevel != "" {
+		lvl, err := parseInitLevel(explicitLevel)
+		if err == nil && (existing.Level == nil || existing.Level.ID != lvl.ID || existing.Level.Value != lvl.Value) {
+			appendUniqueInitIssue(blockers, "existing_"+role+"_level_conflict", "existing profile "+name+" already declares a different level; refusing to overwrite existing configuration")
+		}
+	}
+}
+
+func planOfflineOptionalProfiles(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) {
+	planOfflineReview(opts, env, team, blockers)
+	planOfflineDeliveryChecks(opts, env, team, blockers)
+	planOfflineResearch(opts, env, team, blockers, missing)
+}
+
+func validateExistingOfflineReviewProfile(rev acp.ReviewConfig, env *initEnvironment, blockers *[]initIssue) bool {
+	if env == nil {
+		return true
+	}
+	protected := combineNonEmptyPaths(env.repoBoundaryRoots, daemonPathsForHomeCheck(env))
+	if _, ok := resolveAbsoluteOutsideBlocked(rev.Binary, protected); !ok {
+		appendUniqueInitIssue(blockers, "existing_review_invalid", "existing review profile binary is unavailable or overlaps repository/daemon paths")
+		return false
+	}
+	for _, dir := range append([]string{rev.ConfigDir, rev.Home}, rev.PathDirs...) {
+		if app.PathOverlapsAnyRoot(dir, protected) {
+			appendUniqueInitIssue(blockers, "existing_review_invalid", "existing review profile directory overlaps repository or daemon state")
+			return false
+		}
+	}
+	if rev.AgyBin != "" {
+		if _, ok := resolveAbsoluteOutsideBlocked(rev.AgyBin, protected); !ok {
+			appendUniqueInitIssue(blockers, "existing_review_invalid", "existing review profile agy_bin is unavailable or overlaps repository/daemon paths")
+			return false
+		}
+	}
+	return true
+}
+
+func planOfflineReview(opts initCLIOptions, env *initEnvironment, team *initTeamRecommendation, blockers *[]initIssue) {
+	if opts.reviewMode != string(domain.ReviewModeRevmux) && opts.review == "" {
+		return
+	}
+	revName := opts.review
+	if revName == "" {
+		revName = "revmux-default"
+	}
+	existingRev, hasExistingRev := acp.ReviewConfig{}, false
+	if env.hasLoadedCfg {
+		existingRev, hasExistingRev = env.loadedExisting.ReviewProfiles[revName]
+	}
+	switch {
+	case hasExistingRev:
+		ver := existingRev.Version()
+		if opts.reviewVersion != "" && opts.reviewVersion != ver {
+			appendUniqueInitIssue(blockers, "review_profile_version_mismatch", "review profile version does not match existing ACP config")
+			return
+		}
+		if !validateExistingOfflineReviewProfile(existingRev, env, blockers) {
+			return
+		}
+		team.ReviewProfile = revName
+		team.ReviewProfileVersion = ver
+	case !env.dependencies.RevmuxInstalled:
+		appendUniqueInitIssue(blockers, "revmux_unavailable", "review_mode revmux requires an installed revmux executable outside the repository")
+	default:
+		cand := buildOfflineReviewCandidate(env, revName)
+		ver := cand.Version()
+		if opts.reviewVersion != "" && opts.reviewVersion != ver {
+			appendUniqueInitIssue(blockers, "review_profile_version_mismatch", "review candidate profile version does not match --review-version")
+			return
+		}
+		team.ReviewProfile = revName
+		if opts.reviewVersion != "" {
+			team.ReviewProfileVersion = ver
+		}
+	}
+}
+
+func buildOfflineReviewCandidate(env *initEnvironment, revName string) acp.ReviewConfig {
+	return acp.ReviewConfig{
+		Binary:         env.dependencies.RevmuxPath,
+		ConfigDir:      filepath.Join(env.installation.ProfilesDir, revName+"-config"),
+		Home:           filepath.Join(env.installation.ProfilesDir, revName+"-home"),
+		TimeoutSeconds: acp.DefaultReviewTimeoutSeconds,
+		InitialProfile: acp.DefaultReviewInitialProfile,
+		ConfirmProfile: acp.DefaultReviewConfirmProfile,
+		MaxRounds:      acp.DefaultReviewMaxRounds,
+		CodexSandbox:   acp.DefaultReviewCodexSandbox,
+	}
+}
+
+func planOfflineDeliveryChecks(opts initCLIOptions, env *initEnvironment, team *initTeamRecommendation, blockers *[]initIssue) {
+	if opts.deliveryChecks == "" {
+		return
+	}
+	if !env.hasLoadedCfg {
+		appendUniqueInitIssue(blockers, "unknown_delivery_checks_profile", "selected --delivery-checks profile does not exist in existing ACP config")
+		return
+	}
+	existingChk, ok := env.loadedExisting.DeliveryCheckProfiles[opts.deliveryChecks]
+	if !ok {
+		appendUniqueInitIssue(blockers, "unknown_delivery_checks_profile", "selected --delivery-checks profile does not exist in existing ACP config")
+		return
+	}
+	ver := existingChk.Version()
+	if opts.deliveryChecksVersion != "" && opts.deliveryChecksVersion != ver {
+		appendUniqueInitIssue(blockers, "delivery_checks_profile_version_mismatch", "delivery_checks profile version does not match existing ACP config")
+		return
+	}
+	team.DeliveryChecksProfile = opts.deliveryChecks
+	team.DeliveryChecksVersion = ver
+}
+
+func canCreateNativeResearchProfile(env *initEnvironment) bool {
+	if env == nil || probeInitResearchMode(acp.ResearchNative) != nil {
+		return false
+	}
+	codex := env.agentByID["codex"]
+	return codex.CLIInstalled && codex.AdapterInstalled &&
+		validateInitResearchLaunch(acp.ResearchNative, []string{codex.AdapterPath}, env) == nil &&
+		validateInitResearchLaunch(acp.ResearchNative, []string{codex.CLIPath}, env) == nil
+}
+
+func resolvePlannedOfflineCoordinatorCommand(env *initEnvironment, team initTeamRecommendation) []string {
+	if env == nil {
+		return nil
+	}
+	if team.Coordinator.ReusesExisting && env.hasLoadedCfg {
+		if existingProf, ok := env.loadedExisting.Profiles[team.Coordinator.ProfileName]; ok {
+			return existingProf.Command
+		}
+	}
+	agent, ok := env.agentByID[team.Coordinator.Agent]
+	if !ok {
+		return nil
+	}
+	if team.Coordinator.Agent == "codex" && (!agent.CLIInstalled || !agent.AdapterInstalled) {
+		return nil
+	}
+	if !agent.AdapterInstalled {
+		return nil
+	}
+	cmd, _, _ := buildAgentCommandAndHint(agent, env.piPackageDir, "")
+	return cmd
+}
+
+func validateExistingOfflineResearchReady(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team initTeamRecommendation,
+	existingRes acp.ResearchConfig,
+	blockers *[]initIssue,
+) bool {
+	if existingRes.EffectiveMode() == acp.ResearchLandlock {
+		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
+			appendInitResearchHostBlocker(err, blockers)
+			return false
+		}
+		if opts.hasIsolation && opts.isolation == initIsolationNative {
+			appendUniqueInitIssue(blockers, "research_isolation_conflict", "selected --research profile uses landlock which conflicts with --isolation native")
+			return false
+		}
+		if coordCmd := resolvePlannedOfflineCoordinatorCommand(env, team); len(coordCmd) > 0 &&
+			validateInitResearchLaunch(acp.ResearchLandlock, coordCmd, env) != nil {
+			appendUniqueInitIssue(blockers, "landlock_research_unavailable", "selected coordinator profile or its executable dependencies are unavailable under Landlock research rules")
+			return false
+		}
+		return true
+	}
+	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
+		appendInitResearchHostBlocker(err, blockers)
+		return false
+	}
+	if !existingRes.ValidNative() {
+		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "selected native research profile is incomplete")
+		return false
+	}
+	daemonBlocked := daemonPathsForHomeCheck(env)
+	if local.ValidatePrivateDir(existingRes.Profile.Home) != nil ||
+		app.PathOverlapsAnyRoot(existingRes.Profile.Home, env.repoBoundaryRoots) ||
+		app.PathOverlapsAnyRoot(existingRes.Profile.Home, daemonBlocked) ||
+		app.PathOverlapsAnyRoot(existingRes.PolicyFile, env.repoBoundaryRoots) ||
+		app.PathOverlapsAnyRoot(existingRes.PolicyFile, daemonBlocked) {
+		appendUniqueInitIssue(blockers, "native_research_home_invalid", "selected native research profile HOME or policy file overlaps repository or daemon state")
+		return false
+	}
+	if validateInitResearchLaunch(acp.ResearchNative, existingRes.Profile.Command, env, existingRes.Profile.Home) != nil {
+		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "selected native research profile executable or its interpreter dependency is unavailable on the research execution PATH (/usr/local/bin:/usr/bin:/bin)")
+		return false
+	}
+	return true
+}
+
+func planOfflineResearch(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) {
+	if opts.isolation == initIsolationLandloc {
+		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
+			appendInitResearchHostBlocker(err, blockers)
+			return
+		}
+		resName := opts.research
+		if resName == "" {
+			resName = "landlock"
+		}
+		if coordCmd := resolvePlannedOfflineCoordinatorCommand(env, *team); len(coordCmd) > 0 &&
+			validateInitResearchLaunch(acp.ResearchLandlock, coordCmd, env) != nil {
+			appendUniqueInitIssue(blockers, "landlock_research_unavailable", "selected coordinator profile or its executable dependencies are unavailable under Landlock research rules")
+			return
+		}
+		if env.hasLoadedCfg {
+			if existingRes, ok := env.loadedExisting.ResearchProfiles[resName]; ok {
+				if existingRes.EffectiveMode() != acp.ResearchLandlock {
+					appendUniqueInitIssue(blockers, "existing_research_conflict", "existing research profile "+resName+" uses a different isolation mode; refusing to overwrite")
+					return
+				}
+				ver := existingRes.Version()
+				if opts.researchVersion != "" && opts.researchVersion != ver {
+					appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match existing ACP config")
+					return
+				}
+				team.ResearchProfile = resName
+				team.ResearchProfileVersion = ver
+				return
+			}
+		}
+		candVer := (acp.ResearchConfig{Mode: acp.ResearchLandlock}).Version()
+		if opts.researchVersion != "" && opts.researchVersion != candVer {
+			appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research candidate profile version does not match --research-version")
+			return
+		}
+		team.ResearchProfile = resName
+		if opts.researchVersion != "" {
+			team.ResearchProfileVersion = candVer
+		}
+		return
+	}
+
+	if opts.withResearch {
+		planOfflineNativeResearch(opts, env, team, blockers, missing)
+		return
+	}
+
+	if opts.research != "" {
+		planOfflineExistingResearchSelection(opts, env, team, blockers)
+	}
+}
+
+func planOfflineExistingResearchSelection(opts initCLIOptions, env *initEnvironment, team *initTeamRecommendation, blockers *[]initIssue) {
+	if !env.hasLoadedCfg {
+		appendUniqueInitIssue(blockers, "unknown_research_profile", "selected --research profile does not exist in existing ACP config (pass --with-research to prepare a new research profile)")
+		return
+	}
+	existingRes, ok := env.loadedExisting.ResearchProfiles[opts.research]
+	if !ok {
+		appendUniqueInitIssue(blockers, "unknown_research_profile", "selected --research profile does not exist in existing ACP config (pass --with-research to prepare a new research profile)")
+		return
+	}
+	ver := existingRes.Version()
+	if opts.researchVersion != "" && opts.researchVersion != ver {
+		appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match existing ACP config")
+		return
+	}
+	if !validateExistingOfflineResearchReady(opts, env, *team, existingRes, blockers) {
+		return
+	}
+	team.ResearchProfile = opts.research
+	team.ResearchProfileVersion = ver
+}
+
+func planOfflineNativeResearch(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team *initTeamRecommendation,
+	blockers *[]initIssue,
+	missing *[]initMissingInput,
+) {
+	resName := opts.research
+	if resName == "" {
+		resName = "codex-native"
+	}
+	if env.hasLoadedCfg {
+		if existingRes, ok := env.loadedExisting.ResearchProfiles[resName]; ok {
+			ver := existingRes.Version()
+			if opts.researchVersion != "" && opts.researchVersion != ver {
+				appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match existing ACP config")
+				return
+			}
+			if !validateExistingOfflineResearchReady(opts, env, *team, existingRes, blockers) {
+				return
+			}
+			team.ResearchProfile = resName
+			team.ResearchProfileVersion = ver
+			return
+		}
+	}
+	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
+		appendInitResearchHostBlocker(err, blockers)
+		return
+	}
+	if !canCreateNativeResearchProfile(env) {
+		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "native read-only research template requires codex and codex-acp executable on the research execution PATH (/usr/local/bin:/usr/bin:/bin) (or use --isolation landlock on Landlock ABI >= 9 hosts)")
+		return
+	}
+	resHome := filepath.Join(env.installation.ProfilesDir, resName+"-home")
+	occupied := collectOfflineOccupiedHomes(env, *team)
+	if app.PathOverlapsAnyRoot(resHome, occupied) ||
+		app.PathOverlapsAnyRoot(resHome, env.repoBoundaryRoots) ||
+		app.PathOverlapsAnyRoot(resHome, daemonPathsForHomeCheck(env)) {
+		appendUniqueInitIssue(blockers, "research_home_overlap", "new native research profile HOME overlaps another configured profile or private path; choose a distinct --research name")
+		return
+	}
+	team.ResearchProfile = resName
+	resModel := effectiveOfflineResearchModel(opts, *team)
+	if resModel == "" {
+		*missing = append(*missing, initMissingInput{
+			Flag:        "--research-model",
+			Description: "explicit model ID for new native research profile; Artel never guesses models",
+		})
+		if opts.researchVersion != "" {
+			appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "cannot verify explicit --research-version without an existing profile or --research-model")
+		}
+		return
+	}
+	if opts.researchVersion != "" {
+		cand := buildOfflineNativeResearchConfig(env, resName, resModel)
+		if cand.Version() != opts.researchVersion {
+			appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research candidate profile version does not match --research-version")
+			return
+		}
+		team.ResearchProfileVersion = cand.Version()
+	}
+}
+
+func buildOfflineNativeResearchConfig(env *initEnvironment, resName, resModel string) acp.ResearchConfig {
+	codex := env.agentByID["codex"]
+	resHome := filepath.Join(env.installation.ProfilesDir, resName+"-home")
+	policyPath := filepath.Join(resHome, ".codex", "config.toml")
+	return acp.ResearchConfig{
+		Mode:           acp.ResearchNative,
+		TrustedAdapter: true,
+		Profile: &acp.Profile{
+			Command: []string{codex.AdapterPath},
+			Home:    resHome,
+			Model:   resModel,
+		},
+		SandboxOption: &acp.Option{ID: "mode", Value: "permission-profile:artel-research"},
+		PolicyFile:    policyPath,
+	}
+}
+
+func collectOfflineOccupiedHomes(env *initEnvironment, team initTeamRecommendation) []string {
+	occupied := make([]string, 0, 12)
+	if env.hasLoadedCfg {
+		for _, p := range env.loadedExisting.Profiles {
+			occupied = appendNonEmptyPaths(occupied, p.Home)
+		}
+		for _, r := range env.loadedExisting.ReviewProfiles {
+			occupied = appendNonEmptyPaths(occupied, r.Home, r.ConfigDir)
+		}
+		for _, r := range env.loadedExisting.ResearchProfiles {
+			if r.Profile != nil {
+				occupied = appendNonEmptyPaths(occupied, r.Profile.Home)
+			}
+		}
+		for _, proj := range env.loadedExisting.Projects {
+			occupied = appendNonEmptyPaths(occupied, proj.Coordinator.Home, proj.Developer.Home)
+			if proj.Review != nil {
+				occupied = appendNonEmptyPaths(occupied, proj.Review.Home, proj.Review.ConfigDir)
+			}
+			if proj.Research != nil && proj.Research.Profile != nil {
+				occupied = appendNonEmptyPaths(occupied, proj.Research.Profile.Home)
+			}
+		}
+	}
+	for _, plan := range []initRolePlan{team.Coordinator, team.Developer} {
+		if plan.ProfileName != "" && !plan.ReusesExisting {
+			occupied = appendNonEmptyPaths(occupied, filepath.Join(env.installation.ProfilesDir, plan.ProfileName+"-home"))
+		}
+	}
+	if team.ReviewProfile != "" {
+		if !env.hasLoadedCfg || env.loadedExisting.ReviewProfiles[team.ReviewProfile].Home == "" {
+			occupied = appendNonEmptyPaths(occupied,
+				filepath.Join(env.installation.ProfilesDir, team.ReviewProfile+"-home"),
+				filepath.Join(env.installation.ProfilesDir, team.ReviewProfile+"-config"),
+			)
+		}
+	}
+	return occupied
+}
+
+func effectiveOfflineResearchModel(opts initCLIOptions, team initTeamRecommendation) string {
+	if opts.researchModel != "" {
+		return opts.researchModel
+	}
+	if team.Coordinator.Agent == "codex" && opts.coordinatorModel != "" {
+		return opts.coordinatorModel
+	}
+	return ""
+}
+
+func buildOfflineNextSteps(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) []string {
+	applyCmd := buildOfflinePrepareCommand(opts, env, team)
+	steps := []string{
+		"Prepare private configuration without starting arteld: " + applyCmd,
+		"Start arteld manually after preparing config: " + formatManualStartShell(buildManualStartCommand(opts, env)),
+	}
+	if followUp := buildOfflineLiveFollowUpStep(opts, env, team); followUp != "" {
+		steps = append(steps, followUp)
+	}
+	return steps
+}
+
+func buildOfflinePrepareCommand(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) string {
+	args := []string{shellQuote(preferredArtelctlBin(env)), "init", "--apply"}
+	if opts.hasRoot {
+		appendCommandFlag(&args, "--root", opts.root)
+	}
+	appendCommandFlag(&args, "--project", opts.projectID)
+	appendCommandFlag(&args, "--name", opts.name)
+	appendCommandFlag(&args, "--expected-head", opts.expectedHead)
+	appendCommandFlag(&args, "--data-dir", opts.dataDir)
+	appendCommandFlag(&args, "--token-file", opts.tokenPath)
+	if opts.hasListen {
+		appendCommandFlag(&args, "--listen", opts.listen)
+	}
+	appendCommandFlag(&args, "--acp-config", opts.acpConfigPath)
+	appendCommandFlag(&args, "--profiles-dir", opts.profilesDir)
+	appendOfflinePrepareBinaryFlags(&args, opts)
+	appendOfflinePrepareRoleFlags(&args, opts, team)
+	return strings.Join(args, " ")
+}
+
+func appendOfflinePrepareBinaryFlags(args *[]string, opts initCLIOptions) {
+	appendCommandFlag(args, "--artelctl", opts.artelctlBin)
+	appendCommandFlag(args, "--arteld", opts.arteldBin)
+	appendCommandFlag(args, "--codex-bin", opts.codexBin)
+	appendCommandFlag(args, "--codex-acp-bin", opts.codexACPBin)
+	appendCommandFlag(args, "--claude-bin", opts.claudeBin)
+	appendCommandFlag(args, "--claude-acp-bin", opts.claudeACPBin)
+	appendCommandFlag(args, "--agy-bin", opts.agyBin)
+	appendCommandFlag(args, "--pi-bin", opts.piBin)
+	appendCommandFlag(args, "--pi-acp-bin", opts.piACPBin)
+	appendCommandFlag(args, "--pi-package-dir", opts.piPackageDir)
+	appendCommandFlag(args, "--revmux-bin", opts.revmuxBin)
+}
+
+func appendOfflinePrepareRoleFlags(args *[]string, opts initCLIOptions, team initTeamRecommendation) {
+	appendCommandFlag(args, "--coordinator", team.Coordinator.Selection)
+	appendCommandFlag(args, "--coordinator-version", opts.coordinatorVersion)
+	switch {
+	case opts.coordinatorModel != "":
+		appendCommandFlag(args, "--coordinator-model", opts.coordinatorModel)
+	case team.Coordinator.ModelRequired:
+		*args = append(*args, "--coordinator-model", "<EXACT_MODEL_ID>")
+	}
+	appendCommandFlag(args, "--coordinator-level", opts.coordinatorLevel)
+	appendCommandFlag(args, "--developer", team.Developer.Selection)
+	appendCommandFlag(args, "--developer-version", opts.developerVersion)
+	switch {
+	case opts.developerModel != "":
+		appendCommandFlag(args, "--developer-model", opts.developerModel)
+	case team.Developer.ModelRequired:
+		*args = append(*args, "--developer-model", "<EXACT_MODEL_ID>")
+	}
+	appendCommandFlag(args, "--developer-level", opts.developerLevel)
+	appendOfflinePrepareOptionalFlags(args, opts, team)
+}
+
+func appendOfflinePrepareOptionalFlags(args *[]string, opts initCLIOptions, team initTeamRecommendation) {
+	if team.ReviewMode == string(domain.ReviewModeRevmux) || opts.hasReviewMode {
+		appendCommandFlag(args, "--review-mode", team.ReviewMode)
+	}
+	appendCommandFlag(args, "--review", opts.review)
+	appendCommandFlag(args, "--review-version", opts.reviewVersion)
+	if team.MaxConcurrentRequests > 1 || opts.hasMaxConcurrent {
+		appendCommandFlag(args, "--max-concurrent", strconv.Itoa(team.MaxConcurrentRequests))
+	}
+	if opts.isolation == initIsolationLandloc || opts.hasIsolation {
+		appendCommandFlag(args, "--isolation", opts.isolation)
+	}
+	if opts.withResearch {
+		*args = append(*args, "--with-research")
+		appendCommandFlag(args, "--research", opts.research)
+		appendCommandFlag(args, "--research-version", opts.researchVersion)
+		if opts.researchModel != "" {
+			appendCommandFlag(args, "--research-model", opts.researchModel)
+		} else if effectiveOfflineResearchModel(opts, team) == "" && opts.isolation == initIsolationNative {
+			*args = append(*args, "--research-model", "<EXACT_MODEL_ID>")
+		}
+	} else {
+		appendCommandFlag(args, "--research", opts.research)
+		appendCommandFlag(args, "--research-version", opts.researchVersion)
+	}
+	appendCommandFlag(args, "--delivery-checks", opts.deliveryChecks)
+	appendCommandFlag(args, "--delivery-checks-version", opts.deliveryChecksVersion)
+}
+
+func preferredArtelctlBin(env *initEnvironment) string {
+	if env.installation.ArtelctlPath != "" {
+		return env.installation.ArtelctlPath
+	}
+	return "artelctl"
+}
+
+func buildManualStartCommand(opts initCLIOptions, env *initEnvironment) []string {
+	arteld := env.installation.ArteldPath
+	if arteld == "" {
+		arteld = "arteld"
+	}
+	return []string{
+		arteld,
+		"--data-dir", env.paths.DataDir,
+		"--token-file", env.paths.TokenFile,
+		"--listen", opts.listen,
+		"--acp-config", env.installation.ACPConfigPath,
+	}
+}
+
+func formatManualStartShell(cmd []string) string {
+	quoted := make([]string, len(cmd))
+	for i, part := range cmd {
+		quoted[i] = shellQuote(part)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := range len(s) {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '-' || c == '_' || c == ':'
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func applyInitOfflinePrepare(opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
+	if len(report.Blockers) > 0 {
+		return initFail(errOut, 1, report.Blockers[0].Message)
+	}
+	if len(report.MissingInputs) > 0 {
+		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
+	}
+	if err := validateOfflineDestinationPaths(env); err != nil {
+		return initFail(errOut, 1, err.Error())
+	}
+
+	prepared, err := writeAndValidateOfflineConfig(opts, env, report.Team)
+	if err != nil {
+		return initFail(errOut, 1, err.Error())
+	}
+
+	reloadedInfo, _, _ := probeExistingConfig(env.installation.ACPConfigPath)
+	report.Mode = "apply"
+	report.Status = "prepared"
+	report.Applied = true
+	report.ExistingConfig = reloadedInfo
+	report.Prepared = &prepared
+	report.NextSteps = []string{
+		"Sign in manually inside each new private role HOME before running tasks (Artel never guesses credentials or runs models during init).",
+		"Start arteld manually: " + prepared.ManualStartShell,
+	}
+	if followUp := buildOfflineLiveFollowUpStep(opts, env, report.Team); followUp != "" {
+		report.NextSteps = append(report.NextSteps, followUp)
+	}
+	return renderInitReport(out, errOut, opts.asJSON, report)
+}
+
+func validateOfflineDestinationPaths(env *initEnvironment) error {
+	cfgPath := env.installation.ACPConfigPath
+	profDir := env.installation.ProfilesDir
+	if err := local.CheckNoSymlinks(cfgPath); err != nil {
+		return errors.New("acp-config path must be absolute and free of symlinks")
+	}
+	if err := local.CheckNoSymlinks(profDir); err != nil {
+		return errors.New("profiles-dir path must be absolute and free of symlinks")
+	}
+	forbidden := append(slices.Clone(env.repoBoundaryRoots),
+		env.paths.DataDir,
+		filepath.Clean(env.paths.DataDir)+".worktrees",
+		app.ReviewsRoot(env.paths.DataDir),
+		env.paths.TokenFile,
+	)
+	if app.PathOverlapsAnyRoot(cfgPath, forbidden) {
+		return errors.New("acp-config path overlaps repository, daemon data, or token file")
+	}
+	if app.PathOverlapsAnyRoot(profDir, forbidden) {
+		return errors.New("profiles-dir overlaps repository, daemon data, or token file")
+	}
+	return nil
+}
+
+type rawOfflineConfigDoc map[string]json.RawMessage
+
+type pendingPrivateFile struct {
+	path string
+	data []byte
+}
+
+type offlineCandidateStage struct {
+	createdProfiles   []string
+	preservedProfiles []string
+	createdHomes      []string
+	loginSteps        []string
+	dirsToCreate      []string
+	filesToWrite      []pendingPrivateFile
+	occupiedHomes     []string
+	changed           bool
+}
+
+func writeAndValidateOfflineConfig(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) (initPreparedResult, error) {
+	cfgPath := env.installation.ACPConfigPath
+	if err := ensurePrivateDirTree(filepath.Dir(cfgPath)); err != nil {
+		return initPreparedResult{}, err
+	}
+	lock, err := local.AcquireFileLock(cfgPath)
+	if err != nil {
+		return initPreparedResult{}, errors.New("cannot lock private ACP config destination")
+	}
+	defer func() { _ = lock.Close() }()
+
+	doc, existingCfg, existed, err := loadLockedOfflineConfig(cfgPath)
+	if err != nil {
+		return initPreparedResult{}, err
+	}
+
+	stage := &offlineCandidateStage{
+		createdProfiles:   make([]string, 0, 4),
+		preservedProfiles: make([]string, 0, 4),
+		createdHomes:      make([]string, 0, 4),
+		loginSteps:        make([]string, 0, 4),
+		dirsToCreate:      make([]string, 0, 4),
+		filesToWrite:      make([]pendingPrivateFile, 0, 2),
+		occupiedHomes:     collectConfigHomes(existingCfg),
+		changed:           !existed,
+	}
+
+	// Phase 1: assemble candidate JSON and check every path/policy invariant in memory (ZERO writes to HOME or acp.json).
+	if err := stageOfflineRoleProfiles(opts, env, team, doc, existingCfg, stage); err != nil {
+		return initPreparedResult{}, err
+	}
+	if err := stageOfflineOptionalSections(opts, env, team, doc, existingCfg, stage); err != nil {
+		return initPreparedResult{}, err
+	}
+	if _, hasCLI := doc["artelctl"]; !hasCLI {
+		rawCLI, _ := json.Marshal(env.installation.ArtelctlPath)
+		doc["artelctl"] = rawCLI
+		stage.changed = true
+	}
+	if _, hasTimeout := doc["turn_timeout_seconds"]; !hasTimeout {
+		doc["turn_timeout_seconds"] = json.RawMessage("900")
+		stage.changed = true
+	}
+
+	var encoded []byte
+	candidateCfg := existingCfg
+	if stage.changed {
+		encoded, err = json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return initPreparedResult{}, err
+		}
+		encoded = append(encoded, '\n')
+		candidateCfg, err = validateCandidateACPConfig(filepath.Dir(cfgPath), encoded)
+		if err != nil {
+			return initPreparedResult{}, err
+		}
+	}
+	if err := verifyLockedOfflineCandidate(opts, env, team, candidateCfg); err != nil {
+		return initPreparedResult{}, err
+	}
+
+	// Phase 2: commit validated directories, policy files, and atomic acp.json replacement.
+	if err := commitOfflineStage(cfgPath, existed, encoded, stage); err != nil {
+		return initPreparedResult{}, err
+	}
+	if _, err := acp.ReadConfig(cfgPath); err != nil {
+		return initPreparedResult{}, errors.New("prepared ACP config failed validation: " + err.Error())
+	}
+
+	manualCmd := buildManualStartCommand(opts, env)
+	return initPreparedResult{
+		ACPConfigPath:      cfgPath,
+		ConfigValid:        true,
+		Changed:            stage.changed,
+		CreatedProfiles:    stage.createdProfiles,
+		PreservedProfiles:  stage.preservedProfiles,
+		CreatedHomeDirs:    stage.createdHomes,
+		ManualStartCommand: manualCmd,
+		ManualStartShell:   formatManualStartShell(manualCmd),
+		LoginSteps:         stage.loginSteps,
+	}, nil
+}
+
+func collectConfigHomes(cfg acp.Config) []string {
+	homes := make([]string, 0, 8)
+	for _, p := range cfg.Profiles {
+		homes = appendNonEmptyPaths(homes, p.Home)
+	}
+	for _, r := range cfg.ReviewProfiles {
+		homes = appendNonEmptyPaths(homes, r.Home, r.ConfigDir)
+	}
+	for _, r := range cfg.ResearchProfiles {
+		if r.Profile != nil {
+			homes = appendNonEmptyPaths(homes, r.Profile.Home)
+		}
+	}
+	for _, proj := range cfg.Projects {
+		homes = appendNonEmptyPaths(homes, proj.Coordinator.Home, proj.Developer.Home)
+		if proj.Review != nil {
+			homes = appendNonEmptyPaths(homes, proj.Review.Home, proj.Review.ConfigDir)
+		}
+		if proj.Research != nil && proj.Research.Profile != nil {
+			homes = appendNonEmptyPaths(homes, proj.Research.Profile.Home)
+		}
+	}
+	return homes
+}
+
+func validateCandidateACPConfig(dir string, encoded []byte) (acp.Config, error) {
+	tmp, err := os.CreateTemp(dir, ".artel-validate-*")
+	if err != nil {
+		return acp.Config{}, errors.New("cannot stage candidate ACP config for validation")
+	}
+	tmpPath := tmp.Name()
+	// #nosec G703 -- CreateTemp path in already-validated private directory.
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err = tmp.Write(encoded); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil {
+		return acp.Config{}, errors.New("cannot write candidate ACP config for validation")
+	}
+	cfg, err := acp.ReadConfig(tmpPath)
+	if err != nil {
+		return acp.Config{}, errors.New("candidate ACP config failed validation: " + err.Error())
+	}
+	return cfg, nil
+}
+
+func verifyLockedOfflineResearch(opts initCLIOptions, env *initEnvironment, name string, cfg acp.Config) error {
+	if name == "" {
+		return nil
+	}
+	r, ok := cfg.ResearchProfiles[name]
+	if !ok {
+		return errors.New("selected research profile is missing from candidate ACP config")
+	}
+	if opts.researchVersion != "" && r.Version() != opts.researchVersion {
+		return errors.New("research profile version does not match --research-version")
+	}
+	if r.EffectiveMode() == acp.ResearchLandlock {
+		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
+			if errors.Is(err, acp.ErrResearchSupervisionUnavailable) {
+				return errors.New("research supervision is unavailable on this host")
+			}
+			return errors.New("selected research profile uses Landlock, which is unavailable on this host")
+		}
+		if opts.hasIsolation && opts.isolation == initIsolationNative {
+			return errors.New("selected research profile uses landlock which conflicts with --isolation native")
+		}
+	} else if err := probeInitResearchMode(acp.ResearchNative); err != nil {
+		return errors.New("research supervision is unavailable on this host")
+	}
+	return nil
+}
+
+func verifyLockedOfflineCandidate(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, cfg acp.Config) error {
+	if opts.coordinatorVersion != "" {
+		if p, ok := cfg.Profiles[team.Coordinator.ProfileName]; !ok || p.Version() != opts.coordinatorVersion {
+			return errors.New("coordinator profile version does not match --coordinator-version")
+		}
+	}
+	if opts.developerVersion != "" {
+		if p, ok := cfg.Profiles[team.Developer.ProfileName]; !ok || p.Version() != opts.developerVersion {
+			return errors.New("developer profile version does not match --developer-version")
+		}
+	}
+	if opts.reviewVersion != "" {
+		if r, ok := cfg.ReviewProfiles[team.ReviewProfile]; !ok || r.Version() != opts.reviewVersion {
+			return errors.New("review profile version does not match --review-version")
+		}
+	}
+	if err := verifyLockedOfflineResearch(opts, env, team.ResearchProfile, cfg); err != nil {
+		return err
+	}
+	if opts.deliveryChecks != "" {
+		d, ok := cfg.DeliveryCheckProfiles[opts.deliveryChecks]
+		if !ok {
+			return errors.New("selected delivery_checks profile is missing from ACP config")
+		}
+		if opts.deliveryChecksVersion != "" && d.Version() != opts.deliveryChecksVersion {
+			return errors.New("delivery_checks profile version does not match --delivery-checks-version")
+		}
+	}
+	return nil
+}
+
+func commitOfflineStage(cfgPath string, existed bool, encoded []byte, stage *offlineCandidateStage) error {
+	for _, dir := range stage.dirsToCreate {
+		if err := ensurePrivateDirTree(dir); err != nil {
+			return err
+		}
+	}
+	for _, pf := range stage.filesToWrite {
+		if err := local.WritePrivateFile(pf.path, pf.data, false); err != nil {
+			return errors.New("cannot write private research policy file")
+		}
+	}
+	if stage.changed {
+		if err := local.WritePrivateFile(cfgPath, encoded, existed); err != nil {
+			return errors.New("failed to write private ACP config atomically")
+		}
+	}
+	return nil
+}
+
+func stageOfflineRoleProfiles(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team initTeamRecommendation,
+	doc rawOfflineConfigDoc,
+	existingCfg acp.Config,
+	stage *offlineCandidateStage,
+) error {
+	profilesMap, err := decodeRawSection(doc, "profiles")
+	if err != nil {
+		return err
+	}
+	for _, roleSpec := range []struct {
+		role  string
+		plan  initRolePlan
+		model string
+		level string
+	}{
+		{"coordinator", team.Coordinator, opts.coordinatorModel, opts.coordinatorLevel},
+		{"developer", team.Developer, opts.developerModel, opts.developerLevel},
+	} {
+		if roleSpec.plan.ProfileName == "" {
+			continue
+		}
+		if existingProf, ok := existingCfg.Profiles[roleSpec.plan.ProfileName]; ok {
+			var conflicts []initIssue
+			checkExistingOfflineProfileConflict(roleSpec.role, roleSpec.plan.ProfileName, existingProf, roleSpec.model, roleSpec.level, &conflicts)
+			if len(conflicts) > 0 {
+				return errors.New(conflicts[0].Message)
+			}
+			appendUniqueString(&stage.preservedProfiles, roleSpec.plan.ProfileName)
+			continue
+		}
+		if _, alreadyAdded := profilesMap[roleSpec.plan.ProfileName]; alreadyAdded {
+			continue
+		}
+		prof, homeDir, loginCmd, buildErr := buildRoleProfileCandidate(env, roleSpec.plan, roleSpec.model, roleSpec.level)
+		if buildErr != nil {
+			return buildErr
+		}
+		if app.PathOverlapsAnyRoot(homeDir, stage.occupiedHomes) ||
+			app.PathOverlapsAnyRoot(homeDir, env.repoBoundaryRoots) ||
+			app.PathOverlapsAnyRoot(homeDir, daemonPathsForHomeCheck(env)) {
+			return errors.New("profile HOME directory overlaps another configured private path")
+		}
+		rawProf, marshalErr := json.Marshal(prof)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		profilesMap[roleSpec.plan.ProfileName] = rawProf
+		stage.occupiedHomes = append(stage.occupiedHomes, homeDir)
+		stage.dirsToCreate = append(stage.dirsToCreate, homeDir)
+		appendUniqueString(&stage.createdProfiles, roleSpec.plan.ProfileName)
+		appendUniqueString(&stage.createdHomes, homeDir)
+		appendUniqueString(&stage.loginSteps, loginCmd)
+		stage.changed = true
+	}
+	return setRawSection(doc, "profiles", profilesMap)
+}
+
+func loadLockedOfflineConfig(cfgPath string) (rawOfflineConfigDoc, acp.Config, bool, error) {
+	if _, err := os.Lstat(cfgPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return make(rawOfflineConfigDoc), acp.Config{}, false, nil
+		}
+		return nil, acp.Config{}, false, errors.New("cannot inspect existing ACP config")
+	}
+	existingCfg, err := acp.ReadConfig(cfgPath)
+	if err != nil {
+		return nil, acp.Config{}, true, errors.New("existing ACP config is invalid or unsafe: " + err.Error())
+	}
+	data, err := local.ReadPrivateFile(cfgPath)
+	if err != nil {
+		return nil, acp.Config{}, true, errors.New("cannot read existing private ACP config")
+	}
+	var doc rawOfflineConfigDoc
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return nil, acp.Config{}, true, errors.New("existing ACP config JSON is invalid")
+	}
+	return doc, existingCfg, true, nil
+}
+
+func decodeRawSection(doc rawOfflineConfigDoc, key string) (map[string]json.RawMessage, error) {
+	out := make(map[string]json.RawMessage)
+	raw, ok := doc[key]
+	if !ok {
+		return out, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return out, nil
+	}
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, errors.New("invalid " + key + " section in existing ACP config")
+	}
+	if out == nil {
+		out = make(map[string]json.RawMessage)
+	}
+	return out, nil
+}
+
+func setRawSection(doc rawOfflineConfigDoc, key string, m map[string]json.RawMessage) error {
+	if len(m) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	doc[key] = encoded
+	return nil
+}
+
+func buildRoleProfileCandidate(env *initEnvironment, plan initRolePlan, model, levelStr string) (acp.Profile, string, string, error) {
+	agent, ok := env.agentByID[plan.Agent]
+	if !ok || !agent.ACPReady {
+		return acp.Profile{}, "", "", errors.New("selected agent adapter is unavailable")
+	}
+	homeDir := filepath.Join(env.installation.ProfilesDir, plan.ProfileName+"-home")
+	if err := local.CheckNoSymlinks(homeDir); err != nil {
+		return acp.Profile{}, "", "", errors.New("private profile HOME path must be free of symlinks")
+	}
+	cmd, options, loginHint := buildAgentCommandAndHint(agent, env.piPackageDir, homeDir)
+	prof := acp.Profile{
+		Command: cmd,
+		Home:    homeDir,
+		Model:   model,
+		Options: options,
+	}
+	if levelStr != "" {
+		lvl, err := parseInitLevel(levelStr)
+		if err != nil {
+			return acp.Profile{}, "", "", err
+		}
+		prof.Level = lvl
+	}
+	return prof, homeDir, loginHint, nil
+}
+
+func buildAgentCommandAndHint(agent initAgentInfo, piPackageDir, homeDir string) ([]string, []acp.Option, string) {
+	switch agent.ID {
+	case "codex":
+		cmd := []string{"/usr/bin/env", "CODEX_PATH=" + agent.CLIPath, agent.AdapterPath}
+		hint := "env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(agent.CLIPath) + " login"
+		return cmd, nil, hint
+	case "agy":
+		cmd := []string{agent.AdapterPath, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
+		hint := "env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(agent.AdapterPath) + " login"
+		return cmd, nil, hint
+	case "claude":
+		cmd := []string{agent.AdapterPath}
+		opts := []acp.Option{{ID: "mode", Value: "dontAsk"}}
+		cliBin := agent.CLIPath
+		if cliBin == "" {
+			cliBin = "claude"
+		}
+		hint := "env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(cliBin) + " login"
+		return cmd, opts, hint
+	case "pi":
+		cmd := []string{agent.AdapterPath}
+		if piPackageDir != "" {
+			cmd = append(cmd, "--pi-package-dir", piPackageDir)
+		}
+		cmd = append(cmd, "--no-delegation")
+		hint := "Configure provider credentials manually under dedicated private HOME=" + shellQuote(homeDir) + " for Pi ACP"
+		return cmd, nil, hint
+	default:
+		return []string{agent.AdapterPath}, nil, "Configure login manually under HOME=" + shellQuote(homeDir)
+	}
+}
+
+func stageOfflineOptionalSections(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team initTeamRecommendation,
+	doc rawOfflineConfigDoc,
+	existingCfg acp.Config,
+	stage *offlineCandidateStage,
+) error {
+	if team.ReviewProfile != "" {
+		if err := stageOfflineReviewProfile(env, team, doc, existingCfg, stage); err != nil {
+			return err
+		}
+	}
+	if team.ResearchProfile != "" {
+		if err := stageOfflineResearchProfile(opts, env, team, doc, existingCfg, stage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stageOfflineReviewProfile(
+	env *initEnvironment,
+	team initTeamRecommendation,
+	doc rawOfflineConfigDoc,
+	existingCfg acp.Config,
+	stage *offlineCandidateStage,
+) error {
+	revMap, err := decodeRawSection(doc, "review_profiles")
+	if err != nil {
+		return err
+	}
+	if _, ok := existingCfg.ReviewProfiles[team.ReviewProfile]; ok {
+		appendUniqueString(&stage.preservedProfiles, "review:"+team.ReviewProfile)
+		return nil
+	}
+	revHome := filepath.Join(env.installation.ProfilesDir, team.ReviewProfile+"-home")
+	revCfgDir := filepath.Join(env.installation.ProfilesDir, team.ReviewProfile+"-config")
+	if err := local.CheckNoSymlinks(revHome); err != nil {
+		return errors.New("private revmux HOME path must be free of symlinks")
+	}
+	if err := local.CheckNoSymlinks(revCfgDir); err != nil {
+		return errors.New("private revmux config path must be free of symlinks")
+	}
+	homeBlocked := combineNonEmptyPaths(stage.occupiedHomes, env.repoBoundaryRoots, daemonPathsForHomeCheck(env))
+	if app.PathOverlapsAnyRoot(revHome, homeBlocked) || app.PathOverlapsAnyRoot(revCfgDir, homeBlocked) {
+		return errors.New("revmux profile directory overlaps another configured private path")
+	}
+	revCfg := buildOfflineReviewCandidate(env, team.ReviewProfile)
+	rawRev, err := json.Marshal(revCfg)
+	if err != nil {
+		return err
+	}
+	revMap[team.ReviewProfile] = rawRev
+	if err := setRawSection(doc, "review_profiles", revMap); err != nil {
+		return err
+	}
+	stage.occupiedHomes = append(stage.occupiedHomes, revHome, revCfgDir)
+	stage.dirsToCreate = append(stage.dirsToCreate, revHome, revCfgDir)
+	appendUniqueString(&stage.createdProfiles, "review:"+team.ReviewProfile)
+	appendUniqueString(&stage.createdHomes, revHome)
+	appendUniqueString(&stage.createdHomes, revCfgDir)
+	stage.changed = true
+	return nil
+}
+
+func stageOfflineResearchProfile(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team initTeamRecommendation,
+	doc rawOfflineConfigDoc,
+	existingCfg acp.Config,
+	stage *offlineCandidateStage,
+) error {
+	resMap, err := decodeRawSection(doc, "research_profiles")
+	if err != nil {
+		return err
+	}
+	if existingRes, ok := existingCfg.ResearchProfiles[team.ResearchProfile]; ok {
+		if opts.isolation == initIsolationLandloc && existingRes.EffectiveMode() != acp.ResearchLandlock {
+			return errors.New("existing research profile uses a different isolation mode; refusing to overwrite")
+		}
+		appendUniqueString(&stage.preservedProfiles, "research:"+team.ResearchProfile)
+		return nil
+	}
+	if !opts.withResearch && opts.isolation != initIsolationLandloc {
+		return errors.New("selected research profile is missing from existing ACP config")
+	}
+
+	var resCfg acp.ResearchConfig
+	if opts.isolation == initIsolationLandloc {
+		resCfg = acp.ResearchConfig{Mode: acp.ResearchLandlock}
+	} else {
+		var buildErr error
+		resCfg, buildErr = stageOfflineNativeResearchCandidate(opts, env, team, stage)
+		if buildErr != nil {
+			return buildErr
+		}
+	}
+
+	rawRes, err := json.Marshal(resCfg)
+	if err != nil {
+		return err
+	}
+	resMap[team.ResearchProfile] = rawRes
+	if err := setRawSection(doc, "research_profiles", resMap); err != nil {
+		return err
+	}
+	appendUniqueString(&stage.createdProfiles, "research:"+team.ResearchProfile)
+	stage.changed = true
+	return nil
+}
+
+func stageOfflineNativeResearchCandidate(
+	opts initCLIOptions,
+	env *initEnvironment,
+	team initTeamRecommendation,
+	stage *offlineCandidateStage,
+) (acp.ResearchConfig, error) {
+	codex := env.agentByID["codex"]
+	resHome := filepath.Join(env.installation.ProfilesDir, team.ResearchProfile+"-home")
+	codexDir := filepath.Join(resHome, ".codex")
+	policyPath := filepath.Join(codexDir, "config.toml")
+	if err := local.CheckNoSymlinks(policyPath); err != nil {
+		return acp.ResearchConfig{}, errors.New("private research policy path must be free of symlinks")
+	}
+	if app.PathOverlapsAnyRoot(resHome, stage.occupiedHomes) ||
+		app.PathOverlapsAnyRoot(resHome, env.repoBoundaryRoots) ||
+		app.PathOverlapsAnyRoot(resHome, daemonPathsForHomeCheck(env)) {
+		return acp.ResearchConfig{}, errors.New("research profile HOME overlaps another configured profile or private path")
+	}
+
+	// Never treat an unverified pre-existing policy file as trusted solely by file permissions.
+	if _, err := os.Lstat(policyPath); errors.Is(err, os.ErrNotExist) {
+		stage.filesToWrite = append(stage.filesToWrite, pendingPrivateFile{
+			path: policyPath,
+			data: []byte(codexResearchPolicyTOML),
+		})
+	} else if err != nil {
+		return acp.ResearchConfig{}, errors.New("cannot inspect existing research policy file")
+	} else {
+		existingPolicy, readErr := local.ReadSingleLinkPrivateFile(policyPath)
+		if readErr != nil {
+			return acp.ResearchConfig{}, errors.New("existing research policy file is unsafe")
+		}
+		if !bytes.Equal(existingPolicy, []byte(codexResearchPolicyTOML)) {
+			return acp.ResearchConfig{}, errors.New("existing research policy file has unverified contents; refusing to trust or overwrite it")
+		}
+	}
+
+	resModel := effectiveOfflineResearchModel(opts, team)
+	resCfg := buildOfflineNativeResearchConfig(env, team.ResearchProfile, resModel)
+	stage.occupiedHomes = append(stage.occupiedHomes, resHome)
+	stage.dirsToCreate = append(stage.dirsToCreate, codexDir)
+	appendUniqueString(&stage.createdHomes, resHome)
+	appendUniqueString(&stage.loginSteps, "env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME="+shellQuote(resHome)+" "+shellQuote(codex.CLIPath)+" login")
+	return resCfg, nil
+}
+
+func ensurePrivateDirTree(dir string) error {
+	if err := local.CheckNoSymlinks(dir); err != nil {
+		return errors.New("private directory path must be absolute and free of symlinks")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return errors.New("cannot create private directory")
+	}
+	return local.ValidatePrivateDir(dir)
+}
+
+func renderLiveAlreadyConfigured(opts initCLIOptions, report initReport, out, errOut io.Writer) int {
+	if len(report.Blockers) > 0 {
+		return initFail(errOut, 1, report.Blockers[0].Message)
+	}
+	report.Mode = "apply"
+	report.Status = "already_configured"
+	report.Applied = false
+	code := renderInitReport(out, errOut, opts.asJSON, report)
+	if code != 0 {
+		return code
+	}
+	if report.Readiness != nil && !report.Readiness.Ready {
+		return projectNotReadyExitCode
+	}
+	return 0
+}
+
+func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
+	if env.currentProject != nil && env.currentProject.Attached && !isExplicitIdempotentLiveAttach(opts) {
+		return renderLiveAlreadyConfigured(opts, report, out, errOut)
+	}
+
+	if !opts.approveAttach {
+		return initFail(errOut, 2, "attaching this repository to the running arteld requires explicit owner authorization (--approve-attach)")
+	}
+	if env.currentProject != nil && !env.currentProject.Attached && opts.projectID == "" && opts.requestID == "" {
+		return initFail(errOut, 1, "repository is already registered as unbound project "+env.currentProject.Project.ID+"; pass --project "+env.currentProject.Project.ID+" to attach it (or --request-id to replay a previous new-project attach)")
+	}
+	if len(report.Blockers) > 0 {
+		return initFail(errOut, 1, report.Blockers[0].Message)
+	}
+	if len(report.MissingInputs) > 0 {
+		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
+	}
+
+	key, err := resultKey(opts.requestID)
+	if err != nil {
+		return initFail(errOut, 2, err.Error())
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return initFail(errOut, 1, err.Error())
+	}
+
+	payload := buildLiveAttachPayload(opts, env, report.Team)
+	var receipt domain.ProjectAttachmentReceipt
+	if _, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/projects/attach", key, projectReadinessClientTimeout, payload, &receipt); err != nil {
+		return initFail(errOut, 1, formatProjectError(err, key, false))
+	}
+	if !validProjectAttachmentReceipt(receipt) {
+		return initFail(errOut, 1, "invalid attachment receipt; retry with --request-id "+key)
+	}
+
+	var readiness app.ProjectReadinessReport
+	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+receipt.Project.ID+"/readiness", "", projectReadinessClientTimeout, nil, &readiness); err != nil {
+		return initFail(errOut, 1, "project attached ("+receipt.Project.ID+") but readiness check failed: "+formatProjectError(err, "", true))
+	}
+	if !validProjectReadinessReport(receipt.Project.ID, readiness) {
+		return initFail(errOut, 1, "invalid readiness API response after attach")
+	}
+	return finishLiveAttachReport(opts, env, report, receipt, readiness, out, errOut)
+}
+
+func finishLiveAttachReport(
+	opts initCLIOptions,
+	env *initEnvironment,
+	report initReport,
+	receipt domain.ProjectAttachmentReceipt,
+	readiness app.ProjectReadinessReport,
+	out, errOut io.Writer,
+) int {
+	cfgCopy := readiness.Configured
+	report.Mode = "apply"
+	report.Applied = true
+	report.Attachment = &receipt
+	report.Readiness = &readiness
+	report.CurrentProject = &initCurrentProjectInfo{
+		Project:       readiness.Project,
+		Attached:      true,
+		BindingSource: readiness.Configured.BindingSource,
+		Configured:    &cfgCopy,
+	}
+	report.Isolation = buildInitIsolationInfo(opts, env, report.Team, report.CurrentProject)
+	report.Unverified = slices.Clone(readiness.Unverified)
+	if readiness.Ready {
+		report.Status = "attached"
+		report.NextSteps = []string{
+			"Project is attached and locally ready in the running arteld instance (provider sign-in and model availability remain separate from local readiness).",
+		}
+	} else {
+		report.Status = "attached_not_ready"
+		report.NextSteps = []string{
+			"Project was attached, but projects readiness reported ready=false; resolve readiness issues before starting autonomous requests.",
+		}
+	}
+
+	code := renderInitReport(out, errOut, opts.asJSON, report)
+	if code != 0 {
+		return code
+	}
+	if !readiness.Ready {
+		return projectNotReadyExitCode
+	}
+	return 0
+}
+
+func buildLiveAttachPayload(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) app.AttachProjectRequest {
+	expectedHead := env.workspace.HeadRevision
+	if opts.expectedHead != "" {
+		expectedHead = opts.expectedHead
+	}
+	req := app.AttachProjectRequest{
+		RootPath:              env.workspace.GitRoot,
+		ExpectedHead:          expectedHead,
+		ExpectedRepoCommonDir: env.workspace.RepoCommonDir,
+		ExpectedObjectFormat:  env.workspace.ObjectFormat,
+		Coordinator: app.AttachProfileSelection{
+			Name:    team.Coordinator.ProfileName,
+			Version: team.Coordinator.ProfileVersion,
+		},
+		Developer: app.AttachProfileSelection{
+			Name:    team.Developer.ProfileName,
+			Version: team.Developer.ProfileVersion,
+		},
+		MaxConcurrentRequests: team.MaxConcurrentRequests,
+	}
+	if opts.projectID != "" {
+		req.ProjectID = opts.projectID
+		if opts.hasReviewMode {
+			mode := domain.ReviewMode(team.ReviewMode)
+			req.ReviewMode = &mode
+		}
+	} else {
+		name := opts.name
+		if name == "" {
+			name = filepath.Base(env.workspace.GitRoot)
+		}
+		req.Name = name
+		if opts.hasDescription {
+			desc := opts.description
+			req.Description = &desc
+		}
+		mode := domain.ReviewMode(team.ReviewMode)
+		req.ReviewMode = &mode
+	}
+	if team.ReviewProfile != "" {
+		req.Review = &app.AttachProfileSelection{
+			Name:    team.ReviewProfile,
+			Version: team.ReviewProfileVersion,
+		}
+	}
+	if team.ResearchProfile != "" {
+		req.Research = &app.AttachProfileSelection{
+			Name:    team.ResearchProfile,
+			Version: team.ResearchProfileVersion,
+		}
+	}
+	if team.DeliveryChecksProfile != "" {
+		req.DeliveryChecks = &app.AttachProfileSelection{
+			Name:    team.DeliveryChecksProfile,
+			Version: team.DeliveryChecksVersion,
+		}
+	}
+	return req
+}

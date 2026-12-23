@@ -22,13 +22,15 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | epic-goals --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|reviews|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | epic-goals --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|reviews|task|agents [flags]")
 		case "--version":
 			return printOutput(out, "artelctl 0.1.0-dev")
 		}
 	}
 	if len(args) > 0 {
 		switch args[0] {
+		case "init":
+			return initCmd(args[1:], out, errOut)
 		case "projects":
 			return projectsCmd(args[1:], out, errOut)
 		case "requests":
@@ -57,7 +59,7 @@ func run(args []string, out, errOut io.Writer) int {
 			return diagnostic(args, out, errOut)
 		}
 	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews, projects, requests, epic-goals, delivery-groups, notifications, callbacks, block-reactions or stats")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, init, status, snapshot, observer, delivery, results, reviews, projects, requests, epic-goals, delivery-groups, notifications, callbacks, block-reactions or stats")
 	return 2
 }
 

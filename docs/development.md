@@ -340,7 +340,33 @@ Current boundaries and limitations:
 - **No in-place rebind or implicit queue wakeup:** statically configured projects and already-bound projects cannot be rebound via `attach`; attaching an existing unbound project is rejected if it has open requests, pending/active assignments, reviews, or background operations (finished `done`/`closed_external` history is permitted and is never woken).
 - **Shared limits and optional research:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background research. Research supervision is checked for both `native` and `landlock` modes, while Landlock isolation is required only for `landlock` mode; failure of optional research does not block ordinary ACP requests on the project.
 - **Live project updates:** `POST /v1/projects` and `PATCH /v1/projects/{id}` (`root_path` or `archived`) refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`.
-- **Direct CLI only:** live attachment currently uses `artelctl projects profiles` and `artelctl projects attach` directly (`init` and `wave` orchestration commands are not yet part of the CLI).
+- **Guided CLI setup (`artelctl init`):** `artelctl init` wraps read-only environment inspection, offline private config preparation, and live attachment (`POST /v1/projects/attach` + `GET /v1/projects/{id}/readiness`) without starting or restarting `arteld` (cross-project wave orchestration commands are not yet part of the CLI).
+
+#### Guided setup and attachment with `artelctl init`
+
+`artelctl init` provides a single non-executing onboarding entrypoint for both humans (readable text output) and automation (`--json` without interactive prompts), paired with the portable operator skill in [skills/artel/SKILL.md](../skills/artel/SKILL.md). Published release `v0.1.0` does not include `artelctl init`; use a compatible build or release containing `init`.
+
+1. **Read-only preview (default, zero side effects):**
+   ```sh
+   "$ARTELCTL" init --json --root "$REPO"
+   ```
+   Preview writes no files, starts or restarts no daemon, creates no trial projects/requests/worktrees, and executes zero adapters, models, `research`, or `revmux`. It reports installed Artel binaries, canonical Git root / `HEAD` / object format / worktree and separate-`.git` repository boundaries, available Codex (`codex` + `codex-acp`), Claude Code (`claude-agent-acp`), agy, and Pi (`openma-pi-acp`) adapters verified via `VerifyRoleLaunchWithBlockedPaths`, missing dependencies, `ProbeResearchMode` / `ValidateResearchLaunch` isolation support (`native` sandboxes by default where supported; `--isolation landlock` strictly opt-in without weakening existing policies), recommended mixed or single-agent isolated-session team, and explicit `limitations` / `unverified` items (provider sign-in, credentials, quotas, and model availability are never checked or guessed).
+
+2. **Offline private preparation (`--apply` without a running `arteld`):**
+   ```sh
+   "$ARTELCTL" init --json --apply --root "$REPO" \
+     --coordinator codex --coordinator-model <EXACT_MODEL_ID> \
+     --developer agy --developer-model <EXACT_MODEL_ID>
+   ```
+   Requires explicit model IDs for new profiles (never guessed) and refuses live-attach flags (`--approve-attach`, `--request-id`), invalid/unsafe existing config, policy conflicts, or paths overlapping repository worktrees or daemon state. It validates the staged candidate with `acp.ReadConfig` before writing private `0700` role `HOME`s and `0600` `acp.json`, preserves existing profiles/projects, and prints `status: "prepared"`, manual login steps, the exact manual `arteld` start command, and the follow-up attach/preview command. It never auto-starts `arteld`.
+
+3. **Live attachment to a running verified `arteld` (`--apply --approve-attach`):**
+   ```sh
+   "$ARTELCTL" init --json --apply --approve-attach --root "$REPO" \
+     --expected-head "$HEAD_SHA" --request-id "$ATTACH_UUID" \
+     --coordinator codex-coordinator --developer agy-developer
+   ```
+   Reuses the running daemon without restart, requires explicit `--approve-attach`, pins verified Git identity (`--expected-head`, `repo_common_dir`, `object_format`) and catalog profile versions, and confirms readiness via `GET /v1/projects/{id}/readiness` (separate from provider login/model checks). On a lost response or HTTP `5xx`, replay the exact command with the original `--request-id`, `--expected-head`, and project selector (`--name`/new-project flags vs `--project <UUID>`). Repeating `init` on an already-configured project reports `status: "already_configured"` without duplicating registrations or weakening `review_mode` or `landlock` isolation. Exit codes: `0` (preview / prepared / attached and ready), `1` (blocker, policy conflict, discovery/auth/API error), `2` (invalid CLI flags, missing input, or missing `--approve-attach`), `3` (live project attached/configured with `readiness.ready=false`, full report on stdout and empty stderr).
 
 #### Pi as a coordinator or developer
 
