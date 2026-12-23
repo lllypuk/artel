@@ -100,70 +100,165 @@ func normalizeConcurrencyLimit(limit int) int {
 // ListProjectOpenWorkspaces returns the registered root_path for projectID (if
 // active) and the distinct candidate workspaces of open requests and enabled
 // queued background operations, plus active root_path entries for any
-// extraProjectIDs requested so callers can refresh missing live Git repository
-// identities before claiming shared-repository capacity.
+// extraProjectIDs/stricter neighbors and distinct unpinned open/active queue
+// workspaces of other projects so callers can refresh missing live Git
+// repository identities before claiming shared-repository capacity without
+// overwriting current project roots or persisted workspace pins.
 func (s *Store) ListProjectOpenWorkspaces(
 	ctx context.Context,
 	projectID string,
 	opts ProjectWorkClaimOptions,
 	extraProjectIDs []string,
-) (projectRoot string, openWorkspaces []string, extraRoots map[string]string, err error) {
+) (projectRoot string, openWorkspaces []string, extraRoots map[string]string, extraWorkspaces []string, err error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var archived int
 	err = tx.QueryRowContext(ctx, "SELECT root_path, archived FROM projects WHERE id=?", projectID).Scan(&projectRoot, &archived)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil, nil, tx.Commit()
+		return "", nil, nil, nil, tx.Commit()
 	}
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	if archived != 0 {
-		return "", nil, nil, tx.Commit()
+		return "", nil, nil, nil, tx.Commit()
 	}
-	openWorkspaces, err = listProjectOpenWorkspacesTx(ctx, tx, projectID, supportedBackgroundOperationKinds(opts), s.acpNow().UnixMilli())
+	supportedBgKinds := supportedBackgroundOperationKinds(opts)
+	openWorkspaces, err = listProjectOpenWorkspacesTx(ctx, tx, projectID, supportedBgKinds, s.acpNow().UnixMilli())
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	if len(openWorkspaces) == 0 {
-		return projectRoot, openWorkspaces, nil, tx.Commit()
+		return projectRoot, openWorkspaces, nil, nil, tx.Commit()
 	}
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
-	if len(extraProjectIDs) == 0 && limit <= 1 {
-		return projectRoot, openWorkspaces, nil, tx.Commit()
-	}
 	wantExtra := make(map[string]bool, len(extraProjectIDs))
 	for _, id := range extraProjectIDs {
 		if id != "" && id != projectID {
 			wantExtra[id] = true
 		}
 	}
+	if len(wantExtra) > 0 || limit > 1 {
+		extraRoots, err = listExtraProjectRootsTx(ctx, tx, projectID, limit, wantExtra, opts.ProjectLimits)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+	}
+	extraWorkspaces, err = listUnpinnedOtherProjectWorkspacesTx(ctx, tx, projectID, supportedBgKinds, limit, wantExtra, opts.ProjectLimits)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	return projectRoot, openWorkspaces, extraRoots, extraWorkspaces, tx.Commit()
+}
+
+func listExtraProjectRootsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	limit int,
+	wantExtra map[string]bool,
+	projectLimits map[string]int,
+) (map[string]string, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT id, root_path FROM projects WHERE archived=0 AND id!=?", projectID)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	extraRoots = make(map[string]string)
+	extraRoots := make(map[string]string)
 	for rows.Next() {
 		var id, root string
 		if err := rows.Scan(&id, &root); err != nil {
-			return "", nil, nil, err
+			return nil, err
 		}
 		if root == "" {
 			continue
 		}
-		if wantExtra[id] || (limit > 1 && normalizeConcurrencyLimit(opts.ProjectLimits[id]) < limit) {
+		if wantExtra[id] || (limit > 1 && normalizeConcurrencyLimit(projectLimits[id]) < limit) {
 			extraRoots[id] = root
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return "", nil, nil, err
+	return extraRoots, rows.Err()
+}
+
+func listUnpinnedOtherProjectWorkspacesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	supportedBgKinds []string,
+	limit int,
+	wantExtra map[string]bool,
+	projectLimits map[string]int,
+) ([]string, error) {
+	bgKindsJSON, err := json.Marshal(supportedBgKinds)
+	if err != nil {
+		return nil, err
 	}
-	return projectRoot, openWorkspaces, extraRoots, tx.Commit()
+	rows, err := tx.QueryContext(ctx, `SELECT project_id, workspace, MAX(is_active) AS is_active FROM (
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
+ FROM acp_assignments busy
+ JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
+ WHERE bq.project_id!=? AND busy.phase IN ('setup','running')
+  AND COALESCE(rw.repo_common_dir, '') = ''
+ UNION ALL
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
+ FROM request_reviews rbusy
+ JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
+ WHERE bq.project_id!=? AND rbusy.state='running'
+  AND COALESCE(rw.repo_common_dir, '') = ''
+ UNION ALL
+ SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, 1 AS is_active
+ FROM background_operations obusy
+ LEFT JOIN epic_research_attempts era ON era.operation_id=obusy.id
+ WHERE obusy.project_id!=? AND obusy.state IN ('setup','running')
+  AND COALESCE(era.repo_common_dir, '') = ''
+ UNION ALL
+ SELECT oq.project_id AS project_id, oq.workspace AS workspace, 0 AS is_active
+ FROM acp_request_queue oq
+ JOIN work_requests orq ON orq.id=oq.request_id
+ JOIN projects op ON op.id=oq.project_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
+ WHERE op.archived=0 AND op.id!=?
+  AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
+  AND COALESCE(rw.repo_common_dir, '') = ''
+ UNION ALL
+ SELECT obo.project_id AS project_id, obo.workspace AS workspace, 0 AS is_active
+ FROM background_operations obo
+ JOIN projects op ON op.id=obo.project_id
+ LEFT JOIN epic_research_attempts era ON era.operation_id=obo.id
+ WHERE op.archived=0 AND op.id!=?
+  AND obo.state='queued'
+  AND obo.kind IN (SELECT value FROM json_each(?))
+  AND COALESCE(era.repo_common_dir, '') = ''
+)
+GROUP BY project_id, workspace`,
+		projectID, projectID, projectID, projectID, projectID, string(bgKindsJSON))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var workspaces []string
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var otherID, ws string
+		var isActive int
+		if err := rows.Scan(&otherID, &ws, &isActive); err != nil {
+			return nil, err
+		}
+		if ws == "" || seen[ws] {
+			continue
+		}
+		if isActive == 1 || wantExtra[otherID] || (limit > 1 && normalizeConcurrencyLimit(projectLimits[otherID]) < limit) {
+			seen[ws] = true
+			workspaces = append(workspaces, ws)
+		}
+	}
+	return workspaces, rows.Err()
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of

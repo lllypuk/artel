@@ -369,7 +369,7 @@ func researchBlockedPaths(workspace, repoCommonDir, homeDir, tempDir, projectRoo
 }
 
 func researchLaunchBlockedPaths(mode ResearchMode, baseBlocked, extraLaunchBlocked []string) []string {
-	if mode != ResearchNative || len(extraLaunchBlocked) == 0 {
+	if (mode != ResearchNative && mode != ResearchLandlock) || len(extraLaunchBlocked) == 0 {
 		return baseBlocked
 	}
 	out := make([]string, 0, len(baseBlocked)+len(extraLaunchBlocked)*2)

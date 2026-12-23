@@ -657,7 +657,7 @@ func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 		}
 		return verifyAttachResearchHostProbe(acp.ResearchNative)
 	case acp.ResearchLandlock:
-		if _, err := svc.readiness.checkResearchCoordinator(snap, proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots); err != nil {
+		if _, err := svc.readiness.checkResearchCoordinator(snap, proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots, repoRoots); err != nil {
 			return err
 		}
 		return verifyAttachResearchHostProbe(acp.ResearchLandlock)

@@ -341,7 +341,7 @@ func hasResearchCoordinatorInSnapshot(snap *ACPRuntimeSnapshot, projectID string
 	return nil
 }
 
-func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, repoRoots []string) (acp.ResolvedLaunch, error) {
+func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, repoRoots, blockedLaunchPaths []string) (acp.ResolvedLaunch, error) {
 	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
 		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
 	}
@@ -360,6 +360,7 @@ func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, pr
 		RepoCommonDir:        repoCommonDir,
 		ManagedWorktreesRoot: worktreesRoot,
 		DeniedPaths:          denied,
+		BlockedLaunchPaths:   blockedLaunchPaths,
 	})
 	if err != nil {
 		if errors.Is(err, acp.ErrIsolationUnavailable) {
@@ -495,11 +496,10 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap 
 		input.Policy = sha256.Sum256(policy)
 	} else {
 		input.Profile = proj.Coordinator
-		resolved, err = r.checkResearchCoordinator(snap, proj, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots)
+		resolved, err = r.checkResearchCoordinator(snap, proj, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
 		if err != nil {
 			return researchLaunch{}, err
 		}
-		blockedLaunchPaths = nil
 	}
 	input.Executable = resolved.Executable
 	input.Dependencies = resolved.Dependencies

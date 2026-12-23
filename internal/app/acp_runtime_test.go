@@ -2475,3 +2475,222 @@ func TestACPWorkersIdleStricterProjectSwappedToLinkedWorktreeEnforcesSharedLimit
 		runIdleStricterLinkedWorktreeLimitScenario(t, true)
 	})
 }
+
+func assertSnapshotRepoMapEntry(t *testing.T, label string, m map[string]string, key, want string) {
+	t.Helper()
+	if got := m[key]; got != want {
+		t.Fatalf("%s[%q] = %q, want %q", label, key, got, want)
+	}
+}
+
+func assertNoRequestWorkspacePin(t *testing.T, s *store.Store, reqID string) {
+	t.Helper()
+	if _, found, err := s.RequestWorkspace(t.Context(), reqID); err != nil || found {
+		t.Fatalf("expected request %s to have no persisted request_workspaces pin, found=%v err=%v", reqID, found, err)
+	}
+}
+
+type movedNeighborUnpinnedHarness struct {
+	f            *fixture
+	rt           *app.ACPRuntime
+	attachSvc    *app.ProjectAttachmentService
+	projA        domain.Project
+	projB        domain.Project
+	projC        domain.Project
+	repoA        string
+	linkedA      string
+	repoB2       string
+	repoAttach   string
+	shaAttach    string
+	commonA      string
+	commonB2     string
+	gitInspects  atomic.Int32
+	entered      chan string
+	releaseA1    chan struct{}
+	releaseBNew  chan struct{}
+	inFlightA    atomic.Int32
+	maxInFlightA atomic.Int32
+	runsA2       atomic.Int32
+	runsBOld     atomic.Int32
+	idsMu        sync.Mutex
+	reqA1ID      string
+	reqA2ID      string
+	reqBOldID    string
+	reqBNewID    string
+	stopWorkers  func()
+}
+
+func setupMovedNeighborUnpinnedHarness(t *testing.T) *movedNeighborUnpinnedHarness {
+	t.Helper()
+	h := &movedNeighborUnpinnedHarness{
+		f:           setup(t),
+		entered:     make(chan string, 16),
+		releaseA1:   make(chan struct{}),
+		releaseBNew: make(chan struct{}),
+	}
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(h.f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := h.f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reposDir := makePrivateDir(t, t.TempDir(), "moved-neighbor-repos")
+	h.repoA, _ = initCleanGitRepoDir(t, reposDir, "repo-a")
+	h.linkedA = makeLinkedWorktreeRepo(t, h.repoA, reposDir, "linked-a", "linked-a-branch")
+	h.repoB2, _ = initCleanGitRepoDir(t, reposDir, "repo-b2")
+	repoC, _ := initCleanGitRepoDir(t, reposDir, "repo-c")
+	h.repoAttach, h.shaAttach = initCleanGitRepoDir(t, reposDir, "repo-unrelated-attach")
+	h.commonA = filepath.Join(h.repoA, ".git")
+	h.commonB2 = filepath.Join(h.repoB2, ".git")
+
+	h.projA = decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("ProjA"), RootPath: ptr(h.repoA)}))
+	h.projB = decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("ProjB"), RootPath: ptr(h.linkedA)}))
+	h.projC = decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("ProjC"), RootPath: ptr(repoC)}))
+
+	cat.cfg.Projects = map[string]acp.Project{
+		h.projA.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 2},
+		h.projB.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+		h.projC.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	h.rt, err = app.NewACPRuntime(t.Context(), h.f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(h.f.s, paths, instance, h.rt)
+	workspaces := app.NewRequestWorkspacesWithRuntime(h.f.s, paths.DataDir, h.rt)
+	h.attachSvc = app.NewProjectAttachmentService(h.f.s, h.rt, readiness, paths, instance, nil)
+
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		h.gitInspects.Add(1)
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second))
+	t.Cleanup(app.SetRunACPForTest(h.runTurn))
+
+	h.stopWorkers = startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: h.rt, Database: h.f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	t.Cleanup(h.stopWorkers)
+	return h
+}
+
+func (h *movedNeighborUnpinnedHarness) runTurn(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+	if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+		return acp.TurnObservation{}, err
+	}
+	h.idsMu.Lock()
+	a1, a2, bOld, bNew := h.reqA1ID, h.reqA2ID, h.reqBOldID, h.reqBNewID
+	h.idsMu.Unlock()
+	if turn.RequestID == a1 || turn.RequestID == a2 {
+		recordAtomicMax(h.inFlightA.Add(1), &h.maxInFlightA)
+		defer h.inFlightA.Add(-1)
+	}
+	if turn.RequestID == a2 {
+		h.runsA2.Add(1)
+	}
+	if turn.RequestID == bOld {
+		h.runsBOld.Add(1)
+	}
+	h.entered <- turn.RequestID
+	switch turn.RequestID {
+	case a1:
+		select {
+		case <-h.releaseA1:
+		case <-ctx.Done():
+			return acp.TurnObservation{}, ctx.Err()
+		}
+	case bNew:
+		select {
+		case <-h.releaseBNew:
+		case <-ctx.Done():
+			return acp.TurnObservation{}, ctx.Err()
+		}
+	}
+	return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, h.f.s, turn.RequestID, "ok")
+}
+
+func TestACPWorkersMovedNeighborUnpinnedOpenQueuePreservesSharedLimitAfterRefresh(t *testing.T) {
+	h := setupMovedNeighborUnpinnedHarness(t)
+
+	// 1. Project A (limit=2) holds first turn A1 on repoA.
+	a1 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projA.ID, "Hold A1")).ID
+	h.idsMu.Lock()
+	h.reqA1ID = a1
+	h.idsMu.Unlock()
+	waitTurnEntered(t, h.entered, a1)
+
+	// 2. Static Project B (limit=1, root_path=linkedA) gets an unstarted open request R_B_old
+	//    with workspace=linkedA and NO request_workspaces row (blocked behind A1 on shared repoA).
+	bOld := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projB.ID, "Unstarted B in linkedA")).ID
+	h.idsMu.Lock()
+	h.reqBOldID = bOld
+	h.idsMu.Unlock()
+	assertNoRequestWorkspacePin(t, h.f.s, bOld)
+
+	// 3. Move Project B's root_path to a DIFFERENT Git repo (repoB2) and occupy B's sole slot
+	//    with a new request R_B_new in repoB2 (held in barrier).
+	if _, err := app.New(h.f.s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+h.projB.ID, app.Command{
+		Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.repoB2, ExpectedVersion: h.projB.Version,
+	}); err != nil {
+		t.Fatalf("move projB root_path to repoB2: %v", err)
+	}
+	bNew := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projB.ID, "Occupy B slot in repoB2")).ID
+	h.idsMu.Lock()
+	h.reqBNewID = bNew
+	h.idsMu.Unlock()
+	waitTurnEntered(t, h.entered, bNew)
+	assertNoRequestWorkspacePin(t, h.f.s, bOld)
+
+	// 4. Trigger an unrelated project attach so rt.Refresh rebuilds snapshot maps from current
+	//    project roots, dropping WorkspaceRepoDirs[linkedA] while ProjectRepoDirs[B]==commonB2.
+	mustAttachProject(t, h.attachSvc, "", app.AttachProjectRequest{
+		Name: "UnrelatedAttach", RootPath: h.repoAttach, ExpectedHead: h.shaAttach,
+		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
+	})
+	snapAfterRefresh := h.rt.Snapshot()
+	assertSnapshotRepoMapEntry(t, "ProjectRepoDirs after refresh", snapAfterRefresh.ProjectRepoDirs, h.projB.ID, h.commonB2)
+	assertSnapshotRepoMapEntry(t, "WorkspaceRepoDirs after refresh", snapAfterRefresh.WorkspaceRepoDirs, h.linkedA, "")
+
+	// 5. Submit A2 on Project A (limit=2) and C1 on independent Project C.
+	//    While A1 and B's slot in repoB2 are busy, A2 MUST wait (shared limit=1 from B's unpinned R_B_old)
+	//    while independent C1 executes and completes in parallel.
+	a2 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projA.ID, "Wait behind A1 via unpinned B queue")).ID
+	h.idsMu.Lock()
+	h.reqA2ID = a2
+	h.idsMu.Unlock()
+	c1 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projC.ID, "Independent C proceeds")).ID
+	waitTurnEntered(t, h.entered, c1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, c1)
+	assertNoTurnEnteredWithin(t, h.entered, 600*time.Millisecond, "A2 violated shared limit=1 from moved neighbor B's unpinned open queue workspace")
+
+	// 6. Verify strict separation between ProjectRepoDirs and WorkspaceRepoDirs and no fabricated pin.
+	snapAfterPreClaim := h.rt.Snapshot()
+	assertSnapshotRepoMapEntry(t, "ProjectRepoDirs after pre-claim", snapAfterPreClaim.ProjectRepoDirs, h.projB.ID, h.commonB2)
+	assertSnapshotRepoMapEntry(t, "WorkspaceRepoDirs[linkedA] after pre-claim", snapAfterPreClaim.WorkspaceRepoDirs, h.linkedA, h.commonA)
+	assertSnapshotRepoMapEntry(t, "WorkspaceRepoDirs[repoB2] after pre-claim", snapAfterPreClaim.WorkspaceRepoDirs, h.repoB2, h.commonB2)
+	assertNoRequestWorkspacePin(t, h.f.s, bOld)
+
+	// 7. Release A1 -> A2 runs once and completes; then release B_new -> R_B_old also progresses cleanly.
+	close(h.releaseA1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, a1)
+	waitTurnEntered(t, h.entered, a2)
+	waitRequestTurnClosedUnblocked(t, h.f.s, a2)
+	close(h.releaseBNew)
+	waitRequestTurnClosedUnblocked(t, h.f.s, bNew)
+	waitTurnEntered(t, h.entered, bOld)
+	waitRequestTurnClosedUnblocked(t, h.f.s, bOld)
+
+	if h.maxInFlightA.Load() != 1 || h.runsA2.Load() != 1 || h.runsBOld.Load() != 1 {
+		t.Fatalf("unexpected execution counts: maxInFlightA=%d runsA2=%d runsBOld=%d", h.maxInFlightA.Load(), h.runsA2.Load(), h.runsBOld.Load())
+	}
+	assertSnapshotRepoMapEntry(t, "ProjectRepoDirs after completion", h.rt.Snapshot().ProjectRepoDirs, h.projB.ID, h.commonB2)
+
+	// 8. Confirm zero periodic Git inspections once all projects are idle.
+	time.Sleep(200 * time.Millisecond)
+	h.gitInspects.Store(0)
+	time.Sleep(700 * time.Millisecond)
+	if n := h.gitInspects.Load(); n != 0 {
+		t.Fatalf("expected 0 periodic Git inspections while idle, got %d", n)
+	}
+	h.stopWorkers()
+}

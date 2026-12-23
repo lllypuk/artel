@@ -643,8 +643,8 @@ func mergeRepoDirs(dst, updates map[string]string) map[string]string {
 	return dst
 }
 
-func collectLiveWorkspaceInspectRoots(projectRoot string, openWorkspaces []string, extraRoots map[string]string) []string {
-	roots := make([]string, 0, len(openWorkspaces)+len(extraRoots)+1)
+func collectLiveWorkspaceInspectRoots(projectRoot string, openWorkspaces []string, extraRoots map[string]string, extraWorkspaces []string) []string {
+	roots := make([]string, 0, len(openWorkspaces)+len(extraRoots)+len(extraWorkspaces)+1)
 	roots = append(roots, openWorkspaces...)
 	if projectRoot != "" {
 		roots = append(roots, projectRoot)
@@ -652,6 +652,11 @@ func collectLiveWorkspaceInspectRoots(projectRoot string, openWorkspaces []strin
 	for _, otherRoot := range extraRoots {
 		if otherRoot != "" {
 			roots = append(roots, otherRoot)
+		}
+	}
+	for _, ws := range extraWorkspaces {
+		if ws != "" {
+			roots = append(roots, ws)
 		}
 	}
 	return roots
@@ -680,13 +685,33 @@ func collectExtraRepoUpdates(
 	return unresolved
 }
 
+func collectExtraWorkspaceUpdates(
+	extraWorkspaces []string,
+	inspected map[string]repoInspectOutcome,
+	wsUpdates map[string]string,
+) []string {
+	var unresolved []string
+	for _, ws := range extraWorkspaces {
+		if ws == "" {
+			continue
+		}
+		if res := inspected[ws]; res.err == nil && res.repo.CommonDir != "" {
+			wsUpdates[ws] = res.repo.CommonDir
+			continue
+		}
+		unresolved = append(unresolved, ws)
+	}
+	return unresolved
+}
+
 func inspectLiveWorkspaces(
 	ctx context.Context,
 	projectID, projectRoot string,
 	openWorkspaces []string,
 	extraRoots map[string]string,
+	extraWorkspaces []string,
 ) (verifiedByWS, projUpdates, wsUpdates map[string]string, err error) {
-	inspected, err := inspectRepoIdentitiesConcurrent(ctx, collectLiveWorkspaceInspectRoots(projectRoot, openWorkspaces, extraRoots))
+	inspected, err := inspectRepoIdentitiesConcurrent(ctx, collectLiveWorkspaceInspectRoots(projectRoot, openWorkspaces, extraRoots, extraWorkspaces))
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -711,8 +736,9 @@ func inspectLiveWorkspaces(
 		}
 	}
 	unresolvedExtra := collectExtraRepoUpdates(extraRoots, inspected, projUpdates, wsUpdates)
-	if len(unresolvedExtra) > 0 && len(verifiedByWS) > 0 {
-		if err := matchUnresolvedExtraRootsViaCandidateWorktrees(ctx, verifiedByWS, unresolvedExtra, projUpdates, wsUpdates); err != nil {
+	unresolvedWorkspaces := collectExtraWorkspaceUpdates(extraWorkspaces, inspected, wsUpdates)
+	if (len(unresolvedExtra) > 0 || len(unresolvedWorkspaces) > 0) && len(verifiedByWS) > 0 {
+		if err := matchUnresolvedExtraRootsViaCandidateWorktrees(ctx, verifiedByWS, unresolvedExtra, unresolvedWorkspaces, projUpdates, wsUpdates); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -723,6 +749,7 @@ func matchUnresolvedExtraRootsViaCandidateWorktrees(
 	ctx context.Context,
 	verifiedByWS map[string]string,
 	unresolvedExtra map[string]string,
+	unresolvedWorkspaces []string,
 	projUpdates map[string]string,
 	wsUpdates map[string]string,
 ) error {
@@ -733,8 +760,14 @@ func matchUnresolvedExtraRootsViaCandidateWorktrees(
 			candByCommonDir[commonDir] = ws
 		}
 	}
+	remWorkspaces := make(map[string]struct{}, len(unresolvedWorkspaces))
+	for _, ws := range unresolvedWorkspaces {
+		if ws != "" {
+			remWorkspaces[ws] = struct{}{}
+		}
+	}
 	for commonDir, candDir := range candByCommonDir {
-		if len(unresolvedExtra) == 0 {
+		if len(unresolvedExtra) == 0 && len(remWorkspaces) == 0 {
 			return nil
 		}
 		budget, err := boundedRepoInspectBudget(ctx, perTimeout)
@@ -755,6 +788,12 @@ func matchUnresolvedExtraRootsViaCandidateWorktrees(
 				projUpdates[otherID] = commonDir
 				wsUpdates[otherRoot] = commonDir
 				delete(unresolvedExtra, otherID)
+			}
+		}
+		for ws := range remWorkspaces {
+			if registeredRootMatchesWorktrees(ws, candRoots) {
+				wsUpdates[ws] = commonDir
+				delete(remWorkspaces, ws)
 			}
 		}
 	}
@@ -782,11 +821,11 @@ func (p *acpWorkerPool) resolveLiveRepoDirsForClaim(
 	claimOpts store.ProjectWorkClaimOptions,
 ) (*ACPRuntimeSnapshot, map[string]string, map[string]string, bool, error) {
 	extraIDs := projectsNeedingLiveRepoCheck(snap, projectID, claimOpts.MaxConcurrent)
-	projectRoot, openWorkspaces, extraRoots, err := p.w.Database.ListProjectOpenWorkspaces(ctx, projectID, claimOpts, extraIDs)
+	projectRoot, openWorkspaces, extraRoots, extraWorkspaces, err := p.w.Database.ListProjectOpenWorkspaces(ctx, projectID, claimOpts, extraIDs)
 	if err != nil || len(openWorkspaces) == 0 {
 		return snap, nil, nil, false, err
 	}
-	verifiedByWS, projUpdates, wsUpdates, err := inspectLiveWorkspaces(ctx, projectID, projectRoot, openWorkspaces, extraRoots)
+	verifiedByWS, projUpdates, wsUpdates, err := inspectLiveWorkspaces(ctx, projectID, projectRoot, openWorkspaces, extraRoots, extraWorkspaces)
 	if err != nil {
 		return snap, nil, nil, false, err
 	}
