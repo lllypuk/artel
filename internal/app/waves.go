@@ -89,9 +89,15 @@ func (r ReviseWaveRequest) Spec() WaveSpecInput {
 // versions, and records atomic owner decisions without side-effect launches.
 type WaveService struct {
 	store          *store.Store
+	runtime        *ACPRuntime
 	attachment     *ProjectAttachmentService
 	readiness      *ProjectReadiness
 	checkAdmission func() error
+
+	// testHookAfterReceiptMiss allows white-box tests to deterministically
+	// sequence concurrent same-UUID callers after both miss the initial
+	// LookupMutationReceipt and before the second reads wave state from DB.
+	testHookAfterReceiptMiss func(context.Context)
 }
 
 // NewWaveService constructs a WaveService backed by the shared store,
@@ -105,8 +111,15 @@ func NewWaveService(
 	if readiness == nil && attachment != nil {
 		readiness = attachment.readiness
 	}
+	var runtime *ACPRuntime
+	if attachment != nil && attachment.runtime != nil {
+		runtime = attachment.runtime
+	} else if readiness != nil && readiness.runtime != nil {
+		runtime = readiness.runtime
+	}
 	return &WaveService{
 		store:          s,
+		runtime:        runtime,
 		attachment:     attachment,
 		readiness:      readiness,
 		checkAdmission: checkAdmission,
@@ -210,12 +223,15 @@ func (svc *WaveService) Revise(ctx context.Context, actor, waveID, key, method, 
 	} else if found {
 		return existing, nil
 	}
+	if svc.testHookAfterReceiptMiss != nil {
+		svc.testHookAfterReceiptMiss(ctx)
+	}
 	base, err := svc.store.LoadWaveRevisionBase(ctx, waveID)
 	if err != nil {
 		return store.Result{}, err
 	}
 	if err := domain.CheckWaveVersion(req.ExpectedVersion, base.Wave.CurrentVersion); err != nil {
-		return store.Result{}, err
+		return svc.replayReceiptOrError(ctx, m, err)
 	}
 	version, err := svc.evaluateWaveVersion(ctx, normalizedSpec, topoOrder, &base.PreviousVersion, base.LatestApproved)
 	if err != nil {
@@ -231,11 +247,21 @@ func (svc *WaveService) Revise(ctx context.Context, actor, waveID, key, method, 
 	return svc.store.AppendWaveVersion(ctx, actor, waveID, m, req.ExpectedVersion, expectedApprovedVersion, version)
 }
 
+func (svc *WaveService) replayReceiptOrError(ctx context.Context, m store.Mutation, origErr error) (store.Result, error) {
+	if existing, found, err := svc.store.LookupMutationReceipt(ctx, m); err != nil {
+		return store.Result{}, err
+	} else if found {
+		return existing, nil
+	}
+	return store.Result{}, origErr
+}
+
 // Decide records the owner's single atomic decision for one exact wave version.
 // Fresh approvals re-evaluate current local conditions for ready items (HEAD,
 // profiles, boundaries, permissions, and shared-repo limits) without starting
-// any work, while exact UUID replays of already-recorded decisions and
-// reject/cancel decisions remain available after later drift.
+// any work and atomically re-verify DB and runtime freshness inside SQLite,
+// while exact UUID replays of already-recorded decisions and reject/cancel
+// decisions remain available after later drift.
 func (svc *WaveService) Decide(ctx context.Context, actor, waveID, key, method, path string, in store.DecideWaveInput) (store.Result, error) {
 	if err := svc.checkDaemonAdmission(); err != nil {
 		return store.Result{}, err
@@ -252,15 +278,20 @@ func (svc *WaveService) Decide(ctx context.Context, actor, waveID, key, method, 
 	} else if found {
 		return existing, nil
 	}
+	if svc.testHookAfterReceiptMiss != nil {
+		svc.testHookAfterReceiptMiss(ctx)
+	}
+	var guard *store.WaveDecisionCommitGuard
 	if in.Decision == domain.WaveDecisionApproved {
-		if err := svc.verifyWaveApprovalFreshness(ctx, waveID, in); err != nil {
-			return store.Result{}, err
+		guard, err = svc.verifyWaveApprovalFreshness(ctx, waveID, in)
+		if err != nil {
+			return svc.replayReceiptOrError(ctx, m, err)
 		}
 		if err := svc.checkDaemonAdmission(); err != nil {
 			return store.Result{}, err
 		}
 	}
-	return svc.store.DecideWave(ctx, actor, waveID, m, in)
+	return svc.store.DecideWaveWithGuard(ctx, actor, waveID, m, in, guard)
 }
 
 func validateWaveDecisionRequest(actor, waveID, key string, in store.DecideWaveInput) error {
@@ -291,17 +322,17 @@ func validateWaveDecisionRequest(actor, waveID, key string, in store.DecideWaveI
 	return nil
 }
 
-func (svc *WaveService) verifyWaveApprovalFreshness(ctx context.Context, waveID string, in store.DecideWaveInput) error {
+func (svc *WaveService) verifyWaveApprovalFreshness(ctx context.Context, waveID string, in store.DecideWaveInput) (*store.WaveDecisionCommitGuard, error) {
 	base, err := svc.store.LoadWaveRevisionBase(ctx, waveID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := domain.CheckWaveVersion(in.ExpectedVersion, base.Wave.CurrentVersion); err != nil {
-		return err
+		return nil, err
 	}
 	stored := base.PreviousVersion
 	if in.ExpectedDigest != stored.Digest {
-		return &domain.Error{
+		return nil, &domain.Error{
 			Code:              "conflict",
 			Message:           "wave version digest does not match expected_digest",
 			CurrentVersion:    base.Wave.CurrentVersion,
@@ -309,7 +340,7 @@ func (svc *WaveService) verifyWaveApprovalFreshness(ctx context.Context, waveID 
 		}
 	}
 	if base.Wave.LatestDecisionVersion == in.ExpectedVersion {
-		return &domain.Error{
+		return nil, &domain.Error{
 			Code:              "conflict",
 			Message:           "wave version already decided",
 			CurrentVersion:    base.Wave.CurrentVersion,
@@ -317,17 +348,53 @@ func (svc *WaveService) verifyWaveApprovalFreshness(ctx context.Context, waveID 
 		}
 	}
 	if stored.ReadyItems == 0 {
-		return domain.Conflict("wave version has no ready work items to approve")
+		return nil, domain.Conflict("wave version has no ready work items to approve")
 	}
 	rebuilt, topoOrder, err := rebuildWaveSpecForApprovalCheck(stored)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	live, err := svc.evaluateWaveVersion(ctx, rebuilt, topoOrder, nil, base.LatestApproved)
+	eval, err := svc.evaluateWaveVersionWithState(ctx, rebuilt, topoOrder, nil, base.LatestApproved)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return compareWaveReadyConditions(base.Wave.CurrentVersion, stored, live)
+	if err := compareWaveReadyConditions(base.Wave.CurrentVersion, stored, eval.version); err != nil {
+		return nil, err
+	}
+	return svc.buildWaveDecisionCommitGuard(eval), nil
+}
+
+func (svc *WaveService) buildWaveDecisionCommitGuard(eval waveEvaluationResult) *store.WaveDecisionCommitGuard {
+	guard := &store.WaveDecisionCommitGuard{
+		Projects:        make([]store.WaveProjectCommitSnapshot, 0, len(eval.version.Projects)),
+		RepoStateDigest: eval.repoStateDigest,
+	}
+	if svc.runtime != nil {
+		expectedSnap := eval.snap
+		guard.CheckRuntimeFresh = func() bool {
+			return svc.runtime.Snapshot() == expectedSnap
+		}
+	}
+	for _, p := range eval.version.Projects {
+		snap := store.WaveProjectCommitSnapshot{
+			ProjectKey:          p.Key,
+			Kind:                p.Kind,
+			ProjectID:           p.ProjectID,
+			Name:                p.Name,
+			Description:         p.Description,
+			RootPath:            p.RootPath,
+			ReviewMode:          p.ReviewMode,
+			DeliveryPermissions: p.DeliveryPermissions,
+		}
+		if p.Kind != domain.WaveProjectAttachNew {
+			if b, ok := eval.bindingsByID[p.ProjectID]; ok {
+				snap.HasDurableBinding = true
+				snap.DurableBinding = b
+			}
+		}
+		guard.Projects = append(guard.Projects, snap)
+	}
+	return guard
 }
 
 func attachSelectionFromProfileRef(ref *domain.ProfileRef) *AttachProfileSelection {
@@ -387,17 +454,25 @@ func waveItemInputFromSpec(item domain.WaveWorkItem) WaveItemInput {
 }
 
 func rebuildWaveSpecForApprovalCheck(stored domain.WaveVersion) (WaveSpecInput, []int, error) {
-	projects := make([]WaveProjectInput, len(stored.Projects))
-	for i, p := range stored.Projects {
-		projects[i] = waveProjectInputFromSpec(p)
-	}
-	items := make([]WaveItemInput, len(stored.Items))
+	readyProjectKeys := make(map[string]bool, len(stored.Projects))
+	readyItems := make([]WaveItemInput, 0, len(stored.Items))
 	itemIndex := make(map[string]int, len(stored.Items))
-	for i, item := range stored.Items {
-		items[i] = waveItemInputFromSpec(item)
-		itemIndex[item.Key] = i
+	for _, item := range stored.Items {
+		if item.Status != domain.WavePreviewReady {
+			continue
+		}
+		readyProjectKeys[item.ProjectKey] = true
+		itemIndex[item.Key] = len(readyItems)
+		readyItems = append(readyItems, waveItemInputFromSpec(item))
 	}
-	edges, err := buildWaveItemDependencyEdges(items, itemIndex)
+	readyProjects := make([]WaveProjectInput, 0, len(readyProjectKeys))
+	for _, p := range stored.Projects {
+		if p.Status != domain.WavePreviewReady || !readyProjectKeys[p.Key] {
+			continue
+		}
+		readyProjects = append(readyProjects, waveProjectInputFromSpec(p))
+	}
+	edges, err := buildWaveItemDependencyEdges(readyItems, itemIndex)
 	if err != nil {
 		return WaveSpecInput{}, nil, err
 	}
@@ -408,8 +483,8 @@ func rebuildWaveSpecForApprovalCheck(stored domain.WaveVersion) (WaveSpecInput, 
 	return WaveSpecInput{
 		Title:    stored.Title,
 		EpicKey:  stored.EpicKey,
-		Projects: projects,
-		Items:    items,
+		Projects: readyProjects,
+		Items:    readyItems,
 	}, topoOrder, nil
 }
 
@@ -784,6 +859,14 @@ func topoSortWaveItems(deps [][]int) ([]int, error) {
 	return order, nil
 }
 
+type waveEvaluationResult struct {
+	version         domain.WaveVersion
+	snap            *ACPRuntimeSnapshot
+	projectsByID    map[string]domain.Project
+	bindingsByID    map[string]domain.ProjectACPBinding
+	repoStateDigest string
+}
+
 func (svc *WaveService) evaluateWaveVersion(
 	ctx context.Context,
 	spec WaveSpecInput,
@@ -791,16 +874,37 @@ func (svc *WaveService) evaluateWaveVersion(
 	prevVersion *domain.WaveVersion,
 	latestApproved *domain.WaveDecision,
 ) (domain.WaveVersion, error) {
-	var snap *ACPRuntimeSnapshot
-	if svc.attachment != nil {
-		snap = svc.attachment.snapshot()
-	} else if svc.readiness != nil {
-		snap = svc.readiness.snapshot()
-	}
-
-	projectsList, bindingsList, err := svc.store.ListProjectsWithACPBindings(ctx)
+	res, err := svc.evaluateWaveVersionWithState(ctx, spec, topoOrder, prevVersion, latestApproved)
 	if err != nil {
 		return domain.WaveVersion{}, err
+	}
+	return res.version, nil
+}
+
+func (svc *WaveService) currentRuntimeSnapshot() *ACPRuntimeSnapshot {
+	if svc.runtime != nil {
+		return svc.runtime.Snapshot()
+	}
+	if svc.attachment != nil {
+		return svc.attachment.snapshot()
+	}
+	if svc.readiness != nil {
+		return svc.readiness.snapshot()
+	}
+	return nil
+}
+
+func (svc *WaveService) evaluateWaveVersionWithState(
+	ctx context.Context,
+	spec WaveSpecInput,
+	topoOrder []int,
+	prevVersion *domain.WaveVersion,
+	latestApproved *domain.WaveDecision,
+) (waveEvaluationResult, error) {
+	snap := svc.currentRuntimeSnapshot()
+	projectsList, bindingsList, repoWork, repoStateDigest, err := svc.store.LoadWaveEvaluationContext(ctx)
+	if err != nil {
+		return waveEvaluationResult{}, err
 	}
 	projectsByID := make(map[string]domain.Project, len(projectsList))
 	activeRootOwner := make(map[string]string, len(projectsList))
@@ -815,16 +919,41 @@ func (svc *WaveService) evaluateWaveVersion(
 		bindingsByID[b.ProjectID] = b
 	}
 
+	inspectedRepos := make(map[string]string, len(spec.Projects))
+	unresolvedRepos := make(map[string]bool)
 	evaluatedProjects := make([]domain.WaveProjectSpec, len(spec.Projects))
 	projectByKey := make(map[string]int, len(spec.Projects))
 	for i, pIn := range spec.Projects {
-		evaluatedProjects[i] = svc.evaluateWaveProject(ctx, snap, pIn, projectsByID, activeRootOwner, bindingsByID)
+		evaluatedProjects[i] = svc.evaluateWaveProject(ctx, snap, pIn, projectsByID, activeRootOwner, bindingsByID, inspectedRepos, unresolvedRepos)
 		projectByKey[pIn.Key] = i
 	}
 	if err := ctx.Err(); err != nil {
-		return domain.WaveVersion{}, err
+		return waveEvaluationResult{}, err
 	}
-	applySharedRepoLimits(snap, evaluatedProjects)
+
+	// Pass 1: determine item admissibility and blockers in topological order
+	// before computing shared-repo limits, so skipped attachments whose items
+	// are all blocked never lower a ready project's shared-repository limit.
+	evaluatedItems := make([]domain.WaveWorkItem, len(spec.Items))
+	itemIndexByKey := make(map[string]int, len(spec.Items))
+	for i, itemIn := range spec.Items {
+		itemIndexByKey[itemIn.Key] = i
+	}
+	projectHasReadyItem := make(map[string]bool, len(spec.Projects))
+	for _, idx := range topoOrder {
+		itemIn := spec.Items[idx]
+		projSpec := evaluatedProjects[projectByKey[itemIn.ProjectKey]]
+		evaluatedItems[idx] = evaluateWaveItemAdmissibility(spec.EpicKey, itemIn, projSpec, evaluatedItems, itemIndexByKey)
+		if evaluatedItems[idx].Status == domain.WavePreviewReady {
+			projectHasReadyItem[itemIn.ProjectKey] = true
+		}
+	}
+
+	// Pass 2: compute scheduler-aligned shared-repo limits over live roots and
+	// active/open workspaces, then finalize project and item condition digests.
+	if err := applySharedRepoLimits(ctx, snap, projectsList, bindingsByID, repoWork, inspectedRepos, unresolvedRepos, evaluatedProjects, projectHasReadyItem); err != nil {
+		return waveEvaluationResult{}, err
+	}
 	for i := range evaluatedProjects {
 		evaluatedProjects[i].ConditionDigest = domain.ComputeWaveProjectConditionDigest(evaluatedProjects[i])
 	}
@@ -835,16 +964,10 @@ func (svc *WaveService) evaluateWaveVersion(
 			priorApprovedItems[item.ItemKey] = item
 		}
 	}
-
-	evaluatedItems := make([]domain.WaveWorkItem, len(spec.Items))
-	itemIndexByKey := make(map[string]int, len(spec.Items))
-	for i, itemIn := range spec.Items {
-		itemIndexByKey[itemIn.Key] = i
-	}
 	for _, idx := range topoOrder {
-		itemIn := spec.Items[idx]
-		projSpec := evaluatedProjects[projectByKey[itemIn.ProjectKey]]
-		evaluatedItems[idx] = evaluateWaveItem(spec.EpicKey, itemIn, projSpec, evaluatedItems, itemIndexByKey, priorApprovedItems)
+		item := evaluatedItems[idx]
+		projSpec := evaluatedProjects[projectByKey[item.ProjectKey]]
+		evaluatedItems[idx] = finalizeWaveItem(item, projSpec, evaluatedItems, itemIndexByKey, priorApprovedItems)
 	}
 
 	version := domain.WaveVersion{
@@ -860,7 +983,13 @@ func (svc *WaveService) evaluateWaveVersion(
 		version.Diff = computeWaveVersionDiff(*prevVersion, version)
 	}
 	version.Digest = domain.ComputeWaveVersionDigest(version)
-	return version, nil
+	return waveEvaluationResult{
+		version:         version,
+		snap:            snap,
+		projectsByID:    projectsByID,
+		bindingsByID:    bindingsByID,
+		repoStateDigest: repoStateDigest,
+	}, nil
 }
 
 func appendWaveBlocker(blockers []domain.WaveBlocker, code, message string) []domain.WaveBlocker {
@@ -879,12 +1008,14 @@ func (svc *WaveService) evaluateWaveProject(
 	projectsByID map[string]domain.Project,
 	activeRootOwner map[string]string,
 	bindingsByID map[string]domain.ProjectACPBinding,
+	inspectedRepos map[string]string,
+	unresolvedRepos map[string]bool,
 ) domain.WaveProjectSpec {
 	hasAttach := waveProjectHasAttachFields(in)
 	if in.ProjectID != "" && !hasAttach {
-		return svc.evaluateExistingWaveProject(ctx, snap, in, projectsByID, bindingsByID)
+		return svc.evaluateExistingWaveProject(ctx, snap, in, projectsByID, bindingsByID, inspectedRepos, unresolvedRepos)
 	}
-	return svc.evaluateAttachWaveProject(ctx, snap, in, projectsByID, activeRootOwner, bindingsByID)
+	return svc.evaluateAttachWaveProject(ctx, snap, in, projectsByID, activeRootOwner, bindingsByID, inspectedRepos)
 }
 
 func (svc *WaveService) evaluateExistingWaveProject(
@@ -893,6 +1024,8 @@ func (svc *WaveService) evaluateExistingWaveProject(
 	in WaveProjectInput,
 	projectsByID map[string]domain.Project,
 	bindingsByID map[string]domain.ProjectACPBinding,
+	inspectedRepos map[string]string,
+	unresolvedRepos map[string]bool,
 ) domain.WaveProjectSpec {
 	out := domain.WaveProjectSpec{
 		Key:                   in.Key,
@@ -924,7 +1057,7 @@ func (svc *WaveService) evaluateExistingWaveProject(
 	}
 	checkExistingProjectMeta(&out, proj, in)
 	evaluateExistingProjectRuntime(&out, snap, proj, bindingsByID)
-	svc.evaluateExistingProjectReadiness(ctx, &out, proj)
+	svc.evaluateExistingProjectReadiness(ctx, &out, proj, inspectedRepos, unresolvedRepos)
 
 	out.Blockers = checkWaveRepoExpectations(out.Blockers, in, out.ObservedHead, out.RepoCommonDir, out.ObjectFormat)
 	if len(out.Blockers) == 0 {
@@ -977,6 +1110,7 @@ func evaluateExistingProjectRuntime(out *domain.WaveProjectSpec, snap *ACPRuntim
 	if cfgProj, configured := snap.Resolved.Config.Projects[projectID]; configured {
 		out.MaxConcurrentRequests = cfgProj.EffectiveMaxConcurrentRequests()
 		out.Profiles = waveProfileSetFromACPProject(cfgProj)
+		out.InlineRoleVersions = waveInlineRoleVersionsFromACPProject(cfgProj)
 		out.ConfigFingerprint = projectConfigFingerprint(cfgProj)
 	} else if len(snap.Resolved.BindingIssues[projectID]) == 0 {
 		out.Blockers = appendWaveBlocker(out.Blockers, "project_not_bound", "project has no active ACP profile binding")
@@ -986,13 +1120,36 @@ func evaluateExistingProjectRuntime(out *domain.WaveProjectSpec, snap *ACPRuntim
 	}
 }
 
-func (svc *WaveService) evaluateExistingProjectReadiness(ctx context.Context, out *domain.WaveProjectSpec, proj domain.Project) {
+func inspectWaveRepoWithTimeout(ctx context.Context, root string) (worktree.RepoIdentity, bool) {
+	inspectFn, perTimeout := currentRepoInspector()
+	budget, err := boundedRepoInspectBudget(ctx, perTimeout)
+	if err != nil {
+		return worktree.RepoIdentity{}, false
+	}
+	subCtx, cancel := context.WithTimeout(ctx, budget)
+	id, idErr := inspectFn(subCtx, root)
+	cancel()
+	if idErr != nil || id.CommonDir == "" {
+		return worktree.RepoIdentity{}, false
+	}
+	return id, true
+}
+
+func (svc *WaveService) evaluateExistingProjectReadiness(
+	ctx context.Context,
+	out *domain.WaveProjectSpec,
+	proj domain.Project,
+	inspectedRepos map[string]string,
+	unresolvedRepos map[string]bool,
+) {
 	if svc.readiness == nil {
+		out.RepoCommonDir = ""
 		out.Blockers = appendWaveBlocker(out.Blockers, "readiness_unavailable", "local project readiness check is unavailable")
 		return
 	}
 	report, err := svc.readiness.Check(ctx, proj.ID)
 	if err != nil {
+		out.RepoCommonDir = ""
 		out.Blockers = appendWaveBlocker(out.Blockers, "readiness_unavailable", "local project readiness check could not complete")
 		return
 	}
@@ -1003,12 +1160,19 @@ func (svc *WaveService) evaluateExistingProjectReadiness(ctx context.Context, ou
 		out.ObjectFormat = *report.Checks.Workspace.ObjectFormat
 	}
 	if report.Checks.Workspace.GitRepository {
-		if id, idErr := worktree.InspectRepoIdentity(ctx, proj.RootPath); idErr == nil {
+		if id, ok := inspectWaveRepoWithTimeout(ctx, proj.RootPath); ok {
 			out.RepoCommonDir = id.CommonDir
+			inspectedRepos[proj.RootPath] = id.CommonDir
 			if out.ObjectFormat == "" {
 				out.ObjectFormat = id.ObjectFormat
 			}
+		} else {
+			out.RepoCommonDir = ""
+			unresolvedRepos[proj.RootPath] = true
+			out.Blockers = appendWaveBlocker(out.Blockers, "repo_identity_unavailable", "local Git repository identity could not be verified")
 		}
+	} else {
+		out.RepoCommonDir = ""
 	}
 	if !report.Ready {
 		for _, iss := range collectReadinessBlockers(report) {
@@ -1027,6 +1191,7 @@ func (svc *WaveService) evaluateAttachWaveProject(
 	projectsByID map[string]domain.Project,
 	activeRootOwner map[string]string,
 	bindingsByID map[string]domain.ProjectACPBinding,
+	inspectedRepos map[string]string,
 ) domain.WaveProjectSpec {
 	out := initAttachWaveProjectSpec(in)
 	if out.Kind == domain.WaveProjectAttachExisting {
@@ -1043,7 +1208,7 @@ func (svc *WaveService) evaluateAttachWaveProject(
 		out.Status = domain.WavePreviewBlocked
 		return out
 	}
-	svc.evaluateAttachCandidateConfig(ctx, &out, snap, in)
+	svc.evaluateAttachCandidateConfig(ctx, &out, snap, in, inspectedRepos)
 	if len(out.Blockers) == 0 {
 		out.Status = domain.WavePreviewReady
 	} else {
@@ -1122,7 +1287,7 @@ func (svc *WaveService) evaluateAttachExistingGuards(
 	return true
 }
 
-func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *domain.WaveProjectSpec, snap *ACPRuntimeSnapshot, in WaveProjectInput) {
+func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *domain.WaveProjectSpec, snap *ACPRuntimeSnapshot, in WaveProjectInput, inspectedRepos map[string]string) {
 	attachReq := waveProjectToAttachRequest(in, out.RootPath, out.ReviewMode)
 	binding, profileBlockers := pinWaveAttachProfiles(snap.BaseConfig, attachReq, out.ReviewMode, out.RootPath)
 	out.Profiles = waveProfileSetFromBinding(binding)
@@ -1132,6 +1297,9 @@ func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *
 	out.ObservedHead = wsInspect.HeadRevision
 	out.RepoCommonDir = wsInspect.RepoCommonDir
 	out.ObjectFormat = wsInspect.ObjectFormat
+	if wsInspect.RepoCommonDir != "" {
+		inspectedRepos[out.RootPath] = wsInspect.RepoCommonDir
+	}
 	out.Blockers = append(out.Blockers, wsBlockers...)
 
 	if len(profileBlockers) != 0 || wsInspect.RepoCommonDir == "" {
@@ -1230,23 +1398,23 @@ func (svc *WaveService) inspectWaveAttachWorkspace(
 	if svc.attachment == nil {
 		return worktree.ProjectInspection{}, []domain.WaveBlocker{{Code: "workspace_inspection_unavailable", Message: "project attachment service unavailable"}}
 	}
-	wsInspect, err := svc.attachment.verifyAttachWorkspace(ctx, snap, canonicalRoot, req)
+	wsInspect, err := svc.attachment.verifyAttachWorkspaceWithInspect(ctx, snap, canonicalRoot, req)
 	if err == nil {
 		return wsInspect, nil
 	}
-	// Run read-only inspection to surface observed Git metadata even when expectations fail.
-	manager := worktree.Manager{
-		Store:          svc.store,
-		DataDir:        svc.attachment.dataDir(),
-		ForbiddenRoots: snap.ForbiddenRoots,
-	}
-	rawInspect := manager.InspectProject(ctx, canonicalRoot)
 	var blockers []domain.WaveBlocker
-	for _, iss := range rawInspect.Issues {
+	coveredByIssue := false
+	errMsg := err.Error()
+	for _, iss := range wsInspect.Issues {
 		blockers = appendWaveBlocker(blockers, iss.Code, iss.Message)
+		if iss.Message == errMsg {
+			coveredByIssue = true
+		}
 	}
-	blockers = appendWaveBlocker(blockers, classifyWorkspaceBlocker(err), err.Error())
-	return rawInspect, blockers
+	if !coveredByIssue {
+		blockers = appendWaveBlocker(blockers, classifyWorkspaceBlocker(err), errMsg)
+	}
+	return wsInspect, blockers
 }
 
 func classifyWorkspaceBlocker(err error) string {
@@ -1306,16 +1474,46 @@ func collectReadinessBlockers(report ProjectReadinessReport) []domain.WaveBlocke
 }
 
 func checkWaveRepoExpectations(blockers []domain.WaveBlocker, in WaveProjectInput, head, commonDir, objFormat string) []domain.WaveBlocker {
-	if in.ExpectedObjectFormat != "" && objFormat != in.ExpectedObjectFormat {
+	hasPriorBlocker := len(blockers) > 0
+	if in.ExpectedObjectFormat != "" && objFormat != in.ExpectedObjectFormat && (objFormat != "" || !hasPriorBlocker) {
 		blockers = appendWaveBlocker(blockers, "expected_object_format_mismatch", "repository Git object format does not match expected_object_format")
 	}
-	if in.ExpectedRepoCommonDir != "" && commonDir != in.ExpectedRepoCommonDir {
+	if in.ExpectedRepoCommonDir != "" && commonDir != in.ExpectedRepoCommonDir && (commonDir != "" || !hasPriorBlocker) {
 		blockers = appendWaveBlocker(blockers, "expected_repo_common_dir_mismatch", "repository Git common directory does not match expected_repo_common_dir")
 	}
-	if in.ExpectedHead != "" && head != in.ExpectedHead {
+	if in.ExpectedHead != "" && head != in.ExpectedHead && (head != "" || !hasPriorBlocker) {
 		blockers = appendWaveBlocker(blockers, "expected_head_mismatch", "repository HEAD does not match expected_head")
 	}
 	return blockers
+}
+
+func waveInlineRoleVersionsFromACPProject(proj acp.Project) *domain.WaveRoleVersions {
+	var out domain.WaveRoleVersions
+	hasAny := false
+	if proj.ProfileRefs.Coordinator == nil && len(proj.Coordinator.Command) > 0 {
+		out.Coordinator = proj.Coordinator.Version()
+		hasAny = true
+	}
+	if proj.ProfileRefs.Developer == nil && len(proj.Developer.Command) > 0 {
+		out.Developer = proj.Developer.Version()
+		hasAny = true
+	}
+	if proj.Review != nil && proj.ProfileRefs.Review == nil {
+		out.Review = proj.Review.Version()
+		hasAny = true
+	}
+	if proj.Research != nil && proj.ProfileRefs.Research == nil {
+		out.Research = proj.Research.Version()
+		hasAny = true
+	}
+	if proj.DeliveryChecks != nil && proj.ProfileRefs.DeliveryChecks == nil {
+		out.DeliveryChecks = proj.DeliveryChecks.Version()
+		hasAny = true
+	}
+	if !hasAny {
+		return nil
+	}
+	return &out
 }
 
 func waveProfileSetFromACPProject(proj acp.Project) domain.WaveProfileSet {
@@ -1369,10 +1567,10 @@ func effectiveWaveLimit(limit int) int {
 	return limit
 }
 
-func collectProposedWaveProjectLimits(projects []domain.WaveProjectSpec) map[string]int {
+func collectProposedWaveProjectLimits(projects []domain.WaveProjectSpec, projectHasReadyItem map[string]bool) map[string]int {
 	proposed := make(map[string]int, len(projects))
 	for _, p := range projects {
-		if p.ProjectID == "" || p.Kind != domain.WaveProjectAttachExisting || p.Status != domain.WavePreviewReady {
+		if p.ProjectID == "" || p.Kind != domain.WaveProjectAttachExisting || p.Status != domain.WavePreviewReady || !projectHasReadyItem[p.Key] {
 			continue
 		}
 		proposed[p.ProjectID] = effectiveWaveLimit(p.MaxConcurrentRequests)
@@ -1380,63 +1578,270 @@ func collectProposedWaveProjectLimits(projects []domain.WaveProjectSpec) map[str
 	return proposed
 }
 
-func recordStrictestRepoLimit(strictestByRepo map[string]int, repoDir string, limit int) {
-	if cur, ok := strictestByRepo[repoDir]; !ok || limit < cur {
-		strictestByRepo[repoDir] = limit
-	}
-}
-
-func applySharedRepoLimits(snap *ACPRuntimeSnapshot, projects []domain.WaveProjectSpec) {
-	proposedLimitsByID := collectProposedWaveProjectLimits(projects)
-	strictestByRepo := make(map[string]int)
+func configuredNeighborLimit(projectID string, snap *ACPRuntimeSnapshot, bindingsByID map[string]domain.ProjectACPBinding) (int, bool) {
+	limit := 0
+	configured := false
 	if snap != nil {
-		for pid, repoDir := range snap.ProjectRepoDirs {
-			if repoDir == "" {
-				continue
+		if rl, ok := snap.ProjectLimits[projectID]; ok {
+			limit = effectiveWaveLimit(rl)
+			configured = true
+		}
+		if staticProj, ok := snap.BaseConfig.Projects[projectID]; ok {
+			sl := staticProj.EffectiveMaxConcurrentRequests()
+			if !configured || sl < limit {
+				limit = sl
+				configured = true
 			}
-			limit, overridden := proposedLimitsByID[pid]
-			if !overridden {
-				rawLimit, hasLimit := snap.ProjectLimits[pid]
-				if !hasLimit {
-					continue
-				}
-				limit = effectiveWaveLimit(rawLimit)
-			}
-			recordStrictestRepoLimit(strictestByRepo, repoDir, limit)
 		}
 	}
-	for _, p := range projects {
-		if p.RepoCommonDir == "" {
+	if b, ok := bindingsByID[projectID]; ok && b.MaxConcurrentRequests > 0 {
+		bl := effectiveWaveLimit(b.MaxConcurrentRequests)
+		if !configured || bl < limit {
+			limit = bl
+			configured = true
+		}
+	}
+	return limit, configured
+}
+
+type waveSharedRepoState struct {
+	liveByPath     map[string]string
+	unresolved     map[string]bool
+	disjointByRepo map[string]map[string]bool
+}
+
+func collectWaveSharedRepoInspectPaths(
+	snap *ACPRuntimeSnapshot,
+	projectsList []domain.Project,
+	archivedByID map[string]bool,
+	bindingsByID map[string]domain.ProjectACPBinding,
+	repoWork []store.WaveRepoWorkEntry,
+	liveByPath map[string]string,
+	unresolved map[string]bool,
+) []string {
+	var toInspect []string
+	for _, p := range projectsList {
+		if p.Archived || p.RootPath == "" || liveByPath[p.RootPath] != "" || unresolved[p.RootPath] {
 			continue
 		}
-		if p.Status != domain.WavePreviewReady {
-			if p.Kind != domain.WaveProjectExisting || snap == nil {
-				continue
-			}
-			if _, hasLimit := snap.ProjectLimits[p.ProjectID]; !hasLimit {
-				continue
-			}
+		if _, configured := configuredNeighborLimit(p.ID, snap, bindingsByID); configured {
+			toInspect = append(toInspect, p.RootPath)
 		}
-		recordStrictestRepoLimit(strictestByRepo, p.RepoCommonDir, effectiveWaveLimit(p.MaxConcurrentRequests))
 	}
-	for i := range projects {
-		if projects[i].RepoCommonDir != "" {
-			if limit, ok := strictestByRepo[projects[i].RepoCommonDir]; ok {
-				projects[i].SharedRepoGroupLimit = limit
-				continue
-			}
+	for _, w := range repoWork {
+		if archivedByID[w.ProjectID] || w.PinnedRepoDir != "" || w.Workspace == "" || liveByPath[w.Workspace] != "" || unresolved[w.Workspace] {
+			continue
 		}
-		projects[i].SharedRepoGroupLimit = effectiveWaveLimit(projects[i].MaxConcurrentRequests)
+		toInspect = append(toInspect, w.Workspace)
 	}
+	return toInspect
 }
 
-func evaluateWaveItem(
+func inspectWaveSharedRepoRoots(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	projectsList []domain.Project,
+	archivedByID map[string]bool,
+	bindingsByID map[string]domain.ProjectACPBinding,
+	repoWork []store.WaveRepoWorkEntry,
+	inspectedRepos map[string]string,
+	unresolvedRepos map[string]bool,
+	waveProjects []domain.WaveProjectSpec,
+) (waveSharedRepoState, error) {
+	liveByPath := make(map[string]string, len(inspectedRepos))
+	for p, dir := range inspectedRepos {
+		if p != "" && dir != "" {
+			liveByPath[p] = dir
+		}
+	}
+	unresolved := make(map[string]bool, len(unresolvedRepos))
+	for p := range unresolvedRepos {
+		if p != "" && liveByPath[p] == "" {
+			unresolved[p] = true
+		}
+	}
+	toInspect := collectWaveSharedRepoInspectPaths(snap, projectsList, archivedByID, bindingsByID, repoWork, liveByPath, unresolved)
+	if len(toInspect) > 0 {
+		outcomes, err := inspectRepoIdentitiesConcurrent(ctx, toInspect)
+		if err != nil {
+			return waveSharedRepoState{}, err
+		}
+		for root, res := range outcomes {
+			if res.err == nil && res.repo.CommonDir != "" {
+				liveByPath[root] = res.repo.CommonDir
+			} else {
+				unresolved[root] = true
+			}
+		}
+	}
+	var disjoint map[string]map[string]bool
+	if len(unresolved) > 0 {
+		candidateRoots := make([]string, 0, len(waveProjects))
+		for _, p := range waveProjects {
+			if p.RootPath != "" && liveByPath[p.RootPath] != "" {
+				candidateRoots = append(candidateRoots, p.RootPath)
+			}
+		}
+		var err error
+		disjoint, err = (liveClaimRepoState{
+			verifiedWorkspaces: liveByPath,
+			checkedUnresolved:  unresolved,
+		}).proveDisjointRoots(ctx, candidateRoots)
+		if err != nil {
+			return waveSharedRepoState{}, err
+		}
+	}
+	return waveSharedRepoState{
+		liveByPath:     liveByPath,
+		unresolved:     unresolved,
+		disjointByRepo: disjoint,
+	}, nil
+}
+
+// wavePeerMatchesCandidate mirrors store.repoGroupIndex.workMatchesCandidateRepo:
+// durable pins and verified live repositories compare by common dir; failed
+// inspections conservatively match unless the specific candidate repository
+// proved the unresolved path disjoint.
+func (st waveSharedRepoState) peerMatchesCandidate(peerRepoDir, peerWorkspace, candRepoDir, candWorkspace string) bool {
+	if candRepoDir != "" && peerRepoDir != "" {
+		return peerRepoDir == candRepoDir
+	}
+	if peerWorkspace != "" && peerWorkspace == candWorkspace {
+		return true
+	}
+	return peerRepoDir == "" && peerWorkspace != "" && st.unresolved[peerWorkspace] && !st.disjointByRepo[candRepoDir][peerWorkspace]
+}
+
+func clampWaveLimitFromDBProjects(
+	best int,
+	p domain.WaveProjectSpec,
+	snap *ACPRuntimeSnapshot,
+	projectsList []domain.Project,
+	bindingsByID map[string]domain.ProjectACPBinding,
+	proposedLimitsByID map[string]int,
+	repoState waveSharedRepoState,
+) int {
+	for _, dbProj := range projectsList {
+		if dbProj.Archived || (p.ProjectID != "" && dbProj.ID == p.ProjectID) {
+			continue
+		}
+		limit, overridden := proposedLimitsByID[dbProj.ID]
+		if !overridden {
+			cfgLimit, configured := configuredNeighborLimit(dbProj.ID, snap, bindingsByID)
+			if !configured {
+				continue
+			}
+			limit = cfgLimit
+		}
+		if limit >= best {
+			continue
+		}
+		if repoState.peerMatchesCandidate(repoState.liveByPath[dbProj.RootPath], dbProj.RootPath, p.RepoCommonDir, p.RootPath) {
+			best = limit
+		}
+	}
+	return best
+}
+
+func clampWaveLimitFromRepoWork(
+	best int,
+	p domain.WaveProjectSpec,
+	snap *ACPRuntimeSnapshot,
+	archivedByID map[string]bool,
+	bindingsByID map[string]domain.ProjectACPBinding,
+	repoWork []store.WaveRepoWorkEntry,
+	repoState waveSharedRepoState,
+) int {
+	for _, w := range repoWork {
+		if archivedByID[w.ProjectID] || (p.ProjectID != "" && w.ProjectID == p.ProjectID) {
+			continue
+		}
+		limit, configured := configuredNeighborLimit(w.ProjectID, snap, bindingsByID)
+		if !configured {
+			limit = 1
+		}
+		if limit >= best {
+			continue
+		}
+		workRepoDir := w.PinnedRepoDir
+		if workRepoDir == "" && w.Workspace != "" {
+			workRepoDir = repoState.liveByPath[w.Workspace]
+		}
+		if repoState.peerMatchesCandidate(workRepoDir, w.Workspace, p.RepoCommonDir, p.RootPath) {
+			best = limit
+		}
+	}
+	return best
+}
+
+func clampWaveLimitFromWaveCandidates(
+	best int,
+	projIdx int,
+	snap *ACPRuntimeSnapshot,
+	bindingsByID map[string]domain.ProjectACPBinding,
+	projects []domain.WaveProjectSpec,
+	projectHasReadyItem map[string]bool,
+	repoState waveSharedRepoState,
+) int {
+	p := projects[projIdx]
+	for j, other := range projects {
+		if j == projIdx || (p.ProjectID != "" && other.ProjectID == p.ProjectID) {
+			continue
+		}
+		if other.Kind == domain.WaveProjectExisting {
+			if _, configured := configuredNeighborLimit(other.ProjectID, snap, bindingsByID); !configured {
+				continue
+			}
+		} else if other.Status != domain.WavePreviewReady || !projectHasReadyItem[other.Key] {
+			continue
+		}
+		limit := effectiveWaveLimit(other.MaxConcurrentRequests)
+		if limit >= best {
+			continue
+		}
+		if repoState.peerMatchesCandidate(other.RepoCommonDir, other.RootPath, p.RepoCommonDir, p.RootPath) {
+			best = limit
+		}
+	}
+	return best
+}
+
+func applySharedRepoLimits(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	projectsList []domain.Project,
+	bindingsByID map[string]domain.ProjectACPBinding,
+	repoWork []store.WaveRepoWorkEntry,
+	inspectedRepos map[string]string,
+	unresolvedRepos map[string]bool,
+	projects []domain.WaveProjectSpec,
+	projectHasReadyItem map[string]bool,
+) error {
+	archivedByID := make(map[string]bool, len(projectsList))
+	for _, p := range projectsList {
+		archivedByID[p.ID] = p.Archived
+	}
+	repoState, err := inspectWaveSharedRepoRoots(ctx, snap, projectsList, archivedByID, bindingsByID, repoWork, inspectedRepos, unresolvedRepos, projects)
+	if err != nil {
+		return err
+	}
+	proposedLimitsByID := collectProposedWaveProjectLimits(projects, projectHasReadyItem)
+	for i := range projects {
+		best := effectiveWaveLimit(projects[i].MaxConcurrentRequests)
+		best = clampWaveLimitFromDBProjects(best, projects[i], snap, projectsList, bindingsByID, proposedLimitsByID, repoState)
+		best = clampWaveLimitFromRepoWork(best, projects[i], snap, archivedByID, bindingsByID, repoWork, repoState)
+		best = clampWaveLimitFromWaveCandidates(best, i, snap, bindingsByID, projects, projectHasReadyItem, repoState)
+		projects[i].SharedRepoGroupLimit = best
+	}
+	return nil
+}
+
+func evaluateWaveItemAdmissibility(
 	waveEpicKey string,
 	in WaveItemInput,
 	proj domain.WaveProjectSpec,
 	evaluatedItems []domain.WaveWorkItem,
 	itemIndexByKey map[string]int,
-	priorApproved map[string]domain.WaveAuthorizedItem,
 ) domain.WaveWorkItem {
 	epicKey := in.EpicKey
 	if epicKey == "" {
@@ -1460,7 +1865,7 @@ func evaluateWaveItem(
 	if len(blockers) > 0 {
 		status = domain.WavePreviewBlocked
 	}
-	item := domain.WaveWorkItem{
+	return domain.WaveWorkItem{
 		Key:                  in.Key,
 		ProjectKey:           in.ProjectKey,
 		Goal:                 in.Goal,
@@ -1469,25 +1874,34 @@ func evaluateWaveItem(
 		ReviewRequired:       reviewRequired,
 		DependsOn:            deps,
 		MergeConditions:      mergeConds,
-		Permissions: domain.WavePermissionSummary{
-			DeliveryScope:       domain.RuntimeDeliveryScopeLocal,
-			Delivery:            proj.DeliveryPermissions,
-			AllowsProjectAttach: proj.Kind != domain.WaveProjectExisting,
-			AllowsMerge:         proj.DeliveryPermissions.MergeTargetBranch,
-			AllowsPush:          proj.DeliveryPermissions.PublishBranch,
-		},
-		Limits: domain.WaveLimitSummary{
-			ProjectMaxConcurrent:    proj.MaxConcurrentRequests,
-			SharedRepoMaxConcurrent: proj.SharedRepoGroupLimit,
-			RepoCommonDir:           proj.RepoCommonDir,
-		},
-		Status:   status,
-		Blockers: blockers,
+		Status:               status,
+		Blockers:             blockers,
+	}
+}
+
+func finalizeWaveItem(
+	item domain.WaveWorkItem,
+	proj domain.WaveProjectSpec,
+	evaluatedItems []domain.WaveWorkItem,
+	itemIndexByKey map[string]int,
+	priorApproved map[string]domain.WaveAuthorizedItem,
+) domain.WaveWorkItem {
+	item.Permissions = domain.WavePermissionSummary{
+		DeliveryScope:       domain.RuntimeDeliveryScopeLocal,
+		Delivery:            proj.DeliveryPermissions,
+		AllowsProjectAttach: proj.Kind != domain.WaveProjectExisting,
+		AllowsMerge:         proj.DeliveryPermissions.MergeTargetBranch,
+		AllowsPush:          proj.DeliveryPermissions.PublishBranch,
+	}
+	item.Limits = domain.WaveLimitSummary{
+		ProjectMaxConcurrent:    proj.MaxConcurrentRequests,
+		SharedRepoMaxConcurrent: proj.SharedRepoGroupLimit,
+		RepoCommonDir:           proj.RepoCommonDir,
 	}
 	item.ConditionDigest = domain.ComputeWaveItemConditionDigest(
 		item,
 		proj.ConditionDigest,
-		collectWavePrerequisiteDigests(deps, mergeConds, evaluatedItems, itemIndexByKey),
+		collectWavePrerequisiteDigests(item.DependsOn, item.MergeConditions, evaluatedItems, itemIndexByKey),
 	)
 	item.ReapprovalState = computeWaveItemReapprovalState(item, priorApproved)
 	return item

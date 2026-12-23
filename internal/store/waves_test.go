@@ -854,6 +854,12 @@ func TestWaveStructuralValidationRevisionsAndCycles(t *testing.T) {
 				}}
 			},
 		},
+		{
+			name: "invalid_inline_role_version",
+			mutate: func(v *domain.WaveVersion) {
+				v.Projects[0].InlineRoleVersions = &domain.WaveRoleVersions{Coordinator: "not-hex"}
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -867,4 +873,124 @@ func TestWaveStructuralValidationRevisionsAndCycles(t *testing.T) {
 		})
 	}
 	assertWaveCountsEqual(t, s, 0, 0, 0, 0, 0)
+}
+
+func TestWavesDecideWithGuardRejectsConcurrentMutationsAndPreservesReplay(t *testing.T) {
+	s := openTest(t)
+	proj, _ := seed(t, s)
+	binding := domain.ProjectACPBinding{
+		ProjectID:             proj.ID,
+		Version:               1,
+		CanonicalRoot:         proj.RootPath,
+		RepoCommonDir:         filepath.Join(proj.RootPath, ".git"),
+		ObjectFormat:          "sha1",
+		Coordinator:           domain.ProfileRef{Name: "coord", Version: strings.Repeat("1", 64)},
+		Developer:             domain.ProfileRef{Name: "dev", Version: strings.Repeat("2", 64)},
+		MaxConcurrentRequests: 2,
+	}
+	if _, err := s.CreateProjectACPBinding(t.Context(), Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/attach", Hash: proj.ID,
+	}, binding); err != nil {
+		t.Fatal(err)
+	}
+	allowPublish := true
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: &allowPublish,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, repoDigest, err := s.LoadWaveEvaluationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v1 := sampleWaveVersion("Guarded Wave", false, "Guard goal")
+	v1.Projects[0].ProjectID = proj.ID
+	v1.Projects[0].Name = proj.Name
+	v1.Projects[0].Description = proj.Description
+	v1.Projects[0].RootPath = proj.RootPath
+	v1.Projects[0].ReviewMode = proj.EffectiveReviewMode()
+	v1.Projects[0].DeliveryPermissions = domain.DeliveryPermissions{PublishBranch: true}
+	v1.Projects[0].InlineRoleVersions = &domain.WaveRoleVersions{Coordinator: strings.Repeat("a", 64), Developer: strings.Repeat("b", 64)}
+	v1.Projects[0].ConditionDigest = domain.ComputeWaveProjectConditionDigest(v1.Projects[0])
+	v1.Items[0].ConditionDigest = domain.ComputeWaveItemConditionDigest(v1.Items[0], v1.Projects[0].ConditionDigest)
+	v1.Digest = domain.ComputeWaveVersionDigest(v1)
+
+	res, err := s.CreateWave(t.Context(), domain.RequestOwner, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves", Hash: "guard-create",
+	}, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created domain.WaveCreateReceipt
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatal(err)
+	}
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+
+	baseGuard := func(fresh bool) *WaveDecisionCommitGuard {
+		return &WaveDecisionCommitGuard{
+			CheckRuntimeFresh: func() bool { return fresh },
+			Projects: []WaveProjectCommitSnapshot{{
+				ProjectKey:          "HUB",
+				Kind:                domain.WaveProjectExisting,
+				ProjectID:           proj.ID,
+				Name:                proj.Name,
+				Description:         proj.Description,
+				RootPath:            proj.RootPath,
+				ReviewMode:          proj.EffectiveReviewMode(),
+				DeliveryPermissions: domain.DeliveryPermissions{PublishBranch: true},
+				HasDurableBinding:   true,
+				DurableBinding:      binding,
+			}},
+			RepoStateDigest: repoDigest,
+		}
+	}
+
+	// 1. Stale runtime generation fails with conflict and writes nothing.
+	_, err = s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: decPath, Hash: "stale-rt",
+	}, DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved}, baseGuard(false))
+	assertWaveConflictVersion(t, err, 1)
+
+	// 2. Revoking project delivery permission before commit fails with conflict and writes nothing.
+	revokePublish := false
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 1, PublishBranch: &revokePublish,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: decPath, Hash: "revoked-perm",
+	}, DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved}, baseGuard(true))
+	assertWaveConflictVersion(t, err, 1)
+
+	view, err := s.GetWaveView(t.Context(), created.Wave.ID)
+	if err != nil || len(view.Decisions) != 0 || len(view.Events) != 1 {
+		t.Fatalf("rejected guarded decisions leaked state: view=%+v err=%v", view, err)
+	}
+
+	// 3. Matching guard commits cleanly, preserves InlineRoleVersions, and replays even when guard later turns false.
+	goodGuard := baseGuard(true)
+	goodGuard.Projects[0].DeliveryPermissions = domain.DeliveryPermissions{}
+	winKey := uuid.NewV4().String()
+	winMut := Mutation{Key: winKey, Method: "POST", Path: decPath, Hash: "win-guard"}
+	winIn := DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved}
+	decRes, err := s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, winMut, winIn, goodGuard)
+	if err != nil {
+		t.Fatalf("DecideWaveWithGuard matching guard failed: %v", err)
+	}
+	var dec domain.WaveDecision
+	if err := json.Unmarshal(decRes.Body, &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec.AuthorizedAttachments[0].InlineRoleVersions == nil ||
+		dec.AuthorizedAttachments[0].InlineRoleVersions.Coordinator != strings.Repeat("a", 64) {
+		t.Fatalf("expected InlineRoleVersions propagated to WaveAuthorizedAttachment, got %+v", dec.AuthorizedAttachments[0])
+	}
+
+	replayRes, err := s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, winMut, winIn, baseGuard(false))
+	if err != nil || string(replayRes.Body) != string(decRes.Body) {
+		t.Fatalf("exact UUID replay after drift failed: err=%v", err)
+	}
 }

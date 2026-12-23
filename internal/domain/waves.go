@@ -196,6 +196,32 @@ type WaveProfileSet struct {
 	DeliveryChecks *ProfileRef `json:"delivery_checks,omitempty"`
 }
 
+// WaveRoleVersions pins canonical 64-hex SHA-256 content versions for
+// statically configured inline roles that have no named catalog ProfileRef.
+// Commands, executable paths, private HOMEs, models, and secrets are never
+// stored or returned.
+type WaveRoleVersions struct {
+	Coordinator    string `json:"coordinator,omitempty"`
+	Developer      string `json:"developer,omitempty"`
+	Review         string `json:"review,omitempty"`
+	Research       string `json:"research,omitempty"`
+	DeliveryChecks string `json:"delivery_checks,omitempty"`
+}
+
+// ValidWaveRoleVersions reports whether every non-empty role version in v is a
+// valid 64-character lowercase hex SHA-256 digest.
+func ValidWaveRoleVersions(v *WaveRoleVersions) bool {
+	if v == nil {
+		return true
+	}
+	for _, digest := range []string{v.Coordinator, v.Developer, v.Review, v.Research, v.DeliveryChecks} {
+		if digest != "" && !ValidProfileVersion(digest) {
+			return false
+		}
+	}
+	return true
+}
+
 // WaveProjectSpec is the authoritative, server-evaluated state of one project
 // referenced by a wave version.
 type WaveProjectSpec struct {
@@ -214,6 +240,7 @@ type WaveProjectSpec struct {
 	MaxConcurrentRequests int                 `json:"max_concurrent_requests"`
 	SharedRepoGroupLimit  int                 `json:"shared_repo_group_limit"`
 	Profiles              WaveProfileSet      `json:"profiles"`
+	InlineRoleVersions    *WaveRoleVersions   `json:"inline_role_versions,omitempty"`
 	ConfigFingerprint     string              `json:"config_fingerprint,omitempty"`
 	DeliveryScope         string              `json:"delivery_scope"`
 	DeliveryPermissions   DeliveryPermissions `json:"delivery_permissions"`
@@ -268,8 +295,10 @@ type WaveWorkItem struct {
 	ConditionDigest      string                  `json:"condition_digest"`
 }
 
-// WaveVersionDiff summarizes changes relative to the preceding version or the
-// latest approved version.
+// WaveVersionDiff summarizes structural and condition changes relative to the
+// immediately preceding wave version (FromVersion). Selective item re-approval
+// (WaveWorkItem.ReapprovalState and item reapproval counters) is always
+// computed separately against the latest owner-approved decision.
 type WaveVersionDiff struct {
 	FromVersion     int64    `json:"from_version"`
 	AddedProjects   []string `json:"added_projects"`
@@ -322,6 +351,7 @@ type WaveAuthorizedAttachment struct {
 	ReviewMode            ReviewMode           `json:"review_mode"`
 	MaxConcurrentRequests int                  `json:"max_concurrent_requests"`
 	Profiles              WaveProfileSet       `json:"profiles"`
+	InlineRoleVersions    *WaveRoleVersions    `json:"inline_role_versions,omitempty"`
 	ConfigFingerprint     string               `json:"config_fingerprint,omitempty"`
 	ConditionDigest       string               `json:"condition_digest"`
 }
@@ -412,6 +442,7 @@ func ComputeWaveProjectConditionDigest(p WaveProjectSpec) string {
 		MaxConcurrentRequests int                 `json:"max_concurrent_requests"`
 		SharedRepoGroupLimit  int                 `json:"shared_repo_group_limit"`
 		Profiles              WaveProfileSet      `json:"profiles"`
+		InlineRoleVersions    *WaveRoleVersions   `json:"inline_role_versions,omitempty"`
 		ConfigFingerprint     string              `json:"config_fingerprint,omitempty"`
 		DeliveryScope         string              `json:"delivery_scope"`
 		DeliveryPermissions   DeliveryPermissions `json:"delivery_permissions"`
@@ -433,6 +464,7 @@ func ComputeWaveProjectConditionDigest(p WaveProjectSpec) string {
 		MaxConcurrentRequests: p.MaxConcurrentRequests,
 		SharedRepoGroupLimit:  p.SharedRepoGroupLimit,
 		Profiles:              p.Profiles,
+		InlineRoleVersions:    p.InlineRoleVersions,
 		ConfigFingerprint:     p.ConfigFingerprint,
 		DeliveryScope:         p.DeliveryScope,
 		DeliveryPermissions:   p.DeliveryPermissions,
@@ -588,6 +620,9 @@ func validateWaveVersionProjects(projects []WaveProjectSpec) (map[string]bool, e
 		}
 		if p.ObservedHead != "" && !ValidGitRevision(p.ObservedHead) {
 			return nil, Invalid("invalid observed_head revision in wave project")
+		}
+		if !ValidWaveRoleVersions(p.InlineRoleVersions) {
+			return nil, Invalid("invalid inline_role_versions in wave project")
 		}
 		if !ValidWaveDigest(p.ConditionDigest) {
 			return nil, Invalid("invalid project condition_digest")

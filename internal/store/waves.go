@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +46,42 @@ type WaveRevisionBase struct {
 	PreviousVersion       domain.WaveVersion
 	LatestApprovedVersion *domain.WaveVersion
 	LatestApproved        *domain.WaveDecision
+}
+
+// WaveRepoWorkEntry records one active or open autonomous work item's project,
+// workspace path, and optional durably pinned Git common directory so wave
+// shared-repository limit previews align with the scheduler without starting
+// or mutating any work.
+type WaveRepoWorkEntry struct {
+	ProjectID     string
+	Workspace     string
+	PinnedRepoDir string
+	Active        bool
+}
+
+// WaveProjectCommitSnapshot captures the database state of one ready project
+// observed during pre-approval verification so DecideWaveWithGuard can detect
+// concurrent DB mutations atomically inside the immediate SQLite transaction.
+type WaveProjectCommitSnapshot struct {
+	ProjectKey          string
+	Kind                domain.WaveProjectKind
+	ProjectID           string
+	Name                string
+	Description         string
+	RootPath            string
+	ReviewMode          domain.ReviewMode
+	DeliveryPermissions domain.DeliveryPermissions
+	HasDurableBinding   bool
+	DurableBinding      domain.ProjectACPBinding
+}
+
+// WaveDecisionCommitGuard atomically re-verifies runtime snapshot freshness and
+// SQLite project/binding/policy/queue/repo state inside DecideWaveWithGuard's
+// immediate transaction after idempotency receipt lookup and before commit.
+type WaveDecisionCommitGuard struct {
+	CheckRuntimeFresh func() bool
+	Projects          []WaveProjectCommitSnapshot
+	RepoStateDigest   string
 }
 
 func loadWaveRowTx(ctx context.Context, tx *sql.Tx, waveID string) (domain.Wave, error) {
@@ -365,6 +403,14 @@ func buildWaveDecisionAuthorizations(version domain.WaveVersion, priorApproved *
 	return attachments, items
 }
 
+func cloneWaveRoleVersions(v *domain.WaveRoleVersions) *domain.WaveRoleVersions {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
 func buildWaveAuthorizedAttachment(
 	p domain.WaveProjectSpec,
 	hasReadyItem bool,
@@ -384,6 +430,7 @@ func buildWaveAuthorizedAttachment(
 		ReviewMode:            p.ReviewMode,
 		MaxConcurrentRequests: p.MaxConcurrentRequests,
 		Profiles:              p.Profiles,
+		InlineRoleVersions:    cloneWaveRoleVersions(p.InlineRoleVersions),
 		ConfigFingerprint:     p.ConfigFingerprint,
 		ConditionDigest:       p.ConditionDigest,
 	}
@@ -512,6 +559,22 @@ func persistWaveDecisionTx(ctx context.Context, tx *sql.Tx, wave domain.Wave, de
 // wave version, its canonical digest, authorized project attachments, and
 // authorized work items, along with an audit event and idempotency receipt.
 func (s *Store) DecideWave(ctx context.Context, actor, waveID string, m Mutation, in DecideWaveInput) (Result, error) {
+	return s.DecideWaveWithGuard(ctx, actor, waveID, m, in, nil)
+}
+
+// DecideWaveWithGuard executes DecideWave and, when recording a fresh approval
+// with a non-nil guard, atomically verifies inside the immediate SQLite
+// transaction (strictly after idempotency receipt lookup) that runtime
+// freshness, project metadata/archive state, delivery permissions, durable
+// bindings, candidate open-work state, and shared-repository DB state still
+// match the evaluated conditions before committing.
+func (s *Store) DecideWaveWithGuard(
+	ctx context.Context,
+	actor, waveID string,
+	m Mutation,
+	in DecideWaveInput,
+	guard *WaveDecisionCommitGuard,
+) (Result, error) {
 	if err := validateDecideWaveInput(actor, in); err != nil {
 		return Result{}, err
 	}
@@ -537,6 +600,9 @@ func (s *Store) DecideWave(ctx context.Context, actor, waveID string, m Mutation
 	if in.Decision == domain.WaveDecisionApproved {
 		if version.ReadyItems == 0 {
 			return Result{}, domain.Conflict("wave version has no ready work items to approve")
+		}
+		if err := verifyWaveDecisionCommitGuardTx(ctx, tx, wave.CurrentVersion, guard); err != nil {
+			return Result{}, err
 		}
 		priorApproved, _, err := loadLatestApprovedWaveDecisionTx(ctx, tx, waveID)
 		if err != nil {
@@ -567,7 +633,356 @@ func (s *Store) DecideWave(ctx context.Context, actor, waveID string, m Mutation
 		m.Key, m.Method, m.Path, m.Hash, res.Status, res.Body); err != nil {
 		return Result{}, err
 	}
+	if in.Decision == domain.WaveDecisionApproved && guard != nil && guard.CheckRuntimeFresh != nil && !guard.CheckRuntimeFresh() {
+		return Result{}, waveConditionConflictError(wave.CurrentVersion)
+	}
 	return res, tx.Commit()
+}
+
+func waveConditionConflictError(currentVersion int64) error {
+	return &domain.Error{
+		Code:              "conflict",
+		Message:           "wave conditions changed before commit; revise wave before approving",
+		CurrentVersion:    currentVersion,
+		HasCurrentVersion: true,
+	}
+}
+
+func sameOptionalProfileRefStore(a, b *domain.ProfileRef) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func sameStoreProjectACPBinding(a, b domain.ProjectACPBinding) bool {
+	return a.ProjectID == b.ProjectID &&
+		a.Version == b.Version &&
+		a.CanonicalRoot == b.CanonicalRoot &&
+		a.RepoCommonDir == b.RepoCommonDir &&
+		a.ObjectFormat == b.ObjectFormat &&
+		a.Coordinator == b.Coordinator &&
+		a.Developer == b.Developer &&
+		sameOptionalProfileRefStore(a.Review, b.Review) &&
+		sameOptionalProfileRefStore(a.Research, b.Research) &&
+		sameOptionalProfileRefStore(a.DeliveryChecks, b.DeliveryChecks) &&
+		a.MaxConcurrentRequests == b.MaxConcurrentRequests
+}
+
+func loadProjectACPBindingTx(ctx context.Context, tx *sql.Tx, projectID string) (domain.ProjectACPBinding, bool, error) {
+	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil || !hasBindings {
+		return domain.ProjectACPBinding{}, false, err
+	}
+	b, err := scanProjectACPBinding(tx.QueryRowContext(ctx, selectProjectACPBindingColumns+" WHERE project_id=?", projectID).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ProjectACPBinding{}, false, nil
+	}
+	if err != nil {
+		return domain.ProjectACPBinding{}, false, err
+	}
+	return b, true, nil
+}
+
+func verifyWaveProjectCommitSnapshotTx(ctx context.Context, tx *sql.Tx, currentVersion int64, exp WaveProjectCommitSnapshot) error {
+	if exp.Kind == domain.WaveProjectAttachNew {
+		var activeCount int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM projects WHERE root_path=? AND archived=0", exp.RootPath).Scan(&activeCount); err != nil {
+			return err
+		}
+		if activeCount > 0 {
+			return waveConditionConflictError(currentVersion)
+		}
+		return nil
+	}
+	if err := verifyWaveExistingProjectRowTx(ctx, tx, currentVersion, exp); err != nil {
+		return err
+	}
+	if err := verifyWaveExistingProjectBindingAndPolicyTx(ctx, tx, currentVersion, exp); err != nil {
+		return err
+	}
+	if exp.Kind == domain.WaveProjectAttachExisting {
+		if err := ensureNoOpenAutonomousWorkTx(ctx, tx, exp.ProjectID); err != nil {
+			var domErr *domain.Error
+			if errors.As(err, &domErr) && domErr.Code == "conflict" {
+				return waveConditionConflictError(currentVersion)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyWaveExistingProjectRowTx(ctx context.Context, tx *sql.Tx, currentVersion int64, exp WaveProjectCommitSnapshot) error {
+	proj, found, err := loadProjectTx(ctx, tx, exp.ProjectID)
+	if err != nil {
+		return err
+	}
+	if !found || proj.Archived || proj.Name != exp.Name || proj.Description != exp.Description ||
+		proj.RootPath != exp.RootPath || proj.EffectiveReviewMode() != exp.ReviewMode {
+		return waveConditionConflictError(currentVersion)
+	}
+	return nil
+}
+
+func verifyWaveExistingProjectBindingAndPolicyTx(ctx context.Context, tx *sql.Tx, currentVersion int64, exp WaveProjectCommitSnapshot) error {
+	policy, err := loadProjectDeliveryPolicyTx(ctx, tx, exp.ProjectID)
+	if err != nil {
+		return err
+	}
+	if policy.Permissions != exp.DeliveryPermissions {
+		return waveConditionConflictError(currentVersion)
+	}
+	binding, hasBinding, err := loadProjectACPBindingTx(ctx, tx, exp.ProjectID)
+	if err != nil {
+		return err
+	}
+	if hasBinding != exp.HasDurableBinding || (hasBinding && !sameStoreProjectACPBinding(binding, exp.DurableBinding)) {
+		return waveConditionConflictError(currentVersion)
+	}
+	return nil
+}
+
+func verifyWaveDecisionCommitGuardTx(ctx context.Context, tx *sql.Tx, currentVersion int64, guard *WaveDecisionCommitGuard) error {
+	if guard == nil {
+		return nil
+	}
+	if guard.CheckRuntimeFresh != nil && !guard.CheckRuntimeFresh() {
+		return waveConditionConflictError(currentVersion)
+	}
+	for _, exp := range guard.Projects {
+		if err := verifyWaveProjectCommitSnapshotTx(ctx, tx, currentVersion, exp); err != nil {
+			return err
+		}
+	}
+	if guard.RepoStateDigest != "" {
+		liveDigest, err := computeWaveRepoDBStateDigestTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if liveDigest != guard.RepoStateDigest {
+			return waveConditionConflictError(currentVersion)
+		}
+	}
+	return nil
+}
+
+func listWaveRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
+	hasQueue, err := hasTable(ctx, tx, "acp_request_queue")
+	if err != nil {
+		return nil, err
+	}
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil {
+		return nil, err
+	}
+	var out []WaveRepoWorkEntry
+	if hasQueue {
+		qEntries, err := listWaveQueueRepoWorkTx(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, qEntries...)
+	}
+	if hasBG {
+		bgEntries, err := listWaveBackgroundRepoWorkTx(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, bgEntries...)
+	}
+	return out, nil
+}
+
+func listWaveQueueRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT project_id, workspace, pinned_repo_dir, MAX(is_active) FROM (
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir, 1 AS is_active
+ FROM acp_assignments busy
+ JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
+ WHERE busy.phase IN ('setup','running')
+ UNION ALL
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir, 1 AS is_active
+ FROM request_reviews rbusy
+ JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
+ WHERE rbusy.state='running'
+ UNION ALL
+ SELECT oq.project_id AS project_id, oq.workspace AS workspace, COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir, 0 AS is_active
+ FROM acp_request_queue oq
+ JOIN work_requests orq ON orq.id=oq.request_id
+ JOIN projects op ON op.id=oq.project_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
+ WHERE op.archived=0 AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
+)
+GROUP BY project_id, workspace, pinned_repo_dir
+ORDER BY project_id, workspace, pinned_repo_dir`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []WaveRepoWorkEntry
+	for rows.Next() {
+		var e WaveRepoWorkEntry
+		var active int
+		if err := rows.Scan(&e.ProjectID, &e.Workspace, &e.PinnedRepoDir, &active); err != nil {
+			return nil, err
+		}
+		e.Active = active != 0
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func listWaveBackgroundRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT project_id, workspace, pinned_repo_dir, MAX(is_active) FROM (
+ SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, COALESCE(era.repo_common_dir, '') AS pinned_repo_dir, 1 AS is_active
+ FROM background_operations obusy
+ LEFT JOIN epic_research_attempts era ON era.operation_id=obusy.id
+ WHERE obusy.state IN ('setup','running')
+ UNION ALL
+ SELECT obo.project_id AS project_id, obo.workspace AS workspace, COALESCE(era.repo_common_dir, '') AS pinned_repo_dir, 0 AS is_active
+ FROM background_operations obo
+ JOIN projects op ON op.id=obo.project_id
+ LEFT JOIN epic_research_attempts era ON era.operation_id=obo.id
+ WHERE op.archived=0 AND obo.state='queued'
+)
+GROUP BY project_id, workspace, pinned_repo_dir
+ORDER BY project_id, workspace, pinned_repo_dir`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []WaveRepoWorkEntry
+	for rows.Next() {
+		var e WaveRepoWorkEntry
+		var active int
+		if err := rows.Scan(&e.ProjectID, &e.Workspace, &e.PinnedRepoDir, &active); err != nil {
+			return nil, err
+		}
+		e.Active = active != 0
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ListWaveRepoWork returns all active and open autonomous work workspaces and
+// their durably pinned Git common directories in one read-only transaction.
+func (s *Store) ListWaveRepoWork(ctx context.Context) ([]WaveRepoWorkEntry, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	entries, err := listWaveRepoWorkTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return entries, tx.Commit()
+}
+
+// LoadWaveEvaluationContext loads registered projects, durable ACP bindings,
+// active/open autonomous repo work, and a canonical DB repo-state digest in a
+// single consistent read-only SQLite snapshot.
+func (s *Store) LoadWaveEvaluationContext(ctx context.Context) (
+	projects []domain.Project,
+	bindings []domain.ProjectACPBinding,
+	repoWork []WaveRepoWorkEntry,
+	repoStateDigest string,
+	err error,
+) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	projects = []domain.Project{}
+	if err := loadProjects(ctx, tx, hasReviewMode, &projects); err != nil {
+		return nil, nil, nil, "", err
+	}
+	for i := range projects {
+		projects[i].ReviewMode = projects[i].EffectiveReviewMode()
+	}
+	bindings, err = loadProjectACPBindingsTx(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	repoWork, err = listWaveRepoWorkTx(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	repoStateDigest, err = hashWaveRepoDBState(projects, bindings, repoWork)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	return projects, bindings, repoWork, repoStateDigest, tx.Commit()
+}
+
+func computeWaveRepoDBStateDigestTx(ctx context.Context, tx *sql.Tx) (string, error) {
+	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil {
+		return "", err
+	}
+	projects := []domain.Project{}
+	if err := loadProjects(ctx, tx, hasReviewMode, &projects); err != nil {
+		return "", err
+	}
+	bindings, err := loadProjectACPBindingsTx(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	repoWork, err := listWaveRepoWorkTx(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	return hashWaveRepoDBState(projects, bindings, repoWork)
+}
+
+func hashWaveRepoDBState(projects []domain.Project, bindings []domain.ProjectACPBinding, work []WaveRepoWorkEntry) (string, error) {
+	type projState struct {
+		ID       string `json:"id"`
+		RootPath string `json:"root_path"`
+		Archived bool   `json:"archived"`
+	}
+	type bindState struct {
+		ProjectID             string `json:"project_id"`
+		CanonicalRoot         string `json:"canonical_root"`
+		RepoCommonDir         string `json:"repo_common_dir"`
+		ObjectFormat          string `json:"object_format"`
+		MaxConcurrentRequests int    `json:"max_concurrent_requests"`
+	}
+	pStates := make([]projState, len(projects))
+	for i, p := range projects {
+		pStates[i] = projState{ID: p.ID, RootPath: p.RootPath, Archived: p.Archived}
+	}
+	bStates := make([]bindState, len(bindings))
+	for i, b := range bindings {
+		bStates[i] = bindState{
+			ProjectID:             b.ProjectID,
+			CanonicalRoot:         b.CanonicalRoot,
+			RepoCommonDir:         b.RepoCommonDir,
+			ObjectFormat:          b.ObjectFormat,
+			MaxConcurrentRequests: b.MaxConcurrentRequests,
+		}
+	}
+	raw, err := json.Marshal(struct {
+		Projects []projState         `json:"projects"`
+		Bindings []bindState         `json:"bindings"`
+		Work     []WaveRepoWorkEntry `json:"work"`
+	}{Projects: pStates, Bindings: bStates, Work: work})
+	if err != nil {
+		return "", err
+	}
+	const tag = "artel.wave.repo_db_state.v1\x00"
+	buf := make([]byte, 0, len(tag)+len(raw))
+	buf = append(buf, tag...)
+	buf = append(buf, raw...)
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func loadDecidableWaveVersionTx(ctx context.Context, tx *sql.Tx, waveID string, in DecideWaveInput) (domain.Wave, domain.WaveVersion, error) {

@@ -1,13 +1,16 @@
 package app_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -17,6 +20,7 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 type waveServiceFixture struct {
@@ -1431,4 +1435,800 @@ func assertWaveSHA256RevisionsValidated(t *testing.T, waveSvc *app.WaveService, 
 		Items: []app.WaveItemInput{{Key: "S256-1", ProjectKey: "S256", Goal: "Bad rev"}},
 	})
 	assertWaveServiceDomainErr(t, err, "invalid_request")
+}
+
+func updateWaveProjectRow(t *testing.T, st *store.Store, projectID string, mutate func(*domain.Project)) {
+	t.Helper()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.Apply(t.Context(), store.Mutation{
+		Key: uuid.NewV4().String(), Method: http.MethodPatch, Path: "/v1/projects/" + projectID, Hash: uuid.NewV4().String(),
+	}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projectID {
+				mutate(&snap.Projects[i])
+				snap.Projects[i].Version++
+				snap.Projects[i].UpdatedAt = now
+			}
+		}
+		return store.Result{Status: http.StatusOK, Body: []byte(`{}`)}, &store.Event{
+			Action: "project.edit", ProjectID: projectID, Timestamp: now, Changes: []store.Change{},
+		}, nil
+	}); err != nil {
+		t.Fatalf("update project %s: %v", projectID, err)
+	}
+}
+
+func TestWaveServiceDecideCommitGuardTOCTOUViaAdmissionCallback(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "toctou-repos")
+	hubRoot, _ := initCleanGitRepoDir(t, reposDir, "hub")
+	candRoot, candHead := initCleanGitRepoDir(t, reposDir, "cand")
+
+	hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 2)
+	allowPublish := true
+	if _, err := f.st.SetProjectDeliveryPolicy(t.Context(), hub.Project.ID, uuid.NewV4().String(), store.SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: &allowPublish,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revmuxMode := domain.ReviewModeRevmux
+	cand := registerUnboundWaveProject(t, f.st, "CAND", candRoot, revmuxMode)
+
+	spec := app.WaveSpecInput{
+		Title: "TOCTOU guarded wave",
+		Projects: []app.WaveProjectInput{
+			{Key: "HUB", ProjectID: hub.Project.ID},
+			{
+				Key:          "CAND",
+				ProjectID:    cand.ID,
+				RootPath:     candRoot,
+				ReviewMode:   &revmuxMode,
+				ExpectedHead: candHead,
+				Coordinator:  &app.AttachProfileSelection{Name: "coord"},
+				Developer:    &app.AttachProfileSelection{Name: "dev"},
+				Review:       &app.AttachProfileSelection{Name: "revmux"},
+			},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "HUB-1", ProjectKey: "HUB", Goal: "HUB work", ReviewRequired: true},
+			{Key: "CAND-1", ProjectKey: "CAND", Goal: "CAND work", ReviewRequired: true},
+		},
+	}
+
+	// 1. Revoke HUB delivery permissions strictly between freshness check and DecideWave write.
+	assertTOCTOURejection(t, f, spec, func() {
+		revoke := false
+		if _, err := f.st.SetProjectDeliveryPolicy(t.Context(), hub.Project.ID, uuid.NewV4().String(), store.SetProjectDeliveryPolicyInput{
+			ExpectedVersion: 1, PublishBranch: &revoke,
+		}); err != nil {
+			t.Errorf("revoke delivery policy: %v", err)
+		}
+	})
+
+	// 2. Refresh ACPRuntime (advancing snapshot generation) strictly between freshness check and write.
+	assertTOCTOURejection(t, f, spec, func() {
+		if _, err := f.rt.Refresh(t.Context()); err != nil {
+			t.Errorf("refresh runtime: %v", err)
+		}
+	})
+
+	// 3. Enqueue open work on attach_existing candidate strictly between freshness check and write.
+	assertTOCTOURejection(t, f, spec, func() {
+		mustCreateAttachRequest(t, f.st, cand.ID, "late open work on candidate")
+	})
+
+	// 4. Archive existing project strictly between freshness check and write; also verify an already-committed UUID still replays after drift.
+	hubOnlySpec := app.WaveSpecInput{
+		Title:    "HUB only archive TOCTOU",
+		Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "HUB work", ReviewRequired: true}},
+	}
+	savedWave := mustCreateWaveReceipt(t, f.waveSvc, hubOnlySpec)
+	savedKey := uuid.NewV4().String()
+	savedIn := store.DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: savedWave.Version.Digest, Decision: domain.WaveDecisionApproved}
+	savedPath := "/v1/waves/" + savedWave.Wave.ID + "/decisions"
+	savedRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, savedWave.Wave.ID, savedKey, http.MethodPost, savedPath, savedIn)
+	if err != nil {
+		t.Fatalf("initial HUB-only approve failed: %v", err)
+	}
+
+	assertTOCTOURejection(t, f, hubOnlySpec, func() {
+		updateWaveProjectRow(t, f.st, hub.Project.ID, func(p *domain.Project) { p.Archived = true })
+	})
+
+	// Already-recorded UUID still returns exact receipt even after HUB was archived.
+	replayed, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, savedWave.Wave.ID, savedKey, http.MethodPost, savedPath, savedIn)
+	if err != nil || string(replayed.Body) != string(savedRes.Body) {
+		t.Fatalf("expected exact UUID replay after archive drift, err=%v", err)
+	}
+	assertSentinelUntouched(t, f.marker)
+}
+
+func assertTOCTOURejection(t *testing.T, f waveServiceFixture, spec app.WaveSpecInput, injectBetween func()) {
+	t.Helper()
+	created := mustCreateWaveReceipt(t, f.waveSvc, spec)
+	var calls atomic.Int32
+	svc := app.NewWaveService(f.st, f.attachSvc, f.readiness, func() error {
+		if calls.Add(1) == 2 {
+			injectBetween()
+		}
+		return nil
+	})
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err := svc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+
+	view, err := f.waveSvc.Get(t.Context(), created.Wave.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Decisions) != 0 || len(view.Events) != 1 || view.Wave.LatestDecisionID != "" {
+		t.Fatalf("TOCTOU conflict leaked decision/event: %+v", view)
+	}
+	_, found, err := f.st.LookupMutationReceipt(t.Context(), store.Mutation{Key: decKey, Method: http.MethodPost, Path: decPath, Hash: "any"})
+	if err != nil || found {
+		t.Fatalf("TOCTOU conflict leaked mutation receipt: found=%v err=%v", found, err)
+	}
+}
+
+func TestWaveServiceConcurrentSameUUIDReviseAndDecide(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "same-uuid-repos")
+	hubRoot, _ := initCleanGitRepoDir(t, reposDir, "hub")
+	hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 2)
+
+	spec := app.WaveSpecInput{
+		Title:    "Concurrent same UUID",
+		Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "Work 1", ReviewRequired: true}},
+	}
+	created := mustCreateWaveReceipt(t, f.waveSvc, spec)
+
+	// Deterministically force both Revise callers with the SAME UUID to miss the
+	// initial LookupMutationReceipt, then let caller 0 commit AppendWaveVersion
+	// completely before caller 1 reads wave state from DB (hitting CheckWaveVersion
+	// -> replayReceiptOrError).
+	revKey := uuid.NewV4().String()
+	revPath := "/v1/waves/" + created.Wave.ID + "/versions"
+	revReq := app.ReviseWaveRequest{
+		ExpectedVersion: 1, Title: "Concurrent same UUID v2", Projects: spec.Projects, Items: spec.Items,
+	}
+	revSvc := app.NewWaveService(f.st, f.attachSvc, f.readiness, nil)
+	revBodies := runPostReceiptMissSameUUIDRace(t, revSvc, func(ctx context.Context) (store.Result, error) {
+		return revSvc.Revise(ctx, domain.RequestOwner, created.Wave.ID, revKey, http.MethodPost, revPath, revReq)
+	})
+	if revBodies[0] != revBodies[1] {
+		t.Fatalf("concurrent same-UUID Revise diverged: %s vs %s", revBodies[0], revBodies[1])
+	}
+	var v2 domain.WaveVersion
+	if err := json.Unmarshal([]byte(revBodies[0]), &v2); err != nil {
+		t.Fatal(err)
+	}
+	modifiedRev := revReq
+	modifiedRev.Title = "Tampered same UUID"
+	_, err := f.waveSvc.Revise(t.Context(), domain.RequestOwner, created.Wave.ID, revKey, http.MethodPost, revPath, modifiedRev)
+	assertWaveServiceDomainErr(t, err, "conflict")
+
+	// Repeat the exact post-receipt-miss window for Decide(approved): both callers
+	// miss initial LookupMutationReceipt, caller 0 commits DecideWaveWithGuard
+	// completely before caller 1 enters verifyWaveApprovalFreshness (hitting early
+	// already-decided conflict -> replayReceiptOrError).
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decIn := store.DecideWaveInput{
+		ExpectedVersion: 2, ExpectedDigest: v2.Digest, Decision: domain.WaveDecisionApproved, Comment: "same uuid approve",
+	}
+	decSvc := app.NewWaveService(f.st, f.attachSvc, f.readiness, nil)
+	decBodies := runPostReceiptMissSameUUIDRace(t, decSvc, func(ctx context.Context) (store.Result, error) {
+		return decSvc.Decide(ctx, domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, decIn)
+	})
+	if decBodies[0] != decBodies[1] {
+		t.Fatalf("concurrent same-UUID Decide diverged: %s vs %s", decBodies[0], decBodies[1])
+	}
+	modifiedDec := decIn
+	modifiedDec.Comment = "different payload same uuid"
+	_, err = f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, modifiedDec)
+	assertWaveServiceDomainErr(t, err, "conflict")
+
+	view, err := f.waveSvc.Get(t.Context(), created.Wave.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Versions) != 2 || len(view.Decisions) != 1 || len(view.Events) != 3 {
+		t.Fatalf("expected single history entry per concurrent same-UUID op, got versions=%d decisions=%d events=%d",
+			len(view.Versions), len(view.Decisions), len(view.Events))
+	}
+}
+
+func runPostReceiptMissSameUUIDRace(t *testing.T, svc *app.WaveService, callFn func(context.Context) (store.Result, error)) [2]string {
+	t.Helper()
+	type roleKey struct{}
+	firstMissed := make(chan struct{})
+	secondMissed := make(chan struct{})
+	firstDone := make(chan struct{})
+	var hookCalls atomic.Int32
+
+	app.SetWaveAfterReceiptMissHookForTest(svc, func(ctx context.Context) {
+		hookCalls.Add(1)
+		if ctx.Value(roleKey{}).(int) == 0 {
+			close(firstMissed)
+			select {
+			case <-secondMissed:
+			case <-ctx.Done():
+			}
+			return
+		}
+		close(secondMissed)
+		select {
+		case <-firstDone:
+		case <-ctx.Done():
+		}
+	})
+	defer app.SetWaveAfterReceiptMissHookForTest(svc, nil)
+
+	var wg sync.WaitGroup
+	var bodies [2]string
+	var errs [2]error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer close(firstDone)
+		res, err := callFn(context.WithValue(t.Context(), roleKey{}, 0))
+		errs[0] = err
+		bodies[0] = string(res.Body)
+	}()
+	go func() {
+		defer wg.Done()
+		<-firstMissed
+		res, err := callFn(context.WithValue(t.Context(), roleKey{}, 1))
+		errs[1] = err
+		bodies[1] = string(res.Body)
+	}()
+	wg.Wait()
+	if got := hookCalls.Load(); got != 2 {
+		t.Fatalf("expected both callers to miss initial receipt lookup (hookCalls=2), got %d", got)
+	}
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent call[%d] failed: %v", i, err)
+		}
+	}
+	return bodies
+}
+
+func TestWaveServiceBlockedAndSkippedCandidatesDoNotClampReadySibling(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "skip-clamp-repos")
+	rootA, headA := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootB := filepath.Join(reposDir, "repo-b-linked")
+	runGitInDir(t, rootA, "worktree", "add", "-b", "b-linked", rootB)
+	var err error
+	rootB, err = filepath.EvalSymlinks(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootX, _ := initCleanGitRepoDir(t, reposDir, "repo-x")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	revmuxMode := domain.ReviewModeRevmux
+	coordMode := domain.ReviewModeCoordinator
+
+	// 1. bugs+impl-1: B (limit 1 on linked worktree) blocked by violated expected_head / common_dir / format.
+	// Preview and Create keep A limit=4, and Decide(approved) succeeds without resurrecting B into a false 409.
+	blockedBSpec := app.WaveSpecInput{
+		Title: "Blocked B expectations must not clamp A or cause false 409",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{
+				Key:                   "B",
+				Name:                  "B",
+				RootPath:              rootB,
+				ReviewMode:            &revmuxMode,
+				ExpectedHead:          strings.Repeat("0", 40),
+				ExpectedObjectFormat:  "sha256",
+				Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+				Developer:             &app.AttachProfileSelection{Name: "dev"},
+				Review:                &app.AttachProfileSelection{Name: "revmux"},
+				MaxConcurrentRequests: 1,
+			},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A-1", ReviewRequired: true},
+			{Key: "B-1", ProjectKey: "B", Goal: "Blocked B-1", ReviewRequired: true},
+		},
+	}
+	assertReadyALimit4AndApproves(t, f.waveSvc, blockedBSpec, "bugs+impl-1")
+
+	// 2. adversarial-4 (revmux): B project is ready (limit 1, coordinator mode), but its sole item B-1
+	// is blocked by mandatory_review_unavailable -> skipped B must not clamp A from 4 to 1.
+	revmuxBlockedBSpec := app.WaveSpecInput{
+		Title: "Skipped B (revmux blocker) must not clamp A",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{
+				Key:                   "B",
+				Name:                  "B",
+				RootPath:              rootB,
+				ReviewMode:            &coordMode,
+				ExpectedHead:          headA,
+				Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+				Developer:             &app.AttachProfileSelection{Name: "dev"},
+				MaxConcurrentRequests: 1,
+			},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A-1", ReviewRequired: true},
+			{Key: "B-1", ProjectKey: "B", Goal: "Revmux blocked B-1", ReviewRequired: true},
+		},
+	}
+	assertReadyALimit4AndApproves(t, f.waveSvc, revmuxBlockedBSpec, "adversarial-4-revmux")
+
+	// 3. adversarial-4 (dependency): B project is ready with revmux (limit 1), but its sole item B-1
+	// depends on blocked item X-1 -> skipped B must not clamp A from 4 to 1.
+	depBlockedBSpec := app.WaveSpecInput{
+		Title: "Skipped B (dependency blocker) must not clamp A",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{
+				Key:                   "B",
+				Name:                  "B",
+				RootPath:              rootB,
+				ReviewMode:            &revmuxMode,
+				ExpectedHead:          headA,
+				Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+				Developer:             &app.AttachProfileSelection{Name: "dev"},
+				Review:                &app.AttachProfileSelection{Name: "revmux"},
+				MaxConcurrentRequests: 1,
+			},
+			{
+				Key:         "X",
+				Name:        "X",
+				RootPath:    rootX,
+				ReviewMode:  &coordMode,
+				Coordinator: &app.AttachProfileSelection{Name: "coord"},
+				Developer:   &app.AttachProfileSelection{Name: "dev"},
+			},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A-1", ReviewRequired: true},
+			{Key: "X-1", ProjectKey: "X", Goal: "Blocked X-1", ReviewRequired: true},
+			{Key: "B-1", ProjectKey: "B", Goal: "Dep blocked B-1", ReviewRequired: true, DependsOn: []string{"X-1"}},
+		},
+	}
+	assertReadyALimit4AndApproves(t, f.waveSvc, depBlockedBSpec, "adversarial-4-dep")
+}
+
+func assertReadyALimit4AndApproves(t *testing.T, waveSvc *app.WaveService, spec app.WaveSpecInput, label string) {
+	t.Helper()
+	created := mustCreateWaveReceipt(t, waveSvc, spec)
+	if created.Version.Projects[0].SharedRepoGroupLimit != 4 || created.Version.Items[0].Limits.SharedRepoMaxConcurrent != 4 {
+		t.Fatalf("%s: expected A shared limit=4, got proj=%d item=%d",
+			label, created.Version.Projects[0].SharedRepoGroupLimit, created.Version.Items[0].Limits.SharedRepoMaxConcurrent)
+	}
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decRes, err := waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, uuid.NewV4().String(), http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	if err != nil {
+		t.Fatalf("%s: Decide(approved) failed unexpectedly: %v", label, err)
+	}
+	var dec domain.WaveDecision
+	if err := json.Unmarshal(decRes.Body, &dec); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range dec.AuthorizedAttachments {
+		if a.ProjectKey == "B" && a.Action != domain.WaveAttachBlockedSkipped {
+			t.Fatalf("%s: expected B action=blocked_skipped, got %+v", label, a)
+		}
+	}
+}
+
+func TestWaveServiceSharedRepoLimitsMatchSchedulerAcrossRootMovesAndOpenWork(t *testing.T) {
+	t.Run("move-in-and-move-away", testWaveSharedRepoLimitsMoveInAndMoveAway)
+	t.Run("same-path-swap-inspect-timeout-and-stale-decide", testWaveSharedRepoLimitsSamePathSwapTimeout)
+	t.Run("pinned-work-precedence-after-checkout-move", testWaveSharedRepoLimitsPinnedWorkPrecedence)
+}
+
+func newStaticNeighborWaveService(t *testing.T, f waveServiceFixture, staticProjects map[string]acp.Project) (*app.ACPRuntime, *app.WaveService) {
+	t.Helper()
+	cfg := acp.CloneConfig(f.cat)
+	cfg.Projects = staticProjects
+	rt, err := app.NewACPRuntime(t.Context(), f.st, f.paths, f.instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.st, f.paths, f.instance, rt)
+	attachSvc := app.NewProjectAttachmentService(f.st, rt, readiness, f.paths, f.instance, nil)
+	return rt, app.NewWaveService(f.st, attachSvc, readiness, nil)
+}
+
+func assertWaveProjectAndItemSharedLimit(t *testing.T, ver domain.WaveVersion, projKey, itemKey string, want int, label string) {
+	t.Helper()
+	foundProj, foundItem := false, false
+	for _, p := range ver.Projects {
+		if p.Key == projKey {
+			foundProj = true
+			if p.SharedRepoGroupLimit != want {
+				t.Fatalf("%s: project %s SharedRepoGroupLimit=%d, want %d", label, projKey, p.SharedRepoGroupLimit, want)
+			}
+		}
+	}
+	for _, item := range ver.Items {
+		if item.Key == itemKey {
+			foundItem = true
+			if item.Limits.SharedRepoMaxConcurrent != want {
+				t.Fatalf("%s: item %s SharedRepoMaxConcurrent=%d, want %d", label, itemKey, item.Limits.SharedRepoMaxConcurrent, want)
+			}
+		}
+	}
+	if !foundProj || !foundItem {
+		t.Fatalf("%s: missing project %s (%v) or item %s (%v)", label, projKey, foundProj, itemKey, foundItem)
+	}
+}
+
+func testWaveSharedRepoLimitsMoveInAndMoveAway(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "sched-align-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootOther, _ := initCleanGitRepoDir(t, reposDir, "repo-other")
+	linkedA := makeLinkedWorktreeRepo(t, rootA, reposDir, "repo-a-linked", "sched-linked")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	projN := registerUnboundWaveProject(t, f.st, "N", rootOther, domain.ReviewModeCoordinator)
+	rt, waveSvc := newStaticNeighborWaveService(t, f, map[string]acp.Project{
+		projN.ID: {Coordinator: f.cat.Profiles["coord"], Developer: f.cat.Profiles["dev"], MaxConcurrentRequests: 1},
+	})
+
+	specA := app.WaveSpecInput{
+		Title:    "Scheduler aligned shared limit",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work on A", ReviewRequired: true}},
+	}
+	beforeMove := mustCreateWaveReceipt(t, waveSvc, specA)
+	assertWaveProjectAndItemSharedLimit(t, beforeMove.Version, "A", "A-1", 4, "before-move")
+
+	// 1. Move stricter neighbor N into linkedA WITHOUT refreshing ACPRuntime -> live root check clamps A to 1 and blocks stale approval.
+	updateWaveProjectRow(t, f.st, projN.ID, func(p *domain.Project) { p.RootPath = linkedA })
+	afterMoveIn, err := waveSvc.Preview(t.Context(), specA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, afterMoveIn, "A", "A-1", 1, "after-move-in")
+	_, err = waveSvc.Decide(t.Context(), domain.RequestOwner, beforeMove.Wave.ID, uuid.NewV4().String(), http.MethodPost, "/v1/waves/"+beforeMove.Wave.ID+"/decisions", store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: beforeMove.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+
+	// 2. Create an open unpinned request on N while at linkedA, then move N away to rootOther and refresh runtime.
+	mustCreateAttachRequest(t, f.st, projN.ID, "Open work left on linkedA")
+	updateWaveProjectRow(t, f.st, projN.ID, func(p *domain.Project) { p.RootPath = rootOther })
+	if _, err := rt.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	afterMoveAway, err := waveSvc.Preview(t.Context(), specA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, afterMoveAway, "A", "A-1", 1, "after-move-away")
+}
+
+func testWaveSharedRepoLimitsSamePathSwapTimeout(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "swap-timeout-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootIndep, _ := initCleanGitRepoDir(t, reposDir, "repo-indep")
+	rootB, _ := initCleanGitRepoDir(t, reposDir, "repo-b")
+	rootHung, _ := initCleanGitRepoDir(t, reposDir, "repo-hung")
+	rootOther, _ := initCleanGitRepoDir(t, reposDir, "repo-other")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	projIndep := mustAttachWaveFixtureProject(t, f.attachSvc, "INDEP", rootIndep, 3)
+	projB := registerUnboundWaveProject(t, f.st, "B", rootB, domain.ReviewModeCoordinator)
+	projHung := registerUnboundWaveProject(t, f.st, "HUNG", rootHung, domain.ReviewModeCoordinator)
+
+	rt, waveSvc := newStaticNeighborWaveService(t, f, map[string]acp.Project{
+		projB.ID:    {Coordinator: f.cat.Profiles["coord"], Developer: f.cat.Profiles["dev"], MaxConcurrentRequests: 1},
+		projHung.ID: {Coordinator: f.cat.Profiles["coord"], Developer: f.cat.Profiles["dev"], MaxConcurrentRequests: 1},
+	})
+	if got := rt.Snapshot().ProjectRepoDirs[projB.ID]; got != filepath.Join(rootB, ".git") {
+		t.Fatalf("expected non-empty initial cache for B, got %q", got)
+	}
+
+	spec := app.WaveSpecInput{
+		Title: "Shared limit across same-path swap timeout",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "INDEP", ProjectID: projIndep.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "INDEP-1", ProjectKey: "INDEP", Goal: "Work Indep", ReviewRequired: true},
+		},
+	}
+	v1 := mustCreateWaveReceipt(t, waveSvc, spec)
+	assertWaveProjectAndItemSharedLimit(t, v1.Version, "A", "A-1", 4, "initial-A")
+	assertWaveProjectAndItemSharedLimit(t, v1.Version, "INDEP", "INDEP-1", 3, "initial-INDEP")
+
+	// Replace idle B at the SAME rootB path with a linked worktree of A (without refreshing runtime),
+	// and make Git inspection time out on BOTH rootB and unrelated rootHung.
+	if err := os.RemoveAll(rootB); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, rootA, "worktree", "add", "-b", "swapped-b-linked", rootB)
+
+	var failB, failHung atomic.Bool
+	failB.Store(true)
+	failHung.Store(true)
+	restoreInspector := app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if (failB.Load() && root == rootB) || (failHung.Load() && root == rootHung) {
+			<-ctx.Done()
+			return worktree.RepoIdentity{}, ctx.Err()
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 150*time.Millisecond)
+	t.Cleanup(restoreInspector)
+
+	// Stale v1 (A limit=4) MUST be rejected with conflict and zero recorded decision/event/receipt.
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + v1.Wave.ID + "/decisions"
+	_, err := waveSvc.Decide(t.Context(), domain.RequestOwner, v1.Wave.ID, decKey, http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: v1.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	assertNoWaveDecisionRecorded(t, waveSvc, v1.Wave.ID)
+	if _, found, err := f.st.LookupMutationReceipt(t.Context(), store.Mutation{Key: decKey, Method: http.MethodPost, Path: decPath, Hash: "any"}); err != nil || found {
+		t.Fatalf("stale timeout conflict leaked receipt: found=%v err=%v", found, err)
+	}
+
+	// Fresh Preview clamps A to 1 (cannot use stale cached repo-b/.git on timeout),
+	// while proven-disjoint INDEP keeps its own limit 3 even though B and HUNG timed out.
+	afterSwap, err := waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, afterSwap, "A", "A-1", 1, "swapped-timeout-A")
+	assertWaveProjectAndItemSharedLimit(t, afterSwap, "INDEP", "INDEP-1", 3, "swapped-timeout-INDEP")
+
+	// Seed an open unpinned request on B at rootB, move B away to rootOther, and refresh runtime
+	// while rootB still times out: A remains clamped to 1 via B's open unpinned work, INDEP keeps 3.
+	mustCreateAttachRequest(t, f.st, projB.ID, "Open unpinned work left on timed-out linked rootB")
+	updateWaveProjectRow(t, f.st, projB.ID, func(p *domain.Project) { p.RootPath = rootOther })
+	failHung.Store(false)
+	if _, err := rt.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	failHung.Store(true)
+	afterMovedOpenTimeout, err := waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, afterMovedOpenTimeout, "A", "A-1", 1, "moved-open-timeout-A")
+	assertWaveProjectAndItemSharedLimit(t, afterMovedOpenTimeout, "INDEP", "INDEP-1", 3, "moved-open-timeout-INDEP")
+}
+
+func testWaveSharedRepoLimitsPinnedWorkPrecedence(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "pinned-prec-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootIndep, _ := initCleanGitRepoDir(t, reposDir, "repo-indep")
+	linkedA := makeLinkedWorktreeRepo(t, rootA, reposDir, "linked-a", "pinned-linked-a")
+	rootOther, _ := initCleanGitRepoDir(t, reposDir, "repo-other")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	projIndep := mustAttachWaveFixtureProject(t, f.attachSvc, "INDEP", rootIndep, 3)
+	projB := registerUnboundWaveProject(t, f.st, "B", linkedA, domain.ReviewModeCoordinator)
+
+	rt, waveSvc := newStaticNeighborWaveService(t, f, map[string]acp.Project{
+		projB.ID: {Coordinator: f.cat.Profiles["coord"], Developer: f.cat.Profiles["dev"], MaxConcurrentRequests: 1},
+	})
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.st, f.paths.DataDir, rt)
+
+	// Create and durably pin a request on B while B is on linkedA (pinning repo-a/.git).
+	reqRes, err := f.st.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projB.ID, Goal: "Pinned work on linkedA",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqB := decode[domain.Request](t, reqRes).ID
+	if _, err := workspaces.Prepare(t.Context(), reqB, linkedA); err != nil {
+		t.Fatalf("Prepare pinned workspace: %v", err)
+	}
+
+	// Move B away to rootOther, refresh runtime, and replace linkedA on disk with an unrelated repo.
+	// The durable repo_common_dir pin (repo-a/.git) must still take precedence over the moved checkout.
+	updateWaveProjectRow(t, f.st, projB.ID, func(p *domain.Project) { p.RootPath = rootOther })
+	if _, err := rt.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, rootA, "worktree", "remove", "--force", linkedA)
+	_, _ = initCleanGitRepoDir(t, reposDir, "linked-a")
+
+	spec := app.WaveSpecInput{
+		Title: "Durable pin precedence",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "INDEP", ProjectID: projIndep.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "INDEP-1", ProjectKey: "INDEP", Goal: "Work Indep", ReviewRequired: true},
+		},
+	}
+	prev, err := waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prev, "A", "A-1", 1, "pinned-precedence-A")
+	assertWaveProjectAndItemSharedLimit(t, prev, "INDEP", "INDEP-1", 3, "pinned-precedence-INDEP")
+}
+
+func TestWaveServiceGitErrorNoDuplicateEmptyHeadDiffVsReapprovalAndInlineStaticVersions(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "minor-repos")
+	hubRoot, _ := initCleanGitRepoDir(t, reposDir, "hub")
+	hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 2)
+
+	// 1. arch+quality-1: live RepoIdentity error is surfaced as repo_identity_unavailable (not swallowed).
+	restoreInspector := app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == hubRoot {
+			return worktree.RepoIdentity{}, errors.New("simulated git error")
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, time.Second)
+	t.Cleanup(restoreInspector)
+	gitErrPrev, err := f.waveSvc.Preview(t.Context(), app.WaveSpecInput{
+		Title:    "Git inspect error",
+		Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "Work"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gitErrPrev.Projects[0].Status != domain.WavePreviewBlocked ||
+		!waveProjectHasBlocker(gitErrPrev.Projects[0], "repo_identity_unavailable") ||
+		gitErrPrev.Projects[0].RepoCommonDir != "" {
+		t.Fatalf("expected repo_identity_unavailable and empty RepoCommonDir, got %+v", gitErrPrev.Projects[0])
+	}
+	restoreInspector()
+
+	// 2. arch+quality-2: empty-HEAD repo reports head_commit_missing without duplicate workspace_not_ready/expected_head_mismatch.
+	emptyRepo := makePrivateDir(t, reposDir, "empty-head")
+	runGitInDir(t, emptyRepo, "init", "-q")
+	emptyPrev, err := f.waveSvc.Preview(t.Context(), app.WaveSpecInput{
+		Title: "Empty HEAD no duplicate blockers",
+		Projects: []app.WaveProjectInput{{
+			Key:          "EMPTY",
+			Name:         "EMPTY",
+			RootPath:     emptyRepo,
+			ExpectedHead: strings.Repeat("a", 40),
+			Coordinator:  &app.AttachProfileSelection{Name: "coord"},
+			Developer:    &app.AttachProfileSelection{Name: "dev"},
+		}},
+		Items: []app.WaveItemInput{{Key: "E-1", ProjectKey: "EMPTY", Goal: "Work"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyPrev.Projects[0].Blockers) != 1 || emptyPrev.Projects[0].Blockers[0].Code != "head_commit_missing" {
+		t.Fatalf("expected single head_commit_missing blocker on empty HEAD, got %+v", emptyPrev.Projects[0].Blockers)
+	}
+
+	// 3. docs+tests-6: v3 diff is strictly against v2 (previous), while reapproval is strictly against v1 (latest approved).
+	assertWaveThreeVersionDiffVsReapproval(t, f.waveSvc, hub.Project.ID)
+
+	// 4. adversarial-7: inline static roles without catalog refs expose canonical privacy-safe InlineRoleVersions.
+	assertWaveInlineStaticRoleVersions(t, f, reposDir)
+	assertSentinelUntouched(t, f.marker)
+}
+
+func assertWaveThreeVersionDiffVsReapproval(t *testing.T, waveSvc *app.WaveService, hubProjID string) {
+	t.Helper()
+	specV1 := app.WaveSpecInput{
+		Title:    "Diff vs Reapproval",
+		Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hubProjID}},
+		Items: []app.WaveItemInput{
+			{Key: "A", ProjectKey: "HUB", Goal: "A v1", ReviewRequired: true},
+			{Key: "B", ProjectKey: "HUB", Goal: "B v1", ReviewRequired: true},
+			{Key: "C", ProjectKey: "HUB", Goal: "C v1", ReviewRequired: true},
+		},
+	}
+	created := mustCreateWaveReceipt(t, waveSvc, specV1)
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	revPath := "/v1/waves/" + created.Wave.ID + "/versions"
+	if _, err := waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, uuid.NewV4().String(), http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// v2 changes A only, NOT approved.
+	specV2 := specV1
+	specV2.Items = slices.Clone(specV1.Items)
+	specV2.Items[0].Goal = "A v2"
+	if _, err := waveSvc.Revise(t.Context(), domain.RequestOwner, created.Wave.ID, uuid.NewV4().String(), http.MethodPost, revPath, app.ReviseWaveRequest{
+		ExpectedVersion: 1, Title: specV2.Title, Projects: specV2.Projects, Items: specV2.Items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// v3 keeps A v2 and changes B -> diff vs v2 shows only B changed, while reapproval vs approved v1 marks A & B changed and C unchanged.
+	specV3 := specV2
+	specV3.Items = slices.Clone(specV2.Items)
+	specV3.Items[1].Goal = "B v3"
+	v3Res, err := waveSvc.Revise(t.Context(), domain.RequestOwner, created.Wave.ID, uuid.NewV4().String(), http.MethodPost, revPath, app.ReviseWaveRequest{
+		ExpectedVersion: 2, Title: specV3.Title, Projects: specV3.Projects, Items: specV3.Items,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v3 domain.WaveVersion
+	if err := json.Unmarshal(v3Res.Body, &v3); err != nil {
+		t.Fatal(err)
+	}
+	if v3.Diff == nil || v3.Diff.FromVersion != 2 || !slices.Equal(v3.Diff.ChangedItems, []string{"B"}) ||
+		!slices.Equal(v3.Diff.UnchangedItems, []string{"A", "C"}) {
+		t.Fatalf("expected v3 diff vs v2 to show changed=[B] unchanged=[A,C], got %+v", v3.Diff)
+	}
+	if v3.ChangedItems != 2 || v3.UnchangedItems != 1 {
+		t.Fatalf("expected v3 reapproval vs approved v1 to count changed=2 (A,B) unchanged=1 (C), got changed=%d unchanged=%d",
+			v3.ChangedItems, v3.UnchangedItems)
+	}
+}
+
+func assertWaveInlineStaticRoleVersions(t *testing.T, f waveServiceFixture, reposDir string) {
+	t.Helper()
+	staticRoot, _ := initCleanGitRepoDir(t, reposDir, "inline-static")
+	staticProj := registerUnboundWaveProject(t, f.st, "STATIC", staticRoot, domain.ReviewModeRevmux)
+
+	cfg := acp.CloneConfig(f.cat)
+	coord := cfg.Profiles["coord"]
+	dev := cfg.Profiles["dev"]
+	rev := cfg.ReviewProfiles["revmux"]
+	checks := cfg.DeliveryCheckProfiles["checks"]
+	cfg.Projects = map[string]acp.Project{
+		staticProj.ID: {
+			Coordinator:           coord,
+			Developer:             dev,
+			Review:                &rev,
+			DeliveryChecks:        &checks,
+			MaxConcurrentRequests: 2,
+		},
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.st, f.paths, f.instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.st, f.paths, f.instance, rt)
+	attach := app.NewProjectAttachmentService(f.st, rt, readiness, f.paths, f.instance, nil)
+	waveSvc := app.NewWaveService(f.st, attach, readiness, nil)
+
+	prev, err := waveSvc.Preview(t.Context(), app.WaveSpecInput{
+		Title:    "Inline static role versions",
+		Projects: []app.WaveProjectInput{{Key: "STATIC", ProjectID: staticProj.ID}},
+		Items:    []app.WaveItemInput{{Key: "ST-1", ProjectKey: "STATIC", Goal: "Static work", ReviewRequired: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := prev.Projects[0]
+	if sp.Status != domain.WavePreviewReady || sp.Profiles.Coordinator != nil || sp.Profiles.Developer != nil {
+		t.Fatalf("expected inline static project ready without catalog ProfileRefs, got %+v", sp)
+	}
+	if sp.InlineRoleVersions == nil ||
+		sp.InlineRoleVersions.Coordinator != coord.Version() ||
+		sp.InlineRoleVersions.Developer != dev.Version() ||
+		sp.InlineRoleVersions.Review != rev.Version() ||
+		sp.InlineRoleVersions.DeliveryChecks != checks.Version() {
+		t.Fatalf("unexpected InlineRoleVersions: %+v", sp.InlineRoleVersions)
+	}
+	raw, _ := json.Marshal(prev)
+	for _, secret := range []string{coord.Home, dev.Home, rev.Home, rev.Binary, "gpt-5.4", "gemini-neon"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("inline static wave preview leaked secret %q", secret)
+		}
+	}
 }
