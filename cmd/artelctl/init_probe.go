@@ -48,7 +48,6 @@ type initEnvironment struct {
 	arteldBlocked               bool
 	arteltuiBlocked             bool
 	daemon                      initDaemonInfo
-	daemonProjects              []app.ProjectSummary
 	currentProject              *initCurrentProjectInfo
 	currentReadiness            *app.ProjectReadinessReport
 	currentReadinessErr         error
@@ -1099,6 +1098,9 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 
 	var list projectListResponse
 	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects", "", projectDefaultClientTimeout, nil, &list); err != nil {
+		if opts.projectID != "" && !hasLiveAttachKey(opts) && inspectInitProjectByID(ctx, opts, env) == nil {
+			return
+		}
 		env.daemon.Issue = &initIssue{Code: "daemon_projects_unavailable", Message: formatProjectError(err, "", false)}
 		return
 	}
@@ -1106,7 +1108,6 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 		env.daemon.Issue = &initIssue{Code: "invalid_daemon_response", Message: "invalid /v1/projects response"}
 		return
 	}
-	env.daemonProjects = list.Items
 
 	matched := findMatchingDaemonProject(opts, env.workspace, list.Items)
 	if matched == nil {

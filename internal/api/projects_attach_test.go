@@ -126,6 +126,7 @@ func TestACPProfilesCatalogOwnerOnlyAndNoSecretLeaks(t *testing.T) {
 	} {
 		for _, tc := range []struct{ method, path, payload string }{
 			{http.MethodGet, "/v1/acp/profiles", ""},
+			{http.MethodGet, "/v1/projects/attach", ""},
 			{http.MethodPost, "/v1/projects/attach", `{"name":"x","root_path":"/tmp","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
 		} {
 			r := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, strings.NewReader(tc.payload))
@@ -250,6 +251,7 @@ func TestAttachProjectAPIOpenAPIValidationAuthAndLiveReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyA := uuid.NewV4().String()
+	assertAbsentAttachment(t, h, keyA, string(attachPayload))
 	bodyA := request(t, h, "POST", "/v1/projects/attach", string(attachPayload), keyA, 201)
 	var receiptA domain.ProjectAttachmentReceipt
 	if err := json.Unmarshal(bodyA, &receiptA); err != nil {
@@ -264,6 +266,13 @@ func TestAttachProjectAPIOpenAPIValidationAuthAndLiveReadiness(t *testing.T) {
 			t.Fatalf("POST /v1/projects/attach leaked %q in %s", secret, bodyA)
 		}
 	}
+
+	history := request(t, h, "GET", "/v1/projects/attach", "", keyA, 200)
+	if !strings.Contains(string(history), receiptA.Project.ID) {
+		t.Fatalf("committed attachment missing from history: %s", history)
+	}
+	request(t, h, "POST", "/v1/projects/attach?replay_only=true", string(attachPayload), keyA, 201)
+	request(t, h, "POST", "/v1/projects/attach?replay_only=true", strings.Replace(string(attachPayload), headA, strings.Repeat("a", len(headA)), 1), keyA, 409)
 
 	// Same-key retry returns exact same receipt; different payload with same key returns 409; different key on same root returns 409.
 	replayA := request(t, h, "POST", "/v1/projects/attach", string(attachPayload), keyA, 201)
@@ -749,5 +758,17 @@ func TestAttachProjectOpenAPISchemaMutualExclusivityAndProfileNamePattern(t *tes
 		`{"project_id":"` + sampleID + `","description":"Conflict","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`,
 	} {
 		request(t, h, "POST", "/v1/projects/attach", body, uuid.NewV4().String(), 400)
+	}
+}
+
+func assertAbsentAttachment(t *testing.T, h http.Handler, key, payload string) {
+	t.Helper()
+	const path = "/v1/projects/attach"
+	request(t, h, "GET", path, "", "", 400)
+	request(t, h, "POST", path+"?replay_only=true", payload, key, 409)
+	request(t, h, "POST", path+"?replay_only=false", payload, key, 400)
+	raw := request(t, h, "GET", path, "", key, 200)
+	if strings.Contains(string(raw), "receipt") {
+		t.Fatalf("absent key must stay empty after replay-only submission: %s", raw)
 	}
 }

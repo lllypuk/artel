@@ -18,6 +18,7 @@ import (
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
@@ -1614,12 +1615,13 @@ func assertInitManagedWorktreeParentAllowedWhileUnsafeDestBlocked(t *testing.T) 
 }
 
 func TestInitPinnedReplayResilienceAcrossMutableStateAndTampering(t *testing.T) {
-	assertInitPinnedReplayAcrossProjectReviewModeChange(t)
+	assertInitPinnedReplayAcrossProjectReviewModeChange(t, true)
+	assertInitPinnedReplayAcrossProjectReviewModeChange(t, false)
 	assertInitPinnedReplayAcrossResearchProbeFailure(t)
 	assertInitFullyPinnedReplayAcrossEmptyCatalogAndProjectsListFailure(t)
 }
 
-func assertInitPinnedReplayAcrossProjectReviewModeChange(t *testing.T) {
+func assertInitPinnedReplayAcrossProjectReviewModeChange(t *testing.T, explicit bool) {
 	t.Helper()
 	env, _, marker, _ := newProjectAttachCLITestEnv(t)
 	base := canonicalProjectTempDir(t)
@@ -1636,9 +1638,11 @@ func assertInitPinnedReplayAcrossProjectReviewModeChange(t *testing.T) {
 		"--expected-head", head,
 		"--expected-repo-common-dir", commonDir,
 		"--expected-object-format", "sha1",
-		"--review-mode", "revmux", "--review", "revmux-std",
 		"--request-id", reqKey,
 		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	if explicit {
+		attachArgs = append(attachArgs, "--review-mode", "revmux", "--review", "revmux-std")
 	}
 	_, errDrop := runInitCLI(t, 1, attachArgs...)
 	dropped, _ := proxy.snapshot()
@@ -2520,31 +2524,10 @@ func assertInitReplayVanishedSubdirMainAndLinkedWorktree(t *testing.T) {
 	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "wt-vanish", linkedWT, "HEAD")
 	commonDir := filepath.Join(mainRepo, ".git")
 
-	// Verify resolveExistingGitAncestorForMissingSubdir uses trusted Git only and ignores hostile $mainRepo/bin/git in PATH.
+	// Only the CLI sees the hostile PATH. Fixture setup and daemon-side
+	// activation share this test process and must use the normal Git.
 	hostileGitDir := filepath.Join(mainRepo, "bin")
-	if err := os.MkdirAll(hostileGitDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	writeProjectSentinel(t, hostileGitDir, "git", marker)
-	origPATH := os.Getenv("PATH")
-	t.Setenv("PATH", hostileGitDir+string(os.PathListSeparator)+local.TrustedSystemPATH)
-	if ws, ok := resolveExistingGitAncestorForMissingSubdir(
-		t.Context(),
-		filepath.Join(mainRepo, "does-not-exist", "leaf"),
-		initCLIOptions{expectedRepoCommonDir: commonDir, expectedObjectFormat: "sha1"},
-		&initEnvironment{
-			paths: local.Paths{DataDir: env.dataDir},
-			currentProject: &initCurrentProjectInfo{
-				Project:  app.ProjectSummary{RootPath: mainRepo},
-				Attached: true,
-			},
-		},
-	); !ok || ws.rootPath != mainRepo || ws.repoCommonDir != commonDir || ws.objectFormat != "sha1" {
-		t.Fatalf("resolveExistingGitAncestorForMissingSubdir failed with hostile PATH git: ok=%v ws=%+v", ok, ws)
-	}
-	assertInitNoSentinelExec(t, marker)
-	t.Setenv("PATH", origPATH)
-
 	for _, tc := range []struct {
 		label      string
 		checkout   string
@@ -2554,6 +2537,12 @@ func assertInitReplayVanishedSubdirMainAndLinkedWorktree(t *testing.T) {
 		{"main-repo-full-pins-head-moved", mainRepo, true, true},
 		{"linked-worktree-only-expected-head", linkedWT, false, false},
 	} {
+		archived := env.registerProject(t, "--name", "Archived "+tc.label, "--root", tc.checkout)
+		if _, err := doProjectRequest(env.endpoint, env.token, http.MethodPatch, "/v1/projects/"+archived.ID, uuid.NewV4().String(), projectDefaultClientTimeout, map[string]any{
+			"archived": true, "expected_version": archived.Version,
+		}, new(map[string]any)); err != nil {
+			t.Fatal(err)
+		}
 		subDir := filepath.Join(tc.checkout, "nested", "vanish-me")
 		if err := os.MkdirAll(subDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -2582,6 +2571,16 @@ func assertInitReplayVanishedSubdirMainAndLinkedWorktree(t *testing.T) {
 			_ = commitNewFileForInitTest(t, tc.checkout, "post-commit.txt", "after\n")
 		}
 
+		t.Run(tc.label, func(t *testing.T) {
+			assertInitRecoveryIgnoresHostileGit(t, args, hostileGitDir, tc.checkout, commonDir, marker)
+		})
+		before := len(env.listProjects(t))
+		_, freshErr := runInitCLI(t, 1, "--apply", "--approve-attach", "--json",
+			"--root", subDir, "--request-id", uuid.NewV4().String(),
+			"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir)
+		if freshErr == "" || len(env.listProjects(t)) != before {
+			t.Fatalf("new key must not attach a missing directory: %s", freshErr)
+		}
 		rawReplay, errReplay := runInitCLI(t, 0, args...)
 		if errReplay != "" {
 			t.Fatalf("[%s] replay after subdir vanished failed: %q", tc.label, errReplay)
@@ -2899,6 +2898,76 @@ func assertInitFreshUUIDNonexistentSubdirNeverSubstitutesUnboundCheckout(t *test
 	readinessAfter, _ := env.checkReadiness(t, unboundProj.ID, projectNotReadyExitCode)
 	if readinessAfter.Configured.ACPProjectConfigured {
 		t.Fatalf("unbound registered project must remain unbound after nonexistent-subdir fresh UUID: %+v", readinessAfter.Configured)
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func TestInitProjectOnlyRejectsChangeAfterInspection(t *testing.T) {
+	for _, failList := range []bool{false, true} {
+		env, _, marker, _ := newProjectAttachCLITestEnv(t)
+		base := canonicalProjectTempDir(t)
+		repo, head := newTempGitRepo(t, base, "target")
+		foreign, _ := newTempGitRepo(t, base, "foreign")
+		t.Chdir(foreign)
+		proj := env.registerProject(t, "--name", "Target", "--root", repo)
+		proxy := newDropFirstAnyAttachProxy(t, env)
+		proxy.setFailProjectsList(failList)
+		args := []string{"--apply", "--approve-attach", "--json", "--project", proj.ID,
+			"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir}
+		if failList {
+			args = append(args, "--request-id", uuid.NewV4().String())
+		}
+		opts, _, msg := parseInitFlags(args, io.Discard)
+		if msg != "" {
+			t.Fatal(msg)
+		}
+		probe, err := inspectInitEnvironment(t.Context(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failList {
+			if err := inspectInitProjectByID(t.Context(), opts, probe); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitNewFileForInitTest(t, repo, "move.txt", "move")
+		body, _, err := buildNormalizedLiveAttachPayload(opts, probe, nil)
+		if err != nil || body.RootPath != "" || body.ExpectedProjectVersion != proj.Version || body.ExpectedHead != head || body.ExpectedRepoCommonDir != filepath.Join(repo, ".git") || body.ExpectedObjectFormat != "sha1" {
+			t.Fatalf("inspected identity lost, list unavailable=%v: %+v %v", failList, body, err)
+		}
+		if _, err := doProjectRequest(env.endpoint, env.token, http.MethodPost, "/v1/projects/attach", uuid.NewV4().String(), projectReadinessClientTimeout, body, new(domain.ProjectAttachmentReceipt)); err == nil || !strings.Contains(formatProjectError(err, "", false), "expected_head") {
+			t.Fatalf("changed HEAD should reject initial attachment, got %v", err)
+		}
+		// Moving registration to a linked checkout with identical Git pins
+		// must also reject the pre-move request.
+		linked := filepath.Join(base, "linked")
+		runCLIGit(t, repo, "worktree", "add", "--detach", linked, head)
+		if _, err := doProjectRequest(env.endpoint, env.token, http.MethodPatch, "/v1/projects/"+proj.ID, uuid.NewV4().String(), projectDefaultClientTimeout, map[string]any{
+			"root_path": linked, "expected_version": proj.Version,
+		}, new(map[string]any)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := doProjectRequest(env.endpoint, env.token, http.MethodPost, "/v1/projects/attach", uuid.NewV4().String(), projectReadinessClientTimeout, body, new(domain.ProjectAttachmentReceipt)); err == nil || !strings.Contains(formatProjectError(err, "", false), "project version") {
+			t.Fatalf("changed registration must reject original request: %v", err)
+		}
+		assertInitNoSentinelExec(t, marker)
+	}
+}
+
+func assertInitRecoveryIgnoresHostileGit(t *testing.T, args []string, hostileGitDir, checkout, commonDir, marker string) {
+	t.Helper()
+	t.Setenv("PATH", hostileGitDir+string(os.PathListSeparator)+local.TrustedSystemPATH)
+	opts, _, msg := parseInitFlags(args, io.Discard)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	saved, err := lookupInitAttachment(opts)
+	if err != nil || saved == nil {
+		t.Fatalf("no committed receipt for retry: %v", err)
+	}
+	ws, err := resolveLiveAttachWorkspace(opts, &initEnvironment{}, saved)
+	if err != nil || ws.rootPath != checkout || ws.repoCommonDir != commonDir || ws.objectFormat != "sha1" {
+		t.Fatalf("wrong saved checkout under hostile PATH: %+v %v", ws, err)
 	}
 	assertInitNoSentinelExec(t, marker)
 }

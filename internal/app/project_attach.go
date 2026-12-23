@@ -41,20 +41,21 @@ type AttachProfileSelection struct {
 // (either creating and binding a new project atomically, or binding an existing
 // unbound project without restarting arteld).
 type AttachProjectRequest struct {
-	ProjectID             string                  `json:"project_id,omitempty"`
-	Name                  string                  `json:"name,omitempty"`
-	RootPath              string                  `json:"root_path,omitempty"`
-	Description           *string                 `json:"description,omitempty"`
-	ReviewMode            *domain.ReviewMode      `json:"review_mode,omitempty"`
-	ExpectedHead          string                  `json:"expected_head,omitempty"`
-	ExpectedRepoCommonDir string                  `json:"expected_repo_common_dir,omitempty"`
-	ExpectedObjectFormat  string                  `json:"expected_object_format,omitempty"`
-	Coordinator           AttachProfileSelection  `json:"coordinator"`
-	Developer             AttachProfileSelection  `json:"developer"`
-	Review                *AttachProfileSelection `json:"review,omitempty"`
-	Research              *AttachProfileSelection `json:"research,omitempty"`
-	DeliveryChecks        *AttachProfileSelection `json:"delivery_checks,omitempty"`
-	MaxConcurrentRequests int                     `json:"max_concurrent_requests,omitempty"`
+	ProjectID              string                  `json:"project_id,omitempty"`
+	Name                   string                  `json:"name,omitempty"`
+	RootPath               string                  `json:"root_path,omitempty"`
+	Description            *string                 `json:"description,omitempty"`
+	ReviewMode             *domain.ReviewMode      `json:"review_mode,omitempty"`
+	ExpectedProjectVersion int64                   `json:"expected_project_version,omitempty"`
+	ExpectedHead           string                  `json:"expected_head,omitempty"`
+	ExpectedRepoCommonDir  string                  `json:"expected_repo_common_dir,omitempty"`
+	ExpectedObjectFormat   string                  `json:"expected_object_format,omitempty"`
+	Coordinator            AttachProfileSelection  `json:"coordinator"`
+	Developer              AttachProfileSelection  `json:"developer"`
+	Review                 *AttachProfileSelection `json:"review,omitempty"`
+	Research               *AttachProfileSelection `json:"research,omitempty"`
+	DeliveryChecks         *AttachProfileSelection `json:"delivery_checks,omitempty"`
+	MaxConcurrentRequests  int                     `json:"max_concurrent_requests,omitempty"`
 }
 
 // ProjectAttachmentService coordinates non-executing pre-write verification,
@@ -238,6 +239,16 @@ func (svc *ProjectAttachmentService) refreshAndVerifyActiveBinding(ctx context.C
 // durable ACP binding, then activating it via ACPRuntime.Refresh without
 // restarting arteld or interrupting active work.
 func (svc *ProjectAttachmentService) Attach(ctx context.Context, key, method, path string, req AttachProjectRequest) (store.Result, error) {
+	return svc.attach(ctx, key, method, path, req, false)
+}
+
+// ReplayAttachment verifies the original request and activation but can never
+// create a binding, even when the daemon changed since the owner read history.
+func (svc *ProjectAttachmentService) ReplayAttachment(ctx context.Context, key, method, path string, req AttachProjectRequest) (store.Result, error) {
+	return svc.attach(ctx, key, method, path, req, true)
+}
+
+func (svc *ProjectAttachmentService) attach(ctx context.Context, key, method, path string, req AttachProjectRequest, replayOnly bool) (store.Result, error) {
 	if err := svc.checkDaemonAdmission(); err != nil {
 		return store.Result{}, err
 	}
@@ -262,6 +273,10 @@ func (svc *ProjectAttachmentService) Attach(ctx context.Context, key, method, pa
 			return store.Result{}, err
 		}
 		return existing, nil
+	}
+
+	if replayOnly {
+		return store.Result{}, domain.Conflict("no committed attachment for this idempotency key")
 	}
 
 	snap := svc.snapshot()
@@ -396,6 +411,9 @@ func validateAttachTargetRequest(req AttachProjectRequest) error {
 }
 
 func validateAttachExpectationRequest(req AttachProjectRequest) error {
+	if req.ExpectedProjectVersion < 0 || (req.ExpectedProjectVersion > 0 && req.ProjectID == "") {
+		return domain.Invalid("expected_project_version requires an existing project and positive version")
+	}
 	if req.ReviewMode != nil && !domain.ValidReviewMode(*req.ReviewMode) {
 		return domain.Invalid("invalid review_mode")
 	}
@@ -465,6 +483,9 @@ func (svc *ProjectAttachmentService) resolveAttachTarget(
 	}
 	if proj.Archived {
 		return "", "", domain.Conflict("archived project cannot be attached")
+	}
+	if req.ExpectedProjectVersion != 0 && req.ExpectedProjectVersion != proj.Version {
+		return "", "", domain.Conflict("registered project version changed since inspection")
 	}
 	if req.RootPath != "" && req.RootPath != proj.RootPath {
 		return "", "", domain.Conflict("root_path does not match registered project root")
@@ -713,11 +734,12 @@ func buildStoreAttachInput(
 	headRevision string,
 ) store.AttachProjectInput {
 	in := store.AttachProjectInput{
-		ExistingProjectID: req.ProjectID,
-		Name:              req.Name,
-		ReviewMode:        effectiveReviewMode,
-		Binding:           binding,
-		HeadRevision:      headRevision,
+		ExistingProjectID:      req.ProjectID,
+		ExpectedProjectVersion: req.ExpectedProjectVersion,
+		Name:                   req.Name,
+		ReviewMode:             effectiveReviewMode,
+		Binding:                binding,
+		HeadRevision:           headRevision,
 	}
 	if req.Description != nil {
 		in.Description = *req.Description

@@ -1914,10 +1914,32 @@ paths:
               schema: {$ref: '#/components/schemas/ProjectReceipt'}
         default: {$ref: '#/components/responses/Error'}
   /v1/projects/attach:
+    get:
+      operationId: getAttachmentHistory
+      summary: Read historical attachment defaults for an owner retry without checking current activation
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      responses:
+        '200':
+          description: The key and its committed project attachment, if any. This does not confirm activation.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [request_id]
+                properties:
+                  request_id: {type: string, format: uuid}
+                  receipt: {$ref: '#/components/schemas/ProjectAttachmentReceipt'}
+        default: {$ref: '#/components/responses/Error'}
     post:
       operationId: attachProject
       summary: Atomically register or bind a project to trusted named ACP profiles and activate it live without restarting arteld (owner only)
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - in: query
+          name: replay_only
+          description: When supplied, must be true. Require a matching stored receipt and never create a new binding.
+          schema: {type: string, enum: ['true']}
       requestBody:
         required: true
         content:
@@ -4356,6 +4378,7 @@ components:
             project_id: {$ref: '#/components/schemas/UUID'}
             root_path: {type: string, minLength: 1}
             review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+            expected_project_version: {type: integer, minimum: 1}
             expected_head: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
             expected_repo_common_dir: {type: string, minLength: 1}
             expected_object_format: {type: string, enum: [sha1, sha256]}
