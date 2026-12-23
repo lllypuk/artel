@@ -435,9 +435,12 @@ func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir,
 }
 
 func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) (boundaryRoots, blockedLaunchPaths []string, err error) {
-	bound := snap != nil && snap.Resolved.BoundProjects != nil
-	if bound {
-		_, bound = snap.Resolved.BoundProjects[projectID]
+	if snap == nil {
+		return nil, nil, domain.Conflict("research profile is unavailable")
+	}
+	binding, bound := snap.Resolved.BoundProjects[projectID]
+	if bound && (binding.CanonicalRoot != projectRoot || binding.RepoCommonDir != repoCommonDir) {
+		return nil, nil, domain.Conflict("research target does not match the bound repository")
 	}
 	roots, collectErr := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
 	if collectErr != nil {

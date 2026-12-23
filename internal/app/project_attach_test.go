@@ -1749,6 +1749,14 @@ func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testi
 		t.Fatalf("expected attached linkedWT with external native research ready, got %+v err=%v", rep, err)
 	}
 
+	// During an in-flight refresh the project ID can still resolve to the old profile.
+	if _, err := readiness.ResearchBinding(rec.Project.ID, siblingWT, commonDir, paths.DataDir+".worktrees"); err == nil {
+		t.Fatal("bound research accepted another checkout of the same repository")
+	}
+	if _, err := readiness.ResearchBinding(rec.Project.ID, linkedWT, filepath.Join(extDir, "other.git"), paths.DataDir+".worktrees"); err == nil {
+		t.Fatal("bound research accepted another common directory")
+	}
+
 	// 3. Enqueue research while external symlink is valid, then add a new sibling worktree after attach
 	// and redirect the external symlink into it without changing the catalog profile.
 	goalBlocked := enqueueBoundNativeResearchGoal(t, f.s, readiness, rec.Project, commonDir, shaMain, "Blocked after post-attach symlink redirect")

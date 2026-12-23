@@ -634,6 +634,7 @@ type liveClaimRepoState struct {
 	verifiedProjects   map[string]store.VerifiedProjectRepo
 	verifiedWorkspaces map[string]string
 	checkedUnresolved  map[string]bool
+	disjointRoots      map[string]map[string]bool
 }
 
 func applyLiveClaimRepoState(claimOpts *store.ProjectWorkClaimOptions, live liveClaimRepoState, checkFresh func() bool) {
@@ -642,6 +643,7 @@ func applyLiveClaimRepoState(claimOpts *store.ProjectWorkClaimOptions, live live
 	claimOpts.VerifiedProjectRepos = maps.Clone(live.verifiedProjects)
 	claimOpts.WorkspaceRepoDirs = maps.Clone(live.verifiedWorkspaces)
 	claimOpts.CheckedUnresolvedRoots = live.checkedUnresolved
+	claimOpts.DisjointRootsByRepo = live.disjointRoots
 	claimOpts.CheckSnapshotFresh = checkFresh
 }
 
@@ -664,51 +666,9 @@ func collectLiveWorkspaceInspectRoots(projectRoot string, openWorkspaces []strin
 	return roots
 }
 
-func collectExtraRepoUpdates(
-	extraRoots map[string]string,
-	inspected map[string]repoInspectOutcome,
-	projUpdates map[string]store.VerifiedProjectRepo,
-	wsUpdates map[string]string,
-) map[string]string {
-	var unresolved map[string]string
-	for otherID, otherRoot := range extraRoots {
-		if res := inspected[otherRoot]; res.err == nil && res.repo.CommonDir != "" {
-			projUpdates[otherID] = store.VerifiedProjectRepo{RootPath: otherRoot, CommonDir: res.repo.CommonDir}
-			wsUpdates[otherRoot] = res.repo.CommonDir
-			continue
-		}
-		if otherRoot != "" {
-			if unresolved == nil {
-				unresolved = make(map[string]string)
-			}
-			unresolved[otherID] = otherRoot
-		}
-	}
-	return unresolved
-}
-
-func collectExtraWorkspaceUpdates(
-	extraWorkspaces []string,
-	inspected map[string]repoInspectOutcome,
-	wsUpdates map[string]string,
-) []string {
-	var unresolved []string
-	for _, ws := range extraWorkspaces {
-		if ws == "" {
-			continue
-		}
-		if res := inspected[ws]; res.err == nil && res.repo.CommonDir != "" {
-			wsUpdates[ws] = res.repo.CommonDir
-			continue
-		}
-		unresolved = append(unresolved, ws)
-	}
-	return unresolved
-}
-
 // A slow candidate needs a verified identity before capacity is reserved.
 // Give only unresolved candidates one longer pass, outside the transaction.
-// Never stand in an older mapping for a failed inspection.
+// A failed inspection cannot be replaced with a cached mapping.
 func retryUnresolvedCandidates(ctx context.Context, inspected map[string]repoInspectOutcome, candidates []string) error {
 	var retry []string
 	for _, root := range candidates {
@@ -734,142 +694,74 @@ func inspectLiveWorkspaces(
 	openWorkspaces []string,
 	extraRoots map[string]string,
 	extraWorkspaces []string,
-) (verifiedByWS map[string]string, projUpdates map[string]store.VerifiedProjectRepo, wsUpdates map[string]string, checkedUnresolved map[string]bool, err error) {
+) (liveClaimRepoState, error) {
 	inspected, err := inspectRepoIdentitiesConcurrent(ctx, collectLiveWorkspaceInspectRoots(projectRoot, openWorkspaces, extraRoots, extraWorkspaces))
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return liveClaimRepoState{}, err
+	}
+	if err := retryUnresolvedCandidates(ctx, inspected, openWorkspaces); err != nil {
+		return liveClaimRepoState{}, err
 	}
 
-	if err := retryUnresolvedCandidates(ctx, inspected, openWorkspaces); err != nil {
-		return nil, nil, nil, nil, err
+	live := liveClaimRepoState{
+		verifiedProjects:   make(map[string]store.VerifiedProjectRepo, len(extraRoots)+1),
+		verifiedWorkspaces: make(map[string]string, len(inspected)),
+		checkedUnresolved:  make(map[string]bool),
 	}
-	verifiedByWS = make(map[string]string, len(openWorkspaces)+1)
-	projUpdates = make(map[string]store.VerifiedProjectRepo, len(extraRoots)+1)
-	wsUpdates = make(map[string]string, len(inspected))
-	for _, ws := range openWorkspaces {
-		if res := inspected[ws]; res.err == nil && res.repo.CommonDir != "" {
-			verifiedByWS[ws] = res.repo.CommonDir
-			wsUpdates[ws] = res.repo.CommonDir
-			if ws == projectRoot {
-				projUpdates[projectID] = store.VerifiedProjectRepo{RootPath: projectRoot, CommonDir: res.repo.CommonDir}
-			}
+	for root, res := range inspected {
+		if res.err == nil && res.repo.CommonDir != "" {
+			live.verifiedWorkspaces[root] = res.repo.CommonDir
+		} else {
+			live.checkedUnresolved[root] = true
+		}
+	}
+	recordProject := func(id, root string) {
+		if dir := live.verifiedWorkspaces[root]; dir != "" {
+			live.verifiedProjects[id] = store.VerifiedProjectRepo{RootPath: root, CommonDir: dir}
+		}
+	}
+	recordProject(projectID, projectRoot)
+	for id, root := range extraRoots {
+		recordProject(id, root)
+	}
+	if len(live.checkedUnresolved) > 0 {
+		live.disjointRoots, err = live.proveDisjointRoots(ctx, openWorkspaces)
+	}
+	return live, err
+}
+
+// A worktree listing proves disjointness only for the repository that
+// provided it. Another candidate may still be pinned to a different,
+// currently inaccessible repository. Keep missing proofs conservative.
+func (live liveClaimRepoState) proveDisjointRoots(ctx context.Context, candidates []string) (map[string]map[string]bool, error) {
+	_, perTimeout := currentRepoInspector()
+	disjoint := make(map[string]map[string]bool)
+	for _, workspace := range candidates {
+		dir := live.verifiedWorkspaces[workspace]
+		if dir == "" || disjoint[dir] != nil {
 			continue
 		}
-		if ws != "" {
-			if checkedUnresolved == nil {
-				checkedUnresolved = make(map[string]bool)
-			}
-			checkedUnresolved[ws] = true
-		}
-	}
-	if projectRoot != "" && projUpdates[projectID].CommonDir == "" {
-		if res := inspected[projectRoot]; res.err == nil && res.repo.CommonDir != "" {
-			projUpdates[projectID] = store.VerifiedProjectRepo{RootPath: projectRoot, CommonDir: res.repo.CommonDir}
-			wsUpdates[projectRoot] = res.repo.CommonDir
-			verifiedByWS[projectRoot] = res.repo.CommonDir
-		}
-	}
-	unresolvedExtra := collectExtraRepoUpdates(extraRoots, inspected, projUpdates, wsUpdates)
-	unresolvedWorkspaces := collectExtraWorkspaceUpdates(extraWorkspaces, inspected, wsUpdates)
-	if len(unresolvedExtra) > 0 || len(unresolvedWorkspaces) > 0 {
-		var extraChecked map[string]bool
-		extraChecked, err = matchUnresolvedExtraRootsViaCandidateWorktrees(ctx, verifiedByWS, unresolvedExtra, unresolvedWorkspaces, projUpdates, wsUpdates)
+		budget, err := boundedRepoInspectBudget(ctx, perTimeout)
 		if err != nil {
-			return nil, nil, nil, nil, err
-		}
-		if len(extraChecked) > 0 {
-			if checkedUnresolved == nil {
-				checkedUnresolved = extraChecked
-			} else {
-				maps.Copy(checkedUnresolved, extraChecked)
-			}
-		}
-	}
-	return verifiedByWS, projUpdates, wsUpdates, checkedUnresolved, nil
-}
-
-func collectRemainingUnresolvedSet(unresolvedExtra map[string]string, remWorkspaces map[string]struct{}) map[string]bool {
-	out := make(map[string]bool, len(unresolvedExtra)+len(remWorkspaces))
-	for _, root := range unresolvedExtra {
-		if root != "" {
-			out[root] = true
-		}
-	}
-	for ws := range remWorkspaces {
-		out[ws] = true
-	}
-	return out
-}
-
-func matchUnresolvedAgainstCandidateRoots(
-	commonDir string,
-	candRoots []string,
-	unresolvedExtra map[string]string,
-	remWorkspaces map[string]struct{},
-	projUpdates map[string]store.VerifiedProjectRepo,
-	wsUpdates map[string]string,
-) {
-	for otherID, otherRoot := range unresolvedExtra {
-		if registeredRootMatchesWorktrees(otherRoot, candRoots) {
-			projUpdates[otherID] = store.VerifiedProjectRepo{RootPath: otherRoot, CommonDir: commonDir}
-			wsUpdates[otherRoot] = commonDir
-			delete(unresolvedExtra, otherID)
-		}
-	}
-	for ws := range remWorkspaces {
-		if registeredRootMatchesWorktrees(ws, candRoots) {
-			wsUpdates[ws] = commonDir
-			delete(remWorkspaces, ws)
-		}
-	}
-}
-
-func matchUnresolvedExtraRootsViaCandidateWorktrees(
-	ctx context.Context,
-	verifiedByWS map[string]string,
-	unresolvedExtra map[string]string,
-	unresolvedWorkspaces []string,
-	projUpdates map[string]store.VerifiedProjectRepo,
-	wsUpdates map[string]string,
-) (checkedUnresolved map[string]bool, err error) {
-	_, perTimeout := currentRepoInspector()
-	candByCommonDir := make(map[string]string, len(verifiedByWS))
-	for ws, commonDir := range verifiedByWS {
-		if ws != "" && commonDir != "" && candByCommonDir[commonDir] == "" {
-			candByCommonDir[commonDir] = ws
-		}
-	}
-	remWorkspaces := make(map[string]struct{}, len(unresolvedWorkspaces))
-	for _, ws := range unresolvedWorkspaces {
-		if ws != "" {
-			remWorkspaces[ws] = struct{}{}
-		}
-	}
-	allCandidatesChecked := len(candByCommonDir) > 0
-	for commonDir, candDir := range candByCommonDir {
-		if len(unresolvedExtra) == 0 && len(remWorkspaces) == 0 {
-			return nil, nil
-		}
-		budget, budgetErr := boundedRepoInspectBudget(ctx, perTimeout)
-		if budgetErr != nil {
-			return nil, budgetErr
+			return nil, err
 		}
 		subCtx, cancel := context.WithTimeout(ctx, budget)
-		candRoots, rootErr := collectRepositoryBoundaryRoots(subCtx, candDir, "", commonDir)
+		roots, rootErr := collectRepositoryBoundaryRoots(subCtx, workspace, "", dir)
 		cancel()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if rootErr != nil || len(candRoots) == 0 {
-			allCandidatesChecked = false
+		if rootErr != nil || len(roots) == 0 {
 			continue
 		}
-		matchUnresolvedAgainstCandidateRoots(commonDir, candRoots, unresolvedExtra, remWorkspaces, projUpdates, wsUpdates)
+		disjoint[dir] = make(map[string]bool)
+		for path := range live.checkedUnresolved {
+			if !registeredRootMatchesWorktrees(path, roots) {
+				disjoint[dir][path] = true
+			}
+		}
 	}
-	if !allCandidatesChecked || (len(unresolvedExtra) == 0 && len(remWorkspaces) == 0) {
-		return nil, nil
-	}
-	return collectRemainingUnresolvedSet(unresolvedExtra, remWorkspaces), nil
+	return disjoint, nil
 }
 
 func registeredRootMatchesWorktrees(otherRoot string, candRoots []string) bool {
@@ -901,10 +793,11 @@ func (p *acpWorkerPool) resolveLiveRepoDirsForClaim(
 	if err != nil || len(openWorkspaces) == 0 {
 		return snap, liveClaimRepoState{}, false, err
 	}
-	verifiedByWS, projUpdates, wsUpdates, checkedUnresolved, err := inspectLiveWorkspaces(ctx, projectID, projectRoot, openWorkspaces, extraRoots, extraWorkspaces)
+	state, err := inspectLiveWorkspaces(ctx, projectID, projectRoot, openWorkspaces, extraRoots, extraWorkspaces)
 	if err != nil {
 		return snap, liveClaimRepoState{}, false, err
 	}
+	projUpdates, wsUpdates := state.verifiedProjects, state.verifiedWorkspaces
 	liveSnapGen := startGen
 	if len(projUpdates) > 0 || len(wsUpdates) > 0 {
 		if updated, changed, genMatched := p.w.Runtime.updateLiveRepoDirsForGen(startGen, projUpdates, wsUpdates); updated != nil {
@@ -919,17 +812,7 @@ func (p *acpWorkerPool) resolveLiveRepoDirsForClaim(
 			}
 		}
 	}
-	for ws, dir := range verifiedByWS {
-		if ws != "" && dir != "" && wsUpdates[ws] == "" {
-			wsUpdates[ws] = dir
-		}
-	}
-	state := liveClaimRepoState{
-		snapGen:            liveSnapGen,
-		verifiedProjects:   projUpdates,
-		verifiedWorkspaces: wsUpdates,
-		checkedUnresolved:  checkedUnresolved,
-	}
+	state.snapGen = liveSnapGen
 	return snap, state, true, nil
 }
 

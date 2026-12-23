@@ -1450,7 +1450,7 @@ func TestClaimProjectWorkVerifyRepoSnapshotPreventsStaleIDAndBindingFallback(t *
 	mustClaimNoWork(t, s, projA, separateMaps, "separate WorkspaceRepoDirs enforces limit from unpinned open queue")
 
 	// 4. New stricter project D on rootHung: unverified triggers ErrClaimRepoStateStale,
-	//    while CheckedUnresolvedRoots[rootHung]=true proves disjointness and avoids stalling A.
+	//    while a worktree check scoped to A proves disjointness and avoids stalling A.
 	archiveStoreProject(t, s, projB)
 	projHung := addStoreProject(t, s, rootHung, domain.ReviewModeCoordinator)
 	hungOpts := baseOpts
@@ -1462,6 +1462,8 @@ func TestClaimProjectWorkVerifyRepoSnapshotPreventsStaleIDAndBindingFallback(t *
 	mustClaimStaleRepo(t, s, projA, hungOpts, "new unverified stricter project")
 
 	hungOpts.CheckedUnresolvedRoots = map[string]bool{rootHung: true}
+	mustClaimNoWork(t, s, projA, hungOpts, "failed inspection alone cannot prove disjointness")
+	hungOpts.DisjointRootsByRepo = map[string]map[string]bool{commonA: {rootHung: true}}
 	a2 := mustClaimACPWork(t, s, projA, hungOpts, rA2, domain.Coordinator)
 
 	// 5. Tighter durable binding limit (1) overrides looser stale opts.MaxConcurrent/ProjectLimits (2).
@@ -1553,4 +1555,50 @@ func TestClaimProjectWorkCheckSnapshotFreshAbortsAfterSQLiteWait(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestResearchEnqueueChecksDurableProjectIdentity(t *testing.T) {
+	s := openTest(t)
+	root := t.TempDir()
+	proj := addStoreProject(t, s, root, domain.ReviewModeCoordinator)
+	in := sampleResearchInput(proj, root, strings.Repeat("e", 40), 0)
+	bindStoreTestProject(t, s, proj, root, in.RepoCommonDir, 1)
+	goal := mustCreateManagedBrief(t, s, proj, "Enqueue while refresh is delayed")
+	moved := t.TempDir()
+	moveStoreProjectRoot(t, s, proj, moved)
+	stale := in
+	stale.ProjectRoot = moved
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
+		t.Fatal("queued research after root changed before profile refresh")
+	}
+	moveStoreProjectRoot(t, s, proj, root)
+	stale = in
+	stale.RepoCommonDir = moved
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
+		t.Fatal("queued research after repository identity changed")
+	}
+	mustEnqueueEpicResearch(t, s, goal.ID, "", in)
+}
+
+func TestClaimProjectWorkPinnedQueueNeedsItsOwnPeerCheck(t *testing.T) {
+	s := openTest(t)
+	x, y, linked := t.TempDir(), t.TempDir(), t.TempDir()
+	a := addStoreProject(t, s, x, domain.ReviewModeCoordinator)
+	first := startRequestWithReadyWorkspace(t, s, a, x, "old X1")
+	second := startRequestWithReadyWorkspace(t, s, a, x, "old X2")
+	moveStoreProjectRoot(t, s, a, y)
+	independent := startRequestWithReadyWorkspace(t, s, a, y, "new Y")
+	b := addStoreProject(t, s, linked, domain.ReviewModeCoordinator)
+	opts := ProjectWorkClaimOptions{MaxConcurrent: 2, ProjectLimits: map[string]int{a: 2, b: 1}, VerifyRepoSnapshot: true,
+		WorkspaceRepoDirs:      map[string]string{y: y + "/.git"},
+		CheckedUnresolvedRoots: map[string]bool{x: true, linked: true},
+	}
+	a1 := mustClaimACPWork(t, s, a, opts, first, domain.Coordinator)
+	opts.DisjointRootsByRepo = map[string]map[string]bool{y + "/.git": {linked: true, x: true}}
+	// Only Y could be inspected. Never infer that B is also independent of X.
+	mustClaimACPWork(t, s, a, opts, independent, domain.Coordinator)
+	if err := s.FinishACP(t.Context(), a1, ""); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimACPWork(t, s, a, opts, second, domain.Coordinator)
 }

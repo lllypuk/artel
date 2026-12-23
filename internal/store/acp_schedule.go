@@ -41,13 +41,16 @@ type VerifiedProjectRepo struct {
 var ErrClaimRepoStateStale = errors.New("project repository snapshot changed before claim")
 
 type ProjectWorkClaimOptions struct {
-	MaxConcurrent          int
-	ProjectLimits          map[string]int
-	ProjectRepoDirs        map[string]string
-	WorkspaceRepoDirs      map[string]string
-	VerifyRepoSnapshot     bool
-	VerifiedProjectRepos   map[string]VerifiedProjectRepo
+	MaxConcurrent        int
+	ProjectLimits        map[string]int
+	ProjectRepoDirs      map[string]string
+	WorkspaceRepoDirs    map[string]string
+	VerifyRepoSnapshot   bool
+	VerifiedProjectRepos map[string]VerifiedProjectRepo
+	// CheckedUnresolvedRoots records attempted discovery, not independence.
 	CheckedUnresolvedRoots map[string]bool
+	// Indexed by candidate common directory, then by unresolved peer path.
+	DisjointRootsByRepo map[string]map[string]bool
 	// CheckSnapshotFresh, when non-nil, is called inside the claim write
 	// transaction after SQLite acquires the transaction lock and again before
 	// committing to verify the caller's runtime snapshot generation did not
@@ -428,6 +431,8 @@ type repoGroupIndex struct {
 	wsToRepo     map[string]string
 	projToRepo   map[string]string
 	bindingLimit map[string]int
+	unresolved   map[string]bool
+	disjoint     map[string]map[string]bool
 }
 
 func loadRepoGroupIndexTx(ctx context.Context, tx *sql.Tx, opts ProjectWorkClaimOptions) (repoGroupIndex, error) {
@@ -437,6 +442,7 @@ func loadRepoGroupIndexTx(ctx context.Context, tx *sql.Tx, opts ProjectWorkClaim
 		wsToRepo:     make(map[string]string, len(opts.WorkspaceRepoDirs)),
 		projToRepo:   make(map[string]string, len(opts.ProjectRepoDirs)+len(opts.VerifiedProjectRepos)),
 		bindingLimit: make(map[string]int),
+		unresolved:   opts.CheckedUnresolvedRoots, disjoint: opts.DisjointRootsByRepo,
 	}
 	for ws, repo := range opts.WorkspaceRepoDirs {
 		if ws != "" && repo != "" {
@@ -545,24 +551,24 @@ func (idx repoGroupIndex) resolvedRepoForWorkspace(projectID, ws string) string 
 	return ""
 }
 
-func workMatchesCandidateRepo(workRepoDir, workWorkspace, candRepoDir, candWorkspace string) bool {
+// When discovery failed, include a peer in the capacity calculation unless
+// the specific candidate repository ruled it out. A durable pin still takes
+// precedence over the current identity of a moved checkout.
+func (idx repoGroupIndex) workMatchesCandidateRepo(workRepoDir, workWorkspace, candRepoDir, candWorkspace string) bool {
 	if candRepoDir != "" && workRepoDir != "" {
 		return workRepoDir == candRepoDir
 	}
-	return workWorkspace == candWorkspace
+	if workWorkspace == candWorkspace {
+		return true
+	}
+	return workRepoDir == "" && idx.unresolved[workWorkspace] && !idx.disjoint[candRepoDir][workWorkspace]
 }
 
 func projectMatchesCandidateRepo(idx repoGroupIndex, p projectRepoRow, candRepoDir, candWorkspace string) bool {
-	if candRepoDir != "" {
-		if idx.projToRepo[p.id] == candRepoDir {
-			return true
-		}
-		if p.rootPath != "" && idx.wsToRepo[p.rootPath] == candRepoDir {
-			return true
-		}
-		return p.rootPath == candWorkspace && idx.projToRepo[p.id] == "" && idx.wsToRepo[p.rootPath] == ""
+	if candRepoDir != "" && (idx.projToRepo[p.id] == candRepoDir || idx.wsToRepo[p.rootPath] == candRepoDir) {
+		return true
 	}
-	return p.rootPath == candWorkspace
+	return idx.workMatchesCandidateRepo(idx.resolvedRepoForWorkspace(p.id, p.rootPath), p.rootPath, candRepoDir, candWorkspace)
 }
 
 type activeRepoSlot struct {
@@ -736,7 +742,7 @@ func candidateRepoCapacity(
 	wsLimit := projectLimit
 	active := 0
 	for _, slot := range activeSlots {
-		if !workMatchesCandidateRepo(slot.repoDir, slot.workspace, candRepoDir, candWorkspace) {
+		if !idx.workMatchesCandidateRepo(slot.repoDir, slot.workspace, candRepoDir, candWorkspace) {
 			continue
 		}
 		active++
@@ -757,7 +763,7 @@ func candidateRepoCapacity(
 		}
 	}
 	for _, item := range openOther {
-		if workMatchesCandidateRepo(item.repoDir, item.workspace, candRepoDir, candWorkspace) {
+		if idx.workMatchesCandidateRepo(item.repoDir, item.workspace, candRepoDir, candWorkspace) {
 			if otherLimit := effectiveProjectLimit(item.projectID, projectLimits, idx.bindingLimit); otherLimit < wsLimit {
 				wsLimit = otherLimit
 			}

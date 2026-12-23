@@ -3169,8 +3169,10 @@ func TestACPWorkersSlowCandidateDiscovery(t *testing.T) {
 			}
 			proj, _ := createBoundTestProject(t, f, "slow-repo")
 			cat.cfg.Projects = map[string]acp.Project{
-				proj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+				proj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 2},
 			}
+			// Even an uninspectable stricter neighbor must not suppress a terminal timeout.
+			f.run(app.Command{Action: app.CreateProject, Name: ptr("manual"), RootPath: ptr(t.TempDir())})
 			rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
 			if err != nil {
 				t.Fatal(err)
