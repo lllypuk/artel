@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1313,5 +1314,480 @@ func TestWavesCLIStaticInlineRolesAndControlCharEscaping(t *testing.T) {
 	}
 	if _, err := os.Stat(senv.marker); !os.IsNotExist(err) {
 		t.Fatalf("static inline roles CLI test executed sentinel: %v", err)
+	}
+}
+
+func seed32AmpersandProjectsCLI(t *testing.T, env wavesCLITestEnv) []string {
+	t.Helper()
+	reposDir := canonicalProjectTempDir(t)
+	desc := strings.Repeat("&", 16*1024)
+	ids := make([]string, 0, domain.WaveMaxProjects)
+	for i := range domain.WaveMaxProjects {
+		repoRoot, repoHead := newTempGitRepo(t, reposDir, fmt.Sprintf("amp-repo-%02d", i+1))
+		code, out, errOut := runWavesCLI("projects", "attach",
+			"--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--name", fmt.Sprintf("AmpProj %02d", i+1),
+			"--description", desc,
+			"--root", repoRoot,
+			"--expected-head", repoHead,
+			"--coordinator", "coord",
+			"--developer", "dev",
+			"--max-concurrent", "1")
+		if code != 0 {
+			t.Fatalf("projects attach #%d failed: code=%d err=%q", i+1, code, errOut)
+		}
+		var rec domain.ProjectAttachmentReceipt
+		if err := json.Unmarshal([]byte(out), &rec); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, rec.Project.ID)
+	}
+	return ids
+}
+
+func write32AmpersandWaveSpec(t *testing.T, dir string, ver int, projectIDs []string, padWhitespaceNearCap bool) string {
+	t.Helper()
+	projects := make([]map[string]any, 0, len(projectIDs))
+	for i, id := range projectIDs {
+		projects = append(projects, map[string]any{
+			"key":        fmt.Sprintf("P%02d", i+1),
+			"project_id": id,
+		})
+	}
+	// 32 items (one per project) x 6000 literal '&' goals (~198 KiB raw JSON body < 256 KiB MaxBody)
+	// expands 6x (~1.10 MiB) via Go json.Marshal HTML escaping on top of 32 x 16 KiB
+	// '&' DB descriptions (~3.0 MiB), so even one WaveVersion exceeds 4 MiB (~4.2 MiB).
+	goalPad := strings.Repeat("&", 6000)
+	items := make([]map[string]any, 0, len(projectIDs))
+	for i := range len(projectIDs) {
+		items = append(items, map[string]any{
+			"key":         fmt.Sprintf("P%02d-1", i+1),
+			"project_key": fmt.Sprintf("P%02d", i+1),
+			"goal":        fmt.Sprintf("v%d-item%02d-%s", ver, i+1, goalPad),
+		})
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]any{
+		"title":    fmt.Sprintf("Max Enriched Ampersand Wave v%d", ver),
+		"projects": projects,
+		"items":    items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	if padWhitespaceNearCap {
+		// Pad leading insignificant whitespace right up to waveSpecMaxBytes - 4 so
+		// revise MUST compact whitespace without HTML-escaping '&' before adding expected_version.
+		padLen := waveSpecMaxBytes - 4 - len(raw)
+		if padLen > 0 {
+			raw = append(bytes.Repeat([]byte(" "), padLen), raw...)
+		}
+	}
+	if len(raw) > waveSpecMaxBytes {
+		t.Fatalf("spec file unexpectedly exceeds 256 KiB cap: %d bytes", len(raw))
+	}
+	p := filepath.Join(dir, fmt.Sprintf("amp32-v%d.json", ver))
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func assertAmpersandWavePreviewCreateReviseCLI(t *testing.T, env wavesCLITestEnv, specDir string, projectIDs []string) (waveID, v3Digest string) {
+	t.Helper()
+	specV1 := write32AmpersandWaveSpec(t, specDir, 1, projectIDs, false)
+	code, prevJSON, errOut := runWavesCLI("waves", "preview", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specV1)
+	if code != 0 || len(prevJSON) <= projectResponseLimit {
+		t.Fatalf("32-project ampersand preview failed or not >4MiB: code=%d bytes=%d err=%q", code, len(prevJSON), errOut)
+	}
+	code, prevText, errOut := runWavesCLI("waves", "preview", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specV1, "--format", "text")
+	if code != 0 {
+		t.Fatalf("32-project ampersand preview text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveAdmissionText(t, "32-project ampersand preview text", prevText)
+
+	code, createJSON, errOut := runWavesCLI("waves", "create", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specV1)
+	if code != 0 || len(createJSON) <= projectResponseLimit {
+		t.Fatalf("32-project ampersand create failed or not >4MiB: code=%d bytes=%d err=%q", code, len(createJSON), errOut)
+	}
+	var created waveCreateResponse
+	if err := json.Unmarshal([]byte(createJSON), &created); err != nil {
+		t.Fatal(err)
+	}
+	waveID = created.Wave.ID
+	lastDigest := created.Version.Digest
+
+	// Approve v1 (populating all 32 AuthorizedAttachments with 16 KiB '&' descriptions), then reject v2,
+	// and revise v3 from a whitespace-padded spec right near the 256 KiB cap.
+	decisions := []string{"approved", "rejected"}
+	for ver := 2; ver <= 3; ver++ {
+		code, decJSON, errOut := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--wave", waveID, "--expected-version", strconv.Itoa(ver-1), "--expected-digest", lastDigest, "--decision", decisions[ver-2])
+		if code != 0 || len(decJSON) == 0 {
+			t.Fatalf("32-project ampersand decide v%d (%s) failed: code=%d err=%q", ver-1, decisions[ver-2], code, errOut)
+		}
+		specNext := write32AmpersandWaveSpec(t, specDir, ver, projectIDs, ver == 3)
+		code, revJSON, errOut := runWavesCLI("waves", "revise", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--wave", waveID, "--expected-version", strconv.Itoa(ver-1), "--file", specNext)
+		if code != 0 || len(revJSON) <= projectResponseLimit {
+			t.Fatalf("32-project ampersand revise v%d failed or not >4MiB: code=%d bytes=%d err=%q", ver, code, len(revJSON), errOut)
+		}
+		var saved waveVersionResponse
+		if err := json.Unmarshal([]byte(revJSON), &saved); err != nil {
+			t.Fatal(err)
+		}
+		lastDigest = saved.Digest
+	}
+	return waveID, lastDigest
+}
+
+func assertAmpersandWaveMinAndZeroShowCLI(t *testing.T, env wavesCLITestEnv, waveID, v3Digest string) {
+	t.Helper()
+	// 1. Minimal page: --versions-limit 1 --decisions-limit 0 --events-limit 0 (JSON & text).
+	code, minJSON, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", waveID, "--versions-limit", "1", "--decisions-limit", "0", "--events-limit", "0")
+	if code != 0 || len(minJSON) <= 2*projectResponseLimit {
+		t.Fatalf("minimal show failed or unexpectedly small: code=%d bytes=%d err=%q", code, len(minJSON), errOut)
+	}
+	code, minText, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", waveID, "--versions-limit", "1", "--decisions-limit", "0", "--events-limit", "0", "--format", "text")
+	if code != 0 || !strings.Contains(minText, "Current version v3 digest: "+v3Digest) || strings.Contains(minText, "--expected-version 1 ") {
+		t.Fatalf("minimal show text failed: code=%d err=%q", code, errOut)
+	}
+
+	// 2. Zero-limit page: current_version only.
+	code, zeroJSON, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", waveID, "--versions-limit", "0", "--decisions-limit", "0", "--events-limit", "0")
+	if code != 0 || len(zeroJSON) <= projectResponseLimit {
+		t.Fatalf("zero-limit show failed: code=%d bytes=%d err=%q", code, len(zeroJSON), errOut)
+	}
+	var zeroView waveViewResponse
+	if err := json.Unmarshal([]byte(zeroJSON), &zeroView); err != nil {
+		t.Fatal(err)
+	}
+	if zeroView.CurrentVersion.Version != 3 || len(zeroView.Versions) != 0 || !zeroView.HasMoreVersions || !zeroView.HasMoreDecisions || !zeroView.HasMoreEvents {
+		t.Fatalf("unexpected zero-limit show view: cur=v%d v=%d more=(%v,%v,%v)",
+			zeroView.CurrentVersion.Version, len(zeroView.Versions), zeroView.HasMoreVersions, zeroView.HasMoreDecisions, zeroView.HasMoreEvents)
+	}
+}
+
+func assertAmpersandWaveShowVariantsCLI(t *testing.T, env wavesCLITestEnv, waveID, v3Digest string) {
+	t.Helper()
+	assertAmpersandWaveMinAndZeroShowCLI(t, env, waveID, v3Digest)
+
+	// 3. Default page packs 1 version + 1 approved decision + all 5 events and stays under waveResponseLimit (24 MiB).
+	code, defJSON, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--wave", waveID)
+	if code != 0 || len(defJSON) >= waveResponseLimit {
+		t.Fatalf("default show failed or exceeded 24 MiB: code=%d bytes=%d err=%q", code, len(defJSON), errOut)
+	}
+	var defView waveViewResponse
+	if err := json.Unmarshal([]byte(defJSON), &defView); err != nil {
+		t.Fatal(err)
+	}
+	if defView.CurrentVersion.Version != 3 || len(defView.Versions) != 1 || len(defView.Decisions) != 1 ||
+		defView.Decisions[0].Decision != domain.WaveDecisionApproved || len(defView.Decisions[0].AuthorizedAttachments) != domain.WaveMaxProjects ||
+		len(defView.Events) != 5 {
+		t.Fatalf("unexpected default show packing: cur=v%d v=%d d=%d e=%d",
+			defView.CurrentVersion.Version, len(defView.Versions), len(defView.Decisions), len(defView.Events))
+	}
+	code, defText, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--wave", waveID, "--format", "text")
+	if code != 0 {
+		t.Fatalf("default show text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveAdmissionText(t, "32-project ampersand default show text", defText)
+
+	// 4. Full cursor walks across all 3 versions, 2 decisions, and 5 events with zero skips/duplicates.
+	assertWavesCLIVersionsWalk(t, env, waveID, 3)
+	assertWavesCLIDecisionsAndEventsWalk(t, env, waveID, 2, 5)
+}
+
+func assertResponseLimitEnforcementCLI(t *testing.T, tokenFile string) {
+	t.Helper()
+	// Non-wave command (projects list) strictly retains the 4 MiB projectResponseLimit.
+	over4MiB := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		pad := strings.Repeat("a", int(projectResponseLimit))
+		_, _ = w.Write([]byte(`{"items":[],"pad":"` + pad + `"}`))
+	}))
+	defer over4MiB.Close()
+	code, out, errOut := runWavesCLI("projects", "list", "--endpoint", over4MiB.URL, "--token-file", tokenFile)
+	if code != 1 || out != "" || !strings.Contains(errOut, "invalid API response") {
+		t.Fatalf("projects list must reject >4 MiB response: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Waves command remains strictly bounded at waveResponseLimit (24 MiB).
+	over24MiB := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		pad := strings.Repeat("a", int(waveResponseLimit))
+		_, _ = w.Write([]byte(`{"items":[],"pad":"` + pad + `"}`))
+	}))
+	defer over24MiB.Close()
+	code, out, errOut = runWavesCLI("waves", "list", "--endpoint", over24MiB.URL, "--token-file", tokenFile)
+	if code != 1 || out != "" || !strings.Contains(errOut, "invalid API response") {
+		t.Fatalf("waves list must reject >24 MiB response: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	assertEpicGoalsProposeKeepsJSONMarshalCompaction(t, tokenFile)
+}
+
+func assertEpicGoalsProposeKeepsJSONMarshalCompaction(t *testing.T, tokenFile string) {
+	t.Helper()
+	var captured []byte
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		captured, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read epic-goals body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"version":1,"goal_id":"` + uuid.NewV4().String() + `"}`))
+	}))
+	defer srv.Close()
+
+	propFile := filepath.Join(t.TempDir(), "proposal.json")
+	if err := os.WriteFile(propFile, []byte("{\n  \"expected_version\": 0,\n  \"title\": \"A & B\"\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runWavesCLI("epic-goals", "propose",
+		"--endpoint", srv.URL, "--token-file", tokenFile,
+		"--project", uuid.NewV4().String(), "--goal", uuid.NewV4().String(),
+		"--file", propFile)
+	if code != 0 {
+		t.Fatalf("epic-goals propose failed: code=%d err=%q", code, errOut)
+	}
+	// epic-goals propose passes json.RawMessage -> json.Marshal, compacting whitespace as before.
+	if string(captured) != `{"expected_version":0,"title":"A \u0026 B"}` {
+		t.Fatalf("epic-goals propose body encoding changed unexpectedly: %q", string(captured))
+	}
+}
+
+func buildOver16MiBApprovedWaveViewFixture(waveID string) waveViewResponse {
+	desc := strings.Repeat("&", 16*1024)
+	longSeg := strings.Repeat("&", 200)
+	pathPrefix := "/" + strings.Repeat(longSeg+"/", 15) // ~3016 bytes + unique suffix ≈ 3022 bytes
+	goalPad := strings.Repeat("&", 3800)
+	head := strings.Repeat("a", 40)
+	coordVer := strings.Repeat("1", 64)
+	devVer := strings.Repeat("2", 64)
+
+	buildVer := func(ver int64) waveVersionResponse {
+		projects := make([]domain.WaveProjectSpec, 0, domain.WaveMaxProjects)
+		items := make([]domain.WaveWorkItem, 0, domain.WaveMaxItems)
+		for i := range domain.WaveMaxProjects {
+			key := fmt.Sprintf("P%02d", i+1)
+			root := fmt.Sprintf("%sp%02d", pathPrefix, i+1)
+			common := root + "/.git"
+			p := domain.WaveProjectSpec{
+				Key:                   key,
+				Kind:                  domain.WaveProjectExisting,
+				ProjectID:             uuid.NewV4().String(),
+				Name:                  "Project " + key,
+				Description:           desc,
+				RootPath:              root,
+				RepoCommonDir:         common,
+				ObjectFormat:          "sha1",
+				ObservedHead:          head,
+				ReviewMode:            domain.ReviewModeCoordinator,
+				BindingSource:         "durable",
+				MaxConcurrentRequests: 1,
+				SharedRepoGroupLimit:  1,
+				Profiles: domain.WaveProfileSet{
+					Coordinator: &domain.ProfileRef{Name: "coord", Version: coordVer},
+					Developer:   &domain.ProfileRef{Name: "dev", Version: devVer},
+				},
+				DeliveryScope: domain.RuntimeDeliveryScopeLocal,
+				Status:        domain.WavePreviewReady,
+				Blockers:      []domain.WaveBlocker{},
+			}
+			p.ConditionDigest = domain.ComputeWaveProjectConditionDigest(p)
+			projects = append(projects, p)
+			for j := range 2 {
+				item := domain.WaveWorkItem{
+					Key:                  fmt.Sprintf("%s-%d", key, j+1),
+					ProjectKey:           key,
+					Goal:                 fmt.Sprintf("v%d-%s-%d-%s", ver, key, j+1, goalPad),
+					ExpectedBaseRevision: head,
+					DependsOn:            []string{},
+					MergeConditions:      []domain.WaveMergeCondition{},
+					Permissions:          domain.WavePermissionSummary{DeliveryScope: domain.RuntimeDeliveryScopeLocal},
+					Limits:               domain.WaveLimitSummary{ProjectMaxConcurrent: 1, SharedRepoMaxConcurrent: 1, RepoCommonDir: common},
+					Status:               domain.WavePreviewReady,
+					Blockers:             []domain.WaveBlocker{},
+					ReapprovalState:      domain.WaveReapprovalNew,
+				}
+				item.ConditionDigest = domain.ComputeWaveItemConditionDigest(item, p.ConditionDigest)
+				items = append(items, item)
+			}
+		}
+		wv := domain.WaveVersion{
+			WaveID:        waveID,
+			Version:       ver,
+			Title:         fmt.Sprintf("Long Path Approved Wave v%d", ver),
+			Projects:      projects,
+			Items:         items,
+			ReadyProjects: domain.WaveMaxProjects,
+			ReadyItems:    domain.WaveMaxItems,
+			NewItems:      domain.WaveMaxItems,
+			CreatedBy:     domain.RequestOwner,
+			CreatedAt:     "2026-12-23T00:00:00Z",
+		}
+		wv.Digest = domain.ComputeWaveVersionDigest(wv)
+		return waveVersionResponse{
+			WaveVersion: wv,
+			Admission: waveAdmissionNotice{
+				Status:          waveAdmissionNotStarted,
+				Started:         false,
+				ApprovalWarning: "Approving authorizes future admission once enabled.",
+				StatusNotice:    "Wave admission has not started yet.",
+			},
+		}
+	}
+
+	v1 := buildVer(1)
+	v2 := buildVer(2)
+	attachments := make([]domain.WaveAuthorizedAttachment, 0, len(v1.Projects))
+	for _, p := range v1.Projects {
+		attachments = append(attachments, domain.WaveAuthorizedAttachment{
+			ProjectKey:            p.Key,
+			Kind:                  p.Kind,
+			Action:                domain.WaveAttachExistingProject,
+			ProjectID:             p.ProjectID,
+			Name:                  p.Name,
+			Description:           p.Description,
+			CanonicalRoot:         p.RootPath,
+			RepoCommonDir:         p.RepoCommonDir,
+			ObjectFormat:          p.ObjectFormat,
+			ObservedHead:          p.ObservedHead,
+			ReviewMode:            p.ReviewMode,
+			MaxConcurrentRequests: p.MaxConcurrentRequests,
+			Profiles:              p.Profiles,
+			ConditionDigest:       p.ConditionDigest,
+		})
+	}
+	authItems := make([]domain.WaveAuthorizedItem, 0, len(v1.Items))
+	for _, it := range v1.Items {
+		authItems = append(authItems, domain.WaveAuthorizedItem{
+			ItemKey:         it.Key,
+			ProjectKey:      it.ProjectKey,
+			Scope:           domain.WaveAuthAdmit,
+			ConditionDigest: it.ConditionDigest,
+		})
+	}
+	decID := uuid.NewV4().String()
+	return waveViewResponse{
+		Wave: domain.Wave{
+			ID:                    waveID,
+			Title:                 v2.Title,
+			CurrentVersion:        2,
+			LatestDecisionID:      decID,
+			LatestDecisionVersion: 1,
+			LatestDecisionKind:    domain.WaveDecisionApproved,
+			CreatedBy:             domain.RequestOwner,
+			CreatedAt:             "2026-12-23T00:00:00Z",
+			UpdatedAt:             "2026-12-23T00:01:00Z",
+		},
+		CurrentVersion: v2,
+		Versions:       []waveVersionResponse{v1},
+		Decisions: []domain.WaveDecision{{
+			ID:                    decID,
+			WaveID:                waveID,
+			WaveVersion:           1,
+			VersionDigest:         v1.Digest,
+			Decision:              domain.WaveDecisionApproved,
+			Actor:                 domain.RequestOwner,
+			Comment:               strings.Repeat("&", 1024),
+			AuthorizedAttachments: attachments,
+			AuthorizedItems:       authItems,
+			CreatedAt:             "2026-12-23T00:00:30Z",
+		}},
+		Events: []domain.WaveEvent{
+			{Seq: 1, WaveID: waveID, WaveVersion: 1, Action: domain.WaveEventCreated, Actor: domain.RequestOwner, Timestamp: "2026-12-23T00:00:00Z", Detail: map[string]any{"digest": v1.Digest}},
+			{Seq: 2, WaveID: waveID, WaveVersion: 1, DecisionID: decID, Action: domain.WaveEventDecided, Actor: domain.RequestOwner, Timestamp: "2026-12-23T00:00:30Z", Detail: map[string]any{"decision": "approved"}},
+			{Seq: 3, WaveID: waveID, WaveVersion: 2, Action: domain.WaveEventVersionCreated, Actor: domain.RequestOwner, Timestamp: "2026-12-23T00:01:00Z", Detail: map[string]any{"digest": v2.Digest}},
+		},
+		NextVersionsAfter: 1,
+		HasMoreVersions:   true,
+		Admission:         v2.Admission,
+	}
+}
+
+func TestWavesCLIShowApprovedOver16MiBWithLongPaths(t *testing.T) {
+	home := canonicalProjectTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	paths, err := local.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.InitToken(paths.TokenFile); err != nil {
+		t.Fatal(err)
+	}
+
+	waveID := uuid.NewV4().String()
+	fixture := buildOver16MiBApprovedWaveViewFixture(waveID)
+	raw, err := json.Marshal(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= 16*1024*1024 || len(raw) >= waveResponseLimit {
+		t.Fatalf("fixture size %d must be strictly between 16 MiB and 24 MiB", len(raw))
+	}
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	code, jsonOut, errOut := runWavesCLI("waves", "show", "--endpoint", srv.URL, "--token-file", paths.TokenFile, "--wave", waveID)
+	if code != 0 || len(jsonOut) <= 16*1024*1024 {
+		t.Fatalf("waves show on >16 MiB approved fixture failed: code=%d bytes=%d err=%q", code, len(jsonOut), errOut)
+	}
+	var got waveViewResponse
+	if err := json.Unmarshal([]byte(jsonOut), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.CurrentVersion.Version != 2 || len(got.Decisions) != 1 || got.Decisions[0].Decision != domain.WaveDecisionApproved ||
+		len(got.Decisions[0].AuthorizedAttachments) != domain.WaveMaxProjects || len(got.Decisions[0].AuthorizedItems) != domain.WaveMaxItems {
+		t.Fatalf("unexpected decoded >16 MiB approved show view: cur=v%d dec=%d", got.CurrentVersion.Version, len(got.Decisions))
+	}
+
+	code, textOut, errOut := runWavesCLI("waves", "show", "--endpoint", srv.URL, "--token-file", paths.TokenFile, "--wave", waveID, "--format", "text")
+	if code != 0 || !strings.Contains(textOut, "Current version v2 digest: "+fixture.CurrentVersion.Digest) || strings.Contains(textOut, "--expected-version 1 ") {
+		t.Fatalf("waves show --format text on >16 MiB approved fixture failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveAdmissionText(t, ">16 MiB approved show text", textOut)
+}
+
+func TestWavesCLIEnrichedAmpersandsAndResponseLimits(t *testing.T) {
+	env := newWavesCLITestEnv(t)
+	projectIDs := seed32AmpersandProjectsCLI(t, env)
+	specDir := t.TempDir()
+
+	waveID, v3Digest := assertAmpersandWavePreviewCreateReviseCLI(t, env, specDir, projectIDs)
+	assertAmpersandWaveShowVariantsCLI(t, env, waveID, v3Digest)
+
+	code, listOut, errOut := runWavesCLI("waves", "list", "--endpoint", env.endpoint, "--token-file", env.tokenFile)
+	if code != 0 || !strings.Contains(listOut, waveID) {
+		t.Fatalf("waves list failed: code=%d err=%q", code, errOut)
+	}
+	assertResponseLimitEnforcementCLI(t, env.tokenFile)
+
+	// Verify init remains unaffected and zero adapters/revmux were executed.
+	if code, _, errOut := runWavesCLI("init", "--help"); code != 0 {
+		t.Fatalf("init --help failed: code=%d err=%q", code, errOut)
+	}
+	if _, err := os.Stat(env.marker); !os.IsNotExist(err) {
+		t.Fatalf("ampersand waves CLI test executed sentinel: %v", err)
 	}
 }

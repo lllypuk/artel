@@ -26,6 +26,21 @@ const (
 	waveClientTimeout       = 35 * time.Second
 	waveSpecMaxBytes        = 256 * 1024
 	waveAdmissionNotStarted = "not_started"
+
+	// waveResponseLimit is a dedicated, bounded CLI response cap strictly for
+	// artelctl waves (leaving projectResponseLimit = 4 MiB unchanged for all
+	// other commands). Conservative worst-case API-admissible wave enrichment
+	// under Go json.Marshal 6x HTML escaping (&/</>) and 4096-byte PATH_MAX:
+	// - 32 DB projects (16 KiB description + 2x 4096 B RootPath/RepoCommonDir +
+	//   name/metadata) <= 4.60 MiB
+	// - 64 items (256 KiB request body x 6 + 64x 4096 B repeated RepoCommonDir +
+	//   metadata) <= 3.07 MiB; plus diff/admission <= 7.70 MiB per WaveVersion
+	// - 1 approved WaveDecision (32 AuthorizedAttachments copying description +
+	//   both 4096 B paths + 64 AuthorizedItems + 4 KiB x 6 comment) <= 4.63 MiB
+	// - events floor reserve <= 64 KiB + envelope <= 4 KiB
+	// Minimum-progress GET /v1/waves/{id} (current_version + 1 version +
+	// 1 approved decision + <=64 KiB events) <= 20.11 MiB < 24 MiB.
+	waveResponseLimit = 24 * 1024 * 1024
 )
 
 const wavesUsage = `Usage: artelctl waves <preview|create|revise|list|show|decide> [flags]
@@ -209,7 +224,7 @@ func parseWavesFlags(fs *flag.FlagSet, args []string, opts *waveCLIOptions, out 
 	return false, ""
 }
 
-func readWaveSpecFile(path string) (json.RawMessage, error) {
+func readWaveSpecFile(path string) (preencodedJSONPayload, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("--file is required")
 	}
@@ -220,10 +235,17 @@ func readWaveSpecFile(path string) (json.RawMessage, error) {
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, waveSpecMaxBytes+1))
-	if err != nil || len(data) > waveSpecMaxBytes || !utf8.Valid(data) || !json.Valid(data) {
+	if err != nil || len(data) > waveSpecMaxBytes || !utf8.Valid(data) {
 		return nil, errors.New("invalid or oversized wave specification JSON")
 	}
-	return json.RawMessage(data), nil
+	// json.Compact validates syntax and strips insignificant whitespace without
+	// HTML-escaping &, <, or > (so revise can prepend expected_version on
+	// whitespace-heavy specs near 256 KiB without 6x request expansion).
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, data); err != nil {
+		return nil, errors.New("invalid or oversized wave specification JSON")
+	}
+	return preencodedJSONPayload(compacted.Bytes()), nil
 }
 
 func resolveWaveRequestKey(explicit string) (string, error) {
@@ -259,7 +281,7 @@ func runWavesPreview(args []string, out, errOut io.Writer) int {
 		return wavesFail(errOut, 1, err.Error())
 	}
 	var preview waveVersionResponse
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/waves/preview", "", waveClientTimeout, rawSpec, &preview)
+	raw, err := doProjectRequestWithLimit(opts.endpoint, token, http.MethodPost, "/v1/waves/preview", "", waveClientTimeout, waveResponseLimit, rawSpec, &preview)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, "", false))
 	}
@@ -300,7 +322,7 @@ func runWavesCreate(args []string, out, errOut io.Writer) int {
 		return wavesFail(errOut, 1, err.Error())
 	}
 	var receipt waveCreateResponse
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/waves", key, waveClientTimeout, rawSpec, &receipt)
+	raw, err := doProjectRequestWithLimit(opts.endpoint, token, http.MethodPost, "/v1/waves", key, waveClientTimeout, waveResponseLimit, rawSpec, &receipt)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, key, false))
 	}
@@ -357,7 +379,7 @@ func runWavesRevise(args []string, out, errOut io.Writer) int {
 		return wavesFail(errOut, 1, err.Error())
 	}
 	var version waveVersionResponse
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/waves/"+opts.waveID+"/versions", key, waveClientTimeout, payload, &version)
+	raw, err := doProjectRequestWithLimit(opts.endpoint, token, http.MethodPost, "/v1/waves/"+opts.waveID+"/versions", key, waveClientTimeout, waveResponseLimit, payload, &version)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, key, false))
 	}
@@ -371,7 +393,7 @@ func runWavesRevise(args []string, out, errOut io.Writer) int {
 	return printCommittedResult(out, errOut, "waves", rendered, version.WaveID, key)
 }
 
-func buildReviseWavePayload(rawSpec json.RawMessage, expectedVersion int64) (json.RawMessage, error) {
+func buildReviseWavePayload(rawSpec preencodedJSONPayload, expectedVersion int64) (preencodedJSONPayload, error) {
 	trimmed := bytes.TrimSpace(rawSpec)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return nil, errors.New("wave specification JSON must be an object")
@@ -413,7 +435,7 @@ func buildReviseWavePayload(rawSpec json.RawMessage, expectedVersion int64) (jso
 		buf.Write(inner)
 	}
 	buf.WriteByte('}')
-	return json.RawMessage(buf.Bytes()), nil
+	return preencodedJSONPayload(buf.Bytes()), nil
 }
 
 func runWavesList(args []string, out, errOut io.Writer) int {
@@ -429,7 +451,7 @@ func runWavesList(args []string, out, errOut io.Writer) int {
 		return wavesFail(errOut, 1, err.Error())
 	}
 	var list waveListResponse
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/waves", "", projectDefaultClientTimeout, nil, &list)
+	raw, err := doProjectRequestWithLimit(opts.endpoint, token, http.MethodGet, "/v1/waves", "", projectDefaultClientTimeout, waveResponseLimit, nil, &list)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, "", false))
 	}
@@ -524,7 +546,7 @@ func runWavesShow(args []string, out, errOut io.Writer) int {
 		return wavesFail(errOut, 1, err.Error())
 	}
 	var view waveViewResponse
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, buildWavesShowPath(opts), "", projectDefaultClientTimeout, nil, &view)
+	raw, err := doProjectRequestWithLimit(opts.endpoint, token, http.MethodGet, buildWavesShowPath(opts), "", waveClientTimeout, waveResponseLimit, nil, &view)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, "", false))
 	}
@@ -595,7 +617,7 @@ func runWavesDecide(args []string, out, errOut io.Writer) int {
 		payload["comment"] = opts.comment
 	}
 	var dec domain.WaveDecision
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/waves/"+opts.waveID+"/decisions", key, waveClientTimeout, payload, &dec)
+	raw, err := doProjectRequestWithLimit(opts.endpoint, token, http.MethodPost, "/v1/waves/"+opts.waveID+"/decisions", key, waveClientTimeout, waveResponseLimit, payload, &dec)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, key, false))
 	}

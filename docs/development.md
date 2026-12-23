@@ -419,7 +419,7 @@ WAVE_DIGEST=$(printf '%s\n' "$WAVE_JSON" | jq -r .version.digest)
 
 **Inspect current version independently of history size and page long wave history:**
 
-`waves show` (`GET /v1/waves/{id}`) always returns the authoritative `current_version` directly by primary key regardless of how many versions exist and caps history pages by both item count and response byte budget so responses stay safely under the 4 MiB CLI limit. Historical entries in `versions[]` are never treated as current or suggested for `decide`:
+`waves show` (`GET /v1/waves/{id}`) always returns the authoritative `current_version` directly by primary key regardless of how many versions exist and budgets history page packing against the full serialized response size (including `wave`, `current_version`, DB-enriched project descriptions, canonical paths, and JSON escaping, with a 2 MiB multi-entry packing budget, a separate 64 KiB reserve for tiny audit events, and guaranteed minimum forward progress of at least one entry per requested non-zero slice). `artelctl waves` uses a dedicated bounded 24 MiB CLI response limit to accommodate maximum-size DB-enriched wave specifications (up to 32 existing projects with 16 KiB descriptions and up to 4096-byte paths, 64 items with repeated `repo_common_dir`, and an `approved` decision with authorized attachments after JSON HTML escaping) across `preview`, `create`, `revise`, `show`, `decide`, and `list`, while all other CLI commands keep their existing 4 MiB response limit. Historical entries in `versions[]` are never treated as current or suggested for `decide`:
 
 ```sh
 # Read only the authoritative current_version without loading historical pages:

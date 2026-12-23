@@ -1423,3 +1423,225 @@ func closeStoreCoordRequest(t *testing.T, s *Store, reqID string) {
 		t.Fatal(err)
 	}
 }
+
+func buildAmpersandEnrichedWaveVersion(ver, projectCount int, desc string) domain.WaveVersion {
+	projects := make([]domain.WaveProjectSpec, 0, projectCount)
+	for i := range projectCount {
+		key := fmt.Sprintf("P%02d", i+1)
+		p := domain.WaveProjectSpec{
+			Key:                   key,
+			Kind:                  domain.WaveProjectExisting,
+			ProjectID:             uuid.NewV4().String(),
+			Name:                  "Project " + key,
+			Description:           desc,
+			RootPath:              "/tmp/amp-" + key,
+			RepoCommonDir:         "/tmp/amp-" + key + "/.git",
+			ObjectFormat:          "sha1",
+			ObservedHead:          strings.Repeat("a", 40),
+			ReviewMode:            domain.ReviewModeCoordinator,
+			BindingSource:         "durable",
+			MaxConcurrentRequests: 1,
+			SharedRepoGroupLimit:  1,
+			Profiles: domain.WaveProfileSet{
+				Coordinator: &domain.ProfileRef{Name: "coord", Version: strings.Repeat("1", 64)},
+				Developer:   &domain.ProfileRef{Name: "dev", Version: strings.Repeat("2", 64)},
+			},
+			DeliveryScope: domain.RuntimeDeliveryScopeLocal,
+			Status:        domain.WavePreviewReady,
+			Blockers:      []domain.WaveBlocker{},
+		}
+		p.ConditionDigest = domain.ComputeWaveProjectConditionDigest(p)
+		projects = append(projects, p)
+	}
+	item := domain.WaveWorkItem{
+		Key:                  "P01-1",
+		ProjectKey:           "P01",
+		Goal:                 fmt.Sprintf("Ampersand wave v%d goal", ver),
+		ExpectedBaseRevision: projects[0].ObservedHead,
+		DependsOn:            []string{},
+		MergeConditions:      []domain.WaveMergeCondition{},
+		Permissions:          domain.WavePermissionSummary{DeliveryScope: domain.RuntimeDeliveryScopeLocal},
+		Limits:               domain.WaveLimitSummary{ProjectMaxConcurrent: 1, SharedRepoMaxConcurrent: 1, RepoCommonDir: projects[0].RepoCommonDir},
+		Status:               domain.WavePreviewReady,
+		Blockers:             []domain.WaveBlocker{},
+		ReapprovalState:      domain.WaveReapprovalNew,
+	}
+	item.ConditionDigest = domain.ComputeWaveItemConditionDigest(item, projects[0].ConditionDigest)
+	v := domain.WaveVersion{
+		Title:         fmt.Sprintf("Ampersand Wave v%d", ver),
+		Projects:      projects,
+		Items:         []domain.WaveWorkItem{item},
+		ReadyProjects: projectCount,
+		ReadyItems:    1,
+		NewItems:      1,
+		CreatedBy:     domain.RequestOwner,
+	}
+	v.Digest = domain.ComputeWaveVersionDigest(v)
+	return v
+}
+
+func seedAmpersandWave3Versions(t *testing.T, s *Store, projectCount int) (waveID, v3Digest string) {
+	t.Helper()
+	desc := strings.Repeat("&", 16*1024)
+	v1 := buildAmpersandEnrichedWaveVersion(1, projectCount, desc)
+	res, err := s.CreateWave(t.Context(), domain.RequestOwner, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves", Hash: "amp-v1",
+	}, v1)
+	if err != nil {
+		t.Fatalf("CreateWave ampersand v1 failed: %v", err)
+	}
+	var created domain.WaveCreateReceipt
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatal(err)
+	}
+	waveID = created.Wave.ID
+	lastDigest := created.Version.Digest
+	for ver := 2; ver <= 3; ver++ {
+		if _, err := s.DecideWave(t.Context(), domain.RequestOwner, waveID, Mutation{
+			Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves/" + waveID + "/decisions", Hash: fmt.Sprintf("amp-dec-%d", ver-1),
+		}, DecideWaveInput{
+			ExpectedVersion: int64(ver - 1),
+			ExpectedDigest:  lastDigest,
+			Decision:        domain.WaveDecisionRejected,
+		}); err != nil {
+			t.Fatalf("DecideWave ampersand v%d failed: %v", ver-1, err)
+		}
+		nextVer := buildAmpersandEnrichedWaveVersion(ver, projectCount, desc)
+		vRes, err := s.AppendWaveVersion(t.Context(), domain.RequestOwner, waveID, Mutation{
+			Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves/" + waveID + "/versions", Hash: fmt.Sprintf("amp-v%d", ver),
+		}, int64(ver-1), 0, nextVer)
+		if err != nil {
+			t.Fatalf("AppendWaveVersion ampersand v%d failed: %v", ver, err)
+		}
+		var saved domain.WaveVersion
+		if err := json.Unmarshal(vRes.Body, &saved); err != nil {
+			t.Fatal(err)
+		}
+		lastDigest = saved.Digest
+	}
+	return waveID, lastDigest
+}
+
+func assertAmpersandWaveFullCursorWalk(t *testing.T, s *Store, waveID string) {
+	t.Helper()
+	seenV := map[int64]bool{}
+	var vAfter int64
+	for {
+		page, err := s.GetWaveViewPage(t.Context(), waveID, WaveViewQuery{
+			VersionsAfter: vAfter, VersionsLimit: 10, HasVersionsLimit: true,
+			DecisionsLimit: 0, HasDecisionsLimit: true,
+			EventsLimit: 0, HasEventsLimit: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Versions) != 1 || page.CurrentVersion.Version != 3 {
+			t.Fatalf("expected 1 version per byte-bounded page with current v3, got len=%d cur=v%d", len(page.Versions), page.CurrentVersion.Version)
+		}
+		v := page.Versions[0].Version
+		if seenV[v] {
+			t.Fatalf("duplicate version v%d", v)
+		}
+		seenV[v] = true
+		if !page.HasMoreVersions {
+			break
+		}
+		vAfter = page.NextVersionsAfter
+	}
+	if len(seenV) != 3 {
+		t.Fatalf("expected all 3 versions, got %d", len(seenV))
+	}
+
+	seenD := map[int64]bool{}
+	var dAfter int64
+	for {
+		page, err := s.GetWaveViewPage(t.Context(), waveID, WaveViewQuery{
+			VersionsLimit: 0, HasVersionsLimit: true,
+			DecisionsAfter: dAfter, DecisionsLimit: 10, HasDecisionsLimit: true,
+			EventsLimit: 0, HasEventsLimit: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Decisions) != 1 {
+			t.Fatalf("expected 1 decision per byte-bounded page, got len=%d", len(page.Decisions))
+		}
+		dv := page.Decisions[0].WaveVersion
+		if seenD[dv] {
+			t.Fatalf("duplicate decision v%d", dv)
+		}
+		seenD[dv] = true
+		if !page.HasMoreDecisions {
+			break
+		}
+		dAfter = page.NextDecisionsAfter
+	}
+	if len(seenD) != 2 {
+		t.Fatalf("expected all 2 decisions, got %d", len(seenD))
+	}
+}
+
+func assertAmpersandWaveDefaultAndZeroPages(t *testing.T, s *Store, waveID, v3Digest string) {
+	t.Helper()
+	// Default view accounts for current_version size: packs at most 1 version and 1 decision,
+	// while events still batch cleanly via waveViewEventsFloorBudget.
+	view, err := s.GetWaveView(t.Context(), waveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.CurrentVersion.Version != 3 || view.CurrentVersion.Digest != v3Digest {
+		t.Fatalf("unexpected current_version: v%d digest=%s", view.CurrentVersion.Version, view.CurrentVersion.Digest)
+	}
+	if len(view.Versions) != 1 || !view.HasMoreVersions || view.NextVersionsAfter != 1 {
+		t.Fatalf("expected 1 packed version when current_version exceeds 2 MiB budget, got len=%d more=%v next=%d",
+			len(view.Versions), view.HasMoreVersions, view.NextVersionsAfter)
+	}
+	if len(view.Decisions) != 1 || !view.HasMoreDecisions || view.NextDecisionsAfter != 1 {
+		t.Fatalf("expected 1 packed decision when budget exhausted, got len=%d more=%v next=%d",
+			len(view.Decisions), view.HasMoreDecisions, view.NextDecisionsAfter)
+	}
+	if len(view.Events) != 5 || view.HasMoreEvents {
+		t.Fatalf("expected all 5 tiny events via floor budget, got len=%d more=%v", len(view.Events), view.HasMoreEvents)
+	}
+	encoded, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) <= 4*1024*1024 || len(encoded) >= 8*1024*1024 {
+		t.Fatalf("expected 22-project ampersand default view between 4 MiB and 8 MiB, got %d bytes", len(encoded))
+	}
+}
+
+func assertAmpersandWaveZeroLimitPage(t *testing.T, s *Store, waveID string) {
+	t.Helper()
+	// Zero-limit query still returns authoritative current_version without loading history slices.
+	curOnly, err := s.GetWaveViewPage(t.Context(), waveID, WaveViewQuery{
+		VersionsLimit: 0, HasVersionsLimit: true,
+		DecisionsLimit: 0, HasDecisionsLimit: true,
+		EventsLimit: 0, HasEventsLimit: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if curOnly.CurrentVersion.Version != 3 || len(curOnly.Versions) != 0 || len(curOnly.Decisions) != 0 || len(curOnly.Events) != 0 {
+		t.Fatalf("limit=0 returned unexpected slices: v=%d d=%d e=%d", len(curOnly.Versions), len(curOnly.Decisions), len(curOnly.Events))
+	}
+	if !curOnly.HasMoreVersions || !curOnly.HasMoreDecisions || !curOnly.HasMoreEvents {
+		t.Fatalf("limit=0 must report has_more=true: v=%v d=%v e=%v", curOnly.HasMoreVersions, curOnly.HasMoreDecisions, curOnly.HasMoreEvents)
+	}
+}
+
+func TestGetWaveViewPageAccountsForCurrentVersionInHistoryBudget(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// 22 projects x 16 KiB '&' descriptions -> ~2.16 MiB per WaveVersion after JSON HTML escaping,
+	// exceeding WaveViewPageByteBudget (2 MiB) in current_version alone.
+	waveID, v3Digest := seedAmpersandWave3Versions(t, s, 22)
+	assertAmpersandWaveDefaultAndZeroPages(t, s, waveID, v3Digest)
+	assertAmpersandWaveZeroLimitPage(t, s, waveID)
+	assertAmpersandWaveFullCursorWalk(t, s, waveID)
+}
