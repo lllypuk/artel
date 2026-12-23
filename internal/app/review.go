@@ -210,6 +210,28 @@ func (w *ACPWorkers) reviewDispatchPaths(ctx context.Context, snap *ACPRuntimeSn
 	return roots, "", nil
 }
 
+// Runner preparation spans Git queries and multiple supervised commands.
+// Recheck daemon ownership and the claimed registration before each one.
+func (w *ACPWorkers) reviewCommandGuard(snap *ACPRuntimeSnapshot, id string, fatal *error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := w.checkAdmission(); err != nil {
+			*fatal = err
+			return err
+		}
+		current, err := w.dispatchBindingCurrent(ctx, snap, id)
+		if err != nil {
+			if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+				*fatal = err
+			}
+			return err
+		}
+		if !current {
+			return errors.New("review registration changed")
+		}
+		return ctx.Err()
+	}
+}
+
 func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
 	maxRounds := store.DefaultReviewMaxRounds
 	if cfg != nil && cfg.MaxRounds > 0 {
@@ -260,6 +282,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		}, maxRounds)
 	}
 
+	var dispatchErr error
 	res := runRevmux(reviewCtx, revmuxrun.Config{
 		Binary:       cfg.Binary,
 		ConfigDir:    cfg.ConfigDir,
@@ -269,6 +292,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		AgyBin:       cfg.AgyBin,
 		CodexSandbox: cfg.CodexSandbox,
 	}, revmuxrun.RunInput{
+		BeforeCommand:  w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		RequestID:      claimed.Review.RequestID,
 		Branch:         claimed.Workspace.Branch,
 		BaseRevision:   claimed.Review.BaseRevision,
@@ -285,8 +309,8 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		CardTitles:     claimed.CardTitles,
 		CleanupLock:    lock,
 	})
-	if cleanupErr := reviewCleanupPendingErr(res); cleanupErr != nil {
-		return cleanupErr
+	if reviewErr := errors.Join(reviewCleanupPendingErr(res), dispatchErr); reviewErr != nil {
+		return reviewErr
 	}
 	if ctx.Err() != nil {
 		// Leave the review running in SQLite so startup RecoverReviews reconciles it.

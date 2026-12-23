@@ -270,6 +270,9 @@ func ResolveBindings(base Config, projects map[string]domain.Project, bindings [
 			continue
 		}
 		if proj.Archived {
+			// A static duplicate must not claim work between unarchive
+			// and publication of the resulting configuration conflict.
+			delete(resolved.Config.Projects, b.ProjectID)
 			if b.Review != nil && b.CanonicalRoot == proj.RootPath {
 				if reviewer, ok := base.ReviewProfiles[b.Review.Name]; ok && reviewer.Version() == b.Review.Version {
 					if resolved.ArchivedReviews == nil {

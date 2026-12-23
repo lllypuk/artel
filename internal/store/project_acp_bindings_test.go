@@ -533,3 +533,38 @@ func TestAttachProjectAllowsFinishedConsumedAssignmentsAndBlocksActivePhases(t *
 		t.Fatal("AttachProject accepted project with unfinished request")
 	}
 }
+
+func TestBindingRootMismatchRejectsNewWorkAtomically(t *testing.T) {
+	ctx := t.Context()
+	s := openTest(t)
+	root := t.TempDir()
+	id := addStoreProject(t, s, root, domain.ReviewModeCoordinator)
+	bindStoreTestProject(t, s, id, root, filepath.Join(root, ".git"), 1)
+	goalID, proposal := newEpicBrief(t, &reviewStoreBoard{s: s, projectID: id})
+	mustReviseEpicGoal(t, s, domain.RequestOwner, goalID, proposal)
+	reqKey, decKey := uuid.NewV4().String(), uuid.NewV4().String()
+	decide := DecideEpicGoalInput{ProjectID: id, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved}
+	create := func() (Result, error) {
+		return s.MutateRequest(ctx, RequestTarget{Actor: domain.RequestOwner, Action: "create"}, reqKey, RequestInput{ProjectID: id, Goal: "New request"})
+	}
+	updateStoreProjectRoot(t, s, id, t.TempDir())
+	var issue *domain.Error
+	if _, err := create(); !errors.As(err, &issue) || issue.Code != "conflict" {
+		t.Errorf("created request on incompatible root: %v", err)
+	}
+	if _, err := s.DecideEpicGoal(ctx, domain.RequestOwner, goalID, decKey, decide); !errors.As(err, &issue) || issue.Code != "conflict" {
+		t.Errorf("approved unserviceable epic: %v", err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM work_requests WHERE project_id=?", id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("leaked new work: %d %v", count, err)
+	}
+	updateStoreProjectRoot(t, s, id, root)
+	if _, err := create(); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDecideEpicGoal(t, s, domain.RequestOwner, goalID, decKey, decide)
+	if len(d.Requests) != 2 {
+		t.Fatalf("expected two requests after root recovery, got %d", len(d.Requests))
+	}
+}

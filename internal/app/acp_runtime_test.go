@@ -1514,7 +1514,6 @@ func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResea
 	fx.projStale, _ = createBoundTestProject(t, f, "stale-root-toctou")
 	fx.projNative, fx.shaNative = createBoundTestProject(t, f, "research-native")
 	fx.projLandlock, fx.shaLandlock = createBoundTestProject(t, f, "research-landlock")
-	altRoot := makePrivateDir(t, t.TempDir(), "stale-moved-root")
 
 	for _, p := range []domain.Project{fx.projHealthy, fx.projTimeout, fx.projStale} {
 		bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, false, false, 1))
@@ -1533,13 +1532,6 @@ func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResea
 	}
 	fx.readiness = app.NewProjectReadinessWithRuntime(f.s, paths, instance, fx.rt)
 	fx.workspaces = app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, fx.rt)
-
-	// Mutate projStale's root_path via manual Service WITHOUT refreshing rt to reproduce TOCTOU stale binding.
-	if _, err := app.New(f.s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+fx.projStale.ID, app.Command{
-		Action: app.EditProject, ProjectID: fx.projStale.ID, RootPath: &altRoot, ExpectedVersion: fx.projStale.Version,
-	}); err != nil {
-		t.Fatalf("mutate stale root_path: %v", err)
-	}
 
 	installBindingTimeoutAndResearchHooks(t, fx)
 	return fx
@@ -1615,6 +1607,14 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 
 	reqTimeout := decode[domain.Request](t, mustMutateReq(t, s, fx.projTimeout.ID, "Timeout binding read")).ID
 	reqStale := decode[domain.Request](t, mustMutateReq(t, s, fx.projStale.ID, "Stale binding")).ID
+	altRoot := makePrivateDir(t, t.TempDir(), "stale-moved-root")
+	// Mutate projStale's root_path via manual Service WITHOUT refreshing rt to reproduce TOCTOU stale binding.
+	if _, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+fx.projStale.ID, app.Command{
+		Action: app.EditProject, ProjectID: fx.projStale.ID, RootPath: &altRoot, ExpectedVersion: fx.projStale.Version,
+	}); err != nil {
+		t.Fatalf("mutate stale root_path: %v", err)
+	}
+
 	reqHealthy := decode[domain.Request](t, mustMutateReq(t, s, fx.projHealthy.ID, "Live neighbor")).ID
 	reqNativeOrd := decode[domain.Request](t, mustMutateReq(t, s, fx.projNative.ID, "Ordinary work despite failed research")).ID
 	goalNativeSup := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
@@ -3461,11 +3461,19 @@ func TestBoundProjectDispatchChanges(t *testing.T) {
 			}
 			if stage == "archived-review" {
 				setProjectArchivedAndRefresh(t, f.s, rt, p.ID, true, p.Version)
+				// A stale static entry must not make an archived binding runnable.
+				cat.cfg.Projects = map[string]acp.Project{p.ID: {Coordinator: cat.coord, Developer: cat.dev}}
 				restarted, err := app.NewACPRuntime(ctx, f.s, paths, instance, true, cat.cfg, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				assertArchivedReviewPaused(t, f.s, restarted, p, req)
+				if _, ok := restarted.Snapshot().Resolved.Config.Projects[p.ID]; ok {
+					t.Error("duplicate static worker survived restart")
+				}
+				if !restarted.Snapshot().ServicedReviews[p.ID] {
+					t.Error("lost archived reviewer")
+				}
+				assertArchivedReviewPaused(t, f.s, rt, p, req)
 				return
 			}
 			other := makePrivateDir(t, t.TempDir(), "other")

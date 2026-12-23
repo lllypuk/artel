@@ -459,3 +459,35 @@ func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
 		}
 	})
 }
+
+func TestRunnerRechecksDispatchBeforeEachCommand(t *testing.T) {
+	orig := runSupervisedCommand
+	for _, stop := range []int{1, 2, 3} {
+		t.Run(strconv.Itoa(stop), func(t *testing.T) {
+			mode, cfg, in, _, _ := setupRunnerTestFixture(t)
+			if err := os.WriteFile(mode, []byte("minor_pass"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			checks, starts := 0, 0
+			in.BeforeCommand = func(context.Context) error {
+				checks++
+				if starts+1 != checks {
+					t.Fatal("check was not adjacent to a launch")
+				}
+				if checks == stop {
+					return errors.New("private rejection")
+				}
+				return nil
+			}
+			t.Cleanup(func() { runSupervisedCommand = orig })
+			runSupervisedCommand = func(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+				starts++
+				return orig(ctx, cmd)
+			}
+			result := Run(t.Context(), cfg, in)
+			if result.Outcome != OutcomeError || starts != stop-1 || checks != stop || strings.Contains(result.Reason, "private rejection") {
+				t.Fatalf("fence %d: starts=%d checks=%d result=%+v", stop, starts, checks, result)
+			}
+		})
+	}
+}

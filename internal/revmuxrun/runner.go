@@ -40,6 +40,8 @@ type Config struct {
 
 // RunInput defines the per-round parameters for one isolated revmux invocation.
 type RunInput struct {
+	// BeforeCommand rechecks admission and project registration immediately before each revmux subprocess.
+	BeforeCommand  func(context.Context) error
 	RequestID      string
 	Branch         string
 	BaseRevision   string
@@ -644,6 +646,17 @@ func reviewCommandArgs(cfg Config, in RunInput, tasksDir, sandbox string) []stri
 	return append(args, "--agy-bin="+agy)
 }
 
+var errDispatchChanged = errors.New("revmux dispatch no longer authorized")
+
+func (in RunInput) runCommand(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+	if in.BeforeCommand != nil {
+		if err := in.BeforeCommand(ctx); err != nil {
+			return acp.SupervisedResult{}, errDispatchChanged
+		}
+	}
+	return runSupervisedCommand(ctx, cmd)
+}
+
 // Run prepares an isolated revmux round and executes revmux under process-tree
 // supervision, returning a strictly parsed RunResult. Never passes --force.
 func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
@@ -667,7 +680,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		return errorResult(-1, err.Error())
 	}
 	env := buildRevmuxEnv(cfg, tmpDir)
-	newRes, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+	newRes, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command: []string{
 			cfg.Binary,
 			"--task=" + in.RevmuxTask,
@@ -698,7 +711,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	}
 
 	args := reviewCommandArgs(cfg, in, tasksDir, sandbox)
-	catalog, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+	catalog, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command:        append(args, "config"),
 		Dir:            cwd,
 		Env:            env,
@@ -715,7 +728,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
 		return errorResult(-1, err.Error())
 	}
-	res, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+	res, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command:        args,
 		Dir:            cwd,
 		Env:            env,
@@ -745,6 +758,8 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 
 func classifyCommandError(err error, stage string) RunResult {
 	switch {
+	case errors.Is(err, errDispatchChanged):
+		return errorResult(-1, stage+" dispatch no longer authorized")
 	case errors.Is(err, acp.ErrCleanupPending):
 		res := errorResult(-1, stage+" cleanup pending")
 		res.Outcome = OutcomeCleanupPending
