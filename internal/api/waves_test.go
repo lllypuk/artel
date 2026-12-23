@@ -12,6 +12,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers/legacy"
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -775,4 +777,238 @@ func TestWavesGetPaginationQueryValidation(t *testing.T) {
 	if len(page1.Events) != 1 || !page1.HasMoreEvents || page1.NextEventsAfter != page1.Events[0].Seq {
 		t.Fatalf("unexpected page1 events: len=%d hasMore=%v next=%d", len(page1.Events), page1.HasMoreEvents, page1.NextEventsAfter)
 	}
+}
+
+func validateWaveContractRequest(t *testing.T, method, path, body, idempotencyKey string) error {
+	t.Helper()
+	router, err := legacy.NewRouter(contract(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequestWithContext(t.Context(), method, "https://127.0.0.1:7331"+path, strings.NewReader(body))
+	r.Host = "127.0.0.1:7331"
+	r.Header.Set("Content-Type", "application/json")
+	if idempotencyKey != "" {
+		r.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	route, params, err := router.FindRoute(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := &openapi3filter.RequestValidationInput{
+		Request:    r,
+		PathParams: params,
+		Route:      route,
+		Options:    &openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
+	}
+	return openapi3filter.ValidateRequest(t.Context(), input)
+}
+
+func buildWaveProjectSpecJSON(t *testing.T, expectedVersion int64, project map[string]any) string {
+	t.Helper()
+	payload := map[string]any{
+		"title":    "Project Input Contract Wave",
+		"projects": []any{project},
+		"items": []any{
+			map[string]any{
+				"key":         "P-1",
+				"project_key": "P",
+				"goal":        "Validate WaveProjectInput contract",
+			},
+		},
+	}
+	if expectedVersion > 0 {
+		payload["expected_version"] = expectedVersion
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func waveProjectContractFixtures(projID, repoRoot, head string) (valid, invalid []struct {
+	name string
+	obj  map[string]any
+}) {
+	coord := map[string]any{"name": "coord"}
+	dev := map[string]any{"name": "dev"}
+	rev := map[string]any{"name": "revmux-std"}
+	res := map[string]any{"name": "coord"}
+	chk := map[string]any{"name": "checks-std"}
+
+	valid = []struct {
+		name string
+		obj  map[string]any
+	}{
+		{
+			name: "existing-minimal",
+			obj:  map[string]any{"key": "P", "project_id": projID},
+		},
+		{
+			name: "existing-with-root-review-mode-and-expectations",
+			obj: map[string]any{
+				"key":                      "P",
+				"project_id":               projID,
+				"root_path":                repoRoot,
+				"review_mode":              "revmux",
+				"expected_head":            head,
+				"expected_repo_common_dir": repoRoot + "/.git",
+				"expected_object_format":   "sha1",
+			},
+		},
+		{
+			name: "attach-existing-minimal",
+			obj: map[string]any{
+				"key":         "P",
+				"project_id":  projID,
+				"coordinator": coord,
+				"developer":   dev,
+			},
+		},
+		{
+			name: "attach-existing-full",
+			obj: map[string]any{
+				"key":                      "P",
+				"project_id":               projID,
+				"root_path":                repoRoot,
+				"review_mode":              "revmux",
+				"expected_head":            head,
+				"expected_repo_common_dir": repoRoot + "/.git",
+				"expected_object_format":   "sha1",
+				"coordinator":              coord,
+				"developer":                dev,
+				"review":                   rev,
+				"research":                 res,
+				"delivery_checks":          chk,
+				"max_concurrent_requests":  4,
+			},
+		},
+		{
+			name: "attach-new-minimal",
+			obj: map[string]any{
+				"key":         "P",
+				"name":        "New Project",
+				"root_path":   repoRoot,
+				"coordinator": coord,
+				"developer":   dev,
+			},
+		},
+		{
+			name: "attach-new-full",
+			obj: map[string]any{
+				"key":                      "P",
+				"name":                     "New Project",
+				"root_path":                repoRoot,
+				"description":              "Project description",
+				"review_mode":              "revmux",
+				"expected_head":            head,
+				"expected_repo_common_dir": repoRoot + "/.git",
+				"expected_object_format":   "sha1",
+				"coordinator":              coord,
+				"developer":                dev,
+				"review":                   rev,
+				"research":                 res,
+				"delivery_checks":          chk,
+				"max_concurrent_requests":  3,
+			},
+		},
+	}
+
+	invalid = []struct {
+		name string
+		obj  map[string]any
+	}{
+		{name: "key-only", obj: map[string]any{"key": "P"}},
+		{name: "missing-key-existing", obj: map[string]any{"project_id": projID}},
+		{name: "missing-key-attach-new", obj: map[string]any{"name": "New", "root_path": repoRoot, "coordinator": coord, "developer": dev}},
+		{name: "existing-with-name", obj: map[string]any{"key": "P", "project_id": projID, "name": "Conflict"}},
+		{name: "existing-with-description", obj: map[string]any{"key": "P", "project_id": projID, "description": ""}},
+		{name: "existing-with-coordinator-only", obj: map[string]any{"key": "P", "project_id": projID, "coordinator": coord}},
+		{name: "existing-with-developer-only", obj: map[string]any{"key": "P", "project_id": projID, "developer": dev}},
+		{name: "existing-with-review-only", obj: map[string]any{"key": "P", "project_id": projID, "review": rev}},
+		{name: "existing-with-research-only", obj: map[string]any{"key": "P", "project_id": projID, "research": res}},
+		{name: "existing-with-delivery-checks-only", obj: map[string]any{"key": "P", "project_id": projID, "delivery_checks": chk}},
+		{name: "existing-with-limit-only", obj: map[string]any{"key": "P", "project_id": projID, "max_concurrent_requests": 2}},
+		{name: "attach-existing-with-name", obj: map[string]any{"key": "P", "project_id": projID, "name": "Conflict", "coordinator": coord, "developer": dev}},
+		{name: "attach-existing-with-description", obj: map[string]any{"key": "P", "project_id": projID, "description": "Conflict", "coordinator": coord, "developer": dev}},
+		{name: "attach-new-missing-profiles", obj: map[string]any{"key": "P", "name": "New", "root_path": repoRoot}},
+		{name: "attach-new-missing-root-path", obj: map[string]any{"key": "P", "name": "New", "coordinator": coord, "developer": dev}},
+		{name: "attach-new-missing-name", obj: map[string]any{"key": "P", "root_path": repoRoot, "coordinator": coord, "developer": dev}},
+		{name: "attach-new-coordinator-only", obj: map[string]any{"key": "P", "name": "New", "root_path": repoRoot, "coordinator": coord}},
+		{name: "attach-new-developer-only", obj: map[string]any{"key": "P", "name": "New", "root_path": repoRoot, "developer": dev}},
+		{name: "attach-new-review-only", obj: map[string]any{"key": "P", "name": "New", "root_path": repoRoot, "review": rev}},
+		{name: "attach-new-limit-only", obj: map[string]any{"key": "P", "name": "New", "root_path": repoRoot, "max_concurrent_requests": 2}},
+		{name: "attach-new-with-project-id", obj: map[string]any{"key": "P", "project_id": projID, "name": "New", "root_path": repoRoot, "coordinator": coord, "developer": dev}},
+		{name: "unknown-field-existing", obj: map[string]any{"key": "P", "project_id": projID, "extra": true}},
+	}
+	return valid, invalid
+}
+
+func TestWavesOpenAPIProjectInputThreeForms(t *testing.T) {
+	doc := contract(t)
+	projectSchema := doc.Components.Schemas["WaveProjectInput"].Value
+	if len(projectSchema.OneOf) != 3 {
+		t.Fatalf("WaveProjectInput must declare 3 mutually exclusive oneOf branches, got %d", len(projectSchema.OneOf))
+	}
+
+	projID := uuid.NewV4().String()
+	waveID := uuid.NewV4().String()
+	repoRoot, head := initTestGitRepo(t, true)
+	validCases, invalidCases := waveProjectContractFixtures(projID, repoRoot, head)
+
+	for _, tc := range validCases {
+		if err := projectSchema.VisitJSON(tc.obj); err != nil {
+			t.Fatalf("WaveProjectInput schema rejected valid %s: %v", tc.name, err)
+		}
+		for _, op := range []struct {
+			name, path, key string
+			expectedVersion int64
+		}{
+			{"preview", "/v1/waves/preview", "", 0},
+			{"create", "/v1/waves", uuid.NewV4().String(), 0},
+			{"revise", "/v1/waves/" + waveID + "/versions", uuid.NewV4().String(), 1},
+		} {
+			body := buildWaveProjectSpecJSON(t, op.expectedVersion, tc.obj)
+			if err := validateWaveContractRequest(t, http.MethodPost, op.path, body, op.key); err != nil {
+				t.Fatalf("%s OpenAPI request validation rejected valid %s: %v", op.name, tc.name, err)
+			}
+		}
+	}
+
+	h, _, _ := setupWavesAPIFixture(t)
+	seedCreateRaw := request(t, h, "POST", "/v1/waves", buildWaveProjectSpecJSON(t, 0, validCases[4].obj), uuid.NewV4().String(), 201)
+	var seeded waveCreateReceiptDTO
+	if err := json.Unmarshal(seedCreateRaw, &seeded); err != nil {
+		t.Fatal(err)
+	}
+	// Verify all three forms pass live HTTP preview + OpenAPI request/response contract.
+	for _, idx := range []int{0, 1, 2, 4} {
+		request(t, h, "POST", "/v1/waves/preview", buildWaveProjectSpecJSON(t, 0, validCases[idx].obj), "", 200)
+	}
+
+	for _, tc := range invalidCases {
+		if err := projectSchema.VisitJSON(tc.obj); err == nil {
+			t.Fatalf("WaveProjectInput schema accepted invalid %s: %+v", tc.name, tc.obj)
+		}
+		for _, op := range []struct {
+			name, path, key string
+			expectedVersion int64
+		}{
+			{"preview", "/v1/waves/preview", "", 0},
+			{"create", "/v1/waves", uuid.NewV4().String(), 0},
+			{"revise", "/v1/waves/" + seeded.Wave.ID + "/versions", uuid.NewV4().String(), 1},
+		} {
+			body := buildWaveProjectSpecJSON(t, op.expectedVersion, tc.obj)
+			if err := validateWaveContractRequest(t, http.MethodPost, op.path, body, op.key); err == nil {
+				t.Fatalf("%s OpenAPI request validation accepted invalid %s", op.name, tc.name)
+			}
+			// Daemon HTTP handler rejects the exact same invalid payload with 400.
+			request(t, h, "POST", op.path, body, op.key, 400)
+		}
+	}
+
+	// Verify live HTTP revise accepts existing and attach_existing forms through OpenAPI contract.
+	request(t, h, "POST", "/v1/waves/"+seeded.Wave.ID+"/versions", buildWaveProjectSpecJSON(t, 1, validCases[0].obj), uuid.NewV4().String(), 201)
+	request(t, h, "POST", "/v1/waves/"+seeded.Wave.ID+"/versions", buildWaveProjectSpecJSON(t, 2, validCases[2].obj), uuid.NewV4().String(), 201)
 }

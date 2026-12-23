@@ -7059,25 +7059,56 @@ components:
         research: {$ref: '#/components/schemas/WaveDigest'}
         delivery_checks: {$ref: '#/components/schemas/WaveDigest'}
     WaveProjectInput:
-      type: object
-      additionalProperties: false
-      required: [key]
-      properties:
-        key: {$ref: '#/components/schemas/WaveKey'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        name: {type: string, minLength: 1, maxLength: 120}
-        root_path: {type: string, minLength: 2}
-        description: {type: string, maxLength: 16384, x-max-utf8-bytes: 16384, description: "Optional valid UTF-8 project description, at most 16384 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL."}
-        review_mode: {type: string, enum: [coordinator, revmux]}
-        expected_head: {$ref: '#/components/schemas/WaveGitRevision'}
-        expected_repo_common_dir: {type: string, minLength: 2}
-        expected_object_format: {type: string, enum: [sha1, sha256]}
-        coordinator: {$ref: '#/components/schemas/AttachProfileSelection'}
-        developer: {$ref: '#/components/schemas/AttachProfileSelection'}
-        review: {$ref: '#/components/schemas/AttachProfileSelection'}
-        research: {$ref: '#/components/schemas/AttachProfileSelection'}
-        delivery_checks: {$ref: '#/components/schemas/AttachProfileSelection'}
-        max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
+      oneOf:
+        - type: object
+          description: Reference an existing registered project without attaching new ACP profiles.
+          additionalProperties: false
+          required: [key, project_id]
+          properties:
+            key: {$ref: '#/components/schemas/WaveKey'}
+            project_id: {$ref: '#/components/schemas/UUID'}
+            root_path: {type: string, minLength: 2}
+            review_mode: {type: string, enum: [coordinator, revmux]}
+            expected_head: {$ref: '#/components/schemas/WaveGitRevision'}
+            expected_repo_common_dir: {type: string, minLength: 2}
+            expected_object_format: {type: string, enum: [sha1, sha256]}
+        - type: object
+          description: Attach ACP profiles to an existing registered project.
+          additionalProperties: false
+          required: [key, project_id, coordinator, developer]
+          properties:
+            key: {$ref: '#/components/schemas/WaveKey'}
+            project_id: {$ref: '#/components/schemas/UUID'}
+            root_path: {type: string, minLength: 2}
+            review_mode: {type: string, enum: [coordinator, revmux]}
+            expected_head: {$ref: '#/components/schemas/WaveGitRevision'}
+            expected_repo_common_dir: {type: string, minLength: 2}
+            expected_object_format: {type: string, enum: [sha1, sha256]}
+            coordinator: {$ref: '#/components/schemas/AttachProfileSelection'}
+            developer: {$ref: '#/components/schemas/AttachProfileSelection'}
+            review: {$ref: '#/components/schemas/AttachProfileSelection'}
+            research: {$ref: '#/components/schemas/AttachProfileSelection'}
+            delivery_checks: {$ref: '#/components/schemas/AttachProfileSelection'}
+            max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
+        - type: object
+          description: Register and attach a new local project as part of the wave.
+          additionalProperties: false
+          required: [key, name, root_path, coordinator, developer]
+          properties:
+            key: {$ref: '#/components/schemas/WaveKey'}
+            name: {type: string, minLength: 1, maxLength: 120}
+            root_path: {type: string, minLength: 2}
+            description: {type: string, maxLength: 16384, x-max-utf8-bytes: 16384, description: "Optional valid UTF-8 project description, at most 16384 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL."}
+            review_mode: {type: string, enum: [coordinator, revmux]}
+            expected_head: {$ref: '#/components/schemas/WaveGitRevision'}
+            expected_repo_common_dir: {type: string, minLength: 2}
+            expected_object_format: {type: string, enum: [sha1, sha256]}
+            coordinator: {$ref: '#/components/schemas/AttachProfileSelection'}
+            developer: {$ref: '#/components/schemas/AttachProfileSelection'}
+            review: {$ref: '#/components/schemas/AttachProfileSelection'}
+            research: {$ref: '#/components/schemas/AttachProfileSelection'}
+            delivery_checks: {$ref: '#/components/schemas/AttachProfileSelection'}
+            max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
     WaveMergeConditionInput:
       type: object
       additionalProperties: false
