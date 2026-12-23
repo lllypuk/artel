@@ -696,11 +696,20 @@ func (s *Store) Apply(ctx context.Context, m Mutation, fn func(*Snapshot) (Resul
 	if err != nil {
 		return Result{}, err
 	}
+	priorRevmux := make(map[string]bool)
+	for _, p := range snap.Projects {
+		if p.EffectiveReviewMode() == domain.ReviewModeRevmux {
+			priorRevmux[p.ID] = true
+		}
+	}
 	result, event, err := fn(&snap)
 	if err != nil {
 		return Result{}, err
 	}
 	if event != nil {
+		if err := validateReviewTransitionsTx(ctx, tx, priorRevmux, snap.Projects); err != nil {
+			return Result{}, err
+		}
 		if err := persist(ctx, tx, snap, event.Timestamp); err != nil {
 			return Result{}, err
 		}

@@ -1070,6 +1070,14 @@ func TestArchiveProjectTerminatesQueuedResearchPreservingClaimedSlots(t *testing
 func bindStoreTestProject(t *testing.T, s *Store, projectID, rootPath, commonDir string, limit int) {
 	t.Helper()
 	ver := strings.Repeat("a", 64)
+	project, found, err := s.Project(t.Context(), projectID)
+	if err != nil || !found {
+		t.Fatalf("load scheduling fixture %s: %v", projectID, err)
+	}
+	var review *domain.ProfileRef
+	if project.EffectiveReviewMode() == domain.ReviewModeRevmux {
+		review = &domain.ProfileRef{Name: "revmux", Version: ver}
+	}
 	if _, err := s.CreateProjectACPBinding(t.Context(), Mutation{
 		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/bind", Hash: projectID,
 	}, domain.ProjectACPBinding{
@@ -1079,6 +1087,7 @@ func bindStoreTestProject(t *testing.T, s *Store, projectID, rootPath, commonDir
 		ObjectFormat:          "sha1",
 		Coordinator:           domain.ProfileRef{Name: "coord", Version: ver},
 		Developer:             domain.ProfileRef{Name: "dev", Version: ver},
+		Review:                review,
 		MaxConcurrentRequests: limit,
 	}); err != nil {
 		t.Fatalf("CreateProjectACPBinding(%s): %v", projectID, err)

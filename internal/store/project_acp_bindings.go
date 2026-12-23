@@ -121,6 +121,29 @@ func lookupMutationReceiptTx(ctx context.Context, tx *sql.Tx, m Mutation) (Resul
 	return existing, true, nil
 }
 
+// A request latches mandatory review, and a durable binding cannot
+// acquire a reviewer later. Check only newly enabled projects so an old
+// invalid binding cannot block unrelated edits or its own downgrade.
+func validateReviewTransitionsTx(ctx context.Context, tx *sql.Tx, priorRevmux map[string]bool, projects []domain.Project) error {
+	for _, p := range projects {
+		if p.EffectiveReviewMode() != domain.ReviewModeRevmux || priorRevmux[p.ID] {
+			continue
+		}
+		hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+		if err != nil || !hasBindings {
+			return err
+		}
+		var missing bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM project_acp_bindings WHERE project_id=? AND review_profile='')", p.ID).Scan(&missing); err != nil {
+			return err
+		}
+		if missing {
+			return domain.Conflict("project review_mode revmux requires a review profile in the existing ACP binding")
+		}
+	}
+	return nil
+}
+
 func validateBindableProjectTx(ctx context.Context, tx *sql.Tx, binding domain.ProjectACPBinding) error {
 	var rootPath string
 	var archived int
@@ -136,6 +159,15 @@ func validateBindableProjectTx(ctx context.Context, tx *sql.Tx, binding domain.P
 	}
 	if rootPath != binding.CanonicalRoot {
 		return domain.Conflict("binding canonical root does not match registered project root")
+	}
+	if binding.Review == nil {
+		mode, err := projectReviewModeTx(ctx, tx, binding.ProjectID)
+		if err != nil {
+			return err
+		}
+		if mode == domain.ReviewModeRevmux {
+			return domain.Conflict("project review_mode revmux requires a review profile")
+		}
 	}
 	var existingBinding int
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM project_acp_bindings WHERE project_id=?", binding.ProjectID).Scan(&existingBinding); err != nil {

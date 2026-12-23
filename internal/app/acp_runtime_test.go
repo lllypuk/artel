@@ -3378,3 +3378,52 @@ func TestClaimedResearchDuringPendingIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectReviewModeRequiresBoundReviewer(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	ctx := t.Context()
+	mode := domain.ReviewModeRevmux
+	for _, stage := range []string{"without-reviewer", "with-reviewer", "unbound"} {
+		t.Run(stage, func(t *testing.T) {
+			p, _ := createBoundTestProject(t, f, stage)
+			binding := makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, stage == "with-reviewer", false, 1)
+			if stage != "unbound" {
+				bindProjectInStore(t, f.s, binding)
+			}
+			key := uuid.NewV4().String()
+			_, err := app.New(f.s).Execute(ctx, key, "PATCH", "/v1/projects/"+p.ID, app.Command{
+				Action: app.EditProject, ProjectID: p.ID, ExpectedVersion: p.Version, ReviewMode: &mode, Description: ptr("edited"),
+			})
+			var problem *domain.Error
+			blocked := stage == "without-reviewer"
+			if blocked {
+				if !errors.As(err, &problem) || problem.Code != "conflict" {
+					t.Fatalf("expected review profile conflict: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			saved, found, err := f.s.Project(ctx, p.ID)
+			if err != nil || !found {
+				t.Fatalf("project missing: %v", err)
+			}
+			if blocked {
+				if saved != p {
+					t.Fatalf("partial edit after conflict: %+v", saved)
+				}
+				if _, found, err := f.s.LookupMutationReceipt(ctx, store.Mutation{Key: key}); err != nil || found {
+					t.Fatalf("rejected edit recorded: %v %v", found, err)
+				}
+			} else if saved.EffectiveReviewMode() != mode {
+				t.Fatal("failed to enable review")
+			}
+			if stage == "unbound" {
+				_, err := f.s.CreateProjectACPBinding(ctx, store.Mutation{Key: uuid.NewV4().String()}, binding)
+				if !errors.As(err, &problem) || problem.Code != "conflict" {
+					t.Fatalf("accepted binding after review enabled: %v", err)
+				}
+			}
+		})
+	}
+}
