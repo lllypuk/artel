@@ -36,6 +36,7 @@ type serverConfig struct {
 	workspaces               *app.RequestWorkspaces
 	readiness                *app.ProjectReadiness
 	projectAttachment        *app.ProjectAttachmentService
+	waves                    *app.WaveService
 	revisionDelivery         *app.RevisionDeliveryService
 	deliveryGroups           *app.DeliveryGroupService
 	researchProbe            func() error
@@ -82,6 +83,13 @@ func WithProjectAttachment(svc *app.ProjectAttachmentService) Option {
 	}
 }
 
+// WithWaves configures the owner-only versioned cross-project wave service.
+func WithWaves(svc *app.WaveService) Option {
+	return func(c *serverConfig) {
+		c.waves = svc
+	}
+}
+
 // New routes the domain API. The caller must wrap it with Protect.
 func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	var cfg serverConfig
@@ -109,6 +117,9 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 		instance, _ := s.RequestInstance(ctx)
 		cfg.projectAttachment = app.NewProjectAttachmentService(s, cfg.runtime, cfg.readiness, local.Paths{DataDir: s.DataDir()}, instance, nil)
 	}
+	if cfg.waves == nil {
+		cfg.waves = app.NewWaveService(s, cfg.projectAttachment, cfg.readiness, nil)
+	}
 	if cfg.revisionDelivery == nil {
 		cfg.revisionDelivery = app.NewRevisionDeliveryService(s, cfg.workspaces, nil)
 	}
@@ -132,6 +143,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountOverview(mux, s)
 	mountKanban(mux, s, cfg.workspaces)
 	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment)
+	mountWaves(mux, cfg.waves)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
 	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe, cfg.researchProbe)

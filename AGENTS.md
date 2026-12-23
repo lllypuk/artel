@@ -6,6 +6,10 @@ Local request and task service with a Go 1.27.5 daemon, CLI and SQLite. The core
 
 Artel is being built from scratch for a private pilot. It currently has no users. The project owner will be its first user. Existing code, fixtures and historical schemas do not establish a deployed user base. Assess compatibility work against actual usage and the current task. Wait for the owner’s explicit go-ahead before demonstrating Artel to anyone else, publishing it, or inviting additional users.
 
+## Changelog
+
+For each user-visible change, update [CHANGELOG.md](CHANGELOG.md) under `Unreleased` in the same MR. Describe the effect on users and any required upgrade steps. At release, move those entries under the version from the tag and the actual release date (`YYYY-MM-DD`), link the release and start a fresh `Unreleased` section. Preserve previous releases.
+
 ## Quality gates
 
 After every code change run `make lint test`. Before completing each plan task run its additional gates, initially `make lint test build`. Final acceptance uses `make check`. See `docs/development.md` for isolated CLI examples and delivery boundaries. Never commit failing lint/tests or disable checks to pass. Use golangci-lint 2.16.0; `GOLANGCI_LINT` can point to a private installation. No automatic host package installation.
