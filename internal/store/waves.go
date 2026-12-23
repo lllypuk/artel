@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -601,7 +603,7 @@ func (s *Store) DecideWaveWithGuard(
 		if version.ReadyItems == 0 {
 			return Result{}, domain.Conflict("wave version has no ready work items to approve")
 		}
-		if err := verifyWaveDecisionCommitGuardTx(ctx, tx, wave.CurrentVersion, guard); err != nil {
+		if err := verifyWaveDecisionCommitGuardTx(ctx, tx, s, wave.CurrentVersion, guard); err != nil {
 			return Result{}, err
 		}
 		priorApproved, _, err := loadLatestApprovedWaveDecisionTx(ctx, tx, waveID)
@@ -743,7 +745,7 @@ func verifyWaveExistingProjectBindingAndPolicyTx(ctx context.Context, tx *sql.Tx
 	return nil
 }
 
-func verifyWaveDecisionCommitGuardTx(ctx context.Context, tx *sql.Tx, currentVersion int64, guard *WaveDecisionCommitGuard) error {
+func verifyWaveDecisionCommitGuardTx(ctx context.Context, tx *sql.Tx, s *Store, currentVersion int64, guard *WaveDecisionCommitGuard) error {
 	if guard == nil {
 		return nil
 	}
@@ -756,7 +758,7 @@ func verifyWaveDecisionCommitGuardTx(ctx context.Context, tx *sql.Tx, currentVer
 		}
 	}
 	if guard.RepoStateDigest != "" {
-		liveDigest, err := computeWaveRepoDBStateDigestTx(ctx, tx)
+		liveDigest, err := computeWaveRepoDBStateDigestTx(ctx, tx, s)
 		if err != nil {
 			return err
 		}
@@ -767,7 +769,7 @@ func verifyWaveDecisionCommitGuardTx(ctx context.Context, tx *sql.Tx, currentVer
 	return nil
 }
 
-func listWaveRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
+func listWaveRepoWorkTx(ctx context.Context, tx *sql.Tx, s *Store) ([]WaveRepoWorkEntry, error) {
 	hasQueue, err := hasTable(ctx, tx, "acp_request_queue")
 	if err != nil {
 		return nil, err
@@ -776,47 +778,69 @@ func listWaveRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, e
 	if err != nil {
 		return nil, err
 	}
-	var out []WaveRepoWorkEntry
+	activeSlots, _, err := queryActiveRepoSlotsTx(ctx, tx, hasQueue, hasBG)
+	if err != nil {
+		return nil, err
+	}
+	// Resolve active slot repo pins strictly in scheduler priority order
+	// (durable pin -> in-memory claim pin -> workspace fallback) BEFORE
+	// grouping, without pruning s.acpClaimRepos and without exposing claim IDs.
+	applyClaimRepoPins(activeSlots, s.snapshotClaimRepos())
+
+	out := make([]WaveRepoWorkEntry, 0, len(activeSlots))
+	for _, slot := range activeSlots {
+		out = append(out, WaveRepoWorkEntry{
+			ProjectID:     slot.projectID,
+			Workspace:     slot.workspace,
+			PinnedRepoDir: slot.repoDir,
+			Active:        true,
+		})
+	}
 	if hasQueue {
-		qEntries, err := listWaveQueueRepoWorkTx(ctx, tx)
+		qEntries, err := listWaveOpenQueueRepoWorkTx(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, qEntries...)
 	}
 	if hasBG {
-		bgEntries, err := listWaveBackgroundRepoWorkTx(ctx, tx)
+		bgEntries, err := listWaveOpenBackgroundRepoWorkTx(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, bgEntries...)
 	}
-	return out, nil
+	slices.SortFunc(out, compareWaveRepoWorkEntries)
+	return slices.Compact(out), nil
 }
 
-func listWaveQueueRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id, workspace, pinned_repo_dir, MAX(is_active) FROM (
- SELECT bq.project_id AS project_id, bq.workspace AS workspace, COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir, 1 AS is_active
- FROM acp_assignments busy
- JOIN acp_request_queue bq ON bq.request_id=busy.request_id
- LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
- WHERE busy.phase IN ('setup','running')
- UNION ALL
- SELECT bq.project_id AS project_id, bq.workspace AS workspace, COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir, 1 AS is_active
- FROM request_reviews rbusy
- JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
- LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
- WHERE rbusy.state='running'
- UNION ALL
- SELECT oq.project_id AS project_id, oq.workspace AS workspace, COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir, 0 AS is_active
+func compareWaveRepoWorkEntries(a, b WaveRepoWorkEntry) int {
+	if c := cmp.Compare(a.ProjectID, b.ProjectID); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Workspace, b.Workspace); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.PinnedRepoDir, b.PinnedRepoDir); c != 0 {
+		return c
+	}
+	switch {
+	case a.Active == b.Active:
+		return 0
+	case a.Active:
+		return 1
+	default:
+		return -1
+	}
+}
+
+func listWaveOpenQueueRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT oq.project_id, oq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM acp_request_queue oq
  JOIN work_requests orq ON orq.id=oq.request_id
  JOIN projects op ON op.id=oq.project_id
  LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
- WHERE op.archived=0 AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
-)
-GROUP BY project_id, workspace, pinned_repo_dir
-ORDER BY project_id, workspace, pinned_repo_dir`)
+ WHERE op.archived=0 AND json_extract(orq.record,'$.state') IN ('todo','in_progress')`)
 	if err != nil {
 		return nil, err
 	}
@@ -824,31 +848,20 @@ ORDER BY project_id, workspace, pinned_repo_dir`)
 	var out []WaveRepoWorkEntry
 	for rows.Next() {
 		var e WaveRepoWorkEntry
-		var active int
-		if err := rows.Scan(&e.ProjectID, &e.Workspace, &e.PinnedRepoDir, &active); err != nil {
+		if err := rows.Scan(&e.ProjectID, &e.Workspace, &e.PinnedRepoDir); err != nil {
 			return nil, err
 		}
-		e.Active = active != 0
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
-func listWaveBackgroundRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id, workspace, pinned_repo_dir, MAX(is_active) FROM (
- SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, COALESCE(era.repo_common_dir, '') AS pinned_repo_dir, 1 AS is_active
- FROM background_operations obusy
- LEFT JOIN epic_research_attempts era ON era.operation_id=obusy.id
- WHERE obusy.state IN ('setup','running')
- UNION ALL
- SELECT obo.project_id AS project_id, obo.workspace AS workspace, COALESCE(era.repo_common_dir, '') AS pinned_repo_dir, 0 AS is_active
+func listWaveOpenBackgroundRepoWorkTx(ctx context.Context, tx *sql.Tx) ([]WaveRepoWorkEntry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT obo.project_id, obo.workspace, COALESCE(era.repo_common_dir, '')
  FROM background_operations obo
  JOIN projects op ON op.id=obo.project_id
  LEFT JOIN epic_research_attempts era ON era.operation_id=obo.id
- WHERE op.archived=0 AND obo.state='queued'
-)
-GROUP BY project_id, workspace, pinned_repo_dir
-ORDER BY project_id, workspace, pinned_repo_dir`)
+ WHERE op.archived=0 AND obo.state='queued'`)
 	if err != nil {
 		return nil, err
 	}
@@ -856,25 +869,24 @@ ORDER BY project_id, workspace, pinned_repo_dir`)
 	var out []WaveRepoWorkEntry
 	for rows.Next() {
 		var e WaveRepoWorkEntry
-		var active int
-		if err := rows.Scan(&e.ProjectID, &e.Workspace, &e.PinnedRepoDir, &active); err != nil {
+		if err := rows.Scan(&e.ProjectID, &e.Workspace, &e.PinnedRepoDir); err != nil {
 			return nil, err
 		}
-		e.Active = active != 0
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
 // ListWaveRepoWork returns all active and open autonomous work workspaces and
-// their durably pinned Git common directories in one read-only transaction.
+// their durably or in-memory pinned Git common directories in one read-only
+// transaction without pruning claim pins or exposing claim identifiers.
 func (s *Store) ListWaveRepoWork(ctx context.Context) ([]WaveRepoWorkEntry, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	entries, err := listWaveRepoWorkTx(ctx, tx)
+	entries, err := listWaveRepoWorkTx(ctx, tx, s)
 	if err != nil {
 		return nil, err
 	}
@@ -1006,7 +1018,7 @@ func (s *Store) LoadWaveEvaluationContext(ctx context.Context) (
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
-	repoWork, err = listWaveRepoWorkTx(ctx, tx)
+	repoWork, err = listWaveRepoWorkTx(ctx, tx, s)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
@@ -1017,7 +1029,7 @@ func (s *Store) LoadWaveEvaluationContext(ctx context.Context) (
 	return projects, bindings, repoWork, repoStateDigest, tx.Commit()
 }
 
-func computeWaveRepoDBStateDigestTx(ctx context.Context, tx *sql.Tx) (string, error) {
+func computeWaveRepoDBStateDigestTx(ctx context.Context, tx *sql.Tx, s *Store) (string, error) {
 	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
 	if err != nil {
 		return "", err
@@ -1030,7 +1042,7 @@ func computeWaveRepoDBStateDigestTx(ctx context.Context, tx *sql.Tx) (string, er
 	if err != nil {
 		return "", err
 	}
-	repoWork, err := listWaveRepoWorkTx(ctx, tx)
+	repoWork, err := listWaveRepoWorkTx(ctx, tx, s)
 	if err != nil {
 		return "", err
 	}

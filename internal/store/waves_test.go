@@ -1199,3 +1199,203 @@ func TestGetWaveViewPageBoundedOver4MiB(t *testing.T) {
 		assertWaveDomainError(t, err, "invalid_request")
 	}
 }
+
+func assertWaveWorkHasPinnedActive(t *testing.T, work []WaveRepoWorkEntry, projectID, repoDir string) {
+	t.Helper()
+	for _, w := range work {
+		if w.ProjectID == projectID && w.Active && w.PinnedRepoDir == repoDir {
+			return
+		}
+	}
+	t.Fatalf("expected active pinned work (%s, %s), got %+v", projectID, repoDir, work)
+}
+
+func assertWaveWorkNoClaimIDLeak(t *testing.T, work []WaveRepoWorkEntry, claimIDs ...string) {
+	t.Helper()
+	rawWork, _ := json.Marshal(work)
+	for _, id := range claimIDs {
+		if strings.Contains(string(rawWork), id) {
+			t.Fatalf("WaveRepoWorkEntry leaked claim ID %q: %s", id, rawWork)
+		}
+	}
+}
+
+func assertDecideWaveRejectsLateClaimPin(
+	t *testing.T,
+	s *Store,
+	projMain, projLinked, projOther, rootMain, rootNewLinked, rootOther, sharedCommon, otherCommon, staleDigest string,
+) {
+	t.Helper()
+	v1 := sampleWaveVersion("Active claim guard", false, "Main work")
+	v1.Projects[0].ProjectID = projMain
+	v1.Projects[0].Name = "proj-" + rootMain
+	v1.Projects[0].RootPath = rootMain
+	v1.Projects[0].ReviewMode = domain.ReviewModeRevmux
+	v1.Projects[0].ConditionDigest = domain.ComputeWaveProjectConditionDigest(v1.Projects[0])
+	v1.Items[0].ConditionDigest = domain.ComputeWaveItemConditionDigest(v1.Items[0], v1.Projects[0].ConditionDigest)
+	v1.Digest = domain.ComputeWaveVersionDigest(v1)
+	res, err := s.CreateWave(t.Context(), domain.RequestOwner, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves", Hash: "claim-guard-create",
+	}, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created domain.WaveCreateReceipt
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	rLate := createStoreRequest(t, s, projLinked, "Late active claim on sharedCommon")
+	aLate := mustClaimACPWork(t, s, projLinked, ProjectWorkClaimOptions{
+		MaxConcurrent:     1,
+		ProjectLimits:     map[string]int{projMain: 2, projLinked: 1, projOther: 1},
+		ProjectRepoDirs:   map[string]string{projMain: sharedCommon, projLinked: sharedCommon, projOther: otherCommon},
+		WorkspaceRepoDirs: map[string]string{rootMain: sharedCommon, rootNewLinked: sharedCommon, rootOther: otherCommon},
+	}, rLate, domain.Coordinator)
+	defer func() { _ = s.ReleaseACPSetup(t.Context(), aLate, "", ACPTurnStart{}) }()
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err = s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, Mutation{
+		Key: decKey, Method: "POST", Path: decPath, Hash: "late-claim-decide",
+	}, DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, &WaveDecisionCommitGuard{
+		RepoStateDigest: staleDigest,
+	})
+	assertWaveDomainError(t, err, "conflict")
+	if _, found, err := s.LookupMutationReceipt(t.Context(), Mutation{Key: decKey, Method: "POST", Path: decPath, Hash: "any"}); err != nil || found {
+		t.Fatalf("stale claim-pin conflict leaked receipt: found=%v err=%v", found, err)
+	}
+}
+
+func TestWavesActiveClaimPinPriorityMultipleClaimsAndCommitGuard(t *testing.T) {
+	s := openTest(t)
+	base := t.TempDir()
+	rootMain, rootLinked, rootNewLinked, rootOther := base+"/main", base+"/linked", base+"/new-linked", base+"/other"
+	sharedCommon, altCommon, newLinkedCommon, otherCommon := base+"/shared.git", base+"/alt.git", base+"/new-linked.git", base+"/other.git"
+
+	projMain := addStoreProject(t, s, rootMain, domain.ReviewModeRevmux)
+	projLinked := addStoreProject(t, s, rootLinked, domain.ReviewModeCoordinator)
+	projOther := addStoreProject(t, s, rootOther, domain.ReviewModeCoordinator)
+	bindStoreTestProject(t, s, projMain, rootMain, sharedCommon, 2)
+	bindStoreTestProject(t, s, projOther, rootOther, otherCommon, 1)
+
+	rLinked1 := createStoreRequest(t, s, projLinked, "Setup 1 on sharedCommon")
+	rLinked2 := createStoreRequest(t, s, projLinked, "Setup 2 on altCommon")
+	a1 := mustClaimACPWork(t, s, projLinked, ProjectWorkClaimOptions{
+		MaxConcurrent:     2,
+		ProjectLimits:     map[string]int{projMain: 2, projLinked: 1, projOther: 1},
+		ProjectRepoDirs:   map[string]string{projMain: sharedCommon, projLinked: sharedCommon, projOther: otherCommon},
+		WorkspaceRepoDirs: map[string]string{rootMain: sharedCommon, rootLinked: sharedCommon, rootOther: otherCommon},
+	}, rLinked1, domain.Coordinator)
+	a2 := mustClaimACPWork(t, s, projLinked, ProjectWorkClaimOptions{
+		MaxConcurrent:     2,
+		ProjectLimits:     map[string]int{projMain: 2, projLinked: 2, projOther: 1},
+		ProjectRepoDirs:   map[string]string{projMain: sharedCommon, projLinked: altCommon, projOther: otherCommon},
+		WorkspaceRepoDirs: map[string]string{rootMain: sharedCommon, rootLinked: altCommon, rootOther: otherCommon},
+	}, rLinked2, domain.Coordinator)
+
+	foreignClaimID := "foreign-claim-" + uuid.NewV4().String()
+	s.recordClaimRepo(foreignClaimID, base+"/foreign.git")
+	moveStoreProjectRoot(t, s, projLinked, rootNewLinked)
+
+	projects, bindingsList, repoWork, digestWithClaims, err := s.LoadWaveEvaluationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveWorkNoClaimIDLeak(t, repoWork, a1.Claim, a2.Claim, foreignClaimID)
+	if got := s.snapshotClaimRepos()[foreignClaimID]; got != base+"/foreign.git" {
+		t.Fatalf("wave read pruned foreign claim pin: got %q", got)
+	}
+	assertWaveWorkHasPinnedActive(t, repoWork, projLinked, sharedCommon)
+	assertWaveWorkHasPinnedActive(t, repoWork, projLinked, altCommon)
+
+	bindingsByID := make(map[string]domain.ProjectACPBinding, len(bindingsList))
+	for _, b := range bindingsList {
+		bindingsByID[b.ProjectID] = b
+	}
+	gotMainLimit := ComputeSharedRepoLimit(SharedRepoLimitInput{
+		ProjectID:      projMain,
+		ProjectLimit:   2,
+		CandRepoDir:    sharedCommon,
+		CandWorkspace:  rootMain,
+		Projects:       projects,
+		Bindings:       bindingsByID,
+		ProjectLimits:  map[string]int{projMain: 2, projLinked: 1, projOther: 1},
+		RepoWork:       repoWork,
+		LiveRepoByPath: map[string]string{rootMain: sharedCommon, rootLinked: newLinkedCommon, rootNewLinked: newLinkedCommon, rootOther: otherCommon},
+	})
+	if gotMainLimit != 1 {
+		t.Fatalf("expected active in-memory claim pin to clamp projMain to 1 after root swap, got %d", gotMainLimit)
+	}
+
+	durableCommon := base + "/durable-wins.git"
+	if _, _, err := s.PinRequestWorkspace(t.Context(), RequestWorkspace{
+		RequestID: rLinked1, ProjectRoot: rootLinked, RepoCommonDir: durableCommon,
+		BaseRevision: strings.Repeat("a", 40), Branch: RequestWorkspaceBranchPrefix + rLinked1,
+		WorktreePath: base + "/wt-" + rLinked1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	workAfterDurable, err := s.ListWaveRepoWork(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveWorkHasPinnedActive(t, workAfterDurable, projLinked, durableCommon)
+	for _, w := range workAfterDurable {
+		if w.ProjectID == projLinked && w.Active && w.PinnedRepoDir == sharedCommon {
+			t.Fatalf("in-memory claim pin overrode durable workspace pin: %+v", workAfterDurable)
+		}
+	}
+
+	if err := s.ReleaseACPSetup(t.Context(), a1, "", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseACPSetup(t.Context(), a2, "", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	closeStoreCoordRequest(t, s, rLinked1)
+	closeStoreCoordRequest(t, s, rLinked2)
+	_, _, _, digestAfterRelease, err := s.LoadWaveEvaluationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if digestAfterRelease == digestWithClaims {
+		t.Fatal("expected RepoStateDigest to change when active claim pins change")
+	}
+	assertDecideWaveRejectsLateClaimPin(t, s, projMain, projLinked, projOther, rootMain, rootNewLinked, rootOther, sharedCommon, otherCommon, digestAfterRelease)
+}
+
+func closeStoreCoordRequest(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	rev := strings.Repeat("c", 40)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	cardRes, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{Title: "card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		actor string
+		in    RequestInput
+	}{
+		{card.ID, RequestInput{State: "development", ExpectedVersion: 1}},
+		{card.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: rev}},
+		{domain.Coordinator, RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"}},
+	} {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
+		Revision: rev, Verification: "ok", Summary: "done", CardVersions: []string{card.ID + "@4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

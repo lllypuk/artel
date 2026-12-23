@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -2567,5 +2569,393 @@ func assertWaveInlineStaticRoleVersions(t *testing.T, f waveServiceFixture, repo
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("inline static wave preview leaked secret %q", secret)
 		}
+	}
+}
+
+func assertNoWaveGitLockFiles(t *testing.T, commonDirs ...string) {
+	t.Helper()
+	for _, dir := range commonDirs {
+		if err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !d.IsDir() && strings.HasSuffix(d.Name(), ".lock") {
+				t.Errorf("leaked git lock file: %s", path)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+	}
+}
+
+func tryGitCommitInWaveTest(t *testing.T, repoRoot, name, content string) error {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(repoRoot, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G204 -- Fixed local git executable in test-owned temporary directory.
+	addCmd := exec.CommandContext(t.Context(), "git", "-C", repoRoot, "add", name)
+	addCmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + repoRoot, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
+	if err := addCmd.Run(); err != nil {
+		return err
+	}
+	// #nosec G204 -- Fixed local git executable in test-owned temporary directory.
+	commitCmd := exec.CommandContext(t.Context(), "git", "-C", repoRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "try "+name)
+	commitCmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + repoRoot, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
+	return commitCmd.Run()
+}
+
+func TestWaveServiceWithLockedHeadsGuardsMultiProjectChecksSQLiteWaitDetachedAndReplay(t *testing.T) {
+	t.Run("head-a-shifts-while-b-evaluated-rejected-cleanly", testWaveLockedHeadsShiftDuringBCheck)
+	t.Run("heads-locked-during-recheck-and-sqlite-wait-then-released-with-replay", testWaveLockedHeadsSQLiteWaitAndReplay)
+}
+
+func testWaveLockedHeadsShiftDuringBCheck(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "locked-head-shift-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootB, headB := initCleanGitRepoDir(t, reposDir, "repo-b")
+	// Put repo-b on a detached HEAD to cover detached HEAD handling too.
+	runGitInDir(t, rootB, "checkout", "-q", "--detach", headB)
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	projB := mustAttachWaveFixtureProject(t, f.attachSvc, "B", rootB, 2)
+	spec := app.WaveSpecInput{
+		Title: "Multi-project HEAD A shift during B check",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "B", ProjectID: projB.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "B-1", ProjectKey: "B", Goal: "Work B", ReviewRequired: true},
+		},
+	}
+	created := mustCreateWaveReceipt(t, f.waveSvc, spec)
+
+	// Deterministically commit to A strictly when B is inspected during Decide(approved).
+	var shifted atomic.Bool
+	restore := app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == rootB && shifted.CompareAndSwap(false, true) {
+			commitWaveTestFile(t, rootA, "shift-during-b.txt", "drifted\n", "shift A during B check")
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second)
+	t.Cleanup(restore)
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	if !shifted.Load() {
+		t.Fatal("expected HEAD A shift hook to fire during B inspection")
+	}
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	if _, found, err := f.st.LookupMutationReceipt(t.Context(), store.Mutation{Key: decKey, Method: http.MethodPost, Path: decPath, Hash: "any"}); err != nil || found {
+		t.Fatalf("conflict leaked receipt: found=%v err=%v", found, err)
+	}
+	assertNoWaveGitLockFiles(t, filepath.Join(rootA, ".git"), filepath.Join(rootB, ".git"))
+	if err := tryGitCommitInWaveTest(t, rootA, "post-a.txt", "ok\n"); err != nil {
+		t.Fatalf("rootA remained locked after conflict: %v", err)
+	}
+	if err := tryGitCommitInWaveTest(t, rootB, "post-b.txt", "ok\n"); err != nil {
+		t.Fatalf("detached rootB remained locked after conflict: %v", err)
+	}
+}
+
+func testWaveLockedHeadsSQLiteWaitAndReplay(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "locked-sqlite-wait-repos")
+	rootA, headA := initCleanGitRepoDir(t, reposDir, "repo-a")
+	// Linked worktree on detached HEAD sharing repo-a/.git.
+	rootB := filepath.Join(reposDir, "repo-a-detached")
+	runGitInDir(t, rootA, "worktree", "add", "--detach", rootB, headA)
+	var err error
+	rootB, err = filepath.EvalSymlinks(rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	projB := mustAttachWaveFixtureProject(t, f.attachSvc, "B", rootB, 2)
+	spec := app.WaveSpecInput{
+		Title: "Attached A + Detached linked B locked across recheck and SQLite wait",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "B", ProjectID: projB.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "B-1", ProjectKey: "B", Goal: "Work B", ReviewRequired: true},
+		},
+	}
+	created := mustCreateWaveReceipt(t, f.waveSvc, spec)
+
+	txEntered := make(chan struct{})
+	releaseTx := make(chan struct{})
+	recheckHitB := make(chan struct{})
+	applyDone := make(chan error, 1)
+	var recheckCommitAFailed atomic.Bool
+	var inspectBCount atomic.Int32
+	var inRecheck atomic.Bool
+
+	restore := app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == rootB && inRecheck.Load() && inspectBCount.Add(1) == 1 {
+			if commitErr := tryGitCommitInWaveTest(t, rootA, "blocked-during-recheck-a.txt", "no\n"); commitErr != nil {
+				recheckCommitAFailed.Store(true)
+			}
+			// Hold the sole SQLite connection strictly AFTER WithLockedHeads has locked
+			// both A and B and strictly BEFORE DecideWaveWithGuard opens its write tx.
+			go func() {
+				_, applyErr := f.st.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(_ *store.Snapshot) (store.Result, *store.Event, error) {
+					close(txEntered)
+					<-releaseTx
+					return store.Result{Status: http.StatusOK, Body: []byte(`{}`)}, &store.Event{
+						Action: "noop.hold", ProjectID: projA.Project.ID, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Changes: []store.Change{},
+					}, nil
+				})
+				applyDone <- applyErr
+			}()
+			<-txEntered
+			close(recheckHitB)
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second)
+	t.Cleanup(restore)
+
+	var admCalls atomic.Int32
+	svc := app.NewWaveService(f.st, f.attachSvc, f.readiness, func() error {
+		if admCalls.Add(1) == 2 {
+			inRecheck.Store(true)
+		}
+		return nil
+	})
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decIn := store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}
+	type decOut struct {
+		res store.Result
+		err error
+	}
+	decCh := make(chan decOut, 1)
+	go func() {
+		r, e := svc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, decIn)
+		decCh <- decOut{res: r, err: e}
+	}()
+
+	<-recheckHitB
+	if !recheckCommitAFailed.Load() {
+		t.Fatal("HEAD A was NOT protected by Git ref lock during B recheck")
+	}
+	if commitErr := tryGitCommitInWaveTest(t, rootA, "blocked-during-sql-a.txt", "no\n"); commitErr == nil {
+		t.Fatal("attached HEAD A was NOT locked while waiting on SQLite write lock")
+	}
+	if commitErr := tryGitCommitInWaveTest(t, rootB, "blocked-during-sql-b.txt", "no\n"); commitErr == nil {
+		t.Fatal("detached HEAD B was NOT locked while waiting on SQLite write lock")
+	}
+
+	close(releaseTx)
+	if applyErr := <-applyDone; applyErr != nil {
+		t.Fatalf("holding SQLite tx failed: %v", applyErr)
+	}
+	got := <-decCh
+	if got.err != nil {
+		t.Fatalf("Decide(approved) failed: %v", got.err)
+	}
+	assertNoWaveGitLockFiles(t, filepath.Join(rootA, ".git"))
+
+	if curA := runGitInDir(t, rootA, "rev-parse", "HEAD"); curA != headA {
+		t.Fatalf("rootA HEAD mutated during approval: %s != %s", curA, headA)
+	}
+	if err := tryGitCommitInWaveTest(t, rootA, "after-commit-a.txt", "ok\n"); err != nil {
+		t.Fatalf("rootA still locked after commit: %v", err)
+	}
+	if err := tryGitCommitInWaveTest(t, rootB, "after-commit-b.txt", "ok\n"); err != nil {
+		t.Fatalf("detached rootB still locked after commit: %v", err)
+	}
+	replayed, err := svc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, decIn)
+	if err != nil || string(replayed.Body) != string(got.res.Body) {
+		t.Fatalf("exact UUID replay after drift failed: err=%v", err)
+	}
+}
+
+func TestWaveServiceExcludedStaticConflictNeighborMatchesSchedulerLimit(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "excluded-static-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	linkedB := makeLinkedWorktreeRepo(t, rootA, reposDir, "linked-b", "excluded-b-branch")
+	commonA := filepath.Join(rootA, ".git")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	projB := registerUnboundWaveProject(t, f.st, "B", linkedB, domain.ReviewModeCoordinator)
+
+	// Start with B statically configured at limit 4 (no durable binding yet) -> both A and B resolve at 4.
+	rt, waveSvc := newStaticNeighborWaveService(t, f, map[string]acp.Project{
+		projB.ID: {Coordinator: f.cat.Profiles["coord"], Developer: f.cat.Profiles["dev"], MaxConcurrentRequests: 4},
+	})
+	spec := app.WaveSpecInput{
+		Title:    "Excluded static conflict neighbor",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true}},
+	}
+	v1 := mustCreateWaveReceipt(t, waveSvc, spec)
+	assertWaveProjectAndItemSharedLimit(t, v1.Version, "A", "A-1", 4, "before-static-durable-conflict")
+
+	// Insert a conflicting durable binding (limit 4) for static project B and refresh runtime:
+	// ResolveACPConfig excludes B from snap.Resolved.Config.Projects and snap.ProjectLimits.
+	bindProjectInStore(t, f.st, domain.ProjectACPBinding{
+		ProjectID:             projB.ID,
+		CanonicalRoot:         linkedB,
+		RepoCommonDir:         commonA,
+		ObjectFormat:          "sha1",
+		Coordinator:           domain.ProfileRef{Name: "coord", Version: f.cat.Profiles["coord"].Version()},
+		Developer:             domain.ProfileRef{Name: "dev", Version: f.cat.Profiles["dev"].Version()},
+		MaxConcurrentRequests: 4,
+	})
+	snap, err := rt.Refresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillResolved := snap.ProjectLimits[projB.ID]; stillResolved {
+		t.Fatalf("expected conflicting static/durable B excluded from snap.ProjectLimits, got %v", snap.ProjectLimits)
+	}
+
+	// Scheduler enforces limit 1 on A (second request cannot claim while first is active).
+	rA1 := decode[domain.Request](t, mustMutateReq(t, f.st, projA.Project.ID, "Sched A1")).ID
+	_ = decode[domain.Request](t, mustMutateReq(t, f.st, projA.Project.ID, "Sched A2")).ID
+	claimOpts := store.ProjectWorkClaimOptions{
+		MaxConcurrent:     4,
+		ProjectLimits:     maps.Clone(snap.ProjectLimits),
+		ProjectRepoDirs:   map[string]string{projA.Project.ID: commonA, projB.ID: commonA},
+		WorkspaceRepoDirs: map[string]string{rootA: commonA, linkedB: commonA},
+	}
+	w1, err := f.st.ClaimProjectWork(t.Context(), projA.Project.ID, claimOpts)
+	if err != nil || w1 == nil || w1.Assignment == nil || w1.Assignment.RequestID != rA1 {
+		t.Fatalf("expected first claim on A, got %+v err=%v", w1, err)
+	}
+	if w2, err := f.st.ClaimProjectWork(t.Context(), projA.Project.ID, claimOpts); err != nil || w2 != nil {
+		t.Fatalf("expected scheduler to enforce limit 1 on A when B is excluded, got %+v err=%v", w2, err)
+	}
+	if err := f.st.ReleaseACPSetup(t.Context(), w1.Assignment, "", store.ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wave Preview MUST match scheduler with limit 1, and stale v1 (limit 4) approval MUST be rejected.
+	prev, err := waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prev, "A", "A-1", 1, "after-static-durable-conflict")
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + v1.Wave.ID + "/decisions"
+	_, err = waveSvc.Decide(t.Context(), domain.RequestOwner, v1.Wave.ID, decKey, http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: v1.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	assertNoWaveDecisionRecorded(t, waveSvc, v1.Wave.ID)
+	if _, found, err := f.st.LookupMutationReceipt(t.Context(), store.Mutation{Key: decKey, Method: http.MethodPost, Path: decPath, Hash: "any"}); err != nil || found {
+		t.Fatalf("stale excluded-conflict approval leaked receipt: found=%v err=%v", found, err)
+	}
+}
+
+func TestWaveServiceActiveSetupClaimPinSurvivesRootSwap(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "active-claim-pin-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootIndep, _ := initCleanGitRepoDir(t, reposDir, "repo-indep")
+	linkedA := makeLinkedWorktreeRepo(t, rootA, reposDir, "linked-a", "claim-pin-linked")
+	rootOther, _ := initCleanGitRepoDir(t, reposDir, "repo-other")
+	commonA := filepath.Join(rootA, ".git")
+	commonIndep := filepath.Join(rootIndep, ".git")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	projIndep := mustAttachWaveFixtureProject(t, f.attachSvc, "INDEP", rootIndep, 3)
+	projB := registerUnboundWaveProject(t, f.st, "B", linkedA, domain.ReviewModeCoordinator)
+
+	rt, waveSvc := newStaticNeighborWaveService(t, f, map[string]acp.Project{
+		projB.ID: {Coordinator: f.cat.Profiles["coord"], Developer: f.cat.Profiles["dev"], MaxConcurrentRequests: 1},
+	})
+
+	reqB := decode[domain.Request](t, mustMutateReq(t, f.st, projB.ID, "Active setup before workspace binding")).ID
+	claimB, err := f.st.ClaimProjectWork(t.Context(), projB.ID, store.ProjectWorkClaimOptions{
+		MaxConcurrent:     1,
+		ProjectLimits:     map[string]int{projA.Project.ID: 4, projB.ID: 1, projIndep.Project.ID: 3},
+		ProjectRepoDirs:   map[string]string{projA.Project.ID: commonA, projB.ID: commonA, projIndep.Project.ID: commonIndep},
+		WorkspaceRepoDirs: map[string]string{rootA: commonA, linkedA: commonA, rootIndep: commonIndep},
+	})
+	if err != nil || claimB == nil || claimB.Assignment == nil || claimB.Assignment.RequestID != reqB {
+		t.Fatalf("claim setup on B failed: %+v err=%v", claimB, err)
+	}
+	// Replace linkedA on disk with an unrelated repo AND move B's root_path to rootOther + refresh runtime.
+	// Only the in-memory active claim pin knows the active setup turn occupies commonA.
+	updateWaveProjectRow(t, f.st, projB.ID, func(p *domain.Project) { p.RootPath = rootOther })
+	if _, err := rt.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, rootA, "worktree", "remove", "--force", linkedA)
+	_, _ = initCleanGitRepoDir(t, reposDir, "linked-a")
+
+	spec := app.WaveSpecInput{
+		Title: "Active in-memory claim pin survives root swap",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "INDEP", ProjectID: projIndep.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "INDEP-1", ProjectKey: "INDEP", Goal: "Work Indep", ReviewRequired: true},
+		},
+	}
+	prev, err := waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prev, "A", "A-1", 1, "active-claim-pin-A")
+	assertWaveProjectAndItemSharedLimit(t, prev, "INDEP", "INDEP-1", 3, "active-claim-pin-INDEP")
+
+	if err := f.st.ReleaseACPSetup(t.Context(), claimB.Assignment, "", store.ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	closeWaveCoordRequest(t, f.st, reqB)
+	afterRelease, err := waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, afterRelease, "A", "A-1", 4, "after-claim-release-A")
+}
+
+func closeWaveCoordRequest(t *testing.T, s *store.Store, reqID string) {
+	t.Helper()
+	rev := strings.Repeat("c", 40)
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	cardRes, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), store.RequestInput{Title: "card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decode[domain.RequestCard](t, cardRes)
+	for _, step := range []struct {
+		actor string
+		in    store.RequestInput
+	}{
+		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
+		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: rev}},
+		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"}},
+	} {
+		if _, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), store.RequestInput{
+		Revision: rev, Verification: "ok", Summary: "done", CardVersions: []string{card.ID + "@4"},
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

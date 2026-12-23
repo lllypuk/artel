@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -97,6 +98,7 @@ type WaveService struct {
 	attachment     *ProjectAttachmentService
 	readiness      *ProjectReadiness
 	checkAdmission func() error
+	approveSem     chan struct{}
 
 	// testHookAfterReceiptMiss allows white-box tests to deterministically
 	// sequence concurrent same-UUID callers after both miss the initial
@@ -127,6 +129,7 @@ func NewWaveService(
 		attachment:     attachment,
 		readiness:      readiness,
 		checkAdmission: checkAdmission,
+		approveSem:     make(chan struct{}, 1),
 	}
 }
 
@@ -285,7 +288,6 @@ func (svc *WaveService) Decide(ctx context.Context, actor, waveID, key, method, 
 	if svc.testHookAfterReceiptMiss != nil {
 		svc.testHookAfterReceiptMiss(ctx)
 	}
-	var guard *store.WaveDecisionCommitGuard
 	if in.Decision == domain.WaveDecisionApproved {
 		eval, err := svc.verifyWaveApprovalFreshness(ctx, waveID, in)
 		if err != nil {
@@ -294,12 +296,74 @@ func (svc *WaveService) Decide(ctx context.Context, actor, waveID, key, method, 
 		if err := svc.checkDaemonAdmission(); err != nil {
 			return store.Result{}, err
 		}
-		if err := svc.recheckWaveApprovalGitBeforeWrite(ctx, eval); err != nil {
-			return svc.replayReceiptOrError(ctx, m, err)
-		}
-		guard = svc.buildWaveDecisionCommitGuard(eval)
+		return svc.approveWaveWithLockedHeads(ctx, actor, waveID, m, in, eval)
 	}
-	return svc.store.DecideWaveWithGuard(ctx, actor, waveID, m, in, guard)
+	return svc.store.DecideWaveWithGuard(ctx, actor, waveID, m, in, nil)
+}
+
+func lockedHeadTargetsForWave(eval waveEvaluationResult) []worktree.LockedHeadTarget {
+	targets := make([]worktree.LockedHeadTarget, 0, len(eval.version.Projects))
+	for _, p := range eval.version.Projects {
+		if p.Status != domain.WavePreviewReady {
+			continue
+		}
+		targets = append(targets, worktree.LockedHeadTarget{
+			RootPath:      p.RootPath,
+			RepoCommonDir: p.RepoCommonDir,
+			ExpectedHead:  p.ObservedHead,
+		})
+	}
+	return targets
+}
+
+// approveWaveWithLockedHeads protects all verified project HEADs with
+// verify-only Git ref locks until after SQLite commit or rollback, rechecking
+// repo identity, paths, and shared-repo limits under those locks before opening
+// the SQLite write transaction.
+func (svc *WaveService) approveWaveWithLockedHeads(
+	ctx context.Context,
+	actor, waveID string,
+	m store.Mutation,
+	in store.DecideWaveInput,
+	eval waveEvaluationResult,
+) (store.Result, error) {
+	if svc.approveSem != nil {
+		select {
+		case svc.approveSem <- struct{}{}:
+			defer func() { <-svc.approveSem }()
+		case <-ctx.Done():
+			return store.Result{}, ctx.Err()
+		}
+	}
+	if existing, found, err := svc.store.LookupMutationReceipt(ctx, m); err != nil {
+		return store.Result{}, err
+	} else if found {
+		return existing, nil
+	}
+	guard := svc.buildWaveDecisionCommitGuard(eval)
+	_, perTimeout := currentRepoInspector()
+	var res store.Result
+	err := worktree.WithLockedHeads(ctx, lockedHeadTargetsForWave(eval), perTimeout, func() error {
+		if err := svc.recheckWaveApprovalGitBeforeWrite(ctx, eval); err != nil {
+			return err
+		}
+		var decErr error
+		res, decErr = svc.store.DecideWaveWithGuard(ctx, actor, waveID, m, in, guard)
+		return decErr
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return store.Result{}, ctx.Err()
+		}
+		if errors.Is(err, worktree.ErrRevisionMismatch) ||
+			errors.Is(err, worktree.ErrInvalidRepository) ||
+			errors.Is(err, worktree.ErrUnsafePath) ||
+			errors.Is(err, context.DeadlineExceeded) {
+			return svc.replayReceiptOrError(ctx, m, waveConditionChangedConflict(eval.currentVersion))
+		}
+		return svc.replayReceiptOrError(ctx, m, err)
+	}
+	return res, nil
 }
 
 func validateWaveDecisionRequest(actor, waveID, key string, in store.DecideWaveInput) error {
@@ -1857,15 +1921,15 @@ func buildEffectiveWaveProjectLimits(
 	snap *ACPRuntimeSnapshot,
 	proposedLimitsByID map[string]int,
 ) map[string]int {
-	effective := make(map[string]int, len(proposedLimitsByID))
+	n := len(proposedLimitsByID)
 	if snap != nil {
+		n += len(snap.ProjectLimits)
+	}
+	effective := make(map[string]int, n)
+	if snap != nil {
+		// Mirror scheduler buildProjectClaimOptions: use ONLY resolved
+		// snap.ProjectLimits without restoring excluded BaseConfig entries.
 		maps.Copy(effective, snap.ProjectLimits)
-		for pid, staticProj := range snap.BaseConfig.Projects {
-			sl := staticProj.EffectiveMaxConcurrentRequests()
-			if cur, ok := effective[pid]; !ok || sl < cur {
-				effective[pid] = sl
-			}
-		}
 	}
 	// Overlay proposed limits strictly for ready attach_existing projects with
 	// ready items so their post-approval limit replaces their pre-attachment
