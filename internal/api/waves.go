@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -41,11 +42,18 @@ type waveCreateReceiptDTO struct {
 }
 
 type waveViewDTO struct {
-	Wave      domain.Wave            `json:"wave"`
-	Versions  []waveVersionDTO       `json:"versions"`
-	Decisions []domain.WaveDecision  `json:"decisions"`
-	Events    []domain.WaveEvent     `json:"events"`
-	Admission waveAdmissionNoticeDTO `json:"admission"`
+	Wave               domain.Wave            `json:"wave"`
+	CurrentVersion     waveVersionDTO         `json:"current_version"`
+	Versions           []waveVersionDTO       `json:"versions"`
+	Decisions          []domain.WaveDecision  `json:"decisions"`
+	Events             []domain.WaveEvent     `json:"events"`
+	NextVersionsAfter  int64                  `json:"next_versions_after"`
+	HasMoreVersions    bool                   `json:"has_more_versions"`
+	NextDecisionsAfter int64                  `json:"next_decisions_after"`
+	HasMoreDecisions   bool                   `json:"has_more_decisions"`
+	NextEventsAfter    int64                  `json:"next_events_after"`
+	HasMoreEvents      bool                   `json:"has_more_events"`
+	Admission          waveAdmissionNoticeDTO `json:"admission"`
 }
 
 type waveListDTO struct {
@@ -101,11 +109,18 @@ func wireWaveView(view domain.WaveView) waveViewDTO {
 		events = []domain.WaveEvent{}
 	}
 	return waveViewDTO{
-		Wave:      view.Wave,
-		Versions:  versions,
-		Decisions: decisions,
-		Events:    events,
-		Admission: currentWaveAdmissionNotice(),
+		Wave:               view.Wave,
+		CurrentVersion:     wireWaveVersion(view.CurrentVersion),
+		Versions:           versions,
+		Decisions:          decisions,
+		Events:             events,
+		NextVersionsAfter:  view.NextVersionsAfter,
+		HasMoreVersions:    view.HasMoreVersions,
+		NextDecisionsAfter: view.NextDecisionsAfter,
+		HasMoreDecisions:   view.HasMoreDecisions,
+		NextEventsAfter:    view.NextEventsAfter,
+		HasMoreEvents:      view.HasMoreEvents,
+		Admission:          currentWaveAdmissionNotice(),
 	}
 }
 
@@ -208,9 +223,78 @@ func handleCreateWave(w http.ResponseWriter, r *http.Request, waves *app.WaveSer
 	send(w, res.Status, body)
 }
 
+func parseStrictWaveDecimalInt64(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseWaveViewQuery(r *http.Request) (store.WaveViewQuery, error) {
+	if r.URL.RawQuery == "" {
+		return store.WaveViewQuery{}, nil
+	}
+	if strings.Contains(r.URL.RawQuery, ";") {
+		return store.WaveViewQuery{}, domain.Invalid("invalid query parameter")
+	}
+	params, err := parseStrictQueryParams(r)
+	if err != nil {
+		return store.WaveViewQuery{}, domain.Invalid("invalid query parameter")
+	}
+	var q store.WaveViewQuery
+	for name, values := range params {
+		if len(values) != 1 {
+			return store.WaveViewQuery{}, domain.Invalid("duplicate query parameter")
+		}
+		val, ok := parseStrictWaveDecimalInt64(values[0])
+		if !ok {
+			return store.WaveViewQuery{}, domain.Invalid("invalid " + name + " query parameter")
+		}
+		switch name {
+		case "versions_after":
+			q.VersionsAfter = val
+		case "versions_limit":
+			if val > store.MaxWaveVersionsLimit {
+				return store.WaveViewQuery{}, domain.Invalid("versions_limit must be between 0 and 50")
+			}
+			q.VersionsLimit = int(val)
+			q.HasVersionsLimit = true
+		case "decisions_after":
+			q.DecisionsAfter = val
+		case "decisions_limit":
+			if val > store.MaxWaveDecisionsLimit {
+				return store.WaveViewQuery{}, domain.Invalid("decisions_limit must be between 0 and 100")
+			}
+			q.DecisionsLimit = int(val)
+			q.HasDecisionsLimit = true
+		case "events_after":
+			q.EventsAfter = val
+		case "events_limit":
+			if val > store.MaxWaveEventsLimit {
+				return store.WaveViewQuery{}, domain.Invalid("events_limit must be between 0 and 200")
+			}
+			q.EventsLimit = int(val)
+			q.HasEventsLimit = true
+		default:
+			return store.WaveViewQuery{}, domain.Invalid("unknown query parameter")
+		}
+	}
+	return store.NormalizeWaveViewQuery(q)
+}
+
 func handleGetWave(w http.ResponseWriter, r *http.Request, waves *app.WaveService) {
-	if r.URL.RawQuery != "" {
-		publicError(w, domain.Invalid("unknown query parameter"))
+	q, err := parseWaveViewQuery(r)
+	if err != nil {
+		publicError(w, err)
 		return
 	}
 	waveID := r.PathValue("id")
@@ -218,7 +302,7 @@ func handleGetWave(w http.ResponseWriter, r *http.Request, waves *app.WaveServic
 		publicError(w, domain.Invalid("canonical wave UUID required"))
 		return
 	}
-	view, err := waves.Get(r.Context(), waveID)
+	view, err := waves.GetPage(r.Context(), waveID, q)
 	if err != nil {
 		publicError(w, err)
 		return
@@ -298,6 +382,84 @@ func handleDecideWave(w http.ResponseWriter, r *http.Request, waves *app.WaveSer
 	send(w, res.Status, res.Body)
 }
 
+func parseJSONHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var out uint16
+	for i := range 4 {
+		c := b[i]
+		var digit uint16
+		switch {
+		case c >= '0' && c <= '9':
+			digit = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			digit = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			digit = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		out = (out << 4) | digit
+	}
+	return out, true
+}
+
+// validateNoUnpairedJSONSurrogates rejects lone UTF-16 high/low surrogate
+// escapes (\uD800..\uDFFF) in raw JSON string literals before Go's JSON
+// decoder can silently coerce distinct unpaired escapes to U+FFFD.
+func validateNoUnpairedJSONSurrogates(data []byte) error {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		next, err := scanJSONStringSurrogates(data, i+1)
+		if err != nil {
+			return err
+		}
+		i = next
+	}
+	return nil
+}
+
+func scanJSONStringSurrogates(data []byte, i int) (int, error) {
+	for i < len(data) {
+		if data[i] == '"' {
+			return i, nil
+		}
+		if data[i] != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(data) {
+			return 0, domain.Invalid("invalid JSON escape")
+		}
+		if data[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		u1, ok := parseJSONHex4(data[i+2:])
+		if !ok {
+			return 0, domain.Invalid("invalid JSON unicode escape")
+		}
+		i += 6
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return 0, domain.Invalid("unpaired JSON unicode surrogate")
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+				return 0, domain.Invalid("unpaired JSON unicode surrogate")
+			}
+			u2, ok := parseJSONHex4(data[i+2:])
+			if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+				return 0, domain.Invalid("unpaired JSON unicode surrogate")
+			}
+			i += 6
+		}
+	}
+	return len(data), nil
+}
+
 func readWaveJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, map[string]json.RawMessage, bool) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if err != nil {
@@ -306,6 +468,10 @@ func readWaveJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, map[strin
 	}
 	if !utf8.Valid(data) {
 		publicError(w, domain.Invalid("JSON must be UTF-8"))
+		return nil, nil, false
+	}
+	if err := validateNoUnpairedJSONSurrogates(data); err != nil {
+		publicError(w, err)
 		return nil, nil, false
 	}
 	fields, err := decodeObject(data)

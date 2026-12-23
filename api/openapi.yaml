@@ -1999,10 +1999,17 @@ paths:
     parameters: [{$ref: '#/components/parameters/ID'}]
     get:
       operationId: getWave
-      summary: Read one wave with its immutable version history, owner decisions, and audit events (owner only)
+      summary: Read one wave with its authoritative current version and bounded paginated history of versions, owner decisions, and audit events (owner only)
+      parameters:
+        - {name: versions_after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: versions_limit, in: query, schema: {type: integer, minimum: 0, maximum: 50, default: 20}, description: Maximum immutable versions returned in this page (0 omits versions while still returning current_version).}
+        - {name: decisions_after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: decisions_limit, in: query, schema: {type: integer, minimum: 0, maximum: 100, default: 50}, description: Maximum owner decisions returned in this page (0 omits decisions).}
+        - {name: events_after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: events_limit, in: query, schema: {type: integer, minimum: 0, maximum: 200, default: 100}, description: Maximum audit events returned in this page (0 omits events).}
       responses:
         '200':
-          description: Wave detail view
+          description: Bounded wave detail view with authoritative current_version and paginated history cursors
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WaveView'}
@@ -7018,7 +7025,7 @@ components:
       type: string
       minLength: 1
       maxLength: 64
-      pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$'
+      pattern: '^[A-Za-z0-9](?:\.?[A-Za-z0-9_-])*\.?$'
     WaveDigest:
       type: string
       pattern: '^[0-9a-f]{64}$'
@@ -7041,6 +7048,16 @@ components:
         review: {$ref: '#/components/schemas/ProfileRef'}
         research: {$ref: '#/components/schemas/ProfileRef'}
         delivery_checks: {$ref: '#/components/schemas/ProfileRef'}
+    WaveRoleVersions:
+      type: object
+      additionalProperties: false
+      description: Canonical 64-hex SHA-256 content versions for statically configured inline roles without named catalog ProfileRefs (never commands, executable paths, private HOMEs, models, or secrets).
+      properties:
+        coordinator: {$ref: '#/components/schemas/WaveDigest'}
+        developer: {$ref: '#/components/schemas/WaveDigest'}
+        review: {$ref: '#/components/schemas/WaveDigest'}
+        research: {$ref: '#/components/schemas/WaveDigest'}
+        delivery_checks: {$ref: '#/components/schemas/WaveDigest'}
     WaveProjectInput:
       type: object
       additionalProperties: false
@@ -7075,6 +7092,21 @@ components:
           type: array
           maxItems: 64
           items: {$ref: '#/components/schemas/WaveKey'}
+      anyOf:
+        - required: [required_revisions]
+          properties:
+            required_revisions:
+              type: array
+              minItems: 1
+              maxItems: 32
+              items: {$ref: '#/components/schemas/WaveGitRevision'}
+        - required: [required_item_keys]
+          properties:
+            required_item_keys:
+              type: array
+              minItems: 1
+              maxItems: 64
+              items: {$ref: '#/components/schemas/WaveKey'}
     WaveItemInput:
       type: object
       additionalProperties: false
@@ -7197,6 +7229,7 @@ components:
         max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
         shared_repo_group_limit: {type: integer, minimum: 1, maximum: 8}
         profiles: {$ref: '#/components/schemas/WaveProfileSet'}
+        inline_role_versions: {$ref: '#/components/schemas/WaveRoleVersions'}
         config_fingerprint: {$ref: '#/components/schemas/WaveDigest'}
         delivery_scope: {type: string}
         delivery_permissions: {$ref: '#/components/schemas/DeliveryPermissions'}
@@ -7368,6 +7401,7 @@ components:
         review_mode: {type: string, enum: [coordinator, revmux]}
         max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
         profiles: {$ref: '#/components/schemas/WaveProfileSet'}
+        inline_role_versions: {$ref: '#/components/schemas/WaveRoleVersions'}
         config_fingerprint: {$ref: '#/components/schemas/WaveDigest'}
         condition_digest: {$ref: '#/components/schemas/WaveDigest'}
     WaveAuthorizedItem:
@@ -7456,9 +7490,22 @@ components:
     WaveView:
       type: object
       additionalProperties: false
-      required: [wave, versions, decisions, events, admission]
+      required:
+        - wave
+        - current_version
+        - versions
+        - decisions
+        - events
+        - next_versions_after
+        - has_more_versions
+        - next_decisions_after
+        - has_more_decisions
+        - next_events_after
+        - has_more_events
+        - admission
       properties:
         wave: {$ref: '#/components/schemas/Wave'}
+        current_version: {$ref: '#/components/schemas/WaveVersion'}
         versions:
           type: array
           items: {$ref: '#/components/schemas/WaveVersion'}
@@ -7468,4 +7515,10 @@ components:
         events:
           type: array
           items: {$ref: '#/components/schemas/WaveEvent'}
+        next_versions_after: {type: integer, format: int64, minimum: 0}
+        has_more_versions: {type: boolean}
+        next_decisions_after: {type: integer, format: int64, minimum: 0}
+        has_more_decisions: {type: boolean}
+        next_events_after: {type: integer, format: int64, minimum: 0}
+        has_more_events: {type: boolean}
         admission: {$ref: '#/components/schemas/WaveAdmissionNotice'}

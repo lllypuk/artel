@@ -1050,9 +1050,79 @@ func (s *Store) ListWaves(ctx context.Context) ([]domain.Wave, error) {
 	return out, tx.Commit()
 }
 
-// GetWaveView returns the wave summary together with all immutable versions,
-// decisions, and audit events in one consistent read-only transaction.
+const (
+	DefaultWaveVersionsLimit  = 20
+	MaxWaveVersionsLimit      = 50
+	DefaultWaveDecisionsLimit = 50
+	MaxWaveDecisionsLimit     = 100
+	DefaultWaveEventsLimit    = 100
+	MaxWaveEventsLimit        = 200
+
+	waveViewVersionsByteBudget  = 1024 * 1024 // 1 MiB page cap (total response stays well under 4 MiB CLI limit)
+	waveViewDecisionsByteBudget = 512 * 1024  // 512 KiB page cap
+	waveViewEventsByteBudget    = 256 * 1024  // 256 KiB page cap
+	waveViewAdmissionOverhead   = 512         // JSON admission DTO overhead per wrapped WaveVersion
+	waveViewEventRowOverhead    = 192
+)
+
+// WaveViewQuery controls bounded pagination over immutable wave versions,
+// decisions, and events while always loading the authoritative current version
+// directly by primary key regardless of history size.
+type WaveViewQuery struct {
+	VersionsAfter     int64
+	VersionsLimit     int
+	HasVersionsLimit  bool
+	DecisionsAfter    int64
+	DecisionsLimit    int
+	HasDecisionsLimit bool
+	EventsAfter       int64
+	EventsLimit       int
+	HasEventsLimit    bool
+}
+
+// NormalizeWaveViewQuery validates cursors/limits and applies bounded defaults.
+func NormalizeWaveViewQuery(q WaveViewQuery) (WaveViewQuery, error) {
+	if q.VersionsAfter < 0 {
+		return WaveViewQuery{}, domain.Invalid("versions_after must be non-negative")
+	}
+	if q.DecisionsAfter < 0 {
+		return WaveViewQuery{}, domain.Invalid("decisions_after must be non-negative")
+	}
+	if q.EventsAfter < 0 {
+		return WaveViewQuery{}, domain.Invalid("events_after must be non-negative")
+	}
+	if !q.HasVersionsLimit {
+		q.VersionsLimit = DefaultWaveVersionsLimit
+	} else if q.VersionsLimit < 0 || q.VersionsLimit > MaxWaveVersionsLimit {
+		return WaveViewQuery{}, domain.Invalid("versions_limit must be between 0 and 50")
+	}
+	if !q.HasDecisionsLimit {
+		q.DecisionsLimit = DefaultWaveDecisionsLimit
+	} else if q.DecisionsLimit < 0 || q.DecisionsLimit > MaxWaveDecisionsLimit {
+		return WaveViewQuery{}, domain.Invalid("decisions_limit must be between 0 and 100")
+	}
+	if !q.HasEventsLimit {
+		q.EventsLimit = DefaultWaveEventsLimit
+	} else if q.EventsLimit < 0 || q.EventsLimit > MaxWaveEventsLimit {
+		return WaveViewQuery{}, domain.Invalid("events_limit must be between 0 and 200")
+	}
+	return q, nil
+}
+
+// GetWaveView returns the wave summary, authoritative current version, and the
+// default bounded first page of immutable versions, decisions, and audit events.
 func (s *Store) GetWaveView(ctx context.Context, waveID string) (domain.WaveView, error) {
+	return s.GetWaveViewPage(ctx, waveID, WaveViewQuery{})
+}
+
+// GetWaveViewPage returns the wave summary, authoritative current version
+// loaded directly by (wave_id, current_version), and bounded paginated slices
+// of versions, decisions, and events in one consistent read-only transaction.
+func (s *Store) GetWaveViewPage(ctx context.Context, waveID string, q WaveViewQuery) (domain.WaveView, error) {
+	norm, err := NormalizeWaveViewQuery(q)
+	if err != nil {
+		return domain.WaveView{}, err
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return domain.WaveView{}, err
@@ -1063,83 +1133,199 @@ func (s *Store) GetWaveView(ctx context.Context, waveID string) (domain.WaveView
 	if err != nil {
 		return domain.WaveView{}, err
 	}
-
-	versions := []domain.WaveVersion{}
-	vRows, err := tx.QueryContext(ctx, "SELECT record FROM wave_versions WHERE wave_id=? ORDER BY version ASC", waveID)
+	currentVer, err := loadWaveVersionTx(ctx, tx, waveID, wave.CurrentVersion)
 	if err != nil {
 		return domain.WaveView{}, err
 	}
-	for vRows.Next() {
+
+	versions, nextVersionsAfter, hasMoreVersions, err := loadWaveVersionsPageTx(ctx, tx, waveID, norm.VersionsAfter, norm.VersionsLimit)
+	if err != nil {
+		return domain.WaveView{}, err
+	}
+	decisions, nextDecisionsAfter, hasMoreDecisions, err := loadWaveDecisionsPageTx(ctx, tx, waveID, norm.DecisionsAfter, norm.DecisionsLimit)
+	if err != nil {
+		return domain.WaveView{}, err
+	}
+	events, nextEventsAfter, hasMoreEvents, err := loadWaveEventsPageTx(ctx, tx, waveID, norm.EventsAfter, norm.EventsLimit)
+	if err != nil {
+		return domain.WaveView{}, err
+	}
+
+	return domain.WaveView{
+		Wave:               wave,
+		CurrentVersion:     currentVer,
+		Versions:           versions,
+		Decisions:          decisions,
+		Events:             events,
+		NextVersionsAfter:  nextVersionsAfter,
+		HasMoreVersions:    hasMoreVersions,
+		NextDecisionsAfter: nextDecisionsAfter,
+		HasMoreDecisions:   hasMoreDecisions,
+		NextEventsAfter:    nextEventsAfter,
+		HasMoreEvents:      hasMoreEvents,
+	}, tx.Commit()
+}
+
+func loadWaveVersionsPageTx(ctx context.Context, tx *sql.Tx, waveID string, after int64, limit int) ([]domain.WaveVersion, int64, bool, error) {
+	if limit == 0 {
+		var hasMore bool
+		if err := tx.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM wave_versions WHERE wave_id=? AND version>?)",
+			waveID, after).Scan(&hasMore); err != nil {
+			return nil, 0, false, err
+		}
+		if hasMore {
+			return []domain.WaveVersion{}, after, true, nil
+		}
+		return []domain.WaveVersion{}, 0, false, nil
+	}
+	rows, err := tx.QueryContext(ctx,
+		"SELECT record FROM wave_versions WHERE wave_id=? AND version>? ORDER BY version ASC LIMIT ?",
+		waveID, after, limit+1)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	versions := []domain.WaveVersion{}
+	usedBytes := 0
+	hasMore := false
+	for rows.Next() {
+		if len(versions) >= limit {
+			hasMore = true
+			break
+		}
 		var raw []byte
-		if err := vRows.Scan(&raw); err != nil {
-			_ = vRows.Close()
-			return domain.WaveView{}, err
+		if err := rows.Scan(&raw); err != nil {
+			return nil, 0, false, err
+		}
+		rowBytes := len(raw) + waveViewAdmissionOverhead
+		if len(versions) > 0 && usedBytes+rowBytes > waveViewVersionsByteBudget {
+			hasMore = true
+			break
 		}
 		var v domain.WaveVersion
 		if err := json.Unmarshal(raw, &v); err != nil {
-			_ = vRows.Close()
-			return domain.WaveView{}, err
+			return nil, 0, false, err
 		}
 		versions = append(versions, v)
+		usedBytes += rowBytes
 	}
-	if err := vRows.Err(); err != nil {
-		_ = vRows.Close()
-		return domain.WaveView{}, err
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
 	}
-	_ = vRows.Close()
+	var nextAfter int64
+	if hasMore && len(versions) > 0 {
+		nextAfter = versions[len(versions)-1].Version
+	}
+	return versions, nextAfter, hasMore, nil
+}
+
+func loadWaveDecisionsPageTx(ctx context.Context, tx *sql.Tx, waveID string, after int64, limit int) ([]domain.WaveDecision, int64, bool, error) {
+	if limit == 0 {
+		var hasMore bool
+		if err := tx.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM wave_decisions WHERE wave_id=? AND wave_version>?)",
+			waveID, after).Scan(&hasMore); err != nil {
+			return nil, 0, false, err
+		}
+		if hasMore {
+			return []domain.WaveDecision{}, after, true, nil
+		}
+		return []domain.WaveDecision{}, 0, false, nil
+	}
+	rows, err := tx.QueryContext(ctx,
+		"SELECT record FROM wave_decisions WHERE wave_id=? AND wave_version>? ORDER BY wave_version ASC LIMIT ?",
+		waveID, after, limit+1)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer func() { _ = rows.Close() }()
 
 	decisions := []domain.WaveDecision{}
-	dRows, err := tx.QueryContext(ctx, "SELECT record FROM wave_decisions WHERE wave_id=? ORDER BY wave_version ASC", waveID)
-	if err != nil {
-		return domain.WaveView{}, err
-	}
-	for dRows.Next() {
+	usedBytes := 0
+	hasMore := false
+	for rows.Next() {
+		if len(decisions) >= limit {
+			hasMore = true
+			break
+		}
 		var raw []byte
-		if err := dRows.Scan(&raw); err != nil {
-			_ = dRows.Close()
-			return domain.WaveView{}, err
+		if err := rows.Scan(&raw); err != nil {
+			return nil, 0, false, err
+		}
+		if len(decisions) > 0 && usedBytes+len(raw) > waveViewDecisionsByteBudget {
+			hasMore = true
+			break
 		}
 		var d domain.WaveDecision
 		if err := json.Unmarshal(raw, &d); err != nil {
-			_ = dRows.Close()
-			return domain.WaveView{}, err
+			return nil, 0, false, err
 		}
 		decisions = append(decisions, d)
+		usedBytes += len(raw)
 	}
-	if err := dRows.Err(); err != nil {
-		_ = dRows.Close()
-		return domain.WaveView{}, err
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
 	}
-	_ = dRows.Close()
+	var nextAfter int64
+	if hasMore && len(decisions) > 0 {
+		nextAfter = decisions[len(decisions)-1].WaveVersion
+	}
+	return decisions, nextAfter, hasMore, nil
+}
+
+func loadWaveEventsPageTx(ctx context.Context, tx *sql.Tx, waveID string, after int64, limit int) ([]domain.WaveEvent, int64, bool, error) {
+	if limit == 0 {
+		var hasMore bool
+		if err := tx.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM wave_events WHERE wave_id=? AND seq>?)",
+			waveID, after).Scan(&hasMore); err != nil {
+			return nil, 0, false, err
+		}
+		if hasMore {
+			return []domain.WaveEvent{}, after, true, nil
+		}
+		return []domain.WaveEvent{}, 0, false, nil
+	}
+	rows, err := tx.QueryContext(ctx,
+		"SELECT seq,wave_id,wave_version,decision_id,action,actor,timestamp,detail FROM wave_events WHERE wave_id=? AND seq>? ORDER BY seq ASC LIMIT ?",
+		waveID, after, limit+1)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer func() { _ = rows.Close() }()
 
 	events := []domain.WaveEvent{}
-	eRows, err := tx.QueryContext(ctx, "SELECT seq,wave_id,wave_version,decision_id,action,actor,timestamp,detail FROM wave_events WHERE wave_id=? ORDER BY seq ASC", waveID)
-	if err != nil {
-		return domain.WaveView{}, err
-	}
-	for eRows.Next() {
+	usedBytes := 0
+	hasMore := false
+	for rows.Next() {
+		if len(events) >= limit {
+			hasMore = true
+			break
+		}
 		var e domain.WaveEvent
 		var detailRaw []byte
-		if err := eRows.Scan(&e.Seq, &e.WaveID, &e.WaveVersion, &e.DecisionID, &e.Action, &e.Actor, &e.Timestamp, &detailRaw); err != nil {
-			_ = eRows.Close()
-			return domain.WaveView{}, err
+		if err := rows.Scan(&e.Seq, &e.WaveID, &e.WaveVersion, &e.DecisionID, &e.Action, &e.Actor, &e.Timestamp, &detailRaw); err != nil {
+			return nil, 0, false, err
+		}
+		rowBytes := len(detailRaw) + waveViewEventRowOverhead
+		if len(events) > 0 && usedBytes+rowBytes > waveViewEventsByteBudget {
+			hasMore = true
+			break
 		}
 		if err := json.Unmarshal(detailRaw, &e.Detail); err != nil {
-			_ = eRows.Close()
-			return domain.WaveView{}, err
+			return nil, 0, false, err
 		}
 		events = append(events, e)
+		usedBytes += rowBytes
 	}
-	if err := eRows.Err(); err != nil {
-		_ = eRows.Close()
-		return domain.WaveView{}, err
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
 	}
-	_ = eRows.Close()
-
-	return domain.WaveView{
-		Wave:      wave,
-		Versions:  versions,
-		Decisions: decisions,
-		Events:    events,
-	}, tx.Commit()
+	var nextAfter int64
+	if hasMore && len(events) > 0 {
+		nextAfter = events[len(events)-1].Seq
+	}
+	return events, nextAfter, hasMore, nil
 }

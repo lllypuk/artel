@@ -382,16 +382,27 @@ preview and record versioned owner decisions for cross-project waves:
 - `artelctl waves preview --file <SPEC.json>` (JSON or `--format text`) is strictly read-only
   (version `0`, not persisted). To decide a wave, first persist it with `artelctl waves create` (or
   append a new version with `artelctl waves revise`), inspect the persisted composition via
-  `artelctl waves show --wave <UUID>` (`--format text` or JSON), and show the owner the exact
-  persisted `version`, `digest`, evaluated projects/profile versions, items, conditions, blockers,
-  `admission.approval_warning`, and `admission.status_notice`.
+  `artelctl waves show --wave <UUID>` (`--format text` or JSON; pass
+  `--versions-limit 0 --decisions-limit 0 --events-limit 0` to inspect only `current_version` on a
+  large history, or page with `--versions-after`/`--decisions-after`/`--events-after` while
+  `has_more_*` is `true` without mistaking historical `versions[]` entries for `current_version`),
+  and show the owner the exact persisted `version`, `digest`, evaluated projects/profile or inline
+  role versions, items, conditions, blockers, `admission.approval_warning`, and
+  `admission.status_notice`.
 - Tell the owner explicitly before `decide` that `approved` authorizes future admission once the
   wave admission mechanism is enabled, and that `admission.status` is currently `"not_started"`
   (`started: false`): approving records owner authorization only and does not attach projects,
   enqueue requests, or run agents yet.
+- **Mandatory human stop before `waves decide`**: after presenting the persisted composition,
+  exact `version`, exact `digest`, and admission consequences, **stop and wait for the human
+  owner's explicit choice (`approved`, `rejected`, or `cancelled`) for that exact `(version, digest)`
+  pair**. Preparing, previewing, or persisting a wave — or owner silence — **never** constitutes
+  consent or approval. If any condition, specification, or version changes afterward, present the
+  updated persisted composition, new `version`, new `digest`, and consequences and wait for a fresh
+  explicit human choice before calling `artelctl waves decide`.
 - `artelctl waves decide` always requires explicit `--expected-version` and `--expected-digest`
-  from the persisted version shown by `create`, `revise`, or `show` (never from `preview`, and
-  never auto-fetched or substituted).
+  from the persisted `current_version` shown by `create`, `revise`, or `show` (never from `preview`,
+  never from a historical version, and never auto-fetched or substituted).
 - Reconciling lost responses or HTTP `5xx`:
   - After a lost `artelctl waves create` response (no wave UUID returned yet), inspect
     `artelctl waves list` and replay `artelctl waves create` with the exact original `--request-id`

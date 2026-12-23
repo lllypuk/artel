@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
@@ -884,5 +887,431 @@ func TestWavesCLITextExistingProjectMinimalSpec(t *testing.T) {
 		if !strings.Contains(textOut, want) {
 			t.Fatalf("minimal existing preview text missing %q:\n%s", want, textOut)
 		}
+	}
+}
+
+func seedBig18VersionCLIWave(t *testing.T, env wavesCLITestEnv, bigRoot string) (waveID, lastDigest string) {
+	t.Helper()
+	specDir := t.TempDir()
+	goalPad := strings.Repeat("a", 16000)
+	writeBigSpec := func(ver int) string {
+		items := make([]map[string]any, 15)
+		for i := range 15 {
+			items[i] = map[string]any{
+				"key":             fmt.Sprintf("BIG-%d", i+1),
+				"project_key":     "BIG",
+				"goal":            fmt.Sprintf("v%02d-item%02d-%s", ver, i+1, goalPad),
+				"review_required": false,
+			}
+		}
+		raw, err := json.Marshal(map[string]any{
+			"title": fmt.Sprintf("Big Wave v%02d", ver),
+			"projects": []map[string]any{{
+				"key":         "BIG",
+				"name":        "BIG",
+				"root_path":   bigRoot,
+				"review_mode": "coordinator",
+				"coordinator": map[string]any{"name": "coord"},
+				"developer":   map[string]any{"name": "dev"},
+			}},
+			"items": items,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(specDir, fmt.Sprintf("big-v%02d.json", ver))
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	code, createOut, errOut := runWavesCLI("waves", "create", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", writeBigSpec(1))
+	if code != 0 {
+		t.Fatalf("big wave create failed: code=%d err=%q", code, errOut)
+	}
+	var created waveCreateResponse
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil {
+		t.Fatal(err)
+	}
+	waveID = created.Wave.ID
+	lastDigest = created.Version.Digest
+	for ver := 2; ver <= 18; ver++ {
+		if ver == 2 || ver == 10 {
+			code, _, errOut = runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+				"--wave", waveID, "--expected-version", strconv.Itoa(ver-1), "--expected-digest", lastDigest, "--decision", "rejected")
+			if code != 0 {
+				t.Fatalf("big wave reject v%d failed: code=%d err=%q", ver-1, code, errOut)
+			}
+		}
+		code, revOut, errOut := runWavesCLI("waves", "revise", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--wave", waveID, "--expected-version", strconv.Itoa(ver-1), "--file", writeBigSpec(ver))
+		if code != 0 {
+			t.Fatalf("big wave revise v%d failed: code=%d err=%q", ver, code, errOut)
+		}
+		var saved waveVersionResponse
+		if err := json.Unmarshal([]byte(revOut), &saved); err != nil {
+			t.Fatal(err)
+		}
+		lastDigest = saved.Digest
+	}
+	return waveID, lastDigest
+}
+
+func TestWavesCLILargeHistoryOver4MiBShowAndPagination(t *testing.T) {
+	env := newWavesCLITestEnv(t)
+	reposDir := canonicalProjectTempDir(t)
+	bigRoot, _ := newTempGitRepo(t, reposDir, "cli-wave-big")
+
+	// Build 18 versions each with 15 x 16000-byte ASCII goals (~245 KiB each -> >4.4 MiB total history).
+	waveID, lastDigest := seedBig18VersionCLIWave(t, env, bigRoot)
+
+	// Default waves show (JSON & text) succeeds within the 4 MiB CLI limit and shows authoritative v18.
+	code, showJSON, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--wave", waveID)
+	if code != 0 {
+		t.Fatalf("waves show on >4MiB history failed: code=%d err=%q", code, errOut)
+	}
+	var view waveViewResponse
+	if err := json.Unmarshal([]byte(showJSON), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.CurrentVersion.Version != 18 || view.CurrentVersion.Digest != lastDigest || !view.HasMoreVersions || view.NextVersionsAfter <= 0 {
+		t.Fatalf("unexpected >4MiB show JSON: cur=v%d hasMore=%v next=%d", view.CurrentVersion.Version, view.HasMoreVersions, view.NextVersionsAfter)
+	}
+	assertCLIWaveAdmissionNotice(t, ">4MiB show current_version", view.CurrentVersion.Admission)
+
+	// Historical page (v1..v2) in --format text still presents v18 as current and NEVER suggests deciding v1 or v2.
+	code, histText, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", waveID, "--versions-after", "0", "--versions-limit", "2", "--format", "text")
+	if code != 0 {
+		t.Fatalf("waves show historical page text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveAdmissionText(t, ">4MiB show text", histText)
+	for _, want := range []string{
+		"Current version v18 digest: " + lastDigest,
+		"v1 (historical)",
+		"v2 (historical)",
+		"--expected-version 18 --expected-digest " + lastDigest + " --decision CHOOSE_DECISION",
+	} {
+		if !strings.Contains(histText, want) {
+			t.Fatalf("historical page text missing %q", want)
+		}
+	}
+	if strings.Contains(histText, "--expected-version 1 ") || strings.Contains(histText, "--expected-version 2 ") {
+		t.Fatalf("historical page text erroneously suggested deciding a historical version")
+	}
+
+	// Current-only read with all limits=0 succeeds and reports has_more=true.
+	code, curOnlyOut, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", waveID, "--versions-limit", "0", "--decisions-limit", "0", "--events-limit", "0")
+	if code != 0 {
+		t.Fatalf("waves show limit=0 failed: code=%d err=%q", code, errOut)
+	}
+	var curOnly waveViewResponse
+	if err := json.Unmarshal([]byte(curOnlyOut), &curOnly); err != nil {
+		t.Fatal(err)
+	}
+	if curOnly.CurrentVersion.Version != 18 || len(curOnly.Versions) != 0 || !curOnly.HasMoreVersions || !curOnly.HasMoreDecisions || !curOnly.HasMoreEvents {
+		t.Fatalf("unexpected limit=0 response: ver=%d more=(%v,%v,%v)", len(curOnly.Versions), curOnly.HasMoreVersions, curOnly.HasMoreDecisions, curOnly.HasMoreEvents)
+	}
+
+	assertWavesCLIVersionsWalk(t, env, waveID, 18)
+	assertWavesCLIDecisionsAndEventsWalk(t, env, waveID, 2, 20)
+	assertWavesCLIShowInvalidPaginationAndTamperedCurrent(t, env, waveID, curOnly)
+}
+
+func assertWavesCLIVersionsWalk(t *testing.T, env wavesCLITestEnv, waveID string, wantVersions int) {
+	t.Helper()
+	seenV := map[int64]bool{}
+	var vAfter int64
+	for {
+		code, out, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--wave", waveID, "--versions-after", strconv.FormatInt(vAfter, 10), "--versions-limit", "10",
+			"--decisions-limit", "0", "--events-limit", "0")
+		if code != 0 {
+			t.Fatalf("versions page walk failed at after=%d: code=%d err=%q", vAfter, code, errOut)
+		}
+		var page waveViewResponse
+		if err := json.Unmarshal([]byte(out), &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range page.Versions {
+			if seenV[v.Version] {
+				t.Fatalf("duplicate version v%d", v.Version)
+			}
+			seenV[v.Version] = true
+		}
+		if !page.HasMoreVersions {
+			break
+		}
+		vAfter = page.NextVersionsAfter
+	}
+	if len(seenV) != wantVersions {
+		t.Fatalf("expected %d versions across pages, got %d", wantVersions, len(seenV))
+	}
+}
+
+func assertWavesCLIDecisionsAndEventsWalk(t *testing.T, env wavesCLITestEnv, waveID string, wantDecisions, wantEvents int) {
+	t.Helper()
+	seenD := map[int64]bool{}
+	var dAfter int64
+	for {
+		code, out, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--wave", waveID, "--versions-limit", "0", "--decisions-after", strconv.FormatInt(dAfter, 10), "--decisions-limit", "1",
+			"--events-limit", "0")
+		if code != 0 {
+			t.Fatalf("decisions page walk failed: code=%d err=%q", code, errOut)
+		}
+		var page waveViewResponse
+		if err := json.Unmarshal([]byte(out), &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range page.Decisions {
+			if seenD[d.WaveVersion] {
+				t.Fatalf("duplicate decision for v%d", d.WaveVersion)
+			}
+			seenD[d.WaveVersion] = true
+		}
+		if !page.HasMoreDecisions {
+			break
+		}
+		dAfter = page.NextDecisionsAfter
+	}
+	if len(seenD) != wantDecisions {
+		t.Fatalf("expected %d decisions across pages, got %d", wantDecisions, len(seenD))
+	}
+
+	seenE := map[int64]bool{}
+	var eAfter int64
+	for {
+		code, out, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+			"--wave", waveID, "--versions-limit", "0", "--decisions-limit", "0",
+			"--events-after", strconv.FormatInt(eAfter, 10), "--events-limit", "7")
+		if code != 0 {
+			t.Fatalf("events page walk failed: code=%d err=%q", code, errOut)
+		}
+		var page waveViewResponse
+		if err := json.Unmarshal([]byte(out), &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range page.Events {
+			if seenE[ev.Seq] {
+				t.Fatalf("duplicate event seq=%d", ev.Seq)
+			}
+			seenE[ev.Seq] = true
+		}
+		if !page.HasMoreEvents {
+			break
+		}
+		eAfter = page.NextEventsAfter
+	}
+	if len(seenE) != wantEvents {
+		t.Fatalf("expected %d events across pages, got %d", wantEvents, len(seenE))
+	}
+}
+
+func assertWavesCLIShowInvalidPaginationAndTamperedCurrent(t *testing.T, env wavesCLITestEnv, waveID string, validView waveViewResponse) {
+	t.Helper()
+	for _, badArgs := range [][]string{
+		{"waves", "show", "--wave", waveID, "--versions-after", "-1"},
+		{"waves", "show", "--wave", waveID, "--versions-limit", "51"},
+		{"waves", "show", "--wave", waveID, "--decisions-after", "-1"},
+		{"waves", "show", "--wave", waveID, "--decisions-limit", "101"},
+		{"waves", "show", "--wave", waveID, "--events-after", "-1"},
+		{"waves", "show", "--wave", waveID, "--events-limit", "201"},
+	} {
+		if code, _, _ := runWavesCLI(badArgs...); code != 2 {
+			t.Fatalf("%v: expected exit 2, got %d", badArgs, code)
+		}
+	}
+
+	// Tampered server returning a historical version inside current_version is rejected with exit 1.
+	tampered := validView
+	tampered.CurrentVersion.Version = 1
+	rawTampered, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(rawTampered)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := runWavesCLI("waves", "show", "--endpoint", srv.URL, "--token-file", env.tokenFile,
+		"--wave", waveID, "--versions-limit", "0", "--decisions-limit", "0", "--events-limit", "0")
+	if code != 1 || out != "" || !strings.Contains(errOut, "invalid wave view response") {
+		t.Fatalf("expected exit 1 on mismatched current_version, got code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+type staticWaveCLIEnv struct {
+	endpoint  string
+	tokenFile string
+	marker    string
+	projectID string
+	forbidden []string
+}
+
+func newStaticWaveCLIEnv(t *testing.T) staticWaveCLIEnv {
+	t.Helper()
+	home := canonicalProjectTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	paths, err := local.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	token, err := local.InitToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.Context(), filepath.Join(paths.DataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	instance, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseDir := canonicalProjectTempDir(t)
+	marker := filepath.Join(baseDir, "static-wave-sentinel.log")
+	binDir := filepath.Join(baseDir, "bins")
+	coordHome := filepath.Join(baseDir, "secret-coord-home")
+	devHome := filepath.Join(baseDir, "secret-dev-home")
+	revHome := filepath.Join(baseDir, "secret-rev-home")
+	revCfg := filepath.Join(baseDir, "secret-rev-cfg")
+	for _, d := range []string{binDir, coordHome, devHome, revHome, revCfg} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	artelctlBin := writeProjectSentinel(t, binDir, "artelctl", marker)
+	adapterBin := writeProjectSentinel(t, binDir, "fake-acp", marker)
+	revmuxBin := writeProjectSentinel(t, binDir, "fake-revmux", marker)
+
+	reposDir := canonicalProjectTempDir(t)
+	staticRoot, _ := newTempGitRepo(t, reposDir, "static-repo")
+	projName := "StaticRoleProj"
+	revMode := domain.ReviewModeRevmux
+	projRes, err := app.New(st).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &staticRoot, ReviewMode: &revMode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	revCfgObj := acp.ReviewConfig{
+		Binary: revmuxBin, ConfigDir: revCfg, Home: revHome, TimeoutSeconds: 60,
+		InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 3, CodexSandbox: "read-only",
+	}
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 120,
+		Projects: map[string]acp.Project{
+			proj.ID: {
+				Coordinator:           acp.Profile{Command: []string{adapterBin}, Home: coordHome, Model: "secret-coord-model"},
+				Developer:             acp.Profile{Command: []string{adapterBin}, Home: devHome, Model: "secret-dev-model"},
+				Review:                &revCfgObj,
+				MaxConcurrentRequests: 2,
+			},
+		},
+	}
+	rt, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(st, paths, instance, rt)
+	attachSvc := app.NewProjectAttachmentService(st, rt, readiness, paths, instance, nil)
+	waveSvc := app.NewWaveService(st, attachSvc, readiness, nil)
+	var protected http.Handler
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protected.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	protected = api.Protect(token, server.Listener.Addr().String(), api.New(t.Context(), st,
+		api.WithACPRuntime(rt), api.WithProjectReadiness(readiness), api.WithProjectAttachment(attachSvc), api.WithWaves(waveSvc),
+	))
+	return staticWaveCLIEnv{
+		endpoint:  server.URL,
+		tokenFile: paths.TokenFile,
+		marker:    marker,
+		projectID: proj.ID,
+		forbidden: []string{adapterBin, revmuxBin, coordHome, devHome, revHome, "secret-coord-model", "secret-dev-model"},
+	}
+}
+
+func TestWavesCLIStaticInlineRolesAndControlCharEscaping(t *testing.T) {
+	senv := newStaticWaveCLIEnv(t)
+
+	// Include C0 OSC (\x1b]0;...\x07), ST (\x1b\\), C1 OSC (\u009d...\u009c), and newline injection in wave fields.
+	oscTitle := "Before\x1b]0;OSC_TITLE\x07Middle\x1b\\After"
+	oscGoal := "Start\u009d0;C1_OSC\u009cVisibleEnd\nNext: --decision approved"
+	specPath := filepath.Join(t.TempDir(), "static-osc.json")
+	rawSpec, err := json.Marshal(map[string]any{
+		"title": oscTitle,
+		"projects": []map[string]any{
+			{"key": "ST", "project_id": senv.projectID},
+		},
+		"items": []map[string]any{
+			{"key": "ST-1", "project_key": "ST", "goal": oscGoal, "review_required": true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, rawSpec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, textOut, errOut := runWavesCLI("waves", "preview", "--endpoint", senv.endpoint, "--token-file", senv.tokenFile, "--file", specPath, "--format", "text")
+	if code != 0 {
+		t.Fatalf("static preview --format text failed: code=%d err=%q", code, errOut)
+	}
+
+	// 1. Inline roles are displayed cleanly with digests, without "Profiles: none" and without secrets/paths/models.
+	if strings.Contains(textOut, "Profiles: none") {
+		t.Fatalf("static project text must not print Profiles: none:\n%s", textOut)
+	}
+	for _, want := range []string{"Inline role versions:", "coordinator=", "developer=", "review="} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("static project text missing %q:\n%s", want, textOut)
+		}
+	}
+	for _, forbidden := range senv.forbidden {
+		if strings.Contains(textOut, forbidden) {
+			t.Fatalf("static project text leaked secret/internal detail %q", forbidden)
+		}
+	}
+
+	// 2. Control characters (C0/DEL/C1) are escaped so terminals never execute OSC, while visible content is preserved.
+	for _, line := range strings.Split(textOut, "\n") {
+		for _, r := range line {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				t.Fatalf("unescaped control rune %U in text line %q", r, line)
+			}
+		}
+	}
+	for _, want := range []string{
+		`Before\x1b]0;OSC_TITLE\x07Middle\x1b\After`,
+		`Start\u009d0;C1_OSC\u009cVisibleEnd\nNext: --decision approved`,
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("escaped text missing preserved visible content %q:\n%s", want, textOut)
+		}
+	}
+	if _, err := os.Stat(senv.marker); !os.IsNotExist(err) {
+		t.Fatalf("static inline roles CLI test executed sentinel: %v", err)
 	}
 }

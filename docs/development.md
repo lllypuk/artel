@@ -384,7 +384,7 @@ Current boundaries and limitations:
 
 `artelctl waves` is an owner-only CLI (`--token-file`; agent grants are rejected with HTTP `401`) for evaluating cross-project wave specifications and recording atomic, versioned owner decisions without starting admission or launching agents. Output is machine-readable JSON by default (`--json` accepted); `preview`, `create`, `revise`, and `show` also support `--format json|text`.
 
-Every pre-decision composition response (`preview`, `create` under `version`, `revise`, and `show` at both top level and each `versions[]` entry) carries an `admission` object with `status: "not_started"`, `started: false`, `approval_warning`, and `status_notice`, and `--format text` displays the same warning and status alongside the evaluated projects (including `name`, `project_id` when attached, `repo_common_dir`, `head`, profile versions, review mode, limits, and delivery permissions) and items (including `epic_key`, `expected_base_revision`, `depends_on`, concrete `merge_conditions` revisions/item keys, permissions, limits, and blockers). Approving a wave version authorizes future admission and execution of the listed ready items and project attachments once the wave admission mechanism is enabled; until that mechanism exists, admission has not started and `decide` records only the owner's authorization, audit history, and receipt without attaching projects, enqueuing requests, or starting agents.
+Every pre-decision composition response (`preview`, `create` under `version`, `revise`, and `show` at both top level, `current_version`, and each `versions[]` entry) carries an `admission` object with `status: "not_started"`, `started: false`, `approval_warning`, and `status_notice`, and `--format text` displays the same warning and status alongside the evaluated projects (including `name`, `project_id` when attached, `repo_common_dir`, `head`, named profile versions or static `inline_role_versions`, review mode, limits, and delivery permissions) and items (including `epic_key`, `expected_base_revision`, `depends_on`, concrete `merge_conditions` revisions/item keys, permissions, limits, and blockers). Approving a wave version authorizes future admission and execution of the listed ready items and project attachments once the wave admission mechanism is enabled; until that mechanism exists, admission has not started and `decide` records only the owner's authorization, audit history, and receipt without attaching projects, enqueuing requests, or starting agents.
 
 **1. Prepare a minimal wave specification for an attached project, preview, persist v1, and inspect before deciding:**
 
@@ -415,6 +415,22 @@ WAVE_DIGEST=$(printf '%s\n' "$WAVE_JSON" | jq -r .version.digest)
 "$ARTELCTL" waves show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --wave "$WAVE_ID" --format text
 "$ARTELCTL" waves list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+```
+
+**Inspect current version independently of history size and page long wave history:**
+
+`waves show` (`GET /v1/waves/{id}`) always returns the authoritative `current_version` directly by primary key regardless of how many versions exist and caps history pages by both item count and response byte budget so responses stay safely under the 4 MiB CLI limit. Historical entries in `versions[]` are never treated as current or suggested for `decide`:
+
+```sh
+# Read only the authoritative current_version without loading historical pages:
+"$ARTELCTL" waves show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --versions-limit 0 --decisions-limit 0 --events-limit 0 --format text
+
+# Page through versions, decisions, or events while has_more_* is true:
+"$ARTELCTL" waves show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --versions-after 0 --versions-limit 5 --decisions-limit 0 --events-limit 0
+# Repeat with --versions-after <next_versions_after> until has_more_versions is false
+# (same pattern with --decisions-after/--decisions-limit and --events-after/--events-limit).
 ```
 
 **2. Record the owner's explicit decision on the reviewed v1 (separate step after human review):**

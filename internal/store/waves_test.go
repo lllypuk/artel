@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -992,5 +993,209 @@ func TestWavesDecideWithGuardRejectsConcurrentMutationsAndPreservesReplay(t *tes
 	replayRes, err := s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, winMut, winIn, baseGuard(false))
 	if err != nil || string(replayRes.Body) != string(decRes.Body) {
 		t.Fatalf("exact UUID replay after drift failed: err=%v", err)
+	}
+}
+
+func buildLargeWaveVersion(versionNum int, goalPrefix string) domain.WaveVersion {
+	proj := domain.WaveProjectSpec{
+		Key:                   "BIG",
+		Kind:                  domain.WaveProjectExisting,
+		ProjectID:             uuid.NewV4().String(),
+		Name:                  "BIG",
+		RootPath:              "/tmp/big",
+		RepoCommonDir:         "/tmp/big/.git",
+		ObjectFormat:          "sha1",
+		ObservedHead:          strings.Repeat("a", 40),
+		ReviewMode:            domain.ReviewModeCoordinator,
+		ReviewRequired:        false,
+		BindingSource:         "durable",
+		MaxConcurrentRequests: 1,
+		SharedRepoGroupLimit:  1,
+		Profiles: domain.WaveProfileSet{
+			Coordinator: &domain.ProfileRef{Name: "coord", Version: strings.Repeat("1", 64)},
+			Developer:   &domain.ProfileRef{Name: "dev", Version: strings.Repeat("2", 64)},
+		},
+		DeliveryScope: domain.RuntimeDeliveryScopeLocal,
+		Status:        domain.WavePreviewReady,
+		Blockers:      []domain.WaveBlocker{},
+	}
+	proj.ConditionDigest = domain.ComputeWaveProjectConditionDigest(proj)
+	goalBody := strings.Repeat("x", 16000)
+	items := make([]domain.WaveWorkItem, 15)
+	for i := range 15 {
+		item := domain.WaveWorkItem{
+			Key:             fmt.Sprintf("BIG-%d", i+1),
+			ProjectKey:      "BIG",
+			Goal:            fmt.Sprintf("%s-v%02d-i%02d-%s", goalPrefix, versionNum, i+1, goalBody),
+			DependsOn:       []string{},
+			MergeConditions: []domain.WaveMergeCondition{},
+			Permissions: domain.WavePermissionSummary{
+				DeliveryScope: domain.RuntimeDeliveryScopeLocal,
+			},
+			Limits: domain.WaveLimitSummary{
+				ProjectMaxConcurrent:    1,
+				SharedRepoMaxConcurrent: 1,
+				RepoCommonDir:           "/tmp/big/.git",
+			},
+			Status:          domain.WavePreviewReady,
+			Blockers:        []domain.WaveBlocker{},
+			ReapprovalState: domain.WaveReapprovalNew,
+		}
+		item.ConditionDigest = domain.ComputeWaveItemConditionDigest(item, proj.ConditionDigest)
+		items[i] = item
+	}
+	v := domain.WaveVersion{
+		Version:       0,
+		Title:         fmt.Sprintf("Large Wave v%d", versionNum),
+		Projects:      []domain.WaveProjectSpec{proj},
+		Items:         items,
+		ReadyProjects: 1,
+		ReadyItems:    len(items),
+		NewItems:      len(items),
+		CreatedBy:     domain.RequestOwner,
+	}
+	v.Digest = domain.ComputeWaveVersionDigest(v)
+	return v
+}
+
+func seedLarge18VersionWave(t *testing.T, s *Store) (waveID, lastDigest string) {
+	t.Helper()
+	v1 := buildLargeWaveVersion(1, "goal")
+	res, err := s.CreateWave(t.Context(), domain.RequestOwner, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves", Hash: "large-v1",
+	}, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created domain.WaveCreateReceipt
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatal(err)
+	}
+	waveID = created.Wave.ID
+	lastDigest = created.Version.Digest
+	for ver := 2; ver <= 18; ver++ {
+		if ver == 2 || ver == 10 {
+			if _, err := s.DecideWave(t.Context(), domain.RequestOwner, waveID, Mutation{
+				Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves/" + waveID + "/decisions", Hash: fmt.Sprintf("dec-%d", ver-1),
+			}, DecideWaveInput{
+				ExpectedVersion: int64(ver - 1),
+				ExpectedDigest:  lastDigest,
+				Decision:        domain.WaveDecisionRejected,
+			}); err != nil {
+				t.Fatalf("DecideWave v%d failed: %v", ver-1, err)
+			}
+		}
+		nextVer := buildLargeWaveVersion(ver, "goal")
+		vRes, err := s.AppendWaveVersion(t.Context(), domain.RequestOwner, waveID, Mutation{
+			Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/waves/" + waveID + "/versions", Hash: fmt.Sprintf("large-v%d", ver),
+		}, int64(ver-1), 0, nextVer)
+		if err != nil {
+			t.Fatalf("AppendWaveVersion v%d failed: %v", ver, err)
+		}
+		var saved domain.WaveVersion
+		if err := json.Unmarshal(vRes.Body, &saved); err != nil {
+			t.Fatal(err)
+		}
+		lastDigest = saved.Digest
+	}
+	return waveID, lastDigest
+}
+
+func assertStoreWaveVersionsFullWalk(t *testing.T, s *Store, waveID string) {
+	t.Helper()
+	seenVersions := make(map[int64]bool)
+	var after int64
+	for {
+		page, err := s.GetWaveViewPage(t.Context(), waveID, WaveViewQuery{
+			VersionsAfter: after, VersionsLimit: 10, HasVersionsLimit: true,
+			DecisionsLimit: 0, HasDecisionsLimit: true,
+			EventsLimit: 0, HasEventsLimit: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.CurrentVersion.Version != 18 {
+			t.Fatalf("page altered CurrentVersion to v%d", page.CurrentVersion.Version)
+		}
+		for _, v := range page.Versions {
+			if seenVersions[v.Version] {
+				t.Fatalf("duplicate version v%d across pages", v.Version)
+			}
+			seenVersions[v.Version] = true
+		}
+		if !page.HasMoreVersions {
+			if page.NextVersionsAfter != 0 {
+				t.Fatalf("expected next_versions_after=0 on final page, got %d", page.NextVersionsAfter)
+			}
+			break
+		}
+		if page.NextVersionsAfter <= after {
+			t.Fatalf("cursor did not advance: after=%d next=%d", after, page.NextVersionsAfter)
+		}
+		after = page.NextVersionsAfter
+	}
+	if len(seenVersions) != 18 {
+		t.Fatalf("expected all 18 versions across pages, got %d", len(seenVersions))
+	}
+}
+
+func TestGetWaveViewPageBoundedOver4MiB(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Persist 18 versions, each with 15 x ~16 KiB ASCII goals (~250 KiB each; >4.5 MiB total).
+	waveID, lastDigest := seedLarge18VersionWave(t, s)
+
+	// Default bounded view stays well below 4 MiB and still returns authoritative v18 in CurrentVersion.
+	first, err := s.GetWaveView(t.Context(), waveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.CurrentVersion.Version != 18 || first.CurrentVersion.Digest != lastDigest {
+		t.Fatalf("expected CurrentVersion v18 digest=%s, got v%d digest=%s", lastDigest, first.CurrentVersion.Version, first.CurrentVersion.Digest)
+	}
+	if !first.HasMoreVersions || first.NextVersionsAfter <= 0 || len(first.Versions) >= 18 {
+		t.Fatalf("expected byte-bounded first versions page, got len=%d hasMore=%v next=%d", len(first.Versions), first.HasMoreVersions, first.NextVersionsAfter)
+	}
+	encodedFirst, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encodedFirst) >= 3*1024*1024 {
+		t.Fatalf("default bounded wave view unexpectedly large: %d bytes", len(encodedFirst))
+	}
+
+	// limit=0 returns CurrentVersion with empty history slices and accurate has_more flags.
+	curOnly, err := s.GetWaveViewPage(t.Context(), waveID, WaveViewQuery{
+		VersionsLimit: 0, HasVersionsLimit: true,
+		DecisionsLimit: 0, HasDecisionsLimit: true,
+		EventsLimit: 0, HasEventsLimit: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if curOnly.CurrentVersion.Version != 18 || len(curOnly.Versions) != 0 || len(curOnly.Decisions) != 0 || len(curOnly.Events) != 0 {
+		t.Fatalf("limit=0 returned unexpected slices: ver=%d dec=%d ev=%d", len(curOnly.Versions), len(curOnly.Decisions), len(curOnly.Events))
+	}
+	if !curOnly.HasMoreVersions || !curOnly.HasMoreDecisions || !curOnly.HasMoreEvents {
+		t.Fatalf("limit=0 must report has_more=true when history exists: v=%v d=%v e=%v", curOnly.HasMoreVersions, curOnly.HasMoreDecisions, curOnly.HasMoreEvents)
+	}
+
+	assertStoreWaveVersionsFullWalk(t, s, waveID)
+
+	// Invalid cursors/limits fail with invalid_request.
+	for _, bad := range []WaveViewQuery{
+		{VersionsAfter: -1},
+		{DecisionsAfter: -1},
+		{EventsAfter: -1},
+		{VersionsLimit: MaxWaveVersionsLimit + 1, HasVersionsLimit: true},
+		{DecisionsLimit: MaxWaveDecisionsLimit + 1, HasDecisionsLimit: true},
+		{EventsLimit: MaxWaveEventsLimit + 1, HasEventsLimit: true},
+	} {
+		_, err := s.GetWaveViewPage(t.Context(), waveID, bad)
+		assertWaveDomainError(t, err, "invalid_request")
 	}
 }

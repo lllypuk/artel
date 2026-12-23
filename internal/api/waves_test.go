@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -501,5 +503,276 @@ func TestWavesUTF8ByteLimitBoundaries(t *testing.T) {
 
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("wave UTF-8 boundary API test executed sentinel: %v", err)
+	}
+}
+
+func TestWavesOpenAPISchemaValidation(t *testing.T) {
+	doc := contract(t)
+
+	// 1. WaveKey matches domain.ValidWaveKey and rejects A..B, A.., ..A, .A.
+	waveKeySchema := doc.Components.Schemas["WaveKey"].Value
+	for _, key := range []string{"A", "A.", "A.B", "A.B.", "A_B-1.2", "A.-B", "A-.B", "FFS-1", strings.Repeat("a", 64)} {
+		if !domain.ValidWaveKey(key) {
+			t.Fatalf("test assumption failed: domain.ValidWaveKey(%q) is false", key)
+		}
+		if err := waveKeySchema.VisitJSON(key); err != nil {
+			t.Fatalf("WaveKey schema rejected valid key %q: %v", key, err)
+		}
+	}
+	for _, badKey := range []string{"", "A..B", "A..", "..A", ".A", "-A", "A.B..C", "A/B", strings.Repeat("a", 65)} {
+		if domain.ValidWaveKey(badKey) {
+			t.Fatalf("test assumption failed: domain.ValidWaveKey(%q) is true", badKey)
+		}
+		if err := waveKeySchema.VisitJSON(badKey); err == nil {
+			t.Fatalf("WaveKey schema accepted invalid key %q", badKey)
+		}
+	}
+
+	// 2. WaveMergeConditionInput requires target_branch and at least one non-empty required_revisions or required_item_keys.
+	mergeSchema := doc.Components.Schemas["WaveMergeConditionInput"].Value
+	rev := strings.Repeat("a", 40)
+	for _, good := range []map[string]any{
+		{"target_branch": "main", "required_revisions": []any{rev}},
+		{"target_branch": "main", "required_item_keys": []any{"FFS-1"}},
+		{"target_branch": "main", "required_revisions": []any{rev}, "required_item_keys": []any{"FFS-1"}},
+		{"target_branch": "main", "required_revisions": []any{rev}, "required_item_keys": []any{}},
+	} {
+		if err := mergeSchema.VisitJSON(good); err != nil {
+			t.Fatalf("WaveMergeConditionInput rejected valid input %+v: %v", good, err)
+		}
+	}
+	for _, bad := range []map[string]any{
+		{"target_branch": "main"},
+		{"target_branch": "main", "required_revisions": []any{}},
+		{"target_branch": "main", "required_item_keys": []any{}},
+		{"target_branch": "main", "required_revisions": []any{}, "required_item_keys": []any{}},
+		{"required_revisions": []any{rev}},
+		{"target_branch": "main", "required_item_keys": []any{"A..B"}},
+		{"target_branch": "main", "required_item_keys": []any{"FFS-1"}, "extra": true},
+	} {
+		if err := mergeSchema.VisitJSON(bad); err == nil {
+			t.Fatalf("WaveMergeConditionInput accepted invalid input %+v", bad)
+		}
+	}
+
+	// 3. WaveRoleVersions allows only the 5 optional digest fields, and is linked on WaveProjectSpec and WaveAuthorizedAttachment.
+	roleVersionsSchema := doc.Components.Schemas["WaveRoleVersions"].Value
+	digest := strings.Repeat("b", 64)
+	if err := roleVersionsSchema.VisitJSON(map[string]any{
+		"coordinator": digest, "developer": digest, "review": digest, "research": digest, "delivery_checks": digest,
+	}); err != nil {
+		t.Fatalf("WaveRoleVersions rejected valid role digests: %v", err)
+	}
+	for _, bad := range []map[string]any{
+		{"coordinator": "not-a-digest"},
+		{"coordinator": digest, "unknown_role": digest},
+	} {
+		if err := roleVersionsSchema.VisitJSON(bad); err == nil {
+			t.Fatalf("WaveRoleVersions accepted invalid object %+v", bad)
+		}
+	}
+	for _, parent := range []string{"WaveProjectSpec", "WaveAuthorizedAttachment"} {
+		prop := doc.Components.Schemas[parent].Value.Properties["inline_role_versions"]
+		if prop == nil || prop.Ref != "#/components/schemas/WaveRoleVersions" {
+			t.Fatalf("%s.inline_role_versions must reference WaveRoleVersions, got %+v", parent, prop)
+		}
+	}
+}
+
+func TestWavesStaticInlineRolesEndToEnd(t *testing.T) {
+	s, _, inst, marker, cat := setupAttachAPIFixture(t, true)
+	repoRoot, _ := initTestGitRepo(t, true)
+	projName := "StaticProject"
+	revMode := domain.ReviewModeRevmux
+	projRes, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoRoot, ReviewMode: &revMode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+
+	revCfg := cat.ReviewProfiles["revmux-std"]
+	cat.Projects = map[string]acp.Project{
+		proj.ID: {
+			Coordinator:           cat.Profiles["coord"],
+			Developer:             cat.Profiles["dev"],
+			Review:                &revCfg,
+			MaxConcurrentRequests: 2,
+		},
+	}
+	paths := local.Paths{DataDir: s.DataDir()}
+	rt, err := app.NewACPRuntime(t.Context(), s, paths, inst, true, cat, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(s, paths, inst, rt)
+	attachSvc := app.NewProjectAttachmentService(s, rt, readiness, paths, inst, nil)
+	waveSvc := app.NewWaveService(s, attachSvc, readiness, nil)
+	h := New(t.Context(), s, WithACPRuntime(rt), WithProjectReadiness(readiness), WithProjectAttachment(attachSvc), WithWaves(waveSvc))
+
+	spec := `{"title":"Static Wave","projects":[{"key":"ST","project_id":` + jsonQuote(t, proj.ID) + `}],"items":[{"key":"ST-1","project_key":"ST","goal":"Static goal","review_required":true}]}`
+
+	// Preview, create, get, and decide all pass strict OpenAPI response validation with inline_role_versions.
+	prevRaw := request(t, h, "POST", "/v1/waves/preview", spec, "", 200)
+	var prev waveVersionDTO
+	if err := json.Unmarshal(prevRaw, &prev); err != nil {
+		t.Fatal(err)
+	}
+	if prev.Projects[0].InlineRoleVersions == nil ||
+		!domain.ValidProfileVersion(prev.Projects[0].InlineRoleVersions.Coordinator) ||
+		!domain.ValidProfileVersion(prev.Projects[0].InlineRoleVersions.Developer) ||
+		!domain.ValidProfileVersion(prev.Projects[0].InlineRoleVersions.Review) {
+		t.Fatalf("expected inline_role_versions for static project preview, got %+v", prev.Projects[0].InlineRoleVersions)
+	}
+
+	createRaw := request(t, h, "POST", "/v1/waves", spec, uuid.NewV4().String(), 201)
+	var created waveCreateReceiptDTO
+	if err := json.Unmarshal(createRaw, &created); err != nil {
+		t.Fatal(err)
+	}
+	viewRaw := request(t, h, "GET", "/v1/waves/"+created.Wave.ID, "", "", 200)
+	var view waveViewDTO
+	if err := json.Unmarshal(viewRaw, &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.CurrentVersion.Projects[0].InlineRoleVersions == nil {
+		t.Fatal("expected inline_role_versions on WaveView.current_version")
+	}
+
+	decideBody := `{"expected_version":1,"expected_digest":` + jsonQuote(t, created.Version.Digest) + `,"decision":"approved"}`
+	decRaw := request(t, h, "POST", "/v1/waves/"+created.Wave.ID+"/decisions", decideBody, uuid.NewV4().String(), 201)
+	var dec domain.WaveDecision
+	if err := json.Unmarshal(decRaw, &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec.AuthorizedAttachments[0].InlineRoleVersions == nil ||
+		dec.AuthorizedAttachments[0].InlineRoleVersions.Coordinator != prev.Projects[0].InlineRoleVersions.Coordinator ||
+		dec.AuthorizedAttachments[0].InlineRoleVersions.Developer != prev.Projects[0].InlineRoleVersions.Developer ||
+		dec.AuthorizedAttachments[0].InlineRoleVersions.Review != prev.Projects[0].InlineRoleVersions.Review {
+		t.Fatalf("expected inline_role_versions in WaveDecision.authorized_attachments, got %+v", dec.AuthorizedAttachments[0].InlineRoleVersions)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("static inline roles API test executed sentinel: %v", err)
+	}
+}
+
+func TestWavesRejectsUnpairedJSONSurrogates(t *testing.T) {
+	h, _, marker := setupWavesAPIFixture(t)
+	repoRoot, _ := initTestGitRepo(t, true)
+	rootJSON := jsonQuote(t, repoRoot)
+
+	makeSpec := func(desc, goal string) string {
+		return `{"title":"Surrogate Wave","projects":[{"key":"FFS","name":"FFS","root_path":` + rootJSON + `,"description":"` + desc + `","review_mode":"coordinator","coordinator":{"name":"coord"},"developer":{"name":"dev"}}],"items":[{"key":"FFS-1","project_key":"FFS","goal":"` + goal + `","review_required":false}]}`
+	}
+
+	// Distinct unpaired surrogate escapes with the SAME Idempotency-Key must BOTH be rejected
+	// before decoding/hashing and leave zero waves persisted.
+	sameKey := uuid.NewV4().String()
+	for _, bad := range []string{
+		makeSpec("ok desc", `bad \uD800 goal`),
+		makeSpec("ok desc", `bad \uD801 goal`),
+		makeSpec("ok desc", `bad \uDC00 goal`),
+		makeSpec("ok desc", `bad \uD800\uD800 goal`),
+		makeSpec(`bad \ud83d desc`, "ok goal"),
+	} {
+		request(t, h, "POST", "/v1/waves/preview", bad, "", 400)
+		request(t, h, "POST", "/v1/waves", bad, sameKey, 400)
+	}
+
+	emptyList := request(t, h, "GET", "/v1/waves", "", "", 200)
+	if strings.TrimSpace(string(emptyList)) != `{"items":[]}` {
+		t.Fatalf("unpaired surrogates leaked persisted wave: %s", emptyList)
+	}
+
+	// Valid surrogate pair (\uD83D\uDE00 = 😀) succeeds on create and preserves the decoded rune.
+	validPairSpec := makeSpec(`valid \uD83D\uDE00 desc`, `valid \uD83D\uDE00 goal`)
+	createRaw := request(t, h, "POST", "/v1/waves", validPairSpec, sameKey, 201)
+	var created waveCreateReceiptDTO
+	if err := json.Unmarshal(createRaw, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Version.Projects[0].Description != "valid 😀 desc" || created.Version.Items[0].Goal != "valid 😀 goal" {
+		t.Fatalf("valid surrogate pair not preserved: desc=%q goal=%q", created.Version.Projects[0].Description, created.Version.Items[0].Goal)
+	}
+
+	// Unpaired surrogates in revise and decide comments are also rejected before hashing/commit.
+	badRevise := `{"expected_version":1,"title":"Surrogate Wave","projects":[{"key":"FFS","name":"FFS","root_path":` + rootJSON + `,"description":"ok","review_mode":"coordinator","coordinator":{"name":"coord"},"developer":{"name":"dev"}}],"items":[{"key":"FFS-1","project_key":"FFS","goal":"bad \uD800","review_required":false}]}`
+	request(t, h, "POST", "/v1/waves/"+created.Wave.ID+"/versions", badRevise, uuid.NewV4().String(), 400)
+
+	decideKey := uuid.NewV4().String()
+	for _, badComment := range []string{`bad \uD800 comment`, `bad \uD801 comment`, `bad \uDC00 comment`} {
+		badDecide := `{"expected_version":1,"expected_digest":` + jsonQuote(t, created.Version.Digest) + `,"decision":"approved","comment":"` + badComment + `"}`
+		request(t, h, "POST", "/v1/waves/"+created.Wave.ID+"/decisions", badDecide, decideKey, 400)
+	}
+	viewRaw := request(t, h, "GET", "/v1/waves/"+created.Wave.ID, "", "", 200)
+	var view waveViewDTO
+	if err := json.Unmarshal(viewRaw, &view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Decisions) != 0 {
+		t.Fatalf("unpaired surrogate comment recorded decision: %+v", view.Decisions)
+	}
+
+	// Valid surrogate pair in decide comment succeeds using the same unused decideKey.
+	goodDecide := `{"expected_version":1,"expected_digest":` + jsonQuote(t, created.Version.Digest) + `,"decision":"approved","comment":"ok \uD83D\uDE00"}`
+	decRaw := request(t, h, "POST", "/v1/waves/"+created.Wave.ID+"/decisions", goodDecide, decideKey, 201)
+	var dec domain.WaveDecision
+	if err := json.Unmarshal(decRaw, &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec.Comment != "ok 😀" {
+		t.Fatalf("expected valid surrogate pair in comment, got %q", dec.Comment)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("surrogate API test executed sentinel: %v", err)
+	}
+}
+
+func TestWavesGetPaginationQueryValidation(t *testing.T) {
+	h, _, _ := setupWavesAPIFixture(t)
+	repoRoot, _ := initTestGitRepo(t, true)
+	spec := buildWaveUTF8Spec(t, 0, repoRoot, "desc", "goal v1")
+	createRaw := request(t, h, "POST", "/v1/waves", spec, uuid.NewV4().String(), 201)
+	var created waveCreateReceiptDTO
+	if err := json.Unmarshal(createRaw, &created); err != nil {
+		t.Fatal(err)
+	}
+	for v := 2; v <= 3; v++ {
+		revSpec := buildWaveUTF8Spec(t, int64(v-1), repoRoot, "desc", fmt.Sprintf("goal v%d", v))
+		request(t, h, "POST", "/v1/waves/"+created.Wave.ID+"/versions", revSpec, uuid.NewV4().String(), 201)
+	}
+
+	// Invalid query parameters fail with 400.
+	base := "/v1/waves/" + created.Wave.ID
+	for _, query := range []string{
+		"?unknown=1",
+		"?versions_after=-1",
+		"?versions_after=abc",
+		"?versions_limit=51",
+		"?decisions_limit=101",
+		"?events_limit=201",
+		"?versions_limit=1;events_limit=1",
+		"?versions_limit=1&versions_limit=2",
+	} {
+		request(t, h, "GET", base+query, "", "", 400)
+	}
+
+	// Valid paginated queries pass OpenAPI validation and return authoritative current_version=3 even on historical page v1.
+	page1Raw := request(t, h, "GET", base+"?versions_after=0&versions_limit=1&decisions_limit=0&events_limit=1", "", "", 200)
+	var page1 waveViewDTO
+	if err := json.Unmarshal(page1Raw, &page1); err != nil {
+		t.Fatal(err)
+	}
+	if page1.CurrentVersion.Version != 3 || len(page1.Versions) != 1 || page1.Versions[0].Version != 1 || !page1.HasMoreVersions || page1.NextVersionsAfter != 1 {
+		t.Fatalf("unexpected page1: cur=v%d versions=%d hasMore=%v next=%d", page1.CurrentVersion.Version, len(page1.Versions), page1.HasMoreVersions, page1.NextVersionsAfter)
+	}
+	if len(page1.Events) != 1 || !page1.HasMoreEvents || page1.NextEventsAfter != page1.Events[0].Seq {
+		t.Fatalf("unexpected page1 events: len=%d hasMore=%v next=%d", len(page1.Events), page1.HasMoreEvents, page1.NextEventsAfter)
 	}
 }

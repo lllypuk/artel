@@ -414,13 +414,20 @@ type WaveCreateReceipt struct {
 	Version WaveVersion `json:"version"`
 }
 
-// WaveView pairs the wave summary with its complete immutable version,
-// decision, and event history.
+// WaveView pairs the wave summary and authoritative current version with
+// bounded, paginated slices of immutable version, decision, and event history.
 type WaveView struct {
-	Wave      Wave           `json:"wave"`
-	Versions  []WaveVersion  `json:"versions"`
-	Decisions []WaveDecision `json:"decisions"`
-	Events    []WaveEvent    `json:"events"`
+	Wave               Wave           `json:"wave"`
+	CurrentVersion     WaveVersion    `json:"current_version"`
+	Versions           []WaveVersion  `json:"versions"`
+	Decisions          []WaveDecision `json:"decisions"`
+	Events             []WaveEvent    `json:"events"`
+	NextVersionsAfter  int64          `json:"next_versions_after"`
+	HasMoreVersions    bool           `json:"has_more_versions"`
+	NextDecisionsAfter int64          `json:"next_decisions_after"`
+	HasMoreDecisions   bool           `json:"has_more_decisions"`
+	NextEventsAfter    int64          `json:"next_events_after"`
+	HasMoreEvents      bool           `json:"has_more_events"`
 }
 
 // ComputeWaveProjectConditionDigest returns a deterministic 64-hex SHA-256

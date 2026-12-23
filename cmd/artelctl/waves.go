@@ -8,14 +8,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 const (
@@ -31,13 +35,14 @@ Commands:
   create   Evaluate and persist a versioned wave (v1) via POST /v1/waves (--file SPEC.json, [--format json|text], [--request-id UUID])
   revise   Append a new immutable wave version via POST /v1/waves/{id}/versions (--wave UUID, --expected-version N, --file SPEC.json, [--format json|text], [--request-id UUID])
   list     List recorded waves via GET /v1/waves
-  show     Inspect one wave with version history, decisions, and events via GET /v1/waves/{id} (--wave UUID, [--format json|text])
+  show     Inspect one wave's authoritative current version and bounded paginated history via GET /v1/waves/{id} (--wave UUID, [--format json|text], [--versions-after N], [--versions-limit 0..50], [--decisions-after N], [--decisions-limit 0..100], [--events-after N], [--events-limit 0..200])
   decide   Record one owner decision via POST /v1/waves/{id}/decisions (--wave UUID, --expected-version N, --expected-digest HEX, --decision approved|rejected|cancelled, [--comment TEXT], [--request-id UUID])
 
 Notes:
   - Owner-only: requires the private owner token (--token-file); agent grants are not accepted.
   - Output is machine-readable JSON on stdout by default (--json is accepted; preview, create, revise, and show also support --format json|text).
   - preview is read-only (version 0, not persisted) without attaching projects, creating requests, or running agents.
+  - show always returns the authoritative current_version independent of history size; pass --versions-limit 0 --decisions-limit 0 --events-limit 0 to read only current_version, or follow next_*_after while has_more_* is true.
   - Approving a wave version authorizes future admission and execution of the listed ready items and project attachments once the wave admission mechanism is enabled.
   - Wave admission has not started yet; preview, create, revise, and show report admission.status="not_started" (started=false), and decide records owner authorization only without enqueuing requests or starting agents.
   - decide requires both --expected-version and the exact 64-hex --expected-digest from a persisted wave version shown by create, revise, or show (never auto-fetched).
@@ -50,19 +55,28 @@ Notes:
 Run "artelctl waves COMMAND --help" for command flags.`
 
 type waveCLIOptions struct {
-	endpoint        string
-	tokenPath       string
-	waveID          string
-	file            string
-	requestID       string
-	decision        string
-	expectedDigest  string
-	comment         string
-	format          string
-	expectedVersion int64
-	hasComment      bool
-	hasVersion      bool
-	jsonFlag        bool
+	endpoint          string
+	tokenPath         string
+	waveID            string
+	file              string
+	requestID         string
+	decision          string
+	expectedDigest    string
+	comment           string
+	format            string
+	expectedVersion   int64
+	versionsAfter     int64
+	versionsLimit     int
+	decisionsAfter    int64
+	decisionsLimit    int
+	eventsAfter       int64
+	eventsLimit       int
+	hasComment        bool
+	hasVersion        bool
+	hasVersionsLimit  bool
+	hasDecisionsLimit bool
+	hasEventsLimit    bool
+	jsonFlag          bool
 }
 
 type waveAdmissionNotice struct {
@@ -83,11 +97,18 @@ type waveCreateResponse struct {
 }
 
 type waveViewResponse struct {
-	Wave      domain.Wave           `json:"wave"`
-	Versions  []waveVersionResponse `json:"versions"`
-	Decisions []domain.WaveDecision `json:"decisions"`
-	Events    []domain.WaveEvent    `json:"events"`
-	Admission waveAdmissionNotice   `json:"admission"`
+	Wave               domain.Wave           `json:"wave"`
+	CurrentVersion     waveVersionResponse   `json:"current_version"`
+	Versions           []waveVersionResponse `json:"versions"`
+	Decisions          []domain.WaveDecision `json:"decisions"`
+	Events             []domain.WaveEvent    `json:"events"`
+	NextVersionsAfter  int64                 `json:"next_versions_after"`
+	HasMoreVersions    bool                  `json:"has_more_versions"`
+	NextDecisionsAfter int64                 `json:"next_decisions_after"`
+	HasMoreDecisions   bool                  `json:"has_more_decisions"`
+	NextEventsAfter    int64                 `json:"next_events_after"`
+	HasMoreEvents      bool                  `json:"has_more_events"`
+	Admission          waveAdmissionNotice   `json:"admission"`
 }
 
 type waveListResponse struct {
@@ -160,6 +181,12 @@ func parseWavesFlags(fs *flag.FlagSet, args []string, opts *waveCLIOptions, out 
 			return
 		case "expected-version":
 			opts.hasVersion = true
+		case "versions-limit":
+			opts.hasVersionsLimit = true
+		case "decisions-limit":
+			opts.hasDecisionsLimit = true
+		case "events-limit":
+			opts.hasEventsLimit = true
 		}
 		if emptyFlag == "" && f.Value.String() == "" {
 			emptyFlag = f.Name
@@ -417,33 +444,91 @@ func runWavesList(args []string, out, errOut io.Writer) int {
 	return printOutput(out, strings.TrimSpace(string(raw)))
 }
 
+func validateWavesShowOptions(opts waveCLIOptions) error {
+	if !validCanonicalID(opts.waveID) {
+		return errors.New("--wave must be a canonical UUID")
+	}
+	if opts.versionsAfter < 0 {
+		return errors.New("--versions-after must be non-negative")
+	}
+	if opts.decisionsAfter < 0 {
+		return errors.New("--decisions-after must be non-negative")
+	}
+	if opts.eventsAfter < 0 {
+		return errors.New("--events-after must be non-negative")
+	}
+	if opts.hasVersionsLimit && (opts.versionsLimit < 0 || opts.versionsLimit > store.MaxWaveVersionsLimit) {
+		return errors.New("--versions-limit must be between 0 and 50")
+	}
+	if opts.hasDecisionsLimit && (opts.decisionsLimit < 0 || opts.decisionsLimit > store.MaxWaveDecisionsLimit) {
+		return errors.New("--decisions-limit must be between 0 and 100")
+	}
+	if opts.hasEventsLimit && (opts.eventsLimit < 0 || opts.eventsLimit > store.MaxWaveEventsLimit) {
+		return errors.New("--events-limit must be between 0 and 200")
+	}
+	return nil
+}
+
+func buildWavesShowPath(opts waveCLIOptions) string {
+	path := "/v1/waves/" + opts.waveID
+	q := url.Values{}
+	if opts.versionsAfter > 0 {
+		q.Set("versions_after", strconv.FormatInt(opts.versionsAfter, 10))
+	}
+	if opts.hasVersionsLimit {
+		q.Set("versions_limit", strconv.Itoa(opts.versionsLimit))
+	}
+	if opts.decisionsAfter > 0 {
+		q.Set("decisions_after", strconv.FormatInt(opts.decisionsAfter, 10))
+	}
+	if opts.hasDecisionsLimit {
+		q.Set("decisions_limit", strconv.Itoa(opts.decisionsLimit))
+	}
+	if opts.eventsAfter > 0 {
+		q.Set("events_after", strconv.FormatInt(opts.eventsAfter, 10))
+	}
+	if opts.hasEventsLimit {
+		q.Set("events_limit", strconv.Itoa(opts.eventsLimit))
+	}
+	if encoded := q.Encode(); encoded != "" {
+		return path + "?" + encoded
+	}
+	return path
+}
+
 func runWavesShow(args []string, out, errOut io.Writer) int {
 	var opts waveCLIOptions
 	fs := newWavesFlagSet(
 		"show",
 		&opts,
-		"Owner-only: read one wave with immutable version history, decisions, events, and admission status via GET /v1/waves/{id}.",
+		"Owner-only: read one wave's authoritative current version and bounded paginated history of versions, decisions, and events via GET /v1/waves/{id}.\nPass --versions-limit 0 --decisions-limit 0 --events-limit 0 to inspect only current_version regardless of history size, or follow next_*_after while has_more_* is true.",
 		true,
 	)
 	fs.StringVar(&opts.waveID, "wave", "", "wave UUID (required)")
+	fs.Int64Var(&opts.versionsAfter, "versions-after", 0, "return versions strictly after this version number")
+	fs.IntVar(&opts.versionsLimit, "versions-limit", store.DefaultWaveVersionsLimit, "max versions in this page (0..50; 0 omits versions)")
+	fs.Int64Var(&opts.decisionsAfter, "decisions-after", 0, "return decisions strictly after this wave_version")
+	fs.IntVar(&opts.decisionsLimit, "decisions-limit", store.DefaultWaveDecisionsLimit, "max decisions in this page (0..100; 0 omits decisions)")
+	fs.Int64Var(&opts.eventsAfter, "events-after", 0, "return events strictly after this seq")
+	fs.IntVar(&opts.eventsLimit, "events-limit", store.DefaultWaveEventsLimit, "max events in this page (0..200; 0 omits events)")
 	if help, msg := parseWavesFlags(fs, args, &opts, out); help {
 		return 0
 	} else if msg != "" {
 		return wavesFail(errOut, 2, msg)
 	}
-	if !validCanonicalID(opts.waveID) {
-		return wavesFail(errOut, 2, "--wave must be a canonical UUID")
+	if err := validateWavesShowOptions(opts); err != nil {
+		return wavesFail(errOut, 2, err.Error())
 	}
 	token, err := loadOwnerProjectToken(opts.tokenPath)
 	if err != nil {
 		return wavesFail(errOut, 1, err.Error())
 	}
 	var view waveViewResponse
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/waves/"+opts.waveID, "", projectDefaultClientTimeout, nil, &view)
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, buildWavesShowPath(opts), "", projectDefaultClientTimeout, nil, &view)
 	if err != nil {
 		return wavesFail(errOut, 1, formatProjectError(err, "", false))
 	}
-	if !validWaveViewReceipt(opts.waveID, view) {
+	if !validWaveViewReceipt(opts.waveID, opts, view) {
 		return wavesFail(errOut, 1, "invalid wave view response")
 	}
 	if opts.format == outputFormatText {
@@ -564,28 +649,121 @@ func validWaveVersionReceipt(v waveVersionResponse, persisted bool) bool {
 	return v.Version == 0
 }
 
-func validWaveViewReceipt(waveID string, view waveViewResponse) bool {
+func validWavePageCursor(after int64, limit int, count int, lastKey, nextAfter int64, hasMore bool) bool {
+	if nextAfter < 0 {
+		return false
+	}
+	if !hasMore {
+		return nextAfter == 0
+	}
+	if limit == 0 {
+		return count == 0 && nextAfter == after
+	}
+	return count > 0 && nextAfter == lastKey && nextAfter > after
+}
+
+func validWaveViewVersions(waveID string, opts waveCLIOptions, view waveViewResponse) bool {
+	effLimit := store.DefaultWaveVersionsLimit
+	if opts.hasVersionsLimit {
+		effLimit = opts.versionsLimit
+	}
+	if len(view.Versions) > effLimit {
+		return false
+	}
+	prev := opts.versionsAfter
+	for _, ver := range view.Versions {
+		if !validWaveVersionReceipt(ver, true) || ver.WaveID != waveID || ver.Version <= prev {
+			return false
+		}
+		prev = ver.Version
+	}
+	return validWavePageCursor(opts.versionsAfter, effLimit, len(view.Versions), prev, view.NextVersionsAfter, view.HasMoreVersions)
+}
+
+func validWaveViewDecisions(waveID string, opts waveCLIOptions, view waveViewResponse) bool {
+	effLimit := store.DefaultWaveDecisionsLimit
+	if opts.hasDecisionsLimit {
+		effLimit = opts.decisionsLimit
+	}
+	if len(view.Decisions) > effLimit {
+		return false
+	}
+	prev := opts.decisionsAfter
+	for _, d := range view.Decisions {
+		if !validCanonicalID(d.ID) || d.WaveID != waveID || d.WaveVersion <= prev ||
+			!domain.ValidWaveDigest(d.VersionDigest) || !domain.ValidWaveDecision(d.Decision) || d.Actor != domain.RequestOwner {
+			return false
+		}
+		prev = d.WaveVersion
+	}
+	return validWavePageCursor(opts.decisionsAfter, effLimit, len(view.Decisions), prev, view.NextDecisionsAfter, view.HasMoreDecisions)
+}
+
+func validWaveViewEvents(waveID string, opts waveCLIOptions, view waveViewResponse) bool {
+	effLimit := store.DefaultWaveEventsLimit
+	if opts.hasEventsLimit {
+		effLimit = opts.eventsLimit
+	}
+	if len(view.Events) > effLimit {
+		return false
+	}
+	prev := opts.eventsAfter
+	for _, ev := range view.Events {
+		if ev.WaveID != waveID || ev.Seq <= prev || ev.Action == "" || ev.Actor != domain.RequestOwner {
+			return false
+		}
+		prev = ev.Seq
+	}
+	return validWavePageCursor(opts.eventsAfter, effLimit, len(view.Events), prev, view.NextEventsAfter, view.HasMoreEvents)
+}
+
+func validWaveViewReceipt(waveID string, opts waveCLIOptions, view waveViewResponse) bool {
 	if !validWaveSummary(view.Wave) ||
 		view.Wave.ID != waveID ||
 		!validWaveAdmissionNotice(view.Admission) ||
+		!validWaveVersionReceipt(view.CurrentVersion, true) ||
+		view.CurrentVersion.WaveID != waveID ||
+		view.CurrentVersion.Version != view.Wave.CurrentVersion ||
 		view.Versions == nil ||
 		view.Decisions == nil ||
 		view.Events == nil {
 		return false
 	}
-	for _, ver := range view.Versions {
-		if !validWaveVersionReceipt(ver, true) || ver.WaveID != waveID {
-			return false
+	return validWaveViewVersions(waveID, opts, view) &&
+		validWaveViewDecisions(waveID, opts, view) &&
+		validWaveViewEvents(waveID, opts, view)
+}
+
+// escapeWaveTextInline escapes all ASCII/Unicode control characters (C0, DEL,
+// C1 including OSC/CSI/ST, and line/paragraph separators) so terminals cannot
+// execute control sequences while preserving all visible content between them.
+func escapeWaveTextInline(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			_, _ = fmt.Fprintf(&b, `\x%02x`, r)
+		case unicode.IsControl(r) || r == '\u2028' || r == '\u2029':
+			_, _ = fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
 		}
 	}
-	return true
+	return b.String()
 }
 
 func formatWaveAdmissionLines(notice waveAdmissionNotice) []string {
 	return []string{
-		fmt.Sprintf("Admission: status=%s started=%t", sanitizeOutcomeInline(notice.Status), notice.Started),
-		"Approval warning: " + sanitizeOutcomeInline(notice.ApprovalWarning),
-		"Admission status: " + sanitizeOutcomeInline(notice.StatusNotice),
+		fmt.Sprintf("Admission: status=%s started=%t", escapeWaveTextInline(notice.Status), notice.Started),
+		"Approval warning: " + escapeWaveTextInline(notice.ApprovalWarning),
+		"Admission status: " + escapeWaveTextInline(notice.StatusNotice),
 	}
 }
 
@@ -604,52 +782,82 @@ func formatWaveProfileSet(p domain.WaveProfileSet) string {
 		if entry.ref == nil {
 			continue
 		}
-		val := sanitizeOutcomeInline(entry.ref.Name)
+		val := escapeWaveTextInline(entry.ref.Name)
 		if entry.ref.Version != "" {
-			val += "@" + sanitizeOutcomeInline(entry.ref.Version)
+			val += "@" + escapeWaveTextInline(entry.ref.Version)
 		}
 		parts = append(parts, entry.role+"="+val)
 	}
-	if len(parts) == 0 {
-		return "none"
+	return strings.Join(parts, " ")
+}
+
+func formatWaveInlineRoleVersions(v *domain.WaveRoleVersions) string {
+	if v == nil {
+		return ""
+	}
+	parts := make([]string, 0, 5)
+	for _, entry := range []struct {
+		role   string
+		digest string
+	}{
+		{"coordinator", v.Coordinator},
+		{"developer", v.Developer},
+		{"review", v.Review},
+		{"research", v.Research},
+		{"delivery_checks", v.DeliveryChecks},
+	} {
+		if entry.digest == "" {
+			continue
+		}
+		parts = append(parts, entry.role+"="+escapeWaveTextInline(entry.digest))
 	}
 	return strings.Join(parts, " ")
 }
 
 func formatWaveProjectLines(p domain.WaveProjectSpec) []string {
 	header := fmt.Sprintf("  - %s (name=%s, kind=%s, status=%s, review_mode=%s, review_required=%t, binding=%s",
-		sanitizeOutcomeInline(p.Key),
-		sanitizeOutcomeInline(p.Name),
-		sanitizeOutcomeInline(string(p.Kind)),
-		sanitizeOutcomeInline(string(p.Status)),
-		sanitizeOutcomeInline(string(p.ReviewMode)),
+		escapeWaveTextInline(p.Key),
+		escapeWaveTextInline(p.Name),
+		escapeWaveTextInline(string(p.Kind)),
+		escapeWaveTextInline(string(p.Status)),
+		escapeWaveTextInline(string(p.ReviewMode)),
 		p.ReviewRequired,
-		sanitizeOutcomeInline(p.BindingSource),
+		escapeWaveTextInline(p.BindingSource),
 	)
 	if p.ProjectID != "" {
-		header += ", project_id=" + sanitizeOutcomeInline(p.ProjectID)
+		header += ", project_id=" + escapeWaveTextInline(p.ProjectID)
 	}
 	header += ")"
 	lines := []string{header}
-	repoLine := "    Root: " + sanitizeOutcomeInline(p.RootPath)
+	repoLine := "    Root: " + escapeWaveTextInline(p.RootPath)
 	if p.RepoCommonDir != "" {
-		repoLine += " repo_common_dir=" + sanitizeOutcomeInline(p.RepoCommonDir)
+		repoLine += " repo_common_dir=" + escapeWaveTextInline(p.RepoCommonDir)
 	}
 	if p.ObservedHead != "" {
-		repoLine += " head=" + sanitizeOutcomeInline(p.ObservedHead)
+		repoLine += " head=" + escapeWaveTextInline(p.ObservedHead)
 	}
 	if p.ObjectFormat != "" {
-		repoLine += " format=" + sanitizeOutcomeInline(p.ObjectFormat)
+		repoLine += " format=" + escapeWaveTextInline(p.ObjectFormat)
 	}
 	if p.ConfigFingerprint != "" {
-		repoLine += " config_fingerprint=" + sanitizeOutcomeInline(p.ConfigFingerprint)
+		repoLine += " config_fingerprint=" + escapeWaveTextInline(p.ConfigFingerprint)
 	}
 	lines = append(lines, repoLine)
+	profiles := formatWaveProfileSet(p.Profiles)
+	inlineRoles := formatWaveInlineRoleVersions(p.InlineRoleVersions)
+	if profiles != "" {
+		lines = append(lines, "    Profiles: "+profiles)
+	}
+	if inlineRoles != "" {
+		lines = append(lines, "    Inline role versions: "+inlineRoles)
+	}
+	if profiles == "" && inlineRoles == "" {
+		lines = append(lines, "    Profiles: none")
+	}
 	lines = append(lines,
-		fmt.Sprintf("    Profiles: %s", formatWaveProfileSet(p.Profiles)),
 		fmt.Sprintf("    Limits: project_max_concurrent=%d shared_repo_group_limit=%d", p.MaxConcurrentRequests, p.SharedRepoGroupLimit),
 		fmt.Sprintf("    Delivery: scope=%s publish_branch=%t create_pull_request=%t merge_target_branch=%t release=%t",
-			sanitizeOutcomeInline(p.DeliveryScope),
+			escapeWaveTextInline(p.DeliveryScope),
 			p.DeliveryPermissions.PublishBranch,
 			p.DeliveryPermissions.CreatePullRequest,
 			p.DeliveryPermissions.MergeTargetBranch,
@@ -657,7 +865,7 @@ func formatWaveProjectLines(p domain.WaveProjectSpec) []string {
 		),
 	)
 	for _, b := range p.Blockers {
-		lines = append(lines, fmt.Sprintf("    Blocker: %s: %s", sanitizeOutcomeInline(b.Code), sanitizeOutcomeInline(b.Message)))
+		lines = append(lines, fmt.Sprintf("    Blocker: %s: %s", escapeWaveTextInline(b.Code), escapeWaveTextInline(b.Message)))
 	}
 	return lines
 }
@@ -665,34 +873,34 @@ func formatWaveProjectLines(p domain.WaveProjectSpec) []string {
 func formatWaveItemLines(item domain.WaveWorkItem) []string {
 	lines := []string{
 		fmt.Sprintf("  - %s (project=%s, status=%s, reapproval=%s, review_required=%t)",
-			sanitizeOutcomeInline(item.Key),
-			sanitizeOutcomeInline(item.ProjectKey),
-			sanitizeOutcomeInline(string(item.Status)),
-			sanitizeOutcomeInline(string(item.ReapprovalState)),
+			escapeWaveTextInline(item.Key),
+			escapeWaveTextInline(item.ProjectKey),
+			escapeWaveTextInline(string(item.Status)),
+			escapeWaveTextInline(string(item.ReapprovalState)),
 			item.ReviewRequired,
 		),
-		"    Goal: " + sanitizeOutcomeInline(item.Goal),
+		"    Goal: " + escapeWaveTextInline(item.Goal),
 	}
 	if item.EpicKey != "" {
-		lines = append(lines, "    Epic key: "+sanitizeOutcomeInline(item.EpicKey))
+		lines = append(lines, "    Epic key: "+escapeWaveTextInline(item.EpicKey))
 	}
 	if item.ExpectedBaseRevision != "" {
-		lines = append(lines, "    Expected base: "+sanitizeOutcomeInline(item.ExpectedBaseRevision))
+		lines = append(lines, "    Expected base: "+escapeWaveTextInline(item.ExpectedBaseRevision))
 	}
 	if len(item.DependsOn) > 0 {
-		lines = append(lines, "    Depends on: "+sanitizeOutcomeInline(strings.Join(item.DependsOn, ", ")))
+		lines = append(lines, "    Depends on: "+escapeWaveTextInline(strings.Join(item.DependsOn, ", ")))
 	}
 	for _, mc := range item.MergeConditions {
 		revs := "none"
 		if len(mc.RequiredRevisions) > 0 {
-			revs = sanitizeOutcomeInline(strings.Join(mc.RequiredRevisions, ", "))
+			revs = escapeWaveTextInline(strings.Join(mc.RequiredRevisions, ", "))
 		}
 		reqKeys := "none"
 		if len(mc.RequiredItemKeys) > 0 {
-			reqKeys = sanitizeOutcomeInline(strings.Join(mc.RequiredItemKeys, ", "))
+			reqKeys = escapeWaveTextInline(strings.Join(mc.RequiredItemKeys, ", "))
 		}
 		lines = append(lines, fmt.Sprintf("    Merge condition: branch=%s required_revisions=%s required_item_keys=%s grants_merge_or_push=%t",
-			sanitizeOutcomeInline(mc.TargetBranch),
+			escapeWaveTextInline(mc.TargetBranch),
 			revs,
 			reqKeys,
 			mc.GrantsMergeOrPush,
@@ -703,11 +911,11 @@ func formatWaveItemLines(item domain.WaveWorkItem) []string {
 		item.Limits.SharedRepoMaxConcurrent,
 	)
 	if item.Limits.RepoCommonDir != "" {
-		limitLine += " repo_common_dir=" + sanitizeOutcomeInline(item.Limits.RepoCommonDir)
+		limitLine += " repo_common_dir=" + escapeWaveTextInline(item.Limits.RepoCommonDir)
 	}
 	lines = append(lines,
 		fmt.Sprintf("    Permissions: scope=%s attach=%t merge=%t push=%t",
-			sanitizeOutcomeInline(item.Permissions.DeliveryScope),
+			escapeWaveTextInline(item.Permissions.DeliveryScope),
 			item.Permissions.AllowsProjectAttach,
 			item.Permissions.AllowsMerge,
 			item.Permissions.AllowsPush,
@@ -715,7 +923,7 @@ func formatWaveItemLines(item domain.WaveWorkItem) []string {
 		limitLine,
 	)
 	for _, b := range item.Blockers {
-		lines = append(lines, fmt.Sprintf("    Blocker: %s: %s", sanitizeOutcomeInline(b.Code), sanitizeOutcomeInline(b.Message)))
+		lines = append(lines, fmt.Sprintf("    Blocker: %s: %s", escapeWaveTextInline(b.Code), escapeWaveTextInline(b.Message)))
 	}
 	return lines
 }
@@ -763,9 +971,9 @@ func formatWaveDecideHint(waveID string, version int64, digest string) []string 
 	return []string{
 		"Allowed --decision values: approved, rejected, cancelled",
 		fmt.Sprintf("Next (replace CHOOSE_DECISION with your explicit choice): artelctl waves decide --wave %s --expected-version %d --expected-digest %s --decision CHOOSE_DECISION",
-			sanitizeOutcomeInline(waveID),
+			escapeWaveTextInline(waveID),
 			version,
-			sanitizeOutcomeInline(digest),
+			escapeWaveTextInline(digest),
 		),
 	}
 }
@@ -773,15 +981,15 @@ func formatWaveDecideHint(waveID string, version int64, digest string) []string 
 func formatWaveVersionText(v waveVersionResponse, persisted bool) string {
 	var lines []string
 	if persisted {
-		lines = append(lines, fmt.Sprintf("Wave: %s (version=%d)", sanitizeOutcomeInline(v.WaveID), v.Version))
+		lines = append(lines, fmt.Sprintf("Wave: %s (version=%d)", escapeWaveTextInline(v.WaveID), v.Version))
 	} else {
 		lines = append(lines, "Wave preview (read-only, not persisted)")
 	}
-	lines = append(lines, "Title: "+sanitizeOutcomeInline(v.Title))
+	lines = append(lines, "Title: "+escapeWaveTextInline(v.Title))
 	if v.EpicKey != "" {
-		lines = append(lines, "Epic key: "+sanitizeOutcomeInline(v.EpicKey))
+		lines = append(lines, "Epic key: "+escapeWaveTextInline(v.EpicKey))
 	}
-	lines = append(lines, "Digest: "+sanitizeOutcomeInline(v.Digest))
+	lines = append(lines, "Digest: "+escapeWaveTextInline(v.Digest))
 	lines = append(lines, formatWaveAdmissionLines(v.Admission)...)
 	lines = appendWaveCompositionLines(lines, v)
 	if persisted {
@@ -790,60 +998,68 @@ func formatWaveVersionText(v waveVersionResponse, persisted bool) string {
 	return strings.Join(lines, "\n")
 }
 
-func formatWaveViewText(view waveViewResponse) string {
-	latestDecision := "none"
-	if view.Wave.LatestDecisionID != "" {
-		latestDecision = fmt.Sprintf("%s on v%d", sanitizeOutcomeInline(string(view.Wave.LatestDecisionKind)), view.Wave.LatestDecisionVersion)
-	}
-	lines := []string{
-		fmt.Sprintf("Wave: %s (current_version=%d, latest_decision=%s)",
-			sanitizeOutcomeInline(view.Wave.ID),
-			view.Wave.CurrentVersion,
-			latestDecision,
-		),
-		"Title: " + sanitizeOutcomeInline(view.Wave.Title),
-	}
-	if view.Wave.EpicKey != "" {
-		lines = append(lines, "Epic key: "+sanitizeOutcomeInline(view.Wave.EpicKey))
-	}
-	lines = append(lines, formatWaveAdmissionLines(view.Admission)...)
-	lines = append(lines, fmt.Sprintf("History: versions=%d decisions=%d events=%d",
-		len(view.Versions),
-		len(view.Decisions),
-		len(view.Events),
+func appendWaveHistoryPageLines(lines []string, view waveViewResponse) []string {
+	lines = append(lines, fmt.Sprintf("History page: versions=%d (has_more=%t, next_after=%d) decisions=%d (has_more=%t, next_after=%d) events=%d (has_more=%t, next_after=%d)",
+		len(view.Versions), view.HasMoreVersions, view.NextVersionsAfter,
+		len(view.Decisions), view.HasMoreDecisions, view.NextDecisionsAfter,
+		len(view.Events), view.HasMoreEvents, view.NextEventsAfter,
 	))
-
-	var current *waveVersionResponse
-	for i := range view.Versions {
-		if view.Versions[i].Version == view.Wave.CurrentVersion {
-			current = &view.Versions[i]
-			break
+	if len(view.Versions) > 0 {
+		lines = append(lines, "Versions page:")
+		for _, ver := range view.Versions {
+			role := "historical"
+			if ver.Version == view.Wave.CurrentVersion {
+				role = "current"
+			}
+			lines = append(lines, fmt.Sprintf("  - v%d (%s) digest=%s ready_items=%d blocked_items=%d",
+				ver.Version,
+				role,
+				escapeWaveTextInline(ver.Digest),
+				ver.ReadyItems,
+				ver.BlockedItems,
+			))
 		}
-	}
-	if current == nil && len(view.Versions) > 0 {
-		current = &view.Versions[len(view.Versions)-1]
-	}
-	if current != nil {
-		lines = append(lines, fmt.Sprintf("Current version v%d digest: %s", current.Version, sanitizeOutcomeInline(current.Digest)))
-		lines = appendWaveCompositionLines(lines, *current)
 	}
 	if len(view.Decisions) > 0 {
 		lines = append(lines, "Decisions:")
 		for _, d := range view.Decisions {
 			entry := fmt.Sprintf("  - v%d %s digest=%s actor=%s",
 				d.WaveVersion,
-				sanitizeOutcomeInline(string(d.Decision)),
-				sanitizeOutcomeInline(d.VersionDigest),
-				sanitizeOutcomeInline(d.Actor),
+				escapeWaveTextInline(string(d.Decision)),
+				escapeWaveTextInline(d.VersionDigest),
+				escapeWaveTextInline(d.Actor),
 			)
 			if d.Comment != "" {
-				entry += " comment=" + sanitizeOutcomeInline(d.Comment)
+				entry += " comment=" + escapeWaveTextInline(d.Comment)
 			}
 			lines = append(lines, entry)
 		}
 	}
-	if current != nil && view.Wave.LatestDecisionVersion < current.Version {
-		lines = append(lines, formatWaveDecideHint(view.Wave.ID, current.Version, current.Digest)...)
+	return lines
+}
+
+func formatWaveViewText(view waveViewResponse) string {
+	latestDecision := "none"
+	if view.Wave.LatestDecisionID != "" {
+		latestDecision = fmt.Sprintf("%s on v%d", escapeWaveTextInline(string(view.Wave.LatestDecisionKind)), view.Wave.LatestDecisionVersion)
+	}
+	lines := []string{
+		fmt.Sprintf("Wave: %s (current_version=%d, latest_decision=%s)",
+			escapeWaveTextInline(view.Wave.ID),
+			view.Wave.CurrentVersion,
+			latestDecision,
+		),
+		"Title: " + escapeWaveTextInline(view.Wave.Title),
+	}
+	if view.Wave.EpicKey != "" {
+		lines = append(lines, "Epic key: "+escapeWaveTextInline(view.Wave.EpicKey))
+	}
+	lines = append(lines, formatWaveAdmissionLines(view.Admission)...)
+	lines = append(lines, fmt.Sprintf("Current version v%d digest: %s", view.CurrentVersion.Version, escapeWaveTextInline(view.CurrentVersion.Digest)))
+	lines = appendWaveCompositionLines(lines, view.CurrentVersion)
+	lines = appendWaveHistoryPageLines(lines, view)
+	if view.Wave.LatestDecisionVersion < view.CurrentVersion.Version {
+		lines = append(lines, formatWaveDecideHint(view.Wave.ID, view.CurrentVersion.Version, view.CurrentVersion.Digest)...)
 	}
 	return strings.Join(lines, "\n")
 }

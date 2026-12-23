@@ -529,12 +529,19 @@ func (svc *WaveService) List(ctx context.Context) ([]domain.Wave, error) {
 	return svc.store.ListWaves(ctx)
 }
 
-// Get returns a wave together with its immutable versions, decisions, and events.
+// Get returns a wave together with its current version and default bounded
+// history page of versions, decisions, and events.
 func (svc *WaveService) Get(ctx context.Context, waveID string) (domain.WaveView, error) {
+	return svc.GetPage(ctx, waveID, store.WaveViewQuery{})
+}
+
+// GetPage returns a wave together with its authoritative current version and
+// bounded paginated slices of versions, decisions, and events.
+func (svc *WaveService) GetPage(ctx context.Context, waveID string, q store.WaveViewQuery) (domain.WaveView, error) {
 	if !validCanonicalNonNilUUID(waveID) {
 		return domain.WaveView{}, domain.Invalid("canonical wave UUID required")
 	}
-	return svc.store.GetWaveView(ctx, waveID)
+	return svc.store.GetWaveViewPage(ctx, waveID, q)
 }
 
 func buildWaveMutation(key, method, path string, payload any) (store.Mutation, error) {
