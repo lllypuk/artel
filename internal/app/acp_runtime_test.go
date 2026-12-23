@@ -2087,13 +2087,17 @@ func TestACPWorkersMovedProjectOldRequestDoesNotOverwriteNewProjectRepoDir(t *te
 		t.Fatalf("expected initial ProjectRepoDirs[%s]=%q, got %q", projX.ID, commonY, got)
 	}
 
-	// Force the first pre-claim inspection of X to miss so ClaimProjectWork claims R1 with empty/stale work.RepoDir,
-	// exercising verifyClaimedTurnRepo's safe release+retry path without overwriting ProjectRepoDirs[projX.ID]=Y.
-	var firstXMiss atomic.Bool
-	firstXMiss.Store(true)
+	// The first probe misses. The extended probe returns a stale identity.
+	// Dispatch must still release and retry without overwriting Y's mapping.
+	var probes atomic.Int32
 	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
-		if root == projX.RootPath && firstXMiss.CompareAndSwap(true, false) {
-			return worktree.RepoIdentity{}, errors.New("synthetic pre-claim miss for X")
+		if root == projX.RootPath {
+			switch probes.Add(1) {
+			case 1:
+				return worktree.RepoIdentity{}, errors.New("synthetic pre-claim miss for X")
+			case 2:
+				return worktree.RepoIdentity{CommonDir: commonY, ObjectFormat: "sha1"}, nil
+			}
 		}
 		return worktree.InspectRepoIdentity(ctx, root)
 	}, 2*time.Second))
@@ -2276,13 +2280,17 @@ func TestACPWorkersStaticCheckoutSwapBlocksPinnedAssignmentWithoutLoopAndRecover
 	reqPinned := decode[domain.Request](t, mustMutateReq(t, f.s, projSwap.ID, "Pinned static request")).ID
 	swapPinnedCheckoutToDifferentGitBase(t, workspaces, reqPinned, projSwap.RootPath)
 
-	// Part B: Force a temporary pre-claim inspect miss on projTemp (unpinned request) to confirm
-	// recoverable runtime cache mismatches still release safely and complete once.
-	var firstTempMiss atomic.Bool
-	firstTempMiss.Store(true)
+	// Keep the stale result through any pre-claim retries caused by the
+	// concurrent checkout swap. Only the longer dispatch probe sees the
+	// replacement and triggers a release followed by one successful turn.
+	var dispatched atomic.Bool
+	stale := filepath.Join(t.TempDir(), "stale.git")
 	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
-		if root == projTemp.RootPath && firstTempMiss.CompareAndSwap(true, false) {
-			return worktree.RepoIdentity{CommonDir: filepath.Join(t.TempDir(), "stale.git"), ObjectFormat: "sha1"}, nil
+		if root == projTemp.RootPath && !dispatched.Load() {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*time.Second {
+				return worktree.RepoIdentity{CommonDir: stale, ObjectFormat: "sha1"}, nil
+			}
+			dispatched.Store(true)
 		}
 		return worktree.InspectRepoIdentity(ctx, root)
 	}, 2*time.Second))
@@ -3140,4 +3148,71 @@ func TestACPWorkersSnapshotGenerationChangeRaceBeforeClaimEnforcesSharedLimit(t 
 	t.Run("control-before-a2", func(t *testing.T) {
 		runGenerationChangeRaceVariant(t, "control-before-a2")
 	})
+}
+
+func TestACPWorkersSlowCandidateDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		latency time.Duration
+		blocked bool
+	}{
+		{"slow", 150 * time.Millisecond, false},
+		{"exhausted", 5 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			cat := makeRuntimeTestCatalog(t)
+			paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+			instance, err := f.s.RequestInstance(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			proj, _ := createBoundTestProject(t, f, "slow-repo")
+			cat.cfg.Projects = map[string]acp.Project{
+				proj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+			}
+			rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var misses, launches atomic.Int32
+			t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+				// Model a repository that always exceeds short discovery deadlines
+				// but can be inspected with the full turn budget.
+				if deadline, ok := ctx.Deadline(); root == proj.RootPath && ok && time.Until(deadline) < tc.latency {
+					misses.Add(1)
+					return worktree.RepoIdentity{}, context.DeadlineExceeded
+				}
+				return worktree.InspectRepoIdentity(ctx, root)
+			}, 100*time.Millisecond))
+			t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+				launches.Add(1)
+				if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+					return acp.TurnObservation{}, err
+				}
+				return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ok")
+			}))
+			req := decode[domain.Request](t, mustMutateReq(t, f.s, proj.ID, "Slow Git")).ID
+			stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+				Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1",
+				Workspaces: app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt),
+			})
+			acpEventually(t, func() bool {
+				turns, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: req})
+				return err == nil && len(turns) > 0 && turns[0].Status == "closed"
+			})
+			stop()
+			turns, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: req})
+			if err != nil || len(turns) != 1 || misses.Load() == 0 || turns[0].Blocked != tc.blocked {
+				t.Fatalf("want one settled turn, blocked=%t; misses=%d turns=%+v err=%v", tc.blocked, misses.Load(), turns, err)
+			}
+			if tc.blocked {
+				if launches.Load() != 0 || !turnClosedWithFailureKind(f.s, t.Context(), req, acp.FailureTimeout) {
+					t.Fatalf("expected a timeout before adapter launch, launches=%d", launches.Load())
+				}
+			} else if launches.Load() != 1 || turns[0].Outcome == nil || *turns[0].Outcome != "completed" {
+				t.Fatalf("expected one successful launch, got %d", launches.Load())
+			}
+		})
+	}
 }

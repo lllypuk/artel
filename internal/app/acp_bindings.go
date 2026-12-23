@@ -60,6 +60,11 @@ type repoInspectOutcome struct {
 }
 
 func inspectRepoIdentitiesConcurrent(ctx context.Context, roots []string) (map[string]repoInspectOutcome, error) {
+	fn, perTimeout := currentRepoInspector()
+	return inspectRepoBatch(ctx, roots, fn, perTimeout)
+}
+
+func inspectRepoBatch(ctx context.Context, roots []string, fn func(context.Context, string) (worktree.RepoIdentity, error), perTimeout time.Duration) (map[string]repoInspectOutcome, error) {
 	seen := make(map[string]struct{}, len(roots))
 	unique := make([]string, 0, len(roots))
 	for _, root := range roots {
@@ -75,7 +80,6 @@ func inspectRepoIdentitiesConcurrent(ctx context.Context, roots []string) (map[s
 	if len(unique) == 0 {
 		return map[string]repoInspectOutcome{}, ctx.Err()
 	}
-	fn, perTimeout := currentRepoInspector()
 	budget, err := boundedRepoInspectBudget(ctx, perTimeout)
 	if err != nil {
 		return nil, err

@@ -915,11 +915,13 @@ func TestClaimProjectWorkEpicResearchPreClaimFreshnessAndLiveSlotHold(t *testing
 	moveGoal := mustCreateManagedBrief(t, sMove, projMove, "Root moves before claim")
 	mustEnqueueEpicResearch(t, sMove, moveGoal.ID, "", sampleResearchInput(projMove, root1, sha, 0))
 	moveStoreProjectRoot(t, sMove, projMove, t.TempDir())
-	mustClaimNoWork(t, sMove, projMove, opt1, "moved root research must fail closed before claim")
+	// Changing the root can remove the last worker. Invalidate before any new claim.
 	moveView, err := sMove.ReadEpicGoal(t.Context(), projMove, moveGoal.ID)
 	if err != nil || moveView.Research == nil || moveView.Research.State != domain.EpicResearchFailed || moveView.Research.ReasonCode != "project_root_changed" {
 		t.Fatalf("moved root research not failed: %+v err=%v", moveView.Research, err)
 	}
+	moveStoreProjectRoot(t, sMove, projMove, root1)
+	mustClaimNoWork(t, sMove, projMove, opt1, "moved root research must fail closed before claim")
 
 	// 3. Live claimed research (state=setup) must NOT release its slot solely because goal version changed.
 	bLive := newReviewStoreBoard(t, domain.ReviewModeCoordinator)

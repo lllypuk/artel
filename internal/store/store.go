@@ -753,7 +753,7 @@ func persist(ctx context.Context, tx *sql.Tx, snap Snapshot, now string) error {
 	if err := persistProjects(ctx, tx, snap.Projects); err != nil {
 		return err
 	}
-	if err := failArchivedQueuedBackgroundOperationsTx(ctx, tx, now); err != nil {
+	if err := failStaleQueuedBackgroundOperationsTx(ctx, tx, now); err != nil {
 		return err
 	}
 	// Release the unique in_progress index before applying a possible state swap.

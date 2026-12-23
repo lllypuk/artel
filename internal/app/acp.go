@@ -706,6 +706,28 @@ func collectExtraWorkspaceUpdates(
 	return unresolved
 }
 
+// A slow candidate needs a verified identity before capacity is reserved.
+// Give only unresolved candidates one longer pass, outside the transaction.
+// Never stand in an older mapping for a failed inspection.
+func retryUnresolvedCandidates(ctx context.Context, inspected map[string]repoInspectOutcome, candidates []string) error {
+	var retry []string
+	for _, root := range candidates {
+		if result := inspected[root]; root != "" && (result.err != nil || result.repo.CommonDir == "") {
+			retry = append(retry, root)
+		}
+	}
+	if len(retry) == 0 {
+		return nil
+	}
+	fn, timeout := currentRepoInspector()
+	resolved, err := inspectRepoBatch(ctx, retry, fn, 2*timeout)
+	if err != nil {
+		return err
+	}
+	maps.Copy(inspected, resolved)
+	return nil
+}
+
 func inspectLiveWorkspaces(
 	ctx context.Context,
 	projectID, projectRoot string,
@@ -718,6 +740,9 @@ func inspectLiveWorkspaces(
 		return nil, nil, nil, nil, err
 	}
 
+	if err := retryUnresolvedCandidates(ctx, inspected, openWorkspaces); err != nil {
+		return nil, nil, nil, nil, err
+	}
 	verifiedByWS = make(map[string]string, len(openWorkspaces)+1)
 	projUpdates = make(map[string]store.VerifiedProjectRepo, len(extraRoots)+1)
 	wsUpdates = make(map[string]string, len(inspected))
@@ -1415,7 +1440,13 @@ func (w *ACPWorkers) verifyClaimedTurnRepo(ctx context.Context, a *store.ACPAssi
 		}
 		return SafeWorkspaceReason(repoErr), acp.FailurePreflight, nil
 	}
-	if claimedRepoDir == "" || liveRepo.CommonDir != claimedRepoDir {
+	// Even if the longer turn deadline allows Git to finish, this claim
+	// reserved no shared capacity. Releasing would repeat the short
+	// discovery indefinitely. Surface one terminal preflight failure.
+	if claimedRepoDir == "" {
+		return "ACP repository discovery exceeded the pre-claim budget", acp.FailureTimeout, nil
+	}
+	if liveRepo.CommonDir != claimedRepoDir {
 		w.updateVerifiedWorkspaceRepoDir(ctx, a.ProjectID, a.Workspace, liveRepo.CommonDir)
 		if w.Database != nil {
 			ws, hasWS, wsErr := w.Database.RequestWorkspace(ctx, a.RequestID)

@@ -232,12 +232,10 @@ func recoverBackgroundOpTx(ctx context.Context, tx *sql.Tx, op activeBackgroundO
 		domain.BackgroundOperationUnknown, "daemon_restart_outcome_unknown", now, nil)
 }
 
-// failArchivedQueuedBackgroundOperationsTx terminates queued background
-// operations for archived projects in the enclosing transaction with
-// project_archived while preserving active slots held by claimed setup/running
-// operations until cleanup finishes. Legacy schemas without
-// background_operations are left untouched.
-func failArchivedQueuedBackgroundOperationsTx(ctx context.Context, tx *sql.Tx, now string) error {
+// A project edit can remove the last worker that would check queued work.
+// Finish stale entries in the edit transaction. Setup and running operations
+// retain their slots until cleanup finishes.
+func failStaleQueuedBackgroundOperationsTx(ctx context.Context, tx *sql.Tx, now string) error {
 	hasBG, err := hasTable(ctx, tx, "background_operations")
 	if err != nil || !hasBG {
 		return err
@@ -246,26 +244,32 @@ func failArchivedQueuedBackgroundOperationsTx(ctx context.Context, tx *sql.Tx, n
 		now = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT bo.id, bo.kind
+		`SELECT bo.id, bo.kind, p.archived
  FROM background_operations bo
  JOIN projects p ON p.id=bo.project_id
- WHERE bo.state='queued' AND p.archived=1
- ORDER BY bo.rowid`)
+ WHERE bo.state='queued' AND (p.archived=1 OR (bo.kind=? AND bo.workspace<>p.root_path))
+ ORDER BY bo.rowid`, string(domain.BackgroundOperationEpicResearch))
 	if err != nil {
 		return err
 	}
-	type archivedOp struct {
-		id   string
-		kind domain.BackgroundOperationKind
+	type staleOp struct {
+		id     string
+		kind   domain.BackgroundOperationKind
+		reason string
 	}
-	var ops []archivedOp
+	var ops []staleOp
 	for rows.Next() {
 		var id, kind string
-		if err := rows.Scan(&id, &kind); err != nil {
+		var archived bool
+		if err := rows.Scan(&id, &kind, &archived); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		ops = append(ops, archivedOp{id: id, kind: domain.BackgroundOperationKind(kind)})
+		reason := "project_root_changed"
+		if archived {
+			reason = "project_archived"
+		}
+		ops = append(ops, staleOp{id: id, kind: domain.BackgroundOperationKind(kind), reason: reason})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -277,7 +281,7 @@ func failArchivedQueuedBackgroundOperationsTx(ctx context.Context, tx *sql.Tx, n
 	for _, op := range ops {
 		if err := finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
 			domain.BackgroundOperationQueued,
-			domain.BackgroundOperationFailed, "project_archived", now, nil); err != nil {
+			domain.BackgroundOperationFailed, op.reason, now, nil); err != nil {
 			return err
 		}
 	}
