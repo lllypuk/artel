@@ -983,7 +983,7 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 
 func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapshot, proj acp.Project, work *store.ClaimedProjectWork, claimedRepoDir string) error {
 	if work.Review != nil {
-		return p.w.runReview(ctx, work.Review, proj.Review, p.lock, p.workspaces)
+		return p.w.runReview(ctx, snap, work.Review, proj.Review, p.lock, p.workspaces)
 	}
 	if work.BackgroundKind() != "" {
 		if p.bg == nil {
@@ -1206,9 +1206,28 @@ func bufferACPActivity(ctx context.Context, write func(context.Context, observed
 	}
 }
 
-func (w *ACPWorkers) publishAssignmentGrant(instance string, a *store.ACPAssignment) (string, func(), string, error) {
+// Check after slow worktree preparation and immediately before handing
+// an assignment credential or checkout to an external process.
+func (w *ACPWorkers) dispatchBindingCurrent(ctx context.Context, snap *ACPRuntimeSnapshot, id string) (bool, error) {
+	expected, bound := snap.Resolved.BoundProjects[id]
+	if !bound {
+		return true, nil
+	}
+	current, active, err := w.Database.ActiveProjectACPBinding(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return active && sameProjectACPBinding(current, expected), nil
+}
+
+func (w *ACPWorkers) publishAssignmentGrant(ctx context.Context, snap *ACPRuntimeSnapshot, instance string, a *store.ACPAssignment) (string, func(), string, error) {
 	if err := w.checkAdmission(); err != nil {
 		return "", nil, "", err
+	}
+	if current, err := w.dispatchBindingCurrent(ctx, snap, a.ProjectID); err != nil {
+		return "", nil, "", err
+	} else if !current {
+		return "", nil, "bound ACP project changed before credential publication", nil
 	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	credential := NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim)
@@ -1480,7 +1499,10 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 	if err != nil || reason != "" || (ctx.Err() != nil && verified.Binding.WorktreePath == "") {
 		return reason, failObs, key, store.ACPTurnStart{}, err
 	}
-	file, cleanupGrant, publishReason, err := w.publishAssignmentGrant(instance, a)
+	file, cleanupGrant, publishReason, err := w.publishAssignmentGrant(ctx, snap, instance, a)
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return "ACP turn timed out before credential publication", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, key, store.ACPTurnStart{}, nil
+	}
 	if err != nil {
 		return "", store.ACPTurnFinish{}, "", store.ACPTurnStart{}, err
 	}

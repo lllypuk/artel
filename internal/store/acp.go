@@ -622,12 +622,21 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// A root edit can commit while the adapter negotiates its session.
+	// Keep unbound requests on their original pinned queue semantics.
+	bindingGuard := ""
+	if hasBindings, err := hasTable(ctx, tx, "project_acp_bindings"); err != nil {
+		return err
+	} else if hasBindings {
+		bindingGuard = ` AND NOT EXISTS(SELECT 1 FROM project_acp_bindings b WHERE b.project_id=p.id
+ AND (b.canonical_root<>p.root_path OR b.canonical_root<>q.workspace))`
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
  setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,
  consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
  AND c.id=acp_assignments.participant AND (`+cardConsultationPending+` OR NOT `+dependenciesReady+`)) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
- AND EXISTS(SELECT 1 `+eligibleACP+` AND `+assignmentEpicGoalMatches+` AND r.id=? AND a.participant=? AND q.workspace=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
+ AND EXISTS(SELECT 1 `+eligibleACP+` AND `+assignmentEpicGoalMatches+` AND r.id=? AND a.participant=? AND q.workspace=?`+bindingGuard+`)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
 	if err != nil {
 		return err
 	}

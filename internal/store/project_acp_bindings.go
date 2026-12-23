@@ -567,6 +567,16 @@ func (s *Store) CreateProjectACPBinding(ctx context.Context, m Mutation, binding
 
 // ProjectACPBinding loads the durable ACP binding for projectID, if present.
 func (s *Store) ProjectACPBinding(ctx context.Context, projectID string) (domain.ProjectACPBinding, bool, error) {
+	return s.projectACPBinding(ctx, projectID, false)
+}
+
+// ActiveProjectACPBinding reads the binding and registration together at
+// dispatch. A stale snapshot cannot authorize a moved or archived project.
+func (s *Store) ActiveProjectACPBinding(ctx context.Context, projectID string) (domain.ProjectACPBinding, bool, error) {
+	return s.projectACPBinding(ctx, projectID, true)
+}
+
+func (s *Store) projectACPBinding(ctx context.Context, projectID string, activeOnly bool) (domain.ProjectACPBinding, bool, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return domain.ProjectACPBinding{}, false, err
@@ -576,7 +586,11 @@ func (s *Store) ProjectACPBinding(ctx context.Context, projectID string) (domain
 	if err != nil || !hasBindings {
 		return domain.ProjectACPBinding{}, false, err
 	}
-	row := tx.QueryRowContext(ctx, selectProjectACPBindingColumns+" WHERE project_id=?", projectID)
+	query := selectProjectACPBindingColumns + " WHERE project_id=?"
+	if activeOnly {
+		query += " AND EXISTS (SELECT 1 FROM projects p WHERE p.id=project_acp_bindings.project_id AND p.archived=0 AND p.root_path=project_acp_bindings.canonical_root)"
+	}
+	row := tx.QueryRowContext(ctx, query, projectID)
 	b, err := scanProjectACPBinding(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ProjectACPBinding{}, false, tx.Commit()

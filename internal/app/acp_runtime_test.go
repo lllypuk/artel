@@ -3427,3 +3427,127 @@ func TestProjectReviewModeRequiresBoundReviewer(t *testing.T) {
 		})
 	}
 }
+
+func TestBoundProjectDispatchChanges(t *testing.T) {
+	for _, stage := range []string{"archived-review", "review", "agent", "prompt"} {
+		t.Run(stage, func(t *testing.T) {
+			f := setup(t)
+			ctx := t.Context()
+			cat := makeRuntimeTestCatalog(t)
+			paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+			instance, err := f.s.RequestInstance(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, _ := createBoundTestProject(t, f, "dispatch")
+			review := strings.Contains(stage, "review")
+			if review {
+				setProjectReviewMode(t, f.s, p.ID, domain.ReviewModeRevmux)
+				p.Version++
+			}
+			bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, review, false, 1))
+			rt, err := app.NewACPRuntime(ctx, f.s, paths, instance, true, cat.cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ws := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+			var req string
+			if review {
+				id, card, head := prepareRequestForManualReviewOnProject(t, f, ws, p)
+				queueManualRevmuxReview(t, f.s, id, card, head)
+				req = id
+			} else {
+				req = decode[domain.Request](t, mustMutateReq(t, f.s, p.ID, "dispatch")).ID
+			}
+			if stage == "archived-review" {
+				setProjectArchivedAndRefresh(t, f.s, rt, p.ID, true, p.Version)
+				restarted, err := app.NewACPRuntime(ctx, f.s, paths, instance, true, cat.cfg, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertArchivedReviewPaused(t, f.s, restarted, p, req)
+				return
+			}
+			other := makePrivateDir(t, t.TempDir(), "other")
+			move := func() error {
+				_, err := app.New(f.s).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+p.ID, app.Command{Action: app.EditProject, ProjectID: p.ID, RootPath: &other, ExpectedVersion: p.Version})
+				return err
+			}
+			if stage == "prompt" {
+				a, err := f.s.ClaimACP(ctx, p.ID)
+				if err != nil || a == nil {
+					t.Fatalf("claim: %v", err)
+				}
+				if err := move(); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.s.StartACPPrompt(ctx, a, "session", "profile"); !errors.Is(err, store.ErrACPNoLongerReady) {
+					t.Fatalf("prompt after root edit: %v", err)
+				}
+				return
+			}
+			assertRootChangeStopsDispatch(t, app.ACPWorkers{Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: ws}, req, review, move)
+		})
+	}
+}
+
+func assertArchivedReviewPaused(t *testing.T, s *store.Store, rt *app.ACPRuntime, p domain.Project, req string) {
+	t.Helper()
+	ctx := t.Context()
+	snap := rt.Snapshot()
+	if _, ok := snap.Resolved.Config.Projects[p.ID]; ok {
+		t.Fatal("archived project runnable")
+	}
+	if err := s.ReconcileUnservicedReviews(ctx, snap.ServicedReviews); err != nil {
+		t.Fatal(err)
+	}
+	reviews, err := s.ListRequestReviews(ctx, req)
+	if err != nil || len(reviews) != 1 || reviews[0].State != domain.RequestReviewPending {
+		t.Fatalf("archived review lost: %v %v", reviews, err)
+	}
+	if claim, err := s.ClaimReview(ctx, p.ID, 1); err != nil || claim != nil {
+		t.Fatalf("archived review claimed: %v %v", claim, err)
+	}
+	setProjectArchivedAndRefresh(t, s, rt, p.ID, false, p.Version+1)
+	if claim, err := s.ClaimReview(ctx, p.ID, 1); err != nil || claim == nil || claim.Review.ID != reviews[0].ID {
+		t.Fatalf("round not restored: %v %v", claim, err)
+	}
+}
+
+func assertRootChangeStopsDispatch(t *testing.T, w app.ACPWorkers, req string, review bool, move func() error) {
+	t.Helper()
+	s := w.Database
+	claimed := func(ctx context.Context) bool {
+		if review {
+			rows, err := s.ListRequestReviews(ctx, req)
+			return err == nil && len(rows) == 1 && rows[0].State == domain.RequestReviewRunning
+		}
+		turns, err := s.ListACPTurns(ctx, store.ACPTurnFilter{RequestID: req})
+		return err == nil && len(turns) == 1 && turns[0].Status == "open"
+	}
+	var changed, launched atomic.Bool
+	// Change the registration during Git verification, after the first
+	// binding lookup. Keep the published runtime stale until dispatch.
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if claimed(ctx) && changed.CompareAndSwap(false, true) {
+			if err := move(); err != nil {
+				t.Errorf("edit root: %v", err)
+			}
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second))
+	t.Cleanup(app.SetRunACPForTest(func(context.Context, acp.Turn) (acp.TurnObservation, error) {
+		launched.Store(true)
+		return acp.TurnObservation{}, errors.New("unexpected agent")
+	}))
+	t.Cleanup(app.SetRunRevmuxForTest(func(context.Context, revmuxrun.Config, revmuxrun.RunInput) revmuxrun.RunResult {
+		launched.Store(true)
+		return revmuxrun.RunResult{Outcome: revmuxrun.OutcomePassed, GatePassed: true}
+	}))
+	stop := startRuntimeWorkersForTest(t, w)
+	defer stop()
+	acpEventually(t, func() bool { return launched.Load() || (changed.Load() && !claimed(t.Context())) })
+	if !changed.Load() || launched.Load() {
+		t.Fatal("dispatched against stale registered root")
+	}
+}

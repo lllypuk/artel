@@ -190,7 +190,27 @@ func (w *ACPWorkers) preflightReview(ctx context.Context, claimed *store.Claimed
 	return reviewsRoot, "", nil
 }
 
-func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
+func (w *ACPWorkers) reviewDispatchPaths(ctx context.Context, snap *ACPRuntimeSnapshot, id string, ws store.RequestWorkspace, reviewsRoot string, cfg *acp.ReviewConfig) ([]string, string, error) {
+	roots, reason := w.verifyReviewBoundaryPaths(ctx, ws.ProjectRoot, ws.WorktreePath, ws.RepoCommonDir, reviewsRoot, cfg)
+	if reason != "" {
+		return nil, reason, nil
+	}
+	if err := w.checkAdmission(); err != nil {
+		return nil, "", err
+	}
+	current, err := w.dispatchBindingCurrent(ctx, snap, id)
+	switch {
+	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
+		return nil, "review timed out before dispatch", nil
+	case err != nil:
+		return nil, "", err
+	case !current:
+		return nil, "bound revmux project changed before dispatch", nil
+	}
+	return roots, "", nil
+}
+
+func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
 	maxRounds := store.DefaultReviewMaxRounds
 	if cfg != nil && cfg.MaxRounds > 0 {
 		maxRounds = cfg.MaxRounds
@@ -225,12 +245,12 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 			StopReason: SafeWorkspaceReason(err),
 		}, maxRounds)
 	}
-	if err = w.checkAdmission(); err != nil {
-		return err
-	}
-	protectedRoots, preLaunchReason := w.verifyReviewBoundaryPaths(reviewCtx, verified.Binding.ProjectRoot, verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, reviewsRoot, cfg)
+	protectedRoots, preLaunchReason, err := w.reviewDispatchPaths(reviewCtx, snap, claimed.ProjectID, verified.Binding, reviewsRoot, cfg)
 	if ctx.Err() != nil {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	if preLaunchReason != "" {
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{

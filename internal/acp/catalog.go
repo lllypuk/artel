@@ -229,6 +229,9 @@ type BindingIssue struct {
 // static --acp-config projects with durable SQLite bindings checked against
 // the loaded trusted profile catalog.
 type ResolvedConfig struct {
+	// ArchivedReviews preserves pending rounds only for startup reconciliation.
+	// These projects have no runnable binding or retry probe.
+	ArchivedReviews map[string]bool `json:"-"`
 	// PendingIdentity holds catalog-verified bindings awaiting a live Git
 	// check. They retain their queued work but cannot authorize execution.
 	PendingIdentity map[string]domain.ProjectACPBinding `json:"-"`
@@ -267,6 +270,14 @@ func ResolveBindings(base Config, projects map[string]domain.Project, bindings [
 			continue
 		}
 		if proj.Archived {
+			if b.Review != nil && b.CanonicalRoot == proj.RootPath {
+				if reviewer, ok := base.ReviewProfiles[b.Review.Name]; ok && reviewer.Version() == b.Review.Version {
+					if resolved.ArchivedReviews == nil {
+						resolved.ArchivedReviews = make(map[string]bool)
+					}
+					resolved.ArchivedReviews[b.ProjectID] = true
+				}
+			}
 			continue
 		}
 		if _, hasStatic := base.Projects[b.ProjectID]; hasStatic {
