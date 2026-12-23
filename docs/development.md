@@ -340,7 +340,45 @@ Current boundaries and limitations:
 - **No in-place rebind or implicit queue wakeup:** statically configured projects and already-bound projects cannot be rebound via `attach`; attaching an existing unbound project is rejected if it has open requests, pending/active assignments, reviews, or background operations (finished `done`/`closed_external` history is permitted and is never woken).
 - **Shared limits and optional research:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background research. Research supervision is checked for both `native` and `landlock` modes, while Landlock isolation is required only for `landlock` mode; failure of optional research does not block ordinary ACP requests on the project.
 - **Live project updates:** `POST /v1/projects` and `PATCH /v1/projects/{id}` (`root_path` or `archived`) refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`.
-- **Direct CLI only:** live attachment currently uses `artelctl projects profiles` and `artelctl projects attach` directly (`init` and `wave` orchestration commands are not yet part of the CLI).
+- **Guided CLI setup (`artelctl init`):** `artelctl init` wraps read-only environment inspection, offline private config preparation, and live attachment (`POST /v1/projects/attach` + `GET /v1/projects/{id}/readiness`) without starting or restarting `arteld` (cross-project wave orchestration commands are not yet part of the CLI).
+
+#### Guided setup and attachment with `artelctl init`
+
+`artelctl init` provides a single non-executing onboarding entrypoint for both humans (readable text output) and automation (`--json` without interactive prompts), paired with the portable operator skill in [skills/artel/SKILL.md](../skills/artel/SKILL.md). Published release `v0.1.0` does not include `artelctl init`; use a compatible build or release containing `init`.
+
+1. **Read-only preview (default, zero side effects):**
+   ```sh
+   "$ARTELCTL" init --json --root "$REPO" \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --data-dir "$ARTEL_DATA"
+   ```
+   Preview writes no files, starts or restarts no daemon, creates no trial projects/requests/worktrees, and executes zero adapters, models, `research`, or `revmux`. It reports installed Artel binaries, canonical Git root / `HEAD` / object format / worktree and separate-`.git` repository boundaries, available Codex (`codex` + `codex-acp`), Claude Code (`claude-agent-acp`), agy, and Pi (`openma-pi-acp`) adapters verified via `VerifyRoleLaunchWithBlockedPaths`, missing dependencies, `ProbeResearchMode` / `ValidateResearchLaunch` isolation support (`native` sandboxes by default where supported; `--isolation landlock` strictly opt-in without weakening existing policies), recommended mixed or single-agent isolated-session team, and explicit `limitations` / `unverified` items (provider sign-in, credentials, quotas, and model availability are never checked or guessed).
+
+2. **Offline private preparation (`--apply` without a running `arteld`):**
+   ```sh
+   "$ARTELCTL" init --json --apply --root "$REPO" \
+     --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --acp-config "$ACP_CONFIG" \
+     --coordinator codex --coordinator-model <EXACT_MODEL_ID> \
+     --developer agy --developer-model <EXACT_MODEL_ID>
+   ```
+   Requires explicit model IDs for new profiles (never guessed) and refuses live-attach flags (`--approve-attach`, `--request-id`), invalid/unsafe existing config, policy conflicts, or paths overlapping repository worktrees or daemon state. It validates the staged candidate with `acp.ReadConfig` before writing private `0700` role `HOME`s and `0600` `acp.json`, preserves existing profiles/projects, and prints `status: "prepared"`, manual login steps (when the selected CLI and interpreter are verified on a safe `PATH`), the manual `arteld` start command via `/usr/bin/env PATH=...` when both `/usr/bin/env` and a trusted `arteld` outside repository/daemon boundaries are verified (otherwise omitting the manual start command and explaining why in `next_steps`/`limitations`), and the follow-up attach/preview command. It never auto-starts `arteld`. Offline `--project` without `--root` leaves the checkout unresolved until live preview. Pass the registered checkout explicitly to generate a repository-specific research policy.
+
+3. **Live attachment to a running verified `arteld` (`--apply --approve-attach`):**
+   ```sh
+   "$ARTELCTL" init --json --apply --approve-attach --root "$REPO" \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --data-dir "$ARTEL_DATA" \
+     --expected-head "$HEAD_SHA" \
+     --expected-repo-common-dir "$REPO_COMMON_DIR" \
+     --expected-object-format "$OBJECT_FORMAT" \
+     --request-id "$ATTACH_UUID" \
+     --coordinator codex-coordinator --developer agy-developer
+   ```
+   Reuses the running daemon without restart, requires explicit `--approve-attach`, pins verified Git identity (`--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`) and catalog profile versions, and confirms readiness via `GET /v1/projects/{id}/readiness` (separate from provider login/model checks). On a lost response or HTTP `5xx`, add `--replay-only` to the approved command with the original `--request-id`, `--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`, and project selector (`--name`/new-project flags vs `--project <UUID>`). Repeating `init` on an already-configured project reports `status: "already_configured"` without duplicating registrations or weakening `review_mode` or `landlock` isolation.
+
+   With an explicit UUID the CLI first reads owner-only `GET /v1/projects/attach` using the same `Idempotency-Key`. A new UUID goes through the same preflight as an automatically generated UUID. All existing-project submissions pin `expected_project_version`, even with an explicit root. Each invocation uses the verified connection to one database throughout. A new invocation can discover another database. For recovery always use `--apply --approve-attach --replay-only --request-id "$ATTACH_UUID"` together with the original arguments. Without a matching receipt, recovery exits 1 and makes no attachment. Verify the original daemon and reconcile its state before considering a fresh submission. A saved receipt restores the original Git and profile defaults. The CLI then calls `POST /v1/projects/attach?replay_only=true`, which verifies the complete request hash and active binding and cannot create a new binding. A historical receipt alone does not establish readiness. A missing subdirectory can only recover the original root on this read-only path. Use matching CLI and daemon versions for this protocol.
+
+   Exit codes:
+   - **Preview (without `--apply`):** `0` when the report is rendered (callers must inspect `blockers` and `missing_inputs` in the output), `2` on invalid CLI flags.
+   - **Apply (`--apply`):** `0` (prepared, or attached/configured and ready), `1` (blocker, policy conflict, discovery/auth/API error), `2` (invalid CLI flags, missing input, or missing `--approve-attach`), `3` (live project attached/configured with `readiness.ready=false`, full report on stdout and empty stderr).
 
 #### Pi as a coordinator or developer
 

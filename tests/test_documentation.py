@@ -54,7 +54,8 @@ class DocumentationTests(unittest.TestCase):
         for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
                      "docs/metrics.md", "docs/plans/README.md", "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
-                     "docs/architecture/README.md", "tests/e2e/README.md"):
+                     "docs/architecture/README.md", "tests/e2e/README.md",
+                     "skills/artel/SKILL.md"):
             doc_path = ROOT / name
             text = doc_path.read_text()
             for target in re.findall(r"\]\(([^)]+)\)", text):
@@ -88,6 +89,15 @@ class DocumentationTests(unittest.TestCase):
             for target in paths:
                 with self.subTest(document=name, target=target):
                     self.assertTrue((ROOT / target).is_file())
+
+    def test_operator_skill_stays_within_available_cli_contract(self):
+        skill_path = ROOT / "skills/artel/SKILL.md"
+        text = skill_path.read_text()
+        self.assertIn("artelctl init", text)
+        self.assertIn("v0.1.0", text)
+        self.assertIn("SHA256SUMS", text)
+        for unavailable in ("artelctl waves", "waves callback-bind", "waves preview", "waves create", "waves decide", "ViewWaves"):
+            self.assertNotIn(unavailable, text)
 
     def test_documented_cli_examples_on_temporary_instance(self):
         text = (ROOT / "docs/development.md").read_text()
@@ -175,6 +185,27 @@ class DocumentationTests(unittest.TestCase):
                 invalid_stats = subprocess.run([variables["ARTELCTL"], "stats", "agents", "--as-of", "2026-12-12T10:00:00Z"],
                                                env=env, capture_output=True, timeout=10)
                 self.assertEqual(invalid_stats.returncode, 2)
+                init_help = subprocess.run([variables["ARTELCTL"], "init", "--help"],
+                                           env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(init_help.returncode, 0, init_help.stderr)
+                self.assertIn("Usage: artelctl init [flags]", init_help.stdout)
+                self.assertIn("--approve-attach", init_help.stdout)
+                preview_dir = root / "preview-empty"
+                preview_dir.mkdir(mode=0o700)
+                init_preview = subprocess.run(
+                    [variables["ARTELCTL"], "init", "--json", "--root", str(preview_dir),
+                     "--data-dir", variables["ARTEL_DATA"], "--token-file", str(root / "missing.token"),
+                     "--endpoint", variables["ARTEL_ENDPOINT"]],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(init_preview.returncode, 0, init_preview.stderr)
+                self.assertEqual(init_preview.stderr, "")
+                init_data = json.loads(init_preview.stdout)
+                self.assertEqual(init_data["mode"], "preview")
+                self.assertFalse(init_data["applied"])
+                self.assertEqual(init_data["daemon"]["state"], "running")
+                self.assertFalse(init_data["daemon"]["owner_auth_ok"])
+                self.assertFalse((home / "config/artel/acp.json").exists())
             finally:
                 daemon.terminate()
                 try:

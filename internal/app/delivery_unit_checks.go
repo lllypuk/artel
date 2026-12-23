@@ -26,7 +26,7 @@ const (
 	deliveryCheckGitTimeout     = 10 * time.Second
 	deliveryCheckContextReserve = 5 * time.Second
 	deliveryCheckWaitDelay      = time.Second
-	deliveryCheckFixedPath      = "/usr/local/bin:/usr/bin:/bin"
+	deliveryCheckFixedPath      = local.TrustedSystemPATH
 	maxExecutableSymlinkDepth   = 40
 )
 
@@ -312,14 +312,11 @@ func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) erro
 }
 
 func resolveTrustedGitBinary() (string, error) {
-	for dir := range strings.SplitSeq(deliveryCheckFixedPath, string(os.PathListSeparator)) {
-		candidate := filepath.Join(dir, "git")
-		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 && unix.Faccessat(unix.AT_FDCWD, candidate, unix.X_OK, unix.AT_EACCESS) == nil {
-			return candidate, nil
-		}
+	gitBin, err := local.ResolveTrustedGitBinary()
+	if err != nil {
+		return "", fmt.Errorf("%w: trusted git binary unavailable", ErrDeliveryCheckLaunch)
 	}
-	return "", fmt.Errorf("%w: trusted git binary unavailable", ErrDeliveryCheckLaunch)
+	return gitBin, nil
 }
 
 func (r *TrustedDeliveryUnitCheckRunner) resolveTrustedGit() (string, error) {

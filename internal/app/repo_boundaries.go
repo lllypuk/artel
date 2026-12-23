@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,27 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 )
+
+// CollectRepositoryBoundaryRoots returns the canonical project root, optional
+// workdir, Git common directory, main checkout, and all linked worktree roots
+// (including resolved symlink targets) using the trusted local Git binary.
+func CollectRepositoryBoundaryRoots(ctx context.Context, projectRoot, workdir, commonDir string) ([]string, error) {
+	return collectRepositoryBoundaryRoots(ctx, projectRoot, workdir, commonDir)
+}
+
+// RepositoryBoundaryRoots returns deduplicated canonical and resolved roots
+// for projectRoot, repoCommonDir (plus its parent checkout when named .git),
+// and extraRoots without invoking Git.
+func RepositoryBoundaryRoots(projectRoot, repoCommonDir string, extraRoots ...string) []string {
+	return repositoryBoundaryRoots(projectRoot, repoCommonDir, extraRoots...)
+}
+
+// PathOverlapsAnyRoot reports whether target, its resolved path, any
+// intermediate symlink hop, or a separate .git checkout pointer enters or
+// overlaps any root in roots.
+func PathOverlapsAnyRoot(target string, roots []string) bool {
+	return pathOverlapsAnyRoot(target, roots)
+}
 
 func repositoryBoundaryRoots(projectRoot, repoCommonDir string, extraRoots ...string) []string {
 	roots := make([]string, 0, len(extraRoots)*2+6)

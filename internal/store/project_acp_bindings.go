@@ -179,6 +179,26 @@ func validateBindableProjectTx(ctx context.Context, tx *sql.Tx, binding domain.P
 	return nil
 }
 
+// ProjectAttachmentHistory retrieves historical defaults for the owner. This
+// is never an acknowledgement of activation or a substitute for matching the
+// complete mutation hash. Never return receipts from other operations.
+func (s *Store) ProjectAttachmentHistory(ctx context.Context, key string) (*domain.ProjectAttachmentReceipt, error) {
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, `SELECT body FROM mutation_receipts
+		WHERE key=? AND method='POST' AND path='/v1/projects/attach' AND status=201`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var receipt domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return nil, err
+	}
+	return &receipt, nil
+}
+
 // LookupMutationReceipt checks whether m.Key already has a recorded durable
 // mutation receipt. A matching (method, path, payload_hash) returns the saved
 // receipt; a mismatched key reuse returns a 409 conflict error.
@@ -199,13 +219,14 @@ func (s *Store) LookupMutationReceipt(ctx context.Context, m Mutation) (Result, 
 // Store.AttachProject for either a newly registered project (ExistingProjectID
 // empty) or an already-registered unbound project (ExistingProjectID set).
 type AttachProjectInput struct {
-	ExistingProjectID  string
-	Name               string
-	Description        string
-	ReviewMode         domain.ReviewMode
-	ExpectedReviewMode domain.ReviewMode
-	Binding            domain.ProjectACPBinding
-	HeadRevision       string
+	ExistingProjectID      string
+	Name                   string
+	Description            string
+	ReviewMode             domain.ReviewMode
+	ExpectedReviewMode     domain.ReviewMode
+	ExpectedProjectVersion int64
+	Binding                domain.ProjectACPBinding
+	HeadRevision           string
 }
 
 func insertProjectACPBindingTx(ctx context.Context, tx *sql.Tx, binding domain.ProjectACPBinding) error {
@@ -415,6 +436,9 @@ func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachPr
 	}
 	if proj.Archived {
 		return domain.Project{}, domain.Conflict("archived project cannot be attached")
+	}
+	if in.ExpectedProjectVersion != 0 && in.ExpectedProjectVersion != proj.Version {
+		return domain.Project{}, domain.Conflict("registered project version changed since inspection")
 	}
 	if proj.RootPath != in.Binding.CanonicalRoot {
 		return domain.Project{}, domain.Conflict("binding canonical root does not match registered project root")

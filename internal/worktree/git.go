@@ -34,6 +34,27 @@ type worktreeEntry struct {
 }
 
 func isolatedGitEnv(readOnly bool) []string {
+	return isolatedGitEnvWithPATH(readOnly, "")
+}
+
+func isolatedGitEnvWithPATH(readOnly bool, fixedPATH string) []string {
+	if fixedPATH != "" {
+		// Trusted inspection uses a minimal allowlisted environment so ambient
+		// file-writing trace/hook variables (such as GIT_TRACE / GIT_TRACE2_EVENT)
+		// are never inherited during read-only preview.
+		env := []string{
+			"HOME=" + os.DevNull,
+			"PATH=" + fixedPATH,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_NO_LAZY_FETCH=1",
+			"GIT_NO_REPLACE_OBJECTS=1",
+		}
+		if readOnly {
+			env = append(env, "GIT_OPTIONAL_LOCKS=0")
+		}
+		return env
+	}
 	blocked := map[string]bool{
 		"GIT_DIR":                          true,
 		"GIT_WORK_TREE":                    true,
@@ -48,7 +69,7 @@ func isolatedGitEnv(readOnly bool) []string {
 		"GIT_CONFIG_COUNT":                 true,
 		"GIT_OPTIONAL_LOCKS":               true,
 	}
-	env := make([]string, 0, len(os.Environ())+4)
+	env := make([]string, 0, len(os.Environ())+5)
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
 		if blocked[name] || strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_") {
@@ -70,10 +91,19 @@ func isolatedGitEnv(readOnly bool) []string {
 // A checkout may start hooks and filters. Bound both the process group
 // lifetime and the wait for any inherited output pipes.
 func gitCommand(ctx context.Context, dir string, readOnly bool, args ...string) *exec.Cmd {
-	cmdArgs := append([]string{"-C", dir}, args...)
+	return gitCommandWith(ctx, "git", "", dir, readOnly, args...)
+}
+
+func gitCommandWith(ctx context.Context, gitBin, fixedPATH, dir string, readOnly bool, args ...string) *exec.Cmd {
+	var cmdArgs []string
+	if fixedPATH != "" && readOnly {
+		cmdArgs = append([]string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull}, args...)
+	} else {
+		cmdArgs = append([]string{"-C", dir}, args...)
+	}
 	// #nosec G204 -- Fixed local Git executable and argument vector, no shell.
-	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
-	cmd.Env = isolatedGitEnv(readOnly)
+	cmd := exec.CommandContext(ctx, gitBin, cmdArgs...)
+	cmd.Env = isolatedGitEnvWithPATH(readOnly, fixedPATH)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -86,10 +116,43 @@ func gitCommand(ctx context.Context, dir string, readOnly bool, args ...string) 
 	return cmd
 }
 
+type gitRunner struct {
+	bin       string
+	fixedPATH string
+}
+
+func defaultGitRunner() gitRunner {
+	return gitRunner{bin: "git"}
+}
+
+func trustedGitRunner() (gitRunner, error) {
+	gitBin, err := local.ResolveTrustedGitBinary()
+	if err != nil {
+		return gitRunner{}, err
+	}
+	return gitRunner{bin: gitBin, fixedPATH: local.TrustedSystemPATH}, nil
+}
+
+func (r gitRunner) run(ctx context.Context, timeout time.Duration, dir string, readOnly bool, args ...string) ([]byte, int, error) {
+	if r.bin == "" {
+		return nil, -1, errors.New("git binary unavailable")
+	}
+	return gitRunWith(ctx, r.bin, r.fixedPATH, timeout, dir, readOnly, args...)
+}
+
+func (r gitRunner) runString(ctx context.Context, timeout time.Duration, dir string, readOnly bool, args ...string) (string, int, error) {
+	out, code, err := r.run(ctx, timeout, dir, readOnly, args...)
+	return strings.TrimSuffix(string(out), "\n"), code, err
+}
+
 func gitRun(ctx context.Context, timeout time.Duration, dir string, readOnly bool, args ...string) ([]byte, int, error) {
+	return defaultGitRunner().run(ctx, timeout, dir, readOnly, args...)
+}
+
+func gitRunWith(ctx context.Context, gitBin, fixedPATH string, timeout time.Duration, dir string, readOnly bool, args ...string) ([]byte, int, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := gitCommand(runCtx, dir, readOnly, args...)
+	cmd := gitCommandWith(runCtx, gitBin, fixedPATH, dir, readOnly, args...)
 	// Only queries need output. Worktree creation uses the exit status alone:
 	// a successful hook can leave a background helper holding stderr open.
 	var stdout bytes.Buffer
@@ -116,8 +179,7 @@ func gitRun(ctx context.Context, timeout time.Duration, dir string, readOnly boo
 }
 
 func gitRunString(ctx context.Context, timeout time.Duration, dir string, readOnly bool, args ...string) (string, int, error) {
-	out, code, err := gitRun(ctx, timeout, dir, readOnly, args...)
-	return strings.TrimSuffix(string(out), "\n"), code, err
+	return defaultGitRunner().runString(ctx, timeout, dir, readOnly, args...)
 }
 
 func validSHAForFormat(sha, format string) bool {
@@ -188,11 +250,15 @@ func inspectRepoIdentity(ctx context.Context, timeout time.Duration, projectRoot
 }
 
 func resolveHeadCommit(ctx context.Context, timeout time.Duration, projectRoot, objectFormat string) (string, error) {
-	sha, _, err := gitRunString(ctx, timeout, projectRoot, true, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	return resolveHeadCommitWith(ctx, defaultGitRunner(), timeout, projectRoot, objectFormat)
+}
+
+func resolveHeadCommitWith(ctx context.Context, runner gitRunner, timeout time.Duration, projectRoot, objectFormat string) (string, error) {
+	sha, _, err := runner.runString(ctx, timeout, projectRoot, true, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || !validSHAForFormat(sha, objectFormat) {
 		return "", gitFailure(err, fmt.Errorf("%w: repository HEAD commit unavailable", ErrInvalidRepository))
 	}
-	ok, err := isCommitObject(ctx, timeout, projectRoot, sha, objectFormat)
+	ok, err := isCommitObjectWith(ctx, runner, timeout, projectRoot, sha, objectFormat)
 	if err != nil || !ok {
 		return "", gitFailure(err, fmt.Errorf("%w: repository HEAD is not a commit object", ErrInvalidRepository))
 	}
@@ -200,10 +266,14 @@ func resolveHeadCommit(ctx context.Context, timeout time.Duration, projectRoot, 
 }
 
 func isCommitObject(ctx context.Context, timeout time.Duration, repoDir, sha, objectFormat string) (bool, error) {
+	return isCommitObjectWith(ctx, defaultGitRunner(), timeout, repoDir, sha, objectFormat)
+}
+
+func isCommitObjectWith(ctx context.Context, runner gitRunner, timeout time.Duration, repoDir, sha, objectFormat string) (bool, error) {
 	if !validSHAForFormat(sha, objectFormat) {
 		return false, nil
 	}
-	kind, code, err := gitRunString(ctx, timeout, repoDir, true, "cat-file", "-t", sha)
+	kind, code, err := runner.runString(ctx, timeout, repoDir, true, "cat-file", "-t", sha)
 	if err != nil {
 		if code > 0 {
 			return false, nil
@@ -271,7 +341,11 @@ func lookupBranchRef(ctx context.Context, timeout time.Duration, repoDir, branch
 }
 
 func listWorktrees(ctx context.Context, timeout time.Duration, repoDir string) ([]worktreeEntry, error) {
-	out, _, err := gitRun(ctx, timeout, repoDir, true, "worktree", "list", "--porcelain", "-z")
+	return listWorktreesWith(ctx, defaultGitRunner(), timeout, repoDir)
+}
+
+func listWorktreesWith(ctx context.Context, runner gitRunner, timeout time.Duration, repoDir string) ([]worktreeEntry, error) {
+	out, _, err := runner.run(ctx, timeout, repoDir, true, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, gitFailure(err, fmt.Errorf("%w: cannot list git worktrees", ErrInvalidRepository))
 	}

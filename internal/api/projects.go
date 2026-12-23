@@ -28,6 +28,9 @@ func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectRea
 	mux.HandleFunc("GET /v1/projects", func(w http.ResponseWriter, r *http.Request) {
 		handleListProjects(w, r, s)
 	})
+	mux.HandleFunc("GET /v1/projects/attach", func(w http.ResponseWriter, r *http.Request) {
+		handleAttachmentHistory(w, r, s)
+	})
 	mux.HandleFunc("POST /v1/projects/attach", func(w http.ResponseWriter, r *http.Request) {
 		handleAttachProject(w, r, attachment)
 	})
@@ -96,6 +99,9 @@ func validateExplicitAttachFields(fields map[string]json.RawMessage, versionPres
 	if _, present := fields["max_concurrent_requests"]; present && (out.MaxConcurrentRequests < 1 || out.MaxConcurrentRequests > domain.MaxProjectConcurrentRequests) {
 		return domain.Invalid("max_concurrent_requests must be between 1 and 8")
 	}
+	if _, present := fields["expected_project_version"]; present && out.ExpectedProjectVersion <= 0 {
+		return domain.Invalid("expected_project_version must be positive")
+	}
 	profileSelections := []struct {
 		key string
 		sel *app.AttachProfileSelection
@@ -136,6 +142,7 @@ func decodeAttachProjectJSON(w http.ResponseWriter, r *http.Request) (app.Attach
 		"description",
 		"review_mode",
 		"expected_head",
+		"expected_project_version",
 		"expected_repo_common_dir",
 		"expected_object_format",
 		"coordinator",
@@ -176,8 +183,34 @@ func decodeAttachProjectJSON(w http.ResponseWriter, r *http.Request) (app.Attach
 	return out, true
 }
 
+func handleAttachmentHistory(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	w.Header().Set("Cache-Control", "no-store")
+	m, ok := resultMutation(r)
+	if !ok || r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required without query parameters"))
+		return
+	}
+	receipt, err := s.ProjectAttachmentHistory(r.Context(), m.Key)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(struct {
+		RequestID string                           `json:"request_id"`
+		Receipt   *domain.ProjectAttachmentReceipt `json:"receipt,omitempty"`
+	}{m.Key, receipt})
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
+}
+
 func handleAttachProject(w http.ResponseWriter, r *http.Request, attachment *app.ProjectAttachmentService) {
-	if r.URL.RawQuery != "" {
+	attach := attachment.Attach
+	if r.URL.RawQuery == "replay_only=true" {
+		attach = attachment.ReplayAttachment
+	} else if r.URL.RawQuery != "" {
 		publicError(w, domain.Invalid("unknown query parameter"))
 		return
 	}
@@ -194,7 +227,7 @@ func handleAttachProject(w http.ResponseWriter, r *http.Request, attachment *app
 	defer cancel()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(readinessCheckTimeout + 5*time.Second))
 
-	res, err := attachment.Attach(ctx, m.Key, r.Method, r.URL.Path, req)
+	res, err := attach(ctx, m.Key, r.Method, r.URL.Path, req)
 	if err != nil {
 		publicError(w, err)
 		return
