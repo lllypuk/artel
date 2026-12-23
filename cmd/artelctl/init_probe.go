@@ -883,7 +883,7 @@ func probeAgyAgent(opts initCLIOptions, artelctlPath string, deps initDependenci
 	}
 	launchOK := false
 	if binOK {
-		cmd := []string{binPath, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
+		cmd := acp.SandboxedAgyCommand(binPath)
 		var lerr *acp.LaunchError
 		launchOK, lerr = verifyInitRoleLaunch(cmd, artelctlPath, blocked)
 		if !launchOK {
@@ -901,7 +901,7 @@ func probeAgyAgent(opts initCLIOptions, artelctlPath string, deps initDependenci
 		AdapterPath:            binPath,
 		ACPReady:               binOK && launchOK,
 		NativeSandboxSupported: true,
-		NativeSandboxNote:      "native --sandbox enabled by default with --disable-telemetry and --include-default-customizations=false",
+		NativeSandboxNote:      "new profiles use --sandbox and ACP mode=auto with --disable-telemetry and --include-default-customizations=false",
 		MissingDependencies:    missing,
 		Notes:                  notes,
 	}

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
@@ -28,6 +29,7 @@ import (
 
 type daemonOptions struct {
 	paths                          local.Paths
+	agyAutoRequest                 string
 	address, acpPath, observerPath string
 }
 
@@ -38,10 +40,17 @@ func parseDaemonOptions(args []string, errOut io.Writer) (daemonOptions, int) {
 	tokenPath := flags.String("token-file", "", "private owner credential file")
 	address := flags.String("listen", "127.0.0.1:7331", "numeric loopback address")
 	acpPath := flags.String("acp-config", "", "opt-in private project ACP profiles")
+	agyAuto := flags.String("agy-auto-request", "", "opt in to sandboxed agy auto mode for one legacy request UUID")
 	observerPath := flags.String("observer-socket", "", "opt-in private observer Unix socket")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		_, _ = fmt.Fprintln(errOut, "arteld: invalid arguments")
 		return daemonOptions{}, 2
+	}
+	if *agyAuto != "" {
+		if id, err := uuid.Parse(*agyAuto); err != nil || id.String() != *agyAuto || *acpPath == "" {
+			_, _ = fmt.Fprintln(errOut, "arteld: --agy-auto-request requires a canonical request UUID and --acp-config")
+			return daemonOptions{}, 2
+		}
 	}
 	if err := local.ListenAddress(*address); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
@@ -52,7 +61,7 @@ func parseDaemonOptions(args []string, errOut io.Writer) (daemonOptions, int) {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
 		return daemonOptions{}, 1
 	}
-	return daemonOptions{paths: paths, address: *address, acpPath: *acpPath, observerPath: *observerPath}, 0
+	return daemonOptions{paths: paths, agyAutoRequest: *agyAuto, address: *address, acpPath: *acpPath, observerPath: *observerPath}, 0
 }
 
 func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, scope daemonScope, callbackClients *domain.CallbackClientRegistry) int {
@@ -150,7 +159,7 @@ func runResolvedDaemon(
 			return
 		}
 		done = make(chan error, 1)
-		workers := app.ACPWorkers{Runtime: runtime, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, CheckAdmission: checkLocks}
+		workers := app.ACPWorkers{AgyAutoRequest: opts.agyAutoRequest, Runtime: runtime, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, CheckAdmission: checkLocks}
 		go func() { e := workers.Run(ctx); done <- e; cancel(e) }()
 	}
 	var deliveryGroupOpts []app.DeliveryGroupServiceOption

@@ -70,7 +70,8 @@ func turnBindingLookupContext(ctx context.Context, projectID string) (context.Co
 }
 
 type ACPWorkers struct {
-	Config acp.Config
+	Config         acp.Config
+	AgyAutoRequest string
 	// Runtime optionally supplies the shared immutable ACPRuntime snapshot
 	// manager so dynamic project composition updates apply live without
 	// restarting active projects or running global startup reconciliation.
@@ -1147,15 +1148,27 @@ func (w *ACPWorkers) validateTurnPrerequisites(a *store.ACPAssignment, p acp.Pro
 	return ""
 }
 
-func turnPreviousSession(a *store.ACPAssignment, key string, skill *planningSkillTurn) string {
-	if skill != nil || key != a.ProfileKey {
+// Only an explicit owner opt-in can change the session mode of a pinned
+// legacy profile. Keep the catalog and its signed-off version intact.
+func (w *ACPWorkers) enableLegacyAgyAuto(requestID string, p *acp.Profile) bool {
+	if w.AgyAutoRequest == "" || requestID != w.AgyAutoRequest || len(p.Options) != 0 ||
+		(p.Level != nil && p.Level.ID != "thought_level") || len(p.Command) == 0 ||
+		filepath.Base(p.Command[0]) != "agy" || !slices.Equal(p.Command, acp.SandboxedAgyCommand(p.Command[0])) {
+		return false
+	}
+	p.Options = acp.AgyAutoOptions()
+	return true
+}
+
+func turnPreviousSession(a *store.ACPAssignment, key string, isolated bool) string {
+	if isolated || key != a.ProfileKey {
 		return ""
 	}
 	return a.Session
 }
 
-func turnPersistedSession(sessionID string, skill *planningSkillTurn) string {
-	if skill != nil {
+func turnPersistedSession(sessionID string, isolated bool) string {
+	if isolated {
 		return ""
 	}
 	return sessionID
@@ -1521,7 +1534,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 	var observe func(domain.ACPActivity)
 	activityCtx, cancelActivity := context.WithCancel(ctx)
 	defer cancelActivity()
-	turn := acp.Turn{Profile: p, CleanupLock: lock, BlockedPaths: blockedPaths, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, planningSkill), Prompt: assignmentPromptWithPlanningSkill(a, artelctl, w.Endpoint, file, planningSkill),
+	// Never resume or export a session with a request-only mode override.
+	isolated := w.enableLegacyAgyAuto(a.RequestID, &p) || planningSkill != nil
+	turn := acp.Turn{Profile: p, CleanupLock: lock, BlockedPaths: blockedPaths, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, isolated), Prompt: assignmentPromptWithPlanningSkill(a, artelctl, w.Endpoint, file, planningSkill),
 		BeforePrompt: func(s string, info acp.SessionInfo) error {
 			if err := w.checkAdmission(); err != nil {
 				persistErr = err
@@ -1533,7 +1548,7 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 				AdapterVersion: info.AdapterVersion,
 				SessionReused:  &reused,
 			}
-			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, turnPersistedSession(s, planningSkill), key, startMeta)
+			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, turnPersistedSession(s, isolated), key, startMeta)
 			if persistErr == nil {
 				observe = bufferACPActivity(activityCtx, func(ctx context.Context, sample observedACPActivity) {
 					_, _ = w.Database.RecordACPActivity(ctx, a, sample.activity, sample.at)
