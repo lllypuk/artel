@@ -186,6 +186,9 @@ func assertPreparedMixedConfigValid(t *testing.T, fx initTestFixture, applied in
 	if cfg.Profiles["codex-coordinator"].Model != "gpt-5.4" || cfg.Profiles["agy-developer"].Model != "gemini-neon" {
 		t.Fatalf("unexpected prepared profiles: %+v", cfg.Profiles)
 	}
+	if dev := cfg.Profiles["agy-developer"]; dev.Level == nil || *dev.Level != (acp.Level{ID: "mode", Value: "accept-edits"}) || len(dev.Options) != 0 {
+		t.Fatalf("explicit agy mode must take precedence: %+v", dev)
+	}
 	if !strings.Contains(strings.Join(cfg.Profiles["agy-developer"].Command, " "), "--sandbox") {
 		t.Fatalf("expected native --sandbox in agy profile: %+v", cfg.Profiles["agy-developer"].Command)
 	}
@@ -226,7 +229,7 @@ func TestInitOfflinePreviewNoWriteMixedTeamAndPrepare(t *testing.T) {
 	applyArgs := append([]string{
 		"--apply", "--json",
 		"--coordinator", "codex", "--coordinator-model", "gpt-5.4", "--coordinator-level", "reasoning_effort=high",
-		"--developer", "agy", "--developer-model", "gemini-neon",
+		"--developer", "agy", "--developer-model", "gemini-neon", "--developer-level", "mode=accept-edits",
 		"--review-mode", "revmux",
 		"--with-research",
 	}, baseArgs...)
@@ -340,6 +343,11 @@ func TestInitOfflineSingleAgentIsolatedSessionsAndLandlockOptIn(t *testing.T) {
 	cfg, err := acp.ReadConfig(fx.acpCfgPath)
 	if err != nil {
 		t.Fatalf("acp.ReadConfig failed: %v", err)
+	}
+	for _, name := range []string{"agy-coordinator", "agy-developer"} {
+		if got := cfg.Profiles[name].Options; !slices.Equal(got, []acp.Option{{ID: "mode", Value: "auto"}}) {
+			t.Fatalf("%s: expected ACP auto mode, got %+v", name, got)
+		}
 	}
 	if cfg.Profiles["agy-coordinator"].Home == "" || cfg.Profiles["agy-coordinator"].Home == cfg.Profiles["agy-developer"].Home {
 		t.Fatalf("single-agent roles must get separate private HOMEs: %+v", cfg.Profiles)

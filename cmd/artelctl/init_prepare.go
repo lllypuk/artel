@@ -2596,6 +2596,10 @@ func buildRoleProfileCandidate(env *initEnvironment, plan initRolePlan, model, l
 			return acp.Profile{}, "", "", err
 		}
 		prof.Level = lvl
+		if plan.Agent == "agy" && lvl.ID == "mode" {
+			// Старые вызовы init могли задать режим через --*-level.
+			prof.Options = nil
+		}
 	}
 	return prof, homeDir, loginHint, nil
 }
@@ -2660,7 +2664,7 @@ func buildAgentCommandAndHint(env *initEnvironment, agent initAgentInfo, piPacka
 		})
 		return cmd, nil, hint
 	case "agy":
-		cmd := []string{agent.AdapterPath, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
+		cmd := acp.SandboxedAgyCommand(agent.AdapterPath)
 		hint := buildSafeLoginHint(env, initLoginHintSpec{
 			binPath:    agent.AdapterPath,
 			homeDir:    homeDir,
@@ -2668,7 +2672,7 @@ func buildAgentCommandAndHint(env *initEnvironment, agent initAgentInfo, piPacka
 			unsetEnv:   baseLoginUnsetEnv,
 			subcommand: []string{"login"},
 		})
-		return cmd, nil, hint
+		return cmd, acp.AgyAutoOptions(), hint
 	case "claude":
 		cmd := []string{agent.AdapterPath}
 		opts := []acp.Option{{ID: "mode", Value: "dontAsk"}}
