@@ -27,14 +27,37 @@ import (
 // If Profile is non-nil, it runs inside the claim write transaction while
 // holding the store's sole SQLite connection; callers must resolve metadata
 // without calling methods on the same Store.
+// VerifiedProjectRepo binds a verified Git common directory to the exact
+// project root_path it was verified against.
+type VerifiedProjectRepo struct {
+	RootPath  string
+	CommonDir string
+}
+
+// ErrClaimRepoStateStale reports that live SQLite project roots, limits, or
+// unpinned queue workspaces diverged from the verified pre-claim snapshot
+// before reservation, so ClaimProjectWork made no state change and the caller
+// should re-run bounded outside-transaction Git discovery before retrying.
+var ErrClaimRepoStateStale = errors.New("project repository snapshot changed before claim")
+
 type ProjectWorkClaimOptions struct {
-	MaxConcurrent     int
-	ProjectLimits     map[string]int
-	ProjectRepoDirs   map[string]string
-	WorkspaceRepoDirs map[string]string
-	ReviewMaxRounds   int
-	IncludeResearch   bool
-	Profile           func(participant, workspace string) ACPTurnProfile
+	MaxConcurrent          int
+	ProjectLimits          map[string]int
+	ProjectRepoDirs        map[string]string
+	WorkspaceRepoDirs      map[string]string
+	VerifyRepoSnapshot     bool
+	VerifiedProjectRepos   map[string]VerifiedProjectRepo
+	CheckedUnresolvedRoots map[string]bool
+	// CheckSnapshotFresh, when non-nil, is called inside the claim write
+	// transaction after SQLite acquires the transaction lock and again before
+	// committing to verify the caller's runtime snapshot generation did not
+	// advance while waiting on SQLite. Callers must keep this callback
+	// lock-free (e.g. an atomic snapshot pointer load) with no Store calls or
+	// blocking I/O. Returning false aborts with ErrClaimRepoStateStale.
+	CheckSnapshotFresh func() bool
+	ReviewMaxRounds    int
+	IncludeResearch    bool
+	Profile            func(participant, workspace string) ACPTurnProfile
 }
 
 // ClaimedEpicResearch holds one claimed isolated coordinator research attempt
@@ -135,7 +158,14 @@ func (s *Store) ListProjectOpenWorkspaces(
 	if len(openWorkspaces) == 0 {
 		return projectRoot, openWorkspaces, nil, nil, tx.Commit()
 	}
+	bindingLimits, err := loadProjectBindingLimitsTx(ctx, tx)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
+	if bl := bindingLimits[projectID]; bl > 0 && bl < limit {
+		limit = bl
+	}
 	wantExtra := make(map[string]bool, len(extraProjectIDs))
 	for _, id := range extraProjectIDs {
 		if id != "" && id != projectID {
@@ -143,16 +173,48 @@ func (s *Store) ListProjectOpenWorkspaces(
 		}
 	}
 	if len(wantExtra) > 0 || limit > 1 {
-		extraRoots, err = listExtraProjectRootsTx(ctx, tx, projectID, limit, wantExtra, opts.ProjectLimits)
+		extraRoots, err = listExtraProjectRootsTx(ctx, tx, projectID, limit, wantExtra, opts.ProjectLimits, bindingLimits)
 		if err != nil {
 			return "", nil, nil, nil, err
 		}
 	}
-	extraWorkspaces, err = listUnpinnedOtherProjectWorkspacesTx(ctx, tx, projectID, supportedBgKinds, limit, wantExtra, opts.ProjectLimits)
+	extraWorkspaces, err = listUnpinnedOtherProjectWorkspacesTx(ctx, tx, projectID, supportedBgKinds, limit, wantExtra, opts.ProjectLimits, bindingLimits)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
 	return projectRoot, openWorkspaces, extraRoots, extraWorkspaces, tx.Commit()
+}
+
+func effectiveProjectLimit(projectID string, projectLimits, bindingLimits map[string]int) int {
+	limit := normalizeConcurrencyLimit(projectLimits[projectID])
+	if bl := bindingLimits[projectID]; bl > 0 && bl < limit {
+		limit = bl
+	}
+	return limit
+}
+
+func loadProjectBindingLimitsTx(ctx context.Context, tx *sql.Tx) (map[string]int, error) {
+	ok, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil || !ok {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT project_id, max_concurrent_requests FROM project_acp_bindings")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	limits := make(map[string]int)
+	for rows.Next() {
+		var pid string
+		var maxConc int
+		if err := rows.Scan(&pid, &maxConc); err != nil {
+			return nil, err
+		}
+		if pid != "" && maxConc > 0 {
+			limits[pid] = maxConc
+		}
+	}
+	return limits, rows.Err()
 }
 
 func listExtraProjectRootsTx(
@@ -162,6 +224,7 @@ func listExtraProjectRootsTx(
 	limit int,
 	wantExtra map[string]bool,
 	projectLimits map[string]int,
+	bindingLimits map[string]int,
 ) (map[string]string, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT id, root_path FROM projects WHERE archived=0 AND id!=?", projectID)
 	if err != nil {
@@ -177,7 +240,7 @@ func listExtraProjectRootsTx(
 		if root == "" {
 			continue
 		}
-		if wantExtra[id] || (limit > 1 && normalizeConcurrencyLimit(projectLimits[id]) < limit) {
+		if wantExtra[id] || (limit > 1 && effectiveProjectLimit(id, projectLimits, bindingLimits) < limit) {
 			extraRoots[id] = root
 		}
 	}
@@ -192,6 +255,7 @@ func listUnpinnedOtherProjectWorkspacesTx(
 	limit int,
 	wantExtra map[string]bool,
 	projectLimits map[string]int,
+	bindingLimits map[string]int,
 ) ([]string, error) {
 	bgKindsJSON, err := json.Marshal(supportedBgKinds)
 	if err != nil {
@@ -253,7 +317,7 @@ GROUP BY project_id, workspace`,
 		if ws == "" || seen[ws] {
 			continue
 		}
-		if isActive == 1 || wantExtra[otherID] || (limit > 1 && normalizeConcurrencyLimit(projectLimits[otherID]) < limit) {
+		if isActive == 1 || wantExtra[otherID] || (limit > 1 && effectiveProjectLimit(otherID, projectLimits, bindingLimits) < limit) {
 			seen[ws] = true
 			workspaces = append(workspaces, ws)
 		}
@@ -358,48 +422,52 @@ type projectRepoRow struct {
 }
 
 type repoGroupIndex struct {
-	projects    []projectRepoRow
-	projectRoot map[string]string
-	archived    map[string]bool
-	wsToRepo    map[string]string
-	projToRepo  map[string]string
+	projects     []projectRepoRow
+	projectRoot  map[string]string
+	archived     map[string]bool
+	wsToRepo     map[string]string
+	projToRepo   map[string]string
+	bindingLimit map[string]int
 }
 
 func loadRepoGroupIndexTx(ctx context.Context, tx *sql.Tx, opts ProjectWorkClaimOptions) (repoGroupIndex, error) {
 	idx := repoGroupIndex{
-		projectRoot: make(map[string]string),
-		archived:    make(map[string]bool),
-		wsToRepo:    make(map[string]string, len(opts.WorkspaceRepoDirs)),
-		projToRepo:  make(map[string]string, len(opts.ProjectRepoDirs)),
+		projectRoot:  make(map[string]string),
+		archived:     make(map[string]bool),
+		wsToRepo:     make(map[string]string, len(opts.WorkspaceRepoDirs)),
+		projToRepo:   make(map[string]string, len(opts.ProjectRepoDirs)+len(opts.VerifiedProjectRepos)),
+		bindingLimit: make(map[string]int),
 	}
 	for ws, repo := range opts.WorkspaceRepoDirs {
 		if ws != "" && repo != "" {
 			idx.wsToRepo[ws] = repo
 		}
 	}
-	for pid, repo := range opts.ProjectRepoDirs {
-		if pid != "" && repo != "" {
-			idx.projToRepo[pid] = repo
+	if !opts.VerifyRepoSnapshot {
+		for pid, repo := range opts.ProjectRepoDirs {
+			if pid != "" && repo != "" {
+				idx.projToRepo[pid] = repo
+			}
 		}
 	}
-	if err := loadProjectsForRepoIndexTx(ctx, tx, &idx); err != nil {
+	if err := loadProjectsForRepoIndexTx(ctx, tx, &idx, opts); err != nil {
 		return repoGroupIndex{}, err
 	}
-	if err := loadBindingsForRepoIndexTx(ctx, tx, &idx); err != nil {
+	if err := loadBindingsForRepoIndexTx(ctx, tx, &idx, opts.VerifyRepoSnapshot); err != nil {
 		return repoGroupIndex{}, err
 	}
 	for _, p := range idx.projects {
 		if idx.projToRepo[p.id] == "" && p.rootPath != "" && idx.wsToRepo[p.rootPath] != "" {
 			idx.projToRepo[p.id] = idx.wsToRepo[p.rootPath]
 		}
-		if p.rootPath != "" && idx.wsToRepo[p.rootPath] == "" && idx.projToRepo[p.id] != "" {
+		if !opts.VerifyRepoSnapshot && p.rootPath != "" && idx.wsToRepo[p.rootPath] == "" && idx.projToRepo[p.id] != "" {
 			idx.wsToRepo[p.rootPath] = idx.projToRepo[p.id]
 		}
 	}
 	return idx, nil
 }
 
-func loadProjectsForRepoIndexTx(ctx context.Context, tx *sql.Tx, idx *repoGroupIndex) error {
+func loadProjectsForRepoIndexTx(ctx context.Context, tx *sql.Tx, idx *repoGroupIndex, opts ProjectWorkClaimOptions) error {
 	rows, err := tx.QueryContext(ctx, "SELECT id, root_path, archived FROM projects")
 	if err != nil {
 		return err
@@ -415,6 +483,15 @@ func loadProjectsForRepoIndexTx(ctx context.Context, tx *sql.Tx, idx *repoGroupI
 		idx.projects = append(idx.projects, p)
 		idx.projectRoot[p.id] = p.rootPath
 		idx.archived[p.id] = p.archived
+		if opts.VerifyRepoSnapshot {
+			if v, ok := opts.VerifiedProjectRepos[p.id]; ok && v.RootPath != "" && v.RootPath == p.rootPath && v.CommonDir != "" {
+				idx.projToRepo[p.id] = v.CommonDir
+				if idx.wsToRepo[p.rootPath] == "" {
+					idx.wsToRepo[p.rootPath] = v.CommonDir
+				}
+			}
+			continue
+		}
 		if repo := idx.projToRepo[p.id]; repo != "" && p.rootPath != "" && idx.wsToRepo[p.rootPath] == "" {
 			idx.wsToRepo[p.rootPath] = repo
 		}
@@ -422,22 +499,33 @@ func loadProjectsForRepoIndexTx(ctx context.Context, tx *sql.Tx, idx *repoGroupI
 	return rows.Err()
 }
 
-func loadBindingsForRepoIndexTx(ctx context.Context, tx *sql.Tx, idx *repoGroupIndex) error {
+func loadBindingsForRepoIndexTx(ctx context.Context, tx *sql.Tx, idx *repoGroupIndex, verifySnapshot bool) error {
 	ok, err := hasTable(ctx, tx, "project_acp_bindings")
 	if err != nil || !ok {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT project_id, canonical_root, repo_common_dir FROM project_acp_bindings WHERE repo_common_dir != ''")
+	rows, err := tx.QueryContext(ctx, "SELECT project_id, canonical_root, repo_common_dir, max_concurrent_requests FROM project_acp_bindings WHERE repo_common_dir != ''")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var pid, canonRoot, commonDir string
-		if err := rows.Scan(&pid, &canonRoot, &commonDir); err != nil {
+		var maxConc int
+		if err := rows.Scan(&pid, &canonRoot, &commonDir, &maxConc); err != nil {
 			return err
 		}
-		if idx.projToRepo[pid] == "" {
+		if maxConc > 0 {
+			idx.bindingLimit[pid] = maxConc
+		}
+		if verifySnapshot {
+			// In verified-snapshot mode, never let an archived or foreign
+			// project's binding populate idx.wsToRepo or idx.projToRepo; only
+			// live-verified paths from this claim pass (and durable request /
+			// research attempt pins) satisfy path verification.
+			continue
+		}
+		if idx.projToRepo[pid] == "" && canonRoot != "" && idx.projectRoot[pid] == canonRoot {
 			idx.projToRepo[pid] = commonDir
 		}
 		if canonRoot != "" && idx.wsToRepo[canonRoot] == "" {
@@ -653,7 +741,7 @@ func candidateRepoCapacity(
 		}
 		active++
 		if slot.projectID != projectID && !idx.archived[slot.projectID] {
-			if otherLimit := normalizeConcurrencyLimit(projectLimits[slot.projectID]); otherLimit < wsLimit {
+			if otherLimit := effectiveProjectLimit(slot.projectID, projectLimits, idx.bindingLimit); otherLimit < wsLimit {
 				wsLimit = otherLimit
 			}
 		}
@@ -663,19 +751,98 @@ func candidateRepoCapacity(
 			continue
 		}
 		if projectMatchesCandidateRepo(idx, p, candRepoDir, candWorkspace) {
-			if otherLimit := normalizeConcurrencyLimit(projectLimits[p.id]); otherLimit < wsLimit {
+			if otherLimit := effectiveProjectLimit(p.id, projectLimits, idx.bindingLimit); otherLimit < wsLimit {
 				wsLimit = otherLimit
 			}
 		}
 	}
 	for _, item := range openOther {
 		if workMatchesCandidateRepo(item.repoDir, item.workspace, candRepoDir, candWorkspace) {
-			if otherLimit := normalizeConcurrencyLimit(projectLimits[item.projectID]); otherLimit < wsLimit {
+			if otherLimit := effectiveProjectLimit(item.projectID, projectLimits, idx.bindingLimit); otherLimit < wsLimit {
 				wsLimit = otherLimit
 			}
 		}
 	}
 	return active, wsLimit
+}
+
+func isRepoSnapshotStaleForClaim(
+	projectID string,
+	limit int,
+	candidates []workCandidate,
+	idx repoGroupIndex,
+	activeSlots []activeRepoSlot,
+	openOther []openRepoWork,
+	opts ProjectWorkClaimOptions,
+) bool {
+	if !opts.VerifyRepoSnapshot {
+		return false
+	}
+	if hasUnverifiedCandidateOrActiveSlot(projectID, candidates, idx, activeSlots, opts.CheckedUnresolvedRoots) {
+		return true
+	}
+	if limit <= 1 {
+		return false
+	}
+	return hasUnverifiedStricterNeighbor(projectID, limit, idx, openOther, opts)
+}
+
+func hasUnverifiedCandidateOrActiveSlot(
+	projectID string,
+	candidates []workCandidate,
+	idx repoGroupIndex,
+	activeSlots []activeRepoSlot,
+	checked map[string]bool,
+) bool {
+	for _, cand := range candidates {
+		if cand.pinnedRepoDir != "" || cand.workspace == "" {
+			continue
+		}
+		if idx.resolvedRepoForWorkspace(projectID, cand.workspace) == "" && !checked[cand.workspace] {
+			return true
+		}
+	}
+	for _, slot := range activeSlots {
+		if slot.projectID == projectID || slot.repoDir != "" || slot.workspace == "" {
+			continue
+		}
+		if !checked[slot.workspace] {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnverifiedStricterNeighbor(
+	projectID string,
+	limit int,
+	idx repoGroupIndex,
+	openOther []openRepoWork,
+	opts ProjectWorkClaimOptions,
+) bool {
+	for _, p := range idx.projects {
+		if p.archived || p.id == projectID || p.rootPath == "" {
+			continue
+		}
+		if effectiveProjectLimit(p.id, opts.ProjectLimits, idx.bindingLimit) >= limit {
+			continue
+		}
+		if idx.projToRepo[p.id] == "" && idx.wsToRepo[p.rootPath] == "" && !opts.CheckedUnresolvedRoots[p.rootPath] {
+			return true
+		}
+	}
+	for _, item := range openOther {
+		if item.repoDir != "" || item.workspace == "" {
+			continue
+		}
+		if effectiveProjectLimit(item.projectID, opts.ProjectLimits, idx.bindingLimit) >= limit {
+			continue
+		}
+		if !opts.CheckedUnresolvedRoots[item.workspace] {
+			return true
+		}
+	}
+	return false
 }
 
 func listProjectCandidatesTx(
@@ -900,6 +1067,35 @@ func (s *Store) commitBackgroundClaimTx(
 	return claimed, false, nil
 }
 
+func (s *Store) commitACPAssignmentClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	now time.Time,
+	profile func(participant, workspace string) ACPTurnProfile,
+) (*ClaimedProjectWork, error) {
+	a := ACPAssignment{
+		ProjectID:                projectID,
+		RequestID:                cand.reqID,
+		Participant:              cand.participant,
+		Workspace:                cand.workspace,
+		Claim:                    uuid.NewV4().String(),
+		Session:                  cand.session,
+		ProfileKey:               cand.profileKey,
+		SetupMissingModelRetries: cand.setupMissingModelRetries,
+		ClaimedAt:                now,
+	}
+	if err := claimSelectedACPTx(ctx, tx, projectID, &a, now, profile); err != nil {
+		return nil, err
+	}
+	if err := s.commitClaimWithRepo(tx, a.Claim, candRepoDir); err != nil {
+		return nil, err
+	}
+	return &ClaimedProjectWork{Assignment: &a, RepoDir: candRepoDir}, nil
+}
+
 func (s *Store) claimProjectWorkOnce(
 	ctx context.Context,
 	projectID string,
@@ -914,6 +1110,9 @@ func (s *Store) claimProjectWorkOnce(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
+		return nil, false, ErrClaimRepoStateStale
+	}
 	projectActive, err := countProjectActiveTx(ctx, tx, projectID)
 	if err != nil || projectActive >= limit {
 		return nil, false, err
@@ -927,6 +1126,12 @@ func (s *Store) claimProjectWorkOnce(
 	if err != nil {
 		return nil, false, err
 	}
+	if bl := repoIdx.bindingLimit[projectID]; bl > 0 && bl < limit {
+		limit = bl
+		if projectActive >= limit {
+			return nil, false, nil
+		}
+	}
 	activeSlots, err := listActiveRepoWorkTx(ctx, tx, s, repoIdx)
 	if err != nil {
 		return nil, false, err
@@ -935,9 +1140,15 @@ func (s *Store) claimProjectWorkOnce(
 	if err != nil {
 		return nil, false, err
 	}
+	if isRepoSnapshotStaleForClaim(projectID, limit, candidates, repoIdx, activeSlots, openOther, opts) {
+		return nil, false, ErrClaimRepoStateStale
+	}
 	cand, candRepoDir, ok := selectClaimableCandidate(projectID, limit, candidates, repoIdx, activeSlots, openOther, opts.ProjectLimits)
 	if !ok {
 		return nil, false, nil
+	}
+	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
+		return nil, false, ErrClaimRepoStateStale
 	}
 	switch cand.kind {
 	case "review":
@@ -945,24 +1156,8 @@ func (s *Store) claimProjectWorkOnce(
 	case "background":
 		return s.commitBackgroundClaimTx(ctx, tx, cand, candRepoDir, now)
 	}
-	a := ACPAssignment{
-		ProjectID:                projectID,
-		RequestID:                cand.reqID,
-		Participant:              cand.participant,
-		Workspace:                cand.workspace,
-		Claim:                    uuid.NewV4().String(),
-		Session:                  cand.session,
-		ProfileKey:               cand.profileKey,
-		SetupMissingModelRetries: cand.setupMissingModelRetries,
-		ClaimedAt:                now,
-	}
-	if err := claimSelectedACPTx(ctx, tx, projectID, &a, now, opts.Profile); err != nil {
-		return nil, false, err
-	}
-	if err := s.commitClaimWithRepo(tx, a.Claim, candRepoDir); err != nil {
-		return nil, false, err
-	}
-	return &ClaimedProjectWork{Assignment: &a, RepoDir: candRepoDir}, false, nil
+	work, err := s.commitACPAssignmentClaimTx(ctx, tx, projectID, cand, candRepoDir, now, opts.Profile)
+	return work, false, err
 }
 
 func claimSelectedACPTx(

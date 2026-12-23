@@ -108,7 +108,7 @@ func inspectRepoIdentitiesConcurrent(ctx context.Context, roots []string) (map[s
 // common directory and object format. Missing/modified profiles or mismatched
 // repository identities fail closed per project without silent substitution.
 func ResolveACPConfig(ctx context.Context, db *store.Store, base acp.Config) (acp.ResolvedConfig, error) {
-	resolved, _, _, err := resolveACPConfigWithRepoDirs(ctx, db, base)
+	resolved, _, _, _, err := resolveACPConfigWithRepoDirs(ctx, db, base)
 	return resolved, err
 }
 
@@ -116,17 +116,21 @@ func resolveACPConfigWithRepoDirs(
 	ctx context.Context,
 	db *store.Store,
 	base acp.Config,
-) (acp.ResolvedConfig, map[string]string, map[string]string, error) {
+) (acp.ResolvedConfig, map[string]string, map[string]string, map[string]string, error) {
 	if db == nil {
-		return acp.ResolveBindings(base, nil, nil), map[string]string{}, map[string]string{}, nil
+		return acp.ResolveBindings(base, nil, nil), map[string]string{}, map[string]string{}, map[string]string{}, nil
 	}
 	projects, bindings, err := db.ListProjectsWithACPBindings(ctx)
 	if err != nil {
-		return acp.ResolvedConfig{}, nil, nil, err
+		return acp.ResolvedConfig{}, nil, nil, nil, err
 	}
 	byID := make(map[string]domain.Project, len(projects))
+	projectRoots := make(map[string]string, len(projects))
 	for _, p := range projects {
 		byID[p.ID] = p
+		if !p.Archived && p.RootPath != "" {
+			projectRoots[p.ID] = p.RootPath
+		}
 	}
 	resolved := acp.ResolveBindings(base, byID, bindings)
 	projectRepoDirs := make(map[string]string, len(projects))
@@ -148,19 +152,20 @@ func resolveACPConfigWithRepoDirs(
 	}
 	inspected, err := inspectRepoIdentitiesConcurrent(ctx, roots)
 	if err != nil {
-		return acp.ResolvedConfig{}, nil, nil, err
+		return acp.ResolvedConfig{}, nil, nil, nil, err
 	}
 
-	verifyBoundRepoIdentities(&resolved, boundCopy, inspected, projectRepoDirs, workspaceRepoDirs)
-	populateRemainingProjectRepoDirs(projects, inspected, projectRepoDirs, workspaceRepoDirs)
+	verifyBoundRepoIdentities(&resolved, boundCopy, inspected, projectRoots, projectRepoDirs, workspaceRepoDirs)
+	populateRemainingProjectRepoDirs(projects, inspected, projectRoots, projectRepoDirs, workspaceRepoDirs)
 
-	return resolved, projectRepoDirs, workspaceRepoDirs, nil
+	return resolved, projectRoots, projectRepoDirs, workspaceRepoDirs, nil
 }
 
 func verifyBoundRepoIdentities(
 	resolved *acp.ResolvedConfig,
 	boundCopy map[string]domain.ProjectACPBinding,
 	inspected map[string]repoInspectOutcome,
+	projectRoots map[string]string,
 	projectRepoDirs map[string]string,
 	workspaceRepoDirs map[string]string,
 ) {
@@ -197,6 +202,7 @@ func verifyBoundRepoIdentities(
 			resolved.BindingIssues[id] = append(resolved.BindingIssues[id], issues...)
 			continue
 		}
+		projectRoots[id] = b.CanonicalRoot
 		projectRepoDirs[id] = repo.CommonDir
 		workspaceRepoDirs[b.CanonicalRoot] = repo.CommonDir
 	}
@@ -205,6 +211,7 @@ func verifyBoundRepoIdentities(
 func populateRemainingProjectRepoDirs(
 	projects []domain.Project,
 	inspected map[string]repoInspectOutcome,
+	projectRoots map[string]string,
 	projectRepoDirs map[string]string,
 	workspaceRepoDirs map[string]string,
 ) {
@@ -218,6 +225,7 @@ func populateRemainingProjectRepoDirs(
 			continue
 		}
 		if existing, ok := workspaceRepoDirs[p.RootPath]; ok {
+			projectRoots[p.ID] = p.RootPath
 			projectRepoDirs[p.ID] = existing
 			continue
 		}
@@ -225,6 +233,7 @@ func populateRemainingProjectRepoDirs(
 		if res.err != nil {
 			continue
 		}
+		projectRoots[p.ID] = p.RootPath
 		projectRepoDirs[p.ID] = res.repo.CommonDir
 		workspaceRepoDirs[p.RootPath] = res.repo.CommonDir
 	}

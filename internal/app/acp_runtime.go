@@ -39,6 +39,7 @@ type ACPRuntimeSnapshot struct {
 	BaseConfig           acp.Config
 	Resolved             acp.ResolvedConfig
 	ProjectLimits        map[string]int
+	ProjectRoots         map[string]string
 	ProjectRepoDirs      map[string]string
 	WorkspaceRepoDirs    map[string]string
 	ForbiddenRoots       []string
@@ -89,17 +90,19 @@ func NewACPRuntime(
 	extras := slices.Clone(extraForbiddenRoots)
 	var (
 		resolved          acp.ResolvedConfig
+		projectRoots      map[string]string
 		projectRepoDirs   map[string]string
 		workspaceRepoDirs map[string]string
 		err               error
 	)
 	if acpLoaded {
-		resolved, projectRepoDirs, workspaceRepoDirs, err = resolveACPConfigWithRepoDirs(ctx, db, baseClone)
+		resolved, projectRoots, projectRepoDirs, workspaceRepoDirs, err = resolveACPConfigWithRepoDirs(ctx, db, baseClone)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		resolved = acp.ResolvedConfig{}
+		projectRoots = map[string]string{}
 		projectRepoDirs = map[string]string{}
 		workspaceRepoDirs = map[string]string{}
 	}
@@ -114,7 +117,7 @@ func NewACPRuntime(
 		refreshSem:          make(chan struct{}, 1),
 		changed:             make(chan struct{}),
 	}
-	snap := buildACPRuntimeSnapshot(1, acpLoaded, paths, instance, baseClone, resolved, projectRepoDirs, workspaceRepoDirs, extras)
+	snap := buildACPRuntimeSnapshot(1, acpLoaded, paths, instance, baseClone, resolved, projectRoots, projectRepoDirs, workspaceRepoDirs, extras)
 	rt.current.Store(snap)
 	return rt, nil
 }
@@ -195,7 +198,7 @@ func (r *ACPRuntime) Refresh(ctx context.Context) (*ACPRuntimeSnapshot, error) {
 	if !r.acpLoaded || r.db == nil {
 		return prev, nil
 	}
-	resolved, projectRepoDirs, workspaceRepoDirs, err := resolveACPConfigWithRepoDirs(ctx, r.db, r.baseConfig)
+	resolved, projectRoots, projectRepoDirs, workspaceRepoDirs, err := resolveACPConfigWithRepoDirs(ctx, r.db, r.baseConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +216,7 @@ func (r *ACPRuntime) Refresh(ctx context.Context) (*ACPRuntimeSnapshot, error) {
 		r.instance,
 		r.baseConfig,
 		resolved,
+		projectRoots,
 		projectRepoDirs,
 		workspaceRepoDirs,
 		r.extraForbiddenRoots,
@@ -251,12 +255,12 @@ func (r *ACPRuntime) RefreshAfterCommit(ctx context.Context, timeout time.Durati
 	return nil, err
 }
 
-func repoDirUpdatesNeeded(cur *ACPRuntimeSnapshot, projectUpdates, workspaceUpdates map[string]string) bool {
+func repoDirUpdatesNeeded(cur *ACPRuntimeSnapshot, projectUpdates map[string]store.VerifiedProjectRepo, workspaceUpdates map[string]string) bool {
 	if cur == nil {
 		return false
 	}
-	for pid, dir := range projectUpdates {
-		if pid != "" && dir != "" && cur.ProjectRepoDirs[pid] != dir {
+	for pid, upd := range projectUpdates {
+		if pid != "" && upd.RootPath != "" && upd.CommonDir != "" && cur.ProjectRoots[pid] == upd.RootPath && cur.ProjectRepoDirs[pid] != upd.CommonDir {
 			return true
 		}
 	}
@@ -272,33 +276,28 @@ func repoDirUpdatesNeeded(cur *ACPRuntimeSnapshot, projectUpdates, workspaceUpda
 // fresh immutable ACPRuntimeSnapshot (preserving all other fields) so
 // ACPWorkers, RequestWorkspaces, and shared-repo fairness immediately converge
 // when a temporarily absent or changed repository becomes available without
-// restarting arteld.
-func (r *ACPRuntime) UpdateLiveRepoDirs(projectUpdates, workspaceUpdates map[string]string) (*ACPRuntimeSnapshot, bool) {
-	if r == nil {
-		return nil, false
-	}
-	cur := r.current.Load()
-	if !repoDirUpdatesNeeded(cur, projectUpdates, workspaceUpdates) {
-		return cur, false
-	}
-	if r.refreshSem != nil {
-		r.refreshSem <- struct{}{}
-		defer func() { <-r.refreshSem }()
-	}
+// restarting arteld. ProjectRepoDirs entries are updated only when the verified
+// RootPath still matches the snapshot's ProjectRoots[pid], and a concurrent
+// Refresh is never waited on so delayed refreshes cannot stall independent work.
+func (r *ACPRuntime) UpdateLiveRepoDirs(projectUpdates map[string]store.VerifiedProjectRepo, workspaceUpdates map[string]string) (*ACPRuntimeSnapshot, bool) {
+	snap, changed, _ := r.updateLiveRepoDirsForGen(0, projectUpdates, workspaceUpdates)
+	return snap, changed
+}
 
-	cur = r.current.Load()
-	if !repoDirUpdatesNeeded(cur, projectUpdates, workspaceUpdates) {
-		return cur, false
-	}
+func cloneSnapshotWithLiveRepoDirs(
+	cur *ACPRuntimeSnapshot,
+	projectUpdates map[string]store.VerifiedProjectRepo,
+	workspaceUpdates map[string]string,
+) ACPRuntimeSnapshot {
 	next := *cur
 	next.Generation = cur.Generation + 1
 	next.ProjectRepoDirs = maps.Clone(cur.ProjectRepoDirs)
 	if next.ProjectRepoDirs == nil {
 		next.ProjectRepoDirs = make(map[string]string, len(projectUpdates))
 	}
-	for pid, dir := range projectUpdates {
-		if pid != "" && dir != "" {
-			next.ProjectRepoDirs[pid] = dir
+	for pid, upd := range projectUpdates {
+		if pid != "" && upd.RootPath != "" && upd.CommonDir != "" && cur.ProjectRoots[pid] == upd.RootPath {
+			next.ProjectRepoDirs[pid] = upd.CommonDir
 		}
 	}
 	next.WorkspaceRepoDirs = maps.Clone(cur.WorkspaceRepoDirs)
@@ -310,8 +309,48 @@ func (r *ACPRuntime) UpdateLiveRepoDirs(projectUpdates, workspaceUpdates map[str
 			next.WorkspaceRepoDirs[ws] = dir
 		}
 	}
+	return next
+}
+
+// updateLiveRepoDirsForGen merges live-verified repo dirs only when expectedGen
+// is 0 or still matches the currently published snapshot generation. It returns
+// the resulting snapshot, whether a new snapshot was published, and whether the
+// snapshot generation remained aligned with expectedGen (no concurrent Refresh).
+func (r *ACPRuntime) updateLiveRepoDirsForGen(
+	expectedGen uint64,
+	projectUpdates map[string]store.VerifiedProjectRepo,
+	workspaceUpdates map[string]string,
+) (*ACPRuntimeSnapshot, bool, bool) {
+	if r == nil {
+		return nil, false, false
+	}
+	cur := r.current.Load()
+	if cur == nil || (expectedGen != 0 && cur.Generation != expectedGen) {
+		return cur, false, false
+	}
+	if !repoDirUpdatesNeeded(cur, projectUpdates, workspaceUpdates) {
+		return cur, false, true
+	}
+	if r.refreshSem != nil {
+		select {
+		case r.refreshSem <- struct{}{}:
+			defer func() { <-r.refreshSem }()
+		default:
+			cur = r.current.Load()
+			return cur, false, cur != nil && (expectedGen == 0 || cur.Generation == expectedGen)
+		}
+	}
+
+	cur = r.current.Load()
+	if cur == nil || (expectedGen != 0 && cur.Generation != expectedGen) {
+		return cur, false, false
+	}
+	if !repoDirUpdatesNeeded(cur, projectUpdates, workspaceUpdates) {
+		return cur, false, true
+	}
+	next := cloneSnapshotWithLiveRepoDirs(cur, projectUpdates, workspaceUpdates)
 	r.publish(&next)
-	return &next, true
+	return &next, true, true
 }
 
 func (r *ACPRuntime) publish(next *ACPRuntimeSnapshot) {
@@ -330,6 +369,7 @@ func buildACPRuntimeSnapshot(
 	instance string,
 	baseConfig acp.Config,
 	resolved acp.ResolvedConfig,
+	projectRoots map[string]string,
 	projectRepoDirs map[string]string,
 	workspaceRepoDirs map[string]string,
 	extraForbiddenRoots []string,
@@ -349,6 +389,8 @@ func buildACPRuntimeSnapshot(
 	for id, proj := range cfg.Projects {
 		limits[id] = proj.EffectiveMaxConcurrentRequests()
 	}
+	projectRootsCopy := make(map[string]string, len(projectRoots))
+	maps.Copy(projectRootsCopy, projectRoots)
 	repoDirsCopy := make(map[string]string, len(projectRepoDirs))
 	maps.Copy(repoDirsCopy, projectRepoDirs)
 	wsRepoDirsCopy := make(map[string]string, len(workspaceRepoDirs))
@@ -370,6 +412,7 @@ func buildACPRuntimeSnapshot(
 			BindingIssues: acp.CloneBindingIssues(resolved.BindingIssues),
 		},
 		ProjectLimits:        limits,
+		ProjectRoots:         projectRootsCopy,
 		ProjectRepoDirs:      repoDirsCopy,
 		WorkspaceRepoDirs:    wsRepoDirsCopy,
 		ForbiddenRoots:       forbidden,

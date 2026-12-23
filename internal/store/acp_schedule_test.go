@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -1307,6 +1309,244 @@ func TestClaimProjectWorkPinnedActiveRepoSurvivesRootSwapWithoutMergingHistorica
 	aMain2 := mustClaimACPWork(t, s, projMain, optMainSwapped, rMain2, domain.Coordinator)
 	aNewLinked := mustClaimACPWork(t, s, projLinked, optLinkedSwapped, rNewLinked, domain.Coordinator)
 	for _, a := range []*ACPAssignment{aMain1, aMain2, aNewLinked} {
+		if err := s.FinishACP(t.Context(), a, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func updateStoreProjectRoot(t *testing.T, s *Store, projectID, newRoot string) {
+	t.Helper()
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projectID {
+				snap.Projects[i].RootPath = newRoot
+				snap.Projects[i].Version++
+			}
+		}
+		return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+			Action: "project.edit", ProjectID: projectID, Timestamp: "2026-12-23T00:00:00Z", Changes: []Change{},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustClaimStaleRepo(t *testing.T, s *Store, projectID string, opts ProjectWorkClaimOptions, label string) {
+	t.Helper()
+	w, err := s.ClaimProjectWork(t.Context(), projectID, opts)
+	if !errors.Is(err, ErrClaimRepoStateStale) || w != nil {
+		t.Fatalf("%s: expected ErrClaimRepoStateStale and nil work, got w=%+v err=%v", label, w, err)
+	}
+}
+
+func TestClaimProjectWorkVerifyRepoSnapshotPreventsStaleIDAndBindingFallback(t *testing.T) {
+	s := openTest(t)
+	base := t.TempDir()
+	rootA := base + "/repoA"
+	linkedA := base + "/linkedA"
+	rootB := base + "/repoB"
+	rootB2 := base + "/repoB2"
+	rootHung := base + "/hung"
+	commonA := base + "/repoA.git"
+	commonB := base + "/repoB.git"
+	commonB2 := base + "/repoB2.git"
+
+	projA := addStoreProject(t, s, rootA, domain.ReviewModeCoordinator)
+	projB := addStoreProject(t, s, rootB, domain.ReviewModeCoordinator)
+	rA1 := createStoreRequest(t, s, projA, "A1")
+	rA2 := createStoreRequest(t, s, projA, "A2")
+
+	baseOpts := ProjectWorkClaimOptions{
+		MaxConcurrent:      2,
+		ProjectLimits:      map[string]int{projA: 2, projB: 1},
+		ProjectRepoDirs:    map[string]string{projA: commonA, projB: commonB},
+		WorkspaceRepoDirs:  map[string]string{rootA: commonA, rootB: commonB},
+		VerifyRepoSnapshot: true,
+		VerifiedProjectRepos: map[string]VerifiedProjectRepo{
+			projA: {RootPath: rootA, CommonDir: commonA},
+			projB: {RootPath: rootB, CommonDir: commonB},
+		},
+	}
+
+	// Claim A1 normally.
+	a1 := mustClaimACPWork(t, s, projA, baseOpts, rA1, domain.Coordinator)
+
+	// 1. Move B.root_path from rootB -> linkedA while opts still carry stale (B, rootB -> commonB)
+	//    and stale ProjectRepoDirs[B] = commonB. Must NOT map linkedA -> commonB by ID; must return ErrClaimRepoStateStale.
+	updateStoreProjectRoot(t, s, projB, linkedA)
+	mustClaimStaleRepo(t, s, projA, baseOpts, "stale root_path change on static B")
+
+	// Also ensure an archived foreign project's durable binding at linkedA (reused path!)
+	// does NOT populate wsToRepo[linkedA] or mask B's unverified root change.
+	projArchivedD := addStoreProject(t, s, linkedA+"-tmp", domain.ReviewModeCoordinator)
+	updateStoreProjectRoot(t, s, projB, rootB)
+	updateStoreProjectRoot(t, s, projArchivedD, linkedA)
+	bindStoreTestProject(t, s, projArchivedD, linkedA, base+"/oldD.git", 1)
+	archiveStoreProject(t, s, projArchivedD)
+	updateStoreProjectRoot(t, s, projArchivedD, linkedA+"-archived")
+	updateStoreProjectRoot(t, s, projB, linkedA)
+	mustClaimStaleRepo(t, s, projA, baseOpts, "archived foreign binding at reused linkedA path must not satisfy verification")
+
+	// Also ensure a stale durable binding (canonical_root=rootB != live linkedA2 after PATCH) does NOT poison linkedA2.
+	linkedA2 := base + "/linkedA2"
+	projBoundB := addStoreProject(t, s, rootB, domain.ReviewModeCoordinator)
+	bindStoreTestProject(t, s, projBoundB, rootB, commonB, 1)
+	updateStoreProjectRoot(t, s, projBoundB, linkedA2)
+	archiveStoreProject(t, s, projB)
+	boundStaleOpts := baseOpts
+	boundStaleOpts.ProjectLimits = map[string]int{projA: 2, projBoundB: 1}
+	boundStaleOpts.ProjectRepoDirs = map[string]string{projA: commonA, projBoundB: commonB}
+	boundStaleOpts.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA:      {RootPath: rootA, CommonDir: commonA},
+		projBoundB: {RootPath: rootB, CommonDir: commonB},
+	}
+	mustClaimStaleRepo(t, s, projA, boundStaleOpts, "stale durable binding canonical_root mismatch")
+	archiveStoreProject(t, s, projBoundB)
+
+	// Unarchive projB at linkedA for remaining assertions.
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projB {
+				snap.Projects[i].Archived = false
+				snap.Projects[i].Version++
+			}
+		}
+		return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+			Action: "project.unarchive", ProjectID: projB, Timestamp: "2026-12-23T00:01:00Z", Changes: []Change{},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Once linkedA is verified as commonA, A2 waits cleanly (nil, nil) without stale error.
+	verifiedOpts := baseOpts
+	verifiedOpts.WorkspaceRepoDirs = map[string]string{rootA: commonA, rootB: commonB, linkedA: commonA}
+	verifiedOpts.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA: {RootPath: rootA, CommonDir: commonA},
+		projB: {RootPath: linkedA, CommonDir: commonA},
+	}
+	mustClaimNoWork(t, s, projA, verifiedOpts, "verified linkedA enforces shared limit=1")
+
+	// 3. Seed an unpinned open request on B in linkedA, then move B.root_path to rootB2.
+	//    Missing WorkspaceRepoDirs[linkedA] triggers ErrClaimRepoStateStale; providing separate maps
+	//    (B -> rootB2/commonB2, WorkspaceRepoDirs[linkedA] -> commonA) enforces shared limit=1.
+	_ = createStoreRequest(t, s, projB, "Unpinned B queue in linkedA")
+	updateStoreProjectRoot(t, s, projB, rootB2)
+	missingOldWS := baseOpts
+	missingOldWS.WorkspaceRepoDirs = map[string]string{rootA: commonA, rootB2: commonB2}
+	missingOldWS.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA: {RootPath: rootA, CommonDir: commonA},
+		projB: {RootPath: rootB2, CommonDir: commonB2},
+	}
+	mustClaimStaleRepo(t, s, projA, missingOldWS, "missing unpinned open queue workspace map")
+
+	separateMaps := missingOldWS
+	separateMaps.WorkspaceRepoDirs = map[string]string{rootA: commonA, rootB2: commonB2, linkedA: commonA}
+	mustClaimNoWork(t, s, projA, separateMaps, "separate WorkspaceRepoDirs enforces limit from unpinned open queue")
+
+	// 4. New stricter project D on rootHung: unverified triggers ErrClaimRepoStateStale,
+	//    while CheckedUnresolvedRoots[rootHung]=true proves disjointness and avoids stalling A.
+	archiveStoreProject(t, s, projB)
+	projHung := addStoreProject(t, s, rootHung, domain.ReviewModeCoordinator)
+	hungOpts := baseOpts
+	hungOpts.ProjectLimits = map[string]int{projA: 2, projHung: 1}
+	hungOpts.WorkspaceRepoDirs = map[string]string{rootA: commonA}
+	hungOpts.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA: {RootPath: rootA, CommonDir: commonA},
+	}
+	mustClaimStaleRepo(t, s, projA, hungOpts, "new unverified stricter project")
+
+	hungOpts.CheckedUnresolvedRoots = map[string]bool{rootHung: true}
+	a2 := mustClaimACPWork(t, s, projA, hungOpts, rA2, domain.Coordinator)
+
+	// 5. Tighter durable binding limit (1) overrides looser stale opts.MaxConcurrent/ProjectLimits (2).
+	bindStoreTestProject(t, s, projA, rootA, commonA, 1)
+	if err := s.FinishACP(t.Context(), a2, ""); err != nil {
+		t.Fatal(err)
+	}
+	rA3 := createStoreRequest(t, s, projA, "A3 blocked by tighter binding limit=1")
+	_ = rA3
+	mustClaimNoWork(t, s, projA, hungOpts, "tighter durable binding max_concurrent_requests=1 enforced inside tx")
+
+	if err := s.FinishACP(t.Context(), a1, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaimProjectWorkCheckSnapshotFreshAbortsAfterSQLiteWait(t *testing.T) {
+	s := openTest(t)
+	base := t.TempDir()
+	rootA := base + "/repoA"
+	commonA := base + "/repoA.git"
+	projA := addStoreProject(t, s, rootA, domain.ReviewModeCoordinator)
+	rA1 := createStoreRequest(t, s, projA, "A1")
+	rA2 := createStoreRequest(t, s, projA, "A2")
+
+	var fresh atomic.Bool
+	fresh.Store(true)
+	opts := ProjectWorkClaimOptions{
+		MaxConcurrent:      2,
+		ProjectLimits:      map[string]int{projA: 2},
+		WorkspaceRepoDirs:  map[string]string{rootA: commonA},
+		VerifyRepoSnapshot: true,
+		VerifiedProjectRepos: map[string]VerifiedProjectRepo{
+			projA: {RootPath: rootA, CommonDir: commonA},
+		},
+		CheckSnapshotFresh: fresh.Load,
+	}
+	a1 := mustClaimACPWork(t, s, projA, opts, rA1, domain.Coordinator)
+
+	// Hold an exclusive SQLite write transaction so ClaimProjectWork must wait on SQLite,
+	// then flip CheckSnapshotFresh to false before releasing the lock (simulating a snapshot
+	// generation advance between the last snapshot read and SQLite tx acquisition).
+	txEntered := make(chan struct{})
+	releaseTx := make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(_ *Snapshot) (Result, *Event, error) {
+			close(txEntered)
+			<-releaseTx
+			return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+				Action: "noop.hold", ProjectID: projA, Timestamp: "2026-12-23T01:25:00Z", Changes: []Change{},
+			}, nil
+		})
+		applyDone <- err
+	}()
+	<-txEntered
+
+	type claimRes struct {
+		work *ClaimedProjectWork
+		err  error
+	}
+	claimDone := make(chan claimRes, 1)
+	go func() {
+		w, err := s.ClaimProjectWork(t.Context(), projA, opts)
+		claimDone <- claimRes{work: w, err: err}
+	}()
+	// Give ClaimProjectWork time to enter BeginTx and block waiting on SQLite.
+	time.Sleep(40 * time.Millisecond)
+	fresh.Store(false)
+	close(releaseTx)
+
+	if err := <-applyDone; err != nil {
+		t.Fatalf("holding Apply failed: %v", err)
+	}
+	got := <-claimDone
+	if !errors.Is(got.err, ErrClaimRepoStateStale) || got.work != nil {
+		t.Fatalf("expected ErrClaimRepoStateStale after SQLite wait when snapshot generation advanced, got work=%+v err=%v", got.work, got.err)
+	}
+	turnsA2, err := s.ListACPTurns(t.Context(), ACPTurnFilter{RequestID: rA2})
+	if err != nil || len(turnsA2) != 0 {
+		t.Fatalf("expected 0 acp_turns rows for aborted claim of rA2, got len=%d err=%v", len(turnsA2), err)
+	}
+
+	// Once fresh again, A2 claims cleanly.
+	fresh.Store(true)
+	a2 := mustClaimACPWork(t, s, projA, opts, rA2, domain.Coordinator)
+	for _, a := range []*ACPAssignment{a1, a2} {
 		if err := s.FinishACP(t.Context(), a, ""); err != nil {
 			t.Fatal(err)
 		}

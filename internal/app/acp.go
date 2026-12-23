@@ -583,12 +583,11 @@ func profileResolverForProject(p acp.Project) func(participant, workspace string
 
 func buildProjectClaimOptions(snap *ACPRuntimeSnapshot, proj acp.Project, bg BackgroundWorkRunner) store.ProjectWorkClaimOptions {
 	claimOpts := store.ProjectWorkClaimOptions{
-		MaxConcurrent:     proj.EffectiveMaxConcurrentRequests(),
-		ProjectLimits:     maps.Clone(snap.ProjectLimits),
-		ProjectRepoDirs:   maps.Clone(snap.ProjectRepoDirs),
-		WorkspaceRepoDirs: maps.Clone(snap.WorkspaceRepoDirs),
-		ReviewMaxRounds:   projectReviewMaxRounds(proj),
-		Profile:           profileResolverForProject(proj),
+		MaxConcurrent:      proj.EffectiveMaxConcurrentRequests(),
+		ProjectLimits:      maps.Clone(snap.ProjectLimits),
+		VerifyRepoSnapshot: true,
+		ReviewMaxRounds:    projectReviewMaxRounds(proj),
+		Profile:            profileResolverForProject(proj),
 	}
 	if bg != nil {
 		bg.ApplyClaimOptions(&claimOpts)
@@ -628,19 +627,22 @@ func projectsNeedingLiveRepoCheck(snap *ACPRuntimeSnapshot, excludeID string, pr
 	return ids
 }
 
-func mergeRepoDirs(dst, updates map[string]string) map[string]string {
-	if len(updates) == 0 {
-		return dst
-	}
-	if dst == nil {
-		dst = make(map[string]string, len(updates))
-	}
-	for k, v := range updates {
-		if k != "" && v != "" {
-			dst[k] = v
-		}
-	}
-	return dst
+const maxClaimRepoStateRetries = 3
+
+type liveClaimRepoState struct {
+	snapGen            uint64
+	verifiedProjects   map[string]store.VerifiedProjectRepo
+	verifiedWorkspaces map[string]string
+	checkedUnresolved  map[string]bool
+}
+
+func applyLiveClaimRepoState(claimOpts *store.ProjectWorkClaimOptions, live liveClaimRepoState, checkFresh func() bool) {
+	claimOpts.VerifyRepoSnapshot = true
+	claimOpts.ProjectRepoDirs = nil
+	claimOpts.VerifiedProjectRepos = maps.Clone(live.verifiedProjects)
+	claimOpts.WorkspaceRepoDirs = maps.Clone(live.verifiedWorkspaces)
+	claimOpts.CheckedUnresolvedRoots = live.checkedUnresolved
+	claimOpts.CheckSnapshotFresh = checkFresh
 }
 
 func collectLiveWorkspaceInspectRoots(projectRoot string, openWorkspaces []string, extraRoots map[string]string, extraWorkspaces []string) []string {
@@ -665,13 +667,13 @@ func collectLiveWorkspaceInspectRoots(projectRoot string, openWorkspaces []strin
 func collectExtraRepoUpdates(
 	extraRoots map[string]string,
 	inspected map[string]repoInspectOutcome,
-	projUpdates map[string]string,
+	projUpdates map[string]store.VerifiedProjectRepo,
 	wsUpdates map[string]string,
 ) map[string]string {
 	var unresolved map[string]string
 	for otherID, otherRoot := range extraRoots {
 		if res := inspected[otherRoot]; res.err == nil && res.repo.CommonDir != "" {
-			projUpdates[otherID] = res.repo.CommonDir
+			projUpdates[otherID] = store.VerifiedProjectRepo{RootPath: otherRoot, CommonDir: res.repo.CommonDir}
 			wsUpdates[otherRoot] = res.repo.CommonDir
 			continue
 		}
@@ -710,39 +712,91 @@ func inspectLiveWorkspaces(
 	openWorkspaces []string,
 	extraRoots map[string]string,
 	extraWorkspaces []string,
-) (verifiedByWS, projUpdates, wsUpdates map[string]string, err error) {
+) (verifiedByWS map[string]string, projUpdates map[string]store.VerifiedProjectRepo, wsUpdates map[string]string, checkedUnresolved map[string]bool, err error) {
 	inspected, err := inspectRepoIdentitiesConcurrent(ctx, collectLiveWorkspaceInspectRoots(projectRoot, openWorkspaces, extraRoots, extraWorkspaces))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	verifiedByWS = make(map[string]string, len(openWorkspaces)+1)
-	projUpdates = make(map[string]string, len(extraRoots)+1)
+	projUpdates = make(map[string]store.VerifiedProjectRepo, len(extraRoots)+1)
 	wsUpdates = make(map[string]string, len(inspected))
 	for _, ws := range openWorkspaces {
 		if res := inspected[ws]; res.err == nil && res.repo.CommonDir != "" {
 			verifiedByWS[ws] = res.repo.CommonDir
 			wsUpdates[ws] = res.repo.CommonDir
 			if ws == projectRoot {
-				projUpdates[projectID] = res.repo.CommonDir
+				projUpdates[projectID] = store.VerifiedProjectRepo{RootPath: projectRoot, CommonDir: res.repo.CommonDir}
 			}
+			continue
+		}
+		if ws != "" {
+			if checkedUnresolved == nil {
+				checkedUnresolved = make(map[string]bool)
+			}
+			checkedUnresolved[ws] = true
 		}
 	}
-	if projectRoot != "" && projUpdates[projectID] == "" {
+	if projectRoot != "" && projUpdates[projectID].CommonDir == "" {
 		if res := inspected[projectRoot]; res.err == nil && res.repo.CommonDir != "" {
-			projUpdates[projectID] = res.repo.CommonDir
+			projUpdates[projectID] = store.VerifiedProjectRepo{RootPath: projectRoot, CommonDir: res.repo.CommonDir}
 			wsUpdates[projectRoot] = res.repo.CommonDir
 			verifiedByWS[projectRoot] = res.repo.CommonDir
 		}
 	}
 	unresolvedExtra := collectExtraRepoUpdates(extraRoots, inspected, projUpdates, wsUpdates)
 	unresolvedWorkspaces := collectExtraWorkspaceUpdates(extraWorkspaces, inspected, wsUpdates)
-	if (len(unresolvedExtra) > 0 || len(unresolvedWorkspaces) > 0) && len(verifiedByWS) > 0 {
-		if err := matchUnresolvedExtraRootsViaCandidateWorktrees(ctx, verifiedByWS, unresolvedExtra, unresolvedWorkspaces, projUpdates, wsUpdates); err != nil {
-			return nil, nil, nil, err
+	if len(unresolvedExtra) > 0 || len(unresolvedWorkspaces) > 0 {
+		var extraChecked map[string]bool
+		extraChecked, err = matchUnresolvedExtraRootsViaCandidateWorktrees(ctx, verifiedByWS, unresolvedExtra, unresolvedWorkspaces, projUpdates, wsUpdates)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if len(extraChecked) > 0 {
+			if checkedUnresolved == nil {
+				checkedUnresolved = extraChecked
+			} else {
+				maps.Copy(checkedUnresolved, extraChecked)
+			}
 		}
 	}
-	return verifiedByWS, projUpdates, wsUpdates, nil
+	return verifiedByWS, projUpdates, wsUpdates, checkedUnresolved, nil
+}
+
+func collectRemainingUnresolvedSet(unresolvedExtra map[string]string, remWorkspaces map[string]struct{}) map[string]bool {
+	out := make(map[string]bool, len(unresolvedExtra)+len(remWorkspaces))
+	for _, root := range unresolvedExtra {
+		if root != "" {
+			out[root] = true
+		}
+	}
+	for ws := range remWorkspaces {
+		out[ws] = true
+	}
+	return out
+}
+
+func matchUnresolvedAgainstCandidateRoots(
+	commonDir string,
+	candRoots []string,
+	unresolvedExtra map[string]string,
+	remWorkspaces map[string]struct{},
+	projUpdates map[string]store.VerifiedProjectRepo,
+	wsUpdates map[string]string,
+) {
+	for otherID, otherRoot := range unresolvedExtra {
+		if registeredRootMatchesWorktrees(otherRoot, candRoots) {
+			projUpdates[otherID] = store.VerifiedProjectRepo{RootPath: otherRoot, CommonDir: commonDir}
+			wsUpdates[otherRoot] = commonDir
+			delete(unresolvedExtra, otherID)
+		}
+	}
+	for ws := range remWorkspaces {
+		if registeredRootMatchesWorktrees(ws, candRoots) {
+			wsUpdates[ws] = commonDir
+			delete(remWorkspaces, ws)
+		}
+	}
 }
 
 func matchUnresolvedExtraRootsViaCandidateWorktrees(
@@ -750,9 +804,9 @@ func matchUnresolvedExtraRootsViaCandidateWorktrees(
 	verifiedByWS map[string]string,
 	unresolvedExtra map[string]string,
 	unresolvedWorkspaces []string,
-	projUpdates map[string]string,
+	projUpdates map[string]store.VerifiedProjectRepo,
 	wsUpdates map[string]string,
-) error {
+) (checkedUnresolved map[string]bool, err error) {
 	_, perTimeout := currentRepoInspector()
 	candByCommonDir := make(map[string]string, len(verifiedByWS))
 	for ws, commonDir := range verifiedByWS {
@@ -766,38 +820,31 @@ func matchUnresolvedExtraRootsViaCandidateWorktrees(
 			remWorkspaces[ws] = struct{}{}
 		}
 	}
+	allCandidatesChecked := len(candByCommonDir) > 0
 	for commonDir, candDir := range candByCommonDir {
 		if len(unresolvedExtra) == 0 && len(remWorkspaces) == 0 {
-			return nil
+			return nil, nil
 		}
-		budget, err := boundedRepoInspectBudget(ctx, perTimeout)
-		if err != nil {
-			return err
+		budget, budgetErr := boundedRepoInspectBudget(ctx, perTimeout)
+		if budgetErr != nil {
+			return nil, budgetErr
 		}
 		subCtx, cancel := context.WithTimeout(ctx, budget)
 		candRoots, rootErr := collectRepositoryBoundaryRoots(subCtx, candDir, "", commonDir)
 		cancel()
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		if rootErr != nil || len(candRoots) == 0 {
+			allCandidatesChecked = false
 			continue
 		}
-		for otherID, otherRoot := range unresolvedExtra {
-			if registeredRootMatchesWorktrees(otherRoot, candRoots) {
-				projUpdates[otherID] = commonDir
-				wsUpdates[otherRoot] = commonDir
-				delete(unresolvedExtra, otherID)
-			}
-		}
-		for ws := range remWorkspaces {
-			if registeredRootMatchesWorktrees(ws, candRoots) {
-				wsUpdates[ws] = commonDir
-				delete(remWorkspaces, ws)
-			}
-		}
+		matchUnresolvedAgainstCandidateRoots(commonDir, candRoots, unresolvedExtra, remWorkspaces, projUpdates, wsUpdates)
 	}
-	return nil
+	if !allCandidatesChecked || (len(unresolvedExtra) == 0 && len(remWorkspaces) == 0) {
+		return nil, nil
+	}
+	return collectRemainingUnresolvedSet(unresolvedExtra, remWorkspaces), nil
 }
 
 func registeredRootMatchesWorktrees(otherRoot string, candRoots []string) bool {
@@ -819,22 +866,30 @@ func (p *acpWorkerPool) resolveLiveRepoDirsForClaim(
 	projectID string,
 	snap *ACPRuntimeSnapshot,
 	claimOpts store.ProjectWorkClaimOptions,
-) (*ACPRuntimeSnapshot, map[string]string, map[string]string, bool, error) {
+) (*ACPRuntimeSnapshot, liveClaimRepoState, bool, error) {
+	startGen := uint64(0)
+	if snap != nil {
+		startGen = snap.Generation
+	}
 	extraIDs := projectsNeedingLiveRepoCheck(snap, projectID, claimOpts.MaxConcurrent)
 	projectRoot, openWorkspaces, extraRoots, extraWorkspaces, err := p.w.Database.ListProjectOpenWorkspaces(ctx, projectID, claimOpts, extraIDs)
 	if err != nil || len(openWorkspaces) == 0 {
-		return snap, nil, nil, false, err
+		return snap, liveClaimRepoState{}, false, err
 	}
-	verifiedByWS, projUpdates, wsUpdates, err := inspectLiveWorkspaces(ctx, projectID, projectRoot, openWorkspaces, extraRoots, extraWorkspaces)
+	verifiedByWS, projUpdates, wsUpdates, checkedUnresolved, err := inspectLiveWorkspaces(ctx, projectID, projectRoot, openWorkspaces, extraRoots, extraWorkspaces)
 	if err != nil {
-		return snap, nil, nil, false, err
+		return snap, liveClaimRepoState{}, false, err
 	}
+	liveSnapGen := startGen
 	if len(projUpdates) > 0 || len(wsUpdates) > 0 {
-		if updated, changed := p.w.Runtime.UpdateLiveRepoDirs(projUpdates, wsUpdates); updated != nil {
-			snap = updated
+		if updated, changed, genMatched := p.w.Runtime.updateLiveRepoDirsForGen(startGen, projUpdates, wsUpdates); updated != nil {
+			if genMatched {
+				snap = updated
+				liveSnapGen = updated.Generation
+			}
 			if changed {
 				p.mu.Lock()
-				p.syncRepoFairnessLocked(snap)
+				p.syncRepoFairnessLocked(updated)
 				p.mu.Unlock()
 			}
 		}
@@ -844,7 +899,13 @@ func (p *acpWorkerPool) resolveLiveRepoDirsForClaim(
 			wsUpdates[ws] = dir
 		}
 	}
-	return snap, projUpdates, wsUpdates, true, nil
+	state := liveClaimRepoState{
+		snapGen:            liveSnapGen,
+		verifiedProjects:   projUpdates,
+		verifiedWorkspaces: wsUpdates,
+		checkedUnresolved:  checkedUnresolved,
+	}
+	return snap, state, true, nil
 }
 
 func waitForSlotWork(ctx context.Context, stopClaim, wake <-chan struct{}, tick <-chan time.Time) bool {
@@ -906,45 +967,56 @@ func (p *acpWorkerPool) claimAndRunSlotWork(
 	entry *projectWorkerEntry,
 	stopClaim <-chan struct{},
 	snap *ACPRuntimeSnapshot,
-	verifiedByProj, verifiedByWS map[string]string,
+	liveState liveClaimRepoState,
 	fairEpoch uint64,
 	tick <-chan time.Time,
-) (keepRunning bool, fatalErr error) {
+) (keepRunning, staleRetry bool, fatalErr error) {
 	prevSnap := snap
 	snap = p.w.Runtime.Snapshot()
 	proj, ok := loadedProjectFromSnapshot(snap, entry.id)
 	if !ok {
 		p.markRepoClaimAttempt(entry, prevSnap, fairEpoch, false)
-		return true, nil
+		return true, false, nil
 	}
+	if snap == nil || snap.Generation != liveState.snapGen {
+		p.markRepoClaimAttempt(entry, prevSnap, fairEpoch, false)
+		return true, true, nil
+	}
+	expectedGen := liveState.snapGen
 	claimOpts := buildProjectClaimOptions(snap, proj, p.bg)
-	claimOpts.ProjectRepoDirs = mergeRepoDirs(claimOpts.ProjectRepoDirs, verifiedByProj)
-	claimOpts.WorkspaceRepoDirs = mergeRepoDirs(claimOpts.WorkspaceRepoDirs, verifiedByWS)
+	applyLiveClaimRepoState(&claimOpts, liveState, func() bool {
+		cur := p.w.Runtime.Snapshot()
+		return cur != nil && cur.Generation == expectedGen
+	})
 	work, err := p.w.claimProjectWork(ctx, entry.id, claimOpts)
 	p.markRepoClaimAttempt(entry, snap, fairEpoch, err == nil && work != nil)
+	if errors.Is(err, store.ErrClaimRepoStateStale) {
+		return true, true, nil
+	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if work == nil {
-		return waitForSlotWork(ctx, stopClaim, entry.wake, tick), nil
+		return waitForSlotWork(ctx, stopClaim, entry.wake, tick), false, nil
 	}
 	signalSlotWake(entry.wake)
 	execErr := p.executeWork(ctx, snap, proj, work, work.RepoDir)
 	completedRepoDir := work.RepoDir
 	if completedRepoDir == "" {
-		completedRepoDir = verifiedByWS[claimedWorkWorkspace(work)]
+		completedRepoDir = liveState.verifiedWorkspaces[claimedWorkWorkspace(work)]
 	}
 	p.finishRepoWork(entry, p.w.Runtime.Snapshot(), completedRepoDir)
 	if execErr != nil {
-		return false, execErr
+		return false, false, execErr
 	}
 	signalSlotWake(entry.wake)
-	return true, nil
+	return true, false, nil
 }
 
 func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, stopClaim <-chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+	staleRetries := 0
 
 	for ctx.Err() == nil && !channelClosed(stopClaim) {
 		snap, proj, ok := p.waitLoadedProjectSnapshot(ctx, stopClaim, entry.id)
@@ -952,7 +1024,7 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 			return
 		}
 		claimOpts := buildProjectClaimOptions(snap, proj, p.bg)
-		snap, verifiedByProj, verifiedByWS, hasOpen, err := p.resolveLiveRepoDirsForClaim(ctx, entry.id, snap, claimOpts)
+		snap, liveState, hasOpen, err := p.resolveLiveRepoDirsForClaim(ctx, entry.id, snap, claimOpts)
 		if err != nil {
 			if ctx.Err() == nil {
 				p.recordFatal(err)
@@ -960,6 +1032,7 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 			return
 		}
 		if !hasOpen {
+			staleRetries = 0
 			p.markRepoIdleCheck(entry.id, snap)
 			if !waitForSlotWork(ctx, stopClaim, entry.wake, ticker.C) {
 				return
@@ -974,13 +1047,25 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 		if ctx.Err() != nil || channelClosed(stopClaim) {
 			return
 		}
-		keepRunning, fatalErr := p.claimAndRunSlotWork(ctx, entry, stopClaim, snap, verifiedByProj, verifiedByWS, fairEpoch, ticker.C)
+		keepRunning, staleRetry, fatalErr := p.claimAndRunSlotWork(ctx, entry, stopClaim, snap, liveState, fairEpoch, ticker.C)
 		if fatalErr != nil {
 			if ctx.Err() == nil {
 				p.recordFatal(fatalErr)
 			}
 			return
 		}
+		if staleRetry {
+			staleRetries++
+			if staleRetries < maxClaimRepoStateRetries {
+				continue
+			}
+			staleRetries = 0
+			if !waitForSlotWork(ctx, stopClaim, entry.wake, ticker.C) {
+				return
+			}
+			continue
+		}
+		staleRetries = 0
 		if !keepRunning {
 			return
 		}
@@ -1305,10 +1390,10 @@ func (w *ACPWorkers) updateVerifiedWorkspaceRepoDir(ctx context.Context, project
 	if w.Runtime == nil || commonDir == "" {
 		return
 	}
-	var projUpdates map[string]string
+	var projUpdates map[string]store.VerifiedProjectRepo
 	if projectID != "" && workspace != "" && w.Database != nil {
 		if projRow, found, err := w.Database.Project(ctx, projectID); err == nil && found && !projRow.Archived && projRow.RootPath == workspace {
-			projUpdates = map[string]string{projectID: commonDir}
+			projUpdates = map[string]store.VerifiedProjectRepo{projectID: {RootPath: workspace, CommonDir: commonDir}}
 		}
 	}
 	var wsUpdates map[string]string

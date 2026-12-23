@@ -2694,3 +2694,450 @@ func TestACPWorkersMovedNeighborUnpinnedOpenQueuePreservesSharedLimitAfterRefres
 	}
 	h.stopWorkers()
 }
+
+type patchRaceHarness struct {
+	f            *fixture
+	rt           *app.ACPRuntime
+	svc          *app.Service
+	projA        domain.Project
+	projB        domain.Project
+	projC        domain.Project
+	repoA        string
+	linkedA      string
+	repoB        string
+	repoB2       string
+	commonA      string
+	commonB      string
+	commonB2     string
+	gitInspects  atomic.Int32
+	entered      chan string
+	releaseA1    chan struct{}
+	inFlightA    atomic.Int32
+	maxInFlightA atomic.Int32
+	runsA2       atomic.Int32
+	runsBOld     atomic.Int32
+	idsMu        sync.Mutex
+	reqA1ID      string
+	reqA2ID      string
+	reqBOldID    string
+	stopWorkers  func()
+}
+
+type patchRaceOptions struct {
+	initialBRootKind       string
+	archiveBInitially      bool
+	seedOldBReq            bool
+	seedArchivedBindingAtA bool
+	seedStaleWSCacheAtA    bool
+	wantPostRefreshBRepo   string
+}
+
+func setupPatchRaceHarness(t *testing.T, opts patchRaceOptions) *patchRaceHarness {
+	t.Helper()
+	h := &patchRaceHarness{
+		f:         setup(t),
+		entered:   make(chan string, 16),
+		releaseA1: make(chan struct{}),
+	}
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(h.f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := h.f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reposDir := makePrivateDir(t, t.TempDir(), "patch-race-repos")
+	h.repoA, _ = initCleanGitRepoDir(t, reposDir, "repo-a")
+	if opts.seedArchivedBindingAtA {
+		oldRepoD, _ := initCleanGitRepoDir(t, reposDir, "linked-a")
+		projD := decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("ArchivedBoundD"), RootPath: ptr(oldRepoD)}))
+		bindProjectInStore(t, h.f.s, makeFullProjectBinding(projD, filepath.Join(oldRepoD, ".git"), "sha1", cat, false, false, 1))
+		archivedTrue := true
+		_ = h.f.run(app.Command{Action: app.EditProject, ProjectID: projD.ID, Archived: &archivedTrue, ExpectedVersion: projD.Version})
+		if err := os.Rename(oldRepoD, filepath.Join(reposDir, "linked-a-archived-orig")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.linkedA = makeLinkedWorktreeRepo(t, h.repoA, reposDir, "linked-a", "linked-a-branch")
+	h.repoB, _ = initCleanGitRepoDir(t, reposDir, "repo-b")
+	h.repoB2, _ = initCleanGitRepoDir(t, reposDir, "repo-b2")
+	repoC, _ := initCleanGitRepoDir(t, reposDir, "repo-c")
+	h.commonA = filepath.Join(h.repoA, ".git")
+	h.commonB = filepath.Join(h.repoB, ".git")
+	h.commonB2 = filepath.Join(h.repoB2, ".git")
+
+	initBRoot := h.repoB
+	if opts.initialBRootKind == "linkedA" {
+		initBRoot = h.linkedA
+	}
+	h.projA = decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("RaceProjA"), RootPath: ptr(h.repoA)}))
+	h.projB = decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("RaceProjB"), RootPath: ptr(initBRoot)}))
+	h.projC = decode[domain.Project](t, h.f.run(app.Command{Action: app.CreateProject, Name: ptr("RaceProjC"), RootPath: ptr(repoC)}))
+	if opts.archiveBInitially {
+		archivedTrue := true
+		res := h.f.run(app.Command{Action: app.EditProject, ProjectID: h.projB.ID, Archived: &archivedTrue, ExpectedVersion: h.projB.Version})
+		h.projB = decode[domain.Project](t, res)
+	}
+
+	cat.cfg.Projects = map[string]acp.Project{
+		h.projA.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 2},
+		h.projB.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+		h.projC.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	h.rt, err = app.NewACPRuntime(t.Context(), h.f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.seedStaleWSCacheAtA {
+		h.rt.UpdateLiveRepoDirs(nil, map[string]string{h.linkedA: filepath.Join(h.linkedA, ".git")})
+	}
+	h.svc = app.NewWithRuntime(h.f.s, h.rt)
+	workspaces := app.NewRequestWorkspacesWithRuntime(h.f.s, paths.DataDir, h.rt)
+
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		h.gitInspects.Add(1)
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second))
+	t.Cleanup(app.SetRunACPForTest(h.runTurn))
+
+	h.stopWorkers = startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: h.rt, Database: h.f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	t.Cleanup(h.stopWorkers)
+	return h
+}
+
+func (h *patchRaceHarness) runTurn(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+	if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+		return acp.TurnObservation{}, err
+	}
+	h.idsMu.Lock()
+	a1, a2, bOld := h.reqA1ID, h.reqA2ID, h.reqBOldID
+	h.idsMu.Unlock()
+	if turn.RequestID == a1 || turn.RequestID == a2 {
+		recordAtomicMax(h.inFlightA.Add(1), &h.maxInFlightA)
+		defer h.inFlightA.Add(-1)
+	}
+	if turn.RequestID == a2 {
+		h.runsA2.Add(1)
+	}
+	if turn.RequestID == bOld {
+		h.runsBOld.Add(1)
+	}
+	h.entered <- turn.RequestID
+	if turn.RequestID == a1 {
+		select {
+		case <-h.releaseA1:
+		case <-ctx.Done():
+			return acp.TurnObservation{}, ctx.Err()
+		}
+	}
+	return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, h.f.s, turn.RequestID, "ok")
+}
+
+func assertZeroACPTurns(t *testing.T, s *store.Store, reqID string) {
+	t.Helper()
+	turns, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 0 {
+		t.Fatalf("expected 0 acp_turns rows (no consumed attempt) for %s, got %d: %+v", reqID, len(turns), turns)
+	}
+}
+
+func armPatchInPreClaimWindow(
+	t *testing.T,
+	h *patchRaceHarness,
+	buildPatch func(*patchRaceHarness) app.Command,
+) (arm func(), patchCommitted <-chan struct{}, releaseRefresh chan<- struct{}, patchDone <-chan error) {
+	t.Helper()
+	committed := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	app.SetServiceAfterCommitHookForTest(h.svc, func(ctx context.Context) error {
+		close(committed)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	var armed, injected atomic.Bool
+	t.Cleanup(app.SetPoolBeforeClaimAfterInspectHookForTest(func(ctx context.Context, projectID string) {
+		if projectID != h.projA.ID || !armed.Load() || !injected.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			_, err := h.svc.Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+h.projB.ID, buildPatch(h))
+			done <- err
+		}()
+		select {
+		case <-committed:
+		case <-ctx.Done():
+		}
+	}))
+	return func() { armed.Store(true) }, committed, release, done
+}
+
+func runPatchRaceVariant(t *testing.T, opts patchRaceOptions, buildPatch func(*patchRaceHarness) app.Command) {
+	t.Helper()
+	h := setupPatchRaceHarness(t, opts)
+
+	// 1. Project A (limit=2) holds first turn A1.
+	a1 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projA.ID, "Hold A1")).ID
+	h.idsMu.Lock()
+	h.reqA1ID = a1
+	h.idsMu.Unlock()
+	waitTurnEntered(t, h.entered, a1)
+
+	var bOld string
+	if opts.seedOldBReq {
+		bOld = decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projB.ID, "Unpinned B old queue in linkedA")).ID
+		h.idsMu.Lock()
+		h.reqBOldID = bOld
+		h.idsMu.Unlock()
+		assertNoRequestWorkspacePin(t, h.f.s, bOld)
+	}
+
+	// 2. Arm delayed post-commit refresh on Service and trigger PATCH strictly
+	//    after A2's Git inspect and strictly before A2's ClaimProjectWork.
+	armPatch, patchCommitted, releaseRefresh, patchDone := armPatchInPreClaimWindow(t, h, buildPatch)
+
+	// 3. Submit A2 on A and C1 on independent C.
+	armPatch()
+	a2 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projA.ID, "A2 must wait after PATCH in race window")).ID
+	h.idsMu.Lock()
+	h.reqA2ID = a2
+	h.idsMu.Unlock()
+	c1 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projC.ID, "Independent C proceeds during delayed refresh")).ID
+
+	select {
+	case <-patchCommitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PATCH commit inside pre-claim race window")
+	}
+
+	// Independent C completes even while B's post-commit refresh is still delayed;
+	// A2 MUST wait with 0 consumed attempts/turns.
+	waitTurnEntered(t, h.entered, c1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, c1)
+	assertNoTurnEnteredWithin(t, h.entered, 600*time.Millisecond, "A2 violated shared limit=1 during PATCH pre-claim race window")
+	assertZeroACPTurns(t, h.f.s, a2)
+
+	// 4. Release delayed refresh and confirm PATCH completes cleanly and maps converge.
+	close(releaseRefresh)
+	select {
+	case err := <-patchDone:
+		if err != nil {
+			t.Fatalf("PATCH after delayed refresh failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for delayed PATCH refresh to finish")
+	}
+	wantRepoDir := h.commonA
+	if opts.wantPostRefreshBRepo == "repoB2" {
+		wantRepoDir = h.commonB2
+	}
+	assertSnapshotRepoMapEntry(t, "ProjectRepoDirs[B] after refresh", h.rt.Snapshot().ProjectRepoDirs, h.projB.ID, wantRepoDir)
+	if opts.seedOldBReq {
+		assertNoRequestWorkspacePin(t, h.f.s, bOld)
+	}
+	assertNoTurnEnteredWithin(t, h.entered, 300*time.Millisecond, "A2 violated shared limit=1 after refresh completed")
+	assertZeroACPTurns(t, h.f.s, a2)
+
+	// 5. Release A1 -> A2 executes exactly once (and R_B_old completes if seeded, strictly serialized).
+	close(h.releaseA1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, a1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, a2)
+	if opts.seedOldBReq {
+		waitRequestTurnClosedUnblocked(t, h.f.s, bOld)
+		if h.runsBOld.Load() != 1 {
+			t.Fatalf("expected runsBOld=1, got %d", h.runsBOld.Load())
+		}
+	}
+
+	if h.maxInFlightA.Load() != 1 || h.runsA2.Load() != 1 {
+		t.Fatalf("expected maxInFlightA=1 and runsA2=1, got max=%d runsA2=%d", h.maxInFlightA.Load(), h.runsA2.Load())
+	}
+	turnsA2, err := h.f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: a2})
+	if err != nil || len(turnsA2) != 1 {
+		t.Fatalf("expected exactly 1 acp_turn for A2, got len=%d err=%v", len(turnsA2), err)
+	}
+
+	// 6. Confirm zero periodic Git inspections once all projects are idle.
+	time.Sleep(200 * time.Millisecond)
+	h.gitInspects.Store(0)
+	time.Sleep(600 * time.Millisecond)
+	if n := h.gitInspects.Load(); n != 0 {
+		t.Fatalf("expected 0 periodic Git inspections while idle, got %d", n)
+	}
+	h.stopWorkers()
+}
+
+func TestACPWorkersPatchRootRaceBeforeClaimWithDelayedRefreshEnforcesSharedLimit(t *testing.T) {
+	patchBToLinkedA := func(h *patchRaceHarness) app.Command {
+		return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.linkedA, ExpectedVersion: h.projB.Version}
+	}
+	t.Run("patch-idle-b-root-to-linked-a", func(t *testing.T) {
+		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB"}, patchBToLinkedA)
+	})
+	t.Run("patch-idle-b-root-to-linked-a-reused-archived-binding-path", func(t *testing.T) {
+		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB", seedArchivedBindingAtA: true}, patchBToLinkedA)
+	})
+	t.Run("patch-idle-b-root-to-linked-a-stale-workspace-cache", func(t *testing.T) {
+		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB", seedStaleWSCacheAtA: true}, patchBToLinkedA)
+	})
+	t.Run("unarchive-stricter-b-on-linked-a", func(t *testing.T) {
+		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "linkedA", archiveBInitially: true}, func(h *patchRaceHarness) app.Command {
+			archivedFalse := false
+			return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, Archived: &archivedFalse, ExpectedVersion: h.projB.Version}
+		})
+	})
+	t.Run("patch-b-root-away-preserving-unpinned-queue", func(t *testing.T) {
+		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "linkedA", seedOldBReq: true, wantPostRefreshBRepo: "repoB2"}, func(h *patchRaceHarness) app.Command {
+			return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.repoB2, ExpectedVersion: h.projB.Version}
+		})
+	})
+}
+
+func swapBToLinkedAAndRefreshSameRoot(t *testing.T, h *patchRaceHarness) uint64 {
+	t.Helper()
+	genBefore := h.rt.Snapshot().Generation
+	if err := os.Rename(h.repoB, h.repoB+"-orig"); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, h.repoA, "worktree", "add", "-b", "gen-race-b-linked", h.repoB)
+	newName := "RaceProjB-Swapped"
+	if _, err := h.svc.Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+h.projB.ID, app.Command{
+		Action:          app.EditProject,
+		ProjectID:       h.projB.ID,
+		Name:            &newName,
+		RootPath:        &h.repoB,
+		ExpectedVersion: h.projB.Version,
+	}); err != nil {
+		t.Fatalf("PATCH B with same root_path after swap: %v", err)
+	}
+	snap := h.rt.Snapshot()
+	if snap.Generation <= genBefore {
+		t.Fatalf("expected snapshot generation to advance after PATCH refresh: before=%d after=%d", genBefore, snap.Generation)
+	}
+	assertSnapshotRepoMapEntry(t, "ProjectRepoDirs[B] after same-root swap refresh", snap.ProjectRepoDirs, h.projB.ID, h.commonA)
+	return snap.Generation
+}
+
+func armGenerationRaceMode(
+	t *testing.T,
+	h *patchRaceHarness,
+	mode string,
+) (arm func(), paused <-chan struct{}, resume chan<- struct{}) {
+	t.Helper()
+	pausedCh := make(chan struct{})
+	resumeCh := make(chan struct{})
+	var armed, pausedOnce atomic.Bool
+
+	switch mode {
+	case "inspect-return-delayed":
+		t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+			h.gitInspects.Add(1)
+			repo, err := worktree.InspectRepoIdentity(ctx, root)
+			if err == nil && root == h.repoB && armed.Load() && pausedOnce.CompareAndSwap(false, true) {
+				close(pausedCh)
+				select {
+				case <-resumeCh:
+				case <-ctx.Done():
+					return worktree.RepoIdentity{}, ctx.Err()
+				}
+			}
+			return repo, err
+		}, 5*time.Second))
+	case "before-claim-hook-delayed":
+		t.Cleanup(app.SetPoolBeforeClaimAfterInspectHookForTest(func(ctx context.Context, projectID string) {
+			if projectID != h.projA.ID || !armed.Load() || !pausedOnce.CompareAndSwap(false, true) {
+				return
+			}
+			close(pausedCh)
+			select {
+			case <-resumeCh:
+			case <-ctx.Done():
+			}
+		}))
+	case "control-before-a2":
+		swapBToLinkedAAndRefreshSameRoot(t, h)
+	default:
+		t.Fatalf("unknown mode %q", mode)
+	}
+	return func() { armed.Store(true) }, pausedCh, resumeCh
+}
+
+func runGenerationChangeRaceVariant(t *testing.T, mode string) {
+	t.Helper()
+	h := setupPatchRaceHarness(t, patchRaceOptions{initialBRootKind: "repoB"})
+
+	// 1. Project A (limit=2) holds first turn A1.
+	a1 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projA.ID, "Hold A1")).ID
+	h.idsMu.Lock()
+	h.reqA1ID = a1
+	h.idsMu.Unlock()
+	waitTurnEntered(t, h.entered, a1)
+
+	arm, paused, resume := armGenerationRaceMode(t, h, mode)
+
+	// 2. Submit A2 on A (and for race modes, wait until A2 pauses on Gen 1, then swap B and publish Gen 2).
+	arm()
+	a2 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projA.ID, "A2 generation race "+mode)).ID
+	h.idsMu.Lock()
+	h.reqA2ID = a2
+	h.idsMu.Unlock()
+
+	if mode != "control-before-a2" {
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for A2 to pause in %s", mode)
+		}
+		swapBToLinkedAAndRefreshSameRoot(t, h)
+		close(resume)
+	}
+
+	// 3. Independent C completes in parallel while A2 waits behind A1 with 0 acp_turns rows.
+	c1 := decode[domain.Request](t, mustMutateReq(t, h.f.s, h.projC.ID, "Independent C "+mode)).ID
+	waitTurnEntered(t, h.entered, c1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, c1)
+	assertNoTurnEnteredWithin(t, h.entered, 600*time.Millisecond, "A2 violated shared limit=1 after snapshot generation change ("+mode+")")
+	assertZeroACPTurns(t, h.f.s, a2)
+
+	// 4. Release A1 -> A2 runs exactly once and completes cleanly.
+	close(h.releaseA1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, a1)
+	waitRequestTurnClosedUnblocked(t, h.f.s, a2)
+	if h.maxInFlightA.Load() != 1 || h.runsA2.Load() != 1 {
+		t.Fatalf("expected maxInFlightA=1 and runsA2=1, got max=%d runsA2=%d", h.maxInFlightA.Load(), h.runsA2.Load())
+	}
+	turnsA2, err := h.f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: a2})
+	if err != nil || len(turnsA2) != 1 {
+		t.Fatalf("expected exactly 1 acp_turn for A2, got len=%d err=%v", len(turnsA2), err)
+	}
+
+	// 5. Confirm zero periodic Git inspections once all projects are idle.
+	time.Sleep(200 * time.Millisecond)
+	h.gitInspects.Store(0)
+	time.Sleep(600 * time.Millisecond)
+	if n := h.gitInspects.Load(); n != 0 {
+		t.Fatalf("expected 0 periodic Git inspections while idle, got %d", n)
+	}
+	h.stopWorkers()
+}
+
+func TestACPWorkersSnapshotGenerationChangeRaceBeforeClaimEnforcesSharedLimit(t *testing.T) {
+	t.Run("inspect-return-delayed", func(t *testing.T) {
+		runGenerationChangeRaceVariant(t, "inspect-return-delayed")
+	})
+	t.Run("before-claim-hook-delayed", func(t *testing.T) {
+		runGenerationChangeRaceVariant(t, "before-claim-hook-delayed")
+	})
+	t.Run("control-before-a2", func(t *testing.T) {
+		runGenerationChangeRaceVariant(t, "control-before-a2")
+	})
+}
