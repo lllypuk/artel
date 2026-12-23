@@ -881,6 +881,101 @@ func (s *Store) ListWaveRepoWork(ctx context.Context) ([]WaveRepoWorkEntry, erro
 	return entries, tx.Commit()
 }
 
+// SharedRepoLimitInput describes one candidate project/root and the verified
+// live repository state needed to compute its effective shared-repository
+// concurrency limit using the scheduler's exact candidateRepoCapacity rules.
+type SharedRepoLimitInput struct {
+	ProjectID       string
+	ProjectLimit    int
+	CandRepoDir     string
+	CandWorkspace   string
+	Projects        []domain.Project
+	Bindings        map[string]domain.ProjectACPBinding
+	ProjectLimits   map[string]int
+	RepoWork        []WaveRepoWorkEntry
+	LiveRepoByPath  map[string]string
+	UnresolvedRoots map[string]bool
+	DisjointByRepo  map[string]map[string]bool
+}
+
+// ComputeSharedRepoLimit returns the effective shared-repository concurrency
+// limit for one candidate project/root by delegating directly to the
+// scheduler's candidateRepoCapacity rules (normalizeConcurrencyLimit,
+// effectiveProjectLimit, workMatchesCandidateRepo, projectMatchesCandidateRepo).
+func ComputeSharedRepoLimit(in SharedRepoLimitInput) int {
+	idx := repoGroupIndex{
+		projects:     make([]projectRepoRow, 0, len(in.Projects)),
+		projectRoot:  make(map[string]string, len(in.Projects)),
+		archived:     make(map[string]bool, len(in.Projects)),
+		wsToRepo:     make(map[string]string, len(in.LiveRepoByPath)),
+		projToRepo:   make(map[string]string, len(in.Projects)),
+		bindingLimit: make(map[string]int, len(in.Bindings)),
+		unresolved:   in.UnresolvedRoots,
+		disjoint:     in.DisjointByRepo,
+	}
+	for ws, repo := range in.LiveRepoByPath {
+		if ws != "" && repo != "" {
+			idx.wsToRepo[ws] = repo
+		}
+	}
+	for _, p := range in.Projects {
+		idx.projects = append(idx.projects, projectRepoRow{
+			id:       p.ID,
+			rootPath: p.RootPath,
+			archived: p.Archived,
+		})
+		idx.projectRoot[p.ID] = p.RootPath
+		idx.archived[p.ID] = p.Archived
+		if p.RootPath != "" {
+			if repo := idx.wsToRepo[p.RootPath]; repo != "" {
+				idx.projToRepo[p.ID] = repo
+			}
+		}
+	}
+	for pid, b := range in.Bindings {
+		if b.MaxConcurrentRequests > 0 {
+			idx.bindingLimit[pid] = b.MaxConcurrentRequests
+		}
+	}
+
+	var activeSlots []activeRepoSlot
+	var openOther []openRepoWork
+	for _, w := range in.RepoWork {
+		repoDir := w.PinnedRepoDir
+		if repoDir == "" && w.Workspace != "" {
+			repoDir = idx.resolvedRepoForWorkspace(w.ProjectID, w.Workspace)
+		}
+		if w.Active {
+			activeSlots = append(activeSlots, activeRepoSlot{
+				projectID: w.ProjectID,
+				workspace: w.Workspace,
+				repoDir:   repoDir,
+			})
+			continue
+		}
+		if idx.archived[w.ProjectID] || (in.ProjectID != "" && w.ProjectID == in.ProjectID) {
+			continue
+		}
+		openOther = append(openOther, openRepoWork{
+			projectID: w.ProjectID,
+			workspace: w.Workspace,
+			repoDir:   repoDir,
+		})
+	}
+
+	_, wsLimit := candidateRepoCapacity(
+		in.ProjectID,
+		normalizeConcurrencyLimit(in.ProjectLimit),
+		in.CandRepoDir,
+		in.CandWorkspace,
+		idx,
+		activeSlots,
+		openOther,
+		in.ProjectLimits,
+	)
+	return wsLimit
+}
+
 // LoadWaveEvaluationContext loads registered projects, durable ACP bindings,
 // active/open autonomous repo work, and a canonical DB repo-state digest in a
 // single consistent read-only SQLite snapshot.

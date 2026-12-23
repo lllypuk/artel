@@ -592,68 +592,103 @@ func TestWaveServiceSharedRepoLimitsAttachExistingOverlayAndNeighborCap(t *testi
 	revmuxMode := domain.ReviewModeRevmux
 	extUnbound := registerUnboundWaveProject(t, f.st, "EXT", extRoot, revmuxMode)
 
-	// Register an unrelated unbound sibling worktree on the same Git common dir;
-	// absent from ProjectLimits, it must NOT artificially clamp EXT down to 1 even when included in the wave as existing.
-	unboundSibRoot := filepath.Join(reposDir, "ext-unbound-sibling")
-	runGitInDir(t, extRoot, "worktree", "add", "-b", "ext-unbound-sib-branch", unboundSibRoot)
-	var err error
-	unboundSibRoot, err = filepath.EvalSymlinks(unboundSibRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unboundSib := registerUnboundWaveProject(t, f.st, "EXT-UNBOUND-SIB", unboundSibRoot, revmuxMode)
-
 	if _, err := f.rt.Refresh(t.Context()); err != nil {
 		t.Fatalf("runtime refresh failed: %v", err)
 	}
 	snap := f.rt.Snapshot()
-	if snap.ProjectRepoDirs[extUnbound.ID] == "" || snap.ProjectRepoDirs[unboundSib.ID] == "" {
-		t.Fatalf("expected unbound registered projects in ProjectRepoDirs: %v", snap.ProjectRepoDirs)
+	if snap.ProjectRepoDirs[extUnbound.ID] == "" {
+		t.Fatalf("expected unbound registered project in ProjectRepoDirs: %v", snap.ProjectRepoDirs)
 	}
 	if _, hasLimit := snap.ProjectLimits[extUnbound.ID]; hasLimit {
 		t.Fatalf("expected unbound project %s absent from ProjectLimits, got %v", extUnbound.ID, snap.ProjectLimits)
 	}
-	if _, hasLimit := snap.ProjectLimits[unboundSib.ID]; hasLimit {
-		t.Fatalf("expected unbound sibling %s absent from ProjectLimits, got %v", unboundSib.ID, snap.ProjectLimits)
-	}
 
-	spec := app.WaveSpecInput{
-		Title: "Attach existing with proposed limit 4",
+	extProjInput := app.WaveProjectInput{
+		Key:                   "EXT",
+		ProjectID:             extUnbound.ID,
+		RootPath:              extRoot,
+		ReviewMode:            &revmuxMode,
+		ExpectedHead:          extHead,
+		Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+		Developer:             &app.AttachProfileSelection{Name: "dev"},
+		Review:                &app.AttachProfileSelection{Name: "revmux"},
+		MaxConcurrentRequests: 4,
+	}
+	extOnlySpec := app.WaveSpecInput{
+		Title:    "Attach existing alone with proposed limit 4",
+		Projects: []app.WaveProjectInput{extProjInput},
+		Items:    []app.WaveItemInput{{Key: "EXT-1", ProjectKey: "EXT", Goal: "Implement EXT-1", ReviewRequired: true}},
+	}
+	// 1. Proposed attach_existing overlay alone keeps limit 4 without re-applying pre-attachment default 1.
+	prevAlone, err := f.waveSvc.Preview(t.Context(), extOnlySpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prevAlone, "EXT", "EXT-1", 4, "attach-existing-alone")
+
+	// 2. Ready proposed attach_new neighbor on linked worktree overlays its stricter proposed limit (3).
+	newCandRoot := makeLinkedWorktreeRepo(t, extRoot, reposDir, "ext-new-cand", "ext-new-cand-branch")
+	overlaySpec := app.WaveSpecInput{
+		Title: "Attach existing with proposed attach_new limit 3",
 		Projects: []app.WaveProjectInput{
+			extProjInput,
 			{
-				Key:                   "EXT",
-				ProjectID:             extUnbound.ID,
-				RootPath:              extRoot,
+				Key:                   "EXT-NEW",
+				Name:                  "EXT-NEW",
+				RootPath:              newCandRoot,
 				ReviewMode:            &revmuxMode,
 				ExpectedHead:          extHead,
 				Coordinator:           &app.AttachProfileSelection{Name: "coord"},
 				Developer:             &app.AttachProfileSelection{Name: "dev"},
 				Review:                &app.AttachProfileSelection{Name: "revmux"},
-				MaxConcurrentRequests: 4,
+				MaxConcurrentRequests: 3,
 			},
-			{
-				Key:       "EXT-UNBOUND-SIB",
-				ProjectID: unboundSib.ID,
-			},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "EXT-1", ProjectKey: "EXT", Goal: "Implement EXT-1", ReviewRequired: true},
+			{Key: "EXT-NEW-1", ProjectKey: "EXT-NEW", Goal: "Implement EXT-NEW-1", ReviewRequired: true},
+		},
+	}
+	prevOverlay, err := f.waveSvc.Preview(t.Context(), overlaySpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prevOverlay, "EXT", "EXT-1", 3, "proposed-attach-new-overlay")
+	assertWaveProjectAndItemSharedLimit(t, prevOverlay, "EXT-NEW", "EXT-NEW-1", 3, "proposed-attach-new-overlay")
+
+	// 3. Add a bound neighbor project on a linked worktree sharing the same Git common dir with a stricter cap (2).
+	sibRoot := makeLinkedWorktreeRepo(t, extRoot, reposDir, "ext-sibling", "ext-sibling-branch")
+	mustAttachWaveFixtureProject(t, f.attachSvc, "EXT-SIB", sibRoot, 2)
+	prevBoundCap, err := f.waveSvc.Preview(t.Context(), extOnlySpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prevBoundCap, "EXT", "EXT-1", 2, "bound-neighbor-cap")
+
+	// 4. Register an active unbound sibling worktree on the same Git common dir:
+	// matching scheduler effectiveProjectLimit (default 1 for active registered projects
+	// absent from ProjectLimits), it clamps EXT to 1 both outside and inside the wave.
+	unboundSibRoot := makeLinkedWorktreeRepo(t, extRoot, reposDir, "ext-unbound-sibling", "ext-unbound-sib-branch")
+	unboundSib := registerUnboundWaveProject(t, f.st, "EXT-UNBOUND-SIB", unboundSibRoot, revmuxMode)
+
+	prevUnboundOutside, err := f.waveSvc.Preview(t.Context(), extOnlySpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, prevUnboundOutside, "EXT", "EXT-1", 1, "unbound-neighbor-outside-wave")
+
+	inWaveSpec := app.WaveSpecInput{
+		Title: "Attach existing with in-wave unbound sibling",
+		Projects: []app.WaveProjectInput{
+			extProjInput,
+			{Key: "EXT-UNBOUND-SIB", ProjectID: unboundSib.ID},
 		},
 		Items: []app.WaveItemInput{
 			{Key: "EXT-1", ProjectKey: "EXT", Goal: "Implement EXT-1", ReviewRequired: true},
 			{Key: "EXT-UNBOUND-1", ProjectKey: "EXT-UNBOUND-SIB", Goal: "Blocked unbound sibling work"},
 		},
 	}
-
-	assertWaveSharedLimitPreview(t, f.waveSvc, spec, 4)
-
-	// Add a bound neighbor project on a linked worktree sharing the same Git common dir with a stricter cap (2).
-	sibRoot := filepath.Join(reposDir, "ext-sibling")
-	runGitInDir(t, extRoot, "worktree", "add", "-b", "ext-sibling-branch", sibRoot)
-	sibRoot, err = filepath.EvalSymlinks(sibRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustAttachWaveFixtureProject(t, f.attachSvc, "EXT-SIB", sibRoot, 2)
-
-	assertWaveSharedLimitPreview(t, f.waveSvc, spec, 2)
+	assertWaveSharedLimitPreview(t, f.waveSvc, inWaveSpec, 1)
 }
 
 func assertWaveServiceDomainErr(t *testing.T, err error, wantCode string) {
@@ -1544,6 +1579,128 @@ func TestWaveServiceDecideCommitGuardTOCTOUViaAdmissionCallback(t *testing.T) {
 	assertSentinelUntouched(t, f.marker)
 }
 
+func TestWaveServiceDecidePreWriteGitDriftAndSameHeadRepoSwap(t *testing.T) {
+	t.Run("head-moved-in-admission-callback", func(t *testing.T) {
+		f := newWaveServiceFixture(t)
+		reposDir := makePrivateDir(t, t.TempDir(), "git-toctou-head")
+		hubRoot, _ := initCleanGitRepoDir(t, reposDir, "hub")
+		hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 2)
+		spec := app.WaveSpecInput{
+			Title:    "HEAD move after inspect",
+			Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+			Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "Work", ReviewRequired: true}},
+		}
+
+		// Record one valid approval first to verify exact replay survives later HEAD drift.
+		saved := mustCreateWaveReceipt(t, f.waveSvc, spec)
+		savedKey := uuid.NewV4().String()
+		savedPath := "/v1/waves/" + saved.Wave.ID + "/decisions"
+		savedIn := store.DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: saved.Version.Digest, Decision: domain.WaveDecisionApproved}
+		savedRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, saved.Wave.ID, savedKey, http.MethodPost, savedPath, savedIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Move HEAD strictly inside the 2nd checkAdmission callback (after verifyWaveApprovalFreshness, before write).
+		assertTOCTOURejection(t, f, spec, func() {
+			commitWaveTestFile(t, hubRoot, "late-head.txt", "drifted after inspect\n", "late head drift")
+		})
+
+		// Exact UUID replay still succeeds after HEAD drift; modified payload returns conflict.
+		replayed, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, saved.Wave.ID, savedKey, http.MethodPost, savedPath, savedIn)
+		if err != nil || string(replayed.Body) != string(savedRes.Body) {
+			t.Fatalf("expected exact UUID replay after HEAD drift, err=%v", err)
+		}
+		badIn := savedIn
+		badIn.Comment = "tampered"
+		_, err = f.waveSvc.Decide(t.Context(), domain.RequestOwner, saved.Wave.ID, savedKey, http.MethodPost, savedPath, badIn)
+		assertWaveServiceDomainErr(t, err, "conflict")
+
+		// Reject and cancel remain available on drifted waves.
+		for _, kind := range []domain.WaveDecisionKind{domain.WaveDecisionRejected, domain.WaveDecisionCancelled} {
+			w := mustCreateWaveReceipt(t, f.waveSvc, spec)
+			commitWaveTestFile(t, hubRoot, "drift-"+string(kind)+".txt", "more drift\n", "drift "+string(kind))
+			if _, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, w.Wave.ID, uuid.NewV4().String(), http.MethodPost, "/v1/waves/"+w.Wave.ID+"/decisions", store.DecideWaveInput{
+				ExpectedVersion: 1, ExpectedDigest: w.Version.Digest, Decision: kind,
+			}); err != nil {
+				t.Fatalf("expected %s to succeed after HEAD drift, got %v", kind, err)
+			}
+		}
+	})
+
+	t.Run("same-head-linked-worktree-repo-swap", func(t *testing.T) {
+		f := newWaveServiceFixture(t)
+		reposDir := makePrivateDir(t, t.TempDir(), "git-toctou-swap-wt")
+		hubRoot, hubHead := initCleanGitRepoDir(t, reposDir, "hub")
+		otherRepo := filepath.Join(reposDir, "other-clone")
+		runGitInDir(t, reposDir, "clone", "-q", hubRoot, otherRepo)
+		if got := runGitInDir(t, otherRepo, "rev-parse", "HEAD"); got != hubHead {
+			t.Fatalf("expected clone HEAD %s, got %s", hubHead, got)
+		}
+		hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 2)
+		spec := app.WaveSpecInput{
+			Title:    "Same-HEAD repo swap (different common dir)",
+			Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+			Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "Work", ReviewRequired: true}},
+		}
+		assertTOCTOURejection(t, f, spec, func() {
+			if err := os.RemoveAll(hubRoot); err != nil {
+				t.Errorf("remove hubRoot: %v", err)
+				return
+			}
+			runGitInDir(t, otherRepo, "worktree", "add", "--detach", hubRoot, hubHead)
+		})
+	})
+
+	t.Run("same-head-in-place-clone-swap", func(t *testing.T) {
+		f := newWaveServiceFixture(t)
+		reposDir := makePrivateDir(t, t.TempDir(), "git-toctou-swap-clone")
+		hubRoot, hubHead := initCleanGitRepoDir(t, reposDir, "hub")
+		cloneStaging := filepath.Join(reposDir, "clone-staging")
+		runGitInDir(t, reposDir, "clone", "-q", "--no-hardlinks", hubRoot, cloneStaging)
+		if got := runGitInDir(t, cloneStaging, "rev-parse", "HEAD"); got != hubHead {
+			t.Fatalf("expected clone HEAD %s, got %s", hubHead, got)
+		}
+		hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 2)
+		spec := app.WaveSpecInput{
+			Title:    "Same-HEAD in-place clone swap",
+			Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+			Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "Work", ReviewRequired: true}},
+		}
+		assertTOCTOURejection(t, f, spec, func() {
+			if err := os.RemoveAll(hubRoot); err != nil {
+				t.Errorf("remove hubRoot: %v", err)
+				return
+			}
+			if err := os.Rename(cloneStaging, hubRoot); err != nil {
+				t.Errorf("rename cloneStaging to hubRoot: %v", err)
+			}
+		})
+	})
+
+	t.Run("neighbor-root-swapped-to-linked-worktree-in-admission-callback", func(t *testing.T) {
+		f := newWaveServiceFixture(t)
+		reposDir := makePrivateDir(t, t.TempDir(), "git-toctou-neighbor-swap")
+		hubRoot, _ := initCleanGitRepoDir(t, reposDir, "hub")
+		neighborRoot, _ := initCleanGitRepoDir(t, reposDir, "neighbor")
+		hub := mustAttachWaveFixtureProject(t, f.attachSvc, "HUB", hubRoot, 4)
+		_ = registerUnboundWaveProject(t, f.st, "NEIGHBOR", neighborRoot, domain.ReviewModeCoordinator)
+
+		spec := app.WaveSpecInput{
+			Title:    "Neighbor root swapped after inspect",
+			Projects: []app.WaveProjectInput{{Key: "HUB", ProjectID: hub.Project.ID}},
+			Items:    []app.WaveItemInput{{Key: "HUB-1", ProjectKey: "HUB", Goal: "Work", ReviewRequired: true}},
+		}
+		assertTOCTOURejection(t, f, spec, func() {
+			if err := os.RemoveAll(neighborRoot); err != nil {
+				t.Errorf("remove neighborRoot: %v", err)
+				return
+			}
+			runGitInDir(t, hubRoot, "worktree", "add", "-b", "late-neighbor-linked", neighborRoot)
+		})
+	})
+}
+
 func assertTOCTOURejection(t *testing.T, f waveServiceFixture, spec app.WaveSpecInput, injectBetween func()) {
 	t.Helper()
 	created := mustCreateWaveReceipt(t, f.waveSvc, spec)
@@ -1830,6 +1987,186 @@ func TestWaveServiceSharedRepoLimitsMatchSchedulerAcrossRootMovesAndOpenWork(t *
 	t.Run("move-in-and-move-away", testWaveSharedRepoLimitsMoveInAndMoveAway)
 	t.Run("same-path-swap-inspect-timeout-and-stale-decide", testWaveSharedRepoLimitsSamePathSwapTimeout)
 	t.Run("pinned-work-precedence-after-checkout-move", testWaveSharedRepoLimitsPinnedWorkPrecedence)
+	t.Run("unbound-neighbor-registered-before-decide", testWaveSharedRepoLimitsUnboundNeighborRegisteredBeforeDecide)
+}
+
+func testWaveSharedRepoLimitsUnboundNeighborRegisteredBeforeDecide(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "unbound-before-decide-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootIndep, _ := initCleanGitRepoDir(t, reposDir, "repo-indep")
+	linkedA := makeLinkedWorktreeRepo(t, rootA, reposDir, "linked-a", "unbound-linked-a")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+	projIndep := mustAttachWaveFixtureProject(t, f.attachSvc, "INDEP", rootIndep, 3)
+
+	spec := app.WaveSpecInput{
+		Title: "Wave A(4) before unbound neighbor B is registered",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "INDEP", ProjectID: projIndep.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "INDEP-1", ProjectKey: "INDEP", Goal: "Work Indep", ReviewRequired: true},
+		},
+	}
+	v1 := mustCreateWaveReceipt(t, f.waveSvc, spec)
+	assertWaveProjectAndItemSharedLimit(t, v1.Version, "A", "A-1", 4, "before-unbound-B-A")
+	assertWaveProjectAndItemSharedLimit(t, v1.Version, "INDEP", "INDEP-1", 3, "before-unbound-B-INDEP")
+
+	// Register active unbound B (no profile binding, outside the wave) on linkedA before Decide(approved).
+	_ = registerUnboundWaveProject(t, f.st, "B-UNBOUND", linkedA, domain.ReviewModeCoordinator)
+
+	// Stale v1 approval MUST be rejected with conflict and zero recorded decision/event/receipt.
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + v1.Wave.ID + "/decisions"
+	_, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, v1.Wave.ID, decKey, http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: v1.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, v1.Wave.ID)
+	if _, found, err := f.st.LookupMutationReceipt(t.Context(), store.Mutation{Key: decKey, Method: http.MethodPost, Path: decPath, Hash: "any"}); err != nil || found {
+		t.Fatalf("stale unbound-neighbor conflict leaked receipt: found=%v err=%v", found, err)
+	}
+
+	// Fresh Preview clamps A to 1 while independent INDEP retains limit 3.
+	afterReg, err := f.waveSvc.Preview(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveProjectAndItemSharedLimit(t, afterReg, "A", "A-1", 1, "after-unbound-B-A")
+	assertWaveProjectAndItemSharedLimit(t, afterReg, "INDEP", "INDEP-1", 3, "after-unbound-B-INDEP")
+}
+
+func TestWaveServiceArchivedNeighborAndAdmittedAttachmentOverlay(t *testing.T) {
+	t.Run("archived-bound-neighbor-in-wave-does-not-clamp-or-false-409", func(t *testing.T) {
+		f := newWaveServiceFixture(t)
+		reposDir := makePrivateDir(t, t.TempDir(), "archived-neighbor-repos")
+		rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+		linkedB := makeLinkedWorktreeRepo(t, rootA, reposDir, "linked-b", "archived-b-branch")
+
+		projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+		projB := mustAttachWaveFixtureProject(t, f.attachSvc, "B", linkedB, 1)
+
+		// Archive bound project B (limit 1) and refresh runtime.
+		updateWaveProjectRow(t, f.st, projB.Project.ID, func(p *domain.Project) { p.Archived = true })
+		if _, err := f.rt.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := app.WaveSpecInput{
+			Title: "Archived bound B in wave must not clamp ready A",
+			Projects: []app.WaveProjectInput{
+				{Key: "A", ProjectID: projA.Project.ID},
+				{Key: "B", ProjectID: projB.Project.ID},
+			},
+			Items: []app.WaveItemInput{
+				{Key: "A-1", ProjectKey: "A", Goal: "Ready work on A", ReviewRequired: true},
+				{Key: "B-1", ProjectKey: "B", Goal: "Blocked work on archived B", ReviewRequired: true},
+			},
+		}
+
+		prev, err := f.waveSvc.Preview(t.Context(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertWaveProjectAndItemSharedLimit(t, prev, "A", "A-1", 4, "preview-archived-B")
+		if prev.Projects[1].Status != domain.WavePreviewBlocked || !waveProjectHasBlocker(prev.Projects[1], "project_archived") {
+			t.Fatalf("expected archived B blocked with project_archived, got %+v", prev.Projects[1])
+		}
+
+		created := mustCreateWaveReceipt(t, f.waveSvc, spec)
+		assertWaveProjectAndItemSharedLimit(t, created.Version, "A", "A-1", 4, "create-archived-B")
+
+		decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+		decRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, uuid.NewV4().String(), http.MethodPost, decPath, store.DecideWaveInput{
+			ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+		})
+		if err != nil {
+			t.Fatalf("Decide(approved) falsely failed with archived B in wave: %v", err)
+		}
+		var dec domain.WaveDecision
+		if err := json.Unmarshal(decRes.Body, &dec); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range dec.AuthorizedItems {
+			if item.ItemKey == "A-1" && item.Scope != domain.WaveAuthAdmit {
+				t.Fatalf("expected A-1 admit, got %+v", item)
+			}
+			if item.ItemKey == "B-1" && item.Scope != domain.WaveAuthBlockedSkipped {
+				t.Fatalf("expected B-1 blocked_skipped, got %+v", item)
+			}
+		}
+	})
+
+	t.Run("admitted-attach-existing-overlays-proposed-limit-without-prior-default-1", func(t *testing.T) {
+		f := newWaveServiceFixture(t)
+		reposDir := makePrivateDir(t, t.TempDir(), "overlay-admitted-repos")
+		rootA, headA := initCleanGitRepoDir(t, reposDir, "repo-a")
+		linkedU := makeLinkedWorktreeRepo(t, rootA, reposDir, "linked-u", "overlay-u-branch")
+
+		revmuxMode := domain.ReviewModeRevmux
+		projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 4)
+		projU := registerUnboundWaveProject(t, f.st, "U", linkedU, revmuxMode)
+
+		// 1. Admitted attach_existing U proposing limit 4 replaces U's pre-attachment default 1 -> both A and U get 4 and approve cleanly.
+		specU4 := app.WaveSpecInput{
+			Title: "Overlay admitted U with limit 4",
+			Projects: []app.WaveProjectInput{
+				{Key: "A", ProjectID: projA.Project.ID},
+				{
+					Key:                   "U",
+					ProjectID:             projU.ID,
+					RootPath:              linkedU,
+					ReviewMode:            &revmuxMode,
+					ExpectedHead:          headA,
+					Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+					Developer:             &app.AttachProfileSelection{Name: "dev"},
+					Review:                &app.AttachProfileSelection{Name: "revmux"},
+					MaxConcurrentRequests: 4,
+				},
+			},
+			Items: []app.WaveItemInput{
+				{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+				{Key: "U-1", ProjectKey: "U", Goal: "Work U", ReviewRequired: true},
+			},
+		}
+		w4 := mustCreateWaveReceipt(t, f.waveSvc, specU4)
+		assertWaveProjectAndItemSharedLimit(t, w4.Version, "A", "A-1", 4, "overlay-U4-A")
+		assertWaveProjectAndItemSharedLimit(t, w4.Version, "U", "U-1", 4, "overlay-U4-U")
+		if _, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, w4.Wave.ID, uuid.NewV4().String(), http.MethodPost, "/v1/waves/"+w4.Wave.ID+"/decisions", store.DecideWaveInput{
+			ExpectedVersion: 1, ExpectedDigest: w4.Version.Digest, Decision: domain.WaveDecisionApproved,
+		}); err != nil {
+			t.Fatalf("Decide(approved) failed for overlay U=4: %v", err)
+		}
+
+		// 2. Admitted attach_existing U proposing limit 2 clamps both A and U to 2 and approves cleanly.
+		specU2 := specU4
+		specU2.Projects = slices.Clone(specU4.Projects)
+		specU2.Projects[1].MaxConcurrentRequests = 2
+		w2 := mustCreateWaveReceipt(t, f.waveSvc, specU2)
+		assertWaveProjectAndItemSharedLimit(t, w2.Version, "A", "A-1", 2, "overlay-U2-A")
+		assertWaveProjectAndItemSharedLimit(t, w2.Version, "U", "U-1", 2, "overlay-U2-U")
+		if _, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, w2.Wave.ID, uuid.NewV4().String(), http.MethodPost, "/v1/waves/"+w2.Wave.ID+"/decisions", store.DecideWaveInput{
+			ExpectedVersion: 1, ExpectedDigest: w2.Version.Digest, Decision: domain.WaveDecisionApproved,
+		}); err != nil {
+			t.Fatalf("Decide(approved) failed for overlay U=2: %v", err)
+		}
+
+		// 3. Blocked attach_existing U (violated expected_head) is NOT admitted, so U remains an active unbound DB project (limit 1)
+		// consistently across Preview, Create, and Decide(approved).
+		specUBlocked := specU4
+		specUBlocked.Projects = slices.Clone(specU4.Projects)
+		specUBlocked.Projects[1].ExpectedHead = strings.Repeat("0", 40)
+		wBlocked := mustCreateWaveReceipt(t, f.waveSvc, specUBlocked)
+		assertWaveProjectAndItemSharedLimit(t, wBlocked.Version, "A", "A-1", 1, "blocked-attach-existing-U")
+		if _, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, wBlocked.Wave.ID, uuid.NewV4().String(), http.MethodPost, "/v1/waves/"+wBlocked.Wave.ID+"/decisions", store.DecideWaveInput{
+			ExpectedVersion: 1, ExpectedDigest: wBlocked.Version.Digest, Decision: domain.WaveDecisionApproved,
+		}); err != nil {
+			t.Fatalf("Decide(approved) failed for blocked attach_existing U: %v", err)
+		}
+	})
 }
 
 func newStaticNeighborWaveService(t *testing.T, f waveServiceFixture, staticProjects map[string]acp.Project) (*app.ACPRuntime, *app.WaveService) {
