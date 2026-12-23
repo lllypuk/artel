@@ -126,6 +126,15 @@ type PlanningSkill struct {
 	OnMissing string `json:"on_missing"`
 }
 
+// SandboxedAgyCommand is the direct invocation created by artelctl init.
+func SandboxedAgyCommand(binary string) []string {
+	return []string{binary, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
+}
+
+func AgyAutoOptions() []Option {
+	return []Option{{ID: "mode", Value: "auto"}}
+}
+
 type Profile struct {
 	Command       []string       `json:"command"`
 	Home          string         `json:"home"`

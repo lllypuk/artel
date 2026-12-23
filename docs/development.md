@@ -266,7 +266,7 @@ CODEX_ACP_BIN=$(command -v codex-acp) && \
       coordinator:{command:["/usr/bin/env",("CODEX_PATH="+$codex),$adapter], home:$coord_home,
         model:"gpt-6.2-astra", level:{id:"reasoning_effort", value:"high"}},
       developer:{command:[$agy,"acp","--sandbox","--disable-telemetry","--include-default-customizations=false"],
-        home:$dev_home, model:"gemini-pro-orchestrator-neon"}
+        home:$dev_home, model:"gemini-pro-orchestrator-neon", options:[{id:"mode",value:"auto"}]}
     }}}' > "$ACP_CONFIG"
 ```
 
@@ -292,6 +292,26 @@ The limit applies jointly to active ACP turns and running `revmux` rounds, enfor
 
 The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured `model`, any explicit `level`, and any explicit `options` (up to 16 distinct ACP `select` `configOptions`, such as `mode`) before a prompt; unadvertised values, silent model substitution, or reverted options fail closed before `session/prompt`. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
 
+**agy в автономной работе.** При создании профиля координатора или разработчика
+`artelctl init` сохраняет `--sandbox` и опцию ACP `mode=auto`. После выбора модели
+и уровня Artel проверяет, что адаптер подтвердил режим. Если Auto недоступен,
+ход остановится до передачи задания. В Auto сам agy разрешает безопасные команды
+и правки в рабочей копии. Запросы на ручное разрешение по-прежнему отменяются.
+
+**Уже привязанный профиль.** Не меняйте содержимое закреплённого профиля в
+`acp.json` — это изменит его версию. Для одной заявки со старым профилем
+добавьте при ручном запуске обновлённого `arteld` параметр
+`--agy-auto-request <UUID заявки>` к прежним аргументам с `--acp-config`.
+Скопируйте UUID из `requests show` в нижнем регистре с дефисами.
+Он действует на обе роли этой заявки только для прямого запуска
+`agy acp --sandbox --disable-telemetry --include-default-customizations=false`
+без заданных `options` и с уровнем `thought_level` либо без уровня.
+Для таких ходов Artel каждый раз открывает отдельную сессию. История заявки
+и рабочее дерево сохраняются. Параметр не меняет каталог, режим исследований
+или другие заявки. Чтобы продолжить заблокированную карточку, сначала проверьте
+её состояние и изменения, затем отправьте исполнителю `requests message`.
+
+
 #### Attach projects live without restarting `arteld`
 
 Instead of editing `projects.<project-id>` and restarting `arteld` for each new repository, you can start `arteld` with a private `0600` `--acp-config` containing a trusted named-profile catalog (`profiles`, plus optional `review_profiles`, `research_profiles`, and `delivery_check_profiles`) and zero static `projects` entries (static `projects` entries remain supported alongside durable bindings, and running `arteld` without `--acp-config` preserves manual mode):
@@ -310,7 +330,8 @@ Instead of editing `projects.<project-id>` and restarting `arteld` for each new 
     "agy-developer": {
       "command": ["/abs/agy", "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"],
       "home": "/srv/artel/developer-home",
-      "model": "gemini-pro-orchestrator-neon"
+      "model": "gemini-pro-orchestrator-neon",
+      "options": [{"id":"mode","value":"auto"}]
     }
   }
 }
