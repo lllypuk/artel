@@ -2607,7 +2607,8 @@ func assertInitReplayVanishedSubdirFailClosedGuards(t *testing.T) {
 	outerRepo, _ := newTempGitRepo(t, base, "outer-repo")
 	innerRepo, innerHead := newTempGitRepo(t, outerRepo, "inner-repo")
 	innerCommon := filepath.Join(innerRepo, ".git")
-	reqKey := uuid.NewV4().String()
+	// The digits 409 in an ID are unrelated to the daemon response status.
+	const reqKey = "bc2ee409-a925-4121-86b0-ffe702214867"
 	proxy := newDropFirstAttachResponseProxy(t, env, reqKey)
 	innerArgs := []string{
 		"--apply", "--approve-attach", "--json",
@@ -2628,8 +2629,11 @@ func assertInitReplayVanishedSubdirFailClosedGuards(t *testing.T) {
 	// While innerRepo is absent, original UUID sends byte-identical RootPath=innerRepo (never substituting outerRepo),
 	// so daemon matches the stored receipt and returns retryable 503 (never 409 payload mismatch).
 	_, errAbsentReplay := runInitCLI(t, 1, innerArgs...)
-	if !strings.Contains(errAbsentReplay, reqKey) || strings.Contains(errAbsentReplay, "409") {
-		t.Fatalf("absent inner-repo replay must match stored receipt with retryable error (not 409): %q", errAbsentReplay)
+	proxy.mu.Lock()
+	statuses := slices.Clone(proxy.statuses)
+	proxy.mu.Unlock()
+	if !strings.Contains(errAbsentReplay, reqKey) || !slices.Equal(statuses, []int{http.StatusCreated, http.StatusServiceUnavailable}) {
+		t.Fatalf("expected committed attachment and retryable replay, got %v: %q", statuses, errAbsentReplay)
 	}
 	_, innerBodies := proxy.snapshot()
 	if len(innerBodies) != 2 || !bytes.Equal(innerBodies[0], innerBodies[1]) {
@@ -2925,11 +2929,6 @@ func TestInitProjectOnlyRejectsChangeAfterInspection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if failList {
-			if err := inspectInitProjectByID(t.Context(), opts, probe); err != nil {
-				t.Fatal(err)
-			}
-		}
 		commitNewFileForInitTest(t, repo, "move.txt", "move")
 		body, _, err := buildNormalizedLiveAttachPayload(opts, probe, nil)
 		if err != nil || body.RootPath != "" || body.ExpectedProjectVersion != proj.Version || body.ExpectedHead != head || body.ExpectedRepoCommonDir != filepath.Join(repo, ".git") || body.ExpectedObjectFormat != "sha1" {
@@ -2961,7 +2960,11 @@ func assertInitRecoveryIgnoresHostileGit(t *testing.T, args []string, hostileGit
 	if msg != "" {
 		t.Fatal(msg)
 	}
-	saved, err := lookupInitAttachment(opts)
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := lookupInitAttachment(opts, localtest.Daemon(t, opts.endpoint), token)
 	if err != nil || saved == nil {
 		t.Fatalf("no committed receipt for retry: %v", err)
 	}
@@ -2970,4 +2973,115 @@ func assertInitRecoveryIgnoresHostileGit(t *testing.T, args []string, hostileGit
 		t.Fatalf("wrong saved checkout under hostile PATH: %+v %v", ws, err)
 	}
 	assertInitNoSentinelExec(t, marker)
+}
+
+func TestInitProjectRootRejectsChangedReviewPolicy(t *testing.T) {
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "target")
+	proj := env.registerProject(t, "--name", "Target", "--root", repo, "--review-mode", "revmux")
+	opts, _, msg := parseInitFlags([]string{"--apply", "--approve-attach", "--project", proj.ID,
+		"--root", repo, "--request-id", uuid.NewV4().String(), "--endpoint", env.endpoint,
+		"--token-file", env.tokenPath, "--data-dir", env.dataDir}, io.Discard)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	probe, err := inspectInitEnvironment(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := buildInitReport(opts, probe)
+	if _, err := doProjectRequest(env.endpoint, env.token, http.MethodPatch, "/v1/projects/"+proj.ID, uuid.NewV4().String(), projectDefaultClientTimeout, map[string]any{
+		"review_mode": "coordinator", "expected_version": proj.Version,
+	}, new(map[string]any)); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if code := applyInitLiveDaemon(opts, probe, report, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "project version") {
+		t.Fatalf("changed review policy must stop attachment: code=%d %s", code, stderr.String())
+	}
+	res, _ := env.checkReadiness(t, proj.ID, projectNotReadyExitCode)
+	if res.Configured.ACPProjectConfigured {
+		t.Fatal("changed project was attached")
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func TestInitRecoveryCannotCreateInReplacementDatabase(t *testing.T) {
+	first, drop, marker, _ := newProjectAttachCLITestEnv(t)
+	second, _, otherMarker, _ := newProjectAttachCLITestEnv(t)
+	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "target")
+	key := uuid.NewV4().String()
+	drop.Store(&key)
+	args := []string{"--apply", "--approve-attach", "--json", "--root", repo, "--request-id", key, "--data-dir", first.dataDir}
+	original := append(slices.Clone(args), "--endpoint", first.endpoint, "--token-file", first.tokenPath)
+	if _, msg := runInitCLI(t, 1, original...); !strings.Contains(msg, "--replay-only") || !strings.Contains(msg, key) {
+		t.Fatalf("lost response must suggest receipt-only recovery: %s", msg)
+	}
+	if len(first.listProjects(t)) != 1 {
+		t.Fatal("original attach did not commit")
+	}
+	replacement := append(slices.Clone(args), "--endpoint", second.endpoint, "--token-file", second.tokenPath, "--replay-only")
+	if _, msg := runInitCLI(t, 1, replacement...); !strings.Contains(msg, "no verified attachment receipt") || len(second.listProjects(t)) != 0 {
+		t.Fatalf("recovery in replacement database must not create: %s", msg)
+	}
+	raw, _ := runInitCLI(t, 0, append(original, "--replay-only")...)
+	if rep := decodeInitJSON(t, raw); rep.Attachment == nil || rep.Attachment.Project.ID != first.listProjects(t)[0].ID {
+		t.Fatalf("original receipt not recovered: %+v", rep.Attachment)
+	}
+	runInitCLI(t, 2, "--replay-only", "--apply", "--approve-attach")
+	runInitCLI(t, 2, "--replay-only", "--request-id", key)
+	assertInitNoSentinelExec(t, marker)
+	assertInitNoSentinelExec(t, otherMarker)
+}
+
+func TestInitKeepsVerifiedConnectionThroughAttachment(t *testing.T) {
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "pinned")
+	other := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("init sent a request to a replacement database")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer other.Close()
+	original := discoverDaemon
+	t.Cleanup(func() { discoverDaemon = original })
+	first, next := localtest.Daemon(t, env.endpoint), localtest.Daemon(t, other.URL)
+	discoverDaemon = func(string) (local.DaemonConnection, error) {
+		discoverDaemon = func(string) (local.DaemonConnection, error) { return next, nil }
+		return first, nil
+	}
+	raw, _ := runInitCLI(t, 0, "--apply", "--approve-attach", "--json", "--root", repo,
+		"--request-id", uuid.NewV4().String(), "--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir)
+	if rep := decodeInitJSON(t, raw); rep.Status != "attached" || rep.Attachment == nil || rep.Attachment.Project.RootPath != repo {
+		t.Fatal("attachment was not completed on the verified database")
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func TestInitFreshUUIDRequiresReviewChoice(t *testing.T) {
+	env, _, _, _ := newProjectAttachCLITestEnv(t)
+	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "ambiguous")
+	var catalog app.ACPProfileCatalogResponse
+	if _, err := doProjectRequest(env.endpoint, env.token, http.MethodGet, "/v1/acp/profiles", "", projectDefaultClientTimeout, nil, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	second := catalog.ReviewProfiles[0]
+	second.Name = "other"
+	catalog.ReviewProfiles = append(catalog.ReviewProfiles, second)
+	proxy := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/acp/profiles" {
+			_ = json.NewEncoder(w).Encode(catalog)
+			return
+		}
+		if r.Method == http.MethodPost {
+			t.Error("unexpected attach with ambiguous review profile")
+		}
+		forwardInitProxy(t, env, w, r)
+	}))
+	defer proxy.Close()
+	for _, keyArgs := range [][]string{nil, {"--request-id", uuid.NewV4().String()}} {
+		args := []string{"--apply", "--approve-attach", "--root", repo, "--review-mode", "revmux", "--endpoint", proxy.URL, "--token-file", env.tokenPath, "--data-dir", env.dataDir}
+		if _, msg := runInitCLI(t, 2, append(args, keyArgs...)...); !strings.Contains(msg, "--review") {
+			t.Fatalf("missing review choice: %s", msg)
+		}
+	}
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -261,6 +260,11 @@ func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.Unveri
 }
 
 func planLiveDaemonInit(opts initCLIOptions, env *initEnvironment, report *initReport) {
+	if env.previousAttachment != nil {
+		// Replay checks the saved payload and active binding at the server.
+		// Current catalog choices and fresh-attachment readiness are irrelevant.
+		return
+	}
 	if env.daemon.Issue != nil {
 		appendUniqueInitIssue(&report.Blockers, env.daemon.Issue.Code, env.daemon.Issue.Message)
 	}
@@ -439,20 +443,20 @@ func checkLiveProfileRefConflict(name, version string, current *domain.ProfileRe
 }
 
 func planLiveUnattachedProject(opts initCLIOptions, env *initEnvironment, report *initReport) {
-	pinnedReplay := hasLiveAttachKey(opts) && opts.expectedHead != ""
 	switch {
 	case !env.workspace.GitRepository:
+		if opts.hasRoot {
+			if target, err := filepath.Abs(opts.root); err != nil || local.CheckNoSymlinks(target) != nil {
+				appendUniqueInitIssue(&report.Blockers, "unsafe_target", "target directory must be a canonical path free of symlinks")
+			}
+		}
 		appendUniqueInitIssue(&report.Blockers, "not_git_repository", "target directory must be inside a non-bare local Git repository to attach")
-	case !pinnedReplay && !env.workspace.HeadPresent:
+	case !env.workspace.HeadPresent:
 		appendUniqueInitIssue(&report.Blockers, "head_commit_missing", "Git repository must have a committed HEAD before attaching")
-	case !pinnedReplay && !env.workspace.WorktreeConstraintsOK:
+	case !env.workspace.WorktreeConstraintsOK:
 		appendUniqueInitIssue(&report.Blockers, "worktree_constraints_failed", "repository failed local worktree or protected path readiness checks")
 	}
-	if pinnedReplay {
-		checkExpectedGitRepoIdentityPins(opts, env.workspace, &report.Blockers)
-	} else {
-		checkExpectedGitIdentityPins(opts, env.workspace, &report.Blockers)
-	}
+	checkExpectedGitIdentityPins(opts, env.workspace, &report.Blockers)
 
 	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
 	if env.currentProject != nil && (opts.projectID != "" || !opts.apply) {
@@ -503,7 +507,7 @@ func selectDaemonTeam(
 		SeparateSessionsEnforced: true,
 	}
 	if cat == nil || len(cat.Profiles) == 0 {
-		appendUniqueInitIssue(blockers, "no_daemon_profiles", "running arteld catalog has no trusted named role profiles available")
+		appendUniqueInitIssue(blockers, "no_daemon_profiles", "both coordinator and developer role profiles are required for live project attachment (empty catalog)")
 		return team
 	}
 
@@ -662,7 +666,7 @@ func resolveDaemonOptionalProfiles(
 }
 
 func validateLocalMatchingDaemonNativeResearch(opts initCLIOptions, env *initEnvironment, matched *acp.SafeResearchProfileSummary, blockers *[]initIssue) bool {
-	if matched == nil || matched.Mode == acp.ResearchLandlock || hasLiveAttachKey(opts) || env == nil || !env.hasLoadedCfg {
+	if matched == nil || matched.Mode == acp.ResearchLandlock || env == nil || !env.hasLoadedCfg {
 		return true
 	}
 	localRes, ok := env.loadedExisting.ResearchProfiles[matched.Name]
@@ -1611,6 +1615,10 @@ func planOfflineNativeResearch(
 			team.ResearchProfileVersion = ver
 			return
 		}
+	}
+	if opts.projectID != "" && !opts.hasRoot {
+		appendUniqueInitIssue(blockers, "native_research_checkout_unavailable", "pass --root for the registered checkout before preparing a project-specific research policy offline")
+		return
 	}
 	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
 		appendInitResearchHostBlocker(err, blockers)
@@ -2890,22 +2898,31 @@ func renderLiveAlreadyConfigured(opts initCLIOptions, report initReport, out, er
 	return 0
 }
 
-func applyInitLiveDaemon(ctx context.Context, opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
-	if hasLiveAttachKey(opts) {
-		return applyKeyedLiveAttach(ctx, opts, env, report, out, errOut)
+func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
+	if env.previousAttachment != nil {
+		return submitInitAttachment(opts, env, report, out, errOut)
 	}
-	if env.currentProject != nil && env.currentProject.Attached {
+	if opts.replayOnly {
+		if env.daemon.Issue != nil {
+			return initFail(errOut, 1, env.daemon.Issue.Message)
+		}
+		return initFail(errOut, 1, "no verified attachment receipt for --request-id "+opts.requestID+" in this database; verify the original daemon before retrying with --replay-only")
+	}
+	if report.Status == "already_configured" {
 		return renderLiveAlreadyConfigured(opts, report, out, errOut)
 	}
 
 	if !opts.approveAttach {
 		return initFail(errOut, 2, "attaching this repository to the running arteld requires explicit owner authorization (--approve-attach)")
 	}
-	if env.currentProject != nil && !env.currentProject.Attached && opts.projectID == "" && opts.requestID == "" {
-		return initFail(errOut, 1, "repository is already registered as unbound project "+env.currentProject.Project.ID+"; pass --project "+env.currentProject.Project.ID+" to attach it (or --request-id to replay a previous new-project attach)")
-	}
 	if len(report.Blockers) > 0 {
-		return initFail(errOut, 1, report.Blockers[0].Message)
+		return initFail(errOut, 1, report.Blockers[0].Code+": "+report.Blockers[0].Message)
+	}
+	if env.currentProject != nil && env.currentProject.Attached {
+		return initFail(errOut, 1, "project already configured under a different request ID")
+	}
+	if env.currentProject != nil && opts.projectID == "" {
+		return initFail(errOut, 1, "repository is already registered as unbound project "+env.currentProject.Project.ID+"; pass --project "+env.currentProject.Project.ID+" to attach it")
 	}
 	if len(report.MissingInputs) > 0 {
 		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
@@ -2914,41 +2931,23 @@ func applyInitLiveDaemon(ctx context.Context, opts initCLIOptions, env *initEnvi
 		return initFail(errOut, 1, "both coordinator and developer role profiles are required for live project attachment")
 	}
 
-	payload, exitCode, err := buildNormalizedLiveAttachPayload(opts, env, nil)
-	if err != nil {
-		return initFail(errOut, exitCode, err.Error())
-	}
-	return executeLiveAttachRequest(opts, env, report, payload, false, out, errOut)
+	return submitInitAttachment(opts, env, report, out, errOut)
 }
 
-func applyKeyedLiveAttach(ctx context.Context, opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
-	if env.daemon.Issue != nil && (!env.daemon.OwnerAuthOK || !env.daemon.ACPConfigLoaded || env.daemon.Issue.Code != "daemon_projects_unavailable") {
-		return initFail(errOut, 1, env.daemon.Issue.Message)
-	}
-	if !env.daemon.OwnerAuthOK {
-		return initFail(errOut, 1, "owner authentication failed against running arteld")
-	}
-	if !env.daemon.ACPConfigLoaded {
-		return initFail(errOut, 1, "running arteld has no --acp-config loaded (manual mode preserved)")
-	}
-	saved, err := lookupInitAttachment(opts)
-	if err != nil {
-		return initFail(errOut, 1, err.Error())
-	}
-	if saved == nil && opts.projectID != "" && env.currentProject == nil {
-		if err := inspectInitProjectByID(ctx, opts, env); err != nil {
-			return initFail(errOut, 1, err.Error())
-		}
-		report = buildInitReport(opts, env)
-	}
+func submitInitAttachment(opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
+	saved := env.previousAttachment
 	payload, exitCode, err := buildNormalizedLiveAttachPayload(opts, env, saved)
 	if err != nil {
 		return initFail(errOut, exitCode, err.Error())
 	}
-	return executeLiveAttachRequest(opts, env, report, payload, saved != nil, out, errOut)
+	return executeLiveAttachRequest(opts, env, report, payload, out, errOut)
 }
 
-func executeLiveAttachRequest(opts initCLIOptions, env *initEnvironment, report initReport, payload app.AttachProjectRequest, replayOnly bool, out, errOut io.Writer) int {
+func initAttachError(err error, key string) string {
+	return strings.Replace(formatProjectError(err, key, false), "retry with --request-id ", "retry with --replay-only --request-id ", 1)
+}
+
+func executeLiveAttachRequest(opts initCLIOptions, env *initEnvironment, report initReport, payload app.AttachProjectRequest, out, errOut io.Writer) int {
 	key, err := resultKey(opts.requestID)
 	if err != nil {
 		return initFail(errOut, 2, err.Error())
@@ -2959,23 +2958,23 @@ func executeLiveAttachRequest(opts initCLIOptions, env *initEnvironment, report 
 	}
 
 	path := "/v1/projects/attach"
-	if replayOnly {
+	if opts.replayOnly || env.previousAttachment != nil {
 		path += "?replay_only=true"
 	}
 	var receipt domain.ProjectAttachmentReceipt
-	if _, err := doProjectRequest(opts.endpoint, token, http.MethodPost, path, key, projectReadinessClientTimeout, payload, &receipt); err != nil {
-		return initFail(errOut, 1, formatProjectError(err, key, false))
+	if _, err := doPinnedProjectRequest(env.connection, token, http.MethodPost, path, key, projectReadinessClientTimeout, payload, &receipt); err != nil {
+		return initFail(errOut, 1, initAttachError(err, key))
 	}
 	if !validProjectAttachmentReceipt(receipt) {
-		return initFail(errOut, 1, "invalid attachment receipt; retry with --request-id "+key)
+		return initFail(errOut, 1, "invalid attachment receipt; retry with --replay-only --request-id "+key)
 	}
 
 	var readiness app.ProjectReadinessReport
-	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+receipt.Project.ID+"/readiness", "", projectReadinessClientTimeout, nil, &readiness); err != nil {
-		return initFail(errOut, 1, "project attached (ID "+receipt.Project.ID+"; retry with --request-id "+key+") but readiness check failed: "+formatProjectError(err, "", true))
+	if _, err := doPinnedProjectRequest(env.connection, token, http.MethodGet, "/v1/projects/"+receipt.Project.ID+"/readiness", "", projectReadinessClientTimeout, nil, &readiness); err != nil {
+		return initFail(errOut, 1, "project attached (ID "+receipt.Project.ID+"; retry with --replay-only --request-id "+key+") but readiness check failed: "+formatProjectError(err, "", true))
 	}
 	if !validProjectReadinessReport(receipt.Project.ID, readiness) {
-		return initFail(errOut, 1, "project attached (ID "+receipt.Project.ID+"; retry with --request-id "+key+") but readiness API returned an invalid response")
+		return initFail(errOut, 1, "project attached (ID "+receipt.Project.ID+"; retry with --replay-only --request-id "+key+") but readiness API returned an invalid response")
 	}
 	return finishLiveAttachReport(opts, env, report, receipt, readiness, key, out, errOut)
 }
@@ -3134,7 +3133,7 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 		DeliveryChecks:        resolveLiveOptionalDeliveryChecks(opts, cat),
 		MaxConcurrentRequests: opts.maxConcurrent,
 	}
-	if opts.projectID != "" && !opts.hasRoot {
+	if opts.projectID != "" {
 		if saved != nil {
 			req.ExpectedProjectVersion = saved.Project.Version
 		} else {
@@ -3264,10 +3263,10 @@ func finishLiveAttachReport(
 
 	rendered, err := formatInitReportOutput(opts.asJSON, report)
 	if err != nil {
-		return initFail(errOut, 1, "operation committed with ID "+receipt.Project.ID+"; unable to encode init report; retry with --request-id "+key)
+		return initFail(errOut, 1, "operation committed with ID "+receipt.Project.ID+"; unable to encode init report; retry with --replay-only --request-id "+key)
 	}
-	if code := printCommittedResult(out, errOut, "init", rendered, receipt.Project.ID, key); code != 0 {
-		return code
+	if printOutput(out, rendered) != 0 {
+		return initFail(errOut, 1, "operation committed with ID "+receipt.Project.ID+"; could not write stdout; retry with --replay-only --request-id "+key)
 	}
 	if !readiness.Ready {
 		return projectNotReadyExitCode

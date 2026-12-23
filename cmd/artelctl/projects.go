@@ -557,6 +557,16 @@ func runProjectsReadiness(args []string, out, errOut io.Writer) int {
 }
 
 func doProjectRequest(endpoint, token, method, path, key string, timeout time.Duration, body, out any) ([]byte, error) {
+	connection, connectErr := discoverDaemon(endpoint)
+	if connectErr != nil {
+		return nil, connectErr
+	}
+	return doPinnedProjectRequest(connection, token, method, path, key, timeout, body, out)
+}
+
+// Keep all steps of a multi-request operation on one verified database.
+// The transport can refresh a certificate, but rejects a different database.
+func doPinnedProjectRequest(connection local.DaemonConnection, token, method, path, key string, timeout time.Duration, body, out any) ([]byte, error) {
 	var payload []byte
 	var err error
 	if body != nil {
@@ -572,10 +582,6 @@ func doProjectRequest(endpoint, token, method, path, key string, timeout time.Du
 		reader = bytes.NewReader(payload)
 	}
 
-	connection, connectErr := discoverDaemon(endpoint)
-	if connectErr != nil {
-		return nil, connectErr
-	}
 	client := connection.HTTPClient(timeout)
 	defer client.CloseIdleConnections()
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.

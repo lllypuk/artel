@@ -742,6 +742,8 @@ func assertInitBlocksOnReadinessFetchError(t *testing.T, env *projectCLITestEnv,
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/acp/profiles":
 			_, _ = w.Write([]byte(`{"acp_config_loaded":true,"profiles":[{"name":"coord","version":"` + strings.Repeat("a", 64) + `"}],"review_profiles":[],"research_profiles":[],"delivery_check_profiles":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/attach":
+			_ = json.NewEncoder(w).Encode(map[string]string{"request_id": r.Header.Get("Idempotency-Key")})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
 			_, _ = w.Write([]byte(`{"items":[{"id":"` + projID + `","name":"A","root_path":"` + repoA + `","review_mode":"coordinator","archived":false,"version":1}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/"+projID+"/readiness":
@@ -754,12 +756,13 @@ func assertInitBlocksOnReadinessFetchError(t *testing.T, env *projectCLITestEnv,
 		}
 	}))
 	defer errSrv.Close()
-	_, errReadiness := runInitCLI(t, 1,
-		"--apply", "--approve-attach", "--project", projID, "--root", repoA,
-		"--endpoint", errSrv.URL, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
-	)
-	if attachCalled || !strings.Contains(errReadiness, "readiness") {
-		t.Fatalf("readiness fetch error must block before attach: attachCalled=%v err=%q", attachCalled, errReadiness)
+	for _, keyArgs := range [][]string{nil, {"--request-id", uuid.NewV4().String()}} {
+		args := []string{"--apply", "--approve-attach", "--project", projID, "--root", repoA,
+			"--endpoint", errSrv.URL, "--token-file", env.tokenPath, "--data-dir", env.dataDir}
+		_, errReadiness := runInitCLI(t, 1, append(args, keyArgs...)...)
+		if attachCalled || !strings.Contains(errReadiness, "readiness") {
+			t.Fatalf("readiness fetch error must block before attach: attachCalled=%v err=%q", attachCalled, errReadiness)
+		}
 	}
 }
 
@@ -1057,10 +1060,11 @@ func commitNewFileForInitTest(t *testing.T, repoDir, filename, content string) s
 }
 
 type dropFirstAttachResponseProxy struct {
-	url     string
-	mu      sync.Mutex
-	dropped int
-	bodies  [][]byte
+	url      string
+	mu       sync.Mutex
+	dropped  int
+	statuses []int
+	bodies   [][]byte
 }
 
 func (p *dropFirstAttachResponseProxy) snapshot() (int, [][]byte) {
@@ -1110,6 +1114,7 @@ func newDropFirstAttachResponseProxy(t *testing.T, env *projectCLITestEnv, targe
 		defer func() { _ = resp.Body.Close() }()
 		if isTarget {
 			state.mu.Lock()
+			state.statuses = append(state.statuses, resp.StatusCode)
 			shouldDrop := state.dropped == 0
 			if shouldDrop {
 				state.dropped++
@@ -1174,7 +1179,7 @@ func assertInitExpectedHeadDriftRejected(t *testing.T, env *projectCLITestEnv, r
 	}
 	_, errStaleReqID := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--expected-head", headA, "--request-id", uuid.NewV4().String()}, headCommon...)...)
 	if !strings.Contains(errStaleReqID, "expected_head") || len(env.listProjects(t)) != 0 {
-		t.Fatalf("fresh stale --expected-head with --request-id must be rejected by server without side effects: err=%q items=%+v", errStaleReqID, env.listProjects(t))
+		t.Fatalf("fresh stale --expected-head with --request-id must be rejected without side effects: err=%q items=%+v", errStaleReqID, env.listProjects(t))
 	}
 	return headB
 }
@@ -2363,4 +2368,27 @@ func assertInitUntrustedSymlinkPATHArtelctlAndClaudeHints(t *testing.T, fx initT
 	if strings.Contains(loginText, repoClaude) || strings.Contains(loginText, " claude login") || strings.Contains(loginText, " auth login") {
 		t.Fatalf("login_steps must not recommend repo or bare claude login:\n%s", loginText)
 	}
+}
+
+func TestInitOfflineProjectDoesNotUseForeignCheckout(t *testing.T) {
+	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp"})
+	repo, head := newTempGitRepo(t, canonicalProjectTempDir(t), "foreign")
+	t.Chdir(repo)
+	id := uuid.NewV4().String()
+	args := []string{"--json", "--project", id, "--artelctl", fx.artelctl, "--arteld", fx.arteld, "--coordinator-model", "m", "--developer-model", "m"}
+	research := append(slices.Clone(args), "--with-research", "--research-model", "research")
+	preview, _ := runInitWithArgsJSON(t, 0, research...)
+	if !hasInitIssueCode(preview.Blockers, "native_research_checkout_unavailable") {
+		t.Fatalf("missing checkout blocker for research: %+v", preview.Blockers)
+	}
+	runInitCLI(t, 1, append(research, "--apply")...)
+	assertPathsAbsent(t, fx.acpCfgPath, fx.profiles)
+	for _, flags := range [][]string{args, append(slices.Clone(args), "--apply")} {
+		rep, _ := runInitWithArgsJSON(t, 0, flags...)
+		steps := strings.Join(rep.NextSteps, "\n")
+		if rep.Workspace.GitRoot != "" || strings.Contains(steps, repo) || strings.Contains(steps, head) || strings.Contains(steps, "--root ") || !strings.Contains(steps, "--project "+id) {
+			t.Fatalf("foreign checkout used as project target: %+v %s", rep.Workspace, steps)
+		}
+	}
+	assertInitNoSentinelExec(t, fx.marker)
 }

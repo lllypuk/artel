@@ -33,6 +33,8 @@ func probeInitResearchMode(mode acp.ResearchMode) error {
 }
 
 type initEnvironment struct {
+	connection                  local.DaemonConnection
+	previousAttachment          *domain.ProjectAttachmentReceipt
 	paths                       local.Paths
 	acpConfigPath               string
 	profilesDir                 string
@@ -100,6 +102,12 @@ func inspectInitEnvironment(ctx context.Context, opts initCLIOptions) (*initEnvi
 	env.binForbidden = binForbidden
 	probeWorkspaceAndDependents(ctx, opts, env)
 	probeDaemonState(ctx, opts, env)
+	if opts.projectID != "" && !opts.hasRoot && env.daemon.State != "running" {
+		// The invoking directory still constrains binaries and private paths.
+		// Its Git identity cannot stand in for an unknown registered checkout.
+		env.workspace = initWorkspaceInfo{Issues: env.workspace.Issues}
+		env.mainCheckoutRoot = ""
+	}
 	return env, nil
 }
 
@@ -1037,6 +1045,7 @@ func probeDaemonState(ctx context.Context, opts initCLIOptions, env *initEnviron
 		State:    "running",
 		Endpoint: conn.Endpoint(),
 	}
+	env.connection = conn
 	probeRunningDaemonDetails(ctx, opts, env)
 }
 
@@ -1084,7 +1093,7 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 	}
 
 	var catalog app.ACPProfileCatalogResponse
-	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/acp/profiles", "", projectDefaultClientTimeout, nil, &catalog); err != nil {
+	if _, err := doPinnedProjectRequest(env.connection, token, http.MethodGet, "/v1/acp/profiles", "", projectDefaultClientTimeout, nil, &catalog); err != nil {
 		env.daemon.Issue = &initIssue{Code: "daemon_profiles_unavailable", Message: formatProjectError(err, "", false)}
 		return
 	}
@@ -1096,9 +1105,32 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 	env.daemon.ACPConfigLoaded = catalog.ACPConfigLoaded
 	env.daemon.Catalog = &catalog
 
+	if hasLiveAttachKey(opts) && catalog.ACPConfigLoaded {
+		receipt, err := lookupInitAttachment(opts, env.connection, token)
+		if err != nil {
+			env.daemon.Issue = &initIssue{Code: "attachment_history_unavailable", Message: err.Error()}
+			return
+		}
+		if receipt != nil {
+			env.previousAttachment = receipt
+			if opts.projectID == receipt.Project.ID && !opts.hasRoot {
+				opts.root = receipt.Binding.CanonicalRoot
+				probeWorkspaceAndDependents(ctx, opts, env)
+			}
+			return
+		}
+		if opts.replayOnly {
+			return
+		}
+	}
+
+	probeRegisteredProject(ctx, opts, env, token)
+}
+
+func probeRegisteredProject(ctx context.Context, opts initCLIOptions, env *initEnvironment, token string) {
 	var list projectListResponse
-	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects", "", projectDefaultClientTimeout, nil, &list); err != nil {
-		if opts.projectID != "" && !hasLiveAttachKey(opts) && inspectInitProjectByID(ctx, opts, env) == nil {
+	if _, err := doPinnedProjectRequest(env.connection, token, http.MethodGet, "/v1/projects", "", projectDefaultClientTimeout, nil, &list); err != nil {
+		if opts.projectID != "" && inspectInitProjectByID(ctx, opts, env) == nil {
 			return
 		}
 		env.daemon.Issue = &initIssue{Code: "daemon_projects_unavailable", Message: formatProjectError(err, "", false)}
@@ -1120,7 +1152,7 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 	}
 
 	var report app.ProjectReadinessReport
-	_, err = doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+matched.ID+"/readiness", "", projectReadinessClientTimeout, nil, &report)
+	_, err := doPinnedProjectRequest(env.connection, token, http.MethodGet, "/v1/projects/"+matched.ID+"/readiness", "", projectReadinessClientTimeout, nil, &report)
 	if err != nil {
 		env.currentReadinessErr = errors.New("failed to inspect current project readiness: " + formatProjectError(err, "", true))
 		env.currentProject = &initCurrentProjectInfo{

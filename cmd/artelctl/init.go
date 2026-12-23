@@ -46,6 +46,8 @@ When --apply is given:
     it). Requires explicit --approve-attach to attach an unbound repository via
     POST /v1/projects/attach with verified Git identity/HEAD and pinned profile
     versions, then confirms readiness via GET /v1/projects/{id}/readiness.
+    After a lost response add --replay-only with the original --request-id and
+    the same attachment arguments. No receipt means no new write.
     On repeat for an already-configured project, shows actual configuration and
     readiness without replacing bindings or creating duplicates.
 
@@ -65,6 +67,7 @@ type initCLIOptions struct {
 	asJSON                bool
 	apply                 bool
 	approveAttach         bool
+	replayOnly            bool
 	root                  string
 	hasRoot               bool
 	name                  string
@@ -327,7 +330,7 @@ func initCmd(args []string, out, errOut io.Writer) int {
 		return initFail(errOut, 1, msg)
 	}
 	if report.Daemon.State == "running" {
-		return applyInitLiveDaemon(ctx, opts, env, report, out, errOut)
+		return applyInitLiveDaemon(opts, env, report, out, errOut)
 	}
 	return applyInitOfflinePrepare(opts, env, report, out, errOut)
 }
@@ -348,6 +351,7 @@ func newInitFlagSet(opts *initCLIOptions) *flag.FlagSet {
 	fs.StringVar(&opts.listen, "listen", initDefaultListen, "loopback listen address for manual arteld start command")
 	fs.StringVar(&opts.acpConfigPath, "acp-config", "", "private ACP config file path for offline preparation")
 	fs.StringVar(&opts.profilesDir, "profiles-dir", "", "private parent directory for prepared isolated role HOMEs")
+	fs.BoolVar(&opts.replayOnly, "replay-only", false, "recover a committed attachment using --apply --approve-attach --request-id without creating one")
 	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for safe live attach retry")
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD commit SHA to pin during live attach")
 	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory to pin during live attach")
@@ -422,7 +426,7 @@ func parseInitFlags(args []string, out io.Writer) (initCLIOptions, bool, string)
 			opts.hasMaxConcurrent = true
 		case "isolation":
 			opts.hasIsolation = true
-		case "json", "apply", "approve-attach", "with-research":
+		case "json", "apply", "approve-attach", "replay-only", "with-research":
 			return
 		}
 		if emptyFlag == "" && f.Value.String() == "" {
@@ -505,6 +509,9 @@ func validateInitIdentityOptions(opts initCLIOptions) error {
 }
 
 func validateInitPolicyOptions(opts initCLIOptions) error {
+	if opts.replayOnly && !hasLiveAttachKey(opts) {
+		return errors.New("--replay-only requires --apply --approve-attach and the original --request-id")
+	}
 	if opts.requestID != "" && !validCanonicalID(opts.requestID) {
 		return errors.New("--request-id must be a canonical UUID")
 	}

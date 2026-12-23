@@ -207,6 +207,9 @@ starts. Then give the owner:
 Do **not** start `arteld`. Wait until the owner confirms `arteld` is running, verify
 `artelctl status --json`, then proceed to Step 2B to attach the repository.
 
+For offline `--project` without `--root`, wait for live preview to identify the registered checkout.
+Supply its verified `--root` explicitly before generating a repository-specific research policy offline.
+
 ### Step 2B — Running verified `arteld` (first or additional project without restart)
 
 Reuse the running daemon — never restart it and never interrupt active requests in other projects.
@@ -266,8 +269,7 @@ and loses the owner's agreed policy.
      read-only preview reports a mismatch blocker (`expected_head_mismatch`,
      `expected_repo_common_dir_mismatch`, or `expected_object_format_mismatch`), while
      `--apply --approve-attach` prints an error to stderr and exits `1` with zero side effects
-     (rejected locally when `--request-id` is omitted, or rejected by the server as a conflict on a
-     fresh `--request-id`). Never silently substitute the newer Git identity or `HEAD`: re-run
+     (fresh UUIDs follow the same checks as CLI-generated ones). Never silently substitute the newer Git identity or `HEAD`: re-run
      read-only live preview (`artelctl init --json ...`), present the updated `workspace` and
      evaluated fields to the owner, and after fresh owner consent run the new attempt with a
      **fresh `--request-id` UUID** and the new pinned values.
@@ -297,13 +299,14 @@ and loses the owner's agreed policy.
    - Exit `1` / `2` or **lost response**: report the sanitized error from stderr. On an **unknown
      outcome** (lost response, disconnect, timeout, or HTTP 5xx), **reconcile actual state first**
      (`artelctl projects list --root /abs/path/to/repo` and `artelctl init --json --root /abs/path/to/repo`)
-     and **never replace the `--request-id`**. To retrieve the stored receipt (or finish an uncertain
-     commit), replay the **exact same command** with the **original saved `--request-id <ATTACH_UUID>`**
+     and **never replace the `--request-id`**. To retrieve the stored receipt, add **`--replay-only`**
+     to the original `init --apply --approve-attach` command with the **original saved `--request-id <ATTACH_UUID>`**
      and **identical parameters** — including the **original `--expected-head <ORIGINAL_HEAD_SHA>`**,
      `--expected-repo-common-dir`, `--expected-object-format` (even if `HEAD` later moved), and the
      **original project selector** (keep new-project flags such as `--name`/`--description`/`--review-mode`
      instead of switching to `--project <UUID>`, or keep `--project <UUID>` if attaching an existing
-     project). Only generate a new `--request-id` after a confirmed rejection when changing parameters
+     project). If the receipt is missing, stop and verify the original daemon and database. Never remove
+     `--replay-only` to force recovery. Only generate a new `--request-id` after a confirmed rejection when changing parameters
      (such as a new owner-approved `HEAD`).
 
 ### Step 2C — Repeat `init` on an already-configured project
@@ -409,7 +412,7 @@ blocks); `q` exits cleanly.
   2. Read current state (`projects list`, `requests show`, `callbacks show`) to see whether the
      mutation committed.
   3. Replay with the **exact original `--request-id <UUID>` and identical payload** to retrieve the
-     stored receipt without duplicating work (for `artelctl init --apply --approve-attach`, preserve
+     stored receipt without duplicating work (for `artelctl init --apply --approve-attach`, add `--replay-only` and preserve
      the original `--expected-head <ORIGINAL_HEAD_SHA>` and the original project selector —
      `--name`/new-project flags vs `--project <UUID>` — even if `HEAD` has since moved).
 - **Unknown callback or notification (`state: "unknown"` / `daemon_restart`)**:

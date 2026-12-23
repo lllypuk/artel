@@ -14,17 +14,13 @@ import (
 
 // A caller-supplied UUID can also be the first submission. Only an existing
 // receipt authorizes recovery of previously computed defaults.
-func lookupInitAttachment(opts initCLIOptions) (*domain.ProjectAttachmentReceipt, error) {
-	token, err := loadOwnerProjectToken(opts.tokenPath)
-	if err != nil {
-		return nil, err
-	}
+func lookupInitAttachment(opts initCLIOptions, connection local.DaemonConnection, token string) (*domain.ProjectAttachmentReceipt, error) {
 	var history struct {
 		RequestID string                           `json:"request_id"`
 		Receipt   *domain.ProjectAttachmentReceipt `json:"receipt"`
 	}
-	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/attach", opts.requestID, projectDefaultClientTimeout, nil, &history); err != nil {
-		return nil, errors.New(formatProjectError(err, opts.requestID, false))
+	if _, err := doPinnedProjectRequest(connection, token, http.MethodGet, "/v1/projects/attach", opts.requestID, projectDefaultClientTimeout, nil, &history); err != nil {
+		return nil, errors.New(initAttachError(err, opts.requestID))
 	}
 	if history.RequestID != opts.requestID || (history.Receipt != nil && !validProjectAttachmentReceipt(*history.Receipt)) {
 		return nil, errors.New("invalid attachment history for --request-id " + opts.requestID)
@@ -40,7 +36,7 @@ func inspectInitProjectByID(ctx context.Context, opts initCLIOptions, env *initE
 		return err
 	}
 	var report app.ProjectReadinessReport
-	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+opts.projectID+"/readiness", "", projectReadinessClientTimeout, nil, &report); err != nil {
+	if _, err := doPinnedProjectRequest(env.connection, token, http.MethodGet, "/v1/projects/"+opts.projectID+"/readiness", "", projectReadinessClientTimeout, nil, &report); err != nil {
 		return errors.New(formatProjectError(err, "", true))
 	}
 	if !validProjectReadinessReport(opts.projectID, report) || report.Project.Archived {
@@ -50,7 +46,7 @@ func inspectInitProjectByID(ctx context.Context, opts initCLIOptions, env *initE
 		opts.root = report.Project.RootPath
 		probeWorkspaceAndDependents(ctx, opts, env)
 	}
-	env.currentProject = &initCurrentProjectInfo{Project: report.Project, Configured: &report.Configured, BindingSource: report.Configured.BindingSource, Attached: report.Configured.ACPProjectConfigured}
+	env.currentProject = &initCurrentProjectInfo{Project: report.Project, Configured: &report.Configured, BindingSource: report.Configured.BindingSource, Attached: report.Configured.ACPProjectConfigured || report.Configured.BindingSource == app.BindingSourceDurableInvalid}
 	env.currentReadiness = &report
 	return nil
 }
@@ -73,20 +69,17 @@ func resolveLiveAttachWorkspace(opts initCLIOptions, env *initEnvironment, saved
 		return ws, nil
 	}
 	probe := env.workspace
-	if opts.hasRoot && probe.GitRoot == "" {
-		if target, err := filepath.Abs(opts.root); err != nil || local.CheckNoSymlinks(target) != nil {
-			return liveAttachWorkspaceIdentity{}, errors.New("target directory must be a canonical path free of symlinks")
-		}
-	}
 	if !probe.GitRepository || probe.GitRoot == "" || !probe.HeadPresent || probe.HeadRevision == "" || probe.RepoCommonDir == "" || probe.ObjectFormat == "" {
 		return liveAttachWorkspaceIdentity{}, errors.New("cannot verify Git root, committed HEAD and repository identity for attachment")
 	}
 	ws := liveAttachWorkspaceIdentity{rootPath: probe.GitRoot, headRevision: probe.HeadRevision, repoCommonDir: probe.RepoCommonDir, objectFormat: probe.ObjectFormat}
-	if projectOnly {
+	if opts.projectID != "" {
 		if env.currentProject == nil || env.currentProject.Project.ID != opts.projectID || env.currentProject.Project.RootPath != probe.GitRoot {
 			return liveAttachWorkspaceIdentity{}, errors.New("cannot verify registered project checkout")
 		}
-		ws.rootPath = ""
+		if projectOnly {
+			ws.rootPath = ""
+		}
 	}
 	return ws, nil
 }
