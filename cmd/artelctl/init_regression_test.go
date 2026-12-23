@@ -2110,6 +2110,19 @@ func assertInitNonGitDestinationsAndSymlinkBlocked(t *testing.T, fx initTestFixt
 	if prevCWD.Installation.ArteldOK || prevCWD.Installation.ArteldPath != "" {
 		t.Fatalf("implicit cwd inside non-Git dir must reject hostile arteld: %+v", prevCWD.Installation)
 	}
+	for _, flag := range []string{"--data-dir", "--token-file"} {
+		dest := filepath.Join(nonGitDir, "private", "dest")
+		cfg := filepath.Join(nonGitDir, "config", "acp.json")
+		args := []string{"--json", "--artelctl", extArtelctl, flag, dest, "--acp-config", cfg,
+			"--agy-bin", filepath.Join(fx.binDir, "agy"), "--coordinator", "agy", "--developer", "agy",
+			"--coordinator-model", "m1", "--developer-model", "m1"}
+		rep, _ := runInitWithArgsJSON(t, 0, args...)
+		if rep.Installation.ArteldOK || rep.Installation.ArteldPath != "" || len(rep.Blockers) == 0 {
+			t.Fatalf("nested %s must not admit workspace binaries or private destinations: %+v", flag, rep.Installation)
+		}
+		runInitCLI(t, 1, append(args, "--apply")...)
+		assertPathsAbsent(t, dest, cfg)
+	}
 }
 
 func assertInitColdStartFromHomeStillWorks(t *testing.T) {

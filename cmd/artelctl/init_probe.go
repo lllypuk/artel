@@ -376,7 +376,7 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 	if !out.GitRepository {
 		out.GitRoot = ""
 		if isBenignNonGitInspection(insp.Issues) && !hasAnyDotGitAncestor(absInput) {
-			return out, "", benignNonGitTargetRoots(opts, paths, inputPath, absInput), true
+			return out, "", benignNonGitTargetRoots(opts, inputPath, absInput), true
 		}
 		if isBenignNonGitInspection(insp.Issues) {
 			appendUniqueInitIssue(&out.Issues, "git_boundaries_unverified", "target directory or ancestor contains an unreadable or invalid .git entry; repository boundaries could not be verified")
@@ -388,11 +388,11 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 	return out, insp.MainWorktreeRoot, repoRoots, boundariesReliable
 }
 
-func benignNonGitTargetRoots(opts initCLIOptions, paths local.Paths, rawInput, absInput string) []string {
+func benignNonGitTargetRoots(opts initCLIOptions, rawInput, absInput string) []string {
 	if absInput == "" {
 		return nil
 	}
-	if !opts.hasRoot && isAncestorOfUserOrDaemonRoot(absInput, paths) {
+	if !opts.hasRoot && isInitUserHome(absInput) {
 		return nil
 	}
 	var extras []string
@@ -404,22 +404,15 @@ func benignNonGitTargetRoots(opts initCLIOptions, paths local.Paths, rawInput, a
 	return app.RepositoryBoundaryRoots(absInput, "", extras...)
 }
 
-func isAncestorOfUserOrDaemonRoot(dir string, paths local.Paths) bool {
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		cleanHome := filepath.Clean(home)
-		if initPathWithin(dir, cleanHome) {
-			return true
-		}
-		if resolved, evalErr := filepath.EvalSymlinks(cleanHome); evalErr == nil && initPathWithin(dir, filepath.Clean(resolved)) {
-			return true
-		}
+// Cold start from HOME must allow the user's own installation and config.
+// A nested data directory or token never makes another workspace trusted.
+func isInitUserHome(dir string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return false
 	}
-	for _, p := range []string{paths.DataDir, paths.TokenFile} {
-		if p != "" && initPathWithin(dir, filepath.Clean(p)) {
-			return true
-		}
-	}
-	return false
+	resolved, err := filepath.EvalSymlinks(home)
+	return err == nil && resolved == dir
 }
 
 func probeWorkspaceRepoBoundaries(
