@@ -78,7 +78,11 @@ func formatInitText(r initReport) string {
 			strings.Join(r.Prepared.CreatedProfiles, ", "),
 			strings.Join(r.Prepared.PreservedProfiles, ", "),
 		)
-		fmt.Fprintf(&b, "Manual start command: %s\n", r.Prepared.ManualStartShell)
+		if r.Prepared.ManualStartShell != "" {
+			fmt.Fprintf(&b, "Manual start command: %s\n", r.Prepared.ManualStartShell)
+		} else {
+			b.WriteString("Manual start command: unavailable (no verified arteld binary outside repository or protected paths)\n")
+		}
 	}
 	if r.Readiness != nil {
 		fmt.Fprintf(&b, "Readiness: ready=%v workspace=%s acp=%s review=%s\n",

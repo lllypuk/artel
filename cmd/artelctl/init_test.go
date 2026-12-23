@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -321,8 +322,8 @@ func TestInitOfflineSingleAgentIsolatedSessionsAndLandlockOptIn(t *testing.T) {
 
 	rawPrev, _ := runInitCLI(t, 0, "--json", "--root", emptyDir, "--artelctl", fx.artelctl, "--arteld", fx.arteld)
 	prev := decodeInitJSON(t, rawPrev)
-	if prev.Workspace.GitRepository || prev.Team.Mode != "single_agent_isolated_sessions" || !prev.Team.SeparateSessionsEnforced {
-		t.Fatalf("expected cold-start single_agent_isolated_sessions, got ws=%+v team=%+v", prev.Workspace, prev.Team)
+	if prev.Workspace.GitRepository || len(prev.Blockers) != 0 || prev.Team.Mode != "single_agent_isolated_sessions" || !prev.Team.SeparateSessionsEnforced {
+		t.Fatalf("expected cold-start single_agent_isolated_sessions, got ws=%+v blockers=%+v team=%+v", prev.Workspace, prev.Blockers, prev.Team)
 	}
 	if prev.Team.Coordinator.ProfileName != "agy-coordinator" || prev.Team.Developer.ProfileName != "agy-developer" {
 		t.Fatalf("expected distinct role profile names for single agent, got %+v", prev.Team)
@@ -2010,4 +2011,318 @@ func TestInitLandlockAllowlistAndColonArtelctlRejection(t *testing.T) {
 	}
 	assertPathsAbsent(t, fx.acpCfgPath)
 	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func TestInitOfflineRedirectedWorktreeAndUntrustedArteldHintRegression(t *testing.T) {
+	t.Run("redirected-core-worktree-blocks-profiles-and-config", func(t *testing.T) {
+		assertInitRedirectedCoreWorktreeOfflineBlocked(t)
+	})
+	t.Run("repo-roots-unavailable-and-broken-dotgit-vs-unborn-head", func(t *testing.T) {
+		assertInitIncompleteBoundariesAndUnbornHead(t)
+	})
+	t.Run("symlink-separate-git-and-linked-worktree-destinations-blocked", func(t *testing.T) {
+		assertInitSymlinkAndSeparateGitDestinationsBlocked(t)
+	})
+	t.Run("repo-bin-arteld-in-path-never-recommended", func(t *testing.T) {
+		assertInitRepoBinArteldInPATHNeverRecommended(t)
+	})
+	t.Run("untrusted-arteld-artelctl-and-claude-hints-via-symlink-worktree-and-sepgit", func(t *testing.T) {
+		assertInitUntrustedHintsAcrossSymlinkWorktreeAndSepGit(t)
+	})
+}
+
+func assertInitRedirectedCoreWorktreeOfflineBlocked(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	sibling := filepath.Join(base, "sibling")
+	repo := filepath.Join(base, "redirected")
+	for _, d := range []string{sibling, repo} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLIGit(t, repo, "init", "-q")
+	runCLIGit(t, repo, "config", "core.worktree", sibling)
+
+	badProfiles := filepath.Join(repo, ".git", "profiles")
+	badConfig := filepath.Join(repo, ".git", "acp.json")
+	for _, tc := range []struct {
+		name  string
+		extra []string
+	}{
+		{"profiles-in-dotgit", []string{"--profiles-dir", badProfiles}},
+		{"config-in-dotgit", []string{"--acp-config", badConfig}},
+		{"external-destinations-still-blocked", nil},
+	} {
+		args := append([]string{
+			"--json", "--root", repo,
+			"--artelctl", fx.artelctl, "--arteld", fx.arteld,
+			"--coordinator", "agy", "--developer", "agy",
+			"--coordinator-model", "test", "--developer-model", "test",
+		}, tc.extra...)
+		prev, _ := runInitWithArgsJSON(t, 0, args...)
+		if len(prev.Blockers) == 0 || strings.Contains(strings.Join(prev.NextSteps, "\n"), "--apply") {
+			t.Fatalf("%s: preview must block without --apply hint: ws=%+v blockers=%+v next=%+v", tc.name, prev.Workspace, prev.Blockers, prev.NextSteps)
+		}
+		if _, errApply := runInitCLI(t, 1, append([]string{"--apply"}, args...)...); errApply == "" {
+			t.Fatalf("%s: expected non-empty stderr on blocked --apply", tc.name)
+		}
+	}
+	assertPathsAbsent(t, badProfiles, badConfig, offlineConfigLockPath(badConfig), fx.acpCfgPath, offlineConfigLockPath(fx.acpCfgPath), fx.profiles)
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitIncompleteBoundariesAndUnbornHead(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "normal-repo")
+
+	// 1. repo_roots_unavailable must block preview and --apply before writing config, lock, HOME, or policy.
+	origCollect := collectInitRepoBoundaryRoots
+	collectInitRepoBoundaryRoots = func(context.Context, string, string, string) ([]string, error) {
+		return nil, errors.New("simulated worktree list failure")
+	}
+	t.Cleanup(func() { collectInitRepoBoundaryRoots = origCollect })
+
+	unavailArgs := []string{
+		"--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "codex", "--developer", "agy",
+		"--coordinator-model", "gpt-5.4", "--developer-model", "gemini-neon",
+		"--with-research", "--research-model", "gpt-5.4",
+	}
+	prevUnavail, _ := runInitWithArgsJSON(t, 0, unavailArgs...)
+	if len(prevUnavail.Blockers) == 0 || prevUnavail.Blockers[0].Code != "repo_roots_unavailable" {
+		t.Fatalf("expected repo_roots_unavailable blocker, got %+v", prevUnavail.Blockers)
+	}
+	if _, errApply := runInitCLI(t, 1, append([]string{"--apply"}, unavailArgs...)...); !strings.Contains(errApply, "worktree roots") {
+		t.Fatalf("expected worktree roots error on --apply, got %q", errApply)
+	}
+	assertPathsAbsent(t, fx.acpCfgPath, offlineConfigLockPath(fx.acpCfgPath), fx.profiles)
+	collectInitRepoBoundaryRoots = origCollect
+
+	// 2. Broken .git pointer file must fail closed on offline --apply with zero writes.
+	brokenDir := filepath.Join(base, "broken-dotgit")
+	if err := os.MkdirAll(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenDir, ".git"), []byte("gitdir: /nonexistent/artel-missing-gitdir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brokenArgs := []string{
+		"--json", "--root", brokenDir, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy", "--developer", "agy", "--coordinator-model", "test", "--developer-model", "test",
+	}
+	if prevBroken, _ := runInitWithArgsJSON(t, 0, brokenArgs...); len(prevBroken.Blockers) == 0 {
+		t.Fatalf("broken .git preview must report blocker: ws=%+v", prevBroken.Workspace)
+	}
+	_, _ = runInitCLI(t, 1, append([]string{"--apply"}, brokenArgs...)...)
+	assertPathsAbsent(t, fx.acpCfgPath, offlineConfigLockPath(fx.acpCfgPath), fx.profiles)
+
+	// 3. Unborn repo (valid Git repo without committed HEAD): blocks --profiles-dir inside .git,
+	//    and still succeeds cleanly with external private destinations.
+	unborn := filepath.Join(base, "unborn-repo")
+	if err := os.MkdirAll(unborn, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, unborn, "init", "-q")
+	unbornBadProf := filepath.Join(unborn, ".git", "profiles")
+	_, _ = runInitCLI(t, 1,
+		"--apply", "--root", unborn, "--profiles-dir", unbornBadProf,
+		"--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy", "--developer", "agy", "--coordinator-model", "test", "--developer-model", "test",
+	)
+	assertPathsAbsent(t, unbornBadProf, fx.acpCfgPath)
+
+	repUnborn, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", unborn,
+		"--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy", "--developer", "agy", "--coordinator-model", "test", "--developer-model", "test",
+	)
+	if repUnborn.Status != "prepared" || !repUnborn.Applied {
+		t.Fatalf("valid unborn repo without HEAD must still prepare cleanly: %+v", repUnborn)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitSymlinkAndSeparateGitDestinationsBlocked(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	sepGitDir := filepath.Join(base, "sep-git")
+	mainRepo := filepath.Join(base, "main-repo")
+	if err := os.MkdirAll(mainRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, mainRepo, "init", "--separate-git-dir="+sepGitDir, "-q")
+	runCLIGit(t, mainRepo, "-c", "user.name=Artel Test", "-c", "user.email=test@artel.local", "commit", "--allow-empty", "-q", "-m", "root")
+	linkedWT := filepath.Join(base, "linked-wt")
+	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "wt", linkedWT, "HEAD")
+
+	linkProf := filepath.Join(base, "link-prof")
+	if err := os.Symlink(filepath.Join(linkedWT, "profiles"), linkProf); err != nil {
+		t.Fatal(err)
+	}
+	linkCfg := filepath.Join(base, "link-cfg")
+	if err := os.Symlink(filepath.Join(sepGitDir, "acp.json"), linkCfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range [][]string{
+		{"--profiles-dir", linkProf},
+		{"--acp-config", linkCfg},
+		{"--acp-config", filepath.Join(sepGitDir, "acp.json")},
+		{"--profiles-dir", filepath.Join(sepGitDir, "profiles")},
+	} {
+		args := append([]string{
+			"--apply", "--root", mainRepo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+			"--coordinator", "agy", "--developer", "agy", "--coordinator-model", "test", "--developer-model", "test",
+		}, extra...)
+		_, _ = runInitCLI(t, 1, args...)
+	}
+	assertPathsAbsent(t, filepath.Join(linkedWT, "profiles"), filepath.Join(sepGitDir, "acp.json"), filepath.Join(sepGitDir, "profiles"), fx.acpCfgPath)
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitRepoBinArteldInPATHNeverRecommended(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "repo")
+	extArtelDir := filepath.Join(base, "ext-artel")
+	repoBin := filepath.Join(repo, "bin")
+	for _, d := range []string{extArtelDir, repoBin} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extArtelctl := writeProjectSentinel(t, extArtelDir, "artelctl", fx.marker)
+	repoArteld := writeProjectSentinel(t, repoBin, "arteld", fx.marker)
+	t.Setenv("PATH", repoBin+string(os.PathListSeparator)+fx.binDir)
+
+	common := []string{
+		"--json", "--root", repo, "--artelctl", extArtelctl,
+		"--coordinator", "agy", "--developer", "agy",
+		"--coordinator-model", "test", "--developer-model", "test",
+	}
+	prev, _ := runInitWithArgsJSON(t, 0, common...)
+	if prev.Installation.ArteldOK || prev.Installation.ArteldPath != "" {
+		t.Fatalf("preview must reject repo arteld %s: inst=%+v", repoArteld, prev.Installation)
+	}
+	prevNext := strings.Join(prev.NextSteps, "\n")
+	if strings.Contains(prevNext, repoArteld) || strings.Contains(prevNext, "arteld --data-dir") {
+		t.Fatalf("preview next_steps must not recommend repo or bare arteld:\n%s", prevNext)
+	}
+
+	applied, _ := runInitWithArgsJSON(t, 0, append([]string{"--apply"}, common...)...)
+	if applied.Status != "prepared" || applied.Prepared == nil {
+		t.Fatalf("expected prepared status with external profiles: %+v", applied)
+	}
+	if len(applied.Prepared.ManualStartCommand) != 0 || applied.Prepared.ManualStartShell != "" {
+		t.Fatalf("prepared must omit unsafe manual_start command/shell when arteld is blocked: %+v", applied.Prepared)
+	}
+	appliedNext := strings.Join(applied.NextSteps, "\n")
+	if strings.Contains(appliedNext, repoArteld) || strings.Contains(appliedNext, "arteld --data-dir") {
+		t.Fatalf("prepared next_steps must not recommend repo or bare arteld:\n%s", appliedNext)
+	}
+	if !strings.Contains(strings.ToLower(appliedNext), "arteld") {
+		t.Fatalf("prepared next_steps must explain missing/blocked arteld obstacle:\n%s", appliedNext)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitUntrustedHintsAcrossSymlinkWorktreeAndSepGit(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy", "claude-agent-acp"})
+	base := canonicalProjectTempDir(t)
+	sepGitDir := filepath.Join(base, "sep-git")
+	mainRepo := filepath.Join(base, "main-repo")
+	if err := os.MkdirAll(mainRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, mainRepo, "init", "--separate-git-dir="+sepGitDir, "-q")
+	runCLIGit(t, mainRepo, "-c", "user.name=Artel Test", "-c", "user.email=test@artel.local", "commit", "--allow-empty", "-q", "-m", "root")
+	linkedWT := filepath.Join(base, "linked-wt")
+	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "wt", linkedWT, "HEAD")
+
+	repoBin := filepath.Join(mainRepo, "bin")
+	wtBin := filepath.Join(linkedWT, "bin")
+	extDir := filepath.Join(base, "ext-artel")
+	for _, d := range []string{repoBin, wtBin, extDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extArtelctl := writeProjectSentinel(t, extDir, "artelctl", fx.marker)
+	repoArtelctl := writeProjectSentinel(t, repoBin, "artelctl", fx.marker)
+	repoArteld := writeProjectSentinel(t, repoBin, "arteld", fx.marker)
+	wtArteld := writeProjectSentinel(t, wtBin, "arteld", fx.marker)
+	sepGitArteld := writeProjectSentinel(t, sepGitDir, "arteld", fx.marker)
+	repoClaude := writeProjectSentinel(t, repoBin, "claude", fx.marker)
+
+	assertInitUntrustedArteldOverrideAndSiblingSymlinks(t, fx, mainRepo, extDir, extArtelctl, wtArteld, sepGitArteld)
+	assertInitUntrustedSymlinkPATHArtelctlAndClaudeHints(t, fx, base, mainRepo, repoBin, extArtelctl, repoArtelctl, repoArteld, repoClaude)
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitUntrustedArteldOverrideAndSiblingSymlinks(t *testing.T, fx initTestFixture, mainRepo, extDir, extArtelctl, wtArteld, sepGitArteld string) {
+	t.Helper()
+	// 1. Explicit --arteld inside linked worktree blocks preview & --apply with zero writes.
+	explicitBad := []string{
+		"--json", "--root", mainRepo, "--artelctl", extArtelctl, "--arteld", wtArteld,
+		"--coordinator", "agy", "--developer", "agy", "--coordinator-model", "test", "--developer-model", "test",
+	}
+	if prev, _ := runInitWithArgsJSON(t, 0, explicitBad...); prev.Installation.ArteldOK || len(prev.Blockers) == 0 {
+		t.Fatalf("explicit --arteld in linked worktree must block: inst=%+v blockers=%+v", prev.Installation, prev.Blockers)
+	}
+	_, _ = runInitCLI(t, 1, append([]string{"--apply"}, explicitBad...)...)
+	assertPathsAbsent(t, fx.acpCfgPath)
+
+	// 2. Sibling symlink arteld -> linkedWT/bin/arteld and arteld -> sepGit/arteld must be rejected.
+	siblingLink := filepath.Join(extDir, "arteld")
+	for _, target := range []string{wtArteld, sepGitArteld} {
+		_ = os.Remove(siblingLink)
+		if err := os.Symlink(target, siblingLink); err != nil {
+			t.Fatal(err)
+		}
+		prev, _ := runInitWithArgsJSON(t, 0, "--json", "--root", mainRepo, "--artelctl", extArtelctl)
+		if prev.Installation.ArteldOK || prev.Installation.ArteldPath != "" || strings.Contains(strings.Join(prev.NextSteps, "\n"), target) {
+			t.Fatalf("sibling symlink arteld -> %s must be rejected: inst=%+v next=%+v", target, prev.Installation, prev.NextSteps)
+		}
+	}
+	_ = os.Remove(siblingLink)
+}
+
+func assertInitUntrustedSymlinkPATHArtelctlAndClaudeHints(t *testing.T, fx initTestFixture, base, mainRepo, repoBin, extArtelctl, repoArtelctl, repoArteld, repoClaude string) {
+	t.Helper()
+	// 3. Symlinked PATH directory pointing to repo/bin must reject arteld and claude CLI without bare-name fallback.
+	linkBin := filepath.Join(base, "link-bin")
+	if err := os.Symlink(repoBin, linkBin); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", linkBin+string(os.PathListSeparator)+fx.binDir)
+
+	// Explicit --artelctl inside repo blocks without emitting repo or bare artelctl in next_steps.
+	badCLI, _ := runInitWithArgsJSON(t, 0, "--json", "--root", mainRepo, "--artelctl", repoArtelctl)
+	if badCLI.Installation.ArtelctlOK || len(badCLI.Blockers) == 0 || strings.Contains(strings.Join(badCLI.NextSteps, "\n"), repoArtelctl) {
+		t.Fatalf("repo --artelctl must block without recommending it: inst=%+v blockers=%+v next=%+v", badCLI.Installation, badCLI.Blockers, badCLI.NextSteps)
+	}
+
+	// Claude prepared with external claude-agent-acp while R/bin/claude is first in PATH must NEVER emit R/bin/claude or bare "claude login".
+	claudeApplied, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", mainRepo, "--artelctl", extArtelctl,
+		"--coordinator", "claude", "--developer", "claude",
+		"--coordinator-model", "claude-opus-4-6", "--developer-model", "claude-opus-4-6",
+	)
+	if claudeApplied.Status != "prepared" || claudeApplied.Prepared == nil {
+		t.Fatalf("expected prepared claude config: %+v", claudeApplied)
+	}
+	if len(claudeApplied.Prepared.ManualStartCommand) != 0 || claudeApplied.Prepared.ManualStartShell != "" ||
+		strings.Contains(strings.Join(claudeApplied.NextSteps, "\n"), repoArteld) {
+		t.Fatalf("symlinked PATH repo arteld must be omitted from prepared hints: %+v next=%+v", claudeApplied.Prepared, claudeApplied.NextSteps)
+	}
+	loginText := strings.Join(claudeApplied.Prepared.LoginSteps, "\n")
+	if strings.Contains(loginText, repoClaude) || strings.Contains(loginText, " claude login") {
+		t.Fatalf("login_steps must not recommend repo or bare claude login:\n%s", loginText)
+	}
 }

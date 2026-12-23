@@ -23,8 +23,9 @@ import (
 )
 
 var (
-	probeLandlockIsolation   = acp.ProbeResearchIsolation
-	probeResearchSupervision = acp.ProbeResearchSupervision
+	probeLandlockIsolation       = acp.ProbeResearchIsolation
+	probeResearchSupervision     = acp.ProbeResearchSupervision
+	collectInitRepoBoundaryRoots = app.CollectRepositoryBoundaryRoots
 )
 
 func probeInitResearchMode(mode acp.ResearchMode) error {
@@ -32,26 +33,30 @@ func probeInitResearchMode(mode acp.ResearchMode) error {
 }
 
 type initEnvironment struct {
-	paths                    local.Paths
-	installation             initInstallationInfo
-	existingCfg              initExistingConfigInfo
-	loadedExisting           acp.Config
-	hasLoadedCfg             bool
-	workspace                initWorkspaceInfo
-	repoBoundaryRoots        []string
-	daemon                   initDaemonInfo
-	daemonProjects           []app.ProjectSummary
-	currentProject           *initCurrentProjectInfo
-	currentReadiness         *app.ProjectReadinessReport
-	currentReadinessErr      error
-	agents                   []initAgentInfo
-	agentByID                map[string]initAgentInfo
-	piPackageDir             string
-	dependencies             initDependenciesInfo
-	protectedRoots           []string
-	daemonStateExclWorktrees []string
-	binForbidden             []string
-	launchBlocked            []string
+	paths                       local.Paths
+	installation                initInstallationInfo
+	existingCfg                 initExistingConfigInfo
+	loadedExisting              acp.Config
+	hasLoadedCfg                bool
+	workspace                   initWorkspaceInfo
+	repoBoundaryRoots           []string
+	workspaceBoundariesReliable bool
+	artelctlBlocked             bool
+	arteldBlocked               bool
+	arteltuiBlocked             bool
+	daemon                      initDaemonInfo
+	daemonProjects              []app.ProjectSummary
+	currentProject              *initCurrentProjectInfo
+	currentReadiness            *app.ProjectReadinessReport
+	currentReadinessErr         error
+	agents                      []initAgentInfo
+	agentByID                   map[string]initAgentInfo
+	piPackageDir                string
+	dependencies                initDependenciesInfo
+	protectedRoots              []string
+	daemonStateExclWorktrees    []string
+	binForbidden                []string
+	launchBlocked               []string
 }
 
 func inspectInitEnvironment(ctx context.Context, opts initCLIOptions) (*initEnvironment, error) {
@@ -71,11 +76,10 @@ func inspectInitEnvironment(ctx context.Context, opts initCLIOptions) (*initEnvi
 	env := &initEnvironment{
 		paths: paths,
 	}
-	env.installation = probeInstallation(opts, paths, acpCfgPath, profilesDir)
 	env.existingCfg, env.loadedExisting, env.hasLoadedCfg = probeExistingConfig(acpCfgPath)
 
 	wsProtected := make([]string, 0, 8)
-	for _, p := range []string{paths.TokenFile, app.ReviewsRoot(paths.DataDir), env.installation.ACPConfigPath, env.installation.ProfilesDir} {
+	for _, p := range []string{paths.TokenFile, app.ReviewsRoot(paths.DataDir), acpCfgPath, profilesDir} {
 		if p != "" {
 			wsProtected = append(wsProtected, p)
 		}
@@ -86,25 +90,30 @@ func inspectInitEnvironment(ctx context.Context, opts initCLIOptions) (*initEnvi
 	daemonExclWT := appendNonEmptyPaths(make([]string, 0, len(wsProtected)+1), paths.DataDir)
 	daemonExclWT = append(daemonExclWT, wsProtected...)
 
-	binForbidden := collectInitBinaryForbiddenRoots(paths, env.installation, env.loadedExisting, env.hasLoadedCfg)
+	binForbidden := collectInitBinaryForbiddenRoots(paths, acpCfgPath, profilesDir, env.loadedExisting, env.hasLoadedCfg)
 	env.protectedRoots = wsProtected
 	env.daemonStateExclWorktrees = daemonExclWT
 	env.binForbidden = binForbidden
-	env.workspace, env.repoBoundaryRoots = probeWorkspace(ctx, opts, paths, wsProtected, daemonExclWT)
+	env.workspace, env.repoBoundaryRoots, env.workspaceBoundariesReliable = probeWorkspace(ctx, opts, paths, wsProtected, daemonExclWT)
 	env.launchBlocked = combineNonEmptyPaths(env.repoBoundaryRoots, env.binForbidden)
+	env.installation, env.artelctlBlocked, env.arteldBlocked, env.arteltuiBlocked = probeInstallation(opts, paths, acpCfgPath, profilesDir, env.launchBlocked)
 	env.dependencies = probeDependencies(opts, effectiveInitArtelctlPath(env), env.launchBlocked)
 	env.agents, env.agentByID, env.piPackageDir = probeAgents(opts, effectiveInitArtelctlPath(env), env.dependencies, env.launchBlocked)
 	probeDaemonState(ctx, opts, env)
 	return env, nil
 }
 
-func probeInstallation(opts initCLIOptions, paths local.Paths, acpCfgPath, profilesDir string) initInstallationInfo {
-	artelctlPath, artelctlOK := resolveArtelBinary(opts.artelctlBin, "artelctl", true)
+func probeInstallation(opts initCLIOptions, paths local.Paths, acpCfgPath, profilesDir string, blocked []string) (initInstallationInfo, bool, bool, bool) {
+	artelctlPath, artelctlOK, artelctlBlocked := resolveArtelBinaryOutsideBlocked(opts.artelctlBin, "artelctl", true, blocked)
 	if artelctlOK && strings.ContainsRune(filepath.Dir(artelctlPath), os.PathListSeparator) {
 		artelctlOK = false
 	}
-	arteldPath, arteldOK := resolveSiblingOrPathBinary(opts.arteldBin, artelctlPath, "arteld")
-	arteltuiPath, arteltuiOK := resolveSiblingOrPathBinary("", artelctlPath, "arteltui")
+	siblingRef := ""
+	if artelctlOK {
+		siblingRef = artelctlPath
+	}
+	arteldPath, arteldOK, arteldBlocked := resolveSiblingOrPathBinaryOutsideBlocked(opts.arteldBin, siblingRef, "arteld", blocked)
+	arteltuiPath, arteltuiOK, arteltuiBlocked := resolveSiblingOrPathBinaryOutsideBlocked("", siblingRef, "arteltui", blocked)
 	_, tokenStatErr := os.Lstat(paths.TokenFile)
 	return initInstallationInfo{
 		ArtelctlVersion:  artelctlVersion,
@@ -119,45 +128,97 @@ func probeInstallation(opts initCLIOptions, paths local.Paths, acpCfgPath, profi
 		TokenFilePresent: tokenStatErr == nil,
 		ACPConfigPath:    acpCfgPath,
 		ProfilesDir:      profilesDir,
-	}
+	}, artelctlBlocked, arteldBlocked, arteltuiBlocked
 }
 
-func resolveArtelBinary(override, name string, preferSelf bool) (string, bool) {
-	if override != "" {
-		return resolveRunnablePath(override)
+func checkBinaryOutsideBlocked(raw string, blocked []string) (string, bool, bool) {
+	if raw == "" {
+		return "", false, false
 	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", false, false
+	}
+	if app.PathOverlapsAnyRoot(abs, blocked) {
+		return "", false, true
+	}
+	resolved, ok := resolveRunnablePath(abs)
+	if !ok {
+		return "", false, false
+	}
+	if app.PathOverlapsAnyRoot(resolved, blocked) {
+		return "", false, true
+	}
+	return resolved, true, false
+}
+
+func resolveArtelBinaryOutsideBlocked(override, name string, preferSelf bool, blocked []string) (string, bool, bool) {
+	if override != "" {
+		return checkBinaryOutsideBlocked(override, blocked)
+	}
+	sawBlocked := false
 	if preferSelf {
 		if exe, err := os.Executable(); err == nil {
 			if p, ok := resolveRunnablePath(exe); ok && filepath.Base(p) == name {
-				return p, true
+				checked, checkedOK, blk := checkBinaryOutsideBlocked(exe, blocked)
+				if checkedOK {
+					return checked, true, false
+				}
+				if blk {
+					sawBlocked = true
+				}
 			}
 		}
 	}
 	if found, err := exec.LookPath(name); err == nil {
-		return resolveRunnablePath(found)
-	}
-	if preferSelf {
-		if exe, err := os.Executable(); err == nil {
-			return resolveRunnablePath(exe)
+		checked, checkedOK, blk := checkBinaryOutsideBlocked(found, blocked)
+		if checkedOK {
+			return checked, true, false
+		}
+		if blk {
+			return "", false, true
 		}
 	}
-	return "", false
+	if preferSelf && !sawBlocked {
+		if exe, err := os.Executable(); err == nil {
+			checked, checkedOK, blk := checkBinaryOutsideBlocked(exe, blocked)
+			if checkedOK {
+				return checked, true, false
+			}
+			if blk {
+				sawBlocked = true
+			}
+		}
+	}
+	return "", false, sawBlocked
 }
 
-func resolveSiblingOrPathBinary(override, refBinary, name string) (string, bool) {
+func resolveSiblingOrPathBinaryOutsideBlocked(override, refBinary, name string, blocked []string) (string, bool, bool) {
 	if override != "" {
-		return resolveRunnablePath(override)
+		return checkBinaryOutsideBlocked(override, blocked)
 	}
 	if refBinary != "" {
 		sibling := filepath.Join(filepath.Dir(refBinary), name)
-		if p, ok := resolveRunnablePath(sibling); ok {
-			return p, true
+		if _, err := os.Lstat(sibling); err == nil {
+			checked, checkedOK, blk := checkBinaryOutsideBlocked(sibling, blocked)
+			if checkedOK {
+				return checked, true, false
+			}
+			if blk {
+				return "", false, true
+			}
 		}
 	}
 	if found, err := exec.LookPath(name); err == nil {
-		return resolveRunnablePath(found)
+		checked, checkedOK, blk := checkBinaryOutsideBlocked(found, blocked)
+		if checkedOK {
+			return checked, true, false
+		}
+		if blk {
+			return "", false, true
+		}
 	}
-	return "", false
+	return "", false, false
 }
 
 func resolveRunnablePath(raw string) (string, bool) {
@@ -210,10 +271,10 @@ func appendNonEmptyPaths(dst []string, paths ...string) []string {
 	return dst
 }
 
-func collectInitBinaryForbiddenRoots(paths local.Paths, inst initInstallationInfo, cfg acp.Config, cfgLoaded bool) []string {
+func collectInitBinaryForbiddenRoots(paths local.Paths, acpCfgPath, profilesDir string, cfg acp.Config, cfgLoaded bool) []string {
 	roots := appendNonEmptyPaths(make([]string, 0, 8),
 		paths.DataDir, paths.TokenFile, paths.DataDir+".worktrees", paths.DataDir+".reviews",
-		inst.ACPConfigPath, inst.ProfilesDir,
+		acpCfgPath, profilesDir,
 	)
 	if !cfgLoaded {
 		return roots
@@ -257,14 +318,14 @@ func combineNonEmptyPaths(groups ...[]string) []string {
 	return out
 }
 
-func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths, protected, daemonExclWT []string) (initWorkspaceInfo, []string) {
+func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths, protected, daemonExclWT []string) (initWorkspaceInfo, []string, bool) {
 	inputPath := opts.root
 	if inputPath == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return initWorkspaceInfo{
 				Issues: []initIssue{{Code: "cwd_unavailable", Message: "current working directory is unavailable"}},
-			}, nil
+			}, nil, false
 		}
 		inputPath = cwd
 	}
@@ -273,24 +334,24 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 		return initWorkspaceInfo{
 			InputPath: inputPath,
 			Issues:    []initIssue{{Code: "root_unsafe_path", Message: "target directory could not be resolved cleanly"}},
-		}, nil
+		}, collectConservativeWorkspaceRoots(inputPath, "", ""), false
 	}
 
 	out := initWorkspaceInfo{InputPath: absInput, Issues: []initIssue{}}
 	info, err := os.Lstat(absInput)
 	if err != nil || !info.IsDir() {
 		out.Issues = append(out.Issues, initIssue{Code: "root_not_found", Message: "target directory does not exist or is not a directory"})
-		return out, nil
+		return out, collectConservativeWorkspaceRoots(inputPath, absInput, ""), false
 	}
 
 	inspectRoot := absInput
-	gitTop, topErr := detectGitTopLevel(ctx, absInput)
+	gitTop, rawTop, topErr := detectGitTopLevel(ctx, absInput)
 	if topErr != nil {
 		out.Issues = append(out.Issues, initIssue{
 			Code:    "git_toplevel_mismatch",
 			Message: "Git repository top-level does not contain target directory",
 		})
-		return out, nil
+		return out, collectConservativeWorkspaceRoots(inputPath, absInput, rawTop), false
 	}
 	if gitTop != "" {
 		inspectRoot = gitTop
@@ -312,14 +373,36 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 	}
 	if !out.GitRepository {
 		out.GitRoot = ""
-		return out, nil
+		if isBenignNonGitInspection(insp.Issues) && !hasAnyDotGitAncestor(absInput) {
+			return out, nil, true
+		}
+		if isBenignNonGitInspection(insp.Issues) {
+			appendUniqueInitIssue(&out.Issues, "git_boundaries_unverified", "target directory or ancestor contains an unreadable or invalid .git entry; repository boundaries could not be verified")
+		}
+		return out, collectConservativeWorkspaceRoots(inputPath, absInput, ""), false
 	}
 
-	repoRoots, rootErr := app.CollectRepositoryBoundaryRoots(ctx, out.GitRoot, "", out.RepoCommonDir)
+	repoRoots, boundariesReliable := probeWorkspaceRepoBoundaries(ctx, paths, inputPath, absInput, daemonExclWT, &out, insp)
+	return out, repoRoots, boundariesReliable
+}
+
+func probeWorkspaceRepoBoundaries(
+	ctx context.Context,
+	paths local.Paths,
+	inputPath, absInput string,
+	daemonExclWT []string,
+	out *initWorkspaceInfo,
+	insp worktree.ProjectInspection,
+) ([]string, bool) {
+	repoRoots, rootErr := collectInitRepoBoundaryRoots(ctx, out.GitRoot, "", out.RepoCommonDir)
+	boundariesReliable := !hasIncompleteGitBoundaryIssue(insp.Issues)
 	if rootErr != nil {
 		out.WorktreeConstraintsOK = false
 		appendUniqueInitIssue(&out.Issues, "repo_roots_unavailable", "project repository worktree roots could not be verified")
-		repoRoots = app.RepositoryBoundaryRoots(out.GitRoot, out.RepoCommonDir)
+		repoRoots = app.RepositoryBoundaryRoots(out.GitRoot, out.RepoCommonDir, absInput)
+		boundariesReliable = false
+	} else if rawAbs, absErr := filepath.Abs(inputPath); absErr == nil && rawAbs != "" && rawAbs != absInput {
+		repoRoots = app.RepositoryBoundaryRoots(out.GitRoot, out.RepoCommonDir, append(slices.Clone(repoRoots), rawAbs)...)
 	}
 	for _, root := range daemonExclWT {
 		if app.PathOverlapsAnyRoot(root, repoRoots) {
@@ -335,19 +418,125 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 			appendUniqueInitIssue(&out.Issues, "workspace_path_overlap", "project repository or Git common directory overlaps daemon worktrees root")
 		}
 	}
-	return out, repoRoots
+	return repoRoots, boundariesReliable
+}
+
+func isBenignNonGitInspection(issues []worktree.ProjectInspectionIssue) bool {
+	sawNotGit := false
+	for _, iss := range issues {
+		switch iss.Code {
+		case "not_git_repository":
+			sawNotGit = true
+		case "worktrees_root_not_writable", "worktrees_root_unsafe":
+			// Cold-start daemon data directory may not exist yet before arteld starts.
+		default:
+			return false
+		}
+	}
+	return sawNotGit
+}
+
+func hasIncompleteGitBoundaryIssue(issues []worktree.ProjectInspectionIssue) bool {
+	for _, iss := range issues {
+		switch iss.Code {
+		case "worktree_list_failed", "git_check_timeout", "git_unavailable", "git_common_dir_unsafe", "root_unsafe_path", "repo_roots_unavailable":
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyDotGitAncestor(dir string) bool {
+	cleanDir := filepath.Clean(dir)
+	startInfo, err := os.Lstat(cleanDir)
+	if err != nil {
+		return true
+	}
+	startStat, hasStartDev := startInfo.Sys().(*syscall.Stat_t)
+	for cur := cleanDir; cur != ""; {
+		if cur != cleanDir {
+			curInfo, curErr := os.Lstat(cur)
+			if curErr != nil {
+				return false
+			}
+			// Match Git's default discovery boundary: do not cross filesystem
+			// boundaries or inspect shared sticky directories (such as /tmp).
+			if curInfo.Mode()&os.ModeSticky != 0 {
+				return false
+			}
+			if hasStartDev {
+				if curStat, ok := curInfo.Sys().(*syscall.Stat_t); ok && curStat.Dev != startStat.Dev {
+					return false
+				}
+			}
+		}
+		_, err := os.Lstat(filepath.Join(cur, ".git"))
+		if err == nil {
+			return true
+		}
+		switch {
+		case cur == cleanDir:
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTDIR) {
+				return true
+			}
+		case errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM):
+			return false
+		case !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTDIR):
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+	return false
+}
+
+func collectConservativeWorkspaceRoots(rawInput, absInput, extra string) []string {
+	extras := make([]string, 0, 5)
+	if rawInput != "" {
+		if rawAbs, err := filepath.Abs(rawInput); err == nil && rawAbs != "" && rawAbs != absInput {
+			extras = append(extras, rawAbs)
+		}
+	}
+	if extra != "" && filepath.IsAbs(extra) {
+		extras = append(extras, filepath.Clean(extra))
+	}
+	dotGitCommon := ""
+	if absInput != "" {
+		dotGit := filepath.Join(absInput, ".git")
+		if info, err := os.Lstat(dotGit); err == nil {
+			dotGitCommon = dotGit
+			if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 4096 {
+				if data, readErr := os.ReadFile(dotGit); readErr == nil { // #nosec G304 -- Bounded read of target repository .git pointer file.
+					line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+					if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
+						target = strings.TrimSpace(target)
+						if target != "" {
+							if !filepath.IsAbs(target) {
+								target = filepath.Join(absInput, target)
+							}
+							extras = append(extras, filepath.Clean(target))
+						}
+					}
+				}
+			}
+		}
+	}
+	return app.RepositoryBoundaryRoots(absInput, dotGitCommon, extras...)
 }
 
 var errGitTopLevelMismatch = errors.New("git repository top-level mismatch")
 
-func detectGitTopLevel(ctx context.Context, dir string) (string, error) {
+func detectGitTopLevel(ctx context.Context, dir string) (string, string, error) {
 	gitBin, err := local.ResolveTrustedGitBinary()
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	cleanDir := filepath.Clean(dir)
 	if cleanDir == "" || !filepath.IsAbs(cleanDir) {
-		return "", errGitTopLevelMismatch
+		return "", "", errGitTopLevelMismatch
 	}
 	// #nosec G204 -- Validated trusted local read-only git rev-parse invocation without shell.
 	cmd := exec.CommandContext(ctx, gitBin, "-C", cleanDir, "-c", "core.hooksPath="+os.DevNull, "rev-parse", "--path-format=absolute", "--show-toplevel")
@@ -362,27 +551,27 @@ func detectGitTopLevel(ctx context.Context, dir string) (string, error) {
 	}
 	raw, err := cmd.Output()
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	top := strings.TrimSuffix(string(raw), "\n")
 	if top == "" || !filepath.IsAbs(top) || strings.ContainsRune(top, 0) || filepath.Clean(top) != top {
-		return "", errGitTopLevelMismatch
+		return "", "", errGitTopLevelMismatch
 	}
 	if err := local.CheckNoSymlinks(top); err != nil {
-		return "", errGitTopLevelMismatch
+		return "", top, errGitTopLevelMismatch
 	}
 	resolved, err := filepath.EvalSymlinks(top)
 	if err != nil || !filepath.IsAbs(resolved) || filepath.Clean(resolved) != top {
-		return "", errGitTopLevelMismatch
+		return "", top, errGitTopLevelMismatch
 	}
 	info, err := os.Lstat(resolved)
 	if err != nil || !info.IsDir() {
-		return "", errGitTopLevelMismatch
+		return "", top, errGitTopLevelMismatch
 	}
 	if !initPathWithin(resolved, cleanDir) {
-		return "", errGitTopLevelMismatch
+		return "", resolved, errGitTopLevelMismatch
 	}
-	return resolved, nil
+	return resolved, "", nil
 }
 
 func effectiveInitArtelctlPath(env *initEnvironment) string {
@@ -884,8 +1073,9 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 	if opts.projectID != "" && !opts.hasRoot && matched.RootPath != "" && env.workspace.GitRoot != matched.RootPath {
 		reprobeOpts := opts
 		reprobeOpts.root = matched.RootPath
-		env.workspace, env.repoBoundaryRoots = probeWorkspace(ctx, reprobeOpts, env.paths, env.protectedRoots, env.daemonStateExclWorktrees)
+		env.workspace, env.repoBoundaryRoots, env.workspaceBoundariesReliable = probeWorkspace(ctx, reprobeOpts, env.paths, env.protectedRoots, env.daemonStateExclWorktrees)
 		env.launchBlocked = combineNonEmptyPaths(env.repoBoundaryRoots, env.binForbidden)
+		env.installation, env.artelctlBlocked, env.arteldBlocked, env.arteltuiBlocked = probeInstallation(opts, env.paths, env.installation.ACPConfigPath, env.installation.ProfilesDir, env.launchBlocked)
 	}
 
 	var report app.ProjectReadinessReport

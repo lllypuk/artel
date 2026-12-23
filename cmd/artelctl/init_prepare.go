@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -454,7 +456,11 @@ func planLiveUnattachedProject(opts initCLIOptions, env *initEnvironment, report
 		report.NextSteps = append(report.NextSteps, "Resolve the reported blockers above and re-run artelctl init to preview before attaching.")
 		return
 	}
-	report.NextSteps = append(report.NextSteps, "To attach this repository to the running arteld with explicit owner permission: "+buildLiveAttachCommand(opts, env, team, false))
+	if attachCmd := buildLiveAttachCommand(opts, env, team, false); attachCmd != "" {
+		report.NextSteps = append(report.NextSteps, "To attach this repository to the running arteld with explicit owner permission: "+attachCmd)
+	} else {
+		report.NextSteps = append(report.NextSteps, artelctlHintUnavailableStep(env, "Live attach command omitted"))
+	}
 }
 
 func selectDaemonTeam(
@@ -771,14 +777,22 @@ func appendCommandFlag(args *[]string, flagName, value string) {
 }
 
 func buildLiveAttachCommand(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, afterPrepare bool) string {
-	args := []string{shellQuote(preferredArtelctlBin(env)), "init", "--apply", "--approve-attach"}
+	cli := preferredArtelctlBin(env)
+	if cli == "" {
+		return ""
+	}
+	args := []string{shellQuote(cli), "init", "--apply", "--approve-attach"}
 	appendLiveAttachTargetFlags(&args, opts, env)
 	appendLiveAttachRoleFlags(&args, opts, team, afterPrepare)
 	return strings.Join(args, " ")
 }
 
 func buildLivePreviewCommand(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, afterPrepare bool) string {
-	args := []string{shellQuote(preferredArtelctlBin(env)), "init"}
+	cli := preferredArtelctlBin(env)
+	if cli == "" {
+		return ""
+	}
+	args := []string{shellQuote(cli), "init"}
 	appendLiveAttachTargetFlags(&args, opts, env)
 	appendLiveAttachRoleFlags(&args, opts, team, afterPrepare)
 	return strings.Join(args, " ")
@@ -789,9 +803,15 @@ func buildOfflineLiveFollowUpStep(opts initCLIOptions, env *initEnvironment, tea
 		return ""
 	}
 	if opts.projectID == "" && env.workspace.GitRepository && env.workspace.HeadPresent && env.workspace.HeadRevision != "" {
-		return "Once arteld is running, attach this repository explicitly with: " + buildLiveAttachCommand(opts, env, team, true)
+		if cmd := buildLiveAttachCommand(opts, env, team, true); cmd != "" {
+			return "Once arteld is running, attach this repository explicitly with: " + cmd
+		}
+		return artelctlHintUnavailableStep(env, "Follow-up live attach command omitted")
 	}
-	return "Once arteld is running, run live preview to inspect the target repository and its committed HEAD before attaching: " + buildLivePreviewCommand(opts, env, team, true)
+	if cmd := buildLivePreviewCommand(opts, env, team, true); cmd != "" {
+		return "Once arteld is running, run live preview to inspect the target repository and its committed HEAD before attaching: " + cmd
+	}
+	return artelctlHintUnavailableStep(env, "Follow-up live preview command omitted")
 }
 
 func appendLiveAttachTargetFlags(args *[]string, opts initCLIOptions, env *initEnvironment) {
@@ -845,15 +865,38 @@ func appendLiveAttachRoleFlags(args *[]string, opts initCLIOptions, team initTea
 	}
 }
 
-func checkOfflineArtelctlPreflight(env *initEnvironment, blockers *[]initIssue) {
+func checkOfflineArtelctlPreflight(opts initCLIOptions, env *initEnvironment, blockers *[]initIssue) {
 	if effectiveArtelctl := effectiveInitArtelctlPath(env); effectiveArtelctl != "" &&
 		strings.ContainsRune(filepath.Dir(effectiveArtelctl), os.PathListSeparator) {
 		appendUniqueInitIssue(blockers, "artelctl_path_invalid", "artelctl executable directory must not contain PATH separator ':'")
 		return
 	}
+	if env.artelctlBlocked && (opts.artelctlBin != "" || !env.hasLoadedCfg) {
+		appendUniqueInitIssue(blockers, "artelctl_path_blocked", "artelctl executable overlaps repository or protected paths; pass --artelctl pointing to an installed binary outside the repository")
+		return
+	}
+	if env.hasLoadedCfg && env.loadedExisting.Artelctl != "" &&
+		app.PathOverlapsAnyRoot(env.loadedExisting.Artelctl, env.launchBlocked) {
+		appendUniqueInitIssue(blockers, "existing_artelctl_path_blocked", "existing ACP config artelctl path overlaps repository or protected paths")
+		return
+	}
 	if !env.installation.ArtelctlOK && !env.hasLoadedCfg {
 		appendUniqueInitIssue(blockers, "artelctl_unavailable", "artelctl executable path could not be verified")
 	}
+}
+
+func offlineWorkspaceBoundaryBlocker(env *initEnvironment) (string, string) {
+	if env != nil {
+		for _, iss := range env.workspace.Issues {
+			switch iss.Code {
+			case "git_toplevel_mismatch":
+				return "git_toplevel_mismatch", "Git repository top-level does not contain target directory; refusing offline preparation with unverified repository boundaries"
+			case "repo_roots_unavailable", "worktree_list_failed":
+				return "repo_roots_unavailable", "project repository worktree roots could not be verified; refusing offline preparation with incomplete repository boundaries"
+			}
+		}
+	}
+	return "workspace_boundaries_unverified", "target workspace Git boundaries could not be verified; refusing offline preparation"
 }
 
 func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, report *initReport) {
@@ -863,7 +906,20 @@ func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, repo
 	if env.existingCfg.Exists && !env.existingCfg.Valid {
 		appendUniqueInitIssue(&report.Blockers, "existing_config_invalid", "existing ACP config file is invalid or unsafe; fix or relocate it manually instead of overwriting")
 	}
-	checkOfflineArtelctlPreflight(env, &report.Blockers)
+	checkOfflineArtelctlPreflight(opts, env, &report.Blockers)
+	if opts.arteldBin != "" && !env.installation.ArteldOK {
+		if env.arteldBlocked {
+			appendUniqueInitIssue(&report.Blockers, "arteld_path_blocked", "explicit --arteld binary overlaps repository or protected paths; pass --arteld pointing to an installed binary outside the repository")
+		} else {
+			appendUniqueInitIssue(&report.Blockers, "arteld_unavailable", "explicit --arteld binary is not runnable")
+		}
+	}
+	if !env.workspaceBoundariesReliable {
+		code, msg := offlineWorkspaceBoundaryBlocker(env)
+		appendUniqueInitIssue(&report.Blockers, code, msg)
+	} else if err := validateOfflineDestinationPaths(env); err != nil {
+		appendUniqueInitIssue(&report.Blockers, "offline_destination_invalid", err.Error())
+	}
 	if opts.isolation == initIsolationLandloc {
 		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
 			appendInitResearchHostBlocker(err, &report.Blockers)
@@ -872,9 +928,11 @@ func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, repo
 	if opts.expectedHead != "" && (env.workspace.GitRepository || opts.hasRoot) && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
 		appendUniqueInitIssue(&report.Blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
 	}
-	if env.installation.ArtelctlPath != "" && len(env.repoBoundaryRoots) > 0 &&
-		app.PathOverlapsAnyRoot(env.installation.ArtelctlPath, env.repoBoundaryRoots) {
-		report.Limitations = append(report.Limitations, "detected artelctl binary lies inside this repository; pass --artelctl pointing to an installed binary outside the repository before attaching this repo")
+	if env.artelctlBlocked {
+		report.Limitations = append(report.Limitations, "detected artelctl binary overlaps repository or protected paths and was ignored; pass --artelctl pointing to an installed binary outside the repository")
+	}
+	if env.arteldBlocked {
+		report.Limitations = append(report.Limitations, "detected arteld binary overlaps repository or protected paths and was ignored; pass --arteld pointing to an installed binary outside the repository")
 	}
 }
 
@@ -1537,11 +1595,31 @@ func effectiveOfflineResearchModel(opts initCLIOptions, team initTeamRecommendat
 	return ""
 }
 
+func manualStartUnavailableStep(env *initEnvironment) string {
+	if env != nil && env.arteldBlocked {
+		return "Manual arteld start command omitted: detected arteld overlaps the repository or protected paths; install arteld outside the repository and pass --arteld <PATH>."
+	}
+	return "Manual arteld start command omitted: no verified arteld binary was found outside the repository or protected paths; install arteld outside the repository and pass --arteld <PATH>."
+}
+
+func artelctlHintUnavailableStep(env *initEnvironment, prefix string) string {
+	if env != nil && env.artelctlBlocked {
+		return prefix + ": detected artelctl overlaps the repository or protected paths; pass --artelctl <PATH> pointing to an installed binary outside the repository."
+	}
+	return prefix + ": no verified artelctl binary was found outside the repository or protected paths; pass --artelctl <PATH> pointing to an installed binary outside the repository."
+}
+
 func buildOfflineNextSteps(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) []string {
-	applyCmd := buildOfflinePrepareCommand(opts, env, team)
-	steps := []string{
-		"Prepare private configuration without starting arteld: " + applyCmd,
-		"Start arteld manually after preparing config: " + formatManualStartShell(buildManualStartCommand(opts, env)),
+	steps := make([]string, 0, 3)
+	if applyCmd := buildOfflinePrepareCommand(opts, env, team); applyCmd != "" {
+		steps = append(steps, "Prepare private configuration without starting arteld: "+applyCmd)
+	} else {
+		steps = append(steps, artelctlHintUnavailableStep(env, "Offline prepare command omitted"))
+	}
+	if manualShell := formatManualStartShell(buildManualStartCommand(opts, env)); manualShell != "" {
+		steps = append(steps, "Start arteld manually after preparing config: "+manualShell)
+	} else {
+		steps = append(steps, manualStartUnavailableStep(env))
 	}
 	if followUp := buildOfflineLiveFollowUpStep(opts, env, team); followUp != "" {
 		steps = append(steps, followUp)
@@ -1550,7 +1628,11 @@ func buildOfflineNextSteps(opts initCLIOptions, env *initEnvironment, team initT
 }
 
 func buildOfflinePrepareCommand(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) string {
-	args := []string{shellQuote(preferredArtelctlBin(env)), "init", "--apply"}
+	cli := preferredArtelctlBin(env)
+	if cli == "" {
+		return ""
+	}
+	args := []string{shellQuote(cli), "init", "--apply"}
 	if opts.hasRoot {
 		appendCommandFlag(&args, "--root", opts.root)
 	}
@@ -1564,23 +1646,30 @@ func buildOfflinePrepareCommand(opts initCLIOptions, env *initEnvironment, team 
 	}
 	appendCommandFlag(&args, "--acp-config", opts.acpConfigPath)
 	appendCommandFlag(&args, "--profiles-dir", opts.profilesDir)
-	appendOfflinePrepareBinaryFlags(&args, opts)
+	appendOfflinePrepareBinaryFlags(&args, opts, env.launchBlocked)
 	appendOfflinePrepareRoleFlags(&args, opts, team)
 	return strings.Join(args, " ")
 }
 
-func appendOfflinePrepareBinaryFlags(args *[]string, opts initCLIOptions) {
-	appendCommandFlag(args, "--artelctl", opts.artelctlBin)
-	appendCommandFlag(args, "--arteld", opts.arteldBin)
-	appendCommandFlag(args, "--codex-bin", opts.codexBin)
-	appendCommandFlag(args, "--codex-acp-bin", opts.codexACPBin)
-	appendCommandFlag(args, "--claude-bin", opts.claudeBin)
-	appendCommandFlag(args, "--claude-acp-bin", opts.claudeACPBin)
-	appendCommandFlag(args, "--agy-bin", opts.agyBin)
-	appendCommandFlag(args, "--pi-bin", opts.piBin)
-	appendCommandFlag(args, "--pi-acp-bin", opts.piACPBin)
-	appendCommandFlag(args, "--pi-package-dir", opts.piPackageDir)
-	appendCommandFlag(args, "--revmux-bin", opts.revmuxBin)
+func appendSafeBinaryFlag(args *[]string, flagName, value string, blocked []string) {
+	if value == "" || app.PathOverlapsAnyRoot(value, blocked) {
+		return
+	}
+	appendCommandFlag(args, flagName, value)
+}
+
+func appendOfflinePrepareBinaryFlags(args *[]string, opts initCLIOptions, blocked []string) {
+	appendSafeBinaryFlag(args, "--artelctl", opts.artelctlBin, blocked)
+	appendSafeBinaryFlag(args, "--arteld", opts.arteldBin, blocked)
+	appendSafeBinaryFlag(args, "--codex-bin", opts.codexBin, blocked)
+	appendSafeBinaryFlag(args, "--codex-acp-bin", opts.codexACPBin, blocked)
+	appendSafeBinaryFlag(args, "--claude-bin", opts.claudeBin, blocked)
+	appendSafeBinaryFlag(args, "--claude-acp-bin", opts.claudeACPBin, blocked)
+	appendSafeBinaryFlag(args, "--agy-bin", opts.agyBin, blocked)
+	appendSafeBinaryFlag(args, "--pi-bin", opts.piBin, blocked)
+	appendSafeBinaryFlag(args, "--pi-acp-bin", opts.piACPBin, blocked)
+	appendSafeBinaryFlag(args, "--pi-package-dir", opts.piPackageDir, blocked)
+	appendSafeBinaryFlag(args, "--revmux-bin", opts.revmuxBin, blocked)
 }
 
 func appendOfflinePrepareRoleFlags(args *[]string, opts initCLIOptions, team initTeamRecommendation) {
@@ -1635,19 +1724,28 @@ func appendOfflinePrepareOptionalFlags(args *[]string, opts initCLIOptions, team
 }
 
 func preferredArtelctlBin(env *initEnvironment) string {
-	if env.installation.ArtelctlPath != "" {
+	if env == nil {
+		return ""
+	}
+	if env.installation.ArtelctlOK && env.installation.ArtelctlPath != "" &&
+		!app.PathOverlapsAnyRoot(env.installation.ArtelctlPath, env.launchBlocked) {
 		return env.installation.ArtelctlPath
 	}
-	return "artelctl"
+	if env.hasLoadedCfg && env.loadedExisting.Artelctl != "" {
+		if resolved, ok, _ := checkBinaryOutsideBlocked(env.loadedExisting.Artelctl, env.launchBlocked); ok {
+			return resolved
+		}
+	}
+	return ""
 }
 
 func buildManualStartCommand(opts initCLIOptions, env *initEnvironment) []string {
-	arteld := env.installation.ArteldPath
-	if arteld == "" {
-		arteld = "arteld"
+	if env == nil || !env.installation.ArteldOK || env.installation.ArteldPath == "" ||
+		app.PathOverlapsAnyRoot(env.installation.ArteldPath, env.launchBlocked) {
+		return []string{}
 	}
 	return []string{
-		arteld,
+		env.installation.ArteldPath,
 		"--data-dir", env.paths.DataDir,
 		"--token-file", env.paths.TokenFile,
 		"--listen", opts.listen,
@@ -1656,6 +1754,9 @@ func buildManualStartCommand(opts initCLIOptions, env *initEnvironment) []string
 }
 
 func formatManualStartShell(cmd []string) string {
+	if len(cmd) == 0 {
+		return ""
+	}
 	quoted := make([]string, len(cmd))
 	for i, part := range cmd {
 		quoted[i] = shellQuote(part)
@@ -1705,9 +1806,13 @@ func applyInitOfflinePrepare(opts initCLIOptions, env *initEnvironment, report i
 	report.Applied = true
 	report.ExistingConfig = reloadedInfo
 	report.Prepared = &prepared
+	manualStartStep := manualStartUnavailableStep(env)
+	if prepared.ManualStartShell != "" {
+		manualStartStep = "Start arteld manually: " + prepared.ManualStartShell
+	}
 	report.NextSteps = []string{
 		"Sign in manually inside each new private role HOME before running tasks (Artel never guesses credentials or runs models during init).",
-		"Start arteld manually: " + prepared.ManualStartShell,
+		manualStartStep,
 	}
 	if followUp := buildOfflineLiveFollowUpStep(opts, env, report.Team); followUp != "" {
 		report.NextSteps = append(report.NextSteps, followUp)
@@ -1715,14 +1820,36 @@ func applyInitOfflinePrepare(opts initCLIOptions, env *initEnvironment, report i
 	return renderInitReport(out, errOut, opts.asJSON, report)
 }
 
+func offlineConfigLockPath(cfgPath string) string {
+	sum := sha256.Sum256([]byte(filepath.Base(cfgPath)))
+	return filepath.Join(filepath.Dir(cfgPath), ".artel-"+hex.EncodeToString(sum[:])+".lock")
+}
+
 func validateOfflineDestinationPaths(env *initEnvironment) error {
+	if env == nil || !env.workspaceBoundariesReliable {
+		_, msg := offlineWorkspaceBoundaryBlocker(env)
+		return errors.New(msg)
+	}
 	cfgPath := env.installation.ACPConfigPath
 	profDir := env.installation.ProfilesDir
+	lockPath := offlineConfigLockPath(cfgPath)
 	if err := local.CheckNoSymlinks(cfgPath); err != nil {
 		return errors.New("acp-config path must be absolute and free of symlinks")
 	}
+	if err := local.CheckNoSymlinks(lockPath); err != nil {
+		return errors.New("acp-config lock path must be absolute and free of symlinks")
+	}
 	if err := local.CheckNoSymlinks(profDir); err != nil {
 		return errors.New("profiles-dir path must be absolute and free of symlinks")
+	}
+	if app.PathOverlapsAnyRoot(env.paths.DataDir, env.repoBoundaryRoots) ||
+		app.PathOverlapsAnyRoot(env.paths.TokenFile, env.repoBoundaryRoots) {
+		return errors.New("daemon data-dir or token-file overlaps repository boundaries")
+	}
+	if env.paths.DataDir != "" &&
+		(app.PathOverlapsAnyRoot(filepath.Clean(env.paths.DataDir)+".worktrees", env.repoBoundaryRoots) ||
+			app.PathOverlapsAnyRoot(app.ReviewsRoot(env.paths.DataDir), env.repoBoundaryRoots)) {
+		return errors.New("daemon worktrees or reviews directory overlaps repository boundaries")
 	}
 	forbidden := append(slices.Clone(env.repoBoundaryRoots),
 		env.paths.DataDir,
@@ -1730,8 +1857,8 @@ func validateOfflineDestinationPaths(env *initEnvironment) error {
 		app.ReviewsRoot(env.paths.DataDir),
 		env.paths.TokenFile,
 	)
-	if app.PathOverlapsAnyRoot(cfgPath, forbidden) {
-		return errors.New("acp-config path overlaps repository, daemon data, or token file")
+	if app.PathOverlapsAnyRoot(cfgPath, forbidden) || app.PathOverlapsAnyRoot(lockPath, forbidden) {
+		return errors.New("acp-config or lock path overlaps repository, daemon data, or token file")
 	}
 	if app.PathOverlapsAnyRoot(profDir, forbidden) {
 		return errors.New("profiles-dir overlaps repository, daemon data, or token file")
@@ -2117,11 +2244,11 @@ func buildAgentCommandAndHint(agent initAgentInfo, piPackageDir, homeDir string)
 	case "claude":
 		cmd := []string{agent.AdapterPath}
 		opts := []acp.Option{{ID: "mode", Value: "dontAsk"}}
-		cliBin := agent.CLIPath
-		if cliBin == "" {
-			cliBin = "claude"
+		if agent.CLIPath != "" {
+			hint := "env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(agent.CLIPath) + " login"
+			return cmd, opts, hint
 		}
-		hint := "env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(cliBin) + " login"
+		hint := "Install claude CLI outside the repository and sign in manually under dedicated private HOME=" + shellQuote(homeDir) + " (bare claude command omitted because no verified claude CLI binary was found outside repository or protected paths)"
 		return cmd, opts, hint
 	case "pi":
 		cmd := []string{agent.AdapterPath}
@@ -2262,10 +2389,11 @@ func stageOfflineNativeResearchCandidate(
 	if err := local.CheckNoSymlinks(policyPath); err != nil {
 		return acp.ResearchConfig{}, errors.New("private research policy path must be free of symlinks")
 	}
-	if app.PathOverlapsAnyRoot(resHome, stage.occupiedHomes) ||
-		app.PathOverlapsAnyRoot(resHome, env.repoBoundaryRoots) ||
-		app.PathOverlapsAnyRoot(resHome, daemonPathsForHomeCheck(env)) {
-		return acp.ResearchConfig{}, errors.New("research profile HOME overlaps another configured profile or private path")
+	homeBlocked := combineNonEmptyPaths(stage.occupiedHomes, env.repoBoundaryRoots, daemonPathsForHomeCheck(env))
+	if app.PathOverlapsAnyRoot(resHome, homeBlocked) ||
+		app.PathOverlapsAnyRoot(codexDir, homeBlocked) ||
+		app.PathOverlapsAnyRoot(policyPath, homeBlocked) {
+		return acp.ResearchConfig{}, errors.New("research profile HOME or policy path overlaps another configured profile or private path")
 	}
 
 	// Never treat an unverified pre-existing policy file as trusted solely by file permissions.
@@ -2291,7 +2419,11 @@ func stageOfflineNativeResearchCandidate(
 	stage.occupiedHomes = append(stage.occupiedHomes, resHome)
 	stage.dirsToCreate = append(stage.dirsToCreate, codexDir)
 	appendUniqueString(&stage.createdHomes, resHome)
-	appendUniqueString(&stage.loginSteps, "env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME="+shellQuote(resHome)+" "+shellQuote(codex.CLIPath)+" login")
+	if codex.CLIPath != "" {
+		appendUniqueString(&stage.loginSteps, "env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME="+shellQuote(resHome)+" "+shellQuote(codex.CLIPath)+" login")
+	} else {
+		appendUniqueString(&stage.loginSteps, "Install codex CLI outside the repository and sign in manually under dedicated private HOME="+shellQuote(resHome))
+	}
 	return resCfg, nil
 }
 
