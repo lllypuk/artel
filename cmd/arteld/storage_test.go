@@ -325,6 +325,16 @@ func TestArteldRefusesIncompatibleV34EpicDBBeforeRecovery(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "missing_request_plan_versions_record",
+			corrupt: func(t *testing.T, rawDB *sql.DB, _, _, _ string) {
+				if _, err := rawDB.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF;
+DROP TABLE request_plan_versions;
+CREATE TABLE request_plan_versions (request_id TEXT NOT NULL, version INTEGER NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (request_id, version));`); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {

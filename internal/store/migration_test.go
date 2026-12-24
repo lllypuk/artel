@@ -745,6 +745,19 @@ func replaceTableWithEmptyView(t *testing.T, path, table, selectCols string) {
 	execSQLOnPath(t, path, "PRAGMA foreign_keys=OFF; DROP TABLE "+table+"; CREATE VIEW "+table+" AS SELECT "+selectCols+" WHERE 0;")
 }
 
+const (
+	requestPlanVersionsMissingRecordDDL = `CREATE TABLE request_plan_versions (request_id TEXT NOT NULL, version INTEGER NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (request_id, version))`
+	workRequestsMissingRecordDDL        = `CREATE TABLE work_requests (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, started_at TEXT, review_required INTEGER NOT NULL DEFAULT 0)`
+	requestCardsMissingRecordDDL        = `CREATE TABLE request_cards (id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, created_at TEXT, submitted_goal_id TEXT, submitted_goal_version INTEGER)`
+	requestReviewsMissingCardsJSONDDL   = `CREATE TABLE request_reviews (id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, round INTEGER NOT NULL, cycle INTEGER NOT NULL, revmux_task TEXT NOT NULL, revmux_run TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, base_revision TEXT NOT NULL, head_revision TEXT NOT NULL, verification TEXT NOT NULL, retry_of TEXT NOT NULL DEFAULT '', claim TEXT NOT NULL DEFAULT '', record TEXT NOT NULL, approved_goal_id TEXT, approved_goal_version INTEGER)`
+	legacyArchiveMissingEpicKeyDDL      = `CREATE TABLE legacy_request_epic_keys (request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL)`
+)
+
+func replaceTableDefinition(t *testing.T, path, table, createStmt string) {
+	t.Helper()
+	execSQLOnPath(t, path, "PRAGMA foreign_keys=OFF; DROP TABLE "+table+"; "+createStmt+";")
+}
+
 // Observable failure: upgrading a v34 database with legacy epic goal links,
 // epic research rows, epic_work requests, completed linked results, dangling
 // bindings on turns/cards/reviews/plans, pre-existing archive objects, or
@@ -960,6 +973,30 @@ INSERT INTO legacy_request_epic_keys(request_id,project_id,epic_key) VALUES(?,?,
 			name: "corrupted_schema_dropped_acp_assignments",
 			mutate: func(t *testing.T, f v34Fixture) {
 				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE acp_assignments;`)
+			},
+		},
+		{
+			name: "corrupted_schema_missing_request_plan_versions_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableDefinition(t, f.path, "request_plan_versions", requestPlanVersionsMissingRecordDDL)
+			},
+		},
+		{
+			name: "corrupted_schema_missing_work_requests_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableDefinition(t, f.path, "work_requests", workRequestsMissingRecordDDL)
+			},
+		},
+		{
+			name: "corrupted_schema_missing_request_cards_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableDefinition(t, f.path, "request_cards", requestCardsMissingRecordDDL)
+			},
+		},
+		{
+			name: "corrupted_schema_missing_request_reviews_cards_json",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableDefinition(t, f.path, "request_reviews", requestReviewsMissingCardsJSONDDL)
 			},
 		},
 		{
@@ -1205,6 +1242,36 @@ func TestV35ReopenRejectsTamperedLegacyEpicData(t *testing.T) {
 			},
 		},
 		{
+			name: "missing_request_plan_versions_record",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableDefinition(t, path, "request_plan_versions", requestPlanVersionsMissingRecordDDL)
+			},
+		},
+		{
+			name: "missing_work_requests_record",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableDefinition(t, path, "work_requests", workRequestsMissingRecordDDL)
+			},
+		},
+		{
+			name: "missing_request_cards_record",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableDefinition(t, path, "request_cards", requestCardsMissingRecordDDL)
+			},
+		},
+		{
+			name: "missing_request_reviews_cards_json",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableDefinition(t, path, "request_reviews", requestReviewsMissingCardsJSONDDL)
+			},
+		},
+		{
+			name: "missing_legacy_request_epic_keys_epic_key",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableDefinition(t, path, "legacy_request_epic_keys", legacyArchiveMissingEpicKeyDDL)
+			},
+		},
+		{
 			name: "array_request_card_record",
 			tamper: func(t *testing.T, path, _, _, reqID string) {
 				execSQLOnPath(t, path, `INSERT INTO request_cards(id,request_id,record,created_at) VALUES(?,?,'[]',?)`,
@@ -1279,6 +1346,15 @@ func TestV35ReopenRejectsTamperedLegacyEpicData(t *testing.T) {
 			}
 			if !errors.Is(err, ErrIncompatibleLegacyEpicData) {
 				t.Fatalf("%s: expected ErrIncompatibleLegacyEpicData, got %v", tc.name, err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			var version int
+			if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+				t.Fatalf("%s: expected unchanged user_version=%d, got %d err=%v", tc.name, schemaVersion, version, err)
 			}
 		})
 	}

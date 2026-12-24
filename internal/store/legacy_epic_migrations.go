@@ -151,14 +151,20 @@ func migrateLegacyEpicRemoval(ctx context.Context, tx *sql.Tx, version int) erro
 			return fmt.Errorf("advance schema to v35: %w", err)
 		}
 	}
-	var archiveTable int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='legacy_request_epic_keys'").Scan(&archiveTable); err != nil || archiveTable != 1 {
-		return fmt.Errorf("%w: invalid legacy epic archive table", ErrIncompatibleLegacyEpicData)
+	return requireLegacyEpicArchiveSchemaTx(ctx, tx)
+}
+
+func requireLegacyEpicSchemaTx(ctx context.Context, tx *sql.Tx, version int) error {
+	if err := requireLegacyEpicTablesTx(ctx, tx); err != nil {
+		return err
 	}
-	if err := requireSchemaQueries(ctx, tx, []string{
-		"SELECT request_id,project_id,epic_key FROM legacy_request_epic_keys LIMIT 0",
-	}, "invalid legacy epic archive schema"); err != nil {
-		return fmt.Errorf("%w: %w", ErrIncompatibleLegacyEpicData, err)
+	if err := requireLegacyEpicColumnsTx(ctx, tx); err != nil {
+		return err
+	}
+	if version >= 35 {
+		if err := requireLegacyEpicArchiveSchemaTx(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -180,8 +186,46 @@ func requireLegacyEpicTablesTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+func requireLegacyEpicColumnsTx(ctx context.Context, tx *sql.Tx) error {
+	if err := requireSchemaQueries(ctx, tx, []string{
+		"SELECT id,project_id,record FROM work_requests LIMIT 0",
+		"SELECT approved_goal_id,approved_goal_version FROM acp_assignments LIMIT 0",
+		"SELECT approved_goal_id,approved_goal_version FROM acp_turns LIMIT 0",
+		"SELECT record,submitted_goal_id,submitted_goal_version FROM request_cards LIMIT 0",
+		"SELECT record,cards_json,approved_goal_id,approved_goal_version FROM request_reviews LIMIT 0",
+		"SELECT record FROM request_plan_versions LIMIT 0",
+		"SELECT record FROM epic_goals LIMIT 0",
+		"SELECT record FROM epic_goal_versions LIMIT 0",
+		"SELECT record FROM epic_goal_decisions LIMIT 0",
+		"SELECT request_id FROM epic_goal_requests LIMIT 0",
+		"SELECT record FROM epic_channel_messages LIMIT 0",
+		"SELECT request_id FROM epic_channel_reads LIMIT 0",
+		"SELECT kind FROM background_operations LIMIT 0",
+		"SELECT operation_id FROM epic_research_attempts LIMIT 0",
+	}, "damaged or unverifiable legacy epic columns"); err != nil {
+		return fmt.Errorf("%w: %w", ErrIncompatibleLegacyEpicData, err)
+	}
+	return nil
+}
+
+func requireLegacyEpicArchiveSchemaTx(ctx context.Context, tx *sql.Tx) error {
+	var archiveTable int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='legacy_request_epic_keys'").Scan(&archiveTable); err != nil || archiveTable != 1 {
+		return fmt.Errorf("%w: invalid legacy epic archive table", ErrIncompatibleLegacyEpicData)
+	}
+	if err := requireSchemaQueries(ctx, tx, []string{
+		"SELECT request_id,project_id,epic_key FROM legacy_request_epic_keys LIMIT 0",
+	}, "invalid legacy epic archive schema"); err != nil {
+		return fmt.Errorf("%w: %w", ErrIncompatibleLegacyEpicData, err)
+	}
+	return nil
+}
+
 func checkLegacyEpicCompatibilityTx(ctx context.Context, tx *sql.Tx) error {
 	if err := requireLegacyEpicTablesTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := requireLegacyEpicColumnsTx(ctx, tx); err != nil {
 		return err
 	}
 	if err := checkLegacyEpicJSONRecordsTx(ctx, tx); err != nil {
