@@ -430,3 +430,144 @@ func TestRunnerUnlistedInProgressToClosedExternalStopsPollingWhenSettled(t *test
 		t.Fatal("invalidated overview context on unlisted done request must require paired detail+metrics refresh")
 	}
 }
+
+// Observable failure: when an in_progress review_flow_v1 request is omitted by
+// overview truncation, done-only dependency checks in unlisted_request.go reject
+// valid ready_for_slot queued dependents whose prerequisites are accepted in
+// review/testing (suppressing all live status), accept stale dependency waits
+// for already-accepted prerequisites, or misclassify rework_requested cards.
+// Coverage gap: existing unlisted_request_test.go only exercises legacy
+// (protocol_version == "") done-based prerequisites.
+func TestViewRequestUnlistedInProgressReviewFlowDependenciesAndStages(t *testing.T) {
+	now := time.Now()
+	shaA := strings.Repeat("a", 40)
+	shaB := strings.Repeat("b", 40)
+	acceptedAt := now.Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
+
+	makeFixture := func(proto string) (*State, *RequestDetail) {
+		s, d := unlistedInProgressFixture(now)
+		d.Request.ProtocolVersion = proto
+		d.Cards = []domain.RequestCard{
+			{
+				ID: "card-a", RequestID: "r1", State: "development", Title: "Зависимая",
+				DependsOn: []string{"dep1"},
+			},
+			{
+				ID: "dep1", RequestID: "r1", State: "review", Title: "Предпосылка",
+				ReviewStatus: domain.CardReviewStatusAccepted, Revision: shaA, Version: 4,
+				Acceptance: &domain.CardAcceptance{
+					Version: 4, Revision: shaA, Author: domain.Coordinator, AcceptedAt: acceptedAt,
+				},
+			},
+		}
+		return s, d
+	}
+
+	t.Run("review_flow_queued_dependent_ready_when_dep_accepted_in_review", func(t *testing.T) {
+		s, d := makeFixture(domain.RequestProtocolReviewFlow)
+		assertUnlistedLiveText(t, s, d, now, "разраб · Зависимая · Готово к запуску")
+
+		// Transitive chain card-a -> dep1 -> dep0 with matching pins is also ready.
+		d.Cards[1].DependsOn = []string{"dep0"}
+		d.Cards[1].Acceptance.Dependencies = []domain.CardDependencyAcceptance{{CardID: "dep0", Version: 3, Revision: shaB}}
+		d.Cards = append(d.Cards, domain.RequestCard{
+			ID: "dep0", RequestID: "r1", State: "testing", Title: "База",
+			ReviewStatus: domain.CardReviewStatusAccepted, Revision: shaB, Version: 3,
+			Acceptance: &domain.CardAcceptance{
+				Version: 3, Revision: shaB, Author: domain.Coordinator, AcceptedAt: acceptedAt,
+			},
+		})
+		assertUnlistedLiveText(t, s, d, now, "разраб · Зависимая · Готово к запуску")
+
+		// Mismatched transitive pin invalidates readiness -> rejected!
+		d.Cards[1].Acceptance.Dependencies[0].Version = 2
+		assertUnlistedLiveText(t, s, d, now, "Состояние уточняется")
+	})
+
+	t.Run("review_flow_stale_dependency_wait_rejected_when_dep_accepted", func(t *testing.T) {
+		s, d := makeFixture(domain.RequestProtocolReviewFlow)
+		d.Metrics.Live.Queued = nil
+		d.Metrics.Live.DependencyWaiting = []store.LiveDependencyWaitItem{{
+			ProjectID: "p1", RequestID: "r1", CardID: "card-a", Stage: "development",
+			UnfinishedDependencies: []string{"dep1"},
+		}}
+		// dep1 is validly accepted in review -> stale dependency wait MUST be rejected.
+		assertUnlistedLiveText(t, s, d, now, "Состояние уточняется")
+
+		// Once dep1 loses acceptance (e.g. awaiting_review), wait entry is valid and rendered.
+		d.Cards[1].ReviewStatus = domain.CardReviewStatusPendingReview
+		d.Cards[1].Acceptance = nil
+		assertUnlistedLiveText(t, s, d, now, "Карточка card-a ждёт dep1")
+	})
+
+	t.Run("review_flow_rework_requested_stage_with_ready_vs_unready_deps", func(t *testing.T) {
+		s, d := makeFixture(domain.RequestProtocolReviewFlow)
+		d.Cards[0].State = "testing"
+		d.Cards[0].ReviewStatus = domain.CardReviewStatusReworkRequested
+		d.Metrics.Live.Queued[0].CardStage = strPtr("testing")
+		assertUnlistedLiveText(t, s, d, now, "разраб · Зависимая · Готово к запуску")
+
+		// Unready dependency rejects ready_for_slot on rework_requested card.
+		d.Cards[1].ReviewStatus = domain.CardReviewStatusReworkRequested
+		d.Cards[1].Acceptance = nil
+		assertUnlistedLiveText(t, s, d, now, "Состояние уточняется")
+
+		// Non-rework review stage (awaiting_review / accepted) is not runnable for ready_for_slot.
+		s2, d2 := makeFixture(domain.RequestProtocolReviewFlow)
+		d2.Cards[0].State = "review"
+		d2.Cards[0].ReviewStatus = domain.CardReviewStatusPendingReview
+		d2.Metrics.Live.Queued[0].CardStage = strPtr("review")
+		assertUnlistedLiveText(t, s2, d2, now, "Состояние уточняется")
+
+		// Consultation-pending planned card is not runnable for ready_for_slot.
+		s3, d3 := makeFixture(domain.RequestProtocolReviewFlow)
+		d3.Cards[0].State = "planned"
+		d3.Cards[0].Consultation = domain.CardConsultationPending
+		d3.Metrics.Live.Queued[0].CardStage = strPtr("planned")
+		assertUnlistedLiveText(t, s3, d3, now, "Состояние уточняется")
+	})
+
+	t.Run("legacy_done_only_compatibility_and_unknown_protocol_fail_closed", func(t *testing.T) {
+		// Legacy request: prerequisite accepted in review (not done) MUST NOT satisfy ready_for_slot!
+		sLeg, dLeg := makeFixture(domain.RequestProtocolLegacy)
+		assertUnlistedLiveText(t, sLeg, dLeg, now, "Состояние уточняется")
+
+		// Legacy request: prerequisite in done DOES satisfy ready_for_slot!
+		dLeg.Cards[1].State = "done"
+		assertUnlistedLiveText(t, sLeg, dLeg, now, "разраб · Зависимая · Готово к запуску")
+
+		// Legacy request: rework_requested in review is NOT runnable!
+		dLeg.Cards[0].State = "review"
+		dLeg.Cards[0].ReviewStatus = domain.CardReviewStatusReworkRequested
+		dLeg.Metrics.Live.Queued[0].CardStage = strPtr("review")
+		assertUnlistedLiveText(t, sLeg, dLeg, now, "Состояние уточняется")
+
+		// Unknown protocol fails closed for queued assignments, while accepting dependency wait for all deps.
+		sUnk, dUnk := makeFixture("review_flow_v99")
+		assertUnlistedLiveText(t, sUnk, dUnk, now, "Состояние уточняется")
+		dUnk.Metrics.Live.Queued = nil
+		dUnk.Metrics.Live.DependencyWaiting = []store.LiveDependencyWaitItem{{
+			ProjectID: "p1", RequestID: "r1", CardID: "card-a", Stage: "development",
+			UnfinishedDependencies: []string{"dep1"},
+		}}
+		assertUnlistedLiveText(t, sUnk, dUnk, now, "Карточка card-a ждёт dep1")
+
+		// Unknown protocol todo unlisted queue also fails closed.
+		sTodo := NewState("test")
+		sTodo.Status = StatusFresh
+		sTodo.Snapshot = OverviewSnapshot{FetchedAt: now, QueuedTruncated: true, Projects: []ProjectOverview{{ID: "p1"}}}
+		dTodo := &RequestDetail{
+			Loaded: true, RequestID: "r1",
+			Request: &domain.Request{ID: "r1", ProjectID: "p1", State: "todo", ProtocolVersion: "review_flow_v99"},
+			Metrics: &store.RequestMetricsReport{
+				RequestID: "r1", ProjectID: "p1", Window: store.MetricsWindow{AsOf: now.UTC().Format(time.RFC3339Nano)},
+				Flow: store.RequestFlow{State: "todo"}, Live: store.LiveMetrics{Queued: []store.LiveQueuedItem{{
+					ProjectID: "p1", RequestID: "r1", Participant: domain.Coordinator, Role: domain.Coordinator,
+					RequestState: "todo", QueueReason: "ready_for_slot",
+				}}},
+			},
+			metricsOverview: requestLiveKey(sTodo.Snapshot, "r1"), metricsStartedAt: now,
+		}
+		assertUnlistedLiveText(t, sTodo, dTodo, now, "Состояние уточняется")
+	})
+}

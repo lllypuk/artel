@@ -16,10 +16,11 @@ func requestMayBeOmitted(snap OverviewSnapshot, req *domain.Request) bool {
 }
 
 type unlistedInProgress struct {
-	row       RequestRow
-	cards     map[string]domain.RequestCard
-	questions []domain.RequestDecision
-	review    *domain.RequestReview
+	row             RequestRow
+	protocolVersion string
+	cards           map[string]domain.RequestCard
+	questions       []domain.RequestDecision
+	review          *domain.RequestReview
 }
 
 func (d *RequestDetail) confirmedUnlistedInProgress(s *State) (unlistedInProgress, bool) {
@@ -31,7 +32,11 @@ func (d *RequestDetail) confirmedUnlistedInProgress(s *State) (unlistedInProgres
 	if !ok || !snap.hasProject(row.ProjectID) {
 		return unlistedInProgress{}, false
 	}
-	detail := unlistedInProgress{row: row, cards: make(map[string]domain.RequestCard)}
+	detail := unlistedInProgress{
+		row:             row,
+		protocolVersion: d.Request.ProtocolVersion,
+		cards:           make(map[string]domain.RequestCard),
+	}
 	for _, card := range d.Cards {
 		if card.RequestID == row.RequestID {
 			detail.cards[card.ID] = card
@@ -112,23 +117,35 @@ func unlistedQueueReasonKnown(q store.LiveQueuedItem) bool {
 }
 
 func (d unlistedInProgress) queueAgreesWithWaits(q store.LiveQueuedItem, live store.LiveMetrics) bool {
-	if q.Participant == domain.Coordinator && len(live.WaitingForOwner) > 0 {
+	if !domain.SupportedRequestProtocol(d.protocolVersion) {
 		return false
 	}
-	return q.QueueReason != "ready_for_slot" || !slices.ContainsFunc(d.cards[q.Participant].DependsOn, func(id string) bool {
-		return d.cards[id].State != "done"
+	if q.Participant == domain.Coordinator {
+		return len(live.WaitingForOwner) == 0
+	}
+	if q.QueueReason != "ready_for_slot" {
+		return true
+	}
+	card, ok := d.cards[q.Participant]
+	if !ok || !cardWorkStageRunnable(d.protocolVersion, card) {
+		return false
+	}
+	memo := make(map[string]bool, len(d.cards))
+	return !slices.ContainsFunc(card.DependsOn, func(id string) bool {
+		return !cardDependencyReady(d.protocolVersion, card, id, d.cards, memo)
 	})
 }
 
 func (d unlistedInProgress) dependenciesMatch(deps []store.LiveDependencyWaitItem) bool {
+	memo := make(map[string]bool, len(d.cards))
 	for _, dep := range deps {
 		card, ok := d.cards[dep.CardID]
 		if dep.ProjectID != d.row.ProjectID || dep.RequestID != d.row.RequestID ||
-			!ok || dep.Stage != card.State || len(dep.UnfinishedDependencies) == 0 {
+			!ok || card.State == "done" || dep.Stage != card.State || len(dep.UnfinishedDependencies) == 0 {
 			return false
 		}
 		for _, id := range dep.UnfinishedDependencies {
-			if !slices.Contains(card.DependsOn, id) || d.cards[id].State == "done" {
+			if !slices.Contains(card.DependsOn, id) || cardDependencyReady(d.protocolVersion, card, id, d.cards, memo) {
 				return false
 			}
 		}

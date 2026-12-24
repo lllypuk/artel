@@ -486,7 +486,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle'
+  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase IN ('idle','setup','running')
    AND (
     a.directed=1
     OR (
@@ -575,7 +575,7 @@ func (t *requestTx) restoreDependentWakesTx(acceptedCardID string) error {
 		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,consumed,directed,phase)
  VALUES(?,?,1,0,0,'idle')
  ON CONFLICT(request_id,participant) DO UPDATE SET
-  wake=CASE WHEN phase='idle' AND wake<=consumed THEN consumed+1 ELSE wake END`,
+  wake=CASE WHEN phase IN ('idle','setup','running') AND wake<=consumed THEN consumed+1 ELSE wake END`,
 			t.RequestID, card.ID); err != nil {
 			return err
 		}

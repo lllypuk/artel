@@ -32,7 +32,8 @@ type CardReopenInfo struct {
 //   - GET /v1/stats/requests/{id} (stats request)
 //   - GET /v1/stats/requests/{id}/reviews (stats reviews)
 //   - Bounded request history as needed:
-//   - GET /acp/v1/requests/{id}/cards (card titles when cards or blockers exist)
+//   - GET /acp/v1/requests/{id} (request protocol version and closure timestamp)
+//   - GET /acp/v1/requests/{id}/cards (card titles and review/acceptance state when cards or blockers exist)
 //   - GET /acp/v1/requests/{id}/cards/{card}/transitions (only for cards where rework_returns > review_returns)
 //   - GET /acp/v1/requests/{id}/decisions (only when owner decisions exist)
 //   - GET /acp/v1/requests/{id}/reviews (only when coordinator is actively blocked, for review stop_reason/details)
@@ -45,6 +46,11 @@ type RequestAcceptanceDetail struct {
 	ProjectName            string
 	RequestGoal            string
 	RequestState           string
+	ProtocolVersion        string
+	RequestCompletedAt     string
+	RequestLoaded          bool
+	RequestError           string
+	RequestStale           bool
 	Loaded                 bool
 	Metrics                *store.RequestMetricsReport
 	MetricsError           string
@@ -56,6 +62,7 @@ type RequestAcceptanceDetail struct {
 	ReviewsError           string
 	ReviewsStale           bool
 	CardTitles             map[string]string
+	Cards                  map[string]domain.RequestCard
 	CardsLoaded            bool
 	CardsError             string
 	CardsStale             bool
@@ -91,6 +98,11 @@ type FetchRequestAcceptanceOptions struct {
 	IncludeReviews             bool
 	IncludeHistory             bool
 	RequestState               string
+	PrevProtocolVersion        string
+	PrevRequestCompletedAt     string
+	PrevRequestLoaded          bool
+	PrevRequestError           string
+	PrevRequestStale           bool
 	PrevMetrics                *store.RequestMetricsReport
 	PrevMetricsError           string
 	PrevMetricsCardsError      string
@@ -101,6 +113,7 @@ type FetchRequestAcceptanceOptions struct {
 	PrevReviewsError           string
 	PrevReviewsStale           bool
 	PrevCardTitles             map[string]string
+	PrevCards                  map[string]domain.RequestCard
 	PrevCardsLoaded            bool
 	PrevCardsError             string
 	PrevCardsStale             bool
@@ -433,6 +446,9 @@ func acceptanceHistoryHasError(d *RequestAcceptanceDetail) bool {
 	if !d.hasUsableMetrics() {
 		return false
 	}
+	if d.RequestError != "" {
+		return true
+	}
 	if acceptanceNeedsCards(d.Metrics) && (!d.CardsLoaded || d.CardsError != "") {
 		return true
 	}
@@ -473,7 +489,7 @@ func acceptanceHistorySectionSettled(needed, loaded bool, errMsg string, stale, 
 }
 
 func acceptanceHistorySettled(d RequestAcceptanceDetail) bool {
-	if d.MetricsAgentsError != "" || !acceptanceReopensCompleteAndConsistent(d) {
+	if d.MetricsAgentsError != "" || d.RequestError != "" || d.RequestStale || !acceptanceReopensCompleteAndConsistent(d) {
 		return false
 	}
 	if !acceptanceHistorySectionSettled(acceptanceNeedsCards(d.Metrics), d.CardsLoaded, d.CardsError, d.CardsStale, d.CardsClipped) {
@@ -521,6 +537,7 @@ func (c *Client) cachedDoneRequestAcceptance(requestID, projectName, goal string
 	d.Metrics = cloneMetricsReport(d.Metrics)
 	d.Reviews = cloneReviewsReport(d.Reviews)
 	d.CardTitles = cloneCardTitles(d.CardTitles)
+	d.Cards = cloneRequestCardsMap(d.Cards)
 	d.CardReopens = cloneCardReopens(d.CardReopens)
 	d.Decisions = cloneDecisions(d.Decisions)
 	d.LatestReview = cloneRequestReview(d.LatestReview)
@@ -545,6 +562,7 @@ func (c *Client) storeDoneRequestAcceptance(d RequestAcceptanceDetail) {
 	d.Metrics = cloneMetricsReport(d.Metrics)
 	d.Reviews = cloneReviewsReport(d.Reviews)
 	d.CardTitles = cloneCardTitles(d.CardTitles)
+	d.Cards = cloneRequestCardsMap(d.Cards)
 	d.CardReopens = cloneCardReopens(d.CardReopens)
 	d.Decisions = cloneDecisions(d.Decisions)
 	d.LatestReview = cloneRequestReview(d.LatestReview)
@@ -717,7 +735,11 @@ func cachedAcceptanceHistoryStillValid(cached RequestAcceptanceDetail, fresh *st
 }
 
 func copyCachedAcceptanceHistory(cached RequestAcceptanceDetail, detail *RequestAcceptanceDetail) {
+	detail.ProtocolVersion = cached.ProtocolVersion
+	detail.RequestCompletedAt = cached.RequestCompletedAt
+	detail.RequestLoaded = cached.RequestLoaded
 	detail.CardTitles = cloneCardTitles(cached.CardTitles)
+	detail.Cards = cloneRequestCardsMap(cached.Cards)
 	detail.CardsLoaded = cached.CardsLoaded
 	detail.CardsClipped = cached.CardsClipped
 	detail.CardReopens = cloneCardReopens(cached.CardReopens)
@@ -753,6 +775,7 @@ func (c *Client) populateAcceptanceHistory(
 		copyCachedAcceptanceHistory(cachedAcc, detail)
 		return
 	}
+	c.fetchAcceptanceRequest(ctx, requestID, opts, detail)
 	c.fetchAcceptanceCardTitles(ctx, requestID, detail)
 	c.fetchAcceptanceCandidateReopens(ctx, requestID, detail)
 	c.fetchAcceptanceDecisions(ctx, requestID, detail)
@@ -760,7 +783,13 @@ func (c *Client) populateAcceptanceHistory(
 }
 
 func copyPrevAcceptanceHistory(opts FetchRequestAcceptanceOptions, detail *RequestAcceptanceDetail) {
+	detail.ProtocolVersion = opts.PrevProtocolVersion
+	detail.RequestCompletedAt = opts.PrevRequestCompletedAt
+	detail.RequestLoaded = opts.PrevRequestLoaded
+	detail.RequestError = opts.PrevRequestError
+	detail.RequestStale = opts.PrevRequestStale
 	detail.CardTitles = cloneCardTitles(opts.PrevCardTitles)
+	detail.Cards = cloneRequestCardsMap(opts.PrevCards)
 	detail.CardsLoaded = opts.PrevCardsLoaded
 	detail.CardsError = opts.PrevCardsError
 	detail.CardsStale = opts.PrevCardsStale
@@ -783,6 +812,27 @@ func copyPrevAcceptanceHistory(opts FetchRequestAcceptanceOptions, detail *Reque
 	detail.LatestReviewClipped = opts.PrevLatestReviewClipped
 }
 
+func (c *Client) fetchAcceptanceRequest(ctx context.Context, requestID string, opts FetchRequestAcceptanceOptions, detail *RequestAcceptanceDetail) {
+	needCompletedAt := detail.Metrics != nil && detail.Metrics.Flow.State == "done" &&
+		detail.Metrics.Flow.CompletedAt == nil && opts.PrevRequestCompletedAt == ""
+	if !opts.Force && opts.PrevRequestLoaded && !needCompletedAt {
+		detail.ProtocolVersion = opts.PrevProtocolVersion
+		detail.RequestCompletedAt = opts.PrevRequestCompletedAt
+		detail.RequestLoaded = true
+		return
+	}
+	req, err := c.GetRequest(ctx, requestID)
+	if err != nil {
+		detail.RequestError = formatLoadErrorRU(err)
+		return
+	}
+	detail.ProtocolVersion = req.ProtocolVersion
+	if req.State == "done" && req.Result != nil && req.Result.CreatedAt != "" {
+		detail.RequestCompletedAt = req.Result.CreatedAt
+	}
+	detail.RequestLoaded = true
+}
+
 func (c *Client) fetchAcceptanceCardTitles(ctx context.Context, requestID string, detail *RequestAcceptanceDetail) {
 	if !acceptanceNeedsCards(detail.Metrics) {
 		detail.CardsLoaded = true
@@ -794,11 +844,14 @@ func (c *Client) fetchAcceptanceCardTitles(ctx context.Context, requestID string
 		return
 	}
 	titles := make(map[string]string, len(cards))
+	byID := make(map[string]domain.RequestCard, len(cards))
 	sec := c.secret()
 	for _, card := range cards {
 		titles[card.ID] = SanitizeInline(RedactSecret(card.Title, sec))
+		byID[card.ID] = cloneRequestCard(card)
 	}
 	detail.CardTitles = titles
+	detail.Cards = byID
 	detail.CardsLoaded = true
 	detail.CardsClipped = clipped
 }
@@ -855,6 +908,9 @@ func (c *Client) fetchAcceptanceCandidateReopens(ctx context.Context, requestID 
 		}
 		latestTS := ""
 		for _, tr := range trs {
+			if detail.ProtocolVersion == domain.RequestProtocolReviewFlow && tr.Action == domain.CardTransitionActionCloseDone {
+				continue
+			}
 			if tr.CreatedAt != "" {
 				latestTS = tr.CreatedAt
 			}
@@ -944,11 +1000,18 @@ func mergeAcceptanceReopens(prev *RequestAcceptanceDetail, detail *RequestAccept
 }
 
 func restorePrevAcceptanceHistoryAsStale(prev, detail *RequestAcceptanceDetail) {
+	detail.ProtocolVersion = prev.ProtocolVersion
+	detail.RequestCompletedAt = prev.RequestCompletedAt
+	detail.RequestLoaded = prev.RequestLoaded
+	detail.RequestError = prev.RequestError
+	detail.RequestStale = prev.RequestStale || prev.RequestLoaded
+
 	detail.CardTitles = cloneCardTitles(prev.CardTitles)
+	detail.Cards = cloneRequestCardsMap(prev.Cards)
 	detail.CardsLoaded = prev.CardsLoaded
 	detail.CardsClipped = prev.CardsClipped
 	detail.CardsError = prev.CardsError
-	detail.CardsStale = prev.CardsStale || prev.CardsLoaded || len(prev.CardTitles) > 0
+	detail.CardsStale = prev.CardsStale || prev.CardsLoaded || len(prev.CardTitles) > 0 || len(prev.Cards) > 0
 
 	detail.CardReopens = cloneCardReopens(prev.CardReopens)
 	detail.TransitionsLoaded = prev.TransitionsLoaded
@@ -971,19 +1034,40 @@ func restorePrevAcceptanceHistoryAsStale(prev, detail *RequestAcceptanceDetail) 
 	detail.LatestReviewStale = prev.LatestReviewStale || prevHadReview
 }
 
+func mergeAcceptanceRequestMeta(prev, detail *RequestAcceptanceDetail) {
+	if !detail.RequestLoaded && detail.RequestError != "" && prev.RequestLoaded {
+		detail.ProtocolVersion = prev.ProtocolVersion
+		detail.RequestCompletedAt = prev.RequestCompletedAt
+		detail.RequestLoaded = prev.RequestLoaded
+		detail.RequestStale = true
+	} else if !detail.RequestLoaded && detail.RequestError == "" && prev.RequestLoaded {
+		detail.ProtocolVersion = prev.ProtocolVersion
+		detail.RequestCompletedAt = prev.RequestCompletedAt
+		detail.RequestLoaded = prev.RequestLoaded
+	}
+}
+
+func mergeAcceptanceCardsFrame(prev, detail *RequestAcceptanceDetail) {
+	prevHasCards := len(prev.CardTitles) > 0 || len(prev.Cards) > 0
+	if !detail.CardsLoaded && detail.CardsError != "" && prevHasCards {
+		detail.CardTitles = cloneCardTitles(prev.CardTitles)
+		detail.Cards = cloneRequestCardsMap(prev.Cards)
+		detail.CardsLoaded = prev.CardsLoaded
+		detail.CardsClipped = prev.CardsClipped
+		detail.CardsStale = true
+	} else if len(detail.CardTitles) == 0 && len(detail.Cards) == 0 && prevHasCards && detail.CardsError == "" && !detail.CardsLoaded {
+		detail.CardTitles = cloneCardTitles(prev.CardTitles)
+		detail.Cards = cloneRequestCardsMap(prev.Cards)
+	}
+}
+
 func mergeAcceptanceHistoryFrame(prev, detail *RequestAcceptanceDetail, metricsFellBack bool) {
 	if metricsFellBack {
 		restorePrevAcceptanceHistoryAsStale(prev, detail)
 		return
 	}
-	if !detail.CardsLoaded && detail.CardsError != "" && len(prev.CardTitles) > 0 {
-		detail.CardTitles = cloneCardTitles(prev.CardTitles)
-		detail.CardsLoaded = prev.CardsLoaded
-		detail.CardsClipped = prev.CardsClipped
-		detail.CardsStale = true
-	} else if len(detail.CardTitles) == 0 && len(prev.CardTitles) > 0 && detail.CardsError == "" && !detail.CardsLoaded {
-		detail.CardTitles = cloneCardTitles(prev.CardTitles)
-	}
+	mergeAcceptanceRequestMeta(prev, detail)
+	mergeAcceptanceCardsFrame(prev, detail)
 	mergeAcceptanceReopens(prev, detail)
 	if !detail.DecisionsLoaded && detail.DecisionsError != "" && prev.DecisionsLoaded {
 		detail.Decisions = cloneDecisions(prev.Decisions)

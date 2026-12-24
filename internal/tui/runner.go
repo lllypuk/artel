@@ -88,7 +88,13 @@ type pendingDetailAction struct {
 	prevQuestionsStale         bool
 	prevQuestionsClipped       bool
 	prevQuestionsAsOf          string
+	prevProtocolVersion        string
+	prevRequestCompletedAt     string
+	prevRequestLoaded          bool
+	prevRequestError           string
+	prevRequestStale           bool
 	prevCardTitles             map[string]string
+	prevCards                  map[string]domain.RequestCard
 	prevCardsLoaded            bool
 	prevCardsError             string
 	prevCardsStale             bool
@@ -610,12 +616,21 @@ func (r *runner) launchRequestAcceptanceFetch(detCtx context.Context, seq uint64
 	if row, ok := r.state.findRequestRow(reqID); ok && row.State != "" {
 		reqState = row.State
 	}
+	prevProto, prevCompletedAt, prevReqLoaded := next.prevProtocolVersion, next.prevRequestCompletedAt, next.prevRequestLoaded
+	if !prevReqLoaded && !next.force {
+		prevProto, prevCompletedAt, prevReqLoaded = r.state.seededRequestMetaFromStack(reqID)
+	}
 	opts := FetchRequestAcceptanceOptions{
 		Force:                      next.force,
 		IncludeMetrics:             next.includeMetrics,
 		IncludeReviews:             next.includeReviews,
 		IncludeHistory:             next.includeHistory,
 		RequestState:               reqState,
+		PrevProtocolVersion:        prevProto,
+		PrevRequestCompletedAt:     prevCompletedAt,
+		PrevRequestLoaded:          prevReqLoaded,
+		PrevRequestError:           next.prevRequestError,
+		PrevRequestStale:           next.prevRequestStale,
 		PrevMetrics:                cloneMetricsReport(next.prevMetrics),
 		PrevMetricsError:           next.prevMetricsError,
 		PrevMetricsCardsError:      next.prevMetricsCardsError,
@@ -626,6 +641,7 @@ func (r *runner) launchRequestAcceptanceFetch(detCtx context.Context, seq uint64
 		PrevReviewsError:           next.prevReviewsError,
 		PrevReviewsStale:           next.prevReviewsStale,
 		PrevCardTitles:             cloneCardTitles(next.prevCardTitles),
+		PrevCards:                  cloneRequestCardsMap(next.prevCards),
 		PrevCardsLoaded:            next.prevCardsLoaded,
 		PrevCardsError:             next.prevCardsError,
 		PrevCardsStale:             next.prevCardsStale,
@@ -1497,7 +1513,13 @@ func pendingAcceptanceAction(act Action, acc *RequestAcceptanceDetail, force, wa
 		prevReviews:                acc.Reviews,
 		prevReviewsError:           acc.ReviewsError,
 		prevReviewsStale:           acc.ReviewsStale,
+		prevProtocolVersion:        acc.ProtocolVersion,
+		prevRequestCompletedAt:     acc.RequestCompletedAt,
+		prevRequestLoaded:          acc.RequestLoaded,
+		prevRequestError:           acc.RequestError,
+		prevRequestStale:           acc.RequestStale,
 		prevCardTitles:             acc.CardTitles,
+		prevCards:                  acc.Cards,
 		prevCardsLoaded:            acc.CardsLoaded,
 		prevCardsError:             acc.CardsError,
 		prevCardsStale:             acc.CardsStale,

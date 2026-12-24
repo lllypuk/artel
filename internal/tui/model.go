@@ -1246,12 +1246,16 @@ func (s *State) openRequestAcceptanceFromReport(cur *ViewFrame) Action {
 	if row, ok := s.findRequestRow(rep.RequestID); ok && row.State != "" {
 		reqState = row.State
 	}
+	proto, completedAt, reqLoaded := s.seededRequestMetaFromStack(rep.RequestID)
 	acc := &RequestAcceptanceDetail{
-		RequestID:    rep.RequestID,
-		ProjectName:  rep.ProjectName,
-		RequestGoal:  rep.RequestGoal,
-		RequestState: reqState,
-		CardTitles:   s.seededCardTitlesFromStack(rep.RequestID),
+		RequestID:          rep.RequestID,
+		ProjectName:        rep.ProjectName,
+		RequestGoal:        rep.RequestGoal,
+		RequestState:       reqState,
+		ProtocolVersion:    proto,
+		RequestCompletedAt: completedAt,
+		RequestLoaded:      reqLoaded,
+		CardTitles:         s.seededCardTitlesFromStack(rep.RequestID),
 	}
 	if rep.Loaded {
 		if rep.Metrics != nil && rep.MetricsAcceptanceError == "" {
@@ -1326,6 +1330,20 @@ func (s *State) handleAgentCompareKey(k Key, pageHeight int) Action {
 	}
 	applyDetailScrollKey(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
+}
+
+func (s *State) seededRequestMetaFromStack(requestID string) (protocolVersion, completedAt string, loaded bool) {
+	for i := len(s.Views) - 1; i >= 0; i-- {
+		frame := s.Views[i]
+		if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID && frame.Request.Request != nil {
+			req := frame.Request.Request
+			if req.State == "done" && req.Result != nil && req.Result.CreatedAt != "" {
+				completedAt = req.Result.CreatedAt
+			}
+			return req.ProtocolVersion, completedAt, true
+		}
+	}
+	return "", "", false
 }
 
 func (s *State) seededCardTitlesFromStack(requestID string) map[string]string {

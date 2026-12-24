@@ -1703,3 +1703,177 @@ func TestACPReviewFlowNegativeGuardsBlockedDependentAndNoAutoNoHandoffRecovery(t
 	assertWakeState(t, b.Store, r, cB, 1, 1, false, "blocked")
 	b.idle()
 }
+
+// Observable failure: when a started review_flow_v1 developer whose work wake
+// was already consumed (wake == consumed) runs a directed turn while its
+// prerequisite awaits reacceptance, StartACPPromptWithMeta clears directed=0
+// and leaves wake == consumed. If a manual coordinator accepts the last
+// prerequisite before that directed turn finishes, an idle-only restoration
+// skips the running assignment and the developer returns to idle with ready
+// dependencies and no pending continuation, getting stuck permanently idle.
+// Coverage gap: existing restoration tests only accept prerequisites while the
+// dependent developer is idle or blocked, not during a running or setup turn.
+func TestACPReviewFlowDependencyRestorationDuringRunningAndSetupDirectedTurn(t *testing.T) {
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+
+	setupWaitingDependent := func(t *testing.T) (workBoard, string, string, string) {
+		t.Helper()
+		b := board(t)
+		r := b.createReviewFlow()
+
+		coord := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "start", RequestInput{})
+		cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "card A"})
+		cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "card B", DependsOn: []string{cA}})
+		b.end(coord)
+
+		// A submits and is accepted.
+		devA := b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+		b.end(devA)
+
+		coord = b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A accepted"})
+		b.end(coord)
+
+		// B starts development (consuming wake: wake=1, consumed=1) and pauses by messaging coordinator.
+		devB := b.start(r, cB)
+		b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "waiting on contract confirmation"})
+		b.end(devB)
+		assertWakeState(t, b.Store, r, cB, 1, 1, false, "idle")
+
+		// Coordinator reworks A -> B's dependency becomes unready while B stays in development with wake==consumed.
+		coord = b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "rework A"})
+		b.end(coord)
+
+		// A resubmits (awaiting review; B's dependency is still unready!).
+		devA = b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: sha2})
+		b.end(devA)
+
+		// Coordinator posts a directed message to B while A still awaits review (setting B directed=1).
+		coord = b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "message", RequestInput{Recipient: cB, Text: "status check while A is reviewed"})
+		b.end(coord)
+		assertWakeState(t, b.Store, r, cB, 1, 1, true, "idle")
+		return b, r, cA, cB
+	}
+
+	t.Run("running_directed_turn_restores_single_work_continuation_and_queue_timing", func(t *testing.T) {
+		b, r, cA, cB := setupWaitingDependent(t)
+
+		// B starts its directed turn while A is STILL unaccepted -> directed cleared to 0, wake==consumed==1, phase='running'.
+		devB := b.start(r, cB)
+		assertWakeState(t, b.Store, r, cB, 1, 1, false, "running")
+
+		// Manual coordinator accepts A BEFORE B finishes its directed turn!
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "A accepted manually"})
+		assertWakeState(t, b.Store, r, cB, 2, 1, false, "running")
+		acceptTime := time.Now().UTC()
+
+		// B finishes its directed turn with an addressed reply -> returns to idle with wake=2, consumed=1!
+		b.act(r, cB, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "ready as soon as A is accepted"})
+		beforeEnd := time.Now().UTC()
+		b.end(devB)
+		afterEnd := time.Now().UTC()
+		assertWakeState(t, b.Store, r, cB, 2, 1, false, "idle")
+
+		// RequestMetrics must report B queued as ready_for_slot with queued_since at the directed turn end.
+		rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+			RequestID: r,
+			Period:    MetricsPeriod{AsOf: afterEnd.Add(time.Second)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var foundQueued *LiveQueuedItem
+		for i := range rep.Live.Queued {
+			if rep.Live.Queued[i].Participant == cB {
+				foundQueued = &rep.Live.Queued[i]
+				break
+			}
+		}
+		if foundQueued == nil || foundQueued.QueueReason != "ready_for_slot" || foundQueued.QueuedSince == nil {
+			t.Fatalf("expected %s queued as ready_for_slot with known queued_since, got %+v", cB, rep.Live.Queued)
+		}
+		qs, err := time.Parse(time.RFC3339Nano, *foundQueued.QueuedSince)
+		if err != nil || qs.Before(beforeEnd) || qs.After(afterEnd) || qs.Before(acceptTime) {
+			t.Fatalf("expected queued_since within [%s, %s] (and >= accept %s), got %q (err=%v)",
+				beforeEnd.Format(time.RFC3339Nano), afterEnd.Format(time.RFC3339Nano), acceptTime.Format(time.RFC3339Nano), *foundQueued.QueuedSince, err)
+		}
+
+		// B MUST be claimed once (not stuck idle!), consume its restored wake, submit to review, and not loop.
+		devB2 := b.start(r, cB)
+		assertWakeState(t, b.Store, r, cB, 2, 2, false, "running")
+		b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 3, Revision: sha3})
+		b.end(devB2)
+		assertWakeState(t, b.Store, r, cB, 2, 2, false, "idle")
+
+		// Coordinator wakes to review B's submission; after accepting B and closing, board goes idle.
+		coord := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B accepted"})
+		b.end(coord)
+		coord = b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "close", RequestInput{
+			Revision:     sha3,
+			Verification: "all green",
+			Summary:      "done",
+			CardVersions: []string{cA + "@7", cB + "@5"},
+		})
+		b.end(coord)
+		b.idle()
+	})
+
+	t.Run("setup_directed_turn_restores_and_consumes_on_prompt_start_without_extra_turn", func(t *testing.T) {
+		b, r, cA, cB := setupWaitingDependent(t)
+
+		// Claim B into phase='setup' (before prompt starts).
+		a, err := b.ClaimACP(t.Context(), b.project)
+		if err != nil || a == nil || a.Participant != cB {
+			t.Fatalf("expected claim for %s, got a=%+v err=%v", cB, a, err)
+		}
+		assertWakeState(t, b.Store, r, cB, 1, 1, true, "setup")
+
+		// Manual coordinator accepts A while B is in setup -> wake becomes 2, consumed=1,
+		// and coordinator is NOT spuriously woken.
+		var coordWakeBefore, coordConsumedBefore int
+		if err := b.db.QueryRowContext(t.Context(),
+			"SELECT wake,consumed FROM acp_assignments WHERE request_id=? AND participant='coordinator'", r).
+			Scan(&coordWakeBefore, &coordConsumedBefore); err != nil {
+			t.Fatal(err)
+		}
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "A accepted during B setup"})
+		assertWakeState(t, b.Store, r, cB, 2, 1, true, "setup")
+		assertWakeState(t, b.Store, r, domain.Coordinator, coordWakeBefore, coordConsumedBefore, false, "idle")
+
+		// StartACPPromptWithMeta runs with deps now ready -> consumes wake (wake=2, consumed=2, directed=0).
+		if err := b.StartACPPrompt(t.Context(), a, "sess-b", "test-profile"); err != nil {
+			t.Fatal(err)
+		}
+		assertWakeState(t, b.Store, r, cB, 2, 2, false, "running")
+
+		// B executes its work turn and submits to review -> no spurious extra wake!
+		b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 3, Revision: sha3})
+		b.end(a)
+		assertWakeState(t, b.Store, r, cB, 2, 2, false, "idle")
+
+		// Coordinator reviews B, accepts, closes -> idle.
+		coord := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B accepted"})
+		b.end(coord)
+		coord = b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "close", RequestInput{
+			Revision:     sha3,
+			Verification: "all green",
+			Summary:      "done",
+			CardVersions: []string{cA + "@7", cB + "@5"},
+		})
+		b.end(coord)
+		b.idle()
+	})
+}
