@@ -43,7 +43,7 @@ func TestOpenAPIValid(t *testing.T) {
 	for _, p := range doc.Paths.Map() {
 		count += len(p.Operations())
 	}
-	if count != 137 {
+	if count != 140 {
 		t.Fatalf("operations: %d", count)
 	}
 	for _, check := range []struct{ schema, prop string }{
@@ -66,7 +66,7 @@ func TestOpenAPIValid(t *testing.T) {
 func checkContract(t *testing.T, r *http.Request, w *httptest.ResponseRecorder) {
 	t.Helper()
 	r = r.Clone(r.Context())
-	r.URL.Scheme = "http"
+	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
 	router, err := legacy.NewRouter(contract(t))

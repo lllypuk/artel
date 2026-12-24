@@ -2,11 +2,11 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
-mkdir -p build/bin
-go build -o build/bin/arteld ./cmd/arteld
-go build -o build/bin/artelctl ./cmd/artelctl
+if test -z "${ARTEL_TEST_BIN_DIR:-}"; then
+    exec "$ROOT/scripts/with-test-binaries" "$ROOT/scripts/e2e"
+fi
 timeout --signal=TERM --kill-after=10s 180s env -i PATH="$PATH" LANG=C.UTF-8 \
-    TMPDIR=/tmp python3 -B "$ROOT/integrations/pi-observer/tests/result_pty.py"
+    TMPDIR=/tmp ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$ROOT/integrations/pi-observer/tests/result_pty.py"
 # Required dependencies are checked explicitly; missing pinned Pi is not a skip.
 node "$ROOT/integrations/pi-observer/tests/preflight.mjs"
 timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/tests/e2e/observer_acceptance.py"

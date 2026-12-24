@@ -54,11 +54,12 @@ var (
 )
 
 var (
-	researchTestMu             sync.RWMutex
-	researchIsolationProbeHook func() error
-	researchForceSupervisorErr bool
-	researchSkipReapReceipt    bool
-	researchOptionalReadHook   func() []string
+	researchTestMu               sync.RWMutex
+	researchIsolationProbeHook   func() error
+	researchSupervisionProbeHook func() error
+	researchForceSupervisorErr   bool
+	researchSkipReapReceipt      bool
+	researchOptionalReadHook     func() []string
 )
 
 // ResearchTurn configures one supervised ACP turn in a detached worktree.
@@ -66,7 +67,8 @@ var (
 // the dedicated profile HOME and relies on the adapter's confirmed policy.
 type ResearchTurn struct {
 	Profile              Profile
-	Executable           string // canonical path pinned by the queue, when provided
+	Executable           string             // canonical path pinned by the queue, when provided
+	Dependencies         []LaunchDependency // ordered canonical dependencies pinned by the queue, when provided
 	Mode                 ResearchMode
 	SandboxOption        *Option
 	Workspace            string
@@ -77,10 +79,26 @@ type ResearchTurn struct {
 	TempDir              string
 	AllowedReadPaths     []string
 	DeniedPaths          []string
+	BlockedLaunchPaths   []string
 	Prompt               string
 	MaxOutputBytes       int
 	BeforePrompt         func(sessionID string, info SessionInfo) error
 	CleanupLock          *os.File
+}
+
+// ResearchLaunchOptions configures non-executing research launch verification
+// for enqueue/claim preflight and execution-time isolation setup.
+type ResearchLaunchOptions struct {
+	Mode                 ResearchMode
+	Workspace            string
+	ProjectRoot          string
+	RepoCommonDir        string
+	ManagedWorktreesRoot string
+	HomeDir              string
+	TempDir              string
+	AllowedReadPaths     []string
+	DeniedPaths          []string
+	BlockedLaunchPaths   []string
 }
 
 // ResearchTurnResult holds the verified ACP observation and bounded text output
@@ -145,6 +163,16 @@ func ProbeResearchIsolation() error {
 // ProbeResearchSupervision checks the host interface used by the process
 // supervisor. The supervisor independently enables subreaping before spawn.
 func ProbeResearchSupervision() error {
+	researchTestMu.RLock()
+	hook := researchSupervisionProbeHook
+	researchTestMu.RUnlock()
+	if hook != nil {
+		return hook()
+	}
+	return probeOSResearchSupervision()
+}
+
+func probeOSResearchSupervision() error {
 	if _, err := os.Stat("/proc/thread-self/children"); err != nil {
 		return ErrResearchSupervisionUnavailable
 	}
@@ -154,6 +182,37 @@ func ProbeResearchSupervision() error {
 		return ErrResearchSupervisionUnavailable
 	}
 	return nil
+}
+
+// ProbeResearchMode checks the host capabilities required for mode.
+// Native requires process supervision and does not check Landlock.
+// Landlock requires both process supervision and OS research isolation.
+// Unknown modes are rejected with ErrIsolationUnavailable.
+func ProbeResearchMode(mode ResearchMode) error {
+	return ProbeResearchModeWith(mode, ProbeResearchSupervision, ProbeResearchIsolation)
+}
+
+// ProbeResearchModeWith evaluates the research capability requirements for mode
+// using the supplied supervision and isolation probes (defaulting nil probes to
+// ProbeResearchSupervision and ProbeResearchIsolation).
+func ProbeResearchModeWith(mode ResearchMode, probeSupervision, probeIsolation func() error) error {
+	if probeSupervision == nil {
+		probeSupervision = ProbeResearchSupervision
+	}
+	if probeIsolation == nil {
+		probeIsolation = ProbeResearchIsolation
+	}
+	switch mode {
+	case ResearchNative:
+		return probeSupervision()
+	case ResearchLandlock:
+		if err := probeSupervision(); err != nil {
+			return err
+		}
+		return probeIsolation()
+	default:
+		return ErrIsolationUnavailable
+	}
 }
 
 // RunResearch executes a bounded, fresh-session ACP v1 turn and returns output
@@ -177,18 +236,13 @@ func RunResearch(ctx context.Context, t ResearchTurn) (ResearchTurnResult, error
 }
 
 func (t ResearchTurn) probe() error {
-	switch t.Mode {
-	case ResearchLandlock:
-		return ProbeResearchIsolation()
-	case ResearchNative:
+	if t.Mode == ResearchNative {
 		if !validSandboxOption(t.Profile, t.SandboxOption) || t.HomeDir != t.Profile.Home ||
 			local.ValidatePrivateDir(t.HomeDir) != nil {
 			return ErrResearchPolicyUnconfirmed
 		}
-		return ProbeResearchSupervision()
-	default:
-		return ErrIsolationUnavailable
 	}
+	return ProbeResearchMode(t.Mode)
 }
 
 func resolveResearchMaxOutputBytes(limit int) (int, error) {
@@ -214,24 +268,28 @@ func researchEnvironment(homeDir, tempDir string) []string {
 	}
 }
 
+func validateResearchTurnDirs(t ResearchTurn) error {
+	for _, dir := range []string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir} {
+		if err := validateCanonicalDir(dir); err != nil {
+			return err
+		}
+	}
+	for _, optDir := range []string{t.ProjectRoot, t.ManagedWorktreesRoot} {
+		if optDir != "" {
+			if err := validateCanonicalDir(optDir); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 	if !t.Profile.valid() || strings.TrimSpace(t.Prompt) == "" || !utf8.ValidString(t.Prompt) {
 		return researchIsolationSpec{}, errors.New("invalid ACP research turn profile or prompt")
 	}
-	for _, dir := range []string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir} {
-		if err := validateCanonicalDir(dir); err != nil {
-			return researchIsolationSpec{}, err
-		}
-	}
-	if t.ProjectRoot != "" {
-		if err := validateCanonicalDir(t.ProjectRoot); err != nil {
-			return researchIsolationSpec{}, err
-		}
-	}
-	if t.ManagedWorktreesRoot != "" {
-		if err := validateCanonicalDir(t.ManagedWorktreesRoot); err != nil {
-			return researchIsolationSpec{}, err
-		}
+	if err := validateResearchTurnDirs(*t); err != nil {
+		return researchIsolationSpec{}, err
 	}
 	denied, err := normalizeDeniedPaths(*t)
 	if err != nil {
@@ -240,33 +298,48 @@ func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 	if err := validateResearchPathBoundaries(*t, denied); err != nil {
 		return researchIsolationSpec{}, err
 	}
-	execPath, err := resolveResearchExecutable(t.Profile.Command[0], *t, denied)
+	blocked := researchBlockedPaths(t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir, t.ProjectRoot, t.ManagedWorktreesRoot, denied)
+	launchBlocked := researchLaunchBlockedPaths(t.Mode, blocked, t.BlockedLaunchPaths)
+	var extraDirs, extraFiles []string
+	var optRead resolvedOptionalRead
+	var landlockPolicy *launchLandlockPolicy
+	if t.Mode == ResearchLandlock {
+		extraDirs, extraFiles, err = validateExtraReadPathsForBlocked(t.AllowedReadPaths, blocked)
+		if err != nil {
+			return researchIsolationSpec{}, err
+		}
+		optRead, err = resolveOptionalReadPathsForBlocked(blocked)
+		if err != nil {
+			return researchIsolationSpec{}, err
+		}
+		landlockPolicy = buildLaunchLandlockPolicy(extraDirs, extraFiles, optRead)
+	}
+	resolved, err := verifyLaunch(t.Profile.Command, launchOptions{
+		scope:        launchScopeResearch,
+		path:         researchFixedPATH,
+		blockedPaths: launchBlocked,
+		boundProfile: len(t.BlockedLaunchPaths) > 0,
+		landlock:     landlockPolicy,
+	})
 	if err != nil {
 		return researchIsolationSpec{}, err
 	}
-	if t.Executable != "" && t.Executable != execPath {
-		return researchIsolationSpec{}, errors.New("research adapter executable changed after policy checks")
+	if t.Executable != "" && t.Executable != resolved.Executable {
+		return researchIsolationSpec{}, newLaunchError("launch_pin_mismatch", "research adapter executable changed after policy checks")
 	}
-	t.Executable = execPath
+	if len(t.Dependencies) > 0 && !launchDependenciesEqual(t.Dependencies, resolved.Dependencies) {
+		return researchIsolationSpec{}, newLaunchError("launch_pin_mismatch", "research adapter dependencies changed after policy checks")
+	}
+	t.Executable = resolved.Executable
+	t.Dependencies = resolved.Dependencies
 	if t.Mode == ResearchNative {
 		return researchIsolationSpec{}, nil
 	}
 	// Expose ONLY the detached worktree checkout (never RepoCommonDir, which
 	// can contain remote URL/header credentials in config and sibling worktree
 	// admin metadata). Git verification runs exclusively in the trusted core.
-	readDirs := []string{t.Workspace}
-	readExecFiles := []string{execPath}
-	extraDirs, extraFiles, err := validateExtraReadPaths(*t, denied)
-	if err != nil {
-		return researchIsolationSpec{}, err
-	}
-	readDirs = append(readDirs, extraDirs...)
-	readExecFiles = append(readExecFiles, extraFiles...)
-
-	optional, err := resolveOptionalReadPaths(*t, denied)
-	if err != nil {
-		return researchIsolationSpec{}, err
-	}
+	readDirs := append([]string{t.Workspace}, extraDirs...)
+	readExecFiles := append([]string{resolved.Executable}, extraFiles...)
 
 	researchTestMu.RLock()
 	forceFail := researchForceSupervisorErr
@@ -276,12 +349,49 @@ func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 		ReadDirs:      readDirs,
 		ReadExecFiles: readExecFiles,
 		WriteDirs:     []string{t.HomeDir, t.TempDir},
-		OptionalRead:  optional,
+		OptionalRead:  optRead.resolved,
 		ForceFail:     forceFail,
 	}, nil
 }
 
-func resolveOptionalReadPaths(t ResearchTurn, denied []string) ([]string, error) {
+type resolvedOptionalRead struct {
+	resolved []string
+	raw      []string
+}
+
+func researchBlockedPaths(workspace, repoCommonDir, homeDir, tempDir, projectRoot, managedWorktreesRoot string, denied []string) []string {
+	blocked := make([]string, 0, len(denied)+6)
+	for _, p := range []string{workspace, repoCommonDir, homeDir, tempDir, projectRoot, managedWorktreesRoot} {
+		if p != "" {
+			blocked = append(blocked, p)
+		}
+	}
+	return append(blocked, denied...)
+}
+
+func researchLaunchBlockedPaths(mode ResearchMode, baseBlocked, extraLaunchBlocked []string) []string {
+	if (mode != ResearchNative && mode != ResearchLandlock) || len(extraLaunchBlocked) == 0 {
+		return baseBlocked
+	}
+	out := make([]string, 0, len(baseBlocked)+len(extraLaunchBlocked)*2)
+	out = append(out, baseBlocked...)
+	for _, p := range extraLaunchBlocked {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if !absolute(clean) || clean == "/" {
+			continue
+		}
+		out = append(out, clean)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean && absolute(resolved) && resolved != "/" {
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+func resolveOptionalReadPathsForBlocked(blocked []string) (resolvedOptionalRead, error) {
 	researchTestMu.RLock()
 	optHook := researchOptionalReadHook
 	researchTestMu.RUnlock()
@@ -289,45 +399,114 @@ func resolveOptionalReadPaths(t ResearchTurn, denied []string) ([]string, error)
 	if optHook != nil {
 		candidates = optHook()
 	}
-	blocked := make([]string, 0, len(denied)+6)
-	blocked = append(blocked, t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir)
-	if t.ProjectRoot != "" {
-		blocked = append(blocked, t.ProjectRoot)
-	}
-	if t.ManagedWorktreesRoot != "" {
-		blocked = append(blocked, t.ManagedWorktreesRoot)
-	}
-	blocked = append(blocked, denied...)
 
 	seen := make(map[string]struct{}, len(candidates))
-	optional := make([]string, 0, len(candidates))
+	seenRaw := make(map[string]struct{}, len(candidates))
+	out := resolvedOptionalRead{
+		resolved: make([]string, 0, len(candidates)),
+		raw:      make([]string, 0, len(candidates)),
+	}
 	for _, raw := range candidates {
 		if raw == "" {
 			continue
 		}
 		if !absolute(raw) || raw == "/" {
-			return nil, ErrIsolationUnavailable
+			return resolvedOptionalRead{}, ErrIsolationUnavailable
 		}
 		resolved, err := filepath.EvalSymlinks(raw)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
 				continue
 			}
-			return nil, ErrIsolationUnavailable
+			return resolvedOptionalRead{}, ErrIsolationUnavailable
 		}
 		if !absolute(resolved) || resolved == "/" {
-			return nil, ErrIsolationUnavailable
+			return resolvedOptionalRead{}, ErrIsolationUnavailable
 		}
 		if overlapsAnyPath(raw, blocked) || overlapsAnyPath(resolved, blocked) {
-			return nil, ErrIsolationUnavailable
+			return resolvedOptionalRead{}, ErrIsolationUnavailable
+		}
+		if _, dup := seenRaw[raw]; !dup {
+			seenRaw[raw] = struct{}{}
+			out.raw = append(out.raw, raw)
 		}
 		if _, dup := seen[resolved]; dup {
 			continue
 		}
 		seen[resolved] = struct{}{}
-		optional = append(optional, resolved)
+		out.resolved = append(out.resolved, resolved)
 	}
-	return optional, nil
+	return out, nil
+}
+
+func buildLaunchLandlockPolicy(extraDirs, extraFiles []string, optRead resolvedOptionalRead) *launchLandlockPolicy {
+	policy := &launchLandlockPolicy{
+		allowedDirs:  append([]string(nil), extraDirs...),
+		allowedFiles: append([]string(nil), extraFiles...),
+	}
+	classifyPaths := func(paths []string, dirs, files *[]string) {
+		for _, p := range paths {
+			info, err := os.Stat(p)
+			if err != nil {
+				continue
+			}
+			if info.IsDir() {
+				*dirs = append(*dirs, p)
+			} else if info.Mode().IsRegular() {
+				*files = append(*files, p)
+			}
+		}
+	}
+	classifyPaths(optRead.resolved, &policy.allowedDirs, &policy.allowedFiles)
+	classifyPaths(optRead.raw, &policy.rawDirs, &policy.rawFiles)
+	return policy
+}
+
+func launchDependenciesEqual(a, b []LaunchDependency) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Role != b[i].Role || a[i].Access != b[i].Access || a[i].Resolved != b[i].Resolved {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateResearchLaunch parses and verifies a research ACP command and all of
+// its required dependencies in researchFixedPATH against protected/denied paths
+// and, when Mode is ResearchLandlock, against the existing Landlock allow-list
+// without expanding allowed paths.
+func ValidateResearchLaunch(command []string, opts ResearchLaunchOptions) (ResolvedLaunch, error) {
+	if opts.Mode != ResearchNative && opts.Mode != ResearchLandlock {
+		return ResolvedLaunch{}, ErrIsolationUnavailable
+	}
+	denied, err := normalizeDeniedPathList(opts.DeniedPaths)
+	if err != nil {
+		return ResolvedLaunch{}, err
+	}
+	blocked := researchBlockedPaths(opts.Workspace, opts.RepoCommonDir, opts.HomeDir, opts.TempDir, opts.ProjectRoot, opts.ManagedWorktreesRoot, denied)
+	launchBlocked := researchLaunchBlockedPaths(opts.Mode, blocked, opts.BlockedLaunchPaths)
+	var landlockPolicy *launchLandlockPolicy
+	if opts.Mode == ResearchLandlock {
+		extraDirs, extraFiles, err := validateExtraReadPathsForBlocked(opts.AllowedReadPaths, blocked)
+		if err != nil {
+			return ResolvedLaunch{}, err
+		}
+		optRead, err := resolveOptionalReadPathsForBlocked(blocked)
+		if err != nil {
+			return ResolvedLaunch{}, err
+		}
+		landlockPolicy = buildLaunchLandlockPolicy(extraDirs, extraFiles, optRead)
+	}
+	return verifyLaunch(command, launchOptions{
+		scope:        launchScopeResearch,
+		path:         researchFixedPATH,
+		boundProfile: len(opts.BlockedLaunchPaths) > 0,
+		blockedPaths: launchBlocked,
+		landlock:     landlockPolicy,
+	})
 }
 
 func validateCanonicalDir(path string) error {
@@ -400,65 +579,8 @@ func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
 	return nil
 }
 
-// ValidateResearchExecutable verifies that cmdPath is a runnable non-magic-link
-// absolute executable whose configured and symlink-resolved paths do not overlap
-// projectRoot, repoCommonDir, managedWorktreesRoot, or deniedPaths (including
-// symlink-resolved denied paths). Both enqueue preflight and execution-time
-// isolation setup share this check.
-func ValidateResearchExecutable(cmdPath, projectRoot, repoCommonDir, managedWorktreesRoot string, deniedPaths []string) (string, error) {
-	denied, err := normalizeDeniedPathList(deniedPaths)
-	if err != nil {
-		return "", err
-	}
-	blocked := make([]string, 0, len(denied)+3)
-	for _, p := range []string{projectRoot, repoCommonDir, managedWorktreesRoot} {
-		if p != "" {
-			blocked = append(blocked, p)
-		}
-	}
-	blocked = append(blocked, denied...)
-	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
-}
-
-func validateResearchExecutableAgainstBlocked(cmdPath string, blocked []string) (string, error) {
-	if !absolute(cmdPath) || cmdPath == "/" || isProcessMagicLinkPath(cmdPath) {
-		return "", errors.New("research adapter executable path is unsafe")
-	}
-	resolved, err := filepath.EvalSymlinks(cmdPath)
-	if err != nil || !absolute(resolved) || resolved == "/" || isProcessMagicLinkPath(resolved) {
-		return "", errors.New("research adapter executable unavailable")
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 ||
-		unix.Faccessat(unix.AT_FDCWD, resolved, unix.X_OK, unix.AT_EACCESS) != nil {
-		return "", errors.New("research adapter executable is not runnable")
-	}
-	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
-		return "", errors.New("research adapter executable overlaps repository or protected path")
-	}
-	return resolved, nil
-}
-
-func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) (string, error) {
-	blocked := append([]string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir}, denied...)
-	if t.ProjectRoot != "" {
-		blocked = append(blocked, t.ProjectRoot)
-	}
-	if t.ManagedWorktreesRoot != "" {
-		blocked = append(blocked, t.ManagedWorktreesRoot)
-	}
-	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
-}
-
-func validateExtraReadPaths(t ResearchTurn, denied []string) (dirs, files []string, err error) {
-	blocked := append([]string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir}, denied...)
-	if t.ProjectRoot != "" {
-		blocked = append(blocked, t.ProjectRoot)
-	}
-	if t.ManagedWorktreesRoot != "" {
-		blocked = append(blocked, t.ManagedWorktreesRoot)
-	}
-	for _, p := range t.AllowedReadPaths {
+func validateExtraReadPathsForBlocked(allowedReadPaths, blocked []string) (dirs, files []string, err error) {
+	for _, p := range allowedReadPaths {
 		if p == "" {
 			continue
 		}

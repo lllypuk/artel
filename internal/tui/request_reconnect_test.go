@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -31,9 +32,9 @@ func TestViewRequestReconnectFromHelp(t *testing.T) {
 
 func checkRequestReconnectFromHelp(t *testing.T, stacked bool) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(serveReconnectQuestion))
+	srv := localtest.NewServer(t, http.HandlerFunc(serveReconnectQuestion))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func serveReconnectQuestion(w http.ResponseWriter, r *http.Request) {
 
 func TestViewRequestActivityReceiptTimeAcrossOverviewPages(t *testing.T) {
 	page2At := make(chan time.Time, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := testLiveReqID
 		more := r.URL.Query().Get("open_after") == ""
 		if !more {
@@ -166,7 +167,7 @@ func TestViewRequestActivityReceiptTimeAcrossOverviewPages(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(rep)
 	}))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,9 +192,9 @@ func TestViewRequestActivityReceiptTimeAcrossOverviewPages(t *testing.T) {
 // fresh pair of details and metrics should restore the turn after reconnect.
 func TestViewRequestClosingOutsideOverviewReconnectAndSelection(t *testing.T) {
 	fx := &closingHistoryFixture{}
-	srv := httptest.NewServer(http.HandlerFunc(fx.serve))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.serve))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}

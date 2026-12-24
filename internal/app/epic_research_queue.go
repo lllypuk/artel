@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -35,7 +36,25 @@ type EpicResearchQueueHandler struct {
 	Paths          local.Paths
 	Instance       string
 	Config         acp.Config
+	Runtime        *ACPRuntime
 	MaxOutputBytes int
+	// CheckAdmission fences launch and prompt start when daemon ownership is lost.
+	CheckAdmission func() error
+}
+
+type admissionLostError struct{ err error }
+
+func (e admissionLostError) Error() string { return e.err.Error() }
+func (e admissionLostError) Unwrap() error { return e.err }
+
+func (h *EpicResearchQueueHandler) checkAdmission() error {
+	if h.CheckAdmission == nil {
+		return nil
+	}
+	if err := h.CheckAdmission(); err != nil {
+		return admissionLostError{err: err}
+	}
+	return nil
 }
 
 // NewEpicResearchQueueHandler constructs the default queue handler for isolated
@@ -49,47 +68,129 @@ func NewEpicResearchQueueHandler(db *store.Store, paths local.Paths, instance st
 	}
 }
 
-func (h *EpicResearchQueueHandler) turnTimeout() time.Duration {
-	if h.Config.TurnTimeoutSeconds <= 0 {
+// NewEpicResearchQueueHandlerWithRuntime constructs a queue handler that reads
+// protected roots and project research configurations from runtime's shared
+// immutable snapshots.
+func NewEpicResearchQueueHandlerWithRuntime(db *store.Store, paths local.Paths, instance string, runtime *ACPRuntime) *EpicResearchQueueHandler {
+	return &EpicResearchQueueHandler{
+		Database: db,
+		Paths:    paths,
+		Instance: instance,
+		Runtime:  runtime,
+	}
+}
+
+func (h *EpicResearchQueueHandler) currentSnapshot() *ACPRuntimeSnapshot {
+	if h.Runtime != nil {
+		if snap := h.Runtime.Snapshot(); snap != nil {
+			return snap
+		}
+	}
+	return &ACPRuntimeSnapshot{
+		ACPLoaded: true,
+		Resolved: acp.ResolvedConfig{
+			Config: h.Config,
+		},
+		ForbiddenRoots:      WorkspaceForbiddenRoots(h.Paths, h.Instance, h.Config),
+		ResearchDeniedPaths: ResearchPrivateDeniedPaths(h.Paths, h.Instance, h.Config),
+	}
+}
+
+// A concurrent refresh may temporarily suspend new claims while Git is
+// slow. Reuse the claimed profile only in this attempt's private view of
+// the current snapshot. Never publish it or override actual binding issues.
+// Every gate still checks live Git, the durable binding and launch policy.
+func (h *EpicResearchQueueHandler) snapshotForClaim(id string, proj acp.Project) *ACPRuntimeSnapshot {
+	snap := h.currentSnapshot()
+	pending, ok := snap.Resolved.PendingIdentity[id]
+	if !ok || acp.VerifyResearchProfileBinding(proj, pending) != nil {
+		return snap
+	}
+	view := *snap
+	view.Resolved.Config.Projects = maps.Clone(snap.Resolved.Config.Projects)
+	view.Resolved.Config.Projects[id] = proj
+	view.Resolved.BoundProjects = maps.Clone(snap.Resolved.BoundProjects)
+	view.Resolved.BoundProjects[id] = pending
+	return &view
+}
+
+func (h *EpicResearchQueueHandler) turnTimeout(snap *ACPRuntimeSnapshot) time.Duration {
+	if snap == nil || snap.Resolved.Config.TurnTimeoutSeconds <= 0 {
 		return DefaultResearchTimeout
 	}
-	d := time.Duration(h.Config.TurnTimeoutSeconds) * time.Second
+	d := time.Duration(snap.Resolved.Config.TurnTimeoutSeconds) * time.Second
 	if d > MaxResearchTimeout {
 		return MaxResearchTimeout
 	}
 	return d
 }
 
-func (h *EpicResearchQueueHandler) inspectProject(ctx context.Context, workspaces *RequestWorkspaces, projectRoot, expectedCommonDir string) (string, error) {
-	readiness := ProjectReadiness{paths: h.Paths, instance: h.Instance, config: h.Config}
-	if err := readiness.CheckResearchProjectPaths(projectRoot, expectedCommonDir); err != nil {
-		return "project_path_unsafe", nil
+func (h *EpicResearchQueueHandler) inspectProject(ctx context.Context, snap *ACPRuntimeSnapshot, workspaces *RequestWorkspaces, projectRoot, expectedCommonDir string) (worktree.ProjectInspection, string, error) {
+	readiness := &ProjectReadiness{paths: h.Paths, instance: h.Instance, acpLoaded: snap.ACPLoaded, config: snap.Resolved.Config, runtime: h.Runtime}
+	if err := readiness.checkResearchProjectPathsWithSnapshot(snap, projectRoot, expectedCommonDir); err != nil {
+		return worktree.ProjectInspection{}, "project_path_unsafe", nil
 	}
-	inspectTimeout := min(researchInspectTimeout, h.turnTimeout())
+	inspectTimeout := min(researchInspectTimeout, h.turnTimeout(snap))
 	inspectCtx, cancel := context.WithTimeout(ctx, inspectTimeout)
 	defer cancel()
 	insp, err := workspaces.InspectProject(inspectCtx, projectRoot)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return worktree.ProjectInspection{}, "", ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(inspectCtx.Err(), context.DeadlineExceeded) {
-			return "project_inspect_timeout", nil
+			return worktree.ProjectInspection{}, "project_inspect_timeout", nil
 		}
-		return "project_inspect_failed", nil
+		return worktree.ProjectInspection{}, "project_inspect_failed", nil
 	}
 	if !insp.GitRepository || !insp.HeadCommitPresent || !insp.WorktreeConstraintsOK || insp.HeadRevision == "" || insp.RepoCommonDir == "" {
 		for _, issue := range insp.Issues {
 			if issue.Code == "workspace_path_overlap" || issue.Code == "root_unsafe_path" || issue.Code == "worktrees_root_unsafe" {
-				return "project_path_unsafe", nil
+				return insp, "project_path_unsafe", nil
 			}
 		}
-		return "project_repository_invalid", nil
+		return insp, "project_repository_invalid", nil
 	}
 	if expectedCommonDir != "" && insp.RepoCommonDir != expectedCommonDir {
-		return "project_repository_changed", nil
+		return insp, "project_repository_changed", nil
 	}
-	return "", nil
+	return insp, "", nil
+}
+
+func (h *EpicResearchQueueHandler) verifyDurableResearchBinding(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	claimed *store.ClaimedEpicResearch,
+	insp worktree.ProjectInspection,
+) (bool, error) {
+	binding, bound, err := h.Database.DispatchProjectACPBinding(ctx, claimed.ProjectID, claimed.ProjectRoot)
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !bound {
+		if snap != nil {
+			if _, wasBound := snap.Resolved.BoundProjects[claimed.ProjectID]; wasBound {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if expected, ok := snap.Resolved.BoundProjects[claimed.ProjectID]; ok && !sameProjectACPBinding(expected, binding) {
+		return false, nil
+	}
+	proj, ok := loadedProjectFromSnapshot(snap, claimed.ProjectID)
+	if !ok ||
+		binding.CanonicalRoot != claimed.ProjectRoot ||
+		binding.RepoCommonDir != claimed.RepoCommonDir ||
+		binding.RepoCommonDir != insp.RepoCommonDir ||
+		(binding.ObjectFormat != "" && insp.ObjectFormat != binding.ObjectFormat) ||
+		acp.VerifyResearchProfileBinding(proj, binding) != nil {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (h *EpicResearchQueueHandler) finishNonSucceeded(
@@ -98,6 +199,9 @@ func (h *EpicResearchQueueHandler) finishNonSucceeded(
 	fromState, toState domain.BackgroundOperationState,
 	reasonCode string,
 ) error {
+	if err := h.checkAdmission(); err != nil {
+		return err
+	}
 	err := h.Database.FinishEpicResearch(ctx, claimed, fromState, toState, reasonCode)
 	if errors.Is(err, store.ErrBackgroundOperationStateMismatch) {
 		return nil
@@ -110,12 +214,17 @@ func (h *EpicResearchQueueHandler) finishNonSucceeded(
 // acp.ErrCleanupPending is returned directly to stop unsafe scheduling.
 func (h *EpicResearchQueueHandler) Run(
 	ctx context.Context,
-	_ acp.Project,
+	proj acp.Project,
 	claimed *store.ClaimedEpicResearch,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
 ) error {
-	if reason, err := h.inspectProject(ctx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir); err != nil || reason != "" {
+	if err := h.checkAdmission(); err != nil {
+		return err
+	}
+	snap := h.snapshotForClaim(claimed.ProjectID, proj)
+	insp, reason, err := h.inspectProject(ctx, snap, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
+	if err != nil || reason != "" {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -124,8 +233,19 @@ func (h *EpicResearchQueueHandler) Run(
 		}
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, reason)
 	}
-	launch, err := h.checkResearchBinding(claimed)
+	if valid, err := h.verifyDurableResearchBinding(ctx, snap, claimed, insp); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	} else if !valid {
+		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_changed")
+	}
+	launch, err := h.checkResearchBinding(ctx, snap, claimed)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_changed")
 	}
 	promptCtx, err := h.Database.LoadEpicResearchPromptContext(ctx, claimed)
@@ -137,14 +257,17 @@ func (h *EpicResearchQueueHandler) Run(
 	if err != nil {
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_prompt_invalid")
 	}
-	return h.executeAndPersist(ctx, launch, claimed, prompt, lock, workspaces)
+	if err := h.checkAdmission(); err != nil {
+		return err
+	}
+	return h.executeAndPersist(ctx, snap, launch, claimed, prompt, lock, workspaces)
 }
 
 var errResearchPolicyChanged = errors.New("queued research policy changed; submit a new explicit attempt")
 
-func (h *EpicResearchQueueHandler) checkResearchBinding(claimed *store.ClaimedEpicResearch) (researchLaunch, error) {
-	readiness := ProjectReadiness{paths: h.Paths, instance: h.Instance, acpLoaded: true, config: h.Config}
-	launch, err := readiness.researchLaunch(claimed.ProjectID, claimed.ProjectRoot, claimed.RepoCommonDir, h.Paths.DataDir+".worktrees")
+func (h *EpicResearchQueueHandler) checkResearchBinding(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch) (researchLaunch, error) {
+	readiness := &ProjectReadiness{paths: h.Paths, instance: h.Instance, acpLoaded: snap.ACPLoaded, config: snap.Resolved.Config, runtime: h.Runtime}
+	launch, err := readiness.researchLaunchWithSnapshot(ctx, snap, claimed.ProjectID, claimed.ProjectRoot, claimed.RepoCommonDir, h.Paths.DataDir+".worktrees")
 	if err != nil {
 		return launch, errResearchPolicyChanged
 	}
@@ -157,9 +280,23 @@ func (h *EpicResearchQueueHandler) checkResearchBinding(claimed *store.ClaimedEp
 	return launch, nil
 }
 
-func (h *EpicResearchQueueHandler) verifyLaunchPolicy(claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
-	launch, err := h.checkResearchBinding(claimed)
-	if err != nil || launch.binding != expected {
+func (h *EpicResearchQueueHandler) verifyLaunchPolicy(ctx context.Context, workspaces *RequestWorkspaces, proj acp.Project, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
+	snap := h.snapshotForClaim(claimed.ProjectID, proj)
+	insp, reason, err := h.inspectProject(ctx, snap, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return errResearchRepositoryChanged
+	}
+	launch, err := h.checkResearchBinding(ctx, snap, claimed)
+	if err != nil || launch.binding != binding {
+		return errResearchPolicyChanged
+	}
+	// Read the registration last, after potentially blocking Git and policy checks.
+	if valid, err := h.verifyDurableResearchBinding(ctx, snap, claimed, insp); err != nil {
+		return err
+	} else if !valid {
 		return errResearchPolicyChanged
 	}
 	return nil
@@ -181,19 +318,22 @@ func (h *EpicResearchQueueHandler) handlePreRunContextError(ctx context.Context,
 
 func (h *EpicResearchQueueHandler) executeAndPersist(
 	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
 	launch researchLaunch,
 	claimed *store.ClaimedEpicResearch,
 	prompt string,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
 ) error {
+	proj := snap.Resolved.Config.Projects[claimed.ProjectID]
 	executor := &ResearchExecutor{
 		DataDir:                h.Paths.DataDir,
-		ForbiddenRoots:         WorkspaceForbiddenRoots(h.Paths, h.Instance, h.Config),
-		PrivateReadDeniedPaths: ResearchPrivateDeniedPaths(h.Paths, h.Instance, h.Config),
+		ForbiddenRoots:         snap.ForbiddenRoots,
+		PrivateReadDeniedPaths: snap.ResearchDeniedPaths,
 		CleanupLock:            lock,
 		LockProject:            workspaces.LockProject,
 	}
+	var admissionErr error
 	var beforePromptErr error
 	var runningCommitted bool
 	outcome, runErr := executor.Run(ctx, ResearchRequest{
@@ -202,16 +342,26 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		PinnedSHA:             claimed.BaseSHA,
 		Profile:               launch.profile,
 		Executable:            launch.executable,
+		Dependencies:          launch.dependencies,
 		Mode:                  acp.ResearchMode(launch.binding.Mode),
 		SandboxOption:         launch.sandbox,
+		BlockedLaunchPaths:    launch.blockedLaunchPaths,
 		Prompt:                prompt,
-		Timeout:               h.turnTimeout(),
+		Timeout:               h.turnTimeout(snap),
 		MaxOutputBytes:        h.MaxOutputBytes,
 		BeforeLaunch: func() error {
-			return h.verifyLaunchPolicy(claimed, launch.binding)
+			if err := h.checkAdmission(); err != nil {
+				admissionErr = err
+				return err
+			}
+			return h.verifyLaunchPolicy(ctx, workspaces, proj, claimed, launch.binding)
 		},
 		BeforePrompt: func(turnCtx context.Context, _ string, _ acp.SessionInfo) error {
-			if err := h.beforePromptGate(turnCtx, workspaces, claimed, launch.binding); err != nil {
+			if err := h.checkAdmission(); err != nil {
+				admissionErr = err
+				return err
+			}
+			if err := h.beforePromptGate(turnCtx, workspaces, proj, claimed, launch.binding); err != nil {
 				beforePromptErr = err
 				return err
 			}
@@ -226,6 +376,13 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	if ctx.Err() != nil {
 		return nil
 	}
+	if admissionErr != nil {
+		return admissionErr
+	}
+	var adm admissionLostError
+	if errors.As(beforePromptErr, &adm) {
+		return adm.err
+	}
 	fromState := domain.BackgroundOperationSetup
 	if runningCommitted {
 		fromState = domain.BackgroundOperationRunning
@@ -236,21 +393,17 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	return h.verifyAndAcceptOutcome(ctx, claimed, outcome)
 }
 
-func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
+func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, proj acp.Project, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
 	if err := turnCtx.Err(); err != nil {
 		return err
 	}
 	if err := probeResearchMode(acp.ResearchMode(binding.Mode)); err != nil {
 		return err
 	}
-	reason, err := h.inspectProject(turnCtx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
-	if err != nil {
+	if err := h.verifyLaunchPolicy(turnCtx, workspaces, proj, claimed, binding); err != nil {
 		return err
 	}
-	if reason != "" {
-		return errResearchRepositoryChanged
-	}
-	if err := h.verifyLaunchPolicy(claimed, binding); err != nil {
+	if err := h.checkAdmission(); err != nil {
 		return err
 	}
 	if err := turnCtx.Err(); err != nil {
@@ -294,6 +447,8 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 		return "project_repository_changed"
 	case errors.Is(runErr, worktree.ErrResearchCleanupFailed) || errors.Is(runErr, ErrResearchRuntimeCleanup):
 		return "research_cleanup_failed"
+	case isLaunchPinMismatch(runErr):
+		return "research_policy_changed"
 	case errors.Is(runErr, ErrResearchVerifyFailed):
 		return "research_verification_failed"
 	case errors.Is(runErr, acp.ErrOutputTooLarge):
@@ -309,6 +464,11 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 	default:
 		return "research_execution_failed"
 	}
+}
+
+func isLaunchPinMismatch(err error) bool {
+	var lerr *acp.LaunchError
+	return errors.As(err, &lerr) && lerr.Code == "launch_pin_mismatch"
 }
 
 type verifiedEpicResearchProposal struct {
@@ -348,6 +508,9 @@ func (h *EpicResearchQueueHandler) verifyAndAcceptOutcome(ctx context.Context, c
 		Boundaries:      parsed.Boundaries,
 		Criteria:        parsed.Criteria,
 		DeliveryScope:   parsed.DeliveryScope,
+	}
+	if err := h.checkAdmission(); err != nil {
+		return err
 	}
 	_, acceptErr := h.Database.AcceptEpicResearch(ctx, turn, verifiedEpicResearchProposal{turn: turn, input: in})
 	if acceptErr == nil {

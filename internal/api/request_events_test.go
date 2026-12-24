@@ -121,7 +121,7 @@ func TestRequestEventsHTTPAuthValidationAndContract(t *testing.T) {
 func checkRequestContract(t *testing.T, r *http.Request) {
 	t.Helper()
 	r = r.Clone(r.Context())
-	r.URL.Scheme = "http"
+	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
 	router, err := legacy.NewRouter(contract(t))
@@ -165,9 +165,9 @@ func TestRequestEventsReplayAndStreamGaplessHandoff(t *testing.T) {
 	}))
 	srv.Start()
 	defer srv.Close()
-	srvHandler = Protect(ownerToken, strings.TrimPrefix(srv.URL, "http://"), routes)
+	srvHandler = protectWorkFixture(t, s, ownerToken, strings.TrimPrefix(srv.URL, "http://"), routes)
 
-	f := workAPI{t: t, store: s, handler: Protect(ownerToken, "127.0.0.1:7331", routes), owner: app.RequestCredential{Token: ownerToken}}
+	f := workAPI{t: t, store: s, handler: protectWorkFixture(t, s, ownerToken, "127.0.0.1:7331", routes), owner: app.RequestCredential{Token: ownerToken}}
 	f.project, _, _ = gitEventProject(t, s)
 
 	r1, coord1, _, _, rev1 := seedRequestEventsFixture(t, &f, "First stream")
@@ -260,7 +260,7 @@ func TestRequestEventsReplayAndStreamGaplessHandoff(t *testing.T) {
 func TestRequestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 	s, h := fixture(t)
 	ownerToken := "test-owner"
-	handler := Protect(ownerToken, "127.0.0.1:7331", h)
+	handler := protectWorkFixture(t, s, ownerToken, "127.0.0.1:7331", h)
 	f := workAPI{t: t, store: s, handler: handler, owner: app.RequestCredential{Token: ownerToken}}
 	f.project, _, _ = gitEventProject(t, s)
 	seedRequestEventsFixture(t, &f, "Slow consumer")

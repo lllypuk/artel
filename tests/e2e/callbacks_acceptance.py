@@ -1,7 +1,6 @@
 """Isolated E2E acceptance for Epic 4b: post-turn initiator callback receiver and Codex App Server adapter."""
 import base64
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -18,8 +17,9 @@ import threading
 import time
 import uuid
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "build/bin"
+from verified_tls import VerifiedHTTPSConnection, connect_tls, fixture_tls, relay_response, request_body
+
+BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -317,7 +317,8 @@ class SimpleSSEProxy:
         self._sock.listen(64)
         self._sock.settimeout(0.1)
         self.port = self._sock.getsockname()[1]
-        self.endpoint = f"http://127.0.0.1:{self.port}"
+        self._tls = fixture_tls(self._sock, (upstream_host, upstream_port))
+        self.endpoint = f"https://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -379,7 +380,15 @@ class SimpleSSEProxy:
             host, port = self._upstream
         upstream = None
         try:
-            upstream = socket.create_connection((host, port), timeout=5)
+            raw_client = client
+            raw_client.settimeout(5)
+            client = self._tls.wrap_socket(raw_client, server_side=True)
+            client.settimeout(None)
+            with self._lock:
+                self._active.discard(raw_client)
+                self._active.add(client)
+            upstream = connect_tls(host, port)
+            upstream.settimeout(None)
             with self._lock:
                 self._active.add(upstream)
             buf = b""
@@ -401,16 +410,11 @@ class SimpleSSEProxy:
                 else:
                     rewritten.append(ln)
             rewritten.append(b"Connection: close")
-            upstream.sendall(b"\r\n".join(rewritten) + b"\r\n\r\n" + rest)
+            upstream.sendall(b"\r\n".join(rewritten) + b"\r\n\r\n" + request_body(client, head_raw, rest))
             if is_stream:
                 with self._lock:
                     self._stream_conns.append((client, upstream))
-            t1 = threading.Thread(target=self._pipe, args=(client, upstream), daemon=True)
-            t2 = threading.Thread(target=self._pipe, args=(upstream, client), daemon=True)
-            t1.start()
-            t2.start()
-            t1.join()
-            t2.join()
+            relay_response(client, upstream)
         except OSError:
             pass
         finally:
@@ -424,22 +428,6 @@ class SimpleSSEProxy:
                         s.close()
                     except OSError:
                         pass
-
-    @staticmethod
-    def _pipe(src, dst):
-        try:
-            while True:
-                data = src.recv(8192)
-                if not data:
-                    try:
-                        dst.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-                    return
-                dst.sendall(data)
-        except OSError:
-            return
-
 
 def run_cli(env, args, expect_rc=0):
     proc = subprocess.run(
@@ -710,7 +698,7 @@ def main():
 
             # Auth isolation: agent grant rejected by CLI (exit 2) and HTTP API (401).
             run_cli(env, ["callbacks", "list", "--endpoint", endpoint, "--agent-file", str(coord1_file)], expect_rc=2)
-            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+            conn = VerifiedHTTPSConnection("127.0.0.1", proxy.port, timeout=5)
             conn.request("GET", "/acp/v1/callbacks", headers={"Authorization": "Bearer " + coord1_grant["token"]})
             assert conn.getresponse().status == 401
             conn.close()

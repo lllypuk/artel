@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +12,12 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 const (
@@ -24,9 +26,8 @@ const (
 	deliveryCheckGitTimeout     = 10 * time.Second
 	deliveryCheckContextReserve = 5 * time.Second
 	deliveryCheckWaitDelay      = time.Second
-	deliveryCheckFixedPath      = "/usr/local/bin:/usr/bin:/bin"
+	deliveryCheckFixedPath      = local.TrustedSystemPATH
 	maxExecutableSymlinkDepth   = 40
-	maxGitPointerFileBytes      = 4096
 )
 
 var (
@@ -59,14 +60,12 @@ type ProjectDeliveryChecks struct {
 // detached HEAD and AssembledRevision both before and after execution.
 type TrustedDeliveryUnitCheckRunner struct {
 	projects map[string]ProjectDeliveryChecks
+	runtime  *ACPRuntime
+	store    *store.Store
 	gitBin   string
 }
 
-// NewDeliveryUnitCheckRunnerFromACP builds a TrustedDeliveryUnitCheckRunner
-// from projects declaring delivery_checks in --acp-config. It returns nil when
-// no project configures delivery checks so arteld preserves fail-closed
-// unconfigured behavior.
-func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheckRunner {
+func buildProjectDeliveryChecks(cfg acp.Config) map[string]ProjectDeliveryChecks {
 	projects := make(map[string]ProjectDeliveryChecks)
 	for projectID, proj := range cfg.Projects {
 		if proj.DeliveryChecks == nil {
@@ -88,10 +87,29 @@ func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheck
 			Checks:  specs,
 		}
 	}
+	return projects
+}
+
+// NewDeliveryUnitCheckRunnerFromACP builds a TrustedDeliveryUnitCheckRunner
+// from projects declaring delivery_checks in --acp-config. It returns nil when
+// no project configures delivery checks so arteld preserves fail-closed
+// unconfigured behavior.
+func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheckRunner {
+	projects := buildProjectDeliveryChecks(cfg)
 	if len(projects) == 0 {
 		return nil
 	}
 	return NewTrustedDeliveryUnitCheckRunner(projects)
+}
+
+// NewDeliveryUnitCheckRunnerFromRuntime builds a TrustedDeliveryUnitCheckRunner
+// backed by runtime's shared immutable snapshots and optional durable binding
+// verification against db.
+func NewDeliveryUnitCheckRunnerFromRuntime(db *store.Store, runtime *ACPRuntime) *TrustedDeliveryUnitCheckRunner {
+	return &TrustedDeliveryUnitCheckRunner{
+		runtime: runtime,
+		store:   db,
+	}
 }
 
 // NewTrustedDeliveryUnitCheckRunner constructs a runner from explicit
@@ -114,13 +132,32 @@ func NewTrustedDeliveryUnitCheckRunner(projects map[string]ProjectDeliveryChecks
 	return &TrustedDeliveryUnitCheckRunner{projects: copied}
 }
 
+func (r *TrustedDeliveryUnitCheckRunner) lookupProjectChecks(projectID string) (ProjectDeliveryChecks, *acp.DeliveryChecksConfig, bool) {
+	if r == nil {
+		return ProjectDeliveryChecks{}, nil, false
+	}
+	if r.runtime != nil {
+		snap := r.runtime.Snapshot()
+		if snap == nil || !snap.ACPLoaded {
+			return ProjectDeliveryChecks{}, nil, false
+		}
+		projCfg, ok := snap.DeliveryChecks[projectID]
+		if !ok {
+			return ProjectDeliveryChecks{}, nil, false
+		}
+		return projCfg, snap.Resolved.Config.Projects[projectID].DeliveryChecks, true
+	}
+	projCfg, ok := r.projects[projectID]
+	return projCfg, nil, ok
+}
+
 // HasProjectCheck reports whether projectID has a configured default named
 // delivery check so VerifyUnit can fail closed before Git inspection or checkout.
 func (r *TrustedDeliveryUnitCheckRunner) HasProjectCheck(projectID string) bool {
 	if r == nil || !validCanonicalUUID(projectID) {
 		return false
 	}
-	projCfg, ok := r.projects[projectID]
+	projCfg, _, ok := r.lookupProjectChecks(projectID)
 	if !ok || !acp.ValidDeliveryCheckName(projCfg.Default) {
 		return false
 	}
@@ -136,7 +173,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunChecks(ctx context.Context, req Deli
 	if !validCanonicalUUID(req.ProjectID) {
 		return DeliveryUnitCheckOutcome{}, domain.Conflict("invalid project identifier for delivery unit check")
 	}
-	projCfg, ok := r.projects[req.ProjectID]
+	projCfg, _, ok := r.lookupProjectChecks(req.ProjectID)
 	if !ok {
 		return DeliveryUnitCheckOutcome{}, domain.Conflict("delivery unit verification check is not configured for this project")
 	}
@@ -146,7 +183,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunChecks(ctx context.Context, req Deli
 // RunNamedCheck executes a specific owner-configured named check for
 // req.ProjectID in req.Workdir without invoking a shell.
 func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckOutcome, error) {
-	spec, timeout, err := r.resolveProjectCheck(req, checkName)
+	spec, rawCfg, timeout, err := r.resolveProjectCheck(req, checkName)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
@@ -156,6 +193,9 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	}
 	commonDir, err := verifyDetachedCheckoutHead(ctx, gitBin, req.Workdir, req.AssembledRevision, "")
 	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	if err := r.verifyDeliveryBinding(ctx, req, rawCfg, commonDir); err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
 	protected, err := collectProtectedRepoRoots(ctx, gitBin, req.ProjectRoot, req.Workdir, commonDir)
@@ -190,38 +230,64 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	}, nil
 }
 
-func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckSpec, time.Duration, error) {
+func (r *TrustedDeliveryUnitCheckRunner) verifyDeliveryBinding(ctx context.Context, req DeliveryUnitVerifyRequest, rawCfg *acp.DeliveryChecksConfig, checkoutCommonDir string) error {
+	if r.store == nil {
+		return nil
+	}
+	binding, bound, err := r.store.ProjectACPBinding(ctx, req.ProjectID)
+	if err != nil || !bound {
+		return err
+	}
+	if binding.CanonicalRoot != req.ProjectRoot ||
+		binding.RepoCommonDir != checkoutCommonDir ||
+		acp.VerifyDeliveryChecksProfileBinding(rawCfg, binding) != nil {
+		return domain.Conflict("bound delivery checks profile or repository identity changed before dispatch")
+	}
+	_, matched, repoErr := verifyLiveBoundRepo(ctx, req.ProjectRoot, binding)
+	if repoErr != nil {
+		if ctx.Err() != nil {
+			return mapCheckContextError(ctx.Err())
+		}
+		return domain.Conflict("bound delivery checks profile or repository identity changed before dispatch")
+	}
+	if !matched {
+		return domain.Conflict("bound delivery checks profile or repository identity changed before dispatch")
+	}
+	return nil
+}
+
+func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckSpec, *acp.DeliveryChecksConfig, time.Duration, error) {
 	if r == nil {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("delivery unit verification runner is unavailable")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("delivery unit verification runner is unavailable")
 	}
 	if !validCanonicalUUID(req.ProjectID) {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("invalid project identifier for delivery unit check")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("invalid project identifier for delivery unit check")
 	}
 	if err := validateCheckWorkdirAndRevision(req.ProjectRoot, req.Workdir, req.AssembledRevision); err != nil {
-		return DeliveryUnitCheckSpec{}, 0, err
+		return DeliveryUnitCheckSpec{}, nil, 0, err
 	}
-	projCfg, ok := r.projects[req.ProjectID]
+	projCfg, rawCfg, ok := r.lookupProjectChecks(req.ProjectID)
 	if !ok {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("delivery unit verification check is not configured for this project")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("delivery unit verification check is not configured for this project")
 	}
 	if !acp.ValidDeliveryCheckName(checkName) {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check name is invalid")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check name is invalid")
 	}
 	spec, ok := projCfg.Checks[checkName]
 	if !ok {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check is unknown for this project")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check is unknown for this project")
 	}
 	if !acp.ValidDeliveryCheckCommand(spec.Command) {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check command is invalid")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check command is invalid")
 	}
 	timeout := projCfg.Timeout
 	if timeout == 0 {
 		timeout = defaultDeliveryCheckTimeout
 	}
 	if timeout < 0 || timeout > maxDeliveryCheckTimeout {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check timeout exceeds limit")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check timeout exceeds limit")
 	}
-	return spec, timeout, nil
+	return spec, rawCfg, timeout, nil
 }
 
 func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) error {
@@ -245,18 +311,19 @@ func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) erro
 	return nil
 }
 
+func resolveTrustedGitBinary() (string, error) {
+	gitBin, err := local.ResolveTrustedGitBinary()
+	if err != nil {
+		return "", fmt.Errorf("%w: trusted git binary unavailable", ErrDeliveryCheckLaunch)
+	}
+	return gitBin, nil
+}
+
 func (r *TrustedDeliveryUnitCheckRunner) resolveTrustedGit() (string, error) {
 	if r.gitBin != "" {
 		return r.gitBin, nil
 	}
-	for dir := range strings.SplitSeq(deliveryCheckFixedPath, string(os.PathListSeparator)) {
-		candidate := filepath.Join(dir, "git")
-		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate, nil
-		}
-	}
-	return "", fmt.Errorf("%w: trusted git binary unavailable", ErrDeliveryCheckLaunch)
+	return resolveTrustedGitBinary()
 }
 
 func boundedCheckTimeout(ctx context.Context, configured time.Duration) (time.Duration, error) {
@@ -318,211 +385,6 @@ func splitRawPathComponents(p string) []string {
 	return parts
 }
 
-type gitPointerReadStatus int
-
-const (
-	gitPointerNotPresent gitPointerReadStatus = iota
-	gitPointerNotRegular
-	gitPointerOK
-	gitPointerAmbiguous
-)
-
-func isMissingPathError(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
-}
-
-func readBoundedRegularFile(path string) (string, gitPointerReadStatus) {
-	// Open without following symlinks or blocking on FIFOs/special files.
-	// #nosec G304 -- Path is derived from a canonical directory during repository boundary inspection.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if isMissingPathError(err) {
-			return "", gitPointerNotPresent
-		}
-		return "", gitPointerAmbiguous
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return "", gitPointerAmbiguous
-	}
-	if !info.Mode().IsRegular() {
-		return "", gitPointerNotRegular
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxGitPointerFileBytes+1))
-	if err != nil || len(data) > maxGitPointerFileBytes {
-		return "", gitPointerAmbiguous
-	}
-	return string(data), gitPointerOK
-}
-
-func readBoundedGitPointerFile(path string) (string, gitPointerReadStatus) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if isMissingPathError(err) {
-			return "", gitPointerNotPresent
-		}
-		return "", gitPointerAmbiguous
-	}
-	target := path
-	if info.Mode()&os.ModeSymlink != 0 {
-		resolved, evalErr := filepath.EvalSymlinks(path)
-		if evalErr != nil {
-			if isMissingPathError(evalErr) {
-				return "", gitPointerNotPresent
-			}
-			return "", gitPointerAmbiguous
-		}
-		target = resolved
-		linfo, lerr := os.Lstat(target)
-		if lerr != nil {
-			if isMissingPathError(lerr) {
-				return "", gitPointerNotPresent
-			}
-			return "", gitPointerAmbiguous
-		}
-		info = linfo
-	}
-	if !info.Mode().IsRegular() {
-		return "", gitPointerNotRegular
-	}
-	return readBoundedRegularFile(target)
-}
-
-func joinRawGitPointerPath(baseDir, rawTarget string) string {
-	if rawTarget == "" {
-		return ""
-	}
-	if filepath.IsAbs(rawTarget) || baseDir == "" {
-		return rawTarget
-	}
-	if strings.HasSuffix(baseDir, "/") {
-		return baseDir + rawTarget
-	}
-	return baseDir + "/" + rawTarget
-}
-
-func gitTargetMatchesCommonDir(rawPath, commonDir string, commonInfo os.FileInfo) (string, bool, bool) {
-	if rawPath == "" || commonDir == "" || commonInfo == nil {
-		return "", false, false
-	}
-	statInfo, statErr := os.Stat(rawPath)
-	if statErr != nil {
-		if isMissingPathError(statErr) {
-			return "", false, false
-		}
-		return "", true, false
-	}
-	if os.SameFile(statInfo, commonInfo) {
-		return "", true, true
-	}
-	if !statInfo.IsDir() {
-		return "", false, false
-	}
-	resolved, evalErr := filepath.EvalSymlinks(rawPath)
-	if evalErr != nil {
-		return "", true, true
-	}
-	cleanResolved := filepath.Clean(resolved)
-	if cleanResolved == commonDir || within(commonDir, cleanResolved) {
-		return cleanResolved, true, true
-	}
-	evalInfo, evalStatErr := os.Stat(cleanResolved)
-	if evalStatErr != nil || os.SameFile(evalInfo, commonInfo) {
-		return cleanResolved, true, true
-	}
-	return cleanResolved, false, true
-}
-
-func gitDirMatchesCommonDir(rawGitDir, commonDir string, commonInfo os.FileInfo) bool {
-	resolvedGitDir, matched, exists := gitTargetMatchesCommonDir(rawGitDir, commonDir, commonInfo)
-	if matched {
-		return true
-	}
-	if !exists || resolvedGitDir == "" {
-		return false
-	}
-	// Worktree gitdir may point to commonDir via its commondir file (including symlinked commondir).
-	rawCommonContent, status := readBoundedGitPointerFile(joinRawGitPointerPath(resolvedGitDir, "commondir"))
-	if status == gitPointerAmbiguous {
-		return true
-	}
-	if status != gitPointerOK {
-		return false
-	}
-	rawCommon := strings.TrimRight(rawCommonContent, "\r\n")
-	if rawCommon == "" {
-		return false
-	}
-	if _, ok, _ := gitTargetMatchesCommonDir(joinRawGitPointerPath(resolvedGitDir, rawCommon), commonDir, commonInfo); ok {
-		return true
-	}
-	if rawGitDir != resolvedGitDir && !filepath.IsAbs(rawCommon) {
-		if _, ok, _ := gitTargetMatchesCommonDir(joinRawGitPointerPath(rawGitDir, rawCommon), commonDir, commonInfo); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func gitFileBelongsToCommonDir(baseDir, gitFilePath, commonDir string, commonInfo os.FileInfo) bool {
-	content, status := readBoundedRegularFile(gitFilePath)
-	if status == gitPointerAmbiguous {
-		return true
-	}
-	if status != gitPointerOK {
-		return false
-	}
-	line := strings.TrimRight(content, "\r\n")
-	rawTarget, hasPrefix := strings.CutPrefix(line, "gitdir: ")
-	if !hasPrefix {
-		return false
-	}
-	if rawTarget == "" {
-		return true
-	}
-	return gitDirMatchesCommonDir(joinRawGitPointerPath(baseDir, rawTarget), commonDir, commonInfo)
-}
-
-func dirBelongsToRepoCommonDir(dir, commonDir string, commonInfo os.FileInfo) bool {
-	if dir == "" || commonDir == "" || commonInfo == nil {
-		return false
-	}
-	dotGit := joinRawGitPointerPath(dir, ".git")
-	info, err := os.Lstat(dotGit)
-	if err != nil {
-		return !isMissingPathError(err)
-	}
-	mode := info.Mode()
-	switch {
-	case mode.IsDir():
-		return gitDirMatchesCommonDir(dotGit, commonDir, commonInfo)
-	case mode&os.ModeSymlink != 0:
-		statInfo, statErr := os.Stat(dotGit)
-		if statErr != nil {
-			return !isMissingPathError(statErr)
-		}
-		if os.SameFile(statInfo, commonInfo) {
-			return true
-		}
-		if statInfo.IsDir() {
-			return gitDirMatchesCommonDir(dotGit, commonDir, commonInfo)
-		}
-		if !statInfo.Mode().IsRegular() {
-			return false
-		}
-		resolved, evalErr := filepath.EvalSymlinks(dotGit)
-		if evalErr != nil {
-			return true
-		}
-		return gitFileBelongsToCommonDir(dir, resolved, commonDir, commonInfo)
-	case mode.IsRegular():
-		return gitFileBelongsToCommonDir(dir, dotGit, commonDir, commonInfo)
-	default:
-		return false
-	}
-}
-
 func resolveExecutablePathStepByStep(executable string, protected []string, commonDir string, commonInfo os.FileInfo) (string, error) {
 	if !filepath.IsAbs(executable) || executable == "/" {
 		return "", domain.Conflict("delivery check executable path is unsafe")
@@ -554,7 +416,7 @@ func resolveExecutablePathStepByStep(executable string, protected []string, comm
 			return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
-			if info.IsDir() && dirBelongsToRepoCommonDir(next, commonDir, commonInfo) {
+			if info.IsDir() && local.DirectoryBelongsToGitCommonDir(next, commonDir, commonInfo) {
 				return "", domain.Conflict("delivery check executable must reside outside the checked repository")
 			}
 			resolved = next
@@ -598,7 +460,7 @@ func resolveVerifiedCheckExecutable(executable string, protected []string, commo
 		return "", err
 	}
 	info, err := os.Lstat(stableExec)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 || unix.Faccessat(unix.AT_FDCWD, stableExec, unix.X_OK, unix.AT_EACCESS) != nil {
 		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 	}
 	origInfo, err := os.Stat(executable)
@@ -608,25 +470,48 @@ func resolveVerifiedCheckExecutable(executable string, protected []string, commo
 	return stableExec, nil
 }
 
-func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
-	roots := []string{workdir, commonDir}
-	if filepath.Base(commonDir) == ".git" {
-		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
-			roots = append(roots, parent)
-		}
-	}
-	if projectRoot != "" {
-		roots = append(roots, projectRoot)
-		if resolved, err := filepath.EvalSymlinks(projectRoot); err == nil && resolved != "" {
-			roots = append(roots, resolved)
-		}
-	}
-	wtRoots, err := listCheckoutWorktreeRoots(ctx, gitBin, workdir)
+func collectRepositoryBoundaryRoots(ctx context.Context, projectRoot, workdir, commonDir string) ([]string, error) {
+	gitBin, err := resolveTrustedGitBinary()
 	if err != nil {
 		return nil, err
 	}
-	roots = append(roots, wtRoots...)
-	return roots, nil
+	return collectProtectedRepoRoots(ctx, gitBin, projectRoot, workdir, commonDir)
+}
+
+func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
+	roots := repositoryBoundaryRoots(projectRoot, commonDir, workdir)
+	inspectDir := workdir
+	if inspectDir == "" {
+		inspectDir = projectRoot
+	}
+	if inspectDir != "" {
+		wtRoots, err := listCheckoutWorktreeRoots(ctx, gitBin, inspectDir)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, wtRoots...)
+	}
+	return deduplicateCleanPaths(roots), nil
+}
+
+func deduplicateCleanPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 func listCheckoutWorktreeRoots(ctx context.Context, gitBin, workdir string) ([]string, error) {

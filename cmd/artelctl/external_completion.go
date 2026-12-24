@@ -83,7 +83,7 @@ func parseExternalCompletionFlags(command string, args []string, out io.Writer) 
 	opts := externalCompletionCLIOptions{}
 	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL (defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL (defaults to ARTEL_ENDPOINT or local discovery)")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	fs.StringVar(&opts.revision, "revision", "", "claimed full lowercase hex Git SHA (40 or 64 chars; syntax-checked only)")
@@ -174,8 +174,15 @@ func doOwnerRequestPUT(endpoint, token, path, key string, body, out any) ([]byte
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), projectDefaultClientTimeout)
 	defer cancel()
+
+	connection, connectErr := discoverDaemon(endpoint)
+	if connectErr != nil {
+		return nil, connectErr
+	}
+	client := connection.HTTPClient(projectDefaultClientTimeout)
+	defer client.CloseIdleConnections()
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint+path, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, connection.Endpoint()+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, errors.New("local API unavailable")
 	}
@@ -183,13 +190,6 @@ func doOwnerRequestPUT(endpoint, token, path, key string, body, out any) ([]byte
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", key)
 
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport:     transport,
-		Timeout:       projectDefaultClientTimeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	}
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
 	response, err := client.Do(req)
 	if err != nil {

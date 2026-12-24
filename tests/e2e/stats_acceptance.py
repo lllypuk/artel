@@ -1,7 +1,6 @@
 """Exercise live, completed, missing-usage, and filtered stats via artelctl against an isolated daemon."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import http.client
 import json
 import os
 from pathlib import Path
@@ -14,8 +13,10 @@ import tempfile
 import time
 import uuid
 
+from verified_tls import VerifiedHTTPSConnection
+
 ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "build/bin"
+BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
 AGENT = ROOT / "internal/acp/testdata/agent.py"
 
 
@@ -68,7 +69,7 @@ class StatsAcceptance:
                 line = process.stdout.readline().strip()
                 match = re.fullmatch(r"arteld: listening (127\.0\.0\.1:[0-9]+)", line)
                 assert match, line
-                self.endpoint = "http://" + match[1]
+                self.endpoint = "https://" + match[1]
                 yield process
             finally:
                 if process.poll() is None:
@@ -204,7 +205,7 @@ sys.exit(0)
     def bootstrap(self):
         fake_revmux = self.write_fake_revmux()
         with self.daemon(configured=False):
-            conn = http.client.HTTPConnection(self.endpoint.removeprefix("http://"), timeout=5)
+            conn = VerifiedHTTPSConnection(self.endpoint.removeprefix("https://"), timeout=5)
             try:
                 for attr, payload in (
                     ("project", {"name": "Stats ACP pilot", "root_path": str(self.repo)}),
@@ -434,7 +435,7 @@ sys.exit(0)
         )
         assert denied.returncode == 1 and "HTTP 401" in denied.stderr, (denied.returncode, denied.stderr)
 
-        conn = http.client.HTTPConnection(self.endpoint.removeprefix("http://"), timeout=5)
+        conn = VerifiedHTTPSConnection(self.endpoint.removeprefix("https://"), timeout=5)
         try:
             conn.request(
                 "GET", "/v1/stats/agents", None,

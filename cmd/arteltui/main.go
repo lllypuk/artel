@@ -18,18 +18,18 @@ import (
 )
 
 const (
-	defaultEndpoint   = "http://127.0.0.1:7331"
+	defaultEndpoint   = ""
 	defaultRefresh    = 2 * time.Second
 	minRefresh        = 100 * time.Millisecond
 	maxRefresh        = 60 * time.Second
-	arteltuiVersion   = "arteltui 0.1.0"
+	arteltuiVersion   = "arteltui 0.2.0"
 	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] | --help | --version
 
-Общий TUI-обзор всех проектов одного локального arteld (только наблюдение по HTTP).
+Общий TUI-обзор всех проектов одного локального arteld (только наблюдение по HTTPS).
 Управление запросами, ответы владельца и разблокировка остаются в artelctl.
 
 Флаги:
-  --endpoint URL       Адрес локального arteld (по умолчанию ARTEL_ENDPOINT или http://127.0.0.1:7331)
+  --endpoint URL       Адрес локального arteld (по умолчанию ARTEL_ENDPOINT или локальная запись arteld)
   --token-file PATH    Файл токена владельца (по умолчанию ARTEL_TOKEN_FILE или XDG owner token)
   --refresh DURATION   Период автообновления от 100ms до 60s (по умолчанию 2s)
   --help, -h           Показать эту справку
@@ -113,13 +113,18 @@ func parseArgs(args []string, out io.Writer) (opts cliOptions, handled bool, cod
 	}
 
 	if local.Endpoint(opts.endpoint) != nil {
-		return opts, false, 2, "некорректный --endpoint (ожидается http://127.0.0.1:<port>)"
+		return opts, false, 2, "некорректный --endpoint (ожидается адрес 127.0.0.1 с портом)"
 	}
 	if opts.refresh < minRefresh || opts.refresh > maxRefresh {
 		return opts, false, 2, "некорректный --refresh (допустимо от 100ms до 60s)"
 	}
 	return opts, false, 0, ""
 }
+
+var (
+	openTUITerminal   = func(in, out *os.File) (tui.Screen, error) { return tui.OpenTerminal(in, out) }
+	discoverTUIDaemon = local.DiscoverDaemon
+)
 
 func run(args []string, in, out *os.File, errOut io.Writer) int {
 	opts, handled, code, errMsg := parseArgs(args, out)
@@ -142,14 +147,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 		return 1
 	}
 
-	client, err := tui.NewClient(opts.endpoint, token)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui: не удалось создать HTTP-клиент")
-		return 1
-	}
-	defer client.Close()
-
-	term, err := tui.OpenTerminal(in, out)
+	term, err := openTUITerminal(in, out)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
 		return 1
@@ -157,6 +155,21 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	defer func() {
 		_ = term.Restore()
 	}()
+	failAfterOpen := func(msg string) int {
+		_ = term.Restore()
+		_, _ = fmt.Fprintln(errOut, "arteltui:", msg)
+		return 1
+	}
+
+	connection, err := discoverTUIDaemon(opts.endpoint)
+	if err != nil {
+		return failAfterOpen(err.Error())
+	}
+	client, err := tui.NewClient(connection, token)
+	if err != nil {
+		return failAfterOpen("не удалось создать HTTP-клиент")
+	}
+	defer client.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
@@ -169,8 +182,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	if err := tui.Run(ctx, client, term, keys, resizeCh, tui.RunConfig{
 		RefreshInterval: opts.refresh,
 	}); err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
-		return 1
+		return failAfterOpen(err.Error())
 	}
 	return 0
 }

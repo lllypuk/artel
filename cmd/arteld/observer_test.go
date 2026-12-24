@@ -26,10 +26,7 @@ func TestObserverDaemonKillRestartAndShutdown(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	binary := filepath.Join(base, "arteld")
-	// #nosec G204 -- Builds only this daemon into a temporary test path.
-	if b, e := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); e != nil {
-		t.Fatalf("build %v %s", e, b)
-	}
+	buildTestDaemon(t, binary, base)
 	socket := filepath.Join(base, "runtime", "observer.sock")
 	tokenPath := filepath.Join(base, "private", "owner.token")
 	args := []string{"--listen", "127.0.0.1:0", "--data-dir", filepath.Join(base, "data"), "--token-file", tokenPath, "--observer-socket", socket}
@@ -68,8 +65,11 @@ func TestObserverDaemonKillRestartAndShutdown(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		ownerTransport := &http.Transport{Proxy: nil}
-		ownerClient := &http.Client{Transport: ownerTransport, Timeout: 2 * time.Second}
+		connection, e := local.DiscoverDaemonIn("https://"+address, local.OwnerDirectory(base))
+		if e != nil {
+			t.Fatal(e)
+		}
+		ownerClient := connection.HTTPClient(2 * time.Second)
 		transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		}}
@@ -92,15 +92,11 @@ func TestObserverDaemonKillRestartAndShutdown(t *testing.T) {
 		call(false, "GET", "/v1/snapshot", observerToken, "", nil, 401)
 		call(true, "PUT", "/observer/v1/report", observerToken, "", store.ObserverReport{RuntimeID: registration.RuntimeID, ReportSeq: int64(iteration + 1), Activity: "idle", Lifecycle: "running"}, 200)
 		stopObserverDaemon(t, cmd, socket, iteration == 0)
-		observerTransportClose(transport, ownerTransport)
+		transport.CloseIdleConnections()
+		ownerClient.CloseIdleConnections()
 		cancel()
 		if strings.Contains(diagnostic.String(), observerToken) || strings.Contains(diagnostic.String(), ownerToken) || strings.Contains(diagnostic.String(), base) {
 			t.Fatal("sensitive diagnostics")
 		}
-	}
-}
-func observerTransportClose(transports ...*http.Transport) {
-	for _, transport := range transports {
-		transport.CloseIdleConnections()
 	}
 }

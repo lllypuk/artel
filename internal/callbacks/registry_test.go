@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +13,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -244,7 +245,7 @@ func setupMultiClientCallbackEnv(t *testing.T, reg *Registry) (*store.Store, *Cl
 	srvCtx, srvCancel := context.WithCancel(t.Context())
 	t.Cleanup(srvCancel)
 	var handler http.Handler
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
 	handler = api.Protect(token, srv.Listener.Addr().String(), api.New(srvCtx, s))
@@ -266,12 +267,12 @@ func setupMultiClientCallbackEnv(t *testing.T, reg *Registry) (*store.Store, *Cl
 	if err := json.Unmarshal(pRes.Body, &proj); err != nil {
 		t.Fatal(err)
 	}
-	cbClient, err := NewClient(srv.URL, token)
+	cbClient, err := NewClient(localtest.Daemon(t, srv.URL), token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(cbClient.Close)
-	evClient, err := requestevents.NewClient(srv.URL, token)
+	evClient, err := requestevents.NewClient(localtest.Daemon(t, srv.URL), token)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,7 +3,7 @@ info:
   title: Artel local manual API
   version: 0.1.0
   description: >-
-    Loopback-only API. ACP request assignments use role-scoped credentials. Domain mutations are owner_manual; they never run agents.
+    Loopback HTTPS API. Verify the daemon identity from private discovery or a trusted grant before sending credentials. ACP request assignments use role-scoped credentials. Domain mutations are owner_manual; they never run agents.
     Observer controls use separate observer audit/receipts and 16 KiB bodies.
     Domain endpoints are implemented by the transactional application layer.
     No Origin requests, redirects or CORS. Host must match the bound IPv4 address/port.
@@ -12,7 +12,7 @@ info:
     Receipts atomically persist successful mutation responses with domain changes/events.
     Reuse the same key after uncertain outcomes; a changed payload with that key is 409.
 servers:
-  - url: http://127.0.0.1:7331
+  - url: https://127.0.0.1:7331
 security:
   - owner: []
 paths:
@@ -1876,6 +1876,17 @@ paths:
               schema: {$ref: '#/components/schemas/KanbanRequestFilesSnapshot'}
         '413': {$ref: '#/components/responses/TooLarge'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/acp/profiles:
+    get:
+      operationId: listACPProfiles
+      summary: List privacy-safe metadata for trusted named ACP profiles loaded in arteld (owner only)
+      responses:
+        '200':
+          description: Safe catalog summary without commands, executable paths, private HOMEs, or secrets
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ACPProfileCatalog'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects:
     get:
       operationId: listProjects
@@ -1901,6 +1912,45 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/projects/attach:
+    get:
+      operationId: getAttachmentHistory
+      summary: Read historical attachment defaults for an owner retry without checking current activation
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      responses:
+        '200':
+          description: The key and its committed project attachment, if any. This does not confirm activation.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [request_id]
+                properties:
+                  request_id: {type: string, format: uuid}
+                  receipt: {$ref: '#/components/schemas/ProjectAttachmentReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: attachProject
+      summary: Atomically register or bind a project to trusted named ACP profiles and activate it live without restarting arteld (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - in: query
+          name: replay_only
+          description: When supplied, must be true. Require a matching stored receipt and never create a new binding.
+          schema: {type: string, enum: ['true']}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AttachProjectRequest'}
+      responses:
+        '201':
+          description: Project attached and activated live, or exact original mutation receipt on retry
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectAttachmentReceipt'}
         default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}:
     parameters: [{$ref: '#/components/parameters/ID'}]
@@ -3270,11 +3320,21 @@ components:
     WorkCredential:
       type: object
       additionalProperties: false
-      required: [request_id, participant, token]
+      required: [request_id, participant, token, daemon]
       properties:
         request_id: {$ref: '#/components/schemas/UUID'}
         participant: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         token: {type: string, pattern: '^[0-9a-f]{64}$'}
+        daemon: {$ref: '#/components/schemas/DaemonIdentity'}
+    DaemonIdentity:
+      type: object
+      additionalProperties: false
+      required: [version, endpoint, database_instance_id, certificate_sha256]
+      properties:
+        version: {type: integer, enum: [1]}
+        endpoint: {type: string, format: uri}
+        database_instance_id: {$ref: '#/components/schemas/UUID'}
+        certificate_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
     WorkRequestPage:
       type: object
       additionalProperties: false
@@ -4210,6 +4270,151 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/ProjectSummary'}
+    ProfileName:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-zA-Z0-9](?:[a-zA-Z0-9_-]|\.[a-zA-Z0-9_-])*\.?$'
+      description: "Trusted catalog profile identifier (1..64 ASCII bytes, starts with alphanumeric, allows [a-zA-Z0-9._-], prohibits consecutive dots '..')."
+    ProfileVersionDigest:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    ProfileRef:
+      type: object
+      additionalProperties: false
+      required: [name, version]
+      properties:
+        name: {$ref: '#/components/schemas/ProfileName'}
+        version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+    AttachProfileSelection:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {$ref: '#/components/schemas/ProfileName'}
+        version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+    SafeRoleProfileSummary:
+      type: object
+      additionalProperties: false
+      required: [name, version]
+      properties:
+        name: {$ref: '#/components/schemas/ProfileName'}
+        version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+        adapter: {type: string, enum: [codex, agy, pi, claude]}
+        model: {type: string, minLength: 1}
+        level_id: {type: string, minLength: 1}
+        level_value: {type: string, minLength: 1}
+    SafeReviewProfileSummary:
+      type: object
+      additionalProperties: false
+      required: [name, version, max_rounds, timeout_seconds, codex_sandbox]
+      properties:
+        name: {$ref: '#/components/schemas/ProfileName'}
+        version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+        max_rounds: {type: integer, minimum: 1, maximum: 5}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 3600}
+        codex_sandbox: {type: string, enum: [read-only, workspace-write, danger-full-access]}
+    SafeResearchProfileSummary:
+      type: object
+      additionalProperties: false
+      required: [name, version, mode]
+      properties:
+        name: {$ref: '#/components/schemas/ProfileName'}
+        version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+        mode: {type: string, enum: [landlock, native]}
+    SafeDeliveryCheckProfileSummary:
+      type: object
+      additionalProperties: false
+      required: [name, version, default, timeout_seconds, check_names]
+      properties:
+        name: {$ref: '#/components/schemas/ProfileName'}
+        version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+        default: {type: string, minLength: 1, maxLength: 64}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 60}
+        check_names:
+          type: array
+          items: {type: string, minLength: 1, maxLength: 64}
+    ACPProfileCatalog:
+      type: object
+      additionalProperties: false
+      required: [acp_config_loaded, profiles, review_profiles, research_profiles, delivery_check_profiles]
+      properties:
+        acp_config_loaded: {type: boolean}
+        profiles:
+          type: array
+          items: {$ref: '#/components/schemas/SafeRoleProfileSummary'}
+        review_profiles:
+          type: array
+          items: {$ref: '#/components/schemas/SafeReviewProfileSummary'}
+        research_profiles:
+          type: array
+          items: {$ref: '#/components/schemas/SafeResearchProfileSummary'}
+        delivery_check_profiles:
+          type: array
+          items: {$ref: '#/components/schemas/SafeDeliveryCheckProfileSummary'}
+    AttachProjectRequest:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [name, root_path, coordinator, developer]
+          properties:
+            name: {type: string, minLength: 1, maxLength: 120}
+            root_path: {type: string, minLength: 1}
+            description: {type: string, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
+            review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+            expected_head: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+            expected_repo_common_dir: {type: string, minLength: 1}
+            expected_object_format: {type: string, enum: [sha1, sha256]}
+            coordinator: {$ref: '#/components/schemas/AttachProfileSelection'}
+            developer: {$ref: '#/components/schemas/AttachProfileSelection'}
+            review: {$ref: '#/components/schemas/AttachProfileSelection'}
+            research: {$ref: '#/components/schemas/AttachProfileSelection'}
+            delivery_checks: {$ref: '#/components/schemas/AttachProfileSelection'}
+            max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
+        - type: object
+          additionalProperties: false
+          required: [project_id, coordinator, developer]
+          properties:
+            project_id: {$ref: '#/components/schemas/UUID'}
+            root_path: {type: string, minLength: 1}
+            review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+            expected_project_version: {type: integer, minimum: 1}
+            expected_head: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+            expected_repo_common_dir: {type: string, minLength: 1}
+            expected_object_format: {type: string, enum: [sha1, sha256]}
+            coordinator: {$ref: '#/components/schemas/AttachProfileSelection'}
+            developer: {$ref: '#/components/schemas/AttachProfileSelection'}
+            review: {$ref: '#/components/schemas/AttachProfileSelection'}
+            research: {$ref: '#/components/schemas/AttachProfileSelection'}
+            delivery_checks: {$ref: '#/components/schemas/AttachProfileSelection'}
+            max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
+    ProjectACPBinding:
+      type: object
+      additionalProperties: false
+      required: [project_id, version, canonical_root, repo_common_dir, coordinator, developer, max_concurrent_requests, created_at, updated_at]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        version: {type: integer, minimum: 1}
+        canonical_root: {type: string, minLength: 1}
+        repo_common_dir: {type: string, minLength: 1}
+        object_format: {type: string, enum: [sha1, sha256]}
+        coordinator: {$ref: '#/components/schemas/ProfileRef'}
+        developer: {$ref: '#/components/schemas/ProfileRef'}
+        review: {$ref: '#/components/schemas/ProfileRef'}
+        research: {$ref: '#/components/schemas/ProfileRef'}
+        delivery_checks: {$ref: '#/components/schemas/ProfileRef'}
+        max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ProjectAttachmentReceipt:
+      type: object
+      additionalProperties: false
+      required: [project, binding, head_revision, created_project]
+      properties:
+        project: {$ref: '#/components/schemas/ProjectReceipt'}
+        binding: {$ref: '#/components/schemas/ProjectACPBinding'}
+        head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        created_project: {type: boolean}
     ReadinessCheckStatus:
       type: string
       enum: [pass, fail, not_checked, not_required]
@@ -4250,8 +4455,16 @@ components:
         acp_config_loaded: {type: boolean}
         turn_timeout_seconds: {type: integer, minimum: 1, maximum: 3600, nullable: true}
         acp_project_configured: {type: boolean}
+        binding_source: {type: string, enum: [none, static, durable, durable_invalid]}
+        max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
         coordinator_profile_configured: {type: boolean}
         developer_profile_configured: {type: boolean}
+        coordinator_profile: {$ref: '#/components/schemas/ProfileRef'}
+        developer_profile: {$ref: '#/components/schemas/ProfileRef'}
+        review_profile: {$ref: '#/components/schemas/ProfileRef'}
+        research_profile: {$ref: '#/components/schemas/ProfileRef'}
+        delivery_checks_profile: {$ref: '#/components/schemas/ProfileRef'}
+        research_mode: {type: string, enum: [native, landlock]}
         revmux_configured: {type: boolean}
         revmux_max_rounds: {type: integer, minimum: 1, maximum: 5, nullable: true}
         revmux_timeout_seconds: {type: integer, minimum: 1, maximum: 3600, nullable: true}

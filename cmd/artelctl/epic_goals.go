@@ -155,6 +155,9 @@ func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
 			o.versionSet = true
 		}
 	})
+	if hasEmptyEndpointFlag(fs) {
+		return resultFail(errOut, "epic-goals", 2, "invalid loopback endpoint")
+	}
 	if msg := o.validateFlags(cmd); msg != "" {
 		return resultFail(errOut, "epic-goals", 2, msg)
 	}

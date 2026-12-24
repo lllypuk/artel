@@ -583,6 +583,9 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if mismatch, err := bindingRootMismatchTx(ctx, tx, project); err != nil || mismatch {
+		return nil, err
+	}
 	now := s.acpNow()
 	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String(), ClaimedAt: now}
 	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,a.setup_missing_model_retries
@@ -611,6 +614,13 @@ func (s *Store) StartACPPrompt(ctx context.Context, a *ACPAssignment, session, p
 	return s.StartACPPromptWithMeta(ctx, a, session, profileKey, ACPTurnStart{})
 }
 
+// Setup failure, restart recovery and prompt start must agree on
+// eligibility. Registration can change while checkout or negotiation
+// is in flight. Unbound requests retain their pinned queue semantics.
+const setupEligibility = "SELECT 1 " + eligibleACP + " AND " + assignmentEpicGoalMatches + " AND r.id=? AND a.participant=? AND q.workspace=?"
+const setupBindingGuard = ` AND NOT EXISTS(SELECT 1 FROM project_acp_bindings b WHERE b.project_id=p.id
+ AND (b.canonical_root<>p.root_path OR b.canonical_root<>q.workspace))`
+
 // StartACPPromptWithMeta transitions an assignment from setup to running and
 // records prompt start timing and confirmed adapter metadata. If the
 // assignment is no longer ready, StartACPPromptWithMeta returns
@@ -622,12 +632,21 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
+	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil {
+		return err
+	}
+	const start = `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
  setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,
  consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
- AND c.id=acp_assignments.participant AND (`+cardConsultationPending+` OR NOT `+dependenciesReady+`)) THEN consumed ELSE wake END
+ AND c.id=acp_assignments.participant AND (` + cardConsultationPending + ` OR NOT ` + dependenciesReady + `)) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
- AND EXISTS(SELECT 1 `+eligibleACP+` AND `+assignmentEpicGoalMatches+` AND r.id=? AND a.participant=? AND q.workspace=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
+ AND EXISTS(` + setupEligibility
+	query := start + ")"
+	if hasBindings {
+		query = start + setupBindingGuard + ")"
+	}
+	result, err := tx.ExecContext(ctx, query, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
 	if err != nil {
 		return err
 	}
@@ -708,8 +727,15 @@ func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileK
 
 func stillEligibleForSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (bool, error) {
 	var eligible bool
-	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 "+eligibleACP+" AND "+assignmentEpicGoalMatches+" AND r.id=? AND a.participant=? AND q.workspace=?)",
-		a.ProjectID, a.RequestID, a.Participant, a.Workspace).Scan(&eligible)
+	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil {
+		return false, err
+	}
+	query := "SELECT EXISTS(" + setupEligibility + ")"
+	if hasBindings {
+		query = "SELECT EXISTS(" + setupEligibility + setupBindingGuard + ")"
+	}
+	err = tx.QueryRowContext(ctx, query, a.ProjectID, a.RequestID, a.Participant, a.Workspace).Scan(&eligible)
 	return eligible, err
 }
 
@@ -926,7 +952,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	}
 	now := s.acpNow()
 	nowStr := now.Format(time.RFC3339Nano)
-	// A project can be archived during checkout, before the adapter starts.
+	// A project can move or be archived during checkout.
 	// Use the same eligibility rule as prompt start before posting a block.
 	if row.phase == "setup" && setupReason != "" && !obs.IsRecovery {
 		eligible, err := stillEligibleForSetup(ctx, tx, a)

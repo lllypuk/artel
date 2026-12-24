@@ -50,6 +50,7 @@ type EnqueueEpicResearchInput struct {
 	ExpectedVersion int64               `json:"expected_version"`
 	ProjectRoot     string              `json:"-"`
 	RepoCommonDir   string              `json:"-"`
+	ObjectFormat    string              `json:"-"`
 	BaseSHA         string              `json:"-"`
 	Binding         EpicResearchBinding `json:"-"`
 }
@@ -196,6 +197,35 @@ func checkEpicResearchSlotFreeTx(ctx context.Context, tx *sql.Tx, goalID string,
 	return nil
 }
 
+// A root edit can commit before the corresponding runtime refresh. Recheck
+// the binding alongside the project path under the enqueue write lock.
+func checkResearchRepositoryTx(ctx context.Context, tx *sql.Tx, in EnqueueEpicResearchInput) error {
+	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil || !hasBindings {
+		return err
+	}
+	// The pinned full revision is authoritative even for callers without
+	// an explicit inspection result. Only 40 and 64 hex digits are valid.
+	format := "sha1"
+	if len(in.BaseSHA) == 64 {
+		format = "sha256"
+	}
+	if in.ObjectFormat != "" && in.ObjectFormat != format {
+		return domain.Conflict("research revision does not match repository object format")
+	}
+	var mismatch bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM project_acp_bindings WHERE project_id=? AND (canonical_root<>? OR repo_common_dir<>? OR (object_format<>'' AND object_format<>?))
+ )`, in.ProjectID, in.ProjectRoot, in.RepoCommonDir, format).Scan(&mismatch)
+	if err != nil {
+		return err
+	}
+	if mismatch {
+		return domain.Conflict("research target does not match the bound repository")
+	}
+	return nil
+}
+
 func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, in EnqueueEpicResearchInput, now string) ([]byte, error) {
 	if err := validateEnqueueEpicResearchPinnedGit(in); err != nil {
 		return nil, err
@@ -206,6 +236,9 @@ func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, 
 	}
 	if in.ProjectRoot != projectRoot {
 		return nil, domain.Conflict("project root mismatch")
+	}
+	if err := checkResearchRepositoryTx(ctx, tx, in); err != nil {
+		return nil, err
 	}
 	goal, err := loadEpicGoalRowTx(ctx, tx, goalID)
 	if err != nil {

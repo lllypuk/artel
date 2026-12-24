@@ -7,6 +7,20 @@ import (
 	"github.com/lllypuk/artel/internal/acp"
 )
 
+// SetProbeResearchSupervisionForTest overrides the OS research supervision
+// preflight probe for tests and returns a restore function.
+func SetProbeResearchSupervisionForTest(fn func() error) func() {
+	researchHooksMu.Lock()
+	prev := probeResearchSupervision
+	probeResearchSupervision = fn
+	researchHooksMu.Unlock()
+	return func() {
+		researchHooksMu.Lock()
+		probeResearchSupervision = prev
+		researchHooksMu.Unlock()
+	}
+}
+
 // SetProbeResearchIsolationForTest overrides the OS research isolation
 // preflight probe for tests and returns a restore function.
 func SetProbeResearchIsolationForTest(fn func() error) func() {

@@ -17,28 +17,15 @@ func TestObserverOpenAPI(t *testing.T) {
 	if err = doc.Validate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(doc.Info.Description, "Implemented opt-in observer pilot contract") || !strings.Contains(doc.Info.Description, "Owner paths are also referenced from openapi.yaml") {
+	if !strings.Contains(doc.Info.Description, "Implemented opt-in observer pilot contract") ||
+		!strings.Contains(doc.Info.Description, "Owner paths are also referenced from openapi.yaml") ||
+		!strings.Contains(doc.Info.Description, "loopback HTTPS") {
 		t.Fatal("observer contract must describe its implemented surfaces")
 	}
-	count := 0
-	for path, item := range doc.Paths.Map() {
-		for _, op := range item.Operations() {
-			count++
-			want := "OwnerBearer"
-			if strings.HasPrefix(path, "/observer/") {
-				want = "ObserverBearer"
-			}
-			if op.Security == nil || len(*op.Security) != 1 || len((*op.Security)[0]) != 1 {
-				t.Fatalf("ambiguous auth for %s", path)
-			}
-			if _, ok := (*op.Security)[0][want]; !ok {
-				t.Fatalf("incorrect surface for %s", path)
-			}
-		}
+	if len(doc.Servers) != 1 || doc.Servers[0].URL != "http://artel-observer" {
+		t.Fatalf("observer Unix socket server changed: %+v", doc.Servers)
 	}
-	if count != 8 {
-		t.Fatalf("operations: %d", count)
-	}
+	assertObserverOpenAPIPaths(t, doc)
 	prune := doc.Paths.Find("/v1/observers/{observer_id}/prune").Post.RequestBody.Value
 	if !prune.Required || prune.Content["application/json"].Schema.Ref != "#/components/schemas/PruneRequest" {
 		t.Fatal("prune does not require the exact-set request")
@@ -89,5 +76,41 @@ func TestObserverOpenAPI(t *testing.T) {
 				t.Fatalf("valid=%v: %v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func assertObserverOpenAPIPaths(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	ownerPaths := 0
+	count := 0
+	for path, item := range doc.Paths.Map() {
+		if strings.HasPrefix(path, "/v1/") {
+			ownerPaths++
+			if len(item.Servers) != 1 || item.Servers[0].URL != "https://127.0.0.1:7331" ||
+				!strings.Contains(strings.ToLower(item.Servers[0].Description), "verify daemon") {
+				t.Fatalf("owner path %s must require verified loopback HTTPS: %+v", path, item.Servers)
+			}
+		} else if len(item.Servers) != 0 {
+			t.Fatalf("observer Unix path %s must inherit Unix socket server: %+v", path, item.Servers)
+		}
+		for _, op := range item.Operations() {
+			count++
+			want := "OwnerBearer"
+			if strings.HasPrefix(path, "/observer/") {
+				want = "ObserverBearer"
+			}
+			if op.Security == nil || len(*op.Security) != 1 || len((*op.Security)[0]) != 1 {
+				t.Fatalf("ambiguous auth for %s", path)
+			}
+			if _, ok := (*op.Security)[0][want]; !ok {
+				t.Fatalf("incorrect surface for %s", path)
+			}
+		}
+	}
+	if ownerPaths != 5 {
+		t.Fatalf("owner paths: %d", ownerPaths)
+	}
+	if count != 8 {
+		t.Fatalf("operations: %d", count)
 	}
 }

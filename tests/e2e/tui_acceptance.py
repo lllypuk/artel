@@ -17,7 +17,6 @@ Observed failures protected by this acceptance check (not observable via CLI tes
 """
 from contextlib import contextmanager
 import fcntl
-import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -37,8 +36,10 @@ import time
 from urllib.parse import urlparse
 import uuid
 
+from verified_tls import VerifiedHTTPSConnection, fixture_tls
+
 ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "build/bin"
+BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
 
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -432,7 +433,7 @@ sys.exit(0)
                 line = proc.stdout.readline().strip()
                 match = re.fullmatch(r"arteld: listening (127\.0\.0\.1:[0-9]+)", line)
                 assert match, f"unexpected daemon banner: {line}"
-                self.endpoint = "http://" + match[1]
+                self.endpoint = "https://" + match[1]
                 yield proc
             finally:
                 if proc.poll() is None:
@@ -876,7 +877,7 @@ sys.exit(0)
                 screen.send("\r")
                 screen.wait_for("active request before daemon restart",
                                 lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "ход запущен" in f)
-                listen = self.endpoint.removeprefix("http://")
+                listen = self.endpoint.removeprefix("https://")
                 daemon_proc.terminate()
                 assert daemon_proc.wait(timeout=10) == 0
                 screen.wait_for("real daemon offline", lambda f: "Связь потеряна" in f and "последний снимок в " in f)
@@ -982,9 +983,11 @@ def run_research_slot_replay(root):
     try:
         set_pty_winsize(slave, 30, 78)
         with SlotProjectionServer(snapshots) as server:
+            tls = fixture_tls(server.socket)
+            server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
-            endpoint = f"http://127.0.0.1:{server.server_port}"
+            endpoint = f"https://127.0.0.1:{server.server_port}"
             try:
                 with subprocess.Popen(
                     [str(BIN / "arteltui"), "--endpoint", endpoint, "--token-file", str(token_file), "--refresh", "200ms"],
@@ -1092,6 +1095,8 @@ class GetOnlyAuditProxy(ThreadingHTTPServer):
         self.paths = []
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), GetOnlyAuditHandler)
+        tls = fixture_tls(self.socket, (self.target_host, self.target_port))
+        self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
 
 
 class GetOnlyAuditHandler(BaseHTTPRequestHandler):
@@ -1113,7 +1118,7 @@ class GetOnlyAuditHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             return
-        conn = http.client.HTTPConnection(self.server.target_host, self.server.target_port, timeout=10)
+        conn = VerifiedHTTPSConnection(self.server.target_host, self.server.target_port, timeout=10)
         try:
             headers = {}
             for name in ("Authorization", "Accept"):
@@ -1201,7 +1206,7 @@ def run_kanban_acceptance(root):
         with GetOnlyAuditProxy(app.endpoint) as proxy:
             proxy_thread = threading.Thread(target=proxy.serve_forever)
             proxy_thread.start()
-            proxy_endpoint = f"http://127.0.0.1:{proxy.server_port}"
+            proxy_endpoint = f"https://127.0.0.1:{proxy.server_port}"
             master_fd, slave_fd = pty.openpty()
             try:
                 set_pty_winsize(slave_fd, 32, 130)

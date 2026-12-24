@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -754,10 +755,10 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 		cardVer:   1,
 		epicVer:   1,
 	}
-	srv := httptest.NewServer(http.HandlerFunc(fs.serveHTTP))
+	srv := localtest.NewServer(t, http.HandlerFunc(fs.serveHTTP))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, "owner-secret-token")
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret-token")
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

@@ -91,6 +91,9 @@ func toStoreReviewFinish(res revmuxrun.RunResult) store.ReviewFinish {
 }
 
 func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.ClaimedReview, finish store.ReviewFinish, maxRounds int) error {
+	if err := w.checkAdmission(); err != nil {
+		return err
+	}
 	_, err := w.Database.FinishReview(ctx, claimed, finish, maxRounds)
 	if errors.Is(err, store.ErrReviewClaimMismatch) {
 		return nil
@@ -98,26 +101,154 @@ func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.Clai
 	return err
 }
 
-func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
+func (w *ACPWorkers) verifyReviewBinding(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig) (string, error) {
+	binding, bound, err := w.Database.ProjectACPBinding(ctx, claimed.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	if !bound {
+		if snap := w.Runtime.Snapshot(); snap != nil {
+			if _, wasBound := snap.Resolved.BoundProjects[claimed.ProjectID]; wasBound {
+				return "bound revmux profile or repository identity changed before dispatch", nil
+			}
+		}
+		return "", nil
+	}
+	projRow, found, err := w.Database.Project(ctx, claimed.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	if !found || projRow.Archived || projRow.RootPath != binding.CanonicalRoot || projRow.RootPath != claimed.Workspace.ProjectRoot {
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	if binding.CanonicalRoot != claimed.Workspace.ProjectRoot ||
+		binding.RepoCommonDir != claimed.Workspace.RepoCommonDir ||
+		acp.VerifyReviewProfileBinding(cfg, binding) != nil {
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	_, matched, repoErr := verifyLiveBoundRepo(ctx, claimed.Workspace.ProjectRoot, binding)
+	if repoErr != nil {
+		if ctx.Err() != nil {
+			return "", nil
+		}
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	if !matched {
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	return "", nil
+}
+
+func (w *ACPWorkers) verifyReviewBoundaryPaths(ctx context.Context, projectRoot, worktreePath, repoCommonDir, reviewsRoot string, cfg *acp.ReviewConfig) ([]string, string) {
+	repoRoots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, worktreePath, repoCommonDir)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
+		return nil, "project repository worktree roots could not be verified"
+	}
+	worktreesRoot := filepath.Clean(w.Paths.DataDir) + ".worktrees"
+	revCheck := verifyReviewPathsWithRoots(w.Paths, projectRoot, repoCommonDir, worktreesRoot, reviewsRoot, cfg, repoRoots)
+	if revCheck.Status != CheckPass {
+		return nil, firstIssueMessage(revCheck.Issues, "review configuration or workspace path is unsafe or overlaps daemon state")
+	}
+	protected := deduplicateCleanPaths(append(
+		nonEmptyPaths(projectRoot, repoCommonDir, w.Paths.DataDir, w.Paths.TokenFile, worktreesRoot),
+		repoRoots...,
+	))
+	return protected, ""
+}
+
+func (w *ACPWorkers) preflightReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig) (reviewsRoot, stopReason string, err error) {
+	if err := w.checkAdmission(); err != nil {
+		return "", "", err
+	}
+	if reason, checkErr := w.verifyReviewBinding(ctx, claimed, cfg); checkErr != nil {
+		return "", "", checkErr
+	} else if ctx.Err() != nil {
+		return "", "", nil
+	} else if reason != "" {
+		return "", reason, nil
+	}
+	if err := w.checkAdmission(); err != nil {
+		return "", "", err
+	}
+	if cfg == nil {
+		return "", "trusted revmux configuration is missing for project", nil
+	}
+	reviewsRoot = ReviewsRoot(w.Paths.DataDir)
+	if !w.safeRoots(claimed.Workspace.WorktreePath, cfg.Home) ||
+		!w.safeRoots(cfg.ConfigDir, cfg.Home) ||
+		!w.safeReviewsRoot(reviewsRoot) {
+		return "", "review configuration or workspace path is unsafe or overlaps daemon state", nil
+	}
+	if _, reason := w.verifyReviewBoundaryPaths(ctx, claimed.Workspace.ProjectRoot, claimed.Workspace.WorktreePath, claimed.Workspace.RepoCommonDir, reviewsRoot, cfg); ctx.Err() != nil {
+		return "", "", nil
+	} else if reason != "" {
+		return "", reason, nil
+	}
+	return reviewsRoot, "", nil
+}
+
+func (w *ACPWorkers) reviewDispatchPaths(ctx context.Context, snap *ACPRuntimeSnapshot, id string, ws store.RequestWorkspace, reviewsRoot string, cfg *acp.ReviewConfig) ([]string, string, error) {
+	roots, reason := w.verifyReviewBoundaryPaths(ctx, ws.ProjectRoot, ws.WorktreePath, ws.RepoCommonDir, reviewsRoot, cfg)
+	if reason != "" {
+		return nil, reason, nil
+	}
+	if err := w.checkAdmission(); err != nil {
+		return nil, "", err
+	}
+	current, err := w.dispatchBindingCurrent(ctx, snap, id)
+	switch {
+	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
+		return nil, "review timed out before dispatch", nil
+	case err != nil:
+		return nil, "", err
+	case !current:
+		return nil, "bound revmux project changed before dispatch", nil
+	}
+	return roots, "", nil
+}
+
+// Runner preparation spans Git queries and multiple supervised commands.
+// Recheck daemon ownership and the claimed registration before each one.
+func (w *ACPWorkers) reviewCommandGuard(snap *ACPRuntimeSnapshot, id string, fatal *error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := w.checkAdmission(); err != nil {
+			*fatal = err
+			return err
+		}
+		current, err := w.dispatchBindingCurrent(ctx, snap, id)
+		if err != nil {
+			if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+				*fatal = err
+			}
+			return err
+		}
+		if !current {
+			return errors.New("review registration changed")
+		}
+		return ctx.Err()
+	}
+}
+
+func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
 	maxRounds := store.DefaultReviewMaxRounds
 	if cfg != nil && cfg.MaxRounds > 0 {
 		maxRounds = cfg.MaxRounds
 	}
-	if cfg == nil {
-		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
-			State:      domain.RequestReviewError,
-			Findings:   []domain.RequestReviewFinding{},
-			StopReason: "trusted revmux configuration is missing for project",
-		}, maxRounds)
+	reviewsRoot, stopReason, err := w.preflightReview(ctx, claimed, cfg)
+	if err != nil {
+		return err
 	}
-	reviewsRoot := ReviewsRoot(w.Paths.DataDir)
-	if !w.safeRoots(claimed.Workspace.WorktreePath, cfg.Home) ||
-		!w.safeRoots(cfg.ConfigDir, cfg.Home) ||
-		!w.safeReviewsRoot(reviewsRoot) {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if stopReason != "" {
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
-			StopReason: "review configuration or workspace path is unsafe or overlaps daemon state",
+			StopReason: stopReason,
 		}, maxRounds)
 	}
 
@@ -136,7 +267,22 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 			StopReason: SafeWorkspaceReason(err),
 		}, maxRounds)
 	}
+	protectedRoots, preLaunchReason, err := w.reviewDispatchPaths(reviewCtx, snap, claimed.ProjectID, verified.Binding, reviewsRoot, cfg)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if preLaunchReason != "" {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: preLaunchReason,
+		}, maxRounds)
+	}
 
+	var dispatchErr error
 	res := runRevmux(reviewCtx, revmuxrun.Config{
 		Binary:       cfg.Binary,
 		ConfigDir:    cfg.ConfigDir,
@@ -146,27 +292,25 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 		AgyBin:       cfg.AgyBin,
 		CodexSandbox: cfg.CodexSandbox,
 	}, revmuxrun.RunInput{
-		RequestID:    claimed.Review.RequestID,
-		Branch:       claimed.Workspace.Branch,
-		BaseRevision: claimed.Review.BaseRevision,
-		HeadRevision: claimed.Review.HeadRevision,
-		RevmuxTask:   claimed.Review.RevmuxTask,
-		RevmuxRun:    claimed.Review.RevmuxRun,
-		Profile:      claimed.Review.Profile,
-		MaxRounds:    claimed.TaskMaxRounds,
-		Workdir:      verified.Binding.WorktreePath,
-		ReviewsRoot:  reviewsRoot,
-		ProtectedRoots: []string{
-			claimed.Workspace.ProjectRoot, claimed.Workspace.RepoCommonDir,
-			w.Paths.DataDir, w.Paths.TokenFile,
-		},
-		Goal:         claimed.RequestGoal,
-		Verification: claimed.Review.Verification,
-		CardTitles:   claimed.CardTitles,
-		CleanupLock:  lock,
+		BeforeCommand:  w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
+		RequestID:      claimed.Review.RequestID,
+		Branch:         claimed.Workspace.Branch,
+		BaseRevision:   claimed.Review.BaseRevision,
+		HeadRevision:   claimed.Review.HeadRevision,
+		RevmuxTask:     claimed.Review.RevmuxTask,
+		RevmuxRun:      claimed.Review.RevmuxRun,
+		Profile:        claimed.Review.Profile,
+		MaxRounds:      claimed.TaskMaxRounds,
+		Workdir:        verified.Binding.WorktreePath,
+		ReviewsRoot:    reviewsRoot,
+		ProtectedRoots: protectedRoots,
+		Goal:           claimed.RequestGoal,
+		Verification:   claimed.Review.Verification,
+		CardTitles:     claimed.CardTitles,
+		CleanupLock:    lock,
 	})
-	if cleanupErr := reviewCleanupPendingErr(res); cleanupErr != nil {
-		return cleanupErr
+	if reviewErr := errors.Join(reviewCleanupPendingErr(res), dispatchErr); reviewErr != nil {
+		return reviewErr
 	}
 	if ctx.Err() != nil {
 		// Leave the review running in SQLite so startup RecoverReviews reconciles it.
@@ -180,6 +324,10 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 
 	var storeErr error
 	verifyErr, lockErr := workspaces.FinishVerifiedReview(ctx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards, func() error {
+		if err := w.checkAdmission(); err != nil {
+			storeErr = err
+			return err
+		}
 		_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
 		return storeErr
 	})

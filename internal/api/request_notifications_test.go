@@ -360,7 +360,7 @@ func validateAttemptBodyContract(t *testing.T, router routers.Router, notifID, a
 	t.Helper()
 	path := "/acp/v1/notifications/" + notifID + "/attempts/" + attemptID
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewBufferString(body))
-	r.URL.Scheme = "http"
+	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
 	r.Header.Set("Idempotency-Key", uuid.NewV4().String())
@@ -686,7 +686,7 @@ func assertHTTPDaemonRestartReservation(t *testing.T, f workAPI, sessShared, ses
 func validateResponseContract(t *testing.T, router routers.Router, path string, status int, body string) error {
 	t.Helper()
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewBufferString(`{}`))
-	r.URL.Scheme = "http"
+	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
 	r.Header.Set("Idempotency-Key", uuid.NewV4().String())

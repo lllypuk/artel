@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -125,33 +124,15 @@ func (d *eventDedup) add(id string) {
 
 // NewClient constructs a client bound to a validated numeric loopback endpoint
 // and owner bearer token.
-func NewClient(endpoint, token string) (*Client, error) {
-	if err := local.Endpoint(endpoint); err != nil {
-		return nil, err
-	}
+func NewClient(connection local.DaemonConnection, token string) (*Client, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("owner credential required")
 	}
-	noRedirect := func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
-	pageTransport := &http.Transport{Proxy: nil}
-	streamTransport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 10 * time.Second,
-	}
 	return &Client{
-		endpoint: endpoint,
-		token:    token,
-		pageClient: &http.Client{
-			Transport:     pageTransport,
-			Timeout:       5 * time.Second,
-			CheckRedirect: noRedirect,
-		},
-		streamClient: &http.Client{
-			Transport:     streamTransport,
-			Timeout:       0,
-			CheckRedirect: noRedirect,
-		},
+		endpoint:     connection.Endpoint(),
+		token:        token,
+		pageClient:   connection.HTTPClient(5 * time.Second),
+		streamClient: connection.HTTPClient(0),
 	}, nil
 }
 
@@ -162,9 +143,7 @@ func (c *Client) Close() {
 	}
 	for _, client := range []*http.Client{c.pageClient, c.streamClient} {
 		if client != nil {
-			if tr, ok := client.Transport.(*http.Transport); ok {
-				tr.CloseIdleConnections()
-			}
+			client.CloseIdleConnections()
 		}
 	}
 }
@@ -249,6 +228,9 @@ func (c *Client) FetchPage(ctx context.Context, q store.RequestEventQuery) (stor
 	req.Header.Set("Accept", "application/json")
 	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
 	resp, err := c.pageClient.Do(req)
+	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return page, ErrResetRequired
+	}
 	if err != nil {
 		return page, fmt.Errorf("local API unavailable: %w", err)
 	}
@@ -452,6 +434,9 @@ func (c *Client) watchAttempt(ctx context.Context, opts WatchOptions, st *watchS
 	}
 	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
 	resp, err := c.streamClient.Do(req)
+	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return false, terminalError{ErrResetRequired}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()

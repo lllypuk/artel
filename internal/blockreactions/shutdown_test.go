@@ -13,6 +13,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -54,7 +56,7 @@ func assertIdenticalMutations(t *testing.T, label string, calls []capturedMutati
 
 func verifyNextAgentRunsZeroAnalyses(t *testing.T, env *testBlockEnv, bindingID, token string) {
 	t.Helper()
-	sc2, err := NewScopedClient(env.srv.URL, bindingID, token)
+	sc2, err := NewScopedClient(localtest.Daemon(t, env.srv.URL), bindingID, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +696,7 @@ func testShutdownForeignAttemptStart(t *testing.T) {
 	reqID, _ := env.createReviewBlockedRequest("Shutdown foreign attempt")
 	b, sc, tok := env.bind(reqID, "shutdown-foreign-attempt")
 
-	otherClient, err := NewScopedClient(env.srv.URL, b.ID, tok)
+	otherClient, err := NewScopedClient(localtest.Daemon(t, env.srv.URL), b.ID, tok)
 	if err != nil {
 		t.Fatal(err)
 	}

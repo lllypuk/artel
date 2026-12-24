@@ -666,7 +666,7 @@ func TestRequestReviewsStatsEndpointMajorReworkPassAndPrivacy(t *testing.T) {
 	sf.store = s
 	t.Cleanup(func() { _ = sf.store.Close() })
 	ws := app.NewRequestWorkspaces(sf.store, filepath.Dir(sf.path))
-	sf.handler = Protect(sf.owner.Token, "127.0.0.1:7331", New(t.Context(), sf.store, WithRequestWorkspaces(ws)))
+	sf.handler = protectWorkFixture(t, sf.store, sf.owner.Token, "127.0.0.1:7331", New(t.Context(), sf.store, WithRequestWorkspaces(ws)))
 	proj, _, _ := gitEventProject(t, sf.store)
 	sf.project = proj
 	ws.SetReviewPolicies(map[string]store.ReviewPolicy{proj: {MaxRounds: 3}})

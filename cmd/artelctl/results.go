@@ -160,22 +160,19 @@ func newResultClient(endpoint, tokenPath string) (resultOwnerClient, error) {
 	if err != nil {
 		return resultOwnerClient{}, errors.New("owner credential unavailable or unsafe")
 	}
-	return newAuthenticatedClient(endpoint, token), nil
+	connection, err := discoverDaemon(endpoint)
+	if err != nil {
+		return resultOwnerClient{}, err
+	}
+	return newAuthenticatedClient(connection, token), nil
 }
 
-func newAuthenticatedClient(endpoint, token string) resultOwnerClient {
-	transport := &http.Transport{Proxy: nil}
-	client := resultOwnerClient{endpoint: endpoint, token: token, client: &http.Client{
-		Transport: transport, Timeout: 5 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	}}
-	return client
+func newAuthenticatedClient(connection local.DaemonConnection, token string) resultOwnerClient {
+	return resultOwnerClient{endpoint: connection.Endpoint(), token: token, client: connection.HTTPClient(5 * time.Second)}
 }
 
 func closeResultClient(client resultOwnerClient) {
-	if transport, ok := client.client.Transport.(*http.Transport); ok {
-		transport.CloseIdleConnections()
-	}
+	client.client.CloseIdleConnections()
 }
 
 func isolatedGitEnvironment() []string {
@@ -287,7 +284,7 @@ func parseSubmitOptions(args []string) (submitOptions, error) {
 	}
 	flags := flag.NewFlagSet("results submit", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	flags.StringVar(&options.endpoint, "endpoint", "http://127.0.0.1:7331", "owner API")
+	flags.StringVar(&options.endpoint, "endpoint", "", "owner API")
 	flags.StringVar(&options.tokenPath, "token-file", "", "owner credential")
 	_ = flags.Bool("json", false, "JSON output (always enabled)")
 	flags.StringVar(&options.taskID, "task-id", "", "task UUID")
@@ -300,7 +297,7 @@ func parseSubmitOptions(args []string) (submitOptions, error) {
 	flags.StringVar(&options.revmuxTask, "revmux-task", "", "revmux task for pre-run binding")
 	flags.StringVar(&options.run, "run", "", "revmux run for pre-run binding")
 	requestID := flags.String("request-id", "", "UUID retry key")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || !validSubmitOptions(options) {
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || !validSubmitOptions(options) {
 		return options, errors.New("invalid arguments")
 	}
 	noBinding := options.bindingPath == "" && options.revmuxTask == "" && options.run == ""
@@ -427,7 +424,7 @@ func parseAttachOptions(args []string) (attachOptions, error) {
 	}
 	flags := flag.NewFlagSet("reviews attach", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	flags.StringVar(&options.endpoint, "endpoint", "http://127.0.0.1:7331", "owner API")
+	flags.StringVar(&options.endpoint, "endpoint", "", "owner API")
 	flags.StringVar(&options.tokenPath, "token-file", "", "owner credential")
 	_ = flags.Bool("json", false, "JSON output (always enabled)")
 	flags.StringVar(&options.taskID, "task-id", "", "task UUID")
@@ -442,7 +439,7 @@ func parseAttachOptions(args []string) (attachOptions, error) {
 		}
 		return err
 	})
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || local.Endpoint(options.endpoint) != nil ||
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || local.Endpoint(options.endpoint) != nil ||
 		!validCanonicalID(options.taskID) || !validCanonicalID(options.resultID) || options.bindingPath == "" || options.reportPath == "" ||
 		len(options.required) > store.MaxRequiredSources {
 		return options, errors.New("invalid arguments")

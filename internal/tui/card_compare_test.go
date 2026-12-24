@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -267,7 +268,7 @@ func TestCardCompareNullOrMalformedCardsRejected(t *testing.T) {
 	asOf := time.Date(2026, 12, 16, 12, 5, 0, 0, time.UTC).Format(time.RFC3339Nano)
 	var mode atomic.Int32 // 0 = cards:null, 1 = malformed card object
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+testSecretToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -305,7 +306,7 @@ func TestCardCompareNullOrMalformedCardsRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,10 +647,10 @@ func TestRunnerCardCompareIsolationRetryCapAndSettledCache(t *testing.T) {
 	fx.openTurns.Store(2)
 	fx.failOpenCards.Store(true)
 
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -833,10 +834,10 @@ func TestCardCompareStaleResponseDroppedAfterEsc(t *testing.T) {
 		openMetricsStarted: make(chan struct{}, 4),
 	}
 	fx.openTurns.Store(1)
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}

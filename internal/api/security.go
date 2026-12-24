@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/lllypuk/artel/internal/local"
 )
 
 // MaxBody is the maximum JSON mutation request size.
@@ -24,9 +26,10 @@ func Error(w http.ResponseWriter, status int, code, message string) {
 }
 
 type requestSecretKey struct{}
+type daemonRecordKey struct{}
 
 // Protect applies transport policy before routing, including to unknown endpoints.
-func Protect(token, host string, next http.Handler) http.Handler {
+func Protect(token, host string, next http.Handler, daemon ...local.DaemonRecord) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
@@ -40,7 +43,11 @@ func Protect(token, host string, next http.Handler) http.Handler {
 				Error(w, 401, "unauthorized", "request credential required")
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), requestSecretKey{}, token))
+			ctx := context.WithValue(r.Context(), requestSecretKey{}, token)
+			if len(daemon) != 0 {
+				ctx = context.WithValue(ctx, daemonRecordKey{}, daemon[0])
+			}
+			r = r.WithContext(ctx)
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") {
 			auth := r.Header.Values("Authorization")

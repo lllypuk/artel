@@ -13,6 +13,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -89,7 +91,7 @@ func TestEpicGoalsCLIApprovalRestart(t *testing.T) {
 func (e *epicCLIEnv) loseEpicApproval(project, key string, args []string) string {
 	e.t.Helper()
 	replies := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(e.t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		r.Host = e.server.Listener.Addr().String()
 		rec := httptest.NewRecorder()
 		e.server.Config.Handler.ServeHTTP(rec, r)
@@ -299,8 +301,8 @@ func (e *epicCLIEnv) restartDaemonForResearch(projectID string, acpLoaded bool, 
 		api.WithProjectReadiness(readiness),
 		api.WithResearchIsolationProbe(probe),
 	)
-	srv := httptest.NewServer(api.Protect(e.ownerToken, "", mux))
-	host := strings.TrimPrefix(srv.URL, "http://")
+	srv := localtest.NewServer(e.t, api.Protect(e.ownerToken, "", mux))
+	host := strings.TrimPrefix(srv.URL, "https://")
 	srv.Config.Handler = api.Protect(e.ownerToken, host, mux)
 	e.store = s
 	e.server = srv

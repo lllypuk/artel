@@ -32,11 +32,22 @@ type server struct {
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	workspaces       *app.RequestWorkspaces
-	readiness        *app.ProjectReadiness
-	revisionDelivery *app.RevisionDeliveryService
-	deliveryGroups   *app.DeliveryGroupService
-	researchProbe    func() error
+	runtime                  *app.ACPRuntime
+	workspaces               *app.RequestWorkspaces
+	readiness                *app.ProjectReadiness
+	projectAttachment        *app.ProjectAttachmentService
+	revisionDelivery         *app.RevisionDeliveryService
+	deliveryGroups           *app.DeliveryGroupService
+	researchProbe            func() error
+	researchSupervisionProbe func() error
+}
+
+// WithACPRuntime configures the shared ACPRuntime refreshed after committed
+// project creation and root_path or archive state mutations.
+func WithACPRuntime(rt *app.ACPRuntime) Option {
+	return func(c *serverConfig) {
+		c.runtime = rt
+	}
 }
 
 // WithResearchIsolationProbe overrides the host research isolation probe used
@@ -63,6 +74,14 @@ func WithProjectReadiness(r *app.ProjectReadiness) Option {
 	}
 }
 
+// WithProjectAttachment configures the owner-only live project attachment and
+// safe named ACP profile catalog service backed by the shared ACPRuntime.
+func WithProjectAttachment(svc *app.ProjectAttachmentService) Option {
+	return func(c *serverConfig) {
+		c.projectAttachment = svc
+	}
+}
+
 // New routes the domain API. The caller must wrap it with Protect.
 func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	var cfg serverConfig
@@ -72,11 +91,23 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 		}
 	}
 	if cfg.workspaces == nil {
-		cfg.workspaces = app.NewRequestWorkspaces(s, s.DataDir())
+		if cfg.runtime != nil {
+			cfg.workspaces = app.NewRequestWorkspacesWithRuntime(s, s.DataDir(), cfg.runtime)
+		} else {
+			cfg.workspaces = app.NewRequestWorkspaces(s, s.DataDir())
+		}
 	}
 	if cfg.readiness == nil {
 		instance, _ := s.RequestInstance(ctx)
-		cfg.readiness = app.NewProjectReadiness(s, local.Paths{DataDir: s.DataDir()}, instance, false, acp.Config{})
+		if cfg.runtime != nil {
+			cfg.readiness = app.NewProjectReadinessWithRuntime(s, local.Paths{DataDir: s.DataDir()}, instance, cfg.runtime)
+		} else {
+			cfg.readiness = app.NewProjectReadiness(s, local.Paths{DataDir: s.DataDir()}, instance, false, acp.Config{})
+		}
+	}
+	if cfg.projectAttachment == nil {
+		instance, _ := s.RequestInstance(ctx)
+		cfg.projectAttachment = app.NewProjectAttachmentService(s, cfg.runtime, cfg.readiness, local.Paths{DataDir: s.DataDir()}, instance, nil)
 	}
 	if cfg.revisionDelivery == nil {
 		cfg.revisionDelivery = app.NewRevisionDeliveryService(s, cfg.workspaces, nil)
@@ -84,10 +115,13 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.deliveryGroups == nil {
 		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
 	}
+	if cfg.researchSupervisionProbe == nil {
+		cfg.researchSupervisionProbe = acp.ProbeResearchSupervision
+	}
 	if cfg.researchProbe == nil {
 		cfg.researchProbe = acp.ProbeResearchIsolation
 	}
-	a := &server{ctx: ctx, store: s, app: app.New(s)}
+	a := &server{ctx: ctx, store: s, app: app.NewWithRuntime(s, cfg.runtime)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
 	MountDeliveryOwner(mux, s)
@@ -97,10 +131,10 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountStats(mux, s)
 	mountOverview(mux, s)
 	mountKanban(mux, s, cfg.workspaces)
-	mountProjects(mux, s, cfg.readiness)
+	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchProbe)
+	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe, cfg.researchProbe)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)
@@ -129,6 +163,8 @@ func publicError(w http.ResponseWriter, err error) {
 	switch e.Code {
 	case "timeout":
 		status = http.StatusGatewayTimeout
+	case "daemon_unavailable":
+		status = http.StatusServiceUnavailable
 	case "forbidden":
 		status = 403
 	case "unauthorized":

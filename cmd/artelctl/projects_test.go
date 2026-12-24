@@ -11,6 +11,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -62,7 +64,7 @@ func newProjectCLITestEnv(t *testing.T, acpLoaded bool, buildCfg func(dataDir st
 	}
 	readiness := app.NewProjectReadiness(st, paths, instance, acpLoaded, cfg)
 	var handler http.Handler
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
@@ -619,7 +621,7 @@ func TestProjectsCLIUnknownOutcomeAndUnsafeErrorSuppression(t *testing.T) {
 	reqKey := uuid.NewV4().String()
 	committedID := uuid.NewV4().String()
 	mode := "500"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch mode {
 		case "500":
 			w.WriteHeader(http.StatusInternalServerError)

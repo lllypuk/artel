@@ -28,34 +28,22 @@ test-e2e: preflight observer-build
 	./scripts/e2e
 
 test-acp-e2e: preflight
-	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
-	python3 -B tests/e2e/acp_acceptance.py
+	./scripts/with-test-binaries python3 -B tests/e2e/acp_acceptance.py
 
 test-stats-e2e: preflight
-	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
-	python3 -B tests/e2e/stats_acceptance.py
+	./scripts/with-test-binaries python3 -B tests/e2e/stats_acceptance.py
 
 test-notifications-e2e: preflight
-	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
-	python3 -B tests/e2e/notifications_acceptance.py
+	./scripts/with-test-binaries python3 -B tests/e2e/notifications_acceptance.py
 
 test-callbacks-e2e: preflight
-	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
-	python3 -B tests/e2e/callbacks_acceptance.py
+	./scripts/with-test-binaries python3 -B tests/e2e/callbacks_acceptance.py
 
 test-block-reactions-e2e: preflight
-	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
-	python3 -B tests/e2e/block_reactions_acceptance.py
+	./scripts/with-test-binaries python3 -B tests/e2e/block_reactions_acceptance.py
 
 test-tui-e2e: preflight
-	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui
-	python3 -B tests/e2e/tui_acceptance.py
+	./scripts/with-test-binaries python3 -B tests/e2e/tui_acceptance.py
 
 # Dependencies are installed explicitly in this private workspace with npm ci
 # --ignore-scripts; never install tools or alter global Pi configuration here.

@@ -9,23 +9,28 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/local"
 )
 
+var discoverDaemon = local.DiscoverDaemon
+
 func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | epic-goals --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|reviews|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | epic-goals --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|reviews|task|agents [flags]")
 		case "--version":
-			return printOutput(out, "artelctl 0.1.0")
+			return printOutput(out, "artelctl 0.2.0")
 		}
 	}
 	if len(args) > 0 {
 		switch args[0] {
+		case "init":
+			return initCmd(args[1:], out, errOut)
 		case "projects":
 			return projectsCmd(args[1:], out, errOut)
 		case "requests":
@@ -54,21 +59,31 @@ func run(args []string, out, errOut io.Writer) int {
 			return diagnostic(args, out, errOut)
 		}
 	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews, projects, requests, epic-goals, delivery-groups, notifications, callbacks, block-reactions or stats")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, init, status, snapshot, observer, delivery, results, reviews, projects, requests, epic-goals, delivery-groups, notifications, callbacks, block-reactions or stats")
 	return 2
+}
+
+func hasEmptyEndpointFlag(fs *flag.FlagSet) bool {
+	empty := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "endpoint" && f.Value.String() == "" {
+			empty = true
+		}
+	})
+	return empty
 }
 
 func diagnostic(args []string, out, errOut io.Writer) int {
 	flags := flag.NewFlagSet("artelctl", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	endpoint := flags.String("endpoint", "http://127.0.0.1:7331", "local endpoint")
+	endpoint := flags.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local endpoint")
 	tokenPath := flags.String("token-file", "", "credential file")
 	asJSON := flags.Bool("json", false, "JSON output")
 	if err := flags.Parse(args[1:]); err != nil || !*asJSON || flags.NArg() != 0 {
 		_, _ = fmt.Fprintln(errOut, "artelctl: expected --json and valid options")
 		return 2
 	}
-	if err := local.Endpoint(*endpoint); err != nil {
+	if hasEmptyEndpointFlag(flags) || local.Endpoint(*endpoint) != nil {
 		_, _ = fmt.Fprintln(errOut, "artelctl: invalid local endpoint")
 		return 2
 	}
@@ -90,16 +105,20 @@ func diagnostic(args []string, out, errOut io.Writer) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *endpoint+path, nil)
+	connection, err := discoverDaemon(*endpoint)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "artelctl:", err)
+		return 1
+	}
+	client := connection.HTTPClient(5 * time.Second)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, connection.Endpoint()+path, nil)
 	if err != nil {
 		return 1
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
 	response, err := client.Do(req)
 	if err != nil {

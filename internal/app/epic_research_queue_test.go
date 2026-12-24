@@ -22,6 +22,7 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 type researchQueueFixture struct {
@@ -105,7 +106,7 @@ func (rq *researchQueueFixture) enqueueResearch(goalID string, expectedVersion i
 	rq.t.Helper()
 	paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
 	readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
-	binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+	binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
 	if err != nil {
 		rq.t.Fatal(err)
 	}
@@ -321,7 +322,7 @@ func TestEpicResearchNativePreflightProtectedPaths(t *testing.T) {
 			rq.cfg.Projects[rq.project.ID] = project
 			paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
 			readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
-			binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+			binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
 			if (err != nil) != wantError || (!wantError && binding.Mode != string(acp.ResearchNative)) {
 				t.Fatalf("unexpected preflight result: %v, %v", binding, err)
 			}
@@ -1061,6 +1062,158 @@ func TestEpicResearchQueueIsolationTimeoutRepoSwapCleanupAndCleanupPending(t *te
 	assertCleanupPendingHaltsScheduling(t)
 }
 
+func setupResearchModeFixture(t *testing.T, mode acp.ResearchMode) *researchQueueFixture {
+	t.Helper()
+	rq := newResearchQueueFixture(t, 30)
+	if mode == acp.ResearchNative {
+		project := rq.cfg.Projects[rq.project.ID]
+		project.Research = newNativeResearchFixture(t, "unused")
+		rq.cfg.Projects[rq.project.ID] = project
+	}
+	return rq
+}
+
+func assertResearchSupervisionLostBeforePrepare(t *testing.T, mode acp.ResearchMode) {
+	t.Helper()
+	rq := setupResearchModeFixture(t, mode)
+	var isoCalls, launches atomic.Int32
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		isoCalls.Add(1)
+		return nil
+	}))
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
+		return acp.ErrResearchSupervisionUnavailable
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		launches.Add(1)
+		return acp.ResearchTurnResult{}, nil
+	}))
+
+	goal := rq.createBrief("Supervision unavailable before worktree prepare")
+	rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if view.Research.ReasonCode != "isolation_unavailable" || view.Goal.CurrentVersion != 0 || launches.Load() != 0 || isoCalls.Load() != 0 {
+		t.Fatalf("mode %s: unexpected pre-prepare failure: %+v launches=%d isoCalls=%d", mode, view.Research, launches.Load(), isoCalls.Load())
+	}
+	worktreesRoot := filepath.Dir(rq.f.path) + ".worktrees"
+	for _, sub := range []string{".research", ".research-runtime"} {
+		if _, err := os.Lstat(filepath.Join(worktreesRoot, sub)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("mode %s: preflight created %s despite unavailable supervision: %v", mode, sub, err)
+		}
+	}
+}
+
+func assertResearchSupervisionLostBeforePrompt(t *testing.T, mode acp.ResearchMode) {
+	t.Helper()
+	rq := setupResearchModeFixture(t, mode)
+	var supCalls, isoCalls, beforePromptCalls, promptsSent atomic.Int32
+	var beforePromptErr error
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		isoCalls.Add(1)
+		return nil
+	}))
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
+		if supCalls.Add(1) == 1 {
+			return nil
+		}
+		return acp.ErrResearchSupervisionUnavailable
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			beforePromptCalls.Add(1)
+			if err := turn.BeforePrompt("sess-sup-lost", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				beforePromptErr = err
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		promptsSent.Add(1)
+		return acp.ResearchTurnResult{Output: validProposalJSON("Must not prompt without supervision", "check")}, nil
+	}))
+
+	goal := rq.createBrief("Supervision lost right before BeforePrompt")
+	rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(beforePromptErr, acp.ErrResearchSupervisionUnavailable) ||
+		beforePromptCalls.Load() != 1 || supCalls.Load() != 2 || promptsSent.Load() != 0 ||
+		view.Research.ReasonCode != "isolation_unavailable" || view.Goal.CurrentVersion != 0 {
+		t.Fatalf("mode %s: unexpected before-prompt failure: %+v err=%v sup=%d beforePrompt=%d prompts=%d",
+			mode, view.Research, beforePromptErr, supCalls.Load(), beforePromptCalls.Load(), promptsSent.Load())
+	}
+	wantIso := int32(0)
+	if mode == acp.ResearchLandlock {
+		wantIso = 1
+	}
+	if isoCalls.Load() != wantIso {
+		t.Fatalf("mode %s: isoCalls=%d, want %d", mode, isoCalls.Load(), wantIso)
+	}
+}
+
+func assertLandlockIsolationLostBeforePrompt(t *testing.T) {
+	t.Helper()
+	rq := setupResearchModeFixture(t, acp.ResearchLandlock)
+	var isoCalls, promptsSent atomic.Int32
+	var beforePromptErr error
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		if isoCalls.Add(1) == 1 {
+			return nil
+		}
+		return acp.ErrIsolationUnavailable
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.Mode != acp.ResearchLandlock {
+			return acp.ResearchTurnResult{}, errors.New("landlock mode unexpectedly changed")
+		}
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-iso-lost", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				beforePromptErr = err
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		promptsSent.Add(1)
+		return acp.ResearchTurnResult{Output: validProposalJSON("Must not prompt without Landlock", "check")}, nil
+	}))
+
+	goal := rq.createBrief("Landlock isolation lost before BeforePrompt")
+	rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(beforePromptErr, acp.ErrIsolationUnavailable) ||
+		isoCalls.Load() != 2 || promptsSent.Load() != 0 ||
+		view.Research.ReasonCode != "isolation_unavailable" || view.Goal.CurrentVersion != 0 {
+		t.Fatalf("unexpected landlock before-prompt failure: %+v err=%v iso=%d prompts=%d",
+			view.Research, beforePromptErr, isoCalls.Load(), promptsSent.Load())
+	}
+}
+
+// TestEpicResearchQueueSupervisionLossBeforePrepareAndBeforePrompt verifies
+// that losing process supervision fails both native and landlock attempts with
+// isolation_unavailable, zero model prompts, and no proposal — both before
+// worktree preparation and after the initial check right before BeforePrompt —
+// while landlock without isolation stays fail-closed without switching modes.
+func TestEpicResearchQueueSupervisionLossBeforePrepareAndBeforePrompt(t *testing.T) {
+	for _, mode := range []acp.ResearchMode{acp.ResearchLandlock, acp.ResearchNative} {
+		t.Run(string(mode)+"_supervision_lost_before_prepare", func(t *testing.T) {
+			assertResearchSupervisionLostBeforePrepare(t, mode)
+		})
+		t.Run(string(mode)+"_supervision_lost_before_prompt", func(t *testing.T) {
+			assertResearchSupervisionLostBeforePrompt(t, mode)
+		})
+	}
+	t.Run("landlock_isolation_lost_before_prompt_without_mode_switch", assertLandlockIsolationLostBeforePrompt)
+}
+
 // TestBackgroundOperationsDispatchAndClaimEnablement verifies that the generic
 // BackgroundOperations dispatcher rejects unknown/unregistered kinds, leaves
 // research unclaimed when no handler is registered, preserves core claim
@@ -1281,5 +1434,149 @@ func TestEpicResearchQueueBeforePromptHonorsTurnDeadline(t *testing.T) {
 	view, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
 	if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchFailed || view.Research.ReasonCode != "research_timeout" {
 		t.Fatalf("expected setup->failed research_timeout without entering running/unknown, got %+v err=%v", view.Research, err)
+	}
+}
+
+func TestEpicResearchQueueSecondarySymlinkRetargetAndResearchPATH(t *testing.T) {
+	t.Run("secondary_symlink_retarget_after_enqueue_fails_before_launch", testEpicResearchSecondarySymlinkRetarget)
+	t.Run("landlock_research_uses_fixed_path_without_artelctl_dir", testEpicResearchFixedPATH)
+}
+
+func testEpicResearchSecondarySymlinkRetarget(t *testing.T) {
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rq := newResearchQueueFixture(t, 30)
+	project := rq.cfg.Projects[rq.project.ID]
+	native := newNativeResearchFixture(t, "unused")
+	dir := t.TempDir()
+	cliV1 := filepath.Join(dir, "codex-v1")
+	cliV2 := filepath.Join(dir, "codex-v2")
+	for _, p := range []string{cliV1, cliV2} {
+		// #nosec G306 -- Synthetic executable fixture in temp directory.
+		if err := os.WriteFile(p, []byte("synthetic-codex"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cliLink := filepath.Join(dir, "codex-link")
+	if err := os.Symlink(cliV1, cliLink); err != nil {
+		t.Fatal(err)
+	}
+	native.Profile.Command = []string{envBin, "CODEX_PATH=" + cliLink, "/usr/bin/python3", "unused"}
+	project.Research = native
+	rq.cfg.Projects[rq.project.ID] = project
+
+	goal := rq.createBrief("Pin secondary symlink target at enqueue")
+	queued := rq.enqueueResearch(goal.ID, 0)
+
+	// Retarget CODEX_PATH symlink after enqueue without changing command[0] or config.
+	if err := os.Remove(cliLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cliV2, cliLink); err != nil {
+		t.Fatal(err)
+	}
+
+	var launches atomic.Int32
+	t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		launches.Add(1)
+		return acp.ResearchTurnResult{}, nil
+	}))
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if view.Research.AttemptID != queued.AttemptID || view.Research.ReasonCode != "research_policy_changed" ||
+		view.Goal.CurrentVersion != 0 || launches.Load() != 0 {
+		t.Fatalf("secondary symlink retarget reached adapter: %+v launches=%d", view.Research, launches.Load())
+	}
+}
+
+func testEpicResearchFixedPATH(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	ctlDir := t.TempDir()
+	ctlBin := filepath.Join(ctlDir, "artelctl")
+	customInterp := filepath.Join(ctlDir, "artel-only-interp")
+	for _, p := range []string{ctlBin, customInterp} {
+		// #nosec G306 -- Synthetic executable fixture in temp directory.
+		if err := os.WriteFile(p, []byte("synthetic-bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shebangAdapter := filepath.Join(t.TempDir(), "adapter-using-artelctl-path")
+	// #nosec G306 -- Synthetic executable fixture in temp directory.
+	if err := os.WriteFile(shebangAdapter, []byte("#!/usr/bin/env artel-only-interp\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rq.cfg.Artelctl = ctlBin
+	project := rq.cfg.Projects[rq.project.ID]
+	project.Coordinator.Command = []string{shebangAdapter}
+	rq.cfg.Projects[rq.project.ID] = project
+
+	paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
+	readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
+
+	// Ordinary project readiness succeeds because dirname(artelctl) is on role PATH.
+	rep, err := readiness.Check(t.Context(), rq.project.ID)
+	if err != nil || !rep.Ready || rep.Checks.ACP.Coordinator.Status != app.CheckPass {
+		t.Fatalf("expected ordinary role readiness to find interpreter via dirname(artelctl), got rep=%+v err=%v", rep.Checks.ACP, err)
+	}
+	// Research binding rejects specifically because interpreter is missing on researchFixedPATH
+	// (not merely because of Landlock allow-list coverage).
+	_, err = readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
+	if err == nil || !strings.Contains(err.Error(), "not available on launch PATH") {
+		t.Fatalf("expected research binding interpreter-not-found on researchFixedPATH, got %v", err)
+	}
+	// Verify the same fixed-PATH rejection in native mode where Landlock allow-list does not apply.
+	native := newNativeResearchFixture(t, "unused")
+	native.Profile.Command = []string{shebangAdapter}
+	project.Research = native
+	rq.cfg.Projects[rq.project.ID] = project
+	readinessNative := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
+	_, err = readinessNative.ResearchBinding(rq.project.ID, rq.project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: rq.commonDir, WorktreesRoot: ""})
+	if err == nil || !strings.Contains(err.Error(), "not available on launch PATH") {
+		t.Fatalf("expected native research binding interpreter-not-found on researchFixedPATH, got %v", err)
+	}
+}
+
+func TestEpicResearchQueueLaunchPinMismatchClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		runErr     error
+		wantReason string
+	}{
+		{
+			name:       "clean_cleanup_maps_to_policy_changed",
+			runErr:     &acp.LaunchError{Code: "launch_pin_mismatch", Message: "research adapter dependencies changed after policy checks"},
+			wantReason: "research_policy_changed",
+		},
+		{
+			name: "cleanup_failure_keeps_priority",
+			runErr: errors.Join(
+				&acp.LaunchError{Code: "launch_pin_mismatch", Message: "research adapter dependencies changed after policy checks"},
+				worktree.ErrResearchCleanupFailed,
+			),
+			wantReason: "research_cleanup_failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rq := newResearchQueueFixture(t, 30)
+			t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+			goal := rq.createBrief("Classify pin mismatch: " + tc.name)
+			rq.enqueueResearch(goal.ID, 0)
+			t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+				return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, tc.runErr
+			}))
+			stop := rq.startWorkers()
+			view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+			if err := stop(); err != nil {
+				t.Fatal(err)
+			}
+			if view.Research == nil || view.Research.ReasonCode != tc.wantReason || view.Goal.CurrentVersion != 0 {
+				t.Fatalf("got research=%+v version=%d, want reason=%q version=0", view.Research, view.Goal.CurrentVersion, tc.wantReason)
+			}
+		})
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,9 @@ import (
 	"testing/synctest"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -57,7 +59,7 @@ func TestCursorLoadSaveAndValidation(t *testing.T) {
 	}
 
 	// Filter/instance/after mismatch must fail closed with ErrCursorMismatch.
-	client, err := NewClient("http://127.0.0.1:7331", "token")
+	client, err := NewClient(local.DaemonConnection{}, "token")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +118,7 @@ func TestWatchReconnectDedupTruncatedFrameAndReset(t *testing.T) {
 	var lastIDs []string
 	var resetNow bool
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		attempts++
 		attempt := attempts
@@ -154,7 +156,7 @@ func TestWatchReconnectDedupTruncatedFrameAndReset(t *testing.T) {
 	defer srv.Close()
 
 	cursorPath := filepath.Join(t.TempDir(), "priv", "watch.cursor")
-	client, err := NewClient(srv.URL, "owner-secret")
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,13 +223,13 @@ func assertWatchFailResetAndFetchError(t *testing.T, client *Client, inst, reqID
 		Revision:   strings.Repeat("e", 40),
 	}
 	b3, _ := json.Marshal(ev3)
-	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	failSrv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Artel-Instance-ID", inst)
 		_, _ = fmt.Fprintf(w, ": connected\n\nid: 3\nevent: %s\ndata: %s\n\n", ev3.Kind, b3)
 	}))
 	defer failSrv.Close()
-	failClient, err := NewClient(failSrv.URL, "owner-secret")
+	failClient, err := NewClient(localtest.Daemon(t, failSrv.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,11 +262,11 @@ func assertWatchFailResetAndFetchError(t *testing.T, client *Client, inst, reqID
 	}
 
 	// FetchPage must return a non-nil error on HTTP 5xx.
-	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv500 := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	defer srv500.Close()
-	c500, err := NewClient(srv500.URL, "owner-secret")
+	c500, err := NewClient(localtest.Daemon(t, srv500.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +331,7 @@ func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cu
 	var mu sync.Mutex
 	var attempts int
 	var lastIDs []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		attempts++
 		attempt := attempts
@@ -373,7 +375,7 @@ func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cu
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, "owner-secret")
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +424,7 @@ func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cu
 func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, cursorPath string) {
 	t.Helper()
 	// Connected stream with no attention event: cancel returns context.Canceled in --until attention, nil in endless mode.
-	idleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	idleSrv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Artel-Instance-ID", inst)
 		flusher, _ := w.(http.Flusher)
@@ -431,7 +433,7 @@ func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, cursorPath strin
 		<-r.Context().Done()
 	}))
 	defer idleSrv.Close()
-	idleClient, err := NewClient(idleSrv.URL, "owner-secret")
+	idleClient, err := NewClient(localtest.Daemon(t, idleSrv.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +490,7 @@ func (unavailableStream) RoundTrip(*http.Request) (*http.Response, error) {
 func TestAttentionCancelDuringBackoff(t *testing.T) {
 	cursor := filepath.Join(t.TempDir(), "private", "cursor")
 	synctest.Test(t, func(t *testing.T) {
-		client, err := NewClient("http://127.0.0.1:1234", "owner-secret")
+		client, err := NewClient(local.DaemonConnection{}, "owner-secret")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -512,14 +514,14 @@ func assertWatchUntilAttentionErrors(t *testing.T, inst, reqID, projID string, e
 	// Foreign request event injected on stream must fail with ErrRejected without emitting or advancing cursor.
 	foreignEv := events[1]
 	foreignEv.RequestID = uuid.NewV4().String()
-	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	foreignSrv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Artel-Instance-ID", inst)
 		_, _ = fmt.Fprint(w, ": connected\n\n")
 		writeSSEEvent(w, foreignEv)
 	}))
 	defer foreignSrv.Close()
-	foreignClient, err := NewClient(foreignSrv.URL, "owner-secret")
+	foreignClient, err := NewClient(localtest.Daemon(t, foreignSrv.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,14 +546,14 @@ func assertWatchUntilAttentionErrors(t *testing.T, inst, reqID, projID string, e
 	}
 
 	// Cursor save failure after OnEvent returns an error (no false nil confirmation) and leaves on-disk cursor unadvanced.
-	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	okSrv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Artel-Instance-ID", inst)
 		_, _ = fmt.Fprint(w, ": connected\n\n")
 		writeSSEEvent(w, events[1])
 	}))
 	defer okSrv.Close()
-	okClient, err := NewClient(okSrv.URL, "owner-secret")
+	okClient, err := NewClient(localtest.Daemon(t, okSrv.URL), "owner-secret")
 	if err != nil {
 		t.Fatal(err)
 	}

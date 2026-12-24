@@ -25,16 +25,17 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
 	"golang.org/x/sys/unix"
 )
 
 func TestServeRefusesNonlocal(t *testing.T) {
 	var out, diagnostic bytes.Buffer
-	if serve(t.Context(), []string{"--listen", "0.0.0.0:7331"}, &out, &diagnostic) != 1 || out.Len() != 0 {
+	if serveTest(t, t.Context(), []string{"--listen", "0.0.0.0:7331"}, &out, &diagnostic) != 1 || out.Len() != 0 {
 		t.Fatal("nonlocal bind accepted")
 	}
-	if serve(t.Context(), []string{"--bad"}, &out, &diagnostic) != 2 {
+	if serveTest(t, t.Context(), []string{"--bad"}, &out, &diagnostic) != 2 {
 		t.Fatal("bad flags accepted")
 	}
 }
@@ -48,10 +49,18 @@ func TestBindFailure(t *testing.T) {
 	base := t.TempDir()
 	args := []string{"--listen", listener.Addr().String(), "--data-dir", filepath.Join(base, "data"), "--token-file", filepath.Join(base, "private", "token")}
 	var out, diagnostic bytes.Buffer
-	if serve(t.Context(), args, &out, &diagnostic) != 1 || out.Len() != 0 || strings.Contains(diagnostic.String(), base) {
+	if serveTest(t, t.Context(), args, &out, &diagnostic) != 1 || out.Len() != 0 || strings.Contains(diagnostic.String(), base) {
 		t.Fatal("occupied bind did not fail safely")
 	}
-	assertUnlocked(t, filepath.Join(base, "data"))
+	assertAbsent(t, filepath.Join(base, "data"))
+	assertAbsent(t, filepath.Join(base, "private", "token"))
+}
+
+func assertAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected startup side effect at %s: %v", filepath.Base(path), err)
+	}
 }
 
 func assertUnlocked(t *testing.T, data string) {
@@ -65,23 +74,13 @@ func assertUnlocked(t *testing.T, data string) {
 	}
 }
 
-func assertSecondBlocked(t *testing.T, ctx context.Context, binary string, args []string, token, base string) {
-	t.Helper()
-	// #nosec G204 -- Same test-owned binary and paths; no production services.
-	second := exec.CommandContext(ctx, binary, args...)
-	output, err := second.CombinedOutput()
-	if err == nil || strings.Contains(string(output), token) || strings.Contains(string(output), base) {
-		t.Fatal("lock or redaction failure")
-	}
-}
-
 func assertDaemonResponse(t *testing.T, ctx context.Context, address, path, token string, status int) {
 	t.Helper()
 	if err := local.ListenAddress(address); err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Timeout: time.Second}
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+address+path, nil)
+	client := localtest.Daemon(t, "https://"+address).HTTPClient(time.Second)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+address+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,73 +116,43 @@ func databaseIdentity(t *testing.T, data string) string {
 func TestDaemonLifecycle(t *testing.T) {
 	base := t.TempDir()
 	binary := filepath.Join(base, "arteld")
-	// #nosec G204 -- Builds only this package into a test-owned path, without a shell.
-	if output, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v %s", err, output)
-	}
+	buildTestDaemon(t, binary, base)
+	t.Run("concurrent starts", func(t *testing.T) {
+		checkConcurrentDaemonStarts(t, binary)
+	})
 	data := filepath.Join(base, "data")
 	tokenPath := filepath.Join(base, "private", "owner.token")
 	args := []string{"--listen", "127.0.0.1:0", "--data-dir", data, "--token-file", tokenPath}
-	token := ""
-	instance := ""
-	for iteration := range 2 {
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		// #nosec G204 -- Executes test-built daemon with private paths and ephemeral port only.
-		cmd := exec.CommandContext(ctx, binary, args...)
-		cmd.Env = []string{"HOME=" + base}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			cancel()
-			t.Fatal(err)
+	env := []string{"HOME=" + base, "XDG_DATA_HOME=" + filepath.Join(base, "xdg-data")}
+	ownerDir := local.OwnerDirectory(base)
+	var previous local.DaemonRecord
+	var token string
+	for iteration := range 3 {
+		d := startTestDaemon(t, binary, args, env)
+		record, err := local.ReadDaemonRecord(ownerDir)
+		if err != nil || record.Endpoint != "https://"+d.address {
+			t.Fatalf("discovery unavailable at readiness: %v", err)
 		}
-		var diagnostic bytes.Buffer
-		cmd.Stderr = &diagnostic
-		if err = cmd.Start(); err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		// Any failed assertion kills and reaps only this test-owned process.
-		t.Cleanup(func() {
-			cancel()
-			if cmd.ProcessState == nil {
-				_ = cmd.Wait()
-			}
-		})
-		line, err := bufio.NewReader(stdout).ReadString('\n')
-		if err != nil {
-			t.Fatalf("startup: %v", err)
-		}
-		address := strings.TrimSpace(strings.TrimPrefix(line, "arteld: listening "))
 		current, err := local.ReadToken(tokenPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if iteration == 0 {
 			token = current
-		} else if token != current {
-			t.Fatal("credential changed on restart")
+		} else if token != current || previous.DatabaseInstanceID != record.DatabaseInstanceID ||
+			previous.CertificateSHA256 == record.CertificateSHA256 {
+			t.Fatal("restart changed durable identity or reused an instance certificate")
 		}
-		if strings.Contains(line, token) {
-			t.Fatal("credential in startup output")
+		previous = record
+		assertDaemonResponse(t, t.Context(), d.address, "/healthz", "", 200)
+		assertDaemonResponse(t, t.Context(), d.address, "/v1/snapshot", token, 200)
+		if secondLock, lockErr := local.Acquire(data); lockErr == nil {
+			_ = secondLock.Close()
+			t.Fatal("serving daemon did not keep its database directory locked")
 		}
-		assertDaemonResponse(t, ctx, address, "/healthz", "", 200)
-		assertDaemonResponse(t, ctx, address, "/v1/snapshot", token, 200)
-		assertSecondBlocked(t, ctx, binary, args, token, base)
-		if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if err = cmd.Wait(); err != nil {
-			t.Fatalf("shutdown: %v", err)
-		}
-		currentInstance := databaseIdentity(t, data)
-		if iteration == 0 {
-			instance = currentInstance
-		} else if instance != currentInstance {
-			t.Fatal("database identity changed on daemon restart")
-		}
-		cancel()
-		if strings.Contains(diagnostic.String(), token) {
-			t.Fatal("credential in diagnostics")
+		cycleTestDaemon(t, d, ownerDir, iteration, token, base)
+		if databaseIdentity(t, data) != record.DatabaseInstanceID {
+			t.Fatal("discovery database identity differs from SQLite")
 		}
 		assertUnlocked(t, data)
 	}
@@ -192,8 +161,46 @@ func TestDaemonLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, diagnostic bytes.Buffer
-	if serve(t.Context(), args, &out, &diagnostic) != 1 || strings.Contains(diagnostic.String(), base) {
+	if serveTest(t, t.Context(), args, &out, &diagnostic) != 1 || strings.Contains(diagnostic.String(), base) {
 		t.Fatal("bad credential accepted or private path printed")
+	}
+}
+
+func cycleTestDaemon(t *testing.T, d startedTestDaemon, ownerDir string, iteration int, token, base string) {
+	t.Helper()
+	switch iteration {
+	case 0:
+		if err := d.cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		var status *exec.ExitError
+		if err := d.cmd.Wait(); !errors.As(err, &status) || status.ExitCode() != -1 {
+			t.Fatalf("expected hard shutdown: %v", err)
+		}
+		// Discovery survives a hard stop, but corrupt contents must not be trusted.
+		path := filepath.Join(ownerDir, "instance.json")
+		if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := local.ReadDaemonRecord(ownerDir); err == nil {
+			t.Fatal("corrupt discovery accepted")
+		}
+	case 1:
+		lock := filepath.Join(ownerDir, "owner.lock")
+		if err := os.Rename(lock, lock+".displaced"); err != nil {
+			t.Fatal(err)
+		}
+		var status *exec.ExitError
+		if err := d.cmd.Wait(); !errors.As(err, &status) || status.ExitCode() != 1 ||
+			!strings.Contains(d.diagnostic.String(), "daemon lifetime lock lost") {
+			t.Fatalf("daemon did not stop on lock loss: %v", err)
+		}
+	default:
+		stopTestDaemon(t, d, token, base)
+	}
+	d.cancel()
+	if strings.Contains(d.diagnostic.String(), token) || strings.Contains(d.readyLine, token) {
+		t.Fatal("credential in diagnostics")
 	}
 }
 
@@ -201,6 +208,7 @@ type startedTestDaemon struct {
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
 	address    string
+	readyLine  string
 	diagnostic *bytes.Buffer
 }
 
@@ -231,10 +239,13 @@ func startTestDaemon(t *testing.T, binary string, args, env []string) startedTes
 	if err != nil {
 		t.Fatalf("daemon startup: %v (stderr: %q)", err, diagnostic.String())
 	}
+	address := strings.TrimSpace(strings.TrimPrefix(line, "arteld: listening "))
+	localtest.RegisterDirectory(t, "https://"+address, local.OwnerDirectory(filepath.Dir(binary)))
 	return startedTestDaemon{
 		cmd:        cmd,
 		cancel:     cancel,
-		address:    strings.TrimSpace(strings.TrimPrefix(line, "arteld: listening ")),
+		address:    address,
+		readyLine:  line,
 		diagnostic: &diagnostic,
 	}
 }
@@ -258,8 +269,8 @@ func fetchDaemonJSON[T any](t *testing.T, ctx context.Context, address, path, to
 	if err := local.ListenAddress(address); err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+address+path, nil)
+	client := localtest.Daemon(t, "https://"+address).HTTPClient(2 * time.Second)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+address+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,10 +423,7 @@ func setupRestartTestEnv(t *testing.T) restartTestEnv {
 
 	arteldBin := filepath.Join(base, "arteld")
 	artelctlBin := filepath.Join(base, "artelctl")
-	// #nosec G204 -- Builds only this repository's binaries into a test-owned path.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", arteldBin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build arteld: %v %s", err, out)
-	}
+	buildTestDaemon(t, arteldBin, base)
 	// #nosec G204 -- Builds only this repository's CLI into a test-owned path.
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", artelctlBin, "../artelctl").CombinedOutput(); err != nil {
 		t.Fatalf("build artelctl: %v %s", err, out)
@@ -579,7 +587,7 @@ func verifyCleanupFenceBlocksWorkerFreeStart(t *testing.T, env restartTestEnv) {
 
 	shortCtx, cancelShort := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	var outB, diagB bytes.Buffer
-	codeB := serve(shortCtx, env.workerFree, &outB, &diagB)
+	codeB := serveTest(t, shortCtx, env.workerFree, &outB, &diagB)
 	cancelShort()
 	if codeB != 1 || outB.Len() != 0 || diagB.String() != "arteld: ACP process cleanup still pending\n" || strings.Contains(diagB.String(), env.base) {
 		_ = cleanupLock.Close()
@@ -652,7 +660,7 @@ func verifyBindFailureReleasesLocks(t *testing.T, env restartTestEnv) {
 	defer func() { _ = occupied.Close() }()
 	var outE, diagE bytes.Buffer
 	argsE := []string{"--listen", occupied.Addr().String(), "--data-dir", env.data, "--token-file", env.tokenPath, "--acp-config", env.acpCfgPath}
-	if codeE := serve(t.Context(), argsE, &outE, &diagE); codeE != 1 || outE.Len() != 0 || strings.Contains(diagE.String(), env.base) {
+	if codeE := serveTest(t, t.Context(), argsE, &outE, &diagE); codeE != 1 || outE.Len() != 0 || strings.Contains(diagE.String(), env.base) {
 		t.Fatalf("occupied bind with acp-config did not fail safely: code=%d out=%q diag=%q", codeE, outE.String(), diagE.String())
 	}
 	assertUnlocked(t, env.data)
@@ -921,8 +929,9 @@ func startInProcessDaemon(t *testing.T, args []string) (string, func()) {
 	pr, pw := io.Pipe()
 	var errBuf bytes.Buffer
 	done := make(chan int, 1)
+	scope := newTestScope(t)
 	go func() {
-		code := serve(ctx, args, pw, &errBuf)
+		code := serveInScope(ctx, args, pw, &errBuf, scope, nil)
 		_ = pw.Close()
 		done <- code
 	}()
@@ -946,6 +955,7 @@ func startInProcessDaemon(t *testing.T, args []string) (string, func()) {
 			t.Fatalf("daemon exited with code %d: %s", code, errBuf.String())
 		}
 	}
+	localtest.RegisterDirectory(t, "https://"+addr, local.OwnerDirectory(scope.lockBase))
 	return addr, stop
 }
 
@@ -954,7 +964,7 @@ func daemonJSON(t *testing.T, method, addr, path, token, idempotencyKey, body st
 	if err := local.ListenAddress(addr); err != nil {
 		t.Fatal(err)
 	}
-	req, err := http.NewRequestWithContext(t.Context(), method, "http://"+addr+path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), method, "https://"+addr+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,7 +973,7 @@ func daemonJSON(t *testing.T, method, addr, path, token, idempotencyKey, body st
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := localtest.Daemon(t, "https://"+addr).HTTPClient(5 * time.Second)
 	// #nosec G704 -- Test-owned ephemeral loopback daemon listener validated above.
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1213,7 +1223,7 @@ func TestServeRejectsInvalidDeliveryChecksConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errBuf bytes.Buffer
-	code := serve(t.Context(), []string{
+	code := serveTest(t, t.Context(), []string{
 		"--listen", "127.0.0.1:0",
 		"--data-dir", filepath.Join(base, "data"),
 		"--token-file", filepath.Join(base, "private", "owner.token"),

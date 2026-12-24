@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -112,6 +113,62 @@ func RecognizeAdapter(name string) *string {
 	default:
 		return nil
 	}
+}
+
+// SafeCommandAdapter maps an unambiguous known ACP adapter command to a
+// canonical adapter slug without executing the binary or revealing paths,
+// arguments, or unrecognized executable names.
+func SafeCommandAdapter(command []string) *string {
+	exe := resolveCommandExecutable(command)
+	if exe == "" {
+		return nil
+	}
+	switch strings.ToLower(filepath.Base(exe)) {
+	case "codex-acp":
+		v := AdapterCodex
+		return &v
+	case "agy", "agy-acp", "antigravity", "antigravity-acp":
+		v := AdapterAgy
+		return &v
+	case "claude-agent-acp", "claude-code-acp":
+		v := AdapterClaude
+		return &v
+	case "openma-pi-acp", "pi-acp":
+		v := AdapterPi
+		return &v
+	default:
+		return nil
+	}
+}
+
+func resolveCommandExecutable(command []string) string {
+	if len(command) == 0 {
+		return ""
+	}
+	i := 0
+	if strings.ToLower(filepath.Base(command[0])) == "env" {
+		i = 1
+		for i < len(command) {
+			arg := command[i]
+			if arg == "--" {
+				i++
+				break
+			}
+			if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+				i++
+				continue
+			}
+			break
+		}
+	}
+	if i >= len(command) {
+		return ""
+	}
+	return command[i]
 }
 
 func isASCIIAlphaNum(b byte) bool {

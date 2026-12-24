@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -100,7 +99,7 @@ func delivery(args []string, out, errOut io.Writer) int {
 	}
 	flags := flag.NewFlagSet("delivery", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	endpoint := flags.String("endpoint", "http://127.0.0.1:7331", "owner API")
+	endpoint := flags.String("endpoint", "", "owner API")
 	tokenPath := flags.String("token-file", "", "owner credential")
 	_ = flags.Bool("json", false, "JSON output (always enabled)")
 	id := flags.String("id", "", "observer UUID")
@@ -114,7 +113,7 @@ func delivery(args []string, out, errOut io.Writer) int {
 	version := flags.Int64("expected-version", -1, "observer version CAS")
 	key := flags.String("idempotency-key", "", "UUID retry key")
 	allowOwnerQuestions := flags.Bool("allow-owner-questions", false, "allow Pi to store owner questions")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || local.Endpoint(*endpoint) != nil {
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || local.Endpoint(*endpoint) != nil {
 		return fail(2, "invalid arguments")
 	}
 	if command == "enable" && *resume != "" {
@@ -134,9 +133,13 @@ func delivery(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return fail(1, "owner credential unavailable or unsafe")
 	}
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := ownerClient{*endpoint, token, &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
+	connection, err := discoverDaemon(*endpoint)
+	if err != nil {
+		return fail(1, err.Error())
+	}
+	httpClient := connection.HTTPClient(5 * time.Second)
+	defer httpClient.CloseIdleConnections()
+	client := ownerClient{connection.Endpoint(), token, httpClient}
 	if command == "enable" {
 		return deliveryEnable(client, deliveryEnableArgs{
 			id: *id, runtime: *runtime, project: *project, piSession: *piSession,

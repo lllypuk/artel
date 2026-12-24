@@ -748,7 +748,7 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 			r.closeStaleClaimedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 			return
 		}
-		r.closeTransientUnstartedAttempt(ctx, claimed)
+		r.closeTransientUnstartedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 		return
 	}
 	if !fresh {
@@ -801,7 +801,7 @@ func (r *Receiver) handlePreSendAbort(ctx context.Context, cancel context.Cancel
 			r.closeStaleClaimedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 			return
 		}
-		r.closeTransientUnstartedAttempt(ctx, claimed)
+		r.closeTransientUnstartedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 		return
 	}
 	// Attempt is no longer dispatching or no longer owned by claimed.Attempt.ID
@@ -904,6 +904,10 @@ func (r *Receiver) closeStaleClaimedAttempt(ctx context.Context, cancel context.
 	}
 	recorded, err := r.client.RecordAttempt(reportCtx, claimed.Callback.ID, claimed.Attempt.ID, key, res.AttemptInput())
 	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
 		if !IsConflict(err) && !IsNotFound(err) {
 			r.savePendingReport(claimed.Callback, claimed.Attempt.ID, key, res)
 		}
@@ -925,7 +929,7 @@ func (r *Receiver) closeStaleClaimedAttempt(ctx context.Context, cancel context.
 	})
 }
 
-func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, claimed domain.CallbackClaimResult) {
+func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.CallbackClaimResult) {
 	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
 	defer reportCancel()
 	key := uuid.NewV4().String()
@@ -934,6 +938,10 @@ func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, claimed d
 		FailureReason: domain.CallbackFailureTemporaryError,
 	}
 	if _, err := r.client.RecordAttempt(reportCtx, claimed.Callback.ID, claimed.Attempt.ID, key, res.AttemptInput()); err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
 		if !IsConflict(err) && !IsNotFound(err) {
 			r.savePendingReport(claimed.Callback, claimed.Attempt.ID, key, res)
 		}
@@ -947,6 +955,10 @@ func (r *Receiver) recordAttemptOutcome(ctx context.Context, cancel context.Canc
 	recordKey := uuid.NewV4().String()
 	recorded, err := r.client.RecordAttempt(reportCtx, claimed.Callback.ID, claimed.Attempt.ID, recordKey, res.AttemptInput())
 	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
 		if IsConflict(err) || IsNotFound(err) {
 			return
 		}

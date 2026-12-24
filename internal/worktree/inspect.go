@@ -21,6 +21,30 @@ type ProjectInspectionIssue struct {
 	Message string
 }
 
+// RepoIdentity holds the verified canonical Git common directory and storage
+// object format ("sha1" or "sha256") for a non-bare local Git checkout root.
+type RepoIdentity struct {
+	CommonDir    string
+	ObjectFormat string
+}
+
+// InspectRepoIdentity performs read-only verification that projectRoot is a
+// canonical, symlink-free, non-bare Git worktree root and returns its canonical
+// Git common directory and storage object format.
+func InspectRepoIdentity(ctx context.Context, projectRoot string) (RepoIdentity, error) {
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return RepoIdentity{}, err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return RepoIdentity{}, err
+	}
+	return RepoIdentity{
+		CommonDir:    repo.commonDir,
+		ObjectFormat: repo.objectFormat,
+	}, nil
+}
+
 // ProjectInspection reports read-only Git, HEAD, and worktree constraint checks
 // for a registered project without creating branches, worktrees, or files.
 type ProjectInspection struct {
@@ -29,6 +53,7 @@ type ProjectInspection struct {
 	HeadRevision          string
 	ObjectFormat          string
 	RepoCommonDir         string
+	MainWorktreeRoot      string
 	WorktreesRoot         string
 	WorktreeConstraintsOK bool
 	Issues                []ProjectInspectionIssue
@@ -37,6 +62,17 @@ type ProjectInspection struct {
 // InspectProject checks local Git repository validity, committed HEAD, and
 // worktree path/namespace constraints without mutating disk or Git state.
 func (m Manager) InspectProject(ctx context.Context, projectRoot string) ProjectInspection {
+	return m.inspectProject(ctx, projectRoot, false)
+}
+
+// InspectProjectWithTrustedGit performs the same read-only inspection as
+// InspectProject, but resolves and executes Git strictly from the trusted
+// system PATH without consulting ambient PATH.
+func (m Manager) InspectProjectWithTrustedGit(ctx context.Context, projectRoot string) ProjectInspection {
+	return m.inspectProject(ctx, projectRoot, true)
+}
+
+func (m Manager) inspectProject(ctx context.Context, projectRoot string, trustedGit bool) ProjectInspection {
 	res := ProjectInspection{Issues: []ProjectInspectionIssue{}}
 	addIssue := func(code, message string) {
 		for _, existing := range res.Issues {
@@ -61,12 +97,23 @@ func (m Manager) InspectProject(ctx context.Context, projectRoot string) Project
 		addIssue("workspace_path_overlap", "project root or worktrees root overlaps daemon state or protected paths")
 	}
 
-	if _, err := exec.LookPath("git"); err != nil {
-		addIssue("git_unavailable", "git executable is not available in daemon PATH")
-		return res
+	var runner gitRunner
+	if trustedGit {
+		var err error
+		runner, err = trustedGitRunner()
+		if err != nil {
+			addIssue("git_unavailable", "git executable is not available in trusted system PATH")
+			return res
+		}
+	} else {
+		if _, err := exec.LookPath("git"); err != nil {
+			addIssue("git_unavailable", "git executable is not available in PATH")
+			return res
+		}
+		runner = defaultGitRunner()
 	}
 
-	repo, repoOK := inspectGitIdentityReadOnly(ctx, projectRoot, addIssue)
+	repo, repoOK := inspectGitIdentityReadOnly(ctx, runner, projectRoot, addIssue)
 	if !repoOK {
 		return res
 	}
@@ -79,7 +126,7 @@ func (m Manager) InspectProject(ctx context.Context, projectRoot string) Project
 		addIssue("workspace_path_overlap", "project Git common directory or worktrees root overlaps daemon state or protected paths")
 	}
 
-	sha, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
+	sha, err := resolveHeadCommitWith(ctx, runner, defaultGitTimeout, projectRoot, repo.objectFormat)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -91,8 +138,9 @@ func (m Manager) InspectProject(ctx context.Context, projectRoot string) Project
 		res.HeadRevision = sha
 	}
 
-	worktreeListOK := inspectWorktreeListAndNamespace(ctx, projectRoot, addIssue)
-	metadataWritableOK := inspectGitMetadataWritable(ctx, projectRoot, repo.commonDir, addIssue)
+	mainWT, worktreeListOK := inspectWorktreeListAndNamespace(ctx, runner, projectRoot, repo.commonDir, addIssue)
+	res.MainWorktreeRoot = mainWT
+	metadataWritableOK := inspectGitMetadataWritable(ctx, runner, projectRoot, repo.commonDir, addIssue)
 	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK && metadataWritableOK
 	return res
 }
@@ -152,11 +200,11 @@ func isContextErr(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
-func inspectGitIdentityReadOnly(ctx context.Context, projectRoot string, addIssue func(code, message string)) (repoIdentity, bool) {
-	if !inspectGitWorktreeRoot(ctx, projectRoot, addIssue) {
+func inspectGitIdentityReadOnly(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) (repoIdentity, bool) {
+	if !inspectGitWorktreeRoot(ctx, runner, projectRoot, addIssue) {
 		return repoIdentity{}, false
 	}
-	objectFormat, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--show-object-format=storage")
+	objectFormat, _, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--show-object-format=storage")
 	if err != nil || (objectFormat != "sha1" && objectFormat != "sha256") {
 		if isContextErr(err) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -165,15 +213,15 @@ func inspectGitIdentityReadOnly(ctx context.Context, projectRoot string, addIssu
 		}
 		return repoIdentity{}, false
 	}
-	commonDir, ok := inspectGitCommonDir(ctx, projectRoot, addIssue)
+	commonDir, ok := inspectGitCommonDir(ctx, runner, projectRoot, addIssue)
 	if !ok {
 		return repoIdentity{}, false
 	}
 	return repoIdentity{commonDir: commonDir, objectFormat: objectFormat}, true
 }
 
-func inspectGitWorktreeRoot(ctx context.Context, projectRoot string, addIssue func(code, message string)) bool {
-	isBare, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--is-bare-repository")
+func inspectGitWorktreeRoot(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) bool {
+	isBare, _, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--is-bare-repository")
 	if err != nil {
 		if isContextErr(err) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -191,7 +239,7 @@ func inspectGitWorktreeRoot(ctx context.Context, projectRoot string, addIssue fu
 		return false
 	}
 
-	topLevel, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	topLevel, _, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil {
 		if isContextErr(err) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -212,8 +260,8 @@ func inspectGitWorktreeRoot(ctx context.Context, projectRoot string, addIssue fu
 	return true
 }
 
-func inspectGitCommonDir(ctx context.Context, projectRoot string, addIssue func(code, message string)) (string, bool) {
-	commonDir, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
+func inspectGitCommonDir(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) (string, bool) {
+	commonDir, _, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		if isContextErr(err) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -239,19 +287,73 @@ func inspectGitCommonDir(ctx context.Context, projectRoot string, addIssue func(
 	return commonDir, true
 }
 
-func inspectWorktreeListAndNamespace(ctx context.Context, projectRoot string, addIssue func(code, message string)) bool {
+func verifiedMainCheckoutRoot(cand, commonDir string) string {
+	if cand == "" || commonDir == "" {
+		return ""
+	}
+	cand = filepath.Clean(cand)
+	commonDir = filepath.Clean(commonDir)
+	if !filepath.IsAbs(cand) || local.CheckNoSymlinks(cand) != nil {
+		return ""
+	}
+	info, err := os.Lstat(cand)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(cand)
+	if err != nil || resolved != cand {
+		return ""
+	}
+	if cand == commonDir || isWithinDir(commonDir, cand) {
+		return ""
+	}
+	dotGit := filepath.Join(cand, ".git")
+	dotInfo, err := os.Lstat(dotGit)
+	if err != nil {
+		return ""
+	}
+	if dotInfo.IsDir() {
+		if dotGit == commonDir {
+			return cand
+		}
+		return ""
+	}
+	if !dotInfo.Mode().IsRegular() {
+		return ""
+	}
+	target, ok := local.ReadGitDirPointer(cand)
+	if !ok || local.CheckNoSymlinks(target) != nil {
+		return ""
+	}
+	evalTarget, err := filepath.EvalSymlinks(target)
+	if err != nil || filepath.Clean(evalTarget) != commonDir {
+		return ""
+	}
+	return cand
+}
+
+func isWithinDir(parent, target string) bool {
+	rel, err := filepath.Rel(parent, target)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func inspectWorktreeListAndNamespace(ctx context.Context, runner gitRunner, projectRoot, commonDir string, addIssue func(code, message string)) (string, bool) {
 	ok := true
-	if _, err := listWorktrees(ctx, defaultGitTimeout, projectRoot); err != nil {
+	mainWT := ""
+	entries, err := listWorktreesWith(ctx, runner, defaultGitTimeout, projectRoot)
+	if err != nil {
 		ok = false
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
 		} else {
 			addIssue("worktree_list_failed", "Git worktree metadata could not be inspected")
 		}
+	} else if len(entries) > 0 && !entries[0].bare && entries[0].path != "" {
+		mainWT = verifiedMainCheckoutRoot(entries[0].path, commonDir)
 	}
 	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
 	root, _, _ := strings.Cut(prefix, "/")
-	out, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "for-each-ref", "--format=%(refname)", "--", "refs/heads/"+root)
+	out, _, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "for-each-ref", "--format=%(refname)", "--", "refs/heads/"+root)
 	if err != nil {
 		ok = false
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -259,7 +361,7 @@ func inspectWorktreeListAndNamespace(ctx context.Context, projectRoot string, ad
 		} else {
 			addIssue("branch_namespace_check_failed", "Git request branch namespace could not be inspected")
 		}
-		return ok
+		return mainWT, ok
 	}
 	blockedExact := map[string]bool{
 		"refs/heads/" + root:   true,
@@ -272,11 +374,11 @@ func inspectWorktreeListAndNamespace(ctx context.Context, projectRoot string, ad
 			break
 		}
 	}
-	return ok
+	return mainWT, ok
 }
 
-func detectGitRefFormat(ctx context.Context, projectRoot string, addIssue func(code, message string)) (string, bool) {
-	out, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--show-ref-format")
+func detectGitRefFormat(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) (string, bool) {
+	out, _, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--show-ref-format")
 	if err != nil {
 		if isContextErr(err) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -295,8 +397,8 @@ func detectGitRefFormat(ctx context.Context, projectRoot string, addIssue func(c
 	}
 }
 
-func branchReflogEnabled(ctx context.Context, projectRoot string, addIssue func(code, message string)) (bool, bool) {
-	out, code, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "core.logAllRefUpdates")
+func branchReflogEnabled(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) (bool, bool) {
+	out, code, err := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "core.logAllRefUpdates")
 	if err != nil {
 		if code == 1 {
 			// In a non-bare working repository, Git enables branch reflogs by default when unset.
@@ -312,7 +414,7 @@ func branchReflogEnabled(ctx context.Context, projectRoot string, addIssue func(
 	if strings.EqualFold(strings.TrimSpace(out), "always") {
 		return true, true
 	}
-	boolOut, _, boolErr := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "--type=bool", "core.logAllRefUpdates")
+	boolOut, _, boolErr := runner.runString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "--type=bool", "core.logAllRefUpdates")
 	if boolErr != nil {
 		if isContextErr(boolErr) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
@@ -324,8 +426,8 @@ func branchReflogEnabled(ctx context.Context, projectRoot string, addIssue func(
 	return strings.TrimSpace(boolOut) == "true", true
 }
 
-func inspectGitMetadataWritable(ctx context.Context, projectRoot, commonDir string, addIssue func(code, message string)) bool {
-	refFormat, ok := detectGitRefFormat(ctx, projectRoot, addIssue)
+func inspectGitMetadataWritable(ctx context.Context, runner gitRunner, projectRoot, commonDir string, addIssue func(code, message string)) bool {
+	refFormat, ok := detectGitRefFormat(ctx, runner, projectRoot, addIssue)
 	if !ok {
 		return false
 	}
@@ -335,7 +437,7 @@ func inspectGitMetadataWritable(ctx context.Context, projectRoot, commonDir stri
 		targets = append(targets, filepath.Join(commonDir, "reftable"))
 	} else {
 		targets = append(targets, filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix)))
-		reflogOn, cfgOK := branchReflogEnabled(ctx, projectRoot, addIssue)
+		reflogOn, cfgOK := branchReflogEnabled(ctx, runner, projectRoot, addIssue)
 		if !cfgOK {
 			return false
 		}

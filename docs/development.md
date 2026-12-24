@@ -27,11 +27,17 @@ and CLI and execute the marked examples below against private temporary paths.
 ## GitLab CI
 
 A single job runs for merge requests and pushes to `main`. When `main` is the
-source of an open MR, its push is checked by the MR pipeline. The job checks
-formatting, Python tests and documentation links, and runs the standard-library
-Go tests in `internal/domain` and `internal/local` with `GOPROXY=off`. Run the same
-checks with `bash scripts/gitlab-check` using Go 1.27.5, Python 3, Git and make.
-The documentation CLI smoke runs as part of the full local checks.
+source of an open MR, its push is checked by the MR pipeline. Before running
+`bash scripts/gitlab-check`, the job runs `go mod download golang.org/x/sys` to
+fetch only the pinned `v0.51.0` dependency declared in `go.mod`/`go.sum`.
+`bash scripts/gitlab-check` then runs offline with `GOPROXY=off`, checking
+formatting, Python tests and documentation links, and running the Go tests in
+`internal/domain` and `internal/local`. To run the same checks locally with Go
+1.27.5, Python 3, Git and make from an empty module cache, prepare the pinned
+dependency with `GOWORK=off go mod download golang.org/x/sys` (using `GOWORK=off`
+avoids interference from an external `go.work`) before running
+`bash scripts/gitlab-check`. The documentation CLI smoke runs as part of the
+full local checks.
 
 ## Local verification before a GitLab MR
 
@@ -82,10 +88,52 @@ enqueueing (with zero attempts created and manual `propose` remaining usable),
 while on supported Linux hosts it verifies the full live-Landlock coordinator
 research e2e journey.
 
+## Single local daemon and upgrades
+
+A normal Linux build reserves one daemon per OS user. Changing `--listen`,
+`--data-dir`, `--token-file`, HOME or XDG paths does not change that scope.
+`arteld` also holds `daemon.lock` in its data directory for the lifetime of the
+database and workers. A second launch reports a conflict. Use the existing
+instance if it is the one you intended to use. Closing a CLI or TUI leaves
+the daemon running.
+
+The private directory `/tmp/artel-owner-<UID>` holds the owner lock and the last
+published `instance.json` with the loopback address, database UUID, discovery
+protocol version and certificate fingerprint. A restart preserves the database
+UUID and generates a new certificate. The record can outlive a stopped or
+crashed daemon. Artel clients verify the certificate, database identity and
+protocol version before sending HTTP data. Use the discovered address or select
+it with `--endpoint`. A legacy `http://127.0.0.1:PORT` flag still selects the
+same loopback address, and the connection uses HTTPS. A long-lived client
+reconnects to a restarted daemon at the same address when discovery confirms
+the same database.
+
+ACP grants carry the daemon identity, so isolated role homes have no dependency
+on the owner's token or configuration. Previously issued manual grants and
+existing scoped binding tokens work with the same database and owner token
+after the upgrade when the client can use the owner's local discovery.
+Issue a fresh manual grant for use without access to discovery. The Pi
+observer and delivery connection continues over its private Unix socket.
+
+For upgrades from a binary without the owner lock, startup checks the selected
+data directory, the XDG and home-relative default data directories when present,
+the selected address, and `127.0.0.1:7331`. A legacy daemon started with an
+unrelated custom port and data directory can be outside those checks. Before
+upgrading, identify the previous process and its original arguments, stop it
+manually, preserve its data and credential paths, and start the updated pair
+with those paths once the old process has exited. Upgrade `arteld`,
+`artelctl`, `arteltui` and the CLI selected by ACP profiles together. Keep the
+original binaries and a backup of the stopped daemon's data and credential
+paths until you have checked `artelctl status --json`, `snapshot --json`
+and your bindings on the updated pair. The operating system releases the
+locks when the process exits. Leave the lock files in place.
+
 ## Isolated CLI example
 
-Build with `make build`. To try a disposable instance, set these variables in a
-shell (not in a shared or production directory):
+Build with `make build`. To try a disposable instance, use an account without
+an active daemon, or start a fixture shell with `./scripts/with-test-binaries sh`.
+The fixture shell builds temporary binaries with their own lock scope and
+deletes them when the shell exits. Set these variables in the daemon shell.
 
 ```sh
 ARTEL_TMP=$(mktemp -d)
@@ -94,7 +142,7 @@ export ARTEL_TMP
 export HOME="$ARTEL_TMP/home"
 export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
 mkdir -m 700 "$HOME"
-export ARTELD="$PWD/build/bin/arteld" ARTELCTL="$PWD/build/bin/artelctl"
+export ARTELD="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/arteld" ARTELCTL="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/artelctl"
 export ARTEL_DATA="$ARTEL_TMP/data" ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
 printf 'ARTEL_TMP=%s\n' "$ARTEL_TMP"
 ```
@@ -103,8 +151,9 @@ Run the first command below in Shell 1. It stays in the foreground and prints
 `arteld: listening 127.0.0.1:PORT` without the credential. In Shell 2 (the owner
 CLI shell), set `ARTEL_TMP` to the exact printed directory path (do not run
 `mktemp -d` again), export the same derived variables plus
-`ARTEL_ENDPOINT=http://127.0.0.1:PORT` using the reported port, and run the two
-CLI commands. The test harness supplies these variables and captures the actual
+`ARTEL_ENDPOINT=https://127.0.0.1:PORT` using the reported port, and run the two
+CLI commands. If you started a fixture shell, copy its `ARTEL_TEST_BIN_DIR`
+value into Shell 2 before setting the binary paths. The test harness supplies these variables and captures the actual
 ephemeral port automatically.
 
 <!-- smoke:temporary-cli -->
@@ -137,15 +186,15 @@ Start the isolated daemon in **Shell 1** from the [isolated CLI example](#isolat
 "$ARTELD" --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --listen 127.0.0.1:0
 ```
 
-In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), derive the shared paths from it, and set `ARTEL_ENDPOINT=http://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
+In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), copy `ARTEL_TEST_BIN_DIR` if Shell 1 started a fixture shell with `./scripts/with-test-binaries sh`, derive the shared paths from it, and set `ARTEL_ENDPOINT=https://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
 
 ```sh
 # Shell 2 (owner CLI shell — reuse the exact ARTEL_TMP printed by Shell 1)
 export ARTEL_TMP="<EXACT_ARTEL_TMP_FROM_SHELL_1>"
-export ARTELCTL="$PWD/build/bin/artelctl"
+export ARTELCTL="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/artelctl"
 export ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
 export ACP_CONFIG="$ARTEL_TMP/private/acp.json"
-export ARTEL_ENDPOINT="http://127.0.0.1:<PORT>"
+export ARTEL_ENDPOINT="https://127.0.0.1:<PORT>"
 export REPO="/absolute/path/to/your/local-git-repo"
 ```
 
@@ -185,14 +234,20 @@ esac
 ```
 
 Readiness reports keep declared settings (`configured`), locally verified facts (`checks`), explicitly unverified runtime conditions (`unverified`), and the local delivery boundary (`delivery_boundary`) separate:
-- `checks` inspects project archive status, read-only Git repository / `HEAD` / object format / worktree path constraints, `artelctl` and both ACP role `command[0]` executables plus canonical isolated `home` directories, and (for `revmux`) binary/config/home/`path_dirs`/optional `agy_bin`/`reviews_root` safety. When a role profile uses a wrapper such as `/usr/bin/env`, `checks.acp.<role>.executable_ok` only verifies `command[0]` (`/usr/bin/env`) and does not parse or verify target executables passed as arguments in `command[1:]`.
-- `unverified` explicitly lists `adapter_execution_not_run`, `adapter_auth_and_model_not_checked`, `live_session_not_checked`, `worktree_creation_not_executed` (plus `revmux_execution_not_run` when `revmux` applies). Local `ready=true` never proves provider sign-in, quotas, model availability, or a live session, and never triggers a paid model turn.
+- `checks` inspects project archive status, read-only Git repository / `HEAD` / object format / worktree path constraints, `artelctl`, both ACP role launch commands and canonical isolated `home` directories, and (for `revmux`) binary/config/home/`path_dirs`/optional `agy_bin`/`reviews_root` safety. Both `projects readiness` and pre-launch execution (`acp.Run`) use the same non-executing command verifier in the role's actual launch `PATH` (`dirname(artelctl):/usr/local/bin:/usr/bin:/bin`) without modifying the owner's environment:
+  - Supported forms: a direct absolute executable with its own arguments (for example `["/abs/agy", "acp", "--sandbox"]`), an absolute Node binary with a clean absolute readable regular script as its first argument (`["/abs/node", "/abs/adapter.mjs", ...]`; scripts passed to Node only require read permission, whereas executable commands, wrapper targets, `CODEX_PATH`, and interpreters require execute permission, and directly executed `#!` scripts require both read and execute permission), `/usr/bin/env` with simple `NAME=value` assignments (including `CODEX_PATH=/abs/cli` and clean non-empty absolute `PATH=...`) followed by an unambiguous absolute executable without `=` in the target path (for example `["/usr/bin/env", "CODEX_PATH=/abs/codex", "/abs/codex-acp"]`, `["/usr/bin/env", "NAME=value", "CODEX_PATH=/abs/cli", "/abs/node", "/abs/adapter.mjs"]`, or `["/usr/bin/env", "PATH=/opt/node/bin:/usr/bin:/bin", "/abs/adapter"]`), and directly executable adapters with supported first-line shebangs within Linux `BINPRM_BUF_SIZE` (256 bytes, non-nested binary interpreter: `#!/abs/interp` without a Node argument, `#!/usr/bin/env node`, or `#!/usr/bin/env -S NAME=value CODEX_PATH=/abs/cli node` using only ASCII space/tab word separators without quotes or substitutions).
+  - For a bound project, common script interpreters (Python, PyPy, Ruby, Perl, Lua, PHP, Bun and shells such as sh or bash) require a clean absolute script path as the first argument, optionally following `--`. An implicit entrypoint, inline program or module flag cannot establish which file will run. Use a trusted external executable or an explicit script. The owner remains responsible for custom executables and their runtime imports.
+  - A separate Git directory can hide the main checkout from `git worktree list`. Profile paths and intermediate symlink targets are also checked against Git directory pointers. An unresolved peer counts toward the capacity limit unless it can be ruled out for the particular repository. Research enqueue checks the bound checkout, Git common directory and object format again during the write transaction.
+  - For bound profiles a direct interpreter shebang must leave the verified launcher as the entrypoint. A secondary script name, inline code or module selector is rejected. A nonempty argument requires a recognized interpreter and an explicitly supported option. Simple interpreter switches such as Python `-u` and shell `-e` are supported.
+  - If a refresh cannot inspect a bound repository, the worker pool pauses new claims for that project. It retries only unavailable identities with bounded Git probes and exponential backoff from 500 ms to 30 s. Restoration requires a matching live repository, current durable binding and trusted catalog. Receipt replay and background recovery use the same bounded Git inspection policy. Active turns keep their existing slots. Already claimed research can continue during a temporary inspection failure only after independently rechecking the live repository, durable binding and launch policy at setup, before launch and before sending the prompt. At startup, a catalog-verified binding awaiting Git inspection retains queued research and any configured pending reviews. It cannot claim work before the check succeeds. Archiving a bound project with a matching reviewer pauses pending rounds across restart. Unarchiving makes the same round eligible after verification. Both ACP and revmux recheck registration and the durable binding after workspace preparation. The ACP prompt transaction rejects an assignment if its registered root has changed since the claim. Revmux checks daemon admission and the binding again before each subprocess. While the registered root differs from the binding, creating a request or approving an epic that creates new requests returns a conflict. Restore the root before retrying with the same key. Workers also check the registered root in the claim transaction. An incompatible root pauses assignments and pending review rounds, including across restart when the named reviewer still matches. Research rechecks the registration after inspecting the checkout and launch policy.
+  - Unsupported or unsafe forms fail closed before spawn with sanitized `executable_*` / `launch_*` codes and guidance to configure an explicit absolute command: missing or unreadable scripts, missing or non-executable `CODEX_PATH` or wrapper targets, missing interpreters or fatal `PATH` lookup errors (such as symlink loops `ELOOP`) on the effective launch `PATH`, ambiguous `env` symlinks resolving to a differently named or multicall binary, GNU `env` flags, nested `env` chains, `=` in the `env`/`env -S` target position, direct `#!/abs/node <arg>` shebangs (including `nodejs` and aliases), non-ASCII whitespace (such as NBSP) or quoted/substituted/overlong (>255-byte) or nested `#!` shebangs, empty or relative `PATH=` overrides, Node pre-script flags (such as `-e` or `--require`), direct or intermediate `/proc` or `/dev/fd` magic links, non-UTF-8 canonical targets, and `env`/`env -S` overrides of protected runtime variables (`HOME`, `TMPDIR`, `ARTEL_*`, and `GIT_*` in research). For ordinary roles, `acp.Run` verifies the canonical target file before launch while preserving the configured direct invocation path for symlinked scripts.
+- `unverified` explicitly lists `adapter_execution_not_run`, `adapter_auth_and_model_not_checked`, `live_session_not_checked`, `worktree_creation_not_executed` (plus `revmux_execution_not_run` when `revmux` applies). Local `ready=true` never proves adapter startup, ACP v1 protocol support, Node/runtime module resolution, provider sign-in, credentials, quotas, model availability, or a live session, and never triggers a paid model turn.
 - Output never discloses credentials, config file contents, channel dialogue, binary/HOME/config_dir/`path_dirs` paths, command arguments, `model`/`level`, or `revmux` profile names; failures return static sanitized codes and messages.
 - `delivery_boundary` states `scope: "local_verified_git_revision"`, `worktree_branch_prefix: "artel/request/"`, allowed local worktree commits/verification, and disallowed `git_push`, `remote_pull_request`, `publish`, `deploy`, and `network_delivery`.
 
 Choose separate, private profile homes outside the checkout and daemon directories. The daemon starts the configured local commands **as its own OS user**. An assignment credential limits Artel API operations to its request and role. A same-UID program can still access that user's files, credentials and processes under normal OS permissions. Only enable trusted adapter executables, configuration and checkout contents. Use a dedicated OS account or VM when a separate host trust boundary is required.
 
-The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in **Shell 2** (which holds `ARTEL_TMP`, `ACP_CONFIG`, and `PROJECT`). Resolve and verify each executable path **before** generating `$ACP_CONFIG` so an empty `command -v` result cannot silently produce a broken wrapper profile (because `projects readiness` only checks `command[0]`, `/usr/bin/env` alone would still pass `executable_ok` even if `codex-acp` or `codex` were empty). Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. Run each login from a shell with `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` unset. Set `HOME="$COORD_HOME"` for `codex login` and `HOME="$DEV_HOME"` for the vendor's interactive agy sign-in. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), and Artel assignment variables. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
+The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in **Shell 2** (which holds `ARTEL_TMP`, `ACP_CONFIG`, and `PROJECT`). Resolve and verify each executable path **before** generating `$ACP_CONFIG` so an empty `command -v` result cannot silently write a broken wrapper profile (`projects readiness` also rejects missing or non-executable wrapper targets, interpreters, and `CODEX_PATH`, missing or unreadable scripts passed to `node`, and directly executed `#!` scripts lacking read or execute permission before the first turn). Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. Run each login from a shell with `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` unset. Set `HOME="$COORD_HOME"` for `codex login` and `HOME="$DEV_HOME"` for the vendor's interactive agy sign-in. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), and Artel assignment variables. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
 
 ```sh
 # Shell 2 (uses ARTEL_TMP, ARTELCTL, ACP_CONFIG, and PROJECT)
@@ -211,7 +266,7 @@ CODEX_ACP_BIN=$(command -v codex-acp) && \
       coordinator:{command:["/usr/bin/env",("CODEX_PATH="+$codex),$adapter], home:$coord_home,
         model:"gpt-6.2-astra", level:{id:"reasoning_effort", value:"high"}},
       developer:{command:[$agy,"acp","--sandbox","--disable-telemetry","--include-default-customizations=false"],
-        home:$dev_home, model:"gemini-pro-orchestrator-neon"}
+        home:$dev_home, model:"gemini-pro-orchestrator-neon", options:[{id:"mode",value:"auto"}]}
     }}}' > "$ACP_CONFIG"
 ```
 
@@ -236,6 +291,115 @@ Each project in `--acp-config` defaults to sequential execution (`max_concurrent
 The limit applies jointly to active ACP turns and running `revmux` rounds, enforcing both the project limit and the strictest active limit per pinned canonical root path regardless of claim order (re-registering or moving a root never sums capacity, archived registrations' active work still counts against that root, and independent roots remain unstarved). Each individual request and its worktree still runs at most one executor at a time (cards within one request are never parallelized, `revmux` waits until the coordinator turn finishes, and a no-longer-ready setup claim stays fenced until adapter and descendant cleanup completes). Once the asking turn finishes waiting for an owner decision—or on `setup_retry_backoff`—the slot is released for other ready requests, and distinct projects continue running in parallel.
 
 The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured `model`, any explicit `level`, and any explicit `options` (up to 16 distinct ACP `select` `configOptions`, such as `mode`) before a prompt; unadvertised values, silent model substitution, or reverted options fail closed before `session/prompt`. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
+
+**agy в автономной работе.** При создании профиля координатора или разработчика
+`artelctl init` сохраняет `--sandbox` и опцию ACP `mode=auto`. После выбора модели
+и уровня Artel проверяет, что адаптер подтвердил режим. Если Auto недоступен,
+ход остановится до передачи задания. В Auto сам agy разрешает безопасные команды
+и правки в рабочей копии. Запросы на ручное разрешение по-прежнему отменяются.
+
+**Уже привязанный профиль.** Не меняйте содержимое закреплённого профиля в
+`acp.json` — это изменит его версию. Для одной заявки со старым профилем
+добавьте при ручном запуске обновлённого `arteld` параметр
+`--agy-auto-request <UUID заявки>` к прежним аргументам с `--acp-config`.
+Скопируйте UUID из `requests show` в нижнем регистре с дефисами.
+Он действует на обе роли этой заявки только для прямого запуска
+`agy acp --sandbox --disable-telemetry --include-default-customizations=false`
+без заданных `options` и с уровнем `thought_level` либо без уровня.
+Для таких ходов Artel каждый раз открывает отдельную сессию. История заявки
+и рабочее дерево сохраняются. Параметр не меняет каталог, режим исследований
+или другие заявки. Чтобы продолжить заблокированную карточку, сначала проверьте
+её состояние и изменения, затем отправьте исполнителю `requests message`.
+
+
+#### Attach projects live without restarting `arteld`
+
+Instead of editing `projects.<project-id>` and restarting `arteld` for each new repository, you can start `arteld` with a private `0600` `--acp-config` containing a trusted named-profile catalog (`profiles`, plus optional `review_profiles`, `research_profiles`, and `delivery_check_profiles`) and zero static `projects` entries (static `projects` entries remain supported alongside durable bindings, and running `arteld` without `--acp-config` preserves manual mode):
+
+```json
+{
+  "artelctl": "/path/to/artelctl",
+  "turn_timeout_seconds": 900,
+  "profiles": {
+    "codex-coordinator": {
+      "command": ["/usr/bin/env", "CODEX_PATH=/abs/codex", "/abs/codex-acp"],
+      "home": "/srv/artel/coordinator-home",
+      "model": "gpt-6.2-astra",
+      "level": {"id": "reasoning_effort", "value": "high"}
+    },
+    "agy-developer": {
+      "command": ["/abs/agy", "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"],
+      "home": "/srv/artel/developer-home",
+      "model": "gemini-pro-orchestrator-neon",
+      "options": [{"id":"mode","value":"auto"}]
+    }
+  }
+}
+```
+
+Use the owner-only `artelctl projects profiles` and `artelctl projects attach` commands to inspect available profiles and attach the first or any subsequent project live without restarting `arteld` or interrupting active turns on other projects:
+
+```sh
+# 1. Inspect privacy-safe named profile metadata (names, canonical SHA-256 versions, modes/defaults;
+#    never commands, executable paths, private HOMEs, arguments, or secrets).
+"$ARTELCTL" projects profiles --json --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 2. Atomically register and bind a new project (or replace --name with --project "$PROJECT" for an existing unbound project).
+HEAD_SHA=$(git -C "$REPO" rev-parse HEAD)
+"$ARTELCTL" projects attach --json \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --name "ACP pilot" --root "$REPO" --expected-head "$HEAD_SHA" \
+  --coordinator codex-coordinator --developer agy-developer \
+  --max-concurrent 1
+```
+
+Optional attach flags include `--project <UUID>` (mutually exclusive with `--name`/`--description`), `--review-mode coordinator|revmux`, `--review <NAME>` (required when `review_mode` is `revmux`), `--research <NAME>`, `--delivery-checks <NAME>`, `*-version <64-hex-sha256>` digests for any selected profile, `--expected-repo-common-dir`, `--expected-object-format sha1|sha256`, and `--request-id <UUID>` for safe idempotent replay after a lost response or HTTP `5xx`.
+
+Current boundaries and limitations:
+- **Owner-only and non-executing pre-write checks:** agent grants are rejected (HTTP `401`); commands, paths, or permissions cannot be injected from a repository or API payload. Before writing to SQLite, `arteld` verifies the canonical root, Git repository identity (`repo_common_dir`, `object_format`), committed `HEAD`, and a unified multi-root repository boundary set (canonical root, Git common directory, main checkout, and all linked worktrees, including configured/resolved paths and symlink hops) across daemon/worktree/reviews/grant paths, ordinary role `HOME`s, planning skill files, launch dependencies (`VerifyRoleLaunch`), `revmux` review paths (`binary`, `config_dir`, `home`, `path_dirs`, `agy_bin`, `reviews` root), `native` research (`HOME`, `policy_file`, and `ValidateResearchLaunch` with `BlockedLaunchPaths` separate from research `DeniedPaths`), `landlock` coordinator `HOME` and launch dependencies (`ValidateResearchLaunch` with `BlockedLaunchPaths`, preserving the existing Landlock allow-list, `DeniedPaths`, and policy), delivery checks (`resolveVerifiedCheckExecutable`), and—when `--research` is explicitly selected—host research supervision (both `native` and `landlock`) and Landlock isolation (`landlock` only). `projects readiness` and final pre-grant/pre-launch checks re-verify the live worktree boundary set directly before issuing credentials or launching roles, `revmux` (passing live boundary roots in `ProtectedRoots`), `native` or `landlock` research, or delivery checks; `landlock` allow-list/policy and statically configured legacy `--acp-config` role-binary contracts remain unchanged. After SQLite commit, `attach` confirms the exact binding is active in the published runtime snapshot and returns a retryable HTTP `503` (preserving the idempotency receipt for `--request-id` retry) instead of a false `201` if the checkout disappears or changes before activation.
+- **Fail-closed bindings and isolation:** SQLite persists only versioned profile references and Git identity (no commands or secrets). On restart or pre-dispatch, a missing or modified catalog profile or changed Git repository identity fails closed for that project without silent substitution and without stopping healthy neighbors.
+- **No in-place rebind or implicit queue wakeup:** statically configured projects and already-bound projects cannot be rebound via `attach`; attaching an existing unbound project is rejected if it has open requests, pending/active assignments, reviews, or background operations (finished `done`/`closed_external` history is permitted and is never woken).
+- **Shared limits and optional research:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background research. Research supervision is checked for both `native` and `landlock` modes, while Landlock isolation is required only for `landlock` mode; failure of optional research does not block ordinary ACP requests on the project.
+- **Live project updates:** `POST /v1/projects` and `PATCH /v1/projects/{id}` (`root_path` or `archived`) refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`.
+- **Guided CLI setup (`artelctl init`):** `artelctl init` wraps read-only environment inspection, offline private config preparation, and live attachment (`POST /v1/projects/attach` + `GET /v1/projects/{id}/readiness`) without starting or restarting `arteld`. Multiple projects share one daemon queue through ordinary `artelctl requests create` submissions and the shared read-only `arteltui` Kanban board.
+
+#### Guided setup and attachment with `artelctl init`
+
+`artelctl init` provides a single non-executing onboarding entrypoint for both humans (readable text output) and automation (`--json` without interactive prompts), paired with the portable operator skill in [skills/artel/SKILL.md](../skills/artel/SKILL.md). Published release `v0.1.0` does not include `artelctl init`; use a compatible build or release containing `init`.
+
+1. **Read-only preview (default, zero side effects):**
+   ```sh
+   "$ARTELCTL" init --json --root "$REPO" \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --data-dir "$ARTEL_DATA"
+   ```
+   Preview writes no files, starts or restarts no daemon, creates no trial projects/requests/worktrees, and executes zero adapters, models, `research`, or `revmux`. It reports installed Artel binaries, canonical Git root / `HEAD` / object format / worktree and separate-`.git` repository boundaries, available Codex (`codex` + `codex-acp`), Claude Code (`claude-agent-acp`), agy, and Pi (`openma-pi-acp`) adapters verified via `VerifyRoleLaunchWithBlockedPaths`, missing dependencies, `ProbeResearchMode` / `ValidateResearchLaunch` isolation support (`native` sandboxes by default where supported; `--isolation landlock` strictly opt-in without weakening existing policies), recommended mixed or single-agent isolated-session team, and explicit `limitations` / `unverified` items (provider sign-in, credentials, quotas, and model availability are never checked or guessed).
+
+2. **Offline private preparation (`--apply` without a running `arteld`):**
+   ```sh
+   "$ARTELCTL" init --json --apply --root "$REPO" \
+     --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --acp-config "$ACP_CONFIG" \
+     --coordinator codex --coordinator-model <EXACT_MODEL_ID> \
+     --developer agy --developer-model <EXACT_MODEL_ID>
+   ```
+   Requires explicit model IDs for new profiles (never guessed) and refuses live-attach flags (`--approve-attach`, `--request-id`), invalid/unsafe existing config, policy conflicts, or paths overlapping repository worktrees or daemon state. It validates the staged candidate with `acp.ReadConfig` before writing private `0700` role `HOME`s and `0600` `acp.json`, preserves existing profiles/projects, and prints `status: "prepared"`, manual login steps (when the selected CLI and interpreter are verified on a safe `PATH`), the manual `arteld` start command via `/usr/bin/env PATH=...` when both `/usr/bin/env` and a trusted `arteld` outside repository/daemon boundaries are verified (otherwise omitting the manual start command and explaining why in `next_steps`/`limitations`), and the follow-up attach/preview command. It never auto-starts `arteld`. Offline `--project` without `--root` leaves the checkout unresolved until live preview. Pass the registered checkout explicitly to generate a repository-specific research policy.
+
+3. **Live attachment to a running verified `arteld` (`--apply --approve-attach`):**
+   ```sh
+   "$ARTELCTL" init --json --apply --approve-attach --root "$REPO" \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --data-dir "$ARTEL_DATA" \
+     --expected-head "$HEAD_SHA" \
+     --expected-repo-common-dir "$REPO_COMMON_DIR" \
+     --expected-object-format "$OBJECT_FORMAT" \
+     --request-id "$ATTACH_UUID" \
+     --coordinator codex-coordinator --developer agy-developer
+   ```
+   Reuses the running daemon without restart, requires explicit `--approve-attach`, pins verified Git identity (`--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`) and catalog profile versions, and confirms readiness via `GET /v1/projects/{id}/readiness` (separate from provider login/model checks). On a lost response or HTTP `5xx`, add `--replay-only` to the approved command with the original `--request-id`, `--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`, and project selector (`--name`/new-project flags vs `--project <UUID>`). Repeating `init` on an already-configured project reports `status: "already_configured"` without duplicating registrations or weakening `review_mode` or `landlock` isolation.
+
+   With an explicit UUID the CLI first reads owner-only `GET /v1/projects/attach` using the same `Idempotency-Key`. A new UUID goes through the same preflight as an automatically generated UUID. All existing-project submissions pin `expected_project_version`, even with an explicit root. Each invocation uses the verified connection to one database throughout. A new invocation can discover another database. For recovery always use `--apply --approve-attach --replay-only --request-id "$ATTACH_UUID"` together with the original arguments. Without a matching receipt, recovery exits 1 and makes no attachment. Verify the original daemon and reconcile its state before considering a fresh submission. A saved receipt restores the original Git and profile defaults. The CLI then calls `POST /v1/projects/attach?replay_only=true`, which verifies the complete request hash and active binding and cannot create a new binding. A historical receipt alone does not establish readiness. A missing subdirectory can only recover the original root on this read-only path. Use matching CLI and daemon versions for this protocol.
+
+   Exit codes:
+   - **Preview (without `--apply`):** `0` when the report is rendered (callers must inspect `blockers` and `missing_inputs` in the output), `2` on invalid CLI flags.
+   - **Apply (`--apply`):** `0` (prepared, or attached/configured and ready), `1` (blocker, policy conflict, discovery/auth/API error), `2` (invalid CLI flags, missing input, or missing `--approve-attach`), `3` (live project attached/configured with `readiness.ready=false`, full report on stdout and empty stderr).
 
 #### Pi as a coordinator or developer
 
@@ -278,7 +442,7 @@ Claude Code uses the exact same core ACP scheduler, worktree isolation, claim-sc
 - `level` (for example `{"id": "thought_level", "value": "high"}`) and `options` (for example `{"id": "mode", "value": "dontAsk"}` or `"acceptEdits"`) are optional; omit any option your selected model or adapter version does not advertise. Every configured option is verified against the adapter's current `configOptions` after `model` selection, and every prior option (including `model`) is re-verified after each `session/set_config_option`.
 
 **Readiness check and mixed-role verification (two permutations):**
-1. **Run `artelctl projects readiness --project "$PROJECT"`** after restarting `arteld` with `--acp-config "$ACP_CONFIG"`. Missing or non-executable `command[0]` fails immediately with exit `3` (`ready: false`, `executable_not_found` / `executable_not_executable`) without leaking paths. Even when `ready: true` (exit `0`), `unverified` explicitly reminds you that adapter launch, ACP v1 handshake, authentication, quotas, and advertised model/options are **not** executed by readiness—and that checking `command[0]` alone does not verify that a binary speaks ACP (nor target executables behind `/usr/bin/env`).
+1. **Run `artelctl projects readiness --project "$PROJECT"`** after restarting `arteld` with `--acp-config "$ACP_CONFIG"`. Missing or non-executable commands, unreadable scripts, non-executable `CODEX_PATH` CLIs, missing `PATH` interpreters (including behind `/usr/bin/env`, `node`, or supported shebangs), or unsupported wrapper forms fail immediately with exit `3` (`ready: false`, sanitized `executable_*` / `launch_*` codes) without leaking paths, arguments, or assignment values. Even when `ready: true` (exit `0`), `unverified` explicitly reminds you that adapter launch, ACP v1 handshake, runtime modules, authentication, quotas, and advertised model/options are **not** executed by readiness—and static launch verification does not prove that a binary speaks ACP.
 2. **Mixed run 1 (Claude coordinator + another developer):** place the `claude-agent-acp` profile under `projects.<project-id>.coordinator` and a Codex, agy, or Pi profile under `developer` (the project's `review_mode`—`"coordinator"` or `"revmux"`—is set when registering the project with `artelctl projects register --review-mode` or updated via `PATCH /v1/projects/{id}`, not as a field in `--acp-config`; when `review_mode` is `"revmux"`, also include the `projects.<project-id>.review` block in `--acp-config`), confirm `projects readiness` exits `0`, create a scoped local request, and verify the channel handoff, verified local Git revision, review outcome, and filtered metrics:
    ```sh
    "$ARTELCTL" stats agents --project "$PROJECT" --adapter claude \
@@ -323,6 +487,8 @@ LIST_JSON=$("$ARTELCTL" projects list \
   --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --root "$REPO") && \
   printf '%s\n' "$LIST_JSON" | jq .
 ```
+
+For projects attached through a named ACP binding, select a review profile at attachment time if you plan to enable mandatory review later. Switching to `revmux` without a reviewer in that binding returns HTTP 409 and leaves the entire edit unapplied. An unbound project can still change its review mode before configuration.
 
 To upgrade an **existing** project that was previously registered in `"coordinator"` mode, send an owner `PATCH /v1/projects/{id}` with its current `version` from `artelctl projects list --root "$REPO"` (`expected_version`), then confirm `"review_mode":"revmux"` in `artelctl projects list --root "$REPO"`.
 
@@ -584,9 +750,9 @@ enabled = false
 trust_level = "untrusted"
 ```
 
-Use the main checkout's absolute path in the `projects` entry so the repository's `.codex/config.toml` cannot change the approved behavior in research worktrees. Set up sign-in through the adapter using the dedicated research HOME. Artel reads the selected policy file for the queue binding and requires that file to have one filesystem link. The adapter manages sign-in and provider access itself. Native relies on the adapter to apply its command sandbox and report any mode change. `projects readiness` checks the ordinary roles. When research is enqueued, Artel checks the native HOME, executable, and policy file without launching the adapter. ACP confirmation records the model, level if configured, and policy that the adapter reports. Verify actual command restrictions with the installed adapter before trusting it with a real project.
+Use the main checkout's absolute path in the `projects` entry so the repository's `.codex/config.toml` cannot change the approved behavior in research worktrees. Set up sign-in through the adapter using the dedicated research HOME. Artel reads the selected policy file for the queue binding and requires that file to have one filesystem link. The adapter manages sign-in and provider access itself. Native relies on the adapter to apply its command sandbox and report any mode change. `projects readiness` checks the ordinary roles. When research is enqueued, Artel checks the native HOME, the full launch command and its resolved dependencies in the research fixed `PATH` (`/usr/local/bin:/usr/bin:/bin`, omitting `dirname(artelctl)` and rejecting `GIT_*` overrides in `env`/`env -S`), and the policy file without launching the adapter. ACP confirmation records the model, level if configured, and policy that the adapter reports. Verify actual command restrictions with the installed adapter before trusting it with a real project.
 
-To select the host-enforced Landlock path, set the project's research object to `{"mode":"landlock"}`. It uses the configured coordinator's command with an ephemeral HOME and requires Landlock ABI 9 or later and seccomp-BPF. Both paths require Linux process supervision. A failure in either mode leaves the selected mode in effect.
+To select the host-enforced Landlock path, set the project's research object to `{"mode":"landlock"}`. It uses the configured coordinator's command with an ephemeral HOME and requires both Linux process supervision and Landlock ABI 9 or later with seccomp-BPF. Native requires Linux process supervision and works without Landlock, relying on the trusted adapter for command sandboxing. In Landlock mode, every resolved dependency of the coordinator's launch command must also stay covered by the existing Landlock allow-list without expanding allowed paths or switching modes; native mode verifies command dependencies without requiring Landlock coverage. Both modes enable Linux process supervision (subreaping) and run the same capability and launch checks at HTTP enqueue (after exact replay), before worktree preparation, before adapter launch (`BeforeLaunch` and `prepareResearchIsolation`), and again in `BeforePrompt`: drift or capability loss detected before startup prevents adapter launch (`research_policy_changed` when cleanup succeeds, or `isolation_unavailable`; cleanup failures keep priority), whereas drift detected in `BeforePrompt` occurs after the adapter has started for ACP negotiation and stops the turn before sending `session/prompt`. Passing preflight does not guarantee launch will succeed because the supervisor still enforces subreaping at actual start in both modes, while Landlock and seccomp-BPF are applied only in `landlock` mode (in `native` mode, command sandboxing is provided by the trusted adapter). A failure in either mode leaves the selected mode in effect.
 
 Restart the temporary daemon with the edited `--acp-config "$ACP_CONFIG"` before enqueueing. To stop new research, wait for the current attempt to settle, remove the research object and restart. Stopping the daemon during a running attempt may leave an `unknown` outcome. To return to Landlock use its explicit setting and restart. Queued attempts whose policy changed fail before model use, and switching modes requires a new explicit attempt. Manual `propose` remains available throughout.
 
@@ -625,12 +791,12 @@ epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 2 --decision approve
 - Owner-only (`--token-file`, `Idempotency-Key` UUID, body `{"expected_version": N}`). Unknown body fields (such as `base_sha`, `state`, or `command`) are rejected (`HTTP 400`).
 - `--expected-version` is mandatory and non-negative: omitting `--expected-version` exits `2`, distinct from explicit `--expected-version 0` (used for a recorded goal without a proposal yet, including pre-upgrade 2A goals that have a non-empty `brief`). Goals without a `brief` cannot start research.
 - For `current_version > 0`, research is permitted only after a `changes_requested` decision on that exact version. `approved`, `deferred`, `rejected`, undecided versions, stale versions, archived projects, and goals with an active attempt return `HTTP 409`.
-- Owner authorization runs before any receipt lookup. An exact idempotent replay (same `Idempotency-Key`, project, goal, and `expected_version`) returns the original committed enqueue receipt (with the originally pinned `base_sha`) **before** checking Git `HEAD`, coordinator configuration, or host isolation—even if `HEAD` moved, ACP was turned off, or the daemon restarted. On transport failure, HTTP `5xx`, or stdout write failure, `artelctl` prints the retry `--request-id <UUID>` to stderr and exits `1`.
+- Owner authorization runs before any receipt lookup. An exact idempotent replay (same `Idempotency-Key`, project, goal, and `expected_version`) returns the original committed enqueue receipt (with the originally pinned `base_sha`) **before** checking Git `HEAD`, coordinator configuration, or host supervision/isolation—even if `HEAD` moved, ACP was turned off, host supervision became unavailable, or the daemon restarted. On transport failure, HTTP `5xx`, or stdout write failure, `artelctl` prints the retry `--request-id <UUID>` to stderr and exits `1`.
 - `epic_goal show` returns the optional `research` field (`attempt_id`, `goal_id`, `project_id`, `state`, `expected_version`, `decision_id`, `base_sha`, `reason_code`, `produced_version`, and timestamps) alongside `versions`, `decisions`, `requests`, and `plans` within the existing 4 MiB page budget and `--after` cursor. Raw adapter output, secrets, and absolute host paths are never returned.
 
 **Policy binding and shared background operations queue**
 
-- Schema v31 adds the chosen mode and profile fingerprint to `epic_research_attempts`. The fingerprint covers the declared profile, canonical executable and, for native, the sandbox option and contents of the designated policy file. Arguments, policy contents and credentials stay out of SQLite. The queue checks the binding before launching the adapter and before sending the prompt. A v30 attempt without a fingerprint can proceed only under explicitly selected Landlock.
+- Schema v31 adds the chosen mode and profile fingerprint to `epic_research_attempts`. The fingerprint covers the declared profile, canonical executable, ordered canonical launch dependencies (roles, access modes, and symlink-resolved targets in the research `PATH`), and, for native, the sandbox option and contents of the designated policy file. Arguments, environment values, policy contents, and credentials stay out of SQLite. The queue re-resolves dependencies without caching and checks the binding before launching the adapter (`BeforeLaunch` and `prepareResearchIsolation`) and again in `BeforePrompt`: secondary symlink retargets detected before startup fail with `research_policy_changed` (when cleanup succeeds; cleanup failures keep priority) and zero adapter launches, whereas retargets detected in `BeforePrompt` occur after adapter startup and stop the turn before sending `session/prompt`. A v30 attempt without a fingerprint can proceed only under explicitly selected Landlock.
 - Active `background_operations` (`setup` and `running`) count toward the same per-project (`max_concurrent_requests`) and shared-root concurrency limits alongside ACP turns and `revmux` rounds regardless of operation `kind`, sharing fair `queue_turn` rotation so neither ordinary requests nor research starve each other.
 - Only explicitly registered handlers (currently `epic_research` via `app.BackgroundOperations` / `WithEpicResearch`) enable claiming of their kind (`ProjectWorkClaimOptions.IncludeResearch`, default `false`). Unknown or unregistered `queued` kinds are never claimed, never block neighboring work, and return `app.ErrUnsupportedBackgroundWork` if dispatched without a registered handler. Future background operation types plug in a handler and kind-specific table without rewriting shared slot accounting or crash recovery.
 
@@ -643,8 +809,8 @@ epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 2 --decision approve
 - Live adapters may require network access to reach model APIs. Landlock mode leaves IP networking to host or adapter policy. In the native example, the adapter's permissions profile restricts networking by its sandboxed commands.
 
 **Unavailable isolation or missing ACP (fail-closed, manual path preserved):**
-- Missing trusted native configuration, unavailable policy files, or failure of the selected host preflight cause `HTTP 409` before enqueue. Failure to negotiate or preserve the native policy after enqueue terminates the attempt with a safe reason code. See `research_policy_changed`, `research_policy_unconfirmed`, `research_policy_lost`, or `research_session_refused`.
-- Manual `artelctl epic-goals propose` and `decide` remain fully functional without ACP or research isolation.
+- Missing trusted native configuration, unavailable policy files, unavailable Linux process supervision (in either mode), or unavailable Landlock/seccomp (in `landlock` mode) cause `HTTP 409` before enqueue without creating a new operation. If supervision or required isolation is lost later—before worktree preparation or right before `BeforePrompt`—the attempt finishes as `failed` (`isolation_unavailable`) with zero model prompts and no proposal, without switching modes. Failure to negotiate or preserve the native policy after enqueue terminates the attempt with a safe reason code. See `research_policy_changed`, `research_policy_unconfirmed`, `research_policy_lost`, or `research_session_refused`.
+- Manual `artelctl epic-goals propose` and `decide` and exact idempotent replay of an earlier enqueue receipt remain fully functional without ACP or research supervision/isolation; ordinary ACP development does not depend on research capability checks.
 - If `arteld` restarts without `--acp-config` or without the project's `coordinator` profile while an attempt is still `queued`, startup reconciliation finishes that queued attempt as `failed` (`acp_not_configured` or `coordinator_profile_not_configured`). Replaying the original `--request-id` still returns the original enqueue receipt; after restoring the profile, enqueue a new attempt explicitly with a new `--request-id`.
 
 **Attempt states, failure recovery, and owner actions:**
@@ -653,7 +819,7 @@ epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 2 --decision approve
 | --- | --- | --- |
 | `queued` | Enqueued and waiting for a free project/root slot | Safe to close CLI. Another key returns `409`. Survives restart while coordinator profile stays configured; reconciled to `failed` if ACP or profile is removed |
 | `setup` | Slot held; `BeforePrompt` has not authorized `session/prompt` yet | Wait for transition. After a daemon crash and `CleanupLock` confirmation, `RecoverACP` marks it `failed` (`daemon_restart_before_prompt`), allowing an explicit retry with a new key |
-| `running` | `BeforePrompt` verified isolation, repository identity, claim, version, and decision and authorized sending `session/prompt` against pinned `base_sha`. This records authorization and possible prompt transmission, not proven delivery to the model | Wait for result. On crash recovery, if a proposal version with `research_turn_id = attempt_id` already committed, state resolves to `proposed`; otherwise `unknown` (`daemon_restart_outcome_unknown`) |
+| `running` | `BeforePrompt` verified the mode's supervision/isolation requirements, repository identity, claim, version, and decision and authorized sending `session/prompt` against pinned `base_sha`. This records authorization and possible prompt transmission, not proven delivery to the model | Wait for result. On crash recovery, if a proposal version with `research_turn_id = attempt_id` already committed, state resolves to `proposed`; otherwise `unknown` (`daemon_restart_outcome_unknown`) |
 | `proposed` | Verified version `N+1` (`created_by: "coordinator"`), internal result receipt, and attempt completion (`background_operations.state = 'succeeded'`) committed atomically | Inspect `epic_goal show` (including `diff` and `research_base_sha`) and run `epic_goal decide` |
 | `failed` | Terminal failure with safe `reason_code` (`isolation_unavailable`, `acp_not_configured`, `coordinator_profile_not_configured`, `project_archived`, `project_root_changed`, `daemon_restart_before_prompt`, `project_repository_changed`, `project_path_unsafe`, `project_repository_invalid`, `research_timeout`, `research_verification_failed`, `research_cleanup_failed`, `research_proposal_invalid`, `research_proposal_rejected`, `research_output_empty`, `research_output_invalid`, `research_output_too_large`, `research_execution_failed`); process reaped, no version saved, independent work continues. Archiving a project immediately fails queued attempts with `project_archived` so unarchiving does not restart stale work. If the project's registered root path changed while queued (`project_root_changed`), a fresh attempt uses the project's current registered root | Fix the underlying condition and explicitly enqueue a new attempt with a fresh `--request-id`, or submit manually via `epic_goal propose` |
 | `superseded` | Goal version or decision changed before prompt or before acceptance (`goal_version_changed`, `goal_decision_changed`) | Work with the current version; an already accepted manual `propose` takes precedence and late model output never overwrites it |
@@ -926,7 +1092,7 @@ When a notification is reported in `delivering` by another receiver or prior run
 
 Open the initiating Codex dialogue on the same App Server that the receiver will use. For example, connect the TUI with `codex --remote "unix://$CODEX_SOCKET"` and pass that socket to `artelctl callbacks receive`. A separate client running with `--no-daemon` can retain exclusive ownership of the thread even between turns. In that case `callbacks check` can read the thread as `notLoaded`, but `thread/resume` reports an active writer. Artel records `session_busy` and defers delivery before starting a turn. Wait for the owning client to release the thread before resuming it on the selected server.
 
-To receive one concise Russian reply in the original dialogue **after** the initiator's turn has finished (for `decision_requested`, `work_blocked`, or `request_completed`) while keeping passive `agterm` `notify_only` alerts without terminal input, use the separate owner-only `artelctl callbacks` commands (`check`, `bind`, `binding`, `unbind`, `receive`, `list`, `show`, `details`, `ack`, `confirm-reply`, `resolve`). All `artelctl callbacks` subcommands and owner-mode `artelctl requests` commands resolve `--endpoint` / `--token-file` from flags or `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE` (explicit flags take priority; fallback `http://127.0.0.1:7331` and XDG default), while `--agent-file` and `ARTEL_REQUEST_CREDENTIAL_FILE` stay strictly isolated from owner env defaults, so verbatim commands from the fixed service payload and `callbacks details` target an isolated daemon without leaking paths or secrets into payloads. Client identity and conversation address validation/normalization share one registry across CLI, API/OpenAPI, store, receiver, and recovery (`domain.CallbackClientRegistry` and `callbacks.Registry`, with strict UUIDs preserved for Artel IDs and `codex`); the production registry currently enables only `codex` (a second non-UUID adapter is verified in tests only, while Claude Code and agy remain disabled until their full callback contracts are proven). The `codex` adapter (`--client codex --codex-socket <ABS_UNIX_SOCK>`) uses Codex App Server over Unix WebSocket (`initialize`, `thread/read(includeTurns:false)`, `thread/resume(excludeTurns:true)`, mandatory pre-send attempt/binding freshness re-check via `PreSendGuard`, and `turn/start` without permission overrides), checks support on connect (`callbacks check` exits `3` on any `supported=false`; `callbacks receive` exits `3` immediately on `unsupported_client` and stays running with backoff on temporary unavailability including `-32001` overload), sends only fixed minimal service metadata with canonical IDs, separates `accepted_at` / `processing_confirmed_at` / `replied_at` with timing intervals, persists events before advancing `--cursor-file`, rejects binding revoke/replacement (`409`) while `dispatching` (manual `resolve --action unknown` requires stopping the prior receiver first since it does not close a live socket; changing bindings supersedes unacknowledged `accepted` without auto-resending `unknown` or duplicating `processing`, and rejects `resolve --action accepted` on revoked bindings or obsolete sources so `unknown` stays safely resolvable), and halts auto-retry on `unknown` / `daemon_restart`. Run isolated fake acceptance with `make test-callbacks-e2e`. Full design, closed-pilot runbook, client registry, and Claude Code / agy gaps: [Initiator callback receiver](architecture/20261215-initiator-callback-receiver.md) · [Callback client registry and Claude Code / agy gaps](architecture/20261215-callback-client-adapters.md).
+To receive one concise Russian reply in the original dialogue **after** the initiator's turn has finished (for `decision_requested`, `work_blocked`, or `request_completed`) while keeping passive `agterm` `notify_only` alerts without terminal input, use the separate owner-only `artelctl callbacks` commands (`check`, `bind`, `binding`, `unbind`, `receive`, `list`, `show`, `details`, `ack`, `confirm-reply`, `resolve`). All `artelctl callbacks` subcommands and owner-mode `artelctl requests` commands resolve `--endpoint` / `--token-file` from flags or `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE` (explicit flags take priority; fallback to local daemon discovery and the XDG token), while `--agent-file` and `ARTEL_REQUEST_CREDENTIAL_FILE` stay strictly isolated from owner env defaults, so verbatim commands from the fixed service payload and `callbacks details` target an isolated daemon without leaking paths or secrets into payloads. Client identity and conversation address validation/normalization share one registry across CLI, API/OpenAPI, store, receiver, and recovery (`domain.CallbackClientRegistry` and `callbacks.Registry`, with strict UUIDs preserved for Artel IDs and `codex`); the production registry currently enables only `codex` (a second non-UUID adapter is verified in tests only, while Claude Code and agy remain disabled until their full callback contracts are proven). The `codex` adapter (`--client codex --codex-socket <ABS_UNIX_SOCK>`) uses Codex App Server over Unix WebSocket (`initialize`, `thread/read(includeTurns:false)`, `thread/resume(excludeTurns:true)`, mandatory pre-send attempt/binding freshness re-check via `PreSendGuard`, and `turn/start` without permission overrides), checks support on connect (`callbacks check` exits `3` on any `supported=false`; `callbacks receive` exits `3` immediately on `unsupported_client` and stays running with backoff on temporary unavailability including `-32001` overload), sends only fixed minimal service metadata with canonical IDs, separates `accepted_at` / `processing_confirmed_at` / `replied_at` with timing intervals, persists events before advancing `--cursor-file`, rejects binding revoke/replacement (`409`) while `dispatching` (manual `resolve --action unknown` requires stopping the prior receiver first since it does not close a live socket; changing bindings supersedes unacknowledged `accepted` without auto-resending `unknown` or duplicating `processing`, and rejects `resolve --action accepted` on revoked bindings or obsolete sources so `unknown` stays safely resolvable), and halts auto-retry on `unknown` / `daemon_restart`. Run isolated fake acceptance with `make test-callbacks-e2e`. Full design, closed-pilot runbook, client registry, and Claude Code / agy gaps: [Initiator callback receiver](architecture/20261215-initiator-callback-receiver.md) · [Callback client registry and Claude Code / agy gaps](architecture/20261215-callback-client-adapters.md).
 
 ### Terminal-independent block reaction (Epic 4a)
 
@@ -1431,7 +1597,7 @@ confirmed writer config.
 
 Contract: [owner and delivery API](../api/openapi.yaml). The isolated real-Pi /
 daemon / owner HTTP oracle is
-`python3 -B integrations/pi-observer/tests/questions_pty.py`. Both local final
+`./scripts/with-test-binaries python3 -B integrations/pi-observer/tests/questions_pty.py`. Both local final
 gates passed on the previously recorded candidate; those results do not cover
 review fixes, re-review, manual acceptance or a pilot. See
 [owner-questions evidence](experiments/pi-bridge-delivery/owner-questions-evidence.md#task-6-повтор-после-двух-исправлений-в-тестах).
@@ -1480,7 +1646,7 @@ Build with `make build`, which produces `build/bin/arteltui` alongside `arteld` 
 ```
 
 Options and defaults:
-- `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or `http://127.0.0.1:7331`).
+- `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or local daemon discovery).
 - `--token-file PATH`: private owner token file (defaults to `ARTEL_TOKEN_FILE` or the XDG owner token path). Token contents are never displayed or logged, and any occurrence of the known owner token in untrusted daemon text is redacted (`[СКРЫТО]`) before wrapping or truncation.
 - `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes when caught up, and periodic polling continues automatically if SSE catch-up is bounded out or disconnected).
 - `--help` / `-h` and `--version` exit `0`; invalid options exit `2`; missing/unsafe credentials or non-TTY execution exit `1` without touching terminal modes.

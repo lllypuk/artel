@@ -14,6 +14,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/notifications"
@@ -183,7 +185,7 @@ func assertCLINotificationShowPagination(t *testing.T, h *restartableEventHarnes
 	callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "agterm", "--session", sess)
 	callRequestsCLI(t, 0, "ask", "--endpoint", h.srv.URL, "--agent-file", coord2, "--question", "Show page?", "--scope", "cli", "--option", "y", "--option", "n", "--recommendation", "y")
 
-	client, err := notifications.NewClient(h.srv.URL, h.token)
+	client, err := notifications.NewClient(localtest.Daemon(t, h.srv.URL), h.token)
 	if err != nil {
 		t.Fatal(err)
 	}

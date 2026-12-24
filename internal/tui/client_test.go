@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -67,9 +69,9 @@ const (
 	testInstID      = "44444444-4444-4444-8444-444444444444"
 )
 
-func newTestFixtureServer() *testFixtureServer {
+func newTestFixtureServer(t *testing.T) *testFixtureServer {
 	fx := &testFixtureServer{}
-	fx.server = httptest.NewServer(http.HandlerFunc(fx.handle))
+	fx.server = localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	return fx
 }
 
@@ -143,10 +145,10 @@ func waitForScreenSubstr(t *testing.T, screen *fakeScreen, substr string) {
 // 3. Bearer token secret never appears in rendered frames or errors.
 // 4. Temporary outage triggers disconnect banner and auto-recovers on next refresh while restoring terminal on exit.
 func TestClientReadOnlyBoundedAndRecovery(t *testing.T) {
-	fx := newTestFixtureServer()
+	fx := newTestFixtureServer(t)
 	defer fx.server.Close()
 
-	client, err := NewClient(fx.server.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, fx.server.URL), testSecretToken)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -243,9 +245,9 @@ func TestIncompleteOverviewKeepsAttention(t *testing.T) {
 			default:
 				delete(payload, field)
 			}
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(payload) }))
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(payload) }))
 			defer srv.Close()
-			client, err := NewClient(srv.URL, testSecretToken)
+			client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -264,7 +266,7 @@ func TestIncompleteOverviewKeepsAttention(t *testing.T) {
 func TestReviewHistoryTail(t *testing.T) {
 	for _, rounds := range []int{3, 5, 6} {
 		t.Run(strconv.Itoa(rounds), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				enc := json.NewEncoder(w)
 				switch r.URL.Path {
 				case "/acp/v1/requests/" + testLiveReqID:
@@ -281,7 +283,7 @@ func TestReviewHistoryTail(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			client, err := NewClient(srv.URL, testSecretToken)
+			client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 			if err != nil {
 				t.Fatal(err)
 			}

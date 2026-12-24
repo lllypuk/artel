@@ -24,7 +24,7 @@ func newEpicChannelCLI(command, method string, errOut io.Writer) (*flag.FlagSet,
 		body:   map[string]any{},
 		query:  url.Values{},
 	}
-	fs.StringVar(&c.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL (owner mode defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&c.endpoint, "endpoint", "", "local daemon URL (owner mode defaults to ARTEL_ENDPOINT or local discovery)")
 	fs.StringVar(&c.token, "token-file", "", "private owner credential (owner mode defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.StringVar(&c.agentFile, "agent-file", "", "private assignment credential (defaults to ARTEL_REQUEST_CREDENTIAL_FILE)")
 	fs.StringVar(reqID, "request", "", "request identifier (defaults to assignment credential request)")

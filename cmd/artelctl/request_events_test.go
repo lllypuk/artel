@@ -4,18 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -72,8 +79,8 @@ func newRestartableEventHarness(t *testing.T) *restartableEventHarness {
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	h.srv.Start()
-	h.host = strings.TrimPrefix(h.srv.URL, "http://")
+	localtest.Start(t, h.srv)
+	h.host = strings.TrimPrefix(h.srv.URL, "https://")
 	h.startStore()
 	t.Cleanup(func() {
 		h.stopStore()
@@ -749,5 +756,143 @@ func assertWatchUntilAttentionCancellation(t *testing.T, h *restartableEventHarn
 		"--until", "attention",
 	}, &reconnOut, &reconnErr); code != 1 || reconnOut.Len() != 0 {
 		t.Fatalf("expected exit 1 and empty stdout on reconnect cancel, got code=%d out=%q err=%q", code, reconnOut.String(), reconnErr.String())
+	}
+}
+
+func startCLIWatchTLSFixture(t *testing.T, ownerDir, database string, handler http.HandlerFunc) *http.Server {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	record, cfg, err := local.NewDaemonTLS(listener.Addr().String(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := local.AcquireOwner(ownerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.PublishDaemonRecord(ownerDir, lock, record); err != nil {
+		_ = lock.Close()
+		t.Fatal(err)
+	}
+	_ = lock.Close()
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(tls.NewListener(listener, cfg)) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("stop watch TLS fixture: %v", err)
+		}
+	})
+	return srv
+}
+
+func TestRequestsWatchCLIExitsResetRequiredOnDatabaseAndPortChange(t *testing.T) {
+	t.Setenv("ARTEL_ENDPOINT", "")
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	ownerDir := filepath.Join(t.TempDir(), "owner")
+	prevDiscover := discoverDaemon
+	discoverDaemon = func(endpoint string) (local.DaemonConnection, error) {
+		return local.DiscoverDaemonIn(endpoint, ownerDir)
+	}
+	t.Cleanup(func() { discoverDaemon = prevDiscover })
+
+	tokenPath := filepath.Join(t.TempDir(), "private", "owner.token")
+	token, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db1 := uuid.NewV4().String()
+	db2 := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	ev1 := domain.RequestEvent{
+		InstanceID:  db1,
+		EventID:     uuid.NewV4().String(),
+		Seq:         1,
+		Kind:        domain.RequestEventCardDone,
+		RequestID:   reqID,
+		ProjectID:   uuid.NewV4().String(),
+		CardID:      uuid.NewV4().String(),
+		CardVersion: 1,
+		Revision:    strings.Repeat("a", 40),
+		OccurredAt:  time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	payload, err := json.Marshal(ev1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv1 := startCLIWatchTLSFixture(t, ownerDir, db1, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Artel-Instance-ID", db1)
+		_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev1.Seq, ev1.Kind, payload)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+
+	cursorPath := filepath.Join(t.TempDir(), "watch-priv", "cursor.json")
+	pr, pw := io.Pipe()
+	watchCtx, cancelWatch := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelWatch()
+	var watchErr bytes.Buffer
+	watchDone := make(chan int, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		watchDone <- runRequestWatch(watchCtx, []string{
+			"--token-file", tokenPath,
+			"--request", reqID,
+			"--cursor-file", cursorPath,
+		}, pw, &watchErr)
+	}()
+
+	reader := bufio.NewScanner(pr)
+	got := readCLIEventLine(t, reader)
+	if got.EventID != ev1.EventID || got.InstanceID != db1 {
+		t.Fatalf("unexpected first event: %+v", got)
+	}
+	if err := srv1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replacement daemon uses a new ephemeral port AND a new database UUID.
+	var foreignRequests atomic.Int64
+	startCLIWatchTLSFixture(t, ownerDir, db2, func(w http.ResponseWriter, _ *http.Request) {
+		foreignRequests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	})
+
+	select {
+	case code := <-watchDone:
+		if code != 1 {
+			t.Fatalf("expected exit 1 on DB+port change, got %d (stderr=%q)", code, watchErr.String())
+		}
+		if !strings.Contains(watchErr.String(), "event stream reset required") {
+			t.Fatalf("expected reset required diagnostic, got %q", watchErr.String())
+		}
+	case <-watchCtx.Done():
+		t.Fatal("requests watch did not exit on simultaneous database and port change")
+	}
+	_ = pr.Close()
+	if foreignRequests.Load() != 0 {
+		t.Fatalf("requests watch contacted foreign database listener %d times", foreignRequests.Load())
+	}
+	saved, exists, err := requestevents.LoadCursor(cursorPath)
+	if err != nil || !exists || saved.InstanceID != db1 || saved.LastSeq != 1 || saved.LastEventID != ev1.EventID {
+		t.Fatalf("cursor mutated on reset_required: exists=%v err=%v cursor=%+v", exists, err, saved)
+	}
+	cursorLock, err := local.AcquireFileLock(cursorPath)
+	if err != nil {
+		t.Fatalf("cursor lock still held after requests watch exit: %v", err)
+	}
+	if err := cursorLock.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

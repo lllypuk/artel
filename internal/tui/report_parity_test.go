@@ -12,6 +12,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	_ "modernc.org/sqlite"
 
 	"github.com/lllypuk/artel/internal/api"
@@ -63,10 +65,10 @@ func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 
 	srv := httptest.NewUnstartedServer(nil)
 	srv.Config.Handler = api.Protect(parityOwnerToken, srv.Listener.Addr().String(), api.New(t.Context(), st))
-	srv.Start()
+	localtest.Start(t, srv)
 	defer srv.Close()
 
-	client, err := tui.NewClient(srv.URL, parityOwnerToken)
+	client, err := tui.NewClient(localtest.Daemon(t, srv.URL), parityOwnerToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +545,7 @@ func fetchOwnerJSON(t *testing.T, url string, out any) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+parityOwnerToken)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := localtest.Daemon(t, req.URL.Scheme+"://"+req.URL.Host).HTTPClient(5 * time.Second).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

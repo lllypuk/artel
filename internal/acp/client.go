@@ -472,12 +472,13 @@ type Turn struct {
 	RequestID, Participant, PreviousSession, Prompt string
 	BeforePrompt                                    func(sessionID string, info SessionInfo) error
 	// OnActivity runs on the ACP reader and must return without waiting on I/O.
-	OnActivity  func(domain.ACPActivity)
-	CleanupLock *os.File
+	OnActivity   func(domain.ACPActivity)
+	CleanupLock  *os.File
+	BlockedPaths []string
 }
 
 func (t Turn) environment() []string {
-	return []string{"HOME=" + t.Profile.Home, "PATH=" + filepath.Dir(t.Artelctl) + ":/usr/local/bin:/usr/bin:/bin",
+	return []string{"HOME=" + t.Profile.Home, "PATH=" + RoleLaunchPATH(t.Artelctl),
 		"ARTEL_ACP_CLI=" + t.Artelctl, "ARTEL_ACP_ENDPOINT=" + t.Endpoint, "ARTEL_ACP_REQUEST=" + t.RequestID,
 		"ARTEL_ACP_PARTICIPANT=" + t.Participant, "ARTEL_REQUEST_CREDENTIAL_FILE=" + t.CredentialFile}
 }
@@ -622,6 +623,9 @@ func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	info, err := os.Stat(t.Profile.Home)
 	if err != nil || !info.IsDir() {
 		return TurnObservation{FailureKind: FailurePreflight}, errors.New("configured profile home unavailable")
+	}
+	if _, err := VerifyRoleLaunchWithBlockedPaths(t.Profile.Command, t.Artelctl, t.BlockedPaths...); err != nil {
+		return TurnObservation{FailureKind: FailureSpawn}, fmt.Errorf("configured ACP command unavailable: %w", err)
 	}
 	return runSupervised(ctx, t)
 }

@@ -160,7 +160,7 @@ func deliveryGroupFail(errOut io.Writer, code int, message string) int {
 	return resultFail(errOut, "delivery-groups", code, message)
 }
 
-var deliveryGroupDefaultEndpoint = "http://127.0.0.1:7331"
+var deliveryGroupDefaultEndpoint = ""
 
 func defaultDeliveryGroupEndpoint() string {
 	if envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")); envEndpoint != "" {
@@ -172,7 +172,7 @@ func defaultDeliveryGroupEndpoint() string {
 func newDeliveryGroupFlagSet(prefix string, opts *deliveryGroupCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet(prefix, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", defaultDeliveryGroupEndpoint(), "local daemon URL (defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&opts.endpoint, "endpoint", defaultDeliveryGroupEndpoint(), "local daemon URL (defaults to ARTEL_ENDPOINT or local discovery)")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	_ = fs.Bool("json", false, "JSON output (default)")
 	fs.Usage = func() {
@@ -192,15 +192,19 @@ func parseDeliveryGroupFlags(fs *flag.FlagSet, args []string, opts *deliveryGrou
 	} else if err != nil || fs.NArg() != 0 {
 		return false, "invalid options"
 	}
+	var emptyEndpoint bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "expected-version" {
+		switch f.Name {
+		case "expected-version":
 			opts.hasExpectedVer = true
+		case "endpoint":
+			emptyEndpoint = opts.endpoint == ""
 		}
 	})
 	if strings.TrimSpace(os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")) != "" {
 		return false, "owner credential required; ARTEL_REQUEST_CREDENTIAL_FILE is not permitted for delivery group commands"
 	}
-	if local.Endpoint(opts.endpoint) != nil {
+	if emptyEndpoint || local.Endpoint(opts.endpoint) != nil {
 		return false, "invalid loopback endpoint"
 	}
 	return false, ""

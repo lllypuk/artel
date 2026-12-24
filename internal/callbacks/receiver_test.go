@@ -14,6 +14,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/callbacks"
@@ -97,7 +99,7 @@ func setupCallbackEnv(t *testing.T) (*store.Store, *httptest.Server, *callbacks.
 	srvCtx, srvCancel := context.WithCancel(t.Context())
 	t.Cleanup(srvCancel)
 	var handler http.Handler
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
 	handler = api.Protect(token, srv.Listener.Addr().String(), api.New(srvCtx, s))
@@ -135,12 +137,12 @@ func setupCallbackEnv(t *testing.T) (*store.Store, *httptest.Server, *callbacks.
 		t.Fatal(err)
 	}
 
-	cbClient, err := callbacks.NewClient(srv.URL, token)
+	cbClient, err := callbacks.NewClient(localtest.Daemon(t, srv.URL), token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(cbClient.Close)
-	evClient, err := requestevents.NewClient(srv.URL, token)
+	evClient, err := requestevents.NewClient(localtest.Daemon(t, srv.URL), token)
 	if err != nil {
 		t.Fatal(err)
 	}

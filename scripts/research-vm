@@ -19,6 +19,7 @@ tests="$work/tests"
 mkdir -p "$inputs/go" "$inputs/modules" "$tests/internal/acp/testdata" "$tests/internal/app"
 cp scripts/research-vm-guest "$inputs/research-vm-guest"
 cp internal/acp/testdata/research_agent.py internal/acp/testdata/agent.py "$tests/internal/acp/testdata/"
+chmod 0644 "$tests/internal/acp/testdata/research_agent.py" "$tests/internal/acp/testdata/agent.py"
 sed -nE 's/^func (TestRunResearch[A-Za-z0-9_]+)\(.*/\1/p' internal/acp/research_test.go > "$tests/internal/acp/research.tests"
 {
     sed -nE 's/^func (TestResearchExecutor[A-Za-z0-9_]+)\(.*/\1/p' internal/app/epic_research_test.go

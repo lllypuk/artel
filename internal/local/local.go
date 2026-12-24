@@ -19,6 +19,9 @@ import (
 // Paths holds independent local storage and credential locations.
 type Paths struct{ DataDir, TokenFile string }
 
+// DefaultDataDir is the pre-XDG fallback used by older daemons.
+func DefaultDataDir(home string) string { return filepath.Join(home, ".local", "share", "artel", "v2") }
+
 // Resolve applies XDG defaults without consulting the working directory.
 func Resolve(dataDir, tokenFile string) (Paths, error) {
 	home, err := os.UserHomeDir()
@@ -28,9 +31,10 @@ func Resolve(dataDir, tokenFile string) (Paths, error) {
 	if dataDir == "" {
 		base := os.Getenv("XDG_DATA_HOME")
 		if base == "" {
-			base = filepath.Join(home, ".local", "share")
+			dataDir = DefaultDataDir(home)
+		} else {
+			dataDir = filepath.Join(base, "artel", "v2")
 		}
-		dataDir = filepath.Join(base, "artel", "v2")
 	}
 	if tokenFile == "" {
 		base := os.Getenv("XDG_CONFIG_HOME")
@@ -289,10 +293,25 @@ func InitToken(path string) (string, error) {
 }
 
 // Lock holds an advisory file lock until Close. The lock file is never unlinked.
-type Lock struct{ file *os.File }
+type Lock struct {
+	file *os.File
+	path string
+}
 
 // Acquire refuses a second daemon using the same data directory.
 func Acquire(dir string) (*Lock, error) { return acquire(dir, "daemon.lock") }
+
+// AcquireExistingDataLock fences a known legacy data directory without
+// creating a directory or lock for an installation that does not exist.
+func AcquireExistingDataLock(dir string) (*Lock, error) {
+	if err := ValidatePrivateDir(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return openLock(filepath.Join(dir, "daemon.lock"), 0)
+}
 
 // AcquireFileLock serializes writers to a private file across atomic renames.
 // Hashing the base name keeps the sibling lock name within filesystem limits.
@@ -311,8 +330,14 @@ func acquire(dir, name string) (*Lock, error) {
 	if err := privateDir(dir); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, name)
-	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	return openLock(filepath.Join(dir, name), syscall.O_CREAT)
+}
+
+func openLock(path string, flags int) (*Lock, error) {
+	fd, err := syscall.Open(path, flags|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
+	if errors.Is(err, os.ErrNotExist) && flags == 0 {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, errors.New("cannot open daemon lock")
 	}
@@ -329,11 +354,24 @@ func acquire(dir, name string) (*Lock, error) {
 		_ = f.Close()
 		return nil, errors.New("data directory locked or unsafe")
 	}
-	return &Lock{f}, nil
+	return &Lock{file: f, path: path}, nil
 }
 
 // Close releases the lifetime lock.
 func (l *Lock) Close() error { return l.file.Close() }
+
+// Valid checks that the held descriptor still fences the published lock path.
+func (l *Lock) Valid() bool {
+	if ValidatePrivateDir(filepath.Dir(l.path)) != nil {
+		return false
+	}
+	held, err := l.file.Stat()
+	if err != nil {
+		return false
+	}
+	current, err := os.Lstat(l.path)
+	return err == nil && privateInfo(current, false) == nil && os.SameFile(held, current)
+}
 
 // ListenAddress validates a numeric IPv4 loopback bind, including ephemeral port 0.
 func ListenAddress(address string) error {
@@ -348,14 +386,15 @@ func ListenAddress(address string) error {
 	return nil
 }
 
-// Endpoint validates a credential-safe HTTP API endpoint without URL credentials.
+// Endpoint validates an optional daemon address selector. Both schemes select
+// the same numeric loopback address. Daemon clients always use TLS.
 func Endpoint(endpoint string) error {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return errors.New("invalid endpoint")
+	if endpoint == "" {
+		return nil
 	}
-	if u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.Contains(endpoint, "?") {
-		return errors.New("endpoint must be http://127.0.0.1:<port>")
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || endpoint != u.Scheme+"://"+u.Host {
+		return errors.New("endpoint must be a numeric loopback URL with a port")
 	}
 	if err = ListenAddress(u.Host); err != nil {
 		return err

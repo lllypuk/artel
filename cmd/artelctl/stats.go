@@ -114,7 +114,7 @@ func stats(args []string, out, errOut io.Writer) int {
 func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl stats "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	fs.BoolVar(&opts.jsonFlag, "json", false, "JSON output (default)")
 	if command != "reviews" {
@@ -345,20 +345,20 @@ func buildStatsPath(opts statsOptions) string {
 func fetchStats(opts statsOptions, token string) ([]byte, int, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+
+	connection, connectErr := discoverDaemon(opts.endpoint)
+	if connectErr != nil {
+		return nil, 1, connectErr.Error()
+	}
+	client := connection.HTTPClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; path and query parameters are strictly validated.
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.endpoint+buildStatsPath(opts), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, connection.Endpoint()+buildStatsPath(opts), nil)
 	if err != nil {
 		return nil, 1, "local API unavailable"
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport:     transport,
-		Timeout:       10 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	}
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
 	response, err := client.Do(req)
 	if err != nil {

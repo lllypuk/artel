@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -46,10 +47,40 @@ func buildFixtureCLI(t *testing.T) string {
 	t.Helper()
 	ctl := filepath.Join(t.TempDir(), "artelctl")
 	// #nosec G204 -- Only build this repository's CLI to the private fixture directory.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-tags", "artel_e2e", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+filepath.Dir(ctl), "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
 	return ctl
+}
+
+func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, handler http.Handler) *local.DaemonRecord {
+	t.Helper()
+	instance, err := db.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(nil)
+	t.Cleanup(server.Close)
+	address := server.Listener.Addr().String()
+	record, config, err := local.NewDaemonTLS(address, instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.TLS = config
+	server.Config.Handler = api.Protect(token, address, handler, record)
+	server.StartTLS()
+
+	_, port, _ := strings.Cut(address, ":")
+	dir := filepath.Join(local.OwnerDirectory(filepath.Dir(cli)), "fixtures", port)
+	lock, err := local.AcquireOwner(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err = local.PublishDaemonRecord(dir, lock, record); err != nil {
+		t.Fatal(err)
+	}
+	return &record
 }
 
 func TestACPWorkerInterruptedSubmissionAndUnsupportedProfile(t *testing.T) {
@@ -126,16 +157,14 @@ func setupACPWorker(t *testing.T, mode, cli string) (*fixture, domain.Project, s
 	dataDir := filepath.Dir(f.path)
 	tokenFile := filepath.Join(t.TempDir(), "owner.token")
 	workspaces := app.NewRequestWorkspaces(f.s, dataDir, tokenFile, cli, coord.Home, dev.Home)
-	server := httptest.NewUnstartedServer(nil)
-	server.Config.Handler = api.Protect(owner, server.Listener.Addr().String(), api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
-	server.Start()
-	t.Cleanup(server.Close)
+	record := serveACPFixture(t, cli, f.s, owner, api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
 	w := app.ACPWorkers{
 		Config:     acp.Config{Artelctl: cli, TurnTimeoutSeconds: 30, Projects: map[string]acp.Project{p.ID: {Coordinator: coord, Developer: dev}}},
 		Database:   f.s,
 		Paths:      local.Paths{DataDir: dataDir, TokenFile: tokenFile},
 		OwnerToken: owner,
-		Endpoint:   server.URL,
+		Endpoint:   record.Endpoint,
+		Daemon:     record,
 		Workspaces: workspaces,
 	}
 	return f, p, baseSHA, coord, dev, owner, w

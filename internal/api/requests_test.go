@@ -15,6 +15,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -93,6 +94,19 @@ type workAPI struct {
 	owner         app.RequestCredential
 }
 
+func protectWorkFixture(t *testing.T, s *store.Store, token, host string, handler http.Handler) http.Handler {
+	t.Helper()
+	instance, err := s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, _, err := local.NewDaemonTLS(host, instance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Protect(token, host, handler, record)
+}
+
 func (f *workAPI) reopen() {
 	f.t.Helper()
 	if f.store != nil {
@@ -105,7 +119,7 @@ func (f *workAPI) reopen() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(f.t.Context(), f.store))
+	f.handler = protectWorkFixture(f.t, f.store, f.owner.Token, "127.0.0.1:7331", New(f.t.Context(), f.store))
 }
 
 func (f *workAPI) call(who app.RequestCredential, method, path, key string, body any, status int) []byte {
@@ -618,7 +632,7 @@ func TestRequestReviewHTTPContractVisibilityAndBoundaries(t *testing.T) {
 		}
 	})
 	ws := app.NewRequestWorkspaces(f.store, filepath.Dir(f.path))
-	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store, WithRequestWorkspaces(ws)))
+	f.handler = protectWorkFixture(t, f.store, f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store, WithRequestWorkspaces(ws)))
 	var baseSHA string
 	f.project, _, baseSHA = gitEventProject(t, f.store)
 

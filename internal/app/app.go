@@ -47,9 +47,40 @@ type Command struct {
 	ExpectedResultID     *string            `json:"expected_result_id,omitempty"`
 }
 
-type Service struct{ store *store.Store }
+type Service struct {
+	store               *store.Store
+	runtime             *ACPRuntime
+	testHookAfterCommit func(context.Context) error
+}
 
 func New(s *store.Store) *Service { return &Service{store: s} }
+
+// NewWithRuntime constructs a manual Service that refreshes runtime after
+// committed project creation and root_path or archive changes without global
+// RecoverACP.
+func NewWithRuntime(s *store.Store, runtime *ACPRuntime) *Service {
+	return &Service{store: s, runtime: runtime}
+}
+
+func needsRuntimeRefresh(c Command) bool {
+	if c.Action == CreateProject {
+		return true
+	}
+	return c.Action == EditProject && (c.Archived != nil || c.RootPath != nil)
+}
+
+func (s *Service) refreshRuntimeAfterCommit(ctx context.Context) error {
+	if s.testHookAfterCommit != nil {
+		if err := s.testHookAfterCommit(ctx); err != nil {
+			return err
+		}
+	}
+	if s.runtime == nil {
+		return nil
+	}
+	_, err := s.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout)
+	return err
+}
 
 func (s *Service) Execute(ctx context.Context, key, method, path string, c Command) (store.Result, error) {
 	id, err := uuid.Parse(key)
@@ -66,18 +97,27 @@ func (s *Service) Execute(ctx context.Context, key, method, path string, c Comma
 			return execute(snap, c)
 		})
 	}
+	var result store.Result
+	var applyErr error
 	if c.Action == EditProject && c.Archived != nil && c.ProjectID != "" {
-		var result store.Result
-		var applyErr error
 		if lockErr := s.store.WithDeliveryPolicyLock(ctx, c.ProjectID, func() error {
 			result, applyErr = apply()
 			return nil
 		}); lockErr != nil {
 			return store.Result{}, MapWorkspaceAPIError(lockErr)
 		}
-		return result, applyErr
+	} else {
+		result, applyErr = apply()
 	}
-	return apply()
+	if applyErr != nil {
+		return store.Result{}, applyErr
+	}
+	if needsRuntimeRefresh(c) {
+		if err := s.refreshRuntimeAfterCommit(ctx); err != nil {
+			return store.Result{}, err
+		}
+	}
+	return result, nil
 }
 
 func execute(snap *store.Snapshot, c Command) (store.Result, *store.Event, error) {

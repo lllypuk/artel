@@ -100,7 +100,7 @@ func blockReactionsCmd(args []string, out, errOut io.Writer) int {
 func newBlockReactionsOwnerFlagSet(sub string, opts *blockReactionsCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl block-reactions "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	fs.Usage = func() {
 		w := fs.Output()
@@ -149,7 +149,11 @@ func newOwnerBlockReactionClient(opts blockReactionsCLIOptions) (*blockreactions
 	if err != nil {
 		return nil, "", "", errors.New("owner credential unavailable or unsafe")
 	}
-	client, err := blockreactions.NewOwnerClient(opts.endpoint, token)
+	connection, err := discoverDaemon(opts.endpoint)
+	if err != nil {
+		return nil, "", "", err
+	}
+	client, err := blockreactions.NewOwnerClient(connection, token)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -685,7 +689,7 @@ func runBlockReactionsAgent(ctx context.Context, args []string, out, errOut io.W
 	var opts blockReactionsCLIOptions
 	fs := flag.NewFlagSet("artelctl block-reactions agent", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.bindingID, "binding", "", "block-reaction binding UUID (required)")
 	fs.StringVar(&opts.bindingTokenFile, "binding-token-file", "", "private 0600 dedicated binding credential file (required; never accepts owner credential)")
 	fs.StringVar(&opts.cursorFile, "cursor-file", "", "optional private 0600 scoped SSE cursor file for resume")
@@ -710,7 +714,11 @@ func runBlockReactionsAgent(ctx context.Context, args []string, out, errOut io.W
 	if err != nil {
 		return blockReactionsFail(errOut, 1, "binding credential unavailable, unsafe, or invalid format")
 	}
-	client, err := blockreactions.NewScopedClient(opts.endpoint, opts.bindingID, bindingToken)
+	connection, err := discoverDaemon(opts.endpoint)
+	if err != nil {
+		return blockReactionsFail(errOut, 1, err.Error())
+	}
+	client, err := blockreactions.NewScopedClient(connection, opts.bindingID, bindingToken)
 	if err != nil {
 		return blockReactionsFail(errOut, 1, err.Error())
 	}

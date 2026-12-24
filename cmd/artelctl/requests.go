@@ -124,7 +124,7 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	c := &requestCLI{method: spec.method, path: "/acp/v1/requests" + spec.path, ids: map[string]*string{}, body: map[string]any{}, query: url.Values{}}
-	fs.StringVar(&c.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL (owner mode defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&c.endpoint, "endpoint", "", "local daemon URL (owner mode defaults to ARTEL_ENDPOINT or local discovery)")
 	fs.StringVar(&c.token, "token-file", "", "private owner credential (owner mode defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.StringVar(&c.agentFile, "agent-file", "", "private assignment credential (defaults to ARTEL_REQUEST_CREDENTIAL_FILE)")
 	if c.method == "POST" {
@@ -173,10 +173,38 @@ func (c *requestCLI) client() (resultOwnerClient, error) {
 	if id, ok := c.ids["request"]; ok && *id == "" {
 		*id = grant.RequestID
 	}
-	client := newAuthenticatedClient(c.endpoint, grant.Token)
+	connection, err := grantDaemon(c.endpoint, grant)
+	if err != nil {
+		return resultOwnerClient{}, err
+	}
+	client := newAuthenticatedClient(connection, grant.Token)
 	client.participant = grant.Participant
 	client.claim = grant.Claim
 	return client, nil
+}
+
+func grantDaemon(endpoint string, grant app.RequestCredential) (local.DaemonConnection, error) {
+	if grant.Daemon == nil {
+		if grant.Claim != "" {
+			return local.DaemonConnection{}, errors.New("assignment credential has no verified daemon identity; obtain a new grant")
+		}
+		return discoverDaemon(endpoint)
+	}
+	if grant.Claim != "" {
+		return local.PinnedDaemon(endpoint, *grant.Daemon)
+	}
+	pinned, err := local.PinnedDaemon("", *grant.Daemon)
+	if err != nil {
+		return local.DaemonConnection{}, err
+	}
+	discovered, err := discoverDaemon(endpoint)
+	if err != nil {
+		return local.PinnedDaemon(endpoint, *grant.Daemon)
+	}
+	if !pinned.SameDatabase(discovered) {
+		return local.DaemonConnection{}, errors.New("assignment credential belongs to a different daemon database")
+	}
+	return discovered, nil
 }
 
 func (c *requestCLI) prepare() error {
@@ -209,6 +237,9 @@ func (c *requestCLI) resolveAuthAndEndpoint(fs *flag.FlagSet) error {
 			agentSet = true
 		}
 	})
+	if endpointSet && c.endpoint == "" {
+		return errors.New("invalid loopback endpoint")
+	}
 	envToken := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE"))
 	envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT"))
 	if !agentSet {

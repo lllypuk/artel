@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -203,10 +204,10 @@ func TestAdvancingCursorsForDeepDecisionsAndChannel(t *testing.T) {
 		totalDecPg: 10,
 		totalChPg:  7,
 	}
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}

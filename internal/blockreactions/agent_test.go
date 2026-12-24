@@ -2,8 +2,13 @@ package blockreactions
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +21,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -64,7 +71,7 @@ func newTestBlockEnv(t *testing.T) *testBlockEnv {
 	t.Cleanup(cancel)
 
 	var handler http.Handler
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
@@ -74,7 +81,7 @@ func newTestBlockEnv(t *testing.T) *testBlockEnv {
 	}
 	handler = api.Protect(ownerToken, u.Host, api.New(ctx, s))
 
-	ownerClient, err := NewOwnerClient(srv.URL, ownerToken)
+	ownerClient, err := NewOwnerClient(localtest.Daemon(t, srv.URL), ownerToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +239,7 @@ func (e *testBlockEnv) bind(reqID, recipient string) (domain.BlockReactionBindin
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	sc, err := NewScopedClient(e.srv.URL, b.ID, token)
+	sc, err := NewScopedClient(localtest.Daemon(e.t, e.srv.URL), b.ID, token)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -614,13 +621,182 @@ func TestScopedClientRejectsNonPrefixedTokens(t *testing.T) {
 		local.BlockReactionTokenPrefix + strings.Repeat("A", 64),
 		"artel_br2_" + strings.Repeat("a", 64),
 	} {
-		if _, err := NewScopedClient("http://127.0.0.1:7331", bindingID, bad); err == nil {
+		if _, err := NewScopedClient(local.DaemonConnection{}, bindingID, bad); err == nil {
 			t.Fatalf("NewScopedClient unexpectedly accepted invalid token %q", bad)
 		}
 	}
-	sc, err := NewScopedClient("http://127.0.0.1:7331", bindingID, local.BlockReactionTokenPrefix+strings.Repeat("a", 64))
+	sc, err := NewScopedClient(local.DaemonConnection{}, bindingID, local.BlockReactionTokenPrefix+strings.Repeat("a", 64))
 	if err != nil {
 		t.Fatalf("NewScopedClient rejected valid prefixed token: %v", err)
 	}
 	sc.Close()
+}
+
+func startBlockReactionTLSFixture(t *testing.T, ownerDir, database string, handler http.HandlerFunc) *http.Server {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	record, cfg, err := local.NewDaemonTLS(listener.Addr().String(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := local.AcquireOwner(ownerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.PublishDaemonRecord(ownerDir, lock, record); err != nil {
+		_ = lock.Close()
+		t.Fatal(err)
+	}
+	_ = lock.Close()
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(tls.NewListener(listener, cfg)) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("stop block-reaction TLS fixture: %v", err)
+		}
+	})
+	return srv
+}
+
+func startResetCheckRunner(t *testing.T, ctx context.Context, mode string, sc *ScopedClient, cursorFile string, connected chan<- struct{}) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	signal := func() {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+	}
+	if mode == "scoped-watch" {
+		go func() {
+			done <- sc.WatchEvents(ctx, WatchOptions{
+				CursorFile:   cursorFile,
+				ReconnectMin: 20 * time.Millisecond,
+				ReconnectMax: 50 * time.Millisecond,
+				OnEvent: func(domain.RequestEvent) error {
+					signal()
+					return nil
+				},
+			})
+		}()
+		return done
+	}
+	agent, err := NewAgent(sc, DeterministicAnalyzer{}, AgentOptions{
+		CursorFile:     cursorFile,
+		HandlerID:      "reset-check",
+		RetryInterval:  25 * time.Millisecond,
+		BackoffMin:     20 * time.Millisecond,
+		BackoffMax:     50 * time.Millisecond,
+		AnalyzeTimeout: time.Second,
+		OnConnect:      func(string) { signal() },
+		OnEvent:        func(AgentEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- agent.Run(ctx) }()
+	return done
+}
+
+func TestScopedWatchAndAgentExitResetRequiredOnDatabaseAndPortChange(t *testing.T) {
+	for _, mode := range []string{"scoped-watch", "agent-run"} {
+		t.Run(mode, func(t *testing.T) {
+			ownerDir := filepath.Join(t.TempDir(), "owner")
+			db1 := uuid.NewV4().String()
+			db2 := uuid.NewV4().String()
+			bindingID := uuid.NewV4().String()
+			reqID := uuid.NewV4().String()
+			token := local.BlockReactionTokenPrefix + strings.Repeat("b", 64)
+			ev1 := domain.RequestEvent{
+				InstanceID:  db1,
+				EventID:     uuid.NewV4().String(),
+				Seq:         1,
+				Kind:        domain.RequestEventWorkBlocked,
+				RequestID:   reqID,
+				ProjectID:   uuid.NewV4().String(),
+				BlockSource: domain.RequestBlockSourceReview,
+				ReviewID:    uuid.NewV4().String(),
+				ReviewState: string(domain.RequestReviewFailed),
+				OccurredAt:  time.Now().UTC().Format(time.RFC3339Nano),
+			}
+			evBytes, err := json.Marshal(ev1)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			srv1 := startBlockReactionTLSFixture(t, ownerDir, db1, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+token {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/stream") {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("X-Artel-Instance-ID", db1)
+					_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev1.Seq, ev1.Kind, evBytes)
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"reactions":[],"next_after":0}`))
+			})
+
+			conn, err := local.DiscoverDaemonIn("", ownerDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc, err := NewScopedClient(conn, bindingID, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sc.Close()
+
+			cursorFile := filepath.Join(t.TempDir(), "priv", "cursor.json")
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			connected := make(chan struct{}, 1)
+			done := startResetCheckRunner(t, ctx, mode, sc, cursorFile, connected)
+
+			select {
+			case <-connected:
+			case <-ctx.Done():
+				t.Fatalf("%s did not connect to initial daemon", mode)
+			}
+			if err := srv1.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Replacement daemon starts on a new port with a different database UUID.
+			var foreignRequests atomic.Int64
+			startBlockReactionTLSFixture(t, ownerDir, db2, func(w http.ResponseWriter, _ *http.Request) {
+				foreignRequests.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+			})
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrResetRequired) {
+					t.Fatalf("%s: expected ErrResetRequired on DB+port change, got %v", mode, err)
+				}
+			case <-ctx.Done():
+				t.Fatalf("%s did not exit on simultaneous database and port change", mode)
+			}
+			if foreignRequests.Load() != 0 {
+				t.Fatalf("%s sent %d requests to foreign database listener", mode, foreignRequests.Load())
+			}
+			cursorLock, err := local.AcquireFileLock(cursorFile)
+			if err != nil {
+				t.Fatalf("%s retained cursor lock after exit: %v", mode, err)
+			}
+			if err := cursorLock.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

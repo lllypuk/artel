@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -681,10 +682,10 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 	fx.openTurns.Store(1)
 	fx.failOpenReviews.Store(true)
 
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +718,9 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 	diag := func() string { return screen.LastFrame() }
 
 	// 1. Main view & ViewRequest must NEVER hit stats reviews.
-	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 2 }, diag)
+	waitUntilCond(t, "initial overview", func() bool {
+		return fx.overviewHits.Load() >= 2 && screenContainsAll(screen, "> [Альфа] Активный отчёт")
+	}, diag)
 	if fx.openReviewsHits.Load() != 0 || fx.doneReviewsHits.Load() != 0 {
 		t.Fatalf("ViewMain fetched stats reviews prematurely: open=%d done=%d", fx.openReviewsHits.Load(), fx.doneReviewsHits.Load())
 	}
@@ -779,7 +782,9 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 	keys <- Key{Code: KeyRune, Rune: 'c'}
 	keys <- Key{Code: KeyRune, Rune: 'G'}
 	keys <- Key{Code: KeyEnter} // ViewRequest for doneReq
-	waitUntilCond(t, "done ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "Закрытый отчёт") }, diag)
+	waitUntilCond(t, "done ViewRequest loaded", func() bool {
+		return screenContainsAll(screen, "ДЕТАЛИ ЗАПРОСА", "Закрытый отчёт")
+	}, diag)
 	keys <- Key{Code: KeyEnter} // Enter on ViewRequest opens ViewRequestReport!
 	waitUntilCond(t, "done ViewRequestReport loaded", func() bool {
 		f := screen.LastFrame()
@@ -945,10 +950,10 @@ func TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen(t *testing.T) {
 	fx := &settlingReportFixture{}
 	fx.closingTurnOpen.Store(true)
 
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -969,7 +974,9 @@ func TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen(t *testing.T) {
 	}()
 
 	diag := func() string { return screen.LastFrame() }
-	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "overview loaded", func() bool {
+		return screenContainsAll(screen, "ЗАВЕРШЁННЫЕ (1)")
+	}, diag)
 
 	// Expand done, open ViewRequest, open ViewRequestReport while closing turn is still open.
 	keys <- Key{Code: KeyRune, Rune: 'c'}
@@ -1034,7 +1041,7 @@ func TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen(t *testing.T) {
 // zero waits/returns/owner answers, while valid stats reviews stays intact.
 func TestRequestReportRejectsEmptyMetricsPayloadPreservingReviews(t *testing.T) {
 	asOf := time.Date(2026, 12, 16, 11, 10, 0, 0, time.UTC).Format(time.RFC3339Nano)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/stats/requests/" + testDoneReqID:
@@ -1071,7 +1078,7 @@ func TestRequestReportRejectsEmptyMetricsPayloadPreservingReviews(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1223,10 +1230,10 @@ func (f *liveReportFixture) handle(w http.ResponseWriter, r *http.Request) {
 // polling pauses completely.
 func TestRunnerRequestReportLiveUnfinishedRefreshAndVisibility(t *testing.T) {
 	fx := &liveReportFixture{}
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1247,10 +1254,15 @@ func TestRunnerRequestReportLiveUnfinishedRefreshAndVisibility(t *testing.T) {
 	}()
 
 	diag := func() string { return screen.LastFrame() }
-	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "overview loaded", func() bool {
+		return screenContainsAll(screen, "> [Вопрос] [Альфа] Выбор?", "Ожидание решения в реальном времени")
+	}, diag)
 
 	// Open active request from feed (Tab -> Enter) -> open report ('t').
 	keys <- Key{Code: KeyTab}
+	waitUntilCond(t, "active request selected", func() bool {
+		return screenContainsAll(screen, "> [Альфа] Ожидание решения в реальном времени")
+	}, diag)
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
 	keys <- Key{Code: KeyRune, Rune: 't'}
@@ -1298,7 +1310,7 @@ func TestRequestReportTodoUnknownStateAndLongGoalPreview(t *testing.T) {
 	asOf := now.Format(time.RFC3339Nano)
 
 	// 1. Validate flow.state="unknown" passes RequestMetricsForReport.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
 			ProjectID: testProjID, RequestID: testLiveReqID, Window: store.MetricsWindow{AsOf: asOf},
@@ -1306,7 +1318,7 @@ func TestRequestReportTodoUnknownStateAndLongGoalPreview(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1548,10 +1560,10 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 //     polling, and caches the done detail across Esc + reopen.
 func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *testing.T) {
 	fx := &liveViewRequestFixture{}
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1572,7 +1584,9 @@ func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *test
 	}()
 
 	diag := func() string { return screen.LastFrame() }
-	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "overview loaded", func() bool {
+		return screenContainsAll(screen, "> [Альфа] Длинный ход в деталях")
+	}, diag)
 
 	// Open ViewRequest at step 0 (5s into a long turn).
 	keys <- Key{Code: KeyEnter}
@@ -1690,7 +1704,9 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 		return !strings.Contains(screen.LastFrame(), "показана часть истории")
 	}, diag)
 	keys <- Key{Code: KeyEsc}
-	waitUntilCond(t, "returned to ViewMain", func() bool { return !strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
+	waitUntilCond(t, "returned to ViewMain", func() bool {
+		return screenContainsAll(screen, "АКТИВНЫЕ (", "ЗАВЕРШЁННЫЕ (")
+	}, diag)
 	keys <- Key{Code: KeyRune, Rune: 'c'}
 	keys <- Key{Code: KeyRune, Rune: 'G'}
 	keys <- Key{Code: KeyEnter}

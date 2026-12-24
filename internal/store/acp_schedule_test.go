@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -913,11 +915,13 @@ func TestClaimProjectWorkEpicResearchPreClaimFreshnessAndLiveSlotHold(t *testing
 	moveGoal := mustCreateManagedBrief(t, sMove, projMove, "Root moves before claim")
 	mustEnqueueEpicResearch(t, sMove, moveGoal.ID, "", sampleResearchInput(projMove, root1, sha, 0))
 	moveStoreProjectRoot(t, sMove, projMove, t.TempDir())
-	mustClaimNoWork(t, sMove, projMove, opt1, "moved root research must fail closed before claim")
+	// Changing the root can remove the last worker. Invalidate before any new claim.
 	moveView, err := sMove.ReadEpicGoal(t.Context(), projMove, moveGoal.ID)
 	if err != nil || moveView.Research == nil || moveView.Research.State != domain.EpicResearchFailed || moveView.Research.ReasonCode != "project_root_changed" {
 		t.Fatalf("moved root research not failed: %+v err=%v", moveView.Research, err)
 	}
+	moveStoreProjectRoot(t, sMove, projMove, root1)
+	mustClaimNoWork(t, sMove, projMove, opt1, "moved root research must fail closed before claim")
 
 	// 3. Live claimed research (state=setup) must NOT release its slot solely because goal version changed.
 	bLive := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
@@ -1061,4 +1065,554 @@ func TestArchiveProjectTerminatesQueuedResearchPreservingClaimedSlots(t *testing
 		}
 	}
 	setStoreProjectArchived(t, sLegacy, projLegacy, true)
+}
+
+func bindStoreTestProject(t *testing.T, s *Store, projectID, rootPath, commonDir string, limit int) {
+	t.Helper()
+	ver := strings.Repeat("a", 64)
+	project, found, err := s.Project(t.Context(), projectID)
+	if err != nil || !found {
+		t.Fatalf("load scheduling fixture %s: %v", projectID, err)
+	}
+	var review *domain.ProfileRef
+	if project.EffectiveReviewMode() == domain.ReviewModeRevmux {
+		review = &domain.ProfileRef{Name: "revmux", Version: ver}
+	}
+	if _, err := s.CreateProjectACPBinding(t.Context(), Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/bind", Hash: projectID,
+	}, domain.ProjectACPBinding{
+		ProjectID:             projectID,
+		CanonicalRoot:         rootPath,
+		RepoCommonDir:         commonDir,
+		ObjectFormat:          "sha1",
+		Coordinator:           domain.ProfileRef{Name: "coord", Version: ver},
+		Developer:             domain.ProfileRef{Name: "dev", Version: ver},
+		Review:                review,
+		MaxConcurrentRequests: limit,
+	}); err != nil {
+		t.Fatalf("CreateProjectACPBinding(%s): %v", projectID, err)
+	}
+}
+
+// TestClaimProjectWorkSharedGitCommonDirAcrossLinkedWorktreesAndWorkKinds
+// verifies that linked Git worktrees pointing at the same Git common directory
+// share one concurrency pool across static and bound projects, ACP turns,
+// revmux reviews, and background operations, while independent repos stay
+// parallel and concurrent claims never double-schedule the same request.
+func TestClaimProjectWorkSharedGitCommonDirAcrossLinkedWorktreesAndWorkKinds(t *testing.T) {
+	s := openTest(t)
+	sharedCommon := t.TempDir() + "/shared.git"
+	rootMain := t.TempDir() + "/main-checkout"
+	rootLinked := t.TempDir() + "/linked-worktree"
+	rootOther := t.TempDir() + "/other-repo"
+	otherCommon := t.TempDir() + "/other.git"
+
+	projStatic := addStoreProject(t, s, rootMain, domain.ReviewModeRevmux)
+	projBound := addStoreProject(t, s, rootLinked, domain.ReviewModeRevmux)
+	projOther := addStoreProject(t, s, rootOther, domain.ReviewModeCoordinator)
+	bindStoreTestProject(t, s, projBound, rootLinked, sharedCommon, 2)
+	bindStoreTestProject(t, s, projOther, rootOther, otherCommon, 1)
+
+	limits := map[string]int{projStatic: 1, projBound: 2, projOther: 1}
+	repoDirs := map[string]string{projStatic: sharedCommon, projBound: sharedCommon, projOther: otherCommon}
+	wsDirs := map[string]string{rootMain: sharedCommon, rootLinked: sharedCommon, rootOther: otherCommon}
+	optStatic := ProjectWorkClaimOptions{MaxConcurrent: 1, ProjectLimits: limits, ProjectRepoDirs: repoDirs, WorkspaceRepoDirs: wsDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+	optBound := ProjectWorkClaimOptions{MaxConcurrent: 2, ProjectLimits: limits, ProjectRepoDirs: repoDirs, WorkspaceRepoDirs: wsDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+	optOther := ProjectWorkClaimOptions{MaxConcurrent: 1, ProjectLimits: limits, ProjectRepoDirs: repoDirs, WorkspaceRepoDirs: wsDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+
+	reqStatic := createStoreRequest(t, s, projStatic, "Static repo work")
+	reqBound1 := createStoreRequest(t, s, projBound, "Bound linked-wt work 1")
+	reqBound2 := createStoreRequest(t, s, projBound, "Bound linked-wt work 2")
+	reqOther := createStoreRequest(t, s, projOther, "Independent repo work")
+
+	// 1. Static project holds an active ACP turn -> bound linked-worktree project MUST wait,
+	//    while independent repo project claims in parallel.
+	aStatic := mustClaimACPWork(t, s, projStatic, optStatic, reqStatic, domain.Coordinator)
+	mustClaimNoWork(t, s, projBound, optBound, "linked worktree must not get a second slot while static main repo runs")
+	aOther := mustClaimACPWork(t, s, projOther, optOther, reqOther, domain.Coordinator)
+	if err := s.FinishACP(t.Context(), aOther, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue epic research on bound project -> must also wait while static turn holds the shared Git slot.
+	sha := strings.Repeat("b", 40)
+	goalBound := mustCreateManagedBrief(t, s, projBound, "Research on linked wt")
+	inRes := sampleResearchInput(projBound, rootLinked, sha, 0)
+	inRes.RepoCommonDir = sharedCommon
+	mustEnqueueEpicResearch(t, s, goalBound.ID, "", inRes)
+	mustClaimNoWork(t, s, projBound, optBound, "linked worktree research must wait while static ACP turn holds shared Git repo")
+
+	// Release static turn -> bound project claims its queued research first (fair rowid order);
+	// active research on linked wt blocks static main checkout AND bound's 2nd slot (min(1,2)=1).
+	if err := s.FinishACP(t.Context(), aStatic, ""); err != nil {
+		t.Fatal(err)
+	}
+	resClaim := mustClaimResearchWork(t, s, projBound, optBound, goalBound.ID)
+	mustClaimNoWork(t, s, projBound, optBound, "strictest limit min(1,2)=1 blocks bound project 2nd slot during research")
+	mustClaimNoWork(t, s, projStatic, optStatic, "active research on linked wt must block static main checkout")
+	if err := s.FinishEpicResearch(t.Context(), resClaim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Bound ACP turn also enforces strictest limit min(1,2)=1 across shared Git repo.
+	aBound1 := mustClaimACPWork(t, s, projBound, optBound, reqBound1, domain.Coordinator)
+	mustClaimNoWork(t, s, projBound, optBound, "strictest limit min(1,2)=1 blocks bound project 2nd slot")
+	mustClaimNoWork(t, s, projStatic, optStatic, "shared Git repo blocks static project while bound project runs")
+	if err := s.FinishACP(t.Context(), aBound1, ""); err != nil {
+		t.Fatal(err)
+	}
+	aBound2 := mustClaimACPWork(t, s, projBound, optBound, reqBound2, domain.Coordinator)
+	if err := s.FinishACP(t.Context(), aBound2, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Archive static project -> bound project regains its full limit=2 across two distinct requests
+	//    while concurrent goroutines never double-claim the same request or exceed limit=2.
+	archiveStoreProject(t, s, projStatic)
+	r1 := createStoreRequest(t, s, projBound, "Parallel after archive 1")
+	r2 := createStoreRequest(t, s, projBound, "Parallel after archive 2")
+	r3 := createStoreRequest(t, s, projBound, "Parallel after archive 3")
+	var wg sync.WaitGroup
+	claimedCh := make(chan string, 8)
+	errCh := make(chan error, 8)
+	for range 6 {
+		wg.Go(func() {
+			w, err := s.ClaimProjectWork(t.Context(), projBound, optBound)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if w != nil && w.Assignment != nil {
+				claimedCh <- w.Assignment.RequestID
+			}
+		})
+	}
+	wg.Wait()
+	close(claimedCh)
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ClaimProjectWork error: %v", err)
+	}
+	seen := make(map[string]int)
+	for id := range claimedCh {
+		seen[id]++
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected exactly 2 distinct claimed requests at limit=2 (candidates %s,%s,%s), got %v", r1, r2, r3, seen)
+	}
+	for id, count := range seen {
+		if count != 1 {
+			t.Fatalf("request %s was claimed %d times concurrently", id, count)
+		}
+	}
+}
+
+// TestClaimProjectWorkPinnedActiveRepoSurvivesRootSwapWithoutMergingHistoricalRepos
+// verifies that active ACP turns (both setup before workspace binding and bound
+// running turns), active revmux reviews, and active epic research continue to
+// occupy their pinned Git common directory and enforce the strictest limit even
+// after the project's root path is swapped to a new repository in the runtime
+// snapshot, while independent repos stay parallel and historical completed work
+// never permanently merges the old and new repositories.
+func TestClaimProjectWorkPinnedActiveRepoSurvivesRootSwapWithoutMergingHistoricalRepos(t *testing.T) {
+	s := openTest(t)
+	sharedCommon := t.TempDir() + "/shared.git"
+	newLinkedCommon := t.TempDir() + "/new-linked.git"
+	otherCommon := t.TempDir() + "/other.git"
+	rootMain := t.TempDir() + "/main"
+	rootLinked := t.TempDir() + "/linked"
+	rootOther := t.TempDir() + "/other"
+
+	projMain := addStoreProject(t, s, rootMain, domain.ReviewModeRevmux)
+	projLinked := addStoreProject(t, s, rootLinked, domain.ReviewModeRevmux)
+	projOther := addStoreProject(t, s, rootOther, domain.ReviewModeCoordinator)
+	bindStoreTestProject(t, s, projMain, rootMain, sharedCommon, 2)
+	bindStoreTestProject(t, s, projOther, rootOther, otherCommon, 1)
+
+	limits := map[string]int{projMain: 2, projLinked: 1, projOther: 1}
+	initialRepoDirs := map[string]string{projMain: sharedCommon, projLinked: sharedCommon, projOther: otherCommon}
+	initialWSDirs := map[string]string{rootMain: sharedCommon, rootLinked: sharedCommon, rootOther: otherCommon}
+	swappedRepoDirs := map[string]string{projMain: sharedCommon, projLinked: newLinkedCommon, projOther: otherCommon}
+	swappedWSDirs := map[string]string{rootMain: sharedCommon, rootLinked: newLinkedCommon, rootOther: otherCommon}
+
+	optLinkedInitial := ProjectWorkClaimOptions{MaxConcurrent: 1, ProjectLimits: limits, ProjectRepoDirs: initialRepoDirs, WorkspaceRepoDirs: initialWSDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+	optMainSwapped := ProjectWorkClaimOptions{MaxConcurrent: 2, ProjectLimits: limits, ProjectRepoDirs: swappedRepoDirs, WorkspaceRepoDirs: swappedWSDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+	optLinkedSwapped := ProjectWorkClaimOptions{MaxConcurrent: 1, ProjectLimits: limits, ProjectRepoDirs: swappedRepoDirs, WorkspaceRepoDirs: swappedWSDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+	optOtherSwapped := ProjectWorkClaimOptions{MaxConcurrent: 1, ProjectLimits: limits, ProjectRepoDirs: swappedRepoDirs, WorkspaceRepoDirs: swappedWSDirs, ReviewMaxRounds: 3, IncludeResearch: true}
+
+	// 1. Setup before request_workspaces exists: claim on linked while mapped to sharedCommon,
+	//    then swap snapshot to newLinkedCommon -> projMain (limit 2) MUST still see active setup
+	//    on sharedCommon and strictest limit min(2,1)=1; independent projOther still runs.
+	rSetup := createStoreRequest(t, s, projLinked, "Setup before binding")
+	rMain1 := createStoreRequest(t, s, projMain, "Main req 1")
+	rOther := createStoreRequest(t, s, projOther, "Other repo req")
+
+	aSetup := mustClaimACPWork(t, s, projLinked, optLinkedInitial, rSetup, domain.Coordinator)
+	mustClaimNoWork(t, s, projMain, optMainSwapped, "active setup on sharedCommon must block main even after snapshot swap")
+	aOther := mustClaimACPWork(t, s, projOther, optOtherSwapped, rOther, domain.Coordinator)
+	if err := s.FinishACP(t.Context(), aOther, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseACPSetup(t.Context(), aSetup, "", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Active bound ACP turn (request_workspaces pinned to sharedCommon) survives snapshot swap.
+	if _, _, err := s.PinRequestWorkspace(t.Context(), RequestWorkspace{
+		RequestID: rSetup, ProjectRoot: rootLinked, RepoCommonDir: sharedCommon,
+		BaseRevision: strings.Repeat("a", 40), Branch: RequestWorkspaceBranchPrefix + rSetup,
+		WorktreePath: t.TempDir() + "/wt-" + rSetup,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), rSetup, RequestWorkspaceIdentity{
+		WorktreeDev: "1", WorktreeIno: "1", GitFileDev: "1", GitFileIno: "2",
+		AdminGitDir: t.TempDir() + "/admin-" + rSetup, AdminMarker: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aBound := mustClaimACPWork(t, s, projLinked, optLinkedSwapped, rSetup, domain.Coordinator)
+	if err := s.StartACPPrompt(t.Context(), aBound, "sess-linked", "pk"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimNoWork(t, s, projMain, optMainSwapped, "active running ACP pinned to sharedCommon must block main after snapshot swap")
+
+	// 3. Active revmux review on rSetup (pinned to sharedCommon) also blocks main after snapshot swap.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: rSetup, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	queueReadyReview(t, s, rSetup, strings.Repeat("b", 40))
+	if err := s.FinishACP(t.Context(), aBound, ""); err != nil {
+		t.Fatal(err)
+	}
+	revClaim := mustClaimReviewWork(t, s, projLinked, optLinkedSwapped, rSetup)
+	mustClaimNoWork(t, s, projMain, optMainSwapped, "active revmux review pinned to sharedCommon must block main after snapshot swap")
+	if _, err := s.FinishReview(t.Context(), revClaim, ReviewFinish{
+		State:      domain.RequestReviewPassed,
+		GatePassed: true,
+		Sources:    &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}},
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: rSetup, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
+		Revision: strings.Repeat("b", 40), Verification: "verified", Summary: "completed on old repo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Active epic research pinned to sharedCommon also blocks main after snapshot swap.
+	goal := mustCreateManagedBrief(t, s, projLinked, "Research pinned to old sharedCommon")
+	inRes := sampleResearchInput(projLinked, rootLinked, strings.Repeat("c", 40), 0)
+	inRes.RepoCommonDir = sharedCommon
+	mustEnqueueEpicResearch(t, s, goal.ID, "", inRes)
+	resClaim := mustClaimResearchWork(t, s, projLinked, optLinkedSwapped, goal.ID)
+	mustClaimNoWork(t, s, projMain, optMainSwapped, "active epic research pinned to sharedCommon must block main after snapshot swap")
+	if err := s.FinishEpicResearch(t.Context(), resClaim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Once old work on sharedCommon is completed, historical request_workspaces and
+	//    epic_research_attempts MUST NOT merge newLinkedCommon with sharedCommon:
+	//    projMain regains full limit=2 AND projLinked claims newLinkedCommon in parallel.
+	rMain2 := createStoreRequest(t, s, projMain, "Main req 2")
+	rNewLinked := createStoreRequest(t, s, projLinked, "New independent linked repo req")
+	aMain1 := mustClaimACPWork(t, s, projMain, optMainSwapped, rMain1, domain.Coordinator)
+	aMain2 := mustClaimACPWork(t, s, projMain, optMainSwapped, rMain2, domain.Coordinator)
+	aNewLinked := mustClaimACPWork(t, s, projLinked, optLinkedSwapped, rNewLinked, domain.Coordinator)
+	for _, a := range []*ACPAssignment{aMain1, aMain2, aNewLinked} {
+		if err := s.FinishACP(t.Context(), a, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func updateStoreProjectRoot(t *testing.T, s *Store, projectID, newRoot string) {
+	t.Helper()
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projectID {
+				snap.Projects[i].RootPath = newRoot
+				snap.Projects[i].Version++
+			}
+		}
+		return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+			Action: "project.edit", ProjectID: projectID, Timestamp: "2026-12-23T00:00:00Z", Changes: []Change{},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustClaimStaleRepo(t *testing.T, s *Store, projectID string, opts ProjectWorkClaimOptions, label string) {
+	t.Helper()
+	w, err := s.ClaimProjectWork(t.Context(), projectID, opts)
+	if !errors.Is(err, ErrClaimRepoStateStale) || w != nil {
+		t.Fatalf("%s: expected ErrClaimRepoStateStale and nil work, got w=%+v err=%v", label, w, err)
+	}
+}
+
+func TestClaimProjectWorkVerifyRepoSnapshotPreventsStaleIDAndBindingFallback(t *testing.T) {
+	s := openTest(t)
+	base := t.TempDir()
+	rootA := base + "/repoA"
+	linkedA := base + "/linkedA"
+	rootB := base + "/repoB"
+	rootB2 := base + "/repoB2"
+	rootHung := base + "/hung"
+	commonA := base + "/repoA.git"
+	commonB := base + "/repoB.git"
+	commonB2 := base + "/repoB2.git"
+
+	projA := addStoreProject(t, s, rootA, domain.ReviewModeCoordinator)
+	projB := addStoreProject(t, s, rootB, domain.ReviewModeCoordinator)
+	rA1 := createStoreRequest(t, s, projA, "A1")
+	rA2 := createStoreRequest(t, s, projA, "A2")
+
+	baseOpts := ProjectWorkClaimOptions{
+		MaxConcurrent:      2,
+		ProjectLimits:      map[string]int{projA: 2, projB: 1},
+		ProjectRepoDirs:    map[string]string{projA: commonA, projB: commonB},
+		WorkspaceRepoDirs:  map[string]string{rootA: commonA, rootB: commonB},
+		VerifyRepoSnapshot: true,
+		VerifiedProjectRepos: map[string]VerifiedProjectRepo{
+			projA: {RootPath: rootA, CommonDir: commonA},
+			projB: {RootPath: rootB, CommonDir: commonB},
+		},
+	}
+
+	// Claim A1 normally.
+	a1 := mustClaimACPWork(t, s, projA, baseOpts, rA1, domain.Coordinator)
+
+	// 1. Move B.root_path from rootB -> linkedA while opts still carry stale (B, rootB -> commonB)
+	//    and stale ProjectRepoDirs[B] = commonB. Must NOT map linkedA -> commonB by ID; must return ErrClaimRepoStateStale.
+	updateStoreProjectRoot(t, s, projB, linkedA)
+	mustClaimStaleRepo(t, s, projA, baseOpts, "stale root_path change on static B")
+
+	// Also ensure an archived foreign project's durable binding at linkedA (reused path!)
+	// does NOT populate wsToRepo[linkedA] or mask B's unverified root change.
+	projArchivedD := addStoreProject(t, s, linkedA+"-tmp", domain.ReviewModeCoordinator)
+	updateStoreProjectRoot(t, s, projB, rootB)
+	updateStoreProjectRoot(t, s, projArchivedD, linkedA)
+	bindStoreTestProject(t, s, projArchivedD, linkedA, base+"/oldD.git", 1)
+	archiveStoreProject(t, s, projArchivedD)
+	updateStoreProjectRoot(t, s, projArchivedD, linkedA+"-archived")
+	updateStoreProjectRoot(t, s, projB, linkedA)
+	mustClaimStaleRepo(t, s, projA, baseOpts, "archived foreign binding at reused linkedA path must not satisfy verification")
+
+	// Also ensure a stale durable binding (canonical_root=rootB != live linkedA2 after PATCH) does NOT poison linkedA2.
+	linkedA2 := base + "/linkedA2"
+	projBoundB := addStoreProject(t, s, rootB, domain.ReviewModeCoordinator)
+	bindStoreTestProject(t, s, projBoundB, rootB, commonB, 1)
+	updateStoreProjectRoot(t, s, projBoundB, linkedA2)
+	archiveStoreProject(t, s, projB)
+	boundStaleOpts := baseOpts
+	boundStaleOpts.ProjectLimits = map[string]int{projA: 2, projBoundB: 1}
+	boundStaleOpts.ProjectRepoDirs = map[string]string{projA: commonA, projBoundB: commonB}
+	boundStaleOpts.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA:      {RootPath: rootA, CommonDir: commonA},
+		projBoundB: {RootPath: rootB, CommonDir: commonB},
+	}
+	mustClaimStaleRepo(t, s, projA, boundStaleOpts, "stale durable binding canonical_root mismatch")
+	archiveStoreProject(t, s, projBoundB)
+
+	// Unarchive projB at linkedA for remaining assertions.
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projB {
+				snap.Projects[i].Archived = false
+				snap.Projects[i].Version++
+			}
+		}
+		return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+			Action: "project.unarchive", ProjectID: projB, Timestamp: "2026-12-23T00:01:00Z", Changes: []Change{},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Once linkedA is verified as commonA, A2 waits cleanly (nil, nil) without stale error.
+	verifiedOpts := baseOpts
+	verifiedOpts.WorkspaceRepoDirs = map[string]string{rootA: commonA, rootB: commonB, linkedA: commonA}
+	verifiedOpts.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA: {RootPath: rootA, CommonDir: commonA},
+		projB: {RootPath: linkedA, CommonDir: commonA},
+	}
+	mustClaimNoWork(t, s, projA, verifiedOpts, "verified linkedA enforces shared limit=1")
+
+	// 3. Seed an unpinned open request on B in linkedA, then move B.root_path to rootB2.
+	//    Missing WorkspaceRepoDirs[linkedA] triggers ErrClaimRepoStateStale; providing separate maps
+	//    (B -> rootB2/commonB2, WorkspaceRepoDirs[linkedA] -> commonA) enforces shared limit=1.
+	_ = createStoreRequest(t, s, projB, "Unpinned B queue in linkedA")
+	updateStoreProjectRoot(t, s, projB, rootB2)
+	missingOldWS := baseOpts
+	missingOldWS.WorkspaceRepoDirs = map[string]string{rootA: commonA, rootB2: commonB2}
+	missingOldWS.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA: {RootPath: rootA, CommonDir: commonA},
+		projB: {RootPath: rootB2, CommonDir: commonB2},
+	}
+	mustClaimStaleRepo(t, s, projA, missingOldWS, "missing unpinned open queue workspace map")
+
+	separateMaps := missingOldWS
+	separateMaps.WorkspaceRepoDirs = map[string]string{rootA: commonA, rootB2: commonB2, linkedA: commonA}
+	mustClaimNoWork(t, s, projA, separateMaps, "separate WorkspaceRepoDirs enforces limit from unpinned open queue")
+
+	// 4. New stricter project D on rootHung: unverified triggers ErrClaimRepoStateStale,
+	//    while a worktree check scoped to A proves disjointness and avoids stalling A.
+	archiveStoreProject(t, s, projB)
+	projHung := addStoreProject(t, s, rootHung, domain.ReviewModeCoordinator)
+	hungOpts := baseOpts
+	hungOpts.ProjectLimits = map[string]int{projA: 2, projHung: 1}
+	hungOpts.WorkspaceRepoDirs = map[string]string{rootA: commonA}
+	hungOpts.VerifiedProjectRepos = map[string]VerifiedProjectRepo{
+		projA: {RootPath: rootA, CommonDir: commonA},
+	}
+	mustClaimStaleRepo(t, s, projA, hungOpts, "new unverified stricter project")
+
+	hungOpts.CheckedUnresolvedRoots = map[string]bool{rootHung: true}
+	mustClaimNoWork(t, s, projA, hungOpts, "failed inspection alone cannot prove disjointness")
+	hungOpts.DisjointRootsByRepo = map[string]map[string]bool{commonA: {rootHung: true}}
+	a2 := mustClaimACPWork(t, s, projA, hungOpts, rA2, domain.Coordinator)
+
+	// 5. Tighter durable binding limit (1) overrides looser stale opts.MaxConcurrent/ProjectLimits (2).
+	bindStoreTestProject(t, s, projA, rootA, commonA, 1)
+	if err := s.FinishACP(t.Context(), a2, ""); err != nil {
+		t.Fatal(err)
+	}
+	rA3 := createStoreRequest(t, s, projA, "A3 blocked by tighter binding limit=1")
+	_ = rA3
+	mustClaimNoWork(t, s, projA, hungOpts, "tighter durable binding max_concurrent_requests=1 enforced inside tx")
+
+	if err := s.FinishACP(t.Context(), a1, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaimProjectWorkCheckSnapshotFreshAbortsAfterSQLiteWait(t *testing.T) {
+	s := openTest(t)
+	base := t.TempDir()
+	rootA := base + "/repoA"
+	commonA := base + "/repoA.git"
+	projA := addStoreProject(t, s, rootA, domain.ReviewModeCoordinator)
+	rA1 := createStoreRequest(t, s, projA, "A1")
+	rA2 := createStoreRequest(t, s, projA, "A2")
+
+	var fresh atomic.Bool
+	fresh.Store(true)
+	opts := ProjectWorkClaimOptions{
+		MaxConcurrent:      2,
+		ProjectLimits:      map[string]int{projA: 2},
+		WorkspaceRepoDirs:  map[string]string{rootA: commonA},
+		VerifyRepoSnapshot: true,
+		VerifiedProjectRepos: map[string]VerifiedProjectRepo{
+			projA: {RootPath: rootA, CommonDir: commonA},
+		},
+		CheckSnapshotFresh: fresh.Load,
+	}
+	a1 := mustClaimACPWork(t, s, projA, opts, rA1, domain.Coordinator)
+
+	// Hold an exclusive SQLite write transaction so ClaimProjectWork must wait on SQLite,
+	// then flip CheckSnapshotFresh to false before releasing the lock (simulating a snapshot
+	// generation advance between the last snapshot read and SQLite tx acquisition).
+	txEntered := make(chan struct{})
+	releaseTx := make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(_ *Snapshot) (Result, *Event, error) {
+			close(txEntered)
+			<-releaseTx
+			return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+				Action: "noop.hold", ProjectID: projA, Timestamp: "2026-12-23T01:25:00Z", Changes: []Change{},
+			}, nil
+		})
+		applyDone <- err
+	}()
+	<-txEntered
+
+	type claimRes struct {
+		work *ClaimedProjectWork
+		err  error
+	}
+	claimDone := make(chan claimRes, 1)
+	go func() {
+		w, err := s.ClaimProjectWork(t.Context(), projA, opts)
+		claimDone <- claimRes{work: w, err: err}
+	}()
+	// Give ClaimProjectWork time to enter BeginTx and block waiting on SQLite.
+	time.Sleep(40 * time.Millisecond)
+	fresh.Store(false)
+	close(releaseTx)
+
+	if err := <-applyDone; err != nil {
+		t.Fatalf("holding Apply failed: %v", err)
+	}
+	got := <-claimDone
+	if !errors.Is(got.err, ErrClaimRepoStateStale) || got.work != nil {
+		t.Fatalf("expected ErrClaimRepoStateStale after SQLite wait when snapshot generation advanced, got work=%+v err=%v", got.work, got.err)
+	}
+	turnsA2, err := s.ListACPTurns(t.Context(), ACPTurnFilter{RequestID: rA2})
+	if err != nil || len(turnsA2) != 0 {
+		t.Fatalf("expected 0 acp_turns rows for aborted claim of rA2, got len=%d err=%v", len(turnsA2), err)
+	}
+
+	// Once fresh again, A2 claims cleanly.
+	fresh.Store(true)
+	a2 := mustClaimACPWork(t, s, projA, opts, rA2, domain.Coordinator)
+	for _, a := range []*ACPAssignment{a1, a2} {
+		if err := s.FinishACP(t.Context(), a, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestResearchEnqueueChecksDurableProjectIdentity(t *testing.T) {
+	s := openTest(t)
+	root := t.TempDir()
+	proj := addStoreProject(t, s, root, domain.ReviewModeCoordinator)
+	in := sampleResearchInput(proj, root, strings.Repeat("e", 40), 0)
+	bindStoreTestProject(t, s, proj, root, in.RepoCommonDir, 1)
+	goal := mustCreateManagedBrief(t, s, proj, "Enqueue while refresh is delayed")
+	moved := t.TempDir()
+	moveStoreProjectRoot(t, s, proj, moved)
+	stale := in
+	stale.ProjectRoot = moved
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
+		t.Fatal("queued research after root changed before profile refresh")
+	}
+	moveStoreProjectRoot(t, s, proj, root)
+	stale = in
+	stale.RepoCommonDir = moved
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
+		t.Fatal("queued research after repository identity changed")
+	}
+	stale = in
+	stale.BaseSHA = strings.Repeat("e", 64)
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), stale); err == nil {
+		t.Fatal("queued research after changing the bound Git object format")
+	}
+	mustEnqueueEpicResearch(t, s, goal.ID, "", in)
+}
+
+func TestClaimProjectWorkPinnedQueueNeedsItsOwnPeerCheck(t *testing.T) {
+	s := openTest(t)
+	x, y, linked := t.TempDir(), t.TempDir(), t.TempDir()
+	a := addStoreProject(t, s, x, domain.ReviewModeCoordinator)
+	first := startRequestWithReadyWorkspace(t, s, a, x, "old X1")
+	second := startRequestWithReadyWorkspace(t, s, a, x, "old X2")
+	moveStoreProjectRoot(t, s, a, y)
+	independent := startRequestWithReadyWorkspace(t, s, a, y, "new Y")
+	b := addStoreProject(t, s, linked, domain.ReviewModeCoordinator)
+	opts := ProjectWorkClaimOptions{MaxConcurrent: 2, ProjectLimits: map[string]int{a: 2, b: 1}, VerifyRepoSnapshot: true,
+		WorkspaceRepoDirs:      map[string]string{y: y + "/.git"},
+		CheckedUnresolvedRoots: map[string]bool{x: true, linked: true},
+	}
+	a1 := mustClaimACPWork(t, s, a, opts, first, domain.Coordinator)
+	opts.DisjointRootsByRepo = map[string]map[string]bool{y + "/.git": {linked: true, x: true}}
+	// Only Y could be inspected. Never infer that B is also independent of X.
+	mustClaimACPWork(t, s, a, opts, independent, domain.Coordinator)
+	if err := s.FinishACP(t.Context(), a1, ""); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimACPWork(t, s, a, opts, second, domain.Coordinator)
 }

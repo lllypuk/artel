@@ -48,6 +48,7 @@ type reviewAppEnv struct {
 	ownerToken string
 	workspaces *app.RequestWorkspaces
 	handler    http.Handler
+	daemon     *local.DaemonRecord
 }
 
 func writeFakeReviewACP(t *testing.T) string {
@@ -310,10 +311,7 @@ func setupReviewEnv(t *testing.T, cli string, mode domain.ReviewMode, withReview
 		workspaces.SetReviewPolicies(policies)
 	}
 	handler := api.Protect(ownerToken, "127.0.0.1:7331", api.New(t.Context(), s, api.WithRequestWorkspaces(workspaces)))
-	server := httptest.NewUnstartedServer(nil)
-	server.Config.Handler = api.Protect(ownerToken, server.Listener.Addr().String(), api.New(t.Context(), s, api.WithRequestWorkspaces(workspaces)))
-	server.Start()
-	t.Cleanup(server.Close)
+	record := serveACPFixture(t, cli, s, ownerToken, api.New(t.Context(), s, api.WithRequestWorkspaces(workspaces)))
 	return &reviewAppEnv{
 		t:          t,
 		f:          f,
@@ -331,7 +329,8 @@ func setupReviewEnv(t *testing.T, cli string, mode domain.ReviewMode, withReview
 		devHome:    devHome,
 		tokenFile:  tokenFile,
 		cli:        cli,
-		endpoint:   server.URL,
+		endpoint:   record.Endpoint,
+		daemon:     record,
 		ownerToken: ownerToken,
 		workspaces: workspaces,
 		handler:    handler,
@@ -508,6 +507,7 @@ func (e *reviewAppEnv) runWorkerUntilReviewRound(reqID string, round int, revCfg
 		Paths:      local.Paths{DataDir: filepath.Dir(e.f.path), TokenFile: e.tokenFile},
 		OwnerToken: e.ownerToken,
 		Endpoint:   e.endpoint,
+		Daemon:     e.daemon,
 		Workspaces: e.workspaces,
 	}
 	ctx, cancel := context.WithCancel(e.t.Context())
@@ -803,7 +803,7 @@ func runDefensiveNilReviewWorker(t *testing.T, env *reviewAppEnv, reqID string) 
 			},
 		},
 		Database: env.f.s, Paths: local.Paths{DataDir: dataDir, TokenFile: env.tokenFile},
-		OwnerToken: env.ownerToken, Endpoint: env.endpoint, CleanupLock: lock, Workspaces: env.workspaces,
+		OwnerToken: env.ownerToken, Endpoint: env.endpoint, Daemon: env.daemon, CleanupLock: lock, Workspaces: env.workspaces,
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -980,6 +980,7 @@ func TestReviewFailClosedGitDriftAndRestartRecovery(t *testing.T) {
 			Paths:      local.Paths{DataDir: filepath.Dir(env.f.path), TokenFile: env.tokenFile},
 			OwnerToken: env.ownerToken,
 			Endpoint:   env.endpoint,
+			Daemon:     env.daemon,
 			Workspaces: env.workspaces,
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1123,7 +1124,7 @@ func TestReviewCleanupPendingFencesSlotUntilLockRecovery(t *testing.T) {
 			},
 		},
 		Database: env.f.s, Paths: local.Paths{DataDir: dataDir, TokenFile: env.tokenFile},
-		OwnerToken: env.ownerToken, Endpoint: env.endpoint, CleanupLock: lock, Workspaces: env.workspaces,
+		OwnerToken: env.ownerToken, Endpoint: env.endpoint, Daemon: env.daemon, CleanupLock: lock, Workspaces: env.workspaces,
 	}
 	runErr := workers.Run(t.Context())
 	if !errors.Is(runErr, acp.ErrCleanupPending) {

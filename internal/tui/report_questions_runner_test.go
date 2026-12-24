@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -283,9 +284,9 @@ func (f *reportQuestionsFixture) doneReviewsReport(asOf string) store.RequestRev
 
 func newReportQuestionsClient(t *testing.T, fx *reportQuestionsFixture) *Client {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	t.Cleanup(srv.Close)
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +328,9 @@ var reportOpenDone = []Key{{Code: KeyRune, Rune: 'c'}, {Code: KeyRune, Rune: 'G'
 func openRequestReport(t *testing.T, fx *reportQuestionsFixture, screen *recordingScreen, keys chan Key, openKeys []Key, prepare func()) func() string {
 	t.Helper()
 	diag := func() string { return screen.LastFrame() }
-	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 2 }, diag)
+	waitUntilCond(t, "initial overview", func() bool {
+		return fx.overviewHits.Load() >= 2 && screenContainsAll(screen, "> [Альфа] Активный отчёт", "ЗАВЕРШЁННЫЕ (1)")
+	}, diag)
 	for _, k := range openKeys {
 		keys <- k
 	}

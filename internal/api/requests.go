@@ -12,6 +12,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -212,6 +213,9 @@ func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, t s
 		return
 	}
 	if t.Action == "credential" {
+		if record, ok := r.Context().Value(daemonRecordKey{}).(local.DaemonRecord); ok {
+			grant.Daemon = &record
+		}
 		value = grant
 	}
 	data, err := json.Marshal(value)

@@ -4,8 +4,9 @@ info:
   version: 0.1.0
   description: |
     Implemented opt-in observer pilot contract. Owner endpoints use the
-    existing numeric-loopback listener; observer endpoints exist only on the opt-in
-    private Unix socket. Security schemes are never interchangeable. No task writes,
+    loopback HTTPS listener after verifying the daemon identity from private
+    discovery before sending credentials; observer endpoints exist only on the
+    opt-in private Unix socket. Security schemes are never interchangeable. No task writes,
     delivery, prompts or automatic binding. Same-UID code is not sandboxed by tokens.
     JSON bodies are strict and at most 16384 bytes. Strings reject control characters.
     Owner paths are also referenced from openapi.yaml. UUIDs must be canonical,
@@ -66,7 +67,9 @@ x-state: |
   Identity exhaustion requires explicit new provisioning/binding/revocation; no GC.
 paths:
   /v1/observers:
-    servers: [{url: 'http://127.0.0.1:7331'}]
+    servers:
+      - url: https://127.0.0.1:7331
+        description: Verified loopback HTTPS owner API; verify daemon discovery before sending credentials
     get:
       operationId: listObservers
       security: [{OwnerBearer: []}]
@@ -78,7 +81,9 @@ paths:
               schema: {$ref: '#/components/schemas/Projection'}
         default: {$ref: '#/components/responses/OwnerError'}
   /v1/observers/{observer_id}:
-    servers: [{url: 'http://127.0.0.1:7331'}]
+    servers:
+      - url: https://127.0.0.1:7331
+        description: Verified loopback HTTPS owner API; verify daemon discovery before sending credentials
     parameters: [{$ref: '#/components/parameters/ObserverID'}]
     put:
       operationId: provisionObserver
@@ -97,7 +102,9 @@ paths:
               schema: {$ref: '#/components/schemas/OwnerResult'}
         default: {$ref: '#/components/responses/OwnerError'}
   /v1/observers/{observer_id}/binding:
-    servers: [{url: 'http://127.0.0.1:7331'}]
+    servers:
+      - url: https://127.0.0.1:7331
+        description: Verified loopback HTTPS owner API; verify daemon discovery before sending credentials
     parameters: [{$ref: '#/components/parameters/ObserverID'}]
     patch:
       operationId: bindObserver
@@ -116,7 +123,9 @@ paths:
               schema: {$ref: '#/components/schemas/OwnerResult'}
         default: {$ref: '#/components/responses/OwnerError'}
   /v1/observers/{observer_id}/revoke:
-    servers: [{url: 'http://127.0.0.1:7331'}]
+    servers:
+      - url: https://127.0.0.1:7331
+        description: Verified loopback HTTPS owner API; verify daemon discovery before sending credentials
     parameters: [{$ref: '#/components/parameters/ObserverID'}]
     post:
       operationId: revokeObserver
@@ -131,7 +140,9 @@ paths:
               schema: {$ref: '#/components/schemas/OwnerResult'}
         default: {$ref: '#/components/responses/OwnerError'}
   /v1/observers/{observer_id}/prune:
-    servers: [{url: 'http://127.0.0.1:7331'}]
+    servers:
+      - url: https://127.0.0.1:7331
+        description: Verified loopback HTTPS owner API; verify daemon discovery before sending credentials
     parameters: [{$ref: '#/components/parameters/ObserverID'}]
     post:
       operationId: pruneObserver
@@ -206,7 +217,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
-    OwnerBearer: {type: http, scheme: bearer, description: 'Existing owner credential, loopback only'}
+    OwnerBearer: {type: http, scheme: bearer, description: 'Existing owner credential, verified loopback HTTPS only'}
     ObserverBearer: {type: http, scheme: bearer, description: 'Per-observer credential, Unix socket only'}
   parameters:
     ObserverID:

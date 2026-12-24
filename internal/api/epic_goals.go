@@ -16,11 +16,9 @@ func mountEpicGoals(
 	s *store.Store,
 	workspaces *app.RequestWorkspaces,
 	readiness *app.ProjectReadiness,
+	probeSupervision func() error,
 	probeIsolation func() error,
 ) {
-	if probeIsolation == nil {
-		probeIsolation = acp.ProbeResearchIsolation
-	}
 	const goals = "/acp/v1/projects/{project}/epic-goals"
 	mux.HandleFunc("GET "+goals+"/{goal}", func(w http.ResponseWriter, r *http.Request) {
 		if err := requireRequestOwner(r); err != nil {
@@ -79,7 +77,7 @@ func mountEpicGoals(
 		sendStoreResult(w, res, err)
 	})
 	mux.HandleFunc("POST "+goals+"/{goal}/research", func(w http.ResponseWriter, r *http.Request) {
-		handleEnqueueEpicResearch(w, r, s, workspaces, readiness, probeIsolation)
+		handleEnqueueEpicResearch(w, r, s, workspaces, readiness, probeSupervision, probeIsolation)
 	})
 }
 
@@ -89,6 +87,7 @@ func handleEnqueueEpicResearch(
 	s *store.Store,
 	workspaces *app.RequestWorkspaces,
 	readiness *app.ProjectReadiness,
+	probeSupervision func() error,
 	probeIsolation func() error,
 ) {
 	// Authorize owner and validate idempotency key before reading any receipt.
@@ -133,10 +132,7 @@ func handleEnqueueEpicResearch(
 		publicError(w, err)
 		return
 	}
-	if mode == acp.ResearchNative {
-		probeIsolation = acp.ProbeResearchSupervision
-	}
-	if err := probeIsolation(); err != nil {
+	if err := acp.ProbeResearchModeWith(mode, probeSupervision, probeIsolation); err != nil {
 		publicError(w, domain.Conflict("research isolation is unavailable on this host; manual propose remains available"))
 		return
 	}
@@ -156,7 +152,7 @@ func handleEnqueueEpicResearch(
 		publicError(w, domain.Conflict(msg))
 		return
 	}
-	binding, err := readiness.ResearchBinding(projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot)
+	binding, err := readiness.ResearchBinding(projectID, projectRoot, insp)
 	if err != nil {
 		publicError(w, err)
 		return
@@ -167,6 +163,7 @@ func handleEnqueueEpicResearch(
 		ExpectedVersion: body.ExpectedVersion,
 		ProjectRoot:     projectRoot,
 		RepoCommonDir:   insp.RepoCommonDir,
+		ObjectFormat:    insp.ObjectFormat,
 		BaseSHA:         insp.HeadRevision,
 		Binding:         binding,
 	})

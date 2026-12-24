@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -310,16 +309,14 @@ func setupMissingModelWorker(t *testing.T, cli, scenario, devModel string) (*fix
 	dataDir := filepath.Dir(f.path)
 	tokenFile := filepath.Join(t.TempDir(), "owner.token")
 	workspaces := app.NewRequestWorkspaces(f.s, dataDir, tokenFile, cli, coord.Home, dev.Home)
-	server := httptest.NewUnstartedServer(nil)
-	server.Config.Handler = api.Protect(owner, server.Listener.Addr().String(), api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
-	server.Start()
-	t.Cleanup(server.Close)
+	record := serveACPFixture(t, cli, f.s, owner, api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
 	w := app.ACPWorkers{
 		Config:     acp.Config{Artelctl: cli, TurnTimeoutSeconds: 30, Projects: map[string]acp.Project{p.ID: {Coordinator: coord, Developer: dev}}},
 		Database:   f.s,
 		Paths:      local.Paths{DataDir: dataDir, TokenFile: tokenFile},
 		OwnerToken: owner,
-		Endpoint:   server.URL,
+		Endpoint:   record.Endpoint,
+		Daemon:     record,
 		Workspaces: workspaces,
 	}
 	return f, p, baseSHA, eventLog, w

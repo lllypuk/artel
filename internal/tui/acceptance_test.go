@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -365,7 +367,7 @@ func TestRequestAcceptanceRejectsMalformedOrIncompletePayloads(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
 				case "/v1/stats/requests/" + testDoneReqID:
@@ -378,7 +380,7 @@ func TestRequestAcceptanceRejectsMalformedOrIncompletePayloads(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client, err := NewClient(srv.URL, testSecretToken)
+			client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -424,7 +426,7 @@ func verifyIncompleteAgentRecoveryCounters(t *testing.T, badAgents map[string]an
 		"key":         map[string]any{"role": "developer"},
 		"reliability": map[string]any{"automatic_setup_retries": 0}, // missing confirmed_owner_unblocks & blocked_turns
 	}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/stats/requests/" + testDoneReqID:
@@ -438,7 +440,7 @@ func verifyIncompleteAgentRecoveryCounters(t *testing.T, badAgents map[string]an
 		}
 	}))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1172,8 +1174,8 @@ type acceptanceRunnerFixture struct {
 	asOf            string
 }
 
-func newAcceptanceRunnerServer(f *acceptanceRunnerFixture) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newAcceptanceRunnerServer(t *testing.T, f *acceptanceRunnerFixture) *httptest.Server {
+	return localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		st := f.liveReqState.Load().(string)
 		switch r.URL.Path {
@@ -1393,10 +1395,10 @@ func TestRequestAcceptanceRunnerLivePollPauseBehindHelpAndCacheInvalidation(t *t
 		asOf:  time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC).Format(time.RFC3339Nano),
 	}
 	f.liveReqState.Store("in_progress")
-	srv := newAcceptanceRunnerServer(f)
+	srv := newAcceptanceRunnerServer(t, f)
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1472,8 +1474,8 @@ type acceptanceRetryFixture struct {
 	asOf          string
 }
 
-func newAcceptanceRetryServer(f *acceptanceRetryFixture) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newAcceptanceRetryServer(t *testing.T, f *acceptanceRetryFixture) *httptest.Server {
+	return localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/overview":
@@ -1561,10 +1563,10 @@ func newAcceptanceRetryServer(f *acceptanceRetryFixture) *httptest.Server {
 // manual 'r' with loaded decisions/reopens or fail history during live polls.
 func TestRequestAcceptanceManualRefreshFailurePreservesHistoryAndCapsRetries(t *testing.T) {
 	f := &acceptanceRetryFixture{asOf: time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)}
-	srv := newAcceptanceRetryServer(f)
+	srv := newAcceptanceRetryServer(t, f)
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1711,7 +1713,7 @@ func assertFlatForbidsAll(t *testing.T, label, flat string, forbids []string) {
 func checkAcceptanceReviewSupersedesOlderACP(t *testing.T, now time.Time, asOf, revID string, failReviewHistory bool) {
 	t.Helper()
 	var reviewListHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/stats/requests/" + testLiveReqID:
@@ -1740,7 +1742,7 @@ func checkAcceptanceReviewSupersedesOlderACP(t *testing.T, now time.Time, asOf, 
 	}))
 	defer srv.Close()
 
-	c, err := NewClient(srv.URL, testSecretToken)
+	c, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1823,7 +1825,7 @@ func checkAcceptanceReverseOrderAndDevelopers(t *testing.T, now time.Time, asOf,
 				Blocker: store.LiveBlocker{Kind: "stalled", Outcome: strPtr("stalled")},
 			},
 		}
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
 			case "/v1/stats/requests/" + testLiveReqID:
@@ -1847,7 +1849,7 @@ func checkAcceptanceReverseOrderAndDevelopers(t *testing.T, now time.Time, asOf,
 		}))
 		defer srv.Close()
 
-		c, err := NewClient(srv.URL, testSecretToken)
+		c, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 		if err != nil {
 			t.Fatal(err)
 		}

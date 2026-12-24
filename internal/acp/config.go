@@ -13,10 +13,13 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 )
 
 const (
+	MaxCatalogProfiles           = 64
+	MaxConfiguredProjects        = 64
 	DefaultMaxConcurrentRequests = 1
 	MaxConcurrentRequestsLimit   = 8
 	MaxProfileOptions            = 16
@@ -123,6 +126,15 @@ type PlanningSkill struct {
 	OnMissing string `json:"on_missing"`
 }
 
+// SandboxedAgyCommand is the direct invocation created by artelctl init.
+func SandboxedAgyCommand(binary string) []string {
+	return []string{binary, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
+}
+
+func AgyAutoOptions() []Option {
+	return []Option{{ID: "mode", Value: "auto"}}
+}
+
 type Profile struct {
 	Command       []string       `json:"command"`
 	Home          string         `json:"home"`
@@ -178,6 +190,7 @@ type Project struct {
 	Research              *ResearchConfig       `json:"research,omitempty"`
 	DeliveryChecks        *DeliveryChecksConfig `json:"delivery_checks,omitempty"`
 	MaxConcurrentRequests int                   `json:"max_concurrent_requests,omitempty"`
+	ProfileRefs           ProjectProfileRefs    `json:"-"`
 }
 
 // EffectiveMaxConcurrentRequests returns the validated per-project concurrency
@@ -193,24 +206,37 @@ func (p Project) EffectiveMaxConcurrentRequests() int {
 }
 
 type rawProject struct {
-	Coordinator           Profile                  `json:"coordinator"`
-	Developer             Profile                  `json:"developer"`
+	Coordinator           *Profile                 `json:"coordinator,omitempty"`
+	CoordinatorProfile    string                   `json:"coordinator_profile,omitempty"`
+	Developer             *Profile                 `json:"developer,omitempty"`
+	DeveloperProfile      string                   `json:"developer_profile,omitempty"`
 	Review                *ReviewConfig            `json:"review,omitempty"`
+	ReviewProfile         string                   `json:"review_profile,omitempty"`
 	Research              *ResearchConfig          `json:"research,omitempty"`
+	ResearchProfile       string                   `json:"research_profile,omitempty"`
 	DeliveryChecks        *rawDeliveryChecksConfig `json:"delivery_checks,omitempty"`
+	DeliveryCheckProfile  string                   `json:"delivery_check_profile,omitempty"`
 	MaxConcurrentRequests json.RawMessage          `json:"max_concurrent_requests,omitempty"`
 }
 
 type rawConfig struct {
-	Artelctl           string                `json:"artelctl"`
-	TurnTimeoutSeconds int                   `json:"turn_timeout_seconds"`
-	Projects           map[string]rawProject `json:"projects"`
+	Artelctl              string                              `json:"artelctl"`
+	TurnTimeoutSeconds    int                                 `json:"turn_timeout_seconds"`
+	Profiles              map[string]*Profile                 `json:"profiles,omitempty"`
+	ReviewProfiles        map[string]*ReviewConfig            `json:"review_profiles,omitempty"`
+	ResearchProfiles      map[string]*ResearchConfig          `json:"research_profiles,omitempty"`
+	DeliveryCheckProfiles map[string]*rawDeliveryChecksConfig `json:"delivery_check_profiles,omitempty"`
+	Projects              map[string]*rawProject              `json:"projects,omitempty"`
 }
 
 type Config struct {
-	Artelctl           string             `json:"artelctl"`
-	TurnTimeoutSeconds int                `json:"turn_timeout_seconds"`
-	Projects           map[string]Project `json:"projects"`
+	Artelctl              string                          `json:"artelctl"`
+	TurnTimeoutSeconds    int                             `json:"turn_timeout_seconds"`
+	Profiles              map[string]Profile              `json:"profiles,omitempty"`
+	ReviewProfiles        map[string]ReviewConfig         `json:"review_profiles,omitempty"`
+	ResearchProfiles      map[string]ResearchConfig       `json:"research_profiles,omitempty"`
+	DeliveryCheckProfiles map[string]DeliveryChecksConfig `json:"delivery_check_profiles,omitempty"`
+	Projects              map[string]Project              `json:"projects,omitempty"`
 }
 
 func absolute(path string) bool { return filepath.IsAbs(path) && filepath.Clean(path) == path }
@@ -476,60 +502,308 @@ func ReadConfig(path string) (Config, error) {
 	if c.TurnTimeoutSeconds == 0 {
 		c.TurnTimeoutSeconds = 900
 	}
-	if !absolute(c.Artelctl) || c.TurnTimeoutSeconds < 1 || c.TurnTimeoutSeconds > 3600 || len(raw.Projects) == 0 || len(raw.Projects) > 64 {
-		return c, errors.New("invalid ACP executable, project count or timeout")
+	if err := validateConfigBounds(c, raw); err != nil {
+		return Config{}, err
+	}
+	if err := parseConfigCatalog(&c, raw); err != nil {
+		return Config{}, err
 	}
 	c.Projects = make(map[string]Project, len(raw.Projects))
 	for id, rp := range raw.Projects {
 		parsed, err := uuid.Parse(id)
-		if err != nil || parsed.String() != id || !rp.Coordinator.valid() || !rp.Developer.valid() || !rp.Review.normalizeAndValidate() {
-			return c, errors.New("invalid ACP project ID or role profile")
+		if err != nil || parsed.String() != id || rp == nil {
+			return Config{}, errors.New("invalid ACP project ID or role profile")
 		}
-		if !rp.Research.valid() {
-			return c, errors.New("invalid ACP research configuration")
-		}
-		limit, err := parseMaxConcurrentRequests(rp.MaxConcurrentRequests)
+		proj, err := resolveRawProject(rp, c)
 		if err != nil {
-			return c, err
+			return Config{}, err
 		}
-		deliveryChecks, err := parseDeliveryChecksConfig(rp.DeliveryChecks)
-		if err != nil {
-			return c, err
-		}
-		c.Projects[id] = Project{
-			Coordinator:           rp.Coordinator,
-			Developer:             rp.Developer,
-			Review:                rp.Review,
-			Research:              rp.Research,
-			DeliveryChecks:        deliveryChecks,
-			MaxConcurrentRequests: limit,
-		}
+		c.Projects[id] = proj
 	}
-	return c, validateResearchHomes(c.Projects)
+	if err := validateResearchHomes(c); err != nil {
+		return Config{}, err
+	}
+	return c, nil
 }
 
-func validateResearchHomes(projects map[string]Project) error {
-	for id, p := range projects {
-		if p.Research == nil || p.Research.Profile == nil {
+func validateConfigBounds(c Config, raw rawConfig) error {
+	if !absolute(c.Artelctl) || c.TurnTimeoutSeconds < 1 || c.TurnTimeoutSeconds > 3600 {
+		return errors.New("invalid ACP executable, project count or timeout")
+	}
+	if len(raw.Projects) > MaxConfiguredProjects ||
+		len(raw.Profiles) > MaxCatalogProfiles ||
+		len(raw.ReviewProfiles) > MaxCatalogProfiles ||
+		len(raw.ResearchProfiles) > MaxCatalogProfiles ||
+		len(raw.DeliveryCheckProfiles) > MaxCatalogProfiles ||
+		(len(raw.Projects) == 0 && len(raw.Profiles) == 0) {
+		return errors.New("invalid ACP executable, project count or timeout")
+	}
+	return nil
+}
+
+func parseConfigCatalog(c *Config, raw rawConfig) error {
+	if err := parseNamedRoleProfiles(c, raw.Profiles); err != nil {
+		return err
+	}
+	if err := parseNamedReviewProfiles(c, raw.ReviewProfiles); err != nil {
+		return err
+	}
+	if err := parseNamedResearchProfiles(c, raw.ResearchProfiles); err != nil {
+		return err
+	}
+	return parseNamedDeliveryCheckProfiles(c, raw.DeliveryCheckProfiles)
+}
+
+func parseNamedRoleProfiles(c *Config, raw map[string]*Profile) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	c.Profiles = make(map[string]Profile, len(raw))
+	for name, p := range raw {
+		if !domain.ValidProfileName(name) || p == nil || !p.valid() {
+			return errors.New("invalid ACP named role profile")
+		}
+		c.Profiles[name] = cloneProfile(*p)
+	}
+	return nil
+}
+
+func parseNamedReviewProfiles(c *Config, raw map[string]*ReviewConfig) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	c.ReviewProfiles = make(map[string]ReviewConfig, len(raw))
+	for name, r := range raw {
+		if !domain.ValidProfileName(name) || r == nil {
+			return errors.New("invalid ACP named review profile")
+		}
+		copied := cloneReviewConfig(r)
+		if !copied.normalizeAndValidate() {
+			return errors.New("invalid ACP named review profile")
+		}
+		c.ReviewProfiles[name] = *copied
+	}
+	return nil
+}
+
+func parseNamedResearchProfiles(c *Config, raw map[string]*ResearchConfig) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	c.ResearchProfiles = make(map[string]ResearchConfig, len(raw))
+	for name, r := range raw {
+		if !domain.ValidProfileName(name) || r == nil || !r.valid() {
+			return errors.New("invalid ACP named research profile")
+		}
+		c.ResearchProfiles[name] = *cloneResearchConfig(r)
+	}
+	return nil
+}
+
+func parseNamedDeliveryCheckProfiles(c *Config, raw map[string]*rawDeliveryChecksConfig) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	c.DeliveryCheckProfiles = make(map[string]DeliveryChecksConfig, len(raw))
+	for name, rawChecks := range raw {
+		if !domain.ValidProfileName(name) || rawChecks == nil {
+			return errors.New("invalid ACP named delivery checks profile")
+		}
+		parsed, err := parseDeliveryChecksConfig(rawChecks)
+		if err != nil {
+			return err
+		}
+		c.DeliveryCheckProfiles[name] = *parsed
+	}
+	return nil
+}
+
+func resolveRawRoleProfile(inline *Profile, refName string, catalog map[string]Profile) (Profile, *domain.ProfileRef, error) {
+	if (inline != nil) == (refName != "") {
+		return Profile{}, nil, errors.New("invalid ACP project ID or role profile")
+	}
+	if inline != nil {
+		if !inline.valid() {
+			return Profile{}, nil, errors.New("invalid ACP project ID or role profile")
+		}
+		return cloneProfile(*inline), nil, nil
+	}
+	if !domain.ValidProfileName(refName) {
+		return Profile{}, nil, errors.New("invalid ACP project ID or role profile")
+	}
+	p, ok := catalog[refName]
+	if !ok {
+		return Profile{}, nil, errors.New("unknown ACP named role profile")
+	}
+	copied := cloneProfile(p)
+	ref := &domain.ProfileRef{Name: refName, Version: copied.Version()}
+	return copied, ref, nil
+}
+
+func resolveRawReview(inline *ReviewConfig, refName string, catalog map[string]ReviewConfig) (*ReviewConfig, *domain.ProfileRef, error) {
+	if inline != nil && refName != "" {
+		return nil, nil, errors.New("invalid ACP project ID or role profile")
+	}
+	if inline != nil {
+		reviewCfg := cloneReviewConfig(inline)
+		if !reviewCfg.normalizeAndValidate() {
+			return nil, nil, errors.New("invalid ACP project ID or role profile")
+		}
+		return reviewCfg, nil, nil
+	}
+	if refName == "" {
+		return nil, nil, nil
+	}
+	r, ok := catalog[refName]
+	if !ok {
+		return nil, nil, errors.New("unknown ACP named review profile")
+	}
+	reviewCfg := cloneReviewConfig(&r)
+	return reviewCfg, &domain.ProfileRef{Name: refName, Version: reviewCfg.Version()}, nil
+}
+
+func resolveRawResearch(inline *ResearchConfig, refName string, catalog map[string]ResearchConfig) (*ResearchConfig, *domain.ProfileRef, error) {
+	if inline != nil && refName != "" {
+		return nil, nil, errors.New("invalid ACP research configuration")
+	}
+	if inline != nil {
+		researchCfg := cloneResearchConfig(inline)
+		if !researchCfg.valid() {
+			return nil, nil, errors.New("invalid ACP research configuration")
+		}
+		return researchCfg, nil, nil
+	}
+	if refName == "" {
+		return nil, nil, nil
+	}
+	r, ok := catalog[refName]
+	if !ok {
+		return nil, nil, errors.New("unknown ACP named research profile")
+	}
+	researchCfg := cloneResearchConfig(&r)
+	return researchCfg, &domain.ProfileRef{Name: refName, Version: researchCfg.Version()}, nil
+}
+
+func resolveRawDeliveryChecks(inline *rawDeliveryChecksConfig, refName string, catalog map[string]DeliveryChecksConfig) (*DeliveryChecksConfig, *domain.ProfileRef, error) {
+	if inline != nil && refName != "" {
+		return nil, nil, errors.New("invalid ACP project delivery checks config")
+	}
+	if inline != nil {
+		deliveryChecks, err := parseDeliveryChecksConfig(inline)
+		return deliveryChecks, nil, err
+	}
+	if refName == "" {
+		return nil, nil, nil
+	}
+	d, ok := catalog[refName]
+	if !ok {
+		return nil, nil, errors.New("unknown ACP named delivery checks profile")
+	}
+	deliveryChecks := cloneDeliveryChecksConfig(&d)
+	return deliveryChecks, &domain.ProfileRef{Name: refName, Version: deliveryChecks.Version()}, nil
+}
+
+func resolveRawProject(rp *rawProject, c Config) (Project, error) {
+	coord, coordRef, err := resolveRawRoleProfile(rp.Coordinator, rp.CoordinatorProfile, c.Profiles)
+	if err != nil {
+		return Project{}, err
+	}
+	dev, devRef, err := resolveRawRoleProfile(rp.Developer, rp.DeveloperProfile, c.Profiles)
+	if err != nil {
+		return Project{}, err
+	}
+	reviewCfg, reviewRef, err := resolveRawReview(rp.Review, rp.ReviewProfile, c.ReviewProfiles)
+	if err != nil {
+		return Project{}, err
+	}
+	researchCfg, researchRef, err := resolveRawResearch(rp.Research, rp.ResearchProfile, c.ResearchProfiles)
+	if err != nil {
+		return Project{}, err
+	}
+	deliveryChecks, checksRef, err := resolveRawDeliveryChecks(rp.DeliveryChecks, rp.DeliveryCheckProfile, c.DeliveryCheckProfiles)
+	if err != nil {
+		return Project{}, err
+	}
+	limit, err := parseMaxConcurrentRequests(rp.MaxConcurrentRequests)
+	if err != nil {
+		return Project{}, err
+	}
+	return Project{
+		Coordinator:           coord,
+		Developer:             dev,
+		Review:                reviewCfg,
+		Research:              researchCfg,
+		DeliveryChecks:        deliveryChecks,
+		MaxConcurrentRequests: limit,
+		ProfileRefs: ProjectProfileRefs{
+			Coordinator:    coordRef,
+			Developer:      devRef,
+			Review:         reviewRef,
+			Research:       researchRef,
+			DeliveryChecks: checksRef,
+		},
+	}, nil
+}
+
+type researchHomeEntry struct {
+	key  string
+	home string
+}
+
+func validateResearchHomes(c Config) error {
+	nonResearchRoots := make([]string, 0, len(c.Profiles)+2*len(c.ReviewProfiles)+4*len(c.Projects))
+	for _, p := range c.Profiles {
+		if p.Home != "" {
+			nonResearchRoots = append(nonResearchRoots, p.Home)
+		}
+	}
+	for _, r := range c.ReviewProfiles {
+		nonResearchRoots = append(nonResearchRoots, r.Home, r.ConfigDir)
+	}
+	for _, proj := range c.Projects {
+		nonResearchRoots = append(nonResearchRoots, proj.Coordinator.Home, proj.Developer.Home)
+		if proj.Review != nil {
+			nonResearchRoots = append(nonResearchRoots, proj.Review.Home, proj.Review.ConfigDir)
+		}
+	}
+
+	researchEntries := make([]researchHomeEntry, 0, len(c.ResearchProfiles)+len(c.Projects))
+	seenNamed := make(map[string]struct{}, len(c.ResearchProfiles))
+	for name, r := range c.ResearchProfiles {
+		if r.Profile != nil {
+			key := "named:" + name
+			seenNamed[key] = struct{}{}
+			researchEntries = append(researchEntries, researchHomeEntry{key: key, home: r.Profile.Home})
+		}
+	}
+	for id, proj := range c.Projects {
+		if proj.Research == nil || proj.Research.Profile == nil {
 			continue
 		}
-		home := p.Research.Profile.Home
-		for otherID, other := range projects {
-			if overlapsAnyPath(home, otherResearchPrivateRoots(id != otherID, other)) {
+		if proj.ProfileRefs.Research != nil {
+			key := "named:" + proj.ProfileRefs.Research.Name
+			if _, ok := seenNamed[key]; ok {
+				continue
+			}
+			seenNamed[key] = struct{}{}
+			researchEntries = append(researchEntries, researchHomeEntry{key: key, home: proj.Research.Profile.Home})
+			continue
+		}
+		researchEntries = append(researchEntries, researchHomeEntry{key: "inline:" + id, home: proj.Research.Profile.Home})
+	}
+
+	for i, a := range researchEntries {
+		if overlapsAnyPath(a.home, nonResearchRoots) {
+			return errors.New("ACP research HOME overlaps another configured private path")
+		}
+		for j, b := range researchEntries {
+			if i == j || a.key == b.key {
+				continue
+			}
+			if overlapsAnyPath(a.home, []string{b.home}) {
 				return errors.New("ACP research HOME overlaps another configured private path")
 			}
 		}
 	}
 	return nil
-}
-
-func otherResearchPrivateRoots(includeResearch bool, p Project) []string {
-	roots := []string{p.Coordinator.Home, p.Developer.Home}
-	if p.Review != nil {
-		roots = append(roots, p.Review.Home, p.Review.ConfigDir)
-	}
-	if includeResearch && p.Research != nil && p.Research.Profile != nil {
-		roots = append(roots, p.Research.Profile.Home)
-	}
-	return roots
 }

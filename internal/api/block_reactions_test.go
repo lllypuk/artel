@@ -403,7 +403,7 @@ func TestBlockReactionsHTTPStreamEventsRecoveryAndOpenAPIContract(t *testing.T) 
 
 func validateOpenAPIRequestError(t *testing.T, method, path, body string) error {
 	t.Helper()
-	r := httptest.NewRequestWithContext(t.Context(), method, "http://127.0.0.1:7331"+path, bytes.NewBufferString(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, "https://127.0.0.1:7331"+path, bytes.NewBufferString(body))
 	r.Host = "127.0.0.1:7331"
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Idempotency-Key", uuid.NewV4().String())

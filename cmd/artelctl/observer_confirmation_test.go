@@ -3,11 +3,12 @@ package main
 import (
 	"bytes"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/local"
@@ -29,7 +30,7 @@ func TestProvisionConfirmedWriteFailureRemainsResumable(t *testing.T) {
 	handler := api.New(t.Context(), s)
 	var sabotage atomic.Bool
 	sabotage.Store(true)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 		if r.Method == "PUT" && sabotage.Swap(false) {
 			// Force the post-ACK config validation/write to fail; this does not corrupt

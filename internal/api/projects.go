@@ -3,8 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -17,13 +21,218 @@ type projectListDTO struct {
 	Items []app.ProjectSummary `json:"items"`
 }
 
-func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness) {
+func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService) {
+	mux.HandleFunc("GET /v1/acp/profiles", func(w http.ResponseWriter, r *http.Request) {
+		handleListACPProfiles(w, r, attachment)
+	})
 	mux.HandleFunc("GET /v1/projects", func(w http.ResponseWriter, r *http.Request) {
 		handleListProjects(w, r, s)
+	})
+	mux.HandleFunc("GET /v1/projects/attach", func(w http.ResponseWriter, r *http.Request) {
+		handleAttachmentHistory(w, r, s)
+	})
+	mux.HandleFunc("POST /v1/projects/attach", func(w http.ResponseWriter, r *http.Request) {
+		handleAttachProject(w, r, attachment)
 	})
 	mux.HandleFunc("GET /v1/projects/{id}/readiness", func(w http.ResponseWriter, r *http.Request) {
 		handleProjectReadiness(w, r, readiness)
 	})
+}
+
+func handleListACPProfiles(w http.ResponseWriter, r *http.Request, attachment *app.ProjectAttachmentService) {
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown query parameter"))
+		return
+	}
+	catalog := attachment.Catalog()
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
+}
+
+func validateAttachNestedProfiles(fields map[string]json.RawMessage) (map[string]bool, error) {
+	versionPresent := make(map[string]bool, 5)
+	for _, nestedField := range []string{"coordinator", "developer", "review", "research", "delivery_checks"} {
+		raw, ok := fields[nestedField]
+		if !ok {
+			continue
+		}
+		nested, err := decodeObject(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, hasName := nested["name"]; !hasName {
+			return nil, domain.Invalid("profile selection requires name")
+		}
+		for k := range nested {
+			if k != "name" && k != "version" {
+				return nil, domain.Invalid("unknown JSON field")
+			}
+		}
+		if _, hasVer := nested["version"]; hasVer {
+			versionPresent[nestedField] = true
+		}
+	}
+	return versionPresent, nil
+}
+
+func validateExplicitAttachFields(fields map[string]json.RawMessage, versionPresent map[string]bool, out app.AttachProjectRequest) error {
+	nonEmptyStrings := []struct {
+		key string
+		val string
+	}{
+		{"project_id", out.ProjectID},
+		{"name", out.Name},
+		{"root_path", out.RootPath},
+		{"expected_head", out.ExpectedHead},
+		{"expected_repo_common_dir", out.ExpectedRepoCommonDir},
+		{"expected_object_format", out.ExpectedObjectFormat},
+	}
+	for _, item := range nonEmptyStrings {
+		if _, present := fields[item.key]; present && item.val == "" {
+			return domain.Invalid(item.key + " must not be empty")
+		}
+	}
+	if _, present := fields["max_concurrent_requests"]; present && (out.MaxConcurrentRequests < 1 || out.MaxConcurrentRequests > domain.MaxProjectConcurrentRequests) {
+		return domain.Invalid("max_concurrent_requests must be between 1 and 8")
+	}
+	if _, present := fields["expected_project_version"]; present && out.ExpectedProjectVersion <= 0 {
+		return domain.Invalid("expected_project_version must be positive")
+	}
+	profileSelections := []struct {
+		key string
+		sel *app.AttachProfileSelection
+	}{
+		{"coordinator", &out.Coordinator},
+		{"developer", &out.Developer},
+		{"review", out.Review},
+		{"research", out.Research},
+		{"delivery_checks", out.DeliveryChecks},
+	}
+	for _, item := range profileSelections {
+		if versionPresent[item.key] && (item.sel == nil || item.sel.Version == "") {
+			return domain.Invalid(item.key + " profile version must not be empty")
+		}
+	}
+	return nil
+}
+
+func decodeAttachProjectJSON(w http.ResponseWriter, r *http.Request) (app.AttachProjectRequest, bool) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
+	if err != nil {
+		Error(w, 413, "body_too_large", "request exceeds limit")
+		return app.AttachProjectRequest{}, false
+	}
+	if !utf8.Valid(data) {
+		publicError(w, domain.Invalid("JSON must be UTF-8"))
+		return app.AttachProjectRequest{}, false
+	}
+	fields, err := decodeObject(data)
+	if err != nil {
+		publicError(w, err)
+		return app.AttachProjectRequest{}, false
+	}
+	allowed := []string{
+		"project_id",
+		"name",
+		"root_path",
+		"description",
+		"review_mode",
+		"expected_head",
+		"expected_project_version",
+		"expected_repo_common_dir",
+		"expected_object_format",
+		"coordinator",
+		"developer",
+		"review",
+		"research",
+		"delivery_checks",
+		"max_concurrent_requests",
+	}
+	for name := range fields {
+		if !slices.Contains(allowed, name) {
+			publicError(w, domain.Invalid("unknown JSON field"))
+			return app.AttachProjectRequest{}, false
+		}
+	}
+	for _, reqField := range []string{"coordinator", "developer"} {
+		if _, ok := fields[reqField]; !ok {
+			publicError(w, domain.Invalid("required JSON field missing"))
+			return app.AttachProjectRequest{}, false
+		}
+	}
+	versionPresent, err := validateAttachNestedProfiles(fields)
+	if err != nil {
+		publicError(w, err)
+		return app.AttachProjectRequest{}, false
+	}
+	var out app.AttachProjectRequest
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		publicError(w, domain.Invalid("invalid field type"))
+		return app.AttachProjectRequest{}, false
+	}
+	if err := validateExplicitAttachFields(fields, versionPresent, out); err != nil {
+		publicError(w, err)
+		return app.AttachProjectRequest{}, false
+	}
+	return out, true
+}
+
+func handleAttachmentHistory(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	w.Header().Set("Cache-Control", "no-store")
+	m, ok := resultMutation(r)
+	if !ok || r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required without query parameters"))
+		return
+	}
+	receipt, err := s.ProjectAttachmentHistory(r.Context(), m.Key)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(struct {
+		RequestID string                           `json:"request_id"`
+		Receipt   *domain.ProjectAttachmentReceipt `json:"receipt,omitempty"`
+	}{m.Key, receipt})
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
+}
+
+func handleAttachProject(w http.ResponseWriter, r *http.Request, attachment *app.ProjectAttachmentService) {
+	attach := attachment.Attach
+	if r.URL.RawQuery == "replay_only=true" {
+		attach = attachment.ReplayAttachment
+	} else if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown query parameter"))
+		return
+	}
+	m, ok := resultMutation(r)
+	if !ok {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+		return
+	}
+	req, ok := decodeAttachProjectJSON(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), readinessCheckTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(readinessCheckTimeout + 5*time.Second))
+
+	res, err := attach(ctx, m.Key, r.Method, r.URL.Path, req)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, res.Status, res.Body)
 }
 
 func handleListProjects(w http.ResponseWriter, r *http.Request, s *store.Store) {

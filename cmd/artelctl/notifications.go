@@ -101,7 +101,7 @@ func notificationsCmd(args []string, out, errOut io.Writer) int {
 func newNotificationsFlagSet(sub string, opts *notificationsCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl notifications "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	fs.Usage = func() {
 		w := fs.Output()
@@ -141,20 +141,20 @@ func parseNotificationsFlags(fs *flag.FlagSet, args []string, opts *notification
 	return false, ""
 }
 
-func newOwnerNotificationClient(opts notificationsCLIOptions) (*notifications.Client, string, error) {
+func newOwnerNotificationClient(opts notificationsCLIOptions) (*notifications.Client, error) {
 	paths, err := local.Resolve("", opts.tokenPath)
 	if err != nil {
-		return nil, "", errors.New("local paths unavailable")
+		return nil, errors.New("local paths unavailable")
 	}
 	token, err := local.ReadToken(paths.TokenFile)
 	if err != nil {
-		return nil, "", errors.New("owner credential unavailable or unsafe")
+		return nil, errors.New("owner credential unavailable or unsafe")
 	}
-	client, err := notifications.NewClient(opts.endpoint, token)
+	connection, err := discoverDaemon(opts.endpoint)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return client, token, nil
+	return notifications.NewClient(connection, token)
 }
 
 func formatNotificationClientError(err error, retryKey string) string {
@@ -220,7 +220,7 @@ func runNotificationsBind(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return notificationsFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -253,7 +253,7 @@ func runNotificationsBinding(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.requestID) {
 		return notificationsFail(errOut, 2, "canonical --request UUID required")
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -287,7 +287,7 @@ func runNotificationsUnbind(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return notificationsFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -348,7 +348,7 @@ func runNotificationsList(args []string, out, errOut io.Writer) int {
 	if err := validateNotificationListOptions(opts); err != nil {
 		return notificationsFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -390,7 +390,7 @@ func runNotificationsShow(args []string, out, errOut io.Writer) int {
 	if opts.attemptsLimit < 0 || opts.attemptsLimit > 500 {
 		return notificationsFail(errOut, 2, "--attempts-limit must be between 0 and 500")
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -430,7 +430,7 @@ func runNotificationsDetails(args []string, out, errOut io.Writer) int {
 	if !validOutputFormat(opts.format) {
 		return notificationsFail(errOut, 2, "invalid --format (expected json or text)")
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -471,7 +471,7 @@ func runNotificationsConfirm(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return notificationsFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -506,7 +506,7 @@ func runNotificationsResolve(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return notificationsFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
@@ -591,13 +591,13 @@ func runNotificationsReceive(ctx context.Context, args []string, out, errOut io.
 		return notificationsFail(errOut, 2, err.Error())
 	}
 
-	client, token, err := newOwnerNotificationClient(opts)
+	client, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
 	defer client.Close()
 
-	evClient, err := requestevents.NewClient(opts.endpoint, token)
+	evClient, err := client.Events()
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}

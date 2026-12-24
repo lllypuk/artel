@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -354,12 +355,12 @@ func TestAgentCompareRejectsMalformedEmptyAndHandlesOverflow(t *testing.T) {
 
 	for _, tc := range badPayloads {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer srv.Close()
-			c, err := NewClient(srv.URL, testSecretToken)
+			c, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -404,12 +405,12 @@ func verifyCorruptedAgentRefreshStale(
 	corrupted := mutateSampleJSON(t, func(doc map[string]any) {
 		group0(doc)["usage"].(map[string]any)["total_tokens"].(map[string]any)["total"] = nil
 	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(corrupted))
 	}))
 	defer srv.Close()
-	c, err := NewClient(srv.URL, testSecretToken)
+	c, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,12 +489,12 @@ func verifyValidEdgeAgentPayloadsAccepted(t *testing.T, asOf string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(raw)
 			}))
 			defer srv.Close()
-			c, err := NewClient(srv.URL, testSecretToken)
+			c, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1040,10 +1041,10 @@ func (f *agentCompareRunnerFixture) writeOverview(enc *json.Encoder, now string)
 // lifecycle, error isolation, stale retention, retry cap, or cache invalidation.
 func TestRunnerAgentCompareOnDemandIsolationStaleRetryCapAndSettledCache(t *testing.T) {
 	fx := &agentCompareRunnerFixture{}
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1302,10 +1303,10 @@ func TestRunnerAgentCompareStopsPollingCompletedSectionWhenNeighborStale(t *test
 func runStaleNeighborPollCase(t *testing.T, failNeighbor string, extraTurnOnDone, keepOpenInitially bool) {
 	t.Helper()
 	fx := &agentCompareRunnerFixture{}
-	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	srv := localtest.NewServer(t, http.HandlerFunc(fx.handle))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}

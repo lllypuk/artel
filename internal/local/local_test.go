@@ -219,7 +219,7 @@ func TestNetworkValidation(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	for _, endpoint := range []string{"https://127.0.0.1:7331", "http://localhost:7331", "http://user@127.0.0.1:7331", "http://127.0.0.1:7331/path", "http://127.0.0.1:7331?token=secret", "http://127.0.0.1:0"} {
+	for _, endpoint := range []string{"http://localhost:7331", "http://user@127.0.0.1:7331", "http://127.0.0.1:7331/path", "http://127.0.0.1:7331?token=secret", "http://127.0.0.1:0"} {
 		if Endpoint(endpoint) == nil {
 			t.Errorf("accepted %s", endpoint)
 		}
