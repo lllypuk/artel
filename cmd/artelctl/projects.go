@@ -557,41 +557,22 @@ func runProjectsReadiness(args []string, out, errOut io.Writer) int {
 }
 
 func doProjectRequest(endpoint, token, method, path, key string, timeout time.Duration, body, out any) ([]byte, error) {
-	return doProjectRequestWithLimit(endpoint, token, method, path, key, timeout, projectResponseLimit, body, out)
-}
-
-func doProjectRequestWithLimit(endpoint, token, method, path, key string, timeout time.Duration, responseLimit int64, body, out any) ([]byte, error) {
 	connection, connectErr := discoverDaemon(endpoint)
 	if connectErr != nil {
 		return nil, connectErr
 	}
-	return doPinnedProjectRequestWithLimit(connection, token, method, path, key, timeout, responseLimit, body, out)
+	return doPinnedProjectRequest(connection, token, method, path, key, timeout, body, out)
 }
 
 // Keep all steps of a multi-request operation on one verified database.
 // The transport can refresh a certificate, but rejects a different database.
 func doPinnedProjectRequest(connection local.DaemonConnection, token, method, path, key string, timeout time.Duration, body, out any) ([]byte, error) {
-	return doPinnedProjectRequestWithLimit(connection, token, method, path, key, timeout, projectResponseLimit, body, out)
-}
-
-// preencodedJSONPayload carries already-validated, compacted JSON bytes for
-// wave specification requests so literal &, <, and > are not expanded 6x by
-// json.Marshal HTML escaping before hitting the 256 KiB API body cap.
-// Other callers (including epic-goals propose with json.RawMessage) continue
-// to use json.Marshal unchanged.
-type preencodedJSONPayload []byte
-
-func doPinnedProjectRequestWithLimit(connection local.DaemonConnection, token, method, path, key string, timeout time.Duration, responseLimit int64, body, out any) ([]byte, error) {
 	var payload []byte
 	var err error
 	if body != nil {
-		if raw, ok := body.(preencodedJSONPayload); ok {
-			payload = raw
-		} else {
-			payload, err = json.Marshal(body)
-			if err != nil {
-				return nil, errors.New("unable to encode request")
-			}
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return nil, errors.New("unable to encode request")
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -624,10 +605,10 @@ func doPinnedProjectRequestWithLimit(connection local.DaemonConnection, token, m
 		return nil, errors.New("local API unavailable")
 	}
 	defer func() { _ = response.Body.Close() }()
-	return decodeProjectResponseWithLimit(response, method, key, responseLimit, out)
+	return decodeProjectResponse(response, method, key, out)
 }
 
-func decodeProjectResponseWithLimit(response *http.Response, method, key string, responseLimit int64, out any) ([]byte, error) {
+func decodeProjectResponse(response *http.Response, method, key string, out any) ([]byte, error) {
 	if method == http.MethodPost && key != "" && response.StatusCode >= 500 && response.StatusCode <= 599 {
 		return nil, fmt.Errorf("API server error; outcome unknown; retry with --request-id %s", key)
 	}
@@ -638,8 +619,8 @@ func decodeProjectResponseWithLimit(response *http.Response, method, key string,
 		}
 		return errors.New("invalid API response")
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
-	if err != nil || int64(len(data)) > responseLimit {
+	data, err := io.ReadAll(io.LimitReader(response.Body, projectResponseLimit+1))
+	if err != nil || len(data) > projectResponseLimit {
 		return nil, invalidResponse()
 	}
 	if !validStatus {

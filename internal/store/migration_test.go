@@ -454,3 +454,191 @@ func TestEpicResearchV30QueuedAttemptMigratesWithoutNativeBinding(t *testing.T) 
 		t.Fatalf("legacy attempt acquired a new policy binding: %+v", claimed)
 	}
 }
+
+func TestReservedV34FreshUpgradeAndExistingDataPreserved(t *testing.T) {
+	t.Run("fresh-database", testFreshDatabaseReservesV34)
+	t.Run("v33-upgrade-preserves-bindings", testV33UpgradeReservesV34)
+	t.Run("v33-corrupt-schema-rolls-back-user-version", testV33CorruptSchemaRollsBackUserVersion)
+	t.Run("existing-v34-preserves-foreign-table-and-domain-data", testExistingV34PreservesData)
+}
+
+func testFreshDatabaseReservesV34(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fresh.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
+		t.Fatalf("expected user_version=34, got %d err=%v", version, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("reopen fresh v34 database: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+}
+
+func testV33UpgradeReservesV34(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v33.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	binding := domain.ProjectACPBinding{
+		ProjectID:             p.ID,
+		CanonicalRoot:         p.RootPath,
+		RepoCommonDir:         filepath.Join(p.RootPath, ".git"),
+		ObjectFormat:          "sha1",
+		Coordinator:           domain.ProfileRef{Name: "coord", Version: strings.Repeat("a", 64)},
+		Developer:             domain.ProfileRef{Name: "dev", Version: strings.Repeat("b", 64)},
+		MaxConcurrentRequests: 2,
+	}
+	if _, err := s.CreateProjectACPBinding(t.Context(), Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/bind", Hash: "h-v33"}, binding); err != nil {
+		t.Fatal(err)
+	}
+	beforeSnap, err := s.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeReceipts := receiptDump(t, s)
+	if _, err := s.db.ExecContext(t.Context(), "PRAGMA user_version=33;"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("upgrade v33->v34: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	var version int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
+		t.Fatalf("expected user_version=34 after v33 upgrade, got %d err=%v", version, err)
+	}
+	afterSnap, err := upgraded.Snapshot(t.Context())
+	if err != nil || !reflect.DeepEqual(beforeSnap, afterSnap) {
+		t.Fatalf("v33->v34 changed snapshot: err=%v", err)
+	}
+	if string(beforeReceipts) != string(receiptDump(t, upgraded)) {
+		t.Fatal("v33->v34 altered mutation receipts")
+	}
+	gotBinding, found, err := upgraded.ProjectACPBinding(t.Context(), p.ID)
+	if err != nil || !found || gotBinding.Coordinator.Name != "coord" || gotBinding.MaxConcurrentRequests != 2 {
+		t.Fatalf("v33->v34 lost project binding: found=%v binding=%+v err=%v", found, gotBinding, err)
+	}
+}
+
+func testV33CorruptSchemaRollsBackUserVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v33-corrupt.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dropping task_reviews fails the schema verification that runs AFTER
+	// migrateReservedV34 inside commitAfterSchemaCheck, proving PRAGMA
+	// user_version=34 rolls back with the common migration transaction.
+	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE task_reviews; PRAGMA user_version=33;"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := Open(t.Context(), path); err == nil {
+		_ = bad.Close()
+		t.Fatal("corrupt v33 database unexpectedly opened")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var version int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 33 {
+		t.Fatalf("expected rolled-back user_version=33, got %d err=%v", version, err)
+	}
+}
+
+func testExistingV34PreservesData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing-v34.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	reqID := createStoreRequest(t, s, p.ID, "Existing v34 request")
+	if _, err := s.db.ExecContext(t.Context(), `
+		CREATE TABLE legacy_marker (id TEXT PRIMARY KEY, marker TEXT NOT NULL);
+		INSERT INTO legacy_marker(id, marker) VALUES('m1', 'keep-v34');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("reopen existing v34 database: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	var version int
+	if err := reopened.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
+		t.Fatalf("expected user_version=34, got %d err=%v", version, err)
+	}
+	var marker string
+	if err := reopened.db.QueryRowContext(t.Context(), "SELECT marker FROM legacy_marker WHERE id='m1'").Scan(&marker); err != nil || marker != "keep-v34" {
+		t.Fatalf("extra v34 table altered or dropped: marker=%q err=%v", marker, err)
+	}
+	if _, err := reopened.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, Action: "show"}, RequestQuery{}); err != nil {
+		t.Fatalf("existing v34 request unreadable: %v", err)
+	}
+	if nextReq := createStoreRequest(t, reopened, p.ID, "New request on v34"); nextReq == "" {
+		t.Fatal("failed to create new request on reopened v34 database")
+	}
+	assertV34CorruptAndFutureRejected(t)
+}
+
+func assertV34CorruptAndFutureRejected(t *testing.T) {
+	t.Helper()
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-v34.sqlite")
+	cs, err := Open(t.Context(), corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.db.ExecContext(t.Context(), "DROP TABLE project_acp_bindings;"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := Open(t.Context(), corruptPath); err == nil {
+		_ = bad.Close()
+		t.Fatal("corrupt v34 database missing project_acp_bindings opened")
+	}
+
+	futurePath := filepath.Join(t.TempDir(), "future-v35.sqlite")
+	fs, err := Open(t.Context(), futurePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.db.ExecContext(t.Context(), "PRAGMA user_version=35;"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := Open(t.Context(), futurePath); err == nil || !strings.Contains(err.Error(), "unsupported database schema version") {
+		if bad != nil {
+			_ = bad.Close()
+		}
+		t.Fatalf("expected unsupported schema version error for v35, got %v", err)
+	}
+}

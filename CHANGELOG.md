@@ -6,7 +6,7 @@
 
 - Use [`artelctl init`](docs/development.md#guided-setup-and-attachment-with-artelctl-init) or the [Artel skill](skills/artel/SKILL.md) to discover installed agents, preview a team and configure a project. Setup leaves daemon startup to the owner and makes no model calls.
 - Attach projects to a running daemon with `artelctl projects attach`. Work in other projects can continue while you add a project.
-- Preview and record owner approval for a cross-project wave with [`artelctl waves`](docs/development.md#cross-project-wave-preview-and-approval-artelctl-waves). Approval pins the exact wave version and digest and authorizes future admission without starting admission or running agents yet.
+- Queue independent ordinary requests across multiple projects on one daemon using `artelctl requests create` and the [Artel skill](skills/artel/SKILL.md), and follow all projects together on the shared read-only `arteltui` Kanban board.
 
 ### Changed
 
