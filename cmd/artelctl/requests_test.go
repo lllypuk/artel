@@ -75,7 +75,7 @@ func assertCLICloseAndOutcome(t *testing.T, h *cliResultHarness, baseSHA string,
 	if code := run([]string{"requests", "move", "--endpoint", h.endpoint, "--agent-file", devPath, "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "self accept"}, &badOut, &badErr); code != 1 {
 		t.Fatalf("expected developer self-accept to fail, got code=%d out=%s err=%s", code, badOut.String(), badErr.String())
 	}
-	runAgent("move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "verified commit")
+	runAgent("move", "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "verified commit")
 	assertCLICloseSummaryContract(t, h, baseSHA, commitSHA, started, runAgent)
 	if head := runCLIGit(t, h.project.RootPath, "rev-parse", "HEAD"); head != baseSHA {
 		t.Fatalf("project root HEAD changed: got %s want %s", head, baseSHA)
@@ -297,7 +297,7 @@ func TestRequestsCLIReviewCommands(t *testing.T) {
 		t.Fatal("expected new commit")
 	}
 	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", tipSHA)
-	h.runAgent(t, coordFile, 0, "move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "accepted")
+	h.runAgent(t, coordFile, 0, "move", "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "accepted")
 
 	// Auth and syntax boundaries.
 	h.runOwner(t, 1, "request-review", "--request", req.ID, "--revision", tipSHA, "--verification", "owner blocked")

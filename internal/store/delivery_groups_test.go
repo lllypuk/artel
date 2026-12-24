@@ -65,8 +65,8 @@ func mustCreateClosedRequestInProject(
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}); err != nil {
 		t.Fatalf("move review: %v", err)
 	}
-	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "done", ExpectedVersion: 3, Reason: "accepted"}); err != nil {
-		t.Fatalf("move done: %v", err)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted"}); err != nil {
+		t.Fatalf("move accept: %v", err)
 	}
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
 		Revision:     headRev,

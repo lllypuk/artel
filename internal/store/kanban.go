@@ -40,10 +40,11 @@ type KanbanProject struct {
 
 // KanbanCardDependency describes an intra-request card dependency.
 type KanbanCardDependency struct {
-	CardID    string `json:"card_id"`
-	CardTitle string `json:"card_title,omitempty"`
-	CardStage string `json:"card_stage"`
-	Satisfied bool   `json:"satisfied"`
+	CardID           string `json:"card_id"`
+	CardTitle        string `json:"card_title,omitempty"`
+	CardStage        string `json:"card_stage"`
+	CardReviewStatus string `json:"card_review_status,omitempty"`
+	Satisfied        bool   `json:"satisfied"`
 }
 
 // KanbanQueued describes an idle eligible assignment waiting for a slot or setup retry backoff.
@@ -86,10 +87,17 @@ type KanbanTaskItem struct {
 	RequestID        string                 `json:"request_id"`
 	RequestGoal      string                 `json:"request_goal"`
 	RequestState     string                 `json:"request_state"`
+	ProtocolVersion  string                 `json:"protocol_version,omitempty"`
+	UnknownProtocol  bool                   `json:"unknown_protocol,omitempty"`
 	CardID           *string                `json:"card_id"`
 	CardTitle        *string                `json:"card_title"`
 	CardStage        *string                `json:"card_stage"`
 	CardVersion      int64                  `json:"card_version"`
+	CardReviewStatus string                 `json:"card_review_status,omitempty"`
+	CardReviewRound  int                    `json:"card_review_round,omitempty"`
+	CardRevision     string                 `json:"card_revision,omitempty"`
+	ResponsibleRole  string                 `json:"responsible_role,omitempty"`
+	ResponsibleActor string                 `json:"responsible_actor,omitempty"`
 	Title            string                 `json:"title"`
 	BoardStage       string                 `json:"board_stage"`
 	StageDetail      string                 `json:"stage_detail"`
@@ -709,6 +717,8 @@ func buildKanbanTaskItem(
 		RequestID:        req.ID,
 		RequestGoal:      truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 		RequestState:     req.State,
+		ProtocolVersion:  req.ProtocolVersion,
+		UnknownProtocol:  !req.HasSupportedProtocol(),
 		CardDependencies: []KanbanCardDependency{},
 		ActiveReview:     activeRev,
 		LatestReview:     latestRev,
@@ -749,9 +759,16 @@ func buildKanbanTaskItem(
 	return item
 }
 
-func buildKanbanCardDependencies(dependsOn []string, cards map[string]ovCardInfo) ([]KanbanCardDependency, bool) {
+func buildKanbanCardDependencies(req domain.Request, dependsOn []string, cards map[string]ovCardInfo) ([]KanbanCardDependency, bool) {
 	deps := make([]KanbanCardDependency, 0, len(dependsOn))
 	hasUnsatisfied := false
+	var domainCards map[string]domain.RequestCard
+	var memo, visiting map[string]bool
+	if req.UsesReviewFlow() && len(dependsOn) > 0 {
+		domainCards = ovCardsToDomainMap(cards)
+		memo = make(map[string]bool, len(domainCards))
+		visiting = make(map[string]bool, len(domainCards))
+	}
 	for _, depID := range dependsOn {
 		dep := KanbanCardDependency{CardID: depID, CardStage: "unknown"}
 		if dc, ok := cards[depID]; ok {
@@ -759,7 +776,15 @@ func buildKanbanCardDependencies(dependsOn []string, cards map[string]ovCardInfo
 			if dc.state != "" {
 				dep.CardStage = dc.state
 			}
-			dep.Satisfied = dc.state == "done"
+			dep.CardReviewStatus = dc.reviewStatus
+			switch {
+			case !req.HasSupportedProtocol():
+				dep.Satisfied = false
+			case req.UsesReviewFlow():
+				dep.Satisfied = cardAcceptanceValid(depID, domainCards, memo, visiting)
+			default:
+				dep.Satisfied = dc.state == "done"
+			}
 		}
 		if !dep.Satisfied {
 			hasUnsatisfied = true
@@ -767,6 +792,36 @@ func buildKanbanCardDependencies(dependsOn []string, cards map[string]ovCardInfo
 		deps = append(deps, dep)
 	}
 	return deps, hasUnsatisfied
+}
+
+func resolveKanbanResponsible(req domain.Request, c *ovCardInfo) (role, actor string) {
+	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) {
+		return "", ""
+	}
+	coord := req.Coordinator
+	if coord == "" {
+		coord = domain.Coordinator
+	}
+	if c == nil {
+		return domain.Coordinator, coord
+	}
+	if c.state == "done" || !domain.CardStage(c.state) {
+		return "", ""
+	}
+	if c.consultation == domain.CardConsultationPending {
+		return domain.Coordinator, coord
+	}
+	devActor := c.developer
+	if devActor == "" {
+		devActor = c.id
+	}
+	if c.state == "planned" || c.state == "development" {
+		return "developer", devActor
+	}
+	if req.UsesReviewFlow() && domain.CardReviewStage(c.state) && c.reviewStatus == domain.CardReviewStatusReworkRequested {
+		return "developer", devActor
+	}
+	return domain.Coordinator, coord
 }
 
 func applyKanbanTargetAssignment(
@@ -794,7 +849,7 @@ func applyKanbanTargetAssignment(
 		}
 	case "idle":
 		if !terminal && !item.RequestBlocked && item.ActiveReview == nil &&
-			isOverviewQueued(*targetAssign, req.State, cards, item.OpenQuestions) {
+			isOverviewQueued(*targetAssign, req, cards, item.OpenQuestions) {
 			item.Queued = buildKanbanQueuedForParticipant(*targetAssign, cards, asOf)
 		}
 	}
@@ -812,6 +867,9 @@ func populateKanbanCardTask(
 	asOf time.Time,
 ) {
 	c := cards[cardID]
+	if c.id == "" {
+		c.id = cardID
+	}
 	cid := cardID
 	ctitle := truncateOverviewPreview(c.title, overviewQuestionPreviewRunes)
 	cstage := c.state
@@ -821,6 +879,10 @@ func populateKanbanCardTask(
 	item.CardTitle = &ctitle
 	item.CardStage = &cstage
 	item.CardVersion = c.version
+	item.CardReviewStatus = c.reviewStatus
+	item.CardReviewRound = c.reviewRound
+	item.CardRevision = c.revision
+	item.ResponsibleRole, item.ResponsibleActor = resolveKanbanResponsible(req, &c)
 	item.InConsultation = c.consultation == domain.CardConsultationPending
 	item.Title = ctitle
 	if item.Title == "" {
@@ -829,24 +891,35 @@ func populateKanbanCardTask(
 	item.BoardStage, item.StageDetail, item.ClosedExternal, item.UnknownStage = mapKanbanCardStage(req.State, c.state)
 
 	var hasUnsatisfiedCardDep bool
-	item.CardDependencies, hasUnsatisfiedCardDep = buildKanbanCardDependencies(c.dependsOn, cards)
+	item.CardDependencies, hasUnsatisfiedCardDep = buildKanbanCardDependencies(req, c.dependsOn, cards)
 	if coordAssign != nil && (coordAssign.phase == "setup" || coordAssign.phase == "running") &&
 		(!domain.IsRequestClosed(req.State) || req.State == "done") {
 		item.RequestRunning = buildKanbanRunning(*coordAssign, openByClaim, cards, asOf)
 	}
 	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, openByClaim, targetAssign, asOf)
 	if !domain.IsRequestClosed(req.State) && c.state != "done" && item.Running == nil && item.Blocked == nil {
-		item.WaitReason = resolveKanbanCardWaitReason(c.state, item.InConsultation, hasUnsatisfiedCardDep, item.Queued)
+		item.WaitReason = resolveKanbanCardWaitReason(req, c, item.InConsultation, hasUnsatisfiedCardDep, item.Queued)
 	}
 }
 
-func resolveKanbanCardWaitReason(cardState string, inConsult, hasUnsatisfiedCardDep bool, queued *KanbanQueued) string {
-	if cardState == "planned" || cardState == "development" {
+func resolveKanbanCardWaitReason(req domain.Request, c ovCardInfo, inConsult, hasUnsatisfiedCardDep bool, queued *KanbanQueued) string {
+	if !req.HasSupportedProtocol() {
+		return "unsupported_protocol"
+	}
+	if c.state == "planned" || c.state == "development" {
 		if inConsult {
 			return "consultation"
 		}
 		if hasUnsatisfiedCardDep {
 			return "card_dependency"
+		}
+	}
+	if req.UsesReviewFlow() && domain.CardReviewStage(c.state) {
+		if hasUnsatisfiedCardDep && (c.reviewStatus == domain.CardReviewStatusReworkRequested || c.reviewStatus == domain.CardReviewStatusReverifyRequired) {
+			return "card_dependency"
+		}
+		if c.reviewStatus == domain.CardReviewStatusReverifyRequired {
+			return "reverify_required"
 		}
 	}
 	if queued != nil {
@@ -868,11 +941,14 @@ func populateKanbanCardlessTask(
 	item.ID = "req:" + req.ID
 	item.Kind = "request"
 	item.Title = item.RequestGoal
+	item.ResponsibleRole, item.ResponsibleActor = resolveKanbanResponsible(req, nil)
 	item.BoardStage, item.StageDetail, item.ClosedExternal, item.UnknownStage = mapKanbanRequestStage(req.State, item.ActiveReview)
 
 	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, openByClaim, coordAssign, asOf)
 	if !domain.IsRequestClosed(req.State) && item.Running == nil && item.Blocked == nil && item.ActiveReview == nil {
 		switch {
+		case !req.HasSupportedProtocol():
+			item.WaitReason = "unsupported_protocol"
 		case item.OpenQuestions > 0:
 			item.WaitReason = "owner_question"
 		case item.Queued != nil:

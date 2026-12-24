@@ -92,13 +92,13 @@ func TestACPProjectRoundRobinDependenciesAndAddressedWake(t *testing.T) {
 	b.act(a, a1, "", "message", RequestInput{Recipient: "coordinator", Text: "confirmed findings, ready for return"})
 	b.end(fix)
 	review = b.start(a, "coordinator")
-	b.act(a, "coordinator", a1, "move", RequestInput{State: "development", ExpectedVersion: 3, Reason: "please fix the scenario"})
+	b.act(a, "coordinator", a1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "please fix the scenario"})
 	b.end(review)
-	fix = b.start(a, a1) // Coordinator return wakes developer without an extra message.
-	b.act(a, a1, a1, "move", RequestInput{State: "review", ExpectedVersion: 4, Revision: strings.Repeat("b", 40)})
+	fix = b.start(a, a1) // Coordinator rework wakes developer without an extra message.
+	b.act(a, a1, a1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 4, Revision: strings.Repeat("b", 40)})
 	b.end(fix)
 	review = b.start(a, "coordinator")
-	b.act(a, "coordinator", a1, "move", RequestInput{State: "done", ExpectedVersion: 5, Reason: "checked revised scenario"})
+	b.act(a, "coordinator", a1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "checked revised scenario"})
 	b.end(review)
 	b.start(a, a2)
 }
@@ -146,7 +146,7 @@ func TestACPRecoveryRequiresEvidenceOrExplicitOwnerInstruction(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.start(r, "coordinator")
-	b.act(r, "coordinator", id, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.act(r, "coordinator", id, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
 	b.act(r, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("d", 40), Verification: "checked", Summary: "closed after recovery"})
 	if err = b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestACPDirectedTurnPreservesBlockedDevelopment(t *testing.T) {
 	reply := b.start(r, dependent)
 	_, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: dependent, CardID: dependent, Action: "move"},
 		uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1})
-	if err == nil || !strings.Contains(err.Error(), "unfinished dependency") {
+	if err == nil || !strings.Contains(err.Error(), "unaccepted dependency") {
 		t.Fatal("dependency guard", err)
 	}
 	b.act(r, dependent, "", "message", RequestInput{Recipient: a, Text: "the greeting file"})
@@ -239,7 +239,7 @@ func TestACPDirectedTurnPreservesBlockedDevelopment(t *testing.T) {
 	b.act(r, a, a, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
 	b.end(first)
 	coord = b.start(r, "coordinator")
-	b.act(r, "coordinator", a, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.act(r, "coordinator", a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
 	b.end(coord)
 	b.start(r, dependent)
 }
@@ -284,7 +284,7 @@ func TestACPReviewBacklogAndRecoveredSubmissionKeepPinnedWorkspace(t *testing.T)
 	b.act(r, one, one, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
 	b.act(r, two, two, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(r, two, two, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
-	b.act(r, "coordinator", one, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified first candidate"})
+	b.act(r, "coordinator", one, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified first candidate"})
 	if _, err := b.db.ExecContext(t.Context(), "UPDATE projects SET root_path='/replacement' WHERE id=?", b.project); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestACPReviewBacklogAndRecoveredSubmissionKeepPinnedWorkspace(t *testing.T)
 	if coord.Workspace != root {
 		t.Fatal("review changed checkout", coord.Workspace)
 	}
-	b.act(r, "coordinator", two, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified candidate"})
+	b.act(r, "coordinator", two, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified candidate"})
 	b.end(coord)
 	// The outstanding close gets a coordinator wake too.
 	coord = b.start(r, "coordinator")
@@ -328,7 +328,7 @@ func TestACPReassignedCheckoutWaitsForItsPreviousTurn(t *testing.T) {
 
 func TestACPWakeOnCoordinatorReturnFromDoneAndIntermediate(t *testing.T) {
 	b := board(t)
-	r := b.create()
+	r := b.createLegacy()
 	coord := b.start(r, "coordinator")
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	c1 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "first"})
@@ -508,7 +508,7 @@ func TestACPPlanningConsultationLifecycleRecoveryAndGuards(t *testing.T) {
 		b.act(r, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: startVer + 1, Revision: rev})
 		b.end(d)
 		c := b.start(r, "coordinator")
-		b.act(r, "coordinator", cardID, "move", RequestInput{State: "done", ExpectedVersion: startVer + 2, Reason: "verified"})
+		b.act(r, "coordinator", cardID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: startVer + 2, Reason: "verified"})
 		b.end(c)
 	}
 	completeCard(c0, 1, strings.Repeat("1", 40))
@@ -556,7 +556,7 @@ func TestACPDoneDirectCardWakesCoordinatorForUnaddressedPendingConsultation(t *t
 	b.end(d)
 
 	coord = b.start(r1, "coordinator")
-	b.act(r1, "coordinator", cDirect, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "direct done"})
+	b.act(r1, "coordinator", cDirect, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "direct done"})
 	b.end(coord)
 
 	// Verify RequestMetrics sees coordinator queued (coordinatorDoneWoke == true) and NOT cPending.
@@ -589,7 +589,7 @@ func TestACPDoneDirectCardWakesCoordinatorForUnaddressedPendingConsultation(t *t
 
 	coord2 = b2.start(r2, "coordinator")
 	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: cPending2, Text: "consult question already sent"})
-	b2.act(r2, "coordinator", cDirect2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "direct 2 done"})
+	b2.act(r2, "coordinator", cDirect2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "direct 2 done"})
 	b2.end(coord2)
 
 	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
@@ -705,7 +705,7 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 
 	submitDirectCardToReview(b1, r1, cA1, strings.Repeat("1", 40))
 	coord = b1.start(r1, "coordinator")
-	b1.act(r1, "coordinator", cA1, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A1 done"})
+	b1.act(r1, "coordinator", cA1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A1 done"})
 	b1.end(coord)
 
 	rm1, err := b1.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r1, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
@@ -732,7 +732,7 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 
 	submitDirectCardToReview(b2, r2, cA2, strings.Repeat("2", 40))
 	coord2 = b2.start(r2, "coordinator")
-	b2.act(r2, "coordinator", cA2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A2 done unlocks C2"})
+	b2.act(r2, "coordinator", cA2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A2 done unlocks C2"})
 	b2.end(coord2)
 
 	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
@@ -756,7 +756,7 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 
 	submitDirectCardToReview(b3, r3, cA3, strings.Repeat("3", 40))
 	coord3 = b3.start(r3, "coordinator")
-	b3.act(r3, "coordinator", cA3, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A3 done first"})
+	b3.act(r3, "coordinator", cA3, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A3 done first"})
 	b3.act(r3, "coordinator", "", "message", RequestInput{Recipient: cB3, Text: "consult B3 after done A3"})
 	b3.end(coord3)
 
@@ -781,7 +781,7 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 
 	submitDirectCardToReview(b4, r4, cA4, strings.Repeat("4", 40))
 	coord4 = b4.start(r4, "coordinator")
-	b4.act(r4, "coordinator", cA4, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A4 done"})
+	b4.act(r4, "coordinator", cA4, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A4 done"})
 	cD4 := b4.act(r4, "coordinator", "", "add-card", RequestInput{Title: "D4 new runnable card"})
 	b4.end(coord4)
 
@@ -807,7 +807,7 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 
 	submitDirectCardToReview(b5, r5, cA5, strings.Repeat("5", 40))
 	_ = b5.start(r5, "coordinator")
-	b5.act(r5, "coordinator", cA5, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A5 done before crash"})
+	b5.act(r5, "coordinator", cA5, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A5 done before crash"})
 	if err := b5.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -873,7 +873,7 @@ func TestACPDoneLastCardThenAddConsultationInSameTurn(t *testing.T) {
 	submitDirectCardToReview(b1, r1, cA, strings.Repeat("a", 40))
 
 	coord = b1.start(r1, "coordinator")
-	b1.act(r1, "coordinator", cA, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A accepted"})
+	b1.act(r1, "coordinator", cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A accepted"})
 	cB := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "Follow-up B", Consultation: true})
 	b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: cB, Text: "Please advise on B"})
 	b1.end(coord)
@@ -900,7 +900,7 @@ func TestACPDoneLastCardThenAddConsultationInSameTurn(t *testing.T) {
 	submitDirectCardToReview(b2, r2, cA2, strings.Repeat("b", 40))
 
 	coord2 = b2.start(r2, "coordinator")
-	b2.act(r2, "coordinator", cA2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A2 accepted"})
+	b2.act(r2, "coordinator", cA2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A2 accepted"})
 	b2.end(coord2)
 
 	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
@@ -981,7 +981,7 @@ func TestACPConsultationStalledHandoffInitialDecomposition(t *testing.T) {
 	b.end(devB)
 
 	coord = claimNextParticipant(t, b, r, domain.Coordinator)
-	b.act(r, "coordinator", cB, "move", RequestInput{State: "done", ExpectedVersion: 4, Reason: "B done"})
+	b.act(r, "coordinator", cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B done"})
 	b.end(coord)
 
 	// Preserved deferred wake on C must now make C immediately claimable.
@@ -1086,7 +1086,7 @@ func finishCardAAndVerifyBStarts(t *testing.T, b workBoard, reqID, cardA, cardB,
 	b.end(devA)
 
 	coord := claimNextParticipant(t, b, reqID, domain.Coordinator)
-	b.act(reqID, "coordinator", cardA, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A accepted"})
+	b.act(reqID, "coordinator", cardA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A accepted"})
 	b.end(coord)
 
 	// Preserved deferred wake on B must automatically start B once A is done.
@@ -1146,7 +1146,7 @@ func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
 	// replying to A on the follow-up turn it blocks as stalled (zero loop).
 	b1, r1, cA1, cB1, cD1 := setupWaitingDevAndConsultedCard(t, true)
 	coord1 := claimNextParticipant(t, b1, r1, domain.Coordinator)
-	b1.act(r1, "coordinator", cD1, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "D accepted"})
+	b1.act(r1, "coordinator", cD1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "D accepted"})
 	b1.act(r1, "coordinator", cB1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA1}})
 	b1.end(coord1)
 
@@ -1167,7 +1167,7 @@ func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
 	// Contrast: done D + approve-card B --depends-on [A] + message A in the same turn hands off directly to A.
 	b2, r2, cA2, cB2, cD2 := setupWaitingDevAndConsultedCard(t, true)
 	coord2 := claimNextParticipant(t, b2, r2, domain.Coordinator)
-	b2.act(r2, "coordinator", cD2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "D accepted"})
+	b2.act(r2, "coordinator", cD2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "D accepted"})
 	b2.act(r2, "coordinator", cB2, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA2}})
 	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: cA2, Text: "Answer for A alongside done D"})
 	b2.end(coord2)
@@ -1184,8 +1184,13 @@ func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
 
 func (b workBoard) createReviewFlow() string {
 	b.Helper()
+	return b.create()
+}
+
+func (b workBoard) createLegacy() string {
+	b.Helper()
 	reqID := b.create()
-	if _, err := b.db.ExecContext(b.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", domain.RequestProtocolReviewFlow, reqID); err != nil {
+	if _, err := b.db.ExecContext(b.Context(), "UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?", reqID); err != nil {
 		b.Fatal(err)
 	}
 	return reqID
@@ -1313,7 +1318,7 @@ func TestReviewFlowDependenciesReadySQLMatchesGo(t *testing.T) {
 	assertDepsReadyParity(t, b.Store, req, cC, false, "self-cycle dependency")
 
 	// Legacy contrast: only state=='done' satisfies legacy dependenciesReady.
-	leg := b.create()
+	leg := b.createLegacy()
 	cLeg := b.start(leg, domain.Coordinator)
 	b.act(leg, domain.Coordinator, "", "start", RequestInput{})
 	lA := b.act(leg, domain.Coordinator, "", "add-card", RequestInput{Title: "LA"})

@@ -193,14 +193,14 @@ func runReworkTwoRoundTelemetryFlow(t *testing.T, env *reviewAppEnv) (reqID, tip
 	}
 
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": 4, "reason": "fix major finding",
+		"state": "review", "review_action": "rework", "expected_version": 4, "reason": "fix major finding",
 	}, 200)
 	tip2 = env.commitInWorktree(wtPath, "f1.txt", "fixed\n", "fix major")
 	env.httpCall(dev, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "review", "expected_version": 5, "revision": tip2,
+		"state": "review", "review_action": "resubmit", "expected_version": 5, "revision": tip2,
 	}, 200)
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 6, "reason": "verified fix",
+		"state": "review", "review_action": "accept", "expected_version": 6, "reason": "verified fix",
 	}, 200)
 	cv2 := []string{cardIDs[0] + "@7"}
 

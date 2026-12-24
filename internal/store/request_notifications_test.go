@@ -563,7 +563,7 @@ func assertLateBindingReviewBlocksAndClosed(t *testing.T, b *reviewStoreBoard) {
 	b.mutate(reqRev, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	rev := strings.Repeat("e", 40)
 	b.mutate(reqRev, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
-	b.mutate(reqRev, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	b.mutate(reqRev, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 
 	// Degraded round (< maxRounds=3).
 	rv1 := mustRequestReview(t, b, reqRev, rev, "ok", "", []string{card.ID + "@4"})

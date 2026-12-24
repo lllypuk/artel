@@ -1027,7 +1027,7 @@ def main():
             subprocess.run(["git", "commit", "-q", "-m", "done"], cwd=wt, env=env, check=True)
             rev1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, env=env, text=True).strip()
             run_cli(env, ["requests", "move", "--endpoint", endpoint, "--agent-file", str(dev1_file), "--card", card1["id"], "--state", "review", "--revision", rev1, "--expected-version", "2"])
-            run_cli(env, ["requests", "move", "--endpoint", endpoint, "--agent-file", str(coord1_file), "--card", card1["id"], "--state", "done", "--reason", "ok", "--expected-version", "3"])
+            run_cli(env, ["requests", "move", "--endpoint", endpoint, "--agent-file", str(coord1_file), "--card", card1["id"], "--state", "review", "--review-action", "accept", "--reason", "ok", "--expected-version", "3"])
             run_cli(
                 env,
                 [

@@ -202,7 +202,7 @@ func setupVerifiedClosedRequest(t *testing.T, goal string) *deliveryTestEnv {
 	}
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{
 		Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID,
-	}, uuid.NewV4().String(), store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified locally"}); err != nil {
+	}, uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified locally"}); err != nil {
 		t.Fatalf("coord accept: %v", err)
 	}
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{

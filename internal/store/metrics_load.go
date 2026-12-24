@@ -20,11 +20,20 @@ type loadedProject struct {
 type loadedRequest struct {
 	ID               string
 	ProjectID        string
+	ProtocolVersion  string
 	State            string
 	CreatedAt        time.Time
 	StartedAt        *time.Time
 	CompletedAt      *time.Time
 	ExternalClosedAt *time.Time
+}
+
+func (r loadedRequest) UsesReviewFlow() bool {
+	return r.ProtocolVersion == domain.RequestProtocolReviewFlow
+}
+
+func (r loadedRequest) HasSupportedProtocol() bool {
+	return domain.SupportedRequestProtocol(r.ProtocolVersion)
 }
 
 func (r loadedRequest) externalClosureHorizon(asOf time.Time) time.Time {
@@ -37,10 +46,34 @@ func (r loadedRequest) externalClosureHorizon(asOf time.Time) time.Time {
 type loadedCard struct {
 	ID           string
 	RequestID    string
+	Title        string
+	Developer    string
 	State        string
 	Consultation string
+	ReviewStatus string
+	ReviewRound  int
+	Revision     string
+	Version      int64
+	Acceptance   *domain.CardAcceptance
 	DependsOn    []string
 	CreatedAt    *time.Time
+}
+
+func (c loadedCard) toDomainCard() domain.RequestCard {
+	return domain.RequestCard{
+		ID:           c.ID,
+		RequestID:    c.RequestID,
+		Title:        c.Title,
+		Developer:    c.Developer,
+		DependsOn:    c.DependsOn,
+		State:        c.State,
+		Consultation: c.Consultation,
+		ReviewStatus: c.ReviewStatus,
+		ReviewRound:  c.ReviewRound,
+		Acceptance:   c.Acceptance,
+		Revision:     c.Revision,
+		Version:      c.Version,
+	}
 }
 
 type loadedTransition struct {
@@ -49,6 +82,9 @@ type loadedTransition struct {
 	CardID            string
 	From              string
 	To                string
+	Action            string
+	Revision          string
+	Version           int64
 	Author            string
 	CreatedAt         time.Time
 	HasPreviousDeps   bool
@@ -330,6 +366,7 @@ func scanLoadedRequest(row rowScanner) (loadedRequest, error) {
 	return loadedRequest{
 		ID:               r.ID,
 		ProjectID:        r.ProjectID,
+		ProtocolVersion:  r.ProtocolVersion,
 		State:            r.State,
 		CreatedAt:        createdAt,
 		StartedAt:        startedAt,
@@ -399,8 +436,15 @@ func loadCardsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID str
 		out = append(out, loadedCard{
 			ID:           c.ID,
 			RequestID:    c.RequestID,
+			Title:        c.Title,
+			Developer:    c.Developer,
 			State:        c.State,
 			Consultation: c.Consultation,
+			ReviewStatus: c.ReviewStatus,
+			ReviewRound:  c.ReviewRound,
+			Revision:     c.Revision,
+			Version:      c.Version,
+			Acceptance:   c.Acceptance,
 			DependsOn:    append([]string{}, c.DependsOn...),
 			CreatedAt:    createdAt,
 		})
@@ -454,6 +498,9 @@ func loadTransitionsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 			CardID:    tr.CardID,
 			From:      tr.From,
 			To:        tr.To,
+			Action:    tr.Action,
+			Revision:  tr.Revision,
+			Version:   tr.Version,
 			Author:    tr.Author,
 			CreatedAt: ts,
 		}

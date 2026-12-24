@@ -99,6 +99,7 @@ type OverviewReview struct {
 	Round       int                       `json:"round"`
 	Profile     string                    `json:"profile"`
 	State       domain.RequestReviewState `json:"state"`
+	Revision    string                    `json:"revision,omitempty"`
 	GatingCount int                       `json:"gating_count"`
 	StopReason  string                    `json:"stop_reason,omitempty"`
 	CreatedAt   string                    `json:"created_at"`
@@ -218,11 +219,41 @@ type ovPickedRow struct {
 }
 
 type ovCardInfo struct {
+	id           string
 	version      int64
 	title        string
 	state        string
+	developer    string
 	consultation string
+	reviewStatus string
+	reviewRound  int
+	revision     string
+	acceptance   *domain.CardAcceptance
 	dependsOn    []string
+}
+
+func ovCardsToDomainMap(cards map[string]ovCardInfo) map[string]domain.RequestCard {
+	out := make(map[string]domain.RequestCard, len(cards))
+	for id, c := range cards {
+		cid := c.id
+		if cid == "" {
+			cid = id
+		}
+		out[cid] = domain.RequestCard{
+			ID:           cid,
+			Title:        c.title,
+			Developer:    c.developer,
+			DependsOn:    c.dependsOn,
+			State:        c.state,
+			Consultation: c.consultation,
+			ReviewStatus: c.reviewStatus,
+			ReviewRound:  c.reviewRound,
+			Acceptance:   c.acceptance,
+			Revision:     c.revision,
+			Version:      c.version,
+		}
+	}
+	return out
 }
 
 type ovAssignment struct {
@@ -1161,7 +1192,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	inSQL, args := sqlInClause(ids)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),''), coalesce(json_extract(record,'$.consultation'),''), coalesce(record -> '$.depends_on','[]'), coalesce(json_extract(record,'$.version'),0) FROM request_cards WHERE request_id IN "+inSQL,
+		"SELECT request_id, id, record FROM request_cards WHERE request_id IN "+inSQL,
 		args...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1171,21 +1202,36 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	totals := make(map[string]int)
 	done := make(map[string]int)
 	for rows.Next() {
-		var rid, cid, title, state, consultation, depsRaw string
-		var version int64
-		if err := rows.Scan(&rid, &cid, &title, &state, &consultation, &depsRaw, &version); err != nil {
+		var rid, cid string
+		var raw []byte
+		if err := rows.Scan(&rid, &cid, &raw); err != nil {
 			return nil, nil, nil, err
 		}
-		var deps []string
-		if err := json.Unmarshal([]byte(depsRaw), &deps); err != nil {
-			return nil, nil, nil, fmt.Errorf("decode overview card dependencies: %w", err)
+		var card domain.RequestCard
+		if err := json.Unmarshal(raw, &card); err != nil {
+			return nil, nil, nil, fmt.Errorf("decode overview card: %w", err)
+		}
+		if card.ID == "" {
+			card.ID = cid
 		}
 		if byReq[rid] == nil {
 			byReq[rid] = make(map[string]ovCardInfo)
 		}
-		byReq[rid][cid] = ovCardInfo{title: title, state: state, consultation: consultation, dependsOn: deps, version: version}
+		byReq[rid][cid] = ovCardInfo{
+			id:           card.ID,
+			version:      card.Version,
+			title:        card.Title,
+			state:        card.State,
+			developer:    card.Developer,
+			consultation: card.Consultation,
+			reviewStatus: card.ReviewStatus,
+			reviewRound:  card.ReviewRound,
+			revision:     card.Revision,
+			acceptance:   card.Acceptance,
+			dependsOn:    card.DependsOn,
+		}
 		totals[rid]++
-		if state == "done" {
+		if card.State == "done" {
 			done[rid]++
 		}
 	}
@@ -1334,6 +1380,7 @@ func loadOverviewReviews(ctx context.Context, tx *sql.Tx, ids []string) (active,
 			Round:       rv.Round,
 			Profile:     rv.Profile,
 			State:       rv.State,
+			Revision:    rv.HeadRevision,
 			GatingCount: rv.GatingCount,
 			StopReason:  truncateOverviewPreview(rv.StopReason, overviewQuestionPreviewRunes),
 			CreatedAt:   rv.CreatedAt,
@@ -1383,7 +1430,7 @@ func buildOverviewOpenRequest(
 	}
 	openByClaim := make(map[string]ovTurn)
 	for _, t := range turns {
-		if t.status == "open" {
+		if t.status == "open" && t.claimID != "" {
 			openByClaim[t.claimID] = t
 		}
 	}
@@ -1405,17 +1452,17 @@ func buildOverviewOpenRequest(
 		}
 	}
 	if !hasBlocked && or.Running == nil && activeRev == nil {
-		or.Queued = selectOverviewQueued(assigns, req.State, cards, openDecCount, asOf)
+		or.Queued = selectOverviewQueued(assigns, req, cards, openDecCount, asOf)
 	}
 	return or
 }
 
-func selectOverviewQueued(assigns []ovAssignment, reqState string, cards map[string]ovCardInfo, openDecCount int, asOf time.Time) *OverviewQueued {
+func selectOverviewQueued(assigns []ovAssignment, req domain.Request, cards map[string]ovCardInfo, openDecCount int, asOf time.Time) *OverviewQueued {
 	var best *ovAssignment
 	bestRank := -1
 	for i := range assigns {
 		a := assigns[i]
-		if a.phase != "idle" || !isOverviewQueued(a, reqState, cards, openDecCount) {
+		if a.phase != "idle" || !isOverviewQueued(a, req, cards, openDecCount) {
 			continue
 		}
 		rank := overviewQueueRank(a, asOf)
@@ -1509,6 +1556,9 @@ func unambiguousAuthorModel(turns []ovTurn, author string) *string {
 }
 
 func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardInfo, asOf time.Time) *OverviewRunning {
+	if turn.claimID != a.claim || turn.participant != a.participant || turn.status != "open" {
+		turn = ovTurn{}
+	}
 	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	r := &OverviewRunning{
 		ClaimID:         a.claim,
@@ -1559,16 +1609,23 @@ func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.
 	}
 }
 
-// isOverviewQueued matches eligibleACP in internal/store/acp.go:332-344,
-// including card depends_on readiness and the directed-message exception.
-func isOverviewQueued(a ovAssignment, reqState string, cards map[string]ovCardInfo, openDecCount int) bool {
+// isOverviewQueued matches eligibleACP in internal/store/acp.go, including
+// protocol fail-closed gating, review-flow intermediate acceptance / rework
+// eligibility, and the directed-message exception.
+func isOverviewQueued(a ovAssignment, req domain.Request, cards map[string]ovCardInfo, openDecCount int) bool {
+	if !req.HasSupportedProtocol() {
+		return false
+	}
+	if req.State != "todo" && req.State != "in_progress" {
+		return false
+	}
 	if a.participant == domain.Coordinator {
 		if openDecCount > 0 {
 			return false
 		}
 		return a.directed || a.wake > a.consumed
 	}
-	if reqState != "in_progress" {
+	if req.State != "in_progress" {
 		return false
 	}
 	c, ok := cards[a.participant]
@@ -1578,15 +1635,43 @@ func isOverviewQueued(a ovAssignment, reqState string, cards map[string]ovCardIn
 	if a.directed {
 		return true
 	}
-	if a.wake <= a.consumed || (c.state != "planned" && c.state != "development") || c.consultation == domain.CardConsultationPending {
+	if a.wake <= a.consumed {
 		return false
 	}
-	return cardDependenciesReady(c, cards)
+	if !ovCardWorkStageRunnable(req, c) {
+		return false
+	}
+	return cardDependenciesReady(req, c, cards)
 }
 
-func cardDependenciesReady(c ovCardInfo, cards map[string]ovCardInfo) bool {
+func ovCardWorkStageRunnable(req domain.Request, c ovCardInfo) bool {
+	if (c.state == "planned" || c.state == "development") && c.consultation != domain.CardConsultationPending {
+		return true
+	}
+	return req.UsesReviewFlow() && domain.CardReviewStage(c.state) && c.reviewStatus == domain.CardReviewStatusReworkRequested
+}
+
+func cardDependenciesReady(req domain.Request, c ovCardInfo, cards map[string]ovCardInfo) bool {
+	if !req.HasSupportedProtocol() {
+		return false
+	}
+	if len(c.dependsOn) == 0 {
+		return true
+	}
+	if req.UsesReviewFlow() {
+		domainCards := ovCardsToDomainMap(cards)
+		memo := make(map[string]bool, len(domainCards))
+		visiting := make(map[string]bool, len(domainCards))
+		for _, depID := range c.dependsOn {
+			if !cardAcceptanceValid(depID, domainCards, memo, visiting) {
+				return false
+			}
+		}
+		return true
+	}
 	for _, depID := range c.dependsOn {
-		if dep, ok := cards[depID]; ok && dep.state != "done" {
+		dep, ok := cards[depID]
+		if !ok || dep.state != "done" {
 			return false
 		}
 	}

@@ -806,6 +806,15 @@ func (c *Client) fetchAcceptanceCardTitles(ctx context.Context, requestID string
 func countCardOtherPostReviewReturns(transitions []domain.CardTransition) int {
 	n := 0
 	for _, tr := range transitions {
+		if tr.Action != "" {
+			if tr.Action == domain.CardTransitionActionRework {
+				switch tr.From {
+				case "testing", "pull_request", "release":
+					n++
+				}
+			}
+			continue
+		}
 		if tr.To != "development" {
 			continue
 		}

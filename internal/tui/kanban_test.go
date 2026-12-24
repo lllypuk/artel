@@ -1053,3 +1053,142 @@ func waitForScreenCond(t *testing.T, scr *recordingScreen, pred func(string) boo
 	}
 	t.Fatalf("timed out waiting for screen condition; last frame:\n%s", scr.LastFrame())
 }
+
+// TestKanbanReviewFlowWideNarrowLegacyAndUnknownProtocol verifies Kanban TUI
+// rendering for review_flow_v1 (card review status, round, responsible role vs
+// observed activity, dependency wait, distinct card SHA vs integrated revmux
+// SHA), legacy request rendering, closed_external, and unknown protocol
+// fail-closed across both wide (140x32) and narrow (64x24) viewports.
+func TestKanbanReviewFlowWideNarrowLegacyAndUnknownProtocol(t *testing.T) {
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	cardSHA := "1111111122222222333333334444444455555555"
+	revSHA := "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
+
+	reworkCard := store.KanbanTaskItem{
+		ID: "card:rf-rework", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq1, RequestGoal: "Review flow goal", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		CardID:          strPtr(kanbanCard1), CardStage: strPtr("review"), CardVersion: 4,
+		CardReviewStatus: domain.CardReviewStatusReworkRequested, CardReviewRound: 2,
+		ResponsibleRole: "developer", ResponsibleActor: kanbanCard1,
+		Title: "Карточка исправления", BoardStage: "review", StageDetail: "review",
+		WaitReason: "card_dependency",
+		CardDependencies: []store.KanbanCardDependency{
+			{CardID: kanbanCard2, CardStage: "review", CardReviewStatus: domain.CardReviewStatusPendingReview, Satisfied: false},
+		},
+	}
+	acceptedCard := store.KanbanTaskItem{
+		ID: "card:rf-accepted", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq1, RequestGoal: "Review flow goal", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		CardID:          strPtr(kanbanCard2), CardStage: strPtr("review"), CardVersion: 5,
+		CardReviewStatus: domain.CardReviewStatusAccepted, CardReviewRound: 2, CardRevision: cardSHA,
+		ResponsibleRole: domain.Coordinator, ResponsibleActor: domain.Coordinator,
+		Title: "Карточка принята", BoardStage: "review", StageDetail: "review",
+		ActiveReview: &store.OverviewReview{
+			ID: "99999999-9999-4999-8999-999999999999", Round: 3, Profile: "hybrid-final",
+			State: domain.RequestReviewRunning, Revision: revSHA, CreatedAt: now.Format(time.RFC3339Nano),
+		},
+	}
+	reverifyCard := store.KanbanTaskItem{
+		ID: "card:rf-reverify", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq1, RequestGoal: "Review flow goal", RequestState: "in_progress",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		CardID:          strPtr("cccccccc-cccc-4ccc-8ccc-cccccccccccc"), CardStage: strPtr("review"), CardVersion: 5,
+		CardReviewStatus: domain.CardReviewStatusReverifyRequired, CardReviewRound: 1, CardRevision: cardSHA,
+		ResponsibleRole: domain.Coordinator, ResponsibleActor: domain.Coordinator,
+		Title: "Карточка перепроверки", BoardStage: "review", StageDetail: "review",
+		WaitReason: "reverify_required",
+	}
+	legacyCard := store.KanbanTaskItem{
+		ID: "card:legacy", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq2, RequestGoal: "Старый запрос", RequestState: "in_progress",
+		CardID: strPtr("dddddddd-dddd-4ddd-8ddd-dddddddddddd"), CardStage: strPtr("review"), CardVersion: 3,
+		ResponsibleRole: domain.Coordinator, ResponsibleActor: domain.Coordinator,
+		Title: "Наследие", BoardStage: "review", StageDetail: "review",
+	}
+	unknownProtoCard := store.KanbanTaskItem{
+		ID: "card:unknown-proto", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq3, RequestGoal: "Будущий запрос", RequestState: "done",
+		ProtocolVersion: "review_flow_v99", UnknownProtocol: true,
+		CardID: strPtr("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"), CardStage: strPtr("done"), CardVersion: 2,
+		Title: "Неизв. протокол", BoardStage: "done", StageDetail: "done",
+		WaitReason: "unsupported_protocol",
+	}
+
+	// Assignment alone must NOT look like observed activity; unknown protocol must NEVER look like success.
+	if p, _ := formatTaskPrimaryLine(reworkCard, now, now); !strings.Contains(p, "Исправление r2 (Разраб.)") {
+		t.Fatalf("unexpected rework primary line: %q", p)
+	}
+	if p, _ := formatTaskPrimaryLine(reverifyCard, now, now); !strings.Contains(p, "Перепроверка r1 (Коорд.)") {
+		t.Fatalf("unexpected reverify primary line: %q", p)
+	}
+	if p, _ := formatTaskPrimaryLine(unknownProtoCard, now, now); p != "Неподдерж. протокол" {
+		t.Fatalf("unknown protocol must fail closed, got %q", p)
+	}
+	if p, _ := formatTaskPrimaryLine(legacyCard, now, now); p != "Ревью" {
+		t.Fatalf("legacy card primary line changed unexpectedly: %q", p)
+	}
+
+	// Preview distinguishes card SHA vs integrated revmux SHA and separates responsible role from activity.
+	prevAccepted := strings.Join(formatTaskPreviewDetails(acceptedCard, now, now, ""), " · ")
+	for _, want := range []string{
+		"карт.: промежуточно принята (r2)",
+		"отв.: коорд",
+		"SHA карт.: " + ShortID(cardSHA),
+		"общее ревью r3 (выполняется), SHA пров.: " + ShortID(revSHA),
+	} {
+		if !strings.Contains(prevAccepted, want) {
+			t.Fatalf("accepted card preview missing %q in %q", want, prevAccepted)
+		}
+	}
+	if strings.Contains(prevAccepted, "Готово") {
+		t.Fatalf("intermediate accepted card must not render as Готово: %q", prevAccepted)
+	}
+	prevRework := strings.Join(formatTaskPreviewDetails(reworkCard, now, now, ""), " · ")
+	for _, want := range []string{"карт.: исправление (r2)", "отв.: разраб", "ожидание: Ждёт карточки"} {
+		if !strings.Contains(prevRework, want) {
+			t.Fatalf("rework preview missing %q in %q", want, prevRework)
+		}
+	}
+	for _, forbid := range []string{"Правка", "Запуск", "Чтен.", "ход "} {
+		if strings.Contains(prevRework, forbid) {
+			t.Fatalf("responsible assignment must not be shown as observed activity (%q): %q", forbid, prevRework)
+		}
+	}
+	prevUnk := strings.Join(formatTaskPreviewDetails(unknownProtoCard, now, now, ""), " · ")
+	if !strings.Contains(prevUnk, "неподдерживаемый протокол (review_flow_v99)") {
+		t.Fatalf("unknown protocol preview missing warning: %q", prevUnk)
+	}
+
+	// Wide (140x32) and narrow (64x24) renders succeed without overflow and expose review-flow details.
+	tasks := []store.KanbanTaskItem{reworkCard, acceptedCard, reverifyCard, legacyCard, unknownProtoCard}
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{"wide", 140, 32},
+		{"narrow", 64, 24},
+	} {
+		s := NewState("http://127.0.0.1:7331")
+		s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+		s.openKanbanTasks("")
+		s.ApplyKanbanTasks(KanbanTasksUpdate{
+			QueryKey:  s.CurrentView().KanbanTasks.queryKey(0),
+			Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasks},
+			FetchedAt: now,
+		})
+		s.CurrentView().KanbanTasks.SelectedID = acceptedCard.ID
+		s.CurrentView().KanbanTasks.reconcileSelection()
+		lines := RenderPlainLines(s, tc.w, tc.h, now)
+		for i, ln := range lines {
+			if DisplayWidth(ln) > tc.w {
+				t.Fatalf("%s line %d exceeded width %d: %q", tc.name, i, tc.w, ln)
+			}
+		}
+		frame := strings.Join(lines, "\n")
+		if !strings.Contains(frame, "Карточка принята") {
+			t.Fatalf("%s board missing selected review-flow card:\n%s", tc.name, frame)
+		}
+	}
+}

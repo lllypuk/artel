@@ -128,7 +128,7 @@ func (b *reviewStoreBoard) queuePendingReviewForRequest(reqID, headRev string) (
 	card := b.addCard(reqID, "card-"+reqID)
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev})
-	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"})
+	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"})
 	rvRes, err := b.s.MutateRequestVerified(b.t.Context(), RequestTarget{
 		RequestID: reqID, Actor: domain.Coordinator, Action: "request-review",
 	}, uuid.NewV4().String(), RequestInput{
@@ -199,8 +199,8 @@ func TestClaimProjectWorkConcurrencyLimitAndPerRequestExclusivity(t *testing.T) 
 	if err := b.s.StartACPPrompt(t.Context(), coordTurn, "s1", "pk"); err != nil {
 		t.Fatal(err)
 	}
-	b.mutate(r1, domain.Coordinator, c1.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
-	b.mutate(r1, domain.Coordinator, c2.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	b.mutate(r1, domain.Coordinator, c1.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
+	b.mutate(r1, domain.Coordinator, c2.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 	if _, err := b.s.MutateRequestVerified(t.Context(), RequestTarget{
 		RequestID: r1, Actor: domain.Coordinator, Action: "request-review",
 	}, uuid.NewV4().String(), RequestInput{
@@ -1147,6 +1147,7 @@ func TestClaimProjectWorkMixedProtocolQueueAndUnknownProtocolIsolation(t *testin
 
 	// 2. Legacy and review_flow_v1 requests behind unknown-protocol requests are claimed with accurate ProtocolVersion.
 	reqLeg := b.startWithReadyWorkspace()
+	setStoreRequestProtocol(t, b.s, reqLeg, domain.RequestProtocolLegacy)
 	reqRF := b.startReviewFlowWithReadyWorkspace()
 
 	aLeg := mustClaimACPWork(t, b.s, b.projectID, opt1, reqLeg, domain.Coordinator)

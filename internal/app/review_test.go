@@ -430,7 +430,7 @@ func (e *reviewAppEnv) prepareCards(numCards int, integrate bool) (reqID, wtPath
 			"state": "review", "expected_version": 2, "revision": tipSHA,
 		}, 200)
 		raw = e.httpCall(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-			"state": "done", "expected_version": 3, "reason": "accepted",
+			"state": "review", "review_action": "accept", "expected_version": 3, "reason": "accepted",
 		}, 200)
 		if err := json.Unmarshal(raw, &card); err != nil {
 			e.t.Fatal(err)
@@ -651,14 +651,14 @@ func TestReviewBlockingFindingsReworkAndHybridFinalConfirm(t *testing.T) {
 	}, 409)
 
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": 4, "reason": "fix major finding",
+		"state": "review", "review_action": "rework", "expected_version": 4, "reason": "fix major finding",
 	}, 200)
 	tip2 := env.commitInWorktree(wtPath, "f1.txt", "fixed\n", "fix major")
 	env.httpCall(dev, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "review", "expected_version": 5, "revision": tip2,
+		"state": "review", "review_action": "resubmit", "expected_version": 5, "revision": tip2,
 	}, 200)
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 6, "reason": "verified fix",
+		"state": "review", "review_action": "accept", "expected_version": 6, "reason": "verified fix",
 	}, 200)
 	cv2 := []string{cardIDs[0] + "@7"}
 
@@ -719,16 +719,16 @@ func TestReviewDegradedRetryAndPostPassReopenCycle(t *testing.T) {
 		t.Fatalf("expected degraded retry pass with hybrid, got %+v", r2)
 	}
 
-	// Reopen card done -> development after passing; old confirmation is stale, new Cycle=2 runs hybrid-final.
+	// Request rework after passing; old confirmation is stale, new Cycle=2 runs hybrid-final.
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": 4, "reason": "late polish",
+		"state": "review", "review_action": "rework", "expected_version": 4, "reason": "late polish",
 	}, 200)
 	tip2 := env.commitInWorktree(wtPath, "f1.txt", "polished\n", "polish")
 	env.httpCall(dev, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "review", "expected_version": 5, "revision": tip2,
+		"state": "review", "review_action": "resubmit", "expected_version": 5, "revision": tip2,
 	}, 200)
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 6, "reason": "polished",
+		"state": "review", "review_action": "accept", "expected_version": 6, "reason": "polished",
 	}, 200)
 	cv2 := []string{cardIDs[0] + "@7"}
 

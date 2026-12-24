@@ -194,7 +194,7 @@ func (e *testBlockEnv) createReviewBlockedRequest(goal string) (reqID, reviewID 
 		"state": "review", "expected_version": 2, "revision": headSHA,
 	}, nil)
 	e.callJSON(coord.Token, coord.Participant, http.MethodPost, path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 3, "reason": "verified",
+		"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 3, "reason": "verified",
 	}, nil)
 	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 1}
 	rvRes, err := e.store.MutateRequestVerified(ctx, store.RequestTarget{

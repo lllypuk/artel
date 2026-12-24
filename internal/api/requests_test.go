@@ -280,22 +280,22 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	trans(dev, card.ID, "development", 1, nil, 200)
 	oldSHA := commitWorktreeFile(t, started.Workspace.Path, "draft.txt", "v1\n", "first draft")
 	trans(dev, card.ID, "review", 2, map[string]string{"revision": oldSHA}, 200)
-	trans(coord, card.ID, "development", 3, nil, 400)
-	trans(coord, card.ID, "development", 3, map[string]string{"reason": "Fixture fails review"}, 200)
-	trans(dev, card.ID, "review", 4, nil, 400)
+	trans(coord, card.ID, "review", 3, map[string]string{"review_action": "rework"}, 400)
+	trans(coord, card.ID, "review", 3, map[string]string{"review_action": "rework", "reason": "Fixture fails review"}, 200)
+	trans(dev, card.ID, "review", 4, map[string]string{"review_action": "resubmit"}, 400)
 	sha := commitWorktreeFile(t, started.Workspace.Path, "draft.txt", "v2\n", "revised draft")
-	trans(dev, card.ID, "review", 4, map[string]string{"revision": sha}, 200)
-	trans(dev, card.ID, "done", 5, map[string]string{"reason": "self accept"}, 403)
+	trans(dev, card.ID, "review", 4, map[string]string{"review_action": "resubmit", "revision": sha}, 200)
+	trans(dev, card.ID, "review", 5, map[string]string{"review_action": "accept", "reason": "self accept"}, 403)
 	trans(dev, card.ID, "testing", 5, map[string]string{"reason": "self testing"}, 403)
-	trans(dev, card.ID, "development", 5, nil, 403)
-	trans(coord, card.ID, "done", 5, map[string]string{"reason": "Verified card candidate"}, 200)
+	trans(dev, card.ID, "review", 5, map[string]string{"review_action": "rework"}, 403)
+	trans(coord, card.ID, "review", 5, map[string]string{"review_action": "accept", "reason": "Verified card candidate"}, 200)
 	trans(coord, dep.ID, "done", 1, map[string]string{"reason": "bypass", "revision": sha}, 409)
 	trans(coord, dep.ID, "development", 1, map[string]string{"reason": "coord start"}, 403)
 	trans(depDev, dep.ID, "development", 1, nil, 200)
 	integrated := commitWorktreeFile(t, started.Workspace.Path, "check.txt", "ok\n", "integrate check")
 	trans(depDev, dep.ID, "review", 2, map[string]string{"revision": integrated}, 200)
-	trans(coord, dep.ID, "done", 3, map[string]string{"reason": "swap sha", "revision": oldSHA}, 409)
-	trans(coord, dep.ID, "done", 3, map[string]string{"reason": "Verified the fixture against the card"}, 200)
+	trans(coord, dep.ID, "review", 3, map[string]string{"review_action": "accept", "reason": "swap sha", "revision": oldSHA}, 409)
+	trans(coord, dep.ID, "review", 3, map[string]string{"review_action": "accept", "reason": "Verified the fixture against the card"}, 200)
 	decision := workDecode[domain.RequestDecision](t, f.call(coord, "POST", path+"/decisions", uuid.NewV4().String(), map[string]any{"question": "Which spelling?", "options": []string{"one", "two"}, "recommendation": "one", "scope": "public flag"}, 200))
 	closeBody := map[string]any{"revision": integrated, "verification": "CLI scenario passed on this revision", "summary": "Итог по двум карточкам в локальной ветке", "card_versions": []string{card.ID + "@6", dep.ID + "@4"}}
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 409)
@@ -357,7 +357,8 @@ func (f *workAPI) checkOutcome(path, cardID string, dev app.RequestCredential, i
 		t.Fatal(outcome)
 	}
 	audit := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+cardID+"/transitions", "", nil, 200))
-	if len(audit.Items) != 5 || workDecode[domain.CardTransition](t, audit.Items[2]).Reason != "Fixture fails review" {
+	if len(audit.Items) != 6 || workDecode[domain.CardTransition](t, audit.Items[2]).Reason != "Fixture fails review" ||
+		workDecode[domain.CardTransition](t, audit.Items[5]).Action != domain.CardTransitionActionCloseDone {
 		t.Fatal(audit)
 	}
 }
@@ -445,14 +446,14 @@ func TestRequestDirectStartValidationAndReceiptReplayAfterLoss(t *testing.T) {
 	// Coordinator cannot substitute another SHA and can accept card 2 at its ancestor commit1 in (base, commit2].
 	for _, subSHA := range []string{baseSHA, otherSHA, commit2} {
 		f.call(coord1, "POST", p1+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{
-			"state": "done", "expected_version": 3, "reason": "substitute", "revision": subSHA,
+			"state": "review", "review_action": "accept", "expected_version": 3, "reason": "substitute", "revision": subSHA,
 		}, 409)
 	}
 	f.call(coord1, "POST", p1+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 3, "reason": "ancestor commit1", "revision": commit1,
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ancestor commit1", "revision": commit1,
 	}, 200)
 	f.call(coord1, "POST", p1+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 3, "reason": "accepted tip",
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "accepted tip",
 	}, 200)
 
 	// Close rejects non-tip commit1, foreign otherSHA, and baseSHA; accepts commit2 with exact versions.
@@ -524,10 +525,10 @@ func assertLostWorktreeAndReplay(f *workAPI, createReq func(string) (domain.Requ
 		f.t.Fatal(err)
 	}
 	f.call(coordLost, "POST", pLost+"/cards/"+cardLost.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 3, "reason": "accept without worktree",
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "accept without worktree",
 	}, 409)
 	f.call(coordLost, "POST", pLost+"/cards/"+cardLost.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": 3, "reason": "return after worktree loss",
+		"state": "review", "review_action": "rework", "expected_version": 3, "reason": "return after worktree loss",
 	}, 200)
 
 	if err := os.RemoveAll(wt1); err != nil {
@@ -554,6 +555,18 @@ func TestRequestCardAcceptanceReturnFromDoneAndBypassProtection(t *testing.T) {
 	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
 		"project_id": f.project, "goal": "Verify intermediate stages, SHA immutability, and done return",
 	}, 200))
+	// Explicitly exercise pre-v0.3.0 legacy return-from-done contract over HTTP.
+	rawDB, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?", req.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
 	path := "/acp/v1/requests/" + req.ID
 	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/coordinator", "", nil, 200))
 	started := workDecode[domain.Request](t, f.call(coord, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 200))
@@ -738,7 +751,7 @@ func createHTTPRequestAndVerifyReviewVisibility(t *testing.T, f *workAPI, baseSH
 	f.call(devClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
 	closedSHA := commitWorktreeFile(t, startedClosed.Workspace.Path, "quick.txt", "ok\n", "quick")
 	f.call(devClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": closedSHA}, 200)
-	f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok"}, 200)
+	f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ok"}, 200)
 	closedRes := workDecode[domain.Request](t, f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/close", uuid.NewV4().String(), map[string]any{
 		"revision": closedSHA, "verification": "verified", "summary": "quick summary",
 	}, 200))
@@ -778,12 +791,12 @@ func prepareTwoDoneCardsHTTP(t *testing.T, f *workAPI, reqID string, coord app.R
 	f.call(dev1, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
 	sha1 := commitWorktreeFile(t, shown.Workspace.Path, "p1.txt", "buggy\n", "part 1")
 	f.call(dev1, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha1}, 200)
-	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok 1"}, 200))
+	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ok 1"}, 200))
 
 	f.call(dev2, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
 	sha2 := commitWorktreeFile(t, shown.Workspace.Path, "p2.txt", "ok\n", "part 2")
 	f.call(dev2, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha2}, 200)
-	c2 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok 2"}, 200))
+	c2 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ok 2"}, 200))
 
 	tip := commitWorktreeFile(t, shown.Workspace.Path, "integrated.txt", "merged\n", "integration")
 	return c1, c2, dev1, tip
@@ -855,18 +868,23 @@ func submitFailedHTTPReviewRound(t *testing.T, f *workAPI, reviewsPath string, c
 func reworkCardForConfirmHTTPReview(t *testing.T, f *workAPI, path string, coord, dev1 app.RequestCredential, c1, c2 domain.RequestCard) (domain.RequestCard, string, []string) {
 	t.Helper()
 	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": c1.Version, "reason": "Fix major finding m1",
+		"state": "review", "review_action": "rework", "expected_version": c1.Version, "reason": "Fix major finding m1",
 	}, 200))
-	if c1.Revision != "" || c1.State != "development" {
-		t.Fatalf("expected cleared revision on return to development: %+v", c1)
+	if c1.Revision != "" || c1.State != "review" || c1.ReviewStatus != domain.CardReviewStatusReworkRequested {
+		t.Fatalf("expected cleared revision on rework: %+v", c1)
 	}
 	shown := workDecode[domain.Request](t, f.call(coord, "GET", path, "", nil, 200))
 	tip2 := commitWorktreeFile(t, shown.Workspace.Path, "p1.txt", "fixed\n", "fix p1")
 	c1 = workDecode[domain.RequestCard](t, f.call(dev1, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "review", "expected_version": c1.Version, "revision": tip2,
+		"state": "review", "review_action": "resubmit", "expected_version": c1.Version, "revision": tip2,
 	}, 200))
 	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": c1.Version, "reason": "verified fix",
+		"state": "review", "review_action": "accept", "expected_version": c1.Version, "reason": "verified fix",
+	}, 200))
+	// Dependent c2 was invalidated when c1 was reworked; re-verify and re-accept it on the updated base.
+	c2 = workDecode[domain.RequestCard](t, f.call(coord, "GET", path+"/cards/"+c2.ID, "", nil, 200))
+	c2 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": c2.Version, "reason": "re-verified after c1 fix",
 	}, 200))
 	return c1, tip2, []string{c1.ID + "@" + strconv.FormatInt(c1.Version, 10), c2.ID + "@" + strconv.FormatInt(c2.Version, 10)}
 }
@@ -993,7 +1011,7 @@ func TestRequestCloseSummaryAPIAndLegacyContract(t *testing.T) {
 	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
 	sha := commitWorktreeFile(t, started.Workspace.Path, "summary.txt", "ok\n", "work")
 	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha}, 200)
-	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok"}, 200)
+	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ok"}, 200)
 
 	// request-review does not accept summary.
 	f.call(coord, "POST", path+"/reviews", uuid.NewV4().String(), map[string]any{

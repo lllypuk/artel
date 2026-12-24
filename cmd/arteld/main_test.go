@@ -772,7 +772,7 @@ func seedPendingReviewRequest(t *testing.T, db *store.Store, root string) (proje
 	}{
 		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
 		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headSHA}},
-		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+		{domain.Coordinator, store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"}},
 	} {
 		if _, err := db.MutateRequest(t.Context(), store.RequestTarget{
 			RequestID: req.ID, Actor: move.actor, CardID: card.ID, Action: "move",

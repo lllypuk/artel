@@ -96,6 +96,9 @@ def review_pilot(request, cards, messages):
             elif goal.startswith("Review rework major:"):
                 ca = cli("add-card", "--title", "Card A")
                 cli("add-card", "--title", "Card B", "--depends-on", ca["id"])
+            elif goal.startswith("Review flow deps 2-round:"):
+                ca = cli("add-card", "--title", "Card A")
+                cli("add-card", "--title", "Card B", "--depends-on", ca["id"])
             elif goal.startswith("Review degraded retry:"):
                 cli("add-card", "--title", "Card D")
             else:
@@ -111,12 +114,12 @@ def review_pilot(request, cards, messages):
                     return
 
         for card in cards:
-            if card["state"] == "review":
-                cli("move", "--card", card["id"], "--state", "done",
+            if card["state"] == "review" and card.get("review_status") in ("pending_review", "reverify_required"):
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(card["version"]), "--reason", f"Verified {card['title']}")
                 return
 
-        assert all(c["state"] == "done" for c in cards), cards
+        assert all(c["state"] == "review" and c.get("review_status") == "accepted" for c in cards), cards
         reviews = cli("reviews")["items"]
         card_ver_args = []
         for c in cards:
@@ -147,16 +150,21 @@ def review_pilot(request, cards, messages):
             assert latest["findings"] and latest["findings"][0]["severity"] == "major"
             assert latest["findings"][0]["file"] == "a.txt"
             if latest["head_revision"] != tip:
-                assert Path("a.txt").read_text(encoding="utf-8") == "v2-fixed\n"
+                if goal.startswith("Review flow deps 2-round:"):
+                    expected = "v2-fail2\n" if len(reviews) == 1 else "v3-pass\n"
+                    assert Path("a.txt").read_text(encoding="utf-8") == expected
+                else:
+                    assert Path("a.txt").read_text(encoding="utf-8") == "v2-fixed\n"
                 cli("request-review", "--revision", tip, "--verification", f"re-verified scenario at {tip}", *card_ver_args)
                 return
             cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on failed revmux",
                             "--summary", "Attempted close on failed revmux", *card_ver_args)
             card_a = next(c for c in cards if c["title"] == "Card A")
-            assert card_a["state"] == "done"
-            cli("move", "--card", card_a["id"], "--state", "development",
-                "--expected-version", str(card_a["version"]), "--reason", "Fix major finding in a.txt")
-            cli("message", "--recipient", card_a["id"], "--text", "Fix major: a.txt")
+            assert card_a["state"] == "review" and card_a.get("review_status") == "accepted", card_a
+            round_num = len(reviews)
+            cli("move", "--card", card_a["id"], "--state", "review", "--review-action", "rework",
+                "--expected-version", str(card_a["version"]), "--reason", f"Fix major finding round {round_num} in a.txt")
+            cli("message", "--recipient", card_a["id"], "--text", f"Fix major r{round_num}: a.txt")
             return
         if latest["state"] == "degraded":
             assert latest["sources"]["degraded"] == ["peer"]
@@ -178,7 +186,8 @@ def review_pilot(request, cards, messages):
         cli("message", "--recipient", "coordinator", "--text", f"Spec for {card['title']}?")
         return
 
-    assert card["state"] == "development"
+    rework_mode = card["state"] == "review" and card.get("review_status") == "rework_requested"
+    assert card["state"] == "development" or rework_mode, card
     dev_msgs = [m for m in messages if m["author"] == "coordinator" and m["recipient"] == role]
     assert dev_msgs, messages
     reply = dev_msgs[-1]
@@ -189,7 +198,7 @@ def review_pilot(request, cards, messages):
     elif goal.startswith("Review rework major:"):
         if card["title"] == "Card A":
             filename = "a.txt"
-            if reply["text"] == "Fix major: a.txt":
+            if rework_mode or reply["text"].startswith("Fix major"):
                 assert card["revision"] == ""
                 Path(filename).write_text("v2-fixed\n", encoding="utf-8")
             else:
@@ -197,6 +206,20 @@ def review_pilot(request, cards, messages):
         else:
             filename = "b.txt"
             Path(filename).write_text("ok\n", encoding="utf-8")
+    elif goal.startswith("Review flow deps 2-round:"):
+        if card["title"] == "Card A":
+            filename = "a.txt"
+            if rework_mode and card.get("review_round", 1) == 1:
+                assert card["revision"] == ""
+                Path(filename).write_text("v2-fail2\n", encoding="utf-8")
+            elif rework_mode and card.get("review_round", 1) >= 2:
+                assert card["revision"] == ""
+                Path(filename).write_text("v3-pass\n", encoding="utf-8")
+            else:
+                Path(filename).write_text("v1-fail1\n", encoding="utf-8")
+        else:
+            filename = "b.txt"
+            Path(filename).write_text("b-ok\n", encoding="utf-8")
     elif goal.startswith("Review degraded retry:"):
         filename = "deg.txt"
         Path(filename).write_text("degraded test\n", encoding="utf-8")
@@ -207,7 +230,13 @@ def review_pilot(request, cards, messages):
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", f"commit {filename}", "--", filename], check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    move("review", "--revision", rev)
+    if rework_mode:
+        move("review", "--review-action", "resubmit", "--revision", rev)
+        if goal.startswith("Review flow deps 2-round:") and card["title"] == "Card A" and card.get("review_round", 1) == 1:
+            Path("rf-round2-submitted").write_text(rev, encoding="utf-8")
+            signal.pause()
+    else:
+        move("review", "--revision", rev)
 
 
 def worktree_pilot(request, cards, messages):
@@ -236,7 +265,7 @@ def worktree_pilot(request, cards, messages):
                 rev = card["revision"]
                 content = subprocess.check_output(["git", "show", f"{rev}:README.txt"], text=True)
                 assert content == f"base\nrequest-a-draft\nrequest-a-choice:{choice}\n"
-                cli("move", "--card", card["id"], "--state", "done",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
                 cli("close", "--revision", rev, "--verification", f"verified README.txt at {rev}",
                     "--summary", f"Updated README.txt with choice {choice}")
@@ -258,7 +287,7 @@ def worktree_pilot(request, cards, messages):
                 rev = card["revision"]
                 content = subprocess.check_output(["git", "show", f"{rev}:README.txt"], text=True)
                 assert content == f"base\n{prefix}:{value}\n"
-                cli("move", "--card", card["id"], "--state", "done",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
                 cli("close", "--revision", rev, "--verification", f"verified {prefix} at {rev}",
                     "--summary", f"Updated README.txt for {prefix}")
@@ -378,11 +407,11 @@ def notify_pilot():
 
         if goal == "Notify multicard summary":
             for c in cards:
-                if c["state"] == "review":
-                    cli("move", "--card", c["id"], "--state", "done",
+                if c["state"] == "review" and c.get("review_status") in ("pending_review", "reverify_required"):
+                    cli("move", "--card", c["id"], "--state", "review", "--review-action", "accept",
                         "--expected-version", str(c["version"]), "--reason", f"Verified {c['title']}")
             cards = cli("cards")["items"]
-            if all(c["state"] == "done" for c in cards):
+            if all(c["state"] == "review" and c.get("review_status") == "accepted" for c in cards):
                 card_ver_args = []
                 for c in cards:
                     card_ver_args.extend(["--card-version", f"{c['id']}@{c['version']}"])
@@ -412,7 +441,7 @@ def notify_pilot():
             reason, verification, summary = "Verified quick", "verified quick", "Completed quick notification request"
         else:
             raise AssertionError(f"unexpected notify review goal: {goal}")
-        cli("move", "--card", card["id"], "--state", "done",
+        cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
             "--expected-version", str(card["version"]), "--reason", reason)
         cli("close", "--revision", card["revision"], "--verification", verification, "--summary", summary)
         return
@@ -447,7 +476,7 @@ def autonomy_pilot(request, cards, messages):
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:autonomy-direct.txt"], text=True)
             assert content == "readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n", repr(content)
-            cli("move", "--card", card["id"], "--state", "done",
+            cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                 "--expected-version", str(card["version"]), "--reason", "Verified single-card agreed CLI change")
             cli("close", "--revision", rev, "--verification", f"verified agreed CLI contract at {rev}",
                 "--summary", "Applied agreed CLI behavior in one card without unnecessary clarification or owner pause.")
@@ -470,20 +499,20 @@ def autonomy_pilot(request, cards, messages):
                     f"Applied owner decision {dec['id']} (choice={dec['choice']}, scope={dec['scope']}) for {c1['title']}.")
                 return
             c1, c2 = cards
-            if c1["state"] == "review":
+            if c1["state"] == "review" and c1.get("review_status") == "pending_review":
                 assert c2["state"] == "planned", c2
                 rev1 = c1["revision"]
                 assert subprocess.check_output(["git", "show", f"{rev1}:autonomy-core.txt"], text=True) == f"mode={dec['choice']}\n"
-                cli("move", "--card", c1["id"], "--state", "done",
+                cli("move", "--card", c1["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(c1["version"]), "--reason", "Verified Card 1 with owner choice")
                 cli("message", "--recipient", c2["id"], "--text",
                     f"Reused owner decision {dec['id']} (choice={dec['choice']}, scope={dec['scope']}) for {c2['title']} without asking again.")
                 return
-            assert c1["state"] == "done" and c2["state"] == "review", cards
+            assert c1["state"] == "review" and c1.get("review_status") == "accepted" and c2["state"] == "review", cards
             rev2 = c2["revision"]
             assert subprocess.check_output(["git", "show", f"{rev2}:autonomy-core.txt"], text=True) == f"mode={dec['choice']}\n"
             assert subprocess.check_output(["git", "show", f"{rev2}:autonomy-cli.txt"], text=True) == f"cli_mode={dec['choice']}\n"
-            done_c2 = cli("move", "--card", c2["id"], "--state", "done",
+            done_c2 = cli("move", "--card", c2["id"], "--state", "review", "--review-action", "accept",
                           "--expected-version", str(c2["version"]), "--reason", "Verified Card 2 reusing owner choice")
             cli("close", "--revision", rev2,
                 "--verification", f"verified core and CLI output using owner choice {dec['choice']} at {rev2}",
@@ -564,7 +593,7 @@ def planning_consultation_pilot(request, cards, messages):
         rev = card["revision"]
         content = subprocess.check_output(["git", "show", f"{rev}:planning-consult.txt"], text=True)
         assert content == "strategy=atomic_temp_rename\ncheck=fsync_verified\n", repr(content)
-        cli("move", "--card", card["id"], "--state", "done",
+        cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
             "--expected-version", str(card["version"]),
             "--reason", "Verified revised atomic temp-file rename persistence")
         cli("close", "--revision", rev,
@@ -649,12 +678,12 @@ def pilot():
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
             if review_return and content == value:
-                cli("move", "--card", card["id"], "--state", "development",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "rework",
                     "--expected-version", str(card["version"]), "--reason", "Review: add a final newline.")
                 cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
                 return
             assert content == value + ("\n" if review_return else "")
-            cli("move", "--card", card["id"], "--state", "done",
+            cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                 "--expected-version", str(card["version"]), "--reason", "checked submitted Git blob")
             proof = f"verified {value} plus newline at {rev}:{filename}" if review_return else "read orchard from fixture-result.txt"
             cli("close", "--revision", rev, "--verification", proof, "--summary", f"Completed {request['goal']}")
@@ -678,8 +707,9 @@ def pilot():
 
     reply = messages[-1]
     assert reply["recipient"] == role and reply["author"] == "coordinator"
-    assert card["state"] == "development"
-    correction = reply["text"] == "Review: add a final newline."
+    rework_mode = card["state"] == "review" and card.get("review_status") == "rework_requested"
+    assert card["state"] == "development" or rework_mode, card
+    correction = rework_mode or reply["text"] == "Review: add a final newline."
     if correction:
         assert card["revision"] == ""
         with open(filename, "a", encoding="utf-8") as result:
@@ -691,7 +721,10 @@ def pilot():
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", "record fixture result", "--", filename], check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    move("review", "--revision", rev)
+    if rework_mode:
+        move("review", "--review-action", "resubmit", "--revision", rev)
+    else:
+        move("review", "--revision", rev)
     if mode == "interrupt-result" or correction and request["goal"] == "Recover the submitted label":
         if mode == "acceptance":
             helper = """import os, subprocess, sys, time
@@ -766,7 +799,7 @@ def recovery_pilot():
         card, = cards
         assert card["state"] == "review", card
         rev = card["revision"]
-        cli("move", "--card", card["id"], "--state", "done",
+        cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
             "--expected-version", str(card["version"]), "--reason", "Verified recovered revision")
         cli("close", "--revision", rev, "--verification", f"verified recovery at {rev}",
             "--summary", f"Completed {goal} after automatic setup recovery")
@@ -831,8 +864,8 @@ def parallel_e2e_pilot():
                     cli("add-card", "--title", f"Seq card {seq_id}")
                     return
                 card, = cards
-                if card["state"] == "review":
-                    done = cli("move", "--card", card["id"], "--state", "done",
+                if card["state"] == "review" and card.get("review_status") == "pending_review":
+                    done = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                                "--expected-version", str(card["version"]), "--reason", f"Verified seq {seq_id}")
                     time.sleep(0.05)
                     cli("request-review", "--revision", card["revision"],
@@ -879,7 +912,7 @@ def parallel_e2e_pilot():
             card, = cards
             assert card["state"] == "review", card
             rev = card["revision"]
-            done = cli("move", "--card", card["id"], "--state", "done",
+            done = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                        "--expected-version", str(card["version"]), "--reason", f"Verified {tag}")
             cli("close", "--revision", rev, "--verification", f"verified {tag} at {rev}",
                 "--summary", f"Completed {tag} in parallel project",

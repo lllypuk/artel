@@ -201,7 +201,7 @@ for line in sys.stdin:
                     cli("add-card", "--title", "Peer card")
                 else:
                     card, = cards
-                    cli("move", "--card", card["id"], "--state", "done", "--expected-version", str(card["version"]), "--reason", "peer ok")
+                    cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept", "--expected-version", str(card["version"]), "--reason", "peer ok")
                     cli("close", "--revision", card["revision"], "--verification", "peer verified", "--summary", "Peer completed")
             else:
                 card, = cards
@@ -225,7 +225,7 @@ for line in sys.stdin:
             else:
                 card, = cards
                 assert card["state"] == "review", card
-                cli("move", "--card", card["id"], "--state", "done", "--expected-version", str(card["version"]), "--reason", "verified")
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept", "--expected-version", str(card["version"]), "--reason", "verified")
                 cli("close", "--revision", card["revision"], "--verification", "verified continuation", "--summary", "Completed continuation recovery")
         else:
             card, = cards

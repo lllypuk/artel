@@ -424,6 +424,9 @@ func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetch
 }
 
 func taskTitleStyle(item store.KanbanTaskItem) string {
+	if item.UnknownProtocol {
+		return ansiYellow
+	}
 	if item.ClosedExternal || domain.IsRequestClosed(item.RequestState) {
 		return ansiDim
 	}
@@ -434,7 +437,9 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 		return ansiYellow
 	case item.Running != nil:
 		return ansiGreen
-	case item.ActiveReview != nil || item.BoardStage == "delivery":
+	case item.CardReviewStatus == domain.CardReviewStatusReworkRequested || item.CardReviewStatus == domain.CardReviewStatusReverifyRequired:
+		return ansiYellow
+	case item.ActiveReview != nil || item.BoardStage == "delivery" || item.CardReviewStatus == domain.CardReviewStatusPendingReview || item.CardReviewStatus == domain.CardReviewStatusAccepted:
 		return ansiCyan
 	case item.BoardStage == "done":
 		return ansiDim
@@ -444,6 +449,9 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 }
 
 func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
+	if item.UnknownProtocol {
+		return "Неподдерж. протокол", ansiYellow
+	}
 	if item.ClosedExternal {
 		return "Закрыт извне", ansiDim
 	}
@@ -471,6 +479,9 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	if item.UnknownStage {
 		return "Неизвестная стадия", ansiYellow
 	}
+	if item.CardReviewStatus != "" {
+		return formatCardReviewPrimaryLine(item)
+	}
 	if item.BoardStage == "delivery" {
 		return "Поставка: " + stageDetailRU(item.StageDetail), ansiCyan
 	}
@@ -483,8 +494,73 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	return kanbanBoardStageRU(item.BoardStage), ansiDim
 }
 
+func formatCardReviewPrimaryLine(item store.KanbanTaskItem) (string, string) {
+	roundSuffix := ""
+	if item.CardReviewRound > 0 {
+		roundSuffix = fmt.Sprintf(" r%d", item.CardReviewRound)
+	}
+	respSuffix := ""
+	if item.ResponsibleRole != "" {
+		respSuffix = " (" + shortRoleRU(item.ResponsibleRole) + ")"
+	}
+	switch item.CardReviewStatus {
+	case domain.CardReviewStatusPendingReview:
+		return "На проверке" + roundSuffix + respSuffix, ansiCyan
+	case domain.CardReviewStatusReworkRequested:
+		return "Исправление" + roundSuffix + respSuffix, ansiYellow
+	case domain.CardReviewStatusAccepted:
+		return "Принята" + roundSuffix + respSuffix, ansiCyan
+	case domain.CardReviewStatusReverifyRequired:
+		return "Перепроверка" + roundSuffix + respSuffix, ansiYellow
+	default:
+		return "Статус ревью?", ansiYellow
+	}
+}
+
+func compactCardReviewStatusRU(status string, round int) string {
+	var label string
+	switch status {
+	case domain.CardReviewStatusPendingReview:
+		label = "Проверка"
+	case domain.CardReviewStatusReworkRequested:
+		label = "Исправл."
+	case domain.CardReviewStatusAccepted:
+		label = "Принята"
+	case domain.CardReviewStatusReverifyRequired:
+		label = "Перепров."
+	default:
+		label = "Статус?"
+	}
+	if round > 0 {
+		return fmt.Sprintf("[%s r%d]", label, round)
+	}
+	return "[" + label + "]"
+}
+
+func cardReviewStatusDetailRU(status string) string {
+	switch status {
+	case domain.CardReviewStatusPendingReview:
+		return "на проверке"
+	case domain.CardReviewStatusReworkRequested:
+		return "исправление"
+	case domain.CardReviewStatusAccepted:
+		return "промежуточно принята"
+	case domain.CardReviewStatusReverifyRequired:
+		return "требуется повторная проверка"
+	default:
+		return "неизвестный статус (" + SanitizeInline(status) + ")"
+	}
+}
+
 func shouldShowTaskWaitReason(item store.KanbanTaskItem) bool {
 	return item.WaitReason != ""
+}
+
+func shouldShowSecondaryCardReviewBadge(item store.KanbanTaskItem) bool {
+	if item.CardReviewStatus == "" || domain.IsRequestClosed(item.RequestState) || item.UnknownProtocol {
+		return false
+	}
+	return item.Running != nil || item.Queued != nil || item.ActiveReview != nil || item.Blocked != nil || item.OpenQuestions > 0
 }
 
 func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (string, string) {
@@ -494,6 +570,10 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 		if style == ansiDim {
 			style = st
 		}
+	}
+	if item.UnknownProtocol {
+		parts = append(parts, "[Неизв. прот.]")
+		style = ansiYellow
 	}
 	if item.Blocked != nil {
 		parts = append(parts, "[Блок]")
@@ -509,6 +589,12 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 	if item.ActiveReview != nil && item.Running != nil {
 		parts = append(parts, fmt.Sprintf("[Ревью r%d]", item.ActiveReview.Round))
 	}
+	if shouldShowSecondaryCardReviewBadge(item) {
+		parts = append(parts, compactCardReviewStatusRU(item.CardReviewStatus, item.CardReviewRound))
+		if item.CardReviewStatus == domain.CardReviewStatusReworkRequested || item.CardReviewStatus == domain.CardReviewStatusReverifyRequired {
+			setWarn(ansiYellow)
+		}
+	}
 	if shouldShowTaskWaitReason(item) {
 		parts = append(parts, kanbanWaitReasonRU(item.WaitReason))
 		setWarn(ansiYellow)
@@ -516,6 +602,9 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 	if cardDeps := countUnsatisfiedCardDeps(item.CardDependencies); cardDeps > 0 {
 		parts = append(parts, fmt.Sprintf("ждёт карт.:%d", cardDeps))
 		setWarn(ansiYellow)
+	}
+	if item.CardRevision != "" && !item.UnknownProtocol {
+		parts = append(parts, "карт."+ShortID(item.CardRevision))
 	}
 	if showProject && item.ProjectName != "" {
 		parts = append(parts, "["+SanitizeInline(item.ProjectName)+"]")
@@ -563,11 +652,52 @@ func formatTaskPreviewStage(item store.KanbanTaskItem) string {
 	return stage
 }
 
+func appendTaskPreviewReviewFlowDetails(details []string, item store.KanbanTaskItem, secret string) []string {
+	if item.UnknownProtocol {
+		proto := SanitizeInline(RedactSecret(item.ProtocolVersion, secret))
+		if proto == "" {
+			proto = "неизвестен"
+		}
+		return append(details, fmt.Sprintf("неподдерживаемый протокол (%s)", proto))
+	}
+	if item.CardReviewStatus != "" {
+		st := cardReviewStatusDetailRU(item.CardReviewStatus)
+		if item.CardReviewRound > 0 {
+			st += fmt.Sprintf(" (r%d)", item.CardReviewRound)
+		}
+		details = append(details, "карт.: "+st)
+	}
+	if item.ResponsibleRole != "" {
+		resp := roleLabelRU(item.ResponsibleRole)
+		if item.ResponsibleActor != "" && item.ResponsibleActor != item.ResponsibleRole {
+			actor := SanitizeInline(RedactSecret(item.ResponsibleActor, secret))
+			if isCanonicalUUID(actor) {
+				actor = ShortID(actor)
+			}
+			resp += " (" + actor + ")"
+		}
+		details = append(details, "отв.: "+resp)
+	}
+	if item.CardRevision != "" {
+		details = append(details, "SHA карт.: "+ShortID(SanitizeInline(RedactSecret(item.CardRevision, secret))))
+	}
+	return details
+}
+
+func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, secret string) string {
+	revInfo := fmt.Sprintf("%s r%d (%s)", label, rv.Round, reviewStateRU(rv.State))
+	if rv.Revision != "" {
+		revInfo += ", SHA пров.: " + ShortID(SanitizeInline(RedactSecret(rv.Revision, secret)))
+	}
+	return revInfo
+}
+
 func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Time, secret string) []string {
 	var details []string
 	if item.Kind == "card" && item.RequestGoal != "" {
 		details = append(details, "запрос: "+SanitizeInline(RedactSecret(item.RequestGoal, secret)))
 	}
+	details = appendTaskPreviewReviewFlowDetails(details, item, secret)
 	switch {
 	case item.Running != nil:
 		details = append(details, formatDetailedRunning(item.Running, fetchedAt, now))
@@ -587,7 +717,9 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 		details = append(details, "ожидание: "+kanbanWaitReasonRU(item.WaitReason))
 	}
 	if item.ActiveReview != nil {
-		details = append(details, fmt.Sprintf("ревью r%d (%s)", item.ActiveReview.Round, reviewStateRU(item.ActiveReview.State)))
+		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, secret))
+	} else if item.LatestReview != nil {
+		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, secret))
 	}
 	if item.OpenQuestions > 0 {
 		details = append(details, fmt.Sprintf("вопросов: %d", item.OpenQuestions))
@@ -730,6 +862,10 @@ func kanbanWaitReasonRU(reason string) string {
 		return "Ждёт соглас. плана"
 	case "card_dependency":
 		return "Ждёт карточки"
+	case "reverify_required":
+		return "Ждёт повторной проверки"
+	case "unsupported_protocol":
+		return "Неподдерживаемый протокол"
 	case "owner_question":
 		return "Ждёт ответа владельца"
 	case "ready_for_slot":

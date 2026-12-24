@@ -1573,7 +1573,7 @@ func seedV34MutationsReplayFixture(t *testing.T) v34ReplayFixture {
 		reqStartClose.ID: "epic-start-close",
 		reqExt:           "epic-ext-close",
 	} {
-		mustExecStore(t, s, `UPDATE work_requests SET record=json_set(record,'$.epic_key',?) WHERE id=?`, key, id)
+		mustExecStore(t, s, `UPDATE work_requests SET record=json_remove(json_set(record,'$.epic_key',?),'$.protocol_version') WHERE id=?`, key, id)
 	}
 	mustExecStore(t, s, `DROP TABLE legacy_request_epic_keys; PRAGMA user_version=34;`)
 	if err := s.Close(); err != nil {
@@ -1773,6 +1773,7 @@ func seedV35UpgradeFixture(t *testing.T, path string) v35UpgradeSnapshot {
 	}
 	p := mustCreateProject(t, s, "v35-proj")
 	req := mustCreateWorkRequest(t, s, p.ID, "Open v35 request")
+	mustExecStore(t, s, `UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?`, req.ID)
 	startKey := uuid.NewV4().String()
 	startTarget := RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "start"}
 	startRes, err := s.MutateRequest(t.Context(), startTarget, startKey, RequestInput{})

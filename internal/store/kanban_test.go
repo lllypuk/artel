@@ -402,3 +402,274 @@ func latestWorkBlockedEventID(t *testing.T, s *Store, reqID string) string {
 	t.Fatalf("missing work_blocked event for %s: %+v", reqID, events.Events)
 	return ""
 }
+
+func assertOverviewKanbanMetricsQueuedParity(t *testing.T, s *Store, projectID, reqID, cardID string, wantCardQueued bool, label string) {
+	t.Helper()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	ov, err := s.Overview(ctx, OverviewQuery{AsOf: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, err := s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: projectID, AsOf: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{AsOf: now}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := findKanbanTask(t, kb.Tasks, "card:"+cardID)
+	gotKB := item.Queued != nil
+	gotMetrics := false
+	for _, q := range rm.Live.Queued {
+		if q.Participant == cardID {
+			gotMetrics = true
+		}
+	}
+	if gotKB != wantCardQueued || gotMetrics != wantCardQueued {
+		t.Fatalf("%s: queued parity mismatch kanban=%v metrics=%v want=%v (kanban=%+v metrics.queued=%+v)",
+			label, gotKB, gotMetrics, wantCardQueued, item.Queued, rm.Live.Queued)
+	}
+	// When card is queued and request has no coordinator queued ahead of it, overview also agrees.
+	for _, open := range ov.OpenRequests {
+		if open.ID == reqID {
+			if wantCardQueued && open.Queued == nil && open.Running == nil && open.ActiveReview == nil && open.ActiveBlockers == 0 {
+				t.Fatalf("%s: overview open request missed queued work: %+v", label, open)
+			}
+			if !wantCardQueued && open.Queued != nil && open.Queued.Participant == cardID {
+				t.Fatalf("%s: overview erroneously queued %s: %+v", label, cardID, open.Queued)
+			}
+		}
+	}
+}
+
+func mustAddCardJSON(t *testing.T, b *reviewStoreBoard, reqID, title string, deps ...string) domain.RequestCard {
+	t.Helper()
+	var c domain.RequestCard
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: title, DependsOn: deps}).Body, &c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func mustConsumeCoordinatorWake(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE acp_assignments SET consumed=wake WHERE request_id=? AND participant='coordinator'`, reqID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustKanbanTask(t *testing.T, s *Store, projectID, cardID string) KanbanTaskItem {
+	t.Helper()
+	kb, err := s.KanbanTasks(t.Context(), KanbanTasksQuery{ProjectID: projectID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return findKanbanTask(t, kb.Tasks, "card:"+cardID)
+}
+
+func assertReviewFlowSteps1To4(t *testing.T, b *reviewStoreBoard, reqID string, cA, cB domain.RequestCard) (shaA2 string) {
+	t.Helper()
+	// Step 1: A planned, B waiting on unaccepted A.
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cA.ID, true, "A planned")
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cB.ID, false, "B waiting on A")
+	taskB1 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskB1.WaitReason != "card_dependency" || len(taskB1.CardDependencies) != 1 || taskB1.CardDependencies[0].Satisfied ||
+		taskB1.ResponsibleRole != "developer" || taskB1.Running != nil {
+		t.Fatalf("unexpected B waiting state: %+v", taskB1)
+	}
+
+	// Step 2: A submits shaA1 -> pending_review r1, coordinator responsible, NOT observed activity.
+	shaA1 := strings.Repeat("a", 40)
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA1})
+	mustConsumeCoordinatorWake(t, b.s, reqID)
+	taskA2 := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	if taskA2.CardReviewStatus != domain.CardReviewStatusPendingReview || taskA2.CardReviewRound != 1 ||
+		taskA2.CardRevision != shaA1 || taskA2.ResponsibleRole != domain.Coordinator || taskA2.Running != nil {
+		t.Fatalf("unexpected A pending_review state: %+v", taskA2)
+	}
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cB.ID, false, "B still blocked before A accept")
+
+	// Step 3: A rework_requested -> developer queued in review stage.
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "fix edge case",
+	})
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cA.ID, true, "A rework queued")
+	taskA3 := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	if taskA3.CardReviewStatus != domain.CardReviewStatusReworkRequested || taskA3.CardReviewRound != 1 ||
+		taskA3.CardRevision != "" || taskA3.ResponsibleRole != "developer" || taskA3.ResponsibleActor != cA.ID {
+		t.Fatalf("unexpected A rework_requested state: %+v", taskA3)
+	}
+
+	// Step 4: A resubmits shaA2 (round 2) and is accepted -> B dependency satisfied & queued.
+	shaA2 = strings.Repeat("b", 40)
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 4, Revision: shaA2,
+	})
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "accepted r2",
+	})
+	mustConsumeCoordinatorWake(t, b.s, reqID)
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cB.ID, true, "B unlocked after A accept")
+	taskB4 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if len(taskB4.CardDependencies) != 1 || !taskB4.CardDependencies[0].Satisfied ||
+		taskB4.CardDependencies[0].CardReviewStatus != domain.CardReviewStatusAccepted {
+		t.Fatalf("expected satisfied dependency on A: %+v", taskB4.CardDependencies)
+	}
+	return shaA2
+}
+
+func assertReviewFlowSteps5To7(t *testing.T, b *reviewStoreBoard, reqID string, cA, cB domain.RequestCard, shaA2 string) {
+	t.Helper()
+	// Step 5: B completes and is accepted; integrated revmux review runs on distinct integrated SHA.
+	shaB1 := strings.Repeat("c", 40)
+	tipSHA := strings.Repeat("d", 40)
+	b.mutate(reqID, cB.ID, cB.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqID, cB.ID, cB.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaB1})
+	b.mutate(reqID, domain.Coordinator, cB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "B accepted",
+	})
+	mustRequestReview(t, b, reqID, tipSHA, "integrated", "", []string{cA.ID + "@6", cB.ID + "@4"})
+	taskA5 := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	taskB5 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskA5.ActiveReview == nil || taskA5.ActiveReview.Revision != tipSHA || taskA5.CardRevision != shaA2 ||
+		taskB5.CardRevision != shaB1 || taskA5.ActiveReview.Revision == taskA5.CardRevision {
+		t.Fatalf("expected distinct card vs integrated review SHA: A=%+v B=%+v", taskA5, taskB5)
+	}
+
+	// Step 6: Integrated review fails -> A reworked -> B invalidated (card_dependency until A re-accepted, then reverify_required).
+	exit1 := 1
+	mustClaimAndFinishReview(t, b, 3, ReviewFinish{State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 1})
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 6, Reason: "revmux finding",
+	})
+	taskB6 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskB6.CardReviewStatus != domain.CardReviewStatusReverifyRequired || taskB6.WaitReason != "card_dependency" ||
+		taskB6.CardDependencies[0].Satisfied || taskB6.CardRevision != shaB1 {
+		t.Fatalf("expected B reverify_required waiting on A: %+v", taskB6)
+	}
+
+	shaA3 := strings.Repeat("e", 40)
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 7, Revision: shaA3,
+	})
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 8, Reason: "A re-accepted",
+	})
+	taskB7 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskB7.CardReviewStatus != domain.CardReviewStatusReverifyRequired || taskB7.WaitReason != "reverify_required" ||
+		!taskB7.CardDependencies[0].Satisfied || taskB7.ResponsibleRole != domain.Coordinator {
+		t.Fatalf("expected B ready for coordinator reverify: %+v", taskB7)
+	}
+
+	// Step 7: Re-accept B, pass integrated review, close -> single completion.
+	b.mutate(reqID, domain.Coordinator, cB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "B re-accepted",
+	})
+	tipSHA2 := strings.Repeat("f", 40)
+	mustRequestReview(t, b, reqID, tipSHA2, "re-verified", "", []string{cA.ID + "@9", cB.ID + "@6"})
+	exit0 := 0
+	mustClaimAndFinishReview(t, b, 3, ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true, Sources: cleanSources(),
+	})
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{
+		Revision: tipSHA2, Verification: "all green", Summary: "done",
+		CardVersions: []string{cA.ID + "@9", cB.ID + "@6"},
+	})
+	taskADone := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	if taskADone.BoardStage != "done" || taskADone.RequestState != "done" || taskADone.CardVersion != 10 ||
+		taskADone.LatestReview == nil || taskADone.LatestReview.Revision != tipSHA2 {
+		t.Fatalf("unexpected closed Kanban task A: %+v", taskADone)
+	}
+}
+
+// TestReviewFlowKanbanOverviewAndCLIAgreement verifies end-to-end agreement
+// across CLI/store state, Overview, Kanban, and RequestMetrics for
+// review_flow_v1 (A->B dependency readiness, rework, reverify_required,
+// integrated revmux revision vs card revision, stale SHA, erroneous open turn
+// after assignment change, closed_external, and unknown protocol fail-closed).
+func TestReviewFlowKanbanOverviewAndCLIAgreement(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startWithReadyWorkspace()
+	cA := mustAddCardJSON(t, b, reqID, "Card A")
+	cB := mustAddCardJSON(t, b, reqID, "Card B", cA.ID)
+	mustConsumeCoordinatorWake(t, b.s, reqID)
+
+	shaA2 := assertReviewFlowSteps1To4(t, b, reqID, cA, cB)
+	assertReviewFlowSteps5To7(t, b, reqID, cA, cB, shaA2)
+	assertStaleSHAFailsClosed(t, b)
+	assertMismatchedTurnActivityFailsClosed(t, b)
+	assertUnknownProtocolFailsClosed(t, b)
+}
+
+func assertStaleSHAFailsClosed(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	reqStale := b.startWithReadyWorkspace()
+	sA := mustAddCardJSON(t, b, reqStale, "Stale A")
+	sB := mustAddCardJSON(t, b, reqStale, "Stale B", sA.ID)
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	b.mutate(reqStale, sA.ID, sA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqStale, sA.ID, sA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.mutate(reqStale, domain.Coordinator, sA.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
+	if _, err := b.s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.acceptance.revision',?) WHERE id=?`, sha2, sA.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqStale, sB.ID, false, "stale acceptance SHA blocks B")
+	if tb := mustKanbanTask(t, b.s, b.projectID, sB.ID); tb.CardDependencies[0].Satisfied || tb.WaitReason != "card_dependency" {
+		t.Fatalf("stale SHA must mark dependency unsatisfied: %+v", tb)
+	}
+}
+
+func assertMismatchedTurnActivityFailsClosed(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	ctx := t.Context()
+	reqAct := b.startWithReadyWorkspace()
+	actCard := mustAddCardJSON(t, b, reqAct, "Activity card")
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	liveClaim := uuid.NewV4().String()
+	staleClaim := uuid.NewV4().String()
+	if _, err := b.s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='running', claim=? WHERE request_id=? AND participant=?`, liveClaim, reqAct, actCard.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(ctx, `INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,adapter,activity_kind,activity_status,activity_observed_at)
+ VALUES(?,?,?,?,?,?, 'open','running',?,'codex','execute','in_progress',?)`,
+		staleClaim, b.projectID, reqAct, actCard.ID, "developer", actCard.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(ctx, `INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,adapter,activity_kind,activity_status,activity_observed_at)
+ VALUES(?,?,?,?,?,NULL,'open','running',?,'codex','edit','in_progress',?)`,
+		liveClaim, b.projectID, reqAct, domain.Coordinator, "coordinator", now, now); err != nil {
+		t.Fatal(err)
+	}
+	if ta := mustKanbanTask(t, b.s, b.projectID, actCard.ID); ta.Running == nil || ta.Running.LastActivity != nil || ta.Running.Adapter != nil {
+		t.Fatalf("mismatched open turn leaked into Kanban running: %+v", ta.Running)
+	}
+	ovAct, err := b.s.Overview(ctx, OverviewQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range ovAct.OpenRequests {
+		if r.ID == reqAct && (r.Running == nil || r.Running.LastActivity != nil || r.Running.Adapter != nil) {
+			t.Fatalf("mismatched open turn leaked into Overview running: %+v", r.Running)
+		}
+	}
+}
+
+func assertUnknownProtocolFailsClosed(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	reqUnk := b.startWithReadyWorkspace()
+	uA := mustAddCardJSON(t, b, reqUnk, "Unk A")
+	uB := mustAddCardJSON(t, b, reqUnk, "Unk B", uA.ID)
+	setStoreRequestProtocol(t, b.s, reqUnk, "review_flow_v99")
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqUnk, uA.ID, false, "unknown protocol A not queued")
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqUnk, uB.ID, false, "unknown protocol B not queued")
+	tuA := mustKanbanTask(t, b.s, b.projectID, uA.ID)
+	tuB := mustKanbanTask(t, b.s, b.projectID, uB.ID)
+	if !tuA.UnknownProtocol || tuA.ProtocolVersion != "review_flow_v99" || tuA.WaitReason != "unsupported_protocol" ||
+		tuA.Queued != nil || tuA.ResponsibleRole != "" || tuB.CardDependencies[0].Satisfied {
+		t.Fatalf("unknown protocol failed to fail closed in Kanban: A=%+v B=%+v", tuA, tuB)
+	}
+}

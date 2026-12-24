@@ -502,7 +502,7 @@ func assertRunningTimeoutNoHandoffAndRestart(t *testing.T) {
 	b.act(req, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
 	b.end(resumed)
 	coordDone := b.start(req, domain.Coordinator)
-	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified after manual resume"})
+	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified after manual resume"})
 	b.act(req, domain.Coordinator, "", "close", RequestInput{
 		Revision:     strings.Repeat("a", 40),
 		Verification: "verified after manual resume",
@@ -618,7 +618,7 @@ func assertRunningTimeoutConfirmedHandoffAndSetupFailure(t *testing.T) {
 	}
 	assertRunningTimeoutTurn(t, b.Store, dev.Claim, 2, false)
 	coordReview := b.start(req, domain.Coordinator)
-	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified after lost prompt response"})
+	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified after lost prompt response"})
 	b.act(req, domain.Coordinator, "", "close", RequestInput{
 		Revision:     strings.Repeat("c", 40),
 		Verification: "verified confirmed handoff",

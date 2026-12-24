@@ -95,7 +95,7 @@ def run_turn():
                 return
             for card in cards:
                 if card["state"] == "review":
-                    cli("move", "--card", card["id"], "--state", "done",
+                    cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                         "--expected-version", str(card["version"]), "--reason", "Проверено")
                     cli("close", "--revision", card["revision"], "--verification", "make test",
                         "--summary", "Готов базовый модуль")
@@ -122,16 +122,16 @@ def run_turn():
                 cli("add-card", "--title", "Модуль отчёта")
                 return
             card = cards[0]
-            if card["state"] == "review":
-                done_card = cli("move", "--card", card["id"], "--state", "done",
+            if card["state"] == "review" and card.get("review_status") == "pending_review":
+                done_card = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                                 "--expected-version", str(card["version"]), "--reason", "Принято на проверку")
                 cli("request-review", "--revision", done_card["revision"], "--verification", "make test",
                     "--card-version", f'{done_card["id"]}@{done_card["version"]}')
                 return
-            if card["state"] == "done" and reviews:
+            if card["state"] == "review" and card.get("review_status") == "accepted" and reviews:
                 latest = reviews[-1]
                 if latest["state"] == "failed":
-                    cli("move", "--card", card["id"], "--state", "development",
+                    cli("move", "--card", card["id"], "--state", "review", "--review-action", "rework",
                         "--expected-version", str(card["version"]), "--reason", "Доработать по ревью")
                     return
                 if latest["state"] == "passed":
@@ -151,13 +151,13 @@ def run_turn():
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
             cli("move", "--card", role, "--state", "review",
                 "--expected-version", str(moved["version"]), "--revision", sha)
-        elif card["state"] == "development":
+        elif card["state"] == "review" and card.get("review_status") == "rework_requested":
             Path("report.txt").write_text("v2-fixed\n", encoding="utf-8")
             subprocess.check_call(["git", "add", "report.txt"])
             subprocess.check_call(["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid",
                                    "commit", "-qm", "v2"])
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-            cli("move", "--card", role, "--state", "review",
+            cli("move", "--card", role, "--state", "review", "--review-action", "resubmit",
                 "--expected-version", str(card["version"]), "--revision", sha)
         return
 

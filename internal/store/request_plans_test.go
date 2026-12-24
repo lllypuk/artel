@@ -559,7 +559,7 @@ func assertVersionlessRequestLifecycle(t *testing.T, s *Store, projectID string)
 	const sha = "cccccccccccccccccccccccccccccccccccccccc"
 	mustMutatePlanRequest(t, s, RequestTarget{Action: "move", Actor: noPlanCard.ID, RequestID: noPlanReq.ID, CardID: noPlanCard.ID}, RequestInput{State: "development", ExpectedVersion: 1})
 	mustMutatePlanRequest(t, s, RequestTarget{Action: "move", Actor: noPlanCard.ID, RequestID: noPlanReq.ID, CardID: noPlanCard.ID}, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
-	mustMutatePlanRequest(t, s, RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: noPlanReq.ID, CardID: noPlanCard.ID}, RequestInput{State: "done", ExpectedVersion: 3, Reason: "Verified"})
+	mustMutatePlanRequest(t, s, RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: noPlanReq.ID, CardID: noPlanCard.ID}, RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "Verified"})
 	mustMutatePlanRequest(t, s, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: noPlanReq.ID}, RequestInput{
 		Revision:     sha,
 		Verification: "All checks passed",

@@ -103,10 +103,10 @@ func TestRequestEventsAtomicEmissionIsolationAndSafety(t *testing.T) {
 	rev1 := strings.Repeat("a", 40)
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev1})
 	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "testing", ExpectedVersion: 3, Reason: "secret testing reason"})
-	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 4, Reason: "secret return reason"})
+	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "secret return reason"})
 	rev2 := strings.Repeat("b", 40)
-	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 5, Revision: rev2})
-	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: 6, Reason: "secret done reason"})
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: rev2})
+	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "secret done reason"})
 
 	// Ask + idempotent replay + answer + channel message (channel message must never emit).
 	askKey := uuid.NewV4().String()
@@ -184,10 +184,10 @@ func assertReviewAndACPBlockedEvents(t *testing.T, b *reviewStoreBoard, reqID, c
 	mustClaimAndFinishReview(t, b, 3, ReviewFinish{State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 1, StopReason: "SENSITIVE_REVIEW_FAIL"})
 
 	// Degraded review (< maxRounds=3) emits ONE work_blocked with participant="".
-	b.mutate(reqID, domain.Coordinator, cardID, "move", RequestInput{State: "development", ExpectedVersion: 7, Reason: "fix"})
+	b.mutate(reqID, domain.Coordinator, cardID, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 7, Reason: "fix"})
 	rev3 := strings.Repeat("c", 40)
-	b.mutate(reqID, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 8, Revision: rev3})
-	b.mutate(reqID, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 9, Reason: "fixed"})
+	b.mutate(reqID, cardID, cardID, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 8, Revision: rev3})
+	b.mutate(reqID, domain.Coordinator, cardID, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 9, Reason: "fixed"})
 	rv2 := mustRequestReview(t, b, reqID, rev3, "rechecked", "", []string{cardID + "@10"})
 	exit0 := 0
 	mustClaimAndFinishReview(t, b, 3, ReviewFinish{
@@ -237,12 +237,11 @@ func verifyBlockedAndManualIsolation(t *testing.T, b *reviewStoreBoard, req2, de
 		}
 	}
 	wantKinds := []string{
-		domain.RequestEventCardDone,
 		domain.RequestEventDecisionRequested,
 		domain.RequestEventDecisionAnswered,
+		domain.RequestEventWorkBlocked,
+		domain.RequestEventWorkBlocked,
 		domain.RequestEventCardDone,
-		domain.RequestEventWorkBlocked,
-		domain.RequestEventWorkBlocked,
 		domain.RequestEventRequestCompleted,
 		domain.RequestEventWorkBlocked,
 	}
@@ -257,8 +256,8 @@ func verifyBlockedAndManualIsolation(t *testing.T, b *reviewStoreBoard, req2, de
 			t.Fatalf("event[%d] validate: %v", i, err)
 		}
 	}
-	if page.Events[1].DecisionID != decID || page.Events[2].DecisionID != decID {
-		t.Fatalf("unexpected decision IDs: %+v", page.Events[1:3])
+	if page.Events[0].DecisionID != decID || page.Events[1].DecisionID != decID {
+		t.Fatalf("unexpected decision IDs: %+v", page.Events[0:2])
 	}
 	assertReviewAndACPBlockedPayloads(t, page.Events, req2, rv2ID, rv3ID)
 	manualAfter, err := b.s.Events(t.Context())
@@ -269,14 +268,14 @@ func verifyBlockedAndManualIsolation(t *testing.T, b *reviewStoreBoard, req2, de
 
 func assertReviewAndACPBlockedPayloads(t *testing.T, events []domain.RequestEvent, req2, rv2ID, rv3ID string) {
 	t.Helper()
-	if events[4].BlockSource != domain.RequestBlockSourceReview || events[4].ReviewID != rv2ID || events[4].ReviewState != "degraded" || events[4].Participant != "" {
-		t.Fatalf("unexpected degraded event: %+v", events[4])
+	if events[2].BlockSource != domain.RequestBlockSourceReview || events[2].ReviewID != rv2ID || events[2].ReviewState != "degraded" || events[2].Participant != "" {
+		t.Fatalf("unexpected degraded event: %+v", events[2])
 	}
-	if events[5].BlockSource != domain.RequestBlockSourceReview || events[5].ReviewID != rv3ID || events[5].ReviewState != "error" || events[5].Participant != domain.Coordinator {
-		t.Fatalf("unexpected error review event: %+v", events[5])
+	if events[3].BlockSource != domain.RequestBlockSourceReview || events[3].ReviewID != rv3ID || events[3].ReviewState != "error" || events[3].Participant != domain.Coordinator {
+		t.Fatalf("unexpected error review event: %+v", events[3])
 	}
-	if events[7].BlockSource != domain.RequestBlockSourceACP || events[7].RequestID != req2 || events[7].Participant != domain.Coordinator {
-		t.Fatalf("unexpected ACP blocked event: %+v", events[7])
+	if events[6].BlockSource != domain.RequestBlockSourceACP || events[6].RequestID != req2 || events[6].Participant != domain.Coordinator {
+		t.Fatalf("unexpected ACP blocked event: %+v", events[6])
 	}
 }
 
@@ -290,7 +289,7 @@ func TestRequestEventsReviewRecoveryDegradedLimitAndRecoverACP(t *testing.T) {
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	rev := strings.Repeat("d", 40)
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
-	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 	mustRequestReview(t, b, reqID, rev, "ok", "", []string{card.ID + "@4"})
 	if _, err := b.s.ClaimReview(t.Context(), b.projectID, 3); err != nil {
 		t.Fatal(err)
@@ -351,23 +350,17 @@ func assertRecoveryEventSequence(t *testing.T, s *Store, reqID, projectID string
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Events) != 7 {
+	if len(page.Events) != 6 {
 		t.Fatalf("got %d events: %+v", len(page.Events), page.Events)
 	}
-	wantStates := []string{"", "interrupted", "error", "error", "degraded", "failed"}
+	wantStates := []string{"interrupted", "error", "error", "degraded", "failed"}
 	for i, want := range wantStates {
-		if want == "" {
-			if page.Events[i].Kind != domain.RequestEventCardDone {
-				t.Fatalf("event[%d]=%+v want card_done", i, page.Events[i])
-			}
-			continue
-		}
 		ev := page.Events[i]
 		if ev.Kind != domain.RequestEventWorkBlocked || ev.BlockSource != domain.RequestBlockSourceReview || ev.ReviewState != want || ev.Participant != domain.Coordinator {
 			t.Fatalf("event[%d]=%+v want review work_blocked state=%s", i, ev, want)
 		}
 	}
-	acpEv := page.Events[6]
+	acpEv := page.Events[5]
 	if acpEv.Kind != domain.RequestEventWorkBlocked || acpEv.BlockSource != domain.RequestBlockSourceACP || acpEv.Participant != domain.Coordinator || acpEv.ProjectID != projectID {
 		t.Fatalf("expected ACP RecoverACP event with resolved project_id, got %+v", acpEv)
 	}
@@ -406,7 +399,7 @@ func TestRequestEventsQueryPlansPaginationAndReset(t *testing.T) {
 		b.mutate(reqID, c.ID, c.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
 		rev := strings.Repeat(shaChar, 40)
 		b.mutate(reqID, c.ID, c.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
-		b.mutate(reqID, domain.Coordinator, c.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+		b.mutate(reqID, domain.Coordinator, c.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 		b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "ok", Summary: "closed"})
 	}
 	addAndClose(r1, "1")

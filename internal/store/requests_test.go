@@ -92,7 +92,7 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 	mutate("move", RequestInput{ExpectedVersion: 1, State: "development"})
 	mutate("move", RequestInput{ExpectedVersion: 2, State: "review", Revision: sha})
 	target.Actor = domain.Coordinator
-	mutate("move", RequestInput{Reason: "observed completed work", ExpectedVersion: 3, State: "done"})
+	mutate("move", RequestInput{Reason: "observed completed work", ExpectedVersion: 3, State: "review", ReviewAction: domain.CardReviewActionAccept})
 	target.CardID = ""
 	target.Action = "close"
 	if _, err := s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{Revision: "1123456789012345678901234567890123456789", Verification: "old candidate", Summary: "old summary"}); err == nil {
@@ -151,6 +151,10 @@ func TestCardMoveRoleBypassAndReturnFromDone(t *testing.T) {
 	}
 	var req domain.Request
 	if err := json.Unmarshal(createRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	// Explicitly exercise pre-v0.3.0 legacy return-from-done contract on a persisted legacy record.
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?", req.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
@@ -304,7 +308,7 @@ func seedReadyRequestForClose(t *testing.T, s *Store, projectID, sha string) (st
 	}
 	storeMutateCard(t, s, r.ID, c.ID, c.ID, RequestInput{State: "development", ExpectedVersion: 1})
 	storeMutateCard(t, s, r.ID, c.ID, c.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
-	storeMutateCard(t, s, r.ID, domain.Coordinator, c.ID, RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	storeMutateCard(t, s, r.ID, domain.Coordinator, c.ID, RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
 	return r.ID, c.ID
 }
 
@@ -440,11 +444,8 @@ func setupReviewFlowRequest(t *testing.T, s *Store, projectID, goal string) stri
 	if err := json.Unmarshal(res.Body, &req); err != nil {
 		t.Fatal(err)
 	}
-	if !req.IsLegacyProtocol() {
-		t.Fatalf("createRequest must stay on legacy protocol during Task 1, got %q", req.ProtocolVersion)
-	}
-	if _, err := s.db.ExecContext(t.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", domain.RequestProtocolReviewFlow, req.ID); err != nil {
-		t.Fatal(err)
+	if !req.UsesReviewFlow() {
+		t.Fatalf("createRequest must default to review_flow_v1, got %q", req.ProtocolVersion)
 	}
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
 		t.Fatal(err)

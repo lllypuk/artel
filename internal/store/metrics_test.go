@@ -210,6 +210,7 @@ func seedV10MetricsDB(t *testing.T, path string) (projectID, unblockMsg, otherMs
 	old := workBoard{t, s, p.ID}
 
 	rDone := old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "legacy done"})
+	old.sql(`UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?`, rDone)
 	old.legacyAction(rDone, "coordinator", "", "start", RequestInput{})
 	cDone := old.legacyAction(rDone, "coordinator", "", "add-card", RequestInput{Title: "legacy done card"})
 	old.legacyAction(rDone, cDone, cDone, "move", RequestInput{State: "development", ExpectedVersion: 1})
@@ -220,6 +221,7 @@ func seedV10MetricsDB(t *testing.T, path string) (projectID, unblockMsg, otherMs
 	stampTransitions(t, s, cDone, 10, 20, 50)
 
 	rOpen := old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "legacy open"})
+	old.sql(`UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?`, rOpen)
 	old.legacyAction(rOpen, "coordinator", "", "start", RequestInput{})
 	cOpenDev := old.legacyAction(rOpen, "coordinator", "", "add-card", RequestInput{Title: "legacy dev"})
 	old.legacyAction(rOpen, cOpenDev, cOpenDev, "move", RequestInput{State: "development", ExpectedVersion: 1})
@@ -492,7 +494,7 @@ func setupClippingFixture(t *testing.T, b workBoard) (r, c1, c2 string) {
 	b.end(dev1)
 
 	coord2 := b.start(r, "coordinator")
-	b.act(r, "coordinator", c1, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.act(r, "coordinator", c1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
 	b.end(coord2)
 
 	dev2 := b.start(r, c2)
@@ -501,7 +503,7 @@ func setupClippingFixture(t *testing.T, b workBoard) (r, c1, c2 string) {
 	b.end(dev2)
 
 	coord3 := b.start(r, "coordinator")
-	b.act(r, "coordinator", c2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.act(r, "coordinator", c2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
 	b.act(r, "coordinator", "", "close", RequestInput{
 		Revision: strings.Repeat("b", 40), Verification: "ok", Summary: "ok",
 		CardVersions: []string{c1 + "@4", c2 + "@4"},
@@ -519,9 +521,9 @@ func setupClippingFixture(t *testing.T, b workBoard) (r, c1, c2 string) {
 
 	stampRequest(t, b.Store, r, 0, secPtr(10), secPtr(100))
 	stampCard(t, b.Store, c1, 10)
-	stampTransitions(t, b.Store, c1, 20, 50, 60)
+	stampTransitions(t, b.Store, c1, 20, 50, 60, 100)
 	stampCard(t, b.Store, c2, 10)
-	stampTransitions(t, b.Store, c2, 70, 90, 95)
+	stampTransitions(t, b.Store, c2, 70, 90, 95, 100)
 	stampTurnTimes(t, b.Store, coord1.Claim, 2, secPtr(4), secPtr(10), nil, nil)
 	stampTurnTimes(t, b.Store, dev1.Claim, 25, secPtr(30), secPtr(50), nil, nil)
 	stampTurnTimes(t, b.Store, coord2.Claim, 55, secPtr(56), secPtr(60), nil, nil)
@@ -598,7 +600,7 @@ func TestMetricsHistoricalPeriodsHalfOpenClippingAndElapsedVsEffort(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIntPtr(t, "c2.LeadTimeMS", c2Rep.Flow.LeadTimeMS, 85000, true)
+	assertIntPtr(t, "c2.LeadTimeMS", c2Rep.Flow.LeadTimeMS, 90000, true)
 	assertIntPtr(t, "c2.PlannedMS", c2Rep.Flow.StageTime["planned"].TotalMS, 60000, true)
 	assertIntPtr(t, "c2.DepWaitMS", c2Rep.Flow.DependencyWaitInPeriod.TotalMS, 50000, true)
 	assertIntPtr(t, "c2.QueueMS", c2Rep.Flow.QueueTimeInPeriod.TotalMS, 10000, true)
@@ -766,7 +768,7 @@ type qualityAutonomyIDs struct {
 }
 
 func setupCleanQualityRequest(b workBoard) (rClean, cFirst, cRet, cDirect string, claims []string) {
-	rClean = b.create()
+	rClean = b.createLegacy()
 	ca := b.start(rClean, "coordinator")
 	claims = append(claims, ca.Claim)
 	b.act(rClean, "coordinator", "", "start", RequestInput{})
@@ -826,7 +828,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	t.Helper()
 	rClean, cFirst, cRet, cDirect, _ := setupCleanQualityRequest(b)
 
-	rDec := b.create()
+	rDec := b.createLegacy()
 	cDec := b.start(rDec, "coordinator")
 	b.act(rDec, "coordinator", "", "start", RequestInput{})
 	cardDec := b.act(rDec, "coordinator", "", "add-card", RequestInput{Title: "dec card"})
@@ -844,7 +846,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	stampDecision(t, b.Store, dec, 15, secPtr(50))
 	stampTransitions(t, b.Store, cardDec, 55)
 
-	rRel := b.create()
+	rRel := b.createLegacy()
 	relNow := time.Now().UTC()
 	b.SetACPClock(func() time.Time { return relNow })
 	setupCrash, err := b.ClaimACP(t.Context(), b.project)
@@ -1337,12 +1339,12 @@ func TestMetricsRequestNotCreatedAtOrAfterExclusiveTo(t *testing.T) {
 	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "future card"})
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
-	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok", Summary: "ok"})
 	b.end(ca)
 	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
 	stampCard(t, b.Store, cNew, 62)
-	stampTransitions(t, b.Store, cNew, 64, 67, 70)
+	stampTransitions(t, b.Store, cNew, 64, 67, 70, 80)
 
 	// Legacy in_progress request with started_at=NULL created at T=50 must not pollute earlier windows.
 	rLeg := b.create()
@@ -1503,7 +1505,7 @@ func assertLegacyHistoricalAt65(t *testing.T) {
 	b := board(t)
 
 	// 1) Legacy done request without started_at (completed T80) -> unknown at T65.
-	rLegDone := b.create()
+	rLegDone := b.createLegacy()
 	ca1 := b.start(rLegDone, "coordinator")
 	b.act(rLegDone, "coordinator", "", "start", RequestInput{})
 	cFuture := b.act(rLegDone, "coordinator", "", "add-card", RequestInput{Title: "leg future trans"})
@@ -1595,12 +1597,12 @@ func TestMetricsBacklogAndCardFlowRespectAsOfAndExclusiveTo(t *testing.T) {
 	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "timeline card"})
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
-	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok", Summary: "ok"})
 	b.end(ca)
 	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
 	stampCard(t, b.Store, cNew, 62)
-	stampTransitions(t, b.Store, cNew, 70, 70, 70)
+	stampTransitions(t, b.Store, cNew, 70, 70, 70, 70)
 
 	assertClosedTimelineAt65(t, b.Store, b.project, rNew, cNew, MetricsPeriod{AsOf: tsAt(65)})
 	assertClosedTimelineAt65(t, b.Store, b.project, rNew, cNew, MetricsPeriod{From: tsPtr(0), To: tsPtr(75), AsOf: tsAt(65)})
@@ -1700,7 +1702,7 @@ func assertCardAndRequestCutoff(t *testing.T, s *Store, reqID, cardID, label str
 
 func assertReopenedStillOpenSubtest(t *testing.T) {
 	b := board(t)
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 
 	revA := strings.Repeat("a", 40)
@@ -1813,7 +1815,7 @@ func assertReopenedStillOpenMidDone(t *testing.T, b workBoard, r, cOpenRev, cOpe
 
 func assertRecompletedSubtest(t *testing.T) {
 	b := board(t)
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 
 	revA := strings.Repeat("a", 40)
@@ -1907,7 +1909,7 @@ func assertRecompletedQualityAt2100(t *testing.T, b workBoard, req2100 RequestMe
 
 func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
 	b := board(t)
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	stampRequest(t, b.Store, r, 0, secPtr(0), nil)
 	rev := strings.Repeat("c", 40)
@@ -2405,7 +2407,7 @@ func setupOverlapGapCase(t *testing.T, s *Store) overlapGapCaseIDs {
 	t.Helper()
 	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-overlap-gap"))
 	b := workBoard{t, s, p.ID}
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	rev := strings.Repeat("a", 40)
 
@@ -2511,7 +2513,7 @@ func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
 	// 1. Consumed prior turn (a.Consumed > 0), coordinator return, directed overlap before dep reopen.
 	p1, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-floor-consumed"))
 	b1 := workBoard{t, s, p1.ID}
-	r1 := b1.create()
+	r1 := b1.createLegacy()
 	ca := b1.start(r1, "coordinator")
 	b1.act(r1, "coordinator", "", "start", RequestInput{})
 	d1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "d1"})
@@ -2544,7 +2546,7 @@ func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
 	// 2. Request-level block suppression floor dominates overlapping work start.
 	p2, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-floor-blk"))
 	b2 := workBoard{t, s, p2.ID}
-	r2 := b2.create()
+	r2 := b2.createLegacy()
 	ca2Setup := b2.start(r2, "coordinator")
 	b2.act(r2, "coordinator", "", "start", RequestInput{})
 	d2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "d2"})
@@ -2575,7 +2577,7 @@ func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
 	// 3. Prior directed turn with unfinished dep (a.Consumed == 0) where idleFloor dominates work start.
 	p3, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-floor-idle"))
 	b3 := workBoard{t, s, p3.ID}
-	r3 := b3.create()
+	r3 := b3.createLegacy()
 	ca3 := b3.start(r3, "coordinator")
 	b3.act(r3, "coordinator", "", "start", RequestInput{})
 	d3 := b3.act(r3, "coordinator", "", "add-card", RequestInput{Title: "d3"})
@@ -2608,7 +2610,7 @@ func runUnknownHistorySubtest(t *testing.T, s *Store) {
 
 	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-unk"))
 	b := workBoard{t, s, p.ID}
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 
 	dUnkDone := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dUnkDone"})
@@ -2759,7 +2761,7 @@ func setupLiveDepWaitCaseA(t *testing.T, s *Store) liveDepWaitCaseIDs {
 	t.Helper()
 	p1, _ := seedAt(t, s, filepath.Join(t.TempDir(), "dep-wait-a"))
 	b := workBoard{t, s, p1.ID}
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 
 	rev := strings.Repeat("a", 40)
@@ -2807,7 +2809,7 @@ func setupLiveDepWaitCaseB(t *testing.T, s *Store, ids *liveDepWaitCaseIDs) {
 	t.Helper()
 	p2, _ := seedAt(t, s, filepath.Join(t.TempDir(), "dep-wait-b"))
 	b := workBoard{t, s, p2.ID}
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 
 	rev := strings.Repeat("b", 40)
@@ -3080,7 +3082,7 @@ func TestMetricsUsageOverflowAndRepresentableExtremes(t *testing.T) {
 
 func TestMetricsDoneToDevelopmentCountsAsReworkReturn(t *testing.T) {
 	b := board(t)
-	r := b.create()
+	r := b.createLegacy()
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	card := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "done rework"})
 	sha1 := strings.Repeat("1", 40)
@@ -3263,7 +3265,7 @@ func TestMetricsConsultationQueuedSinceAndDirectedTurnPreservation(t *testing.T)
 	stampTurnTimes(t, b2.Store, d0Turn.Claim, 42, secPtr(43), secPtr(46), nil, nil)
 
 	coord2 = b2.start(r2, "coordinator")
-	b2.act(r2, "coordinator", d0, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "d0 done"})
+	b2.act(r2, "coordinator", d0, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "d0 done"})
 	stampTransitions(t, b2.Store, d0, 44, 45, 50)
 	dirAfterDep := b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: c2, Text: "d0 is ready"})
 	stampMessage(t, b2.Store, dirAfterDep, 55)
@@ -3336,7 +3338,7 @@ func TestMetricsApproveCardDependsOnIntervalHistory(t *testing.T) {
 	// Finish dOld at T25 before approvals at T40.
 	b.act(r, dOld, dOld, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(r, dOld, dOld, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
-	b.act(r, "coordinator", dOld, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "dOld done"})
+	b.act(r, "coordinator", dOld, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "dOld done"})
 	stampTransitions(t, b.Store, dOld, 20, 22, 25)
 
 	// Approve all 3 cards at T40 with changed depends_on: []->[d0], [dUnf]->[], [dOld]->[dNew].
@@ -3374,7 +3376,7 @@ func TestMetricsApproveCardDependsOnIntervalHistory(t *testing.T) {
 	// Finish d0 at T60, move cAdd to development at T70 and cRemove to development at T60.
 	b.act(r, d0, d0, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(r, d0, d0, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
-	b.act(r, "coordinator", d0, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "d0 done"})
+	b.act(r, "coordinator", d0, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "d0 done"})
 	stampTransitions(t, b.Store, d0, 50, 55, 60)
 	b.act(r, cAdd, cAdd, "move", RequestInput{State: "development", ExpectedVersion: 2})
 	stampTransitions(t, b.Store, cAdd, 40, 70)
@@ -3396,4 +3398,135 @@ func TestMetricsApproveCardDependsOnIntervalHistory(t *testing.T) {
 	}
 	assertIntPtr(t, "cRemFull.DepWait", cRemFull.Flow.DependencyWaitInPeriod.TotalMS, 30000, true)
 	assertIntPtr(t, "cRemFull.Queue", cRemFull.Flow.QueueTimeInPeriod.TotalMS, 20000, true)
+}
+
+func assertReviewFlowMetricsResults(t *testing.T, b workBoard, r, cA, cB, cC string) {
+	t.Helper()
+	period := MetricsPeriod{From: tsPtr(0), To: tsPtr(100), AsOf: tsAt(100)}
+	repA, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cA, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "cA.ReviewMS", repA.Flow.StageTime["review"].TotalMS, 75000, true)
+	if repA.Quality.ReviewSubmissions != 3 || repA.Quality.ReviewReturns != 2 || repA.Quality.ReworkReturns != 2 {
+		t.Fatalf("unexpected Card A quality: %+v", repA.Quality)
+	}
+	assertBoolPtr(t, "cA.FirstPassAccepted", repA.Quality.FirstPassAccepted, false, true)
+
+	repB, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cB, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "cB.PlannedMS", repB.Flow.StageTime["planned"].TotalMS, 50000, true)
+	assertIntPtr(t, "cB.DepWaitMS", repB.Flow.DependencyWaitInPeriod.TotalMS, 25000, true)
+	assertIntPtr(t, "cB.QueueMS", repB.Flow.QueueTimeInPeriod.TotalMS, 25000, true)
+	assertIntPtr(t, "cB.ReviewMS", repB.Flow.StageTime["review"].TotalMS, 28000, true)
+	if repB.Quality.ReviewSubmissions != 1 || repB.Quality.ReviewReturns != 0 || repB.Quality.ReworkReturns != 0 {
+		t.Fatalf("unexpected Card B quality: %+v", repB.Quality)
+	}
+	assertBoolPtr(t, "cB.FirstPassAccepted", repB.Quality.FirstPassAccepted, true, true)
+
+	repC, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cC, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "cC.TestingMS", repC.Flow.StageTime["testing"].TotalMS, 65000, true)
+	if repC.Quality.ReviewSubmissions != 2 || repC.Quality.ReviewReturns != 0 || repC.Quality.ReworkReturns != 1 {
+		t.Fatalf("unexpected Card C quality: %+v", repC.Quality)
+	}
+	assertBoolPtr(t, "cC.FirstPassAccepted", repC.Quality.FirstPassAccepted, false, true)
+
+	reqRep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqRep.Quality.CompletedCards != 3 || reqRep.Quality.ReviewedCompletedCards != 3 ||
+		reqRep.Quality.ReviewSubmissions != 6 || reqRep.Quality.ReviewReturns != 2 || reqRep.Quality.ReworkReturns != 3 ||
+		reqRep.Quality.FirstPassAcceptedCards != 1 {
+		t.Fatalf("unexpected aggregate review_flow quality: %+v", reqRep.Quality)
+	}
+}
+
+// TestMetricsReviewFlowDependenciesRevocationStageTimeAndQuality verifies:
+//   - Dependency wait intervals before and after revocation (both historical
+//     DependencyWaitInPeriod/QueueTimeInPeriod and Live.DependencyWaiting).
+//   - Continuous review stage duration across in-stage actions (rework,
+//     resubmit, accept, dependency_invalidated) without stage-age reset.
+//   - Review-flow quality counters: 2 returns from review + 2 resubmissions ->
+//     3 submissions, 2 review returns, 2 rework returns, 1 completion;
+//     rework from testing -> ReworkReturns=1, ReviewReturns=0;
+//     dependency_invalidated, accept, and re-accept -> 0 counters.
+//   - Unknown protocol fails closed (never queued).
+func TestMetricsReviewFlowDependenciesRevocationStageTimeAndQuality(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	ca := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	cA := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Card A"})
+	cB := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Card B", DependsOn: []string{cA}})
+	cC := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Card C"})
+	b.end(ca)
+
+	shaA1 := strings.Repeat("a", 40)
+	shaA2 := strings.Repeat("b", 40)
+	shaA3 := strings.Repeat("c", 40)
+	shaB1 := strings.Repeat("d", 40)
+	shaC1 := strings.Repeat("e", 40)
+	shaC2 := strings.Repeat("f", 40)
+
+	b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA1})
+	b.act(r, "coordinator", cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accept 1"})
+	b.act(r, "coordinator", cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "rework 1"})
+
+	stampRequest(t, b.Store, r, 0, secPtr(5), nil)
+	stampCard(t, b.Store, cA, 5)
+	stampCard(t, b.Store, cB, 10)
+	stampCard(t, b.Store, cC, 10)
+	stampTransitions(t, b.Store, cA, 10, 15, 20, 35)
+
+	liveB42, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cB, Period: MetricsPeriod{AsOf: tsAt(42)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleDepWait(t, "cB.depWait@42_after_revoke", liveB42.Live.DependencyWaiting, "planned", tsStr(10), secPtr(7000))
+
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: shaA2})
+	b.act(r, "coordinator", cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "accept 2"})
+	b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaB1})
+	b.act(r, "coordinator", cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "B accept 1"})
+
+	b.act(r, "coordinator", cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 7, Reason: "rework 2"})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 8, Revision: shaA3})
+	b.act(r, "coordinator", cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 9, Reason: "accept 3"})
+	b.act(r, "coordinator", cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "B re-accept"})
+
+	b.act(r, cC, cC, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cC, cC, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaC1})
+	b.act(r, "coordinator", cC, "move", RequestInput{State: "testing", ExpectedVersion: 3, Reason: "to testing"})
+	b.act(r, "coordinator", cC, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "testing defect"})
+	b.act(r, cC, cC, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: shaC2})
+	b.act(r, "coordinator", cC, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "testing accepted"})
+
+	b.act(r, "coordinator", "", "close", RequestInput{
+		Revision: shaC2, Verification: "all verified", Summary: "closed all 3",
+		CardVersions: []string{cA + "@10", cB + "@6", cC + "@7"},
+	})
+	stampRequest(t, b.Store, r, 0, secPtr(5), secPtr(90))
+	stampTransitions(t, b.Store, cA, 10, 15, 20, 35, 45, 50, 70, 75, 80, 90)
+	stampTransitions(t, b.Store, cB, 60, 62, 65, 70, 85, 90)
+	stampTransitions(t, b.Store, cC, 15, 20, 25, 30, 40, 50, 90)
+
+	assertReviewFlowMetricsResults(t, b, r, cA, cB, cC)
+
+	rUnk := b.create()
+	setStoreRequestProtocol(t, b.Store, rUnk, "future_v99")
+	unkRep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: rUnk, Period: MetricsPeriod{AsOf: tsAt(100)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unkRep.Live.Queued) != 0 {
+		t.Fatalf("unknown protocol must never be queued in metrics: %+v", unkRep.Live.Queued)
+	}
 }

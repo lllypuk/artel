@@ -595,14 +595,15 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		return nil, err
 	}
 	r := domain.Request{
-		ID:             uuid.NewV4().String(),
-		ProjectID:      in.ProjectID,
-		Goal:           in.Goal,
-		DeliveryGoalID: in.DeliveryGoalID,
-		State:          "todo",
-		Coordinator:    domain.Coordinator,
-		ReviewRequired: mode == domain.ReviewModeRevmux,
-		CreatedAt:      t.now,
+		ID:              uuid.NewV4().String(),
+		ProjectID:       in.ProjectID,
+		Goal:            in.Goal,
+		DeliveryGoalID:  in.DeliveryGoalID,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		State:           "todo",
+		Coordinator:     domain.Coordinator,
+		ReviewRequired:  mode == domain.ReviewModeRevmux,
+		CreatedAt:       t.now,
 	}
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
 		return nil, err

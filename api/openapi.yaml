@@ -6163,6 +6163,7 @@ components:
         round: {type: integer, minimum: 1}
         profile: {type: string}
         state: {type: string, enum: [pending, running, passed, failed, degraded, error, interrupted]}
+        revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
         gating_count: {type: integer, minimum: 0}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
@@ -6299,6 +6300,7 @@ components:
         card_id: {type: string, minLength: 1}
         card_title: {type: string}
         card_stage: {type: string, minLength: 1}
+        card_review_status: {type: string}
         satisfied: {type: boolean}
     KanbanQueued:
       type: object
@@ -6347,10 +6349,17 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         request_goal: {type: string}
         request_state: {type: string}
+        protocol_version: {type: string}
+        unknown_protocol: {type: boolean}
         card_id: {type: string, nullable: true}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         card_version: {type: integer, format: int64, minimum: 0}
+        card_review_status: {type: string}
+        card_review_round: {type: integer, minimum: 0}
+        card_revision: {type: string}
+        responsible_role: {type: string, enum: [coordinator, developer]}
+        responsible_actor: {type: string}
         title: {type: string}
         board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, unknown]}
         stage_detail: {type: string, minLength: 1}

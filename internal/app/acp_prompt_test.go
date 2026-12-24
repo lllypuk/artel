@@ -310,12 +310,16 @@ func setupMixedProtocolPromptStore(t *testing.T) (*store.Store, string, string, 
 		if err := json.Unmarshal(res.Body, &req); err != nil {
 			t.Fatal(err)
 		}
-		if protocol != "" {
-			rawDB, err := sql.Open("sqlite", dbPath)
-			if err != nil {
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rawDB.Close() }()
+		if protocol == "" {
+			if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?", req.ID); err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = rawDB.Close() }()
+		} else {
 			if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", protocol, req.ID); err != nil {
 				t.Fatal(err)
 			}

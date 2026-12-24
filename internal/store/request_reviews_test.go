@@ -194,7 +194,7 @@ func (b *reviewStoreBoard) addDoneCard(reqID, sha string) domain.RequestCard {
 	}
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
-	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}).Body, &card); err != nil {
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"}).Body, &card); err != nil {
 		b.t.Fatal(err)
 	}
 	return card
@@ -288,7 +288,7 @@ func TestRequestReviewAuthorizationAndActiveGuards(t *testing.T) {
 	if err != nil || claimed == nil || claimed.Review.ID != rv.ID {
 		t.Fatalf("expected ClaimReview to claim %s, got %+v %v", rv.ID, claimed, err)
 	}
-	b.mutateExpectErr(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "development", ExpectedVersion: card.Version, Reason: "rework"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: card.Version, Reason: "rework"}, "conflict")
 	if a, err := b.s.ClaimACP(t.Context(), b.projectID); err != nil || a != nil {
 		t.Fatalf("expected ClaimACP blocked while review running, got %+v %v", a, err)
 	}
@@ -297,11 +297,11 @@ func TestRequestReviewAuthorizationAndActiveGuards(t *testing.T) {
 func (b *reviewStoreBoard) reworkAndAccept(reqID string, card domain.RequestCard, newSHA, reason string) domain.RequestCard {
 	b.t.Helper()
 	var moved domain.RequestCard
-	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "development", ExpectedVersion: card.Version, Reason: reason}).Body, &moved); err != nil {
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: card.Version, Reason: reason}).Body, &moved); err != nil {
 		b.t.Fatal(err)
 	}
-	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: moved.Version, Revision: newSHA})
-	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: moved.Version + 1, Reason: "re-accepted"}).Body, &card); err != nil {
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: moved.Version, Revision: newSHA})
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: moved.Version + 1, Reason: "re-accepted"}).Body, &card); err != nil {
 		b.t.Fatal(err)
 	}
 	return card
@@ -951,6 +951,7 @@ func TestReviewFlowCoordinatorModeBlockedCloseLegacyAndUnknownProtocol(t *testin
 
 	// 3. Legacy request keeps exact all-done rules and does NOT bump versions on close.
 	reqLeg := bCoord.startWithReadyWorkspace()
+	setStoreRequestProtocol(t, bCoord.s, reqLeg, domain.RequestProtocolLegacy)
 	var legCard domain.RequestCard
 	if err := json.Unmarshal(bCoord.mutate(reqLeg, domain.Coordinator, "", "add-card", RequestInput{Title: "legacy"}).Body, &legCard); err != nil {
 		t.Fatal(err)
