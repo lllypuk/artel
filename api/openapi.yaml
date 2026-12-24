@@ -105,9 +105,14 @@ paths:
         of card UUID@version values against the ready request worktree (revision must equal the
         verified worktree HEAD and bound branch tip, strictly descend from base_revision, and every
         card revision must lie in (base_revision, tip]) and atomically records the required owner
-        summary alongside the verified revision. All cards must be done and owner decisions
-        answered. When review_required is true, closure also requires a current passed revmux
-        review matching the request, base/head revisions, and card versions.
+        summary alongside the verified revision. In review_flow_v1 requests, every card must hold a
+        valid intermediate acceptance (with matching accepted dependencies and no active block on
+        the request); close stores those pre-close card versions in result.cards and in the same
+        transaction advances all cards to done (action=close_done) and emits one card_done event
+        per card before request_completed. In legacy requests (protocol_version omitted), all cards
+        must already be done. Owner decisions must be answered. When review_required is true,
+        closure also requires a current passed revmux review matching the request, base/head
+        revisions, and pre-close card versions.
       security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -141,7 +146,8 @@ paths:
       operationId: requestWorkReview
       description: >-
         The coordinator requests an asynchronous revmux review round for the verified final or
-        integrated revision after all cards are done and owner decisions are answered.
+        integrated revision after all cards are ready (holding valid intermediate acceptance in
+        review_flow_v1 requests, or done in legacy requests) and owner decisions are answered.
       security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
