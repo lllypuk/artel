@@ -51,4 +51,4 @@ Artel — сервис автономной разработки для влад
 
 Текущий результат — проверенная локальная Git-ревизия на ветке `artel/request/<request-id>`. Для локальной сборки и проверки нескольких результатов одного проекта сохранены независимые [группы поставки `DeliveryGroup`](docs/architecture/delivery-groups.md) (`delivery_goal_id`, `artelctl delivery-groups verify`). В будущем при наличии разрешений проекта команда сможет открыть PR/MR и исправлять ошибки до прохождения CI. Автоматическое слияние, релиз и развёртывание требуют отдельных разрешений.
 
-[Архитектура v3](docs/architecture/README.md) · [Метрики](docs/metrics.md) · [Бэклог](docs/plans/README.md) · [План Request-first](docs/plans/20261224-request-first.md)
+[Архитектура v3](docs/architecture/README.md) · [Метрики](docs/metrics.md) · [Бэклог](docs/plans/README.md) · [План Request-first](docs/plans/completed/20261224-request-first.md)

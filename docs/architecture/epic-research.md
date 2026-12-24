@@ -2,9 +2,9 @@
 
 Документ описывает внутренний контракт вызова, модель доверия к штатной песочнице адаптера, надзор за процессами на Linux, порядок проверки результата, политику очистки временного worktree и остаточные ограничения сохранённого исследовательского исполнителя (`internal/app/research.go`, `internal/app/research_policy.go`, `internal/acp/research*`, `internal/worktree/research.go`).
 
-> **Статус после перехода к Request-first (схема v35).** Очередь исследования эпиков (`internal/app/epic_research_queue.go`, `epic_research_attempts`, `background_operations.kind='epic_research'`, прежний маршрут целей эпика) удалена вместе с сущностями эпиков ([план Request-first](../plans/20261224-request-first.md)). Сам native research-исполнитель (`app.ResearchExecutor`) и валидация профилей `research` / `research_profiles` сохранены в ядре, но **не вызываются автоматически при создании или выполнении обычных запросов**.
+> **Статус после перехода к Request-first (схема v35).** Очередь исследования эпиков (`internal/app/epic_research_queue.go`, `epic_research_attempts`, `background_operations.kind='epic_research'`, прежний маршрут целей эпика) удалена вместе с сущностями эпиков ([план Request-first](../plans/completed/20261224-request-first.md)). Сам native research-исполнитель (`app.ResearchExecutor`) и валидация профилей `research` / `research_profiles` сохранены в ядре, но **не вызываются автоматически при создании или выполнении обычных запросов**.
 
-Связанные документы — [действующая архитектура](README.md), [целевая архитектура](target.md), [план Request-first](../plans/20261224-request-first.md), а также исторические планы [2А–2Б](../plans/completed/20261218-local-epic.md) и [2В](../plans/completed/20261220-epic-research-queue.md).
+Связанные документы — [действующая архитектура](README.md), [целевая архитектура](target.md), [план Request-first](../plans/completed/20261224-request-first.md), а также исторические планы [2А–2Б](../plans/completed/20261218-local-epic.md) и [2В](../plans/completed/20261220-epic-research-queue.md).
 
 ## Назначение и граница ответственности
 
