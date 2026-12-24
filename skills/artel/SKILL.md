@@ -31,9 +31,12 @@ Always enforce these rules without exception:
    background daemons from this skill or `init`.
 3. **One daemon per local owner**: never launch a second `arteld` with a different port, `--data-dir`,
    or `HOME`/`XDG_*` to work around a lock, version, or discovery conflict.
-4. **Never leak secrets**: never read, print, copy, or pass `local-owner.token`, `--agent-file`
-   grants, observer/delivery tokens, or adapter credentials in chat messages, shell arguments, URLs,
-   or logs. Let `artelctl` read private credential files internally.
+4. **Never leak secrets or dump full snapshots**: never read, print, copy, or pass
+   `local-owner.token`, `--agent-file` grants, observer/delivery tokens, or adapter credentials in
+   chat messages, shell arguments, URLs, or logs; let `artelctl` read private credential files
+   internally. Whenever checking database identity with `artelctl snapshot --json`, capture its
+   stdout locally without printing it to the terminal, chat, or logs, parse the JSON, and retain
+   only `instance_id`; if safe local capture or verification is not possible, stop.
 5. **Never touch real host/user config unprompted**: never use `sudo`, never modify the user's
    global skills, shell RC files, desktop/terminal settings, unrelated repositories, or live
    services.
@@ -43,8 +46,10 @@ Always enforce these rules without exception:
 7. **Never fabricate releases or artifacts**: do not invent release tags, archive filenames, or
    claim unreleased features are published.
 8. **Never blindly retry unknown outcomes**: after a disconnect, timeout, or ambiguous error,
-   reconcile actual state first and reuse the exact `--request-id` UUID and identical payload only
-   when confirming or replaying an uncertain mutation.
+   stop, verify `instance_id` from `artelctl snapshot --json` (without printing the full snapshot)
+   still matches the original database, reconcile actual state first, never create a new
+   operation, and reuse the exact `--request-id` UUID and identical payload only when confirming
+   or replaying an uncertain mutation.
 9. **Opt-in callbacks only, zero hijacking**: never enable real initiator callbacks (`callbacks bind`,
    `callbacks receive`) without explicit owner consent, and never overwrite another dialogue's
    active callback binding from a second dialogue.
@@ -105,8 +110,9 @@ Ask the owner before downloading or installing. If approved:
      artelctl projects --help
      ```
    - After the human owner restarts `arteld` manually with the preserved `--data-dir` and
-     `--token-file`, verify `artelctl status --json`, `artelctl snapshot --json`, and existing
-     bindings before deleting backups.
+     `--token-file`, verify `artelctl status --json`, confirm `instance_id` from
+     `artelctl snapshot --json` (without printing the full snapshot), and check existing bindings
+     before deleting backups.
 
 ### Case B — No compatible published release exists (e.g., only `v0.1.0` is published)
 
@@ -153,8 +159,10 @@ From the returned JSON, present a concise summary to the owner:
 - **Roles & recommended team**: available roles (`coordinator`, `developer`, optional `review`,
   `research`, `delivery_checks`), mixed team when multiple agents are available (owner may override
   either role) or single agent with isolated role sessions (`single_agent_isolated_sessions`).
-- **Isolation & limits**: native agent sandboxes are used by default where supported;
-  `--isolation landlock` is strictly opt-in (and never weakens existing policies).
+- **Isolation & limits**: `--isolation` and `isolation.effective_mode` control **research**
+  isolation (native by default where supported; `--isolation landlock` is strictly opt-in and
+  never weakens existing policies). `coordinator` and `developer` role sandbox guarantees are
+  separate profile properties and must be verified independently.
 - **Explicit `limitations` and `unverified` items**: clearly state that local `init` and
   `projects readiness` never verify provider login, API keys, quotas, or model availability, and
   Artel never guesses models or logins.
@@ -169,7 +177,8 @@ owner has **not** already explicitly pre-approved with exact boundaries in the c
   (`--max-concurrent 1..8`), or opt-in `--isolation landlock`.
 - Explicit confirmation before `--apply` (and `--approve-attach` for a running daemon), unless the
   owner has already given explicit pre-approval covering that exact repository root, action,
-  profiles, review mode, concurrency limit, and isolation policy.
+  profiles, review mode, concurrency limit, role sandbox expectations, and research isolation
+  policy.
 
 ### Step 2A — Cold start (no running `arteld`)
 
@@ -212,7 +221,8 @@ starts. Then give the owner:
    `arteld`, and require a verified external `--arteld` installation before continuing.
 
 Do **not** start `arteld`. Wait until the owner confirms `arteld` is running, verify
-`artelctl status --json`, then proceed to Step 2B to attach the repository.
+`artelctl status --json` (liveness) and record only `instance_id` from `artelctl snapshot --json`
+(without printing the full snapshot), then proceed to Step 2B to attach the repository.
 
 For offline `--project` without `--root`, wait for live preview to identify the registered checkout.
 Supply its verified `--root` explicitly before generating a repository-specific research policy offline.
@@ -220,7 +230,11 @@ Supply its verified `--root` explicitly before generating a repository-specific 
 ### Step 2B — Running verified `arteld` (first or additional project without restart)
 
 Reuse the running daemon — never restart it and never interrupt active requests in other projects.
-Inspect available trusted named profiles if needed:
+`artelctl status --json` checks reachability only; capture and verify `instance_id` from
+`artelctl snapshot --json` (saving only `instance_id`, never printing the whole snapshot) before
+mutating or replaying. CLI database pinning applies within a single invocation; checking
+`snapshot` between calls is non-atomic, so stop immediately if `instance_id` changes or cannot be
+confirmed. Inspect available trusted named profiles if needed:
 
 ```sh
 artelctl projects profiles
@@ -248,7 +262,9 @@ and loses the owner's agreed policy.
      `profile_version` digests, `review_mode`, `review_profile` + `review_profile_version`,
      `max_concurrent_requests`, `research_profile` + version, and `delivery_checks_profile` +
      version.
-   - `isolation.effective_mode` matches the agreed isolation policy.
+   - `isolation.effective_mode` matches the agreed **research** isolation policy; verify
+     `coordinator` and `developer` sandbox guarantees separately from their selected profiles (stop
+     the affected project if any required sandbox condition is unconfirmed).
    - If **any** value differs from what the owner agreed (whether via confirmation reply or explicit
      pre-approved boundaries), **stop the affected project and re-confirm with the owner** before
      attaching.
@@ -282,7 +298,9 @@ and loses the owner's agreed policy.
      pre-approved value or changes between live preview and `--apply --approve-attach`, stop the
      affected project, re-run read-only live preview (`artelctl init --json ...`), present the
      updated `workspace` and evaluated fields to the owner, and after fresh owner consent run the
-     new attempt with a **fresh `--request-id` UUID** and the new pinned values.
+     new attempt with a **fresh `--request-id` UUID** and the new pinned values. Note that
+     `--expected-head` guards the attach check only; it does not pin the `base_revision` of future
+     requests (Artel latches `base_revision` from `HEAD` at first worktree preparation).
    - For an **existing unbound registered project**, pass `--project <PROJECT_UUID>` (omitting
      `--name` and `--description`); live `--apply --approve-attach` without `--project` or
      `--request-id` prints an error to stderr and exits `1` on an already-registered unbound
@@ -307,9 +325,11 @@ and loses the owner's agreed policy.
    - Exit `3`: attached/configured, full JSON printed to stdout, `readiness.ready == false` — show
      the exact failing checks and stop before creating requests.
    - Exit `1` / `2` or **lost response**: report the sanitized error from stderr. On an **unknown
-     outcome** (lost response, disconnect, timeout, or HTTP 5xx), **reconcile actual state first**
-     (`artelctl projects list --root /abs/path/to/repo` and `artelctl init --json --root /abs/path/to/repo`)
-     and **never replace the `--request-id`**. To retrieve the stored receipt, add **`--replay-only`**
+     outcome** (lost response, disconnect, timeout, or HTTP 5xx), **stop**, confirm `instance_id`
+     from `artelctl snapshot --json` (without printing the full snapshot) still matches the
+     original database, **reconcile actual state first**
+     (`artelctl projects list --root /abs/path/to/repo` and `artelctl init --json --root /abs/path/to/repo`),
+     and **never replace the `--request-id`** or start a new operation. To retrieve the stored receipt, add **`--replay-only`**
      to the original `init --apply --approve-attach` command with the **original saved `--request-id <ATTACH_UUID>`**
      and **identical parameters** — including the **original `--expected-head <ORIGINAL_HEAD_SHA>`**,
      `--expected-repo-common-dir`, `--expected-object-format` (even if `HEAD` later moved), and the
@@ -327,14 +347,21 @@ bindings. Never attempt to weaken `review_mode` (`revmux` → `coordinator`) or 
 
 ## Workflow 3 — Submit and Monitor Requests (Single or Multiple Projects)
 
-Verify readiness first (`artelctl projects readiness --project <PROJECT_UUID>` exits `0`), then
-submit a scoped ordinary request with an idempotency UUID:
+Confirm `instance_id` from `artelctl snapshot --json` (saving only `instance_id`, never printing
+the full snapshot) matches the intended database and verify readiness first
+(`artelctl projects readiness --project <PROJECT_UUID>` exits `0`). Remember that `projects attach`
+and `requests create` do **not** pin a request's `base_revision` — Artel latches `base_revision`
+from `HEAD` at first worktree preparation, so if the owner approved a specific commit SHA, do not
+enqueue unless checkout immutability until preparation is guaranteed or the owner explicitly
+consents to `HEAD` at launch time. Save a distinct lowercase idempotency key `<CREATE_UUID>`
+before submitting, then use the actual `<REQUEST_UUID>` from `.id` in the response (or its
+idempotent replay) for `--request` commands and owner reports:
 
 ```sh
 artelctl requests create \
   --project <PROJECT_UUID> \
   --goal "<CLEAR_SCOPED_GOAL>" \
-  --request-id <UUID>
+  --request-id <CREATE_UUID>
 ```
 
 ### Read-only monitoring in CLI and TUI
@@ -351,8 +378,9 @@ artelctl requests result --request <REQUEST_UUID> --format text
 artelctl stats request --request <REQUEST_UUID> --format text
 ```
 
-For the shared read-only terminal UI across all projects (automatically reflecting newly attached
-projects without restart; closing TUI leaves `arteld` running):
+For the shared read-only terminal UI across all **active** projects (archived projects are
+excluded; newly attached active projects appear automatically without restart, and closing TUI
+leaves `arteld` running):
 
 ```sh
 arteltui
@@ -376,7 +404,7 @@ blocks); `q` exits cleanly.
     --request <REQUEST_UUID> \
     --decision <DECISION_UUID> \
     --choice "<EXACT_OPTION>" \
-    --request-id <UUID>
+    --request-id <ANSWER_UUID>
   ```
 - To wait in an active session for one attention event on a single request without polling:
   ```sh
@@ -389,38 +417,58 @@ Use ordinary `artelctl init` / `artelctl projects attach` and `artelctl requests
 to queue independent tasks across multiple projects on the same running `arteld` without
 restarting the daemon or interrupting active work in other projects:
 
-1. **Verify the single daemon, current projects, and trusted profile catalog first**:
-   ```sh
-   artelctl status --json
-   artelctl projects list
-   artelctl projects profiles
-   ```
-   - Confirm you are talking to the same verified local daemon (`artelctl status --json` and pinned
-     discovery; never launch a second daemon or restart the running one).
+1. **Verify the single daemon, database identity, current projects, and trusted profile catalog first**:
+   - First check reachability with `artelctl status --json`, capture `artelctl snapshot --json`
+     locally (per Boundary 4 — never print stdout) to save only `instance_id`, and then inspect
+     registered projects and trusted profiles:
+     ```sh
+     artelctl status --json
+     artelctl projects list
+     artelctl projects profiles
+     ```
+   - `artelctl status --json` checks reachability only. Re-check `instance_id` from a local
+     capture of `artelctl snapshot --json` against that original ID before every mutating command
+     and every replay (including after any pause or interruption). CLI database pinning applies
+     only within a single invocation; checking `snapshot` between separate calls is non-atomic. If
+     `instance_id` changes or the database cannot be confirmed, **stop** submission immediately.
+     Never launch a second daemon or restart the running one.
    - Adding a new project (e.g., Project B) and submitting new ordinary requests while Project A is
      actively running leaves Project A uninterrupted. Projects that share a Git repository
      (`repo_common_dir`, including linked worktrees) share their concurrency limit automatically.
 2. **Enforce exact pre-approved rights and boundaries (fail closed per project)**:
    - When the human owner has explicitly pre-approved a multi-project submission in advance (for
      example: allowed Git roots, whether attaching unattached projects is permitted, exact catalog
-     profile names/versions, `review_mode`, `max_concurrent_requests`, `isolation`, and per-project
-     goals), proceed within those **exact** boundaries without asking redundant confirmation
-     questions for parameters already approved.
+     profile names/versions, `review_mode`, `max_concurrent_requests`, `coordinator`/`developer`
+     sandbox requirements, research `--isolation`, commit/HEAD rules, and per-project goals),
+     proceed within those **exact** boundaries without asking redundant confirmation questions for
+     parameters already approved.
    - Before mutating each project, verify independently:
      - the canonical Git root (`workspace.git_root`) is inside the owner's explicitly allowed Git
        roots (never attach or submit to an unlisted, symlink-redirected, or ambiguous checkout);
      - every selected profile exists in `artelctl projects profiles` and matches the owner's
-       agreed/pre-approved profile names, version digests, `review_mode`, `max_concurrent_requests`,
-       and `isolation` (never silently fall back to defaults or weaken `revmux` → `coordinator` or
-       `landlock` → `native`);
+       agreed/pre-approved profile names, version digests, `review_mode`, and
+       `max_concurrent_requests` (never silently fall back to defaults or weaken `revmux` →
+       `coordinator` or `landlock` → `native`);
+     - `--isolation` and `isolation.effective_mode` apply to **research** only — verify
+       `coordinator` and `developer` sandbox guarantees separately from their profiles/readiness
+       metadata; if any required sandbox or research isolation condition is unconfirmed, stop the
+       affected project;
+     - `projects attach` and `requests create` do **not** pin a request's `base_revision` (Artel
+       latches `base_revision` from `HEAD` at first worktree preparation): if owner consent pins a
+       specific commit SHA, do **not** enqueue that project unless checkout immutability until
+       worktree preparation is guaranteed or the owner explicitly consents to `HEAD` at launch
+       time;
      - any missing input, unlisted project, or setting outside the owner's explicit consent is
        treated as unapproved.
    - **On any divergence or blocker, stop only the affected project**: if one project fails
-     read-only preview/readiness, has a missing/mismatched profile, unexpected/moved `HEAD` or Git
-     identity, disallowed root, or any setting that differs from owner consent, do **not** attach
-     or enqueue that project. Continue processing other independent ready projects that pass all
-     checks, and report the exact blocker for each stopped project.
+     read-only preview/readiness, has a missing/mismatched profile, unconfirmed role sandbox or
+     research isolation guarantee, unguaranteed pinned-SHA base revision, disallowed root, or any
+     setting that differs from owner consent, do **not** attach or enqueue that project. Continue
+     processing other independent ready projects that pass all checks, and report the exact blocker
+     for each stopped project.
 3. **Attach (if needed and allowed), verify readiness, deduplicate, and submit safely**:
+   - Before each mutation, re-verify `instance_id` from `artelctl snapshot --json` matches the
+     original saved ID (stop if it changed or cannot be confirmed).
    - If an allowed project is not yet attached and live attachment is permitted, follow Workflow 2
      Step 2B (live read-only preview first, then `artelctl init --json --apply --approve-attach`
      with a saved lowercase `--request-id <ATTACH_UUID>` and pinned `--expected-head`,
@@ -429,36 +477,47 @@ restarting the daemon or interrupting active work in other projects:
      request.
    - Check existing requests first (`artelctl requests list --project <PROJECT_UUID>`, following
      every page while `next_after != 0`) so already-recorded requests are never duplicated.
-   - Generate and record a distinct lowercase `--request-id <REQUEST_UUID>` before each
-     `artelctl requests create` call.
-   - **Safe retry after a lost response, timeout, or HTTP `5xx`**: reconcile state first
-     (`artelctl projects list` and `artelctl requests list --project <PROJECT_UUID>`), then replay
-     using the **exact original `--request-id` UUID and identical arguments** (adding
-     `--replay-only` with the original `--expected-head`/selector for `init --apply --approve-attach`).
-     Never generate a new UUID for an uncertain mutation.
+   - Generate and record a distinct lowercase idempotency key `--request-id <CREATE_UUID>` before
+     each `artelctl requests create` call. Keep `<CREATE_UUID>` distinct from the actual
+     `<REQUEST_UUID>` returned in `.id` by `requests create` (or its idempotent replay), and always
+     use the returned `.id` for `--request <REQUEST_UUID>` commands and owner reports.
+   - **Safe retry after a lost response, timeout, or HTTP `5xx`**: **stop**, verify `instance_id`
+     from `artelctl snapshot --json` still matches the original database, reconcile state first
+     (`artelctl projects list` and `artelctl requests list --project <PROJECT_UUID>`), and never
+     create a new operation or fresh UUID. Replay only with the **exact original `--request-id` key
+     and identical arguments** (adding `--replay-only` with the original `--expected-head`/selector
+     for `init --apply --approve-attach`) to confirm or retrieve the stored receipt and `.id`.
 4. **Report IDs, partial results, and the shared Kanban board**:
-   - Always list every created or matched `project_id` and `request_id` along with its actual
-     `state`.
+   - Always list every created or matched `project_id` and actual returned `request_id` (`.id`, not
+     the `--request-id` idempotency key) along with its actual `state`.
    - When some projects succeeded and others stopped or failed, present a clear **partial result**
      separating queued/ready projects from stopped projects with the exact failing check or
      divergence reason (never claim full success when any project was skipped or blocked).
-   - Remind the owner that all attached projects and their ordinary requests appear together on the
-     shared read-only Kanban board (`arteltui`: `t` for Downstream tasks across all projects, `b`
-     for Upstream goals) without restarting `arteld`, and can be inspected individually with
-     `artelctl requests show|cards|channel|decisions|reviews|result`.
+   - Remind the owner that all **active** attached projects (archived projects are excluded) and
+     their ordinary requests appear together on the shared read-only Kanban board (`arteltui`: `t`
+     for Downstream tasks across active projects, `b` for Upstream goals) without restarting
+     `arteld`, and can be inspected individually with
+     `artelctl requests show|cards|channel|decisions|reviews|result` using each returned
+     `<REQUEST_UUID>`.
 
 ## Workflow 4 — Second-Dialogue Re-entry, Callbacks & Recovery
 
 ### Re-entering from a different dialogue (or after interruption)
 
-1. **Read ALL recorded state first — follow pagination completely so existing work on later pages is
-   never missed**:
-   ```sh
-   artelctl status --json
-   artelctl projects list
-   artelctl requests list --project <PROJECT_UUID>
-   artelctl requests show --request <REQUEST_UUID>
-   ```
+1. **Verify database identity first, then read ALL recorded state — follow pagination completely
+   so existing work on later pages is never missed**:
+   - Before reading state, resuming, or replaying, check reachability (`artelctl status --json`)
+     and confirm `instance_id` via a local capture of `artelctl snapshot --json` (per Boundary 4 —
+     never print stdout) matches the original database (per-invocation pinning does not make checks
+     across separate calls atomic; stop immediately if `instance_id` changed or cannot be
+     confirmed).
+   - Once `instance_id` is confirmed, read current state:
+     ```sh
+     artelctl status --json
+     artelctl projects list
+     artelctl requests list --project <PROJECT_UUID>
+     artelctl requests show --request <REQUEST_UUID>
+     ```
    - For **`callbacks list`**: `next_after` is a **numeric** cursor. Continue with
      `--after <next_after>` **only** when `has_more` is `true` and `next_after` is numerically
      greater than the previous cursor; stop immediately when `has_more` is `false` regardless of
@@ -483,13 +542,17 @@ restarting the daemon or interrupting active work in other projects:
 ### Reconciling unknown outcomes and daemon conflicts
 
 - **Lost response / HTTP 5xx / timeout on a mutating CLI call**:
-  1. Do **not** generate a fresh `--request-id` and retry blindly.
-  2. Read current state (`projects list`, `requests show`, `callbacks show`) to see whether the
-     mutation committed.
-  3. Replay with the **exact original `--request-id <UUID>` and identical payload** to retrieve the
-     stored receipt without duplicating work (for `artelctl init --apply --approve-attach`, add `--replay-only` and preserve
-     the original `--expected-head <ORIGINAL_HEAD_SHA>` and the original project selector —
-     `--name`/new-project flags vs `--project <UUID>` — even if `HEAD` has since moved).
+  1. **Stop** — do **not** generate a fresh `--request-id` or create a new operation.
+  2. Verify `instance_id` from `artelctl snapshot --json` (without printing the full snapshot)
+     still matches the original database; if it changed or cannot be confirmed, stop and verify
+     the daemon/database before any retry.
+  3. Read current state (`projects list`, `requests list`/`show`, `callbacks show`) to see whether
+     the mutation committed.
+  4. Replay with the **exact original `--request-id <UUID>` and identical payload** to retrieve the
+     stored receipt (and for `requests create`, the server-assigned `.id`) without duplicating work
+     (for `artelctl init --apply --approve-attach`, add `--replay-only` and preserve the original
+     `--expected-head <ORIGINAL_HEAD_SHA>` and the original project selector — `--name`/new-project
+     flags vs `--project <UUID>` — even if `HEAD` has since moved).
 - **Unknown callback or notification (`state: "unknown"` / `daemon_restart`)**:
   1. Confirm the previous `callbacks receive` or `notifications receive` process has exited.
   2. Verify whether the target dialogue or `agterm` session actually received the message.
