@@ -188,6 +188,15 @@ type loadedTurn struct {
 	AfterOwnerUnblock    bool
 }
 
+type loadedReview struct {
+	ID         string
+	RequestID  string
+	State      domain.RequestReviewState
+	CreatedAt  time.Time
+	FinishedAt *time.Time
+	StopReason string
+}
+
 type metricsDataset struct {
 	projects       map[string]loadedProject
 	requests       []loadedRequest
@@ -199,6 +208,7 @@ type metricsDataset struct {
 	messages       map[string][]loadedMessage              // keyed by requestID
 	decisions      map[string][]loadedDecision             // keyed by requestID
 	decisionNotifs map[string][]loadedDecisionNotification // keyed by decisionID
+	reviews        map[string][]loadedReview               // keyed by requestID
 	assignments    []loadedAssignment
 	turns          []loadedTurn
 }
@@ -213,6 +223,7 @@ func newMetricsDataset() metricsDataset {
 		messages:       make(map[string][]loadedMessage),
 		decisions:      make(map[string][]loadedDecision),
 		decisionNotifs: make(map[string][]loadedDecisionNotification),
+		reviews:        make(map[string][]loadedReview),
 	}
 }
 
@@ -828,11 +839,70 @@ func loadMetricsDataset(ctx context.Context, tx *sql.Tx, projectID, requestID st
 	if ds.decisionNotifs, err = loadDecisionNotificationsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
+	if ds.reviews, err = loadReviewsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
 	if ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
 	ds.turns, err = loadTurnsForScope(ctx, tx, projectID, requestID)
 	return ds, err
+}
+
+func loadReviewsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedReview, error) {
+	out := make(map[string][]loadedReview)
+	exists, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT rv.request_id, rv.state, rv.record
+ FROM request_reviews rv
+ JOIN work_requests w ON w.id=rv.request_id`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE rv.request_id=? ORDER BY rv.round, rv.rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE w.project_id=? ORDER BY rv.round, rv.rowid", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY rv.round, rv.rowid")
+	}
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, state string
+		var raw []byte
+		if err := rows.Scan(&reqID, &state, &raw); err != nil {
+			return out, err
+		}
+		var rv domain.RequestReview
+		if err := json.Unmarshal(raw, &rv); err != nil {
+			return out, err
+		}
+		createdAt, err := parseRequiredRFC3339(rv.CreatedAt)
+		if err != nil {
+			return out, err
+		}
+		var finishedAt *time.Time
+		if rv.FinishedAt != "" {
+			ts, err := parseRequiredRFC3339(rv.FinishedAt)
+			if err != nil {
+				return out, err
+			}
+			finishedAt = &ts
+		}
+		out[reqID] = append(out[reqID], loadedReview{
+			ID:         rv.ID,
+			RequestID:  reqID,
+			State:      domain.RequestReviewState(state),
+			CreatedAt:  createdAt,
+			FinishedAt: finishedAt,
+			StopReason: rv.StopReason,
+		})
+	}
+	return out, rows.Err()
 }
 
 func loadDecisionNotificationsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedDecisionNotification, error) {

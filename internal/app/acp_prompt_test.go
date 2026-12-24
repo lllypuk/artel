@@ -401,10 +401,18 @@ func TestAssignmentPromptReviewFlowProtocolInstructionsAndMixedQueue(t *testing.
 	assertPromptContainsAll(t, "legacy developer", legDev, "returned to development")
 	assertPromptContainsAll(t, "review_flow coordinator", rfCoord,
 		"--review-action accept", "--review-action rework", "reverify_required",
+		"move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action accept --reason TEXT",
+		"move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT",
 		"Do not confuse intermediate review acceptance with approve-card", "Do not manually move cards to done", "atomically", "--summary",
 	)
+	if strings.Contains(rfCoord, "move --state ") {
+		t.Fatalf("review_flow coordinator prompt contains move command omitting --card:\n%s", rfCoord)
+	}
 	assertPromptContainsAll(t, "review_flow developer", rfDev,
 		"--review-action resubmit", "review_status", "rework_requested",
+		"dependencies_ready", "unsatisfied_dependencies",
+		"if dependencies_ready is false",
+		"without editing files, committing code",
 		"do not confuse approve-card with review acceptance",
 		"Do not attempt to move a card from a review stage back to development or to done", "atomically",
 	)

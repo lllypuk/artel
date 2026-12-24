@@ -515,7 +515,7 @@ requests result --request "$REQUEST"
 requests result --request "$REQUEST" --format text
 ```
 
-The submitter can disconnect after `create`. The project list shows upstream request states, `protocol_version`, `review_required`, and any prepared `workspace` binding (`{base_revision, branch, path, state}`, or `null` before preparation). `requests cards`, `requests card`, and `requests transitions` default to `--format json` and also support `--format text` to inspect downstream stage, `review_status`, `review_round`, intermediate `acceptance` (including pinned dependency versions), structured transition `action` markers, assigned developer, dependencies, and revision. Reviews (`requests reviews`, `requests review --review REVIEW_ID`) expose the coordinator's and owner's chronological `revmux` rounds, checked `base_revision..head_revision` ranges, card versions, findings, and stop reasons.
+The submitter can disconnect after `create`. The project list shows upstream request states, `protocol_version`, `review_required`, and any prepared `workspace` binding (`{base_revision, branch, path, state}`, or `null` before preparation). `requests cards`, `requests card`, and `requests transitions` default to `--format json` and also support `--format text` to inspect downstream stage, `review_status`, `review_round`, intermediate `acceptance` (including pinned dependency versions), computed read-only `dependencies_ready` and `unsatisfied_dependencies` (evaluated on read without changing stored records or mutation receipts), structured transition `action` markers, assigned developer, dependencies, and revision. Reviews (`requests reviews`, `requests review --review REVIEW_ID`) expose the coordinator's and owner's chronological `revmux` rounds, checked `base_revision..head_revision` ranges, card versions, findings, and stop reasons.
 
 On direct `start` (even when no ACP workers are configured) or before the first ACP turn, Artel pins `base_revision` once from the registered repository `HEAD` and prepares a local branch `artel/request/<request-id>` and linked Git worktree under the private `0700` sibling directory `<canonical-data-dir>.worktrees/<request-id>` outside daemon data, registered checkout, profile homes and credentials. Manual workspace operations (`start`, `move`, `close`, `request-review`) have a 90-second server budget. Checkout itself can take up to 60 seconds. Once accepted, `start` continues if the client disconnects. While the request is still in `todo`, a retry can reuse a prepared binding. Subsequent turns keep that base. After a successful `start`, repeating the same operation with the original idempotency key replays the saved response verbatim. A new key returns HTTP 409. Receipts from before schema v12 may omit `workspace`, and receipts from before schema v13 may omit `review_mode` or `review_required`. Coordinator and developer turns run inside that request worktree so the owner's registered checkout, branch and uncommitted edits stay untouched.
 
@@ -554,69 +554,70 @@ In `review_flow_v1`, `artelctl requests move` (`POST /acp/v1/requests/{request}/
 
 **Example on a dependent chain A → B (CLI and matching HTTP payloads):**
 
-Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add-card --title "B" --depends-on "$CARD_A"`) belong to request `$REQUEST` (`protocol_version: "review_flow_v1"`). `$COORD_GRANT`, `$DEV_A_GRANT`, and `$DEV_B_GRANT` are the active assignment credential files (for HTTP calls, send `Authorization: Bearer <token>`, `X-Artel-Participant: coordinator|<card-uuid>`, `X-Artel-Claim: <claim-uuid>`, and `Idempotency-Key: <uuid>`).
+Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add-card --title "B" --depends-on "$CARD_A"`) belong to request `$REQUEST` (`protocol_version: "review_flow_v1"`). In the manual walkthrough below, `$COORD_MANUAL`, `$DEV_A_MANUAL`, and `$DEV_B_MANUAL` are owner-issued manual participant credential files created via `artelctl requests credential --request "$REQUEST" --participant coordinator|"$CARD_A"|"$CARD_B" --output <path>` (which have no per-turn claim and stay reusable across steps). In autonomous ACP execution, each turn receives a fresh turn-scoped `--agent-file` with a turn `claim` that expires when the turn ends (for example, before `revmux` executes or between initial submission and rework), so each ACP turn uses its own active credential file and sends `Authorization: Bearer <token>`, `X-Artel-Participant: coordinator|<card-uuid>`, `X-Artel-Claim: <active-turn-claim-uuid>`, and `Idempotency-Key: <uuid>`.
 
 ```sh
 # 1. Developer A starts and submits SHA_A1 (B cannot start until A is accepted).
-"$ARTELCTL" requests move --agent-file "$DEV_A_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$DEV_A_MANUAL" --card "$CARD_A" \
   --state development --expected-version 1
-"$ARTELCTL" requests move --agent-file "$DEV_A_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$DEV_A_MANUAL" --card "$CARD_A" \
   --state review --expected-version 2 --revision "$SHA_A1"
 # Equivalent HTTP: POST /acp/v1/requests/$REQUEST/cards/$CARD_A/transition
 # {"state":"review","expected_version":2,"revision":"<SHA_A1>"}
 
 # 2. Coordinator requests in-stage rework on A (A stays in review; rework_requested).
-"$ARTELCTL" requests move --agent-file "$COORD_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$COORD_MANUAL" --card "$CARD_A" \
   --state review --review-action rework --expected-version 3 \
   --reason "Fix edge case in parser"
 # Equivalent HTTP body: {"state":"review","review_action":"rework","expected_version":3,"reason":"Fix edge case in parser"}
 
 # 3. Developer A commits SHA_A2 and resubmits inside review (review_round becomes 2).
-"$ARTELCTL" requests move --agent-file "$DEV_A_GRANT" --card "$CARD_A" \
+#    (In autonomous ACP runs, this is a new Developer A turn with its own turn-scoped --agent-file.)
+"$ARTELCTL" requests move --agent-file "$DEV_A_MANUAL" --card "$CARD_A" \
   --state review --review-action resubmit --expected-version 4 --revision "$SHA_A2"
 
 # 4. Coordinator intermediately accepts A (A becomes v6, review_status="accepted", still NOT done).
-"$ARTELCTL" requests move --agent-file "$COORD_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$COORD_MANUAL" --card "$CARD_A" \
   --state review --review-action accept --expected-version 5 \
   --reason "Parser edge case verified on SHA_A2"
 
-# 5. Dependent B is now unblocked: Developer B starts (v2) and submits SHA_B1 (v3);
-#    Coordinator accepts B (B becomes v4, pins A@v6:SHA_A2).
-"$ARTELCTL" requests move --agent-file "$DEV_B_GRANT" --card "$CARD_B" \
+# 5. Dependent B is now unblocked (card read reports dependencies_ready: true):
+#    Developer B starts (v2) and submits SHA_B1 (v3); Coordinator accepts B (B becomes v4, pins A@v6:SHA_A2).
+"$ARTELCTL" requests move --agent-file "$DEV_B_MANUAL" --card "$CARD_B" \
   --state development --expected-version 1
-"$ARTELCTL" requests move --agent-file "$DEV_B_GRANT" --card "$CARD_B" \
+"$ARTELCTL" requests move --agent-file "$DEV_B_MANUAL" --card "$CARD_B" \
   --state review --expected-version 2 --revision "$SHA_B1"
-"$ARTELCTL" requests move --agent-file "$COORD_GRANT" --card "$CARD_B" \
+"$ARTELCTL" requests move --agent-file "$COORD_MANUAL" --card "$CARD_B" \
   --state review --review-action accept --expected-version 3 \
   --reason "Consumer verified against A@v6"
 
 # 6. Suppose a later check finds a defect in A: Coordinator requests rework on A (A becomes v7).
 #    In the same transaction, B is automatically invalidated (B becomes v5, review_status="reverify_required",
 #    action="dependency_invalidated", acceptance cleared, revision SHA_B1 preserved; independent card G untouched).
-"$ARTELCTL" requests move --agent-file "$COORD_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$COORD_MANUAL" --card "$CARD_A" \
   --state review --review-action rework --expected-version 6 \
   --reason "Fix follow-up finding in A"
 
 # 7. Developer A resubmits SHA_A3 (A becomes v8, review_round=3) and Coordinator re-accepts A (A becomes v9).
-"$ARTELCTL" requests move --agent-file "$DEV_A_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$DEV_A_MANUAL" --card "$CARD_A" \
   --state review --review-action resubmit --expected-version 7 --revision "$SHA_A3"
-"$ARTELCTL" requests move --agent-file "$COORD_GRANT" --card "$CARD_A" \
+"$ARTELCTL" requests move --agent-file "$COORD_MANUAL" --card "$CARD_A" \
   --state review --review-action accept --expected-version 8 \
   --reason "Re-verified A on SHA_A3"
 
 # 8. Coordinator inspects B's preserved SHA_B1 on the updated base and either:
 #    (a) explicitly re-accepts B without a dummy commit (B becomes v6, pins A@v9:SHA_A3):
-"$ARTELCTL" requests move --agent-file "$COORD_GRANT" --card "$CARD_B" \
+"$ARTELCTL" requests move --agent-file "$COORD_MANUAL" --card "$CARD_B" \
   --state review --review-action accept --expected-version 5 \
   --reason "B still passes against A@v9 without code changes"
 #    or (b) explicitly requests rework on B (--review-action rework) so Developer B commits a fix and resubmits.
 
 # 9. Request-level review (when review_required=true) and atomic close pin the PRE-CLOSE accepted versions (A@9, B@6):
-"$ARTELCTL" requests request-review --agent-file "$COORD_GRANT" \
+"$ARTELCTL" requests request-review --agent-file "$COORD_MANUAL" \
   --revision "$INTEGRATED_SHA" --verification "All tests pass" \
   --card-version "$CARD_A@9" --card-version "$CARD_B@6"
-# After revmux passes:
-"$ARTELCTL" requests close --agent-file "$COORD_GRANT" \
+# After revmux passes (in autonomous ACP runs, a fresh post-review coordinator turn closes using its new turn-scoped --agent-file):
+"$ARTELCTL" requests close --agent-file "$COORD_MANUAL" \
   --revision "$INTEGRATED_SHA" --verification "All tests pass" \
   --summary "Implemented A and B and verified integrated behavior." \
   --card-version "$CARD_A@9" --card-version "$CARD_B@6"

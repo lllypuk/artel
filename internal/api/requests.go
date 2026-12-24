@@ -106,7 +106,17 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
 	required := strings.Fields(route.required)
 	allowed := append(strings.Fields(route.optional), required...)
-	return decodeResultJSON(w, r, in, allowed, required)
+	fields, ok := decodeResultJSONFields(w, r, in, allowed, required)
+	if !ok {
+		return false
+	}
+	if route.action == "move" {
+		if _, present := fields["review_action"]; present && !domain.CardReviewAction(in.ReviewAction) {
+			publicError(w, domain.Invalid("review_action must be accept, rework, or resubmit"))
+			return false
+		}
+	}
+	return true
 }
 
 func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {

@@ -911,9 +911,276 @@ func cardHasUnconsumedWorkWakeAt(reqID string, c loadedCard, ds metricsDataset, 
 	return false
 }
 
+func requestHasActiveReviewAt(reqID string, ds metricsDataset, at time.Time) bool {
+	for _, rv := range ds.reviews[reqID] {
+		if rv.CreatedAt.After(at) {
+			continue
+		}
+		if rv.FinishedAt == nil || rv.FinishedAt.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
+func reviewWakesCoordinator(rv loadedReview) bool {
+	if rv.FinishedAt == nil {
+		return false
+	}
+	switch rv.State {
+	case domain.RequestReviewPassed:
+		return true
+	case domain.RequestReviewFailed, domain.RequestReviewDegraded:
+		return rv.StopReason == ""
+	default:
+		return false
+	}
+}
+
+func reviewFlowCardStateAt(c loadedCard, ds metricsDataset, rowCutoff int64, at time.Time) (state, reviewStatus string, existed, known bool) {
+	trs := ds.transitions[c.ID]
+	var seenBefore bool
+	for _, other := range trs {
+		if other.RowID >= rowCutoff {
+			break
+		}
+		seenBefore = true
+		state = other.To
+		switch other.Action {
+		case domain.CardTransitionActionStart, domain.CardTransitionActionApproveConsultation:
+			reviewStatus = ""
+		case domain.CardTransitionActionSubmit, domain.CardTransitionActionResubmit:
+			reviewStatus = domain.CardReviewStatusPendingReview
+		case domain.CardTransitionActionAccept:
+			reviewStatus = domain.CardReviewStatusAccepted
+		case domain.CardTransitionActionRework:
+			reviewStatus = domain.CardReviewStatusReworkRequested
+		case domain.CardTransitionActionDependencyInvalidated:
+			if domain.CardReviewStage(state) && reviewStatus != domain.CardReviewStatusReworkRequested {
+				reviewStatus = domain.CardReviewStatusReverifyRequired
+			}
+		case domain.CardTransitionActionStageAdvance, domain.CardTransitionActionCloseDone:
+		default:
+			if !domain.CardReviewStage(state) {
+				reviewStatus = ""
+			}
+		}
+	}
+	if seenBefore {
+		return state, reviewStatus, true, true
+	}
+	if c.CreatedAt == nil {
+		return "", "", false, false
+	}
+	if c.CreatedAt.After(at) {
+		return "", "", false, true
+	}
+	if len(trs) > 0 {
+		return trs[0].From, "", true, true
+	}
+	return c.State, c.ReviewStatus, true, true
+}
+
+func cardReviewFlowDepAcceptedAt(depID string, ds metricsDataset, rowCutoff int64, at time.Time, visiting map[string]bool) bool {
+	if visiting[depID] {
+		return false
+	}
+	dep, ok := ds.cardByID[depID]
+	if !ok {
+		return false
+	}
+	state, reviewStatus, existed, known := reviewFlowCardStateAt(dep, ds, rowCutoff, at)
+	if !known || !existed || !domain.CardReviewStage(state) || reviewStatus != domain.CardReviewStatusAccepted {
+		return false
+	}
+	visiting[depID] = true
+	defer delete(visiting, depID)
+	for _, subDepID := range cardDependsOnAtRow(dep, ds.transitions[dep.ID], rowCutoff) {
+		if !cardReviewFlowDepAcceptedAt(subDepID, ds, rowCutoff, at, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func cardReviewFlowDepsAcceptedAt(c loadedCard, ds metricsDataset, rowCutoff int64, at time.Time) bool {
+	deps := cardDependsOnAtRow(c, ds.transitions[c.ID], rowCutoff)
+	if len(deps) == 0 {
+		return true
+	}
+	visiting := make(map[string]bool, len(deps))
+	for _, depID := range deps {
+		if !cardReviewFlowDepAcceptedAt(depID, ds, rowCutoff, at, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func cardReviewFlowStartedOrRework(state, reviewStatus string) bool {
+	return state == "development" || (domain.CardReviewStage(state) && reviewStatus == domain.CardReviewStatusReworkRequested)
+}
+
+func restoredDeveloperWorkWakes(c loadedCard, ds metricsDataset, rowCutoff int64, maxTime time.Time) []time.Time {
+	seenDeps := make(map[string]bool)
+	var depIDs []string
+	for _, seg := range cardDependencySegments(c, ds.transitions[c.ID]) {
+		for _, depID := range seg.deps {
+			if !seenDeps[depID] {
+				seenDeps[depID] = true
+				depIDs = append(depIDs, depID)
+			}
+		}
+	}
+	var wakes []time.Time
+	for _, depID := range depIDs {
+		for _, depTr := range ds.transitions[depID] {
+			if depTr.Action != domain.CardTransitionActionAccept {
+				continue
+			}
+			if (rowCutoff > 0 && depTr.RowID >= rowCutoff) || depTr.CreatedAt.After(maxTime) {
+				continue
+			}
+			depCutoff := depTr.RowID + 1
+			if !slices.Contains(cardDependsOnAtRow(c, ds.transitions[c.ID], depCutoff), depID) {
+				continue
+			}
+			state, reviewStatus, existed, known := reviewFlowCardStateAt(c, ds, depCutoff, depTr.CreatedAt)
+			if !known || !existed || !cardReviewFlowStartedOrRework(state, reviewStatus) {
+				continue
+			}
+			if !cardReviewFlowDepsAcceptedAt(c, ds, depCutoff, depTr.CreatedAt) {
+				continue
+			}
+			wakes = append(wakes, depTr.CreatedAt)
+		}
+	}
+	return wakes
+}
+
+func cardReviewFlowLastConsumedAt(reqID string, c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time) *time.Time {
+	var lastConsumed *time.Time
+	for _, t := range ds.turns {
+		if t.RequestID != reqID || t.Participant != c.ID || t.PromptStartedAt == nil || t.PromptStartedAt.After(evalTime) {
+			continue
+		}
+		pAt := *t.PromptStartedAt
+		pCutoff := requestRowCutoffAt(reqID, ds, pAt, rowCutoff)
+		state, reviewStatus, existed, known := reviewFlowCardStateAt(c, ds, pCutoff, pAt)
+		if !known || !existed || cardConsultationPendingAtTransition(c, ds, pCutoff) {
+			continue
+		}
+		stageRunnable := isDeveloperWorkStage(state) || (domain.CardReviewStage(state) && reviewStatus == domain.CardReviewStatusReworkRequested)
+		if !stageRunnable || !cardReviewFlowDepsAcceptedAt(c, ds, pCutoff, pAt) {
+			continue
+		}
+		if lastConsumed == nil || pAt.After(*lastConsumed) {
+			ts := pAt
+			lastConsumed = &ts
+		}
+	}
+	return lastConsumed
+}
+
+func cardReviewFlowHasUnconsumedWorkWakeAt(reqID string, c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time) bool {
+	lastConsumed := cardReviewFlowLastConsumedAt(reqID, c, ds, rowCutoff, evalTime)
+	if lastConsumed == nil && c.Consultation == "" {
+		return true
+	}
+	for _, tr := range ds.transitions[c.ID] {
+		if tr.RowID >= rowCutoff || tr.Author != domain.Coordinator {
+			continue
+		}
+		if !isDeveloperWorkStage(tr.To) && tr.Action != domain.CardTransitionActionRework {
+			continue
+		}
+		if lastConsumed == nil || tr.CreatedAt.After(*lastConsumed) {
+			return true
+		}
+	}
+	for _, ts := range restoredDeveloperWorkWakes(c, ds, rowCutoff, evalTime) {
+		if lastConsumed == nil || ts.After(*lastConsumed) {
+			return true
+		}
+	}
+	return false
+}
+
+type reviewFlowAcceptCardFlags struct {
+	known          bool
+	existed        bool
+	hasReviewStage bool
+	hasDirectedDev bool
+	hasRunnableDev bool
+}
+
+func classifyReviewFlowCardForAcceptWake(reqID string, c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time) reviewFlowAcceptCardFlags {
+	state, reviewStatus, existed, known := reviewFlowCardStateAt(c, ds, rowCutoff, evalTime)
+	if !known || !existed {
+		return reviewFlowAcceptCardFlags{known: known, existed: existed}
+	}
+	flags := reviewFlowAcceptCardFlags{known: true, existed: true}
+	if cardHasDirectedWakeAt(reqID, c.ID, ds, evalTime) {
+		flags.hasDirectedDev = true
+		flags.hasRunnableDev = true
+	}
+	if state == "done" {
+		return flags
+	}
+	depsAccepted := cardReviewFlowDepsAcceptedAt(c, ds, rowCutoff, evalTime)
+	if domain.CardReviewStage(state) {
+		switch reviewStatus {
+		case domain.CardReviewStatusPendingReview, domain.CardReviewStatusReverifyRequired:
+			flags.hasReviewStage = depsAccepted
+		case domain.CardReviewStatusReworkRequested:
+			if depsAccepted && cardReviewFlowHasUnconsumedWorkWakeAt(reqID, c, ds, rowCutoff, evalTime) {
+				flags.hasRunnableDev = true
+			}
+		}
+		return flags
+	}
+	if isDeveloperWorkStage(state) && !cardConsultationPendingAtTransition(c, ds, rowCutoff) &&
+		depsAccepted && cardReviewFlowHasUnconsumedWorkWakeAt(reqID, c, ds, rowCutoff, evalTime) {
+		flags.hasRunnableDev = true
+	}
+	return flags
+}
+
+func coordinatorReviewFlowAcceptWoke(req loadedRequest, tr loadedTransition, ds metricsDataset) bool {
+	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(req.ID, tr, ds)
+	if req.StartedAt == nil || req.StartedAt.After(evalTime) {
+		return false
+	}
+	if cardHasOpenOwnerDecisionAt(req.ID, ds, evalTime) || requestHasActiveReviewAt(req.ID, ds, evalTime) {
+		return false
+	}
+	rowCutoff := evalRowID + 1
+	hasCards := false
+	hasReviewStage := false
+	hasDirectedDev := false
+	hasRunnableDev := false
+	for _, c := range ds.cardsByReq[req.ID] {
+		flags := classifyReviewFlowCardForAcceptWake(req.ID, c, ds, rowCutoff, evalTime)
+		if !flags.known {
+			return false
+		}
+		if !flags.existed {
+			continue
+		}
+		hasCards = true
+		hasReviewStage = hasReviewStage || flags.hasReviewStage
+		hasDirectedDev = hasDirectedDev || flags.hasDirectedDev
+		hasRunnableDev = hasRunnableDev || flags.hasRunnableDev
+	}
+	if hasReviewStage && !hasDirectedDev {
+		return true
+	}
+	return hasCards && !hasRunnableDev
+}
+
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
 	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
-	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) {
+	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) || requestHasActiveReviewAt(reqID, ds, evalTime) {
 		return false
 	}
 	rowCutoff := evalRowID + 1
@@ -957,11 +1224,10 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 func transitionWakesCoordinator(req loadedRequest, tr loadedTransition, ds metricsDataset) bool {
 	if req.UsesReviewFlow() {
 		switch tr.Action {
-		case domain.CardTransitionActionSubmit,
-			domain.CardTransitionActionResubmit,
-			domain.CardTransitionActionAccept,
-			domain.CardTransitionActionDependencyInvalidated:
+		case domain.CardTransitionActionSubmit, domain.CardTransitionActionResubmit:
 			return true
+		case domain.CardTransitionActionAccept:
+			return coordinatorReviewFlowAcceptWoke(req, tr, ds)
 		default:
 			return false
 		}
@@ -995,6 +1261,11 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 	for _, d := range ds.decisions[req.ID] {
 		if d.Answered && d.AnsweredAt != nil && d.Author == domain.Coordinator {
 			consider(*d.AnsweredAt)
+		}
+	}
+	for _, rv := range ds.reviews[req.ID] {
+		if reviewWakesCoordinator(rv) {
+			consider(*rv.FinishedAt)
 		}
 	}
 	return earliest, found
@@ -1063,6 +1334,11 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 	for _, tr := range ds.transitions[c.ID] {
 		if wakes, allowConsumed := transitionWakesDeveloper(req, c, a, tr); wakes {
 			consider(tr.CreatedAt, allowConsumed)
+		}
+	}
+	if req.UsesReviewFlow() {
+		for _, ts := range restoredDeveloperWorkWakes(c, ds, 0, asOf) {
+			consider(ts, false)
 		}
 	}
 	if !found {
@@ -1226,7 +1502,7 @@ func developerQueuedBounds(req loadedRequest, c loadedCard, ds metricsDataset, c
 	return minStart.Add(-time.Second), horizon.Add(time.Nanosecond)
 }
 
-func developerWorkWakeBounds(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart time.Time) (defStart time.Time, hasDef bool, posStart time.Time, hasPos bool) {
+func developerWorkWakeBounds(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart, horizon time.Time) (defStart time.Time, hasDef bool, posStart time.Time, hasPos bool) {
 	consider := func(ts time.Time, allowConsumed bool) {
 		if !allowConsumed && consumedAt != nil && !ts.After(*consumedAt) {
 			return
@@ -1247,6 +1523,11 @@ func developerWorkWakeBounds(a loadedAssignment, req loadedRequest, c loadedCard
 	for _, tr := range ds.transitions[c.ID] {
 		if wakes, allowConsumed := transitionWakesDeveloper(req, c, a, tr); wakes {
 			consider(tr.CreatedAt, allowConsumed)
+		}
+	}
+	if req.UsesReviewFlow() {
+		for _, ts := range restoredDeveloperWorkWakes(c, ds, 0, horizon) {
+			consider(ts, false)
 		}
 	}
 	if hasDef {
@@ -1355,7 +1636,7 @@ func depUnfinishedIntervalsForQueued(req loadedRequest, dep loadedCard, exists b
 
 func developerWorkEligibleIntervals(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart, horizon time.Time) (definite, possible []timeInterval) {
 	full := []timeInterval{{start: minStart, end: horizon}}
-	defWake, hasDefWake, posWake, hasPosWake := developerWorkWakeBounds(a, req, c, ds, consumedAt, minStart)
+	defWake, hasDefWake, posWake, hasPosWake := developerWorkWakeBounds(a, req, c, ds, consumedAt, minStart, horizon)
 	defNonStage, posNonStage := cardNonWorkStageIntervals(req, c, ds.transitions[c.ID], minStart, horizon)
 
 	var defExcl, posExcl []timeInterval

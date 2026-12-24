@@ -1458,13 +1458,14 @@ func TestCardHistoryFreezesPlannedCardWithoutTransitions(t *testing.T) {
 	}
 }
 
-// TestCardHistoryReviewFlowPostCloseVersionAndActions verifies:
-//   - After atomic close in review_flow_v1, pre-close Result.Cards[i].Version (N)
-//     vs post-close Card.Version / close_done transition Version (N+1) NEVER
-//     triggers a false cardHistorySnapshotsDisagree or endless live polling.
+// TestCardHistoryReviewFlowPostCloseSettleAndActions verifies:
+//   - After atomic close in review_flow_v1, matching post-close TaskMetrics
+//     (state="done", Window.AsOf >= close_done.CreatedAt) and transitions
+//     do not trigger cardHistorySnapshotsDisagree and settle without extra
+//     live polling.
 //   - Structured Action markers accurately drive verified revisions, return
 //     counters (without counting dependency_invalidated or accept), and rendering.
-func TestCardHistoryReviewFlowPostCloseVersionAndActions(t *testing.T) {
+func TestCardHistoryReviewFlowPostCloseSettleAndActions(t *testing.T) {
 	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	sha1 := strings.Repeat("a", 40)
 	sha2 := strings.Repeat("b", 40)
@@ -1510,7 +1511,7 @@ func TestCardHistoryReviewFlowPostCloseVersionAndActions(t *testing.T) {
 		TransitionsLoaded: true,
 	}
 	if cardHistorySnapshotsDisagree(&d) {
-		t.Fatal("atomic post-close Card.Version (N+1) falsely triggered cardHistorySnapshotsDisagree")
+		t.Fatal("matching post-close metrics and close_done transition falsely triggered cardHistorySnapshotsDisagree")
 	}
 	if !isSettledDoneCardHistory(d) {
 		t.Fatal("settled review_flow done card history must be considered settled")

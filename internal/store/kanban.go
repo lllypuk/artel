@@ -764,7 +764,7 @@ func buildKanbanCardDependencies(req domain.Request, dependsOn []string, cards m
 	hasUnsatisfied := false
 	var domainCards map[string]domain.RequestCard
 	var memo, visiting map[string]bool
-	if req.UsesReviewFlow() && len(dependsOn) > 0 {
+	if req.UsesReviewFlow() && req.State != "done" && len(dependsOn) > 0 {
 		domainCards = ovCardsToDomainMap(cards)
 		memo = make(map[string]bool, len(domainCards))
 		visiting = make(map[string]bool, len(domainCards))
@@ -780,6 +780,8 @@ func buildKanbanCardDependencies(req domain.Request, dependsOn []string, cards m
 			switch {
 			case !req.HasSupportedProtocol():
 				dep.Satisfied = false
+			case req.UsesReviewFlow() && req.State == "done":
+				dep.Satisfied = dc.state == "done"
 			case req.UsesReviewFlow():
 				dep.Satisfied = cardAcceptanceValid(depID, domainCards, memo, visiting)
 			default:

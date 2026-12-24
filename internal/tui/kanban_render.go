@@ -631,11 +631,37 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	head := fmt.Sprintf(" Выбрано: %s · %s · [%s] · запрос %s",
 		SanitizeInline(RedactSecret(item.Title, secret)), stage, SanitizeInline(item.ProjectName), reqBadge)
 	details := formatTaskPreviewDetails(item, t.FetchedAt, now, secret)
-	_ = width
-	return []styledLine{
-		{text: head, style: ansiBold},
-		{text: " " + strings.Join(details, " · "), style: ansiCyan},
+	lines := []styledLine{{text: head, style: ansiBold}}
+	for _, dl := range packTaskPreviewDetailLines(details, width) {
+		lines = append(lines, styledLine{text: dl, style: ansiCyan})
 	}
+	return lines
+}
+
+func packTaskPreviewDetailLines(details []string, width int) []string {
+	if len(details) == 0 {
+		return nil
+	}
+	if width <= 0 {
+		return []string{" " + strings.Join(details, " · ")}
+	}
+	maxLines := 2
+	if width < kanbanMultiColMinWidth {
+		maxLines = 3
+	}
+	lines := make([]string, 0, maxLines)
+	cur := " " + details[0]
+	for _, part := range details[1:] {
+		cand := cur + " · " + part
+		if DisplayWidth(cand) <= width || len(lines)+1 >= maxLines {
+			cur = cand
+			continue
+		}
+		lines = append(lines, cur)
+		cur = " " + part
+	}
+	lines = append(lines, cur)
+	return lines
 }
 
 func formatTaskPreviewStage(item store.KanbanTaskItem) string {
@@ -694,10 +720,12 @@ func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, s
 
 func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Time, secret string) []string {
 	var details []string
-	if item.Kind == "card" && item.RequestGoal != "" {
-		details = append(details, "запрос: "+SanitizeInline(RedactSecret(item.RequestGoal, secret)))
-	}
 	details = appendTaskPreviewReviewFlowDetails(details, item, secret)
+	if item.ActiveReview != nil {
+		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, secret))
+	} else if item.LatestReview != nil {
+		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, secret))
+	}
 	switch {
 	case item.Running != nil:
 		details = append(details, formatDetailedRunning(item.Running, fetchedAt, now))
@@ -716,16 +744,14 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 	if item.WaitReason != "" {
 		details = append(details, "ожидание: "+kanbanWaitReasonRU(item.WaitReason))
 	}
-	if item.ActiveReview != nil {
-		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, secret))
-	} else if item.LatestReview != nil {
-		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, secret))
-	}
 	if item.OpenQuestions > 0 {
 		details = append(details, fmt.Sprintf("вопросов: %d", item.OpenQuestions))
 	}
 	if cd := countUnsatisfiedCardDeps(item.CardDependencies); cd > 0 {
 		details = append(details, fmt.Sprintf("завис. карточек: %d", cd))
+	}
+	if item.Kind == "card" && item.RequestGoal != "" {
+		details = append(details, "запрос: "+SanitizeInline(RedactSecret(item.RequestGoal, secret)))
 	}
 	if len(details) == 0 {
 		details = append(details, "нажмите Enter для деталей запроса")

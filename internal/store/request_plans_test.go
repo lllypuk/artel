@@ -645,6 +645,41 @@ func TestRequestPlanZeroACPSideEffectsAndVersionlessRequests(t *testing.T) {
 	assertVersionlessRequestLifecycle(t, s, p.ID)
 }
 
+func TestSaveRequestPlanRejectsUnknownProtocolPreservingReplay(t *testing.T) {
+	s := openTest(t)
+	p := mustCreateProject(t, s, "proj-plan-unk-proto")
+	req := mustStartPlanRequest(t, s, p.ID, "Plan request")
+	card := mustAddPlanCard(t, s, req.ID, "Card 1", nil, false)
+	coord := RequestTarget{Actor: domain.Coordinator, RequestID: req.ID}
+
+	key1 := uuid.NewV4().String()
+	in1 := SaveRequestPlanInput{ExpectedVersion: 0, Text: "v1 plan", CardIDs: []string{card.ID}}
+	res1, _ := mustSaveRequestPlan(t, s, coord, key1, in1)
+
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version','review_flow_v2') WHERE id=?", req.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing receipt replay must still succeed.
+	replay, err := s.SaveRequestPlan(t.Context(), coord, key1, in1)
+	if err != nil {
+		t.Fatalf("expected existing receipt replay to succeed on unknown protocol, got %v", err)
+	}
+	if replay.Status != res1.Status || string(replay.Body) != string(res1.Body) {
+		t.Fatalf("replay mismatch: got (%d,%s) want (%d,%s)", replay.Status, replay.Body, res1.Status, res1.Body)
+	}
+
+	// New write must fail closed with conflict and persist no new version.
+	_, err = s.SaveRequestPlan(t.Context(), coord, uuid.NewV4().String(), SaveRequestPlanInput{
+		ExpectedVersion: 1, Text: "v2 blocked", CardIDs: []string{card.ID},
+	})
+	assertDomainErrCode(t, err, "conflict")
+	var count int
+	if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM request_plan_versions WHERE request_id=?", req.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected plan version count to remain 1, got %d err=%v", count, err)
+	}
+}
+
 // Observable failure: upgrading a v26 database could lose existing requests or
 // fail to install request_plan_versions, and a broken v27 DDL could commit
 // partial schema state instead of rolling back cleanly to v26.

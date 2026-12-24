@@ -1222,3 +1222,83 @@ func TestClaimProjectWorkMixedProtocolQueueAndUnknownProtocolIsolation(t *testin
 		t.Fatalf("unknown-protocol pending review was mutated: %+v err=%v", histUnk, err)
 	}
 }
+
+func TestFinishReviewRejectsUnknownProtocolForAllOutcomes(t *testing.T) {
+	exit0 := 0
+	exit1 := 1
+	outcomes := []struct {
+		name   string
+		finish ReviewFinish
+	}{
+		{"failed", ReviewFinish{State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 1}},
+		{"degraded", ReviewFinish{State: domain.RequestReviewDegraded, ExitCode: &exit1, Sources: &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"s2"}}}},
+		{"error", ReviewFinish{State: domain.RequestReviewError, StopReason: "boom"}},
+		{"interrupted", ReviewFinish{State: domain.RequestReviewInterrupted, StopReason: "interrupted"}},
+		{"malformed_passed", ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: false, GatingCount: 1}},
+		{"clean_passed", ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true, Sources: cleanSources()}},
+	}
+	for _, tc := range outcomes {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+			reqID := b.startWithReadyWorkspace()
+			card := mustAddCardJSON(t, b, reqID, "Card 1")
+			mustConsumeCoordinatorWake(t, b.s, reqID)
+
+			sha := strings.Repeat("a", 40)
+			b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+			b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+			b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{
+				State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
+			})
+			mustRequestReview(t, b, reqID, sha, "verified", "", []string{card.ID + "@4"})
+
+			claimed, err := b.s.ClaimReview(t.Context(), b.projectID, 3)
+			if err != nil || claimed == nil {
+				t.Fatalf("ClaimReview: %+v err=%v", claimed, err)
+			}
+
+			var beforePhase string
+			var beforeWake int64
+			if err := b.s.db.QueryRowContext(t.Context(), "SELECT phase, wake FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&beforePhase, &beforeWake); err != nil {
+				t.Fatal(err)
+			}
+			var beforeMsgs int
+			if err := b.s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM request_channel WHERE request_id=?", reqID).Scan(&beforeMsgs); err != nil {
+				t.Fatal(err)
+			}
+
+			// Mutate protocol to unsupported after claim.
+			setStoreRequestProtocol(t, b.s, reqID, "future_v99")
+
+			_, err = b.s.FinishReview(t.Context(), claimed, tc.finish, 3)
+			var derr *domain.Error
+			if !errors.As(err, &derr) || derr.Code != "conflict" {
+				t.Fatalf("FinishReview(%s) expected conflict on unknown protocol, got %v", tc.name, err)
+			}
+
+			// Review must stay running with no coordinator assignment or channel mutations.
+			var rvState, rvClaim string
+			if err := b.s.db.QueryRowContext(t.Context(), "SELECT state, claim FROM request_reviews WHERE id=?", claimed.Review.ID).Scan(&rvState, &rvClaim); err != nil {
+				t.Fatal(err)
+			}
+			if rvState != string(domain.RequestReviewRunning) || rvClaim != claimed.Claim {
+				t.Fatalf("review row mutated on rejected FinishReview: state=%q claim=%q", rvState, rvClaim)
+			}
+			var afterPhase string
+			var afterWake int64
+			if err := b.s.db.QueryRowContext(t.Context(), "SELECT phase, wake FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&afterPhase, &afterWake); err != nil {
+				t.Fatal(err)
+			}
+			if afterPhase != beforePhase || afterWake != beforeWake {
+				t.Fatalf("coordinator assignment mutated: (%s,%d) -> (%s,%d)", beforePhase, beforeWake, afterPhase, afterWake)
+			}
+			var afterMsgs int
+			if err := b.s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM request_channel WHERE request_id=?", reqID).Scan(&afterMsgs); err != nil {
+				t.Fatal(err)
+			}
+			if afterMsgs != beforeMsgs {
+				t.Fatalf("channel messages mutated: %d -> %d", beforeMsgs, afterMsgs)
+			}
+		})
+	}
+}

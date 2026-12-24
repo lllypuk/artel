@@ -193,6 +193,9 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 }
 
 func (t *requestTx) checkRequestPlanWritable() error {
+	if err := t.requireSupportedProtocol(); err != nil {
+		return err
+	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return err
 	}

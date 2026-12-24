@@ -661,24 +661,32 @@ const legacyDependenciesReady = `NOT EXISTS (
 )`
 
 const reviewFlowDependenciesReady = `NOT EXISTS (
- WITH RECURSIVE dep_chain(card_id, path, has_cycle) AS (
-  SELECT dep.value,
-   ',' || c.id || ',' || dep.value || ',',
-   CASE WHEN dep.value=c.id THEN 1 ELSE 0 END
+ WITH RECURSIVE dep_nodes(card_id) AS (
+  SELECT dep.value
   FROM json_each(CASE WHEN json_type(c.record,'$.depends_on')='array' THEN json_extract(c.record,'$.depends_on') ELSE '[]' END) dep
-  UNION ALL
-  SELECT next_dep.value,
-   dep_chain.path || next_dep.value || ',',
-   CASE WHEN instr(dep_chain.path, ',' || next_dep.value || ',') > 0 THEN 1 ELSE 0 END
-  FROM dep_chain
-  JOIN request_cards cur ON cur.request_id=c.request_id AND cur.id=dep_chain.card_id
+  UNION
+  SELECT next_dep.value
+  FROM dep_nodes
+  JOIN request_cards cur ON cur.request_id=c.request_id AND cur.id=dep_nodes.card_id
   JOIN json_each(CASE WHEN json_type(cur.record,'$.depends_on')='array' THEN json_extract(cur.record,'$.depends_on') ELSE '[]' END) next_dep
-  WHERE dep_chain.has_cycle=0
+ ),
+ dep_edges(src, dst) AS (
+  SELECT dep_nodes.card_id, next_dep.value
+  FROM dep_nodes
+  JOIN request_cards cur ON cur.request_id=c.request_id AND cur.id=dep_nodes.card_id
+  JOIN json_each(CASE WHEN json_type(cur.record,'$.depends_on')='array' THEN json_extract(cur.record,'$.depends_on') ELSE '[]' END) next_dep
+ ),
+ dep_reach(src, dst) AS (
+  SELECT src, dst FROM dep_edges
+  UNION
+  SELECT dep_reach.src, dep_edges.dst
+  FROM dep_reach
+  JOIN dep_edges ON dep_edges.src=dep_reach.dst
  )
  SELECT 1
- FROM dep_chain
- LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep_chain.card_id
- WHERE dep_chain.has_cycle=1
+ FROM dep_nodes
+ LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep_nodes.card_id
+ WHERE dep_nodes.card_id=c.id
   OR dc.id IS NULL
   OR coalesce(json_extract(dc.record,'$.state'),'') NOT IN ('review','testing','pull_request','release')
   OR coalesce(json_extract(dc.record,'$.review_status'),'')!='` + domain.CardReviewStatusAccepted + `'
@@ -705,6 +713,10 @@ const reviewFlowDependenciesReady = `NOT EXISTS (
       AND json_extract(pin.value,'$.revision')=json_extract(sub_dc.record,'$.acceptance.revision')
     )
   )
+ UNION ALL
+ SELECT 1
+ FROM dep_reach
+ WHERE dep_reach.src=dep_reach.dst
 )`
 
 const dependenciesReady = `(CASE WHEN ` + requestUsesReviewFlowSQL + ` THEN ` + reviewFlowDependenciesReady + ` ELSE ` + legacyDependenciesReady + ` END)`

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1018,5 +1019,139 @@ func TestRequestsCLIReviewFlowActionsAndOutputFormats(t *testing.T) {
 	trAfterText, _ := callCLI(0, "transitions", "--request", req.ID, "--card", card.ID, "--format", "text", "--endpoint", endpoint, "--token-file", tokenPath)
 	if !strings.Contains(trAfterText, "review->done action=close_done") {
 		t.Fatalf("transitions --format text missing close_done:\n%s", trAfterText)
+	}
+}
+
+func TestRequestsCLITextOutputStrictDecoding(t *testing.T) {
+	root := t.TempDir()
+	priv := filepath.Join(root, "private")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
+	if _, err := local.InitToken(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+
+	var responseBody string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	localtest.Start(t, srv)
+	t.Cleanup(srv.Close)
+
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	runText := func(wantCode int, cmd string, extra ...string) string {
+		t.Helper()
+		args := append([]string{"requests", cmd, "--request", reqID, "--format", "text", "--endpoint", srv.URL, "--token-file", tokenPath}, extra...)
+		var out, errOut bytes.Buffer
+		if code := run(args, &out, &errOut); code != wantCode {
+			t.Fatalf("cmd=%s body=%s exit=%d want=%d stdout=%q stderr=%q", cmd, responseBody, code, wantCode, out.String(), errOut.String())
+		}
+		if wantCode == 1 && !strings.Contains(errOut.String(), "invalid API response") {
+			t.Fatalf("cmd=%s body=%s expected invalid API response stderr, got %q", cmd, responseBody, errOut.String())
+		}
+		return out.String()
+	}
+
+	// Empty object {} must be rejected for all three commands.
+	responseBody = `{}`
+	runText(1, "card", "--card", cardID)
+	runText(1, "cards")
+	runText(1, "transitions", "--card", cardID)
+
+	// Unknown fields must be rejected.
+	responseBody = fmt.Sprintf(`{"id":%q,"request_id":%q,"title":"T","developer":%q,"depends_on":[],"state":"planned","revision":"","version":1,"extra":true}`, cardID, reqID, cardID)
+	runText(1, "card", "--card", cardID)
+	responseBody = `{"items":[],"next_after":0,"extra":1}`
+	runText(1, "cards")
+	runText(1, "transitions", "--card", cardID)
+
+	// Missing next_after or null items must be rejected.
+	responseBody = `{"items":[]}`
+	runText(1, "cards")
+	runText(1, "transitions", "--card", cardID)
+	responseBody = `{"items":null,"next_after":0}`
+	runText(1, "cards")
+	runText(1, "transitions", "--card", cardID)
+
+	// Valid empty pages remain accepted.
+	responseBody = `{"items":[],"next_after":0}`
+	if got := strings.TrimSpace(runText(0, "cards")); got != "No cards." {
+		t.Fatalf("unexpected empty cards text: %q", got)
+	}
+	if got := strings.TrimSpace(runText(0, "transitions", "--card", cardID)); got != "No transitions." {
+		t.Fatalf("unexpected empty transitions text: %q", got)
+	}
+}
+
+func TestRequestsCLIDeveloperCardTextReportsDependencyReadiness(t *testing.T) {
+	_, priv, tokenPath, endpoint, proj := setupCLIReviewFlowServer(t)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+
+	callCLI := func(want int, args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := run(append([]string{"requests"}, args...), &out, &errOut); code != want {
+			t.Fatalf("requests %v exit=%d want=%d stdout=%q stderr=%q", args, code, want, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	var req domain.Request
+	if err := json.Unmarshal([]byte(callCLI(0, "create", "--project", proj.ID, "--goal", "CLI dep readiness", "--endpoint", endpoint, "--token-file", tokenPath)), &req); err != nil {
+		t.Fatal(err)
+	}
+	coordPath := filepath.Join(priv, "coord.grant")
+	callCLI(0, "credential", "--request", req.ID, "--participant", domain.Coordinator, "--output", coordPath, "--endpoint", endpoint, "--token-file", tokenPath)
+	var started domain.Request
+	if err := json.Unmarshal([]byte(callCLI(0, "start", "--endpoint", endpoint, "--agent-file", coordPath)), &started); err != nil {
+		t.Fatal(err)
+	}
+
+	var cardA, cardB domain.RequestCard
+	if err := json.Unmarshal([]byte(callCLI(0, "add-card", "--title", "Prereq A", "--endpoint", endpoint, "--agent-file", coordPath)), &cardA); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(callCLI(0, "add-card", "--title", "Dependent B", "--depends-on", cardA.ID, "--endpoint", endpoint, "--agent-file", coordPath)), &cardB); err != nil {
+		t.Fatal(err)
+	}
+	devAPath := filepath.Join(priv, cardA.ID+".grant")
+	devBPath := filepath.Join(priv, cardB.ID+".grant")
+	callCLI(0, "credential", "--request", req.ID, "--participant", cardA.ID, "--output", devAPath, "--endpoint", endpoint, "--token-file", tokenPath)
+	callCLI(0, "credential", "--request", req.ID, "--participant", cardB.ID, "--output", devBPath, "--endpoint", endpoint, "--token-file", tokenPath)
+
+	cardTextBefore := callCLI(0, "card", "--card", cardB.ID, "--format", "text", "--endpoint", endpoint, "--agent-file", devBPath)
+	for _, want := range []string{"Dependencies ready: no", "Unsatisfied dependencies: " + cardA.ID} {
+		if !strings.Contains(cardTextBefore, want) {
+			t.Fatalf("card --format text missing %q:\n%s", want, cardTextBefore)
+		}
+	}
+	cardsTextBefore := callCLI(0, "cards", "--format", "text", "--endpoint", endpoint, "--agent-file", devBPath)
+	for _, want := range []string{"deps_ready=false", "unsatisfied_deps=" + cardA.ID} {
+		if !strings.Contains(cardsTextBefore, want) {
+			t.Fatalf("cards --format text missing %q:\n%s", want, cardsTextBefore)
+		}
+	}
+
+	shaA := commitCLIWorktreeFile(t, started.Workspace.Path, "dep_a.txt", "a\n", "a")
+	callCLI(0, "move", "--card", cardA.ID, "--state", "development", "--expected-version", "1", "--endpoint", endpoint, "--agent-file", devAPath)
+	callCLI(0, "move", "--card", cardA.ID, "--state", "review", "--expected-version", "2", "--revision", shaA, "--endpoint", endpoint, "--agent-file", devAPath)
+	callCLI(0, "move", "--card", cardA.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "accepted A", "--endpoint", endpoint, "--agent-file", coordPath)
+
+	cardTextAfter := callCLI(0, "card", "--card", cardB.ID, "--format", "text", "--endpoint", endpoint, "--agent-file", devBPath)
+	if !strings.Contains(cardTextAfter, "Dependencies ready: yes") || strings.Contains(cardTextAfter, "Unsatisfied dependencies:") {
+		t.Fatalf("unexpected card --format text after A accepted:\n%s", cardTextAfter)
+	}
+	cardsTextAfter := callCLI(0, "cards", "--format", "text", "--endpoint", endpoint, "--agent-file", devBPath)
+	if !strings.Contains(cardsTextAfter, "deps_ready=true") || strings.Contains(cardsTextAfter, "unsatisfied_deps=") {
+		t.Fatalf("unexpected cards --format text after A accepted:\n%s", cardsTextAfter)
 	}
 }

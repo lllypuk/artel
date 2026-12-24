@@ -142,18 +142,20 @@ type CardAcceptance struct {
 }
 
 type RequestCard struct {
-	ID           string          `json:"id"`
-	RequestID    string          `json:"request_id"`
-	Title        string          `json:"title"`
-	Developer    string          `json:"developer"`
-	DependsOn    []string        `json:"depends_on"`
-	State        string          `json:"state"`
-	Consultation string          `json:"consultation,omitempty"`
-	ReviewStatus string          `json:"review_status,omitempty"`
-	ReviewRound  int             `json:"review_round,omitempty"`
-	Acceptance   *CardAcceptance `json:"acceptance,omitempty"`
-	Revision     string          `json:"revision"`
-	Version      int64           `json:"version"`
+	ID                      string          `json:"id"`
+	RequestID               string          `json:"request_id"`
+	Title                   string          `json:"title"`
+	Developer               string          `json:"developer"`
+	DependsOn               []string        `json:"depends_on"`
+	State                   string          `json:"state"`
+	Consultation            string          `json:"consultation,omitempty"`
+	ReviewStatus            string          `json:"review_status,omitempty"`
+	ReviewRound             int             `json:"review_round,omitempty"`
+	Acceptance              *CardAcceptance `json:"acceptance,omitempty"`
+	Revision                string          `json:"revision"`
+	Version                 int64           `json:"version"`
+	DependenciesReady       *bool           `json:"dependencies_ready,omitempty"`
+	UnsatisfiedDependencies []string        `json:"unsatisfied_dependencies,omitempty"`
 }
 
 // InConsultation reports whether the card is held in planned state for

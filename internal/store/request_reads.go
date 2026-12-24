@@ -47,7 +47,14 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		t.request.ReviewRequired = reviewRequired
 		return t.request, nil
 	case "card":
-		return t.card(t.CardID)
+		c, err := t.card(t.CardID)
+		if err != nil {
+			return nil, err
+		}
+		if err := t.populateSingleCardDependencyReadiness(&c); err != nil {
+			return nil, err
+		}
+		return c, nil
 	case "review":
 		return t.review(t.ReviewID)
 	case "result":
@@ -69,6 +76,54 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	return t.page(q)
 }
 
+func (t *requestTx) pageQuery() (string, []any, error) {
+	args := []any{t.RequestID}
+	switch t.Action {
+	case "cards":
+		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
+			return "SELECT rowid,record FROM request_cards WHERE request_id=? AND id=? AND rowid>? ORDER BY rowid LIMIT ?",
+				append(args, t.Actor), nil
+		}
+		return "SELECT rowid,record FROM request_cards WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "channel":
+		return "SELECT rowid,record FROM request_channel WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "decisions":
+		return "SELECT rowid,record FROM request_decisions WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "transitions":
+		return "SELECT rowid,record FROM request_transitions WHERE request_id=? AND card_id=? AND rowid>? ORDER BY rowid LIMIT ?",
+			append(args, t.CardID), nil
+	case "reviews":
+		return "SELECT rowid,record FROM request_reviews WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	default:
+		return "", nil, domain.Invalid("unknown request query")
+	}
+}
+
+func (t *requestTx) enrichCardsPage(items []json.RawMessage) error {
+	if len(items) == 0 {
+		return nil
+	}
+	cardsByID, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	for i, data := range items {
+		var c domain.RequestCard
+		if err := json.Unmarshal(data, &c); err != nil {
+			return err
+		}
+		t.populateCardDependencyReadiness(&c, cardsByID, memo, visiting)
+		encoded, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		items[i] = encoded
+	}
+	return nil
+}
+
 func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 	out := RequestPage{Items: []json.RawMessage{}}
 	if q.Limit == 0 {
@@ -80,26 +135,9 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 	if t.Action == "list" {
 		return t.listRequestsPage(q)
 	}
-	var query string
-	args := []any{t.RequestID}
-	switch t.Action {
-	case "cards":
-		query = "SELECT rowid,record FROM request_cards WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
-			query = "SELECT rowid,record FROM request_cards WHERE request_id=? AND id=? AND rowid>? ORDER BY rowid LIMIT ?"
-			args = append(args, t.Actor)
-		}
-	case "channel":
-		query = "SELECT rowid,record FROM request_channel WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-	case "decisions":
-		query = "SELECT rowid,record FROM request_decisions WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-	case "transitions":
-		query = "SELECT rowid,record FROM request_transitions WHERE request_id=? AND card_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-		args = append(args, t.CardID)
-	case "reviews":
-		query = "SELECT rowid,record FROM request_reviews WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-	default:
-		return out, domain.Invalid("unknown request query")
+	query, args, err := t.pageQuery()
+	if err != nil {
+		return out, err
 	}
 	rows, err := t.tx.QueryContext(t.ctx, query, append(args, q.After, q.Limit+1)...)
 	if err != nil {
@@ -118,7 +156,69 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 		}
 		out.Items = append(out.Items, data)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if err := rows.Close(); err != nil {
+		return out, err
+	}
+	if t.Action == "cards" {
+		if err := t.enrichCardsPage(out.Items); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+func (t *requestTx) populateSingleCardDependencyReadiness(c *domain.RequestCard) error {
+	if len(c.DependsOn) == 0 {
+		ready := true
+		c.DependenciesReady = &ready
+		c.UnsatisfiedDependencies = nil
+		return nil
+	}
+	cardsByID, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	t.populateCardDependencyReadiness(c, cardsByID, memo, visiting)
+	return nil
+}
+
+func (t *requestTx) populateCardDependencyReadiness(c *domain.RequestCard, cardsByID map[string]domain.RequestCard, memo, visiting map[string]bool) {
+	if len(c.DependsOn) == 0 {
+		ready := true
+		c.DependenciesReady = &ready
+		c.UnsatisfiedDependencies = nil
+		return
+	}
+	var unsatisfied []string
+	for _, depID := range c.DependsOn {
+		dep, ok := cardsByID[depID]
+		var satisfied bool
+		switch {
+		case !t.request.HasSupportedProtocol():
+			satisfied = false
+		case t.request.UsesReviewFlow() && t.request.State == "done":
+			satisfied = ok && dep.State == "done"
+		case t.request.UsesReviewFlow():
+			satisfied = cardAcceptanceValid(depID, cardsByID, memo, visiting)
+		default:
+			satisfied = ok && dep.State == "done"
+		}
+		if !satisfied {
+			unsatisfied = append(unsatisfied, depID)
+		}
+	}
+	ready := len(unsatisfied) == 0
+	c.DependenciesReady = &ready
+	if !ready {
+		c.UnsatisfiedDependencies = unsatisfied
+	} else {
+		c.UnsatisfiedDependencies = nil
+	}
 }
 
 func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {

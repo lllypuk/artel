@@ -994,6 +994,13 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 	if err := json.Unmarshal(raw, &rv); err != nil {
 		return domain.RequestReview{}, err
 	}
+	var protocolVersion string
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", rv.RequestID).Scan(&protocolVersion); err != nil {
+		return domain.RequestReview{}, err
+	}
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return domain.RequestReview{}, domain.Conflict("unsupported request protocol version")
+	}
 	if finish.State == domain.RequestReviewPassed {
 		valid, err := verifyPassedReviewStillValid(ctx, tx, rv, finish)
 		if err != nil {

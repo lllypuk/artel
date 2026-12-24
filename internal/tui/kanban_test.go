@@ -1161,8 +1161,11 @@ func TestKanbanReviewFlowWideNarrowLegacyAndUnknownProtocol(t *testing.T) {
 		t.Fatalf("unknown protocol preview missing warning: %q", prevUnk)
 	}
 
-	// Wide (140x32) and narrow (64x24) renders succeed without overflow and expose review-flow details.
-	tasks := []store.KanbanTaskItem{reworkCard, acceptedCard, reverifyCard, legacyCard, unknownProtoCard}
+	// Wide (140x32) and narrow (64x24) renders with a 140-char goal must never
+	// clip the review round, responsible role, card SHA, or integrated review SHA.
+	longGoalCard := acceptedCard
+	longGoalCard.RequestGoal = strings.Repeat("G", 140)
+	tasks := []store.KanbanTaskItem{reworkCard, longGoalCard, reverifyCard, legacyCard, unknownProtoCard}
 	for _, tc := range []struct {
 		name string
 		w, h int
@@ -1178,7 +1181,7 @@ func TestKanbanReviewFlowWideNarrowLegacyAndUnknownProtocol(t *testing.T) {
 			Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasks},
 			FetchedAt: now,
 		})
-		s.CurrentView().KanbanTasks.SelectedID = acceptedCard.ID
+		s.CurrentView().KanbanTasks.SelectedID = longGoalCard.ID
 		s.CurrentView().KanbanTasks.reconcileSelection()
 		lines := RenderPlainLines(s, tc.w, tc.h, now)
 		for i, ln := range lines {
@@ -1187,8 +1190,16 @@ func TestKanbanReviewFlowWideNarrowLegacyAndUnknownProtocol(t *testing.T) {
 			}
 		}
 		frame := strings.Join(lines, "\n")
-		if !strings.Contains(frame, "Карточка принята") {
-			t.Fatalf("%s board missing selected review-flow card:\n%s", tc.name, frame)
+		for _, want := range []string{
+			"Карточка принята",
+			"карт.: промежуточно принята (r2)",
+			"отв.: коорд",
+			"SHA карт.: " + ShortID(cardSHA),
+			"общее ревью r3 (выполняется), SHA пров.: " + ShortID(revSHA),
+		} {
+			if !strings.Contains(frame, want) {
+				t.Fatalf("%s rendered frame missing %q:\n%s", tc.name, want, frame)
+			}
 		}
 	}
 }

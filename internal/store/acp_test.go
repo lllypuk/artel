@@ -2,6 +2,8 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1330,6 +1332,118 @@ func TestReviewFlowDependenciesReadySQLMatchesGo(t *testing.T) {
 	assertDepsReadyParity(t, b.Store, leg, lB, false, "legacy dep review")
 	b.act(leg, domain.Coordinator, lA, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "done"})
 	assertDepsReadyParity(t, b.Store, leg, lB, true, "legacy dep done")
+}
+
+// TestReviewFlowDependenciesReadyDenseDAGAndCycles verifies that the SQLite
+// reviewFlowDependenciesReady CTE deduplicates reachable dependency nodes
+// (avoiding exponential 2^N path enumeration on dense DAGs) while still
+// rejecting self-cycles and 2-node/3-node cycles among otherwise valid
+// accepted dependency rows.
+func TestReviewFlowDependenciesReadyDenseDAGAndCycles(t *testing.T) {
+	b := board(t)
+	req := b.createReviewFlow()
+	coord := b.start(req, domain.Coordinator)
+	b.act(req, domain.Coordinator, "", "start", RequestInput{})
+
+	// Build a dense 26-card DAG: card i depends on all cards 0..i-1.
+	// With UNION ALL this would enumerate 2^25 - 1 = 33,554,431 paths.
+	const prereqCount = 25
+	cardIDs := make([]string, 0, prereqCount+1)
+	for i := range prereqCount + 1 {
+		deps := slices.Clone(cardIDs)
+		id := b.act(req, domain.Coordinator, "", "add-card", RequestInput{
+			Title:     fmt.Sprintf("Dense-%02d", i),
+			DependsOn: deps,
+		})
+		cardIDs = append(cardIDs, id)
+	}
+	b.end(coord)
+
+	for i := range prereqCount {
+		id := cardIDs[i]
+		sha := fmt.Sprintf("%040x", i+1)
+		b.act(req, id, id, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(req, id, id, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+		b.act(req, domain.Coordinator, id, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
+		})
+	}
+
+	target := cardIDs[prereqCount]
+	start := time.Now()
+	assertDepsReadyParity(t, b.Store, req, target, true, "25-card dense DAG")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("dense 25-card DAG readiness took too long: %v", elapsed)
+	}
+
+	// Cycle detection: synthesize accepted dependency rows with valid-looking
+	// pins forming self-cycles, 2-node cycles, and 3-node cycles so only cycle
+	// detection rejects them.
+	makeAcceptedCycleCard := func(reqID, id string, deps []string, sha string) string {
+		pins := make([]domain.CardDependencyAcceptance, len(deps))
+		for i, depID := range deps {
+			pins[i] = domain.CardDependencyAcceptance{CardID: depID, Version: 4, Revision: sha}
+		}
+		card := domain.RequestCard{
+			ID:           id,
+			RequestID:    reqID,
+			Title:        "Cycle " + id[:8],
+			Developer:    id,
+			DependsOn:    deps,
+			State:        "review",
+			ReviewStatus: domain.CardReviewStatusAccepted,
+			ReviewRound:  1,
+			Revision:     sha,
+			Version:      4,
+			Acceptance: &domain.CardAcceptance{
+				Version:      4,
+				Revision:     sha,
+				Author:       domain.Coordinator,
+				Reason:       "synthetic accepted",
+				AcceptedAt:   "2026-12-24T12:00:00Z",
+				Dependencies: pins,
+			},
+		}
+		raw, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	insertCard := func(reqID, id, rec string) {
+		if _, err := b.db.ExecContext(t.Context(), "INSERT OR REPLACE INTO request_cards(id,request_id,record) VALUES(?,?,?)", id, reqID, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sha := strings.Repeat("a", 40)
+	cycReq := b.createReviewFlow()
+	cCoord := b.start(cycReq, domain.Coordinator)
+	b.act(cycReq, domain.Coordinator, "", "start", RequestInput{})
+	nA := b.act(cycReq, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	nB := b.act(cycReq, domain.Coordinator, "", "add-card", RequestInput{Title: "B"})
+	nD := b.act(cycReq, domain.Coordinator, "", "add-card", RequestInput{Title: "D"})
+	nTarget := b.act(cycReq, domain.Coordinator, "", "add-card", RequestInput{Title: "Target", DependsOn: []string{nA}})
+	b.end(cCoord)
+
+	// 1) Self-cycle on dependency A (target -> A -> A).
+	insertCard(cycReq, nA, makeAcceptedCycleCard(cycReq, nA, []string{nA}, sha))
+	assertDepsReadyParity(t, b.Store, cycReq, nTarget, false, "dependency self-cycle")
+
+	// 2) 2-node cycle in dependencies (target -> A <-> B).
+	insertCard(cycReq, nA, makeAcceptedCycleCard(cycReq, nA, []string{nB}, sha))
+	insertCard(cycReq, nB, makeAcceptedCycleCard(cycReq, nB, []string{nA}, sha))
+	assertDepsReadyParity(t, b.Store, cycReq, nTarget, false, "2-node dependency cycle")
+
+	// 3) 3-node cycle in dependencies (target -> A -> B -> D -> A).
+	insertCard(cycReq, nA, makeAcceptedCycleCard(cycReq, nA, []string{nB}, sha))
+	insertCard(cycReq, nB, makeAcceptedCycleCard(cycReq, nB, []string{nD}, sha))
+	insertCard(cycReq, nD, makeAcceptedCycleCard(cycReq, nD, []string{nA}, sha))
+	assertDepsReadyParity(t, b.Store, cycReq, nTarget, false, "3-node dependency cycle")
+
+	// 4) Break the 3-node cycle (D has no deps) -> ready!
+	insertCard(cycReq, nD, makeAcceptedCycleCard(cycReq, nD, nil, sha))
+	assertDepsReadyParity(t, b.Store, cycReq, nTarget, true, "broken cycle is ready")
 }
 
 func assertWakeState(t *testing.T, s *Store, reqID, participant string, wantWake, wantConsumed int, wantDirected bool, wantPhase string) {

@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -285,4 +286,44 @@ func TestRequestExternalCompletionRecordRepeatConflictAndMetricsInvariants(t *te
 		t.Fatalf("req3 record failed: status=%d err=%v", res3.Status, err)
 	}
 	assertExternalCompletionRecordFields(t, decodeExternalCompletion(t, res3.Body), req3, sha1Other, domain.ExternalAssistanceHuman, now.Format(time.RFC3339Nano))
+}
+
+func TestRecordExternalCompletionRejectsUnknownProtocolPreservingReplay(t *testing.T) {
+	b := board(t)
+	sha1 := strings.Repeat("a", 40)
+
+	// 1) Request with already-recorded completion preserves receipt replay after protocol change.
+	reqReplay := b.create()
+	key1 := uuid.NewV4().String()
+	res1, err := b.RecordExternalCompletion(t.Context(), reqReplay, key1, RecordExternalCompletionInput{Revision: sha1})
+	if err != nil || res1.Status != http.StatusCreated {
+		t.Fatalf("seed external completion: status=%d err=%v", res1.Status, err)
+	}
+	setStoreRequestProtocol(t, b.Store, reqReplay, "review_flow_v2")
+	replay, err := b.RecordExternalCompletion(t.Context(), reqReplay, key1, RecordExternalCompletionInput{Revision: sha1})
+	if err != nil || replay.Status != res1.Status || string(replay.Body) != string(res1.Body) {
+		t.Fatalf("expected receipt replay on unknown protocol, got status=%d body=%s err=%v", replay.Status, replay.Body, err)
+	}
+	// A new idempotency key on the unsupported-protocol request must fail closed with 409.
+	if _, err := b.RecordExternalCompletion(t.Context(), reqReplay, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: sha1}); err == nil {
+		t.Fatal("expected conflict for new key on unknown protocol request")
+	} else {
+		var derr *domain.Error
+		if !errors.As(err, &derr) || derr.Code != "conflict" {
+			t.Fatalf("expected conflict error, got %v", err)
+		}
+	}
+
+	// 2) Fresh unsupported-protocol request rejects new external completion and persists nothing.
+	reqFresh := b.create()
+	setStoreRequestProtocol(t, b.Store, reqFresh, "review_flow_v2")
+	_, err = b.RecordExternalCompletion(t.Context(), reqFresh, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: sha1})
+	var derr *domain.Error
+	if !errors.As(err, &derr) || derr.Code != "conflict" {
+		t.Fatalf("expected conflict for unknown protocol fresh request, got %v", err)
+	}
+	var count int
+	if err := b.db.QueryRowContext(t.Context(), "SELECT count(*) FROM request_external_completions WHERE request_id=?", reqFresh).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected 0 external completions recorded, got %d err=%v", count, err)
+	}
 }

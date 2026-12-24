@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1929,4 +1931,148 @@ func TestReviewFlowHTTPAndOpenAPIContract(t *testing.T) {
 	if strings.Join(actions, ",") != strings.Join(wantActions, ",") {
 		t.Fatalf("card B transition actions=%v, want %v", actions, wantActions)
 	}
+}
+
+func assertCardReadiness(t *testing.T, label string, c domain.RequestCard, wantReady bool, wantUnsat []string) {
+	t.Helper()
+	if c.DependenciesReady == nil || *c.DependenciesReady != wantReady {
+		t.Fatalf("%s: dependencies_ready=%v want %v (%+v)", label, c.DependenciesReady, wantReady, c)
+	}
+	if !slices.Equal(c.UnsatisfiedDependencies, wantUnsat) {
+		t.Fatalf("%s: unsatisfied_dependencies=%v want %v (%+v)", label, c.UnsatisfiedDependencies, wantUnsat, c)
+	}
+}
+
+// TestReviewFlowDeveloperCardReadinessAndEmptyReviewAction verifies:
+//   - Developer-scoped GET /cards/{card} and GET /cards report computed
+//     dependencies_ready and unsatisfied_dependencies across planned, accepted,
+//     rework_requested (while prerequisite is reworked vs re-accepted), and
+//     closed states without embedding those computed fields on mutation receipts.
+//   - Explicitly empty "review_action": "" is rejected with HTTP 400 on both
+//     review_flow_v1 and legacy requests, while omitted review_action succeeds.
+func TestReviewFlowDeveloperCardReadinessAndEmptyReviewAction(t *testing.T) {
+	f, started, coord := setupReviewFlowWorkAPI(t)
+	reqID := started.ID
+
+	rawCardA := f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards", uuid.NewV4().String(), map[string]any{"title": "A"}, http.StatusOK)
+	if strings.Contains(string(rawCardA), "dependencies_ready") {
+		t.Fatalf("mutation receipt must omit computed dependencies_ready: %s", rawCardA)
+	}
+	cardA := workDecode[domain.RequestCard](t, rawCardA)
+	cardB := workDecode[domain.RequestCard](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards", uuid.NewV4().String(), map[string]any{
+		"title": "B", "depends_on": []string{cardA.ID},
+	}, http.StatusOK))
+	devA := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/credentials/"+cardA.ID, "", nil, http.StatusOK))
+	devB := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/credentials/"+cardB.ID, "", nil, http.StatusOK))
+
+	// Explicit empty review_action is rejected with 400 on review_flow_v1.
+	badRF := f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1, "review_action": "",
+	}, http.StatusBadRequest)
+	if !strings.Contains(string(badRF), `"invalid_request"`) {
+		t.Fatalf("expected invalid_request for empty review_action on review_flow_v1, got %s", badRF)
+	}
+
+	// While A is unaccepted, developer B sees dependencies_ready=false, unsatisfied=[A] on both card and cards endpoints.
+	gotB0 := workDecode[domain.RequestCard](t, f.call(devB, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID, "", nil, http.StatusOK))
+	assertCardReadiness(t, "B before A accepted", gotB0, false, []string{cardA.ID})
+	pageB0 := workDecode[store.RequestPage](t, f.call(devB, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards", "", nil, http.StatusOK))
+	if len(pageB0.Items) != 1 {
+		t.Fatalf("expected developer-scoped cards page to have 1 card, got %d", len(pageB0.Items))
+	}
+	assertCardReadiness(t, "B page before A accepted", workDecode[domain.RequestCard](t, pageB0.Items[0]), false, []string{cardA.ID})
+
+	// Omitted review_action succeeds on review_flow_v1; accept A -> B becomes ready.
+	shaA1 := commitWorktreeFile(t, started.Workspace.Path, "ra1.txt", "ra1\n", "ra1")
+	f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1,
+	}, http.StatusOK)
+	f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "expected_version": 2, "revision": shaA1,
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "A ok",
+	}, http.StatusOK)
+
+	gotB1 := workDecode[domain.RequestCard](t, f.call(devB, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID, "", nil, http.StatusOK))
+	assertCardReadiness(t, "B after A accepted", gotB1, true, nil)
+
+	// B submits, receives rework, and A is also reworked -> B sees dependencies_ready=false while in rework_requested.
+	shaB1 := commitWorktreeFile(t, started.Workspace.Path, "rb1.txt", "rb1\n", "rb1")
+	f.call(devB, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1,
+	}, http.StatusOK)
+	f.call(devB, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "expected_version": 2, "revision": shaB1,
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "rework", "expected_version": 3, "reason": "fix B",
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "rework", "expected_version": 4, "reason": "fix A",
+	}, http.StatusOK)
+
+	gotB2 := workDecode[domain.RequestCard](t, f.call(devB, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID, "", nil, http.StatusOK))
+	if gotB2.ReviewStatus != domain.CardReviewStatusReworkRequested {
+		t.Fatalf("expected B rework_requested, got %+v", gotB2)
+	}
+	assertCardReadiness(t, "B rework_requested while A reworked", gotB2, false, []string{cardA.ID})
+
+	// A resubmits & is re-accepted -> B sees dependencies_ready=true again.
+	shaA2 := commitWorktreeFile(t, started.Workspace.Path, "ra2.txt", "ra2\n", "ra2")
+	f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "resubmit", "expected_version": 5, "revision": shaA2,
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 6, "reason": "A ok v2",
+	}, http.StatusOK)
+
+	gotB3 := workDecode[domain.RequestCard](t, f.call(devB, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID, "", nil, http.StatusOK))
+	assertCardReadiness(t, "B rework_requested after A re-accepted", gotB3, true, nil)
+
+	// B resubmits, is accepted, and request closes -> finalized B still reports dependencies_ready=true.
+	shaB2 := commitWorktreeFile(t, started.Workspace.Path, "rb2.txt", "rb2\n", "rb2")
+	f.call(devB, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "resubmit", "expected_version": gotB3.Version, "revision": shaB2,
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": gotB3.Version + 1, "reason": "B ok v2",
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": shaB2, "verification": "verified", "summary": "done",
+		"card_versions": []string{cardA.ID + "@7", fmt.Sprintf("%s@%d", cardB.ID, gotB3.Version+2)},
+	}, http.StatusOK)
+
+	gotBDone := workDecode[domain.RequestCard](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID, "", nil, http.StatusOK))
+	assertCardReadiness(t, "B after close", gotBDone, true, nil)
+
+	// Legacy request: explicit empty review_action is also rejected with 400, while omitted succeeds.
+	leg := workDecode[domain.Request](t, f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
+		"project_id": f.project, "goal": "Legacy empty review_action",
+	}, http.StatusOK))
+	rawDB, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?", leg.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legCoord := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+leg.ID+"/credentials/coordinator", "", nil, http.StatusOK))
+	f.call(legCoord, http.MethodPost, "/acp/v1/requests/"+leg.ID+"/start", uuid.NewV4().String(), map[string]any{}, http.StatusOK)
+	legCard := workDecode[domain.RequestCard](t, f.call(legCoord, http.MethodPost, "/acp/v1/requests/"+leg.ID+"/cards", uuid.NewV4().String(), map[string]any{"title": "L1"}, http.StatusOK))
+	legDev := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+leg.ID+"/credentials/"+legCard.ID, "", nil, http.StatusOK))
+
+	badLeg := f.call(legDev, http.MethodPost, "/acp/v1/requests/"+leg.ID+"/cards/"+legCard.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1, "review_action": "",
+	}, http.StatusBadRequest)
+	if !strings.Contains(string(badLeg), `"invalid_request"`) {
+		t.Fatalf("expected invalid_request for empty review_action on legacy request, got %s", badLeg)
+	}
+	f.call(legDev, http.MethodPost, "/acp/v1/requests/"+leg.ID+"/cards/"+legCard.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1,
+	}, http.StatusOK)
 }

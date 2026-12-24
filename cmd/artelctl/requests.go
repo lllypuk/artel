@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -373,6 +374,15 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 	return printOutput(out, string(data))
 }
 
+func decodeStrictRequestJSON(data []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil || dec.Decode(new(any)) != io.EOF {
+		return errors.New("invalid API response")
+	}
+	return nil
+}
+
 func printRequestTextOutput(command string, data json.RawMessage, out, errOut io.Writer) int {
 	switch command {
 	case "result":
@@ -383,28 +393,33 @@ func printRequestTextOutput(command string, data json.RawMessage, out, errOut io
 		return printOutput(out, formatRequestOutcomeText(&outcome))
 	case "card":
 		var card domain.RequestCard
-		if err := json.Unmarshal(data, &card); err != nil {
+		if err := decodeStrictRequestJSON(data, &card); err != nil || !validCanonicalID(card.ID) {
 			return resultFail(errOut, "requests", 1, "invalid API response")
 		}
 		return printOutput(out, formatRequestCardText(card))
 	case "cards":
 		var page struct {
 			Items     []domain.RequestCard `json:"items"`
-			NextAfter int64                `json:"next_after"`
+			NextAfter *int64               `json:"next_after"`
 		}
-		if err := json.Unmarshal(data, &page); err != nil {
+		if err := decodeStrictRequestJSON(data, &page); err != nil || page.Items == nil || page.NextAfter == nil || *page.NextAfter < 0 {
 			return resultFail(errOut, "requests", 1, "invalid API response")
 		}
-		return printOutput(out, formatRequestCardsPageText(page.Items, page.NextAfter))
+		for _, c := range page.Items {
+			if !validCanonicalID(c.ID) {
+				return resultFail(errOut, "requests", 1, "invalid API response")
+			}
+		}
+		return printOutput(out, formatRequestCardsPageText(page.Items, *page.NextAfter))
 	case "transitions":
 		var page struct {
 			Items     []domain.CardTransition `json:"items"`
-			NextAfter int64                   `json:"next_after"`
+			NextAfter *int64                  `json:"next_after"`
 		}
-		if err := json.Unmarshal(data, &page); err != nil {
+		if err := decodeStrictRequestJSON(data, &page); err != nil || page.Items == nil || page.NextAfter == nil || *page.NextAfter < 0 {
 			return resultFail(errOut, "requests", 1, "invalid API response")
 		}
-		return printOutput(out, formatCardTransitionsPageText(page.Items, page.NextAfter))
+		return printOutput(out, formatCardTransitionsPageText(page.Items, *page.NextAfter))
 	default:
 		return printOutput(out, string(data))
 	}
@@ -453,6 +468,20 @@ func formatRequestCardText(c domain.RequestCard) string {
 		}
 		lines = append(lines, "Depends on: "+strings.Join(deps, ", "))
 	}
+	if c.DependenciesReady != nil {
+		if *c.DependenciesReady {
+			lines = append(lines, "Dependencies ready: yes")
+		} else {
+			lines = append(lines, "Dependencies ready: no")
+		}
+	}
+	if len(c.UnsatisfiedDependencies) > 0 {
+		unsat := make([]string, len(c.UnsatisfiedDependencies))
+		for i, dep := range c.UnsatisfiedDependencies {
+			unsat[i] = sanitizeOutcomeInline(dep)
+		}
+		lines = append(lines, "Unsatisfied dependencies: "+strings.Join(unsat, ", "))
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -478,6 +507,16 @@ func formatRequestCardsPageText(cards []domain.RequestCard, nextAfter int64) str
 		}
 		if c.Acceptance != nil {
 			parts = append(parts, fmt.Sprintf("accepted=v%d:%s", c.Acceptance.Version, sanitizeOutcomeInline(c.Acceptance.Revision)))
+		}
+		if c.DependenciesReady != nil && (len(c.DependsOn) > 0 || !*c.DependenciesReady) {
+			parts = append(parts, fmt.Sprintf("deps_ready=%t", *c.DependenciesReady))
+		}
+		if len(c.UnsatisfiedDependencies) > 0 {
+			unsat := make([]string, len(c.UnsatisfiedDependencies))
+			for i, dep := range c.UnsatisfiedDependencies {
+				unsat[i] = sanitizeOutcomeInline(dep)
+			}
+			parts = append(parts, "unsatisfied_deps="+strings.Join(unsat, ","))
 		}
 		if c.Revision != "" {
 			parts = append(parts, "rev="+sanitizeOutcomeInline(c.Revision))

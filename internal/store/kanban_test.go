@@ -578,10 +578,21 @@ func assertReviewFlowSteps5To7(t *testing.T, b *reviewStoreBoard, reqID string, 
 		Revision: tipSHA2, Verification: "all green", Summary: "done",
 		CardVersions: []string{cA.ID + "@9", cB.ID + "@6"},
 	})
+	assertReviewFlowClosedKanbanTasks(t, b, cA, cB, tipSHA2)
+}
+
+func assertReviewFlowClosedKanbanTasks(t *testing.T, b *reviewStoreBoard, cA, cB domain.RequestCard, tipSHA2 string) {
+	t.Helper()
 	taskADone := mustKanbanTask(t, b.s, b.projectID, cA.ID)
 	if taskADone.BoardStage != "done" || taskADone.RequestState != "done" || taskADone.CardVersion != 10 ||
 		taskADone.LatestReview == nil || taskADone.LatestReview.Revision != tipSHA2 {
 		t.Fatalf("unexpected closed Kanban task A: %+v", taskADone)
+	}
+	taskBDone := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskBDone.BoardStage != "done" || taskBDone.RequestState != "done" || taskBDone.CardVersion != 7 ||
+		taskBDone.WaitReason != "" || len(taskBDone.CardDependencies) != 1 || !taskBDone.CardDependencies[0].Satisfied ||
+		taskBDone.CardDependencies[0].CardStage != "done" {
+		t.Fatalf("expected completed dependent B to have satisfied finalized dependency and no wait reason: %+v", taskBDone)
 	}
 }
 

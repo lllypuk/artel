@@ -3530,3 +3530,333 @@ func TestMetricsReviewFlowDependenciesRevocationStageTimeAndQuality(t *testing.T
 		t.Fatalf("unknown protocol must never be queued in metrics: %+v", unkRep.Live.Queued)
 	}
 }
+
+func assertLiveQueuedTiming(t *testing.T, label string, items []LiveQueuedItem, participant, wantReason, wantSince string, wantElapsedMS int64) {
+	t.Helper()
+	for _, it := range items {
+		if it.Participant != participant {
+			continue
+		}
+		if it.QueueReason != wantReason {
+			t.Fatalf("%s: participant %s reason=%q want %q (%+v)", label, participant, it.QueueReason, wantReason, it)
+		}
+		if it.QueuedSince == nil || *it.QueuedSince != wantSince {
+			t.Fatalf("%s: participant %s queued_since=%v want %q (%+v)", label, participant, it.QueuedSince, wantSince, it)
+		}
+		if it.ElapsedMS == nil || *it.ElapsedMS != wantElapsedMS {
+			t.Fatalf("%s: participant %s elapsed_ms=%v want %d (%+v)", label, participant, it.ElapsedMS, wantElapsedMS, it)
+		}
+		return
+	}
+	t.Fatalf("%s: participant %s not found in Live.Queued: %+v", label, participant, items)
+}
+
+func stampReviewTimes(t *testing.T, s *Store, reviewID string, createdSec int64, finishedSec *int64) {
+	t.Helper()
+	var raw []byte
+	if err := s.db.QueryRowContext(t.Context(), "SELECT record FROM request_reviews WHERE id=?", reviewID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var rv domain.RequestReview
+	if err := json.Unmarshal(raw, &rv); err != nil {
+		t.Fatal(err)
+	}
+	rv.CreatedAt = tsStr(createdSec)
+	if finishedSec != nil {
+		rv.FinishedAt = tsStr(*finishedSec)
+	} else {
+		rv.FinishedAt = ""
+	}
+	updated, err := json.Marshal(rv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE request_reviews SET record=? WHERE id=?", string(updated), reviewID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMetricsReviewFlowCoordinatorQueueTiming verifies that review_flow_v1
+// coordinator queue timing does not charge developer-handoff acceptances,
+// dependency invalidations, or revmux execution time to coordinator queue age.
+func TestMetricsReviewFlowCoordinatorQueueTiming(t *testing.T) {
+	t.Run("AcceptUnblocksDependentThenDependentSubmits", func(t *testing.T) {
+		b := board(t)
+		r := b.create()
+		c1 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "start", RequestInput{})
+		cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+		cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA}})
+		b.end(c1)
+
+		dA := b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+		b.end(dA)
+
+		// Coordinator accepts A at T12 (unblocking planned B) and ends turn at T13.
+		c2 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok",
+		})
+		b.end(c2)
+
+		// B runs and submits at T60 -> first real coordinator wake since T13.
+		dB := b.start(r, cB)
+		b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("b", 40)})
+		b.end(dB)
+
+		stampRequest(t, b.Store, r, 0, secPtr(1), nil)
+		stampCard(t, b.Store, cA, 1)
+		stampCard(t, b.Store, cB, 1)
+		stampTurnTimes(t, b.Store, c1.Claim, 0, secPtr(1), secPtr(2), nil, nil)
+		stampTurnTimes(t, b.Store, dA.Claim, 3, secPtr(4), secPtr(9), nil, nil)
+		stampTurnTimes(t, b.Store, c2.Claim, 10, secPtr(11), secPtr(13), nil, nil)
+		stampTurnTimes(t, b.Store, dB.Claim, 14, secPtr(15), secPtr(60), nil, nil)
+		stampTransitions(t, b.Store, cA, 5, 8, 12)
+		stampTransitions(t, b.Store, cB, 20, 60)
+
+		rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(65)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLiveQueuedTiming(t, "accept->B submit", rep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(60), 5000)
+	})
+
+	t.Run("ReworkInvalidatesDependentThenPrerequisiteResubmits", func(t *testing.T) {
+		b := board(t)
+		r := b.create()
+		c1 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "start", RequestInput{})
+		cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+		cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA}})
+		b.end(c1)
+
+		dA1 := b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+		b.end(dA1)
+
+		c2 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok",
+		})
+		b.end(c2)
+
+		dB1 := b.start(r, cB)
+		b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("b", 40)})
+		b.end(dB1)
+
+		// Coordinator accepts B, then reworks A at T12 (invalidating B via dependency_invalidated) and ends turn at T13.
+		c3 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cB, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "B ok",
+		})
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "fix A",
+		})
+		b.end(c3)
+
+		// A resubmits at T60 -> first real coordinator wake since T13.
+		dA2 := b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: strings.Repeat("c", 40),
+		})
+		b.end(dA2)
+
+		stampRequest(t, b.Store, r, 0, secPtr(1), nil)
+		stampCard(t, b.Store, cA, 1)
+		stampCard(t, b.Store, cB, 1)
+		stampTurnTimes(t, b.Store, c1.Claim, 0, secPtr(1), secPtr(2), nil, nil)
+		stampTurnTimes(t, b.Store, dA1.Claim, 2, secPtr(3), secPtr(4), nil, nil)
+		stampTurnTimes(t, b.Store, c2.Claim, 4, secPtr(5), secPtr(6), nil, nil)
+		stampTurnTimes(t, b.Store, dB1.Claim, 6, secPtr(7), secPtr(9), nil, nil)
+		stampTurnTimes(t, b.Store, c3.Claim, 10, secPtr(11), secPtr(13), nil, nil)
+		stampTurnTimes(t, b.Store, dA2.Claim, 20, secPtr(25), secPtr(60), nil, nil)
+		stampTransitions(t, b.Store, cA, 3, 4, 5, 12, 60)
+		stampTransitions(t, b.Store, cB, 7, 8, 11, 12)
+
+		rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(65)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLiveQueuedTiming(t, "dependency_invalidated->resubmit", rep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(60), 5000)
+	})
+
+	t.Run("AcceptAndRequestRevmuxUsesReviewCompletionBoundary", func(t *testing.T) {
+		rb := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+		r := rb.startWithReadyWorkspace()
+		cA := mustAddCardJSON(t, rb, r, "A")
+		mustConsumeCoordinatorWake(t, rb.s, r)
+
+		dA, err := rb.s.ClaimACP(t.Context(), rb.projectID)
+		if err != nil || dA == nil || dA.Participant != cA.ID {
+			t.Fatalf("claim dev A: %+v err=%v", dA, err)
+		}
+		if err := rb.s.StartACPPrompt(t.Context(), dA, uuid.NewV4().String(), "pk"); err != nil {
+			t.Fatal(err)
+		}
+		shaA := strings.Repeat("a", 40)
+		rb.mutate(r, cA.ID, cA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		rb.mutate(r, cA.ID, cA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA})
+		if err := rb.s.FinishACP(t.Context(), dA, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		// Coordinator accepts last card at T12 and requests revmux at T12 in the same turn (ends at T13).
+		c2, err := rb.s.ClaimACP(t.Context(), rb.projectID)
+		if err != nil || c2 == nil || c2.Participant != domain.Coordinator {
+			t.Fatalf("claim coord 2: %+v err=%v", c2, err)
+		}
+		if err := rb.s.StartACPPrompt(t.Context(), c2, uuid.NewV4().String(), "pk"); err != nil {
+			t.Fatal(err)
+		}
+		rb.mutate(r, domain.Coordinator, cA.ID, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok",
+		})
+		rev := mustRequestReview(t, rb, r, shaA, "verified", "", []string{cA.ID + "@4"})
+		if err := rb.s.FinishACP(t.Context(), c2, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		// Revmux runs and passes at T30 -> coordinator wakes at T30.
+		exit0 := 0
+		mustClaimAndFinishReview(t, rb, 3, ReviewFinish{
+			State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true,
+			Sources: &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}},
+		})
+
+		stampRequest(t, rb.s, r, 0, secPtr(1), nil)
+		stampCard(t, rb.s, cA.ID, 1)
+		// Stamp initial coordinator turn (consumed by mustConsumeCoordinatorWake) before dA.
+		var firstCoordClaim string
+		if err := rb.s.db.QueryRowContext(t.Context(), "SELECT claim_id FROM acp_turns WHERE request_id=? AND participant='coordinator' ORDER BY rowid LIMIT 1", r).Scan(&firstCoordClaim); err != nil {
+			t.Fatal(err)
+		}
+		stampTurnTimes(t, rb.s, firstCoordClaim, 0, secPtr(1), secPtr(2), nil, nil)
+		stampTurnTimes(t, rb.s, dA.Claim, 3, secPtr(4), secPtr(9), nil, nil)
+		stampTurnTimes(t, rb.s, c2.Claim, 10, secPtr(11), secPtr(13), nil, nil)
+		stampTransitions(t, rb.s, cA.ID, 5, 8, 12)
+		stampReviewTimes(t, rb.s, rev.ID, 12, secPtr(30))
+
+		rep, err := rb.s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(35)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLiveQueuedTiming(t, "revmux passed wakes coord", rep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(30), 5000)
+	})
+}
+
+// TestMetricsReviewFlowRestoredDeveloperWakeQueueTiming verifies that when a
+// dependent card B in review/rework_requested has already consumed its rework
+// wake, re-accepting prerequisite A restores B's wake and provides the durable
+// readiness boundary for both ordinary and directed developer queue timing.
+func TestMetricsReviewFlowRestoredDeveloperWakeQueueTiming(t *testing.T) {
+	setup := func(t *testing.T) (workBoard, string, string, string) {
+		t.Helper()
+		b := board(t)
+		r := b.create()
+		c1 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "start", RequestInput{})
+		cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+		cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA}})
+		b.end(c1)
+
+		// A accepted at T10.
+		dA1 := b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
+		b.end(dA1)
+		c2 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok",
+		})
+		b.end(c2)
+
+		// B submits at T20.
+		dB1 := b.start(r, cB)
+		b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
+		b.end(dB1)
+
+		// Coordinator requests rework on B at T30.
+		c3 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cB, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "fix B",
+		})
+		b.end(c3)
+
+		// B consumes its rework wake at T35..T38 (asks coordinator, stays in rework_requested, idle wake==consumed).
+		dB2 := b.start(r, cB)
+		b.act(r, cB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "clarify B"})
+		b.end(dB2)
+
+		// Coordinator reworks A at T40.
+		c4 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "fix A too",
+		})
+		b.end(c4)
+
+		// A resubmits at T50; coordinator re-accepts A at T60 -> restores B's wake without any transition on B!
+		dA2 := b.start(r, cA)
+		b.act(r, cA, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: strings.Repeat("3", 40),
+		})
+		b.end(dA2)
+		c5 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, cA, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "A re-accepted",
+		})
+		b.end(c5)
+
+		stampRequest(t, b.Store, r, 0, secPtr(1), nil)
+		stampCard(t, b.Store, cA, 1)
+		stampCard(t, b.Store, cB, 1)
+		stampTurnTimes(t, b.Store, c1.Claim, 0, secPtr(1), secPtr(2), nil, nil)
+		stampTurnTimes(t, b.Store, dA1.Claim, 3, secPtr(4), secPtr(8), nil, nil)
+		stampTurnTimes(t, b.Store, c2.Claim, 9, secPtr(10), secPtr(11), nil, nil)
+		stampTurnTimes(t, b.Store, dB1.Claim, 12, secPtr(15), secPtr(20), nil, nil)
+		stampTurnTimes(t, b.Store, c3.Claim, 25, secPtr(28), secPtr(31), nil, nil)
+		stampTurnTimes(t, b.Store, dB2.Claim, 34, secPtr(35), secPtr(38), nil, nil)
+		stampTurnTimes(t, b.Store, c4.Claim, 39, secPtr(40), secPtr(41), nil, nil)
+		stampTurnTimes(t, b.Store, dA2.Claim, 45, secPtr(48), secPtr(50), nil, nil)
+		stampTurnTimes(t, b.Store, c5.Claim, 55, secPtr(58), secPtr(61), nil, nil)
+		stampTransitions(t, b.Store, cA, 5, 7, 10, 40, 50, 60)
+		stampTransitions(t, b.Store, cB, 16, 20, 30, 40)
+		return b, r, cA, cB
+	}
+
+	t.Run("OrdinaryRestoredWake", func(t *testing.T) {
+		b, r, _, cB := setup(t)
+		rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(65)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLiveQueuedTiming(t, "ordinary restored wake", rep.Live.Queued, cB, "ready_for_slot", tsStr(60), 5000)
+	})
+
+	t.Run("DirectedMessageAfterReacceptance", func(t *testing.T) {
+		b, r, _, cB := setup(t)
+		msgID := b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: cB, Text: "go ahead"})
+		stampMessage(t, b.Store, msgID, 62)
+		rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(65)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLiveQueuedTiming(t, "directed after reacceptance", rep.Live.Queued, cB, "directed_message", tsStr(60), 5000)
+	})
+
+	t.Run("DirectedMessageBeforeReacceptance", func(t *testing.T) {
+		b, r, _, cB := setup(t)
+		msgID := b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: cB, Text: "heads up"})
+		stampMessage(t, b.Store, msgID, 58)
+		rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(65)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLiveQueuedTiming(t, "directed before reacceptance", rep.Live.Queued, cB, "directed_message", tsStr(58), 7000)
+	})
+}

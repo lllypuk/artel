@@ -2824,6 +2824,17 @@ components:
         acceptance: {$ref: '#/components/schemas/WorkCardAcceptance'}
         revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         version: {$ref: '#/components/schemas/Version'}
+        dependencies_ready:
+          type: boolean
+          readOnly: true
+          description: Computed on card and cards read responses; true when every dependency in depends_on currently satisfies the request protocol's readiness rule (or depends_on is empty). Omitted on mutation receipts.
+        unsatisfied_dependencies:
+          type: array
+          readOnly: true
+          uniqueItems: true
+          maxItems: 100
+          items: {$ref: '#/components/schemas/UUID'}
+          description: Computed on card and cards read responses when dependencies_ready is false; subset of depends_on whose prerequisite cards are not currently ready.
     WorkTransition:
       type: object
       additionalProperties: false

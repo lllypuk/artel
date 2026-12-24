@@ -564,14 +564,6 @@ func isVerifiedCardTransition(tr domain.CardTransition) bool {
 	return isVerifiedCardTargetStage(tr.To) && domain.CanCoordinatorMoveCard(tr.From, tr.To)
 }
 
-// extractVerifiedCardRevisions returns only canonical git revisions recorded on
-// valid coordinator transitions that confirm acceptance (legacy: advancing out
-// of review into testing/pull_request/release/done; review_flow_v1: explicit
-// accept or atomic close_done). Candidate revisions submitted to review,
-// impossible stage jumps, non-coordinator moves, and non-hex revision strings
-// are excluded. Consecutive advances of the same revision within one acceptance
-// cycle are collapsed to the latest stage, while subsequent reopens, rework
-// returns, or dependency invalidations mark earlier revisions accordingly.
 func markPriorVerifiedRevisions(out []verifiedCardRevision, tr domain.CardTransition) {
 	mark := func(fn func(*verifiedCardRevision)) {
 		for i := range out {
@@ -592,6 +584,14 @@ func markPriorVerifiedRevisions(out []verifiedCardRevision, tr domain.CardTransi
 	}
 }
 
+// extractVerifiedCardRevisions returns only canonical git revisions recorded on
+// valid coordinator transitions that confirm acceptance (legacy: advancing out
+// of review into testing/pull_request/release/done; review_flow_v1: explicit
+// accept or atomic close_done). Candidate revisions submitted to review,
+// impossible stage jumps, non-coordinator moves, and non-hex revision strings
+// are excluded. Consecutive advances of the same revision within one acceptance
+// cycle are collapsed to the latest stage, while subsequent reopens, rework
+// returns, or dependency invalidations mark earlier revisions accordingly.
 func extractVerifiedCardRevisions(transitions []domain.CardTransition) []verifiedCardRevision {
 	var out []verifiedCardRevision
 	for _, tr := range transitions {
