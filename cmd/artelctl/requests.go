@@ -36,7 +36,7 @@ var requestCommands = map[string]requestCommand{
 	"cards":          {"GET", "/{request}/cards", "after limit"},
 	"card":           {"GET", "/{request}/cards/{card}", ""},
 	"approve-card":   {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
-	"move":           {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision"},
+	"move":           {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action"},
 	"transitions":    {"GET", "/{request}/cards/{card}/transitions", "after limit"},
 	"message":        {"POST", "/{request}/channel", "recipient text"},
 	"channel":        {"GET", "/{request}/channel", "after limit"},
@@ -97,6 +97,11 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 				return errors.New("positive version required")
 			}
 			c.body[field] = v
+		case "review_action":
+			if !domain.CardReviewAction(value) {
+				return errors.New("invalid review-action (expected accept, rework or resubmit)")
+			}
+			c.body[field] = value
 		default:
 			c.body[field] = value
 		}
@@ -117,7 +122,7 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	if command == "credential" {
 		fs.StringVar(&c.output, "output", "", "new private assignment credential file")
 	}
-	if command == "result" {
+	if command == "result" || command == "cards" || command == "card" || command == "transitions" {
 		fs.StringVar(&c.format, "format", outputFormatJSON, "output format (json|text)")
 	}
 	if command == "approve-card" {
@@ -252,7 +257,7 @@ func (c *requestCLI) validateOptions(command string, fs *flag.FlagSet) error {
 	if command == "credential" && local.ValidatePrivateFileDestination(c.output) != nil {
 		return errors.New("private output path required")
 	}
-	if command == "result" && !validOutputFormat(c.format) {
+	if (command == "result" || command == "cards" || command == "card" || command == "transitions") && !validOutputFormat(c.format) {
 		return errors.New("invalid --format (expected json or text)")
 	}
 	if local.Endpoint(c.endpoint) != nil {
@@ -362,12 +367,159 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		}
 		return printCommittedResult(out, errOut, "requests", string(data), record.ID, c.key)
 	}
-	if command == "result" && c.format == outputFormatText {
+	if c.format == outputFormatText {
+		return printRequestTextOutput(command, data, out, errOut)
+	}
+	return printOutput(out, string(data))
+}
+
+func printRequestTextOutput(command string, data json.RawMessage, out, errOut io.Writer) int {
+	switch command {
+	case "result":
 		var outcome domain.RequestOutcome
 		if err := decodeOutcomeJSON(data, &outcome); err != nil {
 			return resultFail(errOut, "requests", 1, "invalid API response")
 		}
 		return printOutput(out, formatRequestOutcomeText(&outcome))
+	case "card":
+		var card domain.RequestCard
+		if err := json.Unmarshal(data, &card); err != nil {
+			return resultFail(errOut, "requests", 1, "invalid API response")
+		}
+		return printOutput(out, formatRequestCardText(card))
+	case "cards":
+		var page struct {
+			Items     []domain.RequestCard `json:"items"`
+			NextAfter int64                `json:"next_after"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return resultFail(errOut, "requests", 1, "invalid API response")
+		}
+		return printOutput(out, formatRequestCardsPageText(page.Items, page.NextAfter))
+	case "transitions":
+		var page struct {
+			Items     []domain.CardTransition `json:"items"`
+			NextAfter int64                   `json:"next_after"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return resultFail(errOut, "requests", 1, "invalid API response")
+		}
+		return printOutput(out, formatCardTransitionsPageText(page.Items, page.NextAfter))
+	default:
+		return printOutput(out, string(data))
 	}
-	return printOutput(out, string(data))
+}
+
+func formatRequestCardText(c domain.RequestCard) string {
+	lines := []string{
+		fmt.Sprintf("Card: %s (v%d)", sanitizeOutcomeInline(c.ID), c.Version),
+		"Title: " + sanitizeOutcomeInline(c.Title),
+		"State: " + sanitizeOutcomeInline(c.State),
+	}
+	if c.Consultation != "" {
+		lines = append(lines, "Consultation: "+sanitizeOutcomeInline(c.Consultation))
+	}
+	if c.ReviewStatus != "" {
+		lines = append(lines, "Review status: "+sanitizeOutcomeInline(c.ReviewStatus))
+	}
+	if c.ReviewRound > 0 {
+		lines = append(lines, fmt.Sprintf("Review round: %d", c.ReviewRound))
+	}
+	if c.Revision != "" {
+		lines = append(lines, "Revision: "+sanitizeOutcomeInline(c.Revision))
+	}
+	if c.Acceptance != nil {
+		lines = append(lines, fmt.Sprintf("Acceptance: v%d rev=%s by=%s at=%s",
+			c.Acceptance.Version,
+			sanitizeOutcomeInline(c.Acceptance.Revision),
+			sanitizeOutcomeInline(c.Acceptance.Author),
+			sanitizeOutcomeInline(c.Acceptance.AcceptedAt),
+		))
+		if reason := sanitizeOutcomeInline(c.Acceptance.Reason); reason != "" {
+			lines = append(lines, "Acceptance reason: "+reason)
+		}
+		if len(c.Acceptance.Dependencies) > 0 {
+			deps := make([]string, len(c.Acceptance.Dependencies))
+			for i, d := range c.Acceptance.Dependencies {
+				deps[i] = fmt.Sprintf("%s@v%d:%s", sanitizeOutcomeInline(d.CardID), d.Version, sanitizeOutcomeInline(d.Revision))
+			}
+			lines = append(lines, "Accepted dependencies: "+strings.Join(deps, ", "))
+		}
+	}
+	if len(c.DependsOn) > 0 {
+		deps := make([]string, len(c.DependsOn))
+		for i, dep := range c.DependsOn {
+			deps[i] = sanitizeOutcomeInline(dep)
+		}
+		lines = append(lines, "Depends on: "+strings.Join(deps, ", "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatRequestCardsPageText(cards []domain.RequestCard, nextAfter int64) string {
+	if len(cards) == 0 {
+		return "No cards."
+	}
+	lines := make([]string, 0, len(cards)+1)
+	for _, c := range cards {
+		parts := []string{
+			sanitizeOutcomeInline(c.ID),
+			fmt.Sprintf("v%d", c.Version),
+			"state=" + sanitizeOutcomeInline(c.State),
+		}
+		if c.Consultation != "" {
+			parts = append(parts, "consultation="+sanitizeOutcomeInline(c.Consultation))
+		}
+		if c.ReviewStatus != "" {
+			parts = append(parts, "review_status="+sanitizeOutcomeInline(c.ReviewStatus))
+		}
+		if c.ReviewRound > 0 {
+			parts = append(parts, fmt.Sprintf("round=%d", c.ReviewRound))
+		}
+		if c.Acceptance != nil {
+			parts = append(parts, fmt.Sprintf("accepted=v%d:%s", c.Acceptance.Version, sanitizeOutcomeInline(c.Acceptance.Revision)))
+		}
+		if c.Revision != "" {
+			parts = append(parts, "rev="+sanitizeOutcomeInline(c.Revision))
+		}
+		if title := sanitizeOutcomeInline(c.Title); title != "" {
+			parts = append(parts, "title="+title)
+		}
+		lines = append(lines, strings.Join(parts, " "))
+	}
+	if nextAfter > 0 {
+		lines = append(lines, fmt.Sprintf("next_after=%d", nextAfter))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatCardTransitionsPageText(transitions []domain.CardTransition, nextAfter int64) string {
+	if len(transitions) == 0 {
+		return "No transitions."
+	}
+	lines := make([]string, 0, len(transitions)+1)
+	for _, tr := range transitions {
+		parts := []string{
+			fmt.Sprintf("v%d", tr.Version),
+			sanitizeOutcomeInline(tr.From) + "->" + sanitizeOutcomeInline(tr.To),
+		}
+		if tr.Action != "" {
+			parts = append(parts, "action="+sanitizeOutcomeInline(tr.Action))
+		}
+		parts = append(parts, "by="+sanitizeOutcomeInline(tr.Author))
+		if tr.Revision != "" {
+			parts = append(parts, "rev="+sanitizeOutcomeInline(tr.Revision))
+		}
+		if reason := sanitizeOutcomeInline(tr.Reason); reason != "" {
+			parts = append(parts, "reason="+reason)
+		}
+		if tr.CreatedAt != "" {
+			parts = append(parts, "at="+sanitizeOutcomeInline(tr.CreatedAt))
+		}
+		lines = append(lines, strings.Join(parts, " "))
+	}
+	if nextAfter > 0 {
+		lines = append(lines, fmt.Sprintf("next_after=%d", nextAfter))
+	}
+	return strings.Join(lines, "\n")
 }

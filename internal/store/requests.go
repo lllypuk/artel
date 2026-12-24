@@ -499,7 +499,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	if err != nil {
 		return Result{}, err
 	}
-	if err := t.schedule(value); err != nil {
+	if err := t.schedule(value, in); err != nil {
 		return Result{}, err
 	}
 	result.Status = 200

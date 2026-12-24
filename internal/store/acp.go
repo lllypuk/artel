@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -273,7 +274,7 @@ PRAGMA user_version=9;`); err != nil {
 
 // schedule runs in the same transaction as the authenticated action and receipt.
 // Duplicate deliveries therefore neither double-wake nor release another claim.
-func (t *requestTx) schedule(value any) error {
+func (t *requestTx) schedule(value any, in RequestInput) error {
 	var recipient, messageID string
 	var handoff bool
 	var completed bool
@@ -297,12 +298,10 @@ func (t *requestTx) schedule(value any) error {
 		completed = handoff
 	case domain.RequestCard:
 		var err error
-		recipient, err = t.cardWake(v)
+		recipient, handoff, completed, err = t.cardSchedule(v, in)
 		if err != nil {
 			return err
 		}
-		handoff = recipient != "" || v.State == "done"
-		completed = v.State == "review" || v.State == "done"
 	case domain.ChannelMessage:
 		recipient = v.Recipient
 		messageID = v.ID
@@ -456,15 +455,25 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
  EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')=''),
  EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')),
+ EXISTS(
+  SELECT 1 FROM request_cards c
+  JOIN work_requests r ON r.id=c.request_id
+  WHERE c.request_id=? AND `+cardReviewStageSQL+`
+   AND (
+    NOT (`+requestUsesReviewFlowSQL+`)
+    OR (
+     coalesce(json_extract(c.record,'$.review_status'),'') IN ('`+domain.CardReviewStatusPendingReview+`','`+domain.CardReviewStatusReverifyRequired+`')
+     AND `+reviewFlowDependenciesReady+`
+    )
+   )
+ ),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
   WHERE c.request_id=? AND a.phase='idle' AND a.wake>a.consumed
-   AND json_extract(c.record,'$.state') IN ('planned','development')
-   AND NOT (`+cardConsultationPending+`)
+   AND `+developerWorkStageSQL+`
    AND (json_extract(r.record,'$.state')!='in_progress' OR NOT `+dependenciesReady+`)
  ),
  EXISTS(
@@ -482,9 +491,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
     a.directed=1
     OR (
      a.wake>a.consumed
-     AND json_extract(c.record,'$.state') IN ('planned','development')
-     AND NOT (`+cardConsultationPending+`)
-     AND `+dependenciesReady+`
+     AND `+developerWorkRunnable+`
     )
    )
  )`, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID).Scan(
@@ -504,63 +511,225 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
 	return fs, err
 }
 
+func (t *requestTx) coordinatorDeferredDoneWake() (string, error) {
+	// Inside an active coordinator turn, defer all-done, review-stage, and
+	// consultation fallback wake evaluation to FinishACPWithObservation so
+	// subsequent actions in the same turn (e.g. adding and addressing a
+	// consultation card after accepting the last card) reflect final state.
+	var coordRunning bool
+	if err := t.tx.QueryRowContext(t.ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant='coordinator' AND phase='running')",
+		t.RequestID).Scan(&coordRunning); err != nil {
+		return "", err
+	}
+	if coordRunning {
+		return "", nil
+	}
+	fs, err := inspectHandoffStateTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return "", err
+	}
+	if fs.needsDoneWake() {
+		return domain.Coordinator, nil
+	}
+	return "", nil
+}
+
+func (t *requestTx) restoreDependentWakesTx(acceptedCardID string) error {
+	cards, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	var dependentIDs []string
+	for id, card := range cards {
+		if id == acceptedCardID {
+			continue
+		}
+		if slices.Contains(card.DependsOn, acceptedCardID) {
+			dependentIDs = append(dependentIDs, id)
+		}
+	}
+	if len(dependentIDs) == 0 {
+		return nil
+	}
+	slices.Sort(dependentIDs)
+	memo := make(map[string]bool, len(cards))
+	visiting := make(map[string]bool, len(cards))
+	for _, id := range dependentIDs {
+		card := cards[id]
+		startedOrRework := card.State == "development" ||
+			(domain.CardReviewStage(card.State) && card.ReviewStatus == domain.CardReviewStatusReworkRequested)
+		if !startedOrRework {
+			continue
+		}
+		allDepsAccepted := true
+		for _, depID := range card.DependsOn {
+			if !cardAcceptanceValid(depID, cards, memo, visiting) {
+				allDepsAccepted = false
+				break
+			}
+		}
+		if !allDepsAccepted {
+			continue
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,consumed,directed,phase)
+ VALUES(?,?,1,0,0,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET
+  wake=CASE WHEN phase='idle' AND wake<=consumed THEN consumed+1 ELSE wake END`,
+			t.RequestID, card.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) cardSchedule(v domain.RequestCard, in RequestInput) (recipient string, handoff bool, completed bool, err error) {
+	switch t.Action {
+	case "add-card":
+		if v.InConsultation() {
+			return "", false, false, nil
+		}
+		return v.ID, true, false, nil
+	case "approve-card":
+		return v.ID, true, false, nil
+	}
+	if t.request.UsesReviewFlow() {
+		return t.reviewFlowCardSchedule(v, in)
+	}
+	recipient, err = t.cardWake(v)
+	if err != nil {
+		return "", false, false, err
+	}
+	handoff = recipient != "" || v.State == "done"
+	completed = v.State == "review" || v.State == "done"
+	return recipient, handoff, completed, nil
+}
+
+func (t *requestTx) reviewFlowCardSchedule(v domain.RequestCard, in RequestInput) (recipient string, handoff bool, completed bool, err error) {
+	switch in.ReviewAction {
+	case domain.CardReviewActionAccept:
+		if err := t.restoreDependentWakesTx(v.ID); err != nil {
+			return "", false, false, err
+		}
+		recipient, err = t.coordinatorDeferredDoneWake()
+		if err != nil {
+			return "", false, false, err
+		}
+		return recipient, true, true, nil
+	case domain.CardReviewActionRework:
+		return v.ID, true, false, nil
+	case domain.CardReviewActionResubmit:
+		return domain.Coordinator, true, true, nil
+	default:
+		if v.State == "review" {
+			return domain.Coordinator, true, true, nil
+		}
+		return "", false, false, nil
+	}
+}
+
 func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 	switch {
-	case t.Action == "add-card":
-		if v.InConsultation() {
-			return "", nil
-		}
-		return v.ID, nil
-	case t.Action == "approve-card", t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
+	case t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
 		return v.ID, nil
 	case v.State == "review", t.Actor != domain.Coordinator && v.State != "development":
 		return domain.Coordinator, nil
 	case t.Actor == domain.Coordinator && v.State == "done":
-		// Inside an active coordinator turn, defer all-done, review-stage, and
-		// consultation fallback wake evaluation to FinishACPWithObservation so
-		// subsequent actions in the same turn (e.g. adding and addressing a
-		// consultation card after accepting the last card) reflect final state.
-		var coordRunning bool
-		if err := t.tx.QueryRowContext(t.ctx,
-			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant='coordinator' AND phase='running')",
-			t.RequestID).Scan(&coordRunning); err != nil {
-			return "", err
-		}
-		if coordRunning {
-			return "", nil
-		}
-		fs, err := inspectHandoffStateTx(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return "", err
-		}
-		if fs.needsDoneWake() {
-			return domain.Coordinator, nil
-		}
+		return t.coordinatorDeferredDoneWake()
 	}
 	return "", nil
 }
 
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
+	ProtocolVersion                                                          string
 	SetupMissingModelRetries                                                 int
 	ClaimedAt, PromptStartedAt                                               time.Time
 }
 
-const dependenciesReady = `NOT EXISTS (SELECT 1 FROM json_each(c.record,'$.depends_on') dep JOIN request_cards dc ON dc.id=dep.value
- WHERE json_extract(dc.record,'$.state')!='done')`
+const requestSupportedProtocolSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'') IN ('','` + domain.RequestProtocolReviewFlow + `')`
+
+const requestUsesReviewFlowSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'')='` + domain.RequestProtocolReviewFlow + `'`
+
+const cardReviewStageSQL = `json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')`
+
+const legacyDependenciesReady = `NOT EXISTS (
+ SELECT 1
+ FROM json_each(CASE WHEN json_type(c.record,'$.depends_on')='array' THEN json_extract(c.record,'$.depends_on') ELSE '[]' END) dep
+ LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep.value
+ WHERE dc.id IS NULL OR coalesce(json_extract(dc.record,'$.state'),'')!='done'
+)`
+
+const reviewFlowDependenciesReady = `NOT EXISTS (
+ WITH RECURSIVE dep_chain(card_id, path, has_cycle) AS (
+  SELECT dep.value,
+   ',' || c.id || ',' || dep.value || ',',
+   CASE WHEN dep.value=c.id THEN 1 ELSE 0 END
+  FROM json_each(CASE WHEN json_type(c.record,'$.depends_on')='array' THEN json_extract(c.record,'$.depends_on') ELSE '[]' END) dep
+  UNION ALL
+  SELECT next_dep.value,
+   dep_chain.path || next_dep.value || ',',
+   CASE WHEN instr(dep_chain.path, ',' || next_dep.value || ',') > 0 THEN 1 ELSE 0 END
+  FROM dep_chain
+  JOIN request_cards cur ON cur.request_id=c.request_id AND cur.id=dep_chain.card_id
+  JOIN json_each(CASE WHEN json_type(cur.record,'$.depends_on')='array' THEN json_extract(cur.record,'$.depends_on') ELSE '[]' END) next_dep
+  WHERE dep_chain.has_cycle=0
+ )
+ SELECT 1
+ FROM dep_chain
+ LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep_chain.card_id
+ WHERE dep_chain.has_cycle=1
+  OR dc.id IS NULL
+  OR coalesce(json_extract(dc.record,'$.state'),'') NOT IN ('review','testing','pull_request','release')
+  OR coalesce(json_extract(dc.record,'$.review_status'),'')!='` + domain.CardReviewStatusAccepted + `'
+  OR json_type(dc.record,'$.acceptance')!='object'
+  OR json_type(dc.record,'$.acceptance.version')!='integer'
+  OR coalesce(json_extract(dc.record,'$.acceptance.version'),0)<=0
+  OR coalesce(json_extract(dc.record,'$.revision'),'')=''
+  OR coalesce(json_extract(dc.record,'$.acceptance.revision'),'')!=coalesce(json_extract(dc.record,'$.revision'),'')
+  OR length(coalesce(json_extract(dc.record,'$.revision'),'')) NOT IN (40,64)
+  OR lower(coalesce(json_extract(dc.record,'$.revision'),''))!=coalesce(json_extract(dc.record,'$.revision'),'')
+  OR trim(coalesce(json_extract(dc.record,'$.revision'),''),'0123456789abcdef')!=''
+  OR (CASE WHEN json_type(dc.record,'$.acceptance.dependencies')='array' THEN json_array_length(dc.record,'$.acceptance.dependencies') ELSE 0 END)
+     != (CASE WHEN json_type(dc.record,'$.depends_on')='array' THEN json_array_length(dc.record,'$.depends_on') ELSE 0 END)
+  OR EXISTS (
+   SELECT 1
+   FROM json_each(CASE WHEN json_type(dc.record,'$.depends_on')='array' THEN json_extract(dc.record,'$.depends_on') ELSE '[]' END) sub_dep
+   LEFT JOIN request_cards sub_dc ON sub_dc.request_id=c.request_id AND sub_dc.id=sub_dep.value
+   WHERE sub_dc.id IS NULL
+    OR NOT EXISTS (
+     SELECT 1
+     FROM json_each(CASE WHEN json_type(dc.record,'$.acceptance.dependencies')='array' THEN json_extract(dc.record,'$.acceptance.dependencies') ELSE '[]' END) pin
+     WHERE json_extract(pin.value,'$.card_id')=sub_dep.value
+      AND json_extract(pin.value,'$.version')=json_extract(sub_dc.record,'$.acceptance.version')
+      AND json_extract(pin.value,'$.revision')=json_extract(sub_dc.record,'$.acceptance.revision')
+    )
+  )
+)`
+
+const dependenciesReady = `(CASE WHEN ` + requestUsesReviewFlowSQL + ` THEN ` + reviewFlowDependenciesReady + ` ELSE ` + legacyDependenciesReady + ` END)`
 
 const cardConsultationPending = `coalesce(json_extract(c.record,'$.consultation'),'')='pending'`
+
+const developerWorkStageSQL = `(CASE WHEN ` + requestUsesReviewFlowSQL + ` THEN (
+ (json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `))
+ OR (` + cardReviewStageSQL + ` AND coalesce(json_extract(c.record,'$.review_status'),'')='` + domain.CardReviewStatusReworkRequested + `')
+) ELSE (
+ json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `)
+) END)`
+
+const developerWorkRunnable = `(` + developerWorkStageSQL + ` AND ` + dependenciesReady + `)`
 
 const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id
  JOIN projects p ON p.id=r.project_id JOIN acp_request_queue q ON q.request_id=r.id
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+ AND ` + requestSupportedProtocolSQL + `
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
- AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator'
- OR (json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `) AND ` + dependenciesReady + `))))`
+ AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator' OR ` + developerWorkRunnable + `)))`
 
 // ClaimACP rotates requests by least recent turn. Within a request the
 // coordinator goes first, then addressed developers, then ready cards in
@@ -585,14 +754,14 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 	}
 	now := s.acpNow()
 	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String(), ClaimedAt: now}
-	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,a.setup_missing_model_retries
+	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,coalesce(json_extract(r.record,'$.protocol_version'),''),a.setup_missing_model_retries
 `+eligibleACP+`
  AND a.phase='idle'
  AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
  AND `+requestNoActiveExecutor+`
  AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project, now.UnixMilli()).
-		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey, &a.SetupMissingModelRetries)
+		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey, &a.ProtocolVersion, &a.SetupMissingModelRetries)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -635,8 +804,10 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	}
 	const start = `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
  setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,
- consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
- AND c.id=acp_assignments.participant AND (` + cardConsultationPending + ` OR NOT ` + dependenciesReady + `)) THEN consumed ELSE wake END
+ consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c
+ JOIN work_requests r ON r.id=c.request_id
+ WHERE c.request_id=acp_assignments.request_id
+ AND c.id=acp_assignments.participant AND NOT (` + developerWorkRunnable + `)) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
  AND EXISTS(` + setupEligibility
 	query := start + ")"

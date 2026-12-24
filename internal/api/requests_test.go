@@ -1717,3 +1717,198 @@ func TestLegacyV34ReceiptReplayAndOpenAPIContract(t *testing.T) {
 		t.Fatalf("WorkRequestReceipt must reject unknown fields (additionalProperties: false)")
 	}
 }
+
+func setupReviewFlowWorkAPI(t *testing.T) (*workAPI, domain.Request, app.RequestCredential) {
+	t.Helper()
+	path := privateDBPath(t)
+	s, err := store.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projID, _, _ := gitEventProject(t, s)
+	token := strings.Repeat("7", 64)
+	f := &workAPI{
+		t:       t,
+		store:   s,
+		handler: protectWorkFixture(t, s, token, "127.0.0.1:7331", New(t.Context(), s)),
+		project: projID,
+		path:    path,
+		owner:   app.RequestCredential{Token: token},
+	}
+	t.Cleanup(func() { _ = f.store.Close() })
+
+	createdRaw := f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
+		"project_id": projID,
+		"goal":       "HTTP OpenAPI review flow",
+	}, http.StatusOK)
+	req := workDecode[domain.Request](t, createdRaw)
+	rawDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", domain.RequestProtocolReviewFlow, req.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, http.StatusOK))
+	started := workDecode[domain.Request](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, http.StatusOK))
+	if started.ProtocolVersion != domain.RequestProtocolReviewFlow || started.Workspace == nil {
+		t.Fatalf("unexpected started review_flow request: %+v", started)
+	}
+	return f, started, coord
+}
+
+func assertReviewFlowNegativeHTTPGuards(t *testing.T, f *workAPI, reqID, cardID string, coord, dev app.RequestCredential) {
+	t.Helper()
+	trPath := "/acp/v1/requests/" + reqID + "/cards/" + cardID + "/transition"
+	// 1. Older client attempting manual done -> 409 Conflict.
+	f.call(coord, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 3, "reason": "legacy manual done",
+	}, http.StatusConflict)
+	// 2. Invalid review_action or missing state -> 400 Bad Request.
+	f.call(coord, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "bogus", "expected_version": 3, "reason": "bad",
+	}, http.StatusBadRequest)
+	f.call(coord, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"review_action": "accept", "expected_version": 3, "reason": "missing state",
+	}, http.StatusBadRequest)
+	// 3. Unauthorized role -> 403 Forbidden.
+	f.call(dev, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "self accept",
+	}, http.StatusForbidden)
+	f.call(dev, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "rework", "expected_version": 3, "reason": "self rework",
+	}, http.StatusForbidden)
+	// 4. Stale version -> 409 Conflict.
+	f.call(coord, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 2, "reason": "stale",
+	}, http.StatusConflict)
+	// 5. Expired/non-running claim -> 401 Unauthorized.
+	expiredClaim := coord
+	expiredClaim.Claim = uuid.NewV4().String()
+	f.call(expiredClaim, http.MethodPost, trPath, uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "bad claim",
+	}, http.StatusUnauthorized)
+}
+
+func TestReviewFlowHTTPAndOpenAPIContract(t *testing.T) {
+	f, started, coord := setupReviewFlowWorkAPI(t)
+	reqID := started.ID
+	shown := workDecode[domain.Request](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID, "", nil, http.StatusOK))
+	if shown.ProtocolVersion != domain.RequestProtocolReviewFlow {
+		t.Fatalf("GET show protocol_version=%q, want %q", shown.ProtocolVersion, domain.RequestProtocolReviewFlow)
+	}
+
+	cardA := workDecode[domain.RequestCard](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards", uuid.NewV4().String(), map[string]any{
+		"title": "Card A",
+	}, http.StatusOK))
+	cardB := workDecode[domain.RequestCard](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards", uuid.NewV4().String(), map[string]any{
+		"title":      "Card B",
+		"depends_on": []string{cardA.ID},
+	}, http.StatusOK))
+	devA := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/credentials/"+cardA.ID, "", nil, http.StatusOK))
+	devB := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/credentials/"+cardB.ID, "", nil, http.StatusOK))
+
+	sha1 := commitWorktreeFile(t, started.Workspace.Path, "a1.txt", "a1\n", "a1")
+	f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1,
+	}, http.StatusOK)
+	subA := workDecode[domain.RequestCard](t, f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "expected_version": 2, "revision": sha1,
+	}, http.StatusOK))
+	if subA.ReviewStatus != domain.CardReviewStatusPendingReview || subA.ReviewRound != 1 {
+		t.Fatalf("unexpected submitted A: %+v", subA)
+	}
+
+	assertReviewFlowNegativeHTTPGuards(t, f, reqID, cardA.ID, coord, devA)
+
+	reworkKey := uuid.NewV4().String()
+	reworkBody := map[string]any{
+		"state": "review", "review_action": "rework", "expected_version": 3, "reason": "please refine a1",
+	}
+	reworkRaw1 := f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", reworkKey, reworkBody, http.StatusOK)
+	reworkRaw2 := f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", reworkKey, reworkBody, http.StatusOK)
+	if string(reworkRaw1) != string(reworkRaw2) {
+		t.Fatalf("rework replay differed:\n%s\nvs\n%s", reworkRaw1, reworkRaw2)
+	}
+
+	sha2 := commitWorktreeFile(t, started.Workspace.Path, "a2.txt", "a2\n", "a2")
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "resubmit", "expected_version": 4, "revision": sha2, "reason": "wrong role",
+	}, http.StatusForbidden)
+	resubA := workDecode[domain.RequestCard](t, f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "resubmit", "expected_version": 4, "revision": sha2,
+	}, http.StatusOK))
+	if resubA.ReviewStatus != domain.CardReviewStatusPendingReview || resubA.ReviewRound != 2 {
+		t.Fatalf("unexpected resubmitted A: %+v", resubA)
+	}
+	accA := workDecode[domain.RequestCard](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 5, "reason": "A looks good",
+	}, http.StatusOK))
+	if accA.ReviewStatus != domain.CardReviewStatusAccepted || accA.Acceptance == nil || accA.Acceptance.Revision != sha2 {
+		t.Fatalf("unexpected accepted A: %+v", accA)
+	}
+
+	shaB := commitWorktreeFile(t, started.Workspace.Path, "b1.txt", "b1\n", "b1")
+	f.call(devB, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1,
+	}, http.StatusOK)
+	f.call(devB, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "expected_version": 2, "revision": shaB,
+	}, http.StatusOK)
+	accB := workDecode[domain.RequestCard](t, f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 3, "reason": "B looks good",
+	}, http.StatusOK))
+	if accB.Acceptance == nil || len(accB.Acceptance.Dependencies) != 1 || accB.Acceptance.Dependencies[0].CardID != cardA.ID {
+		t.Fatalf("expected B acceptance pinning A, got %+v", accB.Acceptance)
+	}
+
+	// Rework A -> B becomes reverify_required; A resubmits & re-accepted; B re-accepted without dummy commit.
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "rework", "expected_version": 6, "reason": "second tweak",
+	}, http.StatusOK)
+	gotBReverify := workDecode[domain.RequestCard](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID, "", nil, http.StatusOK))
+	if gotBReverify.ReviewStatus != domain.CardReviewStatusReverifyRequired || gotBReverify.Acceptance != nil || gotBReverify.Revision != shaB {
+		t.Fatalf("expected B reverify_required with preserved SHA, got %+v", gotBReverify)
+	}
+	shaA3 := commitWorktreeFile(t, started.Workspace.Path, "a3.txt", "a3\n", "a3")
+	f.call(devA, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "resubmit", "expected_version": 7, "revision": shaA3,
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardA.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": 8, "reason": "A final ok",
+	}, http.StatusOK)
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "review_action": "accept", "expected_version": gotBReverify.Version, "reason": "B re-verified on updated base",
+	}, http.StatusOK)
+
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
+		"revision":      shaA3,
+		"verification":  "verified integrated head",
+		"summary":       "All cards accepted and closed",
+		"card_versions": []string{cardA.ID + "@9", cardB.ID + "@6"},
+	}, http.StatusOK)
+	cardsPage := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards", "", nil, http.StatusOK))
+	if len(cardsPage.Items) != 2 {
+		t.Fatalf("expected 2 cards, got %d", len(cardsPage.Items))
+	}
+	trPage := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqID+"/cards/"+cardB.ID+"/transitions", "", nil, http.StatusOK))
+	var actions []string
+	for _, raw := range trPage.Items {
+		actions = append(actions, workDecode[domain.CardTransition](t, raw).Action)
+	}
+	wantActions := []string{
+		domain.CardTransitionActionStart,
+		domain.CardTransitionActionSubmit,
+		domain.CardTransitionActionAccept,
+		domain.CardTransitionActionDependencyInvalidated,
+		domain.CardTransitionActionAccept,
+		domain.CardTransitionActionCloseDone,
+	}
+	if strings.Join(actions, ",") != strings.Join(wantActions, ",") {
+		t.Fatalf("card B transition actions=%v, want %v", actions, wantActions)
+	}
+}

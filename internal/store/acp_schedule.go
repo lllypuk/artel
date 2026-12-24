@@ -311,6 +311,7 @@ type workCandidate struct {
 	pinnedRepoDir            string
 	session                  string
 	profileKey               string
+	protocolVersion          string
 	setupMissingModelRetries int
 }
 
@@ -624,6 +625,7 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
  JOIN acp_request_queue q ON q.request_id=r.id
  WHERE p.id=? AND p.archived=0
   AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
@@ -789,6 +791,7 @@ func listProjectCandidatesTx(
   COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
   '' AS session,
   '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
   0 AS setup_missing_model_retries,
   q.last_turn AS last_turn,
   q.served AS served,
@@ -802,6 +805,7 @@ func listProjectCandidatesTx(
  JOIN acp_request_queue q ON q.request_id=r.id
  WHERE p.id=? AND p.archived=0
   AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
@@ -814,6 +818,7 @@ func listProjectCandidatesTx(
   COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
   a.session AS session,
   a.profile_key AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
   a.setup_missing_model_retries AS setup_missing_model_retries,
   q.last_turn AS last_turn,
   q.served AS served,
@@ -826,7 +831,7 @@ func listProjectCandidatesTx(
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
 )
-SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, setup_missing_model_retries
+SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, protocol_version, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
 		projectID,
@@ -847,6 +852,7 @@ ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
 			&c.pinnedRepoDir,
 			&c.session,
 			&c.profileKey,
+			&c.protocolVersion,
 			&c.setupMissingModelRetries,
 		); err != nil {
 			return nil, err
@@ -950,6 +956,7 @@ func (s *Store) commitACPAssignmentClaimTx(
 		Claim:                    uuid.NewV4().String(),
 		Session:                  cand.session,
 		ProfileKey:               cand.profileKey,
+		ProtocolVersion:          cand.protocolVersion,
 		SetupMissingModelRetries: cand.setupMissingModelRetries,
 		ClaimedAt:                now,
 	}

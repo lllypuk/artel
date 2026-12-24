@@ -1086,3 +1086,138 @@ func TestClaimProjectWorkPinnedQueueNeedsItsOwnPeerCheck(t *testing.T) {
 	}
 	mustClaimACPWork(t, s, a, opts, second, domain.Coordinator)
 }
+
+func setStoreRequestProtocol(t *testing.T, s *Store, reqID, protocol string) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(),
+		"UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", protocol, reqID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertUnknownProtocolOnlyIdle(t *testing.T, b *reviewStoreBoard, opt1 ProjectWorkClaimOptions) {
+	t.Helper()
+	_, openWS, _, _, err := b.s.ListProjectOpenWorkspaces(t.Context(), b.projectID, opt1, nil)
+	if err != nil || len(openWS) != 0 {
+		t.Fatalf("unknown-protocol requests must not appear in open workspaces: ws=%v err=%v", openWS, err)
+	}
+	mustClaimNoWork(t, b.s, b.projectID, opt1, "only unknown-protocol requests")
+	if a, err := b.s.ClaimACPWithProfile(t.Context(), b.projectID, nil); err != nil || a != nil {
+		t.Fatalf("ClaimACPWithProfile claimed unknown protocol: %+v err=%v", a, err)
+	}
+	if rv, err := b.s.ClaimReview(t.Context(), b.projectID, 3); err != nil || rv != nil {
+		t.Fatalf("ClaimReview claimed unknown protocol: %+v err=%v", rv, err)
+	}
+}
+
+func mustQueueRequestReviewWithClaim(t *testing.T, b *reviewStoreBoard, reqID, claim, revSHA, cardVer string) {
+	t.Helper()
+	if _, err := b.s.MutateRequestVerified(t.Context(), RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "request-review", Claim: claim,
+	}, uuid.NewV4().String(), RequestInput{
+		Revision: revSHA, Verification: "verified", CardVersions: []string{cardVer},
+	}, &RequestCommitGuard{
+		ReviewPolicy: &ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertClaimACPWithProfileResult(t *testing.T, s *Store, projectID, wantReq, wantPart, wantProto string) *ACPAssignment {
+	t.Helper()
+	a, err := s.ClaimACPWithProfile(t.Context(), projectID, nil)
+	if err != nil || a == nil || a.RequestID != wantReq || a.Participant != wantPart || a.ProtocolVersion != wantProto {
+		t.Fatalf("ClaimACPWithProfile got %+v err=%v, want (%s, %s, proto=%q)", a, err, wantReq, wantPart, wantProto)
+	}
+	return a
+}
+
+func TestClaimProjectWorkMixedProtocolQueueAndUnknownProtocolIsolation(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	opt1 := ProjectWorkClaimOptions{MaxConcurrent: 1, ReviewMaxRounds: 3}
+	revSHA := strings.Repeat("9", 40)
+
+	// 1. Unknown-protocol requests placed FIRST in queue (both ACP and pending review).
+	reqUnkACP := b.startWithReadyWorkspace()
+	setStoreRequestProtocol(t, b.s, reqUnkACP, "future_v99")
+	reqUnkRev := b.startWithReadyWorkspace()
+	_, _ = b.queuePendingReviewForRequest(reqUnkRev, revSHA)
+	setStoreRequestProtocol(t, b.s, reqUnkRev, "future_v99")
+	assertUnknownProtocolOnlyIdle(t, b, opt1)
+
+	// 2. Legacy and review_flow_v1 requests behind unknown-protocol requests are claimed with accurate ProtocolVersion.
+	reqLeg := b.startWithReadyWorkspace()
+	reqRF := b.startReviewFlowWithReadyWorkspace()
+
+	aLeg := mustClaimACPWork(t, b.s, b.projectID, opt1, reqLeg, domain.Coordinator)
+	if aLeg.ProtocolVersion != domain.RequestProtocolLegacy {
+		t.Fatalf("legacy claim ProtocolVersion=%q, want empty", aLeg.ProtocolVersion)
+	}
+	var legCard domain.RequestCard
+	mustStartAndFinishACP(t, b.s, aLeg, "s-leg", func() { legCard = b.addCard(reqLeg, "legacy card") })
+
+	aRF := mustClaimACPWork(t, b.s, b.projectID, opt1, reqRF, domain.Coordinator)
+	if aRF.ProtocolVersion != domain.RequestProtocolReviewFlow {
+		t.Fatalf("review_flow claim ProtocolVersion=%q, want %q", aRF.ProtocolVersion, domain.RequestProtocolReviewFlow)
+	}
+	var rfCard domain.RequestCard
+	mustStartAndFinishACP(t, b.s, aRF, "s-rf", func() { rfCard = b.addCard(reqRF, "rf card") })
+
+	devLeg := assertClaimACPWithProfileResult(t, b.s, b.projectID, reqLeg, legCard.ID, domain.RequestProtocolLegacy)
+	mustStartAndFinishACP(t, b.s, devLeg, "s-dev-leg", func() {
+		b.mutate(reqLeg, legCard.ID, legCard.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.mutate(reqLeg, legCard.ID, legCard.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: revSHA})
+	})
+
+	// Pre-launch recheck: protocol becoming unknown before StartACPPromptWithMeta returns ErrACPNoLongerReady.
+	devRF := assertClaimACPWithProfileResult(t, b.s, b.projectID, reqRF, rfCard.ID, domain.RequestProtocolReviewFlow)
+	setStoreRequestProtocol(t, b.s, reqRF, "future_v99")
+	if err := b.s.StartACPPromptWithMeta(t.Context(), devRF, "s-dev-rf", "pk", ACPTurnStart{}); !errors.Is(err, ErrACPNoLongerReady) {
+		t.Fatalf("expected ErrACPNoLongerReady when protocol becomes unsupported before prompt, got %v", err)
+	}
+	if err := b.s.ReleaseACPSetup(t.Context(), devRF, "pk", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	setStoreRequestProtocol(t, b.s, reqRF, domain.RequestProtocolReviewFlow)
+
+	// Legacy pending review claimed by ClaimReview while skipping reqUnkRev.
+	aLegCoord := mustClaimACPWork(t, b.s, b.projectID, opt1, reqLeg, domain.Coordinator)
+	mustStartAndFinishACP(t, b.s, aLegCoord, "s-leg-2", func() {
+		b.mutate(reqLeg, domain.Coordinator, legCard.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "leg done"})
+		mustQueueRequestReviewWithClaim(t, b, reqLeg, aLegCoord.Claim, revSHA, legCard.ID+"@4")
+	})
+	claimedLegRV, err := b.s.ClaimReview(t.Context(), b.projectID, 3)
+	if err != nil || claimedLegRV == nil || claimedLegRV.Review.RequestID != reqLeg {
+		t.Fatalf("ClaimReview must skip unknown-protocol review and claim legacy review, got %+v err=%v", claimedLegRV, err)
+	}
+	zero := 0
+	if _, err := b.s.FinishReview(t.Context(), claimedLegRV, ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources(),
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	devRF2 := mustClaimACPWork(t, b.s, b.projectID, opt1, reqRF, rfCard.ID)
+	mustStartAndFinishACP(t, b.s, devRF2, "s-dev-rf-2", func() {
+		b.mutate(reqRF, rfCard.ID, rfCard.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.mutate(reqRF, rfCard.ID, rfCard.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: revSHA})
+	})
+	aLegClose := mustClaimACPWork(t, b.s, b.projectID, opt1, reqLeg, domain.Coordinator)
+	mustStartAndFinishACP(t, b.s, aLegClose, "s-leg-3", func() {
+		b.mutate(reqLeg, domain.Coordinator, "", "close", RequestInput{Revision: revSHA, Verification: "verified", Summary: "s"})
+	})
+	coordRF2 := mustClaimACPWork(t, b.s, b.projectID, opt1, reqRF, domain.Coordinator)
+	mustStartAndFinishACP(t, b.s, coordRF2, "s-coord-rf-2", func() {
+		b.mutate(reqRF, domain.Coordinator, rfCard.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted"})
+		mustQueueRequestReviewWithClaim(t, b, reqRF, coordRF2.Claim, revSHA, rfCard.ID+"@4")
+	})
+
+	claimedRV := mustClaimReviewWork(t, b.s, b.projectID, opt1, reqRF)
+	if claimedRV.Review.RequestID != reqRF {
+		t.Fatalf("unexpected claimed review: %+v", claimedRV)
+	}
+	histUnk, err := b.s.ListRequestReviews(t.Context(), reqUnkRev)
+	if err != nil || len(histUnk) != 1 || histUnk[0].State != domain.RequestReviewPending {
+		t.Fatalf("unknown-protocol pending review was mutated: %+v err=%v", histUnk, err)
+	}
+}

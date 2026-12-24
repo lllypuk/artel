@@ -707,6 +707,7 @@ func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string)
  JOIN acp_request_queue q ON q.request_id=r.id
  WHERE p.id=? AND p.archived=0
    AND json_extract(r.record,'$.state')='in_progress'
+   AND `+requestSupportedProtocolSQL+`
    AND rv.state='pending'
    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
    AND `+requestNoActiveExecutor+`

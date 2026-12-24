@@ -36,7 +36,7 @@ var requestRoutes = []requestRoute{
 	{"GET", "/{request}/cards", "cards", "", ""},
 	{"GET", "/{request}/cards/{card}", "card", "", ""},
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
-	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision"},
+	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
 	{"POST", "/{request}/channel", "message", "recipient text", ""},
 	{"GET", "/{request}/channel", "channel", "", ""},

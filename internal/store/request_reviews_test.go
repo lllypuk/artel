@@ -976,9 +976,13 @@ func TestReviewFlowCoordinatorModeBlockedCloseLegacyAndUnknownProtocol(t *testin
 	_, err = bRev.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: reqUnk, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{Revision: sha2, Verification: "v", Summary: "s"}, nil)
 	assertStoreErrCode(t, err, "conflict")
 	bRev.mutateExpectErr(reqUnk, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v", Summary: "s"}, "conflict")
-	_, err = bRev.s.ClaimReview(t.Context(), bRev.projectID, 3)
-	assertStoreErrCode(t, err, "conflict")
-	// Verify unknown-protocol pending review row was NOT mutated by failed ClaimReview.
+	// Unknown-protocol pending reviews are excluded by ClaimReview SQL so they
+	// are never claimed and never block or error neighboring requests.
+	claimedUnk, err := bRev.s.ClaimReview(t.Context(), bRev.projectID, 3)
+	if err != nil || claimedUnk != nil {
+		t.Fatalf("unknown-protocol pending review must not be claimed, got %+v err=%v", claimedUnk, err)
+	}
+	// Verify unknown-protocol pending review row was NOT mutated by ClaimReview.
 	histUnk, err := bRev.s.ListRequestReviews(t.Context(), reqUnk)
 	if err != nil || len(histUnk) != 1 || histUnk[0].ID != rvUnk.ID || histUnk[0].State != domain.RequestReviewPending {
 		t.Fatalf("unknown-protocol review must remain unmutated pending, got %+v err=%v", histUnk, err)

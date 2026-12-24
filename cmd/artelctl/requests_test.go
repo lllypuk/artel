@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -830,5 +831,192 @@ func TestRemovedEpicCLICommandsAndFlagsSendNoRequest(t *testing.T) {
 				t.Errorf("%v output still advertises %q: %s", helpArgs, forbidden, out.String())
 			}
 		}
+	}
+}
+
+func setSQLiteRequestProtocol(t *testing.T, dbPath, reqID, protocol string) {
+	t.Helper()
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", protocol, reqID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertReviewFlowCLITextOutputs(t *testing.T, callCLI func(int, ...string) (string, string), reqID, cardID, sha2, endpoint, tokenPath string) {
+	t.Helper()
+	cardJSON, _ := callCLI(0, "card", "--request", reqID, "--card", cardID, "--endpoint", endpoint, "--token-file", tokenPath)
+	var gotCard domain.RequestCard
+	if err := json.Unmarshal([]byte(cardJSON), &gotCard); err != nil || gotCard.ReviewStatus != domain.CardReviewStatusAccepted || gotCard.ReviewRound != 2 || gotCard.Acceptance == nil || gotCard.Acceptance.Revision != sha2 {
+		t.Fatalf("unexpected card JSON: %s (%v)", cardJSON, err)
+	}
+	cardsJSON, _ := callCLI(0, "cards", "--request", reqID, "--endpoint", endpoint, "--token-file", tokenPath)
+	if !strings.Contains(cardsJSON, `"review_status":"accepted"`) || !strings.Contains(cardsJSON, `"review_round":2`) {
+		t.Fatalf("unexpected cards JSON: %s", cardsJSON)
+	}
+	trJSON, _ := callCLI(0, "transitions", "--request", reqID, "--card", cardID, "--endpoint", endpoint, "--token-file", tokenPath)
+	for _, want := range []string{`"action":"submit"`, `"action":"rework"`, `"action":"resubmit"`, `"action":"accept"`} {
+		if !strings.Contains(trJSON, want) {
+			t.Fatalf("transitions JSON missing %s: %s", want, trJSON)
+		}
+	}
+
+	cardText, _ := callCLI(0, "card", "--request", reqID, "--card", cardID, "--format", "text", "--endpoint", endpoint, "--token-file", tokenPath)
+	for _, want := range []string{"Review status: accepted", "Review round: 2", "Acceptance: v6 rev=" + sha2, "Title: Implement flow"} {
+		if !strings.Contains(cardText, want) {
+			t.Fatalf("card --format text missing %q:\n%s", want, cardText)
+		}
+	}
+	if strings.Contains(cardText, "\x1b[") {
+		t.Fatalf("card --format text leaked ANSI escape:\n%q", cardText)
+	}
+	cardsText, _ := callCLI(0, "cards", "--request", reqID, "--format", "text", "--endpoint", endpoint, "--token-file", tokenPath)
+	for _, want := range []string{"state=review", "review_status=accepted", "round=2", "accepted=v6:" + sha2} {
+		if !strings.Contains(cardsText, want) {
+			t.Fatalf("cards --format text missing %q:\n%s", want, cardsText)
+		}
+	}
+	trText, _ := callCLI(0, "transitions", "--request", reqID, "--card", cardID, "--format", "text", "--endpoint", endpoint, "--token-file", tokenPath)
+	for _, want := range []string{"action=submit", "action=rework", "action=resubmit", "action=accept", "reason=fix edge"} {
+		if !strings.Contains(trText, want) {
+			t.Fatalf("transitions --format text missing %q:\n%s", want, trText)
+		}
+	}
+	if strings.Contains(trText, "\x1b[") {
+		t.Fatalf("transitions --format text leaked ANSI escape:\n%q", trText)
+	}
+}
+
+func setupCLIReviewFlowServer(t *testing.T) (dbPath, priv, tokenPath, endpoint string, proj domain.Project) {
+	t.Helper()
+	root := t.TempDir()
+	priv = filepath.Join(root, "private")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath = filepath.Join(priv, "owner.token")
+	ownerToken, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(root, "repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initCLIGitRepo(t, repoDir)
+
+	dataDir := filepath.Join(root, "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath = filepath.Join(dataDir, "artel.sqlite")
+	s, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ws := app.NewRequestWorkspaces(s, dataDir)
+	var handler http.Handler
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
+	localtest.Start(t, srv)
+	t.Cleanup(srv.Close)
+	handler = api.Protect(ownerToken, strings.TrimPrefix(srv.URL, "https://"), api.New(t.Context(), s, api.WithRequestWorkspaces(ws)))
+
+	projName := "CLI Review Flow"
+	projRes, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	return dbPath, priv, tokenPath, srv.URL, proj
+}
+
+func commitCLIWorktreeFile(t *testing.T, wtDir, name, content, msg string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wtDir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, wtDir, "add", name)
+	runCLIGit(t, wtDir, "-c", "user.name=CLI", "-c", "user.email=cli@example.invalid", "commit", "-qm", msg)
+	return runCLIGit(t, wtDir, "rev-parse", "HEAD")
+}
+
+func TestRequestsCLIReviewFlowActionsAndOutputFormats(t *testing.T) {
+	dbPath, priv, tokenPath, endpoint, proj := setupCLIReviewFlowServer(t)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+
+	callCLI := func(want int, args ...string) (string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := run(append([]string{"requests"}, args...), &out, &errOut); code != want {
+			t.Fatalf("requests %v exit=%d want=%d stdout=%q stderr=%q", args, code, want, out.String(), errOut.String())
+		}
+		return out.String(), errOut.String()
+	}
+
+	createdRaw, _ := callCLI(0, "create", "--project", proj.ID, "--goal", "CLI review flow", "--endpoint", endpoint, "--token-file", tokenPath)
+	var req domain.Request
+	if err := json.Unmarshal([]byte(createdRaw), &req); err != nil {
+		t.Fatal(err)
+	}
+	setSQLiteRequestProtocol(t, dbPath, req.ID, domain.RequestProtocolReviewFlow)
+
+	coordPath := filepath.Join(priv, "coord.grant")
+	callCLI(0, "credential", "--request", req.ID, "--participant", domain.Coordinator, "--output", coordPath, "--endpoint", endpoint, "--token-file", tokenPath)
+	startedRaw, _ := callCLI(0, "start", "--endpoint", endpoint, "--agent-file", coordPath)
+	var started domain.Request
+	if err := json.Unmarshal([]byte(startedRaw), &started); err != nil || started.Workspace == nil {
+		t.Fatalf("unexpected start: %s (%v)", startedRaw, err)
+	}
+
+	cardRaw, _ := callCLI(0, "add-card", "--title", "Implement \x1b[31mflow\x1b[0m", "--endpoint", endpoint, "--agent-file", coordPath)
+	var card domain.RequestCard
+	if err := json.Unmarshal([]byte(cardRaw), &card); err != nil {
+		t.Fatal(err)
+	}
+	devPath := filepath.Join(priv, card.ID+".grant")
+	callCLI(0, "credential", "--request", req.ID, "--participant", card.ID, "--output", devPath, "--endpoint", endpoint, "--token-file", tokenPath)
+
+	sha1 := commitCLIWorktreeFile(t, started.Workspace.Path, "f1.txt", "v1\n", "v1")
+	callCLI(0, "move", "--card", card.ID, "--state", "development", "--expected-version", "1", "--endpoint", endpoint, "--agent-file", devPath)
+	callCLI(0, "move", "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", sha1, "--endpoint", endpoint, "--agent-file", devPath)
+
+	// Negative CLI argument & authorization checks.
+	callCLI(2, "move", "--card", card.ID, "--state", "review", "--review-action", "bogus", "--expected-version", "3", "--reason", "bad", "--endpoint", endpoint, "--agent-file", coordPath)
+	callCLI(2, "cards", "--request", req.ID, "--format", "yaml", "--endpoint", endpoint, "--token-file", tokenPath)
+	callCLI(2, "card", "--request", req.ID, "--card", card.ID, "--format", "yaml", "--endpoint", endpoint, "--token-file", tokenPath)
+	callCLI(2, "transitions", "--request", req.ID, "--card", card.ID, "--format", "yaml", "--endpoint", endpoint, "--token-file", tokenPath)
+	callCLI(1, "move", "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "self accept", "--endpoint", endpoint, "--agent-file", devPath)
+	callCLI(1, "move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "manual done", "--endpoint", endpoint, "--agent-file", coordPath)
+
+	reworkKey := uuid.NewV4().String()
+	reworkOut1, _ := callCLI(0, "move", "--request-id", reworkKey, "--card", card.ID, "--state", "review", "--review-action", "rework", "--expected-version", "3", "--reason", "fix \x1b[31medge\x1b[0m", "--endpoint", endpoint, "--agent-file", coordPath)
+	reworkOut2, _ := callCLI(0, "move", "--request-id", reworkKey, "--card", card.ID, "--state", "review", "--review-action", "rework", "--expected-version", "3", "--reason", "fix \x1b[31medge\x1b[0m", "--endpoint", endpoint, "--agent-file", coordPath)
+	if reworkOut1 != reworkOut2 {
+		t.Fatalf("CLI rework replay differed:\n%s\nvs\n%s", reworkOut1, reworkOut2)
+	}
+
+	sha2 := commitCLIWorktreeFile(t, started.Workspace.Path, "f2.txt", "v2\n", "v2")
+	callCLI(1, "move", "--card", card.ID, "--state", "review", "--review-action", "resubmit", "--expected-version", "4", "--revision", sha2, "--reason", "wrong role", "--endpoint", endpoint, "--agent-file", coordPath)
+	callCLI(0, "move", "--card", card.ID, "--state", "review", "--review-action", "resubmit", "--expected-version", "4", "--revision", sha2, "--endpoint", endpoint, "--agent-file", devPath)
+	callCLI(0, "move", "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "5", "--reason", "verified round 2", "--endpoint", endpoint, "--agent-file", coordPath)
+
+	assertReviewFlowCLITextOutputs(t, callCLI, req.ID, card.ID, sha2, endpoint, tokenPath)
+
+	callCLI(0, "close", "--revision", sha2, "--verification", "verified", "--summary", "Done via CLI", "--endpoint", endpoint, "--agent-file", coordPath)
+	trAfterText, _ := callCLI(0, "transitions", "--request", req.ID, "--card", card.ID, "--format", "text", "--endpoint", endpoint, "--token-file", tokenPath)
+	if !strings.Contains(trAfterText, "review->done action=close_done") {
+		t.Fatalf("transitions --format text missing close_done:\n%s", trAfterText)
 	}
 }

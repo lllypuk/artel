@@ -1181,3 +1181,406 @@ func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
 	}
 	finishCardAAndVerifyBStarts(t, b2, r2, cA2, cB2, strings.Repeat("1", 40))
 }
+
+func (b workBoard) createReviewFlow() string {
+	b.Helper()
+	reqID := b.create()
+	if _, err := b.db.ExecContext(b.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", domain.RequestProtocolReviewFlow, reqID); err != nil {
+		b.Fatal(err)
+	}
+	return reqID
+}
+
+func evalSQLDependenciesReady(t *testing.T, s *Store, reqID, cardID string) bool {
+	t.Helper()
+	var ready bool
+	err := s.db.QueryRowContext(t.Context(), `SELECT `+dependenciesReady+`
+ FROM request_cards c
+ JOIN work_requests r ON r.id=c.request_id
+ WHERE c.request_id=? AND c.id=?`, reqID, cardID).Scan(&ready)
+	if err != nil {
+		t.Fatalf("eval SQL dependenciesReady(%s): %v", cardID, err)
+	}
+	return ready
+}
+
+func evalGoDependenciesReady(t *testing.T, s *Store, reqID, cardID string) bool {
+	t.Helper()
+	tx, err := s.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rt := requestTx{ctx: t.Context(), tx: tx, RequestTarget: RequestTarget{RequestID: reqID}}
+	var rawReq []byte
+	if err := tx.QueryRowContext(t.Context(), "SELECT record FROM work_requests WHERE id=?", reqID).Scan(&rawReq); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawReq, &rt.request); err != nil {
+		t.Fatal(err)
+	}
+	c, err := rt.card(cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.request.UsesReviewFlow() {
+		_, err = rt.requireDependenciesAccepted(c.DependsOn)
+		return err == nil
+	}
+	return rt.requireDependenciesDone(c.DependsOn) == nil
+}
+
+func assertDepsReadyParity(t *testing.T, s *Store, reqID, cardID string, want bool, label string) {
+	t.Helper()
+	gotGo := evalGoDependenciesReady(t, s, reqID, cardID)
+	gotSQL := evalSQLDependenciesReady(t, s, reqID, cardID)
+	if gotGo != want || gotSQL != want {
+		t.Fatalf("%s: depsReady mismatch go=%v sql=%v want=%v", label, gotGo, gotSQL, want)
+	}
+}
+
+func TestReviewFlowDependenciesReadySQLMatchesGo(t *testing.T) {
+	b := board(t)
+	req := b.createReviewFlow()
+	coord := b.start(req, domain.Coordinator)
+	b.act(req, domain.Coordinator, "", "start", RequestInput{})
+	cA := b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	cA2 := b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "A2"})
+	cB := b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA, cA2}})
+	cC := b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "C", DependsOn: []string{cB}})
+	b.end(coord)
+
+	shaA1 := strings.Repeat("1", 40)
+	shaA2 := strings.Repeat("2", 40)
+	shaB1 := strings.Repeat("3", 40)
+	shaA3 := strings.Repeat("4", 40)
+
+	assertDepsReadyParity(t, b.Store, req, cA, true, "no deps")
+	assertDepsReadyParity(t, b.Store, req, cB, false, "planned deps")
+
+	// Submit A (pending_review) -> still not accepted.
+	b.act(req, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(req, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA1})
+	assertDepsReadyParity(t, b.Store, req, cB, false, "A pending_review")
+
+	// Accept A, A2 still planned -> diamond B still false.
+	b.act(req, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A accepted"})
+	assertDepsReadyParity(t, b.Store, req, cB, false, "diamond half-accepted")
+
+	// Submit A2, advance to testing, accept A2 -> diamond B ready!
+	b.act(req, cA2, cA2, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(req, cA2, cA2, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA2})
+	b.act(req, domain.Coordinator, cA2, "move", RequestInput{State: "testing", ExpectedVersion: 3, Reason: "to testing"})
+	b.act(req, domain.Coordinator, cA2, "move", RequestInput{State: "testing", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "A2 accepted in testing"})
+	assertDepsReadyParity(t, b.Store, req, cB, true, "diamond both accepted")
+
+	// Submit and accept B -> C ready!
+	b.act(req, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(req, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaB1})
+	b.act(req, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "B accepted"})
+	assertDepsReadyParity(t, b.Store, req, cC, true, "transitive A,A2->B->C accepted")
+
+	// Snapshot B's accepted record before reworking A, to verify stale transitive pin detection.
+	var staleBRecord string
+	if err := b.db.QueryRowContext(t.Context(), "SELECT record FROM request_cards WHERE id=?", cB).Scan(&staleBRecord); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rework A -> B becomes reverify_required, C not ready.
+	b.act(req, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "fix A"})
+	assertDepsReadyParity(t, b.Store, req, cB, false, "A rework_requested")
+	assertDepsReadyParity(t, b.Store, req, cC, false, "B reverify_required")
+
+	// Inject stale B acceptance while A is still reworked -> transitive check MUST reject C in both Go and SQL.
+	if _, err := b.db.ExecContext(t.Context(), "UPDATE request_cards SET record=? WHERE id=?", staleBRecord, cB); err != nil {
+		t.Fatal(err)
+	}
+	assertDepsReadyParity(t, b.Store, req, cC, false, "stale accepted B with reworked A")
+
+	// Resubmit & re-accept A with new revision/version while B still pins old A version/revision -> C MUST remain false!
+	b.act(req, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: shaA3})
+	b.act(req, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "A re-accepted"})
+	assertDepsReadyParity(t, b.Store, req, cC, false, "stale pin on B after A re-accepted")
+
+	// Missing dependency card and cyclic dependency in DB both return false in Go and SQL.
+	if _, err := b.db.ExecContext(t.Context(), "UPDATE request_cards SET record=json_set(record,'$.depends_on',json_array(?)) WHERE id=?", uuid.NewV4().String(), cC); err != nil {
+		t.Fatal(err)
+	}
+	assertDepsReadyParity(t, b.Store, req, cC, false, "missing dependency")
+	if _, err := b.db.ExecContext(t.Context(), "UPDATE request_cards SET record=json_set(record,'$.depends_on',json_array(?)) WHERE id=?", cC, cC); err != nil {
+		t.Fatal(err)
+	}
+	assertDepsReadyParity(t, b.Store, req, cC, false, "self-cycle dependency")
+
+	// Legacy contrast: only state=='done' satisfies legacy dependenciesReady.
+	leg := b.create()
+	cLeg := b.start(leg, domain.Coordinator)
+	b.act(leg, domain.Coordinator, "", "start", RequestInput{})
+	lA := b.act(leg, domain.Coordinator, "", "add-card", RequestInput{Title: "LA"})
+	lB := b.act(leg, domain.Coordinator, "", "add-card", RequestInput{Title: "LB", DependsOn: []string{lA}})
+	b.end(cLeg)
+	assertDepsReadyParity(t, b.Store, leg, lB, false, "legacy dep planned")
+	b.act(leg, lA, lA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(leg, lA, lA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA1})
+	assertDepsReadyParity(t, b.Store, leg, lB, false, "legacy dep review")
+	b.act(leg, domain.Coordinator, lA, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "done"})
+	assertDepsReadyParity(t, b.Store, leg, lB, true, "legacy dep done")
+}
+
+func assertWakeState(t *testing.T, s *Store, reqID, participant string, wantWake, wantConsumed int, wantDirected bool, wantPhase string) {
+	t.Helper()
+	var wake, consumed int
+	var directed bool
+	var phase string
+	if err := s.db.QueryRowContext(t.Context(),
+		"SELECT wake, consumed, directed, phase FROM acp_assignments WHERE request_id=? AND participant=?",
+		reqID, participant).Scan(&wake, &consumed, &directed, &phase); err != nil {
+		t.Fatal(err)
+	}
+	if wake != wantWake || consumed != wantConsumed || directed != wantDirected || phase != wantPhase {
+		t.Fatalf("assignment(%s): got wake=%d consumed=%d directed=%v phase=%q, want %d %d %v %q",
+			participant, wake, consumed, directed, phase, wantWake, wantConsumed, wantDirected, wantPhase)
+	}
+}
+
+func TestACPReviewFlowReworkResubmitAcceptAndDependencyRestorationWakes(t *testing.T) {
+	sha1 := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+	sha3 := strings.Repeat("c", 40)
+	sha4 := strings.Repeat("d", 40)
+
+	// Subcase 1: Claiming B after A is accepted; rework uses work-wake (not directed=1);
+	// directed message while dep unaccepted preserves work-wake and does not unlock moves;
+	// revoking A and re-accepting restores started B (wake == consumed) exactly once.
+	b := board(t)
+	r := b.createReviewFlow()
+	coord := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA}})
+	b.end(coord)
+
+	// Developer A submits -> coordinator wakes (B cannot start while A is pending_review).
+	devA := b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.end(devA)
+
+	// Coordinator sends directed message to B while A is still unaccepted.
+	coord = b.start(r, domain.Coordinator)
+	msgKey := uuid.NewV4().String()
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: domain.Coordinator, Action: "message", Claim: coord.Claim}, msgKey, RequestInput{Recipient: cB, Text: "prepare context"}); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate message replay with same key must not double-wake or fail.
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: domain.Coordinator, Action: "message", Claim: coord.Claim}, msgKey, RequestInput{Recipient: cB, Text: "prepare context"}); err != nil {
+		t.Fatal(err)
+	}
+	b.end(coord)
+
+	// Directed B runs, cannot move planned->development because A is unaccepted, and its pending work-wake (wake=1, consumed=0) is preserved.
+	devB := b.start(r, cB)
+	assertWakeState(t, b.Store, r, cB, 1, 0, false, "running")
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: cB, CardID: cB, Action: "move", Claim: devB.Claim}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1}); err == nil {
+		t.Fatal("directed message must not unlock planned->development when dependency A is unaccepted")
+	}
+	b.act(r, cB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "waiting for A acceptance"})
+	b.end(devB)
+	assertWakeState(t, b.Store, r, cB, 1, 0, false, "idle")
+
+	// Coordinator requests rework on A -> ordinary work-wake (directed=0), NOT directed=1!
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "fix edge case"})
+	assertWakeState(t, b.Store, r, cA, 2, 1, false, "idle")
+	b.end(coord)
+
+	// Developer A resubmits in-stage -> coordinator wakes.
+	devA = b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 4, Revision: sha2})
+	b.end(devA)
+
+	// Coordinator accepts A -> B is now unlocked and claimed directly (no spurious coordinator wake).
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "A accepted"})
+	b.end(coord)
+
+	// B starts development (consuming its wake: wake=1, consumed=1) and pauses by asking coordinator.
+	devB = b.start(r, cB)
+	assertWakeState(t, b.Store, r, cB, 1, 1, false, "running")
+	b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "clarifying A contract"})
+	b.end(devB)
+	assertWakeState(t, b.Store, r, cB, 1, 1, false, "idle")
+
+	// Coordinator reworks A -> invalidates started B (B version 2 -> 3, still development, wake=1 == consumed=1).
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 6, Reason: "adjust A API"})
+	b.end(coord)
+	assertWakeState(t, b.Store, r, cB, 1, 1, false, "idle")
+
+	// A resubmits -> coordinator re-accepts A -> started B (wake==consumed) MUST get exactly one runnable wake (wake=2, consumed=1)!
+	devA = b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 7, Revision: sha3})
+	b.end(devA)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 8, Reason: "A re-accepted"})
+	assertWakeState(t, b.Store, r, cB, 2, 1, false, "idle")
+	b.end(coord)
+
+	// B resumes ONCE, submits to review with updated version 3.
+	devB = b.start(r, cB)
+	assertWakeState(t, b.Store, r, cB, 2, 2, false, "running")
+	b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 3, Revision: sha4})
+	b.end(devB)
+
+	// Coordinator accepts B (last candidate!) and ends turn -> coordinator wakes to close (no hang).
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B accepted"})
+	b.end(coord)
+
+	// Coordinator wakes and closes with atomic done -> zero follow-up wake or loop.
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "close", RequestInput{
+		Revision:     sha4,
+		Verification: "all checks green",
+		Summary:      "Completed A and B",
+		CardVersions: []string{cA + "@9", cB + "@5"},
+	})
+	b.end(coord)
+	b.idle()
+}
+
+func TestACPReviewFlowReworkPendingWakeNotDoubledAndSubmittedWaitsForCoordinator(t *testing.T) {
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	sha4 := strings.Repeat("4", 40)
+
+	// Subcase A: B has assigned rework (wake > consumed) while A is also reworked.
+	// Re-accepting A must NOT double B's wake, and B runs exactly once.
+	b := board(t)
+	r := b.createReviewFlow()
+	coord := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA}})
+	b.end(coord)
+
+	devA := b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.end(devA)
+
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok"})
+	b.end(coord)
+
+	devB := b.start(r, cB)
+	b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha2})
+	b.end(devB)
+
+	// Coordinator reworks both A and B in the same turn -> A is runnable, B is rework_requested with wake=2 > consumed=1 (deferred on A).
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "rework A"})
+	b.act(r, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "rework B"})
+	assertWakeState(t, b.Store, r, cB, 2, 1, false, "idle")
+	b.end(coord)
+
+	// A resubmits -> coordinator re-accepts A -> B already has wake=2 > consumed=1, MUST stay wake=2 (NOT 3)!
+	devA = b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: sha3})
+	b.end(devA)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "A ok 2"})
+	assertWakeState(t, b.Store, r, cB, 2, 1, false, "idle")
+	b.end(coord)
+
+	// B runs once and resubmits; coordinator accepts B and adds another card C in the SAME turn -> C runs directly!
+	devB = b.start(r, cB)
+	b.act(r, cB, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: sha4})
+	b.end(devB)
+
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "B ok"})
+	cC := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "C follow-up", DependsOn: []string{cB}})
+	b.end(coord)
+	devC := b.start(r, cC)
+	b.act(r, cC, cC, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cC, cC, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha4})
+	b.end(devC)
+
+	// Subcase B: Submitted B (reverify_required) after A is reworked and re-accepted ->
+	// developer B MUST NOT be woken; ONLY coordinator wakes to re-verify B!
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 7, Reason: "rework A again"})
+	b.end(coord)
+	// B is now reverify_required (version 7->8), C is reverify_required.
+	devA = b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 8, Revision: sha1})
+	b.end(devA)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 9, Reason: "A ok 3"})
+	assertWakeState(t, b.Store, r, cB, 2, 2, false, "idle")
+	b.end(coord)
+	// Coordinator (NOT developer B!) is claimed next to re-verify B.
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 8, Reason: "B re-accepted without dummy commit"})
+	b.act(r, domain.Coordinator, cC, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "C re-accepted"})
+	b.act(r, domain.Coordinator, "", "close", RequestInput{
+		Revision:     sha4,
+		Verification: "re-verified all",
+		Summary:      "All re-verified and closed",
+		CardVersions: []string{cA + "@10", cB + "@9", cC + "@5"},
+	})
+	b.end(coord)
+	b.idle()
+}
+
+func TestACPReviewFlowNegativeGuardsBlockedDependentAndNoAutoNoHandoffRecovery(t *testing.T) {
+	sha1 := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+
+	b := board(t)
+	r := b.createReviewFlow()
+	coord := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	cB := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cA}})
+	b.end(coord)
+
+	// Stale/expired claim rejected; wrong actor rejected.
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: domain.Coordinator, CardID: cA, Action: "move", Claim: coord.Claim}, uuid.NewV4().String(), RequestInput{
+		State: "development", ExpectedVersion: 1,
+	}); err == nil {
+		t.Fatal("expired claim must be rejected")
+	}
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: cB, CardID: cA, Action: "move"}, uuid.NewV4().String(), RequestInput{
+		State: "development", ExpectedVersion: 1,
+	}); err == nil {
+		t.Fatal("wrong developer must be rejected")
+	}
+
+	// Accept A -> B starts development and ends turn with NO handoff -> B blocks as stalled/no_handoff (no automatic recovery).
+	devA := b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.end(devA)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok"})
+	b.end(coord)
+
+	devB := b.start(r, cB)
+	b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.end(devB) // No handoff!
+	assertBlockedWithTurnOutcome(t, b, r, cB, "stalled", "no_handoff")
+	b.idle()
+
+	// Even if A is reworked and re-accepted via static coordinator credential while B is blocked,
+	// dependency restoration MUST NEVER clear phase='blocked' or wake B without owner intervention!
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "rework A"})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: sha2})
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "re-accept A"})
+	assertWakeState(t, b.Store, r, cB, 1, 1, false, "blocked")
+	b.idle()
+}
