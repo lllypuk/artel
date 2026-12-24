@@ -1305,6 +1305,12 @@ func splitUsageByRole(agents []AgentGroupStats, turns int) (UsageMetrics, UsageM
 func countReturnTransitions(transitions []CardTransition) int {
 	n := 0
 	for _, tr := range transitions {
+		if tr.Action != "" {
+			if tr.Action == domain.CardTransitionActionRework && domain.CardReviewStage(tr.From) {
+				n++
+			}
+			continue
+		}
 		if tr.To == "development" && (tr.From == "review" || tr.From == "testing" || tr.From == "pull_request" || tr.From == "release" || tr.From == "done") {
 			n++
 		}

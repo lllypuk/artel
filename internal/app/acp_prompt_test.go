@@ -412,7 +412,11 @@ func TestAssignmentPromptReviewFlowProtocolInstructionsAndMixedQueue(t *testing.
 		"--review-action resubmit", "review_status", "rework_requested",
 		"dependencies_ready", "unsatisfied_dependencies",
 		"if dependencies_ready is false",
-		"without editing files, committing code",
+		"do not edit files, commit code, start development, or resubmit",
+		"message --recipient coordinator --text TEXT",
+		"acknowledging the findings/waiting state so the handoff is recorded",
+		"acknowledging the findings and waiting state before ending the turn",
+		"without editing files, committing code, or resubmitting",
 		"do not confuse approve-card with review acceptance",
 		"Do not attempt to move a card from a review stage back to development or to done", "atomically",
 	)

@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -3858,5 +3860,148 @@ func TestMetricsReviewFlowRestoredDeveloperWakeQueueTiming(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertLiveQueuedTiming(t, "directed before reacceptance", rep.Live.Queued, cB, "directed_message", tsStr(58), 7000)
+	})
+}
+
+// Observable failure: without memoization in cardReviewFlowDepAcceptedAt and
+// early consumed-timestamp filtering in earliestCoordinatorWorkWake, a 26-card
+// dense accepted DAG would trigger 2^25 (~33.5M) recursive visits while holding
+// SQLite's read transaction in RequestMetrics/ProjectMetrics.
+func TestMetricsReviewFlowDenseDAGAndCycleRejection(t *testing.T) {
+	t.Run("Dense26CardDAGMetricsFastAndAccurate", func(t *testing.T) {
+		b := board(t)
+		r := b.create()
+
+		c1 := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, "", "start", RequestInput{})
+		const prereqCount = 25
+		cardIDs := make([]string, 0, prereqCount+1)
+		for i := range prereqCount + 1 {
+			deps := slices.Clone(cardIDs)
+			id := b.act(r, domain.Coordinator, "", "add-card", RequestInput{
+				Title:     fmt.Sprintf("Dense-%02d", i),
+				DependsOn: deps,
+			})
+			cardIDs = append(cardIDs, id)
+		}
+		b.end(c1)
+
+		for i := range prereqCount - 1 {
+			id := cardIDs[i]
+			sha := fmt.Sprintf("%040x", i+1)
+			b.act(r, id, id, "move", RequestInput{State: "development", ExpectedVersion: 1})
+			b.act(r, id, id, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+			b.act(r, domain.Coordinator, id, "move", RequestInput{
+				State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
+			})
+		}
+
+		// Card 24 submits, then coordinator claims a turn (consuming prior
+		// submit wakes) and accepts card 24 so card 25 becomes runnable.
+		prevID := cardIDs[prereqCount-1]
+		b.act(r, prevID, prevID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, prevID, prevID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: fmt.Sprintf("%040x", prereqCount)})
+		cMid := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, prevID, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
+		})
+		b.end(cMid)
+
+		// Final card 25 submits and coordinator accepts it in a real turn ->
+		// coordinator gets queued via accept-fallback across the dense 26-card DAG.
+		lastID := cardIDs[prereqCount]
+		dLast := b.start(r, lastID)
+		b.act(r, lastID, lastID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+		b.act(r, lastID, lastID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: fmt.Sprintf("%040x", prereqCount+1)})
+		b.end(dLast)
+
+		cLast := b.start(r, domain.Coordinator)
+		b.act(r, domain.Coordinator, lastID, "move", RequestInput{
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "final accepted",
+		})
+		b.end(cLast)
+
+		stampRequest(t, b.Store, r, 0, secPtr(1), nil)
+		for _, id := range cardIDs {
+			stampCard(t, b.Store, id, 1)
+		}
+		stampTurnTimes(t, b.Store, c1.Claim, 0, secPtr(1), secPtr(2), nil, nil)
+		for i := range prereqCount - 1 {
+			base := int64(10 + i*3)
+			stampTransitions(t, b.Store, cardIDs[i], base, base+1, base+2)
+		}
+		stampTransitions(t, b.Store, prevID, 120, 122, 125)
+		stampTurnTimes(t, b.Store, cMid.Claim, 123, secPtr(124), secPtr(126), nil, nil)
+		stampTurnTimes(t, b.Store, dLast.Claim, 150, secPtr(152), secPtr(160), nil, nil)
+		stampTransitions(t, b.Store, lastID, 154, 158, 200)
+		stampTurnTimes(t, b.Store, cLast.Claim, 195, secPtr(196), secPtr(200), nil, nil)
+
+		start := time.Now()
+		reqRep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(210)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		projRep, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project, Period: MetricsPeriod{AsOf: tsAt(210)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("dense 26-card DAG RequestMetrics+ProjectMetrics took too long: %v", elapsed)
+		}
+
+		assertLiveQueuedTiming(t, "dense DAG RequestMetrics coord", reqRep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(200), 10000)
+		assertLiveQueuedTiming(t, "dense DAG ProjectMetrics coord", projRep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(200), 10000)
+	})
+
+	t.Run("HistoricalDependencyCyclesRejected", func(t *testing.T) {
+		evalAt := tsAt(100)
+		mkAccepted := func(id string, deps []string, rowID int64) (loadedCard, []loadedTransition) {
+			created := tsAt(1)
+			return loadedCard{
+				ID:           id,
+				State:        "review",
+				ReviewStatus: domain.CardReviewStatusAccepted,
+				DependsOn:    deps,
+				CreatedAt:    &created,
+			}, []loadedTransition{
+				{RowID: rowID, CardID: id, From: "development", To: "review", Action: domain.CardTransitionActionSubmit, CreatedAt: tsAt(10)},
+				{RowID: rowID + 1, CardID: id, From: "review", To: "review", Action: domain.CardTransitionActionAccept, CreatedAt: tsAt(20)},
+			}
+		}
+
+		buildDS := func(depsA, depsB, depsC []string) (loadedCard, metricsDataset) {
+			cA, trA := mkAccepted("A", depsA, 1)
+			cB, trB := mkAccepted("B", depsB, 3)
+			cC, trC := mkAccepted("C", depsC, 5)
+			created := tsAt(1)
+			target := loadedCard{ID: "T", State: "planned", DependsOn: []string{"A"}, CreatedAt: &created}
+			return target, metricsDataset{
+				cardByID: map[string]loadedCard{"A": cA, "B": cB, "C": cC, "T": target},
+				transitions: map[string][]loadedTransition{
+					"A": trA, "B": trB, "C": trC,
+				},
+			}
+		}
+
+		// 1) Self-cycle: T -> A -> A.
+		target, ds := buildDS([]string{"A"}, nil, nil)
+		if cardReviewFlowDepsAcceptedAt(target, ds, 100, evalAt) {
+			t.Fatal("expected self-cycle dependency to be rejected")
+		}
+		// 2) 2-node cycle: T -> A <-> B.
+		target, ds = buildDS([]string{"B"}, []string{"A"}, nil)
+		if cardReviewFlowDepsAcceptedAt(target, ds, 100, evalAt) {
+			t.Fatal("expected 2-node dependency cycle to be rejected")
+		}
+		// 3) 3-node cycle: T -> A -> B -> C -> A.
+		target, ds = buildDS([]string{"B"}, []string{"C"}, []string{"A"})
+		if cardReviewFlowDepsAcceptedAt(target, ds, 100, evalAt) {
+			t.Fatal("expected 3-node dependency cycle to be rejected")
+		}
+		// 4) Broken cycle: T -> A -> B -> C (no cycle) -> accepted.
+		target, ds = buildDS([]string{"B"}, []string{"C"}, nil)
+		if !cardReviewFlowDepsAcceptedAt(target, ds, 100, evalAt) {
+			t.Fatal("expected acyclic accepted dependency chain to be accepted")
+		}
 	})
 }

@@ -687,6 +687,116 @@ func assertBundleSecurityGuards(t *testing.T) {
 	}
 }
 
+// Observable failure: strict JSON decoding in artel-efficiency rejected
+// review_flow_v1 transitions containing the `action` field (exit 1), and
+// return counting missed in-stage `action="rework"` transitions that stay in
+// review/testing/pull_request/release instead of moving back to development.
+func TestReviewFlowTransitionsDecodeAndReworkCounting(t *testing.T) {
+	reqRF := "10101010-1010-4010-8010-101010101010"
+	cardRF := "20202020-2020-4020-8020-202020202020"
+	reqLeg := "30303030-3030-4030-8030-303030303030"
+	cardLeg := "40404040-4040-4040-8040-404040404040"
+
+	rfTransitions := []domain.CardTransition{
+		{RequestID: reqRF, CardID: cardRF, From: "planned", To: "planned", Action: domain.CardTransitionActionApproveConsultation, Version: 2, Author: domain.Coordinator, Reason: "approved", CreatedAt: "2026-12-24T10:01:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "planned", To: "development", Action: domain.CardTransitionActionStart, Version: 3, Author: cardRF, CreatedAt: "2026-12-24T10:02:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "development", To: "review", Action: domain.CardTransitionActionSubmit, Revision: "0001", Version: 4, Author: cardRF, CreatedAt: "2026-12-24T10:03:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "review", To: "review", Action: domain.CardTransitionActionRework, Version: 5, Author: domain.Coordinator, Reason: "fix review", CreatedAt: "2026-12-24T10:04:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "review", To: "review", Action: domain.CardTransitionActionResubmit, Revision: "0002", Version: 6, Author: cardRF, CreatedAt: "2026-12-24T10:05:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "review", To: "review", Action: domain.CardTransitionActionAccept, Revision: "0002", Version: 7, Author: domain.Coordinator, Reason: "accepted", CreatedAt: "2026-12-24T10:06:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "review", To: "review", Action: domain.CardTransitionActionDependencyInvalidated, Revision: "0002", Version: 8, Author: domain.Coordinator, Reason: "dep changed", CreatedAt: "2026-12-24T10:07:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "review", To: "testing", Action: domain.CardTransitionActionStageAdvance, Revision: "0002", Version: 9, Author: domain.Coordinator, CreatedAt: "2026-12-24T10:08:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "testing", To: "testing", Action: domain.CardTransitionActionRework, Version: 10, Author: domain.Coordinator, Reason: "fix testing", CreatedAt: "2026-12-24T10:09:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "testing", To: "testing", Action: domain.CardTransitionActionResubmit, Revision: "0003", Version: 11, Author: cardRF, CreatedAt: "2026-12-24T10:10:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "testing", To: "pull_request", Action: domain.CardTransitionActionStageAdvance, Revision: "0003", Version: 12, Author: domain.Coordinator, CreatedAt: "2026-12-24T10:11:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "pull_request", To: "pull_request", Action: domain.CardTransitionActionRework, Version: 13, Author: domain.Coordinator, Reason: "fix pr", CreatedAt: "2026-12-24T10:12:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "pull_request", To: "pull_request", Action: domain.CardTransitionActionResubmit, Revision: "0004", Version: 14, Author: cardRF, CreatedAt: "2026-12-24T10:13:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "pull_request", To: "release", Action: domain.CardTransitionActionStageAdvance, Revision: "0004", Version: 15, Author: domain.Coordinator, CreatedAt: "2026-12-24T10:14:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "release", To: "release", Action: domain.CardTransitionActionRework, Version: 16, Author: domain.Coordinator, Reason: "fix release", CreatedAt: "2026-12-24T10:15:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "release", To: "release", Action: domain.CardTransitionActionResubmit, Revision: "0005", Version: 17, Author: cardRF, CreatedAt: "2026-12-24T10:16:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "release", To: "release", Action: domain.CardTransitionActionAccept, Revision: "0005", Version: 18, Author: domain.Coordinator, Reason: "ready", CreatedAt: "2026-12-24T10:17:00Z"},
+		{RequestID: reqRF, CardID: cardRF, From: "release", To: "done", Action: domain.CardTransitionActionCloseDone, Revision: "0005", Version: 19, Author: domain.Coordinator, Reason: "closed", CreatedAt: "2026-12-24T10:18:00Z"},
+		// Exact duplicate of a rework transition must deduplicate cleanly.
+		{RequestID: reqRF, CardID: cardRF, From: "review", To: "review", Action: domain.CardTransitionActionRework, Version: 5, Author: domain.Coordinator, Reason: "fix review", CreatedAt: "2026-12-24T10:04:00Z"},
+	}
+
+	marshalPage := func(trs []domain.CardTransition) store.RequestPage {
+		items := make([]json.RawMessage, 0, len(trs))
+		for _, tr := range trs {
+			raw, err := json.Marshal(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			items = append(items, raw)
+		}
+		return store.RequestPage{Items: items, NextAfter: 0}
+	}
+
+	// 1) Standalone review_flow_v1 transitions export.
+	standaloneDir := t.TempDir()
+	rfPath := filepath.Join(standaloneDir, "transitions-rf.json")
+	writeJSONFile(t, rfPath, marshalPage(rfTransitions))
+
+	dsStandalone, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{rfPath}})
+	if err != nil {
+		t.Fatalf("Load standalone review_flow_v1 transitions failed: %v", err)
+	}
+	repStandalone, err := efficiency.Analyze(dsStandalone)
+	if err != nil {
+		t.Fatalf("Analyze standalone review_flow_v1 transitions failed: %v", err)
+	}
+	if len(repStandalone.Requests) != 1 {
+		t.Fatalf("expected 1 request, got %d", len(repStandalone.Requests))
+	}
+	gotRF := repStandalone.Requests[0]
+	if gotRF.TransitionCount != 18 || gotRF.ReturnTransitions != 4 || gotRF.TransitionsIncomplete {
+		t.Fatalf("unexpected standalone review_flow_v1 transition summary: count=%d returns=%d incomplete=%v",
+			gotRF.TransitionCount, gotRF.ReturnTransitions, gotRF.TransitionsIncomplete)
+	}
+	if hasWarningCode(repStandalone.Warnings, "incomplete_transition_pagination") {
+		t.Fatalf("unexpected incomplete_transition_pagination warning: %+v", repStandalone.Warnings)
+	}
+
+	// 2) Bundle export mixing review_flow_v1 and legacy transitions.
+	bundleDir := t.TempDir()
+	writeJSONFile(t, filepath.Join(bundleDir, "rf-transitions.json"), marshalPage(rfTransitions))
+	legTransitions := []domain.CardTransition{
+		{RequestID: reqLeg, CardID: cardLeg, From: "planned", To: "development", Version: 2, Author: cardLeg, CreatedAt: "2026-12-24T09:01:00Z"},
+		{RequestID: reqLeg, CardID: cardLeg, From: "development", To: "review", Revision: "0001", Version: 3, Author: cardLeg, CreatedAt: "2026-12-24T09:02:00Z"},
+		{RequestID: reqLeg, CardID: cardLeg, From: "review", To: "development", Version: 4, Author: domain.Coordinator, Reason: "fix review", CreatedAt: "2026-12-24T09:03:00Z"},
+		{RequestID: reqLeg, CardID: cardLeg, From: "development", To: "review", Revision: "0002", Version: 5, Author: cardLeg, CreatedAt: "2026-12-24T09:04:00Z"},
+		{RequestID: reqLeg, CardID: cardLeg, From: "review", To: "done", Revision: "0002", Version: 6, Author: domain.Coordinator, CreatedAt: "2026-12-24T09:05:00Z"},
+		{RequestID: reqLeg, CardID: cardLeg, From: "done", To: "development", Version: 7, Author: domain.Coordinator, Reason: "reopen", CreatedAt: "2026-12-24T09:06:00Z"},
+	}
+	writeJSONFile(t, filepath.Join(bundleDir, "leg-transitions.json"), marshalPage(legTransitions))
+	writeJSONFile(t, filepath.Join(bundleDir, "bundle.json"), efficiency.Bundle{
+		Schema: efficiency.BundleSchemaVersion,
+		Requests: []efficiency.BundleRequestEntry{
+			{Label: "RF request", Transitions: []string{"rf-transitions.json"}},
+			{Label: "Legacy request", Transitions: []string{"leg-transitions.json"}},
+		},
+	})
+
+	dsBundle, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{filepath.Join(bundleDir, "bundle.json")}})
+	if err != nil {
+		t.Fatalf("Load bundle with review_flow_v1 transitions failed: %v", err)
+	}
+	repBundle, err := efficiency.Analyze(dsBundle)
+	if err != nil {
+		t.Fatalf("Analyze bundle failed: %v", err)
+	}
+	byID := make(map[string]efficiency.RequestAnalysis, len(repBundle.Requests))
+	for _, r := range repBundle.Requests {
+		byID[r.RequestID] = r
+	}
+	if r := byID[reqRF]; r.TransitionCount != 18 || r.ReturnTransitions != 4 || r.TransitionsIncomplete {
+		t.Fatalf("unexpected bundle review_flow_v1 transitions: %+v", r)
+	}
+	if r := byID[reqLeg]; r.TransitionCount != 6 || r.ReturnTransitions != 2 || r.TransitionsIncomplete {
+		t.Fatalf("unexpected bundle legacy transitions: %+v", r)
+	}
+}
+
 func makeMinimalRequestReport(reqID, from, to, asOf string, turns int, totalTok int64) store.RequestMetricsReport {
 	return store.RequestMetricsReport{
 		ProjectID:   "11111111-1111-4111-8111-111111111111",

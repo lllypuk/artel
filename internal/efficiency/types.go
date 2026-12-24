@@ -448,6 +448,7 @@ type CardTransition struct {
 	CardID    string `json:"card_id"`
 	From      string `json:"from"`
 	To        string `json:"to"`
+	Action    string `json:"action,omitempty"`
 	Revision  string `json:"revision"`
 	Version   int64  `json:"version"`
 	Author    string `json:"author"`
