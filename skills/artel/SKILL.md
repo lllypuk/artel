@@ -161,10 +161,11 @@ From the returned JSON, present a concise summary to the owner:
   either role) or single agent with isolated role sessions (`single_agent_isolated_sessions`).
 - **Isolation & limits**: `isolation.effective_mode` reports the configured/supported **research**
   mode (`native`, using a trusted adapter profile — it is a static configuration report, never a
-  live verification of adapter sandboxing); report host Linux process supervision from
-  `dependencies.research_supervision_supported`. The adapter confirms `sandbox_option` only during
-  ACP session setup on an actual research turn, never during `init`. `coordinator` and `developer`
-  role sandbox guarantees are separate profile properties and must be verified independently.
+  live verification of adapter sandboxing, and ordinary requests never auto-invoke research); report
+  host Linux process supervision from `dependencies.research_supervision_supported`. The adapter
+  confirms `sandbox_option` only during ACP session setup on an actual research turn, never during
+  `init`. `coordinator` and `developer` role sandbox guarantees are separate profile properties and
+  must be verified independently.
 - **Explicit `limitations` and `unverified` items**: clearly state that local `init` and
   `projects readiness` never verify provider login, API keys, quotas, or model availability, and
   Artel never guesses models or logins.
@@ -387,9 +388,10 @@ leaves `arteld` running):
 arteltui
 ```
 
-Key TUI views: `b` opens Upstream goals Kanban; `t` from overview opens Downstream tasks Kanban;
-`Enter` on a task opens `ViewRequest` (with `t` for «Время и ревью» and `o` for open decisions or
-blocks); `q` exits cleanly.
+Key TUI views: `b` or `t` from overview opens the tasks Kanban board (`ViewKanbanTasks`, backed by
+`GET /v1/kanban/tasks` across active projects, with `f` to cycle the project filter); `Enter` on a
+task opens `ViewRequest` (with `t` for «Время и ревью» and `o` for open decisions or blocks); `q`
+exits cleanly.
 
 ### Honest status reporting and owner decisions
 
@@ -495,9 +497,9 @@ restarting the daemon or interrupting active work in other projects:
      separating queued/ready projects from stopped projects with the exact failing check or
      divergence reason (never claim full success when any project was skipped or blocked).
    - Remind the owner that all **active** attached projects (archived projects are excluded) and
-     their ordinary requests appear together on the shared read-only Kanban board (`arteltui`: `t`
-     for Downstream tasks across active projects, `b` for Upstream goals) without restarting
-     `arteld`, and can be inspected individually with
+     their ordinary requests appear together on the shared read-only tasks Kanban board (`arteltui`:
+     `b` or `t` for tasks across active projects, `f` to cycle the project filter) without
+     restarting `arteld`, and can be inspected individually with
      `artelctl requests show|cards|channel|decisions|reviews|result` using each returned
      `<REQUEST_UUID>`.
 
