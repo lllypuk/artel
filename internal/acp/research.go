@@ -182,7 +182,7 @@ func (t ResearchTurn) probe() error {
 		local.ValidatePrivateDir(t.HomeDir) != nil {
 		return ErrResearchPolicyUnconfirmed
 	}
-	return ProbeResearchSupervision()
+	return ProbeResearchMode(t.Mode)
 }
 
 func resolveResearchMaxOutputBytes(limit int) (int, error) {

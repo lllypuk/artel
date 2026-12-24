@@ -303,6 +303,15 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 		projStatic.ID:    projStatic,
 	}
 
+	// Exact v0.2.0 ResearchConfig.Version() digest for the fixed native fixture
+	// below; both explicit mode="native" and omitted mode="" must resolve it.
+	const v020NativeResearchDigest = "765133e4636db4a7d92041b9ab264b1209de088c9400fbb133f7b001bc811ab4"
+	resImplicit := res
+	resImplicit.Mode = ""
+	if res.Version() != v020NativeResearchDigest || resImplicit.Version() != v020NativeResearchDigest {
+		t.Fatalf("native research digest drifted from v0.2.0: explicit=%s implicit=%s want=%s", res.Version(), resImplicit.Version(), v020NativeResearchDigest)
+	}
+
 	bindingA := domain.ProjectACPBinding{
 		ProjectID:             projA.ID,
 		Version:               1,
@@ -311,7 +320,7 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 		Coordinator:           domain.ProfileRef{Name: "coord", Version: coord.Version()},
 		Developer:             domain.ProfileRef{Name: "dev-a", Version: devA.Version()},
 		Review:                &domain.ProfileRef{Name: "rev", Version: rev.Version()},
-		Research:              &domain.ProfileRef{Name: "res", Version: res.Version()},
+		Research:              &domain.ProfileRef{Name: "res", Version: v020NativeResearchDigest},
 		DeliveryChecks:        &domain.ProfileRef{Name: "chk", Version: chk.Version()},
 		MaxConcurrentRequests: 2,
 	}
@@ -392,6 +401,14 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	assertBindingIssueCode(t, resolved.BindingIssues[projStatic.ID], BindingIssueStaticConflict, "")
 	if _, hasArchIssue := resolved.BindingIssues[projArchived.ID]; hasArchIssue {
 		t.Fatalf("archived project should not emit active binding issues: %+v", resolved.BindingIssues[projArchived.ID])
+	}
+
+	// Omitted mode="" in catalog still resolves the same v0.2.0 digest binding.
+	baseImplicit := CloneConfig(base)
+	baseImplicit.ResearchProfiles["res"] = resImplicit
+	resolvedImplicit := ResolveBindings(baseImplicit, map[string]domain.Project{projA.ID: projA}, []domain.ProjectACPBinding{bindingA})
+	if _, ok := resolvedImplicit.Config.Projects[projA.ID]; !ok || len(resolvedImplicit.BindingIssues) != 0 {
+		t.Fatalf("omitted mode native catalog entry failed to resolve v0.2.0 binding: issues=%+v", resolvedImplicit.BindingIssues)
 	}
 }
 

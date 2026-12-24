@@ -87,8 +87,11 @@ func TestConfigResearchModes(t *testing.T) {
 	if err := local.WritePrivateFile(catPath, []byte(catRaw), false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadConfig(catPath); err == nil || !strings.Contains(err.Error(), "landlock") || !strings.Contains(err.Error(), "native") {
-		t.Fatalf("expected actionable migration error for named landlock research profile, got %v", err)
+	if _, err := ReadConfig(catPath); err == nil ||
+		!strings.Contains(err.Error(), "landlock") ||
+		!strings.Contains(err.Error(), "research_profiles") ||
+		!strings.Contains(err.Error(), "research_profile") {
+		t.Fatalf("expected catalog-specific migration error for named landlock research profile, got %v", err)
 	}
 }
 

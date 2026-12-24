@@ -2225,3 +2225,22 @@ func TestInitOfflineProjectDoesNotUseForeignCheckout(t *testing.T) {
 	}
 	assertInitNoSentinelExec(t, fx.marker)
 }
+
+func TestInitOfflineSurfacesLandlockMigrationDiagnostic(t *testing.T) {
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "legacy-cfg")
+	legacy := `{"artelctl":"` + fx.artelctl + `","profiles":{"coord":{"command":["` + filepath.Join(fx.binDir, "agy") + `"],"home":"` + filepath.Join(fx.profiles, "c") + `","model":"m"}},"research_profiles":{"legacy":{"mode":"landlock"}}}`
+	if err := local.WritePrivateFile(fx.acpCfgPath, []byte(legacy), false); err != nil {
+		t.Fatal(err)
+	}
+	baseArgs := []string{"--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld}
+	prev, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, baseArgs...)...)
+	if !hasInitIssueCode(prev.Blockers, "existing_config_invalid") || !strings.Contains(prev.Blockers[0].Message, "research_profiles") {
+		t.Fatalf("expected landlock migration diagnostic in offline preview blocker, got %+v", prev.Blockers)
+	}
+	_, errApply := runInitCLI(t, 1, append([]string{"--apply", "--coordinator-model", "m", "--developer-model", "m"}, baseArgs...)...)
+	if !strings.Contains(errApply, "research_profiles") || !strings.Contains(errApply, "landlock") {
+		t.Fatalf("expected landlock migration diagnostic on offline --apply, got %q", errApply)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}

@@ -38,8 +38,8 @@ var (
 	// rejected the temporary detached worktree state.
 	ErrResearchVerifyFailed = errors.New("research turn post-run verification failed")
 
-	// ErrResearchRuntimeCleanup reports that the ephemeral research TMPDIR
-	// directory could not be safely removed.
+	// ErrResearchRuntimeCleanup reports that the ephemeral research runtime root
+	// directory (containing the turn's TMPDIR) could not be safely removed.
 	ErrResearchRuntimeCleanup = errors.New("research runtime directory cleanup failed")
 )
 
@@ -166,7 +166,6 @@ type ResearchOutcome struct {
 
 type ephemeralResearchRuntime struct {
 	root    string
-	homeDir string
 	tmpDir  string
 	dev     uint64
 	ino     uint64
@@ -234,7 +233,7 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 	}
 
 	home := req.Profile.Home
-	denied := slices.DeleteFunc(e.deniedPaths(req.Profile.Home), func(path string) bool { return path == home })
+	denied := e.deniedPaths(home)
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
 		Executable:           req.Executable,
@@ -430,12 +429,7 @@ func (e *ResearchExecutor) createEphemeralRuntime(wt *worktree.ResearchWorktree)
 	if err := local.EnsurePrivateDir(root); err != nil {
 		return nil, err
 	}
-	homeDir := filepath.Join(root, "home")
 	tmpDir := filepath.Join(root, "tmp")
-	if err := local.EnsurePrivateDir(homeDir); err != nil {
-		_ = os.RemoveAll(root)
-		return nil, err
-	}
 	if err := local.EnsurePrivateDir(tmpDir); err != nil {
 		_ = os.RemoveAll(root)
 		return nil, err
@@ -455,11 +449,10 @@ func (e *ResearchExecutor) createEphemeralRuntime(wt *worktree.ResearchWorktree)
 		return nil, err
 	}
 	return &ephemeralResearchRuntime{
-		root:    root,
-		homeDir: homeDir,
-		tmpDir:  tmpDir,
-		dev:     st.Dev,
-		ino:     st.Ino,
+		root:   root,
+		tmpDir: tmpDir,
+		dev:    st.Dev,
+		ino:    st.Ino,
 	}, nil
 }
 
@@ -510,11 +503,14 @@ func (r *ephemeralResearchRuntime) cleanup() error {
 }
 
 func (e *ResearchExecutor) deniedPaths(profileHome string) []string {
-	denied := make([]string, 0, len(e.PrivateReadDeniedPaths)+2)
-	denied = append(denied, e.DataDir)
-	denied = append(denied, e.PrivateReadDeniedPaths...)
-	if profileHome != "" {
-		denied = append(denied, profileHome)
+	denied := make([]string, 0, len(e.PrivateReadDeniedPaths)+1)
+	if e.DataDir != "" && e.DataDir != profileHome {
+		denied = append(denied, e.DataDir)
+	}
+	for _, path := range e.PrivateReadDeniedPaths {
+		if path != "" && path != profileHome {
+			denied = append(denied, path)
+		}
 	}
 	return denied
 }

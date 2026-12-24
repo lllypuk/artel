@@ -322,26 +322,6 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}, nil
 }
 
-// HasResearchCoordinator checks that arteld loaded --acp-config and configured
-// a coordinator profile for projectID without inspecting disk or Git.
-func (r *ProjectReadiness) HasResearchCoordinator(projectID string) error {
-	return hasResearchCoordinatorInSnapshot(r.snapshot(), projectID)
-}
-
-func hasResearchCoordinatorInSnapshot(snap *ACPRuntimeSnapshot, projectID string) error {
-	if snap == nil || !snap.ACPLoaded {
-		return domain.Conflict("ACP coordinator is not configured; manual propose remains available")
-	}
-	proj, ok := loadedProjectFromSnapshot(snap, projectID)
-	if !ok {
-		return domain.Conflict("project coordinator profile is not configured; manual propose remains available")
-	}
-	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
-		return domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
-	}
-	return nil
-}
-
 // CheckResearchProjectPaths protects private state and managed worktrees
 // before enqueue and when revalidating a claim.
 func (r *ProjectReadiness) CheckResearchProjectPaths(projectRoot, repoCommonDir string) error {

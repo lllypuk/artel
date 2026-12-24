@@ -159,10 +159,12 @@ From the returned JSON, present a concise summary to the owner:
 - **Roles & recommended team**: available roles (`coordinator`, `developer`, optional `review`,
   `research`, `delivery_checks`), mixed team when multiple agents are available (owner may override
   either role) or single agent with isolated role sessions (`single_agent_isolated_sessions`).
-- **Isolation & limits**: `isolation.effective_mode` reports **research** isolation (`native`
-  trusted adapter sandbox with confirmed `sandbox_option` and Linux process supervision).
-  `coordinator` and `developer` role sandbox guarantees are separate profile properties and must be
-  verified independently.
+- **Isolation & limits**: `isolation.effective_mode` reports the configured/supported **research**
+  mode (`native`, using a trusted adapter profile — it is a static configuration report, never a
+  live verification of adapter sandboxing); report host Linux process supervision from
+  `dependencies.research_supervision_supported`. The adapter confirms `sandbox_option` only during
+  ACP session setup on an actual research turn, never during `init`. `coordinator` and `developer`
+  role sandbox guarantees are separate profile properties and must be verified independently.
 - **Explicit `limitations` and `unverified` items**: clearly state that local `init` and
   `projects readiness` never verify provider login, API keys, quotas, or model availability, and
   Artel never guesses models or logins.

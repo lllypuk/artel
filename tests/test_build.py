@@ -59,6 +59,13 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(len(blocks), 1, workflow)
         script = textwrap.dedent(blocks[0])
 
+        expected_packages = [
+            "github.com/lllypuk/artel/cmd/artelctl",
+            "github.com/lllypuk/artel/cmd/arteld",
+            "github.com/lllypuk/artel/internal/acp",
+            "github.com/lllypuk/artel/internal/app",
+            "github.com/lllypuk/artel/internal/domain",
+        ]
         stubs = """
             golangci-lint() { echo "golangci-lint v2.16.0"; }
             gofmt() { :; }
@@ -66,6 +73,8 @@ class BuildTests(unittest.TestCase):
                 if [[ "$1" == version ]]; then echo "go1.27.5"; return 0; fi
                 if [[ "$1" == list && "$2" == "./..." ]]; then
                     printf '%s\\n' \
+                        github.com/lllypuk/artel/cmd/artelctl \
+                        github.com/lllypuk/artel/cmd/arteld \
                         github.com/lllypuk/artel/internal/acp \
                         github.com/lllypuk/artel/internal/app \
                         github.com/lllypuk/artel/internal/domain
@@ -99,9 +108,8 @@ class BuildTests(unittest.TestCase):
                         self.assertIn("-count=1", args)
                         if is_race:
                             self.assertIn("-timeout=20m", args)
-                        self.assertIn("github.com/lllypuk/artel/internal/acp", args)
-                        self.assertIn("github.com/lllypuk/artel/internal/app", args)
-                        self.assertIn("github.com/lllypuk/artel/internal/domain", args)
+                        pkg_args = [arg for arg in args[1:] if not arg.startswith("-")]
+                        self.assertEqual(pkg_args, expected_packages)
                         self.assertFalse(any(arg.startswith(("-run", "-skip")) for arg in args))
                 if success:
                     self.assertIn("build ./cmd/...", trace)

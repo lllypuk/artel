@@ -222,9 +222,6 @@ func assertDynamicAttachBeforeAndAfterFirstRefresh(
 	if checkRunner.HasProjectCheck(projA.ID) {
 		t.Fatal("expected unbound projA to have no delivery check before refresh")
 	}
-	if err := readiness.HasResearchCoordinator(projA.ID); err == nil {
-		t.Fatal("expected unbound projA to lack research coordinator before refresh")
-	}
 
 	bindProjectInStore(t, f.s, makeFullProjectBinding(projA, filepath.Join(projA.RootPath, ".git"), "sha1", cat, true, true, 1))
 	snap1, err := runtime.Refresh(t.Context())
@@ -233,9 +230,6 @@ func assertDynamicAttachBeforeAndAfterFirstRefresh(
 	}
 	if rep, err := readiness.Check(t.Context(), projA.ID); err != nil || !rep.Ready || !rep.Configured.RevmuxConfigured {
 		t.Fatalf("expected projA ready with revmux after refresh, got %+v err=%v", rep, err)
-	}
-	if err := readiness.HasResearchCoordinator(projA.ID); err != nil {
-		t.Fatalf("expected projA research coordinator ready after refresh, got %v", err)
 	}
 	if !checkRunner.HasProjectCheck(projA.ID) {
 		t.Fatal("expected projA delivery check enabled after refresh")

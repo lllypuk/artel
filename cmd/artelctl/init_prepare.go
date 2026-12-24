@@ -68,7 +68,7 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 	if report.Team.Mode == "indeterminate" {
 		report.Limitations = append(report.Limitations, "team adapter mix is indeterminate because at least one selected catalog profile uses an unrecognized adapter command")
 	}
-	report.Isolation = buildInitIsolationInfo()
+	report.Isolation = buildInitIsolationInfo(report.CurrentProject)
 	return report
 }
 
@@ -83,15 +83,21 @@ func derefString(p *string) string {
 	return *p
 }
 
-func buildInitIsolationInfo() initIsolationInfo {
+func buildInitIsolationInfo(cur *initCurrentProjectInfo) initIsolationInfo {
+	effective := initIsolationNative
+	notes := []string{
+		"native agent sandboxes are enabled by default where supported (agy --sandbox, Codex workspace/research policy)",
+		"research uses a trusted native adapter profile with confirmed sandbox_option and process supervision",
+	}
+	if cur != nil && cur.Attached && cur.Configured != nil && cur.Configured.ResearchMode != nil && *cur.Configured.ResearchMode != acp.ResearchNative {
+		effective = string(*cur.Configured.ResearchMode)
+		notes = append(notes, "running project reports an unsupported legacy research mode ("+effective+"); upgrade arteld and migrate to a trusted native research profile")
+	}
 	return initIsolationInfo{
-		EffectiveMode:           initIsolationNative,
+		EffectiveMode:           effective,
 		NativeSandboxDefault:    true,
 		PreservesExistingPolicy: true,
-		Notes: []string{
-			"native agent sandboxes are enabled by default where supported (agy --sandbox, Codex workspace/research policy)",
-			"research uses a trusted native adapter profile with confirmed sandbox_option and process supervision",
-		},
+		Notes:                   notes,
 	}
 }
 
@@ -336,6 +342,9 @@ func checkLiveRepeatConflicts(opts initCLIOptions, env *initEnvironment, cur *in
 	}
 	if opts.hasMaxConcurrent && cur.Configured.MaxConcurrentRequests != nil && opts.maxConcurrent != *cur.Configured.MaxConcurrentRequests {
 		appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already attached with a different max_concurrent_requests")
+	}
+	if cur.Configured.ResearchMode != nil && *cur.Configured.ResearchMode != acp.ResearchNative {
+		appendUniqueInitIssue(blockers, "existing_research_mode_unsupported", "running project is configured with unsupported legacy research mode; upgrade arteld and migrate to a trusted native research profile")
 	}
 	checkLiveProfileRefConflict(opts.coordinator, opts.coordinatorVersion, cur.Configured.CoordinatorProfile, "coordinator", blockers)
 	checkLiveProfileRefConflict(opts.developer, opts.developerVersion, cur.Configured.DeveloperProfile, "developer", blockers)
@@ -840,7 +849,11 @@ func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, repo
 		appendUniqueInitIssue(&report.Blockers, "daemon_not_running", "live attach flags (--approve-attach / --request-id) require a running verified arteld; refusing offline config preparation")
 	}
 	if env.existingCfg.Exists && !env.existingCfg.Valid {
-		appendUniqueInitIssue(&report.Blockers, "existing_config_invalid", "existing ACP config file is invalid or unsafe; fix or relocate it manually instead of overwriting")
+		msg := "existing ACP config file is invalid or unsafe; fix or relocate it manually instead of overwriting"
+		if env.existingCfg.Issue != nil && strings.Contains(env.existingCfg.Issue.Message, "landlock") {
+			msg = env.existingCfg.Issue.Message
+		}
+		appendUniqueInitIssue(&report.Blockers, "existing_config_invalid", msg)
 	}
 	checkOfflineArtelctlPreflight(opts, env, &report.Blockers)
 	if opts.arteldBin != "" && !env.installation.ArteldOK {
@@ -2974,7 +2987,7 @@ func finishLiveAttachReport(
 		Configured:    &cfgCopy,
 	}
 	report.Team = buildTeamFromAttachedReceipt(receipt, readiness)
-	report.Isolation = buildInitIsolationInfo()
+	report.Isolation = buildInitIsolationInfo(report.CurrentProject)
 	report.Unverified = slices.Clone(readiness.Unverified)
 	if readiness.Ready {
 		report.Status = "attached"
