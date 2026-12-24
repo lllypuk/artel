@@ -58,6 +58,7 @@ type RequestInput struct {
 	DependsOn       []string                     `json:"depends_on,omitempty"`
 	Consultation    bool                         `json:"consultation,omitempty"`
 	State           string                       `json:"state,omitempty"`
+	ReviewAction    string                       `json:"review_action,omitempty"`
 	ExpectedVersion int64                        `json:"expected_version,omitempty"`
 	Revision        string                       `json:"revision,omitempty"`
 	Verification    string                       `json:"verification,omitempty"`
@@ -260,6 +261,7 @@ type RequestMutationPlan struct {
 type RequestCommitGuard struct {
 	RequireReadyWorkspace bool
 	ExpectedWorkspace     *RequestWorkspace
+	ExpectedMoveRevision  string
 	ExpectedCloseCards    []domain.VerifiedCard
 	ReviewPolicy          *ReviewPolicy
 }
@@ -308,6 +310,11 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	}
 	if found {
 		return RequestMutationPlan{Replay: &result}, nil
+	}
+	if target.Action != "create" {
+		if err = t.requireSupportedProtocol(); err != nil {
+			return RequestMutationPlan{}, err
+		}
 	}
 	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" {
 		return RequestMutationPlan{}, nil
@@ -376,7 +383,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if err := t.validateMove(c, in); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if in.State == "planned" || in.State == "development" {
+	if !moveNeedsWorkspaceVerification(t.request, in) {
 		return RequestMutationPlan{}, nil
 	}
 	if !hasWS || ws.State != RequestWorkspaceReady {
@@ -393,7 +400,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 		ProjectRoot:      projectRoot,
 		Workspace:        ws,
 
-		RequireTip:        t.Actor != domain.Coordinator && in.State == "review",
+		RequireTip:        moveRequiresTip(t.request, t.Actor, c.State, in),
 		EffectiveRevision: effective,
 	}, nil
 }
@@ -607,6 +614,9 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	if t.Action == "create" {
 		return t.createRequest(in)
 	}
+	if err := t.requireSupportedProtocol(); err != nil {
+		return nil, err
+	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return nil, err
 	}
@@ -641,7 +651,7 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	case "approve-card":
 		return t.approveCard(in)
 	case "move":
-		return t.move(in)
+		return t.move(in, guard)
 	case "ask":
 		return t.ask(in)
 	case "answer":
@@ -1042,6 +1052,9 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 		Reason:    in.Reason,
 		CreatedAt: t.now,
 	}
+	if t.request.UsesReviewFlow() {
+		change.Action = domain.CardTransitionActionApproveConsultation
+	}
 	if err = t.recordCardApprovalTransition(change, prevDepsJSON); err != nil {
 		return nil, err
 	}
@@ -1049,6 +1062,16 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 }
 
 func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
+	if t.request.UsesReviewFlow() {
+		_, err := t.validateReviewFlowMove(c, in)
+		return err
+	}
+	if in.ReviewAction != "" {
+		if !domain.CardReviewAction(in.ReviewAction) {
+			return domain.Invalid("invalid review action")
+		}
+		return domain.Conflict("review actions are unavailable for legacy requests")
+	}
 	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
 		return err
 	}
@@ -1136,7 +1159,7 @@ func (t *requestTx) requireDependenciesDone(dependsOn []string) error {
 	return nil
 }
 
-func (t *requestTx) move(in RequestInput) (any, error) {
+func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
 		return nil, err
@@ -1148,7 +1171,13 @@ func (t *requestTx) move(in RequestInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if t.request.UsesReviewFlow() {
+		return t.moveReviewFlow(c, in, guard)
+	}
 	if err = t.validateMove(c, in); err != nil {
+		return nil, err
+	}
+	if err = checkMoveCommitRevisionGuard(c, in, guard); err != nil {
 		return nil, err
 	}
 	old := c.State

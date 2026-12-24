@@ -1,0 +1,437 @@
+package store
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"unicode/utf8"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func (t *requestTx) requireSupportedProtocol() error {
+	if !t.request.HasSupportedProtocol() {
+		return domain.Conflict("unsupported request protocol version")
+	}
+	return nil
+}
+
+func moveNeedsWorkspaceVerification(req domain.Request, in RequestInput) bool {
+	if req.UsesReviewFlow() && in.ReviewAction == domain.CardReviewActionRework {
+		return false
+	}
+	return in.State != "planned" && in.State != "development"
+}
+
+func moveRequiresTip(req domain.Request, actor, fromState string, in RequestInput) bool {
+	if req.UsesReviewFlow() {
+		if in.ReviewAction == domain.CardReviewActionResubmit {
+			return true
+		}
+		return in.ReviewAction == "" && fromState == "development" && in.State == "review"
+	}
+	return actor != domain.Coordinator && in.State == "review"
+}
+
+func (t *requestTx) validateReviewFlowMove(c domain.RequestCard, in RequestInput) ([]domain.CardDependencyAcceptance, error) {
+	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
+		return nil, err
+	}
+	if err := validateReviewFlowStageAndAction(c.State, in); err != nil {
+		return nil, err
+	}
+	if !domain.CanPerformReviewFlowMove(c.State, in.State, in.ReviewAction) {
+		return nil, domain.Conflict("card transition unavailable")
+	}
+	if err := t.validateReviewFlowRoleAndReason(c.State, in); err != nil {
+		return nil, err
+	}
+	if c.InConsultation() {
+		return nil, domain.Conflict("card requires coordinator approval after planning consultation")
+	}
+	if err := validateReviewFlowCardStatus(c, in); err != nil {
+		return nil, err
+	}
+	if err := validateReviewFlowRevision(c, in); err != nil {
+		return nil, err
+	}
+	if in.ReviewAction == domain.CardReviewActionRework {
+		return nil, nil
+	}
+	return t.requireDependenciesAccepted(c.DependsOn)
+}
+
+func validateReviewFlowStageAndAction(from string, in RequestInput) error {
+	if !domain.CardStage(in.State) {
+		return domain.Invalid("invalid card transition")
+	}
+	if in.ReviewAction != "" {
+		if !domain.CardReviewAction(in.ReviewAction) {
+			return domain.Invalid("invalid review action")
+		}
+		if in.State != from {
+			return domain.Invalid("review action state must match current card stage")
+		}
+		return nil
+	}
+	if in.State == from {
+		return domain.Invalid("invalid card transition")
+	}
+	return nil
+}
+
+func (t *requestTx) validateReviewFlowRoleAndReason(from string, in RequestInput) error {
+	if t.Actor == domain.Coordinator {
+		if !domain.CanCoordinatorPerformReviewFlowMove(from, in.State, in.ReviewAction) {
+			return requestDenied()
+		}
+		if !validResultText(in.Reason, 4096, true) {
+			return domain.Invalid("coordinator intervention requires a reason")
+		}
+		return nil
+	}
+	if !domain.CanDeveloperPerformReviewFlowMove(from, in.State, in.ReviewAction) {
+		return requestDenied()
+	}
+	if !validResultText(in.Reason, 4096, false) {
+		return domain.Invalid("invalid reason")
+	}
+	return nil
+}
+
+func validateReviewFlowCardStatus(c domain.RequestCard, in RequestInput) error {
+	switch in.ReviewAction {
+	case domain.CardReviewActionAccept:
+		switch c.ReviewStatus {
+		case domain.CardReviewStatusPendingReview, domain.CardReviewStatusReverifyRequired:
+			return nil
+		case domain.CardReviewStatusAccepted:
+			return domain.Conflict("card is already accepted")
+		case domain.CardReviewStatusReworkRequested:
+			return domain.Conflict("card requires developer resubmission")
+		default:
+			return domain.Conflict("card is not awaiting review")
+		}
+	case domain.CardReviewActionRework:
+		switch c.ReviewStatus {
+		case domain.CardReviewStatusPendingReview, domain.CardReviewStatusAccepted, domain.CardReviewStatusReverifyRequired:
+			return nil
+		case domain.CardReviewStatusReworkRequested:
+			return domain.Conflict("card is already awaiting rework")
+		default:
+			return domain.Conflict("card is not awaiting review")
+		}
+	case domain.CardReviewActionResubmit:
+		if c.ReviewStatus != domain.CardReviewStatusReworkRequested {
+			return domain.Conflict("card is not awaiting rework")
+		}
+		return nil
+	default:
+		if domain.CardReviewStage(c.State) && c.ReviewStatus == domain.CardReviewStatusReworkRequested {
+			return domain.Conflict("card requires developer resubmission")
+		}
+		return nil
+	}
+}
+
+func validateReviewFlowRevision(c domain.RequestCard, in RequestInput) error {
+	switch {
+	case in.ReviewAction == domain.CardReviewActionRework || (in.ReviewAction == "" && in.State == "development"):
+		if in.Revision != "" {
+			return domain.Invalid("invalid revision for card stage")
+		}
+		return nil
+	case in.ReviewAction == domain.CardReviewActionResubmit || (in.ReviewAction == "" && c.State == "development" && in.State == "review"):
+		if in.Revision == "" {
+			return domain.Invalid("exact candidate revision required")
+		}
+		if !validRevision(in.Revision) {
+			return domain.Invalid("invalid revision for card stage")
+		}
+		return nil
+	default:
+		if !validRevision(c.Revision) {
+			return domain.Conflict("submitted card revision required")
+		}
+		if in.Revision != "" {
+			if !validRevision(in.Revision) {
+				return domain.Invalid("invalid revision for card stage")
+			}
+			if in.Revision != c.Revision {
+				return domain.Conflict("card revision cannot be substituted")
+			}
+		}
+		return nil
+	}
+}
+
+func (t *requestTx) loadRequestCardsMap() (map[string]domain.RequestCard, error) {
+	rows, err := t.tx.QueryContext(t.ctx, "SELECT record FROM request_cards WHERE request_id=? ORDER BY id", t.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	cards := make(map[string]domain.RequestCard)
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var c domain.RequestCard
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, err
+		}
+		cards[c.ID] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cards, nil
+}
+
+func cardAcceptanceValid(cardID string, cards map[string]domain.RequestCard, memo map[string]bool, visiting map[string]bool) bool {
+	if valid, ok := memo[cardID]; ok {
+		return valid
+	}
+	if visiting[cardID] {
+		return false
+	}
+	c, ok := cards[cardID]
+	if !ok || !c.HasValidAcceptance() || !validRevision(c.Revision) {
+		memo[cardID] = false
+		return false
+	}
+	if len(c.Acceptance.Dependencies) != len(c.DependsOn) {
+		memo[cardID] = false
+		return false
+	}
+	visiting[cardID] = true
+	defer delete(visiting, cardID)
+
+	pinned := make(map[string]domain.CardDependencyAcceptance, len(c.Acceptance.Dependencies))
+	for _, d := range c.Acceptance.Dependencies {
+		pinned[d.CardID] = d
+	}
+	for _, depID := range c.DependsOn {
+		if !cardAcceptanceValid(depID, cards, memo, visiting) {
+			memo[cardID] = false
+			return false
+		}
+		dep := cards[depID]
+		got, exists := pinned[depID]
+		if !exists || got.Version != dep.Acceptance.Version || got.Revision != dep.Acceptance.Revision {
+			memo[cardID] = false
+			return false
+		}
+	}
+	memo[cardID] = true
+	return true
+}
+
+func (t *requestTx) requireDependenciesAccepted(dependsOn []string) ([]domain.CardDependencyAcceptance, error) {
+	if len(dependsOn) == 0 {
+		return nil, nil
+	}
+	cards, err := t.loadRequestCardsMap()
+	if err != nil {
+		return nil, err
+	}
+	sortedDeps := slices.Clone(dependsOn)
+	slices.Sort(sortedDeps)
+	memo := make(map[string]bool, len(cards))
+	visiting := make(map[string]bool, len(cards))
+	accepted := make([]domain.CardDependencyAcceptance, 0, len(sortedDeps))
+	for _, depID := range sortedDeps {
+		dep, ok := cards[depID]
+		if !ok {
+			return nil, &domain.Error{Code: "not_found", Message: "request resource not found"}
+		}
+		if !cardAcceptanceValid(depID, cards, memo, visiting) {
+			return nil, domain.Conflict("unaccepted dependency")
+		}
+		accepted = append(accepted, domain.CardDependencyAcceptance{
+			CardID:   dep.ID,
+			Version:  dep.Acceptance.Version,
+			Revision: dep.Acceptance.Revision,
+		})
+	}
+	return accepted, nil
+}
+
+func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard *RequestCommitGuard) (domain.RequestCard, error) {
+	deps, err := t.validateReviewFlowMove(c, in)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
+	if err := checkMoveCommitRevisionGuard(c, in, guard); err != nil {
+		return domain.RequestCard{}, err
+	}
+	oldState := c.State
+	wasAccepted := c.HasValidAcceptance()
+	action := applyReviewFlowMutation(&c, in, t.Actor, t.now, deps)
+
+	if err := t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID); err != nil {
+		return domain.RequestCard{}, err
+	}
+	change := domain.CardTransition{
+		RequestID: t.RequestID,
+		CardID:    c.ID,
+		From:      oldState,
+		To:        c.State,
+		Action:    action,
+		Revision:  c.Revision,
+		Version:   c.Version,
+		Author:    t.Actor,
+		Reason:    in.Reason,
+		CreatedAt: t.now,
+	}
+	if err := t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID); err != nil {
+		return domain.RequestCard{}, err
+	}
+	if in.ReviewAction == domain.CardReviewActionRework && wasAccepted {
+		if err := t.invalidateDependentCardsTx(c.ID, in.Reason); err != nil {
+			return domain.RequestCard{}, err
+		}
+	}
+	return c, nil
+}
+
+func checkMoveCommitRevisionGuard(c domain.RequestCard, in RequestInput, guard *RequestCommitGuard) error {
+	if guard == nil || guard.ExpectedMoveRevision == "" {
+		return nil
+	}
+	effective := in.Revision
+	if effective == "" {
+		effective = c.Revision
+	}
+	if effective != guard.ExpectedMoveRevision {
+		return domain.Conflict("card revision changed during verification")
+	}
+	return nil
+}
+
+func applyReviewFlowMutation(
+	c *domain.RequestCard,
+	in RequestInput,
+	actor, now string,
+	deps []domain.CardDependencyAcceptance,
+) string {
+	switch in.ReviewAction {
+	case domain.CardReviewActionAccept:
+		c.Version++
+		c.ReviewStatus = domain.CardReviewStatusAccepted
+		c.Acceptance = &domain.CardAcceptance{
+			Version:      c.Version,
+			Revision:     c.Revision,
+			Author:       actor,
+			Reason:       in.Reason,
+			AcceptedAt:   now,
+			Dependencies: deps,
+		}
+		return domain.CardTransitionActionAccept
+	case domain.CardReviewActionRework:
+		c.Version++
+		c.ReviewStatus = domain.CardReviewStatusReworkRequested
+		c.Revision = ""
+		c.Acceptance = nil
+		return domain.CardTransitionActionRework
+	case domain.CardReviewActionResubmit:
+		c.Version++
+		if c.ReviewRound < 1 {
+			c.ReviewRound = 1
+		}
+		c.ReviewRound++
+		c.ReviewStatus = domain.CardReviewStatusPendingReview
+		c.Revision = in.Revision
+		c.Acceptance = nil
+		return domain.CardTransitionActionResubmit
+	default:
+		oldState := c.State
+		c.State = in.State
+		c.Version++
+		switch {
+		case c.State == "development":
+			c.Revision = ""
+			return domain.CardTransitionActionStart
+		case oldState == "development" && c.State == "review":
+			c.Revision = in.Revision
+			c.ReviewStatus = domain.CardReviewStatusPendingReview
+			c.ReviewRound = 1
+			c.Acceptance = nil
+			return domain.CardTransitionActionSubmit
+		default:
+			return domain.CardTransitionActionStageAdvance
+		}
+	}
+}
+
+func (t *requestTx) invalidateDependentCardsTx(rootCardID, reworkReason string) error {
+	cards, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	dependents := make(map[string][]string, len(cards))
+	for id, card := range cards {
+		for _, depID := range card.DependsOn {
+			dependents[depID] = append(dependents[depID], id)
+		}
+	}
+	for depID := range dependents {
+		slices.Sort(dependents[depID])
+	}
+
+	reason := formatDependencyInvalidationReason(rootCardID, reworkReason)
+	visited := map[string]bool{rootCardID: true}
+	queue := append([]string{}, dependents[rootCardID]...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if visited[id] {
+			continue
+		}
+		visited[id] = true
+		queue = append(queue, dependents[id]...)
+
+		card := cards[id]
+		if card.State == "planned" || card.State == "done" {
+			continue
+		}
+		card.Version++
+		card.Acceptance = nil
+		if domain.CardReviewStage(card.State) && card.ReviewStatus != domain.CardReviewStatusReworkRequested {
+			card.ReviewStatus = domain.CardReviewStatusReverifyRequired
+		}
+		if err := t.write("UPDATE request_cards SET record=? WHERE id=?", card, card.ID); err != nil {
+			return err
+		}
+		change := domain.CardTransition{
+			RequestID: t.RequestID,
+			CardID:    card.ID,
+			From:      card.State,
+			To:        card.State,
+			Action:    domain.CardTransitionActionDependencyInvalidated,
+			Revision:  card.Revision,
+			Version:   card.Version,
+			Author:    t.Actor,
+			Reason:    reason,
+			CreatedAt: t.now,
+		}
+		if err := t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, card.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func formatDependencyInvalidationReason(rootCardID, reworkReason string) string {
+	full := fmt.Sprintf("dependency %s reworked: %s", rootCardID, reworkReason)
+	const maxBytes = 4096
+	if len(full) <= maxBytes {
+		return full
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(full[cut]) {
+		cut--
+	}
+	return full[:cut]
+}

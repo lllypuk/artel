@@ -851,6 +851,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	guard := &store.RequestCommitGuard{
 		RequireReadyWorkspace: true,
 		ExpectedWorkspace:     &verified.Binding,
+		ExpectedMoveRevision:  plan.EffectiveRevision,
 		ExpectedCloseCards:    plan.CloseCards,
 		ReviewPolicy:          policy,
 	}

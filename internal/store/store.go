@@ -101,7 +101,7 @@ var projectACPBindingsSchema string
 //go:embed legacy_epic_archive_schema.sql
 var legacyEpicArchiveSchema string
 
-const schemaVersion = 35
+const schemaVersion = 36
 
 type Store struct {
 	db                  *sql.DB
@@ -464,6 +464,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateProjectACPBindings,
 		migrateReservedV34,
 		migrateLegacyEpicRemoval,
+		migrateReviewFlowV36,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {
@@ -495,6 +496,18 @@ func migrateReservedV34(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 34 {
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=34;"); err != nil {
 			return fmt.Errorf("reserve schema version 34: %w", err)
+		}
+	}
+	return nil
+}
+
+// Advance schema version to 36 inside the shared migration transaction after
+// v35 legacy-epic checks, without creating tables or rewriting v35 records, so
+// pre-v36 binaries fail closed before mutating or scheduling review-flow state.
+func migrateReviewFlowV36(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 36 {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=36;"); err != nil {
+			return fmt.Errorf("advance schema to v36: %w", err)
 		}
 	}
 	return nil
