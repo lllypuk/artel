@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 )
 
 // ErrIncompatibleLegacyEpicData reports that a database contains legacy epic
@@ -160,9 +163,10 @@ func migrateLegacyEpicRemoval(ctx context.Context, tx *sql.Tx, version int) erro
 	return nil
 }
 
-func checkLegacyEpicCompatibilityTx(ctx context.Context, tx *sql.Tx) error {
+func requireLegacyEpicTablesTx(ctx context.Context, tx *sql.Tx) error {
 	// Require genuine tables (not views or missing tables) for all historical
-	// epic, research, and execution tables before inspecting rows.
+	// epic, research, and execution tables before inspecting rows or running
+	// v34+ historical schema probes.
 	var tableCount int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master
  WHERE type='table' AND name IN (
@@ -173,6 +177,13 @@ func checkLegacyEpicCompatibilityTx(ctx context.Context, tx *sql.Tx) error {
  )`).Scan(&tableCount); err != nil || tableCount != 14 {
 		return fmt.Errorf("%w: damaged or unverifiable legacy epic schema", ErrIncompatibleLegacyEpicData)
 	}
+	return nil
+}
+
+func checkLegacyEpicCompatibilityTx(ctx context.Context, tx *sql.Tx) error {
+	if err := requireLegacyEpicTablesTx(ctx, tx); err != nil {
+		return err
+	}
 	if err := checkLegacyEpicJSONRecordsTx(ctx, tx); err != nil {
 		return err
 	}
@@ -180,7 +191,14 @@ func checkLegacyEpicCompatibilityTx(ctx context.Context, tx *sql.Tx) error {
 }
 
 func checkLegacyEpicJSONRecordsTx(ctx context.Context, tx *sql.Tx) error {
-	// Refuse damaged or non-object JSON records rather than treating them as unlinked.
+	if err := checkLegacyEpicJSONShapesTx(ctx, tx); err != nil {
+		return err
+	}
+	return checkLegacyEpicDuplicateJSONKeysTx(ctx, tx)
+}
+
+func checkLegacyEpicJSONShapesTx(ctx context.Context, tx *sql.Tx) error {
+	// Refuse damaged or wrong-shape JSON records rather than treating them as unlinked.
 	var invalidWorkRequests bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM work_requests
@@ -215,6 +233,18 @@ func checkLegacyEpicJSONRecordsTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("%w: damaged or unverifiable request_plan_versions records", ErrIncompatibleLegacyEpicData)
 	}
 
+	var invalidCardReviewChannelRecords bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM request_cards WHERE record IS NULL OR NOT json_valid(record) OR json_type(record)!='object')
+ OR EXISTS(SELECT 1 FROM request_reviews WHERE record IS NULL OR NOT json_valid(record) OR json_type(record)!='object')
+ OR EXISTS(SELECT 1 FROM request_reviews WHERE cards_json IS NULL OR NOT json_valid(cards_json) OR json_type(cards_json)!='array')
+ OR EXISTS(SELECT 1 FROM epic_channel_messages WHERE record IS NULL OR NOT json_valid(record) OR json_type(record)!='object')`).Scan(&invalidCardReviewChannelRecords); err != nil {
+		return fmt.Errorf("%w: cannot verify card, review, or legacy channel JSON records", ErrIncompatibleLegacyEpicData)
+	}
+	if invalidCardReviewChannelRecords {
+		return fmt.Errorf("%w: damaged or unverifiable card, review, or legacy channel JSON records", ErrIncompatibleLegacyEpicData)
+	}
+
 	var invalidGoalRecords bool
 	if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM epic_goals WHERE record IS NULL OR NOT json_valid(record) OR json_type(record)!='object')
@@ -226,6 +256,123 @@ func checkLegacyEpicJSONRecordsTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("%w: damaged or unverifiable legacy epic goal records", ErrIncompatibleLegacyEpicData)
 	}
 
+	return nil
+}
+
+func checkLegacyEpicDuplicateJSONKeysTx(ctx context.Context, tx *sql.Tx) error {
+	// Reject duplicate JSON object keys at any nesting level so SQLite
+	// json_extract (first key wins) and Go encoding/json (last key wins) cannot
+	// disagree and hide legacy epic bindings or fields.
+	for _, col := range []struct {
+		name  string
+		query string
+	}{
+		{"work_requests.record", "SELECT record FROM work_requests"},
+		{"request_plan_versions.record", "SELECT record FROM request_plan_versions"},
+		{"epic_goals.record", "SELECT record FROM epic_goals"},
+		{"epic_goal_versions.record", "SELECT record FROM epic_goal_versions"},
+		{"epic_goal_decisions.record", "SELECT record FROM epic_goal_decisions"},
+	} {
+		if err := checkColumnNoDuplicateJSONKeysTx(ctx, tx, col.name, col.query); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkColumnNoDuplicateJSONKeysTx(ctx context.Context, tx *sql.Tx, name, query string) error {
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return fmt.Errorf("%w: cannot inspect %s JSON keys", ErrIncompatibleLegacyEpicData, name)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return fmt.Errorf("%w: cannot read %s JSON record", ErrIncompatibleLegacyEpicData, name)
+		}
+		if err := checkNoDuplicateJSONKeys(raw); err != nil {
+			return fmt.Errorf("%w: invalid or duplicate JSON keys in %s", ErrIncompatibleLegacyEpicData, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%w: cannot finish inspecting %s JSON keys", ErrIncompatibleLegacyEpicData, name)
+	}
+	return nil
+}
+
+func checkNoDuplicateJSONKeys(raw string) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if err := checkJSONValueNoDupKeys(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
+}
+
+func checkJSONValueNoDupKeys(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return checkJSONObjectNoDupKeys(dec)
+	case '[':
+		return checkJSONArrayNoDupKeys(dec)
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func checkJSONObjectNoDupKeys(dec *json.Decoder) error {
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate JSON key %q", key)
+		}
+		seen[key] = struct{}{}
+		if err := checkJSONValueNoDupKeys(dec); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endTok != json.Delim('}') {
+		return errors.New("expected closing JSON object brace")
+	}
+	return nil
+}
+
+func checkJSONArrayNoDupKeys(dec *json.Decoder) error {
+	for dec.More() {
+		if err := checkJSONValueNoDupKeys(dec); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endTok != json.Delim(']') {
+		return errors.New("expected closing JSON array bracket")
+	}
 	return nil
 }
 

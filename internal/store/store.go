@@ -427,6 +427,11 @@ func migrateMetrics(ctx context.Context, tx *sql.Tx, version int) error {
 }
 
 func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error {
+	if version >= 34 {
+		if err := requireLegacyEpicTablesTx(ctx, tx); err != nil {
+			return err
+		}
+	}
 	steps := []func(context.Context, *sql.Tx, int) error{
 		migrateRequests,
 		migrateACP,

@@ -11,10 +11,10 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
-// ErrBackgroundOperationStateMismatch reports that an expected background
+// errBackgroundOperationStateMismatch reports that an expected background
 // operation was not matched by a state transition, requiring the enclosing
 // transaction to roll back.
-var ErrBackgroundOperationStateMismatch = errors.New("background operation state mismatch")
+var errBackgroundOperationStateMismatch = errors.New("background operation state mismatch")
 
 const nextProjectQueueTurnSQL = `1 + max(
  coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?), 0),
@@ -50,7 +50,7 @@ func finishBackgroundOperationTx(
 	}
 	if n != 1 {
 		return fmt.Errorf("%w: finish background operation %s (%s %s->%s) affected %d rows",
-			ErrBackgroundOperationStateMismatch, opID, kind, fromState, toState, n)
+			errBackgroundOperationStateMismatch, opID, kind, fromState, toState, n)
 	}
 	return nil
 }

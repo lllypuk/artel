@@ -4,11 +4,6 @@ package domain
 // background work tracked in the shared background_operations queue.
 type BackgroundOperationKind string
 
-// ValidBackgroundOperationKind reports whether kind is explicitly supported.
-func ValidBackgroundOperationKind(_ BackgroundOperationKind) bool {
-	return false
-}
-
 // BackgroundOperationState is the shared lifecycle state of a queued daemon
 // background operation used for slot accounting and crash recovery.
 type BackgroundOperationState string

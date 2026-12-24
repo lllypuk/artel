@@ -927,6 +927,42 @@ INSERT INTO legacy_request_epic_keys(request_id,project_id,epic_key) VALUES(?,?,
 			},
 		},
 		{
+			name: "corrupted_schema_dropped_request_plan_versions",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE request_plan_versions;`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_work_requests",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE work_requests;`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_acp_turns",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE acp_turns;`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_request_cards",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE request_cards;`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_request_reviews",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE request_reviews;`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_acp_assignments",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF; DROP TABLE acp_assignments;`)
+			},
+		},
+		{
 			name: "corrupted_schema_view_for_epic_goal_requests",
 			mutate: func(t *testing.T, f v34Fixture) {
 				replaceTableWithEmptyView(t, f.path, "epic_goal_requests", `'' AS request_id,'' AS goal_id,'' AS project_id,'' AS delivery_item_key,'' AS linked_at`)
@@ -970,6 +1006,94 @@ ALTER TABLE work_requests_corrupt RENAME TO work_requests;`)
 			name: "corrupted_non_text_epic_key",
 			mutate: func(t *testing.T, f v34Fixture) {
 				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.epic_key',12345) WHERE id=?`, f.reqID)
+			},
+		},
+		{
+			name: "corrupted_array_request_card_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO request_cards(id,request_id,record,created_at) VALUES(?,?,'[]',?)`,
+					uuid.NewV4().String(), f.reqID, now)
+			},
+		},
+		{
+			name: "corrupted_non_object_request_review_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,record
+) VALUES(?,?,1,1,'t1','r1','hybrid','passed',?,?,?,'ok','[]')`,
+					uuid.NewV4().String(), f.reqID, sampleSHA, sampleSHA, `[]`)
+			},
+		},
+		{
+			name: "corrupted_non_array_request_review_cards_json",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,record
+) VALUES(?,?,1,1,'t1','r1','hybrid','passed',?,?,?,'ok','{}')`,
+					uuid.NewV4().String(), f.reqID, sampleSHA, sampleSHA, `{}`)
+			},
+		},
+		{
+			name: "corrupted_non_object_epic_channel_message_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO epic_channel_messages(
+ project_id,epic_key,seq,id,source_request_id,author,author_role,created_at,record
+) VALUES(?,'epic-1',1,?,?,'coordinator','coordinator',?,'[]')`,
+					f.projectID, uuid.NewV4().String(), f.reqID, now)
+			},
+		},
+		{
+			name: "duplicate_json_key_epic_goal_version_requests",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				dupRec := `{"goal_id":"` + goalID + `","version":1,"requests":[],"requests":[{"request_id":"` + f.reqID + `"}]}`
+				execSQLOnPath(t, f.path, `UPDATE epic_goal_versions SET record=? WHERE goal_id=? AND version=1`, dupRec, goalID)
+			},
+		},
+		{
+			name: "duplicate_json_key_work_request_result",
+			mutate: func(t *testing.T, f v34Fixture) {
+				dupRec := `{"id":"` + f.reqID + `","project_id":"` + f.projectID + `","goal":"dup","state":"done","result":null,"result":{"epic_goal_version":1}}`
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=? WHERE id=?`, dupRec, f.reqID)
+			},
+		},
+		{
+			name: "duplicate_json_key_work_request_epic_work",
+			mutate: func(t *testing.T, f v34Fixture) {
+				dupRec := `{"id":"` + f.reqID + `","project_id":"` + f.projectID + `","goal":"dup","state":"todo","epic_work":null,"epic_work":` + sampleEpicWork + `}`
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=? WHERE id=?`, dupRec, f.reqID)
+			},
+		},
+		{
+			name: "duplicate_json_key_work_request_epic_key",
+			mutate: func(t *testing.T, f v34Fixture) {
+				dupRec := `{"id":"` + f.reqID + `","project_id":"` + f.projectID + `","goal":"dup","state":"todo","epic_key":"safe","epic_key":123}`
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=? WHERE id=?`, dupRec, f.reqID)
+			},
+		},
+		{
+			name: "duplicate_json_key_request_plan_version_epic_goal_version",
+			mutate: func(t *testing.T, f v34Fixture) {
+				dupRec := `{"request_id":"` + f.reqID + `","version":1,"text":"Plan","cards":[],"author":"coordinator","created_at":"` + now + `","epic_goal_version":null,"epic_goal_version":1}`
+				execSQLOnPath(t, f.path, `INSERT INTO request_plan_versions(request_id,version,author,created_at,record) VALUES(?,1,'coordinator',?,?)`,
+					f.reqID, now, dupRec)
+			},
+		},
+		{
+			name: "duplicate_json_key_nested_work_request_result",
+			mutate: func(t *testing.T, f v34Fixture) {
+				dupRec := `{"id":"` + f.reqID + `","project_id":"` + f.projectID + `","goal":"dup","state":"done","result":{"revision":"` + sampleSHA + `","revision":"` + sampleSHA + `"}}`
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=? WHERE id=?`, dupRec, f.reqID)
+			},
+		},
+		{
+			name: "duplicate_json_key_epic_goal_decision_requests",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				decID := uuid.NewV4().String()
+				dupRec := `{"id":"` + decID + `","goal_id":"` + goalID + `","goal_version":1,"decision":"approved","actor":"owner","created_at":"` + now + `","requests":[],"requests":[{"request_id":"` + f.reqID + `"}]}`
+				execSQLOnPath(t, f.path, `INSERT INTO epic_goal_decisions(id,goal_id,goal_version,decision,actor,created_at,record) VALUES(?,?,1,'approved','owner',?,?)`,
+					decID, goalID, now, dupRec)
 			},
 		},
 	}
@@ -1060,6 +1184,75 @@ func TestV35ReopenRejectsTamperedLegacyEpicData(t *testing.T) {
 			name: "view_for_epic_research_attempts",
 			tamper: func(t *testing.T, path, _, _, _ string) {
 				replaceTableWithEmptyView(t, path, "epic_research_attempts", epicResearchAttemptsEmptyViewCols)
+			},
+		},
+		{
+			name: "dropped_request_plan_versions",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				execSQLOnPath(t, path, `PRAGMA foreign_keys=OFF; DROP TABLE request_plan_versions;`)
+			},
+		},
+		{
+			name: "dropped_work_requests",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				execSQLOnPath(t, path, `PRAGMA foreign_keys=OFF; DROP TABLE work_requests;`)
+			},
+		},
+		{
+			name: "dropped_acp_turns",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				execSQLOnPath(t, path, `PRAGMA foreign_keys=OFF; DROP TABLE acp_turns;`)
+			},
+		},
+		{
+			name: "array_request_card_record",
+			tamper: func(t *testing.T, path, _, _, reqID string) {
+				execSQLOnPath(t, path, `INSERT INTO request_cards(id,request_id,record,created_at) VALUES(?,?,'[]',?)`,
+					uuid.NewV4().String(), reqID, now)
+			},
+		},
+		{
+			name: "non_object_request_review_record",
+			tamper: func(t *testing.T, path, _, _, reqID string) {
+				sha := strings.Repeat("a", 40)
+				execSQLOnPath(t, path, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,record
+) VALUES(?,?,1,1,'t1','r1','hybrid','passed',?,?,?,'ok','[]')`,
+					uuid.NewV4().String(), reqID, sha, sha, `[]`)
+			},
+		},
+		{
+			name: "non_array_request_review_cards_json",
+			tamper: func(t *testing.T, path, _, _, reqID string) {
+				sha := strings.Repeat("a", 40)
+				execSQLOnPath(t, path, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,record
+) VALUES(?,?,1,1,'t1','r1','hybrid','passed',?,?,?,'ok','{}')`,
+					uuid.NewV4().String(), reqID, sha, sha, `{}`)
+			},
+		},
+		{
+			name: "non_object_epic_channel_message_record",
+			tamper: func(t *testing.T, path, projectID, _, reqID string) {
+				execSQLOnPath(t, path, `INSERT INTO epic_channel_messages(
+ project_id,epic_key,seq,id,source_request_id,author,author_role,created_at,record
+) VALUES(?,'epic-1',1,?,?,'coordinator','coordinator',?,'[]')`,
+					projectID, uuid.NewV4().String(), reqID, now)
+			},
+		},
+		{
+			name: "duplicate_json_key_epic_goal_version_requests",
+			tamper: func(t *testing.T, path, projectID, _, reqID string) {
+				goalID := seedLegacyEpicGoalRow(t, path, projectID)
+				dupRec := `{"goal_id":"` + goalID + `","version":1,"requests":[],"requests":[{"request_id":"` + reqID + `"}]}`
+				execSQLOnPath(t, path, `UPDATE epic_goal_versions SET record=? WHERE goal_id=? AND version=1`, dupRec, goalID)
+			},
+		},
+		{
+			name: "duplicate_json_key_work_request_result",
+			tamper: func(t *testing.T, path, projectID, _, reqID string) {
+				dupRec := `{"id":"` + reqID + `","project_id":"` + projectID + `","goal":"dup","state":"done","result":null,"result":{"epic_goal_version":1}}`
+				execSQLOnPath(t, path, `UPDATE work_requests SET record=? WHERE id=?`, dupRec, reqID)
 			},
 		},
 	}

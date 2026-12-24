@@ -317,6 +317,14 @@ func TestArteldRefusesIncompatibleV34EpicDBBeforeRecovery(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "dropped_request_plan_versions_table",
+			corrupt: func(t *testing.T, rawDB *sql.DB, _, _, _ string) {
+				if _, err := rawDB.ExecContext(t.Context(), "PRAGMA foreign_keys=OFF; DROP TABLE request_plan_versions;"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {

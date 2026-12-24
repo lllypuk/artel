@@ -1237,9 +1237,9 @@ func TestACPRuntimeUnloadedSnapshotLeavesServicedMapsNilForStartupReconciliation
 		t.Fatal(err)
 	}
 	unloadedSnap := unloaded.Snapshot()
-	if unloadedSnap.ServicedReviews != nil || unloadedSnap.ServicedCoordinators != nil {
-		t.Fatalf("expected nil serviced maps when acpLoaded=false (so startup reconciliation reports acp_not_configured), got reviews=%#v coords=%#v",
-			unloadedSnap.ServicedReviews, unloadedSnap.ServicedCoordinators)
+	if unloadedSnap.ServicedReviews != nil {
+		t.Fatalf("expected nil ServicedReviews when acpLoaded=false (so startup reconciliation reports acp_not_configured), got reviews=%#v",
+			unloadedSnap.ServicedReviews)
 	}
 
 	loadedEmpty, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, acp.Config{}, nil)
@@ -1247,9 +1247,9 @@ func TestACPRuntimeUnloadedSnapshotLeavesServicedMapsNilForStartupReconciliation
 		t.Fatal(err)
 	}
 	loadedSnap := loadedEmpty.Snapshot()
-	if loadedSnap.ServicedReviews == nil || loadedSnap.ServicedCoordinators == nil {
-		t.Fatalf("expected non-nil serviced maps when acpLoaded=true (so unconfigured projects report coordinator_profile_not_configured), got reviews=%#v coords=%#v",
-			loadedSnap.ServicedReviews, loadedSnap.ServicedCoordinators)
+	if loadedSnap.ServicedReviews == nil {
+		t.Fatalf("expected non-nil ServicedReviews when acpLoaded=true (so unconfigured projects report review_not_configured), got reviews=%#v",
+			loadedSnap.ServicedReviews)
 	}
 }
 

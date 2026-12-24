@@ -136,8 +136,6 @@ type kanbanPickedTask struct {
 
 type kanbanReqEnrich struct {
 	cards        map[string]map[string]ovCardInfo
-	cardTotals   map[string]int
-	cardDone     map[string]int
 	assigns      map[string][]ovAssignment
 	turns        map[string][]ovTurn
 	activeRev    map[string]*OverviewReview
@@ -496,8 +494,6 @@ func loadKanbanRequestsByIDs(ctx context.Context, tx *sql.Tx, ids []string) (map
 func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanbanReqEnrich, error) {
 	e := kanbanReqEnrich{
 		cards:        make(map[string]map[string]ovCardInfo),
-		cardTotals:   make(map[string]int),
-		cardDone:     make(map[string]int),
 		assigns:      make(map[string][]ovAssignment),
 		turns:        make(map[string][]ovTurn),
 		activeRev:    make(map[string]*OverviewReview),
@@ -508,18 +504,12 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		return e, nil
 	}
 	err := forEachIDChunk(reqIDs, func(chunk []string) error {
-		cards, totals, done, err := loadOverviewCards(ctx, tx, chunk)
+		cards, _, _, err := loadOverviewCards(ctx, tx, chunk)
 		if err != nil {
 			return err
 		}
 		for rid, m := range cards {
 			e.cards[rid] = m
-		}
-		for rid, n := range totals {
-			e.cardTotals[rid] = n
-		}
-		for rid, n := range done {
-			e.cardDone[rid] = n
 		}
 		assigns, err := loadOverviewAssignments(ctx, tx, chunk)
 		if err != nil {

@@ -28,11 +28,11 @@ func assertFinishTxRejectedAndRolledBack(
 	if err == nil {
 		t.Fatalf("expected error for finish %s (%s %s->%s), got nil", opID, kind, fromState, toState)
 	}
-	if wantMismatch && !errors.Is(err, ErrBackgroundOperationStateMismatch) {
-		t.Fatalf("expected ErrBackgroundOperationStateMismatch, got %v", err)
+	if wantMismatch && !errors.Is(err, errBackgroundOperationStateMismatch) {
+		t.Fatalf("expected errBackgroundOperationStateMismatch, got %v", err)
 	}
-	if !wantMismatch && errors.Is(err, ErrBackgroundOperationStateMismatch) {
-		t.Fatalf("unexpected ErrBackgroundOperationStateMismatch masking error: %v", err)
+	if !wantMismatch && errors.Is(err, errBackgroundOperationStateMismatch) {
+		t.Fatalf("unexpected errBackgroundOperationStateMismatch masking error: %v", err)
 	}
 }
 

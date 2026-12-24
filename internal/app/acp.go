@@ -89,19 +89,6 @@ type ACPWorkers struct {
 	CheckAdmission func() error
 }
 
-// ServicedCoordinatorProjectsFromACP returns the set of project IDs that have a
-// configured coordinator profile in cfg. Unlike ServicedReviewProjectsFromACP,
-// projects without a revmux review block are included.
-func ServicedCoordinatorProjectsFromACP(cfg acp.Config) map[string]bool {
-	out := make(map[string]bool, len(cfg.Projects))
-	for id, proj := range cfg.Projects {
-		if len(proj.Coordinator.Command) > 0 && proj.Coordinator.Home != "" && proj.Coordinator.Model != "" {
-			out[id] = true
-		}
-	}
-	return out
-}
-
 // ReviewsRoot returns the private directory storing isolated revmux tasks
 // and artifacts alongside dataDir.
 func ReviewsRoot(dataDir string) string {
