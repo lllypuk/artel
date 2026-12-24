@@ -179,6 +179,9 @@ func testWithLockedTipLinkedWorktreeRename(t *testing.T) {
 		if cErr := tryCommitFile(t, linkedWT, "blocked-wt.txt", "no\n"); cErr == nil {
 			return errors.New("commit in linkedWT unexpectedly succeeded while ref lock held")
 		}
+		if _, sErr := runTestGit(t, linkedWT, "symbolic-ref", "HEAD", "refs/heads/other"); sErr == nil {
+			return errors.New("symbolic-ref HEAD in linkedWT unexpectedly succeeded while HEAD lock held")
+		}
 		if mvErr := os.Rename(mainRepo, movedMain); mvErr != nil {
 			return mvErr
 		}
@@ -241,6 +244,54 @@ func testWithLockedTipFailurePaths(t *testing.T) {
 		t.Fatal("expected error on cancelled context")
 	}
 	assertNoGitLockFiles(t, commonDir)
+
+	// Equal-SHA wrong branch while the bound branch still points to headMain
+	// must fail with ErrBranchMismatch without running apply or leaking locks.
+	mustRunTestGit(t, linkedWT, "checkout", "-q", "-b", "other-same-sha")
+	if err := verified.WithLockedTip(t.Context(), func() error {
+		t.Fatal("apply must not run on wrong branch with equal SHA")
+		return nil
+	}); !errors.Is(err, ErrBranchMismatch) {
+		t.Fatalf("expected ErrBranchMismatch for equal-SHA wrong branch, got %v", err)
+	}
+	assertNoGitLockFiles(t, commonDir)
+
+	// Detached HEAD at headMain while the bound branch still points to headMain
+	// must fail with ErrBranchMismatch without running apply or leaking locks.
+	mustRunTestGit(t, linkedWT, "checkout", "-q", "--detach", headMain)
+	if err := verified.WithLockedTip(t.Context(), func() error {
+		t.Fatal("apply must not run on detached HEAD")
+		return nil
+	}); !errors.Is(err, ErrBranchMismatch) {
+		t.Fatalf("expected ErrBranchMismatch for detached HEAD, got %v", err)
+	}
+	assertNoGitLockFiles(t, commonDir)
+	mustRunTestGit(t, linkedWT, "checkout", "-q", "wt-branch")
+
+	// Pre-existing foreign branch lock blocks acquisition without leaking
+	// HEAD.lock or removing the foreign lockfile.
+	foreignBranchLock := filepath.Join(commonDir, "refs", "heads", "wt-branch.lock")
+	const foreignSentinel = "existing-branch-lock\n"
+	if err := os.WriteFile(foreignBranchLock, []byte(foreignSentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verified.WithLockedTip(t.Context(), func() error {
+		t.Fatal("apply must not run when branch ref is already locked")
+		return nil
+	}); !errors.Is(err, ErrRevisionMismatch) {
+		t.Fatalf("expected ErrRevisionMismatch for locked branch ref, got %v", err)
+	}
+	// #nosec G304 -- Test-owned temporary lockfile path.
+	if data, readErr := os.ReadFile(foreignBranchLock); readErr != nil || string(data) != foreignSentinel {
+		t.Fatalf("foreign branch lock altered or removed: data=%q err=%v", string(data), readErr)
+	}
+	if err := os.Remove(foreignBranchLock); err != nil {
+		t.Fatal(err)
+	}
+	assertNoGitLockFiles(t, commonDir)
+	if got := mustRunTestGit(t, mainRepo, "rev-parse", "refs/heads/wt-branch"); got != headMain {
+		t.Fatalf("wt-branch moved unexpectedly: got %s want %s", got, headMain)
+	}
 
 	// After failed attempts, normal commits in the linked worktree still succeed.
 	if err := tryCommitFile(t, linkedWT, "after-failure.txt", "ok\n"); err != nil {
