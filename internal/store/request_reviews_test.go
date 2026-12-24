@@ -3,7 +3,10 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -572,4 +575,619 @@ func TestRequestReviewUnavailablePolicyAndStartupReconcile(t *testing.T) {
 		t.Fatalf("expected coordinator blocked after unserviced reconcile, got %q %v", phase, err)
 	}
 	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s1"}, "conflict")
+}
+
+func (b *reviewStoreBoard) startReviewFlowWithReadyWorkspace() string {
+	b.t.Helper()
+	res := b.mutate("", domain.RequestOwner, "", "create", RequestInput{ProjectID: b.projectID, Goal: "ship review_flow_v1"})
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		b.t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(b.t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?`, domain.RequestProtocolReviewFlow, req.ID); err != nil {
+		b.t.Fatal(err)
+	}
+	b.startReadyRequest(req.ID)
+	return req.ID
+}
+
+func (b *reviewStoreBoard) addAcceptedReviewFlowCard(reqID, title, sha string, deps ...string) domain.RequestCard {
+	b.t.Helper()
+	var card domain.RequestCard
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: title, DependsOn: deps}).Body, &card); err != nil {
+		b.t.Fatal(err)
+	}
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted " + title,
+	}).Body, &card); err != nil {
+		b.t.Fatal(err)
+	}
+	return card
+}
+
+func (b *reviewStoreBoard) reworkResubmitAcceptReviewFlowCard(reqID string, c domain.RequestCard, sha, reason string) domain.RequestCard {
+	b.t.Helper()
+	var out domain.RequestCard
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, c.ID, "move", RequestInput{
+		State: c.State, ReviewAction: domain.CardReviewActionRework, ExpectedVersion: c.Version, Reason: reason,
+	}).Body, &out); err != nil {
+		b.t.Fatal(err)
+	}
+	if err := json.Unmarshal(b.mutate(reqID, c.ID, c.ID, "move", RequestInput{
+		State: out.State, ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: out.Version, Revision: sha,
+	}).Body, &out); err != nil {
+		b.t.Fatal(err)
+	}
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, c.ID, "move", RequestInput{
+		State: out.State, ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: out.Version, Reason: "re-accepted " + reason,
+	}).Body, &out); err != nil {
+		b.t.Fatal(err)
+	}
+	return out
+}
+
+func cardVersionTokens(cards ...domain.RequestCard) []string {
+	out := make([]string, len(cards))
+	for i, c := range cards {
+		out[i] = fmt.Sprintf("%s@%d", c.ID, c.Version)
+	}
+	return out
+}
+
+func sortedVerifiedCards(cards ...domain.RequestCard) []domain.VerifiedCard {
+	out := make([]domain.VerifiedCard, len(cards))
+	for i, c := range cards {
+		out[i] = domain.VerifiedCard{CardID: c.ID, Version: c.Version, Revision: c.Revision}
+	}
+	slices.SortFunc(out, func(a, b domain.VerifiedCard) int { return strings.Compare(a.CardID, b.CardID) })
+	return out
+}
+
+func assertNoDoneCardsOrCloseEvents(t *testing.T, s *Store, reqID string, cardIDs ...string) {
+	t.Helper()
+	for _, id := range cardIDs {
+		c := readStoreCard(t, s, reqID, id)
+		if c.State == "done" {
+			t.Fatalf("card %s became done before close: %+v", id, c)
+		}
+	}
+	page, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range page.Events {
+		if ev.Kind == domain.RequestEventCardDone || ev.Kind == domain.RequestEventRequestCompleted {
+			t.Fatalf("unexpected completion event before close: %+v", ev)
+		}
+	}
+}
+
+func assertReviewFlowClosedCardsAndEvents(
+	t *testing.T,
+	s *Store,
+	reqID string,
+	closedReq domain.Request,
+	preClose []domain.VerifiedCard,
+	wantFromStates map[string]string,
+	wantSummary string,
+) {
+	t.Helper()
+	if closedReq.State != "done" || closedReq.Result == nil || !slices.Equal(closedReq.Result.Cards, preClose) {
+		t.Fatalf("closed request result.cards mismatch: got %+v want %+v", closedReq.Result, preClose)
+	}
+	finalByID := assertReviewFlowClosedCards(t, s, reqID, preClose, wantFromStates, wantSummary)
+	assertReviewFlowCloseEventOrder(t, s, reqID, preClose, finalByID)
+}
+
+func assertReviewFlowClosedCards(
+	t *testing.T,
+	s *Store,
+	reqID string,
+	preClose []domain.VerifiedCard,
+	wantFromStates map[string]string,
+	wantSummary string,
+) map[string]domain.RequestCard {
+	t.Helper()
+	finalByID := make(map[string]domain.RequestCard, len(preClose))
+	for _, vc := range preClose {
+		c := readStoreCard(t, s, reqID, vc.CardID)
+		if c.State != "done" || c.Version != vc.Version+1 || c.Revision != vc.Revision {
+			t.Fatalf("post-close card %s mismatch: got %+v pre=%+v", vc.CardID, c, vc)
+		}
+		trs := readStoreTransitions(t, s, reqID, vc.CardID)
+		last := trs[len(trs)-1]
+		if last.Action != domain.CardTransitionActionCloseDone || last.From != wantFromStates[vc.CardID] ||
+			last.To != "done" || last.Version != c.Version || last.Revision != c.Revision ||
+			last.Author != domain.Coordinator || last.Reason != wantSummary {
+			t.Fatalf("unexpected close_done transition for %s: %+v", vc.CardID, last)
+		}
+		finalByID[vc.CardID] = c
+	}
+	return finalByID
+}
+
+func assertReviewFlowCloseEventOrder(
+	t *testing.T,
+	s *Store,
+	reqID string,
+	preClose []domain.VerifiedCard,
+	finalByID map[string]domain.RequestCard,
+) {
+	t.Helper()
+	page, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doneSeqs []int64
+	var completedSeq int64
+	seenDone := map[string]int{}
+	completedCount := 0
+	for _, ev := range page.Events {
+		switch ev.Kind {
+		case domain.RequestEventCardDone:
+			seenDone[ev.CardID]++
+			doneSeqs = append(doneSeqs, ev.Seq)
+			wantCard := finalByID[ev.CardID]
+			if ev.CardVersion != wantCard.Version || ev.Revision != wantCard.Revision {
+				t.Fatalf("card_done event mismatch: got %+v want version=%d rev=%s", ev, wantCard.Version, wantCard.Revision)
+			}
+		case domain.RequestEventRequestCompleted:
+			completedCount++
+			completedSeq = ev.Seq
+		}
+	}
+	if len(doneSeqs) != len(preClose) || completedCount != 1 {
+		t.Fatalf("expected %d card_done and 1 request_completed, got events=%+v", len(preClose), page.Events)
+	}
+	for _, vc := range preClose {
+		if seenDone[vc.CardID] != 1 {
+			t.Fatalf("expected exactly one card_done for %s, got %d", vc.CardID, seenDone[vc.CardID])
+		}
+	}
+	for _, seq := range doneSeqs {
+		if seq >= completedSeq {
+			t.Fatalf("card_done seq %d must precede request_completed seq %d", seq, completedSeq)
+		}
+	}
+}
+
+func runReviewFlowRevmuxRound(t *testing.T, b *reviewStoreBoard, reqID, headRev, verif string, cardVers []string, finish ReviewFinish) domain.RequestReview {
+	t.Helper()
+	rv := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{
+		Revision: headRev, Verification: verif, CardVersions: cardVers,
+	}))
+	claimed := mustClaimReview(t, b.s, b.projectID, 3)
+	if claimed.Review.ID != rv.ID || len(claimed.CardTitles) != len(cardVers) {
+		t.Fatalf("unexpected claimed review: %+v", claimed)
+	}
+	return mustFinishReview(t, b.s, claimed, finish, 3)
+}
+
+// Observable failure: review_flow_v1 requests must accept two failing revmux
+// rounds + one passing round with unfinished cards until close, then atomically
+// persist pre-close Result.Cards, advance cards to done, emit card_done before
+// request_completed without extra card wakes, and replay idempotently.
+func TestReviewFlowTwoFailedRoundsPassAtomicCloseAndReplay(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	shaA1, shaA2, shaA3 := strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)
+	shaB1, head1, head2, head3 := strings.Repeat("4", 40), strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+
+	cardA := b.addAcceptedReviewFlowCard(reqID, "Card A", shaA1)
+	cardB := b.addAcceptedReviewFlowCard(reqID, "Card B", shaB1, cardA.ID)
+	assertNoDoneCardsOrCloseEvents(t, b.s, reqID, cardA.ID, cardB.ID)
+
+	one, zero := 1, 0
+	// Round 1 fails -> rework A (invalidates B) -> resubmit/accept A -> re-accept B.
+	runReviewFlowRevmuxRound(t, b, reqID, head1, "round 1 verify", cardVersionTokens(cardA, cardB), ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &one, GatingCount: 1, Sources: cleanSources(),
+		Findings: []domain.RequestReviewFinding{{ID: "f1", Severity: "major", Title: "fix A"}},
+	})
+	assertNoDoneCardsOrCloseEvents(t, b.s, reqID, cardA.ID, cardB.ID)
+	cardA = b.reworkResubmitAcceptReviewFlowCard(reqID, cardA, shaA2, "round 1 finding")
+	cardB = readStoreCard(t, b.s, reqID, cardB.ID)
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, cardB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: cardB.Version, Reason: "B valid after r1",
+	}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 fails -> rework A -> resubmit/accept A -> re-accept B.
+	runReviewFlowRevmuxRound(t, b, reqID, head2, "round 2 verify", cardVersionTokens(cardA, cardB), ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &one, GatingCount: 1, Sources: cleanSources(),
+		Findings: []domain.RequestReviewFinding{{ID: "f2", Severity: "major", Title: "fix A again"}},
+	})
+	assertNoDoneCardsOrCloseEvents(t, b.s, reqID, cardA.ID, cardB.ID)
+	cardA = b.reworkResubmitAcceptReviewFlowCard(reqID, cardA, shaA3, "round 2 finding")
+	cardB = readStoreCard(t, b.s, reqID, cardB.ID)
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, cardB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: cardB.Version, Reason: "B valid after r2",
+	}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 3 passes -> cards still remain unfinished until close.
+	rv3 := runReviewFlowRevmuxRound(t, b, reqID, head3, "round 3 verify", cardVersionTokens(cardA, cardB), ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources(),
+	})
+	assertNoDoneCardsOrCloseEvents(t, b.s, reqID, cardA.ID, cardB.ID)
+
+	preClose := sortedVerifiedCards(cardA, cardB)
+	if !slices.Equal(rv3.Cards, preClose) {
+		t.Fatalf("passed review cards mismatch: got %+v want %+v", rv3.Cards, preClose)
+	}
+
+	// Record card ACP assignment wakes before close to prove close adds no card wakes.
+	wakesBefore := map[string]int{}
+	for _, id := range []string{cardA.ID, cardB.ID} {
+		var w int
+		_ = b.s.db.QueryRowContext(t.Context(), "SELECT coalesce((SELECT wake FROM acp_assignments WHERE request_id=? AND participant=?),0)", reqID, id).Scan(&w)
+		wakesBefore[id] = w
+	}
+
+	closeKey := uuid.NewV4().String()
+	closeTarget := RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}
+	closeIn := RequestInput{Revision: head3, Verification: "round 3 verify", Summary: "closed after 3 rounds", CardVersions: cardVersionTokens(cardA, cardB)}
+	plan, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), closeTarget, closeKey, closeIn, nil)
+	if err != nil || !slices.Equal(plan.CloseCards, preClose) {
+		t.Fatalf("planCloseAction mismatch: plan=%+v err=%v", plan, err)
+	}
+	res, err := b.s.MutateRequestVerified(t.Context(), closeTarget, closeKey, closeIn, &RequestCommitGuard{ExpectedCloseCards: plan.CloseCards})
+	if err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	var closedReq domain.Request
+	if err := json.Unmarshal(res.Body, &closedReq); err != nil {
+		t.Fatal(err)
+	}
+	assertReviewFlowClosedCardsAndEvents(t, b.s, reqID, closedReq, preClose, map[string]string{cardA.ID: "review", cardB.ID: "review"}, "closed after 3 rounds")
+	for _, id := range []string{cardA.ID, cardB.ID} {
+		var w int
+		_ = b.s.db.QueryRowContext(t.Context(), "SELECT coalesce((SELECT wake FROM acp_assignments WHERE request_id=? AND participant=?),0)", reqID, id).Scan(&w)
+		if w != wakesBefore[id] {
+			t.Fatalf("close must not wake card %s: before=%d after=%d", id, wakesBefore[id], w)
+		}
+	}
+
+	// Idempotency replay after dropped response returns exact receipt without duplicating transitions/events.
+	trsA := len(readStoreTransitions(t, b.s, reqID, cardA.ID))
+	trsB := len(readStoreTransitions(t, b.s, reqID, cardB.ID))
+	replayPlan, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), closeTarget, closeKey, closeIn, nil)
+	if err != nil || replayPlan.Replay == nil || string(replayPlan.Replay.Body) != string(res.Body) {
+		t.Fatalf("prepare replay mismatch: plan=%+v err=%v", replayPlan, err)
+	}
+	replayRes, err := b.s.MutateRequestVerified(t.Context(), closeTarget, closeKey, closeIn, &RequestCommitGuard{ExpectedCloseCards: plan.CloseCards})
+	if err != nil || string(replayRes.Body) != string(res.Body) {
+		t.Fatalf("commit replay mismatch: res=%+v err=%v", replayRes, err)
+	}
+	if len(readStoreTransitions(t, b.s, reqID, cardA.ID)) != trsA || len(readStoreTransitions(t, b.s, reqID, cardB.ID)) != trsB {
+		t.Fatalf("close replay duplicated transitions")
+	}
+	assertReviewFlowClosedCardsAndEvents(t, b.s, reqID, closedReq, preClose, map[string]string{cardA.ID: "review", cardB.ID: "review"}, "closed after 3 rounds")
+}
+
+func assertBlockedCloseRejectedBothPhases(t *testing.T, b *reviewStoreBoard, reqID, headRev, summary string, preClose []domain.VerifiedCard, cardVers []string, blockParticipant string) {
+	t.Helper()
+	target := RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"} // static coordinator credentials (Claim=="")
+	in := RequestInput{Revision: headRev, Verification: "verified", Summary: summary, CardVersions: cardVers}
+
+	// 1. Blocked before prepare -> planCloseAction rejects.
+	if _, err := b.s.db.ExecContext(t.Context(), `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
+ ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, reqID, blockParticipant); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), target, uuid.NewV4().String(), in, nil)
+	assertStoreErrCode(t, err, "conflict")
+
+	// 2. Unblocked during prepare, then blocked between prepare and commit -> close rejects.
+	b.mutate(reqID, domain.RequestOwner, "", "message", RequestInput{Recipient: blockParticipant, Text: "unblock before prepare"})
+	key := uuid.NewV4().String()
+	plan, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), target, key, in, nil)
+	if err != nil || !slices.Equal(plan.CloseCards, preClose) {
+		t.Fatalf("prepare failed after unblock: plan=%+v err=%v", plan, err)
+	}
+	if _, err := b.s.db.ExecContext(t.Context(), "UPDATE acp_assignments SET phase='blocked' WHERE request_id=? AND participant=?", reqID, blockParticipant); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.s.MutateRequestVerified(t.Context(), target, key, in, &RequestCommitGuard{ExpectedCloseCards: plan.CloseCards})
+	assertStoreErrCode(t, err, "conflict")
+	for _, vc := range preClose {
+		assertNoDoneCardsOrCloseEvents(t, b.s, reqID, vc.CardID)
+	}
+
+	// 3. Unblock and close cleanly.
+	b.mutate(reqID, domain.RequestOwner, "", "message", RequestInput{Recipient: blockParticipant, Text: "unblock for close"})
+	res, err := b.s.MutateRequestVerified(t.Context(), target, key, in, &RequestCommitGuard{ExpectedCloseCards: plan.CloseCards})
+	if err != nil {
+		t.Fatalf("close after unblock failed: %v", err)
+	}
+	var closed domain.Request
+	if err := json.Unmarshal(res.Body, &closed); err != nil {
+		t.Fatal(err)
+	}
+	if closed.State != "done" || closed.Result == nil || !slices.Equal(closed.Result.Cards, preClose) {
+		t.Fatalf("unexpected closed request: %+v", closed)
+	}
+}
+
+// Observable failure: coordinator-only close without revmux, blocked close in
+// both review modes (including block between prepare and commit with static
+// credentials), legacy protocol preservation, and unknown protocol fail-closed.
+func TestReviewFlowCoordinatorModeBlockedCloseLegacyAndUnknownProtocol(t *testing.T) {
+	// 1. Coordinator-only mode (including card advanced to testing) + blocked close.
+	bCoord := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	reqCoord := bCoord.startReviewFlowWithReadyWorkspace()
+	sha1 := strings.Repeat("5", 40)
+	card := bCoord.addAcceptedReviewFlowCard(reqCoord, "Coord card", sha1)
+	if err := json.Unmarshal(bCoord.mutate(reqCoord, domain.Coordinator, card.ID, "move", RequestInput{
+		State: "testing", ExpectedVersion: card.Version, Reason: "to testing",
+	}).Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	preCoord := sortedVerifiedCards(card)
+	assertBlockedCloseRejectedBothPhases(t, bCoord, reqCoord, sha1, "coord close", preCoord, nil, card.ID)
+	resRead, err := bCoord.s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.Coordinator, RequestID: reqCoord}, RequestQuery{})
+	if err != nil {
+		t.Fatalf("read closed coord request: %v", err)
+	}
+	closedCoord, ok := resRead.(domain.Request)
+	if !ok {
+		t.Fatalf("unexpected ReadRequest result type: %T", resRead)
+	}
+	assertReviewFlowClosedCardsAndEvents(t, bCoord.s, reqCoord, closedCoord, preCoord, map[string]string{card.ID: "testing"}, "coord close")
+
+	// 2. Revmux mode with passing review + coordinator blocked between prepare and commit.
+	bRev := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqRev := bRev.startReviewFlowWithReadyWorkspace()
+	sha2 := strings.Repeat("6", 40)
+	cardRev := bRev.addAcceptedReviewFlowCard(reqRev, "Rev card", sha2)
+	zero := 0
+	runReviewFlowRevmuxRound(t, bRev, reqRev, sha2, "verified", cardVersionTokens(cardRev), ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources(),
+	})
+	assertBlockedCloseRejectedBothPhases(t, bRev, reqRev, sha2, "revmux close", sortedVerifiedCards(cardRev), nil, domain.Coordinator)
+
+	// 3. Legacy request keeps exact all-done rules and does NOT bump versions on close.
+	reqLeg := bCoord.startWithReadyWorkspace()
+	var legCard domain.RequestCard
+	if err := json.Unmarshal(bCoord.mutate(reqLeg, domain.Coordinator, "", "add-card", RequestInput{Title: "legacy"}).Body, &legCard); err != nil {
+		t.Fatal(err)
+	}
+	bCoord.mutate(reqLeg, legCard.ID, legCard.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	bCoord.mutate(reqLeg, legCard.ID, legCard.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	bCoord.mutateExpectErr(reqLeg, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v", Summary: "s"}, "conflict")
+	if err := json.Unmarshal(bCoord.mutate(reqLeg, domain.Coordinator, legCard.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "legacy done"}).Body, &legCard); err != nil {
+		t.Fatal(err)
+	}
+	bCoord.mutate(reqLeg, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v", Summary: "legacy close"})
+	if after := readStoreCard(t, bCoord.s, reqLeg, legCard.ID); after.Version != 4 {
+		t.Fatalf("legacy close must not bump card version: got %d want 4", after.Version)
+	}
+
+	// 4. Unknown protocol version fails closed across prepare, mutate, ClaimReview, FinishReview.
+	reqUnk := bRev.startReviewFlowWithReadyWorkspace()
+	bRev.addAcceptedReviewFlowCard(reqUnk, "Unk card", sha2)
+	rvUnk := decodeReview(t, bRev.mutate(reqUnk, domain.Coordinator, "", "request-review", RequestInput{Revision: sha2, Verification: "v"}))
+	if _, err := bRev.s.db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version','review_flow_v99') WHERE id=?`, reqUnk); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bRev.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: reqUnk, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{Revision: sha2, Verification: "v", Summary: "s"}, nil)
+	assertStoreErrCode(t, err, "conflict")
+	bRev.mutateExpectErr(reqUnk, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v", Summary: "s"}, "conflict")
+	_, err = bRev.s.ClaimReview(t.Context(), bRev.projectID, 3)
+	assertStoreErrCode(t, err, "conflict")
+	// Verify unknown-protocol pending review row was NOT mutated by failed ClaimReview.
+	histUnk, err := bRev.s.ListRequestReviews(t.Context(), reqUnk)
+	if err != nil || len(histUnk) != 1 || histUnk[0].ID != rvUnk.ID || histUnk[0].State != domain.RequestReviewPending {
+		t.Fatalf("unknown-protocol review must remain unmutated pending, got %+v err=%v", histUnk, err)
+	}
+	// Unknown protocol also fails closed on FinishReview without mutating the running row.
+	if _, err := bRev.s.db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?`, domain.RequestProtocolReviewFlow, reqUnk); err != nil {
+		t.Fatal(err)
+	}
+	cUnk := mustClaimReview(t, bRev.s, bRev.projectID, 3)
+	if _, err := bRev.s.db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version','review_flow_v99') WHERE id=?`, reqUnk); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bRev.s.FinishReview(t.Context(), cUnk, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
+	assertStoreErrCode(t, err, "conflict")
+	histUnk, err = bRev.s.ListRequestReviews(t.Context(), reqUnk)
+	if err != nil || len(histUnk) != 1 || histUnk[0].State != domain.RequestReviewRunning {
+		t.Fatalf("unknown-protocol running review must remain unmutated, got %+v err=%v", histUnk, err)
+	}
+}
+
+func assertReviewFlowLateVerdictAndDecisionGuards(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	// Late passed verdict when card or base changed while review running, plus unresolved decision.
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	sha1, sha2 := strings.Repeat("7", 40), strings.Repeat("8", 40)
+	card := b.addAcceptedReviewFlowCard(reqID, "Card late", sha1)
+
+	rv1 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v1"}))
+	// Active pending review blocks close, request-review, move, add-card.
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: "extra"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: card.Version, Reason: "blocked"}, "conflict")
+
+	c1 := mustClaimReview(t, b.s, b.projectID, 3)
+	// Running review also blocks close; mutate card acceptance behind the scenes -> FinishReview(passed) rejected to error!
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s"}, "conflict")
+	if _, err := b.s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.review_status','reverify_required','$.acceptance',NULL) WHERE id=?`, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	fin1 := mustFinishReview(t, b.s, c1, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
+	if fin1.State != domain.RequestReviewError || fin1.GatePassed {
+		t.Fatalf("expected late passed verdict invalidated to error, got %+v", fin1)
+	}
+	// Late duplicate FinishReview with old claim returns ErrReviewClaimMismatch.
+	if _, err := b.s.FinishReview(t.Context(), c1, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3); !errors.Is(err, ErrReviewClaimMismatch) {
+		t.Fatalf("expected ErrReviewClaimMismatch on stale claim, got %v", err)
+	}
+
+	// Restore acceptance, unblock coordinator, run degraded round (round 2).
+	b.mutate(reqID, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "resume after error"})
+	card = readStoreCard(t, b.s, reqID, card.ID)
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: card.Version, Reason: "re-accepted",
+	}).Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	rv2 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2", RetryOf: rv1.ID}))
+	c2 := mustClaimReview(t, b.s, b.projectID, 3)
+	fin2 := mustFinishReview(t, b.s, c2, ReviewFinish{
+		State:   domain.RequestReviewDegraded,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"adversarial"}},
+	}, 3)
+	if fin2.State != domain.RequestReviewDegraded {
+		t.Fatalf("expected degraded state, got %+v", fin2)
+	}
+	// Degraded cannot close and cannot retry without retry_of.
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v2", Summary: "s"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2"}, "conflict")
+
+	// Unresolved owner decision blocks both request-review and close.
+	var dec domain.RequestDecision
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "ask", RequestInput{
+		Question: "Pick?", Scope: "scope", Options: []string{"A", "B"}, Recommendation: "A",
+	}).Body, &dec); err != nil {
+		t.Fatal(err)
+	}
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2", RetryOf: rv2.ID}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v2", Summary: "s"}, "conflict")
+	if _, err := b.s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, DecisionID: dec.ID, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "A"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 3 passes (reaching maxRounds=3), then head changes -> close rejected AND round limit blocks round 4; all 3 prior verdicts preserved.
+	rv3 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v3", RetryOf: rv2.ID}))
+	c3 := mustClaimReview(t, b.s, b.projectID, 3)
+	mustFinishReview(t, b.s, c3, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
+	card = b.reworkResubmitAcceptReviewFlowCard(reqID, card, sha2, "post-pass change")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v3", Summary: "stale pass"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v3", Summary: "old sha"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha2, Verification: "v4"}, "conflict")
+
+	hist, err := b.s.ListRequestReviews(t.Context(), reqID)
+	if err != nil || len(hist) != 3 || hist[0].ID != rv1.ID || hist[0].State != domain.RequestReviewError ||
+		hist[1].ID != rv2.ID || hist[1].State != domain.RequestReviewDegraded ||
+		hist[2].ID != rv3.ID || hist[2].State != domain.RequestReviewPassed {
+		t.Fatalf("previous review verdicts must remain preserved: got %+v err=%v", hist, err)
+	}
+}
+
+// Observable failure: unaccepted/invalidated dependent card B, card version
+// drift between prepare and commit (ExpectedCloseCards), active review, late
+// passed verdict after card/base/head change, degraded, round limit, and
+// unresolved owner decision must all be rejected while preserving history.
+func TestReviewFlowFailuresValidationAndHistoryPreservation(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	shaA1, shaA2, shaB1, head1 := strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40), strings.Repeat("9", 40)
+
+	cardA := b.addAcceptedReviewFlowCard(reqID, "A", shaA1)
+	var cardB domain.RequestCard
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{cardA.ID}}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	b.mutate(reqID, cardB.ID, cardB.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	if err := json.Unmarshal(b.mutate(reqID, cardB.ID, cardB.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaB1}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unaccepted B rejected for both request-review and close (prepare and commit).
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: head1, Verification: "v", CardVersions: cardVersionTokens(cardA, cardB)}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: head1, Verification: "v", Summary: "s", CardVersions: cardVersionTokens(cardA, cardB)}, "conflict")
+
+	// Accept B, then rework/resubmit/accept A -> B is invalidated (reverify_required) -> rejected for both.
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, cardB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: cardB.Version, Reason: "accept B",
+	}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	cardA = b.reworkResubmitAcceptReviewFlowCard(reqID, cardA, shaA2, "rework A")
+	cardB = readStoreCard(t, b.s, reqID, cardB.ID)
+	if cardB.ReviewStatus != domain.CardReviewStatusReverifyRequired {
+		t.Fatalf("expected B reverify_required, got %+v", cardB)
+	}
+	_, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "request-review"}, uuid.NewV4().String(), RequestInput{Revision: head1, Verification: "v", CardVersions: cardVersionTokens(cardA, cardB)}, nil)
+	assertStoreErrCode(t, err, "conflict")
+	_, err = b.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{Revision: head1, Verification: "v", Summary: "s", CardVersions: cardVersionTokens(cardA, cardB)}, nil)
+	assertStoreErrCode(t, err, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: head1, Verification: "v", CardVersions: cardVersionTokens(cardA, cardB)}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: head1, Verification: "v", Summary: "s", CardVersions: cardVersionTokens(cardA, cardB)}, "conflict")
+
+	// Re-accept B, prepare request-review, then bump cardA version before commit -> ExpectedCloseCards rejects.
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, cardB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: cardB.Version, Reason: "re-accept B",
+	}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	rvKey := uuid.NewV4().String()
+	rvTarget := RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "request-review"}
+	rvIn := RequestInput{Revision: head1, Verification: "v", CardVersions: cardVersionTokens(cardA, cardB)}
+	rvPlan, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), rvTarget, rvKey, rvIn, nil)
+	if err != nil {
+		t.Fatalf("prepare request-review: %v", err)
+	}
+	cardA = b.reworkResubmitAcceptReviewFlowCard(reqID, cardA, shaA1, "drift A")
+	cardB = readStoreCard(t, b.s, reqID, cardB.ID)
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, cardB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: cardB.Version, Reason: "re-accept B after drift",
+	}).Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.s.MutateRequestVerified(t.Context(), rvTarget, rvKey, RequestInput{
+		Revision: head1, Verification: "v", CardVersions: cardVersionTokens(cardA, cardB),
+	}, &RequestCommitGuard{ExpectedCloseCards: rvPlan.CloseCards})
+	assertStoreErrCode(t, err, "conflict")
+
+	// Card version drift between planCloseAction and commit rejected by ExpectedCloseCards (coordinator mode).
+	bCoord := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	reqDrift := bCoord.startReviewFlowWithReadyWorkspace()
+	cDrift := bCoord.addAcceptedReviewFlowCard(reqDrift, "Drift", shaA1)
+	closeKey := uuid.NewV4().String()
+	closeTarget := RequestTarget{RequestID: reqDrift, Actor: domain.Coordinator, Action: "close"}
+	closePlan, err := bCoord.s.PrepareRequestMutationWithPolicy(t.Context(), closeTarget, closeKey, RequestInput{Revision: shaA1, Verification: "v", Summary: "s"}, nil)
+	if err != nil {
+		t.Fatalf("prepare close: %v", err)
+	}
+	bCoord.reworkResubmitAcceptReviewFlowCard(reqDrift, cDrift, shaA1, "version bump")
+	_, err = bCoord.s.MutateRequestVerified(t.Context(), closeTarget, closeKey, RequestInput{Revision: shaA1, Verification: "v", Summary: "s"}, &RequestCommitGuard{ExpectedCloseCards: closePlan.CloseCards})
+	assertStoreErrCode(t, err, "conflict")
+
+	// Workspace base change during running review rejects late passed verdict.
+	reqBase := b.startReviewFlowWithReadyWorkspace()
+	b.addAcceptedReviewFlowCard(reqBase, "Base card", shaA1)
+	b.mutate(reqBase, domain.Coordinator, "", "request-review", RequestInput{Revision: shaA1, Verification: "v"})
+	cBase := mustClaimReview(t, b.s, b.projectID, 3)
+	if _, err := b.s.db.ExecContext(t.Context(), "UPDATE request_workspaces SET base_revision=? WHERE request_id=?", strings.Repeat("f", 40), reqBase); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	finBase := mustFinishReview(t, b.s, cBase, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
+	if finBase.State != domain.RequestReviewError || finBase.GatePassed {
+		t.Fatalf("expected base-changed passed review rejected to error, got %+v", finBase)
+	}
+
+	// Pending review whose card acceptance became stale before ClaimReview is stopped with error (not claimed).
+	reqStale := b.startReviewFlowWithReadyWorkspace()
+	cStale := b.addAcceptedReviewFlowCard(reqStale, "Stale card", shaA1)
+	b.mutate(reqStale, domain.Coordinator, "", "request-review", RequestInput{Revision: shaA1, Verification: "v"})
+	if _, err := b.s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.review_status','reverify_required','$.acceptance',NULL) WHERE id=?`, cStale.ID); err != nil {
+		t.Fatal(err)
+	}
+	if claimedStale, err := b.s.ClaimReview(t.Context(), b.projectID, 3); err != nil || claimedStale != nil {
+		t.Fatalf("expected stale pending review_flow_v1 review stopped, got claimed=%+v err=%v", claimedStale, err)
+	}
+	staleHist, err := b.s.ListRequestReviews(t.Context(), reqStale)
+	if err != nil || len(staleHist) != 1 || staleHist[0].State != domain.RequestReviewError {
+		t.Fatalf("expected stale pending review marked error, got %+v err=%v", staleHist, err)
+	}
+
+	assertReviewFlowLateVerdictAndDecisionGuards(t, b)
 }

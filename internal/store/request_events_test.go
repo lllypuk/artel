@@ -433,3 +433,121 @@ func TestRequestEventsQueryPlansPaginationAndReset(t *testing.T) {
 		t.Fatalf("expected reset_required for future after, got %v", err)
 	}
 }
+
+// Observable failure: a mid-close database error must roll back atomically so
+// zero cards become done and zero partial transitions/events persist; external
+// closure (closed_external) must never transition review_flow_v1 cards to done.
+func TestReviewFlowMidCloseRollbackAtomicityAndExternalClosure(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	shaA, shaB, headRev := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	cardA := b.addAcceptedReviewFlowCard(reqID, "Card A", shaA)
+	cardB := b.addAcceptedReviewFlowCard(reqID, "Card B", shaB, cardA.ID)
+
+	// Inject a mid-close failure right at request_completed insertion (after
+	// work_requests, both request_cards, both close_done transitions, and both
+	// card_done events have already executed in the same transaction).
+	if _, err := b.s.db.ExecContext(t.Context(), `
+CREATE TRIGGER fail_mid_close BEFORE INSERT ON request_events
+WHEN NEW.kind='request_completed'
+BEGIN
+ SELECT RAISE(ABORT, 'injected mid-close failure');
+END;`); err != nil {
+		t.Fatal(err)
+	}
+	closeKey := uuid.NewV4().String()
+	closeTarget := RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}
+	closeIn := RequestInput{
+		Revision:     headRev,
+		Verification: "all checks passed",
+		Summary:      "atomic close test",
+		CardVersions: cardVersionTokens(cardA, cardB),
+	}
+	if _, err := b.s.MutateRequest(t.Context(), closeTarget, closeKey, closeIn); err == nil {
+		t.Fatal("expected injected mid-close error")
+	}
+	if _, err := b.s.db.ExecContext(t.Context(), "DROP TRIGGER fail_mid_close"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify zero cards became done, versions unchanged, zero close_done transitions, zero events, request still in_progress.
+	assertRolledBackReviewFlowClose(t, b.s, reqID, cardA, cardB)
+
+	// Retrying with the exact same idempotency key now succeeds atomically.
+	res, err := b.s.MutateRequest(t.Context(), closeTarget, closeKey, closeIn)
+	if err != nil {
+		t.Fatalf("retry close after rollback failed: %v", err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	assertReviewFlowClosedCardsAndEvents(t, b.s, reqID, req, sortedVerifiedCards(cardA, cardB), map[string]string{cardA.ID: "review", cardB.ID: "review"}, "atomic close test")
+
+	// External closure (closed_external) must NOT transition review_flow_v1 cards to done.
+	assertReviewFlowExternalClosureLeavesCardsOpen(t, b, shaA)
+}
+
+func assertRolledBackReviewFlowClose(t *testing.T, s *Store, reqID string, cards ...domain.RequestCard) {
+	t.Helper()
+	readRes, err := s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.Coordinator, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatalf("read request after rollback: %v", err)
+	}
+	req, ok := readRes.(domain.Request)
+	if !ok {
+		t.Fatalf("unexpected ReadRequest result type: %T", readRes)
+	}
+	if req.State != "in_progress" || req.Result != nil {
+		t.Fatalf("request must remain in_progress without result after rollback, got %+v", req)
+	}
+	ids := make([]string, len(cards))
+	for i, want := range cards {
+		ids[i] = want.ID
+		if after := readStoreCard(t, s, reqID, want.ID); after.State != "review" || after.Version != want.Version {
+			t.Fatalf("card %s mutated across rolled-back close: got %+v want %+v", want.ID, after, want)
+		}
+		for _, tr := range readStoreTransitions(t, s, reqID, want.ID) {
+			if tr.Action == domain.CardTransitionActionCloseDone || tr.To == "done" {
+				t.Fatalf("rolled-back close left close_done transition on %s: %+v", want.ID, tr)
+			}
+		}
+	}
+	assertNoDoneCardsOrCloseEvents(t, s, reqID, ids...)
+}
+
+func assertReviewFlowExternalClosureLeavesCardsOpen(t *testing.T, b *reviewStoreBoard, sha string) {
+	t.Helper()
+	reqExt := b.startReviewFlowWithReadyWorkspace()
+	cardExt := b.addAcceptedReviewFlowCard(reqExt, "Card Ext", sha)
+	blockEventID := uuid.NewV4().String()
+	if _, err := b.s.db.ExecContext(t.Context(), `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?, 'coordinator', 0, 'blocked')
+ ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, reqExt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(t.Context(), `INSERT INTO request_events(event_id,request_id,project_id,kind,occurred_at,record)
+ VALUES(?,?,?,?,?,?)`, blockEventID, reqExt, b.projectID, domain.RequestEventWorkBlocked, "2026-12-24T00:00:00Z",
+		`{"block_source":"acp","participant":"coordinator"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.RecordExternalCompletion(t.Context(), reqExt, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: sha}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.CloseExternalRequest(t.Context(), reqExt, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "Merged externally", Revision: sha, BlockEventID: blockEventID,
+	}); err != nil {
+		t.Fatalf("CloseExternalRequest failed: %v", err)
+	}
+	afterExt := readStoreCard(t, b.s, reqExt, cardExt.ID)
+	if afterExt.State != "review" || afterExt.Version != cardExt.Version {
+		t.Fatalf("CloseExternalRequest must not transition cards to done: got %+v want %+v", afterExt, cardExt)
+	}
+	assertNoDoneCardsOrCloseEvents(t, b.s, reqExt, cardExt.ID)
+	extEvents, err := b.s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqExt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(extEvents.Events) != 2 || extEvents.Events[1].Kind != domain.RequestEventClosedExternal {
+		t.Fatalf("expected work_blocked + request_closed_external only, got %+v", extEvents.Events)
+	}
+}

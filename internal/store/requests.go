@@ -412,6 +412,9 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return RequestMutationPlan{}, domain.Invalid("exact revision, verification and summary required")
 	}
+	if err := t.requireNotBlockedForReviewFlow(); err != nil {
+		return RequestMutationPlan{}, err
+	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
 		return RequestMutationPlan{}, err
@@ -713,6 +716,9 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return nil, domain.Invalid("exact revision, verification and summary required")
 	}
+	if err := t.requireNotBlockedForReviewFlow(); err != nil {
+		return nil, err
+	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
 		return nil, err
@@ -745,6 +751,11 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
 	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
 		return nil, err
+	}
+	if t.request.UsesReviewFlow() {
+		if err := t.closeReviewFlowCards(cards, in.Summary); err != nil {
+			return nil, err
+		}
 	}
 	eventID := uuid.NewV4().String()
 	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
@@ -797,32 +808,24 @@ func (t *requestTx) supersedeRequestSignals() error {
 // work the coordinator attests to the integrated SHA and explicitly pins all
 // contributing card versions. The receipt includes their exact revisions.
 func (t *requestTx) verifiedCards(in RequestInput) ([]domain.VerifiedCard, error) {
-	rows, err := t.tx.QueryContext(t.ctx, "SELECT id,json_extract(record,'$.version'),json_extract(record,'$.revision'),json_extract(record,'$.state') FROM request_cards WHERE request_id=? ORDER BY id", t.RequestID)
+	cards, _, ready, err := loadReadyCandidateCardsTx(t.ctx, t.tx, t.RequestID, t.request.ProtocolVersion)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var cards []domain.VerifiedCard
-	var actual []string
-	for rows.Next() {
-		var c domain.VerifiedCard
-		var state string
-		if err := rows.Scan(&c.CardID, &c.Version, &c.Revision, &state); err != nil {
-			return nil, err
-		}
-		if state != "done" {
-			return nil, domain.Conflict("unfinished request cards")
-		}
-		cards = append(cards, c)
-		actual = append(actual, c.CardID+"@"+strconv.FormatInt(c.Version, 10))
+	if len(cards) == 0 {
+		return nil, domain.Conflict("finished candidate revision required")
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if !ready {
+		return nil, domain.Conflict("unfinished request cards")
 	}
-	if len(cards) == 0 || len(cards) == 1 && cards[0].Revision != in.Revision {
+	if len(cards) == 1 && cards[0].Revision != in.Revision {
 		return nil, domain.Conflict("finished candidate revision required")
 	}
 	if len(cards) > 1 || len(in.CardVersions) > 0 {
+		actual := make([]string, len(cards))
+		for i, c := range cards {
+			actual[i] = c.CardID + "@" + strconv.FormatInt(c.Version, 10)
+		}
 		expected := slices.Clone(in.CardVersions)
 		slices.Sort(expected)
 		if !slices.Equal(actual, expected) {

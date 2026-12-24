@@ -83,20 +83,7 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 		return Result{}, err
 	}
 	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req}
-	if err := t.writableProject(req.ProjectID); err != nil {
-		return Result{}, err
-	}
-	if req.State != "in_progress" {
-		return Result{}, domain.Conflict("request must be in progress")
-	}
-	evidence, found, err := loadExternalCompletionRowTx(ctx, tx, requestID)
-	if err != nil {
-		return Result{}, err
-	}
-	if !found || evidence.Claimed.Revision != in.Revision {
-		return Result{}, domain.Conflict("recorded external completion must match the confirmed revision")
-	}
-	if err := confirmExternalClosureBlockTx(ctx, tx, requestID, in.BlockEventID); err != nil {
+	if err := t.validateExternalClosurePreconditions(in); err != nil {
 		return Result{}, err
 	}
 	required, err := t.effectiveReviewRequired()
@@ -119,6 +106,26 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 		return Result{}, err
 	}
 	return result, tx.Commit()
+}
+
+func (t *requestTx) validateExternalClosurePreconditions(in CloseExternalRequestInput) error {
+	if err := t.requireSupportedProtocol(); err != nil {
+		return err
+	}
+	if err := t.writableProject(t.request.ProjectID); err != nil {
+		return err
+	}
+	if t.request.State != "in_progress" {
+		return domain.Conflict("request must be in progress")
+	}
+	evidence, found, err := loadExternalCompletionRowTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if !found || evidence.Claimed.Revision != in.Revision {
+		return domain.Conflict("recorded external completion must match the confirmed revision")
+	}
+	return confirmExternalClosureBlockTx(t.ctx, t.tx, t.RequestID, in.BlockEventID)
 }
 
 func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure, reviewRequired bool) error {

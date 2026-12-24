@@ -452,3 +452,64 @@ func TestDeliveryIdempotencyReservationBlocksForeignMutationAndPreservesReceipt(
 	}
 	assertForeignPolicyConflictUnchanged(t, restarted, projectB, keyA2)
 }
+
+// Observable failure: delivery policy validation for a closed review_flow_v1
+// request must match RequestResult.Cards against the passed revmux review's
+// pre-close card versions, NOT the post-close final done card versions.
+func TestDeliveryPolicyReviewFlowMatchesPreClosePassedReviewCards(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	headRev := "2222222222222222222222222222222222222222"
+	card := b.addAcceptedReviewFlowCard(reqID, "Deliverable card", headRev)
+	preCloseVersion := card.Version // accepted version (4)
+
+	zero := 0
+	passedReview := runReviewFlowRevmuxRound(t, b, reqID, headRev, "verified", cardVersionTokens(card), ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources(),
+	})
+	closeRes := b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{
+		Revision: headRev, Verification: "verified", Summary: "ready for delivery",
+	})
+	var closed domain.Request
+	if err := json.Unmarshal(closeRes.Body, &closed); err != nil {
+		t.Fatal(err)
+	}
+	postCloseCard := readStoreCard(t, b.s, reqID, card.ID)
+	if postCloseCard.State != "done" || postCloseCard.Version != preCloseVersion+1 {
+		t.Fatalf("expected post-close done card at version %d, got %+v", preCloseVersion+1, postCloseCard)
+	}
+
+	if _, err := b.s.SetProjectDeliveryPolicy(t.Context(), b.projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := b.s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID:        reqID,
+		IdempotencyKey:   uuid.NewV4().String(),
+		Action:           domain.DeliveryActionPublishBranch,
+		ExpectedRevision: headRev,
+	})
+	if err != nil {
+		t.Fatalf("PrepareRevisionDelivery must succeed against pre-close passed review snapshot: %v", err)
+	}
+	if !slices.Equal(plan.Cards, passedReview.Cards) || len(plan.Cards) != 1 || plan.Cards[0].Version != preCloseVersion {
+		t.Fatalf("PrepareRevisionDelivery cards mismatch: got %+v want passed review pre-close %+v", plan.Cards, passedReview.Cards)
+	}
+
+	// Prove negative boundary: if Result.Cards mistakenly carried post-close
+	// final card versions, PrepareRevisionDelivery must reject as stale review.
+	if _, err := b.s.db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.result.cards[0].version',?) WHERE id=?`, postCloseCard.Version, reqID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID:        reqID,
+		IdempotencyKey:   uuid.NewV4().String(),
+		Action:           domain.DeliveryActionPublishBranch,
+		ExpectedRevision: headRev,
+	})
+	var dErr *domain.Error
+	if !errors.As(err, &dErr) || dErr.Code != "conflict" {
+		t.Fatalf("expected conflict when Result.Cards carries post-close version instead of passed review version, got %v", err)
+	}
+}

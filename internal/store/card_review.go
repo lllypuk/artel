@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -12,6 +14,20 @@ import (
 func (t *requestTx) requireSupportedProtocol() error {
 	if !t.request.HasSupportedProtocol() {
 		return domain.Conflict("unsupported request protocol version")
+	}
+	return nil
+}
+
+func (t *requestTx) requireNotBlockedForReviewFlow() error {
+	if !t.request.UsesReviewFlow() {
+		return nil
+	}
+	blocked, err := t.isRequestBlocked()
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return domain.Conflict("request is blocked pending owner recovery")
 	}
 	return nil
 }
@@ -423,15 +439,122 @@ func (t *requestTx) invalidateDependentCardsTx(rootCardID, reworkReason string) 
 	return nil
 }
 
+func loadReadyCandidateCardsTx(ctx context.Context, tx *sql.Tx, requestID, protocolVersion string) ([]domain.VerifiedCard, []string, bool, error) {
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return nil, nil, false, domain.Conflict("unsupported request protocol version")
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT record FROM request_cards WHERE request_id=? ORDER BY id", requestID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var rawCards []domain.RequestCard
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, false, err
+		}
+		var c domain.RequestCard
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, nil, false, err
+		}
+		rawCards = append(rawCards, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, false, err
+	}
+
+	cards := make([]domain.VerifiedCard, 0, len(rawCards))
+	titles := make([]string, 0, len(rawCards))
+	if protocolVersion == domain.RequestProtocolReviewFlow {
+		byID := make(map[string]domain.RequestCard, len(rawCards))
+		for _, c := range rawCards {
+			byID[c.ID] = c
+			cards = append(cards, domain.VerifiedCard{CardID: c.ID, Version: c.Version, Revision: c.Revision})
+			titles = append(titles, c.Title)
+		}
+		if len(rawCards) == 0 {
+			return cards, titles, false, nil
+		}
+		memo := make(map[string]bool, len(rawCards))
+		visiting := make(map[string]bool, len(rawCards))
+		for _, c := range rawCards {
+			if !cardAcceptanceValid(c.ID, byID, memo, visiting) {
+				return cards, titles, false, nil
+			}
+		}
+		return cards, titles, true, nil
+	}
+
+	allDone := len(rawCards) > 0
+	for _, c := range rawCards {
+		if c.State != "done" {
+			allDone = false
+		}
+		cards = append(cards, domain.VerifiedCard{CardID: c.ID, Version: c.Version, Revision: c.Revision})
+		titles = append(titles, c.Title)
+	}
+	return cards, titles, allDone, nil
+}
+
+func (t *requestTx) closeReviewFlowCards(cards []domain.VerifiedCard, summary string) error {
+	reason := truncateUTF8Bytes(summary, 4096)
+	for _, vc := range cards {
+		c, err := t.card(vc.CardID)
+		if err != nil {
+			return err
+		}
+		if c.Version != vc.Version || c.Revision != vc.Revision {
+			return domain.Conflict("request cards changed during close")
+		}
+		oldState := c.State
+		c.State = "done"
+		c.Version++
+		if err := t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID); err != nil {
+			return err
+		}
+		change := domain.CardTransition{
+			RequestID: t.RequestID,
+			CardID:    c.ID,
+			From:      oldState,
+			To:        "done",
+			Action:    domain.CardTransitionActionCloseDone,
+			Revision:  c.Revision,
+			Version:   c.Version,
+			Author:    t.Actor,
+			Reason:    reason,
+			CreatedAt: t.now,
+		}
+		if err := t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID); err != nil {
+			return err
+		}
+		if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+			Kind:        domain.RequestEventCardDone,
+			RequestID:   t.RequestID,
+			ProjectID:   t.request.ProjectID,
+			OccurredAt:  t.now,
+			CardID:      c.ID,
+			CardVersion: c.Version,
+			Revision:    c.Revision,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func formatDependencyInvalidationReason(rootCardID, reworkReason string) string {
-	full := fmt.Sprintf("dependency %s reworked: %s", rootCardID, reworkReason)
-	const maxBytes = 4096
-	if len(full) <= maxBytes {
-		return full
+	return truncateUTF8Bytes(fmt.Sprintf("dependency %s reworked: %s", rootCardID, reworkReason), 4096)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
 	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(full[cut]) {
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return full[:cut]
+	return s[:cut]
 }
