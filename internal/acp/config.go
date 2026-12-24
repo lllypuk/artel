@@ -57,9 +57,10 @@ type Option struct {
 type ResearchMode string
 
 const (
-	ResearchNative   ResearchMode = "native"
-	ResearchLandlock ResearchMode = "landlock"
+	ResearchNative ResearchMode = "native"
 )
+
+const removedResearchLandlockMsg = "ACP research mode landlock was removed; configure a trusted native research profile (trusted_adapter, dedicated profile, sandbox_option, and policy_file) or omit research to continue ordinary work"
 
 // ResearchConfig is private owner configuration, independent of task inputs.
 // Native delegates enforcement to the expressly trusted adapter.
@@ -82,14 +83,20 @@ func (r *ResearchConfig) valid() bool {
 	if r == nil {
 		return true
 	}
-	switch r.EffectiveMode() {
-	case ResearchLandlock:
-		return !r.TrustedAdapter && r.Profile == nil && r.SandboxOption == nil && r.PolicyFile == ""
-	case ResearchNative:
-		return r.ValidNative()
-	default:
-		return false
+	return r.EffectiveMode() == ResearchNative && r.ValidNative()
+}
+
+func validateResearchConfig(r *ResearchConfig, invalidMsg string) error {
+	if r == nil {
+		return errors.New(invalidMsg)
 	}
+	if strings.EqualFold(strings.TrimSpace(string(r.Mode)), "landlock") {
+		return errors.New(removedResearchLandlockMsg)
+	}
+	if !r.valid() {
+		return errors.New(invalidMsg)
+	}
+	return nil
 }
 
 func (r *ResearchConfig) ValidNative() bool {
@@ -592,8 +599,11 @@ func parseNamedResearchProfiles(c *Config, raw map[string]*ResearchConfig) error
 	}
 	c.ResearchProfiles = make(map[string]ResearchConfig, len(raw))
 	for name, r := range raw {
-		if !domain.ValidProfileName(name) || r == nil || !r.valid() {
+		if !domain.ValidProfileName(name) {
 			return errors.New("invalid ACP named research profile")
+		}
+		if err := validateResearchConfig(r, "invalid ACP named research profile"); err != nil {
+			return err
 		}
 		c.ResearchProfiles[name] = *cloneResearchConfig(r)
 	}
@@ -668,8 +678,8 @@ func resolveRawResearch(inline *ResearchConfig, refName string, catalog map[stri
 	}
 	if inline != nil {
 		researchCfg := cloneResearchConfig(inline)
-		if !researchCfg.valid() {
-			return nil, nil, errors.New("invalid ACP research configuration")
+		if err := validateResearchConfig(researchCfg, "invalid ACP research configuration"); err != nil {
+			return nil, nil, err
 		}
 		return researchCfg, nil, nil
 	}

@@ -65,7 +65,7 @@ func seedResearchFailureGoal(t *testing.T, b *reviewStoreBoard) string {
 	}
 	enqRes, err := b.s.EnqueueEpicResearch(ctx, domain.RequestOwner, goalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
 		ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: projRoot, RepoCommonDir: projRoot + "/.git",
-		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("2", 64)},
+		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("2", 64)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -766,7 +766,7 @@ func TestKanbanObsoleteActiveResearchDoesNotHideProposal(t *testing.T) {
 	}
 	if _, err := b.s.EnqueueEpicResearch(ctx, domain.RequestOwner, obsGoalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
 		ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: projRoot, RepoCommonDir: projRoot + "/.git",
-		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("2", 64)},
+		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("2", 64)},
 	}); err != nil {
 		t.Fatal(err)
 	}

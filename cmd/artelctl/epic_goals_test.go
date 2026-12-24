@@ -283,13 +283,29 @@ func (e *epicCLIEnv) restartDaemonForResearch(projectID string, acpLoaded bool, 
 	paths := local.Paths{DataDir: filepath.Dir(e.dbPath), TokenFile: e.tokenPath}
 	var cfg acp.Config
 	if acpLoaded {
+		resHome := filepath.Join(e.t.TempDir(), "res-home")
+		if err := local.EnsurePrivateDir(resHome); err != nil {
+			_ = s.Close()
+			e.t.Fatal(err)
+		}
+		resPolicy := filepath.Join(resHome, "policy.toml")
+		if err := local.WritePrivateFile(resPolicy, []byte("synthetic research policy"), false); err != nil {
+			_ = s.Close()
+			e.t.Fatal(err)
+		}
 		cfg = acp.Config{
 			Artelctl: "/usr/bin/true",
 			Projects: map[string]acp.Project{
 				projectID: {
 					Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: e.t.TempDir(), Model: "coord-model"},
 					Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: e.t.TempDir(), Model: "dev-model"},
-					Research:    &acp.ResearchConfig{Mode: acp.ResearchLandlock},
+					Research: &acp.ResearchConfig{
+						Mode:           acp.ResearchNative,
+						TrustedAdapter: true,
+						Profile:        &acp.Profile{Command: []string{"/usr/bin/true"}, Home: resHome, Model: "research-model"},
+						SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
+						PolicyFile:     resPolicy,
+					},
 				},
 			},
 		}
@@ -299,7 +315,7 @@ func (e *epicCLIEnv) restartDaemonForResearch(projectID string, acpLoaded bool, 
 	mux := api.New(e.t.Context(), s,
 		api.WithRequestWorkspaces(workspaces),
 		api.WithProjectReadiness(readiness),
-		api.WithResearchIsolationProbe(probe),
+		api.WithResearchSupervisionProbe(probe),
 	)
 	srv := localtest.NewServer(e.t, api.Protect(e.ownerToken, "", mux))
 	host := strings.TrimPrefix(srv.URL, "https://")
@@ -340,9 +356,9 @@ func TestEpicGoalsCLIResearchReplayRestartAndManualFallback(t *testing.T) {
 		t.Fatalf("unexpected initial research receipt: %+v", firstAttempt)
 	}
 
-	// Advance HEAD and restart WITHOUT ACP and WITH unavailable isolation: exact replay must still succeed.
+	// Advance HEAD and restart WITHOUT ACP and WITH unavailable supervision: exact replay must still succeed.
 	newSHA := commitCLIFile(t, proj.RootPath, "next.txt", "v2", "advance head")
-	e.restartDaemonForResearch(proj.ID, false, func() error { return acp.ErrIsolationUnavailable })
+	e.restartDaemonForResearch(proj.ID, false, func() error { return acp.ErrResearchSupervisionUnavailable })
 	replayRaw := e.goalCommand(proj.ID, 0, args1...)
 	if strings.TrimSpace(replayRaw) != strings.TrimSpace(receipt) {
 		t.Fatalf("research replay changed receipt:\nwant: %s\ngot:  %s", receipt, replayRaw)

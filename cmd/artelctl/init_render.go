@@ -64,8 +64,8 @@ func formatInitText(r initReport) string {
 		b.WriteByte('\n')
 	}
 
-	fmt.Fprintf(&b, "Isolation: requested=%s native_default=%v landlock_opt_in=%v landlock_supported=%v\n",
-		r.Isolation.RequestedMode, r.Isolation.NativeSandboxDefault, r.Isolation.LandlockOptIn, r.Isolation.LandlockSupported)
+	fmt.Fprintf(&b, "Isolation: effective=%s native_default=%v\n",
+		r.Isolation.EffectiveMode, r.Isolation.NativeSandboxDefault)
 
 	fmt.Fprintf(&b, "Team (%s, %s): coordinator=%s developer=%s review_mode=%s max_concurrent=%d separate_sessions=%v\n",
 		r.Team.Mode, r.Team.Source,

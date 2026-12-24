@@ -38,7 +38,7 @@ var (
 	// rejected the temporary detached worktree state.
 	ErrResearchVerifyFailed = errors.New("research turn post-run verification failed")
 
-	// ErrResearchRuntimeCleanup reports that the ephemeral research HOME/TMPDIR
+	// ErrResearchRuntimeCleanup reports that the ephemeral research TMPDIR
 	// directory could not be safely removed.
 	ErrResearchRuntimeCleanup = errors.New("research runtime directory cleanup failed")
 )
@@ -46,15 +46,13 @@ var (
 func probeResearchMode(mode acp.ResearchMode) error {
 	researchHooksMu.RLock()
 	supervisionFn := probeResearchSupervision
-	isolationFn := probeResearchIsolation
 	researchHooksMu.RUnlock()
-	return acp.ProbeResearchModeWith(mode, supervisionFn, isolationFn)
+	return acp.ProbeResearchModeWith(mode, supervisionFn)
 }
 
 var (
 	researchHooksMu               sync.RWMutex
 	probeResearchSupervision      = acp.ProbeResearchSupervision
-	probeResearchIsolation        = acp.ProbeResearchIsolation
 	runResearchACP                = acp.RunResearch
 	afterResearchTurnBeforeVerify func(worktreePath string)
 	beforeResearchCleanupHook     func(worktreePath, runtimeRoot string)
@@ -73,8 +71,9 @@ type ResearchExecutor struct {
 	// WorkspaceForbiddenRoots). It is NOT used to deny read access to shared
 	// executables under /usr.
 	ForbiddenRoots []string
-	// PrivateReadDeniedPaths protects path validation for both modes and
-	// denies Landlock reads. Native command isolation depends on the adapter.
+	// PrivateReadDeniedPaths protects research path validation against overlapping
+	// daemon state or other configured private homes. Native command isolation
+	// depends on the expressly trusted adapter.
 	PrivateReadDeniedPaths []string
 	CleanupLock            *os.File
 	// LockProject optionally serializes per-project Git worktree add/remove
@@ -87,9 +86,9 @@ type ResearchExecutor struct {
 	pendingCleanups    sync.WaitGroup
 }
 
-// ResearchPrivateDeniedPaths lists private roots for path validation and the
-// Landlock read restrictions. Shared executables are excluded. In native mode
-// the adapter enforces its own command policy and receives its designated HOME.
+// ResearchPrivateDeniedPaths lists private roots for research path validation.
+// Shared executables are excluded. In native mode the trusted adapter enforces
+// its own command policy and receives its designated HOME.
 func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
 	roots := make([]string, 0, 4+4*len(config.Projects)+len(config.Profiles)+2*len(config.ReviewProfiles)+len(config.ResearchProfiles))
@@ -147,7 +146,6 @@ type ResearchRequest struct {
 	Mode                  acp.ResearchMode
 	SandboxOption         *acp.Option
 	Prompt                string
-	AllowedReadPaths      []string
 	BlockedLaunchPaths    []string
 	Timeout               time.Duration
 	MaxOutputBytes        int
@@ -235,11 +233,8 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		}
 	}
 
-	home, denied := rt.homeDir, e.deniedPaths(req.Profile.Home)
-	if req.Mode == acp.ResearchNative {
-		home = req.Profile.Home
-		denied = slices.DeleteFunc(denied, func(path string) bool { return path == home })
-	}
+	home := req.Profile.Home
+	denied := slices.DeleteFunc(e.deniedPaths(req.Profile.Home), func(path string) bool { return path == home })
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
 		Executable:           req.Executable,
@@ -252,7 +247,6 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		ManagedWorktreesRoot: e.DataDir + ".worktrees",
 		HomeDir:              home,
 		TempDir:              rt.tmpDir,
-		AllowedReadPaths:     slices.Clone(req.AllowedReadPaths),
 		DeniedPaths:          denied,
 		BlockedLaunchPaths:   slices.Clone(req.BlockedLaunchPaths),
 		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),

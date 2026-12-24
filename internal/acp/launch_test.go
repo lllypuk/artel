@@ -596,12 +596,6 @@ func TestVerifyLaunchRejectionsAndPrivacy(t *testing.T) {
 			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
 			wantCode: "executable_path_invalid",
 		},
-		{
-			name:     "landlock_denies_script_outside_allowlist",
-			command:  []string{nodeBin, writeLaunchFixtureFile(t, filepath.Join(root, "outside", "script.mjs"), "ok\n", 0o600)},
-			opts:     launchOptions{scope: launchScopeResearch, path: researchFixedPATH, landlock: &launchLandlockPolicy{allowedDirs: []string{"/usr"}}},
-			wantCode: "launch_landlock_denied",
-		},
 	}
 
 	for _, tc := range cases {

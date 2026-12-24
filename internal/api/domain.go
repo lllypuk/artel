@@ -38,7 +38,6 @@ type serverConfig struct {
 	projectAttachment        *app.ProjectAttachmentService
 	revisionDelivery         *app.RevisionDeliveryService
 	deliveryGroups           *app.DeliveryGroupService
-	researchProbe            func() error
 	researchSupervisionProbe func() error
 }
 
@@ -50,11 +49,12 @@ func WithACPRuntime(rt *app.ACPRuntime) Option {
 	}
 }
 
-// WithResearchIsolationProbe overrides the host research isolation probe used
-// before enqueuing isolated coordinator research (defaults to acp.ProbeResearchIsolation).
-func WithResearchIsolationProbe(fn func() error) Option {
+// WithResearchSupervisionProbe overrides the host research supervision probe
+// used before enqueuing supervised coordinator research (defaults to
+// acp.ProbeResearchSupervision).
+func WithResearchSupervisionProbe(fn func() error) Option {
 	return func(c *serverConfig) {
-		c.researchProbe = fn
+		c.researchSupervisionProbe = fn
 	}
 }
 
@@ -118,9 +118,6 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.researchSupervisionProbe == nil {
 		cfg.researchSupervisionProbe = acp.ProbeResearchSupervision
 	}
-	if cfg.researchProbe == nil {
-		cfg.researchProbe = acp.ProbeResearchIsolation
-	}
 	a := &server{ctx: ctx, store: s, app: app.NewWithRuntime(s, cfg.runtime)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -134,7 +131,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe, cfg.researchProbe)
+	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

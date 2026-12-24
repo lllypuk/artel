@@ -1596,12 +1596,20 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         raise AssertionError("timed out waiting for epic research condition")
 
     def verify_epic_research_e2e(self):
-        """End-to-end verification of Epic 16 stage 2C on real arteld/artelctl under Landlock."""
+        """End-to-end verification of Epic 16 stage 2C on real arteld/artelctl in native research mode."""
         epic_repo = self.root / "epic-research-repo"
         epic_coord_home = self.root / "epic-research-coord"
         epic_dev_home = self.root / "epic-research-dev"
-        for d in (epic_repo, epic_coord_home, epic_dev_home):
+        epic_res_home = self.root / "epic-research-native"
+        epic_res_refuse_home = self.root / "epic-research-refuse"
+        for d in (epic_repo, epic_coord_home, epic_dev_home, epic_res_home, epic_res_refuse_home):
             d.mkdir(mode=0o700)
+        epic_res_policy = epic_res_home / "policy.toml"
+        epic_res_policy.write_text('sandbox = "read-only"\n', encoding="utf-8")
+        epic_res_policy.chmod(0o600)
+        epic_res_refuse_policy = epic_res_refuse_home / "policy.toml"
+        epic_res_refuse_policy.write_text('sandbox = "read-only"\n', encoding="utf-8")
+        epic_res_refuse_policy.chmod(0o600)
         self.git_in(epic_repo, "init", "-q")
         (epic_repo / "README.txt").write_text("epic-research-base\n", encoding="utf-8")
         self.git_in(epic_repo, "add", "README.txt")
@@ -1620,7 +1628,18 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
         epic_profiles = {
             "max_concurrent_requests": 1,
-            "research": {"mode": "landlock"},
+            "research": {
+                "mode": "native",
+                "trusted_adapter": True,
+                "profile": {
+                    "command": [str(agent_exec), "epic-research-e2e"],
+                    "home": str(epic_res_home),
+                    "model": "gpt-6.2-astra",
+                    "level": {"id": "reasoning_effort", "value": "high"},
+                },
+                "sandbox_option": {"id": "mode", "value": "permission-profile:artel-research"},
+                "policy_file": str(epic_res_policy),
+            },
             "coordinator": {
                 "command": [str(agent_exec), "epic-research-e2e"],
                 "home": str(epic_coord_home),
@@ -1640,6 +1659,29 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             "projects": {epic_proj: epic_profiles},
         }), encoding="utf-8")
         epic_cfg.chmod(0o600)
+
+        refuse_profiles = {
+            **epic_profiles,
+            "research": {
+                "mode": "native",
+                "trusted_adapter": True,
+                "profile": {
+                    "command": [str(agent_exec), "epic-research-refuse-sandbox"],
+                    "home": str(epic_res_refuse_home),
+                    "model": "gpt-6.2-astra",
+                    "level": {"id": "reasoning_effort", "value": "high"},
+                },
+                "sandbox_option": {"id": "mode", "value": "permission-profile:artel-research"},
+                "policy_file": str(epic_res_refuse_policy),
+            },
+        }
+        refuse_cfg = self.root / "private/acp-epic-refuse.json"
+        refuse_cfg.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 60,
+            "projects": {epic_proj: refuse_profiles},
+        }), encoding="utf-8")
+        refuse_cfg.chmod(0o600)
 
         missing_proj_cfg = self.root / "private/acp-epic-missing.json"
         missing_proj_cfg.write_text(json.dumps({
@@ -1669,26 +1711,6 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                     "research", "--project", epic_proj, "--goal", goal_id,
                     "--expected-version", "0", "--request-id", key_r1,
                 )
-                if first_res.returncode == 1 and "research isolation is unavailable" in first_res.stderr:
-                    # Host lacks Landlock/seccomp: verify fail-closed rejection, zero attempt, manual propose, and independent work.
-                    no_att_view = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
-                    assert no_att_view.get("research") is None and no_att_view["versions"] == [] and no_att_view["requests"] == [], no_att_view
-                    assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 0
-                    manual_file = self.root / "manual-no-isolation.json"
-                    manual_file.write_text(json.dumps({
-                        "expected_version": 0,
-                        "goal": "Manual fallback without isolation",
-                        "boundaries": ["Local only"],
-                        "criteria": [{"id": "manual-ok", "description": "Manual criterion", "check": "Verified manually", "required": True}],
-                        "delivery_scope": [{"key": "manual-step", "title": "Manual step", "criteria_ids": ["manual-ok"]}],
-                    }), encoding="utf-8")
-                    manual_v1 = self.epic_cli("propose", "--project", epic_proj, "--goal", goal_id, "--file", str(manual_file))
-                    assert manual_v1["version"] == 1 and manual_v1["created_by"] == "owner", manual_v1
-                    indep = self.cli("create", "--project", epic_proj, "--goal", "Independent request without isolation")["id"]
-                    indep_res = self.wait(indep, lambda: self.cli("result", "--request", indep)["result"], timeout=30)
-                    assert indep_res is not None and indep_res["revision"], indep_res
-                    print("Epic research e2e verified fail-closed isolation_unavailable (no attempt created, manual propose and independent request passed)")
-                    return
                 assert first_res.returncode == 0 and first_res.stderr == "", (first_res.returncode, first_res.stdout, first_res.stderr)
                 att1 = json.loads(first_res.stdout)
                 assert att1["state"] == "queued" and att1["base_sha"] == epic_base and att1["expected_version"] == 0, att1
@@ -1847,7 +1869,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 )
                 assert v_retry["research"]["attempt_id"] == att_retry["attempt_id"], v_retry["research"]
 
-                # Failure after claim (malformed adapter JSON under Landlock) -> failed without secret leak,
+                # Failure after claim (malformed adapter JSON in native mode) -> failed without secret leak,
                 # manual propose succeeds, and an independent ordinary request completes.
                 g_fail = self.epic_cli("create", "--project", epic_proj, "--brief", "FAIL_AFTER_CLAIM_BAD_JSON: bad reply")["id"]
                 self.epic_cli("research", "--project", epic_proj, "--goal", g_fail, "--expected-version", "0")
@@ -1874,9 +1896,27 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 indep = self.cli("create", "--project", epic_proj, "--goal", "Independent request after research failure")["id"]
                 indep_res = self.wait(indep, lambda: self.cli("result", "--request", indep)["result"], timeout=30)
                 assert indep_res is not None and indep_res["revision"], indep_res
+
+            # 3) Negative adapter response (adapter does not confirm sandbox_option): fails before prompt,
+            #    leaves no version, never prompts, and manual propose remains available.
+            self.config = refuse_cfg
+            with self.daemon():
+                g_refuse = self.epic_cli("create", "--project", epic_proj, "--brief", "Adapter refuses sandbox option")["id"]
+                self.epic_cli("research", "--project", epic_proj, "--goal", g_refuse, "--expected-version", "0")
+                v_refuse = self._wait_epic(
+                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "failed" else None)(
+                        self.epic_cli("show", "--project", epic_proj, "--goal", g_refuse)
+                    ),
+                    timeout=30,
+                )
+                assert v_refuse["research"]["reason_code"] == "research_policy_unconfirmed", v_refuse["research"]
+                assert v_refuse["goal"]["current_version"] == 0 and v_refuse["versions"] == [], v_refuse
+                assert not (epic_res_refuse_home / "unexpected-prompt.marker").exists()
+                manual_refuse_v1 = self.epic_cli("propose", "--project", epic_proj, "--goal", g_refuse, "--file", str(manual_file))
+                assert manual_refuse_v1["version"] == 1 and manual_refuse_v1["created_by"] == "owner", manual_refuse_v1
                 assert self.git_in(epic_repo, "rev-parse", "HEAD").strip() == epic_base
                 assert self.git_in(epic_repo, "status", "--porcelain") == ""
-            print("Epic research e2e passed (live Landlock read-only v1->feedback->v2, 2 dependent requests with B waiting for A, dropped-response replay across restart, unserviced startup reconciliation, post-claim failure + manual propose + independent request)")
+            print("Epic research e2e passed (live native sandbox_option v1->feedback->v2, 2 dependent requests with B waiting for A, dropped-response replay across restart, unserviced startup reconciliation, unconfirmed sandbox refusal, post-claim failure + manual propose + independent request)")
         finally:
             self.config = saved_config
 

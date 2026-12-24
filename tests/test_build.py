@@ -45,48 +45,74 @@ class BuildTests(unittest.TestCase):
         required = {"lint", "test", "test-race", "build", "observer-check", "test-e2e", "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e", "test-tui-e2e"}
         self.assertEqual(sorted(required - scheduled), [], result.stdout)
 
-    def test_go_ci_runs_both_test_modes_on_host(self):
+    def test_go_ci_runs_full_package_suite_in_both_modes_without_vm(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        host_commands = {line.strip() for line in workflow.splitlines()}
-        self.assertIn("go build ./cmd/...", host_commands)
-        self.assertIn('go test -count=1 "${packages[@]}"', host_commands)
-        self.assertIn('go test -race -count=1 -timeout=20m "${packages[@]}"', host_commands)
+        self.assertNotIn("research-vm", workflow)
+        self.assertNotIn("qemu-system", workflow)
+        self.assertNotIn("comm -23", workflow)
+        self.assertFalse((ROOT / "scripts/research-vm").exists())
+        self.assertFalse((ROOT / "scripts/research-vm-guest").exists())
+        self.assertFalse((ROOT / ".github/ci/research-vm.Dockerfile").exists())
+        self.assertFalse((ROOT / ".github/ci/research-vm-guest").exists())
 
-    def test_ci_requires_both_research_vm_boots(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         blocks = re.findall(r"(?m)^        run: \|\n((?:^          .*\n|^\n)+)", workflow)
-        launcher, = [textwrap.dedent(block) for block in blocks if "qemu-system-x86_64" in block]
+        self.assertEqual(len(blocks), 1, workflow)
+        script = textwrap.dedent(blocks[0])
+
         stubs = """
-            getent() { return 2; }
-            docker() {
-                local mode
-                case "$*" in
-                    *artel_ci=supported*) mode=supported ;;
-                    *artel_ci=unavailable*) mode=unavailable ;;
-                    *) return 2 ;;
-                esac
-                echo "$mode" >> "$TRACE"
-                if [[ "$mode" == "$FAILED_BOOT" ]]; then return 42; fi
-                echo "ARTEL_CI_PASS $mode"
-                return 33
+            golangci-lint() { echo "golangci-lint v2.16.0"; }
+            gofmt() { :; }
+            go() {
+                if [[ "$1" == version ]]; then echo "go1.27.5"; return 0; fi
+                if [[ "$1" == list && "$2" == "./..." ]]; then
+                    printf '%s\\n' \
+                        github.com/lllypuk/artel/internal/acp \
+                        github.com/lllypuk/artel/internal/app \
+                        github.com/lllypuk/artel/internal/domain
+                    return 0
+                fi
+                if [[ "$1" == test ]]; then
+                    echo "$*" >> "$TRACE"
+                    if [[ " $* " == *" -race "* ]]; then return "$RACE_STATUS"; fi
+                    return "$NORMAL_STATUS"
+                fi
+                if [[ "$1" == build ]]; then
+                    echo "$*" >> "$TRACE"
+                    return 0
+                fi
+                return 2
             }
         """
-        for failure, boots in (("", ["supported", "unavailable"]),
-                               ("supported", ["supported"]),
-                               ("unavailable", ["supported", "unavailable"])):
-            with self.subTest(failed_boot=failure):
-                result, trace = run_ci_shell(launcher, stubs, FAILED_BOOT=failure)
-                self.assertEqual(trace, boots, result.stderr)
-                self.assertEqual(result.returncode == 0, not failure, result.stderr)
+        for normal, race in (("0", "0"), ("42", "0"), ("0", "43")):
+            with self.subTest(normal=normal, race=race):
+                result, trace = run_ci_shell(script, stubs, NORMAL_STATUS=normal, RACE_STATUS=race)
+                success = normal == race == "0"
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                test_lines = [line for line in trace if line.startswith("test ")]
+                if normal != "0":
+                    self.assertEqual(len(test_lines), 1, trace)
+                else:
+                    self.assertEqual(len(test_lines), 2, trace)
+                    for invocation, is_race in zip(test_lines, (False, True)):
+                        args = invocation.split()
+                        self.assertEqual("-race" in args, is_race)
+                        self.assertIn("-count=1", args)
+                        if is_race:
+                            self.assertIn("-timeout=20m", args)
+                        self.assertIn("github.com/lllypuk/artel/internal/acp", args)
+                        self.assertIn("github.com/lllypuk/artel/internal/app", args)
+                        self.assertIn("github.com/lllypuk/artel/internal/domain", args)
+                        self.assertFalse(any(arg.startswith(("-run", "-skip")) for arg in args))
+                if success:
+                    self.assertIn("build ./cmd/...", trace)
 
-    def test_pre_mr_requires_vm_for_risk_and_rejects_checkout_drift(self):
+    def test_pre_mr_verifies_modules_runs_check_and_rejects_checkout_drift(self):
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory)
             checkout = temp / "checkout"
             scripts = checkout / "scripts"
             scripts.mkdir(parents=True)
             (scripts / "pre-mr").write_text((ROOT / "scripts/pre-mr").read_text())
-            (scripts / "research-vm").write_text('echo vm >> "$TRACE"\n')
             trace = temp / "trace"
             bash_env = temp / "stubs"
             bash_env.write_text("""
@@ -125,195 +151,17 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(trace.read_text().splitlines(), expected)
 
             git("init", "-q")
-            (checkout / "internal/acp").mkdir(parents=True)
-            risk = checkout / "internal/acp/isolation.go"
-            risk.touch()
-            app_entry = checkout / "internal/app/acp_test.go"
-            app_entry.parent.mkdir()
-            app_entry.touch()
             readme = checkout / "README.md"
             readme.write_text("before")
             base = commit()
             readme.write_text("after")
             docs = commit()
             check(base, ["verify", "check"])
-            app_entry.write_text("// TestMain starts the research supervisor\n")
-            supervisor = commit()
-            check(docs, ["verify", "check", "vm"])
-            risk.rename(checkout / "moved.go")
-            commit()
-            check(supervisor, ["verify", "check", "vm"])
-            check("missing-main", ["verify", "check", "vm"])
-            check("--vm-only", ["verify", "vm"])
+            check("missing-main", ["verify", "check"])
+            check("--vm-only", [], status=2)
             check(docs, ["verify", "check"], drift="untracked", status=1)
             (checkout / "untracked").unlink()
             check(docs, ["verify", "check"], drift="head", status=1)
-
-    def test_local_kvm_requires_independent_guest_success(self):
-        script = (ROOT / "scripts/research-vm").read_text()
-        stubs = """
-            readelf() {
-                if [[ "$1" == -h ]]; then
-                    echo "Advanced Micro Devices X86-64"
-                elif [[ "$FAILURE" == dynamic ]]; then
-                    echo INTERP
-                fi
-            }
-            go() {
-                [[ "$*" == "test -c -o "* && "$CGO_ENABLED:$GOOS:$GOARCH" == 0:linux:amd64 ]] || return 2
-                cat > "$4" <<'STUB'
-#!/bin/bash
-cat "$(dirname "$0")/research.tests"
-STUB
-                chmod +x "$4"
-            }
-            podman() {
-                local mode other
-                if [[ "$1" == info ]]; then
-                    if [[ "$FAILURE" == rootful ]]; then echo false; else echo true; fi
-                    return
-                fi
-                if [[ "$1" == build ]]; then
-                    local inputs="${@: -1}"
-                    [[ "$*" == *" --http-proxy=false --layers "* &&
-                       "$*" == *" --file .github/ci/research-vm.Dockerfile "* &&
-                       -f .github/ci/research-vm.Dockerfile &&
-                       -d "$inputs/go" && -d "$inputs/modules" &&
-                       -f "$inputs/research-vm-guest" && "$*" == *" --iidfile "* ]] || return 2
-                    tar -tf "$inputs/source.tar" > "$TMPDIR/archive"
-                    for file in internal/acp/research.test internal/app/research.test \
-                        internal/acp/research.tests internal/app/research.tests \
-                        internal/acp/testdata/research_agent.py \
-                        internal/acp/testdata/agent.py; do
-                        grep -Fxq "$file" "$TMPDIR/archive" || return 2
-                    done
-                    echo local-image > "${@: -2:1}"
-                    echo build >> "$TRACE"
-                    return
-                fi
-                [[ "$1" == run && "$*" == *" --network=none --cap-drop=ALL "* &&
-                   "$*" == *" --device=/dev/kvm "* && "$*" == *" --user=2000:2000 "* &&
-                   "$*" == *" --group-add=keep-groups "* &&
-                   "$*" == *" --entrypoint timeout local-image "* &&
-                   "$*" == *" -accel kvm -cpu host "* && "$*" != *" --privileged "* ]] || return 2
-                case "$*" in
-                    *" 52m "*" lsm=landlock artel_ci=supported "*) mode=supported; other=unavailable ;;
-                    *" 15m "*" lsm=capability artel_ci=unavailable "*) mode=unavailable; other=supported ;;
-                    *) return 2 ;;
-                esac
-                echo "$mode" >> "$TRACE"
-                if [[ "$mode" == "$FAILED_BOOT" ]]; then
-                    case "$FAILURE" in
-                        missing) return 33 ;;
-                        foreign) echo "ARTEL_CI_PASS $other"; return 33 ;;
-                        duplicate) echo "ARTEL_CI_PASS $mode" ;;
-                        timeout) echo "ARTEL_CI_PASS $mode"; return 124 ;;
-                    esac
-                fi
-                printf 'ARTEL_CI_PASS %s\\r\\n' "$mode"
-                return 33
-            }
-            tee() {
-                command tee "$@"
-                [[ "$FAILURE" != tee || "$1" != *"/$FAILED_BOOT.log" ]]
-            }
-        """
-        cases = [("", ""), ("", "rootful"), ("", "dynamic")] + [
-            (mode, failure)
-            for mode in ("supported", "unavailable")
-            for failure in ("missing", "foreign", "duplicate", "timeout", "tee")
-        ]
-        for mode, failure in cases:
-            with self.subTest(mode=mode, failure=failure):
-                result, trace = run_ci_shell(
-                    script, stubs, FAILED_BOOT=mode, FAILURE=failure,
-                )
-                boots = [] if failure in ("rootful", "dynamic") else ["build", "supported", "unavailable"]
-                self.assertEqual(trace, boots, result.stdout + result.stderr)
-                self.assertEqual(result.returncode == 0, not failure, result.stderr)
-                if mode:
-                    self.assertIn(f"Guest {mode} failed", result.stderr)
-
-    def test_local_guest_rejects_empty_and_skipped_tests(self):
-        setup = """
-            mkdir -p "$TMPDIR/acp" "$TMPDIR/app"
-            echo AcpScenario > "$TMPDIR/acp/research.tests"
-            echo AppScenario > "$TMPDIR/app/research.tests"
-        """
-        script = setup + (ROOT / "scripts/research-vm-guest").read_text()
-        stubs = """
-            mount() { :; }
-            mkdir() { if [[ "$*" != "-p /dev/shm" ]]; then command mkdir "$@"; fi; }
-            ip() { :; }
-            sed() { echo "$MODE"; }
-            python3() { cat >/dev/null; }
-            cd() { builtin cd "$TMPDIR/${1##*/}"; }
-            setpriv() {
-                local flags="$*"
-                if [[ "$flags" == *" sh -eu -c "* ]]; then return 0; fi
-                [[ "$flags" == *" ./research.test -test.v "* ]] || return 2
-                if [[ "$MODE" == unavailable ]]; then
-                    [[ "$flags" == *" ARTEL_CI_NO_LANDLOCK=1 "* ]] || return 2
-                    if [[ "$PWD" == */acp ]]; then
-                        echo '--- PASS: TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable (0.00s)'
-                        if [[ "$FAILURE" != missing ]]; then
-                            echo '    --- PASS: TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable (0.00s)'
-                        fi
-                    elif [[ "$flags" == *"TestEpicResearchQueueLiveLandlockAdapter"* ]]; then
-                        echo '--- PASS: TestEpicResearchQueueLiveLandlockAdapter (0.00s)'
-                    elif [[ "$flags" == *"TestEpicResearchQueueLiveNativeAdapter"* ]]; then
-                        if [[ "$FAILURE" != missing-native ]]; then
-                            echo '--- PASS: TestEpicResearchQueueLiveNativeAdapter (0.00s)'
-                        fi
-                    else
-                        echo '--- PASS: TestResearchExecutorIsolationFailureBlocksBeforeStart (0.00s)'
-                    fi
-                    return
-                fi
-                if [[ "$FAILURE" == missing ]]; then return 0; fi
-                if [[ "$FAILURE" == skip ]]; then echo '--- SKIP: AcpScenario/sub (0.00s)'; fi
-                printf '%s\\n' "--- PASS: $(cat research.tests) (0.00s)"
-            }
-        """
-        for mode, failure in (("supported", ""), ("supported", "missing"),
-                              ("supported", "skip"), ("unavailable", ""),
-                              ("unavailable", "missing"), ("unavailable", "missing-native")):
-            with self.subTest(mode=mode, failure=failure):
-                result, _ = run_ci_shell(script, stubs, MODE=mode, FAILURE=failure)
-                self.assertEqual(result.returncode == 0, not failure, result.stdout + result.stderr)
-                self.assertEqual(f"ARTEL_CI_PASS {mode}" in result.stdout, not failure)
-
-    def test_supported_guest_requires_both_full_test_runs(self):
-        guest = (ROOT / ".github/ci/research-vm-guest").read_text()
-        stubs = """
-            mount() { :; }
-            mkdir() { :; }
-            ip() { :; }
-            cd() { :; }
-            sed() { echo supported; }
-            python3() { cat >/dev/null; }
-            setpriv() {
-                while [[ "$1" != go && "$1" != sh ]]; do shift; done
-                if [[ "$1" == sh ]]; then return 0; fi
-                shift
-                if [[ "$1" != test ]]; then return 0; fi
-                echo "$*" >> "$TRACE"
-                if [[ " $* " == *" -race "* ]]; then return "$RACE_STATUS"; fi
-                return "$NORMAL_STATUS"
-            }
-        """
-        for normal, race in (("0", "0"), ("42", "0"), ("0", "43")):
-            with self.subTest(normal=normal, race=race):
-                result, trace = run_ci_shell(guest, stubs, NORMAL_STATUS=normal, RACE_STATUS=race)
-                self.assertEqual(len(trace), 2, result.stderr)
-                for invocation, is_race in zip(trace, (False, True)):
-                    args = invocation.split()
-                    self.assertEqual("-race" in args, is_race)
-                    self.assertEqual(args[-2:], ["./internal/acp", "./internal/app"])
-                    self.assertFalse(any(arg.startswith(("-run", "-skip")) for arg in args))
-                success = normal == race == "0"
-                self.assertEqual(result.returncode == 0, success, result.stderr)
-                self.assertEqual("ARTEL_CI_PASS supported" in result.stdout, success)
 
 
 if __name__ == "__main__":

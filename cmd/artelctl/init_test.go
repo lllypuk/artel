@@ -149,7 +149,7 @@ func assertOfflineMixedPreview(t *testing.T, fx initTestFixture, repo, head stri
 		t.Fatalf("unexpected daemon/team preview: daemon=%+v team=%+v", preview.Daemon, preview.Team)
 	}
 	assertOfflineMixedPreviewAgents(t, preview.Agents)
-	if len(preview.MissingInputs) != 2 || !preview.Isolation.NativeSandboxDefault || preview.Isolation.LandlockOptIn || preview.Isolation.LandlockSupported {
+	if len(preview.MissingInputs) != 2 || !preview.Isolation.NativeSandboxDefault || preview.Isolation.EffectiveMode != "native" {
 		t.Fatalf("unexpected missing_inputs or isolation: missing=%+v iso=%+v", preview.MissingInputs, preview.Isolation)
 	}
 	textOut, textErr := runInitCLI(t, 0, baseArgs...)
@@ -201,10 +201,6 @@ func assertPreparedMixedConfigValid(t *testing.T, fx initTestFixture, applied in
 }
 
 func TestInitOfflinePreviewNoWriteMixedTeamAndPrepare(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	probeLandlockIsolation = func() error { return errors.New("landlock disabled in test") }
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
-
 	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy", "claude", "pi", "revmux"})
 	reposDir := canonicalProjectTempDir(t)
 	repo, head := newTempGitRepo(t, reposDir, "demo-repo")
@@ -259,9 +255,10 @@ func TestInitOfflinePreviewNoWriteMixedTeamAndPrepare(t *testing.T) {
 		t.Fatalf("existing profile was modified after conflict: %+v err=%v", afterCfg.Profiles, err)
 	}
 
-	// --isolation landlock fails closed when host lacks Landlock ABI >= 9.
-	if _, errLandlock := runInitCLI(t, 1, append([]string{"--apply", "--isolation", "landlock"}, baseArgs...)...); !strings.Contains(errLandlock, "landlock") {
-		t.Fatalf("expected fail-closed landlock error, got %q", errLandlock)
+	// Removed --isolation flag is rejected with usage exit 2.
+	_, errIsolation := runInitCLI(t, 2, append([]string{"--apply", "--isolation", "landlock"}, baseArgs...)...)
+	if errIsolation == "" {
+		t.Fatal("expected exit 2 error for removed --isolation flag")
 	}
 	assertInitNoSentinelExec(t, fx.marker)
 }
@@ -316,11 +313,7 @@ func assertOfflinePreserveStaticAndUnsafeRejected(t *testing.T, fx initTestFixtu
 	}
 }
 
-func TestInitOfflineSingleAgentIsolatedSessionsAndLandlockOptIn(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	probeLandlockIsolation = func() error { return nil }
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
-
+func TestInitOfflineSingleAgentIsolatedSessions(t *testing.T) {
 	fx := newInitOfflineFixture(t, []string{"agy"})
 	emptyDir := canonicalProjectTempDir(t)
 
@@ -335,7 +328,7 @@ func TestInitOfflineSingleAgentIsolatedSessionsAndLandlockOptIn(t *testing.T) {
 
 	rawApply, _ := runInitCLI(t, 0,
 		"--apply", "--json", "--root", emptyDir, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
-		"--coordinator-model", "gemini-2.5-pro", "--developer-model", "gemini-2.5-pro", "--isolation", "landlock",
+		"--coordinator-model", "gemini-2.5-pro", "--developer-model", "gemini-2.5-pro",
 	)
 	if res := decodeInitJSON(t, rawApply); res.Status != "prepared" || res.Prepared == nil || !res.Prepared.ConfigValid {
 		t.Fatalf("unexpected cold-start single-agent apply result: %+v", res)
@@ -351,9 +344,6 @@ func TestInitOfflineSingleAgentIsolatedSessionsAndLandlockOptIn(t *testing.T) {
 	}
 	if cfg.Profiles["agy-coordinator"].Home == "" || cfg.Profiles["agy-coordinator"].Home == cfg.Profiles["agy-developer"].Home {
 		t.Fatalf("single-agent roles must get separate private HOMEs: %+v", cfg.Profiles)
-	}
-	if resCfg, ok := cfg.ResearchProfiles["landlock"]; !ok || resCfg.EffectiveMode() != acp.ResearchLandlock {
-		t.Fatalf("expected opt-in landlock research profile, got %+v", cfg.ResearchProfiles)
 	}
 
 	assertOfflinePreserveStaticAndUnsafeRejected(t, fx, emptyDir)
@@ -542,7 +532,7 @@ func TestInitCLIFlagValidationAndHelp(t *testing.T) {
 	}
 }
 
-func newLiveInitEnvWithResearch(t *testing.T, includeLandlock bool) (*projectCLITestEnv, string, acp.Config) {
+func newLiveInitEnv(t *testing.T) (*projectCLITestEnv, string, acp.Config) {
 	t.Helper()
 	home := canonicalProjectTempDir(t)
 	t.Setenv("HOME", home)
@@ -590,11 +580,6 @@ func newLiveInitEnvWithResearch(t *testing.T, includeLandlock bool) (*projectCLI
 			"dev":   {Command: []string{adapterBin}, Home: devHome, Model: "gemini-neon"},
 		},
 	}
-	if includeLandlock {
-		cfg.ResearchProfiles = map[string]acp.ResearchConfig{
-			"landlock-std": {Mode: acp.ResearchLandlock},
-		}
-	}
 	rt, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -613,7 +598,7 @@ func newLiveInitEnvWithResearch(t *testing.T, includeLandlock bool) (*projectCLI
 }
 
 func TestInitLiveExplicitProjectRootReadinessAndDiscoveryGuards(t *testing.T) {
-	env, marker, _ := newLiveInitEnvWithResearch(t, false)
+	env, marker, _ := newLiveInitEnv(t)
 	reposDir := canonicalProjectTempDir(t)
 	repoA, _ := newTempGitRepo(t, reposDir, "repo-a")
 	repoB, _ := newTempGitRepo(t, reposDir, "repo-b")
@@ -675,7 +660,7 @@ func TestInitLiveExplicitProjectRootReadinessAndDiscoveryGuards(t *testing.T) {
 
 func assertInitDistinctGitRootsAndContainment(t *testing.T) {
 	t.Helper()
-	env, marker, _ := newLiveInitEnvWithResearch(t, false)
+	env, marker, _ := newLiveInitEnv(t)
 	dir := canonicalProjectTempDir(t)
 	sibling, _ := newTempGitRepo(t, dir, "alpha")
 	target, targetHead := newTempGitRepo(t, dir, "alpha ")
@@ -774,59 +759,6 @@ func assertInitBlocksOnReadinessFetchError(t *testing.T, env *projectCLITestEnv,
 	}
 }
 
-func TestInitLiveIsolationLandlockAndRepeatActualIsolation(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
-
-	// 1. Unavailable Landlock + missing research profile: preview reports effective_mode=unavailable and apply creates zero projects.
-	probeLandlockIsolation = func() error { return errors.New("landlock disabled") }
-	envNoRes, markerNoRes, _ := newLiveInitEnvWithResearch(t, false)
-	repoA, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "iso-a")
-	commonNoRes := []string{"--root", repoA, "--endpoint", envNoRes.endpoint, "--token-file", envNoRes.tokenPath, "--data-dir", envNoRes.dataDir}
-	rawPrev, _ := runInitCLI(t, 0, append([]string{"--json", "--isolation", "landlock"}, commonNoRes...)...)
-	if prev := decodeInitJSON(t, rawPrev); prev.Isolation.EffectiveMode == "landlock" || len(prev.Blockers) == 0 {
-		t.Fatalf("unsupported live landlock must not claim effective_mode=landlock: iso=%+v blockers=%+v", prev.Isolation, prev.Blockers)
-	}
-	_, _ = runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--isolation", "landlock"}, commonNoRes...)...)
-	if len(envNoRes.listProjects(t)) != 0 {
-		t.Fatalf("unsupported live landlock created project: %+v", envNoRes.listProjects(t))
-	}
-
-	// 2. Supported Landlock but no landlock research profile in catalog still blocks before write.
-	probeLandlockIsolation = func() error { return nil }
-	_, errMissingRes := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--isolation", "landlock"}, commonNoRes...)...)
-	if !strings.Contains(errMissingRes, "landlock research profile") || len(envNoRes.listProjects(t)) != 0 {
-		t.Fatalf("missing landlock profile must block: err=%q items=%+v", errMissingRes, envNoRes.listProjects(t))
-	}
-	assertInitNoSentinelExec(t, markerNoRes)
-
-	// 3. Supported Landlock + landlock profile in catalog: on Landlock-capable hosts attaches cleanly,
-	//    repeat shows actual landlock isolation, weakening to native refused; on hosts without Landlock ABI >= 9
-	//    the daemon must still refuse the attach fail-closed with zero projects created.
-	envWithRes, markerWithRes, _ := newLiveInitEnvWithResearch(t, true)
-	repoB, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "iso-b")
-	commonWithRes := []string{"--root", repoB, "--endpoint", envWithRes.endpoint, "--token-file", envWithRes.tokenPath, "--data-dir", envWithRes.dataDir}
-	if acp.ProbeResearchIsolation() != nil {
-		if _, errDaemon := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--json", "--isolation", "landlock"}, commonWithRes...)...); !strings.Contains(errDaemon, "research isolation is unavailable on this host") || !strings.Contains(errDaemon, "HTTP 409") || len(envWithRes.listProjects(t)) != 0 {
-			t.Fatalf("daemon must refuse Landlock attach on host without ABI >= 9: err=%q items=%+v", errDaemon, envWithRes.listProjects(t))
-		}
-		assertInitNoSentinelExec(t, markerWithRes)
-		return
-	}
-	rawAtt, _ := runInitCLI(t, 0, append([]string{"--apply", "--approve-attach", "--json", "--isolation", "landlock"}, commonWithRes...)...)
-	if att := decodeInitJSON(t, rawAtt); att.Status != "attached" || att.Isolation.EffectiveMode != "landlock" {
-		t.Fatalf("expected attached project with effective landlock isolation: %+v", att.Isolation)
-	}
-	rawRep, _ := runInitCLI(t, 0, append([]string{"--json"}, commonWithRes...)...)
-	if rep := decodeInitJSON(t, rawRep); rep.Status != "already_configured" || rep.Isolation.EffectiveMode != "landlock" || !rep.Isolation.LandlockOptIn {
-		t.Fatalf("repeat must show actual bound landlock isolation: %+v", rep.Isolation)
-	}
-	if _, errWeaken := runInitCLI(t, 1, append([]string{"--apply", "--isolation", "native"}, commonWithRes...)...); !strings.Contains(errWeaken, "weaken") {
-		t.Fatalf("expected policy weakening rejection on landlock->native repeat, got %q", errWeaken)
-	}
-	assertInitNoSentinelExec(t, markerWithRes)
-}
-
 func TestInitOfflineAtomicValidationCollisionPolicyAndHints(t *testing.T) {
 	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy", "revmux"})
 	reposDir := canonicalProjectTempDir(t)
@@ -921,60 +853,10 @@ func assertOfflineConfigIntact(t *testing.T, acpCfgPath string, want []byte) {
 	}
 }
 
-func TestInitNamedLandlockResearchChecksHostAndNativeConflict(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
-
-	env, marker, _ := newLiveInitEnvWithResearch(t, true)
-	repoA, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "named-ll-a")
-	common := []string{"--root", repoA, "--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir}
-
-	// 1. Live: --research landlock-std without --isolation when Landlock is unavailable must block before attach.
-	probeLandlockIsolation = func() error { return errors.New("landlock disabled") }
-	rawBlocked, _ := runInitCLI(t, 0, append([]string{"--json", "--research", "landlock-std"}, common...)...)
-	blocked := decodeInitJSON(t, rawBlocked)
-	if blocked.Isolation.EffectiveMode == "landlock" || len(blocked.Blockers) == 0 {
-		t.Fatalf("named landlock profile without host support must block: iso=%+v blockers=%+v", blocked.Isolation, blocked.Blockers)
-	}
-	if strings.Contains(strings.Join(blocked.NextSteps, "\n"), "--approve-attach") {
-		t.Fatalf("blocked preview must not suggest executable attach command: %+v", blocked.NextSteps)
-	}
-	_, _ = runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--research", "landlock-std"}, common...)...)
-	if len(env.listProjects(t)) != 0 {
-		t.Fatalf("blocked named landlock attach created project: %+v", env.listProjects(t))
-	}
-
-	// 2. Live: explicit --isolation native conflicts with --research landlock-std even when Landlock is available.
-	probeLandlockIsolation = func() error { return nil }
-	_, errConflict := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--isolation", "native", "--research", "landlock-std"}, common...)...)
-	if !strings.Contains(errConflict, "conflicts with --isolation native") || len(env.listProjects(t)) != 0 {
-		t.Fatalf("expected native vs landlock conflict, err=%q items=%+v", errConflict, env.listProjects(t))
-	}
-
-	// 3. Live: --research landlock-std succeeds when host supports Landlock; repeat still shows actual bound landlock isolation even if host support later changes.
-	if acp.ProbeResearchIsolation() != nil {
-		if _, errDaemon := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--json", "--research", "landlock-std"}, common...)...); !strings.Contains(errDaemon, "research isolation is unavailable on this host") || !strings.Contains(errDaemon, "HTTP 409") || len(env.listProjects(t)) != 0 {
-			t.Fatalf("daemon must refuse named Landlock attach on host without ABI >= 9: err=%q items=%+v", errDaemon, env.listProjects(t))
-		}
-		assertInitNoSentinelExec(t, marker)
-		return
-	}
-	rawOK, _ := runInitCLI(t, 0, append([]string{"--apply", "--approve-attach", "--json", "--research", "landlock-std"}, common...)...)
-	if okRep := decodeInitJSON(t, rawOK); okRep.Status != "attached" || okRep.Isolation.EffectiveMode != "landlock" {
-		t.Fatalf("expected attached landlock project, got status=%s iso=%+v", okRep.Status, okRep.Isolation)
-	}
-	probeLandlockIsolation = func() error { return errors.New("landlock toggled off") }
-	rawRepeat, _ := runInitCLI(t, 0, append([]string{"--json"}, common...)...)
-	if rep := decodeInitJSON(t, rawRepeat); rep.Status != "already_configured" || rep.Isolation.EffectiveMode != "landlock" {
-		t.Fatalf("repeat must continue reporting actual bound landlock isolation, got %+v", rep.Isolation)
-	}
-	assertInitNoSentinelExec(t, marker)
-}
-
 func TestInitOfflineExplicitVersionsResearchAndBlockedPreviewHints(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	probeLandlockIsolation = func() error { return nil }
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
+	origSup := probeResearchSupervision
+	probeResearchSupervision = func() error { return nil }
+	t.Cleanup(func() { probeResearchSupervision = origSup })
 
 	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy", "revmux"})
 	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "ver-repo")
@@ -992,11 +874,11 @@ func TestInitOfflineExplicitVersionsResearchAndBlockedPreviewHints(t *testing.T)
 		}
 	}
 
-	// 2. Prepare valid catalog with landlock research + revmux (direct agy coordinator is Landlock-compatible).
+	// 2. Prepare valid catalog with native research + revmux.
 	runInitCLI(t, 0, "--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
 		"--coordinator", "agy", "--coordinator-model", "gemini-neon",
 		"--developer", "codex", "--developer-model", "gpt-5.4",
-		"--review-mode", "revmux", "--isolation", "landlock")
+		"--review-mode", "revmux", "--with-research", "--research-model", "gpt-5.4")
 	beforeBytes, err := local.ReadPrivateFile(fx.acpCfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1022,31 +904,31 @@ func TestInitOfflineExplicitVersionsResearchAndBlockedPreviewHints(t *testing.T)
 	}
 	assertOfflineConfigIntact(t, fx.acpCfgPath, beforeBytes)
 
-	// 4. Existing --research landlock selected WITHOUT --with-research or --isolation checks Landlock availability
+	// 4. Existing --research codex-native selected WITHOUT --with-research checks research supervision
 	//    and preserves --research + explicit versions in follow-up attach hint.
-	probeLandlockIsolation = func() error { return errors.New("landlock disabled") }
-	_, errOfflineLL := runInitCLI(t, 1, "--apply", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
-		"--coordinator", "agy-coordinator", "--developer", "codex-developer", "--research", "landlock")
-	if !strings.Contains(errOfflineLL, "Landlock") {
-		t.Fatalf("expected offline named landlock failure when unsupported, got %q", errOfflineLL)
+	probeResearchSupervision = func() error { return acp.ErrResearchSupervisionUnavailable }
+	_, errOfflineSup := runInitCLI(t, 1, "--apply", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy-coordinator", "--developer", "codex-developer", "--research", "codex-native")
+	if !strings.Contains(errOfflineSup, "supervision") {
+		t.Fatalf("expected offline named native research supervision failure, got %q", errOfflineSup)
 	}
 
-	probeLandlockIsolation = func() error { return nil }
+	probeResearchSupervision = func() error { return nil }
 	coordVer := cfg.Profiles["agy-coordinator"].Version()
-	resVer := cfg.ResearchProfiles["landlock"].Version()
+	resVer := cfg.ResearchProfiles["codex-native"].Version()
 	rawMatch, _ := runInitCLI(t, 0, "--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
 		"--coordinator", "agy-coordinator", "--coordinator-version", coordVer,
 		"--developer", "codex-developer",
-		"--research", "landlock", "--research-version", resVer)
+		"--research", "codex-native", "--research-version", resVer)
 	matchSteps := strings.Join(decodeInitJSON(t, rawMatch).NextSteps, "\n")
-	for _, want := range []string{"--coordinator-version " + coordVer, "--research landlock", "--research-version " + resVer} {
+	for _, want := range []string{"--coordinator-version " + coordVer, "--research codex-native", "--research-version " + resVer} {
 		if !strings.Contains(matchSteps, want) {
 			t.Fatalf("offline prepare attach hint lost %q:\n%s", want, matchSteps)
 		}
 	}
 
 	// 5. Live preview with mismatched --coordinator-version omits executable --apply/--approve-attach command.
-	env, liveMarker, _ := newLiveInitEnvWithResearch(t, false)
+	env, liveMarker, _ := newLiveInitEnv(t)
 	rawLiveMismatch, _ := runInitCLI(t, 0, "--json", "--root", repo, "--endpoint", env.endpoint, "--token-file", env.tokenPath,
 		"--data-dir", env.dataDir, "--coordinator", "coord", "--coordinator-version", badDigest, "--developer", "dev")
 	liveMismatch := decodeInitJSON(t, rawLiveMismatch)
@@ -1770,12 +1652,9 @@ func TestInitResearchExecutionPathMatrixAndCRLFShebang(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origLandlock := probeLandlockIsolation
 	origSup := probeResearchSupervision
-	probeLandlockIsolation = func() error { return nil }
 	probeResearchSupervision = func() error { return nil }
 	t.Cleanup(func() {
-		probeLandlockIsolation = origLandlock
 		probeResearchSupervision = origSup
 	})
 
@@ -1794,36 +1673,20 @@ func TestInitResearchExecutionPathMatrixAndCRLFShebang(t *testing.T) {
 	}
 
 	// 1. Interpreter ONLY next to artelctl (NOT in researchFixedPATH): ordinary codex ACPReady=true,
-	//    but native --with-research preview AND --apply MUST be blocked without writing acp.json.
-	//    With Landlock disabled and no catalog, roles.available_roles must also exclude "research".
+	//    but native --with-research preview AND --apply MUST be blocked without writing acp.json,
+	//    and roles.available_roles must exclude "research".
 	writeInitSyntheticBinary(t, artelDir, "artel-test-interp")
-	probeLandlockIsolation = func() error { return errors.New("landlock disabled") }
 	rep, _ := runInitWithArgsJSON(t, 0, commonArgs...)
 	assertInitAgentsReadyState(t, "interp-only-artelctl-role-ready", rep, []string{"codex"}, true)
 	assertInitResearchBlocked(t, "interp-only-artelctl-native-research", rep)
 	if slices.Contains(rep.Roles.AvailableRoles, "research") {
-		t.Fatalf("interp-only-artelctl without Landlock/catalog must exclude research from available_roles: %+v", rep.Roles)
-	}
-	probeLandlockIsolation = func() error { return nil }
-	rep, _ = runInitWithArgsJSON(t, 0, commonArgs...)
-	if !slices.Contains(rep.Roles.AvailableRoles, "research") {
-		t.Fatalf("Landlock support alone must keep research in available_roles: %+v", rep.Roles)
+		t.Fatalf("interp-only-artelctl without catalog must exclude research from available_roles: %+v", rep.Roles)
 	}
 	_, errApply := runInitWithArgsJSON(t, 1, append(slices.Clone(commonArgs), "--apply")...)
 	if !strings.Contains(errApply, "research execution PATH") {
 		t.Fatalf("expected --apply failure citing research execution PATH, got %q", errApply)
 	}
 	assertPathsAbsent(t, fx.acpCfgPath)
-
-	// Landlock with a #!/usr/bin/env artel-test-interp coordinator when interpreter is ONLY next to artelctl must also be blocked.
-	landlockArgs := []string{
-		"--json", "--root", repo, "--artelctl", artelctlBin, "--arteld", arteldBin,
-		"--coordinator", "codex", "--coordinator-model", "gpt-5.4",
-		"--developer", "agy", "--developer-model", "gemini-2.5-pro",
-		"--isolation", "landlock",
-	}
-	rep, _ = runInitWithArgsJSON(t, 0, landlockArgs...)
-	assertInitResearchBlocked(t, "interp-only-artelctl-landlock-research", rep)
 
 	// 2. Interpreter on researchFixedPATH (#!/bin/sh): native research preview and --apply succeed.
 	writeProjectSentinel(t, fx.binDir, "codex-acp", fx.marker)
@@ -1832,19 +1695,12 @@ func TestInitResearchExecutionPathMatrixAndCRLFShebang(t *testing.T) {
 		t.Fatalf("sh-in-research-path: expected codex-native ready, got team=%+v blockers=%+v", rep.Team, rep.Blockers)
 	}
 
-	// 3. When host research supervision is unavailable (ProbeResearchMode fails), BOTH native and landlock fail closed.
+	// 3. When host research supervision is unavailable (ProbeResearchMode fails), native research fails closed.
 	probeResearchSupervision = func() error { return acp.ErrResearchSupervisionUnavailable }
 	rep, _ = runInitWithArgsJSON(t, 0, commonArgs...)
 	assertInitResearchBlocked(t, "supervision-unavailable-native", rep)
-	rep, _ = runInitWithArgsJSON(t, 0,
-		"--json", "--root", repo, "--artelctl", artelctlBin, "--arteld", arteldBin,
-		"--coordinator", "agy", "--coordinator-model", "gemini-2.5-pro",
-		"--developer", "agy", "--developer-model", "gemini-2.5-pro",
-		"--isolation", "landlock",
-	)
-	assertInitResearchBlocked(t, "supervision-unavailable-landlock", rep)
-	if rep.Dependencies.LandlockSupported || rep.Dependencies.ResearchSupervisionSupported {
-		t.Fatalf("supervision failure must mark both ResearchSupervisionSupported and LandlockSupported false: %+v", rep.Dependencies)
+	if rep.Dependencies.ResearchSupervisionSupported {
+		t.Fatalf("supervision failure must mark ResearchSupervisionSupported false: %+v", rep.Dependencies)
 	}
 	probeResearchSupervision = func() error { return nil }
 
@@ -2005,43 +1861,12 @@ func TestInitPreviewUsesTrustedGitAndIgnoresRepoBinGitInPATH(t *testing.T) {
 	}
 }
 
-func TestInitLandlockAllowlistAndColonArtelctlRejection(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	probeLandlockIsolation = func() error { return nil }
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
-
+func TestInitColonArtelctlRejection(t *testing.T) {
 	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy"})
 	base := canonicalProjectTempDir(t)
-	repo, _ := newTempGitRepo(t, base, "init-ll-allowlist")
+	repo, _ := newTempGitRepo(t, base, "init-colon-artelctl")
 
-	// 1. Private wrapped codex coordinator is outside Landlock allowlist -> --isolation landlock must block preview & --apply.
-	codexLLArgs := []string{
-		"--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
-		"--coordinator", "codex", "--coordinator-model", "gpt-5.4",
-		"--developer", "agy", "--developer-model", "gemini-2.5-pro",
-		"--isolation", "landlock",
-	}
-	rep, _ := runInitWithArgsJSON(t, 0, codexLLArgs...)
-	assertInitResearchBlocked(t, "codex-private-wrapped-landlock", rep)
-	_, errApply := runInitWithArgsJSON(t, 1, append(slices.Clone(codexLLArgs), "--apply")...)
-	if !strings.Contains(errApply, "Landlock") {
-		t.Fatalf("expected Landlock refusal on --apply, got %q", errApply)
-	}
-	assertPathsAbsent(t, fx.acpCfgPath)
-
-	// 2. Direct private agy coordinator with #!/bin/sh interpreter IS allowed under Landlock.
-	agyLLArgs := []string{
-		"--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
-		"--coordinator", "agy", "--coordinator-model", "gemini-2.5-pro",
-		"--developer", "codex", "--developer-model", "gpt-5.4",
-		"--isolation", "landlock",
-	}
-	rep, _ = runInitWithArgsJSON(t, 0, agyLLArgs...)
-	if rep.Team.ResearchProfile != "landlock" || len(rep.Blockers) != 0 {
-		t.Fatalf("direct private agy with /bin/sh must be allowed under Landlock: team=%+v blockers=%+v", rep.Team, rep.Blockers)
-	}
-
-	// 3. artelctl inside a directory containing ':' must be rejected with artelctl_path_invalid.
+	// artelctl inside a directory containing ':' must be rejected with artelctl_path_invalid.
 	colonDir := filepath.Join(base, "bad:bin")
 	if err := os.MkdirAll(colonDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -2052,7 +1877,7 @@ func TestInitLandlockAllowlistAndColonArtelctlRejection(t *testing.T) {
 		"--coordinator", "agy", "--coordinator-model", "gemini-2.5-pro",
 		"--developer", "agy", "--developer-model", "gemini-2.5-pro",
 	}
-	rep, _ = runInitWithArgsJSON(t, 0, colonArgs...)
+	rep, _ := runInitWithArgsJSON(t, 0, colonArgs...)
 	if rep.Installation.ArtelctlOK || len(rep.Blockers) == 0 || rep.Blockers[0].Code != "artelctl_path_invalid" {
 		t.Fatalf("expected artelctl_path_invalid for colon artelctl dir: inst=%+v blockers=%+v", rep.Installation, rep.Blockers)
 	}

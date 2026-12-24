@@ -155,14 +155,14 @@ From the returned JSON, present a concise summary to the owner:
   `workspace.issues`.
 - **Detected agents & missing dependencies**: `codex` (`codex` + `codex-acp`), `claude`
   (`claude-agent-acp` — plain `claude` alone is not ACP), `agy`, `pi` (`openma-pi-acp`), plus
-  `revmux`, `node`, `research_supervision_supported`, and `landlock_supported`.
+  `revmux`, `node`, and `research_supervision_supported`.
 - **Roles & recommended team**: available roles (`coordinator`, `developer`, optional `review`,
   `research`, `delivery_checks`), mixed team when multiple agents are available (owner may override
   either role) or single agent with isolated role sessions (`single_agent_isolated_sessions`).
-- **Isolation & limits**: `--isolation` and `isolation.effective_mode` control **research**
-  isolation (native by default where supported; `--isolation landlock` is strictly opt-in and
-  never weakens existing policies). `coordinator` and `developer` role sandbox guarantees are
-  separate profile properties and must be verified independently.
+- **Isolation & limits**: `isolation.effective_mode` reports **research** isolation (`native`
+  trusted adapter sandbox with confirmed `sandbox_option` and Linux process supervision).
+  `coordinator` and `developer` role sandbox guarantees are separate profile properties and must be
+  verified independently.
 - **Explicit `limitations` and `unverified` items**: clearly state that local `init` and
   `projects readiness` never verify provider login, API keys, quotas, or model availability, and
   Artel never guesses models or logins.
@@ -174,11 +174,10 @@ owner has **not** already explicitly pre-approved with exact boundaries in the c
   creating new offline profiles — never guess them.
 - Optional role overrides (`--coordinator`, `--developer`, `--coordinator-level`,
   `--developer-level`), review mode (`--review-mode coordinator|revmux`), concurrency limit
-  (`--max-concurrent 1..8`), or opt-in `--isolation landlock`.
+  (`--max-concurrent 1..8`), or optional native research (`--with-research` / `--research`).
 - Explicit confirmation before `--apply` (and `--approve-attach` for a running daemon), unless the
   owner has already given explicit pre-approval covering that exact repository root, action,
-  profiles, review mode, concurrency limit, role sandbox expectations, and research isolation
-  policy.
+  profiles, review mode, concurrency limit, role sandbox expectations, and research profile.
 
 ### Step 2A — Cold start (no running `arteld`)
 
@@ -189,8 +188,8 @@ without writing config. Omit both flags during offline preparation.
 
 After the owner confirms the choices (or when every required input and option is already explicitly
 covered by the owner's pre-approved boundaries), prepare private configuration offline (including
-any owner-selected non-default options such as `--review-mode revmux`, `--max-concurrent 4`,
-`--with-research`, or `--isolation landlock`):
+any owner-selected non-default options such as `--review-mode revmux`, `--max-concurrent 4`, or
+`--with-research`):
 
 ```sh
 artelctl init --json --apply \
@@ -204,7 +203,7 @@ Check that the JSON reports `"status": "prepared"` and `"prepared.config_valid":
 exact follow-up attach command emitted in `next_steps` (which pins `--expected-head <HEAD_SHA>`,
 `--expected-repo-common-dir <REPO_COMMON_DIR>`, and `--expected-object-format <OBJECT_FORMAT>`)
 and all owner-agreed options (`--review-mode`, `--review`, `--max-concurrent`, `--research`,
-`--delivery-checks`, `--isolation`, and profile names) so none of them are dropped after the daemon
+`--delivery-checks`, and profile names) so none of them are dropped after the daemon
 starts. Then give the owner:
 
 1. The manual sign-in instructions from `prepared.login_steps` (one login per private role `HOME`,
@@ -241,7 +240,7 @@ artelctl projects profiles
 ```
 
 **Never drop agreed non-default parameters**: omitting `--review-mode`, `--review`,
-`--max-concurrent`, `--research`, `--delivery-checks`, or `--isolation` during live attach silently
+`--max-concurrent`, `--research`, or `--delivery-checks` during live attach silently
 falls back to defaults (`review_mode: "coordinator"`, `max_concurrent_requests: 1`) without error
 and loses the owner's agreed policy.
 
@@ -253,7 +252,7 @@ and loses the owner's agreed policy.
      --coordinator <COORD_PROFILE> --developer <DEV_PROFILE> \
      --review-mode revmux --review revmux-default --max-concurrent 4
    ```
-   (Include `--research`, `--delivery-checks`, `--isolation`, and any explicit `--*-version` digests
+   (Include `--research`, `--delivery-checks`, and any explicit `--*-version` digests
    when selected.)
 2. **Verify every evaluated field in the live preview JSON before applying**:
    - `blockers` and `missing_inputs` must both be empty.
@@ -305,8 +304,8 @@ and loses the owner's agreed policy.
      `--name` and `--description`); live `--apply --approve-attach` without `--project` or
      `--request-id` prints an error to stderr and exits `1` on an already-registered unbound
      repository.
-   - Also pass `--research`/`--research-version`, `--delivery-checks`/`--delivery-checks-version`,
-     and `--isolation` whenever agreed.
+   - Also pass `--research`/`--research-version` and `--delivery-checks`/`--delivery-checks-version`
+     whenever agreed.
 4. **Verify the actual returned JSON — exit `0` alone is not enough**:
    - Exit `0` with `status == "attached"`: confirm `applied: true`,
      `attachment.project.review_mode`, `attachment.binding.max_concurrent_requests`,
@@ -343,7 +342,7 @@ and loses the owner's agreed policy.
 
 Running `artelctl init --json --root /abs/path/to/repo` again reports `"status": "already_configured"`
 with the current bindings and readiness without duplicating the project or silently altering active
-bindings. Never attempt to weaken `review_mode` (`revmux` → `coordinator`) or `landlock` → `native`.
+bindings. Never attempt to weaken `review_mode` (`revmux` → `coordinator`).
 
 ## Workflow 3 — Submit and Monitor Requests (Single or Multiple Projects)
 
@@ -439,7 +438,7 @@ restarting the daemon or interrupting active work in other projects:
    - When the human owner has explicitly pre-approved a multi-project submission in advance (for
      example: allowed Git roots, whether attaching unattached projects is permitted, exact catalog
      profile names/versions, `review_mode`, `max_concurrent_requests`, `coordinator`/`developer`
-     sandbox requirements, research `--isolation`, commit/HEAD rules, and per-project goals),
+     sandbox requirements, optional native `--research` profile, commit/HEAD rules, and per-project goals),
      proceed within those **exact** boundaries without asking redundant confirmation questions for
      parameters already approved.
    - Before mutating each project, verify independently:
@@ -448,10 +447,10 @@ restarting the daemon or interrupting active work in other projects:
      - every selected profile exists in `artelctl projects profiles` and matches the owner's
        agreed/pre-approved profile names, version digests, `review_mode`, and
        `max_concurrent_requests` (never silently fall back to defaults or weaken `revmux` →
-       `coordinator` or `landlock` → `native`);
-     - `--isolation` and `isolation.effective_mode` apply to **research** only — verify
+       `coordinator`);
+     - `isolation.effective_mode` applies to **research** only (`native`) — verify
        `coordinator` and `developer` sandbox guarantees separately from their profiles/readiness
-       metadata; if any required sandbox or research isolation condition is unconfirmed, stop the
+       metadata; if any required sandbox or research condition is unconfirmed, stop the
        affected project;
      - `projects attach` and `requests create` do **not** pin a request's `base_revision` (Artel
        latches `base_revision` from `HEAD` at first worktree preparation): if owner consent pins a

@@ -449,9 +449,22 @@ func TestEpicResearchV30QueuedAttemptMigratesWithoutNativeBinding(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = upgraded.Close() }()
-	claimed := mustClaimResearchWork(t, upgraded, d.project.ID, ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true}, d.managedGoal.ID)
-	if claimed.AttemptID != attemptID || claimed.Binding != (EpicResearchBinding{}) {
-		t.Fatalf("legacy attempt acquired a new policy binding: %+v", claimed)
+	var mode, fp string
+	if err := upgraded.db.QueryRowContext(t.Context(),
+		`SELECT research_mode, profile_fingerprint FROM epic_research_attempts WHERE operation_id=?`,
+		attemptID).Scan(&mode, &fp); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "" || fp != "" {
+		t.Fatalf("legacy attempt acquired a new policy binding: mode=%q fp=%q", mode, fp)
+	}
+	work, err := upgraded.ClaimProjectWork(t.Context(), d.project.ID, ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
+	if err != nil || work != nil {
+		t.Fatalf("expected legacy v30 attempt to fail closed without claim, got work=%+v err=%v", work, err)
+	}
+	view, err := upgraded.ReadEpicGoal(t.Context(), d.project.ID, d.managedGoal.ID)
+	if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchFailed || view.Research.ReasonCode != "research_policy_changed" {
+		t.Fatalf("expected legacy v30 attempt failed with research_policy_changed, got %+v err=%v", view.Research, err)
 	}
 }
 

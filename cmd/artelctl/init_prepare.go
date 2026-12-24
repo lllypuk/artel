@@ -46,7 +46,7 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 		Readiness:      env.currentReadiness,
 		Blockers:       []initIssue{},
 		MissingInputs:  []initMissingInput{},
-		Limitations:    buildInitLimitations(env),
+		Limitations:    buildInitLimitations(),
 		Unverified:     buildInitUnverified(opts, env),
 		NextSteps:      []string{},
 	}
@@ -68,7 +68,7 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 	if report.Team.Mode == "indeterminate" {
 		report.Limitations = append(report.Limitations, "team adapter mix is indeterminate because at least one selected catalog profile uses an unrecognized adapter command")
 	}
-	report.Isolation = buildInitIsolationInfo(opts, env, report.Team, report.CurrentProject)
+	report.Isolation = buildInitIsolationInfo()
 	return report
 }
 
@@ -83,80 +83,16 @@ func derefString(p *string) string {
 	return *p
 }
 
-func buildInitIsolationInfo(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, cur *initCurrentProjectInfo) initIsolationInfo {
-	notes := []string{
-		"native agent sandboxes are enabled by default where supported (agy --sandbox, Codex workspace/research policy)",
-		"Landlock research isolation is strictly opt-in (--isolation landlock) and never weakens existing policies",
-	}
-	effective := resolveEffectiveIsolation(opts, env, team, cur)
-	landlockOptIn := opts.isolation == initIsolationLandloc
-	if cur != nil && cur.Attached && cur.Configured != nil {
-		landlockOptIn = cur.Configured.ResearchMode != nil && *cur.Configured.ResearchMode == acp.ResearchLandlock
-	}
-	if opts.isolation == initIsolationLandloc && !env.dependencies.LandlockSupported {
-		notes = append(notes, "host lacks Linux Landlock ABI >= 9 or seccomp-BPF; --isolation landlock fails closed")
-	}
+func buildInitIsolationInfo() initIsolationInfo {
 	return initIsolationInfo{
-		RequestedMode:           opts.isolation,
-		EffectiveMode:           effective,
+		EffectiveMode:           initIsolationNative,
 		NativeSandboxDefault:    true,
-		LandlockOptIn:           landlockOptIn,
-		LandlockSupported:       env.dependencies.LandlockSupported,
 		PreservesExistingPolicy: true,
-		Notes:                   notes,
+		Notes: []string{
+			"native agent sandboxes are enabled by default where supported (agy --sandbox, Codex workspace/research policy)",
+			"research uses a trusted native adapter profile with confirmed sandbox_option and process supervision",
+		},
 	}
-}
-
-func resolveEffectiveIsolation(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, cur *initCurrentProjectInfo) string {
-	if env.daemon.State == "running" && cur != nil && cur.Attached {
-		if cur.Configured != nil && cur.Configured.ResearchMode != nil {
-			return string(*cur.Configured.ResearchMode)
-		}
-		return initIsolationNative
-	}
-	if env.daemon.State == "running" {
-		if opts.isolation == initIsolationLandloc || daemonResearchProfileIsLandlock(env.daemon.Catalog, team.ResearchProfile) {
-			if !env.dependencies.LandlockSupported || !daemonResearchProfileIsLandlock(env.daemon.Catalog, team.ResearchProfile) {
-				return "unavailable"
-			}
-			if opts.hasIsolation && opts.isolation == initIsolationNative {
-				return "unavailable"
-			}
-			return initIsolationLandloc
-		}
-		return initIsolationNative
-	}
-	offlineLandlock := opts.isolation == initIsolationLandloc || offlineResearchProfileIsLandlock(env, team.ResearchProfile)
-	if offlineLandlock {
-		if !env.dependencies.LandlockSupported {
-			return "unavailable"
-		}
-		if opts.hasIsolation && opts.isolation == initIsolationNative {
-			return "unavailable"
-		}
-		return initIsolationLandloc
-	}
-	return initIsolationNative
-}
-
-func offlineResearchProfileIsLandlock(env *initEnvironment, name string) bool {
-	if !env.hasLoadedCfg || name == "" {
-		return false
-	}
-	res, ok := env.loadedExisting.ResearchProfiles[name]
-	return ok && res.EffectiveMode() == acp.ResearchLandlock
-}
-
-func daemonResearchProfileIsLandlock(cat *app.ACPProfileCatalogResponse, name string) bool {
-	if cat == nil || name == "" {
-		return false
-	}
-	for _, r := range cat.ResearchProfiles {
-		if r.Name == name {
-			return r.Mode == acp.ResearchLandlock
-		}
-	}
-	return false
 }
 
 func hasAnyCatalogReview(env *initEnvironment) bool {
@@ -179,7 +115,7 @@ func buildInitRoleCapabilities(env *initEnvironment) initRoleCapabilities {
 	if env.dependencies.RevmuxInstalled || hasAnyCatalogReview(env) {
 		roles = append(roles, "review")
 	}
-	if env.dependencies.LandlockSupported || canCreateNativeResearchProfile(env) || hasAnyCatalogResearch(env) {
+	if canCreateNativeResearchProfile(env) || hasAnyCatalogResearch(env) {
 		roles = append(roles, "research")
 	}
 	if hasAnyCatalogDeliveryChecks(env) {
@@ -218,16 +154,12 @@ func collectInitAvailableProfileNames(env *initEnvironment) []string {
 	return profiles
 }
 
-func buildInitLimitations(env *initEnvironment) []string {
-	out := []string{
+func buildInitLimitations() []string {
+	return []string{
 		"artelctl init never starts or restarts arteld, never enables autostart, and never runs models, adapters, research, or revmux",
 		"local init and projects readiness never verify provider login, API keys, quotas, or model availability",
 		"autonomous requests stay within local verified Git revisions (no git push, remote PR, publish, or deploy)",
 	}
-	if !env.dependencies.LandlockSupported {
-		out = append(out, "host kernel does not support Linux Landlock ABI >= 9 + seccomp research isolation")
-	}
-	return out
 }
 
 func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.UnverifiedItem {
@@ -405,32 +337,11 @@ func checkLiveRepeatConflicts(opts initCLIOptions, env *initEnvironment, cur *in
 	if opts.hasMaxConcurrent && cur.Configured.MaxConcurrentRequests != nil && opts.maxConcurrent != *cur.Configured.MaxConcurrentRequests {
 		appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already attached with a different max_concurrent_requests")
 	}
-	checkLiveRepeatIsolationConflict(opts, env, cur.Configured, blockers)
 	checkLiveProfileRefConflict(opts.coordinator, opts.coordinatorVersion, cur.Configured.CoordinatorProfile, "coordinator", blockers)
 	checkLiveProfileRefConflict(opts.developer, opts.developerVersion, cur.Configured.DeveloperProfile, "developer", blockers)
 	checkLiveProfileRefConflict(opts.review, opts.reviewVersion, cur.Configured.ReviewProfile, "review", blockers)
 	checkLiveProfileRefConflict(opts.research, opts.researchVersion, cur.Configured.ResearchProfile, "research", blockers)
 	checkLiveProfileRefConflict(opts.deliveryChecks, opts.deliveryChecksVersion, cur.Configured.DeliveryChecksProfile, "delivery_checks", blockers)
-}
-
-func checkLiveRepeatIsolationConflict(opts initCLIOptions, env *initEnvironment, cfg *app.ProjectConfiguredSummary, blockers *[]initIssue) {
-	if !opts.hasIsolation {
-		return
-	}
-	actualLandlock := cfg.ResearchMode != nil && *cfg.ResearchMode == acp.ResearchLandlock
-	switch opts.isolation {
-	case initIsolationLandloc:
-		if !env.dependencies.LandlockSupported {
-			appendUniqueInitIssue(blockers, "landlock_unavailable", "requested --isolation landlock is unavailable on this host")
-		}
-		if !actualLandlock {
-			appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already configured without landlock research isolation")
-		}
-	case initIsolationNative:
-		if actualLandlock {
-			appendUniqueInitIssue(blockers, "policy_weakening_rejected", "cannot weaken existing project research isolation from landlock to native")
-		}
-	}
 }
 
 func checkLiveProfileRefConflict(name, version string, current *domain.ProfileRef, role string, blockers *[]initIssue) {
@@ -648,7 +559,7 @@ func resolveDaemonOptionalProfiles(
 	missing *[]initMissingInput,
 ) {
 	resolveDaemonReviewSelection(opts, cat, reviewMode, team, blockers, missing)
-	resolveDaemonResearchSelection(opts, env, cat, team, blockers, missing)
+	resolveDaemonResearchSelection(opts, env, cat, team, blockers)
 	if opts.deliveryChecks != "" {
 		name, ver, ok := matchCatalogVersion(opts.deliveryChecks, opts.deliveryChecksVersion, "delivery_checks", func() (string, bool) {
 			for _, d := range cat.DeliveryCheckProfiles {
@@ -665,8 +576,8 @@ func resolveDaemonOptionalProfiles(
 	}
 }
 
-func validateLocalMatchingDaemonNativeResearch(opts initCLIOptions, env *initEnvironment, matched *acp.SafeResearchProfileSummary, blockers *[]initIssue) bool {
-	if matched == nil || matched.Mode == acp.ResearchLandlock || env == nil || !env.hasLoadedCfg {
+func validateLocalMatchingDaemonNativeResearch(env *initEnvironment, matched *acp.SafeResearchProfileSummary, blockers *[]initIssue) bool {
+	if matched == nil || env == nil || !env.hasLoadedCfg {
 		return true
 	}
 	localRes, ok := env.loadedExisting.ResearchProfiles[matched.Name]
@@ -703,24 +614,15 @@ func selectNamedDaemonResearch(
 		appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match running arteld catalog")
 		return
 	}
-	if matched.Mode == acp.ResearchLandlock {
-		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
-			appendInitResearchHostBlocker(err, blockers)
-			return
-		}
-	} else if err := probeInitResearchMode(acp.ResearchNative); err != nil {
+	if matched.Mode != acp.ResearchNative {
+		appendUniqueInitIssue(blockers, "research_mode_unsupported", "selected research profile mode is unsupported; configure a trusted native research profile")
+		return
+	}
+	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
 		appendInitResearchHostBlocker(err, blockers)
 		return
 	}
-	if opts.isolation == initIsolationLandloc && matched.Mode != acp.ResearchLandlock {
-		appendUniqueInitIssue(blockers, "research_isolation_conflict", "selected --research profile does not use landlock isolation")
-		return
-	}
-	if opts.hasIsolation && opts.isolation == initIsolationNative && matched.Mode == acp.ResearchLandlock {
-		appendUniqueInitIssue(blockers, "research_isolation_conflict", "selected --research profile uses landlock which conflicts with --isolation native")
-		return
-	}
-	if !validateLocalMatchingDaemonNativeResearch(opts, env, matched, blockers) {
+	if !validateLocalMatchingDaemonNativeResearch(env, matched, blockers) {
 		return
 	}
 	team.ResearchProfile = matched.Name
@@ -735,7 +637,7 @@ func appendInitResearchHostBlocker(err error, blockers *[]initIssue) {
 		appendUniqueInitIssue(blockers, "research_supervision_unavailable", "research supervision is unavailable on this host; continue without a research profile")
 		return
 	}
-	appendUniqueInitIssue(blockers, "landlock_unavailable", "requested --isolation landlock or Landlock research profile is unavailable on this host")
+	appendUniqueInitIssue(blockers, "research_mode_unsupported", "research mode is unsupported on this host; configure a trusted native research profile")
 }
 
 func resolveDaemonResearchSelection(
@@ -744,37 +646,9 @@ func resolveDaemonResearchSelection(
 	cat *app.ACPProfileCatalogResponse,
 	team *initTeamRecommendation,
 	blockers *[]initIssue,
-	missing *[]initMissingInput,
 ) {
-	if opts.isolation == initIsolationLandloc {
-		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
-			appendInitResearchHostBlocker(err, blockers)
-		}
-	}
 	if opts.research != "" {
 		selectNamedDaemonResearch(opts, env, cat, team, blockers)
-		return
-	}
-	if opts.isolation != initIsolationLandloc {
-		return
-	}
-	landlockProfiles := make([]acp.SafeResearchProfileSummary, 0, len(cat.ResearchProfiles))
-	for _, r := range cat.ResearchProfiles {
-		if r.Mode == acp.ResearchLandlock {
-			landlockProfiles = append(landlockProfiles, r)
-		}
-	}
-	switch len(landlockProfiles) {
-	case 0:
-		appendUniqueInitIssue(blockers, "missing_landlock_research_profile", "requested --isolation landlock requires a landlock research profile in running arteld catalog")
-	case 1:
-		team.ResearchProfile = landlockProfiles[0].Name
-		team.ResearchProfileVersion = landlockProfiles[0].Version
-	default:
-		*missing = append(*missing, initMissingInput{
-			Flag:        "--research",
-			Description: "select one landlock research profile from running arteld catalog",
-		})
 	}
 }
 
@@ -919,9 +793,6 @@ func appendLiveAttachRoleFlags(args *[]string, opts initCLIOptions, team initTea
 	if team.MaxConcurrentRequests > 1 || opts.hasMaxConcurrent {
 		appendCommandFlag(args, "--max-concurrent", strconv.Itoa(team.MaxConcurrentRequests))
 	}
-	if opts.isolation == initIsolationLandloc || opts.hasIsolation {
-		appendCommandFlag(args, "--isolation", opts.isolation)
-	}
 }
 
 func checkOfflineArtelctlPreflight(opts initCLIOptions, env *initEnvironment, blockers *[]initIssue) {
@@ -993,11 +864,6 @@ func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, repo
 	for _, iss := range env.workspace.Issues {
 		if iss.Code == "workspace_path_overlap" {
 			appendUniqueInitIssue(&report.Blockers, iss.Code, iss.Message)
-		}
-	}
-	if opts.isolation == initIsolationLandloc {
-		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
-			appendInitResearchHostBlocker(err, &report.Blockers)
 		}
 	}
 	if env.workspace.GitRepository || opts.hasRoot {
@@ -1422,56 +1288,12 @@ func canCreateNativeResearchProfile(env *initEnvironment) bool {
 	return validateInitResearchLaunch(acp.ResearchNative, cmd, env) == nil
 }
 
-func resolvePlannedOfflineCoordinatorCommand(env *initEnvironment, team initTeamRecommendation) []string {
-	if env == nil {
-		return nil
-	}
-	if team.Coordinator.ReusesExisting && env.hasLoadedCfg {
-		if existingProf, ok := env.loadedExisting.Profiles[team.Coordinator.ProfileName]; ok {
-			return existingProf.Command
-		}
-	}
-	agent, ok := env.agentByID[team.Coordinator.Agent]
-	if !ok {
-		return nil
-	}
-	if team.Coordinator.Agent == "codex" && (!agent.CLIInstalled || !agent.AdapterInstalled) {
-		return nil
-	}
-	if !agent.AdapterInstalled {
-		return nil
-	}
-	cmd, _, _ := buildAgentCommandAndHint(env, agent, env.piPackageDir, "")
-	return cmd
-}
-
 func validateExistingOfflineResearchReady(
 	opts initCLIOptions,
 	env *initEnvironment,
-	team initTeamRecommendation,
 	existingRes acp.ResearchConfig,
 	blockers *[]initIssue,
 ) bool {
-	if existingRes.EffectiveMode() == acp.ResearchLandlock {
-		if opts.researchModel != "" {
-			appendUniqueInitIssue(blockers, "research_model_unsupported_for_landlock", "--research-model cannot be used with Landlock research isolation")
-			return false
-		}
-		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
-			appendInitResearchHostBlocker(err, blockers)
-			return false
-		}
-		if opts.hasIsolation && opts.isolation == initIsolationNative {
-			appendUniqueInitIssue(blockers, "research_isolation_conflict", "selected --research profile uses landlock which conflicts with --isolation native")
-			return false
-		}
-		if coordCmd := resolvePlannedOfflineCoordinatorCommand(env, team); len(coordCmd) > 0 &&
-			validateInitResearchLaunch(acp.ResearchLandlock, coordCmd, env) != nil {
-			appendUniqueInitIssue(blockers, "landlock_research_unavailable", "selected coordinator profile or its executable dependencies are unavailable under Landlock research rules")
-			return false
-		}
-		return true
-	}
 	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
 		appendInitResearchHostBlocker(err, blockers)
 		return false
@@ -1512,52 +1334,6 @@ func planOfflineResearch(
 	blockers *[]initIssue,
 	missing *[]initMissingInput,
 ) {
-	if opts.isolation == initIsolationLandloc {
-		if opts.researchModel != "" {
-			appendUniqueInitIssue(blockers, "research_model_unsupported_for_landlock", "--research-model cannot be used with Landlock research isolation")
-			return
-		}
-		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
-			appendInitResearchHostBlocker(err, blockers)
-			return
-		}
-		resName := opts.research
-		if resName == "" {
-			resName = "landlock"
-		}
-		if coordCmd := resolvePlannedOfflineCoordinatorCommand(env, *team); len(coordCmd) > 0 &&
-			validateInitResearchLaunch(acp.ResearchLandlock, coordCmd, env) != nil {
-			appendUniqueInitIssue(blockers, "landlock_research_unavailable", "selected coordinator profile or its executable dependencies are unavailable under Landlock research rules")
-			return
-		}
-		if env.hasLoadedCfg {
-			if existingRes, ok := env.loadedExisting.ResearchProfiles[resName]; ok {
-				if existingRes.EffectiveMode() != acp.ResearchLandlock {
-					appendUniqueInitIssue(blockers, "existing_research_conflict", "existing research profile "+resName+" uses a different isolation mode; refusing to overwrite")
-					return
-				}
-				ver := existingRes.Version()
-				if opts.researchVersion != "" && opts.researchVersion != ver {
-					appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match existing ACP config")
-					return
-				}
-				team.ResearchProfile = resName
-				team.ResearchProfileVersion = ver
-				return
-			}
-		}
-		candVer := (acp.ResearchConfig{Mode: acp.ResearchLandlock}).Version()
-		if opts.researchVersion != "" && opts.researchVersion != candVer {
-			appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research candidate profile version does not match --research-version")
-			return
-		}
-		team.ResearchProfile = resName
-		if opts.researchVersion != "" {
-			team.ResearchProfileVersion = candVer
-		}
-		return
-	}
-
 	if opts.withResearch {
 		planOfflineNativeResearch(opts, env, team, blockers, missing)
 		return
@@ -1583,7 +1359,7 @@ func planOfflineExistingResearchSelection(opts initCLIOptions, env *initEnvironm
 		appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match existing ACP config")
 		return
 	}
-	if !validateExistingOfflineResearchReady(opts, env, *team, existingRes, blockers) {
+	if !validateExistingOfflineResearchReady(opts, env, existingRes, blockers) {
 		return
 	}
 	team.ResearchProfile = opts.research
@@ -1608,7 +1384,7 @@ func planOfflineNativeResearch(
 				appendUniqueInitIssue(blockers, "research_profile_version_mismatch", "research profile version does not match existing ACP config")
 				return
 			}
-			if !validateExistingOfflineResearchReady(opts, env, *team, existingRes, blockers) {
+			if !validateExistingOfflineResearchReady(opts, env, existingRes, blockers) {
 				return
 			}
 			team.ResearchProfile = resName
@@ -1625,7 +1401,7 @@ func planOfflineNativeResearch(
 		return
 	}
 	if !canCreateNativeResearchProfile(env) {
-		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "native read-only research template requires codex and codex-acp executable on the research execution PATH (/usr/local/bin:/usr/bin:/bin) (or use --isolation landlock on Landlock ABI >= 9 hosts)")
+		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "native read-only research template requires codex and codex-acp executable on the research execution PATH (/usr/local/bin:/usr/bin:/bin)")
 		return
 	}
 	if _, ok := canonicalMainCheckoutPath(env); !ok {
@@ -1823,16 +1599,13 @@ func appendOfflinePrepareOptionalFlags(args *[]string, opts initCLIOptions, team
 	if team.MaxConcurrentRequests > 1 || opts.hasMaxConcurrent {
 		appendCommandFlag(args, "--max-concurrent", strconv.Itoa(team.MaxConcurrentRequests))
 	}
-	if opts.isolation == initIsolationLandloc || opts.hasIsolation {
-		appendCommandFlag(args, "--isolation", opts.isolation)
-	}
 	if opts.withResearch {
 		*args = append(*args, "--with-research")
 		appendCommandFlag(args, "--research", opts.research)
 		appendCommandFlag(args, "--research-version", opts.researchVersion)
 		if opts.researchModel != "" {
 			appendCommandFlag(args, "--research-model", opts.researchModel)
-		} else if effectiveOfflineResearchModel(opts, team) == "" && opts.isolation == initIsolationNative {
+		} else if effectiveOfflineResearchModel(opts, team) == "" {
 			*args = append(*args, "--research-model", "<EXACT_MODEL_ID>")
 		}
 	} else {
@@ -2157,21 +1930,6 @@ func verifyLockedOfflineResearch(opts initCLIOptions, env *initEnvironment, name
 	}
 	if opts.researchVersion != "" && r.Version() != opts.researchVersion {
 		return errors.New("research profile version does not match --research-version")
-	}
-	if r.EffectiveMode() == acp.ResearchLandlock {
-		if opts.researchModel != "" {
-			return errors.New("--research-model cannot be used with Landlock research isolation")
-		}
-		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
-			if errors.Is(err, acp.ErrResearchSupervisionUnavailable) {
-				return errors.New("research supervision is unavailable on this host")
-			}
-			return errors.New("selected research profile uses Landlock, which is unavailable on this host")
-		}
-		if opts.hasIsolation && opts.isolation == initIsolationNative {
-			return errors.New("selected research profile uses landlock which conflicts with --isolation native")
-		}
-		return nil
 	}
 	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
 		return errors.New("research supervision is unavailable on this host")
@@ -2775,26 +2533,17 @@ func stageOfflineResearchProfile(
 	if err != nil {
 		return err
 	}
-	if existingRes, ok := existingCfg.ResearchProfiles[team.ResearchProfile]; ok {
-		if opts.isolation == initIsolationLandloc && existingRes.EffectiveMode() != acp.ResearchLandlock {
-			return errors.New("existing research profile uses a different isolation mode; refusing to overwrite")
-		}
+	if _, ok := existingCfg.ResearchProfiles[team.ResearchProfile]; ok {
 		appendUniqueString(&stage.preservedProfiles, "research:"+team.ResearchProfile)
 		return nil
 	}
-	if !opts.withResearch && opts.isolation != initIsolationLandloc {
+	if !opts.withResearch {
 		return errors.New("selected research profile is missing from existing ACP config")
 	}
 
-	var resCfg acp.ResearchConfig
-	if opts.isolation == initIsolationLandloc {
-		resCfg = acp.ResearchConfig{Mode: acp.ResearchLandlock}
-	} else {
-		var buildErr error
-		resCfg, buildErr = stageOfflineNativeResearchCandidate(opts, env, team, stage)
-		if buildErr != nil {
-			return buildErr
-		}
+	resCfg, buildErr := stageOfflineNativeResearchCandidate(opts, env, team, stage)
+	if buildErr != nil {
+		return buildErr
 	}
 
 	rawRes, err := json.Marshal(resCfg)
@@ -3030,45 +2779,19 @@ func resolveLiveOptionalReview(opts initCLIOptions, effectiveReviewMode domain.R
 }
 
 func resolveLiveOptionalResearch(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) (*app.AttachProfileSelection, error) {
-	if opts.research != "" {
-		ver := opts.researchVersion
-		var matchedMode acp.ResearchMode
-		if cat != nil {
-			for _, r := range cat.ResearchProfiles {
-				if r.Name == opts.research {
-					if ver == "" {
-						ver = r.Version
-						matchedMode = r.Mode
-					} else if r.Version == ver {
-						matchedMode = r.Mode
-					}
-					break
-				}
-			}
-		}
-		if opts.isolation == initIsolationLandloc && matchedMode != "" && matchedMode != acp.ResearchLandlock {
-			return nil, errors.New("selected --research profile does not use landlock isolation")
-		}
-		if opts.hasIsolation && opts.isolation == initIsolationNative && matchedMode == acp.ResearchLandlock {
-			return nil, errors.New("selected --research profile uses landlock which conflicts with --isolation native")
-		}
-		return &app.AttachProfileSelection{Name: opts.research, Version: ver}, nil
-	}
-	if opts.isolation != initIsolationLandloc {
+	if opts.research == "" {
 		return nil, nil
 	}
-	if cat != nil {
-		var landlock []acp.SafeResearchProfileSummary
+	ver := opts.researchVersion
+	if ver == "" && cat != nil {
 		for _, r := range cat.ResearchProfiles {
-			if r.Mode == acp.ResearchLandlock {
-				landlock = append(landlock, r)
+			if r.Name == opts.research {
+				ver = r.Version
+				break
 			}
 		}
-		if len(landlock) == 1 {
-			return &app.AttachProfileSelection{Name: landlock[0].Name, Version: landlock[0].Version}, nil
-		}
 	}
-	return nil, errors.New("requested --isolation landlock requires an explicit or single landlock research profile in arteld catalog")
+	return &app.AttachProfileSelection{Name: opts.research, Version: ver}, nil
 }
 
 func resolveLiveOptionalDeliveryChecks(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) *app.AttachProfileSelection {
@@ -3251,7 +2974,7 @@ func finishLiveAttachReport(
 		Configured:    &cfgCopy,
 	}
 	report.Team = buildTeamFromAttachedReceipt(receipt, readiness)
-	report.Isolation = buildInitIsolationInfo(opts, env, report.Team, report.CurrentProject)
+	report.Isolation = buildInitIsolationInfo()
 	report.Unverified = slices.Clone(readiness.Unverified)
 	if readiness.Ready {
 		report.Status = "attached"

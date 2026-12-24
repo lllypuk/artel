@@ -667,24 +667,17 @@ func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 	if err := svc.readiness.checkResearchProjectPathsWithSnapshot(snap, canonicalRoot, repoCommonDir); err != nil {
 		return err
 	}
-	switch proj.Research.EffectiveMode() {
-	case acp.ResearchNative:
-		if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots, repoRoots); err != nil {
-			return err
-		}
-		mainCheckout, _ := CanonicalMainCheckoutPath(canonicalRoot, repoCommonDir, mainWorktreeRoot)
-		if err := ValidateNativeResearchPolicyFile(*proj.Research, mainCheckout); err != nil {
-			return err
-		}
-		return verifyAttachResearchHostProbe(acp.ResearchNative)
-	case acp.ResearchLandlock:
-		if _, err := svc.readiness.checkResearchCoordinator(snap, proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots, repoRoots); err != nil {
-			return err
-		}
-		return verifyAttachResearchHostProbe(acp.ResearchLandlock)
-	default:
+	if proj.Research.EffectiveMode() != acp.ResearchNative || !proj.Research.ValidNative() {
 		return domain.Conflict("trusted research profile mode is unsupported")
 	}
+	if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots, repoRoots); err != nil {
+		return err
+	}
+	mainCheckout, _ := CanonicalMainCheckoutPath(canonicalRoot, repoCommonDir, mainWorktreeRoot)
+	if err := ValidateNativeResearchPolicyFile(*proj.Research, mainCheckout); err != nil {
+		return err
+	}
+	return verifyAttachResearchHostProbe(acp.ResearchNative)
 }
 
 func verifyAttachResearchHostProbe(mode acp.ResearchMode) error {
@@ -695,7 +688,7 @@ func verifyAttachResearchHostProbe(mode acp.ResearchMode) error {
 	if errors.Is(err, acp.ErrResearchSupervisionUnavailable) {
 		return domain.Conflict("research supervision is unavailable on this host; attach without a research profile to continue ordinary work")
 	}
-	return domain.Conflict("research isolation is unavailable on this host; attach without a research profile or use native mode")
+	return domain.Conflict("trusted research profile mode is unsupported")
 }
 
 // VerifyDeliveryChecksReadiness validates all commands in cfg without executing

@@ -643,7 +643,6 @@ func TestProjectAttachmentServiceParallelRetryAndRecoveryBetweenCommitAndActivat
 
 func TestProjectAttachmentServiceVerifiesRoleAndResearchLaunchDependencies(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 	baseDir := makePrivateDir(t, t.TempDir(), "attach-launch-deps")
 	marker := filepath.Join(baseDir, "sentinel.log")
@@ -713,9 +712,6 @@ func TestProjectAttachmentServiceVerifiesRoleAndResearchLaunchDependencies(t *te
 				SandboxOption:  &acp.Option{ID: "sandbox", Value: "read-only"},
 				PolicyFile:     badPolicyFile,
 			},
-			"landlock-only": {
-				Mode: acp.ResearchLandlock,
-			},
 		},
 	}
 
@@ -778,15 +774,6 @@ func TestProjectAttachmentServiceVerifiesRoleAndResearchLaunchDependencies(t *te
 				Coordinator: app.AttachProfileSelection{Name: "coord-good-env"},
 				Developer:   app.AttachProfileSelection{Name: "dev-plain"},
 				Research:    &app.AttachProfileSelection{Name: "native-repo-dep"},
-			},
-		},
-		{
-			name: "landlock research coordinator outside allowed Landlock paths",
-			req: app.AttachProjectRequest{
-				Name: "Bad5", RootPath: repoBad, ExpectedHead: shaBad,
-				Coordinator: app.AttachProfileSelection{Name: "coord-good-env"},
-				Developer:   app.AttachProfileSelection{Name: "dev-plain"},
-				Research:    &app.AttachProfileSelection{Name: "landlock-only"},
 			},
 		},
 	}
@@ -884,14 +871,14 @@ func TestProjectAttachmentServiceLostResponseAfterCommitNoWakeOldWork(t *testing
 }
 
 type attachResearchProbeFixture struct {
-	f                            *fixture
-	paths                        local.Paths
-	rt                           *app.ACPRuntime
-	workspaces                   *app.RequestWorkspaces
-	readiness                    *app.ProjectReadiness
-	svc                          *app.ProjectAttachmentService
-	marker                       string
-	supervisionErr, isolationErr atomic.Pointer[error]
+	f              *fixture
+	paths          local.Paths
+	rt             *app.ACPRuntime
+	workspaces     *app.RequestWorkspaces
+	readiness      *app.ProjectReadiness
+	svc            *app.ProjectAttachmentService
+	marker         string
+	supervisionErr atomic.Pointer[error]
 }
 
 func setupAttachResearchProbeFixture(t *testing.T) *attachResearchProbeFixture {
@@ -919,7 +906,7 @@ func setupAttachResearchProbeFixture(t *testing.T) *attachResearchProbeFixture {
 		t.Fatal(err)
 	}
 
-	// Coordinator uses /usr/bin/true so it satisfies both ordinary role checks and Landlock allowed system paths.
+	// Coordinator uses /usr/bin/true so it satisfies ordinary role checks without running anything.
 	cfg := acp.Config{
 		Artelctl:           artelctlBin,
 		TurnTimeoutSeconds: 60,
@@ -934,9 +921,6 @@ func setupAttachResearchProbeFixture(t *testing.T) *attachResearchProbeFixture {
 				Profile:        &acp.Profile{Command: []string{nativeResBin}, Home: nativeResHome, Model: "gpt-5.4"},
 				SandboxOption:  &acp.Option{ID: "sandbox", Value: "read-only"},
 				PolicyFile:     policyFile,
-			},
-			"res-landlock": {
-				Mode: acp.ResearchLandlock,
 			},
 		},
 	}
@@ -962,25 +946,14 @@ func setupAttachResearchProbeFixture(t *testing.T) *attachResearchProbeFixture {
 		}
 		return nil
 	}))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
-		if p := fx.isolationErr.Load(); p != nil {
-			return *p
-		}
-		return nil
-	}))
 	return fx
 }
 
-func (fx *attachResearchProbeFixture) setProbes(sup, iso error) {
+func (fx *attachResearchProbeFixture) setSupervisionProbe(sup error) {
 	if sup != nil {
 		fx.supervisionErr.Store(&sup)
 	} else {
 		fx.supervisionErr.Store(nil)
-	}
-	if iso != nil {
-		fx.isolationErr.Store(&iso)
-	} else {
-		fx.isolationErr.Store(nil)
 	}
 }
 
@@ -1012,39 +985,28 @@ func TestProjectAttachmentServiceResearchProbesGateRegistration(t *testing.T) {
 	repoNative, shaNative := initCleanGitRepoDir(t, reposDir, "repo-native")
 	repoNoRes, shaNoRes := initCleanGitRepoDir(t, reposDir, "repo-no-research")
 	repoNeighbor, shaNeighbor := initCleanGitRepoDir(t, reposDir, "repo-neighbor")
-	repoLandlock, shaLandlock := initCleanGitRepoDir(t, reposDir, "repo-landlock")
 
-	// 1. Supervision unavailable -> BOTH Native and Landlock attach fail closed with 0 projects, 0 bindings, 0 receipts.
-	fx.setProbes(acp.ErrResearchSupervisionUnavailable, nil)
+	// 1. Supervision unavailable -> Native attach fails closed with 0 projects, 0 bindings, 0 receipts.
+	fx.setSupervisionProbe(acp.ErrResearchSupervisionUnavailable)
 	assertAttachRejectedNoSideEffects(t, fx, 0, 0, app.AttachProjectRequest{
 		Name: "NativeNoSup", RootPath: repoReject, ExpectedHead: shaReject,
 		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
 		Research: &app.AttachProfileSelection{Name: "res-native"},
 	})
-	assertAttachRejectedNoSideEffects(t, fx, 0, 0, app.AttachProjectRequest{
-		Name: "LandlockNoSup", RootPath: repoReject, ExpectedHead: shaReject,
-		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
-		Research: &app.AttachProfileSelection{Name: "res-landlock"},
-	})
 
-	// 2. Supervision OK, Landlock unavailable -> Landlock attach fails closed, Native attach succeeds.
-	fx.setProbes(nil, acp.ErrIsolationUnavailable)
-	assertAttachRejectedNoSideEffects(t, fx, 0, 0, app.AttachProjectRequest{
-		Name: "LandlockNoIso", RootPath: repoReject, ExpectedHead: shaReject,
-		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
-		Research: &app.AttachProfileSelection{Name: "res-landlock"},
-	})
+	// 2. Supervision OK -> Native attach succeeds.
+	fx.setSupervisionProbe(nil)
 	recNative, _ := mustAttachProject(t, fx.svc, "", app.AttachProjectRequest{
-		Name: "NativeWithoutLandlock", RootPath: repoNative, ExpectedHead: shaNative,
+		Name: "NativeOK", RootPath: repoNative, ExpectedHead: shaNative,
 		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
 		Research: &app.AttachProfileSelection{Name: "res-native"},
 	})
 	if rep, err := fx.readiness.Check(t.Context(), recNative.Project.ID); err != nil || !rep.Ready {
-		t.Fatalf("expected Native project ready without Landlock, got %+v err=%v", rep, err)
+		t.Fatalf("expected Native project ready, got %+v err=%v", rep, err)
 	}
 
-	// 3. Both probes failing -> attach WITHOUT research succeeds and ordinary ACP work + neighbors keep running.
-	fx.setProbes(acp.ErrResearchSupervisionUnavailable, acp.ErrIsolationUnavailable)
+	// 3. Supervision failing -> attach WITHOUT research succeeds and ordinary ACP work + neighbors keep running.
+	fx.setSupervisionProbe(acp.ErrResearchSupervisionUnavailable)
 	recNoRes, _ := mustAttachProject(t, fx.svc, "", app.AttachProjectRequest{
 		Name: "OrdinaryNoResearch", RootPath: repoNoRes, ExpectedHead: shaNoRes,
 		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
@@ -1055,7 +1017,7 @@ func TestProjectAttachmentServiceResearchProbesGateRegistration(t *testing.T) {
 	})
 	for _, id := range []string{recNoRes.Project.ID, recNeighbor.Project.ID} {
 		if rep, err := fx.readiness.Check(t.Context(), id); err != nil || !rep.Ready {
-			t.Fatalf("expected non-research project %s ready when research probes fail, got %+v err=%v", id, rep, err)
+			t.Fatalf("expected non-research project %s ready when research supervision fails, got %+v err=%v", id, rep, err)
 		}
 	}
 
@@ -1073,17 +1035,6 @@ func TestProjectAttachmentServiceResearchProbesGateRegistration(t *testing.T) {
 	waitRequestTurnClosedUnblocked(t, fx.f.s, reqNoRes)
 	waitRequestTurnClosedUnblocked(t, fx.f.s, reqNeighbor)
 	stop()
-
-	// 4. Both probes OK -> Landlock attach succeeds cleanly.
-	fx.setProbes(nil, nil)
-	recLandlock, _ := mustAttachProject(t, fx.svc, "", app.AttachProjectRequest{
-		Name: "LandlockOK", RootPath: repoLandlock, ExpectedHead: shaLandlock,
-		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
-		Research: &app.AttachProfileSelection{Name: "res-landlock"},
-	})
-	if rep, err := fx.readiness.Check(t.Context(), recLandlock.Project.ID); err != nil || !rep.Ready {
-		t.Fatalf("expected Landlock project ready when both probes succeed, got %+v err=%v", rep, err)
-	}
 	assertSentinelUntouched(t, fx.marker)
 }
 
@@ -1120,7 +1071,6 @@ func assertAttachBlockedNoLeakCounts(t *testing.T, s *store.Store, svc *app.Proj
 
 func TestProjectAttachmentServiceRejectsInRepoSymlinksToExternalDependencies(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
 	extDir := makePrivateDir(t, t.TempDir(), "ext-deps")
@@ -1301,7 +1251,6 @@ func assertReadinessBlockedNoLeak(t *testing.T, readiness *app.ProjectReadiness,
 
 func TestBoundProjectPostAttachSymlinkRedirectAndLinkedWorktreeBoundaries(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
 	extDir := makePrivateDir(t, t.TempDir(), "post-attach-ext")
@@ -1473,7 +1422,6 @@ func TestBoundProjectPostAttachSymlinkRedirectAndLinkedWorktreeBoundaries(t *tes
 
 func TestProjectAttachmentServiceDeliveryChecksVerificationBeforeWrite(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
 	extDir := makePrivateDir(t, t.TempDir(), "delivery-check-ext")
@@ -1574,7 +1522,6 @@ func assertAttachReturnsUnavailable(t *testing.T, svc *app.ProjectAttachmentServ
 
 func TestProjectAttachmentServiceVerifiesActiveBindingAfterCommitAndRecoversOnRetry(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 	cat, marker := makeSentinelCatalog(t)
 	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
@@ -1713,7 +1660,6 @@ func enqueueBoundNativeResearchGoal(t *testing.T, s *store.Store, readiness *app
 
 func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
 	extDir := makePrivateDir(t, t.TempDir(), "native-res-ext")
@@ -1979,7 +1925,6 @@ func assertReadinessBlockedWithCodeNoLeak(t *testing.T, readiness *app.ProjectRe
 
 func TestBoundProjectUnifiedWorktreeBoundariesRoleHomeReviewNativeAndSkill(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
 	extDir := makePrivateDir(t, t.TempDir(), "unified-ext")
@@ -2224,7 +2169,7 @@ func enqueueBoundResearchAtCommonDirForTest(t *testing.T, s *store.Store, readin
 		t.Fatalf("ResearchBinding(%s): %v", proj.Name, err)
 	}
 	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-		ProjectID: proj.ID, Brief: "Landlock research for " + proj.Name,
+		ProjectID: proj.ID, Brief: "Native research for " + proj.Name,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2268,45 +2213,65 @@ func assertPathsAbsentFromSlice(t *testing.T, got []string, forbidden ...string)
 	}
 }
 
-func TestBoundProjectLandlockResearchWorktreeBoundariesAttachEnqueueAndPreLaunch(t *testing.T) {
+func TestBoundProjectNativeResearchWorktreeBoundariesAttachEnqueueAndPreLaunch(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
-	extDir := makePrivateDir(t, t.TempDir(), "landlock-res-ext")
+	extDir := makePrivateDir(t, t.TempDir(), "native-res-ext")
 	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\nexit 0\n", 0o700)
 	extCoordExec := writeTestFixtureFile(t, filepath.Join(extDir, "coord-exec"), "#!/bin/sh\nexit 0\n", 0o700)
 	extDevExec := writeTestFixtureFile(t, filepath.Join(extDir, "dev-exec"), "#!/bin/sh\nexit 0\n", 0o700)
-	coordLink := filepath.Join(extDir, "coord-link")
-	replaceSymlinkTarget(t, coordLink, extCoordExec)
+	extResExec := writeTestFixtureFile(t, filepath.Join(extDir, "res-exec"), "#!/bin/sh\nexit 0\n", 0o700)
+	resLink := filepath.Join(extDir, "res-link")
+	replaceSymlinkTarget(t, resLink, extResExec)
 	coordHome := makePrivateDir(t, extDir, "coord-home")
 	devHome := makePrivateDir(t, extDir, "dev-home")
+	resHome := makePrivateDir(t, extDir, "res-home")
+	resPolicy := filepath.Join(resHome, "policy.json")
+	if err := local.WritePrivateFile(resPolicy, []byte(`{"sandbox":"read-only"}`), false); err != nil {
+		t.Fatal(err)
+	}
 
-	reposDir := makePrivateDir(t, t.TempDir(), "landlock-res-repos")
-	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "ll-main")
-	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "ll-linked", "ll-linked-branch")
-	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "ll-sibling", "ll-sibling-branch")
+	reposDir := makePrivateDir(t, t.TempDir(), "native-res-repos")
+	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "nr-main")
+	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-linked", "nr-linked-branch")
+	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-sibling", "nr-sibling-branch")
 	commonDir := filepath.Join(repoMain, ".git")
 
-	inMainExec := writeTestFixtureFile(t, filepath.Join(repoMain, "main-coord"), "#!/bin/sh\nexit 0\n", 0o700)
-	inSiblingExec := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-coord"), "#!/bin/sh\nexit 0\n", 0o700)
-	siblingHop := filepath.Join(siblingWT, "hop-coord")
-	replaceSymlinkTarget(t, siblingHop, extCoordExec)
-	extViaSibling := filepath.Join(extDir, "via-sibling-coord")
+	inMainExec := writeTestFixtureFile(t, filepath.Join(repoMain, "main-res"), "#!/bin/sh\nexit 0\n", 0o700)
+	inSiblingExec := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-res"), "#!/bin/sh\nexit 0\n", 0o700)
+	siblingHop := filepath.Join(siblingWT, "hop-res")
+	replaceSymlinkTarget(t, siblingHop, extResExec)
+	extViaSibling := filepath.Join(extDir, "via-sibling-res")
 	replaceSymlinkTarget(t, extViaSibling, siblingHop)
+
+	makeNativeRes := func(cmd string, homeDir string) acp.ResearchConfig {
+		t.Helper()
+		pol := filepath.Join(homeDir, "policy.json")
+		if err := local.WritePrivateFile(pol, []byte(`{"sandbox":"read-only"}`), true); err != nil {
+			t.Fatal(err)
+		}
+		return acp.ResearchConfig{
+			Mode:           acp.ResearchNative,
+			TrustedAdapter: true,
+			Profile:        &acp.Profile{Command: []string{cmd}, Home: homeDir, Model: "gpt-5.4"},
+			SandboxOption:  &acp.Option{ID: "sandbox", Value: "read-only"},
+			PolicyFile:     pol,
+		}
+	}
 
 	cfg := acp.Config{
 		Artelctl:           extArtelctl,
 		TurnTimeoutSeconds: 60,
 		Profiles: map[string]acp.Profile{
-			"coord-link":    {Command: []string{coordLink}, Home: coordHome, Model: "gpt-5.4"},
-			"coord-main":    {Command: []string{inMainExec}, Home: coordHome, Model: "gpt-5.4"},
-			"coord-sibling": {Command: []string{inSiblingExec}, Home: coordHome, Model: "gpt-5.4"},
-			"coord-hop":     {Command: []string{extViaSibling}, Home: coordHome, Model: "gpt-5.4"},
-			"dev-ok":        {Command: []string{extDevExec}, Home: devHome, Model: "gemini-neon"},
+			"coord-ok": {Command: []string{extCoordExec}, Home: coordHome, Model: "gpt-5.4"},
+			"dev-ok":   {Command: []string{extDevExec}, Home: devHome, Model: "gemini-neon"},
 		},
 		ResearchProfiles: map[string]acp.ResearchConfig{
-			"res-landlock": {Mode: acp.ResearchLandlock},
+			"res-link":    makeNativeRes(resLink, resHome),
+			"res-main":    makeNativeRes(inMainExec, makePrivateDir(t, extDir, "res-main-home")),
+			"res-sibling": makeNativeRes(inSiblingExec, makePrivateDir(t, extDir, "res-sibling-home")),
+			"res-hop":     makeNativeRes(extViaSibling, makePrivateDir(t, extDir, "res-hop-home")),
 		},
 	}
 
@@ -2323,44 +2288,44 @@ func TestBoundProjectLandlockResearchWorktreeBoundariesAttachEnqueueAndPreLaunch
 	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
 	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
 
-	// 1. Pre-write attach from linkedWT rejects coordinator binaries/hops in main or sibling worktrees.
-	for _, coordName := range []string{"coord-main", "coord-sibling", "coord-hop"} {
+	// 1. Pre-write attach from linkedWT rejects research binaries/hops in main or sibling worktrees.
+	for _, resName := range []string{"res-main", "res-sibling", "res-hop"} {
 		assertAttachBlockedNoLeak(t, f.s, svc, app.AttachProjectRequest{
-			Name: "BadLL-" + coordName, RootPath: linkedWT, ExpectedHead: shaMain,
-			Coordinator: app.AttachProfileSelection{Name: coordName},
+			Name: "BadNR-" + resName, RootPath: linkedWT, ExpectedHead: shaMain,
+			Coordinator: app.AttachProfileSelection{Name: "coord-ok"},
 			Developer:   app.AttachProfileSelection{Name: "dev-ok"},
-			Research:    &app.AttachProfileSelection{Name: "res-landlock"},
+			Research:    &app.AttachProfileSelection{Name: resName},
 		}, 0, extDir, repoMain, linkedWT, siblingWT)
 	}
 
-	// 2. Valid external Landlock coordinator attaches cleanly and passes readiness.
+	// 2. Valid external native research profile attaches cleanly and passes readiness.
 	rec, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
-		Name: "LinkedLandlockOK", RootPath: linkedWT, ExpectedHead: shaMain,
-		Coordinator: app.AttachProfileSelection{Name: "coord-link"},
+		Name: "LinkedNativeOK", RootPath: linkedWT, ExpectedHead: shaMain,
+		Coordinator: app.AttachProfileSelection{Name: "coord-ok"},
 		Developer:   app.AttachProfileSelection{Name: "dev-ok"},
-		Research:    &app.AttachProfileSelection{Name: "res-landlock"},
+		Research:    &app.AttachProfileSelection{Name: "res-link"},
 	})
 	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
-		t.Fatalf("expected valid Landlock attach ready, got %+v err=%v", rep, err)
+		t.Fatalf("expected valid native attach ready, got %+v err=%v", rep, err)
 	}
 
-	// 3. Post-attach, BEFORE enqueue: redirecting coordinator symlink into main or sibling worktree
+	// 3. Post-attach, BEFORE enqueue: redirecting research symlink into main or sibling worktree
 	//    must cause ResearchBinding (enqueue gate) to fail closed without leaking paths.
 	wtRoot := f.s.DataDir() + ".worktrees"
-	replaceSymlinkTarget(t, coordLink, inMainExec)
+	replaceSymlinkTarget(t, resLink, inMainExec)
 	assertResearchBindingBlockedNoLeak(t, readiness, rec.Project, commonDir, wtRoot, repoMain, linkedWT, siblingWT, extDir)
-	replaceSymlinkTarget(t, coordLink, inSiblingExec)
+	replaceSymlinkTarget(t, resLink, inSiblingExec)
 	assertResearchBindingBlockedNoLeak(t, readiness, rec.Project, commonDir, wtRoot, repoMain, linkedWT, siblingWT, extDir)
 
-	// 4. Restore valid external symlink -> enqueue Landlock research, then redirect symlink into a
+	// 4. Restore valid external symlink -> enqueue native research, then redirect symlink into a
 	//    newly created late sibling worktree AFTER enqueue and BEFORE launch.
 	//    Worker must fail the research attempt with research_policy_changed and 0 research launches,
 	//    while ordinary ACP work remains available once restored.
-	replaceSymlinkTarget(t, coordLink, extCoordExec)
+	replaceSymlinkTarget(t, resLink, extResExec)
 	goalBlocked := enqueueBoundResearchAtCommonDirForTest(t, f.s, readiness, rec.Project, commonDir, shaMain)
-	lateSiblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "ll-late-sibling", "ll-late-branch")
-	lateSiblingExec := writeTestFixtureFile(t, filepath.Join(lateSiblingWT, "late-coord"), "#!/bin/sh\nexit 0\n", 0o700)
-	replaceSymlinkTarget(t, coordLink, lateSiblingExec)
+	lateSiblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-late-sibling", "nr-late-branch")
+	lateSiblingExec := writeTestFixtureFile(t, filepath.Join(lateSiblingWT, "late-res"), "#!/bin/sh\nexit 0\n", 0o700)
+	replaceSymlinkTarget(t, resLink, lateSiblingExec)
 
 	var researchCalls, ordinaryCalls atomic.Int32
 	var capturedMu sync.Mutex
@@ -2393,11 +2358,11 @@ func TestBoundProjectLandlockResearchWorktreeBoundariesAttachEnqueueAndPreLaunch
 		t.Fatalf("expected 0 research launches after post-enqueue redirect into late sibling worktree, got %d", researchCalls.Load())
 	}
 
-	// 5. Restore external symlink -> enqueue a valid Landlock research turn AND submit an ordinary ACP request.
+	// 5. Restore external symlink -> enqueue a valid native research turn AND submit an ordinary ACP request.
 	//    Verify the final acp.ResearchTurn receives all live worktree roots in BlockedLaunchPaths
 	//    (without adding them to DeniedPaths), rejects a last-moment symlink redirect in ValidateResearchLaunch,
 	//    and ordinary work completes cleanly.
-	replaceSymlinkTarget(t, coordLink, extCoordExec)
+	replaceSymlinkTarget(t, resLink, extResExec)
 	goalFinal := enqueueBoundResearchAtCommonDirForTest(t, f.s, readiness, rec.Project, commonDir, shaMain)
 	acpEventually(t, func() bool { return researchCalls.Load() == 1 })
 	acpEventually(t, func() bool {
@@ -2408,20 +2373,20 @@ func TestBoundProjectLandlockResearchWorktreeBoundariesAttachEnqueueAndPreLaunch
 	waitRequestTurnClosedUnblocked(t, f.s, reqOrdinary)
 	stop()
 	if ordinaryCalls.Load() != 1 {
-		t.Fatalf("expected 1 ordinary ACP turn after Landlock research checks, got %d", ordinaryCalls.Load())
+		t.Fatalf("expected 1 ordinary ACP turn after native research checks, got %d", ordinaryCalls.Load())
 	}
 
 	capturedMu.Lock()
 	turn := capturedTurn
 	capturedMu.Unlock()
-	if turn.Mode != acp.ResearchLandlock {
-		t.Fatalf("expected ResearchLandlock turn, got %q", turn.Mode)
+	if turn.Mode != acp.ResearchNative {
+		t.Fatalf("expected ResearchNative turn, got %q", turn.Mode)
 	}
 	assertProtectedRootsContainAll(t, turn.BlockedLaunchPaths, repoMain, linkedWT, siblingWT, lateSiblingWT)
 	assertPathsAbsentFromSlice(t, turn.DeniedPaths, repoMain, linkedWT, siblingWT, lateSiblingWT)
 
 	// Final launch dependency check with the exact turn options rejects a last-moment redirect into main.
-	replaceSymlinkTarget(t, coordLink, inMainExec)
+	replaceSymlinkTarget(t, resLink, inMainExec)
 	if _, err := acp.ValidateResearchLaunch(turn.Profile.Command, acp.ResearchLaunchOptions{
 		Mode:                 turn.Mode,
 		Workspace:            turn.Workspace,
@@ -2430,17 +2395,15 @@ func TestBoundProjectLandlockResearchWorktreeBoundariesAttachEnqueueAndPreLaunch
 		ManagedWorktreesRoot: turn.ManagedWorktreesRoot,
 		HomeDir:              turn.HomeDir,
 		TempDir:              turn.TempDir,
-		AllowedReadPaths:     turn.AllowedReadPaths,
 		DeniedPaths:          turn.DeniedPaths,
 		BlockedLaunchPaths:   turn.BlockedLaunchPaths,
 	}); err == nil {
-		t.Fatal("expected final Landlock ValidateResearchLaunch to block last-moment symlink redirect into main")
+		t.Fatal("expected final native ValidateResearchLaunch to block last-moment symlink redirect into main")
 	}
 }
 
 func TestProjectAttachmentCodexResearchPolicyChecksTargetMainCheckout(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 	f := setup(t)
 
 	extDir := makePrivateDir(t, t.TempDir(), "codex-pol-ext")

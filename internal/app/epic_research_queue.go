@@ -266,13 +266,13 @@ func (h *EpicResearchQueueHandler) Run(
 var errResearchPolicyChanged = errors.New("queued research policy changed; submit a new explicit attempt")
 
 func (h *EpicResearchQueueHandler) checkResearchBinding(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch) (researchLaunch, error) {
+	if claimed.Binding.Mode != string(acp.ResearchNative) {
+		return researchLaunch{}, errResearchPolicyChanged
+	}
 	readiness := &ProjectReadiness{paths: h.Paths, instance: h.Instance, acpLoaded: snap.ACPLoaded, config: snap.Resolved.Config, runtime: h.Runtime}
 	launch, err := readiness.researchLaunchWithSnapshot(ctx, snap, claimed.ProjectID, claimed.ProjectRoot, claimed.RepoCommonDir, h.Paths.DataDir+".worktrees")
 	if err != nil {
 		return launch, errResearchPolicyChanged
-	}
-	if claimed.Binding == (store.EpicResearchBinding{}) && launch.binding.Mode == string(acp.ResearchLandlock) {
-		return launch, nil
 	}
 	if launch.binding != claimed.Binding {
 		return launch, errResearchPolicyChanged
@@ -433,13 +433,13 @@ func (h *EpicResearchQueueHandler) handleRunError(
 func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObservation) string {
 	failure := errors.Join(beforePromptErr, runErr)
 	switch {
-	case errors.Is(failure, errResearchPolicyChanged):
+	case errors.Is(failure, errResearchPolicyChanged) || errors.Is(failure, acp.ErrResearchModeUnsupported):
 		return "research_policy_changed"
 	case errors.Is(runErr, acp.ErrResearchPolicyLost):
 		return "research_policy_lost"
 	case errors.Is(runErr, acp.ErrResearchSessionRefused):
 		return "research_session_refused"
-	case errors.Is(failure, acp.ErrIsolationUnavailable) || errors.Is(failure, acp.ErrResearchSupervisionUnavailable):
+	case errors.Is(failure, acp.ErrResearchSupervisionUnavailable):
 		return "isolation_unavailable"
 	case errors.Is(beforePromptErr, errResearchRepositoryChanged) ||
 		errors.Is(runErr, worktree.ErrRepositoryMismatch) ||

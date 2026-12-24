@@ -19,7 +19,7 @@ func sampleResearchInput(projectID, rootPath, baseSHA string, expectedVersion in
 		ProjectRoot:     rootPath,
 		RepoCommonDir:   filepath.Join(rootPath, ".git"),
 		BaseSHA:         baseSHA,
-		Binding:         EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
+		Binding:         EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("a", 64)},
 	}
 }
 
@@ -369,5 +369,74 @@ func TestEnqueueEpicResearchConcurrentDifferentKeys(t *testing.T) {
 	}
 	if got := countRows(t, b.s, "epic_research_attempts"); got != 1 {
 		t.Fatalf("expected 1 epic_research_attempts row, got %d", got)
+	}
+}
+
+// TestEpicResearchRejectsLegacyModesAtEnqueueAndClaimWhileReadingHistory
+// verifies that new enqueue rejects the removed landlock mode, historical
+// completed landlock attempts remain readable, and queued legacy landlock or
+// v30 empty-binding attempts fail closed on claim without blocking later work.
+func TestEpicResearchRejectsLegacyModesAtEnqueueAndClaimWhileReadingHistory(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	projectRoot := "/test-review"
+	sha := strings.Repeat("d", 40)
+
+	// 1. New enqueue with removed landlock or empty mode is rejected.
+	goalRejected, _ := newEpicBrief(t, b)
+	for _, badMode := range []string{"landlock", "", "other"} {
+		in := sampleResearchInput(b.projectID, projectRoot, sha, 0)
+		in.Binding.Mode = badMode
+		_, err := b.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goalRejected, uuid.NewV4().String(), in)
+		assertStoreErrCode(t, err, "invalid_request")
+	}
+
+	// 2. Historical succeeded landlock row in SQLite remains readable.
+	goalHistory, _ := newEpicBrief(t, b)
+	_, histAttempt := mustEnqueueEpicResearch(t, b.s, goalHistory, "", sampleResearchInput(b.projectID, projectRoot, sha, 0))
+	if _, err := b.s.db.ExecContext(t.Context(),
+		`UPDATE epic_research_attempts SET research_mode='landlock', active=0 WHERE operation_id=?;
+ UPDATE background_operations SET state='succeeded', finished_at='2026-12-20T00:00:00Z' WHERE id=?;`,
+		histAttempt.AttemptID, histAttempt.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	histView, err := b.s.ReadEpicGoal(t.Context(), b.projectID, goalHistory)
+	if err != nil || histView.Research == nil || histView.Research.AttemptID != histAttempt.AttemptID {
+		t.Fatalf("expected historical landlock research row readable, got %+v err=%v", histView.Research, err)
+	}
+
+	// 3. Queued legacy landlock and v30 empty-binding rows fail closed at claim
+	//    time and immediately allow a subsequent valid native attempt to be claimed.
+	goalLandlock, _ := newEpicBrief(t, b)
+	_, legacyLandlock := mustEnqueueEpicResearch(t, b.s, goalLandlock, "", sampleResearchInput(b.projectID, projectRoot, sha, 0))
+	if _, err := b.s.db.ExecContext(t.Context(),
+		`UPDATE epic_research_attempts SET research_mode='landlock' WHERE operation_id=?`,
+		legacyLandlock.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+
+	goalV30, _ := newEpicBrief(t, b)
+	_, legacyV30 := mustEnqueueEpicResearch(t, b.s, goalV30, "", sampleResearchInput(b.projectID, projectRoot, sha, 0))
+	if _, err := b.s.db.ExecContext(t.Context(),
+		`UPDATE epic_research_attempts SET research_mode='', profile_fingerprint='' WHERE operation_id=?`,
+		legacyV30.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+
+	goalNative, _ := newEpicBrief(t, b)
+	_, validNative := mustEnqueueEpicResearch(t, b.s, goalNative, "", sampleResearchInput(b.projectID, projectRoot, sha, 0))
+
+	work, err := b.s.ClaimProjectWork(t.Context(), b.projectID, ProjectWorkClaimOptions{
+		MaxConcurrent:   1,
+		IncludeResearch: true,
+	})
+	if err != nil || work == nil || work.Research == nil || work.Research.AttemptID != validNative.AttemptID {
+		t.Fatalf("expected ClaimProjectWork to skip legacy rows and claim native attempt %s, got %+v err=%v", validNative.AttemptID, work, err)
+	}
+
+	for name, goalID := range map[string]string{"landlock": goalLandlock, "v30": goalV30} {
+		v, err := b.s.ReadEpicGoal(t.Context(), b.projectID, goalID)
+		if err != nil || v.Research == nil || v.Research.State != domain.EpicResearchFailed || v.Research.ReasonCode != "research_policy_changed" {
+			t.Fatalf("legacy %s attempt not failed closed: %+v err=%v", name, v.Research, err)
+		}
 	}
 }

@@ -17,7 +17,6 @@ func mountEpicGoals(
 	workspaces *app.RequestWorkspaces,
 	readiness *app.ProjectReadiness,
 	probeSupervision func() error,
-	probeIsolation func() error,
 ) {
 	const goals = "/acp/v1/projects/{project}/epic-goals"
 	mux.HandleFunc("GET "+goals+"/{goal}", func(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +76,7 @@ func mountEpicGoals(
 		sendStoreResult(w, res, err)
 	})
 	mux.HandleFunc("POST "+goals+"/{goal}/research", func(w http.ResponseWriter, r *http.Request) {
-		handleEnqueueEpicResearch(w, r, s, workspaces, readiness, probeSupervision, probeIsolation)
+		handleEnqueueEpicResearch(w, r, s, workspaces, readiness, probeSupervision)
 	})
 }
 
@@ -88,7 +87,6 @@ func handleEnqueueEpicResearch(
 	workspaces *app.RequestWorkspaces,
 	readiness *app.ProjectReadiness,
 	probeSupervision func() error,
-	probeIsolation func() error,
 ) {
 	// Authorize owner and validate idempotency key before reading any receipt.
 	m, ok := requireOwnerNoQueryMutation(w, r)
@@ -132,8 +130,8 @@ func handleEnqueueEpicResearch(
 		publicError(w, err)
 		return
 	}
-	if err := acp.ProbeResearchModeWith(mode, probeSupervision, probeIsolation); err != nil {
-		publicError(w, domain.Conflict("research isolation is unavailable on this host; manual propose remains available"))
+	if err := acp.ProbeResearchModeWith(mode, probeSupervision); err != nil {
+		publicError(w, domain.Conflict("research supervision is unavailable on this host; manual propose remains available"))
 		return
 	}
 	inspectCtx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)

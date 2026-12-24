@@ -291,7 +291,6 @@ func TestACPWorkersAdmissionLossBlocksEpicResearchBeforeLaunchAndPrompt(t *testi
 			queued := rq.enqueueResearch(goal.ID, 0)
 
 			t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-			t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
 
 			var allow atomic.Bool
 			allow.Store(true)

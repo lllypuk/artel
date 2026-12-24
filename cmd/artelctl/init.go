@@ -18,19 +18,18 @@ import (
 )
 
 const (
-	artelctlVersion      = "0.1.0-dev"
-	initDefaultListen    = "127.0.0.1:7331"
-	initProbeTimeout     = 10 * time.Second
-	initHealthzTimeout   = 2 * time.Second
-	initIsolationNative  = "native"
-	initIsolationLandloc = "landlock"
+	artelctlVersion     = "0.1.0-dev"
+	initDefaultListen   = "127.0.0.1:7331"
+	initProbeTimeout    = 10 * time.Second
+	initHealthzTimeout  = 2 * time.Second
+	initIsolationNative = "native"
 )
 
 const initUsage = `Usage: artelctl init [flags]
 
 Inspect installed Artel binaries, local Git root and HEAD, available agent
 programs/adapters (Codex, Claude Code, agy, Pi), missing dependencies,
-isolation options, and any running arteld instance.
+native sandbox defaults, and any running arteld instance.
 
 By default, init is strictly read-only (preview mode): it writes no files,
 starts no daemon, creates no projects/requests/worktrees, and executes zero
@@ -103,8 +102,6 @@ type initCLIOptions struct {
 	deliveryChecksVersion string
 	maxConcurrent         int
 	hasMaxConcurrent      bool
-	isolation             string
-	hasIsolation          bool
 	withResearch          bool
 	researchModel         string
 	artelctlBin           string
@@ -200,18 +197,13 @@ type initDependenciesInfo struct {
 	RevmuxInstalled              bool     `json:"revmux_installed"`
 	RevmuxPath                   string   `json:"revmux_path,omitempty"`
 	EnvBinaryOK                  bool     `json:"env_binary_ok"`
-	LandlockSupported            bool     `json:"landlock_supported"`
-	LandlockDetail               string   `json:"landlock_detail"`
 	ResearchSupervisionSupported bool     `json:"research_supervision_supported"`
 	Missing                      []string `json:"missing"`
 }
 
 type initIsolationInfo struct {
-	RequestedMode           string   `json:"requested_mode"`
 	EffectiveMode           string   `json:"effective_mode"`
 	NativeSandboxDefault    bool     `json:"native_sandbox_default"`
-	LandlockOptIn           bool     `json:"landlock_opt_in"`
-	LandlockSupported       bool     `json:"landlock_supported"`
 	PreservesExistingPolicy bool     `json:"preserves_existing_policy"`
 	Notes                   []string `json:"notes"`
 }
@@ -372,8 +364,7 @@ func newInitFlagSet(opts *initCLIOptions) *flag.FlagSet {
 	fs.StringVar(&opts.deliveryChecks, "delivery-checks", "", "trusted delivery checks profile name")
 	fs.StringVar(&opts.deliveryChecksVersion, "delivery-checks-version", "", "optional expected 64-hex delivery checks profile version")
 	fs.IntVar(&opts.maxConcurrent, "max-concurrent", 1, "per-project ACP concurrency limit (1..8)")
-	fs.StringVar(&opts.isolation, "isolation", initIsolationNative, "isolation policy (native|landlock; landlock is opt-in only)")
-	fs.BoolVar(&opts.withResearch, "with-research", false, "also prepare an offline read-only research profile matching --isolation")
+	fs.BoolVar(&opts.withResearch, "with-research", false, "also prepare an offline native read-only research profile")
 	fs.StringVar(&opts.researchModel, "research-model", "", "explicit model ID for a new offline native research profile")
 	fs.StringVar(&opts.artelctlBin, "artelctl", "", "override artelctl binary path")
 	fs.StringVar(&opts.arteldBin, "arteld", "", "override arteld binary path")
@@ -400,7 +391,6 @@ func parseInitFlags(args []string, out io.Writer) (initCLIOptions, bool, string)
 		listen:        initDefaultListen,
 		reviewMode:    string(domain.ReviewModeCoordinator),
 		maxConcurrent: 1,
-		isolation:     initIsolationNative,
 	}
 	fs := newInitFlagSet(&opts)
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
@@ -424,8 +414,6 @@ func parseInitFlags(args []string, out io.Writer) (initCLIOptions, bool, string)
 			opts.hasReviewMode = true
 		case "max-concurrent":
 			opts.hasMaxConcurrent = true
-		case "isolation":
-			opts.hasIsolation = true
 		case "json", "apply", "approve-attach", "replay-only", "with-research":
 			return
 		}
@@ -526,9 +514,6 @@ func validateInitPolicyOptions(opts initCLIOptions) error {
 	}
 	if opts.maxConcurrent < 1 || opts.maxConcurrent > domain.MaxProjectConcurrentRequests {
 		return errors.New("--max-concurrent must be between 1 and 8")
-	}
-	if opts.isolation != initIsolationNative && opts.isolation != initIsolationLandloc {
-		return errors.New("invalid --isolation (expected native or landlock)")
 	}
 	return nil
 }
