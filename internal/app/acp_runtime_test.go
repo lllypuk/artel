@@ -490,7 +490,7 @@ func assertPreDispatchBlocksSwappedRepos(
 // path equality alone is insufficient: swapping Git common dir (linked worktree
 // to another repo) or object format (sha1 -> sha256) at the same canonical root
 // fails closed at recovery (ResolveACPConfig / Refresh), in readiness, and
-// pre-dispatch for ACP turns, revmux reviews, epic research, and delivery checks.
+// pre-dispatch for ACP turns, revmux reviews, and delivery checks.
 func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T) {
 	f := setup(t)
 	cat := makeRuntimeTestCatalog(t)

@@ -718,7 +718,7 @@ func TestClaimProjectWorkSharedGitCommonDirAcrossLinkedWorktreesAndWorkKinds(t *
 
 // TestClaimProjectWorkPinnedActiveRepoSurvivesRootSwapWithoutMergingHistoricalRepos
 // verifies that active ACP turns (both setup before workspace binding and bound
-// running turns), active revmux reviews, and active epic research continue to
+// running turns) and active revmux reviews continue to
 // occupy their pinned Git common directory and enforce the strictest limit even
 // after the project's root path is swapped to a new repository in the runtime
 // snapshot, while independent repos stay parallel and historical completed work

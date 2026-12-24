@@ -59,5 +59,5 @@
 
 **Файлы проверки.** `Makefile`, `scripts/pre-mr`, `tests/e2e/acp_acceptance.py`, `tests/e2e/tui_acceptance.py`, `internal/store/migration_test.go`, `api/openapi.yaml`.
 
-- [ ] Сопоставить критерии приёмки с `tests/e2e/acp_acceptance.py` и обновлённым `tests/e2e/tui_acceptance.py` без дублирования сценариев и без искусственных вопросов.
+- [x] Сопоставить критерии приёмки с `tests/e2e/acp_acceptance.py` и обновлённым `tests/e2e/tui_acceptance.py` без дублирования сценариев и без искусственных вопросов.
 - [ ] На итоговой ревизии выполнить `bash scripts/pre-mr 1d8d8fe7` (`go mod verify` + полный `make check`), проверить фактический diff на отсутствие живых упоминаний эпиков и зафиксировать прохождение обязательного `revmux` (`hybrid` → `hybrid-final`).
