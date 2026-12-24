@@ -807,7 +807,7 @@ func TestInitLiveIsolationLandlockAndRepeatActualIsolation(t *testing.T) {
 	repoB, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "iso-b")
 	commonWithRes := []string{"--root", repoB, "--endpoint", envWithRes.endpoint, "--token-file", envWithRes.tokenPath, "--data-dir", envWithRes.dataDir}
 	if acp.ProbeResearchIsolation() != nil {
-		if _, errDaemon := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--json", "--isolation", "landlock"}, commonWithRes...)...); !strings.Contains(errDaemon, "Landlock") || len(envWithRes.listProjects(t)) != 0 {
+		if _, errDaemon := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--json", "--isolation", "landlock"}, commonWithRes...)...); !strings.Contains(errDaemon, "research isolation is unavailable on this host") || !strings.Contains(errDaemon, "HTTP 409") || len(envWithRes.listProjects(t)) != 0 {
 			t.Fatalf("daemon must refuse Landlock attach on host without ABI >= 9: err=%q items=%+v", errDaemon, envWithRes.listProjects(t))
 		}
 		assertInitNoSentinelExec(t, markerWithRes)
@@ -953,7 +953,7 @@ func TestInitNamedLandlockResearchChecksHostAndNativeConflict(t *testing.T) {
 
 	// 3. Live: --research landlock-std succeeds when host supports Landlock; repeat still shows actual bound landlock isolation even if host support later changes.
 	if acp.ProbeResearchIsolation() != nil {
-		if _, errDaemon := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--json", "--research", "landlock-std"}, common...)...); !strings.Contains(errDaemon, "Landlock") || len(env.listProjects(t)) != 0 {
+		if _, errDaemon := runInitCLI(t, 1, append([]string{"--apply", "--approve-attach", "--json", "--research", "landlock-std"}, common...)...); !strings.Contains(errDaemon, "research isolation is unavailable on this host") || !strings.Contains(errDaemon, "HTTP 409") || len(env.listProjects(t)) != 0 {
 			t.Fatalf("daemon must refuse named Landlock attach on host without ABI >= 9: err=%q items=%+v", errDaemon, env.listProjects(t))
 		}
 		assertInitNoSentinelExec(t, marker)
