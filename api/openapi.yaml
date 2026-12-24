@@ -35,7 +35,6 @@ paths:
                 project_id: {$ref: '#/components/schemas/UUID'}
                 goal: {type: string}
                 delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
-                epic_key: {$ref: '#/components/schemas/EpicKey'}
                 delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
       responses:
         '200':
@@ -90,8 +89,6 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -123,7 +120,6 @@ paths:
               additionalProperties: false
               required: [revision, verification, summary]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 verification: {type: string}
                 summary:
@@ -158,7 +154,6 @@ paths:
               additionalProperties: false
               required: [revision, verification]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 verification: {type: string}
                 card_versions: {type: array, uniqueItems: true, items: {type: string}, description: Each entry is a card UUID followed by @ and its current decimal version. Required for multi-card integration.}
@@ -408,7 +403,6 @@ paths:
               additionalProperties: false
               required: [title]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 title: {type: string}
                 depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
                 consultation: {type: boolean}
@@ -470,7 +464,6 @@ paths:
               additionalProperties: false
               required: [expected_version, reason]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 expected_version: {$ref: '#/components/schemas/Version'}
                 reason: {type: string}
                 title: {type: string}
@@ -506,7 +499,6 @@ paths:
               additionalProperties: false
               required: [state, expected_version]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
                 expected_version: {$ref: '#/components/schemas/Version'}
                 reason: {type: string}
@@ -551,7 +543,6 @@ paths:
               additionalProperties: false
               required: [recipient, text]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
                 text: {type: string}
       responses:
@@ -605,7 +596,6 @@ paths:
               additionalProperties: false
               required: [expected_version, text, card_ids]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 expected_version:
                   type: integer
                   format: int64
@@ -630,75 +620,6 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/RequestPlanVersion'}
         default: {$ref: '#/components/responses/Error'}
-  /acp/v1/requests/{request}/epic-channel:
-    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
-    post:
-      operationId: publishEpicChannelMessage
-      description: Publish a short decision into the caller request's explicit (project_id, epic_key) channel without waking agents or altering request_channel.
-      security: [{RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
-      parameters:
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [text]
-              properties:
-                text:
-                  type: string
-                  minLength: 1
-                  maxLength: 2048
-                  description: Non-blank short decision text (UTF-8, at most 2048 bytes, no NUL bytes).
-      responses:
-        '200':
-          description: Published epic channel message or original idempotent receipt
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicChannelMessage'}
-        default: {$ref: '#/components/responses/Error'}
-    get:
-      operationId: readEpicChannel
-      description: Read unread epic channel messages or full independent history for the caller's own (project_id, epic_key) channel without mutating read position.
-      security: [{RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
-      parameters:
-        - {name: mode, in: query, schema: {type: string, enum: [unread, history], default: unread}}
-        - {name: after, in: query, schema: {type: integer, minimum: 0}}
-        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
-      responses:
-        '200':
-          description: Paginated read-only slice of the epic channel
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicChannelPage'}
-        default: {$ref: '#/components/responses/Error'}
-  /acp/v1/requests/{request}/epic-channel/ack:
-    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
-    post:
-      operationId: ackEpicChannel
-      description: Explicitly and monotonically advance the caller participant's durable epic channel read cursor to an existing sequence in its own epic channel.
-      security: [{RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
-      parameters:
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [through_seq]
-              properties:
-                through_seq: {type: integer, format: int64, minimum: 1}
-      responses:
-        '200':
-          description: Current durable read cursor for the logical participant
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicChannelCursor'}
-        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/decisions:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     post:
@@ -716,7 +637,6 @@ paths:
               additionalProperties: false
               required: [question, scope, options, recommendation]
               properties:
-                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 question: {type: string}
                 scope: {type: string}
                 options: {type: array, minItems: 2, maxItems: 32, uniqueItems: true, items: {type: string}}
@@ -1809,41 +1729,12 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/OverviewReport'}
         default: {$ref: '#/components/responses/Error'}
-  /v1/kanban/goals:
-    get:
-      operationId: getKanbanGoals
-      summary: Bounded owner-only Upstream kanban page of epic goals and delivery work status across active projects
-      parameters:
-        - name: project_id
-          in: query
-          required: false
-          schema: {$ref: '#/components/schemas/UUID'}
-        - name: limit
-          in: query
-          required: false
-          schema: {type: integer, minimum: 1, maximum: 200}
-        - name: after
-          in: query
-          required: false
-          schema: {type: string, pattern: '^[1-9][0-9]*$'}
-      responses:
-        '200':
-          description: Bounded Upstream kanban goals page
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/KanbanGoalsReport'}
-        '413': {$ref: '#/components/responses/TooLarge'}
-        default: {$ref: '#/components/responses/Error'}
   /v1/kanban/tasks:
     get:
       operationId: getKanbanTasks
       summary: Bounded owner-only Downstream kanban page of cards and cardless requests across active projects
       parameters:
         - name: project_id
-          in: query
-          required: false
-          schema: {$ref: '#/components/schemas/UUID'}
-        - name: goal_id
           in: query
           required: false
           schema: {$ref: '#/components/schemas/UUID'}
@@ -2038,113 +1929,6 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectDeliveryGroupingPolicy'}
-        default: {$ref: '#/components/responses/Error'}
-  /acp/v1/projects/{project}/epic-goals:
-    parameters:
-      - {$ref: "#/components/parameters/StatsProjectID"}
-    post:
-      operationId: requestEpicGoal
-      description: Record a goal brief without starting research or implementation.
-      security: [{owner: []}]
-      parameters:
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/EpicBrief'}
-      responses:
-        '200':
-          description: Committed result or original receipt
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicGoal'}
-        default: {$ref: '#/components/responses/Error'}
-  /acp/v1/projects/{project}/epic-goals/{goal}:
-    parameters:
-      - {$ref: "#/components/parameters/StatsProjectID"}
-      - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
-    get:
-      operationId: getEpicGoal
-      description: Read current goal and links with a bounded page of proposals, differences, decisions and plan references. Pass next_after as after until omitted.
-      parameters:
-        - name: after
-          in: query
-          description: Opaque next_after from the previous page.
-          schema: {type: string, pattern: '^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$'}
-      security: [{owner: []}]
-      responses:
-        '200':
-          description: Goal with history page
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicGoalView'}
-        default: {$ref: '#/components/responses/Error'}
-  /acp/v1/projects/{project}/epic-goals/{goal}/proposals:
-    parameters:
-      - {$ref: "#/components/parameters/StatsProjectID"}
-      - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
-    post:
-      operationId: proposeEpicGoal
-      description: Append owner-prepared conditions against the current version. Use zero for the first proposal.
-      security: [{owner: []}]
-      parameters:
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/EpicProposal'}
-      responses:
-        '200':
-          description: Committed result or original receipt
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicGoalVersion'}
-        default: {$ref: '#/components/responses/Error'}
-  /acp/v1/projects/{project}/epic-goals/{goal}/decisions:
-    parameters:
-      - {$ref: "#/components/parameters/StatsProjectID"}
-      - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
-    post:
-      operationId: decideEpicGoal
-      description: Decide one exact proposal. Approval atomically creates missing requests and binds them by item key.
-      security: [{owner: []}]
-      parameters:
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/EpicDecisionInput'}
-      responses:
-        '200':
-          description: Committed result or original receipt
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicDecision'}
-        default: {$ref: '#/components/responses/Error'}
-  /acp/v1/projects/{project}/epic-goals/{goal}/research:
-    parameters:
-      - {$ref: "#/components/parameters/StatsProjectID"}
-      - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
-    post:
-      operationId: enqueueEpicResearch
-      description: Queue one isolated read-only coordinator research attempt against a managed goal brief without starting implementation. Use expected_version 0 for the initial proposal or the current version after changes_requested.
-      security: [{owner: []}]
-      parameters:
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/EpicResearchRequest'}
-      responses:
-        '200':
-          description: Queued attempt or original idempotency receipt
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/EpicResearchAttempt'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/projects/{project}/delivery-groups:
     parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
@@ -3016,24 +2800,6 @@ components:
         recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         text: {type: string}
         created_at: {type: string, format: date-time}
-    EpicBrief:
-      type: object
-      additionalProperties: false
-      required: [brief]
-      properties:
-        brief: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
-        epic_key: {$ref: '#/components/schemas/EpicKey'}
-    EpicGoal:
-      type: object
-      additionalProperties: false
-      required: [id, project_id, current_version, created_at]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        brief: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
-        epic_key: {$ref: '#/components/schemas/EpicKey'}
-        current_version: {type: integer, format: int64, minimum: 0}
-        created_at: {type: string, format: date-time}
     EpicCriterion:
       type: object
       additionalProperties: false
@@ -3053,66 +2819,6 @@ components:
         summary: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
         criteria_ids: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
         depends_on: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
-    EpicGoalLink:
-      type: object
-      additionalProperties: false
-      required: [goal_id, project_id, request_id, delivery_item_key, linked_at]
-      properties:
-        goal_id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        request_id: {$ref: '#/components/schemas/UUID'}
-        delivery_item_key: {$ref: '#/components/schemas/EpicKey'}
-        linked_at: {type: string, format: date-time}
-        goal_version: {type: integer, format: int64, minimum: 1}
-        result_version: {type: integer, format: int64, minimum: 1}
-    EpicProposalDiff:
-      type: object
-      additionalProperties: false
-      required: [from_version, goal_changed, boundaries_changed, changed_criteria, affected_items]
-      properties:
-        from_version: {type: integer, format: int64, minimum: 0}
-        goal_changed: {type: boolean}
-        boundaries_changed: {type: boolean}
-        changed_criteria: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
-        affected_items: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
-    EpicProposal:
-      type: object
-      additionalProperties: false
-      required: [expected_version, goal, boundaries, criteria, delivery_scope]
-      properties:
-        expected_version: {type: integer, format: int64, minimum: 0}
-        goal: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
-        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
-        criteria: {type: array, minItems: 1, maxItems: 64, items: {allOf: [{$ref: '#/components/schemas/EpicCriterion'}, {type: object, required: [check]}]}}
-        delivery_scope: {type: array, minItems: 1, maxItems: 32, items: {allOf: [{$ref: '#/components/schemas/EpicItem'}, {type: object, required: [criteria_ids], properties: {criteria_ids: {type: array, minItems: 1, items: {$ref: '#/components/schemas/EpicKey'}}}}]}}
-    EpicGoalVersion:
-      type: object
-      additionalProperties: false
-      required: [goal_id, project_id, version, goal, boundaries, criteria, delivery_scope, created_by, created_at]
-      properties:
-        goal_id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        version: {type: integer, format: int64, minimum: 1}
-        goal: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
-        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
-        criteria: {type: array, minItems: 1, maxItems: 64, items: {$ref: '#/components/schemas/EpicCriterion'}}
-        delivery_scope: {type: array, minItems: 1, maxItems: 32, items: {$ref: '#/components/schemas/EpicItem'}}
-        requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}
-        created_by: {type: string}
-        created_at: {type: string, format: date-time}
-        diff: {$ref: '#/components/schemas/EpicProposalDiff'}
-        research_turn_id: {$ref: '#/components/schemas/UUID'}
-        research_base_sha: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
-    ExpectedEpicVersion:
-      type: integer
-      format: int64
-      minimum: 1
-      description: >-
-        Effective epic_work.version observed before starting work. Required for
-        coordinator and developer writes to managed requests without an active
-        ACP claim. A claim pins the version automatically. Owner messages are
-        exempt. Omit for requests without epic_work. Missing required or stale
-        versions return HTTP 409 before receipt replay.
     EpicWork:
       type: object
       additionalProperties: false
@@ -3124,72 +2830,6 @@ components:
         boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
         criteria: {type: array, minItems: 1, maxItems: 64, items: {$ref: '#/components/schemas/EpicCriterion'}}
         item: {$ref: '#/components/schemas/EpicItem'}
-    EpicDecisionInput:
-      type: object
-      additionalProperties: false
-      required: [expected_version, decision]
-      properties:
-        expected_version: {type: integer, format: int64, minimum: 1}
-        decision: {type: string, enum: [approved, changes_requested, deferred, rejected]}
-        comment: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
-    EpicDecision:
-      type: object
-      additionalProperties: false
-      required: [id, goal_id, project_id, goal_version, decision, actor, created_at]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        goal_id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        goal_version: {type: integer, format: int64, minimum: 1}
-        decision: {type: string, enum: [approved, changes_requested, deferred, rejected]}
-        comment: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
-        actor: {type: string, enum: [owner]}
-        created_at: {type: string, format: date-time}
-        requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}
-    EpicPlanRef:
-      type: object
-      additionalProperties: false
-      required: [request_id, version, goal_version]
-      properties:
-        request_id: {$ref: '#/components/schemas/UUID'}
-        version: {type: integer, format: int64, minimum: 1}
-        goal_version: {type: integer, format: int64, minimum: 1}
-    EpicResearchRequest:
-      type: object
-      additionalProperties: false
-      required: [expected_version]
-      properties:
-        expected_version: {type: integer, format: int64, minimum: 0}
-    EpicResearchAttempt:
-      type: object
-      additionalProperties: false
-      required: [attempt_id, goal_id, project_id, state, expected_version, base_sha, created_at, updated_at]
-      properties:
-        attempt_id: {$ref: '#/components/schemas/UUID'}
-        goal_id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        state: {type: string, enum: [queued, setup, running, proposed, failed, superseded, unknown]}
-        expected_version: {type: integer, format: int64, minimum: 0}
-        decision_id: {$ref: '#/components/schemas/UUID'}
-        base_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
-        reason_code: {type: string}
-        produced_version: {type: integer, format: int64, minimum: 1}
-        created_at: {type: string, format: date-time}
-        updated_at: {type: string, format: date-time}
-        started_at: {type: string, format: date-time}
-        finished_at: {type: string, format: date-time}
-    EpicGoalView:
-      type: object
-      additionalProperties: false
-      required: [goal, versions, decisions, requests]
-      properties:
-        next_after: {type: string, description: Opaque cursor for the next page. Omitted on the last page.}
-        goal: {$ref: '#/components/schemas/EpicGoal'}
-        research: {$ref: '#/components/schemas/EpicResearchAttempt'}
-        versions: {type: array, items: {$ref: '#/components/schemas/EpicGoalVersion'}}
-        decisions: {type: array, items: {$ref: '#/components/schemas/EpicDecision'}}
-        requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}
-        plans: {type: array, items: {$ref: '#/components/schemas/EpicPlanRef'}}
     EpicKey:
       type: string
       minLength: 1
@@ -3253,46 +2893,6 @@ components:
               description: Null when no plan version has been recorded for the request.
         previous: {$ref: '#/components/schemas/RequestPlanVersion'}
         diff: {$ref: '#/components/schemas/RequestPlanDiff'}
-    EpicChannelMessage:
-      type: object
-      additionalProperties: false
-      required: [id, seq, project_id, epic_key, source_request_id, author, author_role, text, created_at]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        seq: {type: integer, format: int64, minimum: 1}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        epic_key: {$ref: '#/components/schemas/EpicKey'}
-        source_request_id: {$ref: '#/components/schemas/UUID'}
-        author: {type: string, description: 'coordinator or an assigned card UUID in source_request_id'}
-        author_role: {type: string, enum: [coordinator, developer]}
-        text:
-          type: string
-          minLength: 1
-          maxLength: 2048
-          description: Non-blank short decision text (UTF-8, at most 2048 bytes, no NUL bytes).
-        created_at: {type: string, format: date-time}
-    EpicChannelPage:
-      type: object
-      additionalProperties: false
-      required: [project_id, epic_key, mode, read_seq, items, next_after]
-      properties:
-        project_id: {$ref: '#/components/schemas/UUID'}
-        epic_key: {$ref: '#/components/schemas/EpicKey'}
-        mode: {type: string, enum: [unread, history]}
-        read_seq: {type: integer, format: int64, minimum: 0}
-        items: {type: array, items: {$ref: '#/components/schemas/EpicChannelMessage'}}
-        next_after: {type: integer, format: int64, minimum: 0}
-    EpicChannelCursor:
-      type: object
-      additionalProperties: false
-      required: [request_id, participant, project_id, epic_key, last_read_seq, updated_at]
-      properties:
-        request_id: {$ref: '#/components/schemas/UUID'}
-        participant: {type: string, description: 'coordinator or an assigned card UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        epic_key: {$ref: '#/components/schemas/EpicKey'}
-        last_read_seq: {type: integer, format: int64, minimum: 1}
-        updated_at: {type: string, format: date-time}
     WorkDecision:
       type: object
       additionalProperties: false
@@ -6682,105 +6282,6 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         name: {type: string, minLength: 1}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
-    KanbanGoalResearch:
-      type: object
-      additionalProperties: false
-      required: [attempt_id, state, expected_version, base_sha, current, created_at, updated_at]
-      properties:
-        attempt_id: {$ref: '#/components/schemas/UUID'}
-        state: {type: string, enum: [queued, setup, running, proposed, failed, superseded, unknown]}
-        expected_version: {type: integer, format: int64, minimum: 0}
-        decision_id: {$ref: '#/components/schemas/UUID'}
-        base_sha: {type: string, minLength: 1}
-        reason_code: {type: string}
-        produced_version: {type: integer, format: int64, minimum: 1}
-        current: {type: boolean}
-        created_at: {type: string, format: date-time}
-        updated_at: {type: string, format: date-time}
-        started_at: {type: string, format: date-time}
-        finished_at: {type: string, format: date-time}
-    KanbanGoalWork:
-      type: object
-      additionalProperties: false
-      required: [delivery_item_key, delivery_item_title, request_id, request_state, effective_version, result_version, suspended, result_fresh, closed_external, unfinished_dependencies, cards_total, cards_done, open_questions, active_blockers, has_active_review]
-      properties:
-        delivery_item_key: {type: string, minLength: 1}
-        delivery_item_title: {type: string}
-        request_id: {type: string, format: uuid, nullable: true}
-        request_state: {type: string, nullable: true}
-        effective_version: {type: integer, format: int64, minimum: 0}
-        result_version: {type: integer, format: int64, minimum: 0}
-        suspended: {type: boolean}
-        result_fresh: {type: boolean}
-        closed_external: {type: boolean}
-        wait_reason: {type: string}
-        unfinished_dependencies:
-          type: array
-          items: {type: string, minLength: 1}
-        cards_total: {type: integer, minimum: 0}
-        cards_done: {type: integer, minimum: 0}
-        open_questions: {type: integer, minimum: 0}
-        active_blockers: {type: integer, minimum: 0}
-        has_active_review: {type: boolean}
-        running: {$ref: '#/components/schemas/OverviewRunning'}
-    KanbanGoalWorksSummary:
-      type: object
-      additionalProperties: false
-      required: [scope_total, linked_total, fresh_done, stale_done, closed_external, in_progress, todo, suspended, waiting_dependencies, blocked, open_questions, all_works_completed, acceptance_confirmed]
-      properties:
-        scope_total: {type: integer, minimum: 0}
-        linked_total: {type: integer, minimum: 0}
-        fresh_done: {type: integer, minimum: 0}
-        stale_done: {type: integer, minimum: 0}
-        closed_external: {type: integer, minimum: 0}
-        in_progress: {type: integer, minimum: 0}
-        todo: {type: integer, minimum: 0}
-        suspended: {type: integer, minimum: 0}
-        waiting_dependencies: {type: integer, minimum: 0}
-        blocked: {type: integer, minimum: 0}
-        open_questions: {type: integer, minimum: 0}
-        all_works_completed: {type: boolean}
-        acceptance_confirmed: {type: boolean}
-    KanbanGoalItem:
-      type: object
-      additionalProperties: false
-      required: [id, project_id, project_name, managed, title, stage, current_version, approved_version, current_decision, works_summary, works, created_at]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        project_name: {type: string}
-        managed: {type: boolean}
-        title: {type: string}
-        brief: {type: string}
-        epic_key: {type: string}
-        stage: {type: string, enum: [idea, research, awaiting_decision, changes_requested, deferred, rejected, in_progress, works_completed]}
-        completion_notice: {type: string}
-        current_version: {type: integer, format: int64, minimum: 0}
-        approved_version: {type: integer, format: int64, minimum: 0}
-        current_decision: {type: string, enum: [approved, deferred, rejected, changes_requested, null], nullable: true}
-        current_decision_id: {$ref: '#/components/schemas/UUID'}
-        current_decision_at: {type: string, format: date-time}
-        current_decision_comment: {type: string}
-        research: {$ref: '#/components/schemas/KanbanGoalResearch'}
-        works_summary: {$ref: '#/components/schemas/KanbanGoalWorksSummary'}
-        works:
-          type: array
-          items: {$ref: '#/components/schemas/KanbanGoalWork'}
-        created_at: {type: string, format: date-time}
-    KanbanGoalsReport:
-      type: object
-      additionalProperties: false
-      required: [as_of, projects, goals, truncated]
-      properties:
-        as_of: {type: string, format: date-time}
-        projects:
-          type: array
-          items: {$ref: '#/components/schemas/KanbanProject'}
-        goals:
-          type: array
-          items: {$ref: '#/components/schemas/KanbanGoalItem'}
-        truncated: {type: boolean}
-        next_after: {type: string, pattern: '^[1-9][0-9]*$'}
     KanbanCardDependency:
       type: object
       additionalProperties: false

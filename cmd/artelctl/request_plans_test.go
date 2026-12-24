@@ -13,7 +13,7 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
-func assertPlanCLIArgErrorsAndHelp(t *testing.T, env *epicCLIEnv, grantCoord, c1ID string) {
+func assertPlanCLIArgErrorsAndHelp(t *testing.T, env *requestCLIEnv, grantCoord, c1ID string) {
 	t.Helper()
 	// Omitting --expected-version must fail with exit 2 rather than defaulting to 0.
 	if _, errText := env.runAgent(grantCoord, 2, "save-plan", "--text", "Missing version", "--card", c1ID); !strings.Contains(errText, "--expected-version") {
@@ -75,7 +75,7 @@ func assertPlanCLIViewV2(t *testing.T, raw string, c1, c2, c3 domain.RequestCard
 
 func assertPlanCLIAuthAndForeignRejections(
 	t *testing.T,
-	env *epicCLIEnv,
+	env *requestCLIEnv,
 	reqA, reqB domain.Request,
 	c1, cB domain.RequestCard,
 	grantCoord, grantDev string,
@@ -117,10 +117,10 @@ func assertPlanCLIAuthAndForeignRejections(
 // different developer in its first session would miss regressions in returning
 // developer session continuation across v1 -> v2 and daemon restart.
 func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
-	env := newEpicCLIEnv(t)
+	env := newRequestCLIEnv(t)
 	proj := env.createProject("plan-cli")
-	reqA := env.createRequest(proj.ID, "Plan CLI request A", "")
-	reqB := env.createRequest(proj.ID, "Plan CLI request B", "")
+	reqA := env.createRequest(proj.ID, "Plan CLI request A")
+	reqB := env.createRequest(proj.ID, "Plan CLI request B")
 
 	coordA1, grantCoord1 := env.claimGrantFile(proj.ID, reqA.ID, domain.Coordinator, "sess-cli-coord-1", "coord-a1.grant")
 	coordB1, grantCoordB := env.claimGrantFile(proj.ID, reqB.ID, domain.Coordinator, "sess-cli-b-1", "coord-b1.grant")
@@ -191,7 +191,7 @@ func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
 	assertPlanCLIAfterRestartAndRejections(t, env, proj.ID, reqA, reqB, c1, c2, c3, cB, dev2Turn1.Claim, env.rebindStaleGrant(grantDev2Session1))
 }
 
-func assertPlanCLIDevReadsV1(t *testing.T, env *epicCLIEnv, grantDev string, c1, c2 domain.RequestCard) {
+func assertPlanCLIDevReadsV1(t *testing.T, env *requestCLIEnv, grantDev string, c1, c2 domain.RequestCard) {
 	t.Helper()
 	raw, _ := env.runAgent(grantDev, 0, "plan")
 	view := mustUnmarshalJSON[domain.RequestPlanView](t, raw)
@@ -210,7 +210,7 @@ func assertPlanCLIDevReadsV1(t *testing.T, env *epicCLIEnv, grantDev string, c1,
 	}
 }
 
-func assertPlanCLIStaleClaimRejected(t *testing.T, env *epicCLIEnv, staleGrant, c1ID, c2ID, key1 string) {
+func assertPlanCLIStaleClaimRejected(t *testing.T, env *requestCLIEnv, staleGrant, c1ID, c2ID, key1 string) {
 	t.Helper()
 	if _, errText := env.runAgent(staleGrant, 1, "plan"); !strings.Contains(errText, "HTTP 401") {
 		t.Fatalf("expected HTTP 401 for ended claim read, got %s", errText)
@@ -222,7 +222,7 @@ func assertPlanCLIStaleClaimRejected(t *testing.T, env *epicCLIEnv, staleGrant, 
 
 func runPlanCLIReplayV2AndConflict(
 	t *testing.T,
-	env *epicCLIEnv,
+	env *requestCLIEnv,
 	grantCoord2 string,
 	c1, c2 domain.RequestCard,
 	key1 string,
@@ -254,7 +254,7 @@ func runPlanCLIReplayV2AndConflict(
 
 func assertPlanCLIAfterRestartAndRejections(
 	t *testing.T,
-	env *epicCLIEnv,
+	env *requestCLIEnv,
 	projID string,
 	reqA, reqB domain.Request,
 	c1, c2, c3, cB domain.RequestCard,
@@ -316,7 +316,7 @@ func TestRequestPlanCLIDoesNotEchoArbitraryServerErrorText(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	env := newEpicCLIEnv(t)
+	env := newRequestCLIEnv(t)
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	t.Setenv("ARTEL_TOKEN_FILE", "")
 	t.Setenv("ARTEL_ENDPOINT", "")

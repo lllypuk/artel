@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id epic_key"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
@@ -56,7 +56,6 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestCallbacks(mux, s)
 	mountBlockReactions(serverCtx, mux, s)
 	mountRequestExternalCompletion(mux, s)
-	mountEpicChannel(mux, s)
 	mountRequestPlans(mux, s)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
@@ -107,34 +106,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
 	required := strings.Fields(route.required)
 	allowed := append(strings.Fields(route.optional), required...)
-	if route.action != "create" {
-		if route.action != "answer" {
-			allowed = append(allowed, "expected_epic_version")
-		}
-		return decodeResultJSON(w, r, in, allowed, required)
-	}
-	var raw struct {
-		ProjectID      string                       `json:"project_id"`
-		Goal           string                       `json:"goal"`
-		DeliveryGoalID string                       `json:"delivery_goal_id,omitempty"`
-		EpicKey        *string                      `json:"epic_key,omitempty"`
-		DeliveryLimit  *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
-	}
-	if !decodeResultJSON(w, r, &raw, allowed, required) {
-		return false
-	}
-	if raw.EpicKey != nil {
-		if !domain.ValidEpicKey(*raw.EpicKey) {
-			publicError(w, domain.Invalid("invalid epic_key"))
-			return false
-		}
-		in.EpicKey = *raw.EpicKey
-	}
-	in.ProjectID = raw.ProjectID
-	in.Goal = raw.Goal
-	in.DeliveryGoalID = raw.DeliveryGoalID
-	in.DeliveryLimit = raw.DeliveryLimit
-	return true
+	return decodeResultJSON(w, r, in, allowed, required)
 }
 
 func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {

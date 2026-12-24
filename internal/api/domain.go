@@ -32,13 +32,12 @@ type server struct {
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	runtime                  *app.ACPRuntime
-	workspaces               *app.RequestWorkspaces
-	readiness                *app.ProjectReadiness
-	projectAttachment        *app.ProjectAttachmentService
-	revisionDelivery         *app.RevisionDeliveryService
-	deliveryGroups           *app.DeliveryGroupService
-	researchSupervisionProbe func() error
+	runtime           *app.ACPRuntime
+	workspaces        *app.RequestWorkspaces
+	readiness         *app.ProjectReadiness
+	projectAttachment *app.ProjectAttachmentService
+	revisionDelivery  *app.RevisionDeliveryService
+	deliveryGroups    *app.DeliveryGroupService
 }
 
 // WithACPRuntime configures the shared ACPRuntime refreshed after committed
@@ -46,15 +45,6 @@ type serverConfig struct {
 func WithACPRuntime(rt *app.ACPRuntime) Option {
 	return func(c *serverConfig) {
 		c.runtime = rt
-	}
-}
-
-// WithResearchSupervisionProbe overrides the host research supervision probe
-// used before enqueuing supervised coordinator research (defaults to
-// acp.ProbeResearchSupervision).
-func WithResearchSupervisionProbe(fn func() error) Option {
-	return func(c *serverConfig) {
-		c.researchSupervisionProbe = fn
 	}
 }
 
@@ -115,9 +105,6 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.deliveryGroups == nil {
 		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
 	}
-	if cfg.researchSupervisionProbe == nil {
-		cfg.researchSupervisionProbe = acp.ProbeResearchSupervision
-	}
 	a := &server{ctx: ctx, store: s, app: app.NewWithRuntime(s, cfg.runtime)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -131,7 +118,6 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

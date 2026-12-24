@@ -120,7 +120,6 @@ func TestExplicitEmptyEndpointRejectedAndOmittedUsesDiscovery(t *testing.T) {
 		{"delivery", "revoke", "--endpoint", "", "--token-file", tokenPath, "--observer", id},
 		{"results", "submit", "--endpoint", "", "--token-file", tokenPath, "--task", id, "--summary", "ok"},
 		{"reviews", "attach", "--endpoint", "", "--token-file", tokenPath, "--task", id, "--provider", "gitlab", "--ref", "!1", "--url", "https://example.invalid/1"},
-		{"epic-goals", "create", "--endpoint", "", "--token-file", tokenPath, "--project", id, "--brief", "test"},
 		{"projects", "delivery-policy", "show", "--endpoint", "", "--token-file", tokenPath, "--project", id},
 	}
 	for _, args := range cases {

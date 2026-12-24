@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"uuid"
 
@@ -528,4 +529,306 @@ func TestRequestsCLIPlanningConsultationCommands(t *testing.T) {
 	}
 	// Developer can now start development at version 2.
 	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "development", "--expected-version", "2")
+}
+
+type requestCLIEnv struct {
+	t          *testing.T
+	dbPath     string
+	home       string
+	tokenPath  string
+	ownerToken string
+	store      *store.Store
+	server     *httptest.Server
+	endpoint   string
+}
+
+func newRequestCLIEnv(t *testing.T) *requestCLIEnv {
+	t.Helper()
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	home := filepath.Join(root, "home")
+	for _, dir := range []string{dataDir, home, filepath.Join(home, "private")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tokenPath := filepath.Join(home, "private", "owner.token")
+	ownerToken, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &requestCLIEnv{
+		t:          t,
+		dbPath:     filepath.Join(dataDir, "artel.sqlite"),
+		home:       home,
+		tokenPath:  tokenPath,
+		ownerToken: ownerToken,
+	}
+	env.startDaemon()
+	t.Cleanup(func() { env.stopDaemon() })
+	return env
+}
+
+func (e *requestCLIEnv) startDaemon() {
+	e.t.Helper()
+	s, err := store.Open(e.t.Context(), e.dbPath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := s.RecoverACP(e.t.Context()); err != nil {
+		_ = s.Close()
+		e.t.Fatal(err)
+	}
+	mux := api.New(e.t.Context(), s)
+	srv := localtest.NewServer(e.t, api.Protect(e.ownerToken, "", mux))
+	// Re-wrap with exact listening host so api.Protect validates r.Host identically to arteld.
+	host := strings.TrimPrefix(srv.URL, "https://")
+	srv.Config.Handler = api.Protect(e.ownerToken, host, mux)
+	e.store = s
+	e.server = srv
+	e.endpoint = srv.URL
+}
+
+func (e *requestCLIEnv) stopDaemon() {
+	if e.server != nil {
+		e.server.Close()
+		e.server = nil
+	}
+	if e.store != nil {
+		_ = e.store.Close()
+		e.store = nil
+	}
+}
+
+func (e *requestCLIEnv) restartDaemon() {
+	e.t.Helper()
+	e.stopDaemon()
+	e.startDaemon()
+}
+
+func (e *requestCLIEnv) createProject(name string) domain.Project {
+	e.t.Helper()
+	repo := filepath.Join(e.t.TempDir(), name)
+	if err := os.Mkdir(repo, 0o700); err != nil {
+		e.t.Fatal(err)
+	}
+	initCLIGitRepo(e.t, repo)
+	res, err := app.New(e.store).Execute(e.t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action:   app.CreateProject,
+		Name:     &name,
+		RootPath: &repo,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var p domain.Project
+	if err := json.Unmarshal(res.Body, &p); err != nil {
+		e.t.Fatal(err)
+	}
+	return p
+}
+
+func (e *requestCLIEnv) createRequest(projectID, goal string) domain.Request {
+	e.t.Helper()
+	raw, _ := e.runOwner(0, "create", "--project", projectID, "--goal", goal)
+	var r domain.Request
+	if err := json.Unmarshal([]byte(raw), &r); err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+func (e *requestCLIEnv) runOwner(wantCode int, args ...string) (string, string) {
+	e.t.Helper()
+	e.t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	e.t.Setenv("ARTEL_TOKEN_FILE", "")
+	e.t.Setenv("ARTEL_ENDPOINT", "")
+	var out, errOut bytes.Buffer
+	full := append([]string{"requests"}, append(args, "--endpoint", e.endpoint, "--token-file", e.tokenPath)...)
+	code := run(full, &out, &errOut)
+	if code != wantCode {
+		e.t.Fatalf("owner %v exit=%d want=%d\nout=%s\nerr=%s", args, code, wantCode, out.String(), errOut.String())
+	}
+	return out.String(), errOut.String()
+}
+
+func (e *requestCLIEnv) runAgent(agentFile string, wantCode int, args ...string) (string, string) {
+	e.t.Helper()
+	e.t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	e.t.Setenv("ARTEL_TOKEN_FILE", "")
+	e.t.Setenv("ARTEL_ENDPOINT", "")
+	var out, errOut bytes.Buffer
+	full := append([]string{"requests"}, append(args, "--endpoint", e.endpoint, "--agent-file", agentFile)...)
+	code := run(full, &out, &errOut)
+	if code != wantCode {
+		e.t.Fatalf("agent %v exit=%d want=%d\nout=%s\nerr=%s", args, code, wantCode, out.String(), errOut.String())
+	}
+	return out.String(), errOut.String()
+}
+
+func (e *requestCLIEnv) claimGrantFile(projectID, requestID, participant, session, fileName string) (*store.ACPAssignment, string) {
+	e.t.Helper()
+	var held []*store.ACPAssignment
+	var target *store.ACPAssignment
+	for range 16 {
+		work, err := e.store.ClaimProjectWork(e.t.Context(), projectID, store.ProjectWorkClaimOptions{MaxConcurrent: 16})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if work == nil || work.Assignment == nil {
+			break
+		}
+		if work.Assignment.RequestID == requestID && work.Assignment.Participant == participant {
+			target = work.Assignment
+			break
+		}
+		held = append(held, work.Assignment)
+	}
+	for _, other := range held {
+		if err := e.store.ReleaseACPSetup(e.t.Context(), other, "profile-a", store.ACPTurnStart{}); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if target == nil {
+		e.t.Fatalf("could not claim (%s, %s) in project %s", requestID, participant, projectID)
+	}
+	if err := e.store.StartACPPrompt(e.t.Context(), target, session, "profile-a"); err != nil {
+		e.t.Fatal(err)
+	}
+	instance, err := e.store.RequestInstance(e.t.Context())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	grant := app.NewClaimCredential(e.ownerToken, instance, requestID, participant, target.Claim)
+	record := localtest.Record(e.t, e.server)
+	grant.Daemon = &record
+	data, err := json.Marshal(grant)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	path := filepath.Join(e.home, "private", fileName)
+	if err := local.WritePrivateFile(path, data, true); err != nil {
+		e.t.Fatal(err)
+	}
+	return target, path
+}
+
+// Update only the fixture's public TLS record to exercise stale-claim
+// rejection by the daemon independently of its new listener identity.
+func (e *requestCLIEnv) rebindStaleGrant(path string) string {
+	e.t.Helper()
+	data, err := local.ReadPrivateFile(path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var grant app.RequestCredential
+	if err := json.Unmarshal(data, &grant); err != nil {
+		e.t.Fatal(err)
+	}
+	record := localtest.Record(e.t, e.server)
+	grant.Daemon = &record
+	data, err = json.Marshal(grant)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	path += ".stale"
+	if err := local.WritePrivateFile(path, data, false); err != nil {
+		e.t.Fatal(err)
+	}
+	return path
+}
+
+func mustUnmarshalJSON[T any](t *testing.T, raw string) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+	return v
+}
+
+// Observable failure: an older caller or agent invoking removed epic commands
+// or flags (--epic-key, --expected-epic-version) could silently create an
+// ordinary request or perform a mutation without its old preconditions if the
+// CLI accepted or ignored them.
+// Coverage gap: existing CLI tests only check generic --unknown flags and do
+// not verify that removed epic commands/flags exit 2 with zero HTTP traffic
+// across create, save-plan, direct card mutations, and request lifecycle ops.
+func TestRemovedEpicCLICommandsAndFlagsSendNoRequest(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+
+	var hits atomic.Int64
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	priv := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
+	ownerToken, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	rev := strings.Repeat("a", 40)
+	grant := app.NewRequestCredential(ownerToken, uuid.NewV4().String(), reqID, domain.Coordinator)
+	record := localtest.Record(t, srv)
+	grant.Daemon = &record
+	grantData, err := json.Marshal(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantPath := filepath.Join(priv, "coord.grant")
+	if err := local.WritePrivateFile(grantPath, grantData, true); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := [][]string{
+		{"epic-goals", "--help"},
+		{"epic-goals", "create", "--project", projID, "--brief", "Old brief", "--endpoint", srv.URL, "--token-file", tokenPath},
+		{"epic-goals", "research", "--project", projID, "--goal", uuid.NewV4().String(), "--expected-version", "0", "--endpoint", srv.URL, "--token-file", tokenPath},
+		{"requests", "epic-channel", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "epic-publish", "--text", "Decision", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "epic-ack", "--through-seq", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "create", "--project", projID, "--goal", "No epic", "--epic-key", "epic-1", "--endpoint", srv.URL, "--token-file", tokenPath},
+		{"requests", "start", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "add-card", "--title", "Card", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "approve-card", "--card", cardID, "--expected-version", "1", "--reason", "ok", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "move", "--card", cardID, "--state", "development", "--expected-version", "1", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "save-plan", "--expected-version", "0", "--text", "Plan", "--card", cardID, "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "message", "--recipient", "owner", "--text", "hi", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "ask", "--question", "Q?", "--scope", "s", "--option", "a", "--option", "b", "--recommendation", "a", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "request-review", "--revision", rev, "--verification", "v", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+		{"requests", "close", "--revision", rev, "--verification", "v", "--summary", "s", "--expected-epic-version", "1", "--endpoint", srv.URL, "--agent-file", grantPath},
+	}
+	for _, argv := range cases {
+		var out, errOut bytes.Buffer
+		code := run(argv, &out, &errOut)
+		if code != 2 || out.Len() != 0 || errOut.Len() == 0 {
+			t.Errorf("%v: exit=%d want=2 stdout=%q stderr=%q", argv, code, out.String(), errOut.String())
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("removed epic CLI commands/flags sent %d HTTP requests, want 0", got)
+	}
+
+	for _, helpArgs := range [][]string{{"--help"}, {"requests", "--help"}} {
+		var out, errOut bytes.Buffer
+		if code := run(helpArgs, &out, &errOut); code != 0 || errOut.Len() != 0 {
+			t.Fatalf("%v exit=%d err=%q", helpArgs, code, errOut.String())
+		}
+		for _, forbidden := range []string{"epic-goals", "epic-channel", "epic-publish", "epic-ack"} {
+			if strings.Contains(out.String(), forbidden) {
+				t.Errorf("%v output still advertises %q: %s", helpArgs, forbidden, out.String())
+			}
+		}
+	}
 }

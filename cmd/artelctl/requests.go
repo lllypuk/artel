@@ -22,7 +22,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal delivery_goal_id epic_key"},
+	"create":         {"POST", "", "project_id goal delivery_goal_id"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"start":          {"POST", "/{request}/start", ""},
@@ -45,7 +45,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|epic-publish|epic-channel|epic-ack|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -97,25 +97,9 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 				return errors.New("positive version required")
 			}
 			c.body[field] = v
-		case "epic_key":
-			if !domain.ValidEpicKey(value) {
-				return errors.New("invalid epic_key")
-			}
-			c.body[field] = value
 		default:
 			c.body[field] = value
 		}
-		return nil
-	})
-}
-
-func addExpectedEpicVersion(fs *flag.FlagSet, set func(int64)) {
-	fs.Func("expected-epic-version", "epic_work.version observed before work (required for managed requests without an ACP claim)", func(raw string) error {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || v < 1 {
-			return errors.New("positive --expected-epic-version required")
-		}
-		set(v)
 		return nil
 	})
 }
@@ -129,9 +113,6 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	fs.StringVar(&c.agentFile, "agent-file", "", "private assignment credential (defaults to ARTEL_REQUEST_CREDENTIAL_FILE)")
 	if c.method == "POST" {
 		fs.StringVar(&c.key, "request-id", "", "idempotency UUID for this mutation")
-		if command != "create" && command != "answer" {
-			addExpectedEpicVersion(fs, func(v int64) { c.body["expected_epic_version"] = v })
-		}
 	}
 	if command == "credential" {
 		fs.StringVar(&c.output, "output", "", "new private assignment credential file")
@@ -326,15 +307,6 @@ func requests(args []string, out, errOut io.Writer) int {
 	}
 	if command == "save-plan" {
 		return runRequestSavePlan(args[1:], out, errOut)
-	}
-	if command == "epic-publish" {
-		return runRequestEpicPublish(args[1:], out, errOut)
-	}
-	if command == "epic-channel" {
-		return runRequestEpicChannel(args[1:], out, errOut)
-	}
-	if command == "epic-ack" {
-		return runRequestEpicAck(args[1:], out, errOut)
 	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }

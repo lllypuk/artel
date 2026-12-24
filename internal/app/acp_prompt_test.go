@@ -52,7 +52,11 @@ func TestAssignmentPromptWiresRoleAutonomyGuidance(t *testing.T) {
 	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
 
 	for role, prompt := range map[string]string{"coordinator": coord, "developer": dev} {
-		assertPromptContainsAll(t, role, prompt, "epic_key", "epic-channel", "epic-ack --through-seq", "epic-publish")
+		for _, forbidden := range []string{"epic_key", "epic-channel", "epic-ack", "epic-publish", "epic-goals", "expected-epic-version", "epic_work"} {
+			if strings.Contains(prompt, forbidden) {
+				t.Fatalf("%s prompt unexpectedly contains removed epic instruction %q:\n%s", role, forbidden, prompt)
+			}
+		}
 	}
 	if !strings.Contains(coord, coordinatorAutonomyGuidance) {
 		t.Fatal("coordinator prompt missing coordinator autonomy guidance block")
@@ -100,8 +104,8 @@ func TestAssignmentPromptWiresPlanningConsultationGuidance(t *testing.T) {
 // with save-plan (including expected_version 0 and 409 conflicts) and
 // developers would not know to inspect plan updates across session switches or
 // that plans are read-only and do not approve pending cards.
-// Coverage gap: existing prompt tests check autonomy, consultation, epic
-// channel, and planning skill blocks, but do not check shared plan guidance.
+// Coverage gap: existing prompt tests check autonomy, consultation, and
+// planning skill blocks, but do not check shared plan guidance.
 func TestAssignmentPromptWiresRequestPlanGuidance(t *testing.T) {
 	if strings.TrimSpace(coordinatorRequestPlanGuidance) == "" || strings.TrimSpace(developerRequestPlanGuidance) == "" {
 		t.Fatal("request plan guidance blocks must be non-empty")

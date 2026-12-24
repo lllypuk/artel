@@ -30,6 +30,7 @@ func assertHTTPPlanValidation(t *testing.T, f *workAPI, pathA string, c1ID strin
 		{"expected_version": 0.5, "text": "Float", "card_ids": []string{c1ID}},
 		{"expected_version": 0, "text": "Spoof author", "card_ids": []string{c1ID}, "author": "owner"},
 		{"expected_version": 0, "text": "Spoof version", "card_ids": []string{c1ID}, "version": 1},
+		{"expected_version": 0, "text": "Removed epic field", "card_ids": []string{c1ID}, "expected_epic_version": 1},
 		{"expected_version": 0, "text": "   ", "card_ids": []string{c1ID}},
 		{"expected_version": 0, "text": "Empty cards", "card_ids": []string{}},
 	} {

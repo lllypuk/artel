@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,6 +150,43 @@ func workDecode[T any](t *testing.T, data []byte) T {
 		t.Fatal(err)
 	}
 	return v
+}
+
+func claimRunningAPIGrant(t *testing.T, f *workAPI, projectID, requestID, participant, session string) (*store.ACPAssignment, app.RequestCredential) {
+	t.Helper()
+	var held []*store.ACPAssignment
+	var target *store.ACPAssignment
+	for range 16 {
+		work, err := f.store.ClaimProjectWork(t.Context(), projectID, store.ProjectWorkClaimOptions{MaxConcurrent: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if work == nil || work.Assignment == nil {
+			break
+		}
+		if work.Assignment.RequestID == requestID && work.Assignment.Participant == participant {
+			target = work.Assignment
+			break
+		}
+		held = append(held, work.Assignment)
+	}
+	for _, other := range held {
+		if err := f.store.ReleaseACPSetup(t.Context(), other, "profile-a", store.ACPTurnStart{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if target == nil {
+		t.Fatalf("could not claim (%s, %s) in project %s", requestID, participant, projectID)
+	}
+	if err := f.store.StartACPPrompt(t.Context(), target, session, "profile-a"); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := app.NewClaimCredential(f.owner.Token, instance, requestID, participant, target.Claim)
+	return target, grant
 }
 
 func assertStartedWorkspaceExposure(t *testing.T, f *workAPI, coord, dev app.RequestCredential, r, other domain.Request, startRaw []byte, baseSHA string) domain.Request {
@@ -1293,4 +1331,278 @@ func assertPendingCardUnchanged(t *testing.T, f *workAPI, path, cardID string) {
 	if len(trs.Items) != 0 {
 		t.Fatalf("premature approve recorded transitions: %+v", trs)
 	}
+}
+
+func callRawProtected(t *testing.T, handler http.Handler, who *app.RequestCredential, method, path, key string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *bytes.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(raw)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), method, path, reader)
+	req.Host = "127.0.0.1:7331"
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	if who != nil {
+		req.Header.Set("Authorization", "Bearer "+who.Token)
+		if who.Participant != "" {
+			req.Header.Set("X-Artel-Participant", who.Participant)
+		}
+		if who.Claim != "" {
+			req.Header.Set("X-Artel-Claim", who.Claim)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertRemovedEpicRoutesStatus(t *testing.T, f *workAPI, projectID, reqID string, grant app.RequestCredential) {
+	t.Helper()
+	goalID := uuid.NewV4().String()
+	routes := []struct {
+		who    app.RequestCredential
+		method string
+		path   string
+		body   any
+	}{
+		{f.owner, http.MethodPost, "/acp/v1/projects/" + projectID + "/epic-goals", map[string]any{"brief": "Old epic"}},
+		{f.owner, http.MethodGet, "/acp/v1/projects/" + projectID + "/epic-goals/" + goalID, nil},
+		{f.owner, http.MethodPost, "/acp/v1/projects/" + projectID + "/epic-goals/" + goalID + "/proposals", map[string]any{"expected_version": 0}},
+		{f.owner, http.MethodPost, "/acp/v1/projects/" + projectID + "/epic-goals/" + goalID + "/decisions", map[string]any{"expected_version": 1, "decision": "approved"}},
+		{f.owner, http.MethodPost, "/acp/v1/projects/" + projectID + "/epic-goals/" + goalID + "/research", map[string]any{"expected_version": 0}},
+		{grant, http.MethodPost, "/acp/v1/requests/" + reqID + "/epic-channel", map[string]any{"text": "Decision"}},
+		{grant, http.MethodGet, "/acp/v1/requests/" + reqID + "/epic-channel", nil},
+		{grant, http.MethodPost, "/acp/v1/requests/" + reqID + "/epic-channel/ack", map[string]any{"through_seq": 1}},
+		{f.owner, http.MethodGet, "/v1/kanban/goals", nil},
+	}
+	for _, tc := range routes {
+		key := ""
+		if tc.method == http.MethodPost {
+			key = uuid.NewV4().String()
+		}
+		unauth := callRawProtected(t, f.handler, nil, tc.method, tc.path, key, tc.body)
+		if unauth.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without auth: status=%d want=401 body=%s", tc.method, tc.path, unauth.Code, unauth.Body.String())
+		}
+		authed := callRawProtected(t, f.handler, &tc.who, tc.method, tc.path, key, tc.body)
+		if authed.Code != http.StatusNotFound {
+			t.Fatalf("%s %s with auth: status=%d want=404 body=%s", tc.method, tc.path, authed.Code, authed.Body.String())
+		}
+	}
+	// Legacy goal_id query parameter on /v1/kanban/tasks must be explicitly rejected with 400 invalid_request.
+	kanbanBad := callRawProtected(t, f.handler, &f.owner, http.MethodGet, "/v1/kanban/tasks?goal_id="+goalID, "", nil)
+	if kanbanBad.Code != http.StatusBadRequest || decodeRawErrorMap(t, kanbanBad.Body.Bytes())["code"] != "invalid_request" {
+		t.Fatalf("GET /v1/kanban/tasks?goal_id=...: status=%d want=400 invalid_request body=%s", kanbanBad.Code, kanbanBad.Body.String())
+	}
+}
+
+func assertRemovedEpicFieldsNoWriteOrWake(
+	t *testing.T,
+	f *workAPI,
+	projectID string,
+	reqTodo, reqWork domain.Request,
+	c1, cConsult domain.RequestCard,
+	coordTodo, coordWork, dev1 app.RequestCredential,
+	baseSHA string,
+) {
+	t.Helper()
+	todoPath := "/acp/v1/requests/" + reqTodo.ID
+	workPath := "/acp/v1/requests/" + reqWork.ID
+
+	// Reject epic_key on create without creating any request.
+	f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
+		"project_id": projectID, "goal": "Must not be created", "epic_key": "epic-15",
+	}, http.StatusBadRequest)
+
+	// Reject expected_epic_version on start, add-card, approve-card, move, save-plan, message, ask, request-review, close.
+	f.call(coordTodo, http.MethodPost, todoPath+"/start", uuid.NewV4().String(), map[string]any{
+		"expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/cards", uuid.NewV4().String(), map[string]any{
+		"title": "Must not exist", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/cards/"+cConsult.ID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "Must not approve", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(dev1, http.MethodPost, workPath+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1, "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/plan", uuid.NewV4().String(), map[string]any{
+		"expected_version": 0, "text": "Must not save", "card_ids": []string{c1.ID}, "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(f.owner, http.MethodPost, workPath+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": domain.Coordinator, "text": "Must not wake coordinator", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": "owner", "text": "Must not post", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Q?", "scope": "s", "options": []string{"a", "b"}, "recommendation": "a", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/reviews", uuid.NewV4().String(), map[string]any{
+		"revision": baseSHA, "verification": "v", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+	f.call(coordWork, http.MethodPost, workPath+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": baseSHA, "verification": "v", "summary": "s", "expected_epic_version": 1,
+	}, http.StatusBadRequest)
+}
+
+func assertRemovedEpicRejectionLeftZeroSideEffects(
+	t *testing.T,
+	f *workAPI,
+	projectID string,
+	reqTodo, reqWork domain.Request,
+	c1, cConsult domain.RequestCard,
+	wantMsgCount, wantEventSeq int64,
+) {
+	t.Helper()
+	workPath := "/acp/v1/requests/" + reqWork.ID
+	if listed := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests?project_id="+projectID, "", nil, http.StatusOK)); len(listed.Items) != 2 {
+		t.Fatalf("rejected epic calls created requests: got %d want 2", len(listed.Items))
+	}
+	if shownTodo := workDecode[domain.Request](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqTodo.ID, "", nil, http.StatusOK)); shownTodo.State != "todo" || shownTodo.Workspace != nil {
+		t.Fatalf("rejected start mutated todo request: %+v", shownTodo)
+	}
+	if shownWork := workDecode[domain.Request](t, f.call(f.owner, http.MethodGet, workPath, "", nil, http.StatusOK)); shownWork.State != "in_progress" || shownWork.Result != nil {
+		t.Fatalf("rejected close mutated in_progress request: %+v", shownWork)
+	}
+	if cards := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, workPath+"/cards", "", nil, http.StatusOK)); len(cards.Items) != 2 {
+		t.Fatalf("rejected add-card mutated cards: got %d want 2", len(cards.Items))
+	}
+	if gotC1 := workDecode[domain.RequestCard](t, f.call(f.owner, http.MethodGet, workPath+"/cards/"+c1.ID, "", nil, http.StatusOK)); gotC1.State != "planned" || gotC1.Version != 1 {
+		t.Fatalf("rejected move mutated c1: %+v", gotC1)
+	}
+	assertPendingCardUnchanged(t, f, workPath, cConsult.ID)
+	if plan := workDecode[domain.RequestPlanView](t, f.call(f.owner, http.MethodGet, workPath+"/plan", "", nil, http.StatusOK)); plan.Current != nil {
+		t.Fatalf("rejected save-plan recorded plan: %+v", plan)
+	}
+	if msgs := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, workPath+"/channel", "", nil, http.StatusOK)); int64(len(msgs.Items)) != wantMsgCount {
+		t.Fatalf("rejected message mutated channel: got %d want %d", len(msgs.Items), wantMsgCount)
+	}
+	if decs := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, workPath+"/decisions", "", nil, http.StatusOK)); len(decs.Items) != 0 {
+		t.Fatalf("rejected ask recorded decision: %+v", decs)
+	}
+	if revs := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, workPath+"/reviews", "", nil, http.StatusOK)); len(revs.Items) != 0 {
+		t.Fatalf("rejected request-review recorded review: %+v", revs)
+	}
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	evPage := workDecode[store.RequestEventPage](t, f.call(f.owner, http.MethodGet, "/acp/v1/events?instance_id="+instance+"&after=0", "", nil, http.StatusOK))
+	if int64(len(evPage.Events)) != wantEventSeq {
+		t.Fatalf("rejected epic calls emitted request_events: got %d want %d", len(evPage.Events), wantEventSeq)
+	}
+	// None of the rejected operations may wake any idle participant.
+	work, err := f.store.ClaimProjectWork(t.Context(), projectID, store.ProjectWorkClaimOptions{MaxConcurrent: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if work != nil {
+		t.Fatalf("rejected epic calls woke participant: %+v", work.Assignment)
+	}
+}
+
+// Observable failure: an older HTTP client sending removed epic routes
+// (including /v1/kanban/goals and epic research), legacy goal_id query filter,
+// or removed fields (epic_key, expected_epic_version) could silently create an
+// ordinary request, mutate cards or plans, post messages, or wake participants
+// without its old preconditions, or bypass authentication on removed paths.
+// Coverage gap: existing HTTP tests only validate current routes and fields and
+// do not assert 401/404 for removed epic paths, 400 invalid for goal_id, or
+// 400 with zero writes/wakes across create, save-plan, direct card mutations,
+// and lifecycle routes.
+func TestRemovedEpicHTTPRoutesAndFieldsRejectedWithoutSideEffects(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner-removed-epic"}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+
+	projectID, _, baseSHA := gitEventProject(t, f.store)
+
+	// Create two requests: reqTodo stays todo; reqWork starts with a planned card
+	// and a consultation-ready card, then all active turns finish so no work is queued.
+	reqTodo := workDecode[domain.Request](t, f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": projectID, "goal": "Todo baseline",
+	}, http.StatusOK))
+	reqWork := workDecode[domain.Request](t, f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": projectID, "goal": "Work baseline",
+	}, http.StatusOK))
+
+	coordTodoAssign, grantCoordTodo := claimRunningAPIGrant(t, &f, projectID, reqTodo.ID, domain.Coordinator, "sess-todo-1")
+	coordWorkAssign, grantCoordWork := claimRunningAPIGrant(t, &f, projectID, reqWork.ID, domain.Coordinator, "sess-work-1")
+
+	workPath := "/acp/v1/requests/" + reqWork.ID
+	f.call(grantCoordWork, http.MethodPost, workPath+"/start", uuid.NewV4().String(), map[string]any{}, http.StatusOK)
+	c1 := workDecode[domain.RequestCard](t, f.call(grantCoordWork, http.MethodPost, workPath+"/cards", uuid.NewV4().String(), map[string]any{
+		"title": "Direct card",
+	}, http.StatusOK))
+	cConsult := workDecode[domain.RequestCard](t, f.call(grantCoordWork, http.MethodPost, workPath+"/cards", uuid.NewV4().String(), map[string]any{
+		"title": "Consult card", "consultation": true,
+	}, http.StatusOK))
+	f.call(grantCoordWork, http.MethodPost, workPath+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": cConsult.ID, "text": "Consult question",
+	}, http.StatusOK)
+	// Finish todo and work coordinator turns, and run dev turns so queue becomes empty.
+	f.call(grantCoordTodo, http.MethodPost, "/acp/v1/requests/"+reqTodo.ID+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": "owner", "text": "idle todo",
+	}, http.StatusOK)
+	if err := f.store.FinishACP(t.Context(), coordTodoAssign, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.FinishACP(t.Context(), coordWorkAssign, ""); err != nil {
+		t.Fatal(err)
+	}
+	devConsultAssign, grantDevConsult := claimRunningAPIGrant(t, &f, projectID, reqWork.ID, cConsult.ID, "sess-dev-consult")
+	f.call(grantDevConsult, http.MethodPost, workPath+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": domain.Coordinator, "text": "Consult reply",
+	}, http.StatusOK)
+	if err := f.store.FinishACP(t.Context(), devConsultAssign, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Drain coordinator wake caused by consult reply and dev1 wake caused by add-card.
+	coordDrain, grantCoordDrain := claimRunningAPIGrant(t, &f, projectID, reqWork.ID, domain.Coordinator, "sess-work-2")
+	f.call(grantCoordDrain, http.MethodPost, workPath+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": "owner", "text": "idle coord",
+	}, http.StatusOK)
+	if err := f.store.FinishACP(t.Context(), coordDrain, ""); err != nil {
+		t.Fatal(err)
+	}
+	dev1Drain, grantDev1Drain := claimRunningAPIGrant(t, &f, projectID, reqWork.ID, c1.ID, "sess-dev1-1")
+	f.call(grantDev1Drain, http.MethodPost, workPath+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": "owner", "text": "idle dev1",
+	}, http.StatusOK)
+	if err := f.store.FinishACP(t.Context(), dev1Drain, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure queue is idle before negative checks.
+	if pending, err := f.store.ClaimProjectWork(t.Context(), projectID, store.ProjectWorkClaimOptions{MaxConcurrent: 16}); err != nil || pending != nil {
+		t.Fatalf("expected idle queue before negative checks, got pending=%+v err=%v", pending, err)
+	}
+
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselineEvents := workDecode[store.RequestEventPage](t, f.call(f.owner, http.MethodGet, "/acp/v1/events?instance_id="+instance+"&after=0", "", nil, http.StatusOK))
+	baselineMsgs := workDecode[store.RequestPage](t, f.call(f.owner, http.MethodGet, workPath+"/channel", "", nil, http.StatusOK))
+
+	staticCoordTodo := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+reqTodo.ID+"/credentials/coordinator", "", nil, http.StatusOK))
+	staticCoordWork := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, workPath+"/credentials/coordinator", "", nil, http.StatusOK))
+	staticDev1 := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, workPath+"/credentials/"+c1.ID, "", nil, http.StatusOK))
+
+	assertRemovedEpicRoutesStatus(t, &f, projectID, reqWork.ID, staticCoordWork)
+	assertRemovedEpicFieldsNoWriteOrWake(t, &f, projectID, reqTodo, reqWork, c1, cConsult, staticCoordTodo, staticCoordWork, staticDev1, baseSHA)
+	assertRemovedEpicRejectionLeftZeroSideEffects(t, &f, projectID, reqTodo, reqWork, c1, cConsult, int64(len(baselineMsgs.Items)), int64(len(baselineEvents.Events)))
 }

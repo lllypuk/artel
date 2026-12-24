@@ -797,60 +797,7 @@ No outcome triggers an automatic paid retry. If descendant reaping cannot be con
 
 ### Epic decision channel between requests of one epic (Epic 15)
 
-The owner may attach an optional, immutable, project-scoped `--epic-key` (`[a-z0-9][a-z0-9._-]{0,127}`, separate from `--delivery-goal-id`) when creating a request. Epic membership is never inferred from branch names, goals, titles, or timestamps, and cannot be rebound later.
-
-Both ACP roles check `epic_key` in `requests show` with their current assignment credential. An absent or empty value means there is no shared channel. A managed request can still have effective conditions and dependencies in `epic_work`. A nonempty `epic_key` identifies only the shared channel for `(project_id, epic_key)`.
-
-Follow any active [planning skill](#optional-role-planning-skill-for-pre-implementation-consultation) before using epic commands. If its `on_missing: "block"` rule applies, stop immediately before any epic command or mutation, including `epic-ack`, `epic-publish` and `message`. When consultation can proceed, a developer with `consultation: "pending"` uses the turn to inspect the repository and send one grounded reply via `message --recipient coordinator`, then ends the turn without epic operations.
-
-```sh
-# Owner binds two requests in the same project to the same epic_key:
-"$ARTELCTL" requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --project "$PROJECT" --epic-key epic-15 --goal "Request A goal"
-"$ARTELCTL" requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --project "$PROJECT" --epic-key epic-15 --goal "Request B goal"
-```
-
-#### Reading and acknowledging decisions
-
-Start each unread pass from the saved read position by omitting `--after` and `--history`.
-
-```sh
-"$ARTELCTL" requests epic-channel --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT"
-```
-
-Process `items` in order. When a page reports a nonzero `next_after`, repeat the command with `--after "$NEXT_AFTER"`, using that page's value. Continue until `next_after` is `0`, which marks the end of the results visible when that page was read. Reading a page leaves the durable cursor untouched.
-
-After a complete, nonempty pass, set `LAST_PROCESSED_SEQ` to the last `items[].seq` in the range you processed without gaps from the saved read position. Confirm it manually.
-
-```sh
-"$ARTELCTL" requests epic-ack --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT" \
-  --through-seq "$LAST_PROCESSED_SEQ"
-```
-
-Leave the cursor at its saved position after an empty or interrupted pass. After an interruption, start unread again without `--after` so that unacknowledged items are visible again. For reference, add `--history` to `epic-channel` and use the same pagination. History reads independently of the saved cursor and leave it untouched.
-
-For example, after you process a page ending at `seq=1`, a sibling request can publish `seq=2`. If your pass ended at `1`, acknowledging through `1` leaves `2` visible on the next unread pass. If you publish `seq=3` and acknowledge through `3` using the publication response or a number taken from history without processing `2`, the next unread pass skips the sibling's decision. The server verifies that the acknowledged sequence exists and advances the cursor through that sequence. Checking that you processed each message through that point is your responsibility.
-
-#### Sharing decisions with sibling requests
-
-Publication is voluntary. Publish when the information changes a decision or action for someone working on a sibling request. State whose work it affects and distinguish a proposal from an agreement. Skip progress reports, green test runs, duplicate status updates and text confirmations. Use `epic-ack` for manual read confirmation.
-
-```sh
-"$ARTELCTL" requests epic-publish --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT" \
-  --text "Local verification order agreed. Request A records the migration revision first. Request B then verifies compatibility against that revision."
-```
-
-Use the current request channel for addressed messages and handoffs. Epic operations neither wake participants nor complete a handoff.
-
-Boundaries and invariants:
-
-- Scope `(project_id, epic_key)` and metadata (`source_request_id`, `author`, `author_role`, `created_at`) are derived exclusively on the server from the caller's authenticated active assignment; attempts to supply them in the JSON body are rejected (`HTTP 400`), and referencing a foreign `source_request_id` with another request's grant is rejected (`HTTP 401`).
-- Only active `phase='running'` coordinator or developer card assignments of a request bound to `epic_key` may publish, read (`unread` or `history`), or acknowledge; owner tokens and unbound requests are rejected (`HTTP 403`), and static/expired/non-running claims are rejected (`HTTP 401`) before receipt replay.
-- Different epics in the same project and identical `epic_key` values in different projects are isolated with separate per-scope monotonic `seq` counters (`1, 2, ...`).
-- Retrying `epic-publish` or `epic-ack` with the same `--request-id` (`Idempotency-Key`) after a lost response—even under a new session and new active `claim`—replays the original receipt without duplicating messages or regressing cursors.
-- `epic-ack` requires an existing `through_seq` in the caller's own epic channel and updates `(request_id, participant)` monotonically (`max(last_read_seq, through_seq)`).
-- Publishing writes only to the epic channel and keeps request permissions intact.
+Historical note: the epic decision channel (`artelctl requests epic-channel`, `epic-publish`, `epic-ack`, `--epic-key`, `/acp/v1/requests/{request}/epic-channel*`, and the corresponding ACP prompt instructions) was removed as Artel moved to a request-first model without epics. Addressed coordination within a request uses the request channel (`requests message` / `requests channel`). See [completed Epic 15 history](plans/completed/README.md#15-канал-решений-эпика) and [the request-first removal plan](plans/20261224-request-first.md).
 
 ### Versioned shared request plan (Epic 14)
 
