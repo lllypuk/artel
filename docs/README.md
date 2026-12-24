@@ -4,6 +4,7 @@
 | --- | --- |
 | Понять продукт и роль владельца | [Artel и закрытый пилот](../PRODUCT.md) |
 | Посмотреть целевую архитектуру и канбан задач | [Целевая архитектура](architecture/target.md) · [Канбан в TUI](tui.md) · [План Request-first](plans/completed/20261224-request-first.md) |
+| Посмотреть будущий WebUI владельца | [Макеты, сценарии и критерии приёмки](webui/README.md) · [Локальный HTML-прототип](webui/artel.html) |
 | Разобраться в очереди, ролях, миграции v35 и восстановлении | [Архитектура Artel v3](architecture/README.md) |
 | Собрать сервис и запустить изолированный экземпляр | [Инструменты и проверки](development.md#toolchain-and-gates) · [Запуск демона и CLI](development.md#isolated-cli-example) |
 | Подключить проект, подать запрос и следить за работой | [Настройка через `artelctl init`](development.md#guided-setup-and-attachment-with-artelctl-init) · [Настройка ACP](development.md#autonomous-requests-through-acp) · [Карточки, канал, решения и восстановление](development.md#submit-follow-and-recover-a-request) |
