@@ -2,6 +2,7 @@ package worktree
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -111,20 +112,45 @@ func resolveGitDirsForLock(dir string) (gitDirPath, commonDirPath string, err er
 	return gitDir, rel, nil
 }
 
-func readLinkedWorktreeSymrefTarget(gitDirPath string) (string, bool) {
-	raw, err := readBoundedLockPointerFile(filepath.Join(gitDirPath, "HEAD"))
-	if err != nil {
+func expectedBranchRef(branch string) (string, bool) {
+	if branch == "" || branch == ".invalid" || strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") {
 		return "", false
 	}
-	line := strings.TrimRight(raw, "\r\n")
-	target, ok := strings.CutPrefix(line, "ref: ")
-	if !ok || target == "" || target == "refs/heads/.invalid" || !strings.HasPrefix(target, "refs/") {
+	if strings.ContainsAny(branch, "\x00\r\n \t") || strings.Contains(branch, "//") || strings.Contains(branch, "..") {
 		return "", false
 	}
-	if strings.ContainsAny(target, "\x00\r\n \t") {
-		return "", false
+	return "refs/heads/" + branch, true
+}
+
+func readLockedHeadSymref(ctx context.Context, gitDirFile, commonDirFile *os.File) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, defaultGitTimeout)
+	defer cancel()
+	// #nosec G204 -- Fixed local Git executable and argument vector, no shell.
+	cmd := exec.CommandContext(runCtx, "git", "-c", "core.hooksPath="+os.DevNull, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+	cmd.Env = append(isolatedGitEnv(true), "GIT_DIR=/proc/self/fd/3", "GIT_COMMON_DIR=/proc/self/fd/4")
+	cmd.ExtraFiles = []*os.File{gitDirFile, commonDirFile}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
 	}
-	return target, true
+	cmd.WaitDelay = time.Second
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	if cmd.Process != nil && errors.Is(err, exec.ErrWaitDelay) {
+		_ = cmd.Cancel()
+	}
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+		return strings.TrimSuffix(stdout.String(), "\n"), nil
+	}
+	if runCtx.Err() != nil {
+		return "", runCtx.Err()
+	}
+	return "", err
 }
 
 func runVerifyOnlyRefTransaction(
@@ -200,7 +226,7 @@ func runVerifyOnlyRefTransaction(
 	return release, nil
 }
 
-func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHead string) (func(), error) {
+func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedBranch, expectedHead string) (func(), error) {
 	if !validAnyCommitSHA(expectedHead) {
 		return nil, ErrRevisionMismatch
 	}
@@ -232,42 +258,54 @@ func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHea
 		defer func() { _ = commonDirFile.Close() }()
 	}
 
-	// For a branch-attached linked worktree, Git expands GIT_COMMON_DIR via
-	// realpath when locking the dereferenced branch ref, which would point at
-	// the old path if the main repo is renamed before abort. Split into:
-	//  1. symref-verify HEAD on gitdir (locks /proc/self/fd/3/HEAD.lock)
-	//  2. verify <branch> <sha> on commondir directly as GIT_DIR=/proc/self/fd/3
-	//     (no GIT_COMMON_DIR, so Git keeps /proc/self/fd/3 verbatim).
+	// For a linked worktree, Git expands GIT_COMMON_DIR via realpath when
+	// locking the dereferenced branch ref, which would point at the old path if
+	// the main repo is renamed before abort. Split into two standard verify-only
+	// transactions compatible with Git 2.43+:
+	//  1. update-ref --no-deref --stdin with "verify HEAD <sha>" on gitdir with
+	//     GIT_COMMON_DIR (locks /proc/self/fd/3/HEAD.lock)
+	//  2. under HEAD.lock, verify HEAD is directly refs/heads/<expectedBranch>,
+	//     then run "verify refs/heads/<expectedBranch> <sha>" on commondir as
+	//     GIT_DIR=/proc/self/fd/3 (no GIT_COMMON_DIR, so Git keeps the fd path).
 	if commonDirFile != nil {
-		if targetRef, isSym := readLinkedWorktreeSymrefTarget(gitDirPath); isSym {
-			relHead, err := runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, true, "symref-verify HEAD "+targetRef)
-			if err != nil {
-				return nil, err
-			}
-			relBranch, err := runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, "verify "+targetRef+" "+expectedHead)
-			if err != nil {
-				relHead()
-				return nil, err
-			}
-			return func() {
-				relBranch()
-				relHead()
-			}, nil
+		expectedRef, ok := expectedBranchRef(expectedBranch)
+		if !ok {
+			return nil, ErrBranchMismatch
 		}
+		relHead, err := runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, true, "verify HEAD "+expectedHead)
+		if err != nil {
+			return nil, err
+		}
+		ref, err := readLockedHeadSymref(ctx, gitDirFile, commonDirFile)
+		if err != nil || ref != expectedRef {
+			relHead()
+			return nil, gitFailure(err, ErrBranchMismatch)
+		}
+		relBranch, err := runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, "verify "+expectedRef+" "+expectedHead)
+		if err != nil {
+			relHead()
+			return nil, err
+		}
+		return func() {
+			relBranch()
+			relHead()
+		}, nil
 	}
 	return runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, false, "verify HEAD "+expectedHead)
 }
 
 // WithLockedTip rechecks the verified commit under Git's own ref locks.
-// Preparing a verify-only HEAD transaction also locks its referent. Check
-// the symbolic target under that lock in case an equal-SHA branch was
-// substituted. The transaction is always aborted, never changing a ref.
+// Preparing a verify-only HEAD transaction also locks its referent on main
+// repositories; linked worktrees hold separate HEAD and expected-branch
+// verify-only transactions. Recheck the direct symbolic target under the held
+// locks in case an equal-SHA branch was substituted. The transactions are
+// always aborted, never changing a ref.
 func (v VerifiedWorkspace) WithLockedTip(ctx context.Context, apply func() error) error {
 	if !validAnyCommitSHA(v.BranchRevision) || v.HeadRevision != v.BranchRevision {
 		return ErrRevisionMismatch
 	}
 	dir := v.Binding.WorktreePath
-	release, err := lockHeadVerifyOnly(ctx, dir, v.Binding.RepoCommonDir, v.BranchRevision)
+	release, err := lockHeadVerifyOnly(ctx, dir, v.Binding.RepoCommonDir, v.Binding.Branch, v.BranchRevision)
 	if err != nil {
 		return err
 	}

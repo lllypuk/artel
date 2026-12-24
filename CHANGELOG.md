@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- On Git 2.43, Artel can verify a linked worktree for review while holding locks on both HEAD and the assigned branch.
 - Research checks that Artel can supervise child processes before accepting work in either isolation mode.
 - ACP readiness checks catch missing executables and scripts before a role starts, including supported Node, `env` and `CODEX_PATH` launch configurations.
 
