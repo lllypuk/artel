@@ -1127,19 +1127,14 @@ func enrichOverviewSections(
 		}
 	}
 
-	unapprovedReqs, err := loadUnapprovedEpicGoalRequestIDsTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-
 	for _, req := range openReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], unapprovedReqs[req.ID], report)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], report)
 		report.OpenRequests = append(report.OpenRequests, or)
 	}
 	for _, req := range queuedReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], unapprovedReqs[req.ID], nil)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
 	for _, rq := range rawQuestions {
@@ -1362,7 +1357,6 @@ func buildOverviewOpenRequest(
 	turns []ovTurn,
 	activeRev, latestRev *OverviewReview,
 	openDecCount int,
-	epicGoalPending bool,
 	report *OverviewReport,
 ) OverviewOpenRequest {
 	or := OverviewOpenRequest{
@@ -1410,7 +1404,7 @@ func buildOverviewOpenRequest(
 			}
 		}
 	}
-	if !hasBlocked && or.Running == nil && activeRev == nil && !epicGoalPending {
+	if !hasBlocked && or.Running == nil && activeRev == nil {
 		or.Queued = selectOverviewQueued(assigns, req.State, cards, openDecCount, asOf)
 	}
 	return or

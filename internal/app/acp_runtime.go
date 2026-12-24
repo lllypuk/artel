@@ -52,10 +52,9 @@ type ACPRuntimeSnapshot struct {
 }
 
 // ACPRuntime manages atomic publication of immutable ACPRuntimeSnapshot values
-// shared across ACPWorkers, RequestWorkspaces, ProjectReadiness,
-// EpicResearchQueueHandler, revmux review workers, and
-// TrustedDeliveryUnitCheckRunner without restarting active projects or running
-// global startup reconciliation.
+// shared across ACPWorkers, RequestWorkspaces, ProjectReadiness, revmux review
+// workers, and TrustedDeliveryUnitCheckRunner without restarting active
+// projects or running global startup reconciliation.
 type ACPRuntime struct {
 	db                  *store.Store
 	paths               local.Paths

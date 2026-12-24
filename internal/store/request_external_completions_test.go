@@ -61,7 +61,7 @@ func TestRequestExternalCompletionMigrationV22ToV23(t *testing.T) {
 	if err := s.FinishACP(t.Context(), claim, "revmux limit exhausted"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE request_external_completions; PRAGMA user_version=22;"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE request_external_completions; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=22;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

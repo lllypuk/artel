@@ -1633,31 +1633,6 @@ func makeNativeResearchProfile(t *testing.T, baseDir, name string, cmd []string)
 	}
 }
 
-func enqueueBoundNativeResearchGoal(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, commonDir, sha, brief string) domain.EpicGoal {
-	t.Helper()
-	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: s.DataDir() + ".worktrees"})
-	if err != nil {
-		t.Fatalf("ResearchBinding(%s): %v", brief, err)
-	}
-	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-		ProjectID: proj.ID, Brief: brief,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goal domain.EpicGoal
-	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
-		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath,
-		RepoCommonDir: commonDir, BaseSHA: sha, Binding: binding,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return goal
-}
-
 func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
 	f := setup(t)
@@ -1741,73 +1716,39 @@ func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testi
 		t.Fatalf("expected attached linkedWT with external native research ready, got %+v err=%v", rep, err)
 	}
 
-	if _, err := readiness.ResearchBinding(rec.Project.ID, linkedWT, worktree.ProjectInspection{ObjectFormat: "sha256", RepoCommonDir: commonDir, WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
-		t.Fatal("bound research accepted a different Git object format")
+	// 3. CheckNativeResearchPaths rejects mismatched roots/common dir and redirected symlinks into a late sibling worktree.
+	wtRoot := paths.DataDir + ".worktrees"
+	if _, err := readiness.CheckNativeResearchPaths(rec.Project.ID, siblingWT, commonDir, wtRoot); err == nil {
+		t.Fatal("bound research check accepted another checkout of the same repository")
 	}
-	// During an in-flight refresh the project ID can still resolve to the old profile.
-	if _, err := readiness.ResearchBinding(rec.Project.ID, siblingWT, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
-		t.Fatal("bound research accepted another checkout of the same repository")
+	if _, err := readiness.CheckNativeResearchPaths(rec.Project.ID, linkedWT, filepath.Join(extDir, "other.git"), wtRoot); err == nil {
+		t.Fatal("bound research check accepted another common directory")
 	}
-	if _, err := readiness.ResearchBinding(rec.Project.ID, linkedWT, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: filepath.Join(extDir, "other.git"), WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
-		t.Fatal("bound research accepted another common directory")
-	}
-
-	// 3. Enqueue research while external symlink is valid, then add a new sibling worktree after attach
-	// and redirect the external symlink into it without changing the catalog profile.
-	goalBlocked := enqueueBoundNativeResearchGoal(t, f.s, readiness, rec.Project, commonDir, shaMain, "Blocked after post-attach symlink redirect")
 	lateSiblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-late-sibling", "nr-late-branch")
 	inLateSiblingScript := writeTestFixtureFile(t, filepath.Join(lateSiblingWT, "late-res.mjs"), "console.log('bad')\n", 0o600)
 	replaceSymlinkTarget(t, resScriptLink, inLateSiblingScript)
-
-	if _, err := readiness.ResearchBinding(rec.Project.ID, rec.Project.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: paths.DataDir + ".worktrees"}); err == nil {
-		t.Fatal("expected ResearchBinding to reject redirected native research symlink into late sibling worktree")
+	if _, err := readiness.CheckNativeResearchPaths(rec.Project.ID, rec.Project.RootPath, commonDir, wtRoot); err == nil {
+		t.Fatal("expected CheckNativeResearchPaths to reject redirected native research symlink into late sibling worktree")
 	}
 
-	var researchCalls atomic.Int32
-	var seenBlockedRoots atomic.Bool
-	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
-		researchCalls.Add(1)
-		for _, p := range turn.BlockedLaunchPaths {
-			if p == lateSiblingWT {
-				seenBlockedRoots.Store(true)
-			}
-		}
-		return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailureRPCError}}, errors.New("synthetic research stop")
-	}))
+	// Ordinary ACP work on the same project continues cleanly even while research symlink points inside a worktree.
 	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
 			return acp.TurnObservation{}, err
 		}
 		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ordinary work ok")
 	}))
-
 	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
 		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
 	})
-	defer stop()
-
-	// Ordinary ACP work on the same project continues while redirected native research fails closed pre-launch.
 	ordReq := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Ordinary work alongside blocked research")).ID
-	acpEventually(t, func() bool {
-		return researchFailedWithReason(f.s, t.Context(), rec.Project.ID, goalBlocked.ID, "research_policy_changed")
-	})
 	waitRequestTurnClosedUnblocked(t, f.s, ordReq)
-	if researchCalls.Load() != 0 {
-		t.Fatalf("expected 0 research adapter launches while symlink pointed into late sibling worktree, got %d", researchCalls.Load())
-	}
-
-	// 4. Restore symlink to valid external script -> new native research attempt passes pre-launch
-	// with live sibling worktree roots in BlockedLaunchPaths and reaches RunResearch cleanly.
-	replaceSymlinkTarget(t, resScriptLink, extResScript)
-	goalOK := enqueueBoundNativeResearchGoal(t, f.s, readiness, rec.Project, commonDir, shaMain, "Valid external native research")
-	acpEventually(t, func() bool {
-		return researchFailedWithReason(f.s, t.Context(), rec.Project.ID, goalOK.ID, "research_execution_failed")
-	})
 	stop()
 
-	if researchCalls.Load() != 1 || !seenBlockedRoots.Load() {
-		t.Fatalf("expected restored external native research to launch once with live BlockedLaunchPaths, calls=%d seenLateSibling=%v",
-			researchCalls.Load(), seenBlockedRoots.Load())
+	// 4. Restoring symlink to valid external script passes CheckNativeResearchPaths again.
+	replaceSymlinkTarget(t, resScriptLink, extResScript)
+	if _, err := readiness.CheckNativeResearchPaths(rec.Project.ID, rec.Project.RootPath, commonDir, wtRoot); err != nil {
+		t.Fatalf("expected restored external native research paths valid, got %v", err)
 	}
 	assertSentinelUntouched(t, marker)
 }
@@ -2160,246 +2101,6 @@ func TestBoundProjectUnifiedWorktreeBoundariesRoleHomeReviewNativeAndSkill(t *te
 	rootsCopy := append([]string(nil), gotProtectedRoots...)
 	revProtectedMu.Unlock()
 	assertProtectedRootsContainAll(t, rootsCopy, repoMain, linkedWT, siblingWT, lateSiblingWT)
-}
-
-func enqueueBoundResearchAtCommonDirForTest(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, commonDir, sha string) domain.EpicGoal {
-	t.Helper()
-	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: s.DataDir() + ".worktrees"})
-	if err != nil {
-		t.Fatalf("ResearchBinding(%s): %v", proj.Name, err)
-	}
-	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-		ProjectID: proj.ID, Brief: "Native research for " + proj.Name,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goal domain.EpicGoal
-	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
-		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath,
-		RepoCommonDir: commonDir, BaseSHA: sha, Binding: binding,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return goal
-}
-
-func assertResearchBindingBlockedNoLeak(t *testing.T, readiness *app.ProjectReadiness, proj domain.Project, commonDir, worktreesRoot string, sensitive ...string) {
-	t.Helper()
-	_, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: commonDir, WorktreesRoot: worktreesRoot})
-	if err == nil {
-		t.Fatalf("expected ResearchBinding to fail closed for %s, got nil", proj.ID)
-	}
-	msg := err.Error()
-	for _, s := range sensitive {
-		if s != "" && strings.Contains(msg, s) {
-			t.Fatalf("ResearchBinding error leaked sensitive path %q: %s", s, msg)
-		}
-	}
-}
-
-func assertPathsAbsentFromSlice(t *testing.T, got []string, forbidden ...string) {
-	t.Helper()
-	for _, f := range forbidden {
-		clean := filepath.Clean(f)
-		for _, g := range got {
-			if filepath.Clean(g) == clean {
-				t.Fatalf("expected %q to stay absent from slice %v", clean, got)
-			}
-		}
-	}
-}
-
-func TestBoundProjectNativeResearchWorktreeBoundariesAttachEnqueueAndPreLaunch(t *testing.T) {
-	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-	f := setup(t)
-
-	extDir := makePrivateDir(t, t.TempDir(), "native-res-ext")
-	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\nexit 0\n", 0o700)
-	extCoordExec := writeTestFixtureFile(t, filepath.Join(extDir, "coord-exec"), "#!/bin/sh\nexit 0\n", 0o700)
-	extDevExec := writeTestFixtureFile(t, filepath.Join(extDir, "dev-exec"), "#!/bin/sh\nexit 0\n", 0o700)
-	extResExec := writeTestFixtureFile(t, filepath.Join(extDir, "res-exec"), "#!/bin/sh\nexit 0\n", 0o700)
-	resLink := filepath.Join(extDir, "res-link")
-	replaceSymlinkTarget(t, resLink, extResExec)
-	coordHome := makePrivateDir(t, extDir, "coord-home")
-	devHome := makePrivateDir(t, extDir, "dev-home")
-	resHome := makePrivateDir(t, extDir, "res-home")
-	resPolicy := filepath.Join(resHome, "policy.json")
-	if err := local.WritePrivateFile(resPolicy, []byte(`{"sandbox":"read-only"}`), false); err != nil {
-		t.Fatal(err)
-	}
-
-	reposDir := makePrivateDir(t, t.TempDir(), "native-res-repos")
-	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "nr-main")
-	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-linked", "nr-linked-branch")
-	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-sibling", "nr-sibling-branch")
-	commonDir := filepath.Join(repoMain, ".git")
-
-	inMainExec := writeTestFixtureFile(t, filepath.Join(repoMain, "main-res"), "#!/bin/sh\nexit 0\n", 0o700)
-	inSiblingExec := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-res"), "#!/bin/sh\nexit 0\n", 0o700)
-	siblingHop := filepath.Join(siblingWT, "hop-res")
-	replaceSymlinkTarget(t, siblingHop, extResExec)
-	extViaSibling := filepath.Join(extDir, "via-sibling-res")
-	replaceSymlinkTarget(t, extViaSibling, siblingHop)
-
-	makeNativeRes := func(cmd string, homeDir string) acp.ResearchConfig {
-		t.Helper()
-		pol := filepath.Join(homeDir, "policy.json")
-		if err := local.WritePrivateFile(pol, []byte(`{"sandbox":"read-only"}`), true); err != nil {
-			t.Fatal(err)
-		}
-		return acp.ResearchConfig{
-			Mode:           acp.ResearchNative,
-			TrustedAdapter: true,
-			Profile:        &acp.Profile{Command: []string{cmd}, Home: homeDir, Model: "gpt-5.4"},
-			SandboxOption:  &acp.Option{ID: "sandbox", Value: "read-only"},
-			PolicyFile:     pol,
-		}
-	}
-
-	cfg := acp.Config{
-		Artelctl:           extArtelctl,
-		TurnTimeoutSeconds: 60,
-		Profiles: map[string]acp.Profile{
-			"coord-ok": {Command: []string{extCoordExec}, Home: coordHome, Model: "gpt-5.4"},
-			"dev-ok":   {Command: []string{extDevExec}, Home: devHome, Model: "gemini-neon"},
-		},
-		ResearchProfiles: map[string]acp.ResearchConfig{
-			"res-link":    makeNativeRes(resLink, resHome),
-			"res-main":    makeNativeRes(inMainExec, makePrivateDir(t, extDir, "res-main-home")),
-			"res-sibling": makeNativeRes(inSiblingExec, makePrivateDir(t, extDir, "res-sibling-home")),
-			"res-hop":     makeNativeRes(extViaSibling, makePrivateDir(t, extDir, "res-hop-home")),
-		},
-	}
-
-	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
-	instance, err := f.s.RequestInstance(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
-	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
-	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
-
-	// 1. Pre-write attach from linkedWT rejects research binaries/hops in main or sibling worktrees.
-	for _, resName := range []string{"res-main", "res-sibling", "res-hop"} {
-		assertAttachBlockedNoLeak(t, f.s, svc, app.AttachProjectRequest{
-			Name: "BadNR-" + resName, RootPath: linkedWT, ExpectedHead: shaMain,
-			Coordinator: app.AttachProfileSelection{Name: "coord-ok"},
-			Developer:   app.AttachProfileSelection{Name: "dev-ok"},
-			Research:    &app.AttachProfileSelection{Name: resName},
-		}, 0, extDir, repoMain, linkedWT, siblingWT)
-	}
-
-	// 2. Valid external native research profile attaches cleanly and passes readiness.
-	rec, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
-		Name: "LinkedNativeOK", RootPath: linkedWT, ExpectedHead: shaMain,
-		Coordinator: app.AttachProfileSelection{Name: "coord-ok"},
-		Developer:   app.AttachProfileSelection{Name: "dev-ok"},
-		Research:    &app.AttachProfileSelection{Name: "res-link"},
-	})
-	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
-		t.Fatalf("expected valid native attach ready, got %+v err=%v", rep, err)
-	}
-
-	// 3. Post-attach, BEFORE enqueue: redirecting research symlink into main or sibling worktree
-	//    must cause ResearchBinding (enqueue gate) to fail closed without leaking paths.
-	wtRoot := f.s.DataDir() + ".worktrees"
-	replaceSymlinkTarget(t, resLink, inMainExec)
-	assertResearchBindingBlockedNoLeak(t, readiness, rec.Project, commonDir, wtRoot, repoMain, linkedWT, siblingWT, extDir)
-	replaceSymlinkTarget(t, resLink, inSiblingExec)
-	assertResearchBindingBlockedNoLeak(t, readiness, rec.Project, commonDir, wtRoot, repoMain, linkedWT, siblingWT, extDir)
-
-	// 4. Restore valid external symlink -> enqueue native research, then redirect symlink into a
-	//    newly created late sibling worktree AFTER enqueue and BEFORE launch.
-	//    Worker must fail the research attempt with research_policy_changed and 0 research launches,
-	//    while ordinary ACP work remains available once restored.
-	replaceSymlinkTarget(t, resLink, extResExec)
-	goalBlocked := enqueueBoundResearchAtCommonDirForTest(t, f.s, readiness, rec.Project, commonDir, shaMain)
-	lateSiblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-late-sibling", "nr-late-branch")
-	lateSiblingExec := writeTestFixtureFile(t, filepath.Join(lateSiblingWT, "late-res"), "#!/bin/sh\nexit 0\n", 0o700)
-	replaceSymlinkTarget(t, resLink, lateSiblingExec)
-
-	var researchCalls, ordinaryCalls atomic.Int32
-	var capturedMu sync.Mutex
-	var capturedTurn acp.ResearchTurn
-	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
-		researchCalls.Add(1)
-		capturedMu.Lock()
-		capturedTurn = turn
-		capturedMu.Unlock()
-		return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailureRPCError}}, errors.New("synthetic stop after capture")
-	}))
-	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
-		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
-			return acp.TurnObservation{}, err
-		}
-		ordinaryCalls.Add(1)
-		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ok")
-	}))
-
-	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
-		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1",
-		Workspaces: workspaces,
-	})
-	defer stop()
-
-	acpEventually(t, func() bool {
-		return researchFailedWithReason(f.s, t.Context(), rec.Project.ID, goalBlocked.ID, "research_policy_changed")
-	})
-	if researchCalls.Load() != 0 {
-		t.Fatalf("expected 0 research launches after post-enqueue redirect into late sibling worktree, got %d", researchCalls.Load())
-	}
-
-	// 5. Restore external symlink -> enqueue a valid native research turn AND submit an ordinary ACP request.
-	//    Verify the final acp.ResearchTurn receives all live worktree roots in BlockedLaunchPaths
-	//    (without adding them to DeniedPaths), rejects a last-moment symlink redirect in ValidateResearchLaunch,
-	//    and ordinary work completes cleanly.
-	replaceSymlinkTarget(t, resLink, extResExec)
-	goalFinal := enqueueBoundResearchAtCommonDirForTest(t, f.s, readiness, rec.Project, commonDir, shaMain)
-	acpEventually(t, func() bool { return researchCalls.Load() == 1 })
-	acpEventually(t, func() bool {
-		return researchFailedWithReason(f.s, t.Context(), rec.Project.ID, goalFinal.ID, "research_execution_failed")
-	})
-
-	reqOrdinary := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Ordinary work unaffected")).ID
-	waitRequestTurnClosedUnblocked(t, f.s, reqOrdinary)
-	stop()
-	if ordinaryCalls.Load() != 1 {
-		t.Fatalf("expected 1 ordinary ACP turn after native research checks, got %d", ordinaryCalls.Load())
-	}
-
-	capturedMu.Lock()
-	turn := capturedTurn
-	capturedMu.Unlock()
-	if turn.Mode != acp.ResearchNative {
-		t.Fatalf("expected ResearchNative turn, got %q", turn.Mode)
-	}
-	assertProtectedRootsContainAll(t, turn.BlockedLaunchPaths, repoMain, linkedWT, siblingWT, lateSiblingWT)
-	assertPathsAbsentFromSlice(t, turn.DeniedPaths, repoMain, linkedWT, siblingWT, lateSiblingWT)
-
-	// Final launch dependency check with the exact turn options rejects a last-moment redirect into main.
-	replaceSymlinkTarget(t, resLink, inMainExec)
-	if _, err := acp.ValidateResearchLaunch(turn.Profile.Command, acp.ResearchLaunchOptions{
-		Mode:                 turn.Mode,
-		Workspace:            turn.Workspace,
-		ProjectRoot:          turn.ProjectRoot,
-		RepoCommonDir:        turn.RepoCommonDir,
-		ManagedWorktreesRoot: turn.ManagedWorktreesRoot,
-		HomeDir:              turn.HomeDir,
-		TempDir:              turn.TempDir,
-		DeniedPaths:          turn.DeniedPaths,
-		BlockedLaunchPaths:   turn.BlockedLaunchPaths,
-	}); err == nil {
-		t.Fatal("expected final native ValidateResearchLaunch to block last-moment symlink redirect into main")
-	}
 }
 
 func TestProjectAttachmentCodexResearchPolicyChecksTargetMainCheckout(t *testing.T) {

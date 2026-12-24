@@ -38,12 +38,10 @@ type RequestOutcome struct {
 }
 
 type Request struct {
-	EpicWork        *EpicWork               `json:"epic_work,omitempty"`
 	ID              string                  `json:"id"`
 	ProjectID       string                  `json:"project_id"`
 	Goal            string                  `json:"goal"`
 	DeliveryGoalID  string                  `json:"delivery_goal_id,omitempty"`
-	EpicKey         string                  `json:"epic_key,omitempty"`
 	State           string                  `json:"state"`
 	Coordinator     string                  `json:"coordinator"`
 	ReviewRequired  bool                    `json:"review_required"`
@@ -60,13 +58,12 @@ type VerifiedCard struct {
 }
 
 type RequestResult struct {
-	EpicGoalVersion int64          `json:"epic_goal_version,omitempty"`
-	Cards           []VerifiedCard `json:"cards"`
-	Revision        string         `json:"revision"`
-	Verification    string         `json:"verification"`
-	Summary         string         `json:"summary,omitempty"`
-	Author          string         `json:"author"`
-	CreatedAt       string         `json:"created_at"`
+	Cards        []VerifiedCard `json:"cards"`
+	Revision     string         `json:"revision"`
+	Verification string         `json:"verification"`
+	Summary      string         `json:"summary,omitempty"`
+	Author       string         `json:"author"`
+	CreatedAt    string         `json:"created_at"`
 }
 
 type RequestCard struct {

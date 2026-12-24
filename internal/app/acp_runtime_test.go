@@ -457,9 +457,8 @@ func assertPreDispatchBlocksSwappedRepos(
 	paths local.Paths,
 	runtime *app.ACPRuntime,
 	workspaces *app.RequestWorkspaces,
-	projC, projD domain.Project,
+	projC, _ domain.Project,
 	reqDRev string,
-	goalD domain.EpicGoal,
 ) {
 	t.Helper()
 	reqC := decode[domain.Request](t, mustMutateReq(t, f.s, projC.ID, "Pre-dispatch swapped repo")).ID
@@ -478,10 +477,8 @@ func assertPreDispatchBlocksSwappedRepos(
 	acpEventually(t, func() bool {
 		turns, e1 := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqC})
 		revs, e2 := f.s.ListRequestReviews(t.Context(), reqDRev)
-		gView, e3 := f.s.ReadEpicGoal(t.Context(), projD.ID, goalD.ID)
 		return e1 == nil && len(turns) == 1 && turns[0].Status == "closed" && turns[0].Blocked &&
-			e2 == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewError &&
-			e3 == nil && gView.Research != nil && gView.Research.State == domain.EpicResearchFailed
+			e2 == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewError
 	})
 	stop()
 	if adapterCalls.Load() != 0 || revmuxCalls.Load() != 0 {
@@ -506,7 +503,7 @@ func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T
 	projA, _ := createBoundTestProject(t, f, "repo-ok-a")
 	projB, _ := createBoundTestProject(t, f, "repo-swap-b")
 	projC, shaC := createBoundTestProject(t, f, "repo-predispatch-c")
-	projD, shaD := createBoundTestProject(t, f, "repo-predispatch-rev-d")
+	projD, _ := createBoundTestProject(t, f, "repo-predispatch-rev-d")
 	setProjectReviewMode(t, f.s, projC.ID, domain.ReviewModeRevmux)
 	setProjectReviewMode(t, f.s, projD.ID, domain.ReviewModeRevmux)
 
@@ -533,7 +530,6 @@ func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	goalD := enqueueTestResearch(t, f.s, projD, shaD)
 
 	// Tamper with projC and projD in-place AFTER snapshot resolution (same path, same .git path, sha256).
 	replaceDirWithSHA256Repo(t, projC.RootPath)
@@ -553,7 +549,7 @@ func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T
 		t.Fatal("expected delivery check runner to reject projC after live repo identity swap")
 	}
 
-	assertPreDispatchBlocksSwappedRepos(t, f, paths, runtime, workspaces, projC, projD, reqDRev, goalD)
+	assertPreDispatchBlocksSwappedRepos(t, f, paths, runtime, workspaces, projC, projD, reqDRev)
 }
 
 func assertSharedRepoWorkspaceLockSerialized(t *testing.T, workspaces *app.RequestWorkspaces, rootMain, rootLinked string) {
@@ -888,33 +884,12 @@ func waitRequestTurnClosedUnblocked(t *testing.T, s *store.Store, reqID string) 
 	})
 }
 
-func enqueueTestResearchWithCommonDir(t *testing.T, s *store.Store, proj domain.Project, commonDir, baseSHA string) domain.EpicGoal {
-	t.Helper()
-	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-		ProjectID: proj.ID, Brief: "Research on restored linked worktree",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goal domain.EpicGoal
-	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
-		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath, RepoCommonDir: commonDir, BaseSHA: baseSHA,
-		Binding: store.EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("a", 64)},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return goal
-}
-
 // TestACPWorkersRestoredLinkedWorktreeEnforcesSharedLimitAndResumesWithoutRestart
 // is a regression test for a static linked-worktree project whose directory was
 // temporarily absent during NewACPRuntime and restored before dispatch:
 //   - RequestWorkspaces lock keys synchronize on the restored live Git common dir.
 //   - No separate slot is granted by path while the main checkout holds the shared
-//     Git slot (covering both ACP turns and queued background research).
+//     Git slot.
 //   - An independent project still executes in parallel.
 //   - Once the main checkout releases its slot, the linked worktree's queued work
 //     continues automatically without restarting arteld/ACPWorkers.
@@ -927,7 +902,7 @@ func TestACPWorkersRestoredLinkedWorktreeEnforcesSharedLimitAndResumesWithoutRes
 		t.Fatal(err)
 	}
 
-	mainProj, shaMain := createBoundTestProject(t, f, "restored-common")
+	mainProj, _ := createBoundTestProject(t, f, "restored-common")
 	linked := filepath.Join(filepath.Dir(mainProj.RootPath), "restored-linked")
 	runGitInDir(t, mainProj.RootPath, "worktree", "add", "-b", "restored-linked", linked)
 	linked, err = filepath.EvalSymlinks(linked)
@@ -983,9 +958,8 @@ func TestACPWorkersRestoredLinkedWorktreeEnforcesSharedLimitAndResumesWithoutRes
 
 	waitTurnEntered(t, entered, firstReq)
 
-	// Queue both an ACP request and epic research on restored linked worktree -> both must wait while firstReq holds the shared repo.
+	// Queue an ACP request on restored linked worktree -> must wait while firstReq holds the shared repo.
 	secondReq := decode[domain.Request](t, mustMutateReq(t, f.s, secondProj.ID, "second linked")).ID
-	goalLinked := enqueueTestResearchWithCommonDir(t, f.s, secondProj, filepath.Join(mainProj.RootPath, ".git"), shaMain)
 
 	// Independent project still runs concurrently while shared repo is busy.
 	indepReq := decode[domain.Request](t, mustMutateReq(t, f.s, indepProj.ID, "independent parallel")).ID
@@ -993,10 +967,6 @@ func TestACPWorkersRestoredLinkedWorktreeEnforcesSharedLimitAndResumesWithoutRes
 	waitRequestTurnClosedUnblocked(t, f.s, indepReq)
 
 	assertNoTurnEnteredWithin(t, entered, 600*time.Millisecond, "restored linked worktree exceeded shared limit 1")
-	gView, err := f.s.ReadEpicGoal(t.Context(), secondProj.ID, goalLinked.ID)
-	if err != nil || gView.Research == nil || gView.Research.State != domain.EpicResearchQueued {
-		t.Fatalf("expected linked research to stay queued while main checkout holds shared slot, got %+v err=%v", gView.Research, err)
-	}
 
 	// Release firstReq -> linked worktree automatically proceeds without restart.
 	close(releaseFirst)
@@ -1448,42 +1418,16 @@ func makeResearchEnabledRuntimeCatalog(t *testing.T) (runtimeTestCatalog, acp.Re
 	return cat, nativeRes
 }
 
-func enqueueBoundResearchForTest(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, sha string) domain.EpicGoal {
-	t.Helper()
-	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, worktree.ProjectInspection{ObjectFormat: "sha1", RepoCommonDir: filepath.Join(proj.RootPath, ".git"), WorktreesRoot: s.DataDir() + ".worktrees"})
-	if err != nil {
-		t.Fatalf("ResearchBinding(%s): %v", proj.Name, err)
-	}
-	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-		ProjectID: proj.ID, Brief: "Optional research for " + proj.Name,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goal domain.EpicGoal
-	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
-		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath,
-		RepoCommonDir: filepath.Join(proj.RootPath, ".git"), BaseSHA: sha, Binding: binding,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return goal
-}
-
 type bindingTimeoutAndResearchFixture struct {
-	f                                  *fixture
-	paths                              local.Paths
-	rt                                 *app.ACPRuntime
-	readiness                          *app.ProjectReadiness
-	workspaces                         *app.RequestWorkspaces
-	projHealthy, projTimeout           domain.Project
-	projStale, projNative              domain.Project
-	shaNative                          string
-	supervisionErr                     atomic.Pointer[error]
-	nativeResearchRan, badAdapterCalls atomic.Int32
+	f                        *fixture
+	paths                    local.Paths
+	rt                       *app.ACPRuntime
+	readiness                *app.ProjectReadiness
+	workspaces               *app.RequestWorkspaces
+	projHealthy, projTimeout domain.Project
+	projStale, projNative    domain.Project
+	shaNative                string
+	badAdapterCalls          atomic.Int32
 }
 
 func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResearchFixture {
@@ -1528,21 +1472,6 @@ func installBindingTimeoutAndResearchHooks(t *testing.T, fx *bindingTimeoutAndRe
 		}
 		return ctx, func() {}
 	}))
-	supFail := acp.ErrResearchSupervisionUnavailable
-	fx.supervisionErr.Store(&supFail)
-
-	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
-		if p := fx.supervisionErr.Load(); p != nil {
-			return *p
-		}
-		return nil
-	}))
-	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
-		if turn.Mode == acp.ResearchNative {
-			fx.nativeResearchRan.Add(1)
-		}
-		return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailureRPCError}}, errors.New("synthetic research stop")
-	}))
 	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
 			return acp.TurnObservation{}, err
@@ -1563,19 +1492,11 @@ func turnClosedWithFailureKind(s *store.Store, ctx context.Context, reqID, wantK
 	return err == nil && len(turns) == 1 && turns[0].Status == "closed" && turns[0].FailureKind != nil && *turns[0].FailureKind == wantKind
 }
 
-func researchFailedWithReason(s *store.Store, ctx context.Context, projID, goalID, wantReason string) bool {
-	view, err := s.ReadEpicGoal(ctx, projID, goalID)
-	return err == nil && view.Research != nil && view.Research.State == domain.EpicResearchFailed && view.Research.ReasonCode == wantReason
-}
-
 // TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation verifies:
 //   - DeadlineExceeded while reading ProjectACPBinding on one project fails only
 //     that turn locally with FailureTimeout without stopping healthy neighbors.
 //   - A stale durable binding (project root changed or archived without refresh)
 //     does not consume a turn or launch an adapter.
-//   - Research supervision is required for native research, and optional
-//     research failure never blocks ordinary ACP work on the same or
-//     neighboring projects.
 func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t *testing.T) {
 	fx := setupBindingTimeoutAndResearchFixture(t)
 	s := fx.f.s
@@ -1591,8 +1512,7 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 	}
 
 	reqHealthy := decode[domain.Request](t, mustMutateReq(t, s, fx.projHealthy.ID, "Live neighbor")).ID
-	reqNativeOrd := decode[domain.Request](t, mustMutateReq(t, s, fx.projNative.ID, "Ordinary work despite failed research")).ID
-	goalNativeSup := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
+	reqNativeOrd := decode[domain.Request](t, mustMutateReq(t, s, fx.projNative.ID, "Ordinary work with native research profile")).ID
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1603,31 +1523,20 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 	go func() { done <- workers.Run(ctx) }()
 
 	acpEventually(t, func() bool {
-		return turnClosedWithFailureKind(s, t.Context(), reqTimeout, acp.FailureTimeout) &&
-			researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeSup.ID, "isolation_unavailable")
+		return turnClosedWithFailureKind(s, t.Context(), reqTimeout, acp.FailureTimeout)
 	})
 	waitRequestTurnClosedUnblocked(t, s, reqHealthy)
 	waitRequestTurnClosedUnblocked(t, s, reqNativeOrd)
 	select {
 	case err := <-done:
-		t.Fatalf("binding timeout or research failure unexpectedly stopped ACPWorkers: %v", err)
+		t.Fatalf("binding timeout unexpectedly stopped ACPWorkers: %v", err)
 	default:
 	}
 	if turns, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqStale}); err != nil || len(turns) != 0 {
 		t.Fatalf("issued a turn after root changed: %v %v", turns, err)
 	}
-	if fx.badAdapterCalls.Load() != 0 || fx.nativeResearchRan.Load() != 0 {
-		t.Fatalf("unexpected launches: adapter=%d nativeResearch=%d", fx.badAdapterCalls.Load(), fx.nativeResearchRan.Load())
-	}
-
-	// Enable supervision: Native research proceeds.
-	fx.supervisionErr.Store(nil)
-	goalNativeOK := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
-	acpEventually(t, func() bool {
-		return researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeOK.ID, "research_execution_failed")
-	})
-	if fx.nativeResearchRan.Load() != 1 {
-		t.Fatalf("expected Native research to run when supervision is available, got %d", fx.nativeResearchRan.Load())
+	if fx.badAdapterCalls.Load() != 0 {
+		t.Fatalf("unexpected adapter launches: %d", fx.badAdapterCalls.Load())
 	}
 	cancel()
 	if err := <-done; err != nil {
@@ -3224,7 +3133,7 @@ func TestACPStartupPreservesQueuesDuringBindingProbeTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, sha := createBoundTestProject(t, f, "queued-during-restart")
+	p, _ := createBoundTestProject(t, f, "queued-during-restart")
 	setProjectReviewMode(t, f.s, p.ID, domain.ReviewModeRevmux)
 	bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, true, false, 1))
 	coordinatorOnly, _ := createBoundTestProject(t, f, "coordinator-no-review")
@@ -3236,7 +3145,6 @@ func TestACPStartupPreservesQueuesDuringBindingProbeTimeout(t *testing.T) {
 	ws := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
 	req, card, head := prepareRequestForManualReviewOnProject(t, f, ws, p)
 	queueManualRevmuxReview(t, f.s, req, card, head)
-	goal := enqueueTestResearch(t, f.s, p, sha)
 	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(context.Context, string) (worktree.RepoIdentity, error) {
 		return worktree.RepoIdentity{}, context.DeadlineExceeded
 	}, 100*time.Millisecond))
@@ -3254,101 +3162,9 @@ func TestACPStartupPreservesQueuesDuringBindingProbeTimeout(t *testing.T) {
 	if err = f.s.ReconcileUnservicedReviews(t.Context(), snap.ServicedReviews); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.s.ReconcileUnservicedEpicResearch(t.Context(), snap.ServicedCoordinators); err != nil {
-		t.Fatal(err)
-	}
 	reviews, err := f.s.ListRequestReviews(t.Context(), req)
 	if err != nil || len(reviews) != 1 || reviews[0].State != domain.RequestReviewPending {
 		t.Errorf("startup lost pending review: %+v %v", reviews, err)
-	}
-	view, err := f.s.ReadEpicGoal(t.Context(), p.ID, goal.ID)
-	if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchQueued {
-		t.Errorf("startup lost queued research: %+v %v", view.Research, err)
-	}
-}
-
-func installPendingResearchRefresh(t *testing.T, fx *bindingTimeoutAndResearchFixture, stage, policyFile string) func() bool {
-	t.Helper()
-	ctx, p := t.Context(), fx.projNative
-	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
-		if root == p.RootPath {
-			return worktree.RepoIdentity{}, context.DeadlineExceeded
-		}
-		return worktree.InspectRepoIdentity(ctx, root)
-	}, time.Second))
-	refresh := func() error {
-		snap, err := fx.rt.Refresh(ctx)
-		if err != nil {
-			return err
-		}
-		if _, pending := snap.Resolved.PendingIdentity[p.ID]; !pending {
-			return errors.New("expected pending inspection")
-		}
-		return nil
-	}
-	if stage == "setup" {
-		if err := refresh(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var sent bool
-	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
-		if stage != "setup" {
-			if err := refresh(); err != nil {
-				return acp.ResearchTurnResult{}, err
-			}
-		}
-		if stage == "policy-changed" {
-			if err := os.WriteFile(policyFile, []byte("changed"), 0o600); err != nil {
-				return acp.ResearchTurnResult{}, err
-			}
-		}
-		if err := turn.BeforePrompt("pending", acp.SessionInfo{}); err != nil {
-			return acp.ResearchTurnResult{}, err
-		}
-		sent = true
-		return acp.ResearchTurnResult{Output: validProposalJSON("Research during refresh", "Verify proposal")}, nil
-	}))
-	return func() bool { return sent }
-}
-
-func TestClaimedResearchDuringPendingIdentity(t *testing.T) {
-	for _, stage := range []string{"setup", "prompt", "policy-changed"} {
-		t.Run(stage, func(t *testing.T) {
-			fx := setupBindingTimeoutAndResearchFixture(t)
-			fx.supervisionErr.Store(nil)
-			ctx := t.Context()
-			s, p := fx.f.s, fx.projNative
-			goal := enqueueBoundResearchForTest(t, s, fx.readiness, p, fx.shaNative)
-			proj := fx.rt.Snapshot().Resolved.Config.Projects[p.ID]
-			work, err := s.ClaimProjectWork(ctx, p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
-			if err != nil || work == nil || work.Research == nil {
-				t.Fatalf("claim: %v %v", work, err)
-			}
-			sent := installPendingResearchRefresh(t, fx, stage, proj.Research.PolicyFile)
-			instance, err := s.RequestInstance(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			handler := app.NewEpicResearchQueueHandlerWithRuntime(s, fx.paths, instance, fx.rt)
-			if err := handler.Run(ctx, proj, work.Research, nil, fx.workspaces); err != nil {
-				t.Fatal(err)
-			}
-			view, err := s.ReadEpicGoal(ctx, p.ID, goal.ID)
-			if err != nil || view.Research == nil {
-				t.Fatalf("research missing: %v", err)
-			}
-			if stage == "policy-changed" {
-				if sent() || view.Research.ReasonCode != "research_policy_changed" {
-					t.Fatalf("changed policy permitted: %v %+v", sent(), view.Research)
-				}
-			} else if !sent() || view.Research.State != domain.EpicResearchProposed {
-				t.Fatalf("lost research: %s %s", view.Research.State, view.Research.ReasonCode)
-			}
-			if _, ok := fx.rt.Snapshot().Resolved.Config.Projects[p.ID]; ok {
-				t.Fatal("claim reactivated pending project")
-			}
-		})
 	}
 }
 
@@ -3572,53 +3388,5 @@ func assertMovedReviewPaused(t *testing.T, s *store.Store, rt *app.ACPRuntime, p
 	}
 	if w, err := s.ClaimProjectWork(ctx, p.ID, opts); err != nil || w == nil || w.Review == nil || w.Review.Review.ID != reviews[0].ID {
 		t.Fatalf("pending round not restored: %v %v", w, err)
-	}
-}
-
-func TestResearchRegistrationChangeBeforeLaunch(t *testing.T) {
-	for _, stage := range []string{"archive", "root"} {
-		t.Run(stage, func(t *testing.T) {
-			fx := setupBindingTimeoutAndResearchFixture(t)
-			fx.supervisionErr.Store(nil)
-			ctx := t.Context()
-			s, p := fx.f.s, fx.projNative
-			goal := enqueueBoundResearchForTest(t, s, fx.readiness, p, fx.shaNative)
-			proj := fx.rt.Snapshot().Resolved.Config.Projects[p.ID]
-			work, err := s.ClaimProjectWork(ctx, p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
-			if err != nil || work == nil || work.Research == nil {
-				t.Fatalf("claim: %v %v", work, err)
-			}
-			instance, err := s.RequestInstance(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			handler := app.NewEpicResearchQueueHandlerWithRuntime(s, fx.paths, instance, fx.rt)
-			edit := app.Command{Action: app.EditProject, ProjectID: p.ID, ExpectedVersion: p.Version}
-			if stage == "archive" {
-				edit.Archived = ptr(true)
-			} else {
-				edit.RootPath = ptr(t.TempDir())
-			}
-			// Third admission check is at launch, after isolated checkout setup.
-			checks := 0
-			handler.CheckAdmission = func() error {
-				checks++
-				if checks != 3 {
-					return nil
-				}
-				_, err := app.New(s).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+p.ID, edit)
-				return err
-			}
-			if err := handler.Run(ctx, proj, work.Research, nil, fx.workspaces); err != nil {
-				t.Fatal(err)
-			}
-			if checks < 3 || fx.nativeResearchRan.Load() != 0 {
-				t.Fatal("launched research after registration changed")
-			}
-			view, err := s.ReadEpicGoal(ctx, p.ID, goal.ID)
-			if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchFailed {
-				t.Fatalf("left claim open: %v %v", view.Research, err)
-			}
-		})
 	}
 }

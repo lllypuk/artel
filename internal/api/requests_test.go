@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -1605,4 +1607,113 @@ func TestRemovedEpicHTTPRoutesAndFieldsRejectedWithoutSideEffects(t *testing.T) 
 	assertRemovedEpicRoutesStatus(t, &f, projectID, reqWork.ID, staticCoordWork)
 	assertRemovedEpicFieldsNoWriteOrWake(t, &f, projectID, reqTodo, reqWork, c1, cConsult, staticCoordTodo, staticCoordWork, staticDev1, baseSHA)
 	assertRemovedEpicRejectionLeftZeroSideEffects(t, &f, projectID, reqTodo, reqWork, c1, cConsult, int64(len(baselineMsgs.Items)), int64(len(baselineEvents.Events)))
+}
+
+// Observable failure: replaying a v34 start receipt containing epic_key over
+// HTTP could violate the OpenAPI contract, leak epic_key into GET WorkRequest,
+// fail to forbid epic_key in WorkRequest schema, or loosen additionalProperties.
+func TestLegacyV34ReceiptReplayAndOpenAPIContract(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	f.reopen()
+	projectID, _, _ := gitEventProject(t, f.store)
+
+	req := workDecode[domain.Request](t, f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
+		"project_id": projectID, "goal": "V34 replay contract check",
+	}, http.StatusOK))
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, http.StatusOK))
+
+	startKey := uuid.NewV4().String()
+	startBody := f.call(coord, http.MethodPost, "/acp/v1/requests/"+req.ID+"/start", startKey, map[string]any{}, http.StatusOK)
+
+	// Simulate a pre-v35 database where both work_requests.record and the stored
+	// start receipt carried a legacy epic_key, then reopen (upgrading v34->v35).
+	var receiptObj map[string]any
+	if err := json.Unmarshal(startBody, &receiptObj); err != nil {
+		t.Fatal(err)
+	}
+	receiptObj["epic_key"] = "epic-v34-replay"
+	v34ReceiptBytes, err := json.Marshal(receiptObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawDB, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Compute the exact pre-v35 start payload hash independently of v35 store
+	// hashing so any accidental change in request hash format fails replay.
+	rawV34HashInput := `{"Target":{"Action":"start","Actor":"coordinator","RequestID":"` + req.ID + `","CardID":"","DecisionID":"","ReviewID":""},"Input":{}}`
+	sum := sha256.Sum256([]byte(rawV34HashInput))
+	v34StartHash := hex.EncodeToString(sum[:])
+
+	var storedHash string
+	if err := rawDB.QueryRowContext(t.Context(), "SELECT payload_hash FROM mutation_receipts WHERE key=?", startKey).Scan(&storedHash); err != nil {
+		t.Fatal(err)
+	}
+	if storedHash != v34StartHash {
+		t.Fatalf("start payload_hash drifted from v34 format: got %s want %s", storedHash, v34StartHash)
+	}
+	for _, stmt := range []struct {
+		q    string
+		args []any
+	}{
+		{"UPDATE work_requests SET record=json_set(record,'$.epic_key','epic-v34-replay') WHERE id=?", []any{req.ID}},
+		{"UPDATE mutation_receipts SET body=?, payload_hash=? WHERE key=?", []any{v34ReceiptBytes, v34StartHash, startKey}},
+		{"DROP TABLE legacy_request_epic_keys", nil},
+		{"PRAGMA user_version=34", nil},
+	} {
+		if _, err := rawDB.ExecContext(t.Context(), stmt.q, stmt.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen API against the upgraded v35 store.
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+
+	// Byte-exact replay of v34 start receipt with epic_key validates against WorkRequestReceipt.
+	replayed := f.call(coord, http.MethodPost, "/acp/v1/requests/"+req.ID+"/start", startKey, map[string]any{}, http.StatusOK)
+	if string(replayed) != string(v34ReceiptBytes) {
+		t.Fatalf("HTTP v34 replay was not byte-identical:\ngot  %s\nwant %s", replayed, v34ReceiptBytes)
+	}
+	// Obsolete input field is still rejected even with the same Idempotency-Key.
+	f.call(coord, http.MethodPost, "/acp/v1/requests/"+req.ID+"/start", startKey, map[string]any{
+		"expected_epic_version": 1,
+	}, http.StatusBadRequest)
+
+	// Current GET WorkRequest omits epic_key and passes WorkRequest schema.
+	shown := f.call(f.owner, http.MethodGet, "/acp/v1/requests/"+req.ID, "", nil, http.StatusOK)
+	if strings.Contains(string(shown), "epic_key") {
+		t.Fatalf("GET /acp/v1/requests/{id} leaked legacy epic_key: %s", shown)
+	}
+
+	// Directly verify OpenAPI schema enforces WorkRequest forbids epic_key while
+	// WorkRequestReceipt allows legacy epic_key and still rejects unknown fields.
+	doc := contract(t)
+	workReqSchema := doc.Components.Schemas["WorkRequest"].Value
+	workReceiptSchema := doc.Components.Schemas["WorkRequestReceipt"].Value
+	var objWithEpicKey map[string]any
+	if err := json.Unmarshal(v34ReceiptBytes, &objWithEpicKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := workReceiptSchema.VisitJSON(objWithEpicKey); err != nil {
+		t.Fatalf("WorkRequestReceipt must accept legacy v34 receipt with epic_key: %v", err)
+	}
+	if err := workReqSchema.VisitJSON(objWithEpicKey); err == nil {
+		t.Fatalf("WorkRequest schema must reject epic_key in current representations")
+	}
+	objWithExtra := map[string]any{}
+	for k, v := range objWithEpicKey {
+		objWithExtra[k] = v
+	}
+	objWithExtra["unexpected_extra"] = true
+	if err := workReceiptSchema.VisitJSON(objWithExtra); err == nil {
+		t.Fatalf("WorkRequestReceipt must reject unknown fields (additionalProperties: false)")
+	}
 }

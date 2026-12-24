@@ -24,7 +24,6 @@ type RunConfig struct {
 	MetricsRetryDelay    time.Duration // optional override for tests; defaults to baseMetricsRetryDelay
 	ReportLiveInterval   time.Duration // optional override for tests; defaults to baseReportLiveInterval
 	FilesRefreshInterval time.Duration // optional override for tests; defaults to baseFilesRefreshInterval
-	KanbanGoalsLimit     int           // optional override for tests; defaults to store.DefaultKanbanGoalsLimit
 	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
 }
 
@@ -55,7 +54,6 @@ type detailResult struct {
 	cardHistory          *CardHistoryDetail
 	agentCompare         *AgentCompareDetail
 	acceptance           *RequestAcceptanceDetail
-	kanbanGoals          *KanbanGoalsUpdate
 	kanbanTasks          *KanbanTasksUpdate
 }
 
@@ -210,7 +208,6 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 
 	st := NewState(client.Endpoint())
 	st.Secret = client.secret()
-	st.KanbanGoalsLimit = cfg.KanbanGoalsLimit
 	st.KanbanTasksLimit = cfg.KanbanTasksLimit
 	r := &runner{
 		ctx:                         runCtx,
@@ -361,10 +358,8 @@ func (r *runner) startOverviewFetch() {
 
 func actionTargetKey(action Action) string {
 	switch action.View {
-	case ViewKanbanGoals:
-		return fmt.Sprintf("kanban:goals:%s:%s:%d", action.ProjectID, action.After, action.Limit)
 	case ViewKanbanTasks:
-		return fmt.Sprintf("kanban:tasks:%s:%s:%s:%d", action.ProjectID, action.GoalID, action.After, action.Limit)
+		return fmt.Sprintf("kanban:tasks:%s:%s:%d", action.ProjectID, action.After, action.Limit)
 	case ViewAttention:
 		if action.Attention != nil {
 			return "attn:" + action.Attention.Key
@@ -410,7 +405,7 @@ func (r *runner) cancelDetailFetch() {
 
 func (r *runner) currentFingerprintForAction(action Action) string {
 	switch action.View {
-	case ViewKanbanGoals, ViewKanbanTasks:
+	case ViewKanbanTasks:
 		if !r.state.Snapshot.FetchedAt.IsZero() {
 			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
 		}
@@ -482,8 +477,6 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
 	action := next.action
 	switch action.View {
-	case ViewKanbanGoals:
-		r.launchKanbanGoalsFetch(detCtx, seq, next)
 	case ViewKanbanTasks:
 		r.launchKanbanTasksFetch(detCtx, seq, next)
 	case ViewAttention:
@@ -866,9 +859,6 @@ func (r *runner) reportContextForRequest(requestID string) (projectName, goal st
 func (r *runner) refreshOpenDetail(manual bool) {
 	cur := r.state.CurrentView()
 	switch cur.Kind {
-	case ViewKanbanGoals:
-		r.cancelFilesFetch()
-		r.refreshOpenKanbanGoals(cur.KanbanGoals, manual)
 	case ViewKanbanTasks:
 		r.cancelFilesFetch()
 		r.refreshOpenKanbanTasks(cur.KanbanTasks, manual)
@@ -2057,12 +2047,6 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 		r.recordAcceptanceRetryResult(det.acceptance, det.fetchedMetrics, det.fetchedReviews, det.fetchedHistory)
 		r.state.ApplyRequestAcceptance(*det.acceptance)
 	}
-	if det.kanbanGoals != nil {
-		if det.kanbanGoals.Err == nil {
-			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		}
-		r.state.ApplyKanbanGoals(*det.kanbanGoals)
-	}
 	if det.kanbanTasks != nil {
 		if det.kanbanTasks.Err == nil {
 			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
@@ -2149,8 +2133,8 @@ func (r *runner) dispatchFetchDetailAction(action Action) {
 	}
 	r.startDetailFetch(pendingDetailAction{
 		action:             action,
-		force:              action.View == ViewAttention || action.View == ViewKanbanGoals || action.View == ViewKanbanTasks,
-		includeMetrics:     action.View != ViewCardHistory && action.View != ViewKanbanGoals && action.View != ViewKanbanTasks,
+		force:              action.View == ViewAttention || action.View == ViewKanbanTasks,
+		includeMetrics:     action.View != ViewCardHistory && action.View != ViewKanbanTasks,
 		includeReviews:     action.View == ViewRequestReport || action.View == ViewAgentCompare || action.View == ViewRequestAcceptance,
 		includeQuestions:   action.View == ViewRequestReport,
 		includeCards:       action.View == ViewCardCompare,

@@ -101,6 +101,7 @@ func TestRequestCallbacksV18UpgradePreservesData(t *testing.T) {
 		"DROP TABLE request_deliveries",
 		"DROP TABLE request_delivery_policies",
 		"DROP TABLE project_delivery_policies",
+		"DROP TABLE legacy_request_epic_keys",
 		"PRAGMA user_version=18",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {

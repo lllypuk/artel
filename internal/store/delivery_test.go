@@ -469,7 +469,7 @@ func TestDeliveryV3RefusesDowngradedVersionClaim(t *testing.T) {
 	if version != 2 {
 		t.Fatal("failed downgrade check mutated the database")
 	}
-	if _, err := db.ExecContext(t.Context(), "PRAGMA user_version=3"); err != nil {
+	if _, err := db.ExecContext(t.Context(), "DROP TABLE legacy_request_epic_keys; PRAGMA user_version=3;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {

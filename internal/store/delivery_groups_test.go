@@ -1640,6 +1640,7 @@ func downgradeDeliveryGroupsToV19(t *testing.T, path string) {
 		"DROP TABLE delivery_group_members",
 		"DROP TABLE delivery_groups",
 		"DROP TABLE project_delivery_group_policies",
+		"DROP TABLE legacy_request_epic_keys",
 		"PRAGMA user_version=19",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {

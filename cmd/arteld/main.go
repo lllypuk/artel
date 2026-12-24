@@ -101,6 +101,10 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 	}
 	database, err := store.OpenWithCallbackClients(ctx, filepath.Join(opts.paths.DataDir, "artel.sqlite"), callbackClients)
 	if err != nil {
+		if errors.Is(err, store.ErrIncompatibleLegacyEpicData) {
+			_, _ = fmt.Fprintln(errOut, "arteld:", err)
+			return 1
+		}
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
 		return 1
 	}
@@ -131,7 +135,7 @@ func runResolvedDaemon(
 ) int {
 	listener := resources.listener
 	initialSnap := runtime.Snapshot()
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedCoordinators)
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -188,7 +192,7 @@ func runResolvedDaemon(
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedCoordinators map[string]bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews map[string]bool) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
@@ -198,10 +202,6 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		return nil, err
 	}
 	if err = database.ReconcileUnservicedReviews(ctx, servicedReviews); err != nil {
-		_ = cleanupLock.Close()
-		return nil, err
-	}
-	if err = database.ReconcileUnservicedEpicResearch(ctx, servicedCoordinators); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}

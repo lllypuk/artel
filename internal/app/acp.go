@@ -83,9 +83,8 @@ type ACPWorkers struct {
 	// CleanupLock optionally supplies an already-acquired ACP cleanup lock
 	// after startup reconciliation; Run acquires, recovers, and closes its own
 	// lock only when CleanupLock is nil.
-	CleanupLock    *os.File
-	Workspaces     *RequestWorkspaces
-	BackgroundWork BackgroundWorkRunner
+	CleanupLock *os.File
+	Workspaces  *RequestWorkspaces
 	// CheckAdmission fences new claims and launches when daemon ownership is lost.
 	CheckAdmission func() error
 }
@@ -199,9 +198,6 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		if err := w.Database.ReconcileUnservicedReviews(ctx, initialSnap.ServicedReviews); err != nil {
 			return err
 		}
-		if err := w.Database.ReconcileUnservicedEpicResearch(ctx, initialSnap.ServicedCoordinators); err != nil {
-			return err
-		}
 	}
 	if w.CheckAdmission != nil {
 		if err := w.CheckAdmission(); err != nil {
@@ -212,16 +208,10 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 	if workspaces == nil {
 		workspaces = NewRequestWorkspacesWithRuntime(w.Database, w.Paths.DataDir, w.Runtime)
 	}
-	bg := w.BackgroundWork
-	if bg == nil {
-		research := NewEpicResearchQueueHandlerWithRuntime(w.Database, w.Paths, instance, w.Runtime)
-		research.CheckAdmission = w.CheckAdmission
-		bg = NewBackgroundOperations(WithEpicResearch(research))
-	}
 	workersCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pool := newACPWorkerPool(w, instance, lock, workspaces, bg, cancel)
+	pool := newACPWorkerPool(w, instance, lock, workspaces, cancel)
 	pool.wg.Go(func() { w.Runtime.retryUnavailableBindings(workersCtx) })
 	pool.supervise(workersCtx)
 	pool.wait()
@@ -251,7 +241,6 @@ type acpWorkerPool struct {
 	instance   string
 	lock       *os.File
 	workspaces *RequestWorkspaces
-	bg         BackgroundWorkRunner
 	cancel     context.CancelFunc
 
 	mu       sync.Mutex
@@ -269,7 +258,6 @@ func newACPWorkerPool(
 	instance string,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
-	bg BackgroundWorkRunner,
 	cancel context.CancelFunc,
 ) *acpWorkerPool {
 	return &acpWorkerPool{
@@ -277,7 +265,6 @@ func newACPWorkerPool(
 		instance:   instance,
 		lock:       lock,
 		workspaces: workspaces,
-		bg:         bg,
 		cancel:     cancel,
 		projects:   make(map[string]*projectWorkerEntry),
 		repos:      make(map[string]*repoFairState),
@@ -583,18 +570,14 @@ func profileResolverForProject(p acp.Project) func(participant, workspace string
 	}
 }
 
-func buildProjectClaimOptions(snap *ACPRuntimeSnapshot, proj acp.Project, bg BackgroundWorkRunner) store.ProjectWorkClaimOptions {
-	claimOpts := store.ProjectWorkClaimOptions{
+func buildProjectClaimOptions(snap *ACPRuntimeSnapshot, proj acp.Project) store.ProjectWorkClaimOptions {
+	return store.ProjectWorkClaimOptions{
 		MaxConcurrent:      proj.EffectiveMaxConcurrentRequests(),
 		ProjectLimits:      maps.Clone(snap.ProjectLimits),
 		VerifyRepoSnapshot: true,
 		ReviewMaxRounds:    projectReviewMaxRounds(proj),
 		Profile:            profileResolverForProject(proj),
 	}
-	if bg != nil {
-		bg.ApplyClaimOptions(&claimOpts)
-	}
-	return claimOpts
 }
 
 func (p *acpWorkerPool) markRepoIdleCheck(projectID string, snap *ACPRuntimeSnapshot) {
@@ -839,8 +822,6 @@ func claimedWorkWorkspace(work *store.ClaimedProjectWork) string {
 		return work.Assignment.Workspace
 	case work.Review != nil:
 		return work.Review.Workspace.ProjectRoot
-	case work.Research != nil:
-		return work.Research.ProjectRoot
 	default:
 		return ""
 	}
@@ -893,7 +874,7 @@ func (p *acpWorkerPool) claimAndRunSlotWork(
 		return true, true, nil
 	}
 	expectedGen := liveState.snapGen
-	claimOpts := buildProjectClaimOptions(snap, proj, p.bg)
+	claimOpts := buildProjectClaimOptions(snap, proj)
 	applyLiveClaimRepoState(&claimOpts, liveState, func() bool {
 		cur := p.w.Runtime.Snapshot()
 		return cur != nil && cur.Generation == expectedGen
@@ -933,7 +914,7 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 		if !ok {
 			return
 		}
-		claimOpts := buildProjectClaimOptions(snap, proj, p.bg)
+		claimOpts := buildProjectClaimOptions(snap, proj)
 		snap, liveState, hasOpen, err := p.resolveLiveRepoDirsForClaim(ctx, entry.id, snap, claimOpts)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -985,15 +966,6 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapshot, proj acp.Project, work *store.ClaimedProjectWork, claimedRepoDir string) error {
 	if work.Review != nil {
 		return p.w.runReview(ctx, snap, work.Review, proj.Review, p.lock, p.workspaces)
-	}
-	if work.BackgroundKind() != "" {
-		if p.bg == nil {
-			return fmt.Errorf("%w: %s", ErrUnsupportedBackgroundWork, work.BackgroundKind())
-		}
-		if err := p.w.checkAdmission(); err != nil {
-			return err
-		}
-		return p.bg.Run(ctx, proj, work, p.lock, p.workspaces)
 	}
 	a := work.Assignment
 	profile := proj.Developer

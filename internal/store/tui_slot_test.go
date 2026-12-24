@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -18,27 +17,25 @@ func TestViewRequestResearchSlotSnapshots(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now().UTC()
 	b.s.SetACPClock(func() time.Time { return now })
-	opts := ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true}
-	goalID, _ := newEpicBrief(t, b)
-	mustEnqueueEpicResearch(t, b.s, goalID, "", sampleResearchInput(b.projectID, "/test-review", strings.Repeat("e", 40), 0))
-	research := mustClaimResearchWork(t, b.s, b.projectID, opts, goalID)
+	opts := ProjectWorkClaimOptions{MaxConcurrent: 1}
+	slotOpID := insertRawBackgroundOp(t, b.s, "slot_holder", b.projectID, "/test-review", "setup")
 	reqID := createStoreRequest(t, b.s, b.projectID, "Запрос при занятом слоте")
 	now = time.Now().UTC()
-	mustClaimNoWork(t, b.s, b.projectID, opts, "research in setup holds the last slot")
+	mustClaimNoWork(t, b.s, b.projectID, opts, "background operation in setup holds the last slot")
 	logViewRequestSnapshot(t, b.s, reqID, now, "ready", "", "ready_for_slot")
 
 	// Newer requests in a separate active project fill the same bounded
-	// overview without competing for the research project's slot.
+	// overview without competing for the busy project's slot.
 	otherProject := addStoreProject(t, b.s, t.TempDir(), domain.ReviewModeCoordinator)
 	at := now.Format(time.RFC3339Nano)
 	seedOverviewTodoRequests(t, b.s, otherProject, at, DefaultOverviewQueueLimit-1)
 	logViewRequestSnapshot(t, b.s, reqID, now, "ready-50", "", "ready_for_slot")
 	seedOverviewTodoRequests(t, b.s, otherProject, at, 1)
 	seedOverviewDoneRequests(t, b.s, otherProject, at, DefaultOverviewDoneLimit+1)
-	mustClaimNoWork(t, b.s, b.projectID, opts, "research still holds the slot after queue truncation")
+	mustClaimNoWork(t, b.s, b.projectID, opts, "background operation still holds the slot after queue truncation")
 	logViewRequestSnapshot(t, b.s, reqID, now, "ready-51", "", "ready_for_slot")
 
-	if err := b.s.FinishEpicResearch(ctx, research, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "fixture"); err != nil {
+	if _, err := b.s.db.ExecContext(ctx, "UPDATE background_operations SET state='failed', reason_code='fixture' WHERE id=?", slotOpID); err != nil {
 		t.Fatal(err)
 	}
 	first := mustClaimACPWork(t, b.s, b.projectID, opts, reqID, domain.Coordinator)

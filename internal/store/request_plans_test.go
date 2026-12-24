@@ -13,9 +13,85 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
+func mustCreateProject(t *testing.T, s *Store, name string) domain.Project {
+	t.Helper()
+	p := domain.Project{
+		ID:        uuid.NewV4().String(),
+		Name:      name,
+		RootPath:  filepath.Join(t.TempDir(), name),
+		Version:   1,
+		CreatedAt: "2026-12-18T00:00:00Z",
+		UpdatedAt: "2026-12-18T00:00:00Z",
+	}
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects", Hash: name}, func(snap *Snapshot) (Result, *Event, error) {
+		snap.Projects = append(snap.Projects, p)
+		snap.Queues[p.ID] = []string{}
+		return Result{Status: 200, Body: []byte(`{}`)}, &Event{Action: "project.create", ProjectID: p.ID, Timestamp: p.CreatedAt, Changes: []Change{}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func mustCreateWorkRequest(t *testing.T, s *Store, projectID, goal string) domain.Request {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projectID,
+		Goal:      goal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
+func mustClaimAndStartTarget(t *testing.T, s *Store, projectID, requestID, participant, session string) *ACPAssignment {
+	t.Helper()
+	var held []*ACPAssignment
+	for range 16 {
+		work, err := s.ClaimProjectWork(t.Context(), projectID, ProjectWorkClaimOptions{MaxConcurrent: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if work == nil || work.Assignment == nil {
+			break
+		}
+		if work.Assignment.RequestID == requestID && work.Assignment.Participant == participant {
+			for _, other := range held {
+				if err := s.ReleaseACPSetup(t.Context(), other, "profile-a", ACPTurnStart{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.StartACPPrompt(t.Context(), work.Assignment, session, "profile-a"); err != nil {
+				t.Fatalf("StartACPPrompt(%s): %v", work.Assignment.Participant, err)
+			}
+			return work.Assignment
+		}
+		held = append(held, work.Assignment)
+	}
+	for _, other := range held {
+		_ = s.ReleaseACPSetup(t.Context(), other, "profile-a", ACPTurnStart{})
+	}
+	t.Fatalf("could not claim target (%s, %s) in project %s", requestID, participant, projectID)
+	return nil
+}
+
+func assertDomainErrCode(t *testing.T, err error, wantCode string) {
+	t.Helper()
+	var derr *domain.Error
+	if !errors.As(err, &derr) || derr.Code != wantCode {
+		t.Fatalf("got err=%v want domain.Error{Code:%q}", err, wantCode)
+	}
+}
+
 func mustStartPlanRequest(t *testing.T, s *Store, projectID, goal string) domain.Request {
 	t.Helper()
-	req := mustCreateWorkRequest(t, s, projectID, goal, "")
+	req := mustCreateWorkRequest(t, s, projectID, goal)
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{
 		Action:    "start",
 		Actor:     domain.Coordinator,
@@ -120,7 +196,7 @@ func TestRequestPlanVersioningImmutabilityAndDeveloperIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := mustCreateEpicProject(t, s, "plan-proj")
+	p := mustCreateProject(t, s, "plan-proj")
 	req := mustStartPlanRequest(t, s, p.ID, "Plan versioning goal")
 
 	c1 := mustAddPlanCard(t, s, req.ID, "Secret Card 1 Title", nil, false)
@@ -230,7 +306,7 @@ func assertSpecificPlanReads(t *testing.T, s *Store, coord, dev RequestTarget) {
 // Coverage gap: existing auth tests do not exercise SaveRequestPlan/ReadRequestPlan.
 func TestRequestPlanAuthorizationClaimsActionPinningAndForeignCards(t *testing.T) {
 	s := openTest(t)
-	p := mustCreateEpicProject(t, s, "plan-auth")
+	p := mustCreateProject(t, s, "plan-auth")
 	reqA := mustStartPlanRequest(t, s, p.ID, "Request A")
 	reqB := mustStartPlanRequest(t, s, p.ID, "Request B")
 
@@ -364,7 +440,7 @@ func TestRequestPlanOptimisticConcurrencyReplayAndReceiptRollback(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := mustCreateEpicProject(t, s, "plan-occ")
+	p := mustCreateProject(t, s, "plan-occ")
 	req := mustStartPlanRequest(t, s, p.ID, "OCC goal")
 	c1 := mustAddPlanCard(t, s, req.ID, "Card 1", nil, false)
 	coord := RequestTarget{Actor: domain.Coordinator, RequestID: req.ID}
@@ -507,9 +583,9 @@ func assertVersionlessRequestLifecycle(t *testing.T, s *Store, projectID string)
 // full lifecycle compatibility without plan versions.
 func TestRequestPlanZeroACPSideEffectsAndVersionlessRequests(t *testing.T) {
 	s := openTest(t)
-	p := mustCreateEpicProject(t, s, "plan-side-effects")
+	p := mustCreateProject(t, s, "plan-side-effects")
 
-	todoReq := mustCreateWorkRequest(t, s, p.ID, "Todo request", "")
+	todoReq := mustCreateWorkRequest(t, s, p.ID, "Todo request")
 	if view, err := s.ReadRequestPlan(t.Context(), RequestTarget{Actor: domain.Coordinator, RequestID: todoReq.ID}, 0); err != nil || view.Current != nil {
 		t.Fatalf("todo read failed: %+v err=%v", view, err)
 	}
@@ -579,10 +655,10 @@ func TestRequestPlanMigrationFromV26AndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := mustCreateEpicProject(t, s, "proj-v26")
+	p := mustCreateProject(t, s, "proj-v26")
 	existing := mustStartPlanRequest(t, s, p.ID, "Legacy v26 request")
 	card := mustAddPlanCard(t, s, existing.ID, "Legacy card", nil, false)
-	if _, err := s.db.ExecContext(t.Context(), `DROP TABLE request_plan_versions; PRAGMA user_version=26;`); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), `DROP TABLE request_plan_versions; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=26;`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

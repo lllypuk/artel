@@ -3,8 +3,10 @@ package app_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -14,6 +16,30 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/worktree"
 )
+
+func runActivityAppGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	gitHome := t.TempDir()
+	// #nosec G204 -- Test helper runs git with fixed arguments in temporary test repositories.
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + gitHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(gitHome, "config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_AUTHOR_NAME=Artel Test",
+		"GIT_AUTHOR_EMAIL=artel-test@example.invalid",
+		"GIT_COMMITTER_NAME=Artel Test",
+		"GIT_COMMITTER_EMAIL=artel-test@example.invalid",
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
 
 func setupActivityAppEnv(t *testing.T) (*store.Store, *app.RequestWorkspaces, string, string, string, string) {
 	t.Helper()
@@ -25,12 +51,12 @@ func setupActivityAppEnv(t *testing.T) (*store.Store, *app.RequestWorkspaces, st
 			t.Fatal(err)
 		}
 	}
-	runEpicAppGit(t, repoDir, "init", "-q", "-b", "main")
+	runActivityAppGit(t, repoDir, "init", "-q", "-b", "main")
 	if err := os.WriteFile(filepath.Join(repoDir, "seed.txt"), []byte("seed\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runEpicAppGit(t, repoDir, "add", "seed.txt")
-	runEpicAppGit(t, repoDir, "commit", "-q", "-m", "initial")
+	runActivityAppGit(t, repoDir, "add", "seed.txt")
+	runActivityAppGit(t, repoDir, "commit", "-q", "-m", "initial")
 
 	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
 	if err != nil {

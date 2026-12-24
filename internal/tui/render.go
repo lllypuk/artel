@@ -154,8 +154,6 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 	switch cur.Kind {
 	case ViewHelp:
 		return renderHelpBody(cur, width, bodyHeight)
-	case ViewKanbanGoals:
-		return renderKanbanGoalsBody(s, cur, width, bodyHeight, now)
 	case ViewKanbanTasks:
 		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
 	case ViewAttention:
@@ -292,11 +290,8 @@ func renderFooter(s *State, width int) styledLine {
 	switch cur.Kind {
 	case ViewHelp:
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
-	case ViewKanbanGoals:
-		return styledLine{text: formatKanbanGoalsFooter(width), style: ansiReverse}
 	case ViewKanbanTasks:
-		filtered := cur.KanbanTasks != nil && cur.KanbanTasks.GoalID != ""
-		return styledLine{text: formatKanbanTasksFooter(width, filtered), style: ansiReverse}
+		return styledLine{text: formatKanbanTasksFooter(width), style: ansiReverse}
 	case ViewAttention:
 		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequest:
@@ -1165,7 +1160,7 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Tab                — переход между блоком внимания и лентой",
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
-		"  b / t              — открыть канбан целей (Upstream) или всех задач (Downstream)",
+		"  b / t              — открыть канбан задач",
 		"",
 		"В деталях, «Время и ревью», «Приёмка и помощь», агентах, сравнении и истории карточки:",
 		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
@@ -1180,12 +1175,11 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",
-		"На досках канбана (цели Upstream и задачи Downstream):",
+		"На доске канбана задач:",
 		"  ← / → или h / l    — переход между колонками (на узком экране — смена колонки)",
 		"  ↑ / ↓ или j / k    — выбор карточки в колонке (PgUp/Dn, Home/g, End/G)",
 		"  Tab                — переход к следующей непустой колонке",
-		"  Enter              — из цели открыть её работы; из задачи открыть детали запроса",
-		"  a                  — открыть или показать все задачи без фильтра цели",
+		"  Enter              — открыть детали запроса выбранной задачи",
 		"  f                  — переключить фильтр проекта",
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",

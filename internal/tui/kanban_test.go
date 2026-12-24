@@ -21,11 +21,6 @@ import (
 const (
 	kanbanProjA = "aaaaaaaa-1111-4111-8111-111111111111"
 	kanbanProjB = "bbbbbbbb-2222-4222-8222-222222222222"
-	kanbanGoal1 = "11111111-aaaa-4aaa-8aaa-111111111111"
-	kanbanGoal2 = "22222222-aaaa-4aaa-8aaa-222222222222"
-	kanbanGoal3 = "33333333-aaaa-4aaa-8aaa-333333333333"
-	kanbanGoal4 = "44444444-aaaa-4aaa-8aaa-444444444444"
-	kanbanGoal5 = "55555555-aaaa-4aaa-8aaa-555555555555"
 	kanbanReq1  = "10101010-1111-4111-8111-111111111111"
 	kanbanReq2  = "20202020-2222-4222-8222-222222222222"
 	kanbanReq3  = "30303030-3333-4333-8333-333333333333"
@@ -49,104 +44,6 @@ func sampleKanbanProjects() []store.KanbanProject {
 	}
 }
 
-func sampleKanbanGoalsReport(now time.Time) store.KanbanGoalsReport {
-	asOf := now.Format(time.RFC3339Nano)
-	devAct := &store.OverviewActivity{
-		Kind:       "edit",
-		Status:     "in_progress",
-		ObservedAt: now.Add(-12 * time.Second).Format(time.RFC3339Nano),
-		AgeMS:      12_000,
-	}
-	return store.KanbanGoalsReport{
-		AsOf:     asOf,
-		Projects: sampleKanbanProjects(),
-		Goals: []store.KanbanGoalItem{
-			{
-				ID:             kanbanGoal1,
-				ProjectID:      kanbanProjA,
-				ProjectName:    "Alpha",
-				Managed:        true,
-				Title:          "Поиск по логам",
-				Stage:          "idea",
-				CurrentVersion: 0,
-			},
-			{
-				ID:             kanbanGoal2,
-				ProjectID:      kanbanProjA,
-				ProjectName:    "Alpha",
-				Managed:        true,
-				Title:          "Автосборка эпика",
-				Stage:          "research",
-				CurrentVersion: 0,
-				Research: &store.KanbanGoalResearch{
-					AttemptID: "att-res-1",
-					State:     domain.EpicResearchRunning,
-					BaseSHA:   "9a8b7c6d5e4f",
-					Current:   true,
-				},
-			},
-			{
-				ID:              kanbanGoal3,
-				ProjectID:       kanbanProjA,
-				ProjectName:     "Alpha",
-				Managed:         true,
-				Title:           "Живой канбан в TUI",
-				Stage:           "awaiting_decision",
-				CurrentVersion:  2,
-				ApprovedVersion: 1,
-				WorksSummary: store.KanbanGoalWorksSummary{
-					ScopeTotal: 3, LinkedTotal: 3, FreshDone: 1, InProgress: 1, Todo: 1,
-				},
-			},
-			{
-				ID:              kanbanGoal4,
-				ProjectID:       kanbanProjB,
-				ProjectName:     "Beta",
-				Managed:         true,
-				Title:           "Почта и алерты",
-				Stage:           "in_progress",
-				CurrentVersion:  1,
-				ApprovedVersion: 1,
-				WorksSummary: store.KanbanGoalWorksSummary{
-					ScopeTotal: 3, LinkedTotal: 3, FreshDone: 1, InProgress: 1, OpenQuestions: 1,
-				},
-				Works: []store.KanbanGoalWork{
-					{
-						DeliveryItemKey: "w1",
-						RequestID:       strPtr(kanbanReq1),
-						Running: &store.OverviewRunning{
-							Participant:     kanbanCard1,
-							Role:            "developer",
-							ClaimID:         "cl-1",
-							TurnPhase:       "running",
-							Adapter:         strPtr("codex"),
-							ConfiguredModel: strPtr("gpt-6"),
-							ElapsedMS:       i64Ptr(45_000),
-							LastActivity:    devAct,
-						},
-					},
-				},
-			},
-			{
-				ID:               kanbanGoal5,
-				ProjectID:        kanbanProjA,
-				ProjectName:      "Alpha",
-				Managed:          true,
-				Title:            "Базовый TUI 3А",
-				Stage:            "works_completed",
-				CompletionNotice: store.KanbanWorksCompletedNotice,
-				CurrentVersion:   1,
-				ApprovedVersion:  1,
-				WorksSummary: store.KanbanGoalWorksSummary{
-					ScopeTotal: 2, LinkedTotal: 2, FreshDone: 2, AllWorksCompleted: true, AcceptanceConfirmed: false,
-				},
-			},
-		},
-		Truncated: true,
-		NextAfter: "5",
-	}
-}
-
 func sampleKanbanTasksReport(now time.Time) store.KanbanTasksReport {
 	asOf := now.Format(time.RFC3339Nano)
 	devAct := &store.OverviewActivity{
@@ -166,48 +63,37 @@ func sampleKanbanTasksReport(now time.Time) store.KanbanTasksReport {
 		Projects: sampleKanbanProjects(),
 		Tasks: []store.KanbanTaskItem{
 			{
-				ID:                   "req:" + kanbanReq6,
-				Kind:                 "request",
-				ProjectID:            kanbanProjA,
-				ProjectName:          "Alpha",
-				RequestID:            kanbanReq6,
-				RequestGoal:          "Связка API канбана",
-				RequestState:         "todo",
-				GoalID:               strPtr(kanbanGoal3),
-				GoalTitle:            strPtr("Живой канбан в TUI"),
-				GoalCurrentVersion:   2,
-				EffectiveGoalVersion: 1,
-				Title:                "Связка API канбана",
-				BoardStage:           "waiting",
-				WaitReason:           "epic_dependency",
+				ID:           "req:" + kanbanReq6,
+				Kind:         "request",
+				ProjectID:    kanbanProjA,
+				ProjectName:  "Alpha",
+				RequestID:    kanbanReq6,
+				RequestGoal:  "Связка API канбана",
+				RequestState: "todo",
+				Title:        "Связка API канбана",
+				BoardStage:   "waiting",
+				WaitReason:   "ready_for_slot",
 				Queued: &store.KanbanQueued{
 					Participant: domain.Coordinator,
 					Role:        domain.Coordinator,
 					QueueReason: "ready_for_slot",
 				},
-				EpicDependencies: []store.KanbanEpicDependency{
-					{DeliveryItemKey: "item-a", Satisfied: false},
-				},
 			},
 			{
-				ID:                   "card:" + kanbanCard1,
-				Kind:                 "card",
-				ProjectID:            kanbanProjA,
-				ProjectName:          "Alpha",
-				RequestID:            kanbanReq1,
-				RequestGoal:          "Живые колонки",
-				RequestState:         "in_progress",
-				GoalID:               strPtr(kanbanGoal3),
-				GoalTitle:            strPtr("Живой канбан в TUI"),
-				GoalCurrentVersion:   2,
-				EffectiveGoalVersion: 2,
-				CardID:               strPtr(kanbanCard1),
-				CardTitle:            strPtr("Живые колонки TUI"),
-				CardStage:            strPtr("development"),
-				CardVersion:          2,
-				Title:                "Живые колонки TUI",
-				BoardStage:           "development",
-				OpenQuestions:        1,
+				ID:            "card:" + kanbanCard1,
+				Kind:          "card",
+				ProjectID:     kanbanProjA,
+				ProjectName:   "Alpha",
+				RequestID:     kanbanReq1,
+				RequestGoal:   "Живые колонки",
+				RequestState:  "in_progress",
+				CardID:        strPtr(kanbanCard1),
+				CardTitle:     strPtr("Живые колонки TUI"),
+				CardStage:     strPtr("development"),
+				CardVersion:   2,
+				Title:         "Живые колонки TUI",
+				BoardStage:    "development",
+				OpenQuestions: 1,
 				Running: &store.OverviewRunning{
 					Participant:     kanbanCard1,
 					Role:            "developer",
@@ -293,10 +179,10 @@ func sampleKanbanTasksReport(now time.Time) store.KanbanTasksReport {
 				ProjectID:      kanbanProjA,
 				ProjectName:    "Alpha",
 				RequestID:      kanbanReq1,
-				RequestGoal:    "Миграция v32",
+				RequestGoal:    "Миграция v35",
 				RequestState:   domain.RequestClosedExternal,
 				CardID:         strPtr(kanbanCard6),
-				Title:          "Миграция v32",
+				Title:          "Миграция v35",
 				BoardStage:     "closed_external",
 				ClosedExternal: true,
 			},
@@ -314,32 +200,18 @@ func TestKanbanNavigationPaginationAndBackPreservation(t *testing.T) {
 		Projects:  []ProjectOverview{{ID: kanbanProjA, Name: "Alpha"}, {ID: kanbanProjB, Name: "Beta"}},
 	}, nil)
 
-	openUpstreamAndDrillToGoal3(t, s, now)
-	drillDownstreamPage2ToReportAndBack(t, s, now)
-	verifyDownstreamFiltersAndBackToMain(t, s)
-}
-
-func openUpstreamAndDrillToGoal3(t *testing.T, s *State, now time.Time) {
-	t.Helper()
+	// Both 'b' and 't' open ViewKanbanTasks directly from Overview.
 	act := s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
-	if act.Kind != ActionFetchDetail || act.View != ViewKanbanGoals {
-		t.Fatalf("expected ActionFetchDetail ViewKanbanGoals, got %+v", act)
-	}
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Report: sampleKanbanGoalsReport(now), FetchedAt: now})
-	s.HandleKey(Key{Code: KeyRight}, 24)
-	s.HandleKey(Key{Code: KeyRight}, 24)
-	g := s.CurrentView().KanbanGoals
-	if g.ActiveCol != 2 || g.SelectedID != kanbanGoal3 {
-		t.Fatalf("expected col 2 goal %s, got col=%d id=%s", kanbanGoal3, g.ActiveCol, g.SelectedID)
-	}
-	act = s.HandleKey(Key{Code: KeyEnter}, 24)
-	if act.Kind != ActionFetchDetail || act.View != ViewKanbanTasks || act.GoalID != kanbanGoal3 {
-		t.Fatalf("expected Downstream fetch for goal %s, got %+v", kanbanGoal3, act)
+	if act.Kind != ActionFetchDetail || act.View != ViewKanbanTasks {
+		t.Fatalf("expected ActionFetchDetail ViewKanbanTasks on 'b', got %+v", act)
 	}
 	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Report: sampleKanbanTasksReport(now), FetchedAt: now})
+
+	drillTasksPage2ToReportAndBack(t, s, now)
+	verifyTasksFiltersAndBackToMain(t, s)
 }
 
-func drillDownstreamPage2ToReportAndBack(t *testing.T, s *State, now time.Time) {
+func drillTasksPage2ToReportAndBack(t *testing.T, s *State, now time.Time) {
 	t.Helper()
 	act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24)
 	if act.Kind != ActionFetchDetail || act.After != "2:10:0" {
@@ -347,7 +219,7 @@ func drillDownstreamPage2ToReportAndBack(t *testing.T, s *State, now time.Time) 
 	}
 	// Late page 1 response must be ignored!
 	s.ApplyKanbanTasks(KanbanTasksUpdate{
-		QueryKey:  fmt.Sprintf("tasks|%s|%s||%d", "", kanbanGoal3, store.DefaultKanbanTasksLimit),
+		QueryKey:  fmt.Sprintf("tasks|%s||%d", "", store.DefaultKanbanTasksLimit),
 		Report:    sampleKanbanTasksReport(now),
 		FetchedAt: now,
 	})
@@ -373,11 +245,11 @@ func drillDownstreamPage2ToReportAndBack(t *testing.T, s *State, now time.Time) 
 		t.Fatalf("expected card:p2-c with scroll=1, got id=%s scroll=%v", kt.SelectedID, kt.ColScroll)
 	}
 
-	// Open Request details -> Report -> Esc -> Esc back to Downstream page 2.
-	verifyDownstreamPage2DetailRoundTrip(t, s)
+	// Open Request details -> Report -> Esc -> Esc back to Kanban page 2.
+	verifyTasksPage2DetailRoundTrip(t, s)
 }
 
-func verifyDownstreamPage2DetailRoundTrip(t *testing.T, s *State) {
+func verifyTasksPage2DetailRoundTrip(t *testing.T, s *State) {
 	t.Helper()
 	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionFetchDetail || act.View != ViewRequest || act.RequestID != kanbanReq3 {
 		t.Fatalf("expected ViewRequest for %s, got %+v", kanbanReq3, act)
@@ -387,31 +259,22 @@ func verifyDownstreamPage2DetailRoundTrip(t *testing.T, s *State) {
 	}
 	s.HandleKey(Key{Code: KeyEsc}, 24)
 	backAct := s.HandleKey(Key{Code: KeyEsc}, 24)
-	if backAct.Kind != ActionFetchDetail || backAct.View != ViewKanbanTasks || backAct.After != "2:10:0" || backAct.GoalID != kanbanGoal3 {
+	if backAct.Kind != ActionFetchDetail || backAct.View != ViewKanbanTasks || backAct.After != "2:10:0" {
 		t.Fatalf("Esc did not restore page 2 query: %+v", backAct)
 	}
 	kt := s.CurrentView().KanbanTasks
 	if kt.SelectedID != "card:p2-c" || kt.ActiveCol != 1 || kt.ColScroll[1] != 1 || kt.pageNumber() != 2 {
-		t.Fatalf("Esc lost Downstream state: id=%s col=%d scroll=%v page=%d", kt.SelectedID, kt.ActiveCol, kt.ColScroll, kt.pageNumber())
+		t.Fatalf("Esc lost Kanban tasks state: id=%s col=%d scroll=%v page=%d", kt.SelectedID, kt.ActiveCol, kt.ColScroll, kt.pageNumber())
 	}
 }
 
-func verifyDownstreamFiltersAndBackToMain(t *testing.T, s *State) {
+func verifyTasksFiltersAndBackToMain(t *testing.T, s *State) {
 	t.Helper()
 	if prevAct := s.HandleKey(Key{Code: KeyRune, Rune: '['}, 24); prevAct.Kind != ActionFetchDetail || prevAct.After != "" || s.CurrentView().KanbanTasks.pageNumber() != 1 {
 		t.Fatalf("expected previous page 1 fetch, got %+v", prevAct)
 	}
-	if allAct := s.HandleKey(Key{Code: KeyRune, Rune: 'a'}, 24); allAct.Kind != ActionFetchDetail || allAct.GoalID != "" {
-		t.Fatalf("expected 'a' to clear goal filter, got %+v", allAct)
-	}
 	if filtAct := s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24); filtAct.Kind != ActionFetchDetail || filtAct.ProjectID != kanbanProjA {
 		t.Fatalf("expected 'f' to filter project Alpha, got %+v", filtAct)
-	}
-	if upAct := s.HandleKey(Key{Code: KeyEsc}, 24); upAct.Kind != ActionFetchDetail || upAct.View != ViewKanbanGoals {
-		t.Fatalf("expected Esc back to ViewKanbanGoals, got %+v", upAct)
-	}
-	if s.CurrentView().KanbanGoals.ActiveCol != 2 || s.CurrentView().KanbanGoals.SelectedID != kanbanGoal3 {
-		t.Fatalf("Esc lost Upstream selection: col=%d id=%s", s.CurrentView().KanbanGoals.ActiveCol, s.CurrentView().KanbanGoals.SelectedID)
 	}
 	s.HandleKey(Key{Code: KeyEsc}, 24)
 	if s.CurrentView().Kind != ViewMain {
@@ -419,7 +282,7 @@ func verifyDownstreamFiltersAndBackToMain(t *testing.T, s *State) {
 	}
 }
 
-func TestKanbanPhaseChangeFollowsSelectionAndMarksUnconfirmedCompletion(t *testing.T) {
+func TestKanbanPhaseChangeFollowsSelectionAndMarksUnknownStage(t *testing.T) {
 	now := time.Date(2026, 12, 21, 14, 20, 0, 0, time.UTC)
 	s := NewState("http://127.0.0.1:7331")
 	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
@@ -480,7 +343,7 @@ func TestKanbanEmptyStatesBoardErrorAndSecretRedaction(t *testing.T) {
 
 	// Board failure must not block returning to overview via Esc.
 	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Err: ErrUnavailable})
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Err: ErrUnavailable})
 	errFrame := strings.Join(RenderPlainLines(s, 100, 24, now), "\n")
 	if !strings.Contains(errFrame, "Esc") || !strings.Contains(errFrame, "Не удалось загрузить") {
 		t.Fatalf("expected clear error banner with Esc hint:\n%s", errFrame)
@@ -490,30 +353,31 @@ func TestKanbanEmptyStatesBoardErrorAndSecretRedaction(t *testing.T) {
 		t.Fatalf("board failure blocked returning to overview")
 	}
 
-	// Empty goals page must still allow ←/→, a (all tasks), f, and Esc safely.
-	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{
-		QueryKey:  s.CurrentView().KanbanGoals.queryKey(0),
-		Report:    store.KanbanGoalsReport{AsOf: now.Format(time.RFC3339Nano), Projects: []store.KanbanProject{}, Goals: []store.KanbanGoalItem{}},
+	// Empty tasks page must still allow ←/→, f, and Esc safely.
+	s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24)
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey:  s.CurrentView().KanbanTasks.queryKey(0),
+		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: []store.KanbanProject{}, Tasks: []store.KanbanTaskItem{}},
 		FetchedAt: now,
 	})
 	s.HandleKey(Key{Code: KeyRight}, 24)
 	s.HandleKey(Key{Code: KeyEnter}, 24) // safe no-op on empty board
 	emptyFrame := strings.Join(RenderPlainLines(s, 60, 24, now), "\n")
-	if !strings.Contains(emptyFrame, "Целей по выбранному фильтру нет") {
-		t.Fatalf("expected empty goals guidance:\n%s", emptyFrame)
+	if !strings.Contains(emptyFrame, "Задач по выбранному фильтру нет") {
+		t.Fatalf("expected empty tasks guidance:\n%s", emptyFrame)
 	}
 
-	// Secret and ANSI escape sequences in goal/task titles & file paths must be scrubbed.
-	rep := store.KanbanGoalsReport{
+	// Secret and ANSI escape sequences in task titles must be scrubbed.
+	rep := store.KanbanTasksReport{
 		AsOf:     now.Format(time.RFC3339Nano),
 		Projects: sampleKanbanProjects(),
-		Goals: []store.KanbanGoalItem{{
-			ID: kanbanGoal1, ProjectID: kanbanProjA, ProjectName: "Alpha",
-			Title: "Утечка " + secret + " \x1b]0;BAD\x07", Stage: "idea",
+		Tasks: []store.KanbanTaskItem{{
+			ID: "req:" + kanbanReq1, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
+			RequestID: kanbanReq1, RequestGoal: "Утечка " + secret + " \x1b]0;BAD\x07",
+			Title: "Утечка " + secret + " \x1b]0;BAD\x07", BoardStage: "waiting",
 		}},
 	}
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Report: rep, FetchedAt: now})
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Report: rep, FetchedAt: now})
 	rawANSI := Render(s, 100, 24, now)
 	if strings.Contains(rawANSI, secret) || strings.Contains(rawANSI, "BAD") {
 		t.Fatalf("secret or OSC leaked into Kanban render: %q", rawANSI)
@@ -532,37 +396,15 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 		Projects:  []ProjectOverview{{ID: kanbanProjA, Name: "Alpha", ActiveCount: 2}, {ID: kanbanProjB, Name: "Beta", ActiveCount: 1}},
 	}, nil)
 
-	// 1. Upstream wide (130x30)
+	// 1. Kanban tasks wide (130x30) and narrow (60x26)
 	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 30)
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Report: sampleKanbanGoalsReport(fetched), FetchedAt: fetched})
-	s.HandleKey(Key{Code: KeyRight}, 30)
-	s.HandleKey(Key{Code: KeyRight}, 30) // select Согласование
-	upWide := RenderPlainLines(s, 130, 30, now)
-	upWideText := strings.Join(upWide, "\n")
-	for _, want := range []string{"КАНБАН ЦЕЛЕЙ (Upstream)", "Идеи (1)", "Исследование (1)", "[Согласование (1)]", "В работе (1)", "Завершено / Архив (1)", "Счётчики и карточки относятся только к загруженной странице"} {
-		if !strings.Contains(upWideText, want) {
-			t.Fatalf("wide Upstream missing %q:\n%s", want, upWideText)
-		}
-	}
-	// Check works_completed explicit non-acceptance notice when selected.
-	s.HandleKey(Key{Code: KeyRight}, 30)
-	s.HandleKey(Key{Code: KeyRight}, 30)
-	upDoneText := strings.Join(RenderPlainLines(s, 130, 30, now), "\n")
-	if !strings.Contains(upDoneText, store.KanbanWorksCompletedNotice) {
-		t.Fatalf("works_completed goal missing explicit unconfirmed notice:\n%s", upDoneText)
-	}
-	s.HandleKey(Key{Code: KeyLeft}, 30)
-	s.HandleKey(Key{Code: KeyLeft}, 30)
-
-	// 2. Downstream wide (130x30) and narrow (60x26)
-	s.HandleKey(Key{Code: KeyEnter}, 30)
 	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Report: sampleKanbanTasksReport(fetched), FetchedAt: fetched})
 	s.HandleKey(Key{Code: KeyRight}, 30) // select Разработка (card 1)
 	downWide := RenderPlainLines(s, 130, 30, now)
 	downWideText := strings.Join(downWide, "\n")
-	for _, want := range []string{"КАНБАН ЗАДАЧ (Downstream)", "Ожидание (1)", "[Разработка (2)]", "Ревью (1)", "Проверка (1)", "Поставка (1)", "Готово (1)", "Живые колонки TUI", "Разраб.", "Правка"} {
+	for _, want := range []string{"КАНБАН ЗАДАЧ", "Ожидание (1)", "[Разработка (2)]", "Ревью (1)", "Проверка (1)", "Поставка (1)", "Готово (1)", "Живые колонки TUI", "Разраб.", "Правка"} {
 		if !strings.Contains(downWideText, want) {
-			t.Fatalf("wide Downstream missing %q:\n%s", want, downWideText)
+			t.Fatalf("wide Kanban missing %q:\n%s", want, downWideText)
 		}
 	}
 
@@ -570,7 +412,7 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 	downNarrowText := strings.Join(downNarrow, "\n")
 	for _, want := range []string{"◀ Ожидание (1) │ [Разработка (2)] │ Ревью (1) ▶", "Живые колонки TUI", "Узкий экран"} {
 		if !strings.Contains(downNarrowText, want) {
-			t.Fatalf("narrow Downstream missing %q:\n%s", want, downNarrowText)
+			t.Fatalf("narrow Kanban missing %q:\n%s", want, downNarrowText)
 		}
 	}
 	for i, line := range downNarrow {
@@ -579,7 +421,7 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 		}
 	}
 
-	// 3. Request details with active changed files snapshot (wide 110x32)
+	// 2. Request details with active changed files snapshot (wide 110x32)
 	// Use distinct ObservedAt (7s ago) vs receipt fetchedAt (5s ago) to confirm
 	// clock time and age come from ObservedAt, not HTTP receipt time.
 	obsTime := now.Add(-7 * time.Second)
@@ -619,10 +461,9 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 	}
 
 	if os.Getenv("ARTEL_PRINT_KANBAN_FRAMES") == "1" {
-		fmt.Printf("=== 1. Upstream Kanban (130x30) ===\n%s\n\n", strings.Join(upWide, "\n"))
-		fmt.Printf("=== 2. Downstream Kanban (130x30) ===\n%s\n\n", strings.Join(downWide, "\n"))
-		fmt.Printf("=== 3. Downstream Narrow Single-Column (60x26) ===\n%s\n\n", strings.Join(downNarrow, "\n"))
-		fmt.Printf("=== 4. Request Details with Live Workspace Files (110x32) ===\n%s\n", strings.Join(reqDetail, "\n"))
+		fmt.Printf("=== 1. Kanban Tasks (130x30) ===\n%s\n\n", strings.Join(downWide, "\n"))
+		fmt.Printf("=== 2. Kanban Tasks Narrow Single-Column (60x26) ===\n%s\n\n", strings.Join(downNarrow, "\n"))
+		fmt.Printf("=== 3. Request Details with Live Workspace Files (110x32) ===\n%s\n", strings.Join(reqDetail, "\n"))
 	}
 }
 
@@ -633,7 +474,7 @@ type filesTestServer struct {
 	filesMode    string
 	reqState     string
 	cardVer      int64
-	epicVer      int64
+	wsBranch     string
 	overviewHits atomic.Int32
 	offline      atomic.Bool
 	filesHits    atomic.Int32
@@ -652,7 +493,7 @@ func (f *filesTestServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	st, cv, ev, mode := f.reqState, f.cardVer, f.epicVer, f.filesMode
+	st, cv, wsBranch, mode := f.reqState, f.cardVer, f.wsBranch, f.filesMode
 	f.mu.Unlock()
 	switch r.URL.Path {
 	case "/v1/overview":
@@ -684,8 +525,8 @@ func (f *filesTestServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		req := domain.Request{
 			ID: kanbanReq1, ProjectID: kanbanProjA, Goal: "Живая проверка файлов", State: st,
 		}
-		if ev >= 0 {
-			req.EpicWork = &domain.EpicWork{GoalID: kanbanGoal3, Version: ev}
+		if wsBranch != "" {
+			req.Workspace = &domain.RequestWorkspace{Branch: wsBranch, BaseRevision: strings.Repeat("1", 40), State: "ready"}
 		}
 		_ = json.NewEncoder(w).Encode(req)
 	case "/acp/v1/requests/" + kanbanReq1 + "/cards":
@@ -753,7 +594,7 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 		filesMode: "initial",
 		reqState:  "in_progress",
 		cardVer:   1,
-		epicVer:   1,
+		wsBranch:  "artel/req-v1",
 	}
 	srv := localtest.NewServer(t, http.HandlerFunc(fs.serveHTTP))
 	defer srv.Close()
@@ -788,7 +629,7 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 	}
 
 	// Open ViewRequest via Enter: initial file appears, and overview ticks inside
-	// FilesRefreshInterval must not trigger extra /files requests (docs+tests-3).
+	// FilesRefreshInterval must not trigger extra /files requests.
 	keys <- Key{Code: KeyEnter}
 	waitForScreenText(t, scr, "alpha/first.go")
 	hitsAfterFirst := fs.filesHits.Load()
@@ -810,10 +651,10 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 	fs.mu.Unlock()
 	waitForScreenText(t, scr, "alpha/second.go")
 
-	// Epic work version suspension (1 -> 0) without overview fingerprint change
-	// must invalidate stale pre-suspension files via fresh GetRequest (adversarial-5).
+	// Workspace binding change without overview fingerprint change must invalidate
+	// stale files via fresh GetRequest.
 	fs.mu.Lock()
-	fs.epicVer = 0
+	fs.wsBranch = "artel/req-v2"
 	fs.filesMode = "clean"
 	fs.mu.Unlock()
 	waitForScreenCond(t, scr, func(f string) bool {
@@ -929,14 +770,13 @@ func TestKanbanStaleQueryGatingEmptyColumnGapAndLocalizations(t *testing.T) {
 	t.Run("all_api_wait_reasons_unavailable_reasons_blockers_and_whitespace_paths", func(t *testing.T) {
 		checkKanbanLocalizationsAndPaths(t, now)
 	})
-	t.Run("goal_title_header_refreshes_and_external_closure_precedence", func(t *testing.T) {
-		checkKanbanGoalTitleRefreshAndClosurePrecedence(t, now)
+	t.Run("external_closure_precedence", func(t *testing.T) {
+		checkKanbanExternalClosurePrecedence(t, now)
 	})
 	t.Run("done_card_preserves_stage_and_surfaces_open_request_signals", func(t *testing.T) {
 		checkKanbanDoneCardOpenVsClosedRequest(t, now)
 	})
-	t.Run("fast_A_B_A_transitions_wait_for_fresh_response_on_both_boards", func(t *testing.T) {
-		checkKanbanFastABATransitionsGoals(t, now)
+	t.Run("fast_A_B_A_transitions_wait_for_fresh_response", func(t *testing.T) {
 		checkKanbanFastABATransitionsTasks(t, now)
 	})
 }
@@ -946,45 +786,29 @@ func checkKanbanStaleQueryGating(t *testing.T, now time.Time) {
 	s := NewState("http://127.0.0.1:7331")
 	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
 
-	// Upstream: load page 1, press ']' twice before page 2 arrives -> second ']' is a no-op.
-	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Report: sampleKanbanGoalsReport(now), FetchedAt: now})
-	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionFetchDetail || act.After != "5" {
+	s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24)
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Report: sampleKanbanTasksReport(now), FetchedAt: now})
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionFetchDetail || act.After != "2:10:0" {
 		t.Fatalf("expected page 2 fetch, got %+v", act)
 	}
 	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
 		t.Fatalf("duplicate ']' before load must be blocked, got %+v", act)
 	}
-	if len(s.CurrentView().KanbanGoals.PageCursors) != 1 {
-		t.Fatalf("duplicate ']' corrupted PageCursors: %v", s.CurrentView().KanbanGoals.PageCursors)
+	if len(s.CurrentView().KanbanTasks.PageCursors) != 1 {
+		t.Fatalf("duplicate ']' corrupted PageCursors: %v", s.CurrentView().KanbanTasks.PageCursors)
 	}
-	// Change project filter via 'f' and render before response: Enter & ']' must be blocked.
 	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
 	_ = RenderPlainLines(s, 120, 26, now)
 	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
-		t.Fatalf("Enter on stale Upstream rows after filter switch must be blocked, got %+v", act)
+		t.Fatalf("Enter on stale rows after filter switch must be blocked, got %+v", act)
 	}
 	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
-		t.Fatalf("']' on stale Upstream cursor after filter switch must be blocked, got %+v", act)
+		t.Fatalf("']' on stale cursor after filter switch must be blocked, got %+v", act)
 	}
-	// Failed fetch on new filter must keep Enter and ']' blocked.
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Err: ErrUnavailable})
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Err: ErrUnavailable})
 	_ = RenderPlainLines(s, 120, 26, now)
 	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
 		t.Fatalf("Enter after failed filter fetch must remain blocked, got %+v", act)
-	}
-
-	// Same check on Downstream.
-	s.HandleKey(Key{Code: KeyEsc}, 24)
-	s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24)
-	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Report: sampleKanbanTasksReport(now), FetchedAt: now})
-	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
-	_ = RenderPlainLines(s, 120, 26, now)
-	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
-		t.Fatalf("Enter on stale Downstream rows after filter switch must be blocked, got %+v", act)
-	}
-	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
-		t.Fatalf("']' on stale Downstream cursor after filter switch must be blocked, got %+v", act)
 	}
 }
 
@@ -1021,10 +845,10 @@ func checkKanbanEmptyColumnCrossing(t *testing.T, now time.Time) {
 
 func checkKanbanLocalizationsAndPaths(t *testing.T, now time.Time) {
 	t.Helper()
-	// All 9 store Downstream wait reasons must localize to Russian.
+	// All 6 active store Kanban wait reasons must localize to Russian.
 	for _, code := range []string{
-		"version_suspended", "goal_unapproved", "epic_dependency", "consultation",
-		"card_dependency", "owner_question", "ready_for_slot", "directed_message", "setup_retry_backoff",
+		"consultation", "card_dependency", "owner_question",
+		"ready_for_slot", "directed_message", "setup_retry_backoff",
 	} {
 		if got := kanbanWaitReasonRU(code); got == code {
 			t.Fatalf("wait reason %q was not localized", code)
@@ -1063,11 +887,11 @@ func checkKanbanLocalizationsAndPaths(t *testing.T, now time.Time) {
 	}
 }
 
-func checkKanbanGoalTitleRefreshAndClosurePrecedence(t *testing.T, now time.Time) {
+func checkKanbanExternalClosurePrecedence(t *testing.T, now time.Time) {
 	t.Helper()
 	s := NewState("http://127.0.0.1:7331")
 	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
-	s.openKanbanTasks("", kanbanGoal3, "Старое название цели", kanbanProjA)
+	s.openKanbanTasks("")
 	s.ApplyKanbanTasks(KanbanTasksUpdate{
 		QueryKey: s.CurrentView().KanbanTasks.queryKey(0),
 		Report: store.KanbanTasksReport{
@@ -1075,19 +899,16 @@ func checkKanbanGoalTitleRefreshAndClosurePrecedence(t *testing.T, now time.Time
 			Projects: sampleKanbanProjects(),
 			Tasks: []store.KanbanTaskItem{{
 				ID: "req:" + kanbanReq1, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
-				RequestID: kanbanReq1, GoalID: strPtr(kanbanGoal3), GoalTitle: strPtr("Новое название цели v2"),
+				RequestID: kanbanReq1, RequestGoal: "Закрытая задача",
 				Title: "Закрытая задача", BoardStage: "closed_external", ClosedExternal: true,
 				OpenQuestions: 1, Blocked: &store.KanbanBlocker{Role: "coordinator", BlockerKind: "setup_failed"},
 			}},
 		},
 		FetchedAt: now,
 	})
-	if s.CurrentView().KanbanTasks.GoalTitle != "Новое название цели v2" {
-		t.Fatalf("filtered Downstream header kept stale goal title: %q", s.CurrentView().KanbanTasks.GoalTitle)
-	}
 	plain := strings.Join(RenderPlainLines(s, 130, 26, now), "\n")
-	if !strings.Contains(plain, "Новое название цели v2") || !strings.Contains(plain, "Закрыт извне") {
-		t.Fatalf("expected updated goal title and Закрыт извне precedence:\n%s", plain)
+	if !strings.Contains(plain, "Закрыт извне") {
+		t.Fatalf("expected Закрыт извне precedence:\n%s", plain)
 	}
 }
 
@@ -1145,7 +966,7 @@ func checkKanbanDoneCardOpenVsClosedRequest(t *testing.T, now time.Time) {
 	// Selection preview distinguishes card stage ("Готово") from request state ("в работе" vs "завершён").
 	s := NewState("http://127.0.0.1:7331")
 	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
-	s.openKanbanTasks("", "", "", "")
+	s.openKanbanTasks("")
 	s.ApplyKanbanTasks(KanbanTasksUpdate{
 		QueryKey:  s.CurrentView().KanbanTasks.queryKey(0),
 		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: []store.KanbanTaskItem{reviewDoneCard, blockedReqDoneCard, closedDoneCard}},
@@ -1167,54 +988,6 @@ func checkKanbanDoneCardOpenVsClosedRequest(t *testing.T, now time.Time) {
 	}
 }
 
-func checkKanbanFastABATransitionsGoals(t *testing.T, now time.Time) {
-	t.Helper()
-	s := NewState("http://127.0.0.1:7331")
-	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
-	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
-	repA := sampleKanbanGoalsReport(now)
-	keyA := s.CurrentView().KanbanGoals.queryKey(0)
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: keyA, Report: repA, FetchedAt: now})
-
-	// Fast A -> B (']') -> A ('[') before B responds.
-	s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24)
-	backAct := s.HandleKey(Key{Code: KeyRune, Rune: '['}, 24)
-	if backAct.Kind != ActionFetchDetail || backAct.After != "" {
-		t.Fatalf("expected '[' to refetch page 1 A, got %+v", backAct)
-	}
-	if s.CurrentView().KanbanGoals.queryMatchesLoaded(0) {
-		t.Fatal("goals A->B->A falsely treated cached A with cleared pagination as loaded")
-	}
-	loadingText := strings.Join(RenderPlainLines(s, 120, 26, now), "\n")
-	if !strings.Contains(loadingText, "Загрузка целей") {
-		t.Fatalf("expected loading screen after A->B->A, got:\n%s", loadingText)
-	}
-	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
-		t.Fatalf("']' must stay blocked while A refetches, got %+v", act)
-	}
-	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
-		t.Fatalf("Enter must stay blocked while A refetches, got %+v", act)
-	}
-	// Refetch failure for A must show LoadError (not stale rows without '+').
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: keyA, Err: ErrUnavailable})
-	errText := strings.Join(RenderPlainLines(s, 120, 26, now), "\n")
-	if !strings.Contains(errText, "Ошибка:") || s.CurrentView().KanbanGoals.queryMatchesLoaded(0) {
-		t.Fatalf("failed A refetch preserved stale rows:\n%s", errText)
-	}
-	// Fresh A response restores truncation and ']'.
-	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: keyA, Report: repA, FetchedAt: now})
-	if !s.CurrentView().KanbanGoals.Truncated || s.CurrentView().KanbanGoals.NextAfter != "5" {
-		t.Fatal("fresh A response did not restore pagination metadata")
-	}
-	// Fast filter cycle All -> Alpha -> Beta -> All before any response arrives.
-	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
-	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
-	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
-	if s.CurrentView().KanbanGoals.ProjectID != "" || s.CurrentView().KanbanGoals.queryMatchesLoaded(0) {
-		t.Fatal("goals filter A->B->C->A falsely accepted cached A without refetch")
-	}
-}
-
 func checkKanbanFastABATransitionsTasks(t *testing.T, now time.Time) {
 	t.Helper()
 	s := NewState("http://127.0.0.1:7331")
@@ -1232,6 +1005,10 @@ func checkKanbanFastABATransitionsTasks(t *testing.T, now time.Time) {
 	}
 	if s.CurrentView().KanbanTasks.queryMatchesLoaded(0) {
 		t.Fatal("tasks A->B->A falsely treated cached A with cleared pagination as loaded")
+	}
+	loadingText := strings.Join(RenderPlainLines(s, 120, 26, now), "\n")
+	if !strings.Contains(loadingText, "Загрузка задач") {
+		t.Fatalf("expected loading screen after A->B->A, got:\n%s", loadingText)
 	}
 	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
 		t.Fatalf("Enter must stay blocked while tasks A refetches, got %+v", act)

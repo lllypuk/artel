@@ -830,17 +830,9 @@ func (c *Client) boundedEventTail(ctx context.Context) (instanceID string, tailS
 	return instanceID, after, false, nil
 }
 
-// KanbanGoalsFetchParams controls bounded pagination and project filtering for GET /v1/kanban/goals.
-type KanbanGoalsFetchParams struct {
-	ProjectID string
-	Limit     int
-	After     string
-}
-
-// KanbanTasksFetchParams controls bounded pagination and filtering for GET /v1/kanban/tasks.
+// KanbanTasksFetchParams controls bounded pagination and project filtering for GET /v1/kanban/tasks.
 type KanbanTasksFetchParams struct {
 	ProjectID string
-	GoalID    string
 	Limit     int
 	After     string
 }
@@ -858,23 +850,6 @@ type RequestFilesSnapshot struct {
 	Truncated         bool     `json:"truncated"`
 	Hidden            bool     `json:"hidden"`
 	Files             []string `json:"files"`
-}
-
-type kanbanGoalsPage struct {
-	store.KanbanGoalsReport
-	Truncated *bool `json:"truncated"`
-}
-
-func (p kanbanGoalsPage) report() (store.KanbanGoalsReport, error) {
-	r := p.KanbanGoalsReport
-	if _, err := time.Parse(time.RFC3339Nano, r.AsOf); err != nil {
-		return store.KanbanGoalsReport{}, fmt.Errorf("%w: invalid kanban goals timestamp", ErrUnavailable)
-	}
-	if r.Projects == nil || r.Goals == nil || p.Truncated == nil {
-		return store.KanbanGoalsReport{}, fmt.Errorf("%w: incomplete kanban goals", ErrUnavailable)
-	}
-	r.Truncated = *p.Truncated
-	return r, nil
 }
 
 type kanbanTasksPage struct {
@@ -918,36 +893,7 @@ func (p requestFilesPage) snapshot(expectedReqID string) (RequestFilesSnapshot, 
 	return s, nil
 }
 
-// GetKanbanGoals fetches one bounded page of Upstream goals via GET /v1/kanban/goals.
-func (c *Client) GetKanbanGoals(ctx context.Context, p KanbanGoalsFetchParams) (store.KanbanGoalsReport, error) {
-	v := url.Values{}
-	if p.ProjectID != "" {
-		if !isCanonicalUUID(p.ProjectID) {
-			return store.KanbanGoalsReport{}, fmt.Errorf("%w: invalid project id", ErrUnavailable)
-		}
-		v.Set("project_id", p.ProjectID)
-	}
-	if p.Limit > 0 {
-		v.Set("limit", strconv.Itoa(p.Limit))
-	}
-	if p.After != "" {
-		if !store.ValidKanbanGoalCursor(p.After) {
-			return store.KanbanGoalsReport{}, fmt.Errorf("%w: invalid kanban goals cursor", ErrUnavailable)
-		}
-		v.Set("after", p.After)
-	}
-	path := "/v1/kanban/goals"
-	if encoded := v.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	var page kanbanGoalsPage
-	if err := c.getJSON(ctx, path, &page); err != nil {
-		return store.KanbanGoalsReport{}, err
-	}
-	return page.report()
-}
-
-// GetKanbanTasks fetches one bounded page of Downstream tasks via GET /v1/kanban/tasks.
+// GetKanbanTasks fetches one bounded page of Kanban tasks via GET /v1/kanban/tasks.
 func (c *Client) GetKanbanTasks(ctx context.Context, p KanbanTasksFetchParams) (store.KanbanTasksReport, error) {
 	v := url.Values{}
 	if p.ProjectID != "" {
@@ -955,12 +901,6 @@ func (c *Client) GetKanbanTasks(ctx context.Context, p KanbanTasksFetchParams) (
 			return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid project id", ErrUnavailable)
 		}
 		v.Set("project_id", p.ProjectID)
-	}
-	if p.GoalID != "" {
-		if !isCanonicalUUID(p.GoalID) {
-			return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid goal id", ErrUnavailable)
-		}
-		v.Set("goal_id", p.GoalID)
 	}
 	if p.Limit > 0 {
 		v.Set("limit", strconv.Itoa(p.Limit))

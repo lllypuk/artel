@@ -2704,7 +2704,6 @@ components:
       additionalProperties: false
       required: [revision, verification, author, created_at, cards]
       properties:
-        epic_goal_version: {type: integer, minimum: 1}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         verification: {type: string}
         summary:
@@ -2729,21 +2728,28 @@ components:
         - $ref: '#/components/schemas/WorkRequestReceipt'
         - type: object
           required: [workspace, review_required]
+          not:
+            required: [epic_key]
     WorkRequestReceipt:
       description: >-
         Current responses include workspace and review_required (effective requirement while open,
-        latched requirement once closed). Byte-exact replays of receipts stored before schema v12
-        or v13 can omit them.
+        latched requirement once closed) and omit epic_key. Byte-exact replays of receipts stored
+        before schema v12 or v13 can omit workspace or review_required, and byte-exact replays of
+        receipts stored before schema v35 can retain a legacy epic_key.
       type: object
       additionalProperties: false
       required: [id, project_id, goal, state, coordinator, result, created_at]
       properties:
-        epic_work: {$ref: '#/components/schemas/EpicWork'}
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
-        epic_key: {$ref: '#/components/schemas/EpicKey'}
+        epic_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-z0-9][a-z0-9._-]{0,127}$'
+          description: Legacy channel key that may appear only in byte-exact replays of receipts recorded before schema v35.
         state: {type: string, enum: [todo, in_progress, done, closed_external]}
         coordinator: {type: string, enum: [coordinator]}
         review_required: {type: boolean}
@@ -2800,42 +2806,6 @@ components:
         recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         text: {type: string}
         created_at: {type: string, format: date-time}
-    EpicCriterion:
-      type: object
-      additionalProperties: false
-      required: [id, description, required]
-      properties:
-        id: {$ref: '#/components/schemas/EpicKey'}
-        description: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
-        required: {type: boolean}
-        check: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
-    EpicItem:
-      type: object
-      additionalProperties: false
-      required: [key, title]
-      properties:
-        key: {$ref: '#/components/schemas/EpicKey'}
-        title: {type: string, minLength: 1, maxLength: 1024, x-max-utf8-bytes: 1024, description: "At most 1024 bytes in UTF-8."}
-        summary: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
-        criteria_ids: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
-        depends_on: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
-    EpicWork:
-      type: object
-      additionalProperties: false
-      required: [goal_id, version, goal, boundaries, criteria, item]
-      properties:
-        goal_id: {$ref: '#/components/schemas/UUID'}
-        version: {type: integer, format: int64, minimum: 0}
-        goal: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
-        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
-        criteria: {type: array, minItems: 1, maxItems: 64, items: {$ref: '#/components/schemas/EpicCriterion'}}
-        item: {$ref: '#/components/schemas/EpicItem'}
-    EpicKey:
-      type: string
-      minLength: 1
-      maxLength: 128
-      pattern: '^[a-z0-9][a-z0-9._-]{0,127}$'
-      description: Explicit project-scoped epic binding key (lowercase ASCII slug, immutable after request creation).
     RequestPlanCard:
       type: object
       additionalProperties: false
@@ -2848,7 +2818,6 @@ components:
       additionalProperties: false
       required: [request_id, version, text, cards, author, created_at]
       properties:
-        epic_goal_version: {type: integer, minimum: 1}
         request_id: {$ref: '#/components/schemas/UUID'}
         version: {type: integer, format: int64, minimum: 1}
         text:
@@ -6291,18 +6260,6 @@ components:
         card_title: {type: string}
         card_stage: {type: string, minLength: 1}
         satisfied: {type: boolean}
-    KanbanEpicDependency:
-      type: object
-      additionalProperties: false
-      required: [delivery_item_key, request_id, request_state, effective_version, result_version, satisfied]
-      properties:
-        delivery_item_key: {type: string, minLength: 1}
-        delivery_item_title: {type: string}
-        request_id: {type: string, format: uuid, nullable: true}
-        request_state: {type: string, nullable: true}
-        effective_version: {type: integer, format: int64, minimum: 0}
-        result_version: {type: integer, format: int64, minimum: 0}
-        satisfied: {type: boolean}
     KanbanQueued:
       type: object
       nullable: true
@@ -6341,7 +6298,7 @@ components:
     KanbanTaskItem:
       type: object
       additionalProperties: false
-      required: [id, kind, project_id, project_name, request_id, request_goal, request_state, goal_id, goal_title, goal_current_version, effective_goal_version, delivery_item_key, delivery_item_title, card_id, card_title, card_stage, card_version, title, board_stage, stage_detail, closed_external, unknown_stage, in_consultation, version_suspended, card_dependencies, epic_dependencies, running, queued, blocked, request_blocked, active_review, latest_review, open_questions, created_at]
+      required: [id, kind, project_id, project_name, request_id, request_goal, request_state, card_id, card_title, card_stage, card_version, title, board_stage, stage_detail, closed_external, unknown_stage, in_consultation, card_dependencies, running, queued, blocked, request_blocked, active_review, latest_review, open_questions, created_at]
       properties:
         id: {type: string, minLength: 1}
         kind: {type: string, enum: [card, request]}
@@ -6350,12 +6307,6 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         request_goal: {type: string}
         request_state: {type: string}
-        goal_id: {type: string, format: uuid, nullable: true}
-        goal_title: {type: string, nullable: true}
-        goal_current_version: {type: integer, format: int64, minimum: 0}
-        effective_goal_version: {type: integer, format: int64, minimum: 0}
-        delivery_item_key: {type: string, nullable: true}
-        delivery_item_title: {type: string, nullable: true}
         card_id: {type: string, nullable: true}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
@@ -6366,14 +6317,10 @@ components:
         closed_external: {type: boolean}
         unknown_stage: {type: boolean}
         in_consultation: {type: boolean}
-        version_suspended: {type: boolean}
         wait_reason: {type: string}
         card_dependencies:
           type: array
           items: {$ref: '#/components/schemas/KanbanCardDependency'}
-        epic_dependencies:
-          type: array
-          items: {$ref: '#/components/schemas/KanbanEpicDependency'}
         running: {$ref: '#/components/schemas/OverviewRunning'}
         request_running: {$ref: '#/components/schemas/OverviewRunning'}
         queued: {$ref: '#/components/schemas/KanbanQueued'}

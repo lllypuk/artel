@@ -32,7 +32,6 @@ type ViewKind string
 
 const (
 	ViewMain              ViewKind = "main"
-	ViewKanbanGoals       ViewKind = "kanban_goals"
 	ViewKanbanTasks       ViewKind = "kanban_tasks"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
@@ -89,7 +88,6 @@ type Action struct {
 	RequestID string
 	CardID    string
 	ProjectID string
-	GoalID    string
 	After     string
 	Limit     int
 }
@@ -259,7 +257,6 @@ type ViewFrame struct {
 	Kind         ViewKind
 	Scroll       int
 	scrollToEnd  bool
-	KanbanGoals  *KanbanGoalsState
 	KanbanTasks  *KanbanTasksState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
@@ -289,7 +286,6 @@ type State struct {
 	DoneExpanded     bool
 	SelectedKey      string
 	LastMainIndex    int
-	KanbanGoalsLimit int
 	KanbanTasksLimit int
 	Views            []ViewFrame
 }
@@ -401,9 +397,6 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 			if d := s.Views[i].Request; d != nil {
 				d.metricsOverview = ""
 				clearRequestFiles(d)
-			}
-			if g := s.Views[i].KanbanGoals; g != nil && g.Loaded {
-				g.Stale = true
 			}
 			if t := s.Views[i].KanbanTasks; t != nil && t.Loaded {
 				t.Stale = true
@@ -945,8 +938,6 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 	switch kind {
 	case ViewMain:
 		return s.handleMainKey(k, pageHeight)
-	case ViewKanbanGoals:
-		return s.handleKanbanGoalsKey(k, pageHeight)
 	case ViewKanbanTasks:
 		return s.handleKanbanTasksKey(k, pageHeight)
 	case ViewAttention:
@@ -975,11 +966,8 @@ func (s *State) popView() {
 }
 
 func (s *State) handleMainKey(k Key, pageHeight int) Action {
-	if matchRune(k, "bBиИ") {
-		return s.openKanbanGoals()
-	}
-	if matchRune(k, "tTеЕ") {
-		return s.openKanbanTasks("", "", "", "")
+	if matchRune(k, "bBиИtTеЕ") {
+		return s.openKanbanTasks("")
 	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {
@@ -1125,10 +1113,6 @@ func requestIDForViewFrame(cur *ViewFrame) string {
 func (s *State) refreshActionForCurrentView() Action {
 	cur := s.CurrentView()
 	switch cur.Kind {
-	case ViewKanbanGoals:
-		if cur.KanbanGoals != nil {
-			return cur.KanbanGoals.fetchAction(s.KanbanGoalsLimit)
-		}
 	case ViewKanbanTasks:
 		if cur.KanbanTasks != nil {
 			return cur.KanbanTasks.fetchAction(s.KanbanTasksLimit)

@@ -588,7 +588,7 @@ func isAssignmentQueued(
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] || ds.unapprovedEpicReqs[a.RequestID] {
+	if domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {

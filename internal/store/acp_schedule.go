@@ -3,12 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"time"
 	"uuid"
-
-	"github.com/lllypuk/artel/internal/domain"
 )
 
 // ProjectWorkClaimOptions controls unified claiming of ready ACP turns and
@@ -59,42 +56,15 @@ type ProjectWorkClaimOptions struct {
 	// blocking I/O. Returning false aborts with ErrClaimRepoStateStale.
 	CheckSnapshotFresh func() bool
 	ReviewMaxRounds    int
-	IncludeResearch    bool
 	Profile            func(participant, workspace string) ACPTurnProfile
 }
 
-// ClaimedEpicResearch holds one claimed isolated coordinator research attempt
-// fenced in state=setup for execution outside SQLite.
-type ClaimedEpicResearch struct {
-	AttemptID       string
-	Claim           string
-	ProjectID       string
-	GoalID          string
-	ExpectedVersion int64
-	DecisionID      string
-	ProjectRoot     string
-	RepoCommonDir   string
-	BaseSHA         string
-	Binding         EpicResearchBinding
-	ClaimedAt       time.Time
-}
-
-// ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
-// revmux review, or an enabled background operation) for a single project slot.
+// ClaimedProjectWork holds at most one claimed unit of work (an ACP turn or a
+// revmux review) for a single project slot.
 type ClaimedProjectWork struct {
 	Assignment *ACPAssignment
 	Review     *ClaimedReview
-	Research   *ClaimedEpicResearch
 	RepoDir    string
-}
-
-// BackgroundKind returns the background operation kind claimed in w, or empty
-// when w is nil or carries an ACP assignment or revmux review.
-func (w *ClaimedProjectWork) BackgroundKind() domain.BackgroundOperationKind {
-	if w != nil && w.Research != nil {
-		return domain.BackgroundOperationEpicResearch
-	}
-	return ""
 }
 
 const (
@@ -153,8 +123,7 @@ func (s *Store) ListProjectOpenWorkspaces(
 	if archived != 0 {
 		return "", nil, nil, nil, tx.Commit()
 	}
-	supportedBgKinds := supportedBackgroundOperationKinds(opts)
-	openWorkspaces, err = listProjectOpenWorkspacesTx(ctx, tx, projectID, supportedBgKinds, s.acpNow().UnixMilli())
+	openWorkspaces, err = listProjectOpenWorkspacesTx(ctx, tx, projectID, s.acpNow().UnixMilli())
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -181,7 +150,7 @@ func (s *Store) ListProjectOpenWorkspaces(
 			return "", nil, nil, nil, err
 		}
 	}
-	extraWorkspaces, err = listUnpinnedOtherProjectWorkspacesTx(ctx, tx, projectID, supportedBgKinds, limit, wantExtra, opts.ProjectLimits, bindingLimits)
+	extraWorkspaces, err = listUnpinnedOtherProjectWorkspacesTx(ctx, tx, projectID, limit, wantExtra, opts.ProjectLimits, bindingLimits)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -254,16 +223,11 @@ func listUnpinnedOtherProjectWorkspacesTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	projectID string,
-	supportedBgKinds []string,
 	limit int,
 	wantExtra map[string]bool,
 	projectLimits map[string]int,
 	bindingLimits map[string]int,
 ) ([]string, error) {
-	bgKindsJSON, err := json.Marshal(supportedBgKinds)
-	if err != nil {
-		return nil, err
-	}
 	rows, err := tx.QueryContext(ctx, `SELECT project_id, workspace, MAX(is_active) AS is_active FROM (
  SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
  FROM acp_assignments busy
@@ -281,9 +245,7 @@ func listUnpinnedOtherProjectWorkspacesTx(
  UNION ALL
  SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, 1 AS is_active
  FROM background_operations obusy
- LEFT JOIN epic_research_attempts era ON era.operation_id=obusy.id
  WHERE obusy.project_id!=? AND obusy.state IN ('setup','running')
-  AND COALESCE(era.repo_common_dir, '') = ''
  UNION ALL
  SELECT oq.project_id AS project_id, oq.workspace AS workspace, 0 AS is_active
  FROM acp_request_queue oq
@@ -293,18 +255,9 @@ func listUnpinnedOtherProjectWorkspacesTx(
  WHERE op.archived=0 AND op.id!=?
   AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
   AND COALESCE(rw.repo_common_dir, '') = ''
- UNION ALL
- SELECT obo.project_id AS project_id, obo.workspace AS workspace, 0 AS is_active
- FROM background_operations obo
- JOIN projects op ON op.id=obo.project_id
- LEFT JOIN epic_research_attempts era ON era.operation_id=obo.id
- WHERE op.archived=0 AND op.id!=?
-  AND obo.state='queued'
-  AND obo.kind IN (SELECT value FROM json_each(?))
-  AND COALESCE(era.repo_common_dir, '') = ''
 )
 GROUP BY project_id, workspace`,
-		projectID, projectID, projectID, projectID, projectID, string(bgKindsJSON))
+		projectID, projectID, projectID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -329,19 +282,15 @@ GROUP BY project_id, workspace`,
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (a pending revmux review, an eligible ACP assignment, or—when
-// opts.IncludeResearch is true—a queued background operation returned in
-// ClaimedProjectWork.Research in setup state) for projectID while enforcing
-// both the project concurrency limit, the strictest active limit per pinned
-// repository root, and strict single-executor exclusivity per request.
-// Callers enabling IncludeResearch must handle a non-nil Research result so
-// claimed attempts do not remain stuck in setup.
+// work (a pending revmux review or an eligible ACP assignment) for projectID
+// while enforcing both the project concurrency limit, the strictest active
+// limit per pinned repository root, and strict single-executor exclusivity per
+// request.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
 	maxRounds := normalizeReviewMaxRounds(opts.ReviewMaxRounds)
-	supportedBgKinds := supportedBackgroundOperationKinds(opts)
 	for {
-		work, retryNext, err := s.claimProjectWorkOnce(ctx, projectID, limit, opts, maxRounds, supportedBgKinds)
+		work, retryNext, err := s.claimProjectWorkOnce(ctx, projectID, limit, opts, maxRounds)
 		if err != nil {
 			return nil, err
 		}
@@ -356,8 +305,6 @@ type workCandidate struct {
 	kind                     string
 	reqID                    string
 	reviewID                 string
-	bgOpID                   string
-	bgKind                   string
 	participant              string
 	workspace                string
 	pinnedRepoDir            string
@@ -591,9 +538,8 @@ SELECT rbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, ''
  LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
  WHERE rbusy.state='running'
 UNION ALL
-SELECT obusy.claim, obusy.project_id, obusy.workspace, COALESCE(era.repo_common_dir, '')
+SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
- LEFT JOIN epic_research_attempts era ON era.operation_id=obusy.id
  WHERE obusy.state IN ('setup','running')`)
 	if err != nil {
 		return nil, err
@@ -639,32 +585,17 @@ func listOpenOtherProjectWorkTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	projectID string,
-	supportedBgKinds []string,
 	idx repoGroupIndex,
 ) ([]openRepoWork, error) {
-	bgKindsJSON, err := json.Marshal(supportedBgKinds)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT project_id, workspace, pinned_repo_dir FROM (
- SELECT oq.project_id AS project_id, oq.workspace AS workspace,
-  COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir
- FROM acp_request_queue oq
- JOIN work_requests orq ON orq.id=oq.request_id
- JOIN projects op ON op.id=oq.project_id
- LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
- WHERE op.archived=0 AND op.id!=?
-  AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
- UNION
- SELECT obo.project_id AS project_id, obo.workspace AS workspace,
-  COALESCE(era.repo_common_dir, '') AS pinned_repo_dir
- FROM background_operations obo
- JOIN projects op ON op.id=obo.project_id
- LEFT JOIN epic_research_attempts era ON era.operation_id=obo.id
- WHERE op.archived=0 AND op.id!=?
-  AND obo.state='queued'
-  AND obo.kind IN (SELECT value FROM json_each(?))
-)`, projectID, projectID, string(bgKindsJSON))
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT
+ oq.project_id AS project_id, oq.workspace AS workspace,
+ COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir
+FROM acp_request_queue oq
+JOIN work_requests orq ON orq.id=oq.request_id
+JOIN projects op ON op.id=oq.project_id
+LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
+WHERE op.archived=0 AND op.id!=?
+ AND json_extract(orq.record,'$.state') IN ('todo','in_progress')`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -683,11 +614,7 @@ func listOpenOtherProjectWorkTx(
 	return items, rows.Err()
 }
 
-func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID string, supportedBgKinds []string, nowMS int64) ([]string, error) {
-	bgKindsJSON, err := json.Marshal(supportedBgKinds)
-	if err != nil {
-		return nil, err
-	}
+func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID string, nowMS int64) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT workspace FROM (
  SELECT q.workspace AS workspace
  FROM request_reviews rv
@@ -698,7 +625,6 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND json_extract(r.record,'$.state')='in_progress'
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
-  AND `+requestEpicGoalApproved+`
   AND `+requestNoActiveExecutor+`
  UNION
  SELECT q.workspace AS workspace
@@ -706,14 +632,7 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
- UNION
- SELECT bo.workspace AS workspace
- FROM background_operations bo
- JOIN projects p ON p.id=bo.project_id
- WHERE p.id=? AND p.archived=0
-  AND bo.state='queued'
-  AND bo.kind IN (SELECT value FROM json_each(?))
-)`, projectID, projectID, nowMS, projectID, string(bgKindsJSON))
+)`, projectID, projectID, nowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -855,22 +774,15 @@ func listProjectCandidatesTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	projectID string,
-	supportedBgKinds []string,
 	nowMS int64,
 ) ([]workCandidate, error) {
 	if mismatch, err := bindingRootMismatchTx(ctx, tx, projectID); err != nil || mismatch {
-		return nil, err
-	}
-	bgKindsJSON, err := json.Marshal(supportedBgKinds)
-	if err != nil {
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `WITH candidates AS (
  SELECT 'review' AS kind,
   r.id AS request_id,
   rv.id AS review_id,
-  '' AS bg_op_id,
-  '' AS bg_kind,
   '' AS participant,
   q.workspace AS workspace,
   COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
@@ -891,14 +803,11 @@ func listProjectCandidatesTx(
   AND json_extract(r.record,'$.state')='in_progress'
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
-  AND `+requestEpicGoalApproved+`
   AND `+requestNoActiveExecutor+`
  UNION ALL
  SELECT 'acp' AS kind,
   r.id AS request_id,
   '' AS review_id,
-  '' AS bg_op_id,
-  '' AS bg_kind,
   a.participant AS participant,
   q.workspace AS workspace,
   COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
@@ -915,36 +824,12 @@ func listProjectCandidatesTx(
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
- UNION ALL
- SELECT 'background' AS kind,
-  '' AS request_id,
-  '' AS review_id,
-  bo.id AS bg_op_id,
-  bo.kind AS bg_kind,
-  '' AS participant,
-  bo.workspace AS workspace,
-  COALESCE((SELECT era.repo_common_dir FROM epic_research_attempts era WHERE era.operation_id=bo.id), '') AS pinned_repo_dir,
-  '' AS session,
-  '' AS profile_key,
-  0 AS setup_missing_model_retries,
-  bo.queue_turn AS last_turn,
-  0 AS served,
-  bo.rowid AS req_rowid,
-  0 AS is_coord,
-  0 AS directed,
-  bo.rowid AS tie_order
- FROM background_operations bo
- JOIN projects p ON p.id=bo.project_id
- WHERE p.id=? AND p.archived=0
-  AND bo.state='queued'
-  AND bo.kind IN (SELECT value FROM json_each(?))
 )
-SELECT kind, request_id, review_id, bg_op_id, bg_kind, participant, workspace, pinned_repo_dir, session, profile_key, setup_missing_model_retries
+SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
 		projectID,
-		projectID, nowMS,
-		projectID, string(bgKindsJSON))
+		projectID, nowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -956,8 +841,6 @@ ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
 			&c.kind,
 			&c.reqID,
 			&c.reviewID,
-			&c.bgOpID,
-			&c.bgKind,
 			&c.participant,
 			&c.workspace,
 			&c.pinnedRepoDir,
@@ -1049,33 +932,6 @@ func (s *Store) commitReviewClaimTx(
 	return &ClaimedProjectWork{Review: claimed, RepoDir: candRepoDir}, false, nil
 }
 
-func (s *Store) commitBackgroundClaimTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	cand workCandidate,
-	candRepoDir string,
-	now time.Time,
-) (*ClaimedProjectWork, bool, error) {
-	claimed, staleStopped, err := claimBackgroundOperationTx(ctx, tx, cand, now)
-	if err != nil {
-		return nil, false, err
-	}
-	claimID := ""
-	if !staleStopped && claimed != nil && claimed.Research != nil {
-		claimID = claimed.Research.Claim
-	}
-	if err := s.commitClaimWithRepo(tx, claimID, candRepoDir); err != nil {
-		return nil, false, err
-	}
-	if staleStopped {
-		return nil, true, nil
-	}
-	if claimed != nil {
-		claimed.RepoDir = candRepoDir
-	}
-	return claimed, false, nil
-}
-
 func (s *Store) commitACPAssignmentClaimTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1111,7 +967,6 @@ func (s *Store) claimProjectWorkOnce(
 	limit int,
 	opts ProjectWorkClaimOptions,
 	maxRounds int,
-	supportedBgKinds []string,
 ) (*ClaimedProjectWork, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1127,7 +982,7 @@ func (s *Store) claimProjectWorkOnce(
 		return nil, false, err
 	}
 	now := s.acpNow()
-	candidates, err := listProjectCandidatesTx(ctx, tx, projectID, supportedBgKinds, now.UnixMilli())
+	candidates, err := listProjectCandidatesTx(ctx, tx, projectID, now.UnixMilli())
 	if err != nil || len(candidates) == 0 {
 		return nil, false, err
 	}
@@ -1145,7 +1000,7 @@ func (s *Store) claimProjectWorkOnce(
 	if err != nil {
 		return nil, false, err
 	}
-	openOther, err := listOpenOtherProjectWorkTx(ctx, tx, projectID, supportedBgKinds, repoIdx)
+	openOther, err := listOpenOtherProjectWorkTx(ctx, tx, projectID, repoIdx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1159,11 +1014,8 @@ func (s *Store) claimProjectWorkOnce(
 	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
 		return nil, false, ErrClaimRepoStateStale
 	}
-	switch cand.kind {
-	case "review":
+	if cand.kind == "review" {
 		return s.commitReviewClaimTx(ctx, tx, projectID, cand, candRepoDir, maxRounds)
-	case "background":
-		return s.commitBackgroundClaimTx(ctx, tx, cand, candRepoDir, now)
 	}
 	work, err := s.commitACPAssignmentClaimTx(ctx, tx, projectID, cand, candRepoDir, now, opts.Profile)
 	return work, false, err
@@ -1177,22 +1029,7 @@ func claimSelectedACPTx(
 	now time.Time,
 	profileFn func(participant, workspace string) ACPTurnProfile,
 ) error {
-	st, err := checkRequestEpicGoalApprovedTx(ctx, tx, a.RequestID)
-	if err != nil {
-		return err
-	}
-	var goalID any
-	var goalVersion any
-	if st.Linked {
-		a.ApprovedGoalID = st.GoalID
-		a.ApprovedGoalVersion = st.ApprovedVersion
-		goalID = st.GoalID
-		goalVersion = st.ApprovedVersion
-	} else {
-		a.ApprovedGoalID = ""
-		a.ApprovedGoalVersion = 0
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL,approved_goal_id=?,approved_goal_version=? WHERE request_id=? AND participant=?`, a.Claim, goalID, goalVersion, a.RequestID, a.Participant); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, a.RequestID); err != nil {

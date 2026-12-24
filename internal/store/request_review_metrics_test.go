@@ -121,7 +121,7 @@ func TestRequestReviewMetricsMigrationV20ToV21AndLegacyUnknown(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := b.s.db.ExecContext(t.Context(), "DROP TABLE request_review_metrics; PRAGMA user_version=20;"); err != nil {
+	if _, err := b.s.db.ExecContext(t.Context(), "DROP TABLE request_review_metrics; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=20;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.s.Close(); err != nil {

@@ -3,10 +3,12 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -98,7 +100,7 @@ func TestCurrentReviewIndexUpgradesV5(t *testing.T) {
 	_, task := seed(t, s)
 	result := mustSubmitResult(t, s, task.ID, resultMutation("/v5-submit"), submitInput(resultRepoA, resultHeadA, ""))
 	review := mustAttachReview(t, s, task.ID, result.ID, resultMutation("/v5-review"), reviewInput(result, "v5"))
-	if _, err := s.db.ExecContext(t.Context(), "DROP INDEX task_reviews_current_candidate; PRAGMA user_version=5;"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "DROP INDEX task_reviews_current_candidate; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=5;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -179,9 +181,46 @@ func TestFailedMigrationRollsBackDDL(t *testing.T) {
 	}
 }
 
+// TestEpicChannelMigrationFromV25 verifies upgrading a v25 database preserves
+// existing requests and installs historical epic channel tables through v35.
+func TestEpicChannelMigrationFromV25(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v25.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mustCreateProject(t, s, "proj-v25")
+	existing := mustCreateWorkRequest(t, s, p.ID, "Legacy request")
+	if _, err := s.db.ExecContext(t.Context(), `DROP TABLE epic_channel_reads; DROP TABLE epic_channel_messages; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=25;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("upgrade from v25 failed: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	var ver int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("version=%d want %d err=%v", ver, schemaVersion, err)
+	}
+	shown, err := upgraded.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: existing.ID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotReq, ok := shown.(domain.Request)
+	if !ok || gotReq.ID != existing.ID {
+		t.Fatalf("unexpected legacy request after upgrade: %+v", shown)
+	}
+}
+
 func downgradeV28ToV27(t *testing.T, s *Store) {
 	t.Helper()
 	for _, stmt := range []string{
+		"DROP TABLE IF EXISTS legacy_request_epic_keys",
 		"DROP TABLE IF EXISTS epic_research_attempts",
 		"DROP TABLE IF EXISTS background_operations",
 		"DROP TABLE epic_goal_requests",
@@ -215,7 +254,7 @@ func TestEpicGoalsV27UpgradePreservesRequestsAndRollsBackFailure(t *testing.T) {
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
 		t.Fatal(err)
 	}
-	card := mustAddStoreCard(t, s, reqID, "", "Existing card", nil)
+	card := mustAddMigrationCard(t, s, reqID, "Existing card")
 	downgradeV28ToV27(t, s)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -251,7 +290,7 @@ func TestEpicGoalsV27UpgradePreservesRequestsAndRollsBackFailure(t *testing.T) {
 		t.Fatalf("partial v28 migration committed: version=%d epicTables=%d reqCount=%d", version, epicTables, reqCount)
 	}
 
-	// Clean upgrade to v28 preserves existing request/card and ordinary v3 behavior.
+	// Clean upgrade preserves existing request/card and ordinary v3 behavior.
 	upgraded, err := Open(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -263,13 +302,14 @@ func TestEpicGoalsV27UpgradePreservesRequestsAndRollsBackFailure(t *testing.T) {
 	if _, err := upgraded.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: card.ID, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), RequestInput{
 		State: "development", ExpectedVersion: 1,
 	}); err != nil {
-		t.Fatalf("existing v27 request must keep working after v28 upgrade: %v", err)
+		t.Fatalf("existing v27 request must keep working after upgrade: %v", err)
 	}
 }
 
 func downgradeV30ToV29(t *testing.T, s *Store) {
 	t.Helper()
 	for _, stmt := range []string{
+		"DROP TABLE IF EXISTS legacy_request_epic_keys",
 		"DROP TABLE epic_research_attempts",
 		"DROP TABLE background_operations",
 		"PRAGMA user_version=29",
@@ -282,12 +322,9 @@ func downgradeV30ToV29(t *testing.T, s *Store) {
 
 type v29SeedData struct {
 	project      domain.Project
+	reqID        string
 	legacyGoalID string
-	legacyDecKey string
-	legacyDecRes Result
-	managedGoal  domain.EpicGoal
-	managedKey   string
-	managedRes   Result
+	managedID    string
 }
 
 func seedV29GoalsDatabase(t *testing.T, path string) v29SeedData {
@@ -297,37 +334,28 @@ func seedV29GoalsDatabase(t *testing.T, path string) v29SeedData {
 		t.Fatal(err)
 	}
 	p, _ := seed(t, s)
-	legacyView := mustCreateEpicGoal(t, s, domain.RequestOwner, sampleEpicGoalInput(p.ID))
-	legacyDecKey := uuid.NewV4().String()
-	legacyDecRes, err := s.DecideEpicGoal(t.Context(), domain.RequestOwner, legacyView.Goal.ID, legacyDecKey, DecideEpicGoalInput{
-		ProjectID: p.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionChangesRequested, Comment: "legacy comment",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	managedKey := uuid.NewV4().String()
-	managedRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, managedKey, RequestEpicGoalInput{
-		ProjectID: p.ID, Brief: "Upgrade-safe managed brief", EpicKey: "upgrade-v30",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var managedGoal domain.EpicGoal
-	if err := json.Unmarshal(managedRes.Body, &managedGoal); err != nil {
-		t.Fatal(err)
-	}
+	reqID := createStoreRequest(t, s, p.ID, "Existing v29 request")
+	now := "2026-12-20T00:00:00Z"
+	legacyGoalID := uuid.NewV4().String()
+	managedID := uuid.NewV4().String()
+	decID := uuid.NewV4().String()
+	mustExecStore(t, s, `INSERT INTO epic_goals(id,project_id,epic_key,created_at,record) VALUES(?,?,?,?,?)`,
+		legacyGoalID, p.ID, "legacy-v29", now, `{"id":"`+legacyGoalID+`","project_id":"`+p.ID+`","epic_key":"legacy-v29","created_at":"`+now+`"}`)
+	mustExecStore(t, s, `INSERT INTO epic_goal_versions(goal_id,version,created_by,created_at,record) VALUES(?,1,'owner',?,?)`,
+		legacyGoalID, now, `{"goal_id":"`+legacyGoalID+`","version":1,"goal":"Unlinked v29 proposal"}`)
+	mustExecStore(t, s, `INSERT INTO epic_goal_decisions(id,goal_id,goal_version,decision,actor,created_at,record) VALUES(?,?,1,'changes_requested','owner',?,?)`,
+		decID, legacyGoalID, now, `{"id":"`+decID+`","goal_id":"`+legacyGoalID+`","project_id":"`+p.ID+`","goal_version":1,"decision":"changes_requested","actor":"owner","created_at":"`+now+`"}`)
+	mustExecStore(t, s, `INSERT INTO epic_goals(id,project_id,epic_key,created_at,record) VALUES(?,?,?,?,?)`,
+		managedID, p.ID, "upgrade-v30", now, `{"id":"`+managedID+`","project_id":"`+p.ID+`","epic_key":"upgrade-v30","brief":"Upgrade-safe brief","created_at":"`+now+`"}`)
 	downgradeV30ToV29(t, s)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return v29SeedData{
 		project:      p,
-		legacyGoalID: legacyView.Goal.ID,
-		legacyDecKey: legacyDecKey,
-		legacyDecRes: legacyDecRes,
-		managedGoal:  managedGoal,
-		managedKey:   managedKey,
-		managedRes:   managedRes,
+		reqID:        reqID,
+		legacyGoalID: legacyGoalID,
+		managedID:    managedID,
 	}
 }
 
@@ -356,46 +384,9 @@ func assertV30RollbackState(t *testing.T, path string) {
 	}
 }
 
-func assertV30UpgradedState(t *testing.T, upgraded *Store, d v29SeedData) {
-	t.Helper()
-	var version int
-	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
-		t.Fatalf("expected schema v%d, got %d err=%v", schemaVersion, version, err)
-	}
-	replayedLegacyDec, err := upgraded.DecideEpicGoal(t.Context(), domain.RequestOwner, d.legacyGoalID, d.legacyDecKey, DecideEpicGoalInput{
-		ProjectID: d.project.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionChangesRequested, Comment: "legacy comment",
-	})
-	if err != nil || string(replayedLegacyDec.Body) != string(d.legacyDecRes.Body) {
-		t.Fatalf("v29 decision receipt lost after v30 upgrade: err=%v body=%s", err, replayedLegacyDec.Body)
-	}
-	replayedManaged, err := upgraded.RequestEpicGoal(t.Context(), domain.RequestOwner, d.managedKey, RequestEpicGoalInput{
-		ProjectID: d.project.ID, Brief: "Upgrade-safe managed brief", EpicKey: "upgrade-v30",
-	})
-	if err != nil || string(replayedManaged.Body) != string(d.managedRes.Body) {
-		t.Fatalf("v29 managed goal receipt lost after v30 upgrade: err=%v body=%s", err, replayedManaged.Body)
-	}
-	gotLegacy, err := upgraded.ReadEpicGoal(t.Context(), d.project.ID, d.legacyGoalID)
-	if err != nil || gotLegacy.Research != nil || len(gotLegacy.Decisions) != 1 || len(gotLegacy.Versions) != 1 {
-		t.Fatalf("v29 legacy goal altered after v30 upgrade: %+v err=%v", gotLegacy, err)
-	}
-	gotManaged, err := upgraded.ReadEpicGoal(t.Context(), d.project.ID, d.managedGoal.ID)
-	if err != nil || gotManaged.Research != nil || gotManaged.Goal.Brief != "Upgrade-safe managed brief" {
-		t.Fatalf("v29 managed goal altered after v30 upgrade: %+v err=%v", gotManaged, err)
-	}
-	sha := strings.Repeat("a", 40)
-	_, err = upgraded.EnqueueEpicResearch(t.Context(), domain.RequestOwner, d.legacyGoalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
-		ProjectID: d.project.ID, ExpectedVersion: 1, ProjectRoot: d.project.RootPath, RepoCommonDir: filepath.Join(d.project.RootPath, ".git"), BaseSHA: sha,
-	})
-	assertStoreErrCode(t, err, "conflict")
-	enq, err := upgraded.EnqueueEpicResearch(t.Context(), domain.RequestOwner, d.managedGoal.ID, uuid.NewV4().String(), sampleResearchInput(d.project.ID, d.project.RootPath, sha, 0))
-	if err != nil || enq.Status != 200 {
-		t.Fatalf("enqueue on upgraded managed goal failed: status=%d err=%v", enq.Status, err)
-	}
-}
-
 // TestEpicResearchV29UpgradePreservesManualGoalsAndRollsBackFailure verifies
-// that a broken v30 DDL rolls back atomically without harming v29 manual goals,
-// decisions, or receipts, and that a clean v29 -> v30 upgrade preserves them.
+// that a broken v30 DDL rolls back atomically without harming v29 unlinked
+// goals, decisions, or requests, and that a clean v29 -> v35 upgrade preserves them.
 func TestEpicResearchV29UpgradePreservesManualGoalsAndRollsBackFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v29.sqlite")
 	seeded := seedV29GoalsDatabase(t, path)
@@ -415,87 +406,46 @@ func TestEpicResearchV29UpgradePreservesManualGoalsAndRollsBackFailure(t *testin
 		t.Fatal(err)
 	}
 	defer func() { _ = upgraded.Close() }()
-	assertV30UpgradedState(t, upgraded, seeded)
-}
-
-func TestEpicResearchV30QueuedAttemptMigratesWithoutNativeBinding(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v30.sqlite")
-	d := seedV29GoalsDatabase(t, path)
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
+	var version int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("expected schema v%d, got %d err=%v", schemaVersion, version, err)
 	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.ExecContext(t.Context(), epicResearchSchema); err != nil {
-		t.Fatal(err)
-	}
-	attemptID := uuid.NewV4().String()
-	now := "2026-01-01T00:00:00Z"
-	if _, err := db.ExecContext(t.Context(), `
-		INSERT INTO background_operations(id,kind,project_id,workspace,state,created_at,updated_at)
-		VALUES(?,'epic_research',?,?,'queued',?,?)`, attemptID, d.project.ID, d.project.RootPath, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(t.Context(), `
-		INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,repo_common_dir,base_sha)
-		VALUES(?,?,?,0,?,?)`, attemptID, d.managedGoal.ID, d.project.ID, filepath.Join(d.project.RootPath, ".git"), strings.Repeat("a", 40)); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	upgraded, err := Open(t.Context(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = upgraded.Close() }()
-	var mode, fp string
-	if err := upgraded.db.QueryRowContext(t.Context(),
-		`SELECT research_mode, profile_fingerprint FROM epic_research_attempts WHERE operation_id=?`,
-		attemptID).Scan(&mode, &fp); err != nil {
-		t.Fatal(err)
-	}
-	if mode != "" || fp != "" {
-		t.Fatalf("legacy attempt acquired a new policy binding: mode=%q fp=%q", mode, fp)
-	}
-	work, err := upgraded.ClaimProjectWork(t.Context(), d.project.ID, ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
-	if err != nil || work != nil {
-		t.Fatalf("expected legacy v30 attempt to fail closed without claim, got work=%+v err=%v", work, err)
-	}
-	view, err := upgraded.ReadEpicGoal(t.Context(), d.project.ID, d.managedGoal.ID)
-	if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchFailed || view.Research.ReasonCode != "research_policy_changed" {
-		t.Fatalf("expected legacy v30 attempt failed with research_policy_changed, got %+v err=%v", view.Research, err)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM epic_goals WHERE id=?", seeded.legacyGoalID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM epic_goals WHERE id=?", seeded.managedID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM epic_goal_decisions WHERE goal_id=?", seeded.legacyGoalID, 1)
+	if _, err := upgraded.ReadRequest(t.Context(), RequestTarget{RequestID: seeded.reqID, Actor: domain.RequestOwner, Action: "show"}, RequestQuery{}); err != nil {
+		t.Fatalf("v29 request unreadable after upgrade: %v", err)
 	}
 }
 
 func TestReservedV34FreshUpgradeAndExistingDataPreserved(t *testing.T) {
-	t.Run("fresh-database", testFreshDatabaseReservesV34)
-	t.Run("v33-upgrade-preserves-bindings", testV33UpgradeReservesV34)
+	t.Run("fresh-database", testFreshDatabaseReachesV35)
+	t.Run("v33-upgrade-preserves-bindings", testV33UpgradeReachesV35)
 	t.Run("v33-corrupt-schema-rolls-back-user-version", testV33CorruptSchemaRollsBackUserVersion)
 	t.Run("existing-v34-preserves-foreign-table-and-domain-data", testExistingV34PreservesData)
 }
 
-func testFreshDatabaseReservesV34(t *testing.T) {
+func testFreshDatabaseReachesV35(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fresh.sqlite")
 	s, err := Open(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var version int
-	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
-		t.Fatalf("expected user_version=34, got %d err=%v", version, err)
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("expected user_version=%d, got %d err=%v", schemaVersion, version, err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := Open(t.Context(), path)
 	if err != nil {
-		t.Fatalf("reopen fresh v34 database: %v", err)
+		t.Fatalf("reopen fresh v35 database: %v", err)
 	}
 	defer func() { _ = reopened.Close() }()
 }
 
-func testV33UpgradeReservesV34(t *testing.T) {
+func testV33UpgradeReachesV35(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v33.sqlite")
 	s, err := Open(t.Context(), path)
 	if err != nil {
@@ -519,7 +469,7 @@ func testV33UpgradeReservesV34(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeReceipts := receiptDump(t, s)
-	if _, err := s.db.ExecContext(t.Context(), "PRAGMA user_version=33;"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE legacy_request_epic_keys; PRAGMA user_version=33;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -528,23 +478,23 @@ func testV33UpgradeReservesV34(t *testing.T) {
 
 	upgraded, err := Open(t.Context(), path)
 	if err != nil {
-		t.Fatalf("upgrade v33->v34: %v", err)
+		t.Fatalf("upgrade v33->v35: %v", err)
 	}
 	defer func() { _ = upgraded.Close() }()
 	var version int
-	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
-		t.Fatalf("expected user_version=34 after v33 upgrade, got %d err=%v", version, err)
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("expected user_version=%d after v33 upgrade, got %d err=%v", schemaVersion, version, err)
 	}
 	afterSnap, err := upgraded.Snapshot(t.Context())
 	if err != nil || !reflect.DeepEqual(beforeSnap, afterSnap) {
-		t.Fatalf("v33->v34 changed snapshot: err=%v", err)
+		t.Fatalf("v33->v35 changed snapshot: err=%v", err)
 	}
 	if string(beforeReceipts) != string(receiptDump(t, upgraded)) {
-		t.Fatal("v33->v34 altered mutation receipts")
+		t.Fatal("v33->v35 altered mutation receipts")
 	}
 	gotBinding, found, err := upgraded.ProjectACPBinding(t.Context(), p.ID)
 	if err != nil || !found || gotBinding.Coordinator.Name != "coord" || gotBinding.MaxConcurrentRequests != 2 {
-		t.Fatalf("v33->v34 lost project binding: found=%v binding=%+v err=%v", found, gotBinding, err)
+		t.Fatalf("v33->v35 lost project binding: found=%v binding=%+v err=%v", found, gotBinding, err)
 	}
 }
 
@@ -555,9 +505,9 @@ func testV33CorruptSchemaRollsBackUserVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Dropping task_reviews fails the schema verification that runs AFTER
-	// migrateReservedV34 inside commitAfterSchemaCheck, proving PRAGMA
-	// user_version=34 rolls back with the common migration transaction.
-	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE task_reviews; PRAGMA user_version=33;"); err != nil {
+	// migrateReservedV34 and migrateLegacyEpicRemoval inside commitAfterSchemaCheck,
+	// proving PRAGMA user_version rolls back with the common migration transaction.
+	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE task_reviews; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=33;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -589,6 +539,8 @@ func testExistingV34PreservesData(t *testing.T) {
 	if _, err := s.db.ExecContext(t.Context(), `
 		CREATE TABLE legacy_marker (id TEXT PRIMARY KEY, marker TEXT NOT NULL);
 		INSERT INTO legacy_marker(id, marker) VALUES('m1', 'keep-v34');
+		DROP TABLE legacy_request_epic_keys;
+		PRAGMA user_version=34;
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -598,13 +550,13 @@ func testExistingV34PreservesData(t *testing.T) {
 
 	reopened, err := Open(t.Context(), path)
 	if err != nil {
-		t.Fatalf("reopen existing v34 database: %v", err)
+		t.Fatalf("upgrade existing v34 database: %v", err)
 	}
 	defer func() { _ = reopened.Close() }()
 
 	var version int
-	if err := reopened.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
-		t.Fatalf("expected user_version=34, got %d err=%v", version, err)
+	if err := reopened.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("expected user_version=%d, got %d err=%v", schemaVersion, version, err)
 	}
 	var marker string
 	if err := reopened.db.QueryRowContext(t.Context(), "SELECT marker FROM legacy_marker WHERE id='m1'").Scan(&marker); err != nil || marker != "keep-v34" {
@@ -613,15 +565,15 @@ func testExistingV34PreservesData(t *testing.T) {
 	if _, err := reopened.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, Action: "show"}, RequestQuery{}); err != nil {
 		t.Fatalf("existing v34 request unreadable: %v", err)
 	}
-	if nextReq := createStoreRequest(t, reopened, p.ID, "New request on v34"); nextReq == "" {
-		t.Fatal("failed to create new request on reopened v34 database")
+	if nextReq := createStoreRequest(t, reopened, p.ID, "New request on v35"); nextReq == "" {
+		t.Fatal("failed to create new request on upgraded v35 database")
 	}
-	assertV34CorruptAndFutureRejected(t)
+	assertV35CorruptAndFutureRejected(t)
 }
 
-func assertV34CorruptAndFutureRejected(t *testing.T) {
+func assertV35CorruptAndFutureRejected(t *testing.T) {
 	t.Helper()
-	corruptPath := filepath.Join(t.TempDir(), "corrupt-v34.sqlite")
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-v35.sqlite")
 	cs, err := Open(t.Context(), corruptPath)
 	if err != nil {
 		t.Fatal(err)
@@ -634,15 +586,15 @@ func assertV34CorruptAndFutureRejected(t *testing.T) {
 	}
 	if bad, err := Open(t.Context(), corruptPath); err == nil {
 		_ = bad.Close()
-		t.Fatal("corrupt v34 database missing project_acp_bindings opened")
+		t.Fatal("corrupt v35 database missing project_acp_bindings opened")
 	}
 
-	futurePath := filepath.Join(t.TempDir(), "future-v35.sqlite")
+	futurePath := filepath.Join(t.TempDir(), "future-v36.sqlite")
 	fs, err := Open(t.Context(), futurePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fs.db.ExecContext(t.Context(), "PRAGMA user_version=35;"); err != nil {
+	if _, err := fs.db.ExecContext(t.Context(), "PRAGMA user_version=36;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Close(); err != nil {
@@ -652,6 +604,812 @@ func assertV34CorruptAndFutureRejected(t *testing.T) {
 		if bad != nil {
 			_ = bad.Close()
 		}
-		t.Fatalf("expected unsupported schema version error for v35, got %v", err)
+		t.Fatalf("expected unsupported schema version error for v36, got %v", err)
+	}
+}
+
+type v34Fixture struct {
+	path      string
+	projectID string
+	reqID     string
+	rootPath  string
+}
+
+func createV34Fixture(t *testing.T, name string) v34Fixture {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name+".sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mustCreateProject(t, s, name)
+	req := mustCreateWorkRequest(t, s, p.ID, "Legacy fixture request")
+	mustExecStore(t, s, `DROP TABLE legacy_request_epic_keys; PRAGMA user_version=34;`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return v34Fixture{path: path, projectID: p.ID, reqID: req.ID, rootPath: p.RootPath}
+}
+
+func execSQLOnPath(t *testing.T, path, stmt string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), stmt, args...); err != nil {
+		t.Fatalf("exec %q: %v", stmt, err)
+	}
+}
+
+func seedLegacyEpicGoalRow(t *testing.T, path, projectID string) string {
+	t.Helper()
+	goalID := uuid.NewV4().String()
+	now := "2026-12-20T00:00:00Z"
+	execSQLOnPath(t, path, `INSERT INTO epic_goals(id,project_id,epic_key,created_at,record) VALUES(?,?,?,?,?)`,
+		goalID, projectID, "epic-legacy", now, `{"id":"`+goalID+`","project_id":"`+projectID+`","epic_key":"epic-legacy","created_at":"`+now+`"}`)
+	execSQLOnPath(t, path, `INSERT INTO epic_goal_versions(goal_id,version,created_by,created_at,record) VALUES(?,1,'owner',?,?)`,
+		goalID, now, `{"goal_id":"`+goalID+`","version":1,"goal":"Legacy goal"}`)
+	return goalID
+}
+
+func assertV34UnmodifiedAfterFailedOpen(t *testing.T, path string, wantArchiveCount, wantReceiptCount int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var version, archiveExists, receipts int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name IN ('legacy_request_epic_keys','legacy_request_epic_keys_project_key')").Scan(&archiveExists); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM mutation_receipts").Scan(&receipts); err != nil {
+		t.Fatal(err)
+	}
+	if version != 34 || archiveExists != wantArchiveCount || receipts != wantReceiptCount {
+		t.Fatalf("failed v34->v35 open mutated database: version=%d archiveExists=%d receipts=%d (want 34, %d, %d)",
+			version, archiveExists, receipts, wantArchiveCount, wantReceiptCount)
+	}
+}
+
+func countArchiveObjects(t *testing.T, path string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var n int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name IN ('legacy_request_epic_keys','legacy_request_epic_keys_project_key')").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func countTableRows(t *testing.T, path, table string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var n int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM "+table).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+const acpTurnsEmptyViewCols = `'' AS claim_id,'' AS project_id,'' AS request_id,'' AS participant,'' AS role,NULL AS card_id,` +
+	`'closed' AS status,'running' AS phase,'' AS claimed_at,NULL AS prompt_started_at,NULL AS ended_at,NULL AS reconciled_at,` +
+	`NULL AS duration_ms,NULL AS setup_ms,NULL AS prompt_ms,NULL AS outcome,NULL AS failure_kind,NULL AS stop_reason,` +
+	`0 AS handed_off,0 AS blocked,NULL AS unblocked_at,NULL AS session_reused,NULL AS adapter,NULL AS adapter_version,` +
+	`NULL AS profile_key,NULL AS configured_model,NULL AS configured_level_id,NULL AS configured_level_value,` +
+	`NULL AS usage_model_calls,NULL AS usage_input_tokens,NULL AS usage_output_tokens,NULL AS usage_cached_read_tokens,` +
+	`NULL AS usage_cached_write_tokens,NULL AS usage_thought_tokens,NULL AS usage_total_tokens,` +
+	`NULL AS usage_cost_amount,NULL AS usage_cost_currency,NULL AS recovery_mode,NULL AS approved_goal_id,NULL AS approved_goal_version,` +
+	`NULL AS activity_kind,NULL AS activity_status,NULL AS activity_observed_at`
+
+const epicResearchAttemptsEmptyViewCols = `'' AS operation_id,'' AS goal_id,'' AS project_id,0 AS expected_version,'' AS decision_id,` +
+	`'' AS repo_common_dir,'' AS base_sha,NULL AS produced_version,0 AS active,'' AS research_mode,'' AS profile_fingerprint`
+
+func insertLegacyACPTurnWithGoalBinding(t *testing.T, path, projectID, reqID, now string) {
+	t.Helper()
+	execSQLOnPath(t, path, `INSERT INTO acp_turns(
+ claim_id,project_id,request_id,participant,role,status,phase,claimed_at,ended_at,outcome,approved_goal_id,approved_goal_version
+) VALUES(?,?,?,'coordinator','coordinator','closed','running',?,?,'completed',?,1)`,
+		uuid.NewV4().String(), projectID, reqID, now, now, uuid.NewV4().String())
+}
+
+func insertLegacyEpicResearchAttemptRow(t *testing.T, path, projectID, rootPath, now string, active int) {
+	t.Helper()
+	goalID := seedLegacyEpicGoalRow(t, path, projectID)
+	opID := uuid.NewV4().String()
+	state := "succeeded"
+	if active == 1 {
+		state = "queued"
+	}
+	execSQLOnPath(t, path, `INSERT INTO background_operations(id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at)
+ VALUES(?,'epic_research',?,?,?,'','',0,?,?)`, opID, projectID, rootPath, state, now, now)
+	execSQLOnPath(t, path, `INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,produced_version,active,research_mode,profile_fingerprint)
+ VALUES(?,?,?,0,'',?,?,NULL,?,'','')`, opID, goalID, projectID, filepath.Join(rootPath, ".git"), strings.Repeat("a", 40), active)
+}
+
+func replaceTableWithEmptyView(t *testing.T, path, table, selectCols string) {
+	t.Helper()
+	execSQLOnPath(t, path, "PRAGMA foreign_keys=OFF; DROP TABLE "+table+"; CREATE VIEW "+table+" AS SELECT "+selectCols+" WHERE 0;")
+}
+
+// Observable failure: upgrading a v34 database with legacy epic goal links,
+// epic research rows, epic_work requests, completed linked results, dangling
+// bindings on turns/cards/reviews/plans, pre-existing archive objects, or
+// damaged/view-substituted epic schema could silently release previously gated
+// work into the live queue, allow stale linked results into delivery, or lose
+// legacy channel memberships.
+func TestV34ToV35RejectsIncompatibleLegacyEpicDataFailClosed(t *testing.T) {
+	now := "2026-12-20T00:00:00Z"
+	sampleEpicWork := `{"goal_id":"` + uuid.NewV4().String() + `","version":1,"goal":"Legacy","boundaries":["local"],"criteria":[{"id":"c1","description":"d","required":true}],"item":{"key":"item-1","title":"Item 1"}}`
+	sampleSHA := strings.Repeat("a", 40)
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, f v34Fixture)
+	}{
+		{
+			name: "early_link_without_epic_work",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				execSQLOnPath(t, f.path, `INSERT INTO epic_goal_requests(request_id,goal_id,project_id,delivery_item_key,linked_at) VALUES(?,?,?,'item-1',?)`,
+					f.reqID, goalID, f.projectID, now)
+			},
+		},
+		{
+			name: "paused_linked_work",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.state','in_progress','$.epic_work',json(?)) WHERE id=?`,
+					sampleEpicWork, f.reqID)
+				execSQLOnPath(t, f.path, `INSERT INTO epic_goal_requests(request_id,goal_id,project_id,delivery_item_key,linked_at) VALUES(?,?,?,'item-1',?)`,
+					f.reqID, goalID, f.projectID, now)
+			},
+		},
+		{
+			name: "completed_linked_result",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				resultJSON := `{"epic_goal_version":1,"cards":[],"revision":"` + sampleSHA + `","verification":"ok","summary":"done","author":"coordinator","created_at":"` + now + `"}`
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.state','done','$.epic_work',json(?),'$.result',json(?)) WHERE id=?`,
+					sampleEpicWork, resultJSON, f.reqID)
+				execSQLOnPath(t, f.path, `INSERT INTO epic_goal_requests(request_id,goal_id,project_id,delivery_item_key,linked_at) VALUES(?,?,?,'item-1',?)`,
+					f.reqID, goalID, f.projectID, now)
+			},
+		},
+		{
+			name: "lone_epic_work_without_link",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.epic_work',json(?)) WHERE id=?`,
+					sampleEpicWork, f.reqID)
+			},
+		},
+		{
+			name: "lone_result_epic_goal_version",
+			mutate: func(t *testing.T, f v34Fixture) {
+				resultJSON := `{"epic_goal_version":1,"cards":[],"revision":"` + sampleSHA + `","verification":"ok","summary":"done","author":"coordinator","created_at":"` + now + `"}`
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.state','done','$.result',json(?)) WHERE id=?`,
+					resultJSON, f.reqID)
+			},
+		},
+		{
+			name: "dangling_assignment_goal_binding",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `UPDATE acp_assignments SET approved_goal_id=?, approved_goal_version=1 WHERE request_id=?`,
+					uuid.NewV4().String(), f.reqID)
+			},
+		},
+		{
+			name: "dangling_acp_turn_goal_binding",
+			mutate: func(t *testing.T, f v34Fixture) {
+				insertLegacyACPTurnWithGoalBinding(t, f.path, f.projectID, f.reqID, now)
+			},
+		},
+		{
+			name: "dangling_request_card_goal_binding",
+			mutate: func(t *testing.T, f v34Fixture) {
+				cardID := uuid.NewV4().String()
+				execSQLOnPath(t, f.path, `INSERT INTO request_cards(id,request_id,record,created_at,submitted_goal_id,submitted_goal_version)
+ VALUES(?,?,'{}',?,?,1)`, cardID, f.reqID, now, uuid.NewV4().String())
+			},
+		},
+		{
+			name: "dangling_request_review_goal_binding",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,record,approved_goal_id,approved_goal_version
+) VALUES(?,?,1,1,'t1','r1','hybrid','passed',?,?,?,'ok','{}',?,1)`,
+					uuid.NewV4().String(), f.reqID, sampleSHA, sampleSHA, `[]`, uuid.NewV4().String())
+			},
+		},
+		{
+			name: "request_plan_version_with_epic_goal_version",
+			mutate: func(t *testing.T, f v34Fixture) {
+				planRec := `{"epic_goal_version":1,"request_id":"` + f.reqID + `","version":1,"text":"Plan","cards":[],"author":"coordinator","created_at":"` + now + `"}`
+				execSQLOnPath(t, f.path, `INSERT INTO request_plan_versions(request_id,version,author,created_at,record) VALUES(?,1,'coordinator',?,?)`,
+					f.reqID, now, planRec)
+			},
+		},
+		{
+			name: "corrupted_non_object_request_plan_version_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO request_plan_versions(request_id,version,author,created_at,record) VALUES(?,1,'coordinator',?,'[]')`,
+					f.reqID, now)
+			},
+		},
+		{
+			name: "legacy_goal_version_requests_snapshot_after_link_loss",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				links := `[{"goal_id":"` + goalID + `","project_id":"` + f.projectID + `","request_id":"` + f.reqID + `","delivery_item_key":"item-1","linked_at":"` + now + `"}]`
+				execSQLOnPath(t, f.path, `UPDATE epic_goal_versions SET record=json_set(record,'$.requests',json(?)) WHERE goal_id=? AND version=1`,
+					links, goalID)
+			},
+		},
+		{
+			name: "legacy_goal_decision_requests_snapshot_after_link_loss",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				decID := uuid.NewV4().String()
+				decRec := `{"id":"` + decID + `","goal_id":"` + goalID + `","project_id":"` + f.projectID + `","goal_version":1,"decision":"approved","actor":"owner","created_at":"` + now + `","requests":[{"goal_id":"` + goalID + `","project_id":"` + f.projectID + `","request_id":"` + f.reqID + `","delivery_item_key":"item-1","linked_at":"` + now + `"}]}`
+				execSQLOnPath(t, f.path, `INSERT INTO epic_goal_decisions(id,goal_id,goal_version,decision,actor,created_at,record) VALUES(?,?,1,'approved','owner',?,?)`,
+					decID, goalID, now, decRec)
+			},
+		},
+		{
+			name: "corrupted_non_object_epic_goal_version_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				goalID := seedLegacyEpicGoalRow(t, f.path, f.projectID)
+				execSQLOnPath(t, f.path, `UPDATE epic_goal_versions SET record='[]' WHERE goal_id=? AND version=1`, goalID)
+			},
+		},
+		{
+			name: "legacy_completed_epic_research_attempt_row",
+			mutate: func(t *testing.T, f v34Fixture) {
+				insertLegacyEpicResearchAttemptRow(t, f.path, f.projectID, f.rootPath, now, 0)
+			},
+		},
+		{
+			name: "legacy_background_operation_epic_research_only",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `INSERT INTO background_operations(id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at)
+ VALUES(?,'epic_research',?,?,'failed','','old',0,?,?)`, uuid.NewV4().String(), f.projectID, f.rootPath, now, now)
+			},
+		},
+		{
+			name: "preexisting_legacy_archive_table",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.epic_key','epic-real') WHERE id=?`, f.reqID)
+				execSQLOnPath(t, f.path, `CREATE TABLE legacy_request_epic_keys(request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, epic_key TEXT NOT NULL);
+INSERT INTO legacy_request_epic_keys(request_id,project_id,epic_key) VALUES(?,?,'epic-stale');`, f.reqID, f.projectID)
+			},
+		},
+		{
+			name: "preexisting_legacy_archive_view",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `CREATE VIEW legacy_request_epic_keys AS SELECT '' AS request_id,'' AS project_id,'' AS epic_key WHERE 0`)
+			},
+		},
+		{
+			name: "preexisting_legacy_archive_index",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `CREATE INDEX legacy_request_epic_keys_project_key ON work_requests(project_id)`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_epic_goal_requests",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `DROP TABLE epic_goal_requests`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_epic_channel_messages",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `DROP TABLE epic_channel_messages`)
+			},
+		},
+		{
+			name: "corrupted_schema_dropped_epic_research_attempts",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `DROP TABLE epic_research_attempts`)
+			},
+		},
+		{
+			name: "corrupted_schema_view_for_epic_goal_requests",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableWithEmptyView(t, f.path, "epic_goal_requests", `'' AS request_id,'' AS goal_id,'' AS project_id,'' AS delivery_item_key,'' AS linked_at`)
+			},
+		},
+		{
+			name: "corrupted_schema_view_for_acp_turns",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableWithEmptyView(t, f.path, "acp_turns", acpTurnsEmptyViewCols)
+			},
+		},
+		{
+			name: "corrupted_schema_view_for_request_plan_versions",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableWithEmptyView(t, f.path, "request_plan_versions", `'' AS request_id,1 AS version,'coordinator' AS author,'' AS created_at,'{}' AS record`)
+			},
+		},
+		{
+			name: "corrupted_schema_view_for_epic_goal_versions",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableWithEmptyView(t, f.path, "epic_goal_versions", `'' AS goal_id,1 AS version,'owner' AS created_by,'' AS created_at,'{}' AS record`)
+			},
+		},
+		{
+			name: "corrupted_schema_view_for_epic_research_attempts",
+			mutate: func(t *testing.T, f v34Fixture) {
+				replaceTableWithEmptyView(t, f.path, "epic_research_attempts", epicResearchAttemptsEmptyViewCols)
+			},
+		},
+		{
+			name: "corrupted_non_json_work_request_record",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `PRAGMA foreign_keys=OFF;
+CREATE TABLE work_requests_corrupt(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, record TEXT NOT NULL, started_at TEXT, review_required INTEGER NOT NULL DEFAULT 0);
+INSERT INTO work_requests_corrupt(id,project_id,record,started_at,review_required) SELECT id,project_id,'{corrupt',started_at,review_required FROM work_requests;
+DROP TABLE work_requests;
+ALTER TABLE work_requests_corrupt RENAME TO work_requests;`)
+			},
+		},
+		{
+			name: "corrupted_non_text_epic_key",
+			mutate: func(t *testing.T, f v34Fixture) {
+				execSQLOnPath(t, f.path, `UPDATE work_requests SET record=json_set(record,'$.epic_key',12345) WHERE id=?`, f.reqID)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := createV34Fixture(t, tc.name)
+			tc.mutate(t, f)
+			archiveBefore := countArchiveObjects(t, f.path)
+			receiptsBefore := countTableRows(t, f.path, "mutation_receipts")
+
+			s, err := Open(t.Context(), f.path)
+			if err == nil {
+				_ = s.Close()
+				t.Fatalf("%s: expected fail-closed error, but Open succeeded", tc.name)
+			}
+			if !errors.Is(err, ErrIncompatibleLegacyEpicData) {
+				t.Fatalf("%s: expected ErrIncompatibleLegacyEpicData, got %v", tc.name, err)
+			}
+			assertV34UnmodifiedAfterFailedOpen(t, f.path, archiveBefore, receiptsBefore)
+		})
+	}
+}
+
+// Observable failure: a v35 database tampered with after upgrade could bypass
+// the compatibility gate if the check only ran when version < 35 or omitted
+// acp_turns / request_plan_versions / epic_research_attempts / historical views.
+func TestV35ReopenRejectsTamperedLegacyEpicData(t *testing.T) {
+	now := "2026-12-20T00:00:00Z"
+	cases := []struct {
+		name   string
+		tamper func(t *testing.T, path, projectID, rootPath, reqID string)
+	}{
+		{
+			name: "epic_goal_requests_row",
+			tamper: func(t *testing.T, path, projectID, _, reqID string) {
+				goalID := seedLegacyEpicGoalRow(t, path, projectID)
+				execSQLOnPath(t, path, `INSERT INTO epic_goal_requests(request_id,goal_id,project_id,delivery_item_key,linked_at) VALUES(?,?,?,'item-1',?)`,
+					reqID, goalID, projectID, now)
+			},
+		},
+		{
+			name: "epic_research_attempts_row",
+			tamper: func(t *testing.T, path, projectID, rootPath, _ string) {
+				insertLegacyEpicResearchAttemptRow(t, path, projectID, rootPath, now, 0)
+			},
+		},
+		{
+			name: "background_operation_epic_research_row",
+			tamper: func(t *testing.T, path, projectID, rootPath, _ string) {
+				execSQLOnPath(t, path, `INSERT INTO background_operations(id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at)
+ VALUES(?,'epic_research',?,?,'queued','','',0,?,?)`, uuid.NewV4().String(), projectID, rootPath, now, now)
+			},
+		},
+		{
+			name: "dangling_acp_turn_goal_binding",
+			tamper: func(t *testing.T, path, projectID, _, reqID string) {
+				insertLegacyACPTurnWithGoalBinding(t, path, projectID, reqID, now)
+			},
+		},
+		{
+			name: "request_plan_version_with_epic_goal_version",
+			tamper: func(t *testing.T, path, _, _, reqID string) {
+				planRec := `{"epic_goal_version":1,"request_id":"` + reqID + `","version":1,"text":"Plan","cards":[],"author":"coordinator","created_at":"` + now + `"}`
+				execSQLOnPath(t, path, `INSERT INTO request_plan_versions(request_id,version,author,created_at,record) VALUES(?,1,'coordinator',?,?)`,
+					reqID, now, planRec)
+			},
+		},
+		{
+			name: "view_for_acp_turns",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableWithEmptyView(t, path, "acp_turns", acpTurnsEmptyViewCols)
+			},
+		},
+		{
+			name: "view_for_request_plan_versions",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableWithEmptyView(t, path, "request_plan_versions", `'' AS request_id,1 AS version,'coordinator' AS author,'' AS created_at,'{}' AS record`)
+			},
+		},
+		{
+			name: "view_for_epic_goal_versions",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableWithEmptyView(t, path, "epic_goal_versions", `'' AS goal_id,1 AS version,'owner' AS created_by,'' AS created_at,'{}' AS record`)
+			},
+		},
+		{
+			name: "view_for_epic_research_attempts",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				replaceTableWithEmptyView(t, path, "epic_research_attempts", epicResearchAttemptsEmptyViewCols)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".sqlite")
+			s, err := Open(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := mustCreateProject(t, s, "tamper-proj")
+			req := mustCreateWorkRequest(t, s, p.ID, "Tamper target")
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			tc.tamper(t, path, p.ID, p.RootPath, req.ID)
+
+			reopened, err := Open(t.Context(), path)
+			if err == nil {
+				_ = reopened.Close()
+				t.Fatalf("%s: expected tampered v35 DB to fail closed on reopen", tc.name)
+			}
+			if !errors.Is(err, ErrIncompatibleLegacyEpicData) {
+				t.Fatalf("%s: expected ErrIncompatibleLegacyEpicData, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func assertLegacyArchivedKey(t *testing.T, s *Store, requestID, wantProjectID, wantEpicKey string) {
+	t.Helper()
+	var gotProjectID, gotEpicKey string
+	err := s.db.QueryRowContext(t.Context(), "SELECT project_id, epic_key FROM legacy_request_epic_keys WHERE request_id=?", requestID).Scan(&gotProjectID, &gotEpicKey)
+	if err != nil {
+		t.Fatalf("legacy_request_epic_keys(%s): %v", requestID, err)
+	}
+	if gotProjectID != wantProjectID || gotEpicKey != wantEpicKey {
+		t.Fatalf("legacy_request_epic_keys(%s) = (%q,%q), want (%q,%q)", requestID, gotProjectID, gotEpicKey, wantProjectID, wantEpicKey)
+	}
+}
+
+func mustExecStore(t *testing.T, s *Store, query string, args ...any) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(), query, args...); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func assertFreshV35DB(t *testing.T) {
+	t.Helper()
+	freshPath := filepath.Join(t.TempDir(), "fresh.sqlite")
+	fresh, err := Open(t.Context(), freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fresh.Close() }()
+	var ver, archiveCount int
+	if err := fresh.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("fresh DB version=%d want %d err=%v", ver, schemaVersion, err)
+	}
+	if err := fresh.db.QueryRowContext(t.Context(), "SELECT count(*) FROM legacy_request_epic_keys").Scan(&archiveCount); err != nil || archiveCount != 0 {
+		t.Fatalf("fresh DB archive count=%d err=%v", archiveCount, err)
+	}
+}
+
+func assertStoreRowCount(t *testing.T, s *Store, query string, arg any, want int) {
+	t.Helper()
+	var got int
+	if err := s.db.QueryRowContext(t.Context(), query, arg).Scan(&got); err != nil || got != want {
+		t.Fatalf("%s: got %d want %d err=%v", query, got, want, err)
+	}
+}
+
+func mustAddMigrationCard(t *testing.T, s *Store, reqID, title string) domain.RequestCard {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{Title: title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c domain.RequestCard
+	if err := json.Unmarshal(res.Body, &c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func seedEligibleV34DB(t *testing.T, path string) (projectID, reqEpicKeyID, reqPlainID, cardID, reviewID, unlinkedGoalID string, receiptsBefore int) {
+	t.Helper()
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mustCreateProject(t, s, "eligible-proj")
+	reqEpicKey := mustCreateWorkRequest(t, s, p.ID, "Channel-key request")
+	reqPlain := mustCreateWorkRequest(t, s, p.ID, "Plain request")
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqEpicKey.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	card := mustAddMigrationCard(t, s, reqEpicKey.ID, "Preserved card")
+	reviewID = uuid.NewV4().String()
+	now := "2026-12-20T00:00:00Z"
+	shaA, shaB := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	mustExecStore(t, s, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,record
+) VALUES(?,?,1,1,'t1','r1','hybrid','failed',?,?,?,'ok','{}')`, reviewID, reqEpicKey.ID, shaA, shaB, `[]`)
+	mustExecStore(t, s, `INSERT INTO request_plan_versions(request_id,version,author,created_at,record)
+ VALUES(?,1,'coordinator',?,?)`, reqEpicKey.ID, now, `{"request_id":"`+reqEpicKey.ID+`","version":1,"text":"Clean plan","cards":[],"author":"coordinator","created_at":"`+now+`"}`)
+	mustExecStore(t, s, `UPDATE acp_assignments SET phase='blocked' WHERE request_id=? AND participant='coordinator'`, reqEpicKey.ID)
+	mustExecStore(t, s, `UPDATE work_requests SET record=json_set(record,'$.epic_key','epic-15') WHERE id=?`, reqEpicKey.ID)
+	mustExecStore(t, s, `INSERT INTO epic_channel_messages(project_id,epic_key,seq,id,source_request_id,author,author_role,created_at,record)
+ VALUES(?,'epic-15',1,?,?,'coordinator','coordinator',?,'{}')`, p.ID, uuid.NewV4().String(), reqEpicKey.ID, now)
+	mustExecStore(t, s, `INSERT INTO epic_channel_reads(request_id,participant,project_id,epic_key,last_read_seq,updated_at)
+ VALUES(?,'coordinator',?,'epic-15',1,?)`, reqEpicKey.ID, p.ID, now)
+	mustExecStore(t, s, `DROP TABLE legacy_request_epic_keys; PRAGMA user_version=34;`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Add an unlinked epic goal proposal and unlinked decision (zero rows in epic_goal_requests).
+	unlinkedGoalID = seedLegacyEpicGoalRow(t, path, p.ID)
+	decID := uuid.NewV4().String()
+	execSQLOnPath(t, path, `INSERT INTO epic_goal_decisions(id,goal_id,goal_version,decision,actor,created_at,record) VALUES(?,?,1,'deferred','owner',?,?)`,
+		decID, unlinkedGoalID, now, `{"id":"`+decID+`","goal_id":"`+unlinkedGoalID+`","project_id":"`+p.ID+`","goal_version":1,"decision":"deferred","actor":"owner","created_at":"`+now+`"}`)
+	return p.ID, reqEpicKey.ID, reqPlain.ID, card.ID, reviewID, unlinkedGoalID, countTableRows(t, path, "mutation_receipts")
+}
+
+// Observable failure: upgrading an ordinary v34 database with unlinked epic_key
+// channel records, unlinked proposals, cards, reviews, receipts, or blocked
+// assignments could falsely reject an eligible DB, drop legacy history, leak
+// epic_key into current WorkRequest representations, or populate the archive for
+// brand-new requests.
+func TestV34ToV35UpgradesEligibleDBAndPreservesLegacyData(t *testing.T) {
+	assertFreshV35DB(t)
+
+	path := filepath.Join(t.TempDir(), "eligible-v34.sqlite")
+	projectID, reqEpicKeyID, reqPlainID, cardID, reviewID, unlinkedGoalID, receiptsBefore := seedEligibleV34DB(t, path)
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("eligible v34 upgrade failed: %v", err)
+	}
+	var ver int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("upgraded version=%d want %d err=%v", ver, schemaVersion, err)
+	}
+	assertLegacyArchivedKey(t, upgraded, reqEpicKeyID, projectID, "epic-15")
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM legacy_request_epic_keys WHERE 1=?", 1, 1)
+
+	// Current public representation must not include epic_key or epic_work.
+	shown, err := upgraded.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqEpicKeyID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shownJSON, err := json.Marshal(shown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(shownJSON), "epic_key") || strings.Contains(string(shownJSON), "epic_work") {
+		t.Fatalf("current WorkRequest representation leaked epic field: %s", shownJSON)
+	}
+
+	var phase string
+	if err := upgraded.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqEpicKeyID).Scan(&phase); err != nil || phase != "blocked" {
+		t.Fatalf("blocked assignment not preserved: phase=%q err=%v", phase, err)
+	}
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM request_cards WHERE id=?", cardID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM request_reviews WHERE id=?", reviewID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM epic_channel_messages WHERE project_id=?", projectID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM epic_channel_reads WHERE request_id=?", reqEpicKeyID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM epic_goals WHERE id=?", unlinkedGoalID, 1)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM mutation_receipts WHERE 1=?", 1, receiptsBefore)
+
+	// New requests created after v35 never populate legacy_request_epic_keys.
+	newReq := mustCreateWorkRequest(t, upgraded, projectID, "Post-v35 request")
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM legacy_request_epic_keys WHERE request_id=?", reqPlainID, 0)
+	assertStoreRowCount(t, upgraded, "SELECT count(*) FROM legacy_request_epic_keys WHERE request_id=?", newReq.ID, 0)
+	if err := upgraded.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("reopen v35 failed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	assertLegacyArchivedKey(t, reopened, reqEpicKeyID, projectID, "epic-15")
+}
+
+type v34ReplayFixture struct {
+	path              string
+	projectID         string
+	extProjectID      string
+	reqStartCloseID   string
+	reqReplayID       string
+	reqExtID          string
+	extIn             CloseExternalRequestInput
+	startKeyReplay    string
+	startTargetReplay RequestTarget
+	v34ReceiptBody    []byte
+}
+
+const (
+	v34ReplayRequestID = "11111111-1111-4111-8111-111111111111"
+	// Fixed SHA-256 of pre-v35 requestMutation JSON for start on v34ReplayRequestID:
+	// {"Target":{"Action":"start","Actor":"coordinator","RequestID":"11111111-1111-4111-8111-111111111111","CardID":"","DecisionID":"","ReviewID":""},"Input":{}}
+	v34StartPayloadHash = "8902cb219c035e5cd6dc7fa6376e04abcad83767d7c2f5ba3d06169eb75e38b4"
+)
+
+func seedV34MutationsReplayFixture(t *testing.T) v34ReplayFixture {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "v34-mutations-replay.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mustCreateProject(t, s, "replay-proj")
+	pExt := mustCreateProject(t, s, "replay-ext-proj")
+	s.acpClock = func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) }
+
+	reqStartClose := mustCreateWorkRequest(t, s, p.ID, "Start and close after v35")
+
+	// Seed a raw v34 started request and its v34 start receipt using the fixed
+	// pre-v35 payload hash literal (never deriving payload_hash via v35 code).
+	now := "2026-12-20T12:00:00Z"
+	v34ReceiptBody := []byte(`{"id":"` + v34ReplayRequestID + `","project_id":"` + p.ID + `","goal":"Started in v34 with receipt","epic_key":"epic-replay","state":"in_progress","coordinator":"coordinator","review_required":false,"workspace":null,"result":null,"created_at":"` + now + `"}`)
+	startKeyReplay := uuid.NewV4().String()
+	startTargetReplay := RequestTarget{RequestID: v34ReplayRequestID, Actor: domain.Coordinator, Action: "start"}
+	mustExecStore(t, s, `INSERT INTO work_requests(id,project_id,record,started_at,review_required) VALUES(?,?,?,?,0)`,
+		v34ReplayRequestID, p.ID, string(v34ReceiptBody), now)
+	mustExecStore(t, s, `INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,'coordinator',1,1)`,
+		v34ReplayRequestID)
+	mustExecStore(t, s, `INSERT INTO acp_request_queue(request_id,project_id,workspace) VALUES(?,?,?)`,
+		v34ReplayRequestID, p.ID, p.RootPath)
+	mustExecStore(t, s, `INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,'ACP','start',?,200,?)`,
+		startKeyReplay, v34StartPayloadHash, v34ReceiptBody)
+
+	reqExt, extIn := prepareExternalClosure(t, workBoard{t, s, pExt.ID})
+	for id, key := range map[string]string{
+		reqStartClose.ID: "epic-start-close",
+		reqExt:           "epic-ext-close",
+	} {
+		mustExecStore(t, s, `UPDATE work_requests SET record=json_set(record,'$.epic_key',?) WHERE id=?`, key, id)
+	}
+	mustExecStore(t, s, `DROP TABLE legacy_request_epic_keys; PRAGMA user_version=34;`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return v34ReplayFixture{
+		path: path, projectID: p.ID, extProjectID: pExt.ID,
+		reqStartCloseID: reqStartClose.ID, reqReplayID: v34ReplayRequestID, reqExtID: reqExt,
+		extIn: extIn, startKeyReplay: startKeyReplay, startTargetReplay: startTargetReplay,
+		v34ReceiptBody: v34ReceiptBody,
+	}
+}
+
+func mustStartAndCloseRequestV35(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("start after v35 upgrade: %v", err)
+	}
+	card := mustAddMigrationCard(t, s, reqID, "Finish work")
+	sha := strings.Repeat("c", 40)
+	for _, step := range []struct {
+		target RequestTarget
+		in     RequestInput
+	}{
+		{RequestTarget{RequestID: reqID, Actor: card.ID, CardID: card.ID, Action: "move"}, RequestInput{State: "development", ExpectedVersion: 1}},
+		{RequestTarget{RequestID: reqID, Actor: card.ID, CardID: card.ID, Action: "move"}, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha}},
+		{RequestTarget{RequestID: reqID, Actor: domain.Coordinator, CardID: card.ID, Action: "move"}, RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"}},
+		{RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, RequestInput{Revision: sha, Verification: "go test ./...", Summary: "Completed cleanly"}},
+	} {
+		if _, err := s.MutateRequest(t.Context(), step.target, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatalf("action %s: %v", step.target.Action, err)
+		}
+	}
+}
+
+func assertV34StartReceiptReplayStrict(t *testing.T, s *Store, f v34ReplayFixture) {
+	t.Helper()
+	replayed, err := s.MutateRequest(t.Context(), f.startTargetReplay, f.startKeyReplay, RequestInput{})
+	if err != nil {
+		t.Fatalf("replay of v34 start receipt failed: %v", err)
+	}
+	if replayed.Status != 200 || string(replayed.Body) != string(f.v34ReceiptBody) {
+		t.Fatalf("v34 receipt replay was not byte-identical:\ngot  %s\nwant %s", replayed.Body, f.v34ReceiptBody)
+	}
+	plan, err := s.PrepareRequestMutationWithPolicy(t.Context(), f.startTargetReplay, f.startKeyReplay, RequestInput{}, nil)
+	if err != nil || plan.Replay == nil || string(plan.Replay.Body) != string(f.v34ReceiptBody) {
+		t.Fatalf("PrepareRequestMutationWithPolicy v34 replay mismatch: plan=%+v err=%v", plan, err)
+	}
+	// Hash mismatch on same key must still conflict.
+	_, err = s.MutateRequest(t.Context(), RequestTarget{RequestID: f.reqReplayID, Actor: domain.Coordinator, Action: "message"}, f.startKeyReplay, RequestInput{
+		Recipient: domain.RequestOwner, Text: "different payload",
+	})
+	assertDomainErrCode(t, err, "conflict")
+	// Unauthorized actor / invalid claim must fail BEFORE replay.
+	_, err = s.MutateRequest(t.Context(), RequestTarget{RequestID: f.reqReplayID, Actor: domain.RequestOwner, Action: "start"}, f.startKeyReplay, RequestInput{})
+	assertDomainErrCode(t, err, "forbidden")
+	_, err = s.MutateRequest(t.Context(), RequestTarget{RequestID: f.reqReplayID, Actor: domain.Coordinator, Action: "start", Claim: uuid.NewV4().String()}, f.startKeyReplay, RequestInput{})
+	assertDomainErrCode(t, err, "unauthorized")
+}
+
+// Observable failure: subsequent full JSON rewrites of work_requests.record on
+// start, close, or close-external would erase historical channel membership if
+// not archived in v35; and replaying a v34 receipt containing epic_key for a
+// still-valid input could re-execute, fail hash check, or strip epic_key.
+func TestV35PreservesLegacyEpicKeyAcrossMutationsAndReplaysV34Receipt(t *testing.T) {
+	f := seedV34MutationsReplayFixture(t)
+
+	u, err := Open(t.Context(), f.path)
+	if err != nil {
+		t.Fatalf("upgrade v34->v35 failed: %v", err)
+	}
+	assertLegacyArchivedKey(t, u, f.reqStartCloseID, f.projectID, "epic-start-close")
+	assertLegacyArchivedKey(t, u, f.reqReplayID, f.projectID, "epic-replay")
+	assertLegacyArchivedKey(t, u, f.reqExtID, f.extProjectID, "epic-ext-close")
+
+	// A. start -> close on reqStartClose rewrites work_requests.record without losing archived key.
+	mustStartAndCloseRequestV35(t, u, f.reqStartCloseID)
+	assertLegacyArchivedKey(t, u, f.reqStartCloseID, f.projectID, "epic-start-close")
+
+	// B. close-external on reqExt rewrites work_requests.record without losing archived key.
+	if _, err := u.CloseExternalRequest(t.Context(), f.reqExtID, uuid.NewV4().String(), f.extIn); err != nil {
+		t.Fatalf("close-external after v35 upgrade: %v", err)
+	}
+	assertLegacyArchivedKey(t, u, f.reqExtID, f.extProjectID, "epic-ext-close")
+
+	// C. Byte-identical replay of v34 receipt containing epic_key with strict hash/auth checks.
+	assertV34StartReceiptReplayStrict(t, u, f)
+	if err := u.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// D. Reopen and confirm all archived keys and closed states survived.
+	reopened, err := Open(t.Context(), f.path)
+	if err != nil {
+		t.Fatalf("reopen after mutations failed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	assertLegacyArchivedKey(t, reopened, f.reqStartCloseID, f.projectID, "epic-start-close")
+	assertLegacyArchivedKey(t, reopened, f.reqReplayID, f.projectID, "epic-replay")
+	assertLegacyArchivedKey(t, reopened, f.reqExtID, f.extProjectID, "epic-ext-close")
+	for id, wantState := range map[string]string{f.reqStartCloseID: "done", f.reqExtID: domain.RequestClosedExternal} {
+		raw, err := reopened.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: id}, RequestQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := raw.(domain.Request); got.State != wantState {
+			t.Fatalf("request %s state=%q want %q", id, got.State, wantState)
+		}
 	}
 }

@@ -242,7 +242,7 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, afterReason), nil
 	}
 	if after.req.ProjectID != before.req.ProjectID || after.proj.RootPath != before.proj.RootPath ||
-		after.ws != before.ws || epicWorkBindingChanged(before.req.EpicWork, after.req.EpicWork) {
+		after.ws != before.ws {
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, "binding_changed"), nil
 	}
 	return RequestWorkspaceFilesSnapshot{
@@ -257,16 +257,6 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 		Hidden:       act.Hidden,
 		Files:        act.Files,
 	}, nil
-}
-
-func epicWorkBindingChanged(a, b *domain.EpicWork) bool {
-	if (a == nil) != (b == nil) {
-		return true
-	}
-	if a == nil {
-		return false
-	}
-	return a.GoalID != b.GoalID || a.Version != b.Version
 }
 
 func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {
@@ -803,7 +793,6 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequest(ctx, target, key, in)
 	}
-	initialEpicGoalBinding := cloneEpicGoalBinding(plan.EpicGoalBinding)
 	if w.beforeMutateLockHook != nil {
 		w.beforeMutateLockHook(target)
 	}
@@ -822,31 +811,12 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if plan.Replay != nil {
 		return *plan.Replay, nil
 	}
-	if !epicGoalBindingsEqual(initialEpicGoalBinding, plan.EpicGoalBinding) {
-		return store.Result{}, domain.Conflict("epic goal approval version changed during verification")
-	}
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ExpectedEpicGoalBinding: initialEpicGoalBinding,
-			ReviewPolicy:            policy,
+			ReviewPolicy: policy,
 		})
 	}
-	return w.executeWorkspaceMutation(ctx, target, key, in, plan, initialEpicGoalBinding, policy)
-}
-
-func cloneEpicGoalBinding(binding *store.EpicGoalBindingSnapshot) *store.EpicGoalBindingSnapshot {
-	if binding == nil {
-		return nil
-	}
-	snap := *binding
-	return &snap
-}
-
-func epicGoalBindingsEqual(a, b *store.EpicGoalBindingSnapshot) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy)
 }
 
 func (w *RequestWorkspaces) executeWorkspaceMutation(
@@ -855,7 +825,6 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	key string,
 	in store.RequestInput,
 	plan store.RequestMutationPlan,
-	expectedEpicGoalBinding *store.EpicGoalBindingSnapshot,
 	policy *store.ReviewPolicy,
 ) (store.Result, error) {
 	var verified worktree.VerifiedWorkspace
@@ -873,19 +842,17 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
 	default:
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ExpectedEpicGoalBinding: expectedEpicGoalBinding,
-			ReviewPolicy:            policy,
+			ReviewPolicy: policy,
 		})
 	}
 	if err != nil {
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	guard := &store.RequestCommitGuard{
-		RequireReadyWorkspace:   true,
-		ExpectedWorkspace:       &verified.Binding,
-		ExpectedCloseCards:      plan.CloseCards,
-		ExpectedEpicGoalBinding: expectedEpicGoalBinding,
-		ReviewPolicy:            policy,
+		RequireReadyWorkspace: true,
+		ExpectedWorkspace:     &verified.Binding,
+		ExpectedCloseCards:    plan.CloseCards,
+		ReviewPolicy:          policy,
 	}
 	if plan.Action == "start" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)

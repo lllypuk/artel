@@ -2,9 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -357,29 +354,7 @@ func researchModeInSnapshot(snap *ACPRuntimeSnapshot, projectID string) (acp.Res
 	if proj.Research.ValidNative() {
 		return acp.ResearchNative, nil
 	}
-	return "", domain.Conflict("trusted research profile is not configured; manual propose remains available")
-}
-
-// ResearchBinding pins the private launch settings verified at enqueue or
-// claim. Only the resulting digest is persisted.
-func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot string, insp worktree.ProjectInspection) (store.EpicResearchBinding, error) {
-	snap := r.snapshot()
-	if snap != nil {
-		if binding, bound := snap.Resolved.BoundProjects[projectID]; bound && binding.ObjectFormat != "" && binding.ObjectFormat != insp.ObjectFormat {
-			return store.EpicResearchBinding{}, domain.Conflict("research object format does not match the bound repository")
-		}
-	}
-	launch, err := r.researchLaunchWithSnapshot(context.Background(), snap, projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot)
-	return launch.binding, err
-}
-
-type researchLaunch struct {
-	binding            store.EpicResearchBinding
-	profile            acp.Profile
-	executable         string
-	dependencies       []acp.LaunchDependency
-	sandbox            *acp.Option
-	blockedLaunchPaths []string
+	return "", domain.Conflict("trusted research profile is not configured")
 }
 
 func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) (boundaryRoots, blockedLaunchPaths []string, err error) {
@@ -404,60 +379,6 @@ func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnaps
 		return roots, roots, nil
 	}
 	return roots, nil, nil
-}
-
-func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
-	mode, err := researchModeInSnapshot(snap, projectID)
-	if err != nil {
-		return researchLaunch{}, err
-	}
-	if err := r.checkResearchProjectPathsWithSnapshot(snap, projectRoot, repoCommonDir); err != nil {
-		return researchLaunch{}, err
-	}
-	if worktreesRoot == "" && r.paths.DataDir != "" {
-		worktreesRoot = r.paths.DataDir + ".worktrees"
-	}
-	proj, _ := loadedProjectFromSnapshot(snap, projectID)
-	input := struct {
-		Mode         acp.ResearchMode
-		Profile      acp.Profile
-		Executable   string
-		Dependencies []acp.LaunchDependency
-		Sandbox      *acp.Option
-		PolicyFile   string
-		Policy       [sha256.Size]byte
-	}{Mode: mode}
-	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(ctx, snap, projectID, projectRoot, repoCommonDir)
-	if err != nil {
-		return researchLaunch{}, err
-	}
-	resolved, err := r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
-	if err != nil {
-		return researchLaunch{}, err
-	}
-	input.Profile = *proj.Research.Profile
-	input.Sandbox = proj.Research.SandboxOption
-	input.PolicyFile = proj.Research.PolicyFile
-	policy, err := local.ReadSingleLinkPrivateFile(input.PolicyFile)
-	if err != nil || len(policy) == 0 {
-		return researchLaunch{}, domain.Conflict("trusted research policy file is unavailable; manual propose remains available")
-	}
-	input.Policy = sha256.Sum256(policy)
-	input.Executable = resolved.Executable
-	input.Dependencies = resolved.Dependencies
-	data, err := json.Marshal(input)
-	if err != nil {
-		return researchLaunch{}, domain.Conflict("research policy fingerprint unavailable")
-	}
-	sum := sha256.Sum256(data)
-	return researchLaunch{
-		binding:            store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
-		profile:            input.Profile,
-		executable:         resolved.Executable,
-		dependencies:       resolved.Dependencies,
-		sandbox:            input.Sandbox,
-		blockedLaunchPaths: blockedLaunchPaths,
-	}, nil
 }
 
 // CheckNativeResearchPaths verifies the declared HOME and command dependencies

@@ -56,7 +56,7 @@ func TestV32ToV33ProjectACPBindingsMigrationPreservesDataAndReceipts(t *testing.
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
 		t.Fatal(err)
 	}
-	card := mustAddStoreCard(t, s, reqID, "", "Existing v32 card", nil)
+	card := mustAddMigrationCard(t, s, reqID, "Existing v32 card")
 	beforeSnap, err := s.Snapshot(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestV32ToV33ProjectACPBindingsMigrationPreservesDataAndReceipts(t *testing.
 	}
 	beforeReceipts := receiptDump(t, s)
 
-	if _, err := s.db.ExecContext(t.Context(), `DROP TABLE project_acp_bindings; PRAGMA user_version=32;`); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), `DROP TABLE project_acp_bindings; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=32;`); err != nil {
 		t.Fatalf("downgrade to v32: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -424,17 +424,7 @@ func TestAttachProjectForbidsImplicitWakingOfOldQueueAndRace(t *testing.T) {
 	}
 
 	pBG := seedUniqueAttachProject(t, s)
-	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), RequestEpicGoalInput{
-		ProjectID: pBG.ID, Brief: "Old queued research", EpicKey: "old-research-key",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goal domain.EpicGoal
-	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
-		t.Fatal(err)
-	}
-	mustEnqueueEpicResearch(t, s, goal.ID, "", sampleResearchInput(pBG.ID, pBG.RootPath, headSHA, 0))
+	insertRawBackgroundOp(t, s, "custom_bg", pBG.ID, pBG.RootPath, "queued")
 	if _, _, err := s.AttachProject(t.Context(), Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/attach", Hash: "h-bg"}, makeExistingAttach(pBG)); err == nil {
 		t.Fatal("attached project with queued background operation")
 	}
@@ -540,10 +530,7 @@ func TestBindingRootMismatchRejectsNewWorkAtomically(t *testing.T) {
 	root := t.TempDir()
 	id := addStoreProject(t, s, root, domain.ReviewModeCoordinator)
 	bindStoreTestProject(t, s, id, root, filepath.Join(root, ".git"), 1)
-	goalID, proposal := newEpicBrief(t, &reviewStoreBoard{s: s, projectID: id})
-	mustReviseEpicGoal(t, s, domain.RequestOwner, goalID, proposal)
-	reqKey, decKey := uuid.NewV4().String(), uuid.NewV4().String()
-	decide := DecideEpicGoalInput{ProjectID: id, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved}
+	reqKey := uuid.NewV4().String()
 	create := func() (Result, error) {
 		return s.MutateRequest(ctx, RequestTarget{Actor: domain.RequestOwner, Action: "create"}, reqKey, RequestInput{ProjectID: id, Goal: "New request"})
 	}
@@ -552,9 +539,6 @@ func TestBindingRootMismatchRejectsNewWorkAtomically(t *testing.T) {
 	if _, err := create(); !errors.As(err, &issue) || issue.Code != "conflict" {
 		t.Errorf("created request on incompatible root: %v", err)
 	}
-	if _, err := s.DecideEpicGoal(ctx, domain.RequestOwner, goalID, decKey, decide); !errors.As(err, &issue) || issue.Code != "conflict" {
-		t.Errorf("approved unserviceable epic: %v", err)
-	}
 	var count int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM work_requests WHERE project_id=?", id).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("leaked new work: %d %v", count, err)
@@ -562,9 +546,5 @@ func TestBindingRootMismatchRejectsNewWorkAtomically(t *testing.T) {
 	updateStoreProjectRoot(t, s, id, root)
 	if _, err := create(); err != nil {
 		t.Fatal(err)
-	}
-	d := mustDecideEpicGoal(t, s, domain.RequestOwner, goalID, decKey, decide)
-	if len(d.Requests) != 2 {
-		t.Fatalf("expected two requests after root recovery, got %d", len(d.Requests))
 	}
 }

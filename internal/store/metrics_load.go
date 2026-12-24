@@ -153,19 +153,18 @@ type loadedTurn struct {
 }
 
 type metricsDataset struct {
-	projects           map[string]loadedProject
-	requests           []loadedRequest
-	requestByID        map[string]loadedRequest
-	cards              []loadedCard
-	cardByID           map[string]loadedCard
-	cardsByReq         map[string][]loadedCard
-	transitions        map[string][]loadedTransition           // keyed by cardID
-	messages           map[string][]loadedMessage              // keyed by requestID
-	decisions          map[string][]loadedDecision             // keyed by requestID
-	decisionNotifs     map[string][]loadedDecisionNotification // keyed by decisionID
-	assignments        []loadedAssignment
-	turns              []loadedTurn
-	unapprovedEpicReqs map[string]bool
+	projects       map[string]loadedProject
+	requests       []loadedRequest
+	requestByID    map[string]loadedRequest
+	cards          []loadedCard
+	cardByID       map[string]loadedCard
+	cardsByReq     map[string][]loadedCard
+	transitions    map[string][]loadedTransition           // keyed by cardID
+	messages       map[string][]loadedMessage              // keyed by requestID
+	decisions      map[string][]loadedDecision             // keyed by requestID
+	decisionNotifs map[string][]loadedDecisionNotification // keyed by decisionID
+	assignments    []loadedAssignment
+	turns          []loadedTurn
 }
 
 func newMetricsDataset() metricsDataset {
@@ -783,9 +782,6 @@ func loadMetricsDataset(ctx context.Context, tx *sql.Tx, projectID, requestID st
 		return ds, err
 	}
 	if ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID); err != nil {
-		return ds, err
-	}
-	if ds.unapprovedEpicReqs, err = loadUnapprovedEpicGoalRequestIDsTx(ctx, tx); err != nil {
 		return ds, err
 	}
 	ds.turns, err = loadTurnsForScope(ctx, tx, projectID, requestID)

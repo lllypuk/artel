@@ -29,47 +29,6 @@ type kanbanRenderedCol struct {
 	emptyMsg string
 }
 
-func renderKanbanGoalsBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
-	g := cur.KanbanGoals
-	if g == nil {
-		return []styledLine{{text: "  Нет данных канбана целей.", style: ansiDim}}
-	}
-	headerLines := buildKanbanGoalsHeader(s, g, width)
-	if !g.queryMatchesLoaded(s.KanbanGoalsLimit) {
-		if g.LoadError != "" {
-			return append(headerLines,
-				styledLine{},
-				styledLine{text: "  Ошибка: " + g.LoadError, style: ansiBoldRed},
-				styledLine{text: "  Нажмите Esc чтобы вернуться к обзору, или r для повтора.", style: ansiCyan},
-			)
-		}
-		return append(headerLines,
-			styledLine{},
-			styledLine{text: "  Загрузка целей (Upstream)…", style: ansiYellow},
-		)
-	}
-	cols := buildGoalColumns(g.Goals)
-	g.reconcileSelection()
-	rCols := make([]kanbanRenderedCol, len(cols))
-	for ci, col := range cols {
-		rc := kanbanRenderedCol{
-			title:    col.title,
-			count:    len(col.items),
-			active:   ci == g.ActiveCol,
-			scroll:   g.ColScroll[ci],
-			emptyMsg: "(пусто)",
-		}
-		for _, item := range col.items {
-			rc.cards = append(rc.cards, formatGoalCard(item, item.ID == g.SelectedID, g.ProjectID == "", g.FetchedAt, now, s.Secret))
-		}
-		rCols[ci] = rc
-	}
-	preview := buildGoalSelectionPreview(g, width, now, s.Secret)
-	out := renderKanbanLayout(headerLines, rCols, g.ActiveCol, &g.ColScroll, &g.LastVisCards, preview, width, bodyHeight, len(g.Goals) == 0,
-		"Целей по выбранному фильтру нет. Нажмите a для всех задач, f для смены проекта или Esc для обзора.")
-	return out
-}
-
 func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
 	t := cur.KanbanTasks
 	if t == nil {
@@ -86,7 +45,7 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 		}
 		return append(headerLines,
 			styledLine{},
-			styledLine{text: "  Загрузка задач (Downstream)…", style: ansiYellow},
+			styledLine{text: "  Загрузка задач…", style: ansiYellow},
 		)
 	}
 	cols := buildTaskColumns(t.Tasks)
@@ -107,47 +66,20 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 	}
 	preview := buildTaskSelectionPreview(t, width, now, s.Secret)
 	emptyHint := "Задач по выбранному фильтру нет. Нажмите f для смены проекта или Esc для возврата."
-	if t.GoalID != "" {
-		emptyHint = "Для выбранной цели пока нет работ на этой странице. Нажмите a чтобы показать все задачи, или Esc для возврата."
-	}
 	out := renderKanbanLayout(headerLines, rCols, t.ActiveCol, &t.ColScroll, &t.LastVisCards, preview, width, bodyHeight, len(t.Tasks) == 0, emptyHint)
 	return out
 }
 
-func buildKanbanGoalsHeader(s *State, g *KanbanGoalsState, width int) []styledLine {
-	projName := kanbanProjectName(s, g.Projects, g.ProjectID)
-	countSuffix := fmt.Sprintf("%d", len(g.Goals))
-	if g.Truncated {
-		countSuffix += "+"
-	}
-	title := fmt.Sprintf(" КАНБАН ЦЕЛЕЙ (Upstream) · Проект: %s · Стр. %d · Загружено: %s",
-		SanitizeInline(projName), g.pageNumber(), countSuffix)
-	if width < kanbanMultiColMinWidth {
-		title = fmt.Sprintf(" ЦЕЛИ · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), g.pageNumber(), countSuffix)
-	}
-	lines := []styledLine{{text: title, style: ansiBoldCyn}}
-	lines = appendKanbanBanners(lines, g.Stale, g.RefreshError, g.Truncated || g.pageNumber() > 1, g.FetchedAt, width)
-	return lines
-}
-
 func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width int) []styledLine {
 	projName := kanbanProjectName(s, t.Projects, t.ProjectID)
-	scope := "Все задачи"
-	if t.GoalID != "" {
-		gt := t.GoalTitle
-		if gt == "" {
-			gt = ShortID(t.GoalID)
-		}
-		scope = "Цель: " + SanitizeInline(RedactSecret(gt, s.Secret))
-	}
 	countSuffix := fmt.Sprintf("%d", len(t.Tasks))
 	if t.Truncated {
 		countSuffix += "+"
 	}
-	title := fmt.Sprintf(" КАНБАН ЗАДАЧ (Downstream) · %s · Проект: %s · Стр. %d · Загружено: %s",
-		scope, SanitizeInline(projName), t.pageNumber(), countSuffix)
+	title := fmt.Sprintf(" КАНБАН ЗАДАЧ · Проект: %s · Стр. %d · Загружено: %s",
+		SanitizeInline(projName), t.pageNumber(), countSuffix)
 	if width < kanbanMultiColMinWidth {
-		title = fmt.Sprintf(" ЗАДАЧИ · %s · Стр.%d (%s)", scope, t.pageNumber(), countSuffix)
+		title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
 	}
 	lines := []styledLine{{text: title, style: ansiBoldCyn}}
 	lines = appendKanbanBanners(lines, t.Stale, t.RefreshError, t.Truncated || t.pageNumber() > 1, t.FetchedAt, width)
@@ -465,123 +397,6 @@ func padColumnCells(cells []styledSpan, colWidth, availRows int) []styledSpan {
 	return cells
 }
 
-func formatGoalCard(item store.KanbanGoalItem, selected, showProject bool, fetchedAt, now time.Time, secret string) kanbanRenderedCard {
-	prefix := "  "
-	if selected {
-		prefix = "▸ "
-	}
-	title := SanitizeInline(RedactSecret(item.Title, secret))
-	if showProject && item.ProjectName != "" {
-		title = "[" + SanitizeInline(item.ProjectName) + "] " + title
-	}
-	line1Style := goalTitleStyle(item)
-	if selected {
-		line1Style = ansiReverse
-	}
-
-	line2, line2Style := formatGoalStatusLine(item)
-	line3, line3Style := formatGoalActivityOrAttentionLine(item, fetchedAt, now, secret)
-
-	return kanbanRenderedCard{
-		sel: selected,
-		lines: [3]styledSpan{
-			{text: prefix + title, style: line1Style},
-			{text: "  " + line2, style: line2Style},
-			{text: "  " + line3, style: line3Style},
-		},
-	}
-}
-
-func goalTitleStyle(item store.KanbanGoalItem) string {
-	switch {
-	case item.WorksSummary.Blocked > 0:
-		return ansiBoldRed
-	case item.WorksSummary.OpenQuestions > 0 || item.Stage == "awaiting_decision" || item.Stage == "changes_requested":
-		return ansiYellow
-	case item.Stage == "in_progress":
-		return ansiGreen
-	case item.Stage == "deferred" || item.Stage == "rejected":
-		return ansiDim
-	default:
-		return ansiBold
-	}
-}
-
-func formatGoalStatusLine(item store.KanbanGoalItem) (string, string) {
-	ws := item.WorksSummary
-	switch item.Stage {
-	case "idea":
-		return "v0 · без предложения", ansiDim
-	case "research":
-		if item.Research != nil {
-			stateRU, stStyle := researchStateRU(item.Research.State)
-			txt := "Исслед.: " + stateRU
-			if item.Research.ReasonCode != "" {
-				txt += " (" + SanitizeInline(item.Research.ReasonCode) + ")"
-			}
-			return txt, stStyle
-		}
-		return "Исследование", ansiCyan
-	case "awaiting_decision":
-		txt := fmt.Sprintf("v%d · ждёт решения", item.CurrentVersion)
-		if item.ApprovedVersion > 0 && item.ApprovedVersion != item.CurrentVersion {
-			txt += fmt.Sprintf(" (в раб. v%d)", item.ApprovedVersion)
-		}
-		return txt, ansiYellow
-	case "changes_requested":
-		return fmt.Sprintf("v%d · доработка", item.CurrentVersion), ansiYellow
-	case "in_progress":
-		txt := fmt.Sprintf("v%d · раб:%d/%d", item.ApprovedVersion, ws.FreshDone, ws.ScopeTotal)
-		if ws.InProgress > 0 {
-			txt += fmt.Sprintf(" · акт:%d", ws.InProgress)
-		}
-		return txt, ansiGreen
-	case "works_completed":
-		return fmt.Sprintf("v%d · раб:%d/%d · без приёмки", item.ApprovedVersion, ws.FreshDone, ws.ScopeTotal), ansiCyan
-	case "deferred":
-		return fmt.Sprintf("v%d · отложена", item.CurrentVersion), ansiDim
-	case "rejected":
-		return fmt.Sprintf("v%d · отклонена", item.CurrentVersion), ansiDim
-	default:
-		return "Стадия: " + SanitizeInline(item.Stage), ansiYellow
-	}
-}
-
-func formatGoalActivityOrAttentionLine(item store.KanbanGoalItem, fetchedAt, now time.Time, secret string) (string, string) {
-	ws := item.WorksSummary
-	if item.Stage == "works_completed" && item.CompletionNotice != "" {
-		return SanitizeInline(item.CompletionNotice), ansiYellow
-	}
-	if ws.Blocked > 0 {
-		return fmt.Sprintf("[Блок:%d] · вопр:%d", ws.Blocked, ws.OpenQuestions), ansiRed
-	}
-	if ws.OpenQuestions > 0 {
-		return fmt.Sprintf("[Вопр:%d] · раб:%d", ws.OpenQuestions, ws.InProgress), ansiYellow
-	}
-	for _, w := range item.Works {
-		if w.Running != nil {
-			return formatCompactRunning(w.Running, fetchedAt, now), ansiGreen
-		}
-	}
-	if ws.Suspended > 0 {
-		return fmt.Sprintf("Приост.: %d (смена версии)", ws.Suspended), ansiYellow
-	}
-	if ws.WaitingDependencies > 0 {
-		return fmt.Sprintf("Ждёт завис.: %d", ws.WaitingDependencies), ansiYellow
-	}
-	if item.Research != nil && !item.Research.Current && item.Research.State != "" {
-		st, stStyle := researchStateRU(item.Research.State)
-		return "Посл. исслед.: " + st, stStyle
-	}
-	if item.CurrentDecisionComment != "" {
-		return SanitizeInline(RedactSecret(item.CurrentDecisionComment, secret)), ansiDim
-	}
-	if ws.ClosedExternal > 0 {
-		return fmt.Sprintf("Закрыто извне: %d", ws.ClosedExternal), ansiDim
-	}
-	return fmt.Sprintf("Работ: %d (связ.: %d)", ws.ScopeTotal, ws.LinkedTotal), ansiDim
-}
-
 func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetchedAt, now time.Time, secret string) kanbanRenderedCard {
 	prefix := "  "
 	if selected {
@@ -615,7 +430,7 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 	switch {
 	case item.Blocked != nil || item.RequestBlocked:
 		return ansiBoldRed
-	case item.OpenQuestions > 0 || item.UnknownStage || item.VersionSuspended || item.Queued != nil:
+	case item.OpenQuestions > 0 || item.UnknownStage || item.Queued != nil:
 		return ansiYellow
 	case item.Running != nil:
 		return ansiGreen
@@ -694,10 +509,7 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 	if item.ActiveReview != nil && item.Running != nil {
 		parts = append(parts, fmt.Sprintf("[Ревью r%d]", item.ActiveReview.Round))
 	}
-	if item.VersionSuspended {
-		parts = append(parts, fmt.Sprintf("Приост. v%d→v%d", item.EffectiveGoalVersion, item.GoalCurrentVersion))
-		setWarn(ansiYellow)
-	} else if shouldShowTaskWaitReason(item) {
+	if shouldShowTaskWaitReason(item) {
 		parts = append(parts, kanbanWaitReasonRU(item.WaitReason))
 		setWarn(ansiYellow)
 	}
@@ -705,56 +517,16 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 		parts = append(parts, fmt.Sprintf("ждёт карт.:%d", cardDeps))
 		setWarn(ansiYellow)
 	}
-	if epicDeps := countUnsatisfiedEpicDeps(item.EpicDependencies); epicDeps > 0 {
-		parts = append(parts, fmt.Sprintf("ждёт раб.:%d", epicDeps))
-		setWarn(ansiYellow)
-	}
 	if showProject && item.ProjectName != "" {
 		parts = append(parts, "["+SanitizeInline(item.ProjectName)+"]")
 	}
 	if len(parts) == 0 {
-		if item.GoalTitle != nil && *item.GoalTitle != "" {
-			return SanitizeInline(*item.GoalTitle), ansiDim
+		if item.RequestGoal != "" {
+			return SanitizeInline(item.RequestGoal), ansiDim
 		}
 		return "Запрос " + ShortID(item.RequestID), ansiDim
 	}
 	return strings.Join(parts, " · "), style
-}
-
-func buildGoalSelectionPreview(g *KanbanGoalsState, width int, now time.Time, secret string) []styledLine {
-	item, ok := g.selectedGoal()
-	if !ok {
-		return nil
-	}
-	stage := goalStageRU(item.Stage)
-	head := fmt.Sprintf(" Выбрано: [%s] %s · %s · v%d",
-		SanitizeInline(item.ProjectName), SanitizeInline(RedactSecret(item.Title, secret)), stage, item.CurrentVersion)
-	if item.ApprovedVersion > 0 {
-		head += fmt.Sprintf(" (утв. v%d)", item.ApprovedVersion)
-	}
-	var details []string
-	if item.CompletionNotice != "" {
-		details = append(details, item.CompletionNotice)
-	}
-	if item.Research != nil {
-		st, _ := researchStateRU(item.Research.State)
-		details = append(details, "исслед.: "+st)
-	}
-	ws := item.WorksSummary
-	details = append(details, fmt.Sprintf("работ: %d/%d (акт:%d, блок:%d, вопр:%d)",
-		ws.FreshDone, ws.ScopeTotal, ws.InProgress, ws.Blocked, ws.OpenQuestions))
-	for _, w := range item.Works {
-		if w.Running != nil {
-			details = append(details, formatDetailedRunning(w.Running, g.FetchedAt, now))
-			break
-		}
-	}
-	line2 := " " + strings.Join(details, " · ")
-	_ = width
-	return []styledLine{
-		{text: head, style: ansiBold},
-		{text: line2, style: ansiCyan},
-	}
 }
 
 func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, secret string) []styledLine {
@@ -793,16 +565,8 @@ func formatTaskPreviewStage(item store.KanbanTaskItem) string {
 
 func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Time, secret string) []string {
 	var details []string
-	if item.GoalTitle != nil && *item.GoalTitle != "" {
-		goalPart := "цель: " + SanitizeInline(RedactSecret(*item.GoalTitle, secret))
-		if item.EffectiveGoalVersion > 0 {
-			goalPart += fmt.Sprintf(" (v%d", item.EffectiveGoalVersion)
-			if item.GoalCurrentVersion > item.EffectiveGoalVersion {
-				goalPart += fmt.Sprintf("/v%d", item.GoalCurrentVersion)
-			}
-			goalPart += ")"
-		}
-		details = append(details, goalPart)
+	if item.Kind == "card" && item.RequestGoal != "" {
+		details = append(details, "запрос: "+SanitizeInline(RedactSecret(item.RequestGoal, secret)))
 	}
 	switch {
 	case item.Running != nil:
@@ -830,9 +594,6 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 	}
 	if cd := countUnsatisfiedCardDeps(item.CardDependencies); cd > 0 {
 		details = append(details, fmt.Sprintf("завис. карточек: %d", cd))
-	}
-	if ed := countUnsatisfiedEpicDeps(item.EpicDependencies); ed > 0 {
-		details = append(details, fmt.Sprintf("завис. работ: %d", ed))
 	}
 	if len(details) == 0 {
 		details = append(details, "нажмите Enter для деталей запроса")
@@ -914,50 +675,6 @@ func shortRoleRU(role string) string {
 	}
 }
 
-func goalStageRU(stage string) string {
-	switch stage {
-	case "idea":
-		return "Идея"
-	case "research":
-		return "Исследование"
-	case "awaiting_decision":
-		return "Согласование"
-	case "changes_requested":
-		return "На доработке"
-	case "in_progress":
-		return "В работе"
-	case "works_completed":
-		return "Работы завершены"
-	case "deferred":
-		return "Отложена"
-	case "rejected":
-		return "Отклонена"
-	default:
-		return SanitizeInline(stage)
-	}
-}
-
-func researchStateRU(state domain.EpicResearchState) (string, string) {
-	switch state {
-	case domain.EpicResearchQueued:
-		return "в очереди", ansiYellow
-	case domain.EpicResearchSetup:
-		return "подготовка", ansiYellow
-	case domain.EpicResearchRunning:
-		return "выполняется", ansiGreen
-	case domain.EpicResearchProposed:
-		return "предложено", ansiCyan
-	case domain.EpicResearchFailed:
-		return "ошибка", ansiRed
-	case domain.EpicResearchSuperseded:
-		return "заменено", ansiDim
-	case domain.EpicResearchUnknown:
-		return "исход неизвестен", ansiYellow
-	default:
-		return SanitizeInline(string(state)), ansiDim
-	}
-}
-
 func kanbanBoardStageRU(stage string) string {
 	switch stage {
 	case "waiting":
@@ -1009,12 +726,6 @@ func compactQueueReasonRU(reason string) string {
 
 func kanbanWaitReasonRU(reason string) string {
 	switch reason {
-	case "version_suspended":
-		return "Приост. сменой версии"
-	case "goal_unapproved":
-		return "Цель не утверждена"
-	case "epic_dependency":
-		return "Ждёт зависимости цели"
 	case "consultation":
 		return "Ждёт соглас. плана"
 	case "card_dependency":
@@ -1027,10 +738,6 @@ func kanbanWaitReasonRU(reason string) string {
 		return "Ждёт запуска (сообщ.)"
 	case "setup_retry_backoff":
 		return "Пауза повтора подг."
-	case "not_materialized":
-		return "Запрос ещё не создан"
-	case "missing_request":
-		return "Связанный запрос отсутствует"
 	default:
 		return SanitizeInline(reason)
 	}
@@ -1046,42 +753,11 @@ func countUnsatisfiedCardDeps(deps []store.KanbanCardDependency) int {
 	return n
 }
 
-func countUnsatisfiedEpicDeps(deps []store.KanbanEpicDependency) int {
-	n := 0
-	for _, d := range deps {
-		if !d.Satisfied {
-			n++
-		}
-	}
-	return n
-}
-
-func formatKanbanGoalsFooter(width int) string {
-	candidates := []string{
-		" ←/→ колонки · ↑/↓ выбор · Enter задачи цели · a все задачи · f проект · [/] стр. · Esc обзор · r · ? · q",
-		" ←/→ кол. · ↑/↓ · Enter задачи · a все · f проект · [/] стр. · Esc обзор · r · ? · q",
-		" ←/→ · ↑/↓ · Enter · a все · f пр. · [/] · Esc · q",
-	}
-	for _, c := range candidates {
-		if DisplayWidth(c) <= width {
-			return c
-		}
-	}
-	return candidates[len(candidates)-1]
-}
-
-func formatKanbanTasksFooter(width int, filteredByGoal bool) string {
+func formatKanbanTasksFooter(width int) string {
 	candidates := []string{
 		" ←/→ колонки · ↑/↓ выбор · Enter детали · f проект · [/] стр. · Esc назад · r обновить · ? · q",
 		" ←/→ кол. · ↑/↓ · Enter детали · f проект · [/] стр. · Esc назад · r · ? · q",
 		" ←/→ · ↑/↓ · Enter · f пр. · [/] · Esc · q",
-	}
-	if filteredByGoal {
-		candidates = []string{
-			" ←/→ колонки · ↑/↓ выбор · Enter детали · a все задачи · f проект · [/] стр. · Esc назад · r · ? · q",
-			" ←/→ кол. · ↑/↓ · Enter детали · a все · f пр. · [/] стр. · Esc назад · r · q",
-			" ←/→ · ↑/↓ · Enter · a все · [/] · Esc · q",
-		}
 	}
 	for _, c := range candidates {
 		if DisplayWidth(c) <= width {
@@ -1093,9 +769,9 @@ func formatKanbanTasksFooter(width int, filteredByGoal bool) string {
 
 func formatMainFooter(width int) string {
 	candidates := []string{
-		" ↑/↓ выбор · b цели · t задачи · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход",
-		" ↑/↓ выбор · b цели · t задачи · Tab · Enter · c завершённые · r обновить · ? справка · q выход",
-		" ↑/↓ · b цели · t задачи · Enter · c заверш. · r · ? · q",
+		" ↑/↓ выбор · b/t канбан · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход",
+		" ↑/↓ выбор · b/t канбан · Tab · Enter · c завершённые · r обновить · ? справка · q выход",
+		" ↑/↓ · b/t канбан · Enter · c заверш. · r · ? · q",
 	}
 	for _, c := range candidates {
 		if DisplayWidth(c) <= width {

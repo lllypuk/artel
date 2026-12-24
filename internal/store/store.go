@@ -98,7 +98,10 @@ var epicResearchSchema string
 //go:embed project_acp_bindings_schema.sql
 var projectACPBindingsSchema string
 
-const schemaVersion = 34
+//go:embed legacy_epic_archive_schema.sql
+var legacyEpicArchiveSchema string
+
+const schemaVersion = 35
 
 type Store struct {
 	db                  *sql.DB
@@ -455,6 +458,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateACPActivity,
 		migrateProjectACPBindings,
 		migrateReservedV34,
+		migrateLegacyEpicRemoval,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

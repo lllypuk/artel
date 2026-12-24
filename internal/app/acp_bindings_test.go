@@ -101,27 +101,6 @@ func TestACPWorkersZeroProjectsStaysAliveUntilCancelled(t *testing.T) {
 	}
 }
 
-func enqueueTestResearch(t *testing.T, s *store.Store, proj domain.Project, baseSHA string) domain.EpicGoal {
-	t.Helper()
-	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-		ProjectID: proj.ID, Brief: "Research on drifted binding",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goal domain.EpicGoal
-	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
-		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath, RepoCommonDir: filepath.Join(proj.RootPath, ".git"), BaseSHA: baseSHA,
-		Binding: store.EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("a", 64)},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return goal
-}
-
 func assertDriftedReadinessSanitized(t *testing.T, r *app.ProjectReadiness, projA, projB string, forbidden ...string) {
 	t.Helper()
 	repA, err := r.Check(t.Context(), projA)
@@ -152,7 +131,7 @@ func assertDriftedReadinessSanitized(t *testing.T, r *app.ProjectReadiness, proj
 func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T) {
 	f := setup(t)
 	projA, _ := createBoundTestProject(t, f, "proj-a")
-	projB, shaB := createBoundTestProject(t, f, "proj-b")
+	projB, _ := createBoundTestProject(t, f, "proj-b")
 
 	baseDir := makePrivateDir(t, t.TempDir(), "catalog")
 	cliBin := makeExecutableStub(t, baseDir, "artelctl")
@@ -213,7 +192,6 @@ func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T)
 		}
 	}
 
-	goal := enqueueTestResearch(t, f.s, projB, shaB)
 	reqARes, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{ProjectID: projA.ID, Goal: "Work A"})
@@ -270,8 +248,7 @@ func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T)
 	go func() { done <- workers.Run(ctx) }()
 
 	acpEventually(t, func() bool {
-		v, err := f.s.ReadEpicGoal(t.Context(), projB.ID, goal.ID)
-		return runCountA.Load() == 1 && err == nil && v.Research != nil && v.Research.State == domain.EpicResearchFailed
+		return runCountA.Load() == 1
 	})
 	time.Sleep(150 * time.Millisecond)
 	cancel()
