@@ -222,9 +222,6 @@ func assertDynamicAttachBeforeAndAfterFirstRefresh(
 	if checkRunner.HasProjectCheck(projA.ID) {
 		t.Fatal("expected unbound projA to have no delivery check before refresh")
 	}
-	if err := readiness.HasResearchCoordinator(projA.ID); err == nil {
-		t.Fatal("expected unbound projA to lack research coordinator before refresh")
-	}
 
 	bindProjectInStore(t, f.s, makeFullProjectBinding(projA, filepath.Join(projA.RootPath, ".git"), "sha1", cat, true, true, 1))
 	snap1, err := runtime.Refresh(t.Context())
@@ -233,9 +230,6 @@ func assertDynamicAttachBeforeAndAfterFirstRefresh(
 	}
 	if rep, err := readiness.Check(t.Context(), projA.ID); err != nil || !rep.Ready || !rep.Configured.RevmuxConfigured {
 		t.Fatalf("expected projA ready with revmux after refresh, got %+v err=%v", rep, err)
-	}
-	if err := readiness.HasResearchCoordinator(projA.ID); err != nil {
-		t.Fatalf("expected projA research coordinator ready after refresh, got %v", err)
 	}
 	if !checkRunner.HasProjectCheck(projA.ID) {
 		t.Fatal("expected projA delivery check enabled after refresh")
@@ -908,7 +902,7 @@ func enqueueTestResearchWithCommonDir(t *testing.T, s *store.Store, proj domain.
 	}
 	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
 		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath, RepoCommonDir: commonDir, BaseSHA: baseSHA,
-		Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
+		Binding: store.EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("a", 64)},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1428,7 +1422,7 @@ func TestACPRuntimeArchiveRestartUnarchiveAndPostCommitRefresh(t *testing.T) {
 	assertRefreshAfterCommitBoundsAndAdmission(t, rt, &admissionErr)
 }
 
-func makeResearchEnabledRuntimeCatalog(t *testing.T) (runtimeTestCatalog, acp.ResearchConfig, acp.ResearchConfig) {
+func makeResearchEnabledRuntimeCatalog(t *testing.T) (runtimeTestCatalog, acp.ResearchConfig) {
 	t.Helper()
 	cat := makeRuntimeTestCatalog(t)
 	resBase := makePrivateDir(t, t.TempDir(), "res-profiles")
@@ -1448,15 +1442,10 @@ func makeResearchEnabledRuntimeCatalog(t *testing.T) (runtimeTestCatalog, acp.Re
 		SandboxOption: &acp.Option{ID: "sandbox", Value: "read-only"},
 		PolicyFile:    policyFile,
 	}
-	landlockRes := acp.ResearchConfig{Mode: acp.ResearchLandlock}
-	// Landlock coordinator must reside in an allowed system path (/usr/bin/true).
-	cat.coord.Command = []string{"/usr/bin/true"}
-	cat.cfg.Profiles["coord"] = cat.coord
 	cat.cfg.ResearchProfiles = map[string]acp.ResearchConfig{
-		"res-native":   nativeRes,
-		"res-landlock": landlockRes,
+		"res-native": nativeRes,
 	}
-	return cat, nativeRes, landlockRes
+	return cat, nativeRes
 }
 
 func enqueueBoundResearchForTest(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, sha string) domain.EpicGoal {
@@ -1492,16 +1481,15 @@ type bindingTimeoutAndResearchFixture struct {
 	workspaces                         *app.RequestWorkspaces
 	projHealthy, projTimeout           domain.Project
 	projStale, projNative              domain.Project
-	projLandlock                       domain.Project
-	shaNative, shaLandlock             string
-	supervisionErr, isolationErr       atomic.Pointer[error]
+	shaNative                          string
+	supervisionErr                     atomic.Pointer[error]
 	nativeResearchRan, badAdapterCalls atomic.Int32
 }
 
 func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResearchFixture {
 	t.Helper()
 	f := setup(t)
-	cat, nativeRes, landlockRes := makeResearchEnabledRuntimeCatalog(t)
+	cat, nativeRes := makeResearchEnabledRuntimeCatalog(t)
 	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
 	instance, err := f.s.RequestInstance(t.Context())
 	if err != nil {
@@ -1513,7 +1501,6 @@ func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResea
 	fx.projTimeout, _ = createBoundTestProject(t, f, "binding-timeout")
 	fx.projStale, _ = createBoundTestProject(t, f, "stale-root-toctou")
 	fx.projNative, fx.shaNative = createBoundTestProject(t, f, "research-native")
-	fx.projLandlock, fx.shaLandlock = createBoundTestProject(t, f, "research-landlock")
 
 	for _, p := range []domain.Project{fx.projHealthy, fx.projTimeout, fx.projStale} {
 		bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, false, false, 1))
@@ -1521,10 +1508,6 @@ func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResea
 	bNative := makeFullProjectBinding(fx.projNative, filepath.Join(fx.projNative.RootPath, ".git"), "sha1", cat, false, false, 1)
 	bNative.Research = &domain.ProfileRef{Name: "res-native", Version: nativeRes.Version()}
 	bindProjectInStore(t, f.s, bNative)
-
-	bLandlock := makeFullProjectBinding(fx.projLandlock, filepath.Join(fx.projLandlock.RootPath, ".git"), "sha1", cat, false, false, 1)
-	bLandlock.Research = &domain.ProfileRef{Name: "res-landlock", Version: landlockRes.Version()}
-	bindProjectInStore(t, f.s, bLandlock)
 
 	fx.rt, err = app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
 	if err != nil {
@@ -1546,18 +1529,10 @@ func installBindingTimeoutAndResearchHooks(t *testing.T, fx *bindingTimeoutAndRe
 		return ctx, func() {}
 	}))
 	supFail := acp.ErrResearchSupervisionUnavailable
-	isoFail := acp.ErrIsolationUnavailable
 	fx.supervisionErr.Store(&supFail)
-	fx.isolationErr.Store(&isoFail)
 
 	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
 		if p := fx.supervisionErr.Load(); p != nil {
-			return *p
-		}
-		return nil
-	}))
-	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
-		if p := fx.isolationErr.Load(); p != nil {
 			return *p
 		}
 		return nil
@@ -1598,9 +1573,9 @@ func researchFailedWithReason(s *store.Store, ctx context.Context, projID, goalI
 //     that turn locally with FailureTimeout without stopping healthy neighbors.
 //   - A stale durable binding (project root changed or archived without refresh)
 //     does not consume a turn or launch an adapter.
-//   - Research supervision is required for BOTH Native and Landlock modes, Landlock
-//     isolation is required ONLY for Landlock mode, and optional research failure
-//     never blocks ordinary ACP work on the same or neighboring projects.
+//   - Research supervision is required for native research, and optional
+//     research failure never blocks ordinary ACP work on the same or
+//     neighboring projects.
 func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t *testing.T) {
 	fx := setupBindingTimeoutAndResearchFixture(t)
 	s := fx.f.s
@@ -1618,7 +1593,6 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 	reqHealthy := decode[domain.Request](t, mustMutateReq(t, s, fx.projHealthy.ID, "Live neighbor")).ID
 	reqNativeOrd := decode[domain.Request](t, mustMutateReq(t, s, fx.projNative.ID, "Ordinary work despite failed research")).ID
 	goalNativeSup := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
-	goalLandlockSup := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projLandlock, fx.shaLandlock)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1630,9 +1604,7 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 
 	acpEventually(t, func() bool {
 		return turnClosedWithFailureKind(s, t.Context(), reqTimeout, acp.FailureTimeout) &&
-
-			researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeSup.ID, "isolation_unavailable") &&
-			researchFailedWithReason(s, t.Context(), fx.projLandlock.ID, goalLandlockSup.ID, "isolation_unavailable")
+			researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeSup.ID, "isolation_unavailable")
 	})
 	waitRequestTurnClosedUnblocked(t, s, reqHealthy)
 	waitRequestTurnClosedUnblocked(t, s, reqNativeOrd)
@@ -1648,16 +1620,14 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 		t.Fatalf("unexpected launches: adapter=%d nativeResearch=%d", fx.badAdapterCalls.Load(), fx.nativeResearchRan.Load())
 	}
 
-	// Enable supervision while keeping Landlock unavailable: Landlock still fails, Native proceeds.
+	// Enable supervision: Native research proceeds.
 	fx.supervisionErr.Store(nil)
 	goalNativeOK := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
-	goalLandlockFail := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projLandlock, fx.shaLandlock)
 	acpEventually(t, func() bool {
-		return researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeOK.ID, "research_execution_failed") &&
-			researchFailedWithReason(s, t.Context(), fx.projLandlock.ID, goalLandlockFail.ID, "isolation_unavailable")
+		return researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeOK.ID, "research_execution_failed")
 	})
 	if fx.nativeResearchRan.Load() != 1 {
-		t.Fatalf("expected Native research to run when supervision is available even without Landlock, got %d", fx.nativeResearchRan.Load())
+		t.Fatalf("expected Native research to run when supervision is available, got %d", fx.nativeResearchRan.Load())
 	}
 	cancel()
 	if err := <-done; err != nil {

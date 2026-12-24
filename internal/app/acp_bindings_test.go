@@ -115,7 +115,7 @@ func enqueueTestResearch(t *testing.T, s *store.Store, proj domain.Project, base
 	}
 	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
 		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath, RepoCommonDir: filepath.Join(proj.RootPath, ".git"), BaseSHA: baseSHA,
-		Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
+		Binding: store.EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("a", 64)},
 	}); err != nil {
 		t.Fatal(err)
 	}

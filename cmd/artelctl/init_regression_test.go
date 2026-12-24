@@ -40,10 +40,6 @@ func hasInitIssueCode(issues []initIssue, code string) bool {
 }
 
 func TestInitOfflineResearchPolicyAndSafeHints(t *testing.T) {
-	origLandlock := probeLandlockIsolation
-	probeLandlockIsolation = func() error { return nil }
-	t.Cleanup(func() { probeLandlockIsolation = origLandlock })
-
 	assertInitNativeResearchHomeAndPolicyPerms(t)
 	assertInitSeparateGitDirNativeResearch(t)
 	assertInitNonCodexJSONNativeResearchOffline(t)
@@ -404,25 +400,7 @@ func assertInitResearchModelConflicts(t *testing.T) {
 	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy"})
 	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "res-model-repo")
 
-	// 1. --research-model rejected for Landlock in preview & apply.
-	prevLL, _ := runInitWithArgsJSON(t, 0,
-		"--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
-		"--coordinator", "agy", "--coordinator-model", "gemini-neon",
-		"--developer", "codex", "--developer-model", "gpt-5.4",
-		"--isolation", "landlock", "--research-model", "gpt-5.4",
-	)
-	if !hasInitIssueCode(prevLL.Blockers, "research_model_unsupported_for_landlock") {
-		t.Fatalf("expected research_model_unsupported_for_landlock blocker, got %+v", prevLL.Blockers)
-	}
-	_, _ = runInitCLI(t, 1,
-		"--apply", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
-		"--coordinator", "agy", "--coordinator-model", "gemini-neon",
-		"--developer", "codex", "--developer-model", "gpt-5.4",
-		"--isolation", "landlock", "--research-model", "gpt-5.4",
-	)
-	assertPathsAbsent(t, fx.acpCfgPath)
-
-	// 2. Prepare native research with model gpt-5.4, then conflict with --research-model gpt-5.9.
+	// Prepare native research with model gpt-5.4, then conflict with --research-model gpt-5.9.
 	runInitCLI(t, 0,
 		"--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
 		"--coordinator", "codex", "--coordinator-model", "gpt-5.4",
@@ -1715,13 +1693,11 @@ func assertInitPinnedReplayAcrossResearchProbeFailure(t *testing.T) {
 		t.Skip("host lacks Linux research supervision support")
 	}
 	origSup := probeResearchSupervision
-	origLL := probeLandlockIsolation
-	t.Cleanup(func() {
+	defer func() {
 		probeResearchSupervision = origSup
-		probeLandlockIsolation = origLL
-	})
+	}()
 
-	// 1. Native research: commit succeeds, response dropped, then local supervision probe FAILS -> exact replay still recovers receipt!
+	// Native research: commit succeeds, response dropped, then local supervision probe FAILS -> exact replay still recovers receipt!
 	base := canonicalProjectTempDir(t)
 	repoN, headN := newTempGitRepo(t, base, "replay-native-probe-fail")
 	resHome := filepath.Join(canonicalProjectTempDir(t), "res-home")
@@ -1761,45 +1737,7 @@ func assertInitPinnedReplayAcrossResearchProbeFailure(t *testing.T) {
 	if len(bodiesN) != 2 || !bytes.Equal(bodiesN[0], bodiesN[1]) {
 		t.Fatalf("native research replay payload drifted")
 	}
-
-	// 2. Landlock research: if host supports Landlock, commit + drop + fail local Landlock probe -> exact replay recovers receipt;
-	//    on hosts without Landlock ABI >= 9, fresh UUID with --isolation landlock --research landlock-std still reaches daemon and fails closed with 0 projects.
-	probeResearchSupervision = origSup
-	envLL, markerLL, _ := newLiveInitEnvWithResearch(t, true)
-	repoLL, headLL := newTempGitRepo(t, base, "replay-landlock-probe-fail")
-	keyLL := uuid.NewV4().String()
-	proxyLL := newDropFirstAttachResponseProxy(t, envLL, keyLL)
-	argsLL := []string{
-		"--apply", "--approve-attach", "--json",
-		"--name", "Landlock Probe Replay", "--root", repoLL,
-		"--expected-head", headLL,
-		"--expected-repo-common-dir", filepath.Join(repoLL, ".git"),
-		"--expected-object-format", "sha1",
-		"--coordinator", "coord", "--developer", "dev",
-		"--isolation", "landlock", "--research", "landlock-std",
-		"--request-id", keyLL,
-		"--endpoint", proxyLL.url, "--token-file", envLL.tokenPath, "--data-dir", envLL.dataDir,
-	}
-	if acp.ProbeResearchIsolation() == nil {
-		if _, errDrop := runInitCLI(t, 1, argsLL...); !strings.Contains(errDrop, keyLL) {
-			t.Fatalf("expected dropped landlock attach with key %s, got %q", keyLL, errDrop)
-		}
-		probeLandlockIsolation = func() error { return errors.New("landlock toggled unavailable") }
-		rawReplayLL, errReplayLL := runInitCLI(t, 0, argsLL...)
-		if errReplayLL != "" {
-			t.Fatalf("exact landlock replay must succeed despite local Landlock probe failure: %q", errReplayLL)
-		}
-		if rep := decodeInitJSON(t, rawReplayLL); rep.Status != "attached" || rep.Attachment == nil || len(envLL.listProjects(t)) != 1 {
-			t.Fatalf("unexpected landlock replay result: %+v items=%+v", rep, envLL.listProjects(t))
-		}
-	} else {
-		probeLandlockIsolation = func() error { return errors.New("landlock unavailable") }
-		if _, errDaemon := runInitCLI(t, 1, argsLL...); !strings.Contains(errDaemon, "Landlock") || len(envLL.listProjects(t)) != 0 {
-			t.Fatalf("fresh UUID with Landlock on unsupported host must be rejected by daemon with 0 projects: err=%q items=%+v", errDaemon, envLL.listProjects(t))
-		}
-	}
 	assertInitNoSentinelExec(t, markerN)
-	assertInitNoSentinelExec(t, markerLL)
 }
 
 type mutableCatalogReplayProxy struct {
@@ -1838,7 +1776,7 @@ func newMutableCatalogReplayProxy(t *testing.T, env *projectCLITestEnv, reqKey s
 		if wantEmptyCat && r.Method == http.MethodGet && r.URL.Path == "/v1/acp/profiles" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"acp_config_loaded":true,"profiles":[],"review_profiles":[],"research_profiles":[{"name":"codex-native","version":"` + strings.Repeat("b", 64) + `","mode":"landlock"}],"delivery_check_profiles":[]}`))
+			_, _ = w.Write([]byte(`{"acp_config_loaded":true,"profiles":[],"review_profiles":[],"research_profiles":[{"name":"codex-native","version":"` + strings.Repeat("b", 64) + `","mode":"native"}],"delivery_check_profiles":[]}`))
 			return
 		}
 		if wantFailProj && r.Method == http.MethodGet && r.URL.Path == "/v1/projects" {
@@ -1938,7 +1876,7 @@ func assertInitFullyPinnedReplayAcrossEmptyCatalogAndProjectsListFailure(t *test
 		"--expected-object-format", "sha1",
 		"--coordinator", "coord", "--coordinator-version", coordVer,
 		"--developer", "dev", "--developer-version", devVer,
-		"--isolation", "native", "--research", "codex-native", "--research-version", resVer,
+		"--research", "codex-native", "--research-version", resVer,
 		"--request-id", reqKey,
 		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
 	}

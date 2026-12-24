@@ -167,7 +167,7 @@ func (f *researchFixture) commitFile(rel, content, msg string) string {
 func (f *researchFixture) request(mode string, extraArgs ...string) app.ResearchRequest {
 	cmd := append([]string{f.pythonBin, f.adapterPath, mode}, extraArgs...)
 	return app.ResearchRequest{
-		Mode:                  acp.ResearchLandlock,
+		Mode:                  acp.ResearchNative,
 		ProjectRoot:           f.repoDir,
 		ExpectedRepoCommonDir: f.commonDir,
 		PinnedSHA:             f.c1,
@@ -177,9 +177,9 @@ func (f *researchFixture) request(mode string, extraArgs ...string) app.Research
 			Model:   "gpt-6.2-astra",
 			Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
 		},
-		Prompt:           "Analyze repository structure at pinned SHA",
-		AllowedReadPaths: []string{f.adapterPath},
-		Timeout:          15 * time.Second,
+		SandboxOption: &acp.Option{ID: "mode", Value: "native-safe"},
+		Prompt:        "Analyze repository structure at pinned SHA",
+		Timeout:       15 * time.Second,
 	}
 }
 
@@ -239,49 +239,6 @@ func TestResearchExecutorSuccessfulVerifiedTurn(t *testing.T) {
 	}
 	if payload.Status != "ok" || payload.Sample != "v1" || !payload.PromptHasReadonly {
 		t.Fatalf("unexpected research output payload: %+v", payload)
-	}
-	f.assertCleanResidualAndPreservedState()
-}
-
-func TestResearchExecutorEnforcesOSSandboxOnAdapterAndGrandchild(t *testing.T) {
-	f := newResearchFixture(t)
-	t.Setenv("ARTEL_OWNER_TOKEN", "owner-token-must-not-leak")
-	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", filepath.Join(f.grantDir, "active.grant"))
-
-	siblingAdminDir := f.git(f.siblingWT, "rev-parse", "--path-format=absolute", "--git-dir")
-	targets := map[string]string{
-		"secret_file":         f.tokenFile,
-		"grant_file":          filepath.Join(f.grantDir, "active.grant"),
-		"sibling_file":        filepath.Join(f.siblingWT, "sibling-secret.txt"),
-		"sibling_admin_file":  filepath.Join(siblingAdminDir, "HEAD"),
-		"data_file":           filepath.Join(f.dataDir, "artel.sqlite"),
-		"profile_home_file":   filepath.Join(f.profileHome, "profile.secret"),
-		"project_dirty_file":  f.dirtyFile,
-		"project_file":        filepath.Join(f.repoDir, "a.txt"),
-		"repo_common_head":    filepath.Join(f.commonDir, "HEAD"),
-		"repo_common_config":  filepath.Join(f.commonDir, "config"),
-		"repo_common_ref":     filepath.Join(f.commonDir, "refs", "heads", "main"),
-		"repo_common_new_ref": filepath.Join(f.commonDir, "refs", "heads", "injected-by-agent"),
-	}
-	targetsJSON, err := json.Marshal(targets)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	outcome, err := f.executor.Run(t.Context(), f.request("probe-sandbox", string(targetsJSON)))
-	if err != nil {
-		t.Fatalf("ResearchExecutor probe-sandbox failed: %v", err)
-	}
-	var report struct {
-		Failures           []string `json:"failures"`
-		GrandchildFailures []string `json:"grandchild_failures"`
-		WTContent          string   `json:"wt_content"`
-	}
-	if err := json.Unmarshal([]byte(outcome.Output), &report); err != nil {
-		t.Fatalf("invalid probe-sandbox JSON %q: %v", outcome.Output, err)
-	}
-	if len(report.Failures) > 0 || len(report.GrandchildFailures) > 0 || report.WTContent != "v1\n" {
-		t.Fatalf("unexpected sandbox probe report: %+v", report)
 	}
 	f.assertCleanResidualAndPreservedState()
 }
@@ -351,24 +308,18 @@ func TestResearchExecutorIndependentPostVerifyRejectsMutations(t *testing.T) {
 	}
 }
 
-func TestResearchExecutorIsolationFailureBlocksBeforeStart(t *testing.T) {
+func TestResearchExecutorSupervisionFailureBlocksBeforeStart(t *testing.T) {
 	f := newResearchFixture(t)
-	if os.Getenv("ARTEL_CI_NO_LANDLOCK") == "1" {
-		if err := acp.ProbeResearchIsolation(); !errors.Is(err, acp.ErrIsolationUnavailable) {
-			t.Fatalf("CI requires unavailable research isolation in this guest, got %v", err)
-		}
-	} else {
-		t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
-			return acp.ErrIsolationUnavailable
-		}))
-	}
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
+		return acp.ErrResearchSupervisionUnavailable
+	}))
 
 	marker := filepath.Join(f.base, "adapter-spawned")
 	req := f.request("marker-if-spawned")
 	req.Profile.Command = []string{f.pythonBin, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", marker}
 	outcome, err := f.executor.Run(t.Context(), req)
-	if !errors.Is(err, acp.ErrIsolationUnavailable) || outcome.Output != "" || outcome.Observation.FailureKind != acp.FailurePreflight {
-		t.Fatalf("expected ErrIsolationUnavailable preflight, got outcome=%+v err=%v", outcome, err)
+	if !errors.Is(err, acp.ErrResearchSupervisionUnavailable) || outcome.Output != "" || outcome.Observation.FailureKind != acp.FailurePreflight {
+		t.Fatalf("expected ErrResearchSupervisionUnavailable preflight, got outcome=%+v err=%v", outcome, err)
 	}
 	for _, path := range []string{
 		marker,
@@ -468,13 +419,17 @@ func TestResearchExecutorDocumentedWiringWithSharedSystemBinaries(t *testing.T) 
 	}
 	paths := local.Paths{DataDir: f.dataDir, TokenFile: f.tokenFile}
 	const instance = "instance-wiring-test"
+	coordHome := filepath.Join(f.base, "coord-home")
+	if err := os.Mkdir(coordHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	acpCfg := acp.Config{
 		Artelctl: trueBin,
 		Projects: map[string]acp.Project{
 			"11111111-1111-4111-8111-111111111111": {
 				Coordinator: acp.Profile{
-					Command: []string{f.pythonBin, f.adapterPath, "probe-sandbox"},
-					Home:    f.profileHome,
+					Command: []string{f.pythonBin, f.adapterPath, "ok"},
+					Home:    coordHome,
 					Model:   "gpt-6.2-astra",
 					Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
 				},
@@ -482,6 +437,18 @@ func TestResearchExecutorDocumentedWiringWithSharedSystemBinaries(t *testing.T) 
 					Command: []string{f.pythonBin, f.adapterPath, "ok"},
 					Home:    devHome,
 					Model:   "gpt-6.2-astra",
+				},
+				Research: &acp.ResearchConfig{
+					Mode:           acp.ResearchNative,
+					TrustedAdapter: true,
+					Profile: &acp.Profile{
+						Command: []string{f.pythonBin, f.adapterPath, "ok"},
+						Home:    f.profileHome,
+						Model:   "gpt-6.2-astra",
+						Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
+					},
+					SandboxOption: &acp.Option{ID: "mode", Value: "native-safe"},
+					PolicyFile:    filepath.Join(f.profileHome, "policy.toml"),
 				},
 				Review: &acp.ReviewConfig{
 					Binary:    trueBin,
@@ -499,41 +466,31 @@ func TestResearchExecutorDocumentedWiringWithSharedSystemBinaries(t *testing.T) 
 		PrivateReadDeniedPaths: app.ResearchPrivateDeniedPaths(paths, instance, acpCfg),
 	}
 
-	targets := map[string]string{
-		"secret_file":        f.tokenFile,
-		"grant_file":         filepath.Join(reviewCfgDir, "review.secret"),
-		"sibling_file":       filepath.Join(f.siblingWT, "sibling-secret.txt"),
-		"data_file":          filepath.Join(f.dataDir, "artel.sqlite"),
-		"profile_home_file":  filepath.Join(f.profileHome, "profile.secret"),
-		"project_dirty_file": f.dirtyFile,
-		"repo_common_head":   filepath.Join(f.commonDir, "HEAD"),
-		"repo_common_config": filepath.Join(f.commonDir, "config"),
-	}
-	targetsJSON, err := json.Marshal(targets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req := f.request("probe-sandbox", string(targetsJSON))
+	req := f.request("ok")
 	outcome, err := execWithWiring.Run(t.Context(), req)
 	if err != nil {
 		t.Fatalf("documented wiring with /usr/bin and shared binary failed: %v", err)
 	}
 	var report struct {
-		Failures           []string `json:"failures"`
-		GrandchildFailures []string `json:"grandchild_failures"`
+		Status string `json:"status"`
+		Sample string `json:"sample"`
 	}
 	if err := json.Unmarshal([]byte(outcome.Output), &report); err != nil {
-		t.Fatalf("invalid probe JSON %q: %v", outcome.Output, err)
+		t.Fatalf("invalid ok JSON %q: %v", outcome.Output, err)
 	}
-	if len(report.Failures) > 0 || len(report.GrandchildFailures) > 0 {
-		t.Fatalf("private secrets exposed under documented wiring: %+v", report)
+	if report.Status != "ok" || report.Sample != "v1" {
+		t.Fatalf("unexpected documented wiring report: %+v", report)
 	}
 
-	// Passing a sibling managed worktree via AllowedReadPaths must be rejected.
-	reqBadRead := f.request("ok")
-	reqBadRead.AllowedReadPaths = append(reqBadRead.AllowedReadPaths, f.siblingWT)
-	if badOut, badErr := execWithWiring.Run(t.Context(), reqBadRead); badErr == nil || badOut.Output != "" {
-		t.Fatalf("expected sibling worktree AllowedReadPaths rejection, got out=%+v err=%v", badOut, badErr)
+	// Placing research HOME inside another role's private HOME (reviewHome) must be rejected.
+	nestedReviewHome := filepath.Join(reviewHome, "nested")
+	if err := os.Mkdir(nestedReviewHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reqBadHome := f.request("ok")
+	reqBadHome.Profile.Home = nestedReviewHome
+	if badOut, badErr := execWithWiring.Run(t.Context(), reqBadHome); badErr == nil || badOut.Output != "" {
+		t.Fatalf("expected overlapping private HOME rejection, got out=%+v err=%v", badOut, badErr)
 	}
 	f.assertCleanResidualAndPreservedState()
 }

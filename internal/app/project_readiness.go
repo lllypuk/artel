@@ -322,58 +322,8 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}, nil
 }
 
-// HasResearchCoordinator checks that arteld loaded --acp-config and configured
-// a coordinator profile for projectID without inspecting disk or Git.
-func (r *ProjectReadiness) HasResearchCoordinator(projectID string) error {
-	return hasResearchCoordinatorInSnapshot(r.snapshot(), projectID)
-}
-
-func hasResearchCoordinatorInSnapshot(snap *ACPRuntimeSnapshot, projectID string) error {
-	if snap == nil || !snap.ACPLoaded {
-		return domain.Conflict("ACP coordinator is not configured; manual propose remains available")
-	}
-	proj, ok := loadedProjectFromSnapshot(snap, projectID)
-	if !ok {
-		return domain.Conflict("project coordinator profile is not configured; manual propose remains available")
-	}
-	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
-		return domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
-	}
-	return nil
-}
-
-func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, repoRoots, blockedLaunchPaths []string) (acp.ResolvedLaunch, error) {
-	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
-		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
-	}
-	boundaryRoots := repositoryBoundaryRoots(projectRoot, repoCommonDir, repoRoots...)
-	var homeIssues []ReadinessIssue
-	if !verifyRoleHomeAgainstRoots(proj.Coordinator.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot, boundaryRoots, &homeIssues) {
-		if len(homeIssues) > 0 && homeIssues[0].Message != "" {
-			return acp.ResolvedLaunch{}, domain.Conflict(homeIssues[0].Message)
-		}
-		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator HOME is unavailable; manual propose remains available")
-	}
-	denied := snap.ResearchDeniedPaths
-	resolved, err := acp.ValidateResearchLaunch(proj.Coordinator.Command, acp.ResearchLaunchOptions{
-		Mode:                 acp.ResearchLandlock,
-		ProjectRoot:          projectRoot,
-		RepoCommonDir:        repoCommonDir,
-		ManagedWorktreesRoot: worktreesRoot,
-		DeniedPaths:          denied,
-		BlockedLaunchPaths:   blockedLaunchPaths,
-	})
-	if err != nil {
-		if errors.Is(err, acp.ErrIsolationUnavailable) {
-			return acp.ResolvedLaunch{}, domain.Conflict("research isolation is unavailable on this host; manual propose remains available")
-		}
-		return acp.ResolvedLaunch{}, domain.Conflict(err.Error())
-	}
-	return resolved, nil
-}
-
 // CheckResearchProjectPaths protects private state and managed worktrees
-// before enqueue and when revalidating a claim in either mode.
+// before enqueue and when revalidating a claim.
 func (r *ProjectReadiness) CheckResearchProjectPaths(projectRoot, repoCommonDir string) error {
 	return r.checkResearchProjectPathsWithSnapshot(r.snapshot(), projectRoot, repoCommonDir)
 }
@@ -404,13 +354,8 @@ func researchModeInSnapshot(snap *ACPRuntimeSnapshot, projectID string) (acp.Res
 	if !ok {
 		return "", domain.Conflict("project coordinator profile is not configured; manual propose remains available")
 	}
-	switch proj.Research.EffectiveMode() {
-	case acp.ResearchLandlock:
-		return acp.ResearchLandlock, hasResearchCoordinatorInSnapshot(snap, projectID)
-	case acp.ResearchNative:
-		if proj.Research.ValidNative() {
-			return acp.ResearchNative, nil
-		}
+	if proj.Research.ValidNative() {
+		return acp.ResearchNative, nil
 	}
 	return "", domain.Conflict("trusted research profile is not configured; manual propose remains available")
 }
@@ -482,31 +427,22 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap 
 		PolicyFile   string
 		Policy       [sha256.Size]byte
 	}{Mode: mode}
-	var resolved acp.ResolvedLaunch
 	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(ctx, snap, projectID, projectRoot, repoCommonDir)
 	if err != nil {
 		return researchLaunch{}, err
 	}
-	if mode == acp.ResearchNative {
-		resolved, err = r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
-		if err != nil {
-			return researchLaunch{}, err
-		}
-		input.Profile = *proj.Research.Profile
-		input.Sandbox = proj.Research.SandboxOption
-		input.PolicyFile = proj.Research.PolicyFile
-		policy, err := local.ReadSingleLinkPrivateFile(input.PolicyFile)
-		if err != nil || len(policy) == 0 {
-			return researchLaunch{}, domain.Conflict("trusted research policy file is unavailable; manual propose remains available")
-		}
-		input.Policy = sha256.Sum256(policy)
-	} else {
-		input.Profile = proj.Coordinator
-		resolved, err = r.checkResearchCoordinator(snap, proj, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
-		if err != nil {
-			return researchLaunch{}, err
-		}
+	resolved, err := r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
+	if err != nil {
+		return researchLaunch{}, err
 	}
+	input.Profile = *proj.Research.Profile
+	input.Sandbox = proj.Research.SandboxOption
+	input.PolicyFile = proj.Research.PolicyFile
+	policy, err := local.ReadSingleLinkPrivateFile(input.PolicyFile)
+	if err != nil || len(policy) == 0 {
+		return researchLaunch{}, domain.Conflict("trusted research policy file is unavailable; manual propose remains available")
+	}
+	input.Policy = sha256.Sum256(policy)
 	input.Executable = resolved.Executable
 	input.Dependencies = resolved.Dependencies
 	data, err := json.Marshal(input)

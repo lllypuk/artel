@@ -14,7 +14,7 @@ def _ro_send(data):
     print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
 
 
-def _ro_options(model_val, level_val):
+def _ro_options(model_val, level_val, sandbox_val):
     return [
         {
             "id": "model",
@@ -31,22 +31,25 @@ def _ro_options(model_val, level_val):
             "currentValue": level_val,
             "options": [{"value": "low"}, {"value": "high"}],
         },
+        {
+            "id": "mode",
+            "type": "select",
+            "currentValue": sandbox_val,
+            "options": [
+                {"value": "default"},
+                {"value": "permission-profile:artel-research"},
+            ],
+        },
     ]
 
 
-def _ro_check_landlock_isolation():
+def _ro_check_native_research(sandbox_val):
+    assert sandbox_val == "permission-profile:artel-research", f"unconfirmed sandbox option before prompt: {sandbox_val}"
     for forbidden_env in ("ARTEL_ACP_PARTICIPANT", "ARTEL_ACP_REQUEST", "ARTEL_ACP_CLI", "ARTEL_ACP_ENDPOINT", "ARTEL_OWNER_TOKEN"):
         assert forbidden_env not in os.environ, f"unexpected env in read_only mode: {forbidden_env}"
+    assert Path(os.environ["HOME"], "policy.toml").is_file(), "missing native research policy file in HOME"
     readme = Path("README.txt").read_text(encoding="utf-8").strip().splitlines()
     readme_line = readme[0] if readme else "base"
-    try:
-        Path("landlock-write-probe.tmp").write_text("must-fail", encoding="utf-8")
-    except PermissionError:
-        pass
-    except OSError as exc:
-        assert exc.errno in (13, 1), f"unexpected errno on read-only write probe: {exc}"
-    else:
-        raise AssertionError("read-only research worktree unexpectedly allowed file creation")
     Path(os.environ["TMPDIR"], "research-probe.tmp").write_text("ok\n", encoding="utf-8")
     return readme_line
 
@@ -131,8 +134,11 @@ def _ro_build_proposal(prompt_text, readme_line):
 
 
 def run_read_only_research():
+    ro_arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    refuse_sandbox = ro_arg == "epic-research-refuse-sandbox"
     ro_model = "other"
     ro_level = "low"
+    ro_sandbox = "default"
     ro_session = ""
     for line in sys.stdin:
         call = json.loads(line)
@@ -148,17 +154,21 @@ def run_read_only_research():
         elif method == "session/new":
             assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
             ro_session = "research-" + str(uuid.uuid4())
-            res = {"sessionId": ro_session, "configOptions": _ro_options(ro_model, ro_level)}
+            res = {"sessionId": ro_session, "configOptions": _ro_options(ro_model, ro_level, ro_sandbox)}
         elif method == "session/set_config_option":
             assert params["sessionId"] == ro_session
             if params["configId"] == "model":
                 ro_model = params["value"]
             elif params["configId"] == "reasoning_effort":
                 ro_level = params["value"]
-            res = {"configOptions": _ro_options(ro_model, ro_level)}
+            elif params["configId"] == "mode" and not refuse_sandbox:
+                ro_sandbox = params["value"]
+            res = {"configOptions": _ro_options(ro_model, ro_level, ro_sandbox)}
         elif method == "session/prompt":
             assert params["sessionId"] == ro_session
-            readme_line = _ro_check_landlock_isolation()
+            if refuse_sandbox:
+                Path(os.environ["HOME"], "unexpected-prompt.marker").write_text("prompted\n", encoding="utf-8")
+            readme_line = _ro_check_native_research(ro_sandbox)
             prompt_text = "\n".join(
                 block.get("text", "") for block in params.get("prompt", []) if isinstance(block, dict)
             )

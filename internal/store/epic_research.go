@@ -268,7 +268,7 @@ func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, 
 	if err := checkEpicResearchSlotFreeTx(ctx, tx, goal.ID, actualVersion); err != nil {
 		return nil, err
 	}
-	if (in.Binding.Mode != "native" && in.Binding.Mode != "landlock") ||
+	if in.Binding.Mode != "native" ||
 		len(in.Binding.Fingerprint) != 64 || !validRevision(in.Binding.Fingerprint) {
 		return nil, domain.Invalid("invalid epic research policy binding")
 	}
@@ -481,6 +481,9 @@ func checkQueuedEpicResearchFreshTx(ctx context.Context, tx *sql.Tx, row *queued
 	}
 	if row.workspace != row.projectRoot {
 		return domain.BackgroundOperationFailed, "project_root_changed", nil
+	}
+	if row.binding.Mode != "native" || len(row.binding.Fingerprint) != 64 || !validRevision(row.binding.Fingerprint) {
+		return domain.BackgroundOperationFailed, "research_policy_changed", nil
 	}
 	goal, err := loadEpicGoalRowTx(ctx, tx, row.goalID)
 	if err != nil {

@@ -4321,7 +4321,7 @@ components:
       properties:
         name: {$ref: '#/components/schemas/ProfileName'}
         version: {$ref: '#/components/schemas/ProfileVersionDigest'}
-        mode: {type: string, enum: [landlock, native]}
+        mode: {type: string, enum: [native]}
     SafeDeliveryCheckProfileSummary:
       type: object
       additionalProperties: false
@@ -4464,7 +4464,7 @@ components:
         review_profile: {$ref: '#/components/schemas/ProfileRef'}
         research_profile: {$ref: '#/components/schemas/ProfileRef'}
         delivery_checks_profile: {$ref: '#/components/schemas/ProfileRef'}
-        research_mode: {type: string, enum: [native, landlock]}
+        research_mode: {type: string, enum: [native]}
         revmux_configured: {type: boolean}
         revmux_max_rounds: {type: integer, minimum: 1, maximum: 5, nullable: true}
         revmux_timeout_seconds: {type: integer, minimum: 1, maximum: 3600, nullable: true}

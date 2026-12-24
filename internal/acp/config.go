@@ -57,8 +57,12 @@ type Option struct {
 type ResearchMode string
 
 const (
-	ResearchNative   ResearchMode = "native"
-	ResearchLandlock ResearchMode = "landlock"
+	ResearchNative ResearchMode = "native"
+)
+
+const (
+	removedInlineResearchLandlockMsg = "ACP research mode landlock was removed; configure a trusted native research profile (trusted_adapter, dedicated profile, sandbox_option, and policy_file) or omit research to continue ordinary work"
+	removedNamedResearchLandlockMsg  = "ACP named research profile mode landlock was removed; remove it from research_profiles, update or remove static research_profile references to use a trusted native profile, and note that existing durable bindings referencing a removed profile cannot be silently rebound in place"
 )
 
 // ResearchConfig is private owner configuration, independent of task inputs.
@@ -82,14 +86,20 @@ func (r *ResearchConfig) valid() bool {
 	if r == nil {
 		return true
 	}
-	switch r.EffectiveMode() {
-	case ResearchLandlock:
-		return !r.TrustedAdapter && r.Profile == nil && r.SandboxOption == nil && r.PolicyFile == ""
-	case ResearchNative:
-		return r.ValidNative()
-	default:
-		return false
+	return r.EffectiveMode() == ResearchNative && r.ValidNative()
+}
+
+func validateResearchConfig(r *ResearchConfig, landlockMsg, invalidMsg string) error {
+	if r == nil {
+		return errors.New(invalidMsg)
 	}
+	if strings.EqualFold(strings.TrimSpace(string(r.Mode)), "landlock") {
+		return errors.New(landlockMsg)
+	}
+	if !r.valid() {
+		return errors.New(invalidMsg)
+	}
+	return nil
 }
 
 func (r *ResearchConfig) ValidNative() bool {
@@ -592,8 +602,11 @@ func parseNamedResearchProfiles(c *Config, raw map[string]*ResearchConfig) error
 	}
 	c.ResearchProfiles = make(map[string]ResearchConfig, len(raw))
 	for name, r := range raw {
-		if !domain.ValidProfileName(name) || r == nil || !r.valid() {
+		if !domain.ValidProfileName(name) {
 			return errors.New("invalid ACP named research profile")
+		}
+		if err := validateResearchConfig(r, removedNamedResearchLandlockMsg, "invalid ACP named research profile"); err != nil {
+			return err
 		}
 		c.ResearchProfiles[name] = *cloneResearchConfig(r)
 	}
@@ -668,8 +681,8 @@ func resolveRawResearch(inline *ResearchConfig, refName string, catalog map[stri
 	}
 	if inline != nil {
 		researchCfg := cloneResearchConfig(inline)
-		if !researchCfg.valid() {
-			return nil, nil, errors.New("invalid ACP research configuration")
+		if err := validateResearchConfig(researchCfg, removedInlineResearchLandlockMsg, "invalid ACP research configuration"); err != nil {
+			return nil, nil, err
 		}
 		return researchCfg, nil, nil
 	}

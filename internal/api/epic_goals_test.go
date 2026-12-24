@@ -54,28 +54,39 @@ func TestManagedGoalOwnerScope(t *testing.T) {
 	}
 }
 
-func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acpLoaded bool, probe func() error) {
+func newAPINativeResearchConfig(t *testing.T, command ...string) *acp.ResearchConfig {
 	t.Helper()
-	configureResearchAPIHandlerWithMode(t, f, projectID, acpLoaded, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, probe)
-}
-
-func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error) {
-	t.Helper()
-	configureResearchAPIHandlerWithPaths(t, f, projectID, acpLoaded, research, probe, local.Paths{DataDir: filepath.Dir(f.path)}, "/usr/bin/true")
-}
-
-func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error, paths local.Paths, cli string) {
-	t.Helper()
-	configureResearchAPIHandlerWithProbes(t, f, projectID, acpLoaded, research, func() error { return nil }, probe, paths, cli)
-}
-
-func withResearchSupervisionProbe(fn func() error) Option {
-	return func(c *serverConfig) {
-		c.researchSupervisionProbe = fn
+	home := filepath.Join(t.TempDir(), "research-home")
+	if err := local.EnsurePrivateDir(home); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy.toml")
+	if err := local.WritePrivateFile(policy, []byte("synthetic research policy"), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(command) == 0 {
+		command = []string{"/usr/bin/true"}
+	}
+	return &acp.ResearchConfig{
+		Mode:           acp.ResearchNative,
+		TrustedAdapter: true,
+		Profile:        &acp.Profile{Command: command, Home: home, Model: "research-model"},
+		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
+		PolicyFile:     policy,
 	}
 }
 
-func configureResearchAPIHandlerWithProbes(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probeSupervision, probeIsolation func() error, paths local.Paths, cli string) {
+func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acpLoaded bool, probeSupervision func() error) {
+	t.Helper()
+	configureResearchAPIHandlerWithMode(t, f, projectID, acpLoaded, newAPINativeResearchConfig(t), probeSupervision)
+}
+
+func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probeSupervision func() error) {
+	t.Helper()
+	configureResearchAPIHandlerWithPaths(t, f, projectID, acpLoaded, research, probeSupervision, local.Paths{DataDir: filepath.Dir(f.path)}, "/usr/bin/true")
+}
+
+func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probeSupervision func() error, paths local.Paths, cli string) {
 	t.Helper()
 	instance, err := f.store.RequestInstance(t.Context())
 	if err != nil {
@@ -101,10 +112,9 @@ func configureResearchAPIHandlerWithProbes(t *testing.T, f *workAPI, projectID s
 	opts := []Option{
 		WithRequestWorkspaces(workspaces),
 		WithProjectReadiness(readiness),
-		WithResearchIsolationProbe(probeIsolation),
 	}
 	if probeSupervision != nil {
-		opts = append(opts, withResearchSupervisionProbe(probeSupervision))
+		opts = append(opts, WithResearchSupervisionProbe(probeSupervision))
 	}
 	f.handler = protectWorkFixture(t, f.store, f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store, opts...))
 }
@@ -116,7 +126,7 @@ func TestEpicGoalResearchRejectsProjectOverlappingOwnerPath(t *testing.T) {
 	project, root, _ := gitEventProject(t, f.store)
 	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(root, "synthetic-owner.token")}
 	var probes atomic.Int32
-	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, func() error {
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, newAPINativeResearchConfig(t), func() error {
 		probes.Add(1)
 		return nil
 	}, paths, "/usr/bin/true")
@@ -125,7 +135,7 @@ func TestEpicGoalResearchRejectsProjectOverlappingOwnerPath(t *testing.T) {
 	f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research", uuid.NewV4().String(), map[string]int{"expected_version": 0}, 409)
 	view, err := f.store.ReadEpicGoal(t.Context(), project, goal.ID)
 	if err != nil || view.Research != nil || probes.Load() != 0 {
-		t.Fatalf("unsafe project reached isolation preflight or enqueue: %+v, %v, probes=%d", view.Research, err, probes.Load())
+		t.Fatalf("unsafe project reached supervision preflight or enqueue: %+v, %v, probes=%d", view.Research, err, probes.Load())
 	}
 }
 
@@ -134,13 +144,14 @@ func TestEpicGoalResearchHTTPNativeDefault(t *testing.T) {
 	f.reopen()
 	t.Cleanup(func() { _ = f.store.Close() })
 	project, root, head := gitEventProject(t, f.store)
-	var probes atomic.Int32
-	landlockUnavailable := func() error {
-		probes.Add(1)
-		return acp.ErrIsolationUnavailable
-	}
-	configureResearchAPIHandlerWithMode(t, &f, project, true, nil, landlockUnavailable)
+	var supProbes atomic.Int32
+	supervisionOK := func() error { supProbes.Add(1); return nil }
+	supervisionUnavailable := func() error { supProbes.Add(1); return acp.ErrResearchSupervisionUnavailable }
+
+	// Missing research profile rejects enqueue (409) while manual propose stays available.
+	configureResearchAPIHandlerWithMode(t, &f, project, true, nil, supervisionOK)
 	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, root)
+
 	home := filepath.Join(t.TempDir(), "home")
 	if err := local.EnsurePrivateDir(home); err != nil {
 		t.Fatal(err)
@@ -164,62 +175,29 @@ func TestEpicGoalResearchHTTPNativeDefault(t *testing.T) {
 		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
 		PolicyFile:     policy,
 	}
-	var supProbes atomic.Int32
-	supervisionOK := func() error { supProbes.Add(1); return nil }
-	supervisionUnavailable := func() error { supProbes.Add(1); return acp.ErrResearchSupervisionUnavailable }
-	isolationOK := func() error { probes.Add(1); return nil }
 
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, nativeCfg, supervisionOK, landlockUnavailable, paths, cli)
+	supProbes.Store(0)
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, nativeCfg, supervisionOK, paths, cli)
 	goals := "/acp/v1/projects/" + project + "/epic-goals"
 	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Native enqueue"}, 200))
 	nativeKey := uuid.NewV4().String()
 	attempt := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
 		nativeKey, map[string]int{"expected_version": 0}, 200))
-	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || probes.Load() != 0 || supProbes.Load() != 1 {
-		t.Fatalf("native enqueue depended on Landlock or skipped supervision: %+v, iso=%d sup=%d", attempt, probes.Load(), supProbes.Load())
+	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || supProbes.Load() != 1 {
+		t.Fatalf("native enqueue unexpected result: %+v, sup=%d", attempt, supProbes.Load())
 	}
 
 	// Exact replay succeeds even after supervision is lost, without invoking probes.
 	supProbes.Store(0)
-	probes.Store(0)
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, nativeCfg, supervisionUnavailable, landlockUnavailable, paths, cli)
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, nativeCfg, supervisionUnavailable, paths, cli)
 	replayedNative := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
 		nativeKey, map[string]int{"expected_version": 0}, 200))
-	if replayedNative != attempt || supProbes.Load() != 0 || probes.Load() != 0 {
-		t.Fatalf("native replay changed receipt or called probes: got=%+v want=%+v sup=%d iso=%d", replayedNative, attempt, supProbes.Load(), probes.Load())
+	if replayedNative != attempt || supProbes.Load() != 0 {
+		t.Fatalf("native replay changed receipt or called probes: got=%+v want=%+v sup=%d", replayedNative, attempt, supProbes.Load())
 	}
 
 	// Native without supervision rejects new enqueue (409) without creating an attempt; manual propose stays available.
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, nativeCfg, supervisionUnavailable, isolationOK, paths, cli)
-	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, root)
-
-	// Landlock with both supervision and isolation succeeds, and exact replay survives supervision loss.
-	supProbes.Store(0)
-	probes.Store(0)
-	landlockCfg := &acp.ResearchConfig{Mode: acp.ResearchLandlock}
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, landlockCfg, supervisionOK, isolationOK, paths, cli)
-	goal = workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Landlock enqueue"}, 200))
-	landlockKey := uuid.NewV4().String()
-	attempt = workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
-		landlockKey, map[string]int{"expected_version": 0}, 200))
-	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || supProbes.Load() != 1 || probes.Load() != 1 {
-		t.Fatalf("unexpected Landlock enqueue: %+v, sup=%d iso=%d", attempt, supProbes.Load(), probes.Load())
-	}
-
-	supProbes.Store(0)
-	probes.Store(0)
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, landlockCfg, supervisionUnavailable, isolationOK, paths, cli)
-	replayedLandlock := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
-		landlockKey, map[string]int{"expected_version": 0}, 200))
-	if replayedLandlock != attempt || supProbes.Load() != 0 || probes.Load() != 0 {
-		t.Fatalf("landlock replay changed receipt or called probes: got=%+v want=%+v sup=%d iso=%d", replayedLandlock, attempt, supProbes.Load(), probes.Load())
-	}
-
-	// Landlock without supervision (even when isolation is available) rejects new enqueue (409) without creating an attempt.
-	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, root)
-
-	// Landlock with supervision but without isolation rejects new enqueue (409) without falling back to native.
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, landlockCfg, supervisionOK, landlockUnavailable, paths, cli)
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, nativeCfg, supervisionUnavailable, paths, cli)
 	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, root)
 }
 
@@ -277,11 +255,11 @@ func TestEpicGoalResearchHTTPAuthReplayIsolationAndValidation(t *testing.T) {
 	configureResearchAPIHandler(t, &f, project, false, func() error { return nil })
 	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, rootDir)
 
-	// 2. Isolation unavailable -> research rejected 409, manual propose still works.
-	configureResearchAPIHandler(t, &f, project, true, func() error { return acp.ErrIsolationUnavailable })
+	// 2. Supervision unavailable -> research rejected 409, manual propose still works.
+	configureResearchAPIHandler(t, &f, project, true, func() error { return acp.ErrResearchSupervisionUnavailable })
 	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, rootDir)
 
-	// 3. Valid coordinator + isolation: validate inputs, enqueue, then replay after env changes.
+	// 3. Valid research profile + supervision: validate inputs, enqueue, then replay after env changes.
 	var probeCalls atomic.Int32
 	configureResearchAPIHandler(t, &f, project, true, func() error {
 		probeCalls.Add(1)
@@ -304,12 +282,12 @@ func TestEpicGoalResearchHTTPAuthReplayIsolationAndValidation(t *testing.T) {
 	// Busy goal rejects a second key with 409.
 	f.call(f.owner, http.MethodPost, researchPath, uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
 
-	// Shift HEAD, disable ACP and break isolation: exact replay must still return original receipt without calling probe.
+	// Shift HEAD, disable ACP and break supervision: exact replay must still return original receipt without calling probe.
 	commitWorktreeFile(t, rootDir, "advance.txt", "v2\n", "advance")
 	probeCalls.Store(0)
 	configureResearchAPIHandler(t, &f, project, false, func() error {
 		probeCalls.Add(1)
-		return acp.ErrIsolationUnavailable
+		return acp.ErrResearchSupervisionUnavailable
 	})
 
 	replayed := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, researchPath, key, map[string]any{"expected_version": 0}, 200))
@@ -390,8 +368,8 @@ func configureResearchAPIHandlerWithCommand(t *testing.T, f *workAPI, projectID,
 		Artelctl: "/usr/bin/true",
 		Projects: map[string]acp.Project{
 			projectID: {
-				Research:    &acp.ResearchConfig{Mode: acp.ResearchLandlock},
-				Coordinator: acp.Profile{Command: []string{commandPath}, Home: t.TempDir(), Model: "coord-model"},
+				Research:    newAPINativeResearchConfig(t, commandPath),
+				Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "coord-model"},
 				Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "dev-model"},
 			},
 		},
@@ -401,7 +379,7 @@ func configureResearchAPIHandlerWithCommand(t *testing.T, f *workAPI, projectID,
 	f.handler = protectWorkFixture(t, f.store, f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store,
 		WithRequestWorkspaces(workspaces),
 		WithProjectReadiness(readiness),
-		WithResearchIsolationProbe(func() error { return nil }),
+		WithResearchSupervisionProbe(func() error { return nil }),
 	))
 }
 
@@ -490,7 +468,7 @@ func TestEpicGoalResearchExactReplaySurvivesBrokenDependency(t *testing.T) {
 		PolicyFile:     policy,
 	}
 	paths := local.Paths{DataDir: filepath.Dir(f.path)}
-	configureResearchAPIHandlerWithProbes(t, &f, project, true, nativeCfg, func() error { return nil }, func() error { return acp.ErrIsolationUnavailable }, paths, "/usr/bin/true")
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, nativeCfg, func() error { return nil }, paths, "/usr/bin/true")
 
 	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
 	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Replay after broken dependency"}, 200))
