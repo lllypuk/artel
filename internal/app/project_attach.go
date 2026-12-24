@@ -572,19 +572,6 @@ func (svc *ProjectAttachmentService) verifyAttachWorkspace(
 	canonicalRoot string,
 	req AttachProjectRequest,
 ) (worktree.ProjectInspection, error) {
-	wsInspect, err := svc.verifyAttachWorkspaceWithInspect(ctx, snap, canonicalRoot, req)
-	if err != nil {
-		return worktree.ProjectInspection{}, err
-	}
-	return wsInspect, nil
-}
-
-func (svc *ProjectAttachmentService) verifyAttachWorkspaceWithInspect(
-	ctx context.Context,
-	snap *ACPRuntimeSnapshot,
-	canonicalRoot string,
-	req AttachProjectRequest,
-) (worktree.ProjectInspection, error) {
 	manager := worktree.Manager{
 		Store:          svc.store,
 		DataDir:        svc.dataDir(),
@@ -592,30 +579,30 @@ func (svc *ProjectAttachmentService) verifyAttachWorkspaceWithInspect(
 	}
 	wsInspect := manager.InspectProject(ctx, canonicalRoot)
 	if len(wsInspect.Issues) > 0 {
-		return wsInspect, domain.Conflict(wsInspect.Issues[0].Message)
+		return worktree.ProjectInspection{}, domain.Conflict(wsInspect.Issues[0].Message)
 	}
 	if !wsInspect.GitRepository || !wsInspect.HeadCommitPresent || !wsInspect.WorktreeConstraintsOK || wsInspect.RepoCommonDir == "" || wsInspect.HeadRevision == "" {
-		return wsInspect, domain.Conflict("project workspace failed local Git or worktree readiness verification")
+		return worktree.ProjectInspection{}, domain.Conflict("project workspace failed local Git or worktree readiness verification")
 	}
 	if unix.Access(canonicalRoot, unix.R_OK|unix.X_OK) != nil {
-		return wsInspect, domain.Conflict("project root directory is not readable or traversable")
+		return worktree.ProjectInspection{}, domain.Conflict("project root directory is not readable or traversable")
 	}
 	protected := make([]string, 0, len(snap.ForbiddenRoots)+4)
 	protected = append(protected, snap.ForbiddenRoots...)
 	protected = append(protected, nonEmptyPaths(svc.dataDir(), svc.paths.TokenFile, wsInspect.WorktreesRoot, ReviewsRoot(svc.dataDir()))...)
 	for _, root := range protected {
 		if homeOverlapsProject(root, canonicalRoot, wsInspect.RepoCommonDir) {
-			return wsInspect, domain.Conflict("project root or Git common directory overlaps a protected Artel path")
+			return worktree.ProjectInspection{}, domain.Conflict("project root or Git common directory overlaps a protected Artel path")
 		}
 	}
 	if req.ExpectedObjectFormat != "" && wsInspect.ObjectFormat != req.ExpectedObjectFormat {
-		return wsInspect, domain.Conflict("repository Git object format does not match expected_object_format")
+		return worktree.ProjectInspection{}, domain.Conflict("repository Git object format does not match expected_object_format")
 	}
 	if req.ExpectedRepoCommonDir != "" && wsInspect.RepoCommonDir != req.ExpectedRepoCommonDir {
-		return wsInspect, domain.Conflict("repository Git common directory does not match expected_repo_common_dir")
+		return worktree.ProjectInspection{}, domain.Conflict("repository Git common directory does not match expected_repo_common_dir")
 	}
 	if req.ExpectedHead != "" && wsInspect.HeadRevision != req.ExpectedHead {
-		return wsInspect, domain.Conflict("repository HEAD does not match expected_head")
+		return worktree.ProjectInspection{}, domain.Conflict("repository HEAD does not match expected_head")
 	}
 	return wsInspect, nil
 }

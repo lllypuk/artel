@@ -2,7 +2,6 @@ package worktree
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,15 +16,6 @@ import (
 
 	"github.com/lllypuk/artel/internal/local"
 )
-
-// LockedHeadTarget identifies one local Git worktree whose HEAD commit must
-// remain pinned at ExpectedHead while a verify-only Git ref-lock transaction
-// is held. RepoCommonDir is used alongside RootPath for deterministic ordering.
-type LockedHeadTarget struct {
-	RootPath      string
-	RepoCommonDir string
-	ExpectedHead  string
-}
 
 func openVerifiedDirFD(path string) (*os.File, error) {
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -143,7 +132,6 @@ func runVerifyOnlyRefTransaction(
 	gitDirFile, commonDirFile *os.File,
 	noDeref bool,
 	verifyLine string,
-	timeout time.Duration,
 ) (func(), error) {
 	// Bound startup and cleanup independently of client disconnects. Once
 	// prepared, the transaction must outlive the SQLite commit or rollback.
@@ -195,7 +183,7 @@ func runVerifyOnlyRefTransaction(
 			cancel()
 		})
 	}
-	prepareCtx, done := context.WithTimeout(ctx, timeout)
+	prepareCtx, done := context.WithTimeout(ctx, defaultGitTimeout)
 	defer done()
 	stop := context.AfterFunc(prepareCtx, cancel)
 	if _, err = fmt.Fprintf(in, "start\n%s\nprepare\n", verifyLine); err != nil {
@@ -212,15 +200,12 @@ func runVerifyOnlyRefTransaction(
 	return release, nil
 }
 
-func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHead string, timeout time.Duration) (func(), error) {
+func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHead string) (func(), error) {
 	if !validAnyCommitSHA(expectedHead) {
 		return nil, ErrRevisionMismatch
 	}
 	if err := validateProjectRootPath(dir); err != nil {
 		return nil, err
-	}
-	if timeout <= 0 {
-		timeout = defaultGitTimeout
 	}
 	gitDirPath, commonDirPath, err := resolveGitDirsForLock(dir)
 	if err != nil {
@@ -255,11 +240,11 @@ func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHea
 	//     (no GIT_COMMON_DIR, so Git keeps /proc/self/fd/3 verbatim).
 	if commonDirFile != nil {
 		if targetRef, isSym := readLinkedWorktreeSymrefTarget(gitDirPath); isSym {
-			relHead, err := runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, true, "symref-verify HEAD "+targetRef, timeout)
+			relHead, err := runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, true, "symref-verify HEAD "+targetRef)
 			if err != nil {
 				return nil, err
 			}
-			relBranch, err := runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, "verify "+targetRef+" "+expectedHead, timeout)
+			relBranch, err := runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, "verify "+targetRef+" "+expectedHead)
 			if err != nil {
 				relHead()
 				return nil, err
@@ -270,42 +255,7 @@ func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHea
 			}, nil
 		}
 	}
-	return runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, false, "verify HEAD "+expectedHead, timeout)
-}
-
-func normalizeLockedHeadTargets(targets []LockedHeadTarget) ([]LockedHeadTarget, error) {
-	byRoot := make(map[string]LockedHeadTarget, len(targets))
-	ordered := make([]LockedHeadTarget, 0, len(targets))
-	for _, t := range targets {
-		if t.RootPath == "" || !validAnyCommitSHA(t.ExpectedHead) {
-			return nil, ErrRevisionMismatch
-		}
-		cleanRoot := filepath.Clean(t.RootPath)
-		cleanCommon := ""
-		if t.RepoCommonDir != "" {
-			cleanCommon = filepath.Clean(t.RepoCommonDir)
-		}
-		if prev, dup := byRoot[cleanRoot]; dup {
-			if prev.ExpectedHead != t.ExpectedHead {
-				return nil, ErrRevisionMismatch
-			}
-			continue
-		}
-		norm := LockedHeadTarget{
-			RootPath:      cleanRoot,
-			RepoCommonDir: cleanCommon,
-			ExpectedHead:  t.ExpectedHead,
-		}
-		byRoot[cleanRoot] = norm
-		ordered = append(ordered, norm)
-	}
-	slices.SortFunc(ordered, func(a, b LockedHeadTarget) int {
-		if c := cmp.Compare(a.RepoCommonDir, b.RepoCommonDir); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.RootPath, b.RootPath)
-	})
-	return ordered, nil
+	return runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, false, "verify HEAD "+expectedHead)
 }
 
 // WithLockedTip rechecks the verified commit under Git's own ref locks.
@@ -317,7 +267,7 @@ func (v VerifiedWorkspace) WithLockedTip(ctx context.Context, apply func() error
 		return ErrRevisionMismatch
 	}
 	dir := v.Binding.WorktreePath
-	release, err := lockHeadVerifyOnly(ctx, dir, v.Binding.RepoCommonDir, v.BranchRevision, defaultGitTimeout)
+	release, err := lockHeadVerifyOnly(ctx, dir, v.Binding.RepoCommonDir, v.BranchRevision)
 	if err != nil {
 		return err
 	}
@@ -325,32 +275,6 @@ func (v VerifiedWorkspace) WithLockedTip(ctx context.Context, apply func() error
 	ref, _, err := gitRunString(ctx, defaultGitTimeout, dir, true, "symbolic-ref", "--no-recurse", "-q", "HEAD")
 	if err != nil || ref != "refs/heads/"+v.Binding.Branch {
 		return gitFailure(err, ErrBranchMismatch)
-	}
-	return apply()
-}
-
-// WithLockedHeads acquires verify-only Git ref locks on HEAD for every target
-// in deterministic sorted order (by RepoCommonDir, then RootPath), supports
-// both branch-attached and detached HEADs, runs apply while all locks are held,
-// and always aborts and releases every acquired lock on partial failure,
-// cancellation, rollback, or success without modifying any Git ref.
-func WithLockedHeads(ctx context.Context, targets []LockedHeadTarget, timeout time.Duration, apply func() error) error {
-	ordered, err := normalizeLockedHeadTargets(targets)
-	if err != nil {
-		return err
-	}
-	releases := make([]func(), 0, len(ordered))
-	defer func() {
-		for i := len(releases) - 1; i >= 0; i-- {
-			releases[i]()
-		}
-	}()
-	for _, target := range ordered {
-		release, lockErr := lockHeadVerifyOnly(ctx, target.RootPath, target.RepoCommonDir, target.ExpectedHead, timeout)
-		if lockErr != nil {
-			return lockErr
-		}
-		releases = append(releases, release)
 	}
 	return apply()
 }

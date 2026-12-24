@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 	"uuid"
 
@@ -388,21 +387,6 @@ func (s *Store) deleteClaimRepo(claim string) {
 	s.acpMu.Unlock()
 }
 
-// snapshotClaimRepos returns a read-only copy of in-memory active claim
-// repository pins without pruning any entries.
-func (s *Store) snapshotClaimRepos() map[string]string {
-	s.acpMu.Lock()
-	defer s.acpMu.Unlock()
-	if len(s.acpClaimRepos) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(s.acpClaimRepos))
-	for claim, repoDir := range s.acpClaimRepos {
-		out[claim] = repoDir
-	}
-	return out
-}
-
 func (s *Store) snapshotAndPruneClaimRepos(activeClaims map[string]bool) map[string]string {
 	s.acpMu.Lock()
 	defer s.acpMu.Unlock()
@@ -594,36 +578,25 @@ type activeRepoSlot struct {
 	repoDir   string
 }
 
-func queryActiveRepoSlotsTx(ctx context.Context, tx *sql.Tx, hasQueue, hasBG bool) ([]activeRepoSlot, map[string]bool, error) {
-	var queries []string
-	if hasQueue {
-		queries = append(queries,
-			`SELECT busy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
+func listActiveRepoWorkTx(ctx context.Context, tx *sql.Tx, s *Store, idx repoGroupIndex) ([]activeRepoSlot, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT busy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM acp_assignments busy
  JOIN acp_request_queue bq ON bq.request_id=busy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
- WHERE busy.phase IN ('setup','running')`,
-			`SELECT rbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
+ WHERE busy.phase IN ('setup','running')
+UNION ALL
+SELECT rbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM request_reviews rbusy
  JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
- WHERE rbusy.state='running'`,
-		)
-	}
-	if hasBG {
-		queries = append(queries,
-			`SELECT obusy.claim, obusy.project_id, obusy.workspace, COALESCE(era.repo_common_dir, '')
+ WHERE rbusy.state='running'
+UNION ALL
+SELECT obusy.claim, obusy.project_id, obusy.workspace, COALESCE(era.repo_common_dir, '')
  FROM background_operations obusy
  LEFT JOIN epic_research_attempts era ON era.operation_id=obusy.id
- WHERE obusy.state IN ('setup','running')`,
-		)
-	}
-	if len(queries) == 0 {
-		return nil, nil, nil
-	}
-	rows, err := tx.QueryContext(ctx, strings.Join(queries, "\nUNION ALL\n"))
+ WHERE obusy.state IN ('setup','running')`)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -632,7 +605,7 @@ func queryActiveRepoSlotsTx(ctx context.Context, tx *sql.Tx, hasQueue, hasBG boo
 	for rows.Next() {
 		var slot activeRepoSlot
 		if err := rows.Scan(&slot.claim, &slot.projectID, &slot.workspace, &slot.repoDir); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if slot.claim != "" {
 			activeClaims[slot.claim] = true
@@ -640,33 +613,18 @@ func queryActiveRepoSlotsTx(ctx context.Context, tx *sql.Tx, hasQueue, hasBG boo
 		slots = append(slots, slot)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return slots, activeClaims, nil
-}
-
-func applyClaimRepoPins(slots []activeRepoSlot, claimRepos map[string]string) {
+	claimRepos := s.snapshotAndPruneClaimRepos(activeClaims)
 	for i := range slots {
 		if slots[i].repoDir != "" {
 			continue
 		}
 		if repo := claimRepos[slots[i].claim]; repo != "" {
 			slots[i].repoDir = repo
+			continue
 		}
-	}
-}
-
-func listActiveRepoWorkTx(ctx context.Context, tx *sql.Tx, s *Store, idx repoGroupIndex) ([]activeRepoSlot, error) {
-	slots, activeClaims, err := queryActiveRepoSlotsTx(ctx, tx, true, true)
-	if err != nil {
-		return nil, err
-	}
-	claimRepos := s.snapshotAndPruneClaimRepos(activeClaims)
-	applyClaimRepoPins(slots, claimRepos)
-	for i := range slots {
-		if slots[i].repoDir == "" {
-			slots[i].repoDir = idx.resolvedRepoForWorkspace(slots[i].projectID, slots[i].workspace)
-		}
+		slots[i].repoDir = idx.resolvedRepoForWorkspace(slots[i].projectID, slots[i].workspace)
 	}
 	return slots, nil
 }

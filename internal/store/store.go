@@ -98,9 +98,6 @@ var epicResearchSchema string
 //go:embed project_acp_bindings_schema.sql
 var projectACPBindingsSchema string
 
-//go:embed waves_schema.sql
-var wavesSchema string
-
 const schemaVersion = 34
 
 type Store struct {
@@ -457,7 +454,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateEpicResearch,
 		migrateACPActivity,
 		migrateProjectACPBindings,
-		migrateWaves,
+		migrateReservedV34,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {
@@ -481,6 +478,17 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	return tx.Commit()
+}
+
+// Reserve schema version 34 inside the shared migration transaction without
+// creating extra tables, preserving existing v34 databases and data.
+func migrateReservedV34(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 34 {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=34;"); err != nil {
+			return fmt.Errorf("reserve schema version 34: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Snapshot(ctx context.Context) (Snapshot, error) {

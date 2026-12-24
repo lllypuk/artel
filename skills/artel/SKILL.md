@@ -4,8 +4,9 @@ description: >-
   Install, verify, configure, operate, and recover local Artel (arteld, artelctl, arteltui)
   across Codex, Claude Code, agy, and Pi using the unified CLI. Covers safe release/SHA256SUMS
   verification without sudo, artelctl init setup and live project attachment without daemon
-  restart, single-project autonomous requests, read-only monitoring in CLI and TUI,
-  second-dialogue re-entry without callback hijacking, and unknown-outcome reconciliation.
+  restart, independent single- and multi-project autonomous requests on one daemon, read-only
+  monitoring in CLI and TUI, second-dialogue re-entry without callback hijacking, and
+  unknown-outcome reconciliation.
 ---
 
 # Artel — Portable Operator Skill
@@ -61,14 +62,14 @@ artelctl status --json
 
 ### Version and release compatibility facts
 
-- Public release **`v0.1.0`** does **not** include `artelctl init`, named ACP profile catalogs,
-  live `projects attach`, or `waves`. If `v0.1.0` is already installed on the host, explain this
-  limitation explicitly and do not try to run `artelctl init` or `artelctl waves` against `v0.1.0`.
+- Public release **`v0.1.0`** does **not** include `artelctl init`, named ACP profile catalogs, or
+  live `projects attach`. If `v0.1.0` is already installed on the host, explain this limitation
+  explicitly and do not try to run `artelctl init` or `artelctl projects attach` (or promise
+  live multi-project attachment) against `v0.1.0`.
 - Current local builds from this repository report **`0.1.0-dev`** (`artelctl --version` →
   `artelctl 0.1.0-dev`) and include `init`, `projects profiles|attach|register|list|readiness`,
-  owner-only `waves preview|create|revise|list|show|decide` (versioned wave approval without
-  starting admission yet), single-project `requests`, opt-in `callbacks`/`notifications`, and
-  read-only `arteltui`.
+  ordinary `requests` across one or more attached projects on a single daemon, opt-in
+  `callbacks`/`notifications`, and shared read-only `arteltui`.
 - Check the actual published releases on `https://github.com/lllypuk/artel/releases` (and their
   `SHA256SUMS` asset) before recommending any download. Never guess a release tag or archive name.
 
@@ -158,14 +159,17 @@ From the returned JSON, present a concise summary to the owner:
   `projects readiness` never verify provider login, API keys, quotas, or model availability, and
   Artel never guesses models or logins.
 
-Ask the owner **only** for the missing inputs (`missing_inputs`) and explicit consent:
+Ask the owner **only** for missing inputs (`missing_inputs`) and any action or parameter that the
+owner has **not** already explicitly pre-approved with exact boundaries in the current instruction:
 
 - Exact model IDs (`--coordinator-model`, `--developer-model`, optional `--research-model`) when
   creating new offline profiles — never guess them.
 - Optional role overrides (`--coordinator`, `--developer`, `--coordinator-level`,
   `--developer-level`), review mode (`--review-mode coordinator|revmux`), concurrency limit
   (`--max-concurrent 1..8`), or opt-in `--isolation landlock`.
-- Explicit confirmation before `--apply` (and `--approve-attach` for a running daemon).
+- Explicit confirmation before `--apply` (and `--approve-attach` for a running daemon), unless the
+  owner has already given explicit pre-approval covering that exact repository root, action,
+  profiles, review mode, concurrency limit, and isolation policy.
 
 ### Step 2A — Cold start (no running `arteld`)
 
@@ -174,8 +178,9 @@ Without a running verified `arteld`, passing live-attach flags (`--approve-attac
 `blockers[].code == "daemon_not_running"`, and `--apply` prints an error to stderr and exits `1`
 without writing config. Omit both flags during offline preparation.
 
-After the owner confirms the choices, prepare private configuration offline (including any
-owner-selected non-default options such as `--review-mode revmux`, `--max-concurrent 4`,
+After the owner confirms the choices (or when every required input and option is already explicitly
+covered by the owner's pre-approved boundaries), prepare private configuration offline (including
+any owner-selected non-default options such as `--review-mode revmux`, `--max-concurrent 4`,
 `--with-research`, or `--isolation landlock`):
 
 ```sh
@@ -244,8 +249,9 @@ and loses the owner's agreed policy.
      `max_concurrent_requests`, `research_profile` + version, and `delivery_checks_profile` +
      version.
    - `isolation.effective_mode` matches the agreed isolation policy.
-   - If **any** value differs from what the owner agreed, **stop and re-confirm with the owner**
-     before attaching.
+   - If **any** value differs from what the owner agreed (whether via confirmation reply or explicit
+     pre-approved boundaries), **stop the affected project and re-confirm with the owner** before
+     attaching.
 3. **Before the first live attach attempt, generate and record a fresh lowercase UUID
    (`<ATTACH_UUID>`) together with all verified flags and the exact previewed Git identity
    (`--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`), then run explicit
@@ -271,10 +277,12 @@ and loses the owner's agreed policy.
      read-only preview reports a mismatch blocker (`expected_head_mismatch`,
      `expected_repo_common_dir_mismatch`, or `expected_object_format_mismatch`), while
      `--apply --approve-attach` prints an error to stderr and exits `1` with zero side effects
-     (fresh UUIDs follow the same checks as CLI-generated ones). Never silently substitute the newer Git identity or `HEAD`: re-run
-     read-only live preview (`artelctl init --json ...`), present the updated `workspace` and
-     evaluated fields to the owner, and after fresh owner consent run the new attempt with a
-     **fresh `--request-id` UUID** and the new pinned values.
+     (fresh UUIDs follow the same checks as CLI-generated ones). Never silently substitute a newer
+     Git identity or `HEAD`: if `HEAD` or repository identity differs from an explicitly pinned
+     pre-approved value or changes between live preview and `--apply --approve-attach`, stop the
+     affected project, re-run read-only live preview (`artelctl init --json ...`), present the
+     updated `workspace` and evaluated fields to the owner, and after fresh owner consent run the
+     new attempt with a **fresh `--request-id` UUID** and the new pinned values.
    - For an **existing unbound registered project**, pass `--project <PROJECT_UUID>` (omitting
      `--name` and `--description`); live `--apply --approve-attach` without `--project` or
      `--request-id` prints an error to stderr and exits `1` on an already-registered unbound
@@ -317,10 +325,10 @@ Running `artelctl init --json --root /abs/path/to/repo` again reports `"status":
 with the current bindings and readiness without duplicating the project or silently altering active
 bindings. Never attempt to weaken `review_mode` (`revmux` → `coordinator`) or `landlock` → `native`.
 
-## Workflow 3 — Submit and Monitor a Single-Project Request
+## Workflow 3 — Submit and Monitor Requests (Single or Multiple Projects)
 
 Verify readiness first (`artelctl projects readiness --project <PROJECT_UUID>` exits `0`), then
-submit a single scoped request with an idempotency UUID:
+submit a scoped ordinary request with an idempotency UUID:
 
 ```sh
 artelctl requests create \
@@ -361,7 +369,8 @@ blocks); `q` exits cleanly.
   `todo`, `in_progress`, `work_blocked`, awaiting an owner decision, or missing required review.
 - When an open owner decision exists (`requests decisions`), show the exact question, scope,
   verbatim options, and recommendation, and only call `artelctl requests answer` after the owner
-  chooses an exact option:
+  chooses an exact option (pre-approved project/submission boundaries never authorize answering
+  runtime `requests ask` decisions on the owner's behalf):
   ```sh
   artelctl requests answer \
     --request <REQUEST_UUID> \
@@ -374,42 +383,69 @@ blocks); `q` exits cleanly.
   artelctl requests watch --request <REQUEST_UUID> --until attention --cursor-file /private/dir/attention.json
   ```
 
-### Cross-project wave preview and approval (`artelctl waves`)
+### Submitting independent requests across multiple projects on one daemon
 
-Use owner-only `artelctl waves` (`preview`, `create`, `revise`, `list`, `show`, `decide`) to
-preview and record versioned owner decisions for cross-project waves:
+Use ordinary `artelctl init` / `artelctl projects attach` and `artelctl requests create` commands
+to queue independent tasks across multiple projects on the same running `arteld` without
+restarting the daemon or interrupting active work in other projects:
 
-- `artelctl waves preview --file <SPEC.json>` (JSON or `--format text`) is strictly read-only
-  (version `0`, not persisted). To decide a wave, first persist it with `artelctl waves create` (or
-  append a new version with `artelctl waves revise`), inspect the persisted composition via
-  `artelctl waves show --wave <UUID>` (`--format text` or JSON; pass
-  `--versions-limit 0 --decisions-limit 0 --events-limit 0` to inspect only `current_version` on a
-  large history, or page with `--versions-after`/`--decisions-after`/`--events-after` while
-  `has_more_*` is `true` without mistaking historical `versions[]` entries for `current_version`),
-  and show the owner the exact persisted `version`, `digest`, evaluated projects/profile or inline
-  role versions, items, conditions, blockers, `admission.approval_warning`, and
-  `admission.status_notice`.
-- Tell the owner explicitly before `decide` that `approved` authorizes future admission once the
-  wave admission mechanism is enabled, and that `admission.status` is currently `"not_started"`
-  (`started: false`): approving records owner authorization only and does not attach projects,
-  enqueue requests, or run agents yet.
-- **Mandatory human stop before `waves decide`**: after presenting the persisted composition,
-  exact `version`, exact `digest`, and admission consequences, **stop and wait for the human
-  owner's explicit choice (`approved`, `rejected`, or `cancelled`) for that exact `(version, digest)`
-  pair**. Preparing, previewing, or persisting a wave — or owner silence — **never** constitutes
-  consent or approval. If any condition, specification, or version changes afterward, present the
-  updated persisted composition, new `version`, new `digest`, and consequences and wait for a fresh
-  explicit human choice before calling `artelctl waves decide`.
-- `artelctl waves decide` always requires explicit `--expected-version` and `--expected-digest`
-  from the persisted `current_version` shown by `create`, `revise`, or `show` (never from `preview`,
-  never from a historical version, and never auto-fetched or substituted).
-- Reconciling lost responses or HTTP `5xx`:
-  - After a lost `artelctl waves create` response (no wave UUID returned yet), inspect
-    `artelctl waves list` and replay `artelctl waves create` with the exact original `--request-id`
-    UUID and identical `--file`.
-  - After a lost `artelctl waves revise` or `artelctl waves decide` response, inspect
-    `artelctl waves show --wave <UUID>` and replay with the exact original `--request-id` UUID and
-    identical arguments.
+1. **Verify the single daemon, current projects, and trusted profile catalog first**:
+   ```sh
+   artelctl status --json
+   artelctl projects list
+   artelctl projects profiles
+   ```
+   - Confirm you are talking to the same verified local daemon (`artelctl status --json` and pinned
+     discovery; never launch a second daemon or restart the running one).
+   - Adding a new project (e.g., Project B) and submitting new ordinary requests while Project A is
+     actively running leaves Project A uninterrupted. Projects that share a Git repository
+     (`repo_common_dir`, including linked worktrees) share their concurrency limit automatically.
+2. **Enforce exact pre-approved rights and boundaries (fail closed per project)**:
+   - When the human owner has explicitly pre-approved a multi-project submission in advance (for
+     example: allowed Git roots, whether attaching unattached projects is permitted, exact catalog
+     profile names/versions, `review_mode`, `max_concurrent_requests`, `isolation`, and per-project
+     goals), proceed within those **exact** boundaries without asking redundant confirmation
+     questions for parameters already approved.
+   - Before mutating each project, verify independently:
+     - the canonical Git root (`workspace.git_root`) is inside the owner's explicitly allowed Git
+       roots (never attach or submit to an unlisted, symlink-redirected, or ambiguous checkout);
+     - every selected profile exists in `artelctl projects profiles` and matches the owner's
+       agreed/pre-approved profile names, version digests, `review_mode`, `max_concurrent_requests`,
+       and `isolation` (never silently fall back to defaults or weaken `revmux` → `coordinator` or
+       `landlock` → `native`);
+     - any missing input, unlisted project, or setting outside the owner's explicit consent is
+       treated as unapproved.
+   - **On any divergence or blocker, stop only the affected project**: if one project fails
+     read-only preview/readiness, has a missing/mismatched profile, unexpected/moved `HEAD` or Git
+     identity, disallowed root, or any setting that differs from owner consent, do **not** attach
+     or enqueue that project. Continue processing other independent ready projects that pass all
+     checks, and report the exact blocker for each stopped project.
+3. **Attach (if needed and allowed), verify readiness, deduplicate, and submit safely**:
+   - If an allowed project is not yet attached and live attachment is permitted, follow Workflow 2
+     Step 2B (live read-only preview first, then `artelctl init --json --apply --approve-attach`
+     with a saved lowercase `--request-id <ATTACH_UUID>` and pinned `--expected-head`,
+     `--expected-repo-common-dir`, `--expected-object-format`, and all agreed flags).
+   - Confirm `artelctl projects readiness --project <PROJECT_UUID>` exits `0` before creating a
+     request.
+   - Check existing requests first (`artelctl requests list --project <PROJECT_UUID>`, following
+     every page while `next_after != 0`) so already-recorded requests are never duplicated.
+   - Generate and record a distinct lowercase `--request-id <REQUEST_UUID>` before each
+     `artelctl requests create` call.
+   - **Safe retry after a lost response, timeout, or HTTP `5xx`**: reconcile state first
+     (`artelctl projects list` and `artelctl requests list --project <PROJECT_UUID>`), then replay
+     using the **exact original `--request-id` UUID and identical arguments** (adding
+     `--replay-only` with the original `--expected-head`/selector for `init --apply --approve-attach`).
+     Never generate a new UUID for an uncertain mutation.
+4. **Report IDs, partial results, and the shared Kanban board**:
+   - Always list every created or matched `project_id` and `request_id` along with its actual
+     `state`.
+   - When some projects succeeded and others stopped or failed, present a clear **partial result**
+     separating queued/ready projects from stopped projects with the exact failing check or
+     divergence reason (never claim full success when any project was skipped or blocked).
+   - Remind the owner that all attached projects and their ordinary requests appear together on the
+     shared read-only Kanban board (`arteltui`: `t` for Downstream tasks across all projects, `b`
+     for Upstream goals) without restarting `arteld`, and can be inspected individually with
+     `artelctl requests show|cards|channel|decisions|reviews|result`.
 
 ## Workflow 4 — Second-Dialogue Re-entry, Callbacks & Recovery
 

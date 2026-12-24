@@ -187,6 +187,44 @@ func installAttachMidTurnFakeACP(t *testing.T, s *store.Store) *attachMidTurnPro
 	return p
 }
 
+func mustCreateAttachRequestWithReplay(t *testing.T, s *store.Store, projectID, goal string) {
+	t.Helper()
+	key := uuid.NewV4().String()
+	in := store.RequestInput{ProjectID: projectID, Goal: goal}
+	target := store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}
+	res1, err := s.MutateRequest(t.Context(), target, key, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := s.MutateRequest(t.Context(), target, key, in)
+	if err != nil || string(res2.Body) != string(res1.Body) {
+		t.Fatalf("idempotent request replay diverged: err=%v", err)
+	}
+}
+
+func assertAttachRejectedAndReplayMatches(t *testing.T, attachSvc *app.ProjectAttachmentService, reposDir string) domain.ProjectAttachmentReceipt {
+	t.Helper()
+	repoBad, _ := initCleanGitRepoDir(t, reposDir, "repo-bad")
+	if _, badErr := attachSvc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		Name: "Project Bad", RootPath: repoBad, ExpectedHead: strings.Repeat("0", 40),
+		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
+	}); badErr == nil {
+		t.Fatal("expected mismatched expected_head attachment to fail while A is active")
+	}
+	repoB, shaB := initCleanGitRepoDir(t, reposDir, "repo-b")
+	reqB := app.AttachProjectRequest{
+		Name: "Project B", RootPath: repoB, ExpectedHead: shaB,
+		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
+	}
+	keyB := uuid.NewV4().String()
+	receiptB, bodyB := mustAttachProject(t, attachSvc, keyB, reqB)
+	replayB, replayErr := attachSvc.Attach(t.Context(), keyB, http.MethodPost, "/v1/projects/attach", reqB)
+	if replayErr != nil || replayB.Status != http.StatusCreated || string(replayB.Body) != string(bodyB) {
+		t.Fatalf("idempotent attach replay while A active diverged: status=%d err=%v", replayB.Status, replayErr)
+	}
+	return receiptB
+}
+
 func TestProjectAttachmentServiceZeroToActiveAndMidTurnWithoutRestart(t *testing.T) {
 	f := setup(t)
 	cat, marker := makeSentinelCatalog(t)
@@ -243,11 +281,7 @@ func TestProjectAttachmentServiceZeroToActiveAndMidTurnWithoutRestart(t *testing
 	mustCreateAttachRequest(t, f.s, receiptA.Project.ID, "Active Turn A")
 	waitForSignal(t, probes.enteredA, "Project A turn")
 
-	repoB, shaB := initCleanGitRepoDir(t, reposDir, "repo-b")
-	receiptB, _ := mustAttachProject(t, attachSvc, "", app.AttachProjectRequest{
-		Name: "Project B", RootPath: repoB, ExpectedHead: shaB,
-		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
-	})
+	receiptB := assertAttachRejectedAndReplayMatches(t, attachSvc, reposDir)
 	linkedC := filepath.Join(reposDir, "repo-a-linked")
 	runGitInDir(t, repoA, "worktree", "add", "-b", "linked-c", linkedC, shaA)
 	receiptC, _ := mustAttachProject(t, attachSvc, "", app.AttachProjectRequest{
@@ -256,7 +290,7 @@ func TestProjectAttachmentServiceZeroToActiveAndMidTurnWithoutRestart(t *testing
 		Coordinator:           app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
 	})
 
-	mustCreateAttachRequest(t, f.s, receiptB.Project.ID, "Parallel Turn B")
+	mustCreateAttachRequestWithReplay(t, f.s, receiptB.Project.ID, "Parallel Turn B")
 	waitForSignal(t, probes.enteredB, "independent Project B turn while A running")
 
 	mustCreateAttachRequest(t, f.s, receiptC.Project.ID, "Shared Repo Turn C")
