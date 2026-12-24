@@ -1196,3 +1196,132 @@ func TestReviewFlowFailuresValidationAndHistoryPreservation(t *testing.T) {
 
 	assertReviewFlowLateVerdictAndDecisionGuards(t, b)
 }
+
+func assertReviewRowStateAndClaim(t *testing.T, s *Store, reviewID, wantState, wantClaim string) {
+	t.Helper()
+	var state, claim string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT state, claim FROM request_reviews WHERE id=?", reviewID).Scan(&state, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if state != wantState || claim != wantClaim {
+		t.Fatalf("request_reviews(%s) = (state=%q, claim=%q), want (%q, %q)", reviewID, state, claim, wantState, wantClaim)
+	}
+}
+
+func assertCoordAssignmentPhase(t *testing.T, s *Store, reqID, wantPhase string) {
+	t.Helper()
+	var phase string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&phase); err != nil {
+		t.Fatal(err)
+	}
+	if phase != wantPhase {
+		t.Fatalf("coordinator phase for %s = %q, want %q", reqID, phase, wantPhase)
+	}
+}
+
+func assertNoReviewMetricsForReview(t *testing.T, s *Store, reviewID string) {
+	t.Helper()
+	var count int
+	if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM request_review_metrics WHERE review_id=?", reviewID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 review metric rows for untouched review %s, got %d", reviewID, count)
+	}
+}
+
+// Observable failure: startup ReconcileUnservicedReviews and RecoverReviews
+// previously lacked a supported-protocol filter, so an unknown-protocol request
+// with a pending or running review could be mutated to error/interrupted, block
+// its coordinator, and emit work_blocked events on daemon restart; leaving an
+// unknown-protocol running review unmutated could also occupy the project's
+// single execution slot and starve supported-protocol sibling requests.
+func TestStartupReviewRecoveryAndReconciliationSkipUnknownProtocol(t *testing.T) {
+	sha := strings.Repeat("5", 40)
+
+	t.Run("reconcile_unserviced_pending_reviews", func(t *testing.T) {
+		b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+		reqUnk := b.startReviewFlowWithReadyWorkspace()
+		b.addAcceptedReviewFlowCard(reqUnk, "Unk pending", sha)
+		rvUnk := decodeReview(t, b.mutate(reqUnk, domain.Coordinator, "", "request-review", RequestInput{Revision: sha, Verification: "v-unk"}))
+		setStoreRequestProtocol(t, b.s, reqUnk, "review_flow_v99")
+
+		reqSup := b.startReviewFlowWithReadyWorkspace()
+		b.addAcceptedReviewFlowCard(reqSup, "Sup pending", sha)
+		rvSup := decodeReview(t, b.mutate(reqSup, domain.Coordinator, "", "request-review", RequestInput{Revision: sha, Verification: "v-sup"}))
+
+		if err := b.s.ReconcileUnservicedReviews(t.Context(), map[string]bool{}); err != nil {
+			t.Fatal(err)
+		}
+
+		assertReviewRowStateAndClaim(t, b.s, rvUnk.ID, string(domain.RequestReviewPending), "")
+		assertCoordAssignmentPhase(t, b.s, reqUnk, "idle")
+		assertNoReviewMetricsForReview(t, b.s, rvUnk.ID)
+		if n := countWorkBlockedEvents(t, b.s, reqUnk); n != 0 {
+			t.Fatalf("unknown-protocol request must emit 0 work_blocked events, got %d", n)
+		}
+		if notices := arteldBlockNotices(t, b.s, reqUnk); len(notices) != 0 {
+			t.Fatalf("unknown-protocol request must have 0 owner notices, got %v", notices)
+		}
+
+		assertReviewRowStateAndClaim(t, b.s, rvSup.ID, string(domain.RequestReviewError), "")
+		assertCoordAssignmentPhase(t, b.s, reqSup, "blocked")
+		if n := countWorkBlockedEvents(t, b.s, reqSup); n != 1 {
+			t.Fatalf("supported-protocol sibling must emit 1 work_blocked event, got %d", n)
+		}
+	})
+
+	t.Run("recover_running_reviews_and_scheduler_isolation", func(t *testing.T) {
+		b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+		reqUnk := b.startReviewFlowWithReadyWorkspace()
+		b.addAcceptedReviewFlowCard(reqUnk, "Unk running", sha)
+		rvUnk := decodeReview(t, b.mutate(reqUnk, domain.Coordinator, "", "request-review", RequestInput{Revision: sha, Verification: "v-unk"}))
+		claimedUnk := mustClaimReview(t, b.s, b.projectID, 3)
+		setStoreRequestProtocol(t, b.s, reqUnk, "review_flow_v99")
+
+		reqSupRun := b.startReviewFlowWithReadyWorkspace()
+		b.addAcceptedReviewFlowCard(reqSupRun, "Sup running", sha)
+		rvSupRun := decodeReview(t, b.mutate(reqSupRun, domain.Coordinator, "", "request-review", RequestInput{Revision: sha, Verification: "v-sup"}))
+		_ = mustClaimReview(t, b.s, b.projectID, 3)
+
+		reqSupPend := b.startReviewFlowWithReadyWorkspace()
+		b.addAcceptedReviewFlowCard(reqSupPend, "Sup ready pending", sha)
+		rvSupPend := decodeReview(t, b.mutate(reqSupPend, domain.Coordinator, "", "request-review", RequestInput{Revision: sha, Verification: "v-ready"}))
+
+		if err := b.s.RecoverReviews(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Unknown-protocol running review stays untouched.
+		assertReviewRowStateAndClaim(t, b.s, rvUnk.ID, string(domain.RequestReviewRunning), claimedUnk.Claim)
+		assertCoordAssignmentPhase(t, b.s, reqUnk, "idle")
+		if n := countWorkBlockedEvents(t, b.s, reqUnk); n != 0 {
+			t.Fatalf("unknown-protocol running review must emit 0 work_blocked events, got %d", n)
+		}
+		if notices := arteldBlockNotices(t, b.s, reqUnk); len(notices) != 0 {
+			t.Fatalf("unknown-protocol running review must have 0 owner notices, got %v", notices)
+		}
+
+		// Supported-protocol running review recovers normally.
+		assertReviewRowStateAndClaim(t, b.s, rvSupRun.ID, string(domain.RequestReviewInterrupted), "")
+		assertCoordAssignmentPhase(t, b.s, reqSupRun, "blocked")
+		if n := countWorkBlockedEvents(t, b.s, reqSupRun); n != 1 {
+			t.Fatalf("supported-protocol running review must emit 1 work_blocked event, got %d", n)
+		}
+
+		// Scheduler isolation: untouched unknown-protocol running review must not
+		// consume the single project slot or starve supported-protocol siblings.
+		work, err := b.s.ClaimProjectWork(t.Context(), b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 1, ReviewMaxRounds: 3})
+		if err != nil || work == nil || work.Review == nil || work.Review.Review.ID != rvSupPend.ID {
+			t.Fatalf("ClaimProjectWork must claim supported pending review despite unknown-protocol running review, got %+v err=%v", work, err)
+		}
+		zero := 0
+		mustFinishReview(t, b.s, work.Review, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
+
+		// ClaimACP must also remain unblocked by the untouched unknown-protocol running review.
+		a, err := b.s.ClaimACP(t.Context(), b.projectID)
+		if err != nil || a == nil || a.RequestID != reqSupPend || a.Participant != domain.Coordinator {
+			t.Fatalf("ClaimACP must claim supported coordinator despite unknown-protocol running review, got %+v err=%v", a, err)
+		}
+	})
+}

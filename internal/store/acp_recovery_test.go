@@ -854,3 +854,139 @@ func TestRecoverACPReviewFlowDependencyRestorationAndCrashBoundaries(t *testing.
 	assertBlockedWithTurnOutcome(t, b, rCrash, domain.Coordinator, "interrupted", "daemon_restart")
 	b.idle()
 }
+
+func assertAssignmentPhaseClaimAndRetries(t *testing.T, s *Store, reqID, participant, wantPhase, wantClaim string, wantRetries int) {
+	t.Helper()
+	var phase, claim string
+	var retries int
+	if err := s.db.QueryRowContext(t.Context(),
+		"SELECT phase, claim, setup_retry_count FROM acp_assignments WHERE request_id=? AND participant=?",
+		reqID, participant).Scan(&phase, &claim, &retries); err != nil {
+		t.Fatal(err)
+	}
+	if phase != wantPhase || claim != wantClaim || retries != wantRetries {
+		t.Fatalf("assignment(%s,%s) = (phase=%q, claim=%q, retries=%d), want (%q, %q, %d)",
+			reqID, participant, phase, claim, retries, wantPhase, wantClaim, wantRetries)
+	}
+}
+
+func assertOpenACPTurnStatus(t *testing.T, s *Store, claimID, wantStatus string) {
+	t.Helper()
+	turn, err := s.ACPTurn(t.Context(), claimID)
+	if err != nil {
+		t.Fatalf("ACPTurn(%s): %v", claimID, err)
+	}
+	if turn.Status != wantStatus {
+		t.Fatalf("ACPTurn(%s).Status = %q, want %q", claimID, turn.Status, wantStatus)
+	}
+}
+
+func assertNoBlockEventsOrNotices(t *testing.T, s *Store, reqIDs ...string) {
+	t.Helper()
+	for _, reqID := range reqIDs {
+		if n := countWorkBlockedEvents(t, s, reqID); n != 0 {
+			t.Fatalf("unknown-protocol request %s emitted %d work_blocked events, want 0", reqID, n)
+		}
+		if notices := arteldBlockNotices(t, s, reqID); len(notices) != 0 {
+			t.Fatalf("unknown-protocol request %s got unexpected block notices: %v", reqID, notices)
+		}
+	}
+}
+
+func assertSupportedSiblingClaimable(t *testing.T, b workBoard, wantReq string) {
+	t.Helper()
+	ctx := t.Context()
+	work, err := b.ClaimProjectWork(ctx, b.project, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || work == nil || work.Assignment == nil || work.Assignment.RequestID != wantReq || work.Assignment.Participant != domain.Coordinator {
+		t.Fatalf("ClaimProjectWork must claim supported sibling %s, got %+v err=%v", wantReq, work, err)
+	}
+	if err := b.ReleaseACPSetup(ctx, work.Assignment, "pk-ready", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := b.ClaimACP(ctx, b.project)
+	if err != nil || a == nil || a.RequestID != wantReq || a.Participant != domain.Coordinator {
+		t.Fatalf("ClaimACP must claim supported sibling %s, got %+v err=%v", wantReq, a, err)
+	}
+}
+
+// Observable failure: RecoverACP (setup recovery, running recovery, and orphan
+// turn cleanup) previously lacked a supported-protocol filter, so restarting
+// arteld could mutate unknown-protocol assignments/turns and emit work_blocked
+// events; leaving unknown-protocol setup/running rows untouched could also hold
+// project slots and starve supported-protocol sibling requests.
+func TestRecoverACPSkipsUnknownProtocolAndPreservesSchedulerIsolation(t *testing.T) {
+	b := board(t)
+	ctx := t.Context()
+
+	// 1. Unknown-protocol request left in setup with open turn.
+	reqUnkSetup := b.createReviewFlow()
+	unkSetup := mustClaimSetupAttempt(t, b, reqUnkSetup, "")
+	setStoreRequestProtocol(t, b.Store, reqUnkSetup, "review_flow_v99")
+
+	// 2. Unknown-protocol request left in running with open turn.
+	reqUnkRun := b.createReviewFlow()
+	unkRun := mustClaimSetupAttempt(t, b, reqUnkRun, "")
+	if err := b.StartACPPrompt(ctx, unkRun, "sess-unk-run", "pk-unk"); err != nil {
+		t.Fatal(err)
+	}
+	setStoreRequestProtocol(t, b.Store, reqUnkRun, "review_flow_v99")
+
+	// 3. Unknown-protocol request with an orphan open acp_turns row.
+	reqUnkOrphan := b.createReviewFlow()
+	orphanClaim := uuid.NewV4().String()
+	if _, err := b.db.ExecContext(ctx,
+		`INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at)
+ VALUES(?,?,?,'coordinator','coordinator',NULL,'open','running',?)`,
+		orphanClaim, b.project, reqUnkOrphan, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	setStoreRequestProtocol(t, b.Store, reqUnkOrphan, "review_flow_v99")
+
+	// 4. Supported-protocol sibling requests in the same project:
+	//    one in setup, one in running (via MaxConcurrent: 2), and one ready idle behind them.
+	reqSupSetup := b.createReviewFlow()
+	supSetup := mustClaimSetupAttempt(t, b, reqSupSetup, "")
+
+	reqSupRun := b.createReviewFlow()
+	supRunWork, err := b.ClaimProjectWork(ctx, b.project, ProjectWorkClaimOptions{MaxConcurrent: 2})
+	if err != nil || supRunWork == nil || supRunWork.Assignment == nil || supRunWork.Assignment.RequestID != reqSupRun {
+		t.Fatalf("claim reqSupRun: %+v err=%v", supRunWork, err)
+	}
+	supRun := supRunWork.Assignment
+	if err := b.StartACPPrompt(ctx, supRun, "sess-sup-run", "pk-sup"); err != nil {
+		t.Fatal(err)
+	}
+
+	reqSupReady := b.createReviewFlow()
+
+	if err := b.RecoverACP(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown-protocol assignments and turns remain completely untouched with zero work_blocked events.
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqUnkSetup, domain.Coordinator, "setup", unkSetup.Claim, 0)
+	assertOpenACPTurnStatus(t, b.Store, unkSetup.Claim, "open")
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqUnkRun, domain.Coordinator, "running", unkRun.Claim, 0)
+	assertOpenACPTurnStatus(t, b.Store, unkRun.Claim, "open")
+	assertOpenACPTurnStatus(t, b.Store, orphanClaim, "open")
+	assertNoBlockEventsOrNotices(t, b.Store, reqUnkSetup, reqUnkRun, reqUnkOrphan)
+
+	// Direct FinishACPWithObservation on an unknown-protocol running assignment also fails closed.
+	err = b.FinishACPWithObservation(ctx, unkRun, unknownACP, ACPTurnFinish{IsRecovery: true})
+	assertStoreErrCode(t, err, "conflict")
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqUnkRun, domain.Coordinator, "running", unkRun.Claim, 0)
+	assertOpenACPTurnStatus(t, b.Store, unkRun.Claim, "open")
+
+	// Supported-protocol siblings recover normally.
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqSupSetup, domain.Coordinator, "idle", "", 1)
+	assertOpenACPTurnStatus(t, b.Store, supSetup.Claim, "closed")
+	assertBlockedWithTurnOutcome(t, b, reqSupRun, domain.Coordinator, "interrupted", "daemon_restart")
+	assertOpenACPTurnStatus(t, b.Store, supRun.Claim, "closed")
+	if n := countWorkBlockedEvents(t, b.Store, reqSupRun); n != 1 {
+		t.Fatalf("supported-protocol running request must emit 1 work_blocked event, got %d", n)
+	}
+
+	// Scheduler isolation: untouched unknown-protocol setup/running rows must
+	// not occupy the single project slot or starve ready supported siblings.
+	assertSupportedSiblingClaimable(t, b, reqSupReady)
+}

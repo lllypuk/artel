@@ -684,7 +684,8 @@ func loadPendingReviewByIDTx(ctx context.Context, tx *sql.Tx, reviewID string) (
  FROM request_reviews rv
  JOIN work_requests r ON r.id=rv.request_id
  JOIN projects p ON p.id=r.project_id
- WHERE rv.id=? AND rv.state='pending'`, reviewID).Scan(&rawRV, &projID, &projRoot, &rawReq)
+ WHERE rv.id=? AND rv.state='pending'
+   AND `+requestSupportedProtocolSQL, reviewID).Scan(&rawRV, &projID, &projRoot, &rawReq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1063,7 +1064,12 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 	if err != nil || !hasReviews {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT record FROM request_reviews WHERE state='running' ORDER BY rowid")
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id = rv.request_id
+ WHERE rv.state='running'
+   AND `+requestSupportedProtocolSQL+`
+ ORDER BY rv.rowid`)
 	if err != nil {
 		return err
 	}
@@ -1115,11 +1121,12 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 }
 
 func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProjects map[string]bool) ([]domain.RequestReview, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT r.record, w.project_id
- FROM request_reviews r
- JOIN work_requests w ON w.id = r.request_id
- WHERE r.state = 'pending'
- ORDER BY r.rowid`)
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id = rv.request_id
+ WHERE rv.state = 'pending'
+   AND `+requestSupportedProtocolSQL+`
+ ORDER BY rv.rowid`)
 	if err != nil {
 		return nil, err
 	}

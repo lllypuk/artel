@@ -403,6 +403,12 @@ func TestAssignmentPromptReviewFlowProtocolInstructionsAndMixedQueue(t *testing.
 		"--review-action accept", "--review-action rework", "reverify_required",
 		"move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action accept --reason TEXT",
 		"move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT",
+		"when requesting rework on a card whose prerequisites are not yet accepted",
+		"put the findings in the rework move's --reason and defer sending an addressed message to that dependency-blocked card until its prerequisites are accepted again",
+		"If woken solely by a waiting acknowledgment from a dependency-blocked card while a prerequisite card can still run",
+		"do not reply back to the blocked card and do not end the turn without a handoff",
+		"direct your handoff message to the runnable prerequisite card",
+		"send findings via message only to cards whose prerequisites are accepted",
 		"Do not confuse intermediate review acceptance with approve-card", "Do not manually move cards to done", "atomically", "--summary",
 	)
 	if strings.Contains(rfCoord, "move --state ") {

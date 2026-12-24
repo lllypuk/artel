@@ -1088,6 +1088,13 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 			return releaseACPSetup(ctx, tx, a, "", ACPTurnStart{}, now)
 		}
 	}
+	var protocolVersion string
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", a.RequestID).Scan(&protocolVersion); err != nil {
+		return err
+	}
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return domain.Conflict("unsupported request protocol version")
+	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
 	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
 	if err != nil {
@@ -1252,7 +1259,12 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 	}
 	for {
 		var a ACPAssignment
-		err := s.db.QueryRowContext(ctx, "SELECT request_id,participant,claim FROM acp_assignments WHERE phase='running' LIMIT 1").Scan(&a.RequestID, &a.Participant, &a.Claim)
+		err := s.db.QueryRowContext(ctx, `SELECT a.request_id, r.project_id, a.participant, a.claim
+ FROM acp_assignments a
+ JOIN work_requests r ON r.id=a.request_id
+ WHERE a.phase='running'
+   AND `+requestSupportedProtocolSQL+`
+ LIMIT 1`).Scan(&a.RequestID, &a.ProjectID, &a.Participant, &a.Claim)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.closeOrphanACPTurns(ctx)
 		}
@@ -1283,7 +1295,8 @@ func (s *Store) recoverSetupACP(ctx context.Context) error {
  FROM acp_assignments a
  JOIN work_requests r ON r.id=a.request_id
  LEFT JOIN acp_request_queue q ON q.request_id=r.id
- WHERE a.phase='setup'`)
+ WHERE a.phase='setup'
+   AND `+requestSupportedProtocolSQL)
 	if err != nil {
 		return err
 	}
@@ -1375,7 +1388,9 @@ func (s *Store) closeOrphanACPTurns(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE acp_turns SET
  status='closed', reconciled_at=?, ended_at=NULL, duration_ms=NULL, prompt_ms=NULL,
  outcome='interrupted', failure_kind='daemon_restart', blocked=0
-WHERE status='open' AND claim_id NOT IN (SELECT claim FROM acp_assignments WHERE phase IN ('setup','running') AND claim!='')`, nowStr); err != nil {
+WHERE status='open'
+  AND EXISTS (SELECT 1 FROM work_requests r WHERE r.id=acp_turns.request_id AND `+requestSupportedProtocolSQL+`)
+  AND claim_id NOT IN (SELECT claim FROM acp_assignments WHERE phase IN ('setup','running') AND claim!='')`, nowStr); err != nil {
 			return err
 		}
 	}

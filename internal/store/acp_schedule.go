@@ -75,11 +75,17 @@ const (
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
 	// is equivalent to projectActive == 0 AND rootActive == 0.
 	projectActiveSlotsCount = `(
-  (SELECT count(*) FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
-   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running'))
+  (SELECT count(*) FROM acp_assignments busy
+   JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+   JOIN work_requests r ON r.id=busy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running')
+    AND ` + requestSupportedProtocolSQL + `)
   +
-  (SELECT count(*) FROM request_reviews rbusy JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
-   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running')
+  (SELECT count(*) FROM request_reviews rbusy
+   JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+   JOIN work_requests r ON r.id=rbusy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running'
+    AND ` + requestSupportedProtocolSQL + `)
   +
   (SELECT count(*) FROM background_operations obusy
    WHERE (obusy.project_id=p.id OR obusy.workspace=q.workspace) AND obusy.state IN ('setup','running'))
@@ -233,15 +239,19 @@ func listUnpinnedOtherProjectWorkspacesTx(
  SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
  FROM acp_assignments busy
  JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+ JOIN work_requests r ON r.id=busy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
  WHERE bq.project_id!=? AND busy.phase IN ('setup','running')
+  AND `+requestSupportedProtocolSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
  UNION ALL
  SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
  FROM request_reviews rbusy
  JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+ JOIN work_requests r ON r.id=rbusy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
  WHERE bq.project_id!=? AND rbusy.state='running'
+  AND `+requestSupportedProtocolSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
  UNION ALL
  SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, 1 AS is_active
@@ -356,11 +366,17 @@ func (s *Store) snapshotAndPruneClaimRepos(activeClaims map[string]bool) map[str
 func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (int, error) {
 	var active int
 	err := tx.QueryRowContext(ctx, `SELECT
-  (SELECT count(*) FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
-   WHERE bq.project_id=? AND busy.phase IN ('setup','running'))
+  (SELECT count(*) FROM acp_assignments busy
+   JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+   JOIN work_requests r ON r.id=busy.request_id
+   WHERE bq.project_id=? AND busy.phase IN ('setup','running')
+    AND `+requestSupportedProtocolSQL+`)
   +
-  (SELECT count(*) FROM request_reviews rbusy JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
-   WHERE bq.project_id=? AND rbusy.state='running')
+  (SELECT count(*) FROM request_reviews rbusy
+   JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+   JOIN work_requests r ON r.id=rbusy.request_id
+   WHERE bq.project_id=? AND rbusy.state='running'
+    AND `+requestSupportedProtocolSQL+`)
   +
   (SELECT count(*) FROM background_operations obusy
    WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID).Scan(&active)
@@ -531,14 +547,18 @@ func listActiveRepoWorkTx(ctx context.Context, tx *sql.Tx, s *Store, idx repoGro
 	rows, err := tx.QueryContext(ctx, `SELECT busy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM acp_assignments busy
  JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+ JOIN work_requests r ON r.id=busy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
  WHERE busy.phase IN ('setup','running')
+  AND `+requestSupportedProtocolSQL+`
 UNION ALL
 SELECT rbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM request_reviews rbusy
  JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+ JOIN work_requests r ON r.id=rbusy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
  WHERE rbusy.state='running'
+  AND `+requestSupportedProtocolSQL+`
 UNION ALL
 SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
