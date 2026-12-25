@@ -353,15 +353,36 @@ func resolveDefaultOrExplicitFlowWindow(from, to *time.Time, asOf time.Time, loc
 	}
 	fromLocal := w.from.In(loc)
 	maxCivil := time.Date(fromLocal.Year(), fromLocal.Month(), fromLocal.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, MaxFlowWindowDays)
-	maxLocal, ok := resolveCivilDateStart(maxCivil.Year(), maxCivil.Month(), maxCivil.Day(), loc)
-	if !ok {
-		_, maxLocal = nextValidCivilStart(maxCivil, 1, loc, maxCivil.Add(-48*time.Hour))
-	}
-	maxEnd := time.Date(maxLocal.Year(), maxLocal.Month(), maxLocal.Day(), fromLocal.Hour(), fromLocal.Minute(), fromLocal.Second(), fromLocal.Nanosecond(), loc).UTC()
+	maxEnd := resolveCivilWallClock(maxCivil.Year(), maxCivil.Month(), maxCivil.Day(),
+		fromLocal.Hour(), fromLocal.Minute(), fromLocal.Second(), fromLocal.Nanosecond(), loc).UTC()
 	if w.endAt.After(maxEnd) {
 		return resolvedWindow{}, domain.Invalid("period cannot exceed 366 calendar days")
 	}
 	return w, nil
+}
+
+func resolveCivilWallClock(y int, m time.Month, d, hour, min, sec, nsec int, loc *time.Location) time.Time {
+	dayStart, ok := resolveCivilDateStart(y, m, d, loc)
+	if !ok {
+		_, dayStart = nextValidCivilStart(time.Date(y, m, d, 0, 0, 0, 0, time.UTC), 1, loc, time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Add(-48*time.Hour))
+		return dayStart
+	}
+	if hour == 0 && min == 0 && sec == 0 && nsec == 0 {
+		return dayStart
+	}
+	cand := time.Date(y, m, d, hour, min, sec, nsec, loc)
+	if cand.Year() == y && cand.Month() == m && cand.Day() == d &&
+		(cand.Hour() > hour || (cand.Hour() == hour && cand.Minute() >= min)) {
+		return cand
+	}
+	// Requested local wall time fell inside a spring-forward gap: advance to the
+	// earliest valid instant on that civil date after the skipped wall clock.
+	for probe := dayStart; probe.Year() == y && probe.Month() == m && probe.Day() == d; probe = probe.Add(time.Minute) {
+		if probe.Hour() > hour || (probe.Hour() == hour && probe.Minute() >= min) {
+			return probe
+		}
+	}
+	return dayStart
 }
 
 func encodeFlowSnapshotToken(tok flowSnapshotToken, macKey []byte) (string, error) {

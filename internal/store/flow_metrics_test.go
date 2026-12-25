@@ -555,6 +555,15 @@ func testFlowRound2Regressions(t *testing.T) {
 	if len(repSan.Series) != 28 || repSan.Series[0].Label != "2026-08-10" {
 		t.Fatalf("expected 28 daily buckets starting 2026-08-10 in America/Santiago, got %d starting %q", len(repSan.Series), repSan.Series[0].Label)
 	}
+	// 366-calendar-day explicit range ending on DST midnight gap (2025-09-05T00:00 -> 2026-09-06T01:00) must be accepted.
+	from366 := time.Date(2025, 9, 5, 0, 0, 0, 0, loc).UTC()
+	to366 := time.Date(2026, 9, 6, 1, 0, 0, 0, loc).UTC()
+	if _, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, From: &from366, To: &to366, AsOf: asOfSantiago}); err != nil {
+		t.Fatalf("valid 366-day range ending at Santiago DST midnight gap rejected: %v", err)
+	}
+	tooLong366 := to366.Add(time.Second)
+	_, err = s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, From: &from366, To: &tooLong366, AsOf: asOfSantiago})
+	assertDomainCode(t, err, "invalid_request")
 
 	// 2. Crashed turn claimed Dec 24 23:00 and reconciled Dec 25 09:00 must NOT count as active ACP on Dec 24 slice,
 	//    AND external completion recorded Dec 25 10:00 on an UNDELIVERED Dec 24 WIP unit must NOT leak into Dec 24 slice!

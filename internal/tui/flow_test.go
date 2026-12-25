@@ -164,16 +164,26 @@ func TestTUIFlowNavigationDrillDownParityAndForeignGuard(t *testing.T) {
 		}
 	}
 
-	// Switch to week bucket via Russian 'ц', then back to day via 'd'.
+	// Switch to week bucket via Russian 'ц': old daily report must be cleared so daily series never renders under weekly heading.
 	act = st.HandleKey(Key{Code: KeyRune, Rune: 'ц'}, 20)
-	if act.FlowParams == nil || act.FlowParams.Bucket != store.FlowBucketWeek {
-		t.Fatalf("expected week bucket on 'ц', got %+v", act)
+	if act.FlowParams == nil || act.FlowParams.Bucket != store.FlowBucketWeek || st.CurrentView().Flow.Report != nil {
+		t.Fatalf("expected week bucket with cleared daily report on 'ц', got act=%+v rep=%+v", act, st.CurrentView().Flow.Report)
 	}
 	act = st.HandleKey(Key{Code: KeyRune, Rune: 'd'}, 20)
 	if act.FlowParams == nil || act.FlowParams.Bucket != store.FlowBucketDay {
 		t.Fatalf("expected day bucket on 'd', got %+v", act)
 	}
-	st.ApplyFlow(FlowUpdate{QueryKey: st.CurrentView().Flow.ActiveQuery, Report: rep})
+	// Opening Help ('?') while a flow fetch is in flight must still apply the arriving response to the underlying Flow frame.
+	flowKey := st.CurrentView().Flow.ActiveQuery
+	st.HandleKey(Key{Code: KeyRune, Rune: '?'}, 20)
+	if st.CurrentView().Kind != ViewHelp {
+		t.Fatalf("expected ViewHelp on '?', got %s", st.CurrentView().Kind)
+	}
+	st.ApplyFlow(FlowUpdate{QueryKey: flowKey, Report: rep})
+	st.HandleKey(Key{Code: KeyEsc}, 20)
+	if st.CurrentView().Kind != ViewFlow || st.CurrentView().Flow.Loading || st.CurrentView().Flow.Report == nil {
+		t.Fatalf("closing Help must reveal loaded Flow report without stuck Loading: %+v", st.CurrentView().Flow)
+	}
 
 	assertTUIFlowDrillDownAndBack(t, st, rep, p1, unitWIP, reqWIP, foreignReq)
 }

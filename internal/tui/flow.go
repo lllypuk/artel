@@ -66,6 +66,7 @@ func (f *FlowViewState) hasFreshLoadedData() bool {
 
 func (f *FlowViewState) canDrillDownFromSummary() bool {
 	return !f.Stale && f.Report != nil && f.Report.ProjectID == f.ProjectID &&
+		f.Report.Window.Bucket == f.Bucket &&
 		f.SnapshotID != "" && f.Report.SnapshotID == f.SnapshotID
 }
 
@@ -211,6 +212,7 @@ func (f *FlowViewState) resetToSummaryWithBucket(cur *ViewFrame, bucket string) 
 	f.Bucket = bucket
 	f.Mode = FlowModeSummary
 	f.SnapshotID = ""
+	f.Report = nil
 	f.LoadedQuery = ""
 	f.CurrentCursor = ""
 	f.CursorStack = nil
@@ -544,14 +546,23 @@ func (f *FlowViewState) syncSelectedUnitID() {
 	}
 }
 
-// ApplyFlow updates the active FlowViewState while discarding stale responses
-// belonging to a superseded project/period/page query.
+// ApplyFlow updates the active FlowViewState (including when ViewHelp is
+// overlaid on top of ViewFlow) while discarding stale responses belonging to a
+// superseded project/period/page query.
 func (s *State) ApplyFlow(upd FlowUpdate) {
-	cur := s.CurrentView()
-	if cur.Kind != ViewFlow || cur.Flow == nil {
+	var f *FlowViewState
+	for i := len(s.Views) - 1; i >= 0; i-- {
+		if s.Views[i].Kind == ViewFlow && s.Views[i].Flow != nil {
+			f = s.Views[i].Flow
+			break
+		}
+		if s.Views[i].Kind != ViewHelp {
+			return
+		}
+	}
+	if f == nil {
 		return
 	}
-	f := cur.Flow
 	if f.ActiveQuery != "" && upd.QueryKey != "" && f.ActiveQuery != upd.QueryKey {
 		return
 	}
