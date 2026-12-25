@@ -957,6 +957,53 @@ def send_update(update):
     send({"method": "session/update", "params": {"sessionId": session_id, "update": update}})
 
 
+def handoff_prompt_result(scenario):
+    if scenario == "clean":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "permission":
+        send({"id": 9001, "method": "session/request_permission", "params": {
+            "sessionId": session_id,
+            "toolCall": {"toolCallId": "handoff-call-1"},
+            "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}],
+        }})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 9001 and reply["result"]["outcome"]["outcome"] == "cancelled", reply
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "approved-false":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed", "approved": False})
+        return {"stopReason": "end_turn"}
+    if scenario in ("fallback-clean", "fallback-denied"):
+        if scenario == "fallback-denied":
+            return handoff_prompt_result("permission")
+        return handoff_prompt_result("clean")
+    if scenario == "load-history":
+        return {"stopReason": "end_turn"}
+    if scenario == "refusal":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "refusal"}
+    if scenario == "max-tokens":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "max_tokens"}
+    raise AssertionError(f"unexpected handoff scenario: {scenario}")
+
+
 def fixture_activity():
     raw = {"title": "fixture-activity-secret\x1b", "rawInput": {"command": "fixture-private-command"},
            "locations": [{"path": "/fixture/private/path"}],
@@ -1072,11 +1119,19 @@ for line in sys.stdin:
                 save_stale_grant("stale-grant-developer.json")
                 marker.touch()
                 sys.exit(EX_TEMPFAIL)
+        if method == "session/load" and mode in ("handoff-fallback-clean", "handoff-fallback-denied"):
+            send({"id": call["id"], "error": {"code": -32001, "message": "synthetic unavailable session"}})
+            continue
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
             session_id = params["sessionId"]
             assert session_id.startswith(role + "-")
-            if mode == "activity":
+            if mode == "handoff-load-history":
+                send_update({"sessionUpdate": "tool_call", "toolCallId": "history-open",
+                             "kind": "edit", "status": "in_progress"})
+                send_update({"sessionUpdate": "tool_call_update", "toolCallId": "history-failed",
+                             "kind": "edit", "status": "failed"})
+            elif mode == "activity":
                 send_update({"sessionUpdate": "tool_call", "toolCallId": "load-replay", "kind": "edit", "status": "pending"})
                 send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.12, "currency": "USD"}})
             elif mode == "usage-partial":
@@ -1153,6 +1208,18 @@ for line in sys.stdin:
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
             os.killpg(os.getpgrp(), signal.SIGTERM)
+        if mode.startswith("handoff-"):
+            if mode == "handoff-rpc-error":
+                send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
+                continue
+            if mode == "handoff-wire-error":
+                print("not-valid-json-handoff", flush=True)
+                sys.exit(1)
+            if mode == "handoff-hang":
+                signal.pause()
+            result = handoff_prompt_result(mode.removeprefix("handoff-"))
+            send({"id": call["id"], "result": result})
+            continue
         if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()
         elif mode == "notify-e2e":

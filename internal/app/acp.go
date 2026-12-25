@@ -1089,6 +1089,7 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 		PrePromptSessionCost: toStoreTurnCost(obs.PrePromptSessionCost),
 		SessionCost:          toStoreTurnCost(obs.SessionCost),
 		ExplicitTurnCost:     obs.ExplicitTurnCost,
+		HandoffClearance:     obs.HandoffClearance.String(),
 	}
 }
 

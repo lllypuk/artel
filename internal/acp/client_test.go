@@ -40,6 +40,43 @@ func fixtureTurn(t *testing.T, mode, participant string) Turn {
 	return Turn{Profile: profile, Workspace: t.TempDir(), Participant: participant, Prompt: "local fixture", Artelctl: "/usr/bin/artelctl"}
 }
 
+func TestHandoffRecoveryClientDistinguishesCleanEndTurnFromPermissionCancellation(t *testing.T) {
+	cases := []struct {
+		name       string
+		mode       string
+		complete   bool
+		reused     bool
+		wantResult HandoffClearance
+	}{
+		{"handoff clean trusted", "handoff-clean", true, false, HandoffClearanceClear},
+		{"handoff clean untrusted", "handoff-clean", false, false, HandoffClearanceUnknown},
+		{"handoff permission cancelled", "handoff-permission", true, false, HandoffClearanceDenied},
+		{"handoff clean reused session", "handoff-clean", true, true, HandoffClearanceClear},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := fixtureTurn(t, tc.mode, "developer")
+			if tc.reused {
+				turn.PreviousSession = "developer-fixture-reused"
+			}
+			turn.HandoffSignalComplete = tc.complete
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, turn)
+			if err != nil || !obs.PromptFinished || obs.FailureKind != "" ||
+				obs.StopReason == nil || *obs.StopReason != "end_turn" {
+				t.Fatalf("ordinary turn classification changed: obs=%+v err=%v", obs, err)
+			}
+			if tc.reused != obs.SessionReused {
+				t.Fatalf("SessionReused=%v want %v", obs.SessionReused, tc.reused)
+			}
+			if obs.HandoffClearance != tc.wantResult {
+				t.Fatalf("HandoffClearance=%v want %v", obs.HandoffClearance, tc.wantResult)
+			}
+		})
+	}
+}
+
 func TestPromptActivityFiltersWireUpdatesAndPreservesUsage(t *testing.T) {
 	want := []domain.ACPActivity{
 		{Kind: "execute", Status: "in_progress"},

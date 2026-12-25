@@ -95,6 +95,14 @@ type ACPTurnUsage struct {
 	Cost              *ACPTurnCost
 }
 
+// Handoff clearance values carried in memory by ACPTurnFinish. Durable
+// recovery bookkeeping is introduced with a later schema migration.
+const (
+	HandoffClearanceUnknown = "unknown"
+	HandoffClearanceDenied  = "denied"
+	HandoffClearanceClear   = "clear"
+)
+
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.
 type ACPTurnFinish struct {
 	Adapter                 *string
@@ -111,6 +119,7 @@ type ACPTurnFinish struct {
 	PrePromptSessionCost    *ACPTurnCost
 	SessionCost             *ACPTurnCost
 	ExplicitTurnCost        bool
+	HandoffClearance        string
 }
 
 // ACPTurn represents one durable ACP turn observation row.
