@@ -857,5 +857,56 @@ class CheckOrderTask2Tests(unittest.TestCase):
             self.assertIsNone(rep["summary"]["quality_summary"]["total_missed_7d"])
 
 
+class CheckOrderTask3ExampleTests(unittest.TestCase):
+    def test_published_example_runs_isolated_with_private_home_and_missing_review_shows_incompleteness(self):
+        example_dir = ROOT / "docs" / "experiments" / "agent-efficiency" / "check-order" / "example"
+        with tempfile.TemporaryDirectory(prefix="check-order-ex-") as td:
+            root = Path(td)
+            private_home = root / "home"
+            private_home.mkdir(mode=0o700)
+            empty_path = root / "no-tools"
+            empty_path.mkdir()
+            work_copy = root / "example-copy"
+            work_copy.mkdir()
+            for name in ("events.jsonl", "review.json", "pre-mr.txt"):
+                (work_copy / name).write_bytes((example_dir / name).read_bytes())
+
+            isolated_env = {
+                "PATH": str(empty_path),
+                "HOME": str(private_home),
+            }
+            proc = run_cli("report", str(work_copy / "events.jsonl"), cwd=root, env=isolated_env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rep = json.loads(proc.stdout)
+            goal = rep["goals"][0]
+            self.assertEqual(goal["goal"], "sample-a1")
+            self.assertEqual(goal["reviews"][0]["verdict"], "fail")
+            self.assertEqual(goal["reviews"][0]["duration_ms"], 300_000)
+            self.assertEqual(goal["reviews"][0]["notification_wait_ms"], 2_000)
+            self.assertEqual(goal["pre_mr_attempts"][0]["status"], "passed")
+            self.assertEqual(goal["pre_mr_attempts"][0]["duration_ms"], 1_020_000)
+            self.assertEqual(goal["check_costs"]["calendar_check_union_ms"], 1_020_000)
+            self.assertEqual(goal["rejections"][0]["pre_mr_blocking_ms"], 720_000)
+            self.assertEqual(goal["rejections"][0]["editable_delay_ms"], 720_000)
+            self.assertEqual(goal["rejections"][0]["first_edit_delay_ms"], 900_000)
+            self.assertFalse(goal["rejections"][0]["under_60s"])
+            self.assertEqual(rep["summary"]["evaluation"]["status"], "insufficient_data")
+            self.assertFalse(rep["delivery_permission_granted"])
+            self.assertNotIn(str(root), proc.stdout + proc.stderr)
+
+            # Copy without review.json -> shows incompleteness, NOT zero wait!
+            (work_copy / "review.json").unlink()
+            proc_missing = run_cli("report", str(work_copy / "events.jsonl"), cwd=root, env=isolated_env)
+            self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
+            rep_missing = json.loads(proc_missing.stdout)
+            goal_m = rep_missing["goals"][0]
+            self.assertEqual(goal_m["reviews"][0]["verdict"], "unconfirmed")
+            self.assertIn("artifact_missing", goal_m["reviews"][0]["issues"])
+            self.assertEqual(goal_m["rejections"], [])
+            self.assertEqual(goal_m["protocol"]["status"], "unconfirmed")
+            self.assertIsNone(rep_missing["summary"]["rejection_latency_by_arm"]["A"]["editable_delay"]["median_ms"])
+            self.assertIn("editable_without_confirmed_rejection_round_1", goal_m["issues"])
+
+
 if __name__ == "__main__":
     unittest.main()
