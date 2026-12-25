@@ -71,10 +71,15 @@ func (s *Store) RecordACPActivity(ctx context.Context, a *ACPAssignment, activit
 }
 
 // ACPTurnStart carries adapter and session attributes confirmed before prompting.
+// VerifiedBranch and VerifiedHead carry the caller-verified workspace branch and
+// HEAD; both are optional together and omitted by older callers, which leaves
+// the start snapshot unwritten and the handoff recovery positive path unavailable.
 type ACPTurnStart struct {
 	Adapter        *string
 	AdapterVersion *string
 	SessionReused  *bool
+	VerifiedBranch *string
+	VerifiedHead   *string
 }
 
 // ACPTurnCost represents a monetary cost reported with an explicit currency code.

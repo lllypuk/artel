@@ -105,7 +105,10 @@ var legacyEpicArchiveSchema string
 //go:embed flow_schema.sql
 var flowSchema string
 
-const schemaVersion = 37
+//go:embed acp_handoff_schema.sql
+var acpHandoffSchema string
+
+const schemaVersion = 38
 
 type Store struct {
 	db                  *sql.DB
@@ -477,6 +480,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateLegacyEpicRemoval,
 		migrateReviewFlowV36,
 		migrateFlowV37,
+		migrateACPHandoffV38,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

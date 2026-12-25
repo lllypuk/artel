@@ -512,7 +512,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	if err != nil {
 		return Result{}, err
 	}
-	if err = resultReceipt(ctx, tx, m, result); err != nil {
+	if err = resultReceiptWithClaim(ctx, tx, m, result, target); err != nil {
 		return Result{}, err
 	}
 	return result, tx.Commit()

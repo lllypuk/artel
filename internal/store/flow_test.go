@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -204,6 +205,7 @@ func testFlowV36UpgradeUnlinked(t *testing.T) {
 	mustExecStore(t, s, `DELETE FROM flow_checks; DELETE FROM flow_attempts; DELETE FROM flow_units; DELETE FROM flow_project_calendars;
 		UPDATE work_requests SET record=json_remove(record,'$.flow_unit_id') WHERE id=?;
 		DROP TABLE flow_checks; DROP TABLE flow_attempts; DROP TABLE flow_units; DROP TABLE flow_project_calendars;
+		DROP TABLE acp_claim_receipts; DROP TABLE acp_turn_starts; DROP TABLE acp_handoff_fact_messages;
 		PRAGMA user_version=36;`, req.ID)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -215,8 +217,8 @@ func testFlowV36UpgradeUnlinked(t *testing.T) {
 	}
 	defer func() { _ = upgraded.Close() }()
 	var ver, units int
-	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 37 {
-		t.Fatalf("expected user_version=37, got %d err=%v", ver, err)
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("expected user_version=%d, got %d err=%v", schemaVersion, ver, err)
 	}
 	if err := upgraded.db.QueryRowContext(t.Context(), "SELECT count(*) FROM flow_units").Scan(&units); err != nil || units != 0 {
 		t.Fatalf("expected 0 backfilled flow_units, got %d err=%v", units, err)
@@ -241,7 +243,9 @@ func testFlowV37FailedDDLRollback(t *testing.T) {
 	}
 	p := mustCreateProject(t, s, "v37-rb")
 	req := mustCreateWorkRequest(t, s, p.ID, "Keep intact")
-	mustExecStore(t, s, `DROP TABLE flow_checks; DROP TABLE flow_attempts; DROP TABLE flow_units; DROP TABLE flow_project_calendars; PRAGMA user_version=36;`)
+	mustExecStore(t, s, `DROP TABLE flow_checks; DROP TABLE flow_attempts; DROP TABLE flow_units; DROP TABLE flow_project_calendars;
+		DROP TABLE acp_claim_receipts; DROP TABLE acp_turn_starts; DROP TABLE acp_handoff_fact_messages;
+		PRAGMA user_version=36;`)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -282,18 +286,19 @@ func testFlowV37RejectsCorruptAndFuture(t *testing.T) {
 		t.Fatal("expected missing v37 table to fail closed")
 	}
 
-	futurePath := filepath.Join(t.TempDir(), "v38-future.sqlite")
+	futureVersion := schemaVersion + 1
+	futurePath := filepath.Join(t.TempDir(), fmt.Sprintf("v%d-future.sqlite", futureVersion))
 	fs, err := Open(t.Context(), futurePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustExecStore(t, fs, "PRAGMA user_version=38;")
+	mustExecStore(t, fs, fmt.Sprintf("PRAGMA user_version=%d;", futureVersion))
 	if err := fs.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if bad, err := Open(t.Context(), futurePath); err == nil {
 		_ = bad.Close()
-		t.Fatal("expected future user_version=38 to fail closed")
+		t.Fatalf("expected future user_version=%d to fail closed", futureVersion)
 	}
 }
 

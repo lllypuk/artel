@@ -822,6 +822,9 @@ const setupBindingGuard = ` AND NOT EXISTS(SELECT 1 FROM project_acp_bindings b 
 // ErrACPNoLongerReady while leaving the setup claim intact so the caller can
 // confirm adapter and descendant cleanup before calling ReleaseACPSetup.
 func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, session, profileKey string, meta ACPTurnStart) error {
+	if _, _, _, err := validVerifiedTurnStart(meta); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -857,6 +860,9 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	now := s.acpNow()
 	nowStr := now.Format(time.RFC3339Nano)
 	if err = markACPTurnRunning(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
+		return err
+	}
+	if err = insertACPTurnStartTx(ctx, tx, a, meta, nowStr); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
