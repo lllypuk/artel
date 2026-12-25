@@ -3579,8 +3579,7 @@ func stampReviewTimes(t *testing.T, s *Store, reviewID string, createdSec int64,
 }
 
 // TestMetricsReviewFlowCoordinatorQueueTiming verifies that review_flow_v1
-// coordinator queue timing does not charge developer-handoff acceptances,
-// dependency invalidations, or revmux execution time to coordinator queue age.
+// coordinator queue timing excludes developer handoffs and dependency invalidations.
 func TestMetricsReviewFlowCoordinatorQueueTiming(t *testing.T) {
 	t.Run("AcceptUnblocksDependentThenDependentSubmits", func(t *testing.T) {
 		b := board(t)
@@ -3686,69 +3685,96 @@ func TestMetricsReviewFlowCoordinatorQueueTiming(t *testing.T) {
 		}
 		assertLiveQueuedTiming(t, "dependency_invalidated->resubmit", rep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(60), 5000)
 	})
+}
 
-	t.Run("AcceptAndRequestRevmuxUsesReviewCompletionBoundary", func(t *testing.T) {
-		rb := newReviewStoreBoard(t, domain.ReviewModeRevmux)
-		r := rb.startWithReadyWorkspace()
-		cA := mustAddCardJSON(t, rb, r, "A")
-		mustConsumeCoordinatorWake(t, rb.s, r)
+func TestMetricsReviewFlowQueueDuringAndAfterReview(t *testing.T) {
+	rb := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	r := rb.startWithReadyWorkspace()
+	cA := mustAddCardJSON(t, rb, r, "A")
+	mustConsumeCoordinatorWake(t, rb.s, r)
 
-		dA, err := rb.s.ClaimACP(t.Context(), rb.projectID)
-		if err != nil || dA == nil || dA.Participant != cA.ID {
-			t.Fatalf("claim dev A: %+v err=%v", dA, err)
-		}
-		if err := rb.s.StartACPPrompt(t.Context(), dA, uuid.NewV4().String(), "pk"); err != nil {
-			t.Fatal(err)
-		}
-		shaA := strings.Repeat("a", 40)
-		rb.mutate(r, cA.ID, cA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
-		rb.mutate(r, cA.ID, cA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA})
-		if err := rb.s.FinishACP(t.Context(), dA, ""); err != nil {
-			t.Fatal(err)
-		}
+	dA, err := rb.s.ClaimACP(t.Context(), rb.projectID)
+	if err != nil || dA == nil || dA.Participant != cA.ID {
+		t.Fatalf("claim dev A: %+v err=%v", dA, err)
+	}
+	if err := rb.s.StartACPPrompt(t.Context(), dA, uuid.NewV4().String(), "pk"); err != nil {
+		t.Fatal(err)
+	}
+	shaA := strings.Repeat("a", 40)
+	rb.mutate(r, cA.ID, cA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	rb.mutate(r, cA.ID, cA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA})
+	if err := rb.s.FinishACP(t.Context(), dA, ""); err != nil {
+		t.Fatal(err)
+	}
 
-		// Coordinator accepts last card at T12 and requests revmux at T12 in the same turn (ends at T13).
-		c2, err := rb.s.ClaimACP(t.Context(), rb.projectID)
-		if err != nil || c2 == nil || c2.Participant != domain.Coordinator {
-			t.Fatalf("claim coord 2: %+v err=%v", c2, err)
-		}
-		if err := rb.s.StartACPPrompt(t.Context(), c2, uuid.NewV4().String(), "pk"); err != nil {
-			t.Fatal(err)
-		}
-		rb.mutate(r, domain.Coordinator, cA.ID, "move", RequestInput{
-			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok",
-		})
-		rev := mustRequestReview(t, rb, r, shaA, "verified", "", []string{cA.ID + "@4"})
-		if err := rb.s.FinishACP(t.Context(), c2, ""); err != nil {
-			t.Fatal(err)
-		}
+	// Coordinator accepts last card at T12 and requests revmux at T12 in the same turn (ends at T13).
+	c2, err := rb.s.ClaimACP(t.Context(), rb.projectID)
+	if err != nil || c2 == nil || c2.Participant != domain.Coordinator {
+		t.Fatalf("claim coord 2: %+v err=%v", c2, err)
+	}
+	if err := rb.s.StartACPPrompt(t.Context(), c2, uuid.NewV4().String(), "pk"); err != nil {
+		t.Fatal(err)
+	}
+	rb.mutate(r, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A ok",
+	})
+	rev := mustRequestReview(t, rb, r, shaA, "verified", "", []string{cA.ID + "@4"})
+	if err := rb.s.FinishACP(t.Context(), c2, ""); err != nil {
+		t.Fatal(err)
+	}
 
-		// Revmux runs and passes at T30 -> coordinator wakes at T30.
-		exit0 := 0
-		mustClaimAndFinishReview(t, rb, 3, ReviewFinish{
-			State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true,
-			Sources: &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}},
-		})
-
-		stampRequest(t, rb.s, r, 0, secPtr(1), nil)
-		stampCard(t, rb.s, cA.ID, 1)
-		// Stamp initial coordinator turn (consumed by mustConsumeCoordinatorWake) before dA.
-		var firstCoordClaim string
-		if err := rb.s.db.QueryRowContext(t.Context(), "SELECT claim_id FROM acp_turns WHERE request_id=? AND participant='coordinator' ORDER BY rowid LIMIT 1", r).Scan(&firstCoordClaim); err != nil {
-			t.Fatal(err)
-		}
-		stampTurnTimes(t, rb.s, firstCoordClaim, 0, secPtr(1), secPtr(2), nil, nil)
-		stampTurnTimes(t, rb.s, dA.Claim, 3, secPtr(4), secPtr(9), nil, nil)
-		stampTurnTimes(t, rb.s, c2.Claim, 10, secPtr(11), secPtr(13), nil, nil)
-		stampTransitions(t, rb.s, cA.ID, 5, 8, 12)
-		stampReviewTimes(t, rb.s, rev.ID, 12, secPtr(30))
-
-		rep, err := rb.s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(35)}})
+	// An owner message can wake the developer, but ACP cannot dispatch
+	// anyone on the request while the integrated review owns it.
+	b := workBoard{t, rb.s, rb.projectID}
+	msg := b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: cA.ID, Text: "follow up"})
+	assertSuppressed := func(stage string) {
+		t.Helper()
+		report, err := rb.s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r})
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertLiveQueuedTiming(t, "revmux passed wakes coord", rep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(30), 5000)
-	})
+		if len(report.Live.Queued) != 0 || report.Live.Counts.QueuedAssignments != 0 {
+			t.Errorf("%s review: expected no dispatchable assignments, got %+v", stage, report.Live.Queued)
+		}
+	}
+	assertSuppressed("pending")
+	claimed, err := rb.s.ClaimReview(t.Context(), rb.projectID, 3)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim review: %+v err=%v", claimed, err)
+	}
+	assertSuppressed("running")
+	exit0 := 0
+	if _, err := rb.s.FinishReview(t.Context(), claimed, ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true,
+		Sources: &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}},
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	stampMessage(t, rb.s, msg, 15)
+	stampRequest(t, rb.s, r, 0, secPtr(1), nil)
+	stampCard(t, rb.s, cA.ID, 1)
+	// Stamp initial coordinator turn (consumed by mustConsumeCoordinatorWake) before dA.
+	var firstCoordClaim string
+	if err := rb.s.db.QueryRowContext(t.Context(), "SELECT claim_id FROM acp_turns WHERE request_id=? AND participant='coordinator' ORDER BY rowid LIMIT 1", r).Scan(&firstCoordClaim); err != nil {
+		t.Fatal(err)
+	}
+	stampTurnTimes(t, rb.s, firstCoordClaim, 0, secPtr(1), secPtr(2), nil, nil)
+	stampTurnTimes(t, rb.s, dA.Claim, 3, secPtr(4), secPtr(9), nil, nil)
+	stampTurnTimes(t, rb.s, c2.Claim, 10, secPtr(11), secPtr(13), nil, nil)
+	stampTransitions(t, rb.s, cA.ID, 5, 8, 12)
+	stampReviewTimes(t, rb.s, rev.ID, 12, secPtr(30))
+
+	rep, err := rb.s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(35)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLiveQueuedTiming(t, "revmux passed wakes coord", rep.Live.Queued, domain.Coordinator, "ready_for_slot", tsStr(30), 5000)
+	assertAllViewsQueued(t, rb.s, rb.projectID, r, cA.ID, "message during review", "directed_message", secPtr(30), 35)
+
+	// If the wake arrived after review, the later message sets the boundary.
+	stampMessage(t, rb.s, msg, 32)
+	assertAllViewsQueued(t, rb.s, rb.projectID, r, cA.ID, "message after review", "directed_message", secPtr(32), 35)
 }
 
 // TestMetricsReviewFlowRestoredDeveloperWakeQueueTiming verifies that when a

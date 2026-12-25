@@ -364,7 +364,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 		Blocked:           []LiveBlockedItem{},
 		DependencyWaiting: []LiveDependencyWaitItem{},
 	}
-	reqBlocked, openDecs := indexLiveRequestBlockers(ds)
+	reqBlocked, openDecs := indexLiveRequestBlockers(ds, asOf)
 	turnIndex := indexTurnsByAssignment(ds.turns)
 
 	for _, a := range ds.assignments {
@@ -412,12 +412,19 @@ func indexTurnsByAssignment(turns []loadedTurn) assignmentTurnIndex {
 	return idx
 }
 
-func indexLiveRequestBlockers(ds metricsDataset) (reqBlocked map[string]bool, openDecs map[string]int) {
+func indexLiveRequestBlockers(ds metricsDataset, asOf time.Time) (reqBlocked map[string]bool, openDecs map[string]int) {
 	reqBlocked = make(map[string]bool)
 	openDecs = make(map[string]int)
 	for _, a := range ds.assignments {
 		if a.Phase == "blocked" {
 			reqBlocked[a.RequestID] = true
+		}
+	}
+	// A pending or running review excludes the entire request from eligibleACP,
+	// even when a participant has a directed wake.
+	for reqID := range ds.reviews {
+		if requestHasActiveReviewAt(reqID, ds, asOf) {
+			reqBlocked[reqID] = true
 		}
 	}
 	for reqID, list := range ds.decisions {
@@ -1415,6 +1422,11 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 	eligible, ok = applyBlockSuppressionFloors(eligible, a.RequestID, ds, asOf)
 	if !ok {
 		return time.Time{}, false
+	}
+	for _, rv := range ds.reviews[a.RequestID] {
+		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
+			eligible = *end
+		}
 	}
 	if a.Participant == domain.Coordinator {
 		for _, d := range ds.decisions[a.RequestID] {

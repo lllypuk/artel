@@ -20,6 +20,10 @@
 - Native research runs exclusively through a trusted adapter's native sandbox (`mode: "native"` or omitted `mode` with `trusted_adapter: true`, dedicated `profile`, `sandbox_option`, and `policy_file`) with Linux process supervision, detached worktree verification, and post-turn Git checks.
 - Linux CI and `scripts/pre-mr` run the full Go package suite (including `internal/acp` and `internal/app`) in both normal and `-race` modes directly on Linux without booting research VMs.
 
+### Fixed
+
+- `artelctl stats` no longer lists assignments as ready while a request review is pending or running. After review, queue time excludes the review interval, including for participants who received a direct message.
+
 ### Removed
 
 - Removed epics and all epic CLI, HTTP, Kanban, and queue surfaces: `artelctl epic-goals`, `artelctl requests epic-channel|epic-publish|epic-ack`, `--epic-key`, `--expected-epic-version`, `/acp/v1/projects/{project}/epic-goals*`, `/acp/v1/requests/{request}/epic-channel*`, `/v1/kanban/goals`, the `goal_id` query filter on `/v1/kanban/tasks`, and the epic research queue (`epic_research_attempts` scheduling).
