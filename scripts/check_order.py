@@ -493,6 +493,8 @@ def parse_review_artifact(
         identity_untrusted = True
 
     stats = doc.get("stats")
+    parsed_started_ns: int | None = None
+    parsed_finished_ns: int | None = None
     started_ns: int | None = None
     finished_ns: int | None = None
     duration_ms: int | None = None
@@ -500,14 +502,21 @@ def parse_review_artifact(
     if not isinstance(stats, dict):
         issues.append("stats_missing")
     else:
+        ts_invalid = False
         try:
-            started_ns = parse_rfc3339_ns(stats.get("started_at"), "stats.started_at")
-            finished_ns = parse_rfc3339_ns(stats.get("finished_at"), "stats.finished_at")
+            parsed_started_ns = parse_rfc3339_ns(stats.get("started_at"), "stats.started_at")
         except InputSchemaError:
+            ts_invalid = True
+        try:
+            parsed_finished_ns = parse_rfc3339_ns(stats.get("finished_at"), "stats.finished_at")
+        except InputSchemaError:
+            ts_invalid = True
+        if ts_invalid:
             issues.append("stats_timestamp_invalid")
-            started_ns = None
-            finished_ns = None
         else:
+            assert parsed_started_ns is not None and parsed_finished_ns is not None
+            started_ns = parsed_started_ns
+            finished_ns = parsed_finished_ns
             duration_ms = ns_to_ms(finished_ns - started_ns)
             if finished_ns < started_ns:
                 issues.append("negative_duration")
@@ -518,10 +527,10 @@ def parse_review_artifact(
                 issues.append("stats_outside_run_window")
                 window_invalid = True
 
-    # Keep identity-matched artifact timestamps separately for delivery cutoff / contradiction checks,
-    # while still clearing metrics timestamps whenever identity or run window is invalid.
-    raw_started_ns = None if identity_untrusted else started_ns
-    raw_finished_ns = None if identity_untrusted else finished_ns
+    # Keep any valid identity-matched artifact timestamp separately for delivery cutoff / contradiction checks,
+    # while still requiring both valid timestamps within window for durations, overlap, and verdicts.
+    raw_started_ns = None if identity_untrusted else parsed_started_ns
+    raw_finished_ns = None if identity_untrusted else parsed_finished_ns
     if identity_untrusted or window_invalid:
         started_ns = None
         finished_ns = None

@@ -1535,6 +1535,39 @@ class CheckOrderReviewFixTests(unittest.TestCase):
             self.assertEqual(atts_bc[2]["status"], "unconfirmed")
             self.assertIn("base_marker_conflict", atts_bc[2]["issues"])
 
+            # 3) Partial artifact timestamps (missing started_at OR missing finished_at) still trigger delivery cutoff!
+            for case_name, stats_obj in (
+                ("only_finished", {"finished_at": "2026-12-25T11:25:00Z"}),
+                ("only_started", {"started_at": "2026-12-25T11:10:00Z"}),
+            ):
+                fn = f"p2B-{case_name}.json"
+                (root / fn).write_text(
+                    json.dumps(
+                        {
+                            "scope": {"task": "t-p2B", "run": f"02-{case_name}"},
+                            "stats": stats_obj,
+                            "gate_passed": False,
+                            "gating_count": 1,
+                            "sources": {"expected": 2, "reported": 2, "degraded": []},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ev_part = list(events6)
+                ev_part.extend(
+                    [
+                        {"v": 1, "goal": "p2B", "event": "review_start", "at": "2026-12-25T11:40:00Z", "round": 2, "base": BASE_A, "head": HEAD_1, "task": "t-p2B", "run": f"02-{case_name}"},
+                        {"v": 1, "goal": "p2B", "event": "review_end", "at": "2026-12-25T11:45:00Z", "round": 2, "rc": 1, "report_file": fn},
+                    ]
+                )
+                j_part = root / f"{case_name}.jsonl"
+                write_jsonl(j_part, ev_part)
+                rep_part = json.loads(run_cli("report", str(j_part), cwd=root).stdout)
+                p2b_p = {g["goal"]: g for g in rep_part["goals"]}["p2B"]
+                self.assertFalse(p2b_p["delivery_evidence_complete"], case_name)
+                self.assertIn("delivery_review_contradictory_interval", p2b_p["delivery_evidence_issues"], case_name)
+                self.assertEqual(rep_part["summary"]["evaluation"]["status"], "insufficient_data", case_name)
+
 
 if __name__ == "__main__":
     unittest.main()
