@@ -1293,6 +1293,100 @@ class CheckOrderReviewFixTests(unittest.TestCase):
             self.assertEqual(rep6["goals"][0]["protocol"]["status"], "unconfirmed")
             self.assertIn("unlinked_orphan_pre_mr_possible_round_1", rep6["goals"][0]["protocol"]["unconfirmed_reasons"])
 
+    def test_round3_fixes_overlapping_arm_b_review_nonzero_pre_mr_evidence_startless_post_del_and_orphan_reaction(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-r3-") as td:
+            root = Path(td)
+
+            # 1) Arm B: earlier-started round 1 overlaps round 2 pass and rejects at 10:10 -> pre-mr at 10:08 or 10:11 MUST violate!
+            write_review_json(root / "r1.json", task="tb3", run="01", started_at="2026-12-25T10:00:00Z", finished_at="2026-12-25T10:10:00Z", gate_passed=False, gating_count=1)
+            write_review_json(root / "r2.json", task="tb3", run="02", started_at="2026-12-25T10:02:00Z", finished_at="2026-12-25T10:07:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            for pre_start_ts in ("2026-12-25T10:08:00Z", "2026-12-25T10:11:00Z"):
+                j_ov = root / "arm_b_overlap.jsonl"
+                write_jsonl(
+                    j_ov,
+                    [
+                        {"v": 1, "goal": "gBov", "event": "commitment", "at": "2026-12-25T09:59:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                        {"v": 1, "goal": "gBov", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "tb3", "run": "01"},
+                        {"v": 1, "goal": "gBov", "event": "review_start", "at": "2026-12-25T10:02:00Z", "round": 2, "base": BASE_A, "head": HEAD_1, "task": "tb3", "run": "02"},
+                        {"v": 1, "goal": "gBov", "event": "review_end", "at": "2026-12-25T10:07:05Z", "round": 2, "rc": 0, "report_file": "r2.json"},
+                        {"v": 1, "goal": "gBov", "event": "review_end", "at": "2026-12-25T10:10:05Z", "round": 1, "rc": 1, "report_file": "r1.json"},
+                        {"v": 1, "goal": "gBov", "event": "editable", "at": "2026-12-25T10:10:20Z", "round": 1, "pre_runs": 1 if pre_start_ts == "2026-12-25T10:08:00Z" else 0},
+                        {"v": 1, "goal": "gBov", "event": "pre_start", "at": pre_start_ts, "round": 2, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                        {"v": 1, "goal": "gBov", "event": "pre_end", "at": "2026-12-25T10:20:00Z", "attempt": 1, "rc": 0, "log_file": "p1.log"},
+                    ],
+                )
+                rep_ov = json.loads(run_cli("report", str(j_ov), cwd=root).stdout)
+                self.assertEqual(rep_ov["goals"][0]["protocol"]["status"], "violated", pre_start_ts)
+                self.assertIn("pre_mr_linked_to_superseded_review_attempt_1", rep_ov["goals"][0]["protocol"]["deviations"])
+
+            # 2) Nonzero pre-MR: early dirty-tree failure stays failed; missing log / wrong HEAD / negative duration become unconfirmed and negative excluded from sum!
+            (root / "dirty.log").write_text("Expected clean HEAD 1111111111111111111111111111111111111111\n", encoding="utf-8")
+            write_pre_mr_log(root / "wrong_head.log", head=HEAD_2, base=BASE_A, passed=False)
+            write_review_json(root / "rf.json", task="tf", run="01", started_at="2026-12-25T10:01:00Z", finished_at="2026-12-25T10:02:00Z", gate_passed=True, gating_count=0)
+            j_nz = root / "nonzero.jsonl"
+            write_jsonl(
+                j_nz,
+                [
+                    {"v": 1, "goal": "gNZ", "event": "commitment", "at": "2026-12-25T10:00:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "gNZ", "event": "review_start", "at": "2026-12-25T10:01:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "tf", "run": "01"},
+                    {"v": 1, "goal": "gNZ", "event": "review_end", "at": "2026-12-25T10:02:05Z", "round": 1, "rc": 0, "report_file": "rf.json"},
+                    # Attempt 1: legitimate early dirty-tree failure -> failed
+                    {"v": 1, "goal": "gNZ", "event": "pre_start", "at": "2026-12-25T10:03:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gNZ", "event": "pre_end", "at": "2026-12-25T10:04:00Z", "attempt": 1, "rc": 1, "log_file": "dirty.log"},
+                    # Attempt 2: missing log -> unconfirmed
+                    {"v": 1, "goal": "gNZ", "event": "pre_start", "at": "2026-12-25T10:05:00Z", "round": 1, "attempt": 2, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gNZ", "event": "pre_end", "at": "2026-12-25T10:06:00Z", "attempt": 2, "rc": 1, "log_file": "absent.log"},
+                    # Attempt 3: wrong HEAD in log -> unconfirmed
+                    {"v": 1, "goal": "gNZ", "event": "pre_start", "at": "2026-12-25T10:07:00Z", "round": 1, "attempt": 3, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gNZ", "event": "pre_end", "at": "2026-12-25T10:08:00Z", "attempt": 3, "rc": 1, "log_file": "wrong_head.log"},
+                    # Attempt 4: negative duration -> unconfirmed and excluded from pre_mr_duration_sum_ms
+                    {"v": 1, "goal": "gNZ", "event": "pre_start", "at": "2026-12-25T10:15:00Z", "round": 1, "attempt": 4, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gNZ", "event": "pre_end", "at": "2026-12-25T10:10:00Z", "attempt": 4, "rc": 1, "log_file": "dirty.log"},
+                ],
+            )
+            rep_nz = json.loads(run_cli("report", str(j_nz), cwd=root).stdout)
+            atts = {p["attempt"]: p for p in rep_nz["goals"][0]["pre_mr_attempts"]}
+            self.assertEqual(atts[1]["status"], "failed")
+            self.assertEqual(atts[2]["status"], "unconfirmed")
+            self.assertEqual(atts[3]["status"], "unconfirmed")
+            self.assertIn("head_mismatch", atts[3]["issues"])
+            self.assertEqual(atts[4]["status"], "unconfirmed")
+            self.assertEqual(atts[4]["duration_ms"], -300_000)
+            # Only non-negative durations (attempts 1, 2, 3 = 60s each = 180s) are summed
+            self.assertEqual(rep_nz["goals"][0]["check_costs"]["pre_mr_duration_sum_ms"], 180_000)
+            self.assertEqual(rep_nz["goals"][0]["protocol"]["status"], "unconfirmed")
+
+            # 3) Startless pre_end ending after delivery stays in pre-delivery candidate set & invalidates delivery!
+            events6: list[dict[str, object]] = []
+            _add_clean_delivered_goal(root, events6, goal="p1A", pair=1, arm="A", lead_minutes=100, with_rejection=True)
+            _add_clean_delivered_goal(root, events6, goal="p1B", pair=1, arm="B", lead_minutes=80, with_rejection=True, editable_delay_sec=20.0)
+            _add_clean_delivered_goal(root, events6, goal="p2A", pair=2, arm="A", lead_minutes=120, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p2B", pair=2, arm="B", lead_minutes=96, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p3A", pair=3, arm="A", lead_minutes=160, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p3B", pair=3, arm="B", lead_minutes=155, with_rejection=False)
+
+            ev_startless = list(events6)
+            ev_startless.append({"v": 1, "goal": "p2B", "event": "pre_end", "at": "2026-12-25T11:40:00Z", "attempt": 2, "rc": 1, "log_file": "dirty.log"})
+            j_sl = root / "startless.jsonl"
+            write_jsonl(j_sl, ev_startless)
+            rep_sl = json.loads(run_cli("report", str(j_sl), cwd=root).stdout)
+            p2b_sl = {g["goal"]: g for g in rep_sl["goals"]}["p2B"]
+            self.assertFalse(p2b_sl["delivery_evidence_complete"])
+            self.assertIn("delivery_pre_mr_order_ambiguous", p2b_sl["delivery_evidence_issues"])
+            self.assertEqual(rep_sl["summary"]["evaluation"]["status"], "insufficient_data")
+
+            # 4) Post-delivery review round 2 MUST NOT hide a pre-delivery orphan editable for round 2!
+            ev_orph = list(events6)
+            ev_orph.append({"v": 1, "goal": "p2B", "event": "editable", "at": "2026-12-25T11:00:00Z", "round": 2, "pre_runs": 1})
+            ev_orph.append({"v": 1, "goal": "p2B", "event": "review_start", "at": "2026-12-25T11:50:00Z", "round": 2, "base": BASE_A, "head": HEAD_2, "task": "t-p2B", "run": "post2"})
+            j_or = root / "orphan_hidden.jsonl"
+            write_jsonl(j_or, ev_orph)
+            rep_or = json.loads(run_cli("report", str(j_or), cwd=root).stdout)
+            p2b_or = {g["goal"]: g for g in rep_or["goals"]}["p2B"]
+            self.assertIn("editable_without_confirmed_rejection_round_2", p2b_or["issues"])
+            self.assertEqual(rep_or["summary"]["evaluation"]["status"], "insufficient_data")
+
 
 if __name__ == "__main__":
     unittest.main()

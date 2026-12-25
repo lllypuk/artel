@@ -600,8 +600,7 @@ def parse_pre_mr_artifact(
     raw_bytes = read_regular_file_nofollow(source_dir / filename, "log_file", allow_missing=True)
     if raw_bytes is None:
         issues.append("artifact_missing")
-        status = "failed" if rc != 0 else "unconfirmed"
-        return status, sorted(set(issues))
+        return "unconfirmed", sorted(set(issues))
 
     text = raw_bytes.decode("utf-8", errors="replace")
     heads: list[str] = []
@@ -641,8 +640,15 @@ def parse_pre_mr_artifact(
             issues.append("pass_marker_mismatch")
 
     unique_issues = sorted(set(issues))
+    has_evidence_or_rev_error = any(
+        iss in ("artifact_missing", "head_mismatch", "base_mismatch", "negative_duration")
+        for iss in unique_issues
+    )
     if rc != 0:
-        status = "failed"
+        if expected_head is None or expected_base is None or has_evidence_or_rev_error:
+            status = "unconfirmed"
+        else:
+            status = "failed"
     elif expected_head is None or expected_base is None:
         status = "unconfirmed"
     elif unique_issues == ["base_unconfirmed"]:
@@ -700,7 +706,6 @@ def _evaluate_rejections(
     pre_meta: list[dict[str, Any]],
     editables: dict[int, dict[str, Any]],
     first_edits: dict[int, dict[str, Any]],
-    post_delivery_rounds: set[int],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rejections: list[dict[str, Any]] = []
     orphan_issues: list[str] = []
@@ -812,9 +817,9 @@ def _evaluate_rejections(
             }
         )
 
-    for rnd in sorted(set(editables.keys()) - rejected_rounds - post_delivery_rounds):
+    for rnd in sorted(set(editables.keys()) - rejected_rounds):
         orphan_issues.append(f"editable_without_confirmed_rejection_round_{rnd}")
-    for rnd in sorted(set(first_edits.keys()) - rejected_rounds - post_delivery_rounds):
+    for rnd in sorted(set(first_edits.keys()) - rejected_rounds):
         orphan_issues.append(f"first_edit_without_confirmed_rejection_round_{rnd}")
 
     return rejections, orphan_issues
@@ -824,35 +829,19 @@ def _partition_history_at_delivery(
     delivered: dict[str, Any] | None,
     reviews_meta: list[dict[str, Any]],
     pre_meta: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int]]:
-    """Separate pre-delivery attempts (started <= delivered.at) from post-delivery-only attempts."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate pre-delivery candidate attempts from checks known to have started after delivery.
+
+    Checks with an unknown start (start_ns is None) stay in the pre-delivery candidate set because
+    they could have started before delivery.
+    """
     if delivered is None:
-        return reviews_meta, pre_meta, [], [], set()
+        return reviews_meta, pre_meta
 
     del_ns: int = delivered["at_ns"]
-    pre_del_reviews: list[dict[str, Any]] = []
-    post_only_reviews: list[dict[str, Any]] = []
-    post_only_rounds: set[int] = set()
-    for rm in reviews_meta:
-        s_ns = rm["start_ns"]
-        e_ns = rm["end_ns"]
-        if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
-            pre_del_reviews.append(rm)
-        else:
-            post_only_reviews.append(rm)
-            post_only_rounds.add(rm["round"])
-
-    pre_del_pre: list[dict[str, Any]] = []
-    post_only_pre: list[dict[str, Any]] = []
-    for pm in pre_meta:
-        s_ns = pm["start_ns"]
-        e_ns = pm["end_ns"]
-        if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
-            pre_del_pre.append(pm)
-        else:
-            post_only_pre.append(pm)
-
-    return pre_del_reviews, pre_del_pre, post_only_reviews, post_only_pre, post_only_rounds
+    pre_del_reviews = [rm for rm in reviews_meta if rm["start_ns"] is None or rm["start_ns"] <= del_ns]
+    pre_del_pre = [pm for pm in pre_meta if pm["start_ns"] is None or pm["start_ns"] <= del_ns]
+    return pre_del_reviews, pre_del_pre
 
 
 def _select_chronological_latest(
@@ -918,7 +907,7 @@ def _evaluate_delivery_evidence(
                     "verdict": rm["verdict"],
                 }
             )
-        if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
+        if s_ns is None or s_ns <= del_ns:
             started_by_del_reviews.append(rm)
 
     latest_rev: dict[str, Any] | None = None
@@ -970,7 +959,7 @@ def _evaluate_delivery_evidence(
                     "status": pm["status"],
                 }
             )
-        if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
+        if s_ns is None or s_ns <= del_ns:
             started_by_del_pre.append(pm)
 
     latest_pre: dict[str, Any] | None = None
@@ -1130,20 +1119,42 @@ def _evaluate_protocol_compliance(
             if pm["start_ns"] < rm["end_ns"]:
                 deviations.append(f"pre_mr_started_before_review_pass_received_attempt_{att}")
                 continue
-            # Linked review pass must still belong to the current revision epoch at pre_start
-            # and must not be superseded by an unpassed newer review on the same revision.
+            # Linked review pass must still belong to the current revision epoch at pre_start,
+            # must not overlap an open review, and must not be superseded by any non-pass review
+            # (whether started earlier or later) that finished/was received at or after the linked pass.
+            ps_ns: int = pm["start_ns"]
             intervening_other_rev = any(
-                rm["start_ns"] < ts <= pm["start_ns"] and (b, h) != (pm["base"], pm["head"])
+                rm["start_ns"] < ts <= ps_ns and (b, h) != (pm["base"], pm["head"])
                 for ts, b, h in all_check_starts
             )
-            newer_unpassed_review = any(
-                other["round"] != rm["round"]
-                and other["start_ns"] is not None
-                and rm["start_ns"] < other["start_ns"] <= pm["start_ns"]
-                and (other["verdict"] != "pass" or other["end_ns"] is None or other["end_ns"] > pm["start_ns"])
-                for other in reviews_meta
-            )
-            if intervening_other_rev or newer_unpassed_review:
+            open_or_superseding_review = False
+            for other in reviews_meta:
+                if other["round"] == rm["round"]:
+                    continue
+                if other["start_ns"] is not None and other["start_ns"] > ps_ns:
+                    continue
+                # Any review already started (or startless) that is still open at ps_ns blocks Arm B pre-MR.
+                still_open = (
+                    other["end_ns"] is None
+                    or other["end_ns"] > ps_ns
+                    or (other["finished_ns"] is not None and other["finished_ns"] > ps_ns)
+                )
+                if still_open:
+                    open_or_superseding_review = True
+                    break
+                # Any non-pass review whose start, verdict, or receipt is at/after rm supersedes rm.
+                if other["verdict"] != "pass":
+                    later_start = other["start_ns"] is not None and other["start_ns"] > rm["start_ns"]
+                    later_end = other["end_ns"] is not None and other["end_ns"] >= rm["end_ns"]
+                    later_fin = (
+                        other["finished_ns"] is not None
+                        and rm["finished_ns"] is not None
+                        and other["finished_ns"] >= rm["finished_ns"]
+                    )
+                    if later_start or later_end or later_fin:
+                        open_or_superseding_review = True
+                        break
+            if intervening_other_rev or open_or_superseding_review:
                 deviations.append(f"pre_mr_linked_to_superseded_review_attempt_{att}")
         for rej in rejections:
             if rej["pre_mr_blocking_ms"] is not None and rej["pre_mr_blocking_ms"] > 0:
@@ -1433,7 +1444,7 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                     negative_duration=neg,
                 )
                 all_issues = sorted(set([*p_issues, *extra_issues]))
-                if status in ("passed", "base_unconfirmed") and extra_issues:
+                if status in ("passed", "failed", "base_unconfirmed") and extra_issues:
                     status = "unconfirmed"
                 pre_out.append(
                     {
@@ -1461,9 +1472,7 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                 )
 
         # Partition history at delivery for pilot metrics (rejections, protocol, check costs, first-pass).
-        pre_del_reviews, pre_del_pre, _, _, post_only_rounds = _partition_history_at_delivery(
-            delivered, reviews_meta, pre_meta
-        )
+        pre_del_reviews, pre_del_pre = _partition_history_at_delivery(delivered, reviews_meta, pre_meta)
         pre_del_round_set = {rm["round"] for rm in pre_del_reviews}
         pre_del_att_set = {pm["attempt"] for pm in pre_del_pre}
 
@@ -1512,8 +1521,8 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         pre_del_reviews_out = [r for r in reviews_out if r["round"] in pre_del_round_set]
         pre_del_pre_out = [p for p in pre_out if p["attempt"] in pre_del_att_set]
 
-        review_dur_known = [r["duration_ms"] for r in pre_del_reviews_out if r["duration_ms"] is not None]
-        pre_dur_known = [p["duration_ms"] for p in pre_del_pre_out if p["duration_ms"] is not None]
+        review_dur_known = [r["duration_ms"] for r in pre_del_reviews_out if r["duration_ms"] is not None and r["duration_ms"] >= 0]
+        pre_dur_known = [p["duration_ms"] for p in pre_del_pre_out if p["duration_ms"] is not None and p["duration_ms"] >= 0]
         review_repeat_durs = [r["duration_ms"] for r in pre_del_reviews_out[1:] if r["duration_ms"] is not None and r["duration_ms"] > 0]
         pre_repeat_durs = [p["duration_ms"] for p in pre_del_pre_out[1:] if p["duration_ms"] is not None and p["duration_ms"] > 0]
         calendar_check_union_ms = ns_to_ms(union_intervals_ns(check_intervals_ns))
@@ -1532,7 +1541,7 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
             post_del_first_edits = []
 
         rejections, orphan_rejection_issues = _evaluate_rejections(
-            pre_del_reviews, pre_del_pre, pre_del_editables, pre_del_first_edits, post_only_rounds
+            pre_del_reviews, pre_del_pre, pre_del_editables, pre_del_first_edits
         )
         delivery_complete, delivery_issues, post_delivery = _evaluate_delivery_evidence(delivered, reviews_meta, pre_meta)
         if post_del_editables or post_del_first_edits:
