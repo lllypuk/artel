@@ -1457,3 +1457,79 @@ func TestCardHistoryFreezesPlannedCardWithoutTransitions(t *testing.T) {
 		t.Fatalf("planned card duration did not end at closure:\n%s", frame)
 	}
 }
+
+// TestCardHistoryReviewFlowPostCloseSettleAndActions verifies:
+//   - After atomic close in review_flow_v1, matching post-close TaskMetrics
+//     (state="done", Window.AsOf >= close_done.CreatedAt) and transitions
+//     do not trigger cardHistorySnapshotsDisagree and settle without extra
+//     live polling.
+//   - Structured Action markers accurately drive verified revisions, return
+//     counters (without counting dependency_invalidated or accept), and rendering.
+func TestCardHistoryReviewFlowPostCloseSettleAndActions(t *testing.T) {
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	sha1 := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+	sha3 := strings.Repeat("c", 40)
+
+	trs := []domain.CardTransition{
+		{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Action: domain.CardTransitionActionStart, Version: 2, Author: testCardA, CreatedAt: base.Add(10 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "development", To: "review", Action: domain.CardTransitionActionSubmit, Revision: sha1, Version: 3, Author: testCardA, CreatedAt: base.Add(20 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionRework, Version: 4, Author: domain.Coordinator, Reason: "round 1 fix", CreatedAt: base.Add(30 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionResubmit, Revision: sha2, Version: 5, Author: testCardA, CreatedAt: base.Add(40 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionAccept, Revision: sha2, Version: 6, Author: domain.Coordinator, Reason: "accepted r2", CreatedAt: base.Add(50 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionDependencyInvalidated, Revision: sha2, Version: 7, Author: domain.Coordinator, Reason: "dep reworked", CreatedAt: base.Add(60 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionRework, Version: 8, Author: domain.Coordinator, Reason: "round 2 fix", CreatedAt: base.Add(70 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionResubmit, Revision: sha3, Version: 9, Author: testCardA, CreatedAt: base.Add(80 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "review", Action: domain.CardTransitionActionAccept, Revision: sha3, Version: 10, Author: domain.Coordinator, Reason: "accepted r3", CreatedAt: base.Add(90 * time.Second).Format(time.RFC3339Nano)},
+		// Atomic close bumps Card.Version from pre-close Result.Cards[i].Version=10 to 11.
+		{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "done", Action: domain.CardTransitionActionCloseDone, Revision: sha3, Version: 11, Author: domain.Coordinator, Reason: "closed", CreatedAt: base.Add(100 * time.Second).Format(time.RFC3339Nano)},
+	}
+
+	rework, fromRev := countCardTransitionReturns(trs)
+	if rework != 2 || fromRev != 2 {
+		t.Fatalf("review_flow transition returns = (%d,%d), want (2,2)", rework, fromRev)
+	}
+	if reopens := countCardReopens(trs); reopens != 0 {
+		t.Fatalf("review_flow reopens = %d, want 0", reopens)
+	}
+	vers := extractVerifiedCardRevisions(trs)
+	if len(vers) != 2 || vers[0].Revision != sha2 || !vers[0].InvalidatedAfter || vers[1].Revision != sha3 || vers[1].Stage != "done" || vers[1].Version != 11 {
+		t.Fatalf("unexpected verified revisions for review_flow: %+v", vers)
+	}
+
+	fx := cardHistoryRunnerFixture{base: base}
+	m := fx.makeCardMetrics(testLiveReqID, testCardA, "done", 2, 2)
+	m.Window.AsOf = base.Add(110 * time.Second).Format(time.RFC3339Nano)
+	m.Quality.ReviewSubmissions = 3
+	d := CardHistoryDetail{
+		RequestID:         testLiveReqID,
+		CardID:            testCardA,
+		RequestState:      "done",
+		Loaded:            true,
+		TaskMetrics:       &m,
+		Transitions:       trs,
+		TransitionsLoaded: true,
+	}
+	if cardHistorySnapshotsDisagree(&d) {
+		t.Fatal("matching post-close metrics and close_done transition falsely triggered cardHistorySnapshotsDisagree")
+	}
+	if !isSettledDoneCardHistory(d) {
+		t.Fatal("settled review_flow done card history must be considered settled")
+	}
+	if cardHistoryTaskNeedsLivePoll(&d) || cardHistoryTransitionsNeedsLivePoll(&d) {
+		t.Fatal("settled review_flow done card history must not keep polling")
+	}
+
+	s := NewState("http://127.0.0.1")
+	s.Views = append(s.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &d})
+	frame := strings.Join(RenderPlainLines(s, 140, 80, base.Add(110*time.Second)), "\n")
+	for _, want := range []string{
+		"[сдача]", "[возврат с ревью]", "[повторная сдача]",
+		"[промежут. приёмка]", "[отзыв зависимости]", "[закрытие запроса]",
+		"[приёмка отозвана]",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("rendered review_flow card history missing %q:\n%s", want, frame)
+		}
+	}
+}

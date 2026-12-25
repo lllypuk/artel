@@ -105,9 +105,14 @@ paths:
         of card UUID@version values against the ready request worktree (revision must equal the
         verified worktree HEAD and bound branch tip, strictly descend from base_revision, and every
         card revision must lie in (base_revision, tip]) and atomically records the required owner
-        summary alongside the verified revision. All cards must be done and owner decisions
-        answered. When review_required is true, closure also requires a current passed revmux
-        review matching the request, base/head revisions, and card versions.
+        summary alongside the verified revision. In review_flow_v1 requests, every card must hold a
+        valid intermediate acceptance (with matching accepted dependencies and no active block on
+        the request); close stores those pre-close card versions in result.cards and in the same
+        transaction advances all cards to done (action=close_done) and emits one card_done event
+        per card before request_completed. In legacy requests (protocol_version omitted), all cards
+        must already be done. Owner decisions must be answered. When review_required is true,
+        closure also requires a current passed revmux review matching the request, base/head
+        revisions, and pre-close card versions.
       security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -141,7 +146,8 @@ paths:
       operationId: requestWorkReview
       description: >-
         The coordinator requests an asynchronous revmux review round for the verified final or
-        integrated revision after all cards are done and owner decisions are answered.
+        integrated revision after all cards are ready (holding valid intermediate acceptance in
+        review_flow_v1 requests, or done in legacy requests) and owner decisions are answered.
       security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -481,12 +487,18 @@ paths:
       operationId: moveWorkCard
       description: >-
         Only the card's responsible developer may move planned work to development and submit a
-        committed branch tip revision (strictly descending from base_revision) to review. Only the
-        coordinator (always with a non-empty reason) may advance a submitted card through optional
-        testing/pull_request/release stages to done without substituting its submitted revision, or
-        return a card from review, an intermediate stage, or done back to development before the
-        request is closed. Returning to development omits revision, clears the card's current
-        submission revision, preserves transition history, and wakes the developer.
+        committed branch tip revision (strictly descending from base_revision) to review. In legacy
+        requests (protocol_version omitted), only the coordinator (with a non-empty reason) may
+        advance a submitted card through optional testing/pull_request/release stages to done
+        without substituting its submitted revision, or return a card from review, an intermediate
+        stage, or done back to development before the request is closed. In review_flow_v1
+        requests, manual transitions to done and rollbacks from review to development are rejected;
+        in-stage review operations pass review_action (accept, rework, or resubmit) with state
+        matching the card's current post-submission stage (review, testing, pull_request, or
+        release). Coordinator accept confirms the presented revision and current dependencies;
+        coordinator rework omits revision, clears the submission and acceptance, invalidates
+        accepted dependents to reverify_required, and wakes the developer; developer resubmit
+        supplies a new committed branch tip revision.
       security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -500,6 +512,7 @@ paths:
               required: [state, expected_version]
               properties:
                 state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+                review_action: {type: string, enum: [accept, rework, resubmit]}
                 expected_version: {$ref: '#/components/schemas/Version'}
                 reason: {type: string}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
@@ -2744,6 +2757,11 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
+        protocol_version:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported non-empty value is review_flow_v1).
         epic_key:
           type: string
           minLength: 1
@@ -2767,6 +2785,28 @@ components:
         closed_at: {type: string, format: date-time}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         block_event_id: {$ref: '#/components/schemas/UUID'}
+    WorkCardDependencyAcceptance:
+      type: object
+      additionalProperties: false
+      required: [card_id, version, revision]
+      properties:
+        card_id: {$ref: '#/components/schemas/UUID'}
+        version: {$ref: '#/components/schemas/Version'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    WorkCardAcceptance:
+      type: object
+      additionalProperties: false
+      required: [version, revision, author, reason, accepted_at]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        author: {type: string, enum: [coordinator]}
+        reason: {type: string}
+        accepted_at: {type: string, format: date-time}
+        dependencies:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/WorkCardDependencyAcceptance'}
     WorkCard:
       type: object
       additionalProperties: false
@@ -2779,8 +2819,22 @@ components:
         depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
         state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
         consultation: {type: string, enum: [pending, resolved]}
+        review_status: {type: string, enum: [pending_review, rework_requested, accepted, reverify_required]}
+        review_round: {type: integer, minimum: 1}
+        acceptance: {$ref: '#/components/schemas/WorkCardAcceptance'}
         revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         version: {$ref: '#/components/schemas/Version'}
+        dependencies_ready:
+          type: boolean
+          readOnly: true
+          description: Computed on card and cards read responses; true when every dependency in depends_on currently satisfies the request protocol's readiness rule (or depends_on is empty). Omitted on mutation receipts.
+        unsatisfied_dependencies:
+          type: array
+          readOnly: true
+          uniqueItems: true
+          maxItems: 100
+          items: {$ref: '#/components/schemas/UUID'}
+          description: Computed on card and cards read responses when dependencies_ready is false; subset of depends_on whose prerequisite cards are not currently ready.
     WorkTransition:
       type: object
       additionalProperties: false
@@ -2790,6 +2844,9 @@ components:
         card_id: {$ref: '#/components/schemas/UUID'}
         from: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
         to: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+        action:
+          type: string
+          enum: [start, submit, stage_advance, accept, rework, resubmit, dependency_invalidated, approve_consultation, close_done]
         revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
         version: {$ref: '#/components/schemas/Version'}
         author: {type: string, description: 'owner, coordinator or an assigned card UUID'}
@@ -6123,6 +6180,7 @@ components:
         round: {type: integer, minimum: 1}
         profile: {type: string}
         state: {type: string, enum: [pending, running, passed, failed, degraded, error, interrupted]}
+        revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
         gating_count: {type: integer, minimum: 0}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
@@ -6259,6 +6317,7 @@ components:
         card_id: {type: string, minLength: 1}
         card_title: {type: string}
         card_stage: {type: string, minLength: 1}
+        card_review_status: {type: string}
         satisfied: {type: boolean}
     KanbanQueued:
       type: object
@@ -6307,10 +6366,17 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         request_goal: {type: string}
         request_state: {type: string}
+        protocol_version: {type: string}
+        unknown_protocol: {type: boolean}
         card_id: {type: string, nullable: true}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         card_version: {type: integer, format: int64, minimum: 0}
+        card_review_status: {type: string}
+        card_review_round: {type: integer, minimum: 0}
+        card_revision: {type: string}
+        responsible_role: {type: string, enum: [coordinator, developer]}
+        responsible_actor: {type: string}
         title: {type: string}
         board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, unknown]}
         stage_detail: {type: string, minLength: 1}

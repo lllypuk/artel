@@ -402,7 +402,7 @@ func prepareRequestForManualReviewOnProject(t *testing.T, f *fixture, workspaces
 	}{
 		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
 		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
-		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+		{domain.Coordinator, store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"}},
 	} {
 		if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 			RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move",
@@ -1065,7 +1065,7 @@ func closeRequestWithSingleCard(ctx context.Context, t *testing.T, s *store.Stor
 	}{
 		{actor: card.ID, input: store.RequestInput{State: "development", ExpectedVersion: 1}},
 		{actor: card.ID, input: store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
-		{actor: domain.Coordinator, input: store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+		{actor: domain.Coordinator, input: store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"}},
 	} {
 		if _, err := s.MutateRequest(ctx, store.RequestTarget{
 			RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move",

@@ -104,43 +104,48 @@ func validateNestedDeliveryLimit(fields map[string]json.RawMessage) error {
 // decodeResultJSON applies the owner API's strict JSON rules to normalized
 // result payloads, including nulls, nested aliases and required object fields.
 func decodeResultJSON(w http.ResponseWriter, r *http.Request, target any, allowed, required []string) bool {
+	_, ok := decodeResultJSONFields(w, r, target, allowed, required)
+	return ok
+}
+
+func decodeResultJSONFields(w http.ResponseWriter, r *http.Request, target any, allowed, required []string) (map[string]json.RawMessage, bool) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if err != nil {
 		Error(w, 413, "body_too_large", "request exceeds limit")
-		return false
+		return nil, false
 	}
 	if !utf8.Valid(data) {
 		publicError(w, domain.Invalid("JSON must be UTF-8"))
-		return false
+		return nil, false
 	}
 	fields, err := decodeObject(data)
 	if err != nil {
 		publicError(w, err)
-		return false
+		return nil, false
 	}
 	for name := range fields {
 		if !slices.Contains(allowed, name) {
 			publicError(w, domain.Invalid("unknown JSON field"))
-			return false
+			return nil, false
 		}
 	}
 	for _, name := range required {
 		if _, ok := fields[name]; !ok {
 			publicError(w, domain.Invalid("required JSON field missing"))
-			return false
+			return nil, false
 		}
 	}
 	if err := validateResultNestedObjects(fields); err != nil {
 		publicError(w, err)
-		return false
+		return nil, false
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(data)))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		publicError(w, domain.Invalid("invalid field type"))
-		return false
+		return nil, false
 	}
-	return true
+	return fields, true
 }
 
 func resultMutation(r *http.Request) (store.Mutation, bool) {

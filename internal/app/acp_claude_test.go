@@ -167,17 +167,17 @@ def run_mixed_work():
             assert len(dev_asks) > len(coord_replies), messages
             cli("message", "--recipient", card["id"], "--text", "Use value: cedar")
             return
-        if card["state"] == "review":
+        if card["state"] == "review" and card.get("review_status") == "pending_review":
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:mixed.txt"], text=True)
             if behavior == "rework" and content == "cedar":
-                cli("move", "--card", card["id"], "--state", "development",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "rework",
                     "--expected-version", str(card["version"]), "--reason", "Add v2 suffix")
                 cli("message", "--recipient", card["id"], "--text", "Fix: use cedar-v2")
                 return
             want = "cedar-v2\n" if behavior == "rework" else "cedar"
             assert content == want, repr(content)
-            done = cli("move", "--card", card["id"], "--state", "done",
+            done = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                        "--expected-version", str(card["version"]), "--reason", "Verified mixed.txt")
             if request["review_required"]:
                 cli("request-review", "--revision", rev,
@@ -188,7 +188,7 @@ def run_mixed_work():
                 "--verification", f"verified mixed.txt at {rev}",
                 "--summary", "Completed mixed Claude and Codex request")
             return
-        assert card["state"] == "done" and request["review_required"], (card, request)
+        assert card["state"] == "review" and card.get("review_status") == "accepted" and request["review_required"], (card, request)
         reviews = cli("reviews")["items"]
         assert reviews and reviews[-1]["state"] == "passed", reviews
         cli("close", "--revision", card["revision"],
@@ -206,11 +206,12 @@ def run_mixed_work():
         cli("message", "--recipient", "coordinator", "--text", "Which token should mixed.txt contain?")
         return
 
-    assert card["state"] == "development", card
+    rework_mode = card["state"] == "review" and card.get("review_status") == "rework_requested"
+    assert card["state"] == "development" or rework_mode, card
     replies = [m for m in messages if m["author"] == "coordinator" and m["recipient"] == role]
     assert replies, messages
     last = replies[-1]["text"]
-    if last == "Fix: use cedar-v2":
+    if rework_mode or last == "Fix: use cedar-v2":
         assert card["revision"] == ""
         Path("mixed.txt").write_text("cedar-v2\n", encoding="utf-8")
     else:
@@ -220,7 +221,10 @@ def run_mixed_work():
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", "record mixed.txt", "--", "mixed.txt"], check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    move("review", "--revision", rev)
+    if rework_mode:
+        move("review", "--review-action", "resubmit", "--revision", rev)
+    else:
+        move("review", "--revision", rev)
 
 for line in sys.stdin:
     req = json.loads(line)

@@ -202,7 +202,7 @@ func TestACPWorkersAdmissionLossBlocksReviewBeforeLaunch(t *testing.T) {
 	}
 	if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		RequestID: req.ID, Actor: domain.Coordinator, CardID: card.ID, Action: "move",
-	}, uuid.NewV4().String(), store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"}); err != nil {
+	}, uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"}); err != nil {
 		t.Fatal(err)
 	}
 	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2}

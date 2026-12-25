@@ -161,17 +161,17 @@ func assertCompletedRequestDetails(t *testing.T, h *testNotifHarness, client *Cl
 		t.Fatal(err)
 	}
 	for _, m := range []struct {
-		actor, state, rev, reason string
-		ver                       int64
+		actor, state, reviewAction, rev, reason string
+		ver                                     int64
 	}{
-		{card.ID, "development", "", "", 1},
-		{card.ID, "review", sha, "", 2},
-		{domain.Coordinator, "done", "", "ok", 3},
+		{card.ID, "development", "", "", "", 1},
+		{card.ID, "review", "", sha, "", 2},
+		{domain.Coordinator, "review", domain.CardReviewActionAccept, "", "ok", 3},
 	} {
 		if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
 			RequestID: reqDone.ID, Actor: m.actor, CardID: card.ID, Action: "move",
 		}, uuid.NewV4().String(), store.RequestInput{
-			State: m.state, ExpectedVersion: m.ver, Revision: m.rev, Reason: m.reason,
+			State: m.state, ReviewAction: m.reviewAction, ExpectedVersion: m.ver, Revision: m.rev, Reason: m.reason,
 		}); err != nil {
 			t.Fatal(err)
 		}

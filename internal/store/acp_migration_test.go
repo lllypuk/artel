@@ -126,6 +126,7 @@ type v8Review struct {
 func legacyReviews(b workBoard, laterReview bool, beforeDone func(v8Review)) v8Review {
 	b.Helper()
 	r := b.legacyAction("", "owner", "", "create", RequestInput{ProjectID: b.project, Goal: "review both changes"})
+	b.sql(`UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?`, r)
 	b.legacyAction(r, "coordinator", "", "start", RequestInput{})
 	add := func(title string) string {
 		return b.legacyAction(r, "coordinator", "", "add-card", RequestInput{Title: title})

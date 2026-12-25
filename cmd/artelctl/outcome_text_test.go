@@ -340,7 +340,7 @@ func completeTwoCardsInCLI(t *testing.T, h *restartableEventHarness, reqID, work
 		runCLIGit(t, worktreePath, "-c", "user.name=CLI", "-c", "user.email=cli@example.invalid", "commit", "-qm", "commit "+file)
 		sha := runCLIGit(t, worktreePath, "rev-parse", "HEAD")
 		callRequestsCLI(t, 0, "move", "--endpoint", h.srv.URL, "--agent-file", devGrant, "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", sha)
-		callRequestsCLI(t, 0, "move", "--endpoint", h.srv.URL, "--agent-file", coordGrant, "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "verified "+file)
+		callRequestsCLI(t, 0, "move", "--endpoint", h.srv.URL, "--agent-file", coordGrant, "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "verified "+file)
 		return sha
 	}
 

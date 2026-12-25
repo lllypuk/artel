@@ -176,6 +176,53 @@ if "Review clean 3-card:" in goal:
     }}))
     sys.exit(1)
 
+if "Review flow deps 2-round:" in goal:
+    a_content = subprocess.check_output(["git", "-C", workdir, "show", f"{{head_sha}}:a.txt"], text=True)
+    if run_name == "01-initial":
+        assert profile == "hybrid" and a_content == "v1-fail1\\n", (profile, a_content)
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+            "findings": [{{
+                "id": "major-r1", "file": "a.txt", "line": 1, "end_line": 1,
+                "severity": "major", "confidence": 95, "title": "Round 1 failure",
+                "body": "Contains v1-fail1", "fix": "Advance to v2",
+                "verdict": "confirmed", "reason": "verified",
+                "sources": ["reviewer"], "lenses": ["bugs"]
+            }}],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 1,
+        }}))
+        sys.exit(1)
+    if run_name == "02-after-fix":
+        assert profile == "hybrid-final" and a_content == "v2-fail2\\n", (profile, a_content)
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+            "findings": [{{
+                "id": "major-r2", "file": "a.txt", "line": 1, "end_line": 1,
+                "severity": "major", "confidence": 95, "title": "Round 2 failure",
+                "body": "Contains v2-fail2", "fix": "Advance to v3-pass",
+                "verdict": "confirmed", "reason": "verified",
+                "sources": ["reviewer"], "lenses": ["bugs"]
+            }}],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 1,
+        }}))
+        sys.exit(1)
+    assert profile == "hybrid-final" and a_content == "v3-pass\\n", (profile, run_name, a_content)
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
+
 if "Review rework major:" in goal:
     if run_name == "01-initial":
         assert profile == "hybrid", profile
@@ -505,10 +552,14 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             (developer, "coordinator", "What value?"), ("coordinator", developer, label),
             ("coordinator", developer, "Review: add a final newline.")]
         history = self.items("transitions", request, "--card", developer)
-        assert [(t["from"], t["to"], t["author"]) for t in history] == [
-            ("planned", "development", developer), ("development", "review", developer),
-            ("review", "development", "coordinator"), ("development", "review", developer),
-            ("review", "done", "coordinator")]
+        assert [(t["from"], t["to"], t["author"], t.get("action")) for t in history] == [
+            ("planned", "development", developer, "start"),
+            ("development", "review", developer, "submit"),
+            ("review", "review", "coordinator", "rework"),
+            ("review", "review", developer, "resubmit"),
+            ("review", "review", "coordinator", "accept"),
+            ("review", "done", "coordinator", "close_done"),
+        ], history
         assert history[2]["revision"] == "" and history[2]["reason"] == "Review: add a final newline."
         first, fixed = history[1]["revision"], history[3]["revision"]
         filename = f"{request}.txt"
@@ -521,7 +572,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch
         assert self.git("status", "--porcelain") == ""
         assert result["revision"] == card["revision"] == fixed and result["author"] == "coordinator"
-        assert result["cards"] == [{"card_id": developer, "version": card["version"], "revision": fixed}]
+        assert result["cards"] == [{"card_id": developer, "version": card["version"] - 1, "revision": fixed}]
         assert result["verification"] == f"verified {label} plus newline at {fixed}:{filename}"
         # Includes the returned card's second submission, even across a hard stop.
         turns = ["coordinator", developer, "coordinator", developer, "coordinator", developer, "coordinator"]
@@ -580,11 +631,12 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert direct_msgs[0]["author"] == "coordinator" and direct_msgs[0]["recipient"] == direct_card["id"]
         assert "projects readiness exit 3" in direct_msgs[0]["text"] and "mandatory close summary" in direct_msgs[0]["text"]
         direct_hist = self.items("transitions", direct_req, "--card", direct_card["id"])
-        assert [(t["from"], t["to"], t["author"]) for t in direct_hist] == [
-            ("planned", "development", direct_card["id"]),
-            ("development", "review", direct_card["id"]),
-            ("review", "done", "coordinator"),
-        ]
+        assert [(t["from"], t["to"], t["author"], t.get("action")) for t in direct_hist] == [
+            ("planned", "development", direct_card["id"], "start"),
+            ("development", "review", direct_card["id"], "submit"),
+            ("review", "review", "coordinator", "accept"),
+            ("review", "done", "coordinator", "close_done"),
+        ], direct_hist
         direct_rev = direct_res["revision"]
         assert self.git("show", f"{direct_rev}:autonomy-direct.txt") == (
             "readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n"
@@ -649,11 +701,12 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert msgs[1]["author"] == card["id"] and msgs[1]["recipient"] == "coordinator"
         assert "atomic temp-file rename" in msgs[1]["text"]
         hist = self.items("transitions", req, "--card", card["id"])
-        assert [(t["from"], t["to"], t["author"]) for t in hist] == [
-            ("planned", "planned", "coordinator"),
-            ("planned", "development", card["id"]),
-            ("development", "review", card["id"]),
-            ("review", "done", "coordinator"),
+        assert [(t["from"], t["to"], t["author"], t.get("action")) for t in hist] == [
+            ("planned", "planned", "coordinator", "approve_consultation"),
+            ("planned", "development", card["id"], "start"),
+            ("development", "review", card["id"], "submit"),
+            ("review", "review", "coordinator", "accept"),
+            ("review", "done", "coordinator", "close_done"),
         ], hist
         assert "atomic temp-file rename" in hist[0]["reason"], hist[0]
         rev = res["revision"]
@@ -897,9 +950,18 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.cli("review", "--request", rework_req, "--review", r1["id"]) == r1
         assert self.cli("review", "--request", rework_req, "--review", r2["id"]) == r2
         card_a = next(c for c in self.items("cards", rework_req) if c["title"] == "Card A")
-        transitions = self.items("transitions", rework_req, "--card", card_a["id"])
-        assert any(tr["from"] == "done" and tr["to"] == "development" and tr["author"] == "coordinator" for tr in transitions), transitions
-        assert self.stats("task", "--request", rework_req, "--card", card_a["id"])["quality"]["rework_returns"] == 1
+        card_b = next(c for c in self.items("cards", rework_req) if c["title"] == "Card B")
+        transitions_a = self.items("transitions", rework_req, "--card", card_a["id"])
+        assert any(
+            tr["from"] == "review" and tr["to"] == "review" and tr.get("action") == "rework" and tr["author"] == "coordinator"
+            for tr in transitions_a
+        ), transitions_a
+        transitions_b = self.items("transitions", rework_req, "--card", card_b["id"])
+        assert any(tr.get("action") == "dependency_invalidated" for tr in transitions_b), transitions_b
+        stats_a = self.stats("task", "--request", rework_req, "--card", card_a["id"])["quality"]
+        stats_b = self.stats("task", "--request", rework_req, "--card", card_b["id"])["quality"]
+        assert stats_a["rework_returns"] == 1 and stats_a["review_returns"] == 1 and stats_a["review_submissions"] == 2, stats_a
+        assert stats_b["rework_returns"] == 0 and stats_b["review_returns"] == 0 and stats_b["review_submissions"] == 1, stats_b
         assert [c["profile"] for c in self.revmux_calls(rework_req)] == ["hybrid", "hybrid-final"]
 
         # 3) Degraded incomplete report -> owner notice -> explicit retry-of -> pass and close.
@@ -1491,6 +1553,69 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         finally:
             self.config = saved_config
 
+    def start_review_flow_deps_two_rounds_until_restart(self):
+        req_id = self.cli(
+            "create", "--project", self.review_project,
+            "--goal", "Review flow deps 2-round: A->B with two failing rounds, restart, and pass",
+        )["id"]
+        ws = self.wait(req_id, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", req_id)["workspace"]), timeout=30)
+        marker = Path(ws["path"]) / "rf-round2-submitted"
+        self.wait(req_id, marker.exists, timeout=45)
+        submitted_sha = marker.read_text(encoding="utf-8").strip()
+        cards = self.items("cards", req_id)
+        card_a = next(c for c in cards if c["title"] == "Card A")
+        card_b = next(c for c in cards if c["title"] == "Card B")
+        assert card_a["state"] == "review" and card_a.get("review_status") == "pending_review" and card_a.get("review_round") == 2, card_a
+        assert card_a["revision"] == submitted_sha, (card_a, submitted_sha)
+        assert card_b["state"] == "review" and card_b.get("review_status") == "reverify_required", card_b
+        pre_events = self.cli("events", "--request", req_id, "--limit", "100")["events"]
+        assert not any(ev["kind"] == "card_done" for ev in pre_events), pre_events
+        return req_id, submitted_sha
+
+    def verify_review_flow_deps_two_rounds_after_restart(self, req_id, round2_sha):
+        res = self.wait(req_id, lambda: self.cli("result", "--request", req_id)["result"], timeout=45)
+        self.wait_idle(req_id)
+        reviews = self.items("reviews", req_id)
+        assert len(reviews) == 3, reviews
+        assert [r["state"] for r in reviews] == ["failed", "failed", "passed"], reviews
+        assert [r["profile"] for r in reviews] == ["hybrid", "hybrid-final", "hybrid-final"], reviews
+        assert reviews[1]["head_revision"] == round2_sha and reviews[2]["head_revision"] == res["revision"], (reviews, res)
+
+        cards = self.items("cards", req_id)
+        card_a = next(c for c in cards if c["title"] == "Card A")
+        card_b = next(c for c in cards if c["title"] == "Card B")
+        assert card_a["state"] == "done" and card_b["state"] == "done", cards
+        assert sorted(res["cards"], key=lambda x: x["card_id"]) == sorted(
+            [
+                {"card_id": card_a["id"], "version": card_a["version"] - 1, "revision": card_a["revision"]},
+                {"card_id": card_b["id"], "version": card_b["version"] - 1, "revision": card_b["revision"]},
+            ],
+            key=lambda x: x["card_id"],
+        ), (res["cards"], cards)
+
+        tr_a = self.items("transitions", req_id, "--card", card_a["id"])
+        assert [t.get("action") for t in tr_a] == [
+            "start", "submit", "accept",
+            "rework", "resubmit", "accept",
+            "rework", "resubmit", "accept",
+            "close_done",
+        ], tr_a
+        tr_b = self.items("transitions", req_id, "--card", card_b["id"])
+        assert [t.get("action") for t in tr_b] == [
+            "start", "submit", "accept",
+            "dependency_invalidated", "accept",
+            "dependency_invalidated", "accept",
+            "close_done",
+        ], tr_b
+
+        qa = self.stats("task", "--request", req_id, "--card", card_a["id"])["quality"]
+        qb = self.stats("task", "--request", req_id, "--card", card_b["id"])["quality"]
+        assert qa["review_submissions"] == 3 and qa["review_returns"] == 2 and qa["rework_returns"] == 2 and qa["first_pass_accepted"] is False, qa
+        assert qb["review_submissions"] == 1 and qb["review_returns"] == 0 and qb["rework_returns"] == 0 and qb["first_pass_accepted"] is True, qb
+
+        events = self.cli("events", "--request", req_id, "--limit", "100")["events"]
+        assert [ev["kind"] for ev in events] == ["card_done", "card_done", "request_completed"], events
+
     def run(self):
         self.bootstrap()
         with self.daemon() as process:
@@ -1511,9 +1636,14 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             state = self.start_worktree_interleaving()
         with self.daemon():
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
-        with self.daemon():
+        with self.daemon() as process:
             self.verify_after_loss_restart(state, loss)
             clean_req, manual_grant = self.verify_revmux_reviews()
+            rf_req, rf_round2_sha = self.start_review_flow_deps_two_rounds_until_restart()
+            process.kill()
+            process.wait(timeout=5)
+        with self.daemon():
+            self.verify_review_flow_deps_two_rounds_after_restart(rf_req, rf_round2_sha)
         with self.daemon(configured=False):
             self.verify_manual_grants_after_restart(clean_req, manual_grant)
             self.verify_closed_visibility_after_project_upgrade(clean_req)

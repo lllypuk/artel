@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -578,7 +579,7 @@ func assertV35CorruptAndFutureRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cs.db.ExecContext(t.Context(), "DROP TABLE project_acp_bindings;"); err != nil {
+	if _, err := cs.db.ExecContext(t.Context(), "DROP TABLE project_acp_bindings; PRAGMA user_version=35;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := cs.Close(); err != nil {
@@ -589,12 +590,13 @@ func assertV35CorruptAndFutureRejected(t *testing.T) {
 		t.Fatal("corrupt v35 database missing project_acp_bindings opened")
 	}
 
-	futurePath := filepath.Join(t.TempDir(), "future-v36.sqlite")
+	futureVersion := schemaVersion + 1
+	futurePath := filepath.Join(t.TempDir(), fmt.Sprintf("future-v%d.sqlite", futureVersion))
 	fs, err := Open(t.Context(), futurePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fs.db.ExecContext(t.Context(), "PRAGMA user_version=36;"); err != nil {
+	if _, err := fs.db.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version=%d;", futureVersion)); err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Close(); err != nil {
@@ -604,7 +606,7 @@ func assertV35CorruptAndFutureRejected(t *testing.T) {
 		if bad != nil {
 			_ = bad.Close()
 		}
-		t.Fatalf("expected unsupported schema version error for v36, got %v", err)
+		t.Fatalf("expected unsupported schema version error for v%d, got %v", futureVersion, err)
 	}
 }
 
@@ -1571,7 +1573,7 @@ func seedV34MutationsReplayFixture(t *testing.T) v34ReplayFixture {
 		reqStartClose.ID: "epic-start-close",
 		reqExt:           "epic-ext-close",
 	} {
-		mustExecStore(t, s, `UPDATE work_requests SET record=json_set(record,'$.epic_key',?) WHERE id=?`, key, id)
+		mustExecStore(t, s, `UPDATE work_requests SET record=json_remove(json_set(record,'$.epic_key',?),'$.protocol_version') WHERE id=?`, key, id)
 	}
 	mustExecStore(t, s, `DROP TABLE legacy_request_epic_keys; PRAGMA user_version=34;`)
 	if err := s.Close(); err != nil {
@@ -1680,5 +1682,290 @@ func TestV35PreservesLegacyEpicKeyAcrossMutationsAndReplaysV34Receipt(t *testing
 		if got := raw.(domain.Request); got.State != wantState {
 			t.Fatalf("request %s state=%q want %q", id, got.State, wantState)
 		}
+	}
+}
+
+func dumpTableNames(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+func dumpSingleRecord(t *testing.T, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	var raw string
+	if err := db.QueryRowContext(t.Context(), query, args...).Scan(&raw); err != nil {
+		t.Fatalf("query %q: %v", query, err)
+	}
+	return raw
+}
+
+// Observable failure: upgrading v35 -> v36 or reopening v36 could add unexpected
+// tables, rewrite existing v35 request/card/transition records, break receipt
+// replay, commit user_version=36 on a failed migration, or bypass the v35
+// legacy-epic compatibility gate.
+func TestReviewFlowV36MigrationAndCompatibilityGate(t *testing.T) {
+	t.Run("fresh-and-reopen", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "fresh-v36.sqlite")
+		s, err := Open(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ver int
+		if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 36 {
+			t.Fatalf("fresh DB version=%d want 36 err=%v", ver, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(t.Context(), path)
+		if err != nil {
+			t.Fatalf("reopen v36 failed: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		if err := reopened.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 36 {
+			t.Fatalf("reopened DB version=%d want 36 err=%v", ver, err)
+		}
+	})
+
+	t.Run("v35-upgrade-preserves-records-and-receipts-without-new-tables", testV35ToV36PreservesRecordsAndReceipts)
+	t.Run("v35-failed-migration-rolls-back-version", testV35ToV36FailedMigrationRollsBack)
+	t.Run("v35-upgrade-rejects-incompatible-legacy-epic-data", testV35ToV36RejectsIncompatibleLegacyEpicData)
+}
+
+type v35UpgradeSnapshot struct {
+	reqID       string
+	cardID      string
+	tables      []string
+	reqRecord   string
+	cardRecord  string
+	trRecord    string
+	receipts    []byte
+	startTarget RequestTarget
+	startKey    string
+	startBody   []byte
+	moveTarget  RequestTarget
+	moveKey     string
+	moveIn      RequestInput
+	moveBody    []byte
+}
+
+func seedV35UpgradeFixture(t *testing.T, path string) v35UpgradeSnapshot {
+	t.Helper()
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mustCreateProject(t, s, "v35-proj")
+	req := mustCreateWorkRequest(t, s, p.ID, "Open v35 request")
+	mustExecStore(t, s, `UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?`, req.ID)
+	startKey := uuid.NewV4().String()
+	startTarget := RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "start"}
+	startRes, err := s.MutateRequest(t.Context(), startTarget, startKey, RequestInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := mustAddMigrationCard(t, s, req.ID, "Open v35 card")
+	moveKey := uuid.NewV4().String()
+	moveTarget := RequestTarget{RequestID: req.ID, Actor: card.ID, CardID: card.ID, Action: "move"}
+	moveIn := RequestInput{State: "development", ExpectedVersion: 1}
+	moveRes, err := s.MutateRequest(t.Context(), moveTarget, moveKey, moveIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExecStore(t, s, "PRAGMA user_version=35;")
+
+	snap := v35UpgradeSnapshot{
+		reqID:       req.ID,
+		cardID:      card.ID,
+		tables:      dumpTableNames(t, s.db),
+		reqRecord:   dumpSingleRecord(t, s.db, "SELECT record FROM work_requests WHERE id=?", req.ID),
+		cardRecord:  dumpSingleRecord(t, s.db, "SELECT record FROM request_cards WHERE id=?", card.ID),
+		trRecord:    dumpSingleRecord(t, s.db, "SELECT record FROM request_transitions WHERE card_id=?", card.ID),
+		receipts:    receiptDump(t, s),
+		startTarget: startTarget,
+		startKey:    startKey,
+		startBody:   startRes.Body,
+		moveTarget:  moveTarget,
+		moveKey:     moveKey,
+		moveIn:      moveIn,
+		moveBody:    moveRes.Body,
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func testV35ToV36PreservesRecordsAndReceipts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v35-upgrade.sqlite")
+	snap := seedV35UpgradeFixture(t, path)
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("v35->v36 upgrade failed: %v", err)
+	}
+	var ver int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 36 {
+		t.Fatalf("upgraded version=%d want 36 err=%v", ver, err)
+	}
+	if !reflect.DeepEqual(snap.tables, dumpTableNames(t, upgraded.db)) {
+		t.Fatalf("v35->v36 altered table set:\nbefore=%v\nafter=%v", snap.tables, dumpTableNames(t, upgraded.db))
+	}
+	if got := dumpSingleRecord(t, upgraded.db, "SELECT record FROM work_requests WHERE id=?", snap.reqID); got != snap.reqRecord {
+		t.Fatalf("v35->v36 rewrote work_requests.record:\nbefore=%s\nafter=%s", snap.reqRecord, got)
+	}
+	if got := dumpSingleRecord(t, upgraded.db, "SELECT record FROM request_cards WHERE id=?", snap.cardID); got != snap.cardRecord {
+		t.Fatalf("v35->v36 rewrote request_cards.record:\nbefore=%s\nafter=%s", snap.cardRecord, got)
+	}
+	if got := dumpSingleRecord(t, upgraded.db, "SELECT record FROM request_transitions WHERE card_id=?", snap.cardID); got != snap.trRecord {
+		t.Fatalf("v35->v36 rewrote request_transitions.record:\nbefore=%s\nafter=%s", snap.trRecord, got)
+	}
+	if string(snap.receipts) != string(receiptDump(t, upgraded)) {
+		t.Fatal("v35->v36 altered mutation receipts")
+	}
+
+	assertV35UpgradedReplaysAndLegacyWrites(t, upgraded, path, snap)
+}
+
+func assertV35UpgradedReplaysAndLegacyWrites(t *testing.T, upgraded *Store, path string, snap v35UpgradeSnapshot) {
+	t.Helper()
+	replayedStart, err := upgraded.MutateRequest(t.Context(), snap.startTarget, snap.startKey, RequestInput{})
+	if err != nil || string(replayedStart.Body) != string(snap.startBody) {
+		t.Fatalf("v35 start receipt replay failed: err=%v", err)
+	}
+	replayedMove, err := upgraded.MutateRequest(t.Context(), snap.moveTarget, snap.moveKey, snap.moveIn)
+	if err != nil || string(replayedMove.Body) != string(snap.moveBody) {
+		t.Fatalf("v35 move receipt replay failed: err=%v", err)
+	}
+
+	sha := strings.Repeat("a", 40)
+	storeMutateCard(t, upgraded, snap.reqID, snap.cardID, snap.cardID, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+	storeMutateCard(t, upgraded, snap.reqID, domain.Coordinator, snap.cardID, RequestInput{State: "done", ExpectedVersion: 3, Reason: "legacy finish"})
+	if err := upgraded.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("reopen after v35->v36 failed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	shown, err := reopened.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: snap.reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := shown.(domain.Request); got.ID != snap.reqID || !got.IsLegacyProtocol() {
+		t.Fatalf("unexpected reopened v35 request: %+v", got)
+	}
+}
+
+func testV35ToV36FailedMigrationRollsBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v35-rollback.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mustCreateProject(t, s, "v35-rb")
+	req := mustCreateWorkRequest(t, s, p.ID, "Rollback preserved request")
+	// Dropping task_reviews fails verification AFTER migrateReviewFlowV36 inside
+	// commitAfterSchemaCheck, proving user_version rolls back to 35 atomically.
+	mustExecStore(t, s, "DROP TABLE task_reviews; PRAGMA user_version=35;")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := Open(t.Context(), path); err == nil {
+		_ = bad.Close()
+		t.Fatal("corrupt v35->v36 upgrade unexpectedly succeeded")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var ver, reqCount int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 35 {
+		t.Fatalf("expected rolled-back user_version=35, got %d err=%v", ver, err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM work_requests WHERE id=?", req.ID).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Fatalf("expected preserved request row, got %d err=%v", reqCount, err)
+	}
+}
+
+func testV35ToV36RejectsIncompatibleLegacyEpicData(t *testing.T) {
+	now := "2026-12-20T00:00:00Z"
+	cases := []struct {
+		name   string
+		tamper func(t *testing.T, path, projectID, rootPath, reqID string)
+	}{
+		{
+			name: "v35_epic_goal_requests_row",
+			tamper: func(t *testing.T, path, projectID, _, reqID string) {
+				goalID := seedLegacyEpicGoalRow(t, path, projectID)
+				execSQLOnPath(t, path, `INSERT INTO epic_goal_requests(request_id,goal_id,project_id,delivery_item_key,linked_at) VALUES(?,?,?,'item-1',?)`,
+					reqID, goalID, projectID, now)
+			},
+		},
+		{
+			name: "v35_epic_research_attempt",
+			tamper: func(t *testing.T, path, projectID, rootPath, _ string) {
+				insertLegacyEpicResearchAttemptRow(t, path, projectID, rootPath, now, 0)
+			},
+		},
+		{
+			name: "v35_missing_legacy_archive_table",
+			tamper: func(t *testing.T, path, _, _, _ string) {
+				execSQLOnPath(t, path, "DROP TABLE legacy_request_epic_keys;")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".sqlite")
+			s, err := Open(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := mustCreateProject(t, s, "v35-compat")
+			req := mustCreateWorkRequest(t, s, p.ID, "Compat target")
+			mustExecStore(t, s, "PRAGMA user_version=35;")
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			tc.tamper(t, path, p.ID, p.RootPath, req.ID)
+
+			bad, err := Open(t.Context(), path)
+			if err == nil {
+				_ = bad.Close()
+				t.Fatalf("%s: expected v35->v36 upgrade to fail closed", tc.name)
+			}
+			if !errors.Is(err, ErrIncompatibleLegacyEpicData) {
+				t.Fatalf("%s: expected ErrIncompatibleLegacyEpicData, got %v", tc.name, err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			var ver int
+			if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 35 {
+				t.Fatalf("%s: expected unchanged user_version=35, got %d err=%v", tc.name, ver, err)
+			}
+		})
 	}
 }

@@ -231,7 +231,7 @@ func (f *realProcessCheckFixture) closeSeededRequest(s *store.Store, ws *app.Req
 		f.t.Fatal(err)
 	}
 	if _, err := ws.MutateRequest(ctx, store.RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{
-		State: "done", ExpectedVersion: 3, Reason: "verified",
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified",
 	}); err != nil {
 		f.t.Fatal(err)
 	}

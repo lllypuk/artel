@@ -1783,7 +1783,7 @@ func submitPendingReviewForTest(t *testing.T, s *store.Store, workspaces *app.Re
 	}{
 		{actor: card.ID, in: store.RequestInput{State: "development", ExpectedVersion: 1}},
 		{actor: card.ID, in: store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
-		{actor: domain.Coordinator, in: store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+		{actor: domain.Coordinator, in: store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"}},
 	} {
 		if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
 			RequestID: req.ID, Actor: step.actor, CardID: card.ID, Action: "move",

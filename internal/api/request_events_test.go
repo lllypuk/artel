@@ -32,7 +32,7 @@ func seedRequestEventsFixture(t *testing.T, f *workAPI, goal string) (reqID stri
 	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
 	rev = commitWorktreeFile(t, started.Workspace.Path, "file-"+r.ID[:8]+".txt", "ok\n", "work "+r.ID[:8])
 	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": rev}, 200)
-	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "accepted"}, 200)
+	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 3, "reason": "accepted"}, 200)
 	return r.ID, coord, dev, card, rev
 }
 
@@ -42,7 +42,8 @@ func TestRequestEventsHTTPAuthValidationAndContract(t *testing.T) {
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
 
-	reqID, coord, dev, _, _ := seedRequestEventsFixture(t, &f, "Auth and contract")
+	reqID, coord, dev, _, rev := seedRequestEventsFixture(t, &f, "Auth and contract")
+	f.call(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{"revision": rev, "verification": "ok", "summary": "closed"}, 200)
 	inst, err := f.store.RequestInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +100,7 @@ func TestRequestEventsHTTPAuthValidationAndContract(t *testing.T) {
 
 	// Valid replay page passes OpenAPI oneOf validation.
 	page := workDecode[store.RequestEventPage](t, f.call(f.owner, "GET", "/acp/v1/events?request_id="+reqID+"&after=0&limit=10", "", nil, 200))
-	if page.InstanceID != inst || len(page.Events) != 1 || page.Events[0].Kind != domain.RequestEventCardDone {
+	if page.InstanceID != inst || len(page.Events) != 2 || page.Events[0].Kind != domain.RequestEventCardDone || page.Events[1].Kind != domain.RequestEventRequestCompleted {
 		t.Fatalf("unexpected replay page: %+v", page)
 	}
 
@@ -173,9 +174,9 @@ func TestRequestEventsReplayAndStreamGaplessHandoff(t *testing.T) {
 	r1, coord1, _, _, rev1 := seedRequestEventsFixture(t, &f, "First stream")
 	r2, coord2, _, _, rev2 := seedRequestEventsFixture(t, &f, "Second stream")
 
-	// 1) Replay initial r1 page.
+	// 1) Replay initial r1 page (review_flow_v1 emits card_done atomically on close, so 0 events before decisions/close).
 	page1 := workDecode[store.RequestEventPage](t, f.call(f.owner, "GET", "/acp/v1/events?request_id="+r1+"&after=0", "", nil, 200))
-	if len(page1.Events) != 1 || page1.NextAfter != 2 {
+	if len(page1.Events) != 0 || page1.NextAfter != 0 {
 		t.Fatalf("unexpected page1: %+v", page1)
 	}
 
@@ -232,16 +233,17 @@ func TestRequestEventsReplayAndStreamGaplessHandoff(t *testing.T) {
 	defer func() { _ = resp2.Body.Close() }()
 	scanner2 := bufio.NewScanner(resp2.Body)
 	evAnswered := readOneSSEEvent(t, scanner2)
+	evCardDone := readOneSSEEvent(t, scanner2)
 	evCompleted := readOneSSEEvent(t, scanner2)
-	if evAnswered.Kind != domain.RequestEventDecisionAnswered || evCompleted.Kind != domain.RequestEventRequestCompleted {
-		t.Fatalf("unexpected reconnect events: %+v, %+v", evAnswered, evCompleted)
+	if evAnswered.Kind != domain.RequestEventDecisionAnswered || evCardDone.Kind != domain.RequestEventCardDone || evCompleted.Kind != domain.RequestEventRequestCompleted {
+		t.Fatalf("unexpected reconnect events: %+v, %+v, %+v", evAnswered, evCardDone, evCompleted)
 	}
 
 	// Late start from after=0 on already-closed r1 replays all 4 r1 events in order.
 	lateResp := openSSE("/acp/v1/stream?request_id="+r1+"&after=0", "")
 	defer func() { _ = lateResp.Body.Close() }()
 	lateScanner := bufio.NewScanner(lateResp.Body)
-	for _, want := range []string{domain.RequestEventCardDone, domain.RequestEventDecisionRequested, domain.RequestEventDecisionAnswered, domain.RequestEventRequestCompleted} {
+	for _, want := range []string{domain.RequestEventDecisionRequested, domain.RequestEventDecisionAnswered, domain.RequestEventCardDone, domain.RequestEventRequestCompleted} {
 		got := readOneSSEEvent(t, lateScanner)
 		if got.Kind != want || got.RequestID != r1 {
 			t.Fatalf("late stream got %+v want kind=%s", got, want)
@@ -263,7 +265,8 @@ func TestRequestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 	handler := protectWorkFixture(t, s, ownerToken, "127.0.0.1:7331", h)
 	f := workAPI{t: t, store: s, handler: handler, owner: app.RequestCredential{Token: ownerToken}}
 	f.project, _, _ = gitEventProject(t, s)
-	seedRequestEventsFixture(t, &f, "Slow consumer")
+	rSlow, coordSlow, _, _, revSlow := seedRequestEventsFixture(t, &f, "Slow consumer")
+	f.call(coordSlow, "POST", "/acp/v1/requests/"+rSlow+"/close", uuid.NewV4().String(), map[string]any{"revision": revSlow, "verification": "ok", "summary": "slow closed"}, 200)
 
 	w := &slowWriter{header: http.Header{}}
 	req := httptest.NewRequestWithContext(t.Context(), "GET", "/acp/v1/stream?after=0", nil)
@@ -273,7 +276,8 @@ func TestRequestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 	go func() { handler.ServeHTTP(w, req); close(done) }()
 
 	// Independent store mutations must succeed without waiting for the stalled socket.
-	seedRequestEventsFixture(t, &f, "Concurrent request")
+	rConc, coordConc, _, _, revConc := seedRequestEventsFixture(t, &f, "Concurrent request")
+	f.call(coordConc, "POST", "/acp/v1/requests/"+rConc+"/close", uuid.NewV4().String(), map[string]any{"revision": revConc, "verification": "ok", "summary": "concurrent closed"}, 200)
 	select {
 	case <-done:
 	case <-time.After(4 * time.Second):

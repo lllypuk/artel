@@ -81,7 +81,7 @@ func seedSigpipeBlockedRequest(t *testing.T, s *store.Store, endpoint, ownerToke
 	headSHA := strings.TrimSpace(runSigpipeGit(t, wt, "rev-parse", "HEAD"))
 
 	callRequestsCLI(t, 0, "move", "--endpoint", endpoint, "--agent-file", dev, "--card", card.ID, "--state", "review", "--revision", headSHA, "--expected-version", "2")
-	callRequestsCLI(t, 0, "move", "--endpoint", endpoint, "--agent-file", coord, "--card", card.ID, "--state", "done", "--reason", "ok", "--expected-version", "3")
+	callRequestsCLI(t, 0, "move", "--endpoint", endpoint, "--agent-file", coord, "--card", card.ID, "--state", "review", "--review-action", "accept", "--reason", "ok", "--expected-version", "3")
 
 	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 1}
 	if _, err := s.MutateRequestVerified(t.Context(), store.RequestTarget{

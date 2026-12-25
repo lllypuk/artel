@@ -785,7 +785,7 @@ func TestOverviewQueueRetryDeadline(t *testing.T) {
 		{2, now, "second", "ready_for_slot"},
 		{2, time.UnixMilli(deadline), "first", "ready_for_slot"},
 	} {
-		q := selectOverviewQueued(assigns[:tc.n], "in_progress", cards, 0, tc.at)
+		q := selectOverviewQueued(assigns[:tc.n], domain.Request{State: "in_progress"}, cards, 0, tc.at)
 		if q == nil || q.Participant != tc.participant || q.QueueReason != tc.reason {
 			t.Fatalf("expected %s %s, got %+v", tc.participant, tc.reason, q)
 		}

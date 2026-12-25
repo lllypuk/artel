@@ -475,7 +475,7 @@ func seedFinishedConsumedRequest(t *testing.T, s *store.Store, projectID, head s
 	}
 	mustMut(store.RequestTarget{Actor: card.ID, Action: "move", RequestID: req.ID, CardID: card.ID}, store.RequestInput{State: "development", ExpectedVersion: 1})
 	mustMut(store.RequestTarget{Actor: card.ID, Action: "move", RequestID: req.ID, CardID: card.ID}, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: head})
-	mustMut(store.RequestTarget{Actor: domain.Coordinator, Action: "move", RequestID: req.ID, CardID: card.ID}, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	mustMut(store.RequestTarget{Actor: domain.Coordinator, Action: "move", RequestID: req.ID, CardID: card.ID}, store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 	mustMut(store.RequestTarget{Actor: domain.Coordinator, Action: "close", RequestID: req.ID}, store.RequestInput{
 		Revision: head, Verification: "ok", Summary: "completed historically", CardVersions: []string{card.ID + "@4"},
 	})

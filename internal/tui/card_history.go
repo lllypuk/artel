@@ -512,12 +512,13 @@ func mergeCardHistoryFrame(prev *CardHistoryDetail, detail CardHistoryDetail) *C
 }
 
 type verifiedCardRevision struct {
-	Revision      string
-	Stage         string
-	Version       int64
-	CreatedAt     string
-	ReopenedAfter bool
-	ReturnedAfter bool
+	Revision         string
+	Stage            string
+	Version          int64
+	CreatedAt        string
+	ReopenedAfter    bool
+	ReturnedAfter    bool
+	InvalidatedAfter bool
 }
 
 func isVerifiedCardTargetStage(stage string) bool {
@@ -547,43 +548,61 @@ func isValidGitRevision(value string) bool {
 }
 
 func isVerifiedCardTransition(tr domain.CardTransition) bool {
-	return tr.Author == domain.Coordinator &&
-		isVerifiedCardTargetStage(tr.To) &&
-		domain.CanCoordinatorMoveCard(tr.From, tr.To) &&
-		isValidGitRevision(strings.TrimSpace(tr.Revision))
+	if tr.Author != domain.Coordinator || !isValidGitRevision(strings.TrimSpace(tr.Revision)) {
+		return false
+	}
+	if tr.Action != "" {
+		switch tr.Action {
+		case domain.CardTransitionActionAccept:
+			return tr.From == tr.To && domain.CardReviewStage(tr.To)
+		case domain.CardTransitionActionCloseDone:
+			return tr.To == "done" && domain.CardReviewStage(tr.From)
+		default:
+			return false
+		}
+	}
+	return isVerifiedCardTargetStage(tr.To) && domain.CanCoordinatorMoveCard(tr.From, tr.To)
+}
+
+func markPriorVerifiedRevisions(out []verifiedCardRevision, tr domain.CardTransition) {
+	mark := func(fn func(*verifiedCardRevision)) {
+		for i := range out {
+			if !out[i].ReopenedAfter && !out[i].ReturnedAfter && !out[i].InvalidatedAfter {
+				fn(&out[i])
+			}
+		}
+	}
+	switch {
+	case tr.Action == domain.CardTransitionActionRework:
+		mark(func(v *verifiedCardRevision) { v.ReturnedAfter = true })
+	case tr.Action == domain.CardTransitionActionDependencyInvalidated:
+		mark(func(v *verifiedCardRevision) { v.InvalidatedAfter = true })
+	case tr.Action == "" && tr.From == "done" && tr.To == "development":
+		mark(func(v *verifiedCardRevision) { v.ReopenedAfter = true })
+	case tr.Action == "" && tr.To == "development" && domain.CanCoordinatorMoveCard(tr.From, tr.To):
+		mark(func(v *verifiedCardRevision) { v.ReturnedAfter = true })
+	}
 }
 
 // extractVerifiedCardRevisions returns only canonical git revisions recorded on
-// valid coordinator transitions that advance out of review into a verified
-// target stage (testing, pull_request, release, or done) per domain.CanCoordinatorMoveCard.
-// Candidate revisions submitted to review, impossible stage jumps, non-coordinator
-// moves, and non-hex revision strings are excluded. Consecutive advances of the
-// same revision within one acceptance cycle are collapsed to the latest stage,
-// while subsequent reopens (done -> development) or rework returns mark earlier
-// revisions as ReopenedAfter / ReturnedAfter.
+// valid coordinator transitions that confirm acceptance (legacy: advancing out
+// of review into testing/pull_request/release/done; review_flow_v1: explicit
+// accept or atomic close_done). Candidate revisions submitted to review,
+// impossible stage jumps, non-coordinator moves, and non-hex revision strings
+// are excluded. Consecutive advances of the same revision within one acceptance
+// cycle are collapsed to the latest stage, while subsequent reopens, rework
+// returns, or dependency invalidations mark earlier revisions accordingly.
 func extractVerifiedCardRevisions(transitions []domain.CardTransition) []verifiedCardRevision {
 	var out []verifiedCardRevision
 	for _, tr := range transitions {
-		if tr.From == "done" && tr.To == "development" {
-			for i := range out {
-				if !out[i].ReopenedAfter && !out[i].ReturnedAfter {
-					out[i].ReopenedAfter = true
-				}
-			}
-		} else if tr.To == "development" && domain.CanCoordinatorMoveCard(tr.From, tr.To) {
-			for i := range out {
-				if !out[i].ReopenedAfter && !out[i].ReturnedAfter {
-					out[i].ReturnedAfter = true
-				}
-			}
-		}
+		markPriorVerifiedRevisions(out, tr)
 		if !isVerifiedCardTransition(tr) {
 			continue
 		}
 		rev := strings.TrimSpace(tr.Revision)
 		if len(out) > 0 {
 			last := &out[len(out)-1]
-			if last.Revision == rev && !last.ReopenedAfter && !last.ReturnedAfter {
+			if last.Revision == rev && !last.ReopenedAfter && !last.ReturnedAfter && !last.InvalidatedAfter {
 				last.Stage = tr.To
 				last.Version = tr.Version
 				last.CreatedAt = tr.CreatedAt
@@ -612,6 +631,15 @@ func countCardReopens(transitions []domain.CardTransition) int {
 
 func countCardTransitionReturns(transitions []domain.CardTransition) (rework, fromReview int) {
 	for _, tr := range transitions {
+		if tr.Action != "" {
+			if tr.Action == domain.CardTransitionActionRework && domain.CardReviewStage(tr.From) {
+				rework++
+				if tr.From == "review" {
+					fromReview++
+				}
+			}
+			continue
+		}
 		if tr.To == "development" && isReworkReturnSourceStage(tr.From) {
 			rework++
 			if tr.From == "review" {

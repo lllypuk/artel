@@ -1,8 +1,13 @@
 package app
 
 import (
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
@@ -266,4 +271,181 @@ func TestAssignmentPromptPlanningSkillGatingAndBoundaries(t *testing.T) {
 		"fallback repository consultation was used",
 		"Do not claim \"custom-plan\" was loaded or applied",
 	)
+}
+
+func setupMixedProtocolPromptStore(t *testing.T) (*store.Store, string, string, string) {
+	t.Helper()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dataDir, "artel.sqlite")
+	s, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	projRoot := t.TempDir()
+	projName := "Mixed Queue"
+	projRes, err := New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", Command{
+		Action: CreateProject, Name: &projName, RootPath: &projRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	createReq := func(goal, protocol string) string {
+		t.Helper()
+		res, err := s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
+			ProjectID: proj.ID, Goal: goal,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var req domain.Request
+		if err := json.Unmarshal(res.Body, &req); err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rawDB.Close() }()
+		if protocol == "" {
+			if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?", req.ID); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := rawDB.ExecContext(t.Context(), "UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?", protocol, req.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return req.ID
+	}
+
+	_ = createReq("Unknown protocol first", "future_v99")
+	reqLeg := createReq("Legacy second", domain.RequestProtocolLegacy)
+	reqRF := createReq("Review flow third", domain.RequestProtocolReviewFlow)
+	return s, proj.ID, reqLeg, reqRF
+}
+
+func claimPromptTurnAndMutate(
+	t *testing.T,
+	s *store.Store,
+	projID, wantReq, wantPart, wantProto, wantContains, wantNotContains string,
+	body func(a *store.ACPAssignment),
+) {
+	t.Helper()
+	w, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || w == nil || w.Assignment == nil {
+		t.Fatalf("expected claim %s/%s, got %+v err=%v", wantReq, wantPart, w, err)
+	}
+	a := w.Assignment
+	if a.RequestID != wantReq || a.Participant != wantPart || a.ProtocolVersion != wantProto {
+		t.Fatalf("got claim (%s, %s, proto=%q), want (%s, %s, proto=%q)", a.RequestID, a.Participant, a.ProtocolVersion, wantReq, wantPart, wantProto)
+	}
+	prompt := assignmentPrompt(a, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+	if !strings.Contains(prompt, wantContains) {
+		t.Fatalf("prompt for %s/%s missing %q", wantReq, wantPart, wantContains)
+	}
+	if strings.Contains(prompt, wantNotContains) {
+		t.Fatalf("prompt for %s/%s unexpectedly contains %q", wantReq, wantPart, wantNotContains)
+	}
+	if err := s.StartACPPrompt(t.Context(), a, uuid.NewV4().String(), "pk"); err != nil {
+		t.Fatal(err)
+	}
+	body(a)
+	if err := s.FinishACP(t.Context(), a, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustStartAndAddPromptCard(t *testing.T, s *store.Store, a *store.ACPAssignment, title string) domain.RequestCard {
+	t.Helper()
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: a.RequestID, Actor: domain.Coordinator, Action: "start", Claim: a.Claim}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: a.RequestID, Actor: domain.Coordinator, Action: "add-card", Claim: a.Claim}, uuid.NewV4().String(), store.RequestInput{Title: title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(res.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	return card
+}
+
+func TestAssignmentPromptReviewFlowProtocolInstructionsAndMixedQueue(t *testing.T) {
+	legCoord := assignmentPrompt(&store.ACPAssignment{
+		RequestID: "981db2a6-dba2-46a9-9295-2d026907590e", Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolLegacy,
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+	rfCoord := assignmentPrompt(&store.ACPAssignment{
+		RequestID: "981db2a6-dba2-46a9-9295-2d026907590e", Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow,
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+	legDev := assignmentPrompt(&store.ACPAssignment{
+		RequestID: "981db2a6-dba2-46a9-9295-2d026907590e", Participant: "11111111-1111-4111-8111-111111111111", ProtocolVersion: domain.RequestProtocolLegacy,
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+	rfDev := assignmentPrompt(&store.ACPAssignment{
+		RequestID: "981db2a6-dba2-46a9-9295-2d026907590e", Participant: "11111111-1111-4111-8111-111111111111", ProtocolVersion: domain.RequestProtocolReviewFlow,
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+
+	if strings.Contains(legCoord, "--review-action") || strings.Contains(legDev, "--review-action") {
+		t.Fatal("legacy prompts must not advertise --review-action")
+	}
+	assertPromptContainsAll(t, "legacy coordinator", legCoord, "move the submitted card to done", "Once all cards are done")
+	assertPromptContainsAll(t, "legacy developer", legDev, "returned to development")
+	assertPromptContainsAll(t, "review_flow coordinator", rfCoord,
+		"--review-action accept", "--review-action rework", "reverify_required",
+		"move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action accept --reason TEXT",
+		"move --card CARD_ID --state CURRENT_STAGE --expected-version VERSION --review-action rework --reason TEXT",
+		"when requesting rework on a card whose prerequisites are not yet accepted",
+		"put the findings in the rework move's --reason and defer sending an addressed message to that dependency-blocked card until its prerequisites are accepted again",
+		"If woken solely by a waiting acknowledgment from a dependency-blocked card while a prerequisite card can still run",
+		"do not reply back to the blocked card and do not end the turn without a handoff",
+		"direct your handoff message to the runnable prerequisite card",
+		"send findings via message only to cards whose prerequisites are accepted",
+		"Do not confuse intermediate review acceptance with approve-card", "Do not manually move cards to done", "atomically", "--summary",
+	)
+	if strings.Contains(rfCoord, "move --state ") {
+		t.Fatalf("review_flow coordinator prompt contains move command omitting --card:\n%s", rfCoord)
+	}
+	assertPromptContainsAll(t, "review_flow developer", rfDev,
+		"--review-action resubmit", "review_status", "rework_requested",
+		"dependencies_ready", "unsatisfied_dependencies",
+		"if dependencies_ready is false",
+		"do not edit files, commit code, start development, or resubmit",
+		"message --recipient coordinator --text TEXT",
+		"acknowledging the findings/waiting state so the handoff is recorded",
+		"acknowledging the findings and waiting state before ending the turn",
+		"without editing files, committing code, or resubmitting",
+		"do not confuse approve-card with review acceptance",
+		"Do not attempt to move a card from a review stage back to development or to done", "atomically",
+	)
+
+	s, projID, reqLeg, reqRF := setupMixedProtocolPromptStore(t)
+	var legCard, rfCard domain.RequestCard
+	claimPromptTurnAndMutate(t, s, projID, reqLeg, domain.Coordinator, domain.RequestProtocolLegacy, "move the submitted card to done", "--review-action", func(a *store.ACPAssignment) {
+		legCard = mustStartAndAddPromptCard(t, s, a, "L1")
+	})
+	claimPromptTurnAndMutate(t, s, projID, reqRF, domain.Coordinator, domain.RequestProtocolReviewFlow, "--review-action accept", "move the submitted card to done", func(a *store.ACPAssignment) {
+		rfCard = mustStartAndAddPromptCard(t, s, a, "RF1")
+	})
+	claimPromptTurnAndMutate(t, s, projID, reqLeg, legCard.ID, domain.RequestProtocolLegacy, "returned to development", "--review-action", func(a *store.ACPAssignment) {
+		if _, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: reqLeg, Actor: legCard.ID, Action: "message", Claim: a.Claim}, uuid.NewV4().String(), store.RequestInput{Recipient: domain.RequestOwner, Text: "done"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	claimPromptTurnAndMutate(t, s, projID, reqRF, rfCard.ID, domain.RequestProtocolReviewFlow, "--review-action resubmit", "returned to development", func(a *store.ACPAssignment) {
+		if _, err := s.MutateRequest(t.Context(), store.RequestTarget{RequestID: reqRF, Actor: rfCard.ID, Action: "message", Claim: a.Claim}, uuid.NewV4().String(), store.RequestInput{Recipient: domain.RequestOwner, Text: "done"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if w, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{MaxConcurrent: 1}); err != nil || w != nil {
+		t.Fatalf("unknown-protocol request must never be claimed, got %+v err=%v", w, err)
+	}
 }

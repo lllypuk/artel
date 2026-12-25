@@ -75,11 +75,17 @@ const (
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
 	// is equivalent to projectActive == 0 AND rootActive == 0.
 	projectActiveSlotsCount = `(
-  (SELECT count(*) FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
-   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running'))
+  (SELECT count(*) FROM acp_assignments busy
+   JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+   JOIN work_requests r ON r.id=busy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running')
+    AND ` + requestSupportedProtocolSQL + `)
   +
-  (SELECT count(*) FROM request_reviews rbusy JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
-   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running')
+  (SELECT count(*) FROM request_reviews rbusy
+   JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+   JOIN work_requests r ON r.id=rbusy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running'
+    AND ` + requestSupportedProtocolSQL + `)
   +
   (SELECT count(*) FROM background_operations obusy
    WHERE (obusy.project_id=p.id OR obusy.workspace=q.workspace) AND obusy.state IN ('setup','running'))
@@ -220,6 +226,17 @@ func listExtraProjectRootsTx(
 	return extraRoots, rows.Err()
 }
 
+// Discovery and capacity must agree on which peer requests can still run
+// on a former project root, even when a workspace is not pinned yet.
+const openPeerRequestsSQL = `
+ FROM acp_request_queue oq
+ JOIN work_requests r ON r.id=oq.request_id
+ JOIN projects op ON op.id=oq.project_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
+ WHERE op.archived=0 AND op.id!=?
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+  AND ` + requestSupportedProtocolSQL
+
 func listUnpinnedOtherProjectWorkspacesTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -233,28 +250,26 @@ func listUnpinnedOtherProjectWorkspacesTx(
  SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
  FROM acp_assignments busy
  JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+ JOIN work_requests r ON r.id=busy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
  WHERE bq.project_id!=? AND busy.phase IN ('setup','running')
+  AND `+requestSupportedProtocolSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
  UNION ALL
  SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
  FROM request_reviews rbusy
  JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+ JOIN work_requests r ON r.id=rbusy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
  WHERE bq.project_id!=? AND rbusy.state='running'
+  AND `+requestSupportedProtocolSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
  UNION ALL
  SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, 1 AS is_active
  FROM background_operations obusy
  WHERE obusy.project_id!=? AND obusy.state IN ('setup','running')
  UNION ALL
- SELECT oq.project_id AS project_id, oq.workspace AS workspace, 0 AS is_active
- FROM acp_request_queue oq
- JOIN work_requests orq ON orq.id=oq.request_id
- JOIN projects op ON op.id=oq.project_id
- LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
- WHERE op.archived=0 AND op.id!=?
-  AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
+ SELECT oq.project_id AS project_id, oq.workspace AS workspace, 0 AS is_active`+openPeerRequestsSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
 )
 GROUP BY project_id, workspace`,
@@ -311,6 +326,7 @@ type workCandidate struct {
 	pinnedRepoDir            string
 	session                  string
 	profileKey               string
+	protocolVersion          string
 	setupMissingModelRetries int
 }
 
@@ -355,11 +371,17 @@ func (s *Store) snapshotAndPruneClaimRepos(activeClaims map[string]bool) map[str
 func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (int, error) {
 	var active int
 	err := tx.QueryRowContext(ctx, `SELECT
-  (SELECT count(*) FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
-   WHERE bq.project_id=? AND busy.phase IN ('setup','running'))
+  (SELECT count(*) FROM acp_assignments busy
+   JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+   JOIN work_requests r ON r.id=busy.request_id
+   WHERE bq.project_id=? AND busy.phase IN ('setup','running')
+    AND `+requestSupportedProtocolSQL+`)
   +
-  (SELECT count(*) FROM request_reviews rbusy JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
-   WHERE bq.project_id=? AND rbusy.state='running')
+  (SELECT count(*) FROM request_reviews rbusy
+   JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+   JOIN work_requests r ON r.id=rbusy.request_id
+   WHERE bq.project_id=? AND rbusy.state='running'
+    AND `+requestSupportedProtocolSQL+`)
   +
   (SELECT count(*) FROM background_operations obusy
    WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID).Scan(&active)
@@ -530,14 +552,18 @@ func listActiveRepoWorkTx(ctx context.Context, tx *sql.Tx, s *Store, idx repoGro
 	rows, err := tx.QueryContext(ctx, `SELECT busy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM acp_assignments busy
  JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+ JOIN work_requests r ON r.id=busy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=busy.request_id
  WHERE busy.phase IN ('setup','running')
+  AND `+requestSupportedProtocolSQL+`
 UNION ALL
 SELECT rbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
  FROM request_reviews rbusy
  JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+ JOIN work_requests r ON r.id=rbusy.request_id
  LEFT JOIN request_workspaces rw ON rw.request_id=rbusy.request_id
  WHERE rbusy.state='running'
+  AND `+requestSupportedProtocolSQL+`
 UNION ALL
 SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
@@ -590,13 +616,7 @@ func listOpenOtherProjectWorkTx(
 ) ([]openRepoWork, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT
  oq.project_id AS project_id, oq.workspace AS workspace,
- COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir
-FROM acp_request_queue oq
-JOIN work_requests orq ON orq.id=oq.request_id
-JOIN projects op ON op.id=oq.project_id
-LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
-WHERE op.archived=0 AND op.id!=?
- AND json_extract(orq.record,'$.state') IN ('todo','in_progress')`, projectID)
+ COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir`+openPeerRequestsSQL, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -624,6 +644,7 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
  JOIN acp_request_queue q ON q.request_id=r.id
  WHERE p.id=? AND p.archived=0
   AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
@@ -789,6 +810,7 @@ func listProjectCandidatesTx(
   COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
   '' AS session,
   '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
   0 AS setup_missing_model_retries,
   q.last_turn AS last_turn,
   q.served AS served,
@@ -802,6 +824,7 @@ func listProjectCandidatesTx(
  JOIN acp_request_queue q ON q.request_id=r.id
  WHERE p.id=? AND p.archived=0
   AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
@@ -814,6 +837,7 @@ func listProjectCandidatesTx(
   COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
   a.session AS session,
   a.profile_key AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
   a.setup_missing_model_retries AS setup_missing_model_retries,
   q.last_turn AS last_turn,
   q.served AS served,
@@ -826,7 +850,7 @@ func listProjectCandidatesTx(
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
 )
-SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, setup_missing_model_retries
+SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, protocol_version, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
 		projectID,
@@ -847,6 +871,7 @@ ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
 			&c.pinnedRepoDir,
 			&c.session,
 			&c.profileKey,
+			&c.protocolVersion,
 			&c.setupMissingModelRetries,
 		); err != nil {
 			return nil, err
@@ -950,6 +975,7 @@ func (s *Store) commitACPAssignmentClaimTx(
 		Claim:                    uuid.NewV4().String(),
 		Session:                  cand.session,
 		ProfileKey:               cand.profileKey,
+		ProtocolVersion:          cand.protocolVersion,
 		SetupMissingModelRetries: cand.setupMissingModelRetries,
 		ClaimedAt:                now,
 	}

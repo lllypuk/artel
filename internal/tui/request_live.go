@@ -175,7 +175,7 @@ func (d *RequestDetail) confirmedUnlistedQueue(s *State) *store.LiveQueuedItem {
 		return nil
 	}
 	row, ok := d.unlistedLiveRow(s.Snapshot, "todo")
-	if !ok || !unlistedQueueAllowed(s.Snapshot, row) {
+	if !ok || !d.Request.HasSupportedProtocol() || !unlistedQueueAllowed(s.Snapshot, row) {
 		return nil
 	}
 	live := d.Metrics.Live

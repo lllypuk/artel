@@ -185,7 +185,7 @@ func closeCLIRequestWithVerifiedCommit(t *testing.T, ws *app.RequestWorkspaces, 
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: card.ID, RequestID: requestID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{State: "review", ExpectedVersion: 2, Revision: verifiedRev}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: requestID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"}); err != nil {
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: requestID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: requestID}, uuid.NewV4().String(), store.RequestInput{Revision: verifiedRev, Verification: "ok", Summary: "Verified."}); err != nil {

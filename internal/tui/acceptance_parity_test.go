@@ -96,6 +96,13 @@ func TestRequestAcceptanceRealSQLiteAndCLIParity(t *testing.T) {
 	t.Run("external_closure_in_completed_feed_and_detail", func(t *testing.T) {
 		checkExternalClosureRendering(t, st, db, client, revProjID, blockedExtReqID, extSHA)
 	})
+	t.Run("review_flow_two_returns_reverify_and_testing_rework_cli_parity", func(t *testing.T) {
+		rfReqID := seedReviewFlowAcceptanceParityRequest(t, db, coordProjID, base)
+		checkReviewFlowAcceptanceParity(t, srv.URL, client, rfReqID, base)
+	})
+	t.Run("review_flow_passed_revmux_before_close_after_close_and_post_round_rework_parity", func(t *testing.T) {
+		checkReviewFlowPassedRevmuxChronologyParity(t, db, srv.URL, client, revProjID, base)
+	})
 }
 
 func checkExternalClosureRendering(t *testing.T, st *store.Store, db *sql.DB, client *tui.Client, projectID, requestID, revision string) {
@@ -536,4 +543,285 @@ func checkUnfinishedIncompleteAcceptanceParity(t *testing.T, baseURL string, cli
 			t.Errorf("unfinished-incomplete must not fabricate %q:\n%s", forbid, strings.Join(lines, "\n"))
 		}
 	}
+}
+
+func seedReviewFlowAcceptanceParityRequest(t *testing.T, db *sql.DB, projID string, base time.Time) string {
+	t.Helper()
+	started := base.Add(5 * time.Second)
+	completed := base.Add(10 * time.Minute)
+	reqID := seedRequestRecord(t, db, projID, "Приёмка review_flow_v1 с двумя возвратами", "done", false, &base, &started, &completed)
+	if _, err := db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?`, domain.RequestProtocolReviewFlow, reqID); err != nil {
+		t.Fatal(err)
+	}
+	shaA1 := strings.Repeat("1", 40)
+	shaA2 := strings.Repeat("2", 40)
+	shaA3 := strings.Repeat("3", 40)
+	shaB1 := strings.Repeat("4", 40)
+	shaC1 := strings.Repeat("5", 40)
+	shaC2 := strings.Repeat("6", 40)
+
+	cCreated := base.Add(10 * time.Second)
+	// Card A: 2 returns from review + 2 resubmissions -> 3 submissions, 2 review returns, 2 rework returns, 1 completion.
+	cardA := seedCardWithSteps(t, db, reqID, "Карточка А (2 возврата)", "done", nil, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(20 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(1 * time.Minute).Format(time.RFC3339Nano), rev: shaA1, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionRework, createdAt: base.Add(2 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Замечание 1"},
+		{from: "review", to: "review", action: domain.CardTransitionActionResubmit, createdAt: base.Add(3 * time.Minute).Format(time.RFC3339Nano), rev: shaA2, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(4 * time.Minute).Format(time.RFC3339Nano), rev: shaA2, author: domain.Coordinator, reason: "Принята 1"},
+		{from: "review", to: "review", action: domain.CardTransitionActionRework, createdAt: base.Add(5 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Замечание 2"},
+		{from: "review", to: "review", action: domain.CardTransitionActionResubmit, createdAt: base.Add(6 * time.Minute).Format(time.RFC3339Nano), rev: shaA3, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(7 * time.Minute).Format(time.RFC3339Nano), rev: shaA3, author: domain.Coordinator, reason: "Принята 2"},
+		{from: "review", to: "done", action: domain.CardTransitionActionCloseDone, createdAt: completed.Format(time.RFC3339Nano), rev: shaA3, author: domain.Coordinator, reason: "Закрыто"},
+	})
+	// Card B: depends on A; invalidated once and re-accepted -> 1 submission, 0 returns!
+	_ = seedCardWithSteps(t, db, reqID, "Карточка Б (зависимая)", "done", []string{cardA}, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(4*time.Minute + 10*time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(4*time.Minute + 30*time.Second).Format(time.RFC3339Nano), rev: shaB1, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(4*time.Minute + 40*time.Second).Format(time.RFC3339Nano), rev: shaB1, author: domain.Coordinator, reason: "Принята Б"},
+		{from: "review", to: "review", action: domain.CardTransitionActionDependencyInvalidated, createdAt: base.Add(5 * time.Minute).Format(time.RFC3339Nano), rev: shaB1, author: domain.Coordinator, reason: "Отзыв А"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(8 * time.Minute).Format(time.RFC3339Nano), rev: shaB1, author: domain.Coordinator, reason: "Повторно принята Б"},
+		{from: "review", to: "done", action: domain.CardTransitionActionCloseDone, createdAt: completed.Format(time.RFC3339Nano), rev: shaB1, author: domain.Coordinator, reason: "Закрыто"},
+	})
+	// Card C: rework from testing -> ReworkReturns=1, ReviewReturns=0, OtherPostReview=1, Reopens=0!
+	_ = seedCardWithSteps(t, db, reqID, "Карточка В (возврат с проверки)", "done", nil, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(30 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(1*time.Minute + 30*time.Second).Format(time.RFC3339Nano), rev: shaC1, author: "dev"},
+		{from: "review", to: "testing", action: domain.CardTransitionActionStageAdvance, createdAt: base.Add(2 * time.Minute).Format(time.RFC3339Nano), rev: shaC1, author: domain.Coordinator, reason: "На проверку"},
+		{from: "testing", to: "testing", action: domain.CardTransitionActionRework, createdAt: base.Add(3 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Дефект на проверке"},
+		{from: "testing", to: "testing", action: domain.CardTransitionActionResubmit, createdAt: base.Add(4 * time.Minute).Format(time.RFC3339Nano), rev: shaC2, author: "dev"},
+		{from: "testing", to: "testing", action: domain.CardTransitionActionAccept, createdAt: base.Add(5 * time.Minute).Format(time.RFC3339Nano), rev: shaC2, author: domain.Coordinator, reason: "Принята после проверки"},
+		{from: "testing", to: "done", action: domain.CardTransitionActionCloseDone, createdAt: completed.Format(time.RFC3339Nano), rev: shaC2, author: domain.Coordinator, reason: "Закрыто"},
+	})
+	return reqID
+}
+
+func checkReviewFlowAcceptanceParity(t *testing.T, baseURL string, client *tui.Client, reqID string, base time.Time) {
+	t.Helper()
+	var cliReq store.RequestMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/requests/"+reqID, &cliReq)
+	if cliReq.Quality.CompletedCards != 3 || cliReq.Quality.ReviewSubmissions != 6 ||
+		cliReq.Quality.ReviewReturns != 2 || cliReq.Quality.ReworkReturns != 3 ||
+		cliReq.Quality.FirstPassAcceptedCards != 1 {
+		t.Fatalf("unexpected CLI review_flow quality: %+v", cliReq.Quality)
+	}
+	acc := client.FetchRequestAcceptance(t.Context(), reqID, "Проект координатора", "Приёмка review_flow_v1 с двумя возвратами")
+	if acc.MetricsError != "" || acc.ReviewsError != "" || acc.TransitionsError != "" {
+		t.Fatalf("unexpected acceptance fetch errors: %+v", acc)
+	}
+	// Card C's testing rework must appear as OtherPostReview=1 with Reopens=0!
+	var sawTestingOther bool
+	for _, info := range acc.CardReopens {
+		if info.Reopens != 0 {
+			t.Fatalf("review_flow must report 0 reopens from done, got %+v", info)
+		}
+		if info.OtherPostReview == 1 {
+			sawTestingOther = true
+		}
+	}
+	if !sawTestingOther {
+		t.Fatalf("expected Card C OtherPostReview=1 in acceptance CardReopens: %+v", acc.CardReopens)
+	}
+
+	s := tui.NewState(baseURL)
+	s.Views = append(s.Views, tui.ViewFrame{Kind: tui.ViewRequestAcceptance, Acceptance: &acc})
+	lines := tui.RenderPlainLines(s, 140, 80, base.Add(15*time.Minute))
+	flat := strings.Join(strings.Fields(strings.Join(lines, "\n")), " ")
+	for _, want := range []string{
+		"Приняты с 1-го раза: 1/3 (33.3%) · готово карточек: 3",
+		"Отправок на ревью: 6 · возвратов с ревью: 2 · всего возвратов в разработку: 3 · ср. итераций ревью: 2.00",
+		"Переоткрытия (из «готова»): 0 · возвратов после ревью из др. стадий: 1",
+		"Карточка А (2 возврата) [готова]: возвратов с ревью 2 · переоткрытий 0 · всего возвратов в разработку 2 · отправок на ревью 3",
+		"Карточка В (возврат с проверки) [готова]: возвратов с ревью 0 · переоткрытий 0 (из др. стадий: 1) · всего возвратов в разработку 1 · отправок на ревью 2",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("review_flow acceptance CLI<->TUI parity missing %q\nfull output:\n%s", want, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+type rfParityChronologySeed struct {
+	reqID    string
+	cardA    string
+	cardB    string
+	shaA2    string
+	shaB1    string
+	tAcceptA string
+}
+
+func seedReviewFlowPreClosePassedRevmux(t *testing.T, db *sql.DB, projID string, base time.Time) rfParityChronologySeed {
+	t.Helper()
+	started := base.Add(10 * time.Second)
+	reqID := seedRequestRecord(t, db, projID, "Приёмка review_flow_v1 до и после закрытия", "in_progress", true, &base, &started, nil)
+	if _, err := db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?`, domain.RequestProtocolReviewFlow, reqID); err != nil {
+		t.Fatal(err)
+	}
+	shaA1, shaA2, shaB1 := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	cCreated := base.Add(15 * time.Second)
+	tAcceptA := base.Add(5 * time.Minute).Format(time.RFC3339Nano)
+	tAcceptB := base.Add(6 * time.Minute).Format(time.RFC3339Nano)
+
+	cardA := seedCardWithSteps(t, db, reqID, "RF Карта А (testing rework)", "testing", nil, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(20 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(1 * time.Minute).Format(time.RFC3339Nano), rev: shaA1, author: "dev"},
+		{from: "review", to: "testing", action: domain.CardTransitionActionStageAdvance, createdAt: base.Add(2 * time.Minute).Format(time.RFC3339Nano), rev: shaA1, author: domain.Coordinator, reason: "На проверку"},
+		{from: "testing", to: "testing", action: domain.CardTransitionActionRework, createdAt: base.Add(3 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Поправить тест"},
+		{from: "testing", to: "testing", action: domain.CardTransitionActionResubmit, createdAt: base.Add(4 * time.Minute).Format(time.RFC3339Nano), rev: shaA2, author: "dev"},
+		{from: "testing", to: "testing", action: domain.CardTransitionActionAccept, createdAt: tAcceptA, rev: shaA2, author: domain.Coordinator, reason: "Принята А"},
+	})
+	setParityCardAcceptance(t, db, cardA, 7, shaA2, &domain.CardAcceptance{
+		Version: 7, Revision: shaA2, Author: domain.Coordinator, Reason: "Принята А", AcceptedAt: tAcceptA,
+	})
+
+	cardB := seedCardWithSteps(t, db, reqID, "RF Карта Б (зависимая)", "review", []string{cardA}, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(5*time.Minute + 10*time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(5*time.Minute + 30*time.Second).Format(time.RFC3339Nano), rev: shaB1, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: tAcceptB, rev: shaB1, author: domain.Coordinator, reason: "Принята Б"},
+	})
+	setParityCardAcceptance(t, db, cardB, 4, shaB1, &domain.CardAcceptance{
+		Version: 4, Revision: shaB1, Author: domain.Coordinator, Reason: "Принята Б", AcceptedAt: tAcceptB,
+		Dependencies: []domain.CardDependencyAcceptance{{CardID: cardA, Version: 7, Revision: shaA2}},
+	})
+
+	revDur, revTok := int64(4200), int64(11000)
+	seedReviewRound(t, db, reqID, 1, "hybrid-final", domain.RequestReviewPassed, 0,
+		base.Add(7*time.Minute), base.Add(7*time.Minute+5*time.Second), &revDur, &revTok)
+	return rfParityChronologySeed{reqID: reqID, cardA: cardA, cardB: cardB, shaA2: shaA2, shaB1: shaB1, tAcceptA: tAcceptA}
+}
+
+func setParityCardAcceptance(t *testing.T, db *sql.DB, cardID string, ver int64, rev string, acc *domain.CardAcceptance) {
+	t.Helper()
+	accJSON, err := json.Marshal(acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(),
+		`UPDATE request_cards SET record=json_set(record,'$.review_status',?,'$.revision',?,'$.version',?,'$.acceptance',json(?)) WHERE id=?`,
+		domain.CardReviewStatusAccepted, rev, ver, string(accJSON), cardID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func closeReviewFlowParityRequest(t *testing.T, db *sql.DB, seed rfParityChronologySeed, closeAt time.Time) {
+	t.Helper()
+	tClose := closeAt.UTC().Format(time.RFC3339Nano)
+	resJSON, err := json.Marshal(&domain.RequestResult{
+		Cards:        []domain.VerifiedCard{{CardID: seed.cardA, Version: 7, Revision: seed.shaA2}, {CardID: seed.cardB, Version: 4, Revision: seed.shaB1}},
+		Revision:     seed.shaB1,
+		Verification: "all checks green",
+		Summary:      "Closed cleanly",
+		Author:       domain.Coordinator,
+		CreatedAt:    tClose,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(),
+		`UPDATE work_requests SET record=json_set(record,'$.state','done','$.result',json(?)) WHERE id=?`,
+		string(resJSON), seed.reqID); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		id, from, rev string
+		ver           int64
+	}{
+		{seed.cardA, "testing", seed.shaA2, 8},
+		{seed.cardB, "review", seed.shaB1, 5},
+	} {
+		if _, err := db.ExecContext(t.Context(),
+			`UPDATE request_cards SET record=json_set(record,'$.state','done','$.version',?) WHERE id=?`,
+			item.ver, item.id); err != nil {
+			t.Fatal(err)
+		}
+		trJSON, err := json.Marshal(domain.CardTransition{
+			RequestID: seed.reqID, CardID: item.id, From: item.from, To: "done",
+			Action: domain.CardTransitionActionCloseDone, Revision: item.rev, Version: item.ver,
+			Author: domain.Coordinator, Reason: "Closed cleanly", CreatedAt: tClose,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(t.Context(),
+			`INSERT INTO request_transitions(request_id,card_id,record) VALUES(?,?,?)`,
+			seed.reqID, item.id, string(trJSON)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func checkReviewFlowPostRoundReworkParity(t *testing.T, db *sql.DB, baseURL string, client *tui.Client, projID string, base time.Time) {
+	t.Helper()
+	started := base.Add(10 * time.Second)
+	cCreated := base.Add(15 * time.Second)
+	shaA1 := strings.Repeat("a", 40)
+	reworkReqID := seedRequestRecord(t, db, projID, "Приёмка review_flow_v1 с доработкой после раунда", "in_progress", true, &base, &started, nil)
+	if _, err := db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?`, domain.RequestProtocolReviewFlow, reworkReqID); err != nil {
+		t.Fatal(err)
+	}
+	reworkCard := seedCardWithSteps(t, db, reworkReqID, "Карта с доработкой после revmux", "review", nil, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(20 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(1 * time.Minute).Format(time.RFC3339Nano), rev: shaA1, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(5 * time.Minute).Format(time.RFC3339Nano), rev: shaA1, author: domain.Coordinator, reason: "Принята"},
+		{from: "review", to: "review", action: domain.CardTransitionActionRework, createdAt: base.Add(8 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Исправление после раунда"},
+	})
+	if _, err := db.ExecContext(t.Context(),
+		`UPDATE request_cards SET record=json_set(record,'$.review_status',?,'$.revision',?,'$.version',5) WHERE id=?`,
+		domain.CardReviewStatusReworkRequested, shaA1, reworkCard); err != nil {
+		t.Fatal(err)
+	}
+	revDur, revTok := int64(4200), int64(11000)
+	seedReviewRound(t, db, reworkReqID, 1, "hybrid-final", domain.RequestReviewPassed, 0,
+		base.Add(7*time.Minute), base.Add(7*time.Minute+5*time.Second), &revDur, &revTok)
+
+	rewAcc := client.FetchRequestAcceptance(t.Context(), reworkReqID, "Проект ревью", "Приёмка review_flow_v1 с доработкой после раунда")
+	sRew := tui.NewState(baseURL)
+	sRew.Views = append(sRew.Views, tui.ViewFrame{Kind: tui.ViewRequestAcceptance, Acceptance: &rewAcc})
+	rewFlat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(sRew, 140, 80, base.Add(10*time.Minute)), "\n")), " ")
+	if !strings.Contains(rewFlat, "раунд устарел") {
+		t.Fatalf("post-round rework in review_flow_v1 must still mark passed round outdated:\n%s", rewFlat)
+	}
+}
+
+func checkReviewFlowPassedRevmuxChronologyParity(t *testing.T, db *sql.DB, baseURL string, client *tui.Client, projID string, base time.Time) {
+	t.Helper()
+	seed := seedReviewFlowPreClosePassedRevmux(t, db, projID, base)
+
+	// 1. BEFORE close: all cards validly accepted (none done yet) -> MUST NOT show "раунд устарел".
+	preAcc := client.FetchRequestAcceptance(t.Context(), seed.reqID, "Проект ревью", "Приёмка review_flow_v1 до и после закрытия")
+	if preAcc.MetricsError != "" || preAcc.ReviewsError != "" || preAcc.RequestError != "" || preAcc.CardsError != "" || preAcc.TransitionsError != "" {
+		t.Fatalf("unexpected pre-close acceptance errors: %+v", preAcc)
+	}
+	sPre := tui.NewState(baseURL)
+	sPre.Views = append(sPre.Views, tui.ViewFrame{Kind: tui.ViewRequestAcceptance, Acceptance: &preAcc})
+	preFlat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(sPre, 140, 80, base.Add(8*time.Minute)), "\n")), " ")
+	if !strings.Contains(preFlat, "последний записанный раунд 1 из 1 (профиль hybrid-final): пройдено (блок. замечаний: 0); запрос не завершён — применимость к текущим версиям карточек и ревизии не подтверждена до закрытия") {
+		t.Fatalf("pre-close review_flow_v1 missing expected pre-closure qualification:\n%s", preFlat)
+	}
+	if strings.Contains(preFlat, "раунд устарел") || strings.Contains(preFlat, "есть незавершённые карточки") {
+		t.Fatalf("pre-close accepted review_flow_v1 must not render outdated warning:\n%s", preFlat)
+	}
+
+	// 2. AFTER atomic close: close_done transitions and Result.CreatedAt are later than revmux round ->
+	//    MUST show confirmed passed revmux, NOT "раунд устарел"!
+	closeReviewFlowParityRequest(t, db, seed, base.Add(9*time.Minute))
+	postAcc := client.FetchRequestAcceptanceWithOptions(t.Context(), seed.reqID, "Проект ревью", "Приёмка review_flow_v1 до и после закрытия", tui.FetchRequestAcceptanceOptions{
+		Force: true, IncludeMetrics: true, IncludeReviews: true, IncludeHistory: true,
+	})
+	if postAcc.MetricsError != "" || postAcc.ReviewsError != "" || postAcc.RequestError != "" || postAcc.CardsError != "" || postAcc.TransitionsError != "" {
+		t.Fatalf("unexpected post-close acceptance errors: %+v", postAcc)
+	}
+	if got := postAcc.CardReopens[seed.cardA].LatestTransitionAt; got != seed.tAcceptA {
+		t.Fatalf("post-close CardReopens[%s].LatestTransitionAt=%q, want %q (excluding close_done)", seed.cardA, got, seed.tAcceptA)
+	}
+	sPost := tui.NewState(baseURL)
+	sPost.Views = append(sPost.Views, tui.ViewFrame{Kind: tui.ViewRequestAcceptance, Acceptance: &postAcc})
+	postFlat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(sPost, 140, 80, base.Add(10*time.Minute)), "\n")), " ")
+	if !strings.Contains(postFlat, "Итоговый revmux: пройден (раунд 1 из 1, профиль hybrid-final, блок. замечаний: 0)") {
+		t.Fatalf("post-close review_flow_v1 must confirm passed revmux:\n%s", postFlat)
+	}
+	if strings.Contains(postFlat, "раунд устарел") || strings.Contains(postFlat, "есть незавершённые карточки") || strings.Contains(postFlat, "не подтверждена") {
+		t.Fatalf("post-close review_flow_v1 must not render outdated or unconfirmed warning:\n%s", postFlat)
+	}
+
+	// 3. Genuine post-round rework on a review_flow_v1 request MUST still be flagged as outdated!
+	checkReviewFlowPostRoundReworkParity(t, db, baseURL, client, projID, base)
 }

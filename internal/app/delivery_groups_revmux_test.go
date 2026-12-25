@@ -78,7 +78,7 @@ func (e *groupTestEnv) finishPendingRequest(reqID, fileRel, content string) clos
 	}
 	if _, err := e.workspaces.MutateRequest(e.t.Context(), store.RequestTarget{
 		Action: "move", Actor: domain.Coordinator, RequestID: reqID, CardID: card.ID,
-	}, uuid.NewV4().String(), store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"}); err != nil {
+	}, uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"}); err != nil {
 		e.t.Fatal(err)
 	}
 	if e.reviewMode == domain.ReviewModeRevmux {

@@ -502,7 +502,7 @@ func assertRunningTimeoutNoHandoffAndRestart(t *testing.T) {
 	b.act(req, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
 	b.end(resumed)
 	coordDone := b.start(req, domain.Coordinator)
-	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified after manual resume"})
+	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified after manual resume"})
 	b.act(req, domain.Coordinator, "", "close", RequestInput{
 		Revision:     strings.Repeat("a", 40),
 		Verification: "verified after manual resume",
@@ -618,7 +618,7 @@ func assertRunningTimeoutConfirmedHandoffAndSetupFailure(t *testing.T) {
 	}
 	assertRunningTimeoutTurn(t, b.Store, dev.Claim, 2, false)
 	coordReview := b.start(req, domain.Coordinator)
-	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified after lost prompt response"})
+	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified after lost prompt response"})
 	b.act(req, domain.Coordinator, "", "close", RequestInput{
 		Revision:     strings.Repeat("c", 40),
 		Verification: "verified confirmed handoff",
@@ -691,4 +691,371 @@ func TestRecoverACPBackgroundOperationsSetupRunningAndQueued(t *testing.T) {
 	// Independent request can claim the freed slot immediately.
 	indepReq := createStoreRequest(t, b.s, b.projectID, "Independent work after background recovery")
 	mustClaimACPWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 1}, indepReq, domain.Coordinator)
+}
+
+func reopenBoardStore(t *testing.T, dbPath string, projectID string) workBoard {
+	t.Helper()
+	s, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return workBoard{T: t, Store: s, project: projectID}
+}
+
+func TestRecoverACPReviewFlowRevokedAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sibling   string
+		wantBlock bool
+	}{
+		{"only_acceptance_revoked", "", true},
+		{"prior_turn_acceptance_is_not_evidence", "prior", true},
+		{"same_turn_acceptance_survives_stage_advance", "same", false},
+		{"dependent_acceptance_revoked_transitively", "dependent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "artel.sqlite")
+			s, err := Open(t.Context(), dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			p, _ := seed(t, s)
+			b := workBoard{t, s, p.ID}
+			r := b.createReviewFlow()
+			coord := b.start(r, domain.Coordinator)
+			b.act(r, domain.Coordinator, "", "start", RequestInput{})
+			a := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+			b.end(coord)
+			submitDirectCardToReview(b, r, a, strings.Repeat("a", 40))
+			coord = b.start(r, domain.Coordinator)
+			accept := func(id string) {
+				b.act(r, domain.Coordinator, id, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
+			}
+			if tc.sibling == "dependent" {
+				accept(a)
+				dep := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{a}})
+				b.end(coord)
+				submitDirectCardToReview(b, r, dep, strings.Repeat("b", 40))
+				b.start(r, domain.Coordinator)
+				accept(dep)
+			} else {
+				if tc.sibling != "" {
+					other := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "independent"})
+					// Submit while A is awaiting the coordinator.
+					b.end(coord)
+					submitDirectCardToReview(b, r, other, strings.Repeat("b", 40))
+					coord = b.start(r, domain.Coordinator)
+					accept(other)
+					if tc.sibling == "prior" {
+						b.end(coord)
+						b.start(r, domain.Coordinator)
+					} else {
+						b.act(r, domain.Coordinator, other, "move", RequestInput{State: "testing", ExpectedVersion: 4, Reason: "testing"})
+					}
+				}
+				accept(a)
+			}
+			b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "verification failed"})
+			if err := b.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b = reopenBoardStore(t, dbPath, p.ID)
+			if tc.wantBlock {
+				assertBlockedWithTurnOutcome(t, b, r, domain.Coordinator, "interrupted", "daemon_restart")
+				b.idle()
+			} else {
+				b.start(r, a)
+			}
+		})
+	}
+}
+
+func TestRecoverACPReviewFlowDependencyRestorationAndCrashBoundaries(t *testing.T) {
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	sha4 := strings.Repeat("4", 40)
+
+	dbPath := filepath.Join(t.TempDir(), "artel.sqlite")
+	s, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	b := workBoard{T: t, Store: s, project: p.ID}
+
+	// Setup A -> B (started, wake==consumed), A -> B2 (rework_requested, wake>consumed), A -> B3 (reverify_required).
+	r := b.createReviewFlow()
+	coord := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	cA := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	cB1 := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B1 started", DependsOn: []string{cA}})
+	cB2 := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B2 rework", DependsOn: []string{cA}})
+	cB3 := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B3 submitted", DependsOn: []string{cA}})
+	b.end(coord)
+
+	devA := b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.end(devA)
+
+	// Coordinator accepts A and crashes BEFORE FinishACP (handed_off=2 -> reconciles to idle and lets B1 run!).
+	_ = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "A accepted before crash"})
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = reopenBoardStore(t, dbPath, p.ID)
+
+	// B1 starts development (wake=1, consumed=1) and pauses; B2 submits; B3 submits.
+	devB1 := b.start(r, cB1)
+	b.act(r, cB1, cB1, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cB1, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "paused in dev"})
+	b.end(devB1)
+	devB2 := b.start(r, cB2)
+	b.act(r, cB2, cB2, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cB2, cB2, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha2})
+	b.end(devB2)
+	// Coordinator drains wake by reworking B2, then B3 submits.
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "rework B2"})
+	b.end(coord)
+	// Let B3 run first by pausing B2? No, B2 is ahead of B3 in rowid; let B2 pause via owner message, no wait: B2 can stay rework_requested if we rework A now!
+	// First submit B3 via static API? Better: claim B2, wait no — let B3 submit before B2 is reworked!
+	// Actually B2 already has wake=2, consumed=1; let B3 submit by claiming B2? Wait: B2 is runnable right now.
+	// Let's finish B2's resubmit -> accept -> submit B3 -> rework A + rework B2 -> clean!
+	devB2 = b.start(r, cB2)
+	b.act(r, cB2, cB2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 4, Revision: sha2})
+	b.end(devB2)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "B2 ok"})
+	b.end(coord)
+	devB3 := b.start(r, cB3)
+	b.act(r, cB3, cB3, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cB3, cB3, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha3})
+	b.end(devB3)
+
+	// Now: B1 is in development (wake=1, consumed=1), B2 is accepted (wake=2, consumed=2), B3 is pending_review (wake=1, consumed=1).
+	// Coordinator reworks A AND reworks B2 (so B2 has wake=3, consumed=2 > consumed), leaving B3 reverify_required.
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "rework A"})
+	b.act(r, domain.Coordinator, cB2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 7, Reason: "rework B2"})
+	b.end(coord)
+	assertWakeState(t, b.Store, r, cB1, 1, 1, false, "idle")
+	assertWakeState(t, b.Store, r, cB2, 3, 2, false, "idle")
+	assertWakeState(t, b.Store, r, cB3, 1, 1, false, "idle")
+
+	// Developer A resubmits and crashes BEFORE FinishACP (handed_off=2 -> reconciles cleanly to idle, coordinator wakes!).
+	_ = b.start(r, cA)
+	b.act(r, cA, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: sha4})
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = reopenBoardStore(t, dbPath, p.ID)
+
+	// Coordinator re-accepts A -> B1 gets wake=2 (consumed=1), B2 keeps wake=3 (not doubled!), B3 stays wake=1 (consumed=1, waits for coordinator!).
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cA, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "A re-accepted"})
+	b.end(coord)
+
+	// Simulate daemon restart right after A's re-acceptance before B1/B2 run!
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = reopenBoardStore(t, dbPath, p.ID)
+
+	assertWakeState(t, b.Store, r, cB1, 2, 1, false, "idle")
+	assertWakeState(t, b.Store, r, cB2, 3, 2, false, "idle")
+	assertWakeState(t, b.Store, r, cB3, 1, 1, false, "idle")
+
+	// Coordinator wakes first (to re-verify B3 which is reverify_required with ready dep A!), NOT developer B3!
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB3, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B3 re-accepted"})
+	b.end(coord)
+
+	// B1 resumes ONCE and submits; B2 runs ONCE and resubmits; B3 developer is never woken.
+	devB1 = b.start(r, cB1)
+	b.act(r, cB1, cB1, "move", RequestInput{State: "review", ExpectedVersion: 3, Revision: sha4})
+	b.end(devB1)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB1, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B1 ok"})
+	b.end(coord)
+
+	devB2 = b.start(r, cB2)
+	b.act(r, cB2, cB2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 8, Revision: sha4})
+	b.end(devB2)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, cB2, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 9, Reason: "B2 ok"})
+	b.end(coord)
+
+	// Coordinator wakes for close, but crashes after rework (handed_off=1) on another request -> blocks with unknown outcome (no auto-retry).
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "close", RequestInput{
+		Revision:     sha4,
+		Verification: "verified after restarts",
+		Summary:      "Closed cleanly after restarts",
+		CardVersions: []string{cA + "@7", cB1 + "@5", cB2 + "@10", cB3 + "@5"},
+	})
+	b.end(coord)
+	b.idle()
+
+	// Crash after coordinator rework (handed_off=1) MUST block as unknown/interrupted (not idle).
+	rCrash := b.createReviewFlow()
+	cCrash := b.start(rCrash, domain.Coordinator)
+	b.act(rCrash, domain.Coordinator, "", "start", RequestInput{})
+	cardCrash := b.act(rCrash, domain.Coordinator, "", "add-card", RequestInput{Title: "Crash"})
+	b.end(cCrash)
+	dCrash := b.start(rCrash, cardCrash)
+	b.act(rCrash, cardCrash, cardCrash, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rCrash, cardCrash, cardCrash, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.end(dCrash)
+	_ = b.start(rCrash, domain.Coordinator)
+	b.act(rCrash, domain.Coordinator, cardCrash, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "rework before crash"})
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = reopenBoardStore(t, dbPath, p.ID)
+	assertBlockedWithTurnOutcome(t, b, rCrash, domain.Coordinator, "interrupted", "daemon_restart")
+	b.idle()
+}
+
+func assertAssignmentPhaseClaimAndRetries(t *testing.T, s *Store, reqID, participant, wantPhase, wantClaim string, wantRetries int) {
+	t.Helper()
+	var phase, claim string
+	var retries int
+	if err := s.db.QueryRowContext(t.Context(),
+		"SELECT phase, claim, setup_retry_count FROM acp_assignments WHERE request_id=? AND participant=?",
+		reqID, participant).Scan(&phase, &claim, &retries); err != nil {
+		t.Fatal(err)
+	}
+	if phase != wantPhase || claim != wantClaim || retries != wantRetries {
+		t.Fatalf("assignment(%s,%s) = (phase=%q, claim=%q, retries=%d), want (%q, %q, %d)",
+			reqID, participant, phase, claim, retries, wantPhase, wantClaim, wantRetries)
+	}
+}
+
+func assertOpenACPTurnStatus(t *testing.T, s *Store, claimID, wantStatus string) {
+	t.Helper()
+	turn, err := s.ACPTurn(t.Context(), claimID)
+	if err != nil {
+		t.Fatalf("ACPTurn(%s): %v", claimID, err)
+	}
+	if turn.Status != wantStatus {
+		t.Fatalf("ACPTurn(%s).Status = %q, want %q", claimID, turn.Status, wantStatus)
+	}
+}
+
+func assertNoBlockEventsOrNotices(t *testing.T, s *Store, reqIDs ...string) {
+	t.Helper()
+	for _, reqID := range reqIDs {
+		if n := countWorkBlockedEvents(t, s, reqID); n != 0 {
+			t.Fatalf("unknown-protocol request %s emitted %d work_blocked events, want 0", reqID, n)
+		}
+		if notices := arteldBlockNotices(t, s, reqID); len(notices) != 0 {
+			t.Fatalf("unknown-protocol request %s got unexpected block notices: %v", reqID, notices)
+		}
+	}
+}
+
+func assertSupportedSiblingClaimable(t *testing.T, b workBoard, wantReq string) {
+	t.Helper()
+	ctx := t.Context()
+	work, err := b.ClaimProjectWork(ctx, b.project, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || work == nil || work.Assignment == nil || work.Assignment.RequestID != wantReq || work.Assignment.Participant != domain.Coordinator {
+		t.Fatalf("ClaimProjectWork must claim supported sibling %s, got %+v err=%v", wantReq, work, err)
+	}
+	if err := b.ReleaseACPSetup(ctx, work.Assignment, "pk-ready", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := b.ClaimACP(ctx, b.project)
+	if err != nil || a == nil || a.RequestID != wantReq || a.Participant != domain.Coordinator {
+		t.Fatalf("ClaimACP must claim supported sibling %s, got %+v err=%v", wantReq, a, err)
+	}
+}
+
+// Observable failure: RecoverACP (setup recovery, running recovery, and orphan
+// turn cleanup) previously lacked a supported-protocol filter, so restarting
+// arteld could mutate unknown-protocol assignments/turns and emit work_blocked
+// events; leaving unknown-protocol setup/running rows untouched could also hold
+// project slots and starve supported-protocol sibling requests.
+func TestRecoverACPSkipsUnknownProtocolAndPreservesSchedulerIsolation(t *testing.T) {
+	b := board(t)
+	ctx := t.Context()
+
+	// 1. Unknown-protocol request left in setup with open turn.
+	reqUnkSetup := b.createReviewFlow()
+	unkSetup := mustClaimSetupAttempt(t, b, reqUnkSetup, "")
+	setStoreRequestProtocol(t, b.Store, reqUnkSetup, "review_flow_v99")
+
+	// 2. Unknown-protocol request left in running with open turn.
+	reqUnkRun := b.createReviewFlow()
+	unkRun := mustClaimSetupAttempt(t, b, reqUnkRun, "")
+	if err := b.StartACPPrompt(ctx, unkRun, "sess-unk-run", "pk-unk"); err != nil {
+		t.Fatal(err)
+	}
+	setStoreRequestProtocol(t, b.Store, reqUnkRun, "review_flow_v99")
+
+	// 3. Unknown-protocol request with an orphan open acp_turns row.
+	reqUnkOrphan := b.createReviewFlow()
+	orphanClaim := uuid.NewV4().String()
+	if _, err := b.db.ExecContext(ctx,
+		`INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at)
+ VALUES(?,?,?,'coordinator','coordinator',NULL,'open','running',?)`,
+		orphanClaim, b.project, reqUnkOrphan, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	setStoreRequestProtocol(t, b.Store, reqUnkOrphan, "review_flow_v99")
+
+	// 4. Supported-protocol sibling requests in the same project:
+	//    one in setup, one in running (via MaxConcurrent: 2), and one ready idle behind them.
+	reqSupSetup := b.createReviewFlow()
+	supSetup := mustClaimSetupAttempt(t, b, reqSupSetup, "")
+
+	reqSupRun := b.createReviewFlow()
+	supRunWork, err := b.ClaimProjectWork(ctx, b.project, ProjectWorkClaimOptions{MaxConcurrent: 2})
+	if err != nil || supRunWork == nil || supRunWork.Assignment == nil || supRunWork.Assignment.RequestID != reqSupRun {
+		t.Fatalf("claim reqSupRun: %+v err=%v", supRunWork, err)
+	}
+	supRun := supRunWork.Assignment
+	if err := b.StartACPPrompt(ctx, supRun, "sess-sup-run", "pk-sup"); err != nil {
+		t.Fatal(err)
+	}
+
+	reqSupReady := b.createReviewFlow()
+
+	if err := b.RecoverACP(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown-protocol assignments and turns remain completely untouched with zero work_blocked events.
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqUnkSetup, domain.Coordinator, "setup", unkSetup.Claim, 0)
+	assertOpenACPTurnStatus(t, b.Store, unkSetup.Claim, "open")
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqUnkRun, domain.Coordinator, "running", unkRun.Claim, 0)
+	assertOpenACPTurnStatus(t, b.Store, unkRun.Claim, "open")
+	assertOpenACPTurnStatus(t, b.Store, orphanClaim, "open")
+	assertNoBlockEventsOrNotices(t, b.Store, reqUnkSetup, reqUnkRun, reqUnkOrphan)
+
+	// Direct FinishACPWithObservation on an unknown-protocol running assignment also fails closed.
+	err = b.FinishACPWithObservation(ctx, unkRun, unknownACP, ACPTurnFinish{IsRecovery: true})
+	assertStoreErrCode(t, err, "conflict")
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqUnkRun, domain.Coordinator, "running", unkRun.Claim, 0)
+	assertOpenACPTurnStatus(t, b.Store, unkRun.Claim, "open")
+
+	// Supported-protocol siblings recover normally.
+	assertAssignmentPhaseClaimAndRetries(t, b.Store, reqSupSetup, domain.Coordinator, "idle", "", 1)
+	assertOpenACPTurnStatus(t, b.Store, supSetup.Claim, "closed")
+	assertBlockedWithTurnOutcome(t, b, reqSupRun, domain.Coordinator, "interrupted", "daemon_restart")
+	assertOpenACPTurnStatus(t, b.Store, supRun.Claim, "closed")
+	if n := countWorkBlockedEvents(t, b.Store, reqSupRun); n != 1 {
+		t.Fatalf("supported-protocol running request must emit 1 work_blocked event, got %d", n)
+	}
+
+	// Scheduler isolation: untouched unknown-protocol setup/running rows must
+	// not occupy the single project slot or starve ready supported siblings.
+	assertSupportedSiblingClaimable(t, b, reqSupReady)
 }

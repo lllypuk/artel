@@ -109,6 +109,9 @@ func appendAcceptanceWarnings(lines []styledLine, d *RequestAcceptanceDetail, wi
 	if acceptanceSnapshotsDisagree(d) {
 		lines = appendIndentedWrapped(lines, " ! ", "Снимки stats request и stats reviews сняты в разные моменты (идёт обновление); итог приёмки не подтверждён.", width, ansiYellow, secret)
 	}
+	if d.RequestStale && d.RequestError != "" {
+		lines = appendAcceptanceStaleBanner(lines, "метаданные запроса", d.RequestError, "", "", width, secret)
+	}
 	if d.CardsStale && d.CardsError != "" {
 		lines = appendAcceptanceStaleBanner(lines, "названия карточек", d.CardsError, "", "", width, secret)
 	}
@@ -651,6 +654,21 @@ func parseReviewAnchorTime(rd store.RequestReviewRoundMetrics) (time.Time, bool)
 	return time.Time{}, false
 }
 
+func acceptanceRequestClosureTime(d *RequestAcceptanceDetail) (time.Time, bool) {
+	if !d.hasUsableMetrics() || d.Metrics.Flow.State != "done" {
+		return time.Time{}, false
+	}
+	for _, raw := range []string{derefString(d.Metrics.Flow.CompletedAt), d.RequestCompletedAt} {
+		if raw == "" {
+			continue
+		}
+		if t, ok := parseRFC3339Time(raw); ok {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func acceptanceOpenCardsCount(d *RequestAcceptanceDetail) int {
 	m := d.Metrics
 	openCards := m.Flow.CardsBacklog.Total
@@ -666,26 +684,128 @@ func acceptanceOpenCardsCount(d *RequestAcceptanceDetail) int {
 	return openCards
 }
 
-func revmuxPassedPostRoundActivity(d *RequestAcceptanceDetail, anchor time.Time) string {
-	if d.MetricsCardsError == "" {
-		for _, c := range d.Metrics.Cards {
-			if c.CompletedAt == nil || *c.CompletedAt == "" {
-				continue
-			}
-			if t, err := time.Parse(time.RFC3339Nano, *c.CompletedAt); err == nil && t.After(anchor) {
-				return "карточки принимались/обновлялись после запуска раунда"
-			}
+func acceptanceReviewFlowUnfinishedCards(d *RequestAcceptanceDetail) (unfinished int, uncertain string) {
+	if acceptanceOpenCardsCount(d) == 0 {
+		return 0, ""
+	}
+	if d.MetricsCardsError != "" || !d.CardsLoaded || d.CardsError != "" || d.CardsStale || d.CardsClipped {
+		return 0, "статус приёмки карточек не подтверждён"
+	}
+	m := d.Metrics
+	metricsByID := make(map[string]store.RequestCardSummary, len(m.Cards))
+	memo := make(map[string]bool, len(d.Cards))
+	nonDoneMetrics := 0
+	for _, c := range m.Cards {
+		metricsByID[c.CardID] = c
+		card, ok := d.Cards[c.CardID]
+		if !ok || card.State != c.State {
+			return 0, "данные карточек расходятся со stats request"
 		}
+		if c.State == "done" {
+			continue
+		}
+		nonDoneMetrics++
+		visiting := make(map[string]bool)
+		if !cardAcceptanceValid(c.CardID, d.Cards, memo, visiting) {
+			unfinished++
+		}
+	}
+	for id, card := range d.Cards {
+		if _, ok := metricsByID[id]; !ok && card.State != "done" {
+			return 0, "данные карточек расходятся со stats request"
+		}
+	}
+	if m.Flow.CardsBacklog.Total > nonDoneMetrics {
+		unfinished += m.Flow.CardsBacklog.Total - nonDoneMetrics
+	}
+	return unfinished, ""
+}
+
+func revmuxPassedCardCompletionActivity(d *RequestAcceptanceDetail, anchor time.Time) (activity string, closureMatched bool) {
+	if d.MetricsCardsError != "" {
+		return "", false
+	}
+	isReviewFlow := d.ProtocolVersion == domain.RequestProtocolReviewFlow
+	closedAt, hasClosedAt := acceptanceRequestClosureTime(d)
+	for _, c := range d.Metrics.Cards {
+		if c.CompletedAt == nil || *c.CompletedAt == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, *c.CompletedAt)
+		if err != nil || !t.After(anchor) {
+			continue
+		}
+		if isReviewFlow && hasClosedAt && t.Equal(closedAt) {
+			closureMatched = true
+			continue
+		}
+		return "карточки принимались/обновлялись после запуска раунда", closureMatched
+	}
+	return "", closureMatched
+}
+
+func revmuxPassedAcceptedAtActivity(d *RequestAcceptanceDetail, anchor time.Time) string {
+	if d.ProtocolVersion != domain.RequestProtocolReviewFlow {
+		return ""
+	}
+	for _, card := range d.Cards {
+		if card.Acceptance == nil || card.Acceptance.AcceptedAt == "" {
+			continue
+		}
+		if t, ok := parseRFC3339Time(card.Acceptance.AcceptedAt); ok && t.After(anchor) {
+			return "карточки принимались/обновлялись после запуска раунда"
+		}
+	}
+	return ""
+}
+
+func revmuxPassedPostRoundActivity(d *RequestAcceptanceDetail, anchor time.Time) (activity string, closureMatched bool) {
+	act, closureMatched := revmuxPassedCardCompletionActivity(d, anchor)
+	if act != "" {
+		return act, closureMatched
+	}
+	if act := revmuxPassedAcceptedAtActivity(d, anchor); act != "" {
+		return act, closureMatched
 	}
 	for _, info := range d.CardReopens {
 		if !info.Loaded || info.LatestTransitionAt == "" {
 			continue
 		}
 		if t, err := time.Parse(time.RFC3339Nano, info.LatestTransitionAt); err == nil && t.After(anchor) {
-			return "переходы карточек зафиксированы после запуска раунда"
+			return "переходы карточек зафиксированы после запуска раунда", closureMatched
 		}
 	}
+	return "", closureMatched
+}
+
+func acceptanceProtocolUncertainty(d *RequestAcceptanceDetail, anchor time.Time, hasAnchor bool) string {
+	if !d.RequestLoaded && d.RequestError != "" {
+		if acceptanceOpenCardsCount(d) > 0 {
+			return "протокол запроса не загружен"
+		}
+		if hasAnchor {
+			if act, _ := revmuxPassedPostRoundActivity(d, anchor); act != "" {
+				return "протокол запроса не загружен"
+			}
+		}
+		return ""
+	}
+	if !domain.SupportedRequestProtocol(d.ProtocolVersion) {
+		return "неподдерживаемый протокол запроса"
+	}
 	return ""
+}
+
+func acceptanceClosureCardsMissing(d *RequestAcceptanceDetail) bool {
+	return len(d.Metrics.Cards) > 0 &&
+		(!d.CardsLoaded || d.CardsError != "" || d.CardsStale || d.CardsClipped || len(d.Cards) < len(d.Metrics.Cards))
+}
+
+func acceptanceUnfinishedCards(d *RequestAcceptanceDetail) (int, string) {
+	if d.ProtocolVersion == domain.RequestProtocolReviewFlow {
+		return acceptanceReviewFlowUnfinishedCards(d)
+	}
+	return acceptanceOpenCardsCount(d), ""
 }
 
 func classifyPassedRevmuxChronology(d *RequestAcceptanceDetail, latest store.RequestReviewRoundMetrics) (outdated, uncertain string) {
@@ -693,12 +813,22 @@ func classifyPassedRevmuxChronology(d *RequestAcceptanceDetail, latest store.Req
 		return "", ""
 	}
 	anchor, hasAnchor := parseReviewAnchorTime(latest)
+	if protoUncertain := acceptanceProtocolUncertainty(d, anchor, hasAnchor); protoUncertain != "" {
+		return "", protoUncertain
+	}
 	if hasAnchor {
-		if act := revmuxPassedPostRoundActivity(d, anchor); act != "" {
+		act, closureMatched := revmuxPassedPostRoundActivity(d, anchor)
+		if act != "" {
 			return act, ""
 		}
+		if closureMatched && acceptanceClosureCardsMissing(d) {
+			return "", "данные карточек не подтверждены"
+		}
 	}
-	openCards := acceptanceOpenCardsCount(d)
+	openCards, cardUncertain := acceptanceUnfinishedCards(d)
+	if cardUncertain != "" {
+		return "", cardUncertain
+	}
 	if openCards == 0 {
 		return "", ""
 	}

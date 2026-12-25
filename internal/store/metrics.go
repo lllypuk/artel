@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -349,7 +350,7 @@ func buildTimelines(ds metricsDataset, asOf time.Time) map[string]cardTimeline {
 	out := make(map[string]cardTimeline, len(ds.cards))
 	for _, c := range ds.cards {
 		req := ds.requestByID[c.RequestID]
-		timeline := buildCardTimeline(c, ds.transitions[c.ID], req.externalClosureHorizon(asOf))
+		timeline := buildCardTimeline(c, req.ProtocolVersion, ds.transitions[c.ID], req.externalClosureHorizon(asOf))
 		timeline.externalClosedAt = req.ExternalClosedAt
 		out[c.ID] = timeline
 	}
@@ -364,7 +365,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 		Blocked:           []LiveBlockedItem{},
 		DependencyWaiting: []LiveDependencyWaitItem{},
 	}
-	reqBlocked, openDecs := indexLiveRequestBlockers(ds)
+	reqBlocked, openDecs := indexLiveRequestBlockers(ds, asOf)
 	turnIndex := indexTurnsByAssignment(ds.turns)
 
 	for _, a := range ds.assignments {
@@ -412,12 +413,19 @@ func indexTurnsByAssignment(turns []loadedTurn) assignmentTurnIndex {
 	return idx
 }
 
-func indexLiveRequestBlockers(ds metricsDataset) (reqBlocked map[string]bool, openDecs map[string]int) {
+func indexLiveRequestBlockers(ds metricsDataset, asOf time.Time) (reqBlocked map[string]bool, openDecs map[string]int) {
 	reqBlocked = make(map[string]bool)
 	openDecs = make(map[string]int)
 	for _, a := range ds.assignments {
 		if a.Phase == "blocked" {
 			reqBlocked[a.RequestID] = true
+		}
+	}
+	// A pending or running review excludes the entire request from eligibleACP,
+	// even when a participant has a directed wake.
+	for reqID := range ds.reviews {
+		if requestHasActiveReviewAt(reqID, ds, asOf) {
+			reqBlocked[reqID] = true
 		}
 	}
 	for reqID, list := range ds.decisions {
@@ -543,10 +551,7 @@ func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDatas
 		blocker.Adapter = turn.Adapter
 		blocker.ProfileKey = turn.ProfileKey
 		blocker.ConfiguredModel = turn.ConfiguredModel
-		since := turn.EndedAt
-		if since == nil {
-			since = turn.ReconciledAt
-		}
+		since := turn.blockStartedAt()
 		if since != nil {
 			s := since.Format(time.RFC3339Nano)
 			blockedSince = &s
@@ -568,6 +573,15 @@ func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDatas
 	}
 }
 
+func metricsRequestDomainCards(reqID string, ds metricsDataset) map[string]domain.RequestCard {
+	list := ds.cardsByReq[reqID]
+	out := make(map[string]domain.RequestCard, len(list))
+	for _, c := range list {
+		out[c.ID] = c.toDomainCard()
+	}
+	return out
+}
+
 func cardDepsDone(card loadedCard, ds metricsDataset) bool {
 	for _, depID := range card.DependsOn {
 		dep, ok := ds.cardByID[depID]
@@ -576,6 +590,34 @@ func cardDepsDone(card loadedCard, ds metricsDataset) bool {
 		}
 	}
 	return true
+}
+
+func cardDepsReady(req loadedRequest, card loadedCard, ds metricsDataset) bool {
+	if !req.HasSupportedProtocol() {
+		return false
+	}
+	if len(card.DependsOn) == 0 {
+		return true
+	}
+	if req.UsesReviewFlow() {
+		domainCards := metricsRequestDomainCards(req.ID, ds)
+		memo := make(map[string]bool, len(domainCards))
+		visiting := make(map[string]bool, len(domainCards))
+		for _, depID := range card.DependsOn {
+			if !cardAcceptanceValid(depID, domainCards, memo, visiting) {
+				return false
+			}
+		}
+		return true
+	}
+	return cardDepsDone(card, ds)
+}
+
+func cardWorkStageRunnable(req loadedRequest, c loadedCard) bool {
+	if (c.State == "planned" || c.State == "development") && c.Consultation != domain.CardConsultationPending {
+		return true
+	}
+	return req.UsesReviewFlow() && domain.CardReviewStage(c.State) && c.ReviewStatus == domain.CardReviewStatusReworkRequested
 }
 
 func isAssignmentQueued(
@@ -588,7 +630,7 @@ func isAssignmentQueued(
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] {
+	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {
@@ -601,7 +643,7 @@ func isAssignmentQueued(
 	if !ok {
 		return false
 	}
-	workReady := (c.State == "planned" || c.State == "development") && c.Consultation != domain.CardConsultationPending && cardDepsDone(c, ds)
+	workReady := cardWorkStageRunnable(req, c) && cardDepsReady(req, c, ds)
 	return a.Directed || (a.Wake > a.Consumed && workReady)
 }
 
@@ -805,7 +847,9 @@ func cardHasOpenOwnerDecisionAt(reqID string, ds metricsDataset, at time.Time) b
 	return false
 }
 
-func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metricsDataset) (int64, time.Time) {
+// A manual move takes effect immediately. In a coordinator turn the
+// fallback runs at finish, and only a completed handoff can trigger it.
+func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metricsDataset) (rowID int64, at time.Time, confirmed bool) {
 	evalRowID := tr.RowID
 	evalTime := tr.CreatedAt
 	for _, t := range ds.turns {
@@ -827,9 +871,9 @@ func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metr
 				}
 			}
 		}
-		break
+		return evalRowID, evalTime, t.HandedOff == 2
 	}
-	return evalRowID, evalTime
+	return evalRowID, evalTime, true
 }
 
 func requestRowCutoffAt(reqID string, ds metricsDataset, at time.Time, maxRowCutoff int64) int64 {
@@ -874,9 +918,290 @@ func cardHasUnconsumedWorkWakeAt(reqID string, c loadedCard, ds metricsDataset, 
 	return false
 }
 
+func requestHasActiveReviewAt(reqID string, ds metricsDataset, at time.Time) bool {
+	for _, rv := range ds.reviews[reqID] {
+		if rv.CreatedAt.After(at) {
+			continue
+		}
+		if rv.FinishedAt == nil || rv.FinishedAt.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
+func reviewWakesCoordinator(rv loadedReview) bool {
+	if rv.FinishedAt == nil {
+		return false
+	}
+	switch rv.State {
+	case domain.RequestReviewPassed:
+		return true
+	case domain.RequestReviewFailed, domain.RequestReviewDegraded:
+		return rv.StopReason == ""
+	default:
+		return false
+	}
+}
+
+func reviewFlowCardStateAt(c loadedCard, ds metricsDataset, rowCutoff int64, at time.Time) (state, reviewStatus string, existed, known bool) {
+	trs := ds.transitions[c.ID]
+	var seenBefore bool
+	for _, other := range trs {
+		if other.RowID >= rowCutoff {
+			break
+		}
+		seenBefore = true
+		state = other.To
+		switch other.Action {
+		case domain.CardTransitionActionStart, domain.CardTransitionActionApproveConsultation:
+			reviewStatus = ""
+		case domain.CardTransitionActionSubmit, domain.CardTransitionActionResubmit:
+			reviewStatus = domain.CardReviewStatusPendingReview
+		case domain.CardTransitionActionAccept:
+			reviewStatus = domain.CardReviewStatusAccepted
+		case domain.CardTransitionActionRework:
+			reviewStatus = domain.CardReviewStatusReworkRequested
+		case domain.CardTransitionActionDependencyInvalidated:
+			if domain.CardReviewStage(state) && reviewStatus != domain.CardReviewStatusReworkRequested {
+				reviewStatus = domain.CardReviewStatusReverifyRequired
+			}
+		case domain.CardTransitionActionStageAdvance, domain.CardTransitionActionCloseDone:
+		default:
+			if !domain.CardReviewStage(state) {
+				reviewStatus = ""
+			}
+		}
+	}
+	if seenBefore {
+		return state, reviewStatus, true, true
+	}
+	if c.CreatedAt == nil {
+		return "", "", false, false
+	}
+	if c.CreatedAt.After(at) {
+		return "", "", false, true
+	}
+	if len(trs) > 0 {
+		return trs[0].From, "", true, true
+	}
+	return c.State, c.ReviewStatus, true, true
+}
+
+func cardReviewFlowDepAcceptedAt(depID string, ds metricsDataset, rowCutoff int64, at time.Time, memo, visiting map[string]bool) bool {
+	if accepted, ok := memo[depID]; ok {
+		return accepted
+	}
+	if visiting[depID] {
+		return false
+	}
+	dep, ok := ds.cardByID[depID]
+	if !ok {
+		memo[depID] = false
+		return false
+	}
+	state, reviewStatus, existed, known := reviewFlowCardStateAt(dep, ds, rowCutoff, at)
+	if !known || !existed || !domain.CardReviewStage(state) || reviewStatus != domain.CardReviewStatusAccepted {
+		memo[depID] = false
+		return false
+	}
+	visiting[depID] = true
+	defer delete(visiting, depID)
+	for _, subDepID := range cardDependsOnAtRow(dep, ds.transitions[dep.ID], rowCutoff) {
+		if !cardReviewFlowDepAcceptedAt(subDepID, ds, rowCutoff, at, memo, visiting) {
+			memo[depID] = false
+			return false
+		}
+	}
+	memo[depID] = true
+	return true
+}
+
+func cardReviewFlowDepsAcceptedAtWithMemo(c loadedCard, ds metricsDataset, rowCutoff int64, at time.Time, memo map[string]bool) bool {
+	deps := cardDependsOnAtRow(c, ds.transitions[c.ID], rowCutoff)
+	if len(deps) == 0 {
+		return true
+	}
+	visiting := make(map[string]bool, len(deps))
+	for _, depID := range deps {
+		if !cardReviewFlowDepAcceptedAt(depID, ds, rowCutoff, at, memo, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func cardReviewFlowDepsAcceptedAt(c loadedCard, ds metricsDataset, rowCutoff int64, at time.Time) bool {
+	deps := cardDependsOnAtRow(c, ds.transitions[c.ID], rowCutoff)
+	if len(deps) == 0 {
+		return true
+	}
+	memo := make(map[string]bool, len(deps))
+	return cardReviewFlowDepsAcceptedAtWithMemo(c, ds, rowCutoff, at, memo)
+}
+
+func cardReviewFlowStartedOrRework(state, reviewStatus string) bool {
+	return state == "development" || (domain.CardReviewStage(state) && reviewStatus == domain.CardReviewStatusReworkRequested)
+}
+
+func restoredDeveloperWorkWakes(c loadedCard, ds metricsDataset, rowCutoff int64, minAfter *time.Time, maxTime time.Time) []time.Time {
+	seenDeps := make(map[string]bool)
+	var depIDs []string
+	for _, seg := range cardDependencySegments(c, ds.transitions[c.ID]) {
+		for _, depID := range seg.deps {
+			if !seenDeps[depID] {
+				seenDeps[depID] = true
+				depIDs = append(depIDs, depID)
+			}
+		}
+	}
+	var wakes []time.Time
+	for _, depID := range depIDs {
+		for _, depTr := range ds.transitions[depID] {
+			if depTr.Action != domain.CardTransitionActionAccept {
+				continue
+			}
+			if (rowCutoff > 0 && depTr.RowID >= rowCutoff) || depTr.CreatedAt.After(maxTime) ||
+				(minAfter != nil && !depTr.CreatedAt.After(*minAfter)) {
+				continue
+			}
+			depCutoff := depTr.RowID + 1
+			if !slices.Contains(cardDependsOnAtRow(c, ds.transitions[c.ID], depCutoff), depID) {
+				continue
+			}
+			state, reviewStatus, existed, known := reviewFlowCardStateAt(c, ds, depCutoff, depTr.CreatedAt)
+			if !known || !existed || !cardReviewFlowStartedOrRework(state, reviewStatus) {
+				continue
+			}
+			if !cardReviewFlowDepsAcceptedAt(c, ds, depCutoff, depTr.CreatedAt) {
+				continue
+			}
+			wakes = append(wakes, depTr.CreatedAt)
+		}
+	}
+	return wakes
+}
+
+func cardReviewFlowLastConsumedAt(reqID string, c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time) *time.Time {
+	var lastConsumed *time.Time
+	for _, t := range ds.turns {
+		if t.RequestID != reqID || t.Participant != c.ID || t.PromptStartedAt == nil || t.PromptStartedAt.After(evalTime) {
+			continue
+		}
+		pAt := *t.PromptStartedAt
+		if lastConsumed != nil && !pAt.After(*lastConsumed) {
+			continue
+		}
+		pCutoff := requestRowCutoffAt(reqID, ds, pAt, rowCutoff)
+		state, reviewStatus, existed, known := reviewFlowCardStateAt(c, ds, pCutoff, pAt)
+		if !known || !existed || cardConsultationPendingAtTransition(c, ds, pCutoff) {
+			continue
+		}
+		stageRunnable := isDeveloperWorkStage(state) || (domain.CardReviewStage(state) && reviewStatus == domain.CardReviewStatusReworkRequested)
+		if !stageRunnable || !cardReviewFlowDepsAcceptedAt(c, ds, pCutoff, pAt) {
+			continue
+		}
+		ts := pAt
+		lastConsumed = &ts
+	}
+	return lastConsumed
+}
+
+func cardReviewFlowHasUnconsumedWorkWakeAt(reqID string, c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time) bool {
+	lastConsumed := cardReviewFlowLastConsumedAt(reqID, c, ds, rowCutoff, evalTime)
+	if lastConsumed == nil && c.Consultation == "" {
+		return true
+	}
+	for _, tr := range ds.transitions[c.ID] {
+		if tr.RowID >= rowCutoff || tr.Author != domain.Coordinator {
+			continue
+		}
+		if !isDeveloperWorkStage(tr.To) && tr.Action != domain.CardTransitionActionRework {
+			continue
+		}
+		if lastConsumed == nil || tr.CreatedAt.After(*lastConsumed) {
+			return true
+		}
+	}
+	return len(restoredDeveloperWorkWakes(c, ds, rowCutoff, lastConsumed, evalTime)) > 0
+}
+
+type reviewFlowAcceptCardFlags struct {
+	known          bool
+	existed        bool
+	hasReviewStage bool
+	hasRunnableDev bool
+}
+
+func classifyReviewFlowCardForAcceptWake(reqID string, c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time, depAcceptedMemo map[string]bool) reviewFlowAcceptCardFlags {
+	state, reviewStatus, existed, known := reviewFlowCardStateAt(c, ds, rowCutoff, evalTime)
+	if !known || !existed {
+		return reviewFlowAcceptCardFlags{known: known, existed: existed}
+	}
+	flags := reviewFlowAcceptCardFlags{known: true, existed: true}
+	if cardHasDirectedWakeAt(reqID, c.ID, ds, evalTime) {
+		flags.hasRunnableDev = true
+	}
+	if state == "done" {
+		return flags
+	}
+	depsAccepted := cardReviewFlowDepsAcceptedAtWithMemo(c, ds, rowCutoff, evalTime, depAcceptedMemo)
+	if domain.CardReviewStage(state) {
+		switch reviewStatus {
+		case domain.CardReviewStatusPendingReview, domain.CardReviewStatusReverifyRequired:
+			flags.hasReviewStage = depsAccepted
+		case domain.CardReviewStatusReworkRequested:
+			if depsAccepted && cardReviewFlowHasUnconsumedWorkWakeAt(reqID, c, ds, rowCutoff, evalTime) {
+				flags.hasRunnableDev = true
+			}
+		}
+		return flags
+	}
+	if isDeveloperWorkStage(state) && !cardConsultationPendingAtTransition(c, ds, rowCutoff) &&
+		depsAccepted && cardReviewFlowHasUnconsumedWorkWakeAt(reqID, c, ds, rowCutoff, evalTime) {
+		flags.hasRunnableDev = true
+	}
+	return flags
+}
+
+func coordinatorReviewFlowAcceptWoke(req loadedRequest, tr loadedTransition, ds metricsDataset) bool {
+	evalRowID, evalTime, confirmed := coordinatorDoneFallbackEvalPoint(req.ID, tr, ds)
+	return confirmed && reviewFlowCoordinatorReadyAt(req, ds, evalRowID+1, evalTime)
+}
+
+func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutoff int64, evalTime time.Time) bool {
+	if req.StartedAt == nil || req.StartedAt.After(evalTime) {
+		return false
+	}
+	if cardHasOpenOwnerDecisionAt(req.ID, ds, evalTime) || requestHasActiveReviewAt(req.ID, ds, evalTime) {
+		return false
+	}
+	depAcceptedMemo := make(map[string]bool, len(ds.cardsByReq[req.ID]))
+	// A block defers dispatch of a ready recheck, but suppresses creation
+	// of a final acceptance wake. A queue-time floor alone cannot tell these apart.
+	fs := handoffState{
+		requestInProgress: true,
+		reviewFlow:        true,
+		hasBlocked:        requestBlockedAt(req.ID, ds, evalTime),
+	}
+	for _, c := range ds.cardsByReq[req.ID] {
+		flags := classifyReviewFlowCardForAcceptWake(req.ID, c, ds, rowCutoff, evalTime, depAcceptedMemo)
+		if !flags.known {
+			return false
+		}
+		if !flags.existed {
+			continue
+		}
+		fs.hasCards = true
+		fs.hasReviewStageCard = fs.hasReviewStageCard || flags.hasReviewStage
+		fs.hasRunnableDeveloper = fs.hasRunnableDeveloper || flags.hasRunnableDev
+	}
+	return fs.needsDoneWake()
+}
+
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
-	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
-	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) {
+	evalRowID, evalTime, _ := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
+	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) || requestHasActiveReviewAt(reqID, ds, evalTime) {
 		return false
 	}
 	rowCutoff := evalRowID + 1
@@ -917,14 +1242,50 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 	return hasCards && !hasRunnableDev
 }
 
+func transitionWakesCoordinator(req loadedRequest, tr loadedTransition, ds metricsDataset) bool {
+	if req.UsesReviewFlow() {
+		switch tr.Action {
+		case domain.CardTransitionActionSubmit, domain.CardTransitionActionResubmit:
+			return true
+		case domain.CardTransitionActionAccept:
+			return coordinatorReviewFlowAcceptWoke(req, tr, ds)
+		default:
+			return false
+		}
+	}
+	return tr.To == "review" || (tr.Author != domain.Coordinator && tr.To != "development") ||
+		(tr.Author == domain.Coordinator && tr.To == "done" && coordinatorDoneWoke(req.ID, tr, ds))
+}
+
+func wakeCandidateImproves(ts time.Time, consumedAt *time.Time, asOf time.Time, found bool, earliest time.Time) bool {
+	if ts.After(asOf) || (consumedAt != nil && !ts.After(*consumedAt)) {
+		return false
+	}
+	return !found || ts.Before(earliest)
+}
+
+// A directed reply on an accepted card can release the final coordinator
+// wake at turn end, without a new card transition or coordinator message.
+func replyReleasedCoordinator(req loadedRequest, turn loadedTurn, ds metricsDataset) bool {
+	if turn.RequestID != req.ID || turn.Participant == domain.Coordinator || turn.HandedOff != 1 || turn.Blocked {
+		return false
+	}
+	at := *turn.EndedAt
+	c, ok := ds.cardByID[turn.Participant]
+	if !ok || cardHasDirectedWakeAt(req.ID, c.ID, ds, at) {
+		return false
+	}
+	cutoff := requestRowCutoffAt(req.ID, ds, at, math.MaxInt64)
+	_, status, exists, known := reviewFlowCardStateAt(c, ds, cutoff, at)
+	return exists && known && status == domain.CardReviewStatusAccepted &&
+		reviewFlowCoordinatorReadyAt(req, ds, cutoff, at)
+}
+
 func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
 	var earliest time.Time
 	var found bool
 	consider := func(ts time.Time) {
-		if ts.After(asOf) || (consumedAt != nil && !ts.After(*consumedAt)) {
-			return
-		}
-		if !found || ts.Before(earliest) {
+		if wakeCandidateImproves(ts, consumedAt, asOf, found, earliest) {
 			earliest = ts
 			found = true
 		}
@@ -934,8 +1295,8 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 	}
 	for _, c := range ds.cardsByReq[req.ID] {
 		for _, tr := range ds.transitions[c.ID] {
-			if tr.To == "review" || (tr.Author != domain.Coordinator && tr.To != "development") ||
-				(tr.Author == domain.Coordinator && tr.To == "done" && coordinatorDoneWoke(req.ID, tr, ds)) {
+			if wakeCandidateImproves(tr.CreatedAt, consumedAt, asOf, found, earliest) &&
+				transitionWakesCoordinator(req, tr, ds) {
 				consider(tr.CreatedAt)
 			}
 		}
@@ -943,6 +1304,21 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 	for _, d := range ds.decisions[req.ID] {
 		if d.Answered && d.AnsweredAt != nil && d.Author == domain.Coordinator {
 			consider(*d.AnsweredAt)
+		}
+	}
+	for _, rv := range ds.reviews[req.ID] {
+		if reviewWakesCoordinator(rv) {
+			consider(*rv.FinishedAt)
+		}
+	}
+	if req.UsesReviewFlow() {
+		for _, turn := range ds.turns {
+			if turn.EndedAt == nil || !wakeCandidateImproves(*turn.EndedAt, consumedAt, asOf, found, earliest) {
+				continue
+			}
+			if replyReleasedCoordinator(req, turn, ds) {
+				consider(*turn.EndedAt)
+			}
 		}
 	}
 	return earliest, found
@@ -954,11 +1330,12 @@ func applyDeveloperPrereqFloors(workSince time.Time, req loadedRequest, c loaded
 	}
 	for _, depID := range c.DependsOn {
 		tl, exists := timelines[depID]
-		if !exists || tl.completedAt == nil {
+		depSince := tl.currentDepAvailableSince()
+		if !exists || depSince == nil {
 			return time.Time{}, false
 		}
-		if tl.completedAt.After(workSince) {
-			workSince = *tl.completedAt
+		if depSince.After(workSince) {
+			workSince = *depSince
 		}
 	}
 	for _, tr := range ds.transitions[c.ID] {
@@ -966,11 +1343,27 @@ func applyDeveloperPrereqFloors(workSince time.Time, req loadedRequest, c loaded
 			continue
 		}
 		enteredQueue := tr.From != "planned" && tr.From != "development" && (tr.To == "planned" || tr.To == "development")
+		if req.UsesReviewFlow() && tr.Action == domain.CardTransitionActionRework {
+			enteredQueue = true
+		}
 		if enteredQueue && tr.CreatedAt.After(workSince) {
 			workSince = tr.CreatedAt
 		}
 	}
 	return workSince, true
+}
+
+func transitionWakesDeveloper(req loadedRequest, c loadedCard, a loadedAssignment, tr loadedTransition) (wakes, allowConsumed bool) {
+	if tr.Author != domain.Coordinator {
+		return false, false
+	}
+	if isDeveloperWorkStage(tr.To) {
+		return true, c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && isConsultationApprovalTransition(tr)
+	}
+	if req.UsesReviewFlow() && tr.Action == domain.CardTransitionActionRework {
+		return true, false
+	}
+	return false, false
 }
 
 func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, timelines map[string]cardTimeline, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
@@ -992,14 +1385,36 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 		consider(*c.CreatedAt, a.Consumed == 0)
 	}
 	for _, tr := range ds.transitions[c.ID] {
-		if tr.Author == domain.Coordinator && (tr.To == "planned" || tr.To == "development") {
-			consider(tr.CreatedAt, c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && isConsultationApprovalTransition(tr))
+		if wakes, allowConsumed := transitionWakesDeveloper(req, c, a, tr); wakes {
+			consider(tr.CreatedAt, allowConsumed)
+		}
+	}
+	if req.UsesReviewFlow() {
+		for _, ts := range restoredDeveloperWorkWakes(c, ds, 0, consumedAt, asOf) {
+			consider(ts, false)
 		}
 	}
 	if !found {
 		return time.Time{}, false
 	}
 	return applyDeveloperPrereqFloors(workSince, req, c, ds, timelines, asOf)
+}
+
+func (t *loadedTurn) blockStartedAt() *time.Time {
+	return cmp.Or(t.EndedAt, t.ReconciledAt)
+}
+
+func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
+	for i := range ds.turns {
+		t := &ds.turns[i]
+		if t.RequestID != reqID || !t.Blocked || (t.UnblockedAt != nil && !at.Before(*t.UnblockedAt)) {
+			continue
+		}
+		if start := t.blockStartedAt(); start != nil && !at.Before(*start) {
+			return true
+		}
+	}
+	return false
 }
 
 func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
@@ -1051,6 +1466,11 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 	eligible, ok = applyBlockSuppressionFloors(eligible, a.RequestID, ds, asOf)
 	if !ok {
 		return time.Time{}, false
+	}
+	for _, rv := range ds.reviews[a.RequestID] {
+		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
+			eligible = *end
+		}
 	}
 	if a.Participant == domain.Coordinator {
 		for _, d := range ds.decisions[a.RequestID] {
@@ -1157,7 +1577,7 @@ func developerQueuedBounds(req loadedRequest, c loadedCard, ds metricsDataset, c
 	return minStart.Add(-time.Second), horizon.Add(time.Nanosecond)
 }
 
-func developerWorkWakeBounds(a loadedAssignment, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart time.Time) (defStart time.Time, hasDef bool, posStart time.Time, hasPos bool) {
+func developerWorkWakeBounds(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart, horizon time.Time) (defStart time.Time, hasDef bool, posStart time.Time, hasPos bool) {
 	consider := func(ts time.Time, allowConsumed bool) {
 		if !allowConsumed && consumedAt != nil && !ts.After(*consumedAt) {
 			return
@@ -1176,9 +1596,13 @@ func developerWorkWakeBounds(a loadedAssignment, c loadedCard, ds metricsDataset
 		}
 	}
 	for _, tr := range ds.transitions[c.ID] {
-		if tr.Author == domain.Coordinator && isDeveloperWorkStage(tr.To) {
-			allowConsumed := c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && isConsultationApprovalTransition(tr)
+		if wakes, allowConsumed := transitionWakesDeveloper(req, c, a, tr); wakes {
 			consider(tr.CreatedAt, allowConsumed)
+		}
+	}
+	if req.UsesReviewFlow() {
+		for _, ts := range restoredDeveloperWorkWakes(c, ds, 0, consumedAt, horizon) {
+			consider(ts, false)
 		}
 	}
 	if hasDef {
@@ -1193,16 +1617,38 @@ func developerWorkWakeBounds(a loadedAssignment, c loadedCard, ds metricsDataset
 	return defStart, hasDef, posStart, hasPos
 }
 
-func cardNonWorkStageIntervals(c loadedCard, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+func reviewFlowWorkStageAfter(stage string, rework bool, tr loadedTransition) (string, bool) {
+	switch tr.Action {
+	case domain.CardTransitionActionRework:
+		return tr.To, true
+	case domain.CardTransitionActionResubmit,
+		domain.CardTransitionActionAccept,
+		domain.CardTransitionActionSubmit,
+		domain.CardTransitionActionStart,
+		domain.CardTransitionActionCloseDone,
+		domain.CardTransitionActionApproveConsultation:
+		return tr.To, false
+	case domain.CardTransitionActionStageAdvance, domain.CardTransitionActionDependencyInvalidated:
+		return tr.To, rework
+	default:
+		return tr.To, false
+	}
+}
+
+func reviewFlowIsWorkState(stage string, rework bool) bool {
+	return isDeveloperWorkStage(stage) || (domain.CardReviewStage(stage) && rework)
+}
+
+func cardNonWorkStageIntervals(req loadedRequest, c loadedCard, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
 	full := []timeInterval{{start: start, end: horizon}}
 	if len(trs) == 0 {
-		if isDeveloperWorkStage(c.State) {
+		if cardWorkStageRunnable(req, c) || (!req.UsesReviewFlow() && isDeveloperWorkStage(c.State)) {
 			return nil, nil
 		}
 		return nil, full
 	}
-	addSeg := func(segStart, segEnd time.Time, state string, target *[]timeInterval) {
-		if isDeveloperWorkStage(state) {
+	addNonWork := func(segStart, segEnd time.Time, isWork bool, target *[]timeInterval) {
+		if isWork {
 			return
 		}
 		if segStart.Before(start) {
@@ -1215,8 +1661,13 @@ func cardNonWorkStageIntervals(c loadedCard, trs []loadedTransition, start, hori
 			*target = append(*target, timeInterval{start: segStart, end: segEnd})
 		}
 	}
-	addSeg(start, trs[0].CreatedAt, trs[0].From, &definite)
-	addSeg(start, trs[0].CreatedAt, trs[0].From, &possible)
+	addNonWork(start, trs[0].CreatedAt, isDeveloperWorkStage(trs[0].From), &definite)
+	addNonWork(start, trs[0].CreatedAt, isDeveloperWorkStage(trs[0].From), &possible)
+	rework := false
+	curWorkLive := isDeveloperWorkStage(c.State)
+	if req.UsesReviewFlow() {
+		curWorkLive = reviewFlowIsWorkState(c.State, c.ReviewStatus == domain.CardReviewStatusReworkRequested)
+	}
 	for i, tr := range trs {
 		segStart := tr.CreatedAt
 		segEnd := horizon
@@ -1226,23 +1677,27 @@ func cardNonWorkStageIntervals(c loadedCard, trs []loadedTransition, start, hori
 		if segEnd.Before(segStart) {
 			segEnd = segStart
 		}
-		if i == len(trs)-1 && isDeveloperWorkStage(c.State) != isDeveloperWorkStage(tr.To) {
-			nonWork := c.State
-			if isDeveloperWorkStage(nonWork) {
-				nonWork = tr.To
-			}
-			addSeg(segStart, segEnd, nonWork, &possible)
+		var segWork bool
+		if req.UsesReviewFlow() {
+			var st string
+			st, rework = reviewFlowWorkStageAfter(tr.To, rework, tr)
+			segWork = reviewFlowIsWorkState(st, rework)
+		} else {
+			segWork = isDeveloperWorkStage(tr.To)
+		}
+		if i == len(trs)-1 && curWorkLive != segWork {
+			addNonWork(segStart, segEnd, false, &possible)
 			continue
 		}
-		addSeg(segStart, segEnd, tr.To, &definite)
-		addSeg(segStart, segEnd, tr.To, &possible)
+		addNonWork(segStart, segEnd, segWork, &definite)
+		addNonWork(segStart, segEnd, segWork, &possible)
 	}
 	return definite, possible
 }
 
-func depUnfinishedIntervalsForQueued(dep loadedCard, exists bool, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
-	definite, possible = depUnfinishedIntervals(dep, exists, trs, start, horizon)
-	if exists && len(trs) > 0 && trs[0].From == "done" && trs[0].CreatedAt.After(start) {
+func depUnfinishedIntervalsForQueued(req loadedRequest, dep loadedCard, exists bool, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+	definite, possible = depUnfinishedIntervals(req.ProtocolVersion, dep, exists, trs, start, horizon)
+	if !req.UsesReviewFlow() && exists && len(trs) > 0 && trs[0].From == "done" && trs[0].CreatedAt.After(start) {
 		end := trs[0].CreatedAt
 		if end.After(horizon) {
 			end = horizon
@@ -1256,8 +1711,8 @@ func depUnfinishedIntervalsForQueued(dep loadedCard, exists bool, trs []loadedTr
 
 func developerWorkEligibleIntervals(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart, horizon time.Time) (definite, possible []timeInterval) {
 	full := []timeInterval{{start: minStart, end: horizon}}
-	defWake, hasDefWake, posWake, hasPosWake := developerWorkWakeBounds(a, c, ds, consumedAt, minStart)
-	defNonStage, posNonStage := cardNonWorkStageIntervals(c, ds.transitions[c.ID], minStart, horizon)
+	defWake, hasDefWake, posWake, hasPosWake := developerWorkWakeBounds(a, req, c, ds, consumedAt, minStart, horizon)
+	defNonStage, posNonStage := cardNonWorkStageIntervals(req, c, ds.transitions[c.ID], minStart, horizon)
 
 	var defExcl, posExcl []timeInterval
 	if !hasDefWake {
@@ -1284,7 +1739,7 @@ func developerWorkEligibleIntervals(a loadedAssignment, req loadedRequest, c loa
 		}
 		for _, depID := range seg.deps {
 			dep, exists := ds.cardByID[depID]
-			defUnf, posUnf := depUnfinishedIntervalsForQueued(dep, exists, ds.transitions[depID], segStart, segEnd)
+			defUnf, posUnf := depUnfinishedIntervalsForQueued(req, dep, exists, ds.transitions[depID], segStart, segEnd)
 			defExcl = append(defExcl, posUnf...)
 			posExcl = append(posExcl, defUnf...)
 		}
@@ -1330,7 +1785,7 @@ func resolveWorkWakeSince(a loadedAssignment, req loadedRequest, ds metricsDatas
 		return true, wSince, wOK
 	}
 	c, exists := ds.cardByID[a.Participant]
-	if !exists || req.State != "in_progress" || !isDeveloperWorkStage(c.State) || c.Consultation == domain.CardConsultationPending || !cardDepsDone(c, ds) {
+	if !exists || req.State != "in_progress" || !cardWorkStageRunnable(req, c) || !cardDepsReady(req, c, ds) {
 		return false, time.Time{}, true
 	}
 	wSince, wOK := earliestDeveloperWorkWake(a, req, c, ds, timelines, consumedAt, asOf)
@@ -1443,10 +1898,13 @@ func liveDepWaitHorizon(c loadedCard, ds metricsDataset, start, asOf time.Time) 
 	return horizon.Add(time.Nanosecond)
 }
 
-func depUnfinishedIntervals(dep loadedCard, exists bool, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+func depUnfinishedIntervals(protocolVersion string, dep loadedCard, exists bool, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
 	full := []timeInterval{{start: start, end: horizon}}
 	if !exists {
 		return full, full
+	}
+	if protocolVersion == domain.RequestProtocolReviewFlow {
+		return reviewFlowDepUnfinishedIntervals(dep, trs, start, horizon)
 	}
 	if len(trs) == 0 {
 		if dep.State == "done" {
@@ -1493,6 +1951,52 @@ func depUnfinishedIntervals(dep loadedCard, exists bool, trs []loadedTransition,
 	return definite, possible
 }
 
+func reviewFlowDepUnfinishedIntervals(dep loadedCard, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+	full := []timeInterval{{start: start, end: horizon}}
+	liveReady := dep.State == "done" || dep.toDomainCard().HasValidAcceptance()
+	if len(trs) == 0 {
+		if liveReady {
+			return nil, full
+		}
+		return full, full
+	}
+	addUnaccepted := func(segStart, segEnd time.Time, ready bool, target *[]timeInterval) {
+		if ready {
+			return
+		}
+		if segStart.Before(start) {
+			segStart = start
+		}
+		if segEnd.After(horizon) {
+			segEnd = horizon
+		}
+		if segEnd.After(segStart) {
+			*target = append(*target, timeInterval{start: segStart, end: segEnd})
+		}
+	}
+	addUnaccepted(start, trs[0].CreatedAt, false, &definite)
+	addUnaccepted(start, trs[0].CreatedAt, false, &possible)
+	accepted := false
+	for i, tr := range trs {
+		segStart := tr.CreatedAt
+		segEnd := horizon
+		if i+1 < len(trs) {
+			segEnd = trs[i+1].CreatedAt
+		}
+		if segEnd.Before(segStart) {
+			segEnd = segStart
+		}
+		accepted = reviewFlowTransitionAccepted(accepted, tr)
+		if i == len(trs)-1 && liveReady != accepted {
+			addUnaccepted(segStart, segEnd, false, &possible)
+			continue
+		}
+		addUnaccepted(segStart, segEnd, accepted, &definite)
+		addUnaccepted(segStart, segEnd, accepted, &possible)
+	}
+	return definite, possible
+}
+
 func continuousWaitStart(intervals []timeInterval, horizon time.Time) (time.Time, bool) {
 	merged := mergeIntervals(intervals)
 	if len(merged) == 0 || !merged[len(merged)-1].end.Equal(horizon) {
@@ -1501,7 +2005,10 @@ func continuousWaitStart(intervals []timeInterval, horizon time.Time) (time.Time
 	return merged[len(merged)-1].start, true
 }
 
-func resolveLiveDepWaitStart(c loadedCard, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+func resolveLiveDepWaitStart(req loadedRequest, c loadedCard, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+	if !req.HasSupportedProtocol() {
+		return time.Time{}, false
+	}
 	start, ok := cardCurrentActiveStart(c, ds.transitions[c.ID])
 	if !ok {
 		return time.Time{}, false
@@ -1515,7 +2022,7 @@ func resolveLiveDepWaitStart(c loadedCard, ds metricsDataset, asOf time.Time) (t
 		}
 		for _, depID := range seg.deps {
 			dep, exists := ds.cardByID[depID]
-			def, pos := depUnfinishedIntervals(dep, exists, ds.transitions[depID], segStart, segEnd)
+			def, pos := depUnfinishedIntervals(req.ProtocolVersion, dep, exists, ds.transitions[depID], segStart, segEnd)
 			definite = append(definite, def...)
 			possible = append(possible, pos...)
 		}
@@ -1530,6 +2037,7 @@ func resolveLiveDepWaitStart(c loadedCard, ds metricsDataset, asOf time.Time) (t
 
 func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []LiveDependencyWaitItem {
 	items := []LiveDependencyWaitItem{}
+	domainCardsByReq := make(map[string]map[string]domain.RequestCard)
 	for _, c := range ds.cards {
 		if cardOnly != "" && c.ID != cardOnly {
 			continue
@@ -1539,10 +2047,28 @@ func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []Liv
 			continue
 		}
 		var unfinished []string
-		for _, depID := range c.DependsOn {
-			dep, exists := ds.cardByID[depID]
-			if !exists || dep.State != "done" {
-				unfinished = append(unfinished, depID)
+		switch {
+		case !req.HasSupportedProtocol():
+			unfinished = append(unfinished, c.DependsOn...)
+		case req.UsesReviewFlow():
+			domainCards, cached := domainCardsByReq[req.ID]
+			if !cached {
+				domainCards = metricsRequestDomainCards(req.ID, ds)
+				domainCardsByReq[req.ID] = domainCards
+			}
+			memo := make(map[string]bool, len(domainCards))
+			visiting := make(map[string]bool, len(domainCards))
+			for _, depID := range c.DependsOn {
+				if !cardAcceptanceValid(depID, domainCards, memo, visiting) {
+					unfinished = append(unfinished, depID)
+				}
+			}
+		default:
+			for _, depID := range c.DependsOn {
+				dep, exists := ds.cardByID[depID]
+				if !exists || dep.State != "done" {
+					unfinished = append(unfinished, depID)
+				}
 			}
 		}
 		if len(unfinished) == 0 {
@@ -1554,7 +2080,7 @@ func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []Liv
 			createdStr = &s
 		}
 		var elapsed *int64
-		if waitStart, ok := resolveLiveDepWaitStart(c, ds, asOf); ok {
+		if waitStart, ok := resolveLiveDepWaitStart(req, c, ds, asOf); ok {
 			ms := max(int64(0), asOf.Sub(waitStart).Milliseconds())
 			elapsed = &ms
 		}
@@ -1738,7 +2264,8 @@ func computeCardIntervalsInWindow(c loadedCard, timelines map[string]cardTimelin
 				unfinished = append(unfinished, segPlanned...)
 				continue
 			}
-			if depTL.completedUnknownTime {
+			depReady, depUnknownTime := depTL.dependencyAvailableIntervals()
+			if depUnknownTime {
 				if len(segPlanned) > 0 || segPlannedUnknown {
 					depUnknown = true
 				}
@@ -1747,7 +2274,7 @@ func computeCardIntervalsInWindow(c loadedCard, timelines map[string]cardTimelin
 				}
 				continue
 			}
-			unfinished = append(unfinished, subtractIntervals(segPlanned, depTL.doneIntervals)...)
+			unfinished = append(unfinished, subtractIntervals(segPlanned, depReady)...)
 		}
 	}
 	depWaitIntervals = mergeIntervals(unfinished)
@@ -2336,10 +2863,7 @@ func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolve
 }
 
 func turnBlockedInterval(t loadedTurn, w resolvedWindow) (timeInterval, bool) {
-	start := t.EndedAt
-	if start == nil {
-		start = t.ReconciledAt
-	}
+	start := t.blockStartedAt()
 	if start == nil {
 		return timeInterval{}, false
 	}
@@ -2600,12 +3124,36 @@ func isReworkReturn(tr loadedTransition) bool {
 	}
 }
 
-func cardLifetimeReviewCounts(transitions []loadedTransition) (submissions, reworkReturns int) {
+func isReviewSubmissionForProtocol(protocolVersion string, tr loadedTransition) bool {
+	if protocolVersion == domain.RequestProtocolReviewFlow {
+		if tr.Action != "" {
+			return tr.Action == domain.CardTransitionActionSubmit || tr.Action == domain.CardTransitionActionResubmit
+		}
+		return tr.From == "development" && tr.To == "review"
+	}
+	return tr.To == "review"
+}
+
+func isReviewReturnForProtocol(protocolVersion string, tr loadedTransition) bool {
+	if protocolVersion == domain.RequestProtocolReviewFlow {
+		return tr.Action == domain.CardTransitionActionRework && tr.From == "review"
+	}
+	return tr.From == "review" && tr.To == "development"
+}
+
+func isReworkReturnForProtocol(protocolVersion string, tr loadedTransition) bool {
+	if protocolVersion == domain.RequestProtocolReviewFlow {
+		return tr.Action == domain.CardTransitionActionRework && domain.CardReviewStage(tr.From)
+	}
+	return isReworkReturn(tr)
+}
+
+func cardLifetimeReviewCounts(protocolVersion string, transitions []loadedTransition) (submissions, reworkReturns int) {
 	for _, tr := range transitions {
-		if tr.To == "review" {
+		if isReviewSubmissionForProtocol(protocolVersion, tr) {
 			submissions++
 		}
-		if isReworkReturn(tr) {
+		if isReworkReturnForProtocol(protocolVersion, tr) {
 			reworkReturns++
 		}
 	}
@@ -2615,25 +3163,26 @@ func cardLifetimeReviewCounts(transitions []loadedTransition) (submissions, rewo
 func buildQuality(ds metricsDataset, timelines map[string]cardTimeline, w resolvedWindow) QualityMetrics {
 	var q QualityMetrics
 	for _, c := range ds.cards {
+		protocolVersion := ds.requestByID[c.RequestID].ProtocolVersion
 		trs := ds.transitions[c.ID]
 		for _, tr := range trs {
 			if !w.containsTime(tr.CreatedAt) {
 				continue
 			}
-			if tr.To == "review" {
+			if isReviewSubmissionForProtocol(protocolVersion, tr) {
 				q.ReviewSubmissions++
 			}
-			if tr.From == "review" && tr.To == "development" {
+			if isReviewReturnForProtocol(protocolVersion, tr) {
 				q.ReviewReturns++
 			}
-			if isReworkReturn(tr) {
+			if isReworkReturnForProtocol(protocolVersion, tr) {
 				q.ReworkReturns++
 			}
 		}
 		tl := timelines[c.ID]
 		if c.State == "done" && tl.completedAt != nil && w.containsTime(*tl.completedAt) {
 			q.CompletedCards++
-			subs, rets := cardLifetimeReviewCounts(trs)
+			subs, rets := cardLifetimeReviewCounts(protocolVersion, trs)
 			if subs == 0 {
 				q.UnreviewedCompletedCards++
 				continue
@@ -2662,18 +3211,18 @@ func buildCardQuality(tl cardTimeline, w resolvedWindow) CardQualityMetrics {
 			uptoEnd = append(uptoEnd, tr)
 		}
 		if w.containsTime(tr.CreatedAt) {
-			if tr.To == "review" {
+			if isReviewSubmissionForProtocol(tl.protocolVersion, tr) {
 				q.ReviewSubmissions++
 			}
-			if tr.From == "review" && tr.To == "development" {
+			if isReviewReturnForProtocol(tl.protocolVersion, tr) {
 				q.ReviewReturns++
 			}
-			if isReworkReturn(tr) {
+			if isReworkReturnForProtocol(tl.protocolVersion, tr) {
 				q.ReworkReturns++
 			}
 		}
 	}
-	q.LifetimeReviewSubmissions, q.LifetimeReworkReturns = cardLifetimeReviewCounts(uptoEnd)
+	q.LifetimeReviewSubmissions, q.LifetimeReworkReturns = cardLifetimeReviewCounts(tl.protocolVersion, uptoEnd)
 	state, exists, known, completedAt := tl.stateAtEnd(w)
 	if known && exists && state == "done" && completedAt != nil && q.LifetimeReviewSubmissions > 0 {
 		fp := q.LifetimeReviewSubmissions == 1 && q.LifetimeReworkReturns == 0

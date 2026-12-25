@@ -451,7 +451,7 @@ func (f *stubFlow) stepCoordinator(ctx context.Context, reqID string) error {
 		}
 	}
 	for _, card := range cards {
-		if card.State != "review" {
+		if card.State != "review" || (card.ReviewStatus != domain.CardReviewStatusPendingReview && card.ReviewStatus != domain.CardReviewStatusReverifyRequired) {
 			continue
 		}
 		if f.triggerRework && !f.returnedOnce {
@@ -459,14 +459,14 @@ func (f *stubFlow) stepCoordinator(ctx context.Context, reqID string) error {
 			_, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
 				Actor: domain.Coordinator, Action: "move", RequestID: reqID, CardID: card.ID,
 			}, uuid.NewV4().String(), store.RequestInput{
-				State: "development", ExpectedVersion: card.Version, Reason: "Need small refinement",
+				State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: card.Version, Reason: "Need small refinement",
 			})
 			return err
 		}
 		if _, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
 			Actor: domain.Coordinator, Action: "move", RequestID: reqID, CardID: card.ID,
 		}, uuid.NewV4().String(), store.RequestInput{
-			State: "done", ExpectedVersion: card.Version, Reason: "Accepted",
+			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: card.Version, Reason: "Accepted",
 		}); err != nil {
 			return err
 		}
@@ -480,7 +480,7 @@ func (f *stubFlow) closeIfAllDone(ctx context.Context, reqID string) error {
 	var latestRev string
 	cardVersions := make([]string, 0, len(cards))
 	for _, card := range cards {
-		if card.State != "done" {
+		if !card.HasValidAcceptance() {
 			return nil
 		}
 		latestRev = card.Revision
@@ -566,11 +566,13 @@ func (f *stubFlow) stepDeveloper(ctx context.Context, reqID, cardID, wtDir strin
 		ver++
 	}
 	rev := f.h.commitInWorktree(wtDir, fmt.Sprintf("work-%s-v%d.txt", card.ID[:8], ver), "ok\n", "work commit")
+	moveIn := store.RequestInput{State: "review", ExpectedVersion: ver, Revision: rev}
+	if card.State == "review" && card.ReviewStatus == domain.CardReviewStatusReworkRequested {
+		moveIn.ReviewAction = domain.CardReviewActionResubmit
+	}
 	_, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
 		Actor: card.ID, Action: "move", RequestID: reqID, CardID: card.ID,
-	}, uuid.NewV4().String(), store.RequestInput{
-		State: "review", ExpectedVersion: ver, Revision: rev,
-	})
+	}, uuid.NewV4().String(), moveIn)
 	return err
 }
 

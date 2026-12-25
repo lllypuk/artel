@@ -78,8 +78,8 @@ for line in sys.stdin:
                 cli("add-card", "--title", f"Card {tag}")
             else:
                 c = cards[0]
-                if c["state"] == "review":
-                    done = cli("move", "--card", c["id"], "--state", "done", "--expected-version", str(c["version"]), "--reason", "ok")
+                if c["state"] == "review" and c.get("review_status") == "pending_review":
+                    done = cli("move", "--card", c["id"], "--state", "review", "--review-action", "accept", "--expected-version", str(c["version"]), "--reason", "ok")
                     if req.get("review_required"):
                         cli("request-review", "--revision", c["revision"], "--verification", f"verified {tag}",
                             "--card-version", f"{c['id']}@{done['version']}")
@@ -490,7 +490,7 @@ func prepareRequestForManualReview(t *testing.T, f *fixture, w app.ACPWorkers, p
 	}{
 		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
 		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
-		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+		{domain.Coordinator, store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "checked"}},
 	} {
 		if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 			RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move",
