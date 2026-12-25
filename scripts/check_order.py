@@ -945,6 +945,15 @@ def _evaluate_delivery_evidence(
             if rm["verdict"] == "unfinished" or (rm["end_ns"] is not None and rm["end_ns"] > del_ns):
                 issues.append("delivery_review_unfinished_at_delivery")
                 break
+        if latest_rev["verdict"] == "pass":
+            for rm in started_by_del_reviews:
+                if rm["round"] == latest_rev["round"] or rm["verdict"] == "pass":
+                    continue
+                later_end = rm["end_ns"] is not None and latest_rev["end_ns"] is not None and rm["end_ns"] >= latest_rev["end_ns"]
+                later_fin = rm["finished_ns"] is not None and latest_rev["finished_ns"] is not None and rm["finished_ns"] >= latest_rev["finished_ns"]
+                if later_end or later_fin:
+                    issues.append("delivery_review_later_non_pass")
+                    break
 
     started_by_del_pre: list[dict[str, Any]] = []
     for pm in pre_meta:
@@ -983,6 +992,13 @@ def _evaluate_delivery_evidence(
             if pm["status"] == "unfinished" or (pm["end_ns"] is not None and pm["end_ns"] > del_ns):
                 issues.append("delivery_pre_mr_unfinished_at_delivery")
                 break
+        if latest_pre["status"] == "passed":
+            for pm in started_by_del_pre:
+                if pm["attempt"] == latest_pre["attempt"] or pm["status"] == "passed":
+                    continue
+                if pm["end_ns"] is not None and latest_pre["end_ns"] is not None and pm["end_ns"] >= latest_pre["end_ns"]:
+                    issues.append("delivery_pre_mr_later_failure")
+                    break
 
     # Revision-epoch check: neither confirming check may be separated from delivery by an intervening different revision.
     if latest_rev is not None and latest_pre is not None and latest_rev["start_ns"] is not None and latest_pre["start_ns"] is not None:
@@ -1026,10 +1042,13 @@ def _evaluate_protocol_compliance(
     if not reviews_meta:
         unconfirmed.append("no_review_rounds")
 
-    # Every review round in BOTH arms must have a confirmed verdict; unconfirmed rounds cannot be silently skipped.
+    # Every review round and pre-mr attempt in BOTH arms must have a confirmed outcome.
     for rm in reviews_meta:
         if rm["verdict"] not in ("pass", "fail"):
             unconfirmed.append(f"review_unconfirmed_round_{rm['round']}")
+    for pm in pre_meta:
+        if pm["status"] not in ("passed", "failed"):
+            unconfirmed.append(f"pre_mr_unconfirmed_attempt_{pm['attempt']}")
 
     # Every rejection in BOTH arms must have measured editable_delay and pre_mr_blocking without contradiction.
     for rej in rejections:
@@ -1040,9 +1059,11 @@ def _evaluate_protocol_compliance(
 
     if arm == "A":
         pre_by_round: dict[int, list[dict[str, Any]]] = {}
+        orphan_pre: list[dict[str, Any]] = []
         for pm in pre_meta:
             if pm["round"] is None:
                 unconfirmed.append(f"pre_start_missing_attempt_{pm['attempt']}")
+                orphan_pre.append(pm)
             else:
                 pre_by_round.setdefault(pm["round"], []).append(pm)
                 rm = rev_by_round.get(pm["round"])
@@ -1056,7 +1077,14 @@ def _evaluate_protocol_compliance(
             rnd = rm["round"]
             linked = pre_by_round.get(rnd, [])
             if not linked:
-                deviations.append(f"missing_parallel_pre_mr_round_{rnd}")
+                plausible_orphan = any(
+                    rm["started_ns"] is None or op["end_ns"] is None or op["end_ns"] > rm["started_ns"]
+                    for op in orphan_pre
+                )
+                if plausible_orphan:
+                    unconfirmed.append(f"unlinked_orphan_pre_mr_possible_round_{rnd}")
+                else:
+                    deviations.append(f"missing_parallel_pre_mr_round_{rnd}")
                 continue
             r_start = rm["started_ns"]
             r_end = rm["finished_ns"]
@@ -1073,6 +1101,14 @@ def _evaluate_protocol_compliance(
             if "pre_mr_started_after_verdict_before_editable" in rej["issues"]:
                 deviations.append(f"pre_mr_started_after_verdict_before_editable_round_{rej['round']}")
     else:  # arm == "B"
+        all_check_starts: list[tuple[int, str | None, str | None]] = []
+        for rm in reviews_meta:
+            if rm["start_ns"] is not None:
+                all_check_starts.append((rm["start_ns"], rm["base"], rm["head"]))
+        for pm in pre_meta:
+            if pm["start_ns"] is not None:
+                all_check_starts.append((pm["start_ns"], pm["base"], pm["head"]))
+
         for pm in pre_meta:
             att = pm["attempt"]
             if pm["start_ns"] is None or pm["round"] is None:
@@ -1085,7 +1121,7 @@ def _evaluate_protocol_compliance(
             if rm["verdict"] == "fail":
                 deviations.append(f"pre_mr_on_rejected_review_attempt_{att}")
                 continue
-            if rm["verdict"] != "pass" or rm["end_ns"] is None:
+            if rm["verdict"] != "pass" or rm["end_ns"] is None or rm["start_ns"] is None:
                 unconfirmed.append(f"linked_review_not_confirmed_pass_attempt_{att}")
                 continue
             if rm["base"] != pm["base"] or rm["head"] != pm["head"]:
@@ -1093,6 +1129,22 @@ def _evaluate_protocol_compliance(
                 continue
             if pm["start_ns"] < rm["end_ns"]:
                 deviations.append(f"pre_mr_started_before_review_pass_received_attempt_{att}")
+                continue
+            # Linked review pass must still belong to the current revision epoch at pre_start
+            # and must not be superseded by an unpassed newer review on the same revision.
+            intervening_other_rev = any(
+                rm["start_ns"] < ts <= pm["start_ns"] and (b, h) != (pm["base"], pm["head"])
+                for ts, b, h in all_check_starts
+            )
+            newer_unpassed_review = any(
+                other["round"] != rm["round"]
+                and other["start_ns"] is not None
+                and rm["start_ns"] < other["start_ns"] <= pm["start_ns"]
+                and (other["verdict"] != "pass" or other["end_ns"] is None or other["end_ns"] > pm["start_ns"])
+                for other in reviews_meta
+            )
+            if intervening_other_rev or newer_unpassed_review:
+                deviations.append(f"pre_mr_linked_to_superseded_review_attempt_{att}")
         for rej in rejections:
             if rej["pre_mr_blocking_ms"] is not None and rej["pre_mr_blocking_ms"] > 0:
                 deviations.append(f"pre_mr_blocking_on_b_rejection_round_{rej['round']}")
@@ -1466,10 +1518,26 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         pre_repeat_durs = [p["duration_ms"] for p in pre_del_pre_out[1:] if p["duration_ms"] is not None and p["duration_ms"] > 0]
         calendar_check_union_ms = ns_to_ms(union_intervals_ns(check_intervals_ns))
 
+        # Partition editable/first_edit at delivery so post-delivery timestamps cannot complete pre-delivery rejections.
+        if delivered is not None:
+            del_ns = delivered["at_ns"]
+            pre_del_editables = {r: rec for r, rec in editables.items() if rec["at_ns"] <= del_ns}
+            pre_del_first_edits = {r: rec for r, rec in first_edits.items() if rec["at_ns"] <= del_ns}
+            post_del_editables = [{"round": r} for r, rec in sorted(editables.items()) if rec["at_ns"] > del_ns]
+            post_del_first_edits = [{"round": r} for r, rec in sorted(first_edits.items()) if rec["at_ns"] > del_ns]
+        else:
+            pre_del_editables = editables
+            pre_del_first_edits = first_edits
+            post_del_editables = []
+            post_del_first_edits = []
+
         rejections, orphan_rejection_issues = _evaluate_rejections(
-            pre_del_reviews, pre_del_pre, editables, first_edits, post_only_rounds
+            pre_del_reviews, pre_del_pre, pre_del_editables, pre_del_first_edits, post_only_rounds
         )
         delivery_complete, delivery_issues, post_delivery = _evaluate_delivery_evidence(delivered, reviews_meta, pre_meta)
+        if post_del_editables or post_del_first_edits:
+            post_delivery["editables"] = post_del_editables
+            post_delivery["first_edits"] = post_del_first_edits
         arm = commitment["data"]["arm"] if commitment else None
         protocol = _evaluate_protocol_compliance(arm, pre_del_reviews, pre_del_pre, rejections, orphan_rejection_issues)
         quality = _evaluate_quality(qualities, delivered)
@@ -1479,6 +1547,32 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         goal_issues = list(orphan_rejection_issues)
         if commitment is None:
             goal_issues.append("commitment_missing")
+        else:
+            comm_ns: int = commitment["at_ns"]
+            activity_before_comm = False
+            for rm in pre_del_reviews:
+                if (
+                    (rm["start_ns"] is not None and rm["start_ns"] < comm_ns)
+                    or (rm["started_ns"] is not None and rm["started_ns"] < comm_ns)
+                    or (rm["end_ns"] is not None and rm["end_ns"] < comm_ns)
+                ):
+                    activity_before_comm = True
+                    break
+            if not activity_before_comm:
+                for pm in pre_del_pre:
+                    if (
+                        (pm["start_ns"] is not None and pm["start_ns"] < comm_ns)
+                        or (pm["end_ns"] is not None and pm["end_ns"] < comm_ns)
+                    ):
+                        activity_before_comm = True
+                        break
+            if not activity_before_comm:
+                for rec in (*pre_del_editables.values(), *pre_del_first_edits.values()):
+                    if rec["at_ns"] < comm_ns:
+                        activity_before_comm = True
+                        break
+            if activity_before_comm:
+                goal_issues.append("activity_before_commitment")
         if delivered is not None and commitment is not None:
             lead_time_ns = delivered["at_ns"] - commitment["at_ns"]
             lead_time_ms = ns_to_ms(lead_time_ns)
@@ -1586,6 +1680,8 @@ def _build_pairs_and_summary(
             and gb["delivered"]
             and ga["delivery_evidence_complete"]
             and gb["delivery_evidence_complete"]
+            and not ga["issues"]
+            and not gb["issues"]
             and lta_ns is not None
             and ltb_ns is not None
             and lta_ns > 0

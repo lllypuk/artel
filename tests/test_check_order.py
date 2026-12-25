@@ -1177,6 +1177,122 @@ class CheckOrderReviewFixTests(unittest.TestCase):
             self.assertIn("pre_runs_mismatch", rej_mm["issues"])
             self.assertIn("pre_mr_running_past_editable", rej_mm["issues"])
 
+    def test_round2_fixes_unconfirmed_pre_mr_overlapping_failure_superseded_pass_post_del_editable_pre_commit_and_orphan_arm_a(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-r2-") as td:
+            root = Path(td)
+
+            # 1) Missing earlier pre-MR log on valid 6-goal fixture -> must block criteria_met_for_owner_review!
+            events6: list[dict[str, object]] = []
+            _add_clean_delivered_goal(root, events6, goal="p1A", pair=1, arm="A", lead_minutes=100, with_rejection=True)
+            _add_clean_delivered_goal(root, events6, goal="p1B", pair=1, arm="B", lead_minutes=80, with_rejection=True, editable_delay_sec=20.0)
+            _add_clean_delivered_goal(root, events6, goal="p2A", pair=2, arm="A", lead_minutes=120, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p2B", pair=2, arm="B", lead_minutes=96, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p3A", pair=3, arm="A", lead_minutes=160, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p3B", pair=3, arm="B", lead_minutes=155, with_rejection=False)
+            (root / "p1A-p1.log").unlink()
+            j1 = root / "missing_earlier_pre.jsonl"
+            write_jsonl(j1, events6)
+            rep1 = json.loads(run_cli("report", str(j1), cwd=root).stdout)
+            p1a = {g["goal"]: g for g in rep1["goals"]}["p1A"]
+            self.assertEqual(p1a["protocol"]["status"], "unconfirmed")
+            self.assertIn("pre_mr_unconfirmed_attempt_1", p1a["protocol"]["unconfirmed_reasons"])
+            self.assertEqual(rep1["summary"]["evaluation"]["status"], "insufficient_data")
+
+            # 2) Overlapping pre-MR failure finishing after a later-started pass -> invalidates delivery!
+            write_review_json(root / "ov-r1.json", task="tov", run="01", started_at="2026-12-25T10:01:00Z", finished_at="2026-12-25T10:04:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "ov-p1.log", head=HEAD_1, base=BASE_A, passed=False)
+            write_pre_mr_log(root / "ov-p2.log", head=HEAD_1, base=BASE_A, passed=True)
+            j2 = root / "overlap_fail.jsonl"
+            write_jsonl(
+                j2,
+                [
+                    {"v": 1, "goal": "gOv", "event": "commitment", "at": "2026-12-25T10:00:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "gOv", "event": "review_start", "at": "2026-12-25T10:01:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "tov", "run": "01"},
+                    {"v": 1, "goal": "gOv", "event": "review_end", "at": "2026-12-25T10:04:05Z", "round": 1, "rc": 0, "report_file": "ov-r1.json"},
+                    {"v": 1, "goal": "gOv", "event": "pre_start", "at": "2026-12-25T10:05:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gOv", "event": "pre_start", "at": "2026-12-25T10:06:00Z", "round": 1, "attempt": 2, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gOv", "event": "pre_end", "at": "2026-12-25T10:15:00Z", "attempt": 2, "rc": 0, "log_file": "ov-p2.log"},
+                    {"v": 1, "goal": "gOv", "event": "pre_end", "at": "2026-12-25T10:20:00Z", "attempt": 1, "rc": 1, "log_file": "ov-p1.log"},
+                    {"v": 1, "goal": "gOv", "event": "delivered", "at": "2026-12-25T10:25:00Z", "base": BASE_A, "head": HEAD_1, "merge_sha": MERGE_1, "owner_wait_ms": None},
+                ],
+            )
+            rep2 = json.loads(run_cli("report", str(j2), cwd=root).stdout)
+            self.assertFalse(rep2["goals"][0]["delivery_evidence_complete"])
+            self.assertIn("delivery_pre_mr_later_failure", rep2["goals"][0]["delivery_evidence_issues"])
+
+            # 3) Arm B linking pre-MR to superseded historical H1 pass during round 3 -> violated!
+            write_review_json(root / "sup-r1.json", task="tsup", run="01", started_at="2026-12-25T10:01:00Z", finished_at="2026-12-25T10:04:00Z", gate_passed=True, gating_count=0)
+            write_review_json(root / "sup-r2.json", task="tsup", run="02", started_at="2026-12-25T10:06:00Z", finished_at="2026-12-25T10:09:00Z", gate_passed=False, gating_count=1)
+            write_review_json(root / "sup-r3.json", task="tsup", run="03", started_at="2026-12-25T10:11:00Z", finished_at="2026-12-25T10:16:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "sup-p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            j3 = root / "superseded.jsonl"
+            write_jsonl(
+                j3,
+                [
+                    {"v": 1, "goal": "gSup", "event": "commitment", "at": "2026-12-25T10:00:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "gSup", "event": "review_start", "at": "2026-12-25T10:01:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "tsup", "run": "01"},
+                    {"v": 1, "goal": "gSup", "event": "review_end", "at": "2026-12-25T10:04:05Z", "round": 1, "rc": 0, "report_file": "sup-r1.json"},
+                    {"v": 1, "goal": "gSup", "event": "review_start", "at": "2026-12-25T10:06:00Z", "round": 2, "base": BASE_A, "head": HEAD_2, "task": "tsup", "run": "02"},
+                    {"v": 1, "goal": "gSup", "event": "review_end", "at": "2026-12-25T10:09:05Z", "round": 2, "rc": 1, "report_file": "sup-r2.json"},
+                    {"v": 1, "goal": "gSup", "event": "editable", "at": "2026-12-25T10:09:20Z", "round": 2, "pre_runs": 0},
+                    {"v": 1, "goal": "gSup", "event": "review_start", "at": "2026-12-25T10:11:00Z", "round": 3, "base": BASE_A, "head": HEAD_1, "task": "tsup", "run": "03"},
+                    {"v": 1, "goal": "gSup", "event": "pre_start", "at": "2026-12-25T10:12:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gSup", "event": "review_end", "at": "2026-12-25T10:16:05Z", "round": 3, "rc": 0, "report_file": "sup-r3.json"},
+                    {"v": 1, "goal": "gSup", "event": "pre_end", "at": "2026-12-25T10:25:00Z", "attempt": 1, "rc": 0, "log_file": "sup-p1.log"},
+                ],
+            )
+            rep3 = json.loads(run_cli("report", str(j3), cwd=root).stdout)
+            self.assertEqual(rep3["goals"][0]["protocol"]["status"], "violated")
+            self.assertIn("pre_mr_linked_to_superseded_review_attempt_1", rep3["goals"][0]["protocol"]["deviations"])
+
+            # 4) Post-delivery editable cannot satisfy a pre-delivery rejection measurement
+            write_pre_mr_log(root / "p1A-p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            mod_ed = []
+            for ev in events6:
+                if ev["goal"] == "p1A" and ev["event"] == "editable":
+                    ev = dict(ev, at="2026-12-25T12:00:00Z", pre_runs=2)
+                elif ev["goal"] == "p1A" and ev["event"] == "first_edit":
+                    continue
+                mod_ed.append(ev)
+            j4 = root / "post_del_ed.jsonl"
+            write_jsonl(j4, mod_ed)
+            rep4 = json.loads(run_cli("report", str(j4), cwd=root).stdout)
+            p1a_4 = {g["goal"]: g for g in rep4["goals"]}["p1A"]
+            self.assertIsNone(p1a_4["rejections"][0]["editable_delay_ms"])
+            self.assertIn("editable_missing", p1a_4["rejections"][0]["issues"])
+            self.assertEqual(rep4["summary"]["evaluation"]["status"], "insufficient_data")
+
+            # 5) Checks completed before commitment -> activity_before_commitment excludes pair from complete lead time
+            mod_comm = []
+            for ev in events6:
+                if ev["goal"] == "p2B" and ev["event"] == "commitment":
+                    ev = dict(ev, at="2026-12-25T11:35:00Z")
+                mod_comm.append(ev)
+            j5 = root / "pre_comm.jsonl"
+            write_jsonl(j5, mod_comm)
+            rep5 = json.loads(run_cli("report", str(j5), cwd=root).stdout)
+            p2b_5 = {g["goal"]: g for g in rep5["goals"]}["p2B"]
+            self.assertIn("activity_before_commitment", p2b_5["issues"])
+            self.assertEqual(rep5["summary"]["pair_count_complete"], 2)
+            self.assertEqual(rep5["summary"]["evaluation"]["status"], "insufficient_data")
+
+            # 6) Arm A unlinked round with plausible orphan pre_end -> unconfirmed (NOT violated)
+            write_review_json(root / "oa-r1.json", task="toa", run="01", started_at="2026-12-25T10:00:00Z", finished_at="2026-12-25T10:05:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "oa-p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            j6 = root / "orphan_arm_a.jsonl"
+            write_jsonl(
+                j6,
+                [
+                    {"v": 1, "goal": "gOA", "event": "commitment", "at": "2026-12-25T09:50:00Z", "pair": 1, "arm": "A", "target_branch": "main"},
+                    {"v": 1, "goal": "gOA", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "toa", "run": "01"},
+                    {"v": 1, "goal": "gOA", "event": "review_end", "at": "2026-12-25T10:05:02Z", "round": 1, "rc": 0, "report_file": "oa-r1.json"},
+                    {"v": 1, "goal": "gOA", "event": "pre_end", "at": "2026-12-25T10:10:00Z", "attempt": 1, "rc": 0, "log_file": "oa-p1.log"},
+                ],
+            )
+            rep6 = json.loads(run_cli("report", str(j6), cwd=root).stdout)
+            self.assertEqual(rep6["goals"][0]["protocol"]["status"], "unconfirmed")
+            self.assertIn("unlinked_orphan_pre_mr_possible_round_1", rep6["goals"][0]["protocol"]["unconfirmed_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()
