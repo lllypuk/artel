@@ -669,3 +669,20 @@ func TestHandoffRecoveryV38UniquenessChecksAndForeignKeyLinks(t *testing.T) {
 	assertHandoffSnapshotConstraints(t, f)
 	assertHandoffMarkerConstraints(t, f)
 }
+
+func TestHandoffRecoveryReceiptKeyDeterministicCanonicalUUID(t *testing.T) {
+	claim := uuid.NewV4().String()
+	key := acpHandoffFactReceiptKey(claim, acpHandoffFactOperation)
+	if key != acpHandoffFactReceiptKey(claim, acpHandoffFactOperation) {
+		t.Fatal("handoff fact receipt key is not deterministic")
+	}
+	if !observerUUID(key) {
+		t.Fatalf("handoff fact receipt key %q is not a canonical UUID", key)
+	}
+	if other := acpHandoffFactReceiptKey(uuid.NewV4().String(), acpHandoffFactOperation); other == key {
+		t.Fatal("handoff fact receipt key ignores claim")
+	}
+	if other := acpHandoffFactReceiptKey(claim, "other_operation"); other == key {
+		t.Fatal("handoff fact receipt key ignores operation kind")
+	}
+}

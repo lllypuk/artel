@@ -125,6 +125,10 @@ type ACPTurnFinish struct {
 	SessionCost             *ACPTurnCost
 	ExplicitTurnCost        bool
 	HandoffClearance        string
+	// HandoffEvidence carries caller-verified finish workspace facts from a
+	// tip-lock protected read. Nil leaves server-side handoff recovery off;
+	// older callers do not set it.
+	HandoffEvidence *ACPHandoffFinishEvidence
 }
 
 // ACPTurn represents one durable ACP turn observation row.

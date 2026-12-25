@@ -275,6 +275,9 @@ PRAGMA user_version=9;`); err != nil {
 // schedule runs in the same transaction as the authenticated action and receipt.
 // Duplicate deliveries therefore neither double-wake nor release another claim.
 func (t *requestTx) schedule(value any, in RequestInput) error {
+	if message, ok := value.(domain.ChannelMessage); ok {
+		return t.scheduleChannelMessageTx(message)
+	}
 	var recipient, messageID string
 	var handoff bool
 	var completed bool
@@ -302,10 +305,6 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		if err != nil {
 			return err
 		}
-	case domain.ChannelMessage:
-		recipient = v.Recipient
-		messageID = v.ID
-		handoff = true
 	case domain.RequestDecision:
 		if t.Action == "answer" {
 			recipient = v.Author
@@ -325,6 +324,20 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		return err
 	}
 	return nil
+}
+
+// scheduleChannelMessageTx applies the standard addressed-message scheduling in
+// the caller's active transaction: only the recipient is woken (owner messages
+// alone release a blocked assignment) and the author's running turn records a
+// handoff.
+func (t *requestTx) scheduleChannelMessageTx(message domain.ChannelMessage) error {
+	if message.Recipient != "" && message.Recipient != domain.RequestOwner {
+		if err := t.wakeRecipient(message.Recipient, message.ID); err != nil {
+			return err
+		}
+	}
+	_, err := t.tx.ExecContext(t.ctx, "UPDATE acp_assignments SET handed_off=max(handed_off,1+?) WHERE request_id=? AND participant=? AND phase='running'", false, t.RequestID, t.Actor)
+	return err
 }
 
 func (t *requestTx) upsertWakeAssignment(recipient string, isOwnerMsg bool) error {
@@ -1128,6 +1141,13 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	}
 	if !domain.SupportedRequestProtocol(protocolVersion) {
 		return domain.Conflict("unsupported request protocol version")
+	}
+	recovered, err := recordACPServerHandoffFactTx(ctx, tx, a, row, setupReason, obs, nowStr)
+	if err != nil {
+		return err
+	}
+	if recovered {
+		row.handedOff = 1
 	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
 	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
