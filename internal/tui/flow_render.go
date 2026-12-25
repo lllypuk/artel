@@ -56,13 +56,26 @@ func renderFlowBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		return padBodyLines(all, bodyHeight)
 	}
 
+	selectedLine := -1
 	switch f.Mode {
 	case FlowModeSummary:
 		all = append(all, renderFlowSummaryLines(f, width)...)
 	case FlowModeList:
-		all = append(all, renderFlowListLines(f)...)
+		headerCount := len(all) + 1 // title + notices + list header line
+		listLines := renderFlowListLines(f)
+		all = append(all, listLines...)
+		if f.currentListRowCount() > 0 {
+			selectedLine = headerCount + f.SelectedIdx
+		}
 	case FlowModeUnit:
 		all = append(all, renderFlowUnitLines(f)...)
+	}
+	if selectedLine >= 0 && bodyHeight > 0 {
+		if selectedLine < cur.Scroll {
+			cur.Scroll = selectedLine
+		} else if selectedLine >= cur.Scroll+bodyHeight {
+			cur.Scroll = selectedLine - bodyHeight + 1
+		}
 	}
 	return sliceScrolledLines(all, cur, bodyHeight)
 }

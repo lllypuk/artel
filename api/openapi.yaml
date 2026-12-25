@@ -561,7 +561,10 @@ paths:
               properties:
                 recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
                 text: {type: string}
-                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
+                responder_kind:
+                  type: string
+                  enum: [human, initiator_agent, unknown]
+                  description: Owner-only declared responder attribution; participant calls supplying responder_kind are rejected with HTTP 403 forbidden.
       responses:
         '200':
           description: Current record, page or original mutation receipt

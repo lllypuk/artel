@@ -369,8 +369,7 @@ func actionTargetKey(action Action) string {
 		return fmt.Sprintf("kanban:tasks:%s:%s:%d", action.ProjectID, action.After, action.Limit)
 	case ViewFlow:
 		if action.FlowParams != nil {
-			p := action.FlowParams
-			return fmt.Sprintf("flow:%s:%s:%s:%s:%s:%s:%d", p.ProjectID, p.Bucket, p.List, p.UnitID, p.SnapshotID, p.After, p.Limit)
+			return flowParamsKey(*action.FlowParams)
 		}
 		return "flow:" + action.ProjectID
 	case ViewAttention:
@@ -894,17 +893,23 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		r.refreshOpenKanbanTasks(cur.KanbanTasks, manual)
 	case ViewFlow:
 		r.cancelFilesFetch()
-		if cur.Flow != nil && cur.Flow.ProjectID != "" && (manual || r.state.Status == StatusFresh) {
-			if manual && cur.Flow.StaleNotice != "" {
-				cur.Flow.SnapshotID = ""
-				cur.Flow.Mode = FlowModeSummary
-				cur.Flow.CurrentCursor = ""
-				cur.Flow.CursorStack = nil
-			}
-			cur.Flow.Loading = true
-			cur.Flow.ActiveQuery = cur.Flow.queryKey()
-			r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: manual})
+		if cur.Flow == nil || cur.Flow.ProjectID == "" {
+			return
 		}
+		if manual {
+			act := cur.Flow.prepareManualRefresh(cur)
+			r.startDetailFetch(pendingDetailAction{action: act, force: true})
+			return
+		}
+		// Suspend background polling while stale or pinned to paginated drill-down
+		// so overview polls never overwrite stale notices or issue unpinned cursors.
+		if cur.Flow.Stale || cur.Flow.Mode != FlowModeSummary || r.state.Status != StatusFresh {
+			return
+		}
+		cur.Flow.SnapshotID = ""
+		cur.Flow.Loading = true
+		cur.Flow.ActiveQuery = cur.Flow.queryKey()
+		r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: false})
 	case ViewAttention:
 		r.cancelFilesFetch()
 		r.refreshOpenAttentionDetail(cur.Attention, manual)

@@ -116,6 +116,33 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 			return false
 		}
 	}
+	if route.action == "create" {
+		for _, pair := range []struct {
+			key, val string
+		}{
+			{"flow_target_branch", in.FlowTargetBranch},
+			{"flow_timezone", in.FlowTimezone},
+			{"flow_previous_request", in.FlowPreviousRequest},
+		} {
+			if _, present := fields[pair.key]; present && pair.val == "" {
+				publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
+				return false
+			}
+		}
+		_, hasPrev := fields["flow_previous_request"]
+		_, hasTarget := fields["flow_target_branch"]
+		_, hasTZ := fields["flow_timezone"]
+		if hasPrev && (hasTarget || hasTZ) {
+			publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
+			return false
+		}
+	}
+	if route.action == "message" || route.action == "answer" {
+		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {
+			publicError(w, domain.Invalid("responder_kind must be human, initiator_agent, or unknown"))
+			return false
+		}
+	}
 	return true
 }
 

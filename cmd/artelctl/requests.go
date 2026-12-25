@@ -111,6 +111,11 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 				return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 			}
 			c.body[field] = value
+		case "flow_target_branch", "flow_timezone", "flow_previous_request":
+			if value == "" {
+				return errors.New("non-empty value required")
+			}
+			c.body[field] = value
 		default:
 			c.body[field] = value
 		}

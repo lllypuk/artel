@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -123,6 +124,7 @@ type Store struct {
 	deliveryPolicyLocks map[string]chan struct{}
 	callbackClientsMu   sync.RWMutex
 	callbackClients     *domain.CallbackClientRegistry
+	flowSnapshotKey     []byte
 }
 
 type Snapshot struct {
@@ -194,6 +196,11 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	snapKey := make([]byte, 32)
+	if _, err := rand.Read(snapKey); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init flow snapshot key: %w", err)
+	}
 	s := &Store{
 		db:                  db,
 		dataDir:             filepath.Dir(absolute),
@@ -204,6 +211,7 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
 		deliveryPolicyLocks: make(map[string]chan struct{}),
 		callbackClients:     clients,
+		flowSnapshotKey:     snapKey,
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()

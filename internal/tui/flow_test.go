@@ -266,14 +266,74 @@ func TestTUIFlowEdgeStatesNarrowEmptyStaleAndProjectSwitch(t *testing.T) {
 		t.Fatalf("expected 10 rendered lines on 24x10 terminal, got %d", len(narrow))
 	}
 
-	// Stale snapshot notice and error state are distinguished clearly.
+	// Stale snapshot notice and error state are distinguished clearly, and stale navigation is blocked until manual refresh.
+	st.CurrentView().Flow.Mode = FlowModeList
+	st.CurrentView().Flow.ListKind = store.FlowListWIP
+	st.CurrentView().Flow.CurrentCursor = "c-2"
+	st.CurrentView().Flow.CursorStack = []string{""}
 	st.ApplyFlow(FlowUpdate{QueryKey: st.CurrentView().Flow.ActiveQuery, Err: ErrFlowStaleSnapshot})
-	if st.CurrentView().Flow.StaleNotice == "" || st.CurrentView().Flow.LoadError != "" {
-		t.Fatalf("expected stale notice without load error: %+v", st.CurrentView().Flow)
+	if !st.CurrentView().Flow.Stale || st.CurrentView().Flow.StaleNotice == "" || st.CurrentView().Flow.LoadError != "" || st.CurrentView().Flow.CurrentCursor != "" {
+		t.Fatalf("expected stale state with cleared cursor and no load error: %+v", st.CurrentView().Flow)
+	}
+	if act := st.HandleKey(Key{Code: KeyEnter}, 12); act.Kind != ActionNone {
+		t.Fatalf("stale list Enter must be blocked until refresh, got %+v", act)
+	}
+	if act := st.HandleKey(Key{Code: KeyRune, Rune: 'r'}, 12); act.Kind != ActionRefresh {
+		t.Fatalf("expected ActionRefresh on 'r', got %+v", act)
+	}
+	refAct := st.CurrentView().Flow.prepareManualRefresh(st.CurrentView())
+	if refAct.Kind != ActionFetchDetail || refAct.FlowParams == nil || refAct.FlowParams.SnapshotID != "" || refAct.FlowParams.List != "" {
+		t.Fatalf("manual refresh after stale must reset to fresh summary: %+v", refAct)
 	}
 	st.ApplyFlow(FlowUpdate{QueryKey: st.CurrentView().Flow.ActiveQuery, Err: errors.New("connection lost")})
 	if !strings.Contains(st.CurrentView().Flow.LoadError, "connection lost") {
 		t.Fatalf("expected load error message, got %q", st.CurrentView().Flow.LoadError)
+	}
+}
+
+// Observable failure: selecting a row below the visible portion of a full list
+// page in a short terminal could leave the selection off-screen while Enter
+// opens an unseen unit.
+func TestTUIFlowListViewportScrollKeepsSelectionVisible(t *testing.T) {
+	p1 := uuid.NewV4().String()
+	st := NewState("http://127.0.0.1:7331")
+	st.ApplySnapshot(OverviewSnapshot{Projects: []ProjectOverview{{ID: p1, Name: "ScrollProj"}}}, nil)
+
+	items := make([]store.FlowUnitListItem, 25)
+	for i := range items {
+		items[i] = store.FlowUnitListItem{
+			UnitID:           uuid.NewV4().String(),
+			State:            store.FlowUnitStateInProgress,
+			Boundary:         domain.FlowBoundaryLocalAcceptance,
+			ArrivedAt:        "2026-12-25T09:00:00Z",
+			CurrentRequestID: uuid.NewV4().String(),
+		}
+	}
+	rep := store.ProjectFlowMetricsReport{
+		ProjectID:  p1,
+		SnapshotID: "snap-scroll",
+		Window:     store.FlowMetricsWindow{AsOf: "2026-12-25T10:00:00Z", From: "2026-12-01T00:00:00Z", To: "2026-12-25T10:00:00Z", Timezone: "UTC", Bucket: "day"},
+		Series:     []store.FlowSeriesBucket{},
+		List:       &store.FlowListPage{Kind: store.FlowListWIP, Total: 25, Limit: 25, Items: items},
+	}
+
+	st.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 12)
+	st.ApplyFlow(FlowUpdate{QueryKey: st.CurrentView().Flow.ActiveQuery, Report: rep})
+	st.HandleKey(Key{Code: KeyEnter}, 12) // open WIP list
+	st.ApplyFlow(FlowUpdate{QueryKey: st.CurrentView().Flow.ActiveQuery, Report: rep})
+
+	// Move down to row 20 (well below a 12-line terminal viewport) and render.
+	for range 20 {
+		st.HandleKey(Key{Code: KeyDown}, 12)
+	}
+	frame := strings.Join(RenderPlainLines(st, 80, 12, time.Now()), "\n")
+	wantPrefix := shortFlowID(items[20].UnitID)
+	if !strings.Contains(frame, "> "+wantPrefix) {
+		t.Fatalf("selected row 20 (%s) must scroll into view in 12-line terminal:\n%s", wantPrefix, frame)
+	}
+	act := st.HandleKey(Key{Code: KeyEnter}, 12)
+	if act.FlowParams == nil || act.FlowParams.UnitID != items[20].UnitID {
+		t.Fatalf("Enter must open scrolled-to row 20 (%s), got %+v", items[20].UnitID, act)
 	}
 }
 

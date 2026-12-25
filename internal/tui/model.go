@@ -1127,11 +1127,8 @@ func (s *State) refreshActionForCurrentView() Action {
 		}
 	case ViewFlow:
 		if cur.Flow != nil && cur.Flow.ProjectID != "" {
-			if cur.Flow.StaleNotice != "" {
-				cur.Flow.SnapshotID = ""
-				cur.Flow.Mode = FlowModeSummary
-				cur.Flow.CurrentCursor = ""
-				cur.Flow.CursorStack = nil
+			if cur.Flow.Stale {
+				return Action{Kind: ActionNone}
 			}
 			cur.Flow.Loading = true
 			cur.Flow.ActiveQuery = cur.Flow.queryKey()

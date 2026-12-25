@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -26,9 +28,11 @@ type flowSnapshotToken struct {
 }
 
 type flowCursorToken struct {
-	List string `json:"l"`
-	Time string `json:"t"`
-	ID   string `json:"id"`
+	Project  string `json:"p"`
+	Snapshot string `json:"s"`
+	List     string `json:"l"`
+	Time     string `json:"t"`
+	ID       string `json:"id"`
 }
 
 type loadedFlowUnit struct {
@@ -186,7 +190,7 @@ func (s *Store) ProjectFlowMetrics(ctx context.Context, q ProjectFlowMetricsQuer
 	if err != nil {
 		return ProjectFlowMetricsReport{}, err
 	}
-	bucket, w, snapToken, err := resolveFlowWindowAndSnapshot(q, ds, asOf)
+	bucket, w, snapToken, err := resolveFlowWindowAndSnapshot(q, ds, asOf, s.flowSnapshotKey)
 	if err != nil {
 		return ProjectFlowMetricsReport{}, err
 	}
@@ -216,6 +220,9 @@ func validateProjectFlowQuery(q ProjectFlowMetricsQuery) error {
 	if q.After != "" && q.List == "" {
 		return domain.Invalid("after cursor requires list filter")
 	}
+	if q.After != "" && q.SnapshotID == "" {
+		return domain.Invalid("after cursor requires snapshot_id")
+	}
 	if q.Limit < 0 || q.Limit > MaxFlowPageLimit {
 		return domain.Invalid("limit must be between 1 and 100")
 	}
@@ -234,13 +241,13 @@ func validFlowListKind(kind string) bool {
 	}
 }
 
-func resolveFlowWindowAndSnapshot(q ProjectFlowMetricsQuery, ds flowProjectDataset, serverAsOf time.Time) (string, resolvedWindow, string, error) {
+func resolveFlowWindowAndSnapshot(q ProjectFlowMetricsQuery, ds flowProjectDataset, serverAsOf time.Time, macKey []byte) (string, resolvedWindow, string, error) {
 	bucket := q.Bucket
 	if bucket == "" {
 		bucket = FlowBucketDay
 	}
 	if q.SnapshotID != "" {
-		tok, err := decodeFlowSnapshotToken(q.SnapshotID)
+		tok, err := decodeFlowSnapshotToken(q.SnapshotID, macKey)
 		if err != nil {
 			return "", resolvedWindow{}, "", domain.Invalid("invalid snapshot_id")
 		}
@@ -250,7 +257,7 @@ func resolveFlowWindowAndSnapshot(q ProjectFlowMetricsQuery, ds flowProjectDatas
 		if tok.Fingerprint != ds.fingerprint {
 			return "", resolvedWindow{}, "", &domain.Error{Code: "stale_snapshot", Message: "flow snapshot is stale; reload summary"}
 		}
-		return resolveWindowFromSnapshot(q, tok, ds.loc)
+		return resolveWindowFromSnapshot(q, tok, serverAsOf, ds.loc, macKey)
 	}
 
 	w, err := resolveDefaultOrExplicitFlowWindow(q.From, q.To, serverAsOf, ds.loc)
@@ -267,14 +274,14 @@ func resolveFlowWindowAndSnapshot(q ProjectFlowMetricsQuery, ds flowProjectDatas
 	if w.to != nil {
 		tok.To = w.to.Format(time.RFC3339Nano)
 	}
-	encoded, err := encodeFlowSnapshotToken(tok)
+	encoded, err := encodeFlowSnapshotToken(tok, macKey)
 	if err != nil {
 		return "", resolvedWindow{}, "", err
 	}
 	return bucket, w, encoded, nil
 }
 
-func resolveWindowFromSnapshot(q ProjectFlowMetricsQuery, tok flowSnapshotToken, loc *time.Location) (string, resolvedWindow, string, error) {
+func resolveWindowFromSnapshot(q ProjectFlowMetricsQuery, tok flowSnapshotToken, serverAsOf time.Time, loc *time.Location, macKey []byte) (string, resolvedWindow, string, error) {
 	snapFrom, err := parseRequiredRFC3339(tok.From)
 	if err != nil {
 		return "", resolvedWindow{}, "", domain.Invalid("invalid snapshot_id")
@@ -288,7 +295,7 @@ func resolveWindowFromSnapshot(q ProjectFlowMetricsQuery, tok flowSnapshotToken,
 		snapTo = &t
 	}
 	snapAsOf, err := parseRequiredRFC3339(tok.AsOf)
-	if err != nil {
+	if err != nil || snapAsOf.After(serverAsOf) {
 		return "", resolvedWindow{}, "", domain.Invalid("invalid snapshot_id")
 	}
 	if q.From != nil && !q.From.UTC().Equal(snapFrom) {
@@ -301,7 +308,7 @@ func resolveWindowFromSnapshot(q ProjectFlowMetricsQuery, tok flowSnapshotToken,
 	if err != nil {
 		return "", resolvedWindow{}, "", err
 	}
-	encoded, err := encodeFlowSnapshotToken(tok)
+	encoded, err := encodeFlowSnapshotToken(tok, macKey)
 	if err != nil {
 		return "", resolvedWindow{}, "", err
 	}
@@ -341,16 +348,33 @@ func resolveDefaultOrExplicitFlowWindow(from, to *time.Time, asOf time.Time, loc
 	return w, nil
 }
 
-func encodeFlowSnapshotToken(tok flowSnapshotToken) (string, error) {
+func encodeFlowSnapshotToken(tok flowSnapshotToken, macKey []byte) (string, error) {
 	raw, err := json.Marshal(tok)
 	if err != nil {
 		return "", err
 	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, macKey)
+	_, _ = mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payload + "." + sig, nil
 }
 
-func decodeFlowSnapshotToken(raw string) (flowSnapshotToken, error) {
-	data, err := base64.RawURLEncoding.DecodeString(raw)
+func decodeFlowSnapshotToken(raw string, macKey []byte) (flowSnapshotToken, error) {
+	payload, sigB64, ok := strings.Cut(raw, ".")
+	if !ok || payload == "" || sigB64 == "" {
+		return flowSnapshotToken{}, errors.New("malformed snapshot")
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return flowSnapshotToken{}, errors.New("malformed snapshot signature")
+	}
+	mac := hmac.New(sha256.New, macKey)
+	_, _ = mac.Write([]byte(payload))
+	if !hmac.Equal(gotSig, mac.Sum(nil)) {
+		return flowSnapshotToken{}, errors.New("invalid snapshot signature")
+	}
+	data, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
 		return flowSnapshotToken{}, err
 	}
@@ -372,22 +396,23 @@ func encodeFlowCursor(cur flowCursorToken) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-func decodeFlowCursor(raw, expectedList string) (flowCursorToken, error) {
+func decodeFlowCursor(raw, expectedProject, expectedSnapshot, expectedList string) (flowCursorToken, time.Time, error) {
 	data, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return flowCursorToken{}, domain.Invalid("invalid after cursor")
+		return flowCursorToken{}, time.Time{}, domain.Invalid("invalid after cursor")
 	}
 	var cur flowCursorToken
 	if err := json.Unmarshal(data, &cur); err != nil {
-		return flowCursorToken{}, domain.Invalid("invalid after cursor")
+		return flowCursorToken{}, time.Time{}, domain.Invalid("invalid after cursor")
 	}
-	if cur.List != expectedList || cur.Time == "" || !observerUUID(cur.ID) {
-		return flowCursorToken{}, domain.Invalid("after cursor does not match list query")
+	if cur.Project != expectedProject || cur.Snapshot != expectedSnapshot || cur.List != expectedList || cur.Time == "" || !observerUUID(cur.ID) {
+		return flowCursorToken{}, time.Time{}, domain.Invalid("after cursor does not match project, snapshot, or list query")
 	}
-	if _, err := parseRequiredRFC3339(cur.Time); err != nil {
-		return flowCursorToken{}, domain.Invalid("invalid after cursor timestamp")
+	ts, err := parseRequiredRFC3339(cur.Time)
+	if err != nil {
+		return flowCursorToken{}, time.Time{}, domain.Invalid("invalid after cursor timestamp")
 	}
-	return cur, nil
+	return cur, ts, nil
 }
 
 func loadFlowProjectDatasetTx(ctx context.Context, tx *sql.Tx, projectID string) (flowProjectDataset, error) {
@@ -573,7 +598,7 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 		}
 		_, _ = h.Write([]byte{'\n'})
 	}
-	writeLine("tz", ds.timezone)
+	writeLine("proj", ds.project.ID, strconv.FormatBool(ds.project.Archived), ds.timezone)
 	for _, u := range ds.units {
 		writeLine("u", u.ID, string(u.Boundary), u.TargetBranch, u.UpdatedAt, string(u.Outcome),
 			string(u.DeliverySource), formatFlowOptTime(u.CommittedAt), formatFlowOptTime(u.DeliveredAt),
@@ -585,6 +610,12 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 	}
 	for _, r := range ds.metrics.requests {
 		writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt))
+		for _, card := range ds.metrics.cardsByReq[r.ID] {
+			writeLine("card", card.ID, card.State, card.ReviewStatus, strconv.FormatInt(card.Version, 10), formatFlowOptTime(card.CreatedAt))
+			for _, tr := range ds.metrics.transitions[card.ID] {
+				writeLine("tr", strconv.FormatInt(tr.RowID, 10), tr.From, tr.To, tr.Action, tr.CreatedAt.Format(time.RFC3339Nano))
+			}
+		}
 		for _, chk := range ds.checksByReq[r.ID] {
 			writeLine("c", chk.ID, string(chk.Kind), strconv.Itoa(chk.Attempt), chk.StartedAt, formatFlowOptTime(chk.FinishedAtTime), string(chk.Outcome))
 		}
@@ -605,7 +636,7 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 		}
 	}
 	for _, t := range ds.metrics.turns {
-		writeLine("t", t.ClaimID, t.Status, t.ClaimedAt.Format(time.RFC3339Nano), formatFlowOptTime(t.EndedAt), formatFlowOptTime(t.UnblockedAt), strconv.FormatBool(t.Blocked))
+		writeLine("t", t.ClaimID, t.Status, t.ClaimedAt.Format(time.RFC3339Nano), formatFlowOptTime(t.EndedAt), formatFlowOptTime(t.ReconciledAt), formatFlowOptTime(t.UnblockedAt), strconv.FormatBool(t.Blocked))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -635,11 +666,7 @@ type projectedUnit struct {
 }
 
 func buildProjectFlowReport(ds flowProjectDataset, q ProjectFlowMetricsQuery, bucket string, w resolvedWindow, snapshotID string) (ProjectFlowMetricsReport, error) {
-	timelines := make(map[string]cardTimeline, len(ds.metrics.cards))
-	for _, c := range ds.metrics.cards {
-		req := ds.metrics.requestByID[c.RequestID]
-		timelines[c.ID] = buildCardTimeline(c, req.ProtocolVersion, ds.metrics.transitions[c.ID], w.endAt)
-	}
+	timelines := buildTimelines(ds.metrics, w.endAt)
 
 	projected := make([]projectedUnit, 0, len(ds.units))
 	projByID := make(map[string]projectedUnit, len(ds.units))
@@ -676,7 +703,7 @@ func buildProjectFlowReport(ds flowProjectDataset, q ProjectFlowMetricsQuery, bu
 		if limit == 0 {
 			limit = DefaultFlowPageLimit
 		}
-		page, err := buildFlowListPage(q.List, projected, unlinked, q.After, limit)
+		page, err := buildFlowListPage(q.ProjectID, snapshotID, q.List, projected, unlinked, q.After, limit)
 		if err != nil {
 			return ProjectFlowMetricsReport{}, err
 		}
@@ -688,10 +715,15 @@ func buildProjectFlowReport(ds flowProjectDataset, q ProjectFlowMetricsQuery, bu
 		if !ok {
 			return ProjectFlowMetricsReport{}, &domain.Error{Code: "not_found", Message: "flow unit not found"}
 		}
+		var delivRev, targetRev string
+		if pu.item.State == FlowUnitStateDelivered {
+			delivRev = pu.unit.DeliveredRevision
+			targetRev = pu.unit.DeliveredTargetRevision
+		}
 		report.Unit = &FlowUnitHistory{
 			Item:         pu.item,
-			DeliveredRev: pu.unit.DeliveredRevision,
-			TargetRev:    pu.unit.DeliveredTargetRevision,
+			DeliveredRev: delivRev,
+			TargetRev:    targetRev,
 			Attempts:     pu.attempts,
 		}
 	}
@@ -892,11 +924,11 @@ func projectAttempt(ds flowProjectDataset, a loadedFlowAttempt, obsEnd time.Time
 	checks := visibleChecksForAttempt(ds.checksByReq[req.ID], obsEnd, w, mark)
 	turns := turnsForRequest(ds.metrics.turns, req.ID)
 	usage := buildUsage(turns, w)
-	revTel := buildReviewTelemetryCoverage(ds.metrics.reviews[req.ID], w)
+	revTel := buildReviewTelemetryCoverage(ds.metrics.reviews[req.ID], w, false)
 
 	var ecPtr *loadedExternalCompletion
 	var domEC *domain.ExternalCompletion
-	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && w.beforeEnd(ec.RecordedAt) {
+	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && !ec.RecordedAt.After(w.asOf) {
 		c := ec
 		ecPtr = &c
 		domEC = &domain.ExternalCompletion{
@@ -1051,6 +1083,11 @@ func collectAttemptActiveACP(turns []loadedTurn, reqID string, obsStart, obsEnd 
 			continue
 		}
 		mark(t.ClaimedAt)
+		if t.EndedAt == nil && t.ReconciledAt != nil && w.beforeEnd(*t.ReconciledAt) {
+			mark(*t.ReconciledAt)
+			b.unknownCount++
+			continue
+		}
 		tEnd := obsEnd
 		if t.EndedAt != nil && w.beforeEnd(*t.EndedAt) {
 			mark(*t.EndedAt)
@@ -1261,15 +1298,23 @@ func countVisibleReviews(revs []loadedReview, w resolvedWindow) int {
 	return n
 }
 
-func buildReviewTelemetryCoverage(revs []loadedReview, w resolvedWindow) FlowReviewTelemetryCoverage {
+func buildReviewTelemetryCoverage(revs []loadedReview, w resolvedWindow, clipToFrom bool) FlowReviewTelemetryCoverage {
 	var out FlowReviewTelemetryCoverage
 	var durSum, tokSum int64
 	hasDur, hasTok := false, false
 	for _, rv := range revs {
-		if !w.beforeEnd(rv.CreatedAt) {
+		if clipToFrom {
+			if !w.containsTime(rv.CreatedAt) {
+				continue
+			}
+		} else if !w.beforeEnd(rv.CreatedAt) {
 			continue
 		}
 		out.TotalRounds++
+		if rv.FinishedAt == nil || !w.beforeEnd(*rv.FinishedAt) {
+			out.UnknownRounds++
+			continue
+		}
 		switch rv.TelemetryStatus {
 		case domain.RequestReviewTelemetryComplete:
 			out.CompleteRounds++
@@ -1379,11 +1424,15 @@ func buildFlowUnitListItem(
 }
 
 func activeCardStagesForRequest(ds flowProjectDataset, reqID string, timelines map[string]cardTimeline, w resolvedWindow) []string {
+	req, ok := ds.metrics.requestByID[reqID]
+	if !ok || attemptClosedAt(req, w) != nil {
+		return []string{}
+	}
 	seen := make(map[string]bool)
 	for _, c := range ds.metrics.cardsByReq[reqID] {
 		tl := timelines[c.ID]
-		st, exists := cardStateAtCutoff(tl, w)
-		if exists && st != "" && st != "done" {
+		st, exists, known := tl.stageAtBacklog(w)
+		if known && exists && st != "" && st != "done" {
 			seen[st] = true
 		}
 	}
@@ -1396,40 +1445,17 @@ func activeCardStagesForRequest(ds flowProjectDataset, reqID string, timelines m
 	return stages
 }
 
-func cardStateAtCutoff(tl cardTimeline, w resolvedWindow) (string, bool) {
-	if tl.card.CreatedAt != nil && !w.beforeEnd(*tl.card.CreatedAt) {
-		return "", false
-	}
-	stage := ""
-	if tl.card.CreatedAt != nil {
-		stage = "planned"
-	}
-	for _, tr := range tl.transitions {
-		if !w.beforeEnd(tr.CreatedAt) {
-			break
-		}
-		stage = tr.To
-	}
-	if stage == "" {
-		return tl.card.State, true
-	}
-	return stage, true
-}
-
 func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolvedWindow) ([]string, string) {
 	if state == FlowUnitStateDelivered || state == FlowUnitStateCancelled {
 		return []string{}, ""
 	}
-	if state == FlowUnitStateIncoming {
-		return []string{"not_started"}, "start_request"
-	}
-	reasons := make([]string, 0, 4)
+	reasons := make([]string, 0, 5)
 	action := ""
 	if state == FlowUnitStateAwaitingDelivery {
 		reasons = append(reasons, "awaiting_delivery")
 		action = "confirm_delivery"
 	}
-	if hasOpenDecisionAt(ds.metrics.decisions[reqID], w) {
+	if hasOpenDecisionAt(ds, reqID, w) {
 		reasons = append(reasons, "owner_decision")
 		if action == "" {
 			action = "answer_decision"
@@ -1444,11 +1470,21 @@ func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolv
 	if hasOpenReviewOrCheckAt(ds, reqID, w) {
 		reasons = append(reasons, "check_running")
 	}
+	if state == FlowUnitStateIncoming {
+		reasons = append(reasons, "not_started")
+		if action == "" {
+			action = "start_request"
+		}
+	}
 	return reasons, action
 }
 
-func hasOpenDecisionAt(decs []loadedDecision, w resolvedWindow) bool {
-	for _, d := range decs {
+func hasOpenDecisionAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool {
+	req, ok := ds.metrics.requestByID[reqID]
+	if !ok || attemptClosedAt(req, w) != nil {
+		return false
+	}
+	for _, d := range ds.metrics.decisions[reqID] {
 		if !w.beforeEnd(d.CreatedAt) {
 			continue
 		}
@@ -1480,10 +1516,17 @@ func hasOpenBlockAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool 
 		}
 	}
 	for _, t := range ds.metrics.turns {
-		if t.RequestID != reqID || !t.Blocked || t.EndedAt == nil || !w.beforeEnd(*t.EndedAt) {
+		if t.RequestID != reqID || !t.Blocked {
 			continue
 		}
-		if (t.UnblockedAt == nil || !w.beforeEnd(*t.UnblockedAt)) && !hasReleaseMessageAfter(msgs, t.Participant, *t.EndedAt, w) {
+		start := t.EndedAt
+		if start == nil {
+			start = t.ReconciledAt
+		}
+		if start == nil || !w.beforeEnd(*start) {
+			continue
+		}
+		if (t.UnblockedAt == nil || !w.beforeEnd(*t.UnblockedAt)) && !hasReleaseMessageAfter(msgs, t.Participant, *start, w) {
 			return true
 		}
 	}
@@ -1504,6 +1547,42 @@ func hasOpenReviewOrCheckAt(ds flowProjectDataset, reqID string, w resolvedWindo
 	return false
 }
 
+func compareRFC3339Instants(aRaw, bRaw string) int {
+	ta, errA := parseRequiredRFC3339(aRaw)
+	tb, errB := parseRequiredRFC3339(bRaw)
+	if errA != nil || errB != nil {
+		return strings.Compare(aRaw, bRaw)
+	}
+	if ta.Before(tb) {
+		return -1
+	}
+	if ta.After(tb) {
+		return 1
+	}
+	return 0
+}
+
+func addFlowWaitsBreakdown(dst *FlowWaitsBreakdown, src FlowWaitsBreakdown) {
+	dst.DecisionWaitMS += src.DecisionWaitMS
+	dst.BlockWaitMS += src.BlockWaitMS
+	dst.ReviewQueueWaitMS += src.ReviewQueueWaitMS
+	dst.ReviewRunWaitMS += src.ReviewRunWaitMS
+	dst.ExternalChecksWaitMS += src.ExternalChecksWaitMS
+	dst.CheckWaitMS += src.CheckWaitMS
+	dst.DeliveryWaitMS += src.DeliveryWaitMS
+	dst.ActiveACPMS += src.ActiveACPMS
+	dst.DecisionAndCheckCombinedMS += src.DecisionAndCheckCombinedMS
+	dst.DecisionAndCheckOverlapMS += src.DecisionAndCheckOverlapMS
+	dst.AllWaitsCombinedMS += src.AllWaitsCombinedMS
+	dst.AllWaitsOverlapMS += src.AllWaitsOverlapMS
+	dst.ChecksDuringActiveACPMS += src.ChecksDuringActiveACPMS
+	dst.ChecksOutsideActiveACPMS += src.ChecksOutsideActiveACPMS
+	dst.HumanResponderWaitMS += src.HumanResponderWaitMS
+	dst.InitiatorResponderWaitMS += src.InitiatorResponderWaitMS
+	dst.UnknownResponderWaitMS += src.UnknownResponderWaitMS
+	dst.UnknownIntervals += src.UnknownIntervals
+}
+
 func collectUnlinkedRequests(ds flowProjectDataset, w resolvedWindow) []FlowUnlinkedRequestItem {
 	out := []FlowUnlinkedRequestItem{}
 	for _, r := range ds.metrics.requests {
@@ -1520,19 +1599,10 @@ func collectUnlinkedRequests(ds flowProjectDataset, w resolvedWindow) []FlowUnli
 		})
 	}
 	slices.SortStableFunc(out, func(a, b FlowUnlinkedRequestItem) int {
-		if a.CreatedAt != b.CreatedAt {
-			if a.CreatedAt < b.CreatedAt {
-				return -1
-			}
-			return 1
+		if cmp := compareRFC3339Instants(a.CreatedAt, b.CreatedAt); cmp != 0 {
+			return cmp
 		}
-		if a.RequestID < b.RequestID {
-			return -1
-		}
-		if a.RequestID > b.RequestID {
-			return 1
-		}
-		return 0
+		return strings.Compare(a.RequestID, b.RequestID)
 	})
 	return out
 }
@@ -1541,14 +1611,15 @@ func buildFlowSummary(ds flowProjectDataset, projected []projectedUnit, unlinked
 	var tp FlowBucketThroughput
 	var stateCounts FlowCFDCounts
 	var wipAgeAcc, waitStartAcc durationAccumulator
-	var totalWaits waitIntervalBundle
+	var sumWaits FlowWaitsBreakdown
 	var allPoints, localPoints, targetPoints []FlowLeadTimePoint
 	cancelledOpen := 0
 	extAssistedDelivered := 0
 	lateExtDeclaredDelivered := 0
 
 	for _, pu := range projected {
-		totalWaits.append(pu.waitBundle)
+		// Compute de-overlapped waits strictly within each unit, then sum across units.
+		addFlowWaitsBreakdown(&sumWaits, pu.item.Waits)
 		switch pu.item.State {
 		case FlowUnitStateIncoming:
 			stateCounts.Incoming++
@@ -1616,10 +1687,10 @@ func buildFlowSummary(ds flowProjectDataset, projected []projectedUnit, unlinked
 		StateCounts:           stateCounts,
 		OpenWIPAgeMS:          wipAgeAcc.summary(),
 		WaitToStartMS:         waitStartAcc.summary(),
-		Waits:                 totalWaits.breakdown(),
+		Waits:                 sumWaits,
 		Autonomy:              autonomy,
 		Usage:                 buildUsage(linkedTurns, w),
-		ReviewTelemetry:       buildReviewTelemetryCoverage(linkedReviews, w),
+		ReviewTelemetry:       buildReviewTelemetryCoverage(linkedReviews, w, true),
 		UnlinkedRequests:      len(unlinked),
 		CancelledOpenRequests: cancelledOpen,
 	}
@@ -1628,19 +1699,10 @@ func buildFlowSummary(ds flowProjectDataset, projected []projectedUnit, unlinked
 func buildLeadTimeDistribution(points []FlowLeadTimePoint) FlowLeadTimeDistribution {
 	sorted := append([]FlowLeadTimePoint(nil), points...)
 	slices.SortStableFunc(sorted, func(a, b FlowLeadTimePoint) int {
-		if a.DeliveredAt != b.DeliveredAt {
-			if a.DeliveredAt < b.DeliveredAt {
-				return -1
-			}
-			return 1
+		if cmp := compareRFC3339Instants(a.DeliveredAt, b.DeliveredAt); cmp != 0 {
+			return cmp
 		}
-		if a.UnitID < b.UnitID {
-			return -1
-		}
-		if a.UnitID > b.UnitID {
-			return 1
-		}
-		return 0
+		return strings.Compare(a.UnitID, b.UnitID)
 	})
 	if len(sorted) == 0 {
 		return FlowLeadTimeDistribution{Points: []FlowLeadTimePoint{}}
@@ -1744,7 +1806,7 @@ func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, w re
 	if requestHadBlockAt(ds, req.ID, w) {
 		hasInterv = true
 	}
-	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && w.beforeEnd(ec.RecordedAt) {
+	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && !ec.RecordedAt.After(w.asOf) {
 		hasInterv = true
 		markSource(ec.AssistanceSource)
 	}
@@ -1765,28 +1827,71 @@ func requestHadBlockAt(ds flowProjectDataset, reqID string, w resolvedWindow) bo
 	return false
 }
 
+// resolveCivilDateStart returns the earliest valid instant on civil date (y,m,d)
+// in loc, or ok=false if that civil date was completely skipped by a timezone
+// transition (e.g. Pacific/Apia 2011-12-30).
+func resolveCivilDateStart(y int, m time.Month, d int, loc *time.Location) (time.Time, bool) {
+	cand := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if cand.Year() == y && cand.Month() == m && cand.Day() == d {
+		return cand, true
+	}
+	// Midnight fell in a DST spring-forward gap or skipped date: probe hour/minute forward.
+	for hour := range 24 {
+		c := time.Date(y, m, d, hour, 0, 0, 0, loc)
+		if c.Year() == y && c.Month() == m && c.Day() == d {
+			// Walk back minute-by-minute within the preceding hour to find exact transition instant.
+			best := c
+			for step := 1; step <= 60; step++ {
+				prev := best.Add(-time.Minute)
+				if prev.Year() == y && prev.Month() == m && prev.Day() == d {
+					best = prev
+				} else {
+					break
+				}
+			}
+			return best, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func nextValidCivilStart(civilUTC time.Time, stepDays int, loc *time.Location, afterUTC time.Time) (time.Time, time.Time) {
+	nextCivil := civilUTC.AddDate(0, 0, stepDays)
+	for range 14 {
+		if ts, ok := resolveCivilDateStart(nextCivil.Year(), nextCivil.Month(), nextCivil.Day(), loc); ok && ts.UTC().After(afterUTC) {
+			return nextCivil, ts
+		}
+		nextCivil = nextCivil.AddDate(0, 0, 1)
+	}
+	return nextCivil, afterUTC.Add(time.Duration(stepDays) * 24 * time.Hour).In(loc)
+}
+
 func buildFlowSeries(ds flowProjectDataset, projected []projectedUnit, bucket string, w resolvedWindow) []FlowSeriesBucket {
 	loc := ds.loc
 	fromLocal := w.from.In(loc)
-	curStart := time.Date(fromLocal.Year(), fromLocal.Month(), fromLocal.Day(), 0, 0, 0, 0, loc)
+	civilUTC := time.Date(fromLocal.Year(), fromLocal.Month(), fromLocal.Day(), 0, 0, 0, 0, time.UTC)
+	stepDays := 1
 	if bucket == FlowBucketWeek {
-		offset := (int(curStart.Weekday()) + 6) % 7
-		curStart = curStart.AddDate(0, 0, -offset)
+		offset := (int(civilUTC.Weekday()) + 6) % 7
+		civilUTC = civilUTC.AddDate(0, 0, -offset)
+		stepDays = 7
+	}
+	curStart, ok := resolveCivilDateStart(civilUTC.Year(), civilUTC.Month(), civilUTC.Day(), loc)
+	if !ok {
+		civilUTC, curStart = nextValidCivilStart(civilUTC, 1, loc, w.from.Add(-48*time.Hour))
 	}
 
 	series := []FlowSeriesBucket{}
-	for curStart.UTC().Before(w.endAt) || (len(series) == 0 && curStart.UTC().Equal(w.endAt)) {
-		nextStart := curStart.AddDate(0, 0, 1)
-		if bucket == FlowBucketWeek {
-			nextStart = curStart.AddDate(0, 0, 7)
-		}
-		series = append(series, buildFlowSeriesBucket(ds, projected, curStart, nextStart, w))
+	for len(series) <= MaxFlowWindowDays+2 && (curStart.UTC().Before(w.endAt) || (len(series) == 0 && curStart.UTC().Equal(w.endAt))) {
+		nextCivil, nextStart := nextValidCivilStart(civilUTC, stepDays, loc, curStart.UTC())
+		series = append(series, buildFlowSeriesBucket(ds, projected, civilUTC.Format("2006-01-02"), curStart, nextStart, w))
+		civilUTC = nextCivil
 		curStart = nextStart
 	}
 	return series
 }
 
-func buildFlowSeriesBucket(ds flowProjectDataset, projected []projectedUnit, curStart, nextStart time.Time, w resolvedWindow) FlowSeriesBucket {
+func buildFlowSeriesBucket(ds flowProjectDataset, projected []projectedUnit, label string, curStart, nextStart time.Time, w resolvedWindow) FlowSeriesBucket {
 	bStartUTC := curStart.UTC()
 	bEndUTC := nextStart.UTC()
 	partial := bStartUTC.Before(*w.from) || bEndUTC.After(w.endAt)
@@ -1802,7 +1907,7 @@ func buildFlowSeriesBucket(ds flowProjectDataset, projected []projectedUnit, cur
 		effStrict = w.strictEnd
 	}
 	return FlowSeriesBucket{
-		Label:      curStart.Format("2006-01-02"),
+		Label:      label,
 		Start:      effStart.Format(time.RFC3339Nano),
 		End:        effEnd.Format(time.RFC3339Nano),
 		Partial:    partial,
@@ -1871,17 +1976,19 @@ func flowListSortKey(kind string, it FlowUnitListItem) string {
 	return it.ArrivedAt
 }
 
-func buildFlowListPage(kind string, projected []projectedUnit, unlinked []FlowUnlinkedRequestItem, after string, limit int) (FlowListPage, error) {
+func buildFlowListPage(projectID, snapshotID, kind string, projected []projectedUnit, unlinked []FlowUnlinkedRequestItem, after string, limit int) (FlowListPage, error) {
 	var cur *flowCursorToken
+	var curTime time.Time
 	if after != "" {
-		decoded, err := decodeFlowCursor(after, kind)
+		decoded, ts, err := decodeFlowCursor(after, projectID, snapshotID, kind)
 		if err != nil {
 			return FlowListPage{}, err
 		}
 		cur = &decoded
+		curTime = ts
 	}
 	if kind == FlowListUnlinked {
-		return paginateUnlinked(unlinked, cur, limit)
+		return paginateUnlinked(projectID, snapshotID, unlinked, cur, curTime, limit)
 	}
 	filtered := make([]FlowUnitListItem, 0, len(projected))
 	for _, pu := range projected {
@@ -1890,30 +1997,20 @@ func buildFlowListPage(kind string, projected []projectedUnit, unlinked []FlowUn
 		}
 	}
 	slices.SortStableFunc(filtered, func(a, b FlowUnitListItem) int {
-		ka, kb := flowListSortKey(kind, a), flowListSortKey(kind, b)
-		if ka != kb {
-			if ka < kb {
-				return -1
-			}
-			return 1
+		if cmp := compareRFC3339Instants(flowListSortKey(kind, a), flowListSortKey(kind, b)); cmp != 0 {
+			return cmp
 		}
-		if a.UnitID < b.UnitID {
-			return -1
-		}
-		if a.UnitID > b.UnitID {
-			return 1
-		}
-		return 0
+		return strings.Compare(a.UnitID, b.UnitID)
 	})
-	return sliceFlowUnitPage(kind, filtered, cur, limit)
+	return sliceFlowUnitPage(projectID, snapshotID, kind, filtered, cur, curTime, limit)
 }
 
-func sliceFlowUnitPage(kind string, filtered []FlowUnitListItem, cur *flowCursorToken, limit int) (FlowListPage, error) {
+func sliceFlowUnitPage(projectID, snapshotID, kind string, filtered []FlowUnitListItem, cur *flowCursorToken, curTime time.Time, limit int) (FlowListPage, error) {
 	startIdx := 0
 	if cur != nil {
 		for startIdx < len(filtered) {
-			k := flowListSortKey(kind, filtered[startIdx])
-			if k > cur.Time || (k == cur.Time && filtered[startIdx].UnitID > cur.ID) {
+			kt, err := parseRequiredRFC3339(flowListSortKey(kind, filtered[startIdx]))
+			if err == nil && (kt.After(curTime) || (kt.Equal(curTime) && filtered[startIdx].UnitID > cur.ID)) {
 				break
 			}
 			startIdx++
@@ -1924,7 +2021,7 @@ func sliceFlowUnitPage(kind string, filtered []FlowUnitListItem, cur *flowCursor
 	var nextCursor *string
 	if endIdx < len(filtered) && len(pageItems) > 0 {
 		last := pageItems[len(pageItems)-1]
-		enc, err := encodeFlowCursor(flowCursorToken{List: kind, Time: flowListSortKey(kind, last), ID: last.UnitID})
+		enc, err := encodeFlowCursor(flowCursorToken{Project: projectID, Snapshot: snapshotID, List: kind, Time: flowListSortKey(kind, last), ID: last.UnitID})
 		if err != nil {
 			return FlowListPage{}, err
 		}
@@ -1958,12 +2055,13 @@ func matchesFlowListKind(kind string, pu projectedUnit) bool {
 	}
 }
 
-func paginateUnlinked(unlinked []FlowUnlinkedRequestItem, cur *flowCursorToken, limit int) (FlowListPage, error) {
+func paginateUnlinked(projectID, snapshotID string, unlinked []FlowUnlinkedRequestItem, cur *flowCursorToken, curTime time.Time, limit int) (FlowListPage, error) {
 	total := len(unlinked)
 	startIdx := 0
 	if cur != nil {
 		for startIdx < len(unlinked) {
-			if unlinked[startIdx].CreatedAt > cur.Time || (unlinked[startIdx].CreatedAt == cur.Time && unlinked[startIdx].RequestID > cur.ID) {
+			kt, err := parseRequiredRFC3339(unlinked[startIdx].CreatedAt)
+			if err == nil && (kt.After(curTime) || (kt.Equal(curTime) && unlinked[startIdx].RequestID > cur.ID)) {
 				break
 			}
 			startIdx++
@@ -1974,7 +2072,7 @@ func paginateUnlinked(unlinked []FlowUnlinkedRequestItem, cur *flowCursorToken, 
 	var nextCursor *string
 	if endIdx < len(unlinked) && len(pageItems) > 0 {
 		last := pageItems[len(pageItems)-1]
-		enc, err := encodeFlowCursor(flowCursorToken{List: FlowListUnlinked, Time: last.CreatedAt, ID: last.RequestID})
+		enc, err := encodeFlowCursor(flowCursorToken{Project: projectID, Snapshot: snapshotID, List: FlowListUnlinked, Time: last.CreatedAt, ID: last.RequestID})
 		if err != nil {
 			return FlowListPage{}, err
 		}

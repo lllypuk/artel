@@ -128,6 +128,16 @@ func assertFlowStatsValidationPrivacyAndStale(t *testing.T, f workAPI, r1 domain
 	if err := json.Unmarshal(staleRaw, &apiErr); err != nil || apiErr.Code != "stale_snapshot" {
 		t.Fatalf("expected 409 stale_snapshot, got %s err=%v", staleRaw, err)
 	}
+	// Explicitly empty flow creation options and continuation overrides are rejected 400.
+	for _, body := range []map[string]any{
+		{"project_id": f.project, "goal": "empty target", "flow_target_branch": ""},
+		{"project_id": f.project, "goal": "empty tz", "flow_timezone": ""},
+		{"project_id": f.project, "goal": "empty prev", "flow_previous_request": ""},
+		{"project_id": f.project, "goal": "prev with empty target", "flow_previous_request": r1.ID, "flow_target_branch": ""},
+	} {
+		f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), body, http.StatusBadRequest)
+	}
+
 	// Cancel reason must not leak into flow stats list either.
 	listRaw := f.call(f.owner, http.MethodGet, "/v1/stats/projects/"+f.project+"/flow?list=cancelled", "", nil, http.StatusOK)
 	if strings.Contains(string(listRaw), "PRIVATE_CANCEL_REASON") {

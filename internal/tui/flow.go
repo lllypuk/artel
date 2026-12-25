@@ -51,10 +51,16 @@ type FlowViewState struct {
 	SnapshotID  string
 	Report      *store.ProjectFlowMetricsReport
 	Loading     bool
+	Stale       bool
 	StaleNotice string
 	LoadError   string
 	FetchedAt   time.Time
 	ActiveQuery string
+}
+
+func flowParamsKey(p FlowFetchParams) string {
+	return fmt.Sprintf("flow:%s:%s:%s:%s:%s:%s:%d",
+		p.ProjectID, p.Bucket, p.List, p.UnitID, p.SnapshotID, p.After, p.Limit)
 }
 
 type FlowUpdate struct {
@@ -87,9 +93,25 @@ func (f *FlowViewState) fetchParams() FlowFetchParams {
 }
 
 func (f *FlowViewState) queryKey() string {
-	p := f.fetchParams()
-	return fmt.Sprintf("flow:%s:%s:%s:%s:%s:%s:%d",
-		p.ProjectID, p.Bucket, p.List, p.UnitID, p.SnapshotID, p.After, p.Limit)
+	return flowParamsKey(f.fetchParams())
+}
+
+func (f *FlowViewState) prepareManualRefresh(cur *ViewFrame) Action {
+	f.SnapshotID = ""
+	f.Stale = false
+	f.StaleNotice = ""
+	f.LoadError = ""
+	f.CurrentCursor = ""
+	f.CursorStack = nil
+	if f.Mode != FlowModeSummary {
+		f.Mode = FlowModeSummary
+	}
+	if cur != nil {
+		cur.Scroll = 0
+	}
+	f.Loading = true
+	f.ActiveQuery = f.queryKey()
+	return f.fetchAction()
 }
 
 func (f *FlowViewState) fetchAction() Action {
@@ -165,7 +187,7 @@ func (s *State) handleFlowKey(k Key, pageHeight int) Action {
 	case FlowModeSummary:
 		return s.handleFlowSummaryKey(cur, f, k, pageHeight)
 	case FlowModeList:
-		return s.handleFlowListKey(cur, f, k)
+		return s.handleFlowListKey(cur, f, k, pageHeight)
 	case FlowModeUnit:
 		return s.handleFlowUnitKey(cur, f, k, pageHeight)
 	default:
@@ -179,6 +201,7 @@ func (f *FlowViewState) resetToSummaryWithBucket(cur *ViewFrame, bucket string) 
 	f.SnapshotID = ""
 	f.CurrentCursor = ""
 	f.CursorStack = nil
+	f.Stale = false
 	f.StaleNotice = ""
 	f.LoadError = ""
 	cur.Scroll = 0
@@ -213,6 +236,7 @@ func (s *State) cycleFlowProject(cur *ViewFrame, f *FlowViewState, delta int) Ac
 	f.SelectedIdx = 0
 	f.AttemptIdx = 0
 	f.Report = nil
+	f.Stale = false
 	f.StaleNotice = ""
 	f.LoadError = ""
 	cur.Scroll = 0
@@ -224,6 +248,13 @@ func (s *State) cycleFlowProject(cur *ViewFrame, f *FlowViewState, delta int) Ac
 func (s *State) handleFlowBack(cur *ViewFrame, f *FlowViewState) Action {
 	switch f.Mode {
 	case FlowModeUnit:
+		if f.Stale || f.SnapshotID == "" {
+			f.Mode = FlowModeSummary
+			f.CurrentCursor = ""
+			f.CursorStack = nil
+			cur.Scroll = 0
+			return Action{Kind: ActionNone}
+		}
 		if f.ListKind != "" {
 			f.Mode = FlowModeList
 			f.StaleNotice = ""
@@ -237,7 +268,12 @@ func (s *State) handleFlowBack(cur *ViewFrame, f *FlowViewState) Action {
 		return Action{Kind: ActionNone}
 	case FlowModeList:
 		f.Mode = FlowModeSummary
-		f.StaleNotice = ""
+		if f.Stale {
+			f.CurrentCursor = ""
+			f.CursorStack = nil
+		} else {
+			f.StaleNotice = ""
+		}
 		cur.Scroll = 0
 		return Action{Kind: ActionNone}
 	default:
@@ -278,7 +314,26 @@ func (s *State) handleFlowSummaryKey(cur *ViewFrame, f *FlowViewState, k Key, pa
 	}
 }
 
-func (s *State) handleFlowListKey(cur *ViewFrame, f *FlowViewState, k Key) Action {
+func (s *State) handleFlowListKey(cur *ViewFrame, f *FlowViewState, k Key, pageHeight int) Action {
+	if moveFlowListSelection(f, k, max(1, pageHeight-3)) {
+		return Action{Kind: ActionNone}
+	}
+	if f.Stale {
+		return Action{Kind: ActionNone}
+	}
+	switch {
+	case matchRune(k, "nNтТ"):
+		return f.advanceFlowListPage(cur)
+	case matchRune(k, "bBиИ"):
+		return f.retreatFlowListPage(cur)
+	case k.Code == KeyEnter:
+		return s.openSelectedFlowRow(cur, f)
+	default:
+		return Action{Kind: ActionNone}
+	}
+}
+
+func moveFlowListSelection(f *FlowViewState, k Key, step int) bool {
 	count := f.currentListRowCount()
 	switch {
 	case k.Code == KeyUp || matchRune(k, "kKлЛ"):
@@ -286,40 +341,66 @@ func (s *State) handleFlowListKey(cur *ViewFrame, f *FlowViewState, k Key) Actio
 			f.SelectedIdx--
 			f.syncSelectedUnitID()
 		}
-		return Action{Kind: ActionNone}
+		return true
 	case k.Code == KeyDown || matchRune(k, "jJоО"):
 		if count > 0 && f.SelectedIdx < count-1 {
 			f.SelectedIdx++
 			f.syncSelectedUnitID()
 		}
-		return Action{Kind: ActionNone}
-	case matchRune(k, "nNтТ"):
-		if f.Report != nil && f.Report.List != nil && f.Report.List.NextCursor != nil && *f.Report.List.NextCursor != "" {
-			f.CursorStack = append(f.CursorStack, f.CurrentCursor)
-			f.CurrentCursor = *f.Report.List.NextCursor
-			f.SelectedIdx = 0
-			cur.Scroll = 0
-			f.Loading = true
-			f.ActiveQuery = f.queryKey()
-			return f.fetchAction()
+		return true
+	case k.Code == KeyPageUp:
+		if count > 0 {
+			f.SelectedIdx = max(0, f.SelectedIdx-step)
+			f.syncSelectedUnitID()
 		}
-		return Action{Kind: ActionNone}
-	case matchRune(k, "bBиИ"):
-		if len(f.CursorStack) > 0 {
-			f.CurrentCursor = f.CursorStack[len(f.CursorStack)-1]
-			f.CursorStack = f.CursorStack[:len(f.CursorStack)-1]
-			f.SelectedIdx = 0
-			cur.Scroll = 0
-			f.Loading = true
-			f.ActiveQuery = f.queryKey()
-			return f.fetchAction()
+		return true
+	case k.Code == KeyPageDown:
+		if count > 0 {
+			f.SelectedIdx = min(count-1, f.SelectedIdx+step)
+			f.syncSelectedUnitID()
 		}
-		return Action{Kind: ActionNone}
-	case k.Code == KeyEnter:
-		return s.openSelectedFlowRow(cur, f)
+		return true
+	case k.Code == KeyHome:
+		if count > 0 {
+			f.SelectedIdx = 0
+			f.syncSelectedUnitID()
+		}
+		return true
+	case k.Code == KeyEnd:
+		if count > 0 {
+			f.SelectedIdx = count - 1
+			f.syncSelectedUnitID()
+		}
+		return true
 	default:
+		return false
+	}
+}
+
+func (f *FlowViewState) advanceFlowListPage(cur *ViewFrame) Action {
+	if f.SnapshotID == "" || f.Report == nil || f.Report.List == nil || f.Report.List.NextCursor == nil || *f.Report.List.NextCursor == "" {
 		return Action{Kind: ActionNone}
 	}
+	f.CursorStack = append(f.CursorStack, f.CurrentCursor)
+	f.CurrentCursor = *f.Report.List.NextCursor
+	f.SelectedIdx = 0
+	cur.Scroll = 0
+	f.Loading = true
+	f.ActiveQuery = f.queryKey()
+	return f.fetchAction()
+}
+
+func (f *FlowViewState) retreatFlowListPage(cur *ViewFrame) Action {
+	if f.SnapshotID == "" || len(f.CursorStack) == 0 {
+		return Action{Kind: ActionNone}
+	}
+	f.CurrentCursor = f.CursorStack[len(f.CursorStack)-1]
+	f.CursorStack = f.CursorStack[:len(f.CursorStack)-1]
+	f.SelectedIdx = 0
+	cur.Scroll = 0
+	f.Loading = true
+	f.ActiveQuery = f.queryKey()
+	return f.fetchAction()
 }
 
 func (s *State) openSelectedFlowRow(cur *ViewFrame, f *FlowViewState) Action {
@@ -455,8 +536,11 @@ func (s *State) ApplyFlow(upd FlowUpdate) {
 	f.Loading = false
 	if upd.Err != nil {
 		if errors.Is(upd.Err, ErrFlowStaleSnapshot) {
+			f.Stale = true
 			f.StaleNotice = "Снимок устарел после новых фактов — нажмите r для обновления сводки"
 			f.SnapshotID = ""
+			f.CurrentCursor = ""
+			f.CursorStack = nil
 			f.LoadError = ""
 			return
 		}
@@ -470,6 +554,7 @@ func (s *State) ApplyFlow(upd FlowUpdate) {
 	f.Report = &rep
 	f.SnapshotID = rep.SnapshotID
 	f.FetchedAt = upd.FetchedAt
+	f.Stale = false
 	f.LoadError = ""
 	f.StaleNotice = ""
 
@@ -509,8 +594,7 @@ func (r *runner) launchFlowFetch(detCtx context.Context, seq uint64, next pendin
 		return
 	}
 	params := *act.FlowParams
-	qKey := fmt.Sprintf("flow:%s:%s:%s:%s:%s:%s:%d",
-		params.ProjectID, params.Bucket, params.List, params.UnitID, params.SnapshotID, params.After, params.Limit)
+	qKey := flowParamsKey(params)
 	go func() {
 		rep, err := r.client.GetProjectFlow(detCtx, params)
 		upd := &FlowUpdate{

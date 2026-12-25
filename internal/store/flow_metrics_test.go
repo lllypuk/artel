@@ -48,21 +48,8 @@ func TestFlowMetricsCriterion3AndPostCloseCI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cutoff at 09:50: age=40m, WIP=1, throughput=0.
-	fromEarly := base
-	to0950 := base.Add(50 * time.Minute)
-	rep0950, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
-		ProjectID: p.ID, From: &fromEarly, To: &to0950, AsOf: base.Add(50 * time.Minute), List: FlowListWIP,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep0950.Summary.WIP != 1 || rep0950.Summary.Throughput.Total != 0 || rep0950.List == nil || len(rep0950.List.Items) != 1 {
-		t.Fatalf("unexpected 09:50 report: summary=%+v list=%+v", rep0950.Summary, rep0950.List)
-	}
-	if got := rep0950.List.Items[0].AgeMS; got == nil || *got != (40*time.Minute).Milliseconds() {
-		t.Fatalf("expected 09:50 age=40m, got %v", got)
-	}
+	// Cutoff at 09:50: age=40m, WIP=1, throughput=0, and unit history must hide future delivery revisions.
+	assertCriterion3At0950(t, s, p.ID, r1.FlowUnitID, base)
 
 	// Window [09:30, 10:30): throughput=1, lead_time=60m, wait_to_start=10m, post-close CI=8m.
 	from0930 := base.Add(30 * time.Minute)
@@ -87,6 +74,33 @@ func TestFlowMetricsCriterion3AndPostCloseCI(t *testing.T) {
 	}
 	if repWin.Unit == nil || len(repWin.Unit.Attempts) != 2 {
 		t.Fatalf("expected 2 attempts in unit history, got %+v", repWin.Unit)
+	}
+}
+
+func assertCriterion3At0950(t *testing.T, s *Store, projectID, unitID string, base time.Time) {
+	t.Helper()
+	fromEarly := base
+	to0950 := base.Add(50 * time.Minute)
+	rep0950, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projectID, From: &fromEarly, To: &to0950, AsOf: base.Add(50 * time.Minute), List: FlowListWIP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep0950.Summary.WIP != 1 || rep0950.Summary.Throughput.Total != 0 || rep0950.List == nil || len(rep0950.List.Items) != 1 {
+		t.Fatalf("unexpected 09:50 report: summary=%+v list=%+v", rep0950.Summary, rep0950.List)
+	}
+	if got := rep0950.List.Items[0].AgeMS; got == nil || *got != (40*time.Minute).Milliseconds() {
+		t.Fatalf("expected 09:50 age=40m, got %v", got)
+	}
+	rep0950Unit, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projectID, From: &fromEarly, To: &to0950, AsOf: base.Add(50 * time.Minute), UnitID: unitID,
+	})
+	if err != nil || rep0950Unit.Unit == nil {
+		t.Fatalf("09:50 unit history failed: %+v err=%v", rep0950Unit.Unit, err)
+	}
+	if rep0950Unit.Unit.DeliveredRev != "" || rep0950Unit.Unit.TargetRev != "" {
+		t.Fatalf("09:50 unit history must not expose future delivery revisions: %+v", rep0950Unit.Unit)
 	}
 }
 
@@ -134,21 +148,55 @@ func TestFlowMetricsCriterion4OverlapAndResponderAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	seedSecondUnitDecision(t, s, p.ID, base, &now)
+
 	from := base
 	to := base.Add(60 * time.Minute)
-	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, From: &from, To: &to, AsOf: to})
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, From: &from, To: &to, AsOf: to, UnitID: r.FlowUnitID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := rep.Summary.Waits
-	if w.DecisionWaitMS != (10*time.Minute).Milliseconds() ||
-		w.CheckWaitMS != (15*time.Minute).Milliseconds() ||
-		w.DecisionAndCheckCombinedMS != (20*time.Minute).Milliseconds() ||
-		w.DecisionAndCheckOverlapMS != (5*time.Minute).Milliseconds() {
-		t.Fatalf("criterion 4 wait algebra mismatch: %+v", w)
+	uw := rep.Unit.Item.Waits
+	if uw.DecisionWaitMS != (10*time.Minute).Milliseconds() ||
+		uw.CheckWaitMS != (15*time.Minute).Milliseconds() ||
+		uw.DecisionAndCheckCombinedMS != (20*time.Minute).Milliseconds() ||
+		uw.DecisionAndCheckOverlapMS != (5*time.Minute).Milliseconds() {
+		t.Fatalf("criterion 4 unit wait algebra mismatch: %+v", uw)
 	}
-	if w.HumanResponderWaitMS != 0 || w.UnknownResponderWaitMS != (10*time.Minute).Milliseconds() {
-		t.Fatalf("owner token without responder_kind must stay unknown: %+v", w)
+	sw := rep.Summary.Waits
+	if sw.DecisionWaitMS != (20*time.Minute).Milliseconds() ||
+		sw.CheckWaitMS != (15*time.Minute).Milliseconds() ||
+		sw.DecisionAndCheckCombinedMS != (30*time.Minute).Milliseconds() ||
+		sw.DecisionAndCheckOverlapMS != (5*time.Minute).Milliseconds() {
+		t.Fatalf("cross-unit wait sum must preserve independent waits without cross-unit overlap: %+v", sw)
+	}
+	if sw.HumanResponderWaitMS != 0 || sw.UnknownResponderWaitMS != (20*time.Minute).Milliseconds() {
+		t.Fatalf("owner token without responder_kind must stay unknown: %+v", sw)
+	}
+}
+
+func seedSecondUnitDecision(t *testing.T, s *Store, projectID string, base time.Time, now *time.Time) {
+	t.Helper()
+	*now = base
+	r2, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: projectID, Goal: "second unit decision"})
+	*now = base.Add(10 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r2.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	*now = base.Add(30 * time.Minute)
+	dec2Res, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r2.ID, Actor: domain.Coordinator, Action: "ask"}, uuid.NewV4().String(), RequestInput{
+		Question: "Choose 2?", Scope: "request", Options: []string{"A", "B"}, Recommendation: "A",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec2 domain.RequestDecision
+	if err := json.Unmarshal(dec2Res.Body, &dec2); err != nil {
+		t.Fatal(err)
+	}
+	*now = base.Add(40 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r2.ID, Actor: domain.RequestOwner, DecisionID: dec2.ID, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "A"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -281,6 +329,7 @@ func TestFlowMetricsCalendarDSTMedsSnapshotAndPagination(t *testing.T) {
 
 	from := startLocal.UTC()
 	to := startLocal.AddDate(0, 0, 3).UTC() // 2026-03-07, 03-08 (23h DST), 03-09
+	now = to
 	repDay, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
 		ProjectID: p.ID, From: &from, To: &to, Bucket: FlowBucketDay, AsOf: to, List: FlowListDelivered, Limit: 1,
 	})
@@ -345,4 +394,145 @@ func assertFlowPaginationStaleAndWeekly(t *testing.T, s *Store, projectID string
 	tooFar := startLocal.AddDate(0, 0, 367).UTC()
 	_, err = s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: projectID, From: &from, To: &tooFar, AsOf: tooFar})
 	assertDomainCode(t, err, "invalid_request")
+}
+
+// Observable failure: tampered snapshots, unpinned cursors, card-move fingerprint
+// drift, sub-second timestamp ordering, skipped DST dates, late external
+// declarations, incoming blocks, and reconciled turns could distort flow metrics.
+func TestFlowMetricsRevmuxRound1Regressions(t *testing.T) {
+	t.Run("snapshot-auth-cursor-binding-and-card-fingerprint", testFlowSnapshotAuthAndCardFingerprint)
+	t.Run("subsecond-ordering-and-pacific-apia-skipped-date", testFlowSubsecondAndSkippedDate)
+	t.Run("late-midnight-external-assist-and-closure-decisions", testFlowLateAssistAndClosureDecisions)
+	t.Run("incoming-block-and-reconciled-turn-unknown", testFlowIncomingBlockAndReconciledTurn)
+}
+
+func testFlowSnapshotAuthAndCardFingerprint(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	s, p := openFlowTestStore(t, &now)
+	r, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "fp test"})
+	now = now.Add(time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, AsOf: now.Add(time.Minute), List: FlowListAll, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tampering signature or payload rejected.
+	_, err = s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, SnapshotID: rep.SnapshotID + "x"})
+	assertDomainCode(t, err, "invalid_request")
+	// Cursor without snapshot rejected.
+	fakeCur, _ := encodeFlowCursor(flowCursorToken{Project: p.ID, Snapshot: rep.SnapshotID, List: FlowListAll, Time: now.Format(time.RFC3339Nano), ID: r.FlowUnitID})
+	_, err = s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, List: FlowListAll, After: fakeCur})
+	assertDomainCode(t, err, "invalid_request")
+	// Adding a card mutates the snapshot fingerprint -> stale_snapshot.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r.ID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{Title: "new card"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, SnapshotID: rep.SnapshotID})
+	assertDomainCode(t, err, "stale_snapshot")
+}
+
+func testFlowSubsecondAndSkippedDate(t *testing.T) {
+	// Pacific/Apia skipped 2011-12-30 completely; bucket loop must advance cleanly without stalling.
+	loc, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2011, 12, 29, 10, 0, 0, 0, loc).UTC()
+	s, p := openFlowTestStore(t, &now)
+	sha := strings.Repeat("5", 40)
+
+	// Two deliveries in the same second: 00.0Z must sort before 00.5Z!
+	tWhole := time.Date(2011, 12, 29, 23, 0, 0, 0, time.UTC)
+	tFrac := tWhole.Add(500 * time.Millisecond)
+	rFrac, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "frac", FlowTimezone: "Pacific/Apia"})
+	mustCompleteRequest(t, s, rFrac.ID, sha, &now, tWhole.Add(-10*time.Minute), tFrac)
+	rWhole, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "whole"})
+	mustCompleteRequest(t, s, rWhole.ID, sha, &now, tWhole.Add(-10*time.Minute), tWhole)
+
+	from := time.Date(2011, 12, 29, 0, 0, 0, 0, loc).UTC()
+	to := time.Date(2012, 1, 1, 0, 0, 0, 0, loc).UTC()
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: p.ID, From: &from, To: &to, AsOf: to, List: FlowListDelivered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.List == nil || len(rep.List.Items) != 2 || rep.List.Items[0].UnitID != rWhole.FlowUnitID || rep.List.Items[1].UnitID != rFrac.FlowUnitID {
+		t.Fatalf("sub-second instant ordering violated: %+v", rep.List)
+	}
+	for _, b := range rep.Series {
+		if b.Label == "2011-12-30" {
+			t.Fatalf("skipped civil date 2011-12-30 in Pacific/Apia should not emit a bucket: %+v", rep.Series)
+		}
+	}
+}
+
+func testFlowLateAssistAndClosureDecisions(t *testing.T) {
+	base := time.Date(2026, 12, 24, 22, 0, 0, 0, time.UTC)
+	now := base
+	s, p := openFlowTestStore(t, &now)
+	sha := strings.Repeat("c", 40)
+
+	rExt, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "midnight ext", FlowTargetBranch: "main"})
+	closedNextMorning := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	mustBlockAndCloseExternal(t, s, p.ID, rExt.ID, sha, &now, base.Add(10*time.Minute), closedNextMorning)
+
+	// Confirm delivery before midnight on Dec 24, recorded on Dec 25 morning.
+	now = time.Date(2026, 12, 25, 9, 5, 0, 0, time.UTC)
+	delivAt := time.Date(2026, 12, 24, 23, 45, 0, 0, time.UTC)
+	if _, err := s.ConfirmFlowDelivery(t.Context(), rExt.FlowUnitID, uuid.NewV4().String(), ConfirmFlowDeliveryInput{
+		RequestID: rExt.ID, Revision: sha, DeliveredAt: delivAt.Format(time.RFC3339Nano), TargetBranch: "main", TargetRevision: sha,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query Dec 24 window with as_of on Dec 25 morning -> must see external assistance + late declaration!
+	fromDec24 := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	toDec25 := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: p.ID, From: &fromDec24, To: &toDec25, AsOf: now, List: FlowListDelivered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Summary.Throughput.ExternalAssisted != 1 || rep.Summary.Autonomy.LateExternalDeclarationDelivered != 1 {
+		t.Fatalf("post-midnight external completion must count on delivery day: summary=%+v", rep.Summary)
+	}
+}
+
+func testFlowIncomingBlockAndReconciledTurn(t *testing.T) {
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := base
+	s, p := openFlowTestStore(t, &now)
+	b := workBoard{t, s, p.ID}
+
+	// Coordinator crashes before start -> reconciled turn (EndedAt==nil, ReconciledAt!=nil) + blocked while unit stays incoming.
+	r, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "crash before start"})
+	claim := b.start(r.ID, domain.Coordinator)
+	now = base.Add(5 * time.Minute)
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_ = claim
+
+	from := base
+	to := base.Add(20 * time.Minute)
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: p.ID, From: &from, To: &to, AsOf: to, List: FlowListIncoming,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.List == nil || len(rep.List.Items) != 1 {
+		t.Fatalf("expected 1 incoming unit, got %+v", rep.List)
+	}
+	it := rep.List.Items[0]
+	if it.RequiredAction != "unblock_or_recover" {
+		t.Fatalf("blocked incoming unit must prioritize unblock_or_recover, got reasons=%v action=%q", it.WaitReasons, it.RequiredAction)
+	}
+	if it.Waits.ActiveACPMS != 0 || it.Waits.UnknownIntervals == 0 {
+		t.Fatalf("reconciled turn without EndedAt must count as unknown instead of active ACP: %+v", it.Waits)
+	}
 }
