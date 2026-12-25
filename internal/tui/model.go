@@ -33,6 +33,7 @@ type ViewKind string
 const (
 	ViewMain              ViewKind = "main"
 	ViewKanbanTasks       ViewKind = "kanban_tasks"
+	ViewFlow              ViewKind = "flow"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
 	ViewRequestReport     ViewKind = "request_report"
@@ -82,14 +83,15 @@ const (
 
 // Action describes the requested runner operation resulting from user input.
 type Action struct {
-	Kind      ActionKind
-	View      ViewKind
-	Attention *AttentionItem
-	RequestID string
-	CardID    string
-	ProjectID string
-	After     string
-	Limit     int
+	Kind       ActionKind
+	View       ViewKind
+	Attention  *AttentionItem
+	RequestID  string
+	CardID     string
+	ProjectID  string
+	After      string
+	Limit      int
+	FlowParams *FlowFetchParams
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -258,6 +260,7 @@ type ViewFrame struct {
 	Scroll       int
 	scrollToEnd  bool
 	KanbanTasks  *KanbanTasksState
+	Flow         *FlowViewState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
 	Report       *RequestReportDetail
@@ -940,6 +943,8 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleMainKey(k, pageHeight)
 	case ViewKanbanTasks:
 		return s.handleKanbanTasksKey(k, pageHeight)
+	case ViewFlow:
+		return s.handleFlowKey(k, pageHeight)
 	case ViewAttention:
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
@@ -968,6 +973,9 @@ func (s *State) popView() {
 func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	if matchRune(k, "bBиИtTеЕ") {
 		return s.openKanbanTasks("")
+	}
+	if matchRune(k, "fFаА") {
+		return s.openFlowView()
 	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {
@@ -1116,6 +1124,15 @@ func (s *State) refreshActionForCurrentView() Action {
 	case ViewKanbanTasks:
 		if cur.KanbanTasks != nil {
 			return cur.KanbanTasks.fetchAction(s.KanbanTasksLimit)
+		}
+	case ViewFlow:
+		if cur.Flow != nil && cur.Flow.ProjectID != "" {
+			if cur.Flow.Stale {
+				return Action{Kind: ActionNone}
+			}
+			cur.Flow.Loading = true
+			cur.Flow.ActiveQuery = cur.Flow.queryKey()
+			return cur.Flow.fetchAction()
 		}
 	case ViewAttention:
 		if cur.Attention != nil {

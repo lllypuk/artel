@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
@@ -38,11 +38,11 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
 	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
-	{"POST", "/{request}/channel", "message", "recipient text", ""},
+	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
 	{"GET", "/{request}/channel", "channel", "", ""},
 	{"POST", "/{request}/decisions", "ask", "question scope options recommendation", ""},
 	{"GET", "/{request}/decisions", "decisions", "", ""},
-	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", ""},
+	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", "responder_kind"},
 }
 
 func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
@@ -113,6 +113,33 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 	if route.action == "move" {
 		if _, present := fields["review_action"]; present && !domain.CardReviewAction(in.ReviewAction) {
 			publicError(w, domain.Invalid("review_action must be accept, rework, or resubmit"))
+			return false
+		}
+	}
+	if route.action == "create" {
+		for _, pair := range []struct {
+			key, val string
+		}{
+			{"flow_target_branch", in.FlowTargetBranch},
+			{"flow_timezone", in.FlowTimezone},
+			{"flow_previous_request", in.FlowPreviousRequest},
+		} {
+			if _, present := fields[pair.key]; present && pair.val == "" {
+				publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
+				return false
+			}
+		}
+		_, hasPrev := fields["flow_previous_request"]
+		_, hasTarget := fields["flow_target_branch"]
+		_, hasTZ := fields["flow_timezone"]
+		if hasPrev && (hasTarget || hasTZ) {
+			publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
+			return false
+		}
+	}
+	if route.action == "message" || route.action == "answer" {
+		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {
+			publicError(w, domain.Invalid("responder_kind must be human, initiator_agent, or unknown"))
 			return false
 		}
 	}

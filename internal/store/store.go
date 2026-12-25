@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -101,7 +102,10 @@ var projectACPBindingsSchema string
 //go:embed legacy_epic_archive_schema.sql
 var legacyEpicArchiveSchema string
 
-const schemaVersion = 36
+//go:embed flow_schema.sql
+var flowSchema string
+
+const schemaVersion = 37
 
 type Store struct {
 	db                  *sql.DB
@@ -120,6 +124,7 @@ type Store struct {
 	deliveryPolicyLocks map[string]chan struct{}
 	callbackClientsMu   sync.RWMutex
 	callbackClients     *domain.CallbackClientRegistry
+	flowSnapshotKey     []byte
 }
 
 type Snapshot struct {
@@ -191,6 +196,11 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	snapKey := make([]byte, 32)
+	if _, err := rand.Read(snapKey); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init flow snapshot key: %w", err)
+	}
 	s := &Store{
 		db:                  db,
 		dataDir:             filepath.Dir(absolute),
@@ -201,6 +211,7 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
 		deliveryPolicyLocks: make(map[string]chan struct{}),
 		callbackClients:     clients,
+		flowSnapshotKey:     snapKey,
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
@@ -465,6 +476,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateReservedV34,
 		migrateLegacyEpicRemoval,
 		migrateReviewFlowV36,
+		migrateFlowV37,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

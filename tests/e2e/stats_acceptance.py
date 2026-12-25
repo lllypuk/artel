@@ -270,6 +270,76 @@ sys.exit(0)
         assert result.stderr == "", result.stderr
         return json.loads(result.stdout)
 
+    def flow_cli(self, subcommand, *args, expect_ok=True):
+        result = subprocess.run(
+            [BIN / "artelctl", "flow", subcommand, "--endpoint", self.endpoint, "--token-file", self.token, *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if expect_ok:
+            assert result.returncode == 0, f"flow {subcommand} failed ({result.returncode}): {result.stderr}"
+            assert result.stderr == "", result.stderr
+            return json.loads(result.stdout)
+        assert result.returncode != 0, f"expected flow {subcommand} failure, got stdout={result.stdout}"
+        return result.stderr
+
+    def check_flow_units_and_restart(self):
+        # Create a target_branch flow unit with two attempts, check registration,
+        # negative checks (wrong revision & accounting-only cancel), and restart-safe confirm.
+        r1 = self.req_cli(
+            "create", "--project", self.project, "--goal", "Completed with partial usage",
+            "--flow-target", "main", "--flow-timezone", "UTC",
+        )
+        unit_id = r1["flow_unit_id"]
+        assert unit_id, r1
+        res1 = self.wait_until("flow attempt 1 result", lambda: self.req_cli("result", "--request", r1["id"])["result"])
+        assert res1["revision"]
+
+        r2 = self.req_cli(
+            "create", "--project", self.project, "--goal", "Completed with partial usage",
+            "--flow-previous-request", r1["id"],
+        )
+        assert r2["flow_unit_id"] == unit_id, (r2, unit_id)
+        res2 = self.wait_until("flow attempt 2 result", lambda: self.req_cli("result", "--request", r2["id"])["result"])
+        rev2 = res2["revision"]
+        chk = self.flow_cli(
+            "check-start", "--unit", unit_id, "--request", r2["id"],
+            "--kind", "ci", "--attempt", "1",
+            "--base-revision", self.base_head, "--head-revision", rev2,
+        )
+        self.flow_cli("check-finish", "--unit", unit_id, "--check", chk["id"], "--outcome", "passed")
+
+        # Negative check: mismatched revision rejected.
+        bad_rev = ("0" if rev2[0] != "0" else "1") + rev2[1:]
+        delivered_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.flow_cli(
+            "confirm", "--unit", unit_id, "--request", r2["id"], "--revision", bad_rev,
+            "--delivered-at", delivered_at, "--target-branch", "main", "--target-revision", rev2,
+            expect_ok=False,
+        )
+
+        confirm_key = str(uuid.uuid4())
+        confirmed = self.flow_cli(
+            "confirm", "--unit", unit_id, "--request", r2["id"], "--revision", rev2,
+            "--delivered-at", delivered_at, "--target-branch", "main", "--target-revision", rev2,
+            "--request-id", confirm_key,
+        )
+        assert confirmed["outcome"] == "delivered" and confirmed["delivery_source"] == "owner_confirm_done", confirmed
+
+        # Separate unit cancelled for accounting only.
+        r_cancel = self.req_cli("create", "--project", self.project, "--goal", "Live work with missing usage and owner decision")
+        cancel_res = self.flow_cli("cancel", "--unit", r_cancel["flow_unit_id"], "--request", r_cancel["id"], "--reason", "cancel accounting probe")
+        assert cancel_res["unit"]["outcome"] == "cancelled" and cancel_res["accounting_only_note"], cancel_res
+
+        flow_rep = self.stats_cli("flow", "--project", self.project, "--list", "delivered")
+        assert flow_rep["summary"]["throughput"]["target_branch"] >= 1, flow_rep["summary"]
+        hist = self.stats_cli("flow", "--project", self.project, "--snapshot", flow_rep["snapshot_id"], "--unit", unit_id)
+        assert len(hist["unit"]["attempts"]) == 2, hist["unit"]
+        assert len(hist["unit"]["attempts"][1]["external_checks"]) == 1, hist["unit"]
+        return unit_id, r2["id"], rev2, delivered_at, confirm_key, confirmed
+
     def submit(self, goal, project=None):
         return self.req_cli("create", "--project", project or self.project, "--goal", goal)["id"]
 
@@ -613,6 +683,7 @@ sys.exit(0)
             self.check_agents_and_historical_and_auth(r_done, c_done, r_wait, hist_from, hist_to)
 
             (run_wt / "stats-release-running").touch()
+            flow_ctx = self.check_flow_units_and_restart()
             assert self.git("rev-parse", "HEAD").strip() == self.base_head
             assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch
             assert self.git("status", "--porcelain") == ""
@@ -624,6 +695,13 @@ sys.exit(0)
         with self.daemon():
             rev_after_restart = self.stats_cli("reviews", "--request", r_rev)
             assert self.strip_as_of(rev_before_restart) == self.strip_as_of(rev_after_restart)
+            unit_id, r2_id, rev2, delivered_at, confirm_key, confirmed_before = flow_ctx
+            confirmed_replay = self.flow_cli(
+                "confirm", "--unit", unit_id, "--request", r2_id, "--revision", rev2,
+                "--delivered-at", delivered_at, "--target-branch", "main", "--target-revision", rev2,
+                "--request-id", confirm_key,
+            )
+            assert confirmed_replay == confirmed_before, (confirmed_before, confirmed_replay)
             assert self.git("rev-parse", "HEAD", repo=self.review_repo).strip() == self.review_base_head
             assert self.git("status", "--porcelain", repo=self.review_repo) == ""
 

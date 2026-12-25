@@ -55,6 +55,7 @@ type detailResult struct {
 	agentCompare         *AgentCompareDetail
 	acceptance           *RequestAcceptanceDetail
 	kanbanTasks          *KanbanTasksUpdate
+	flow                 *FlowUpdate
 }
 
 type pendingDetailAction struct {
@@ -366,6 +367,11 @@ func actionTargetKey(action Action) string {
 	switch action.View {
 	case ViewKanbanTasks:
 		return fmt.Sprintf("kanban:tasks:%s:%s:%d", action.ProjectID, action.After, action.Limit)
+	case ViewFlow:
+		if action.FlowParams != nil {
+			return flowParamsKey(*action.FlowParams)
+		}
+		return "flow:" + action.ProjectID
 	case ViewAttention:
 		if action.Attention != nil {
 			return "attn:" + action.Attention.Key
@@ -412,6 +418,11 @@ func (r *runner) cancelDetailFetch() {
 func (r *runner) currentFingerprintForAction(action Action) string {
 	switch action.View {
 	case ViewKanbanTasks:
+		if !r.state.Snapshot.FetchedAt.IsZero() {
+			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
+		}
+		return r.state.Snapshot.ServerAsOf
+	case ViewFlow:
 		if !r.state.Snapshot.FetchedAt.IsZero() {
 			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
 		}
@@ -485,6 +496,8 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 	switch action.View {
 	case ViewKanbanTasks:
 		r.launchKanbanTasksFetch(detCtx, seq, next)
+	case ViewFlow:
+		r.launchFlowFetch(detCtx, seq, next)
 	case ViewAttention:
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
@@ -878,6 +891,9 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewKanbanTasks:
 		r.cancelFilesFetch()
 		r.refreshOpenKanbanTasks(cur.KanbanTasks, manual)
+	case ViewFlow:
+		r.cancelFilesFetch()
+		r.refreshOpenFlow(cur, manual)
 	case ViewAttention:
 		r.cancelFilesFetch()
 		r.refreshOpenAttentionDetail(cur.Attention, manual)
@@ -899,12 +915,40 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewRequestAcceptance:
 		r.cancelFilesFetch()
 		r.refreshOpenRequestAcceptance(cur.Acceptance, manual)
+	case ViewHelp:
+		r.cancelFilesFetch()
+		if f := r.state.underlyingFlowState(); f != nil && r.detailInFlight && r.detailTarget == f.ActiveQuery {
+			return
+		}
+		if r.detailInFlight {
+			r.cancelDetailFetch()
+		}
 	default:
 		r.cancelFilesFetch()
 		if r.detailInFlight {
 			r.cancelDetailFetch()
 		}
 	}
+}
+
+func (r *runner) refreshOpenFlow(cur *ViewFrame, manual bool) {
+	if cur.Flow == nil || cur.Flow.ProjectID == "" {
+		return
+	}
+	if manual {
+		act := cur.Flow.prepareManualRefresh(cur)
+		r.startDetailFetch(pendingDetailAction{action: act, force: true})
+		return
+	}
+	// Suspend background polling while stale or pinned to paginated drill-down
+	// so overview polls never overwrite stale notices or issue unpinned cursors.
+	// Keep displayed SnapshotID intact while summary refresh is in flight.
+	if cur.Flow.Stale || cur.Flow.Mode != FlowModeSummary || r.state.Status != StatusFresh {
+		return
+	}
+	cur.Flow.Loading = true
+	cur.Flow.ActiveQuery = cur.Flow.queryKey()
+	r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: false})
 }
 
 func questionNeedsAutoRefresh(att *AttentionDetail, fpChanged, missing bool) bool {
@@ -2074,6 +2118,12 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
 		}
 		r.state.ApplyKanbanTasks(*det.kanbanTasks)
+	}
+	if det.flow != nil {
+		if det.flow.Err == nil {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		}
+		r.state.ApplyFlow(*det.flow)
 	}
 	if det.request != nil || det.requestMetricsOnly {
 		r.maybeStartRequestFilesFetch(false)

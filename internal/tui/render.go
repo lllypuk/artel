@@ -156,6 +156,8 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 		return renderHelpBody(cur, width, bodyHeight)
 	case ViewKanbanTasks:
 		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
+	case ViewFlow:
+		return renderFlowBody(s, cur, width, bodyHeight)
 	case ViewAttention:
 		return renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
@@ -292,6 +294,8 @@ func renderFooter(s *State, width int) styledLine {
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
 	case ViewKanbanTasks:
 		return styledLine{text: formatKanbanTasksFooter(width), style: ansiReverse}
+	case ViewFlow:
+		return styledLine{text: formatFlowFooter(cur.Flow, width), style: ansiReverse}
 	case ViewAttention:
 		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequest:

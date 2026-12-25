@@ -4,6 +4,8 @@
 
 ## Artel v3
 
+[v0.3.0 · 2. Метрики потока и ожиданий](20261225-flow-metrics.md) выполнен 25 декабря 2026 года: добавлена схема v37 (`flow_units`, `flow_attempts`, `flow_checks`, `flow_project_calendars`), учёт границ `local_acceptance`/`target_branch`, внешние проверки, `--responder-kind`, единый снимок `artelctl stats flow` (`409 stale_snapshot`) и read-only экран «Поток» в `arteltui` (`f`/`а`).
+
 [Исследование эпика через штатную песочницу агента](20261224-native-only.md) выполнено: убраны Landlock/seccomp и обе исследовательские ВМ, оставлена штатная песочница доверенного адаптера `native` с Linux-надзором и полным Linux CI.
 
 [20. Обычные запросы для нескольких проектов](20261224-multi-project.md) приняты в MR !10. [Первоначальный план настройки песочницы](20261220-native-research-sandbox.md) сохранён для истории.
