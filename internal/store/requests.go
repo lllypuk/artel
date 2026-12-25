@@ -412,7 +412,7 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return RequestMutationPlan{}, domain.Invalid("exact revision, verification and summary required")
 	}
-	if err := t.requireNotBlockedForReviewFlow(); err != nil {
+	if err := t.requireReviewFlowCloseReady(); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	cards, err := t.verifiedCards(in)
@@ -717,7 +717,7 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return nil, domain.Invalid("exact revision, verification and summary required")
 	}
-	if err := t.requireNotBlockedForReviewFlow(); err != nil {
+	if err := t.requireReviewFlowCloseReady(); err != nil {
 		return nil, err
 	}
 	cards, err := t.verifiedCards(in)

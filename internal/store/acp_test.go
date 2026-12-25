@@ -1715,6 +1715,14 @@ func checkReverificationWake(t *testing.T, blocked bool) {
 	}
 	coord = b.start(r, domain.Coordinator)
 	b.act(r, domain.Coordinator, dep, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B still valid"})
+	closeInput := RequestInput{
+		Revision: strings.Repeat("c", 40), Verification: "passed", Summary: "done",
+		CardVersions: []string{a + "@7", dep + "@5"},
+	}
+	// The coordinator may try to close immediately after accepting B.
+	closeTarget := RequestTarget{RequestID: r, Actor: domain.Coordinator, Action: "close", Claim: coord.Claim}
+	_, err = b.MutateRequest(t.Context(), closeTarget, uuid.NewV4().String(), closeInput)
+	assertStoreErrCode(t, err, "conflict")
 	b.end(coord)
 	// The message still gets its own turn, not an implementation wake.
 	dev = b.start(r, dep)
@@ -1732,12 +1740,50 @@ func checkReverificationWake(t *testing.T, blocked bool) {
 		t.Fatalf("want coordinator queued at reply end %s, got %+v", replyEnd, item)
 	}
 	coord = b.start(r, domain.Coordinator)
-	b.act(r, domain.Coordinator, "", "close", RequestInput{
-		Revision: strings.Repeat("c", 40), Verification: "passed", Summary: "done",
-		CardVersions: []string{a + "@7", dep + "@5"},
-	})
+	closeTarget.Claim = coord.Claim
+	if _, err := b.MutateRequest(t.Context(), closeTarget, uuid.NewV4().String(), closeInput); err != nil {
+		t.Fatal(err)
+	}
 	b.end(coord)
 	b.idle()
+}
+
+func TestReviewFlowManualCloseDuringDeveloperReply(t *testing.T) {
+	for _, phase := range []string{"manual", "setup", "running"} {
+		t.Run(phase, func(t *testing.T) {
+			b := board(t)
+			r := b.createReviewFlow()
+			rev := strings.Repeat("a", 40)
+			b.act(r, domain.Coordinator, "", "start", RequestInput{})
+			card := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+			b.act(r, card, card, "move", RequestInput{State: "development", ExpectedVersion: 1})
+			b.act(r, card, card, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
+			b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: card, Text: "question"})
+			accept := RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ready"}
+			closeInput := RequestInput{Revision: rev, Verification: "passed", Summary: "done"}
+			if phase == "manual" {
+				// Manual messages do not consume ACP wake flags.
+				b.act(r, card, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "answer"})
+				b.act(r, domain.Coordinator, card, "move", accept)
+				b.act(r, domain.Coordinator, "", "close", closeInput)
+				return
+			}
+			coord := b.start(r, domain.Coordinator)
+			b.act(r, domain.Coordinator, card, "move", accept)
+			b.end(coord)
+			dev, err := b.ClaimACP(t.Context(), b.project)
+			if err != nil || dev == nil || dev.Participant != card {
+				t.Fatalf("want developer, got %+v err=%v", dev, err)
+			}
+			if phase == "running" {
+				if err := b.StartACPPrompt(t.Context(), dev, uuid.NewV4().String(), "test-profile"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), closeInput)
+			assertStoreErrCode(t, err, "conflict")
+		})
+	}
 }
 
 func TestACPReviewFlowNegativeGuardsBlockedDependentAndNoAutoNoHandoffRecovery(t *testing.T) {

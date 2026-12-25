@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -550,10 +551,7 @@ func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDatas
 		blocker.Adapter = turn.Adapter
 		blocker.ProfileKey = turn.ProfileKey
 		blocker.ConfiguredModel = turn.ConfiguredModel
-		since := turn.EndedAt
-		if since == nil {
-			since = turn.ReconciledAt
-		}
+		since := turn.blockStartedAt()
 		if since != nil {
 			s := since.Format(time.RFC3339Nano)
 			blockedSince = &s
@@ -1179,9 +1177,13 @@ func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutof
 		return false
 	}
 	depAcceptedMemo := make(map[string]bool, len(ds.cardsByReq[req.ID]))
-	// Reuse the live wake decision. Dispatch delays (including a block)
-	// are applied separately by applyQueuedSuppressionFloors.
-	fs := handoffState{requestInProgress: true, reviewFlow: true}
+	// A block defers dispatch of a ready recheck, but suppresses creation
+	// of a final acceptance wake. A queue-time floor alone cannot tell these apart.
+	fs := handoffState{
+		requestInProgress: true,
+		reviewFlow:        true,
+		hasBlocked:        requestBlockedAt(req.ID, ds, evalTime),
+	}
 	for _, c := range ds.cardsByReq[req.ID] {
 		flags := classifyReviewFlowCardForAcceptWake(req.ID, c, ds, rowCutoff, evalTime, depAcceptedMemo)
 		if !flags.known {
@@ -1396,6 +1398,23 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 		return time.Time{}, false
 	}
 	return applyDeveloperPrereqFloors(workSince, req, c, ds, timelines, asOf)
+}
+
+func (t *loadedTurn) blockStartedAt() *time.Time {
+	return cmp.Or(t.EndedAt, t.ReconciledAt)
+}
+
+func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
+	for i := range ds.turns {
+		t := &ds.turns[i]
+		if t.RequestID != reqID || !t.Blocked || (t.UnblockedAt != nil && !at.Before(*t.UnblockedAt)) {
+			continue
+		}
+		if start := t.blockStartedAt(); start != nil && !at.Before(*start) {
+			return true
+		}
+	}
+	return false
 }
 
 func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
@@ -2844,10 +2863,7 @@ func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolve
 }
 
 func turnBlockedInterval(t loadedTurn, w resolvedWindow) (timeInterval, bool) {
-	start := t.EndedAt
-	if start == nil {
-		start = t.ReconciledAt
-	}
+	start := t.blockStartedAt()
 	if start == nil {
 		return timeInterval{}, false
 	}

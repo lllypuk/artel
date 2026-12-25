@@ -226,6 +226,17 @@ func listExtraProjectRootsTx(
 	return extraRoots, rows.Err()
 }
 
+// Discovery and capacity must agree on which peer requests can still run
+// on a former project root, even when a workspace is not pinned yet.
+const openPeerRequestsSQL = `
+ FROM acp_request_queue oq
+ JOIN work_requests r ON r.id=oq.request_id
+ JOIN projects op ON op.id=oq.project_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
+ WHERE op.archived=0 AND op.id!=?
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+  AND ` + requestSupportedProtocolSQL
+
 func listUnpinnedOtherProjectWorkspacesTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -258,13 +269,7 @@ func listUnpinnedOtherProjectWorkspacesTx(
  FROM background_operations obusy
  WHERE obusy.project_id!=? AND obusy.state IN ('setup','running')
  UNION ALL
- SELECT oq.project_id AS project_id, oq.workspace AS workspace, 0 AS is_active
- FROM acp_request_queue oq
- JOIN work_requests orq ON orq.id=oq.request_id
- JOIN projects op ON op.id=oq.project_id
- LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
- WHERE op.archived=0 AND op.id!=?
-  AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
+ SELECT oq.project_id AS project_id, oq.workspace AS workspace, 0 AS is_active`+openPeerRequestsSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
 )
 GROUP BY project_id, workspace`,
@@ -611,13 +616,7 @@ func listOpenOtherProjectWorkTx(
 ) ([]openRepoWork, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT
  oq.project_id AS project_id, oq.workspace AS workspace,
- COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir
-FROM acp_request_queue oq
-JOIN work_requests orq ON orq.id=oq.request_id
-JOIN projects op ON op.id=oq.project_id
-LEFT JOIN request_workspaces rw ON rw.request_id=oq.request_id
-WHERE op.archived=0 AND op.id!=?
- AND json_extract(orq.record,'$.state') IN ('todo','in_progress')`, projectID)
+ COALESCE(rw.repo_common_dir, '') AS pinned_repo_dir`+openPeerRequestsSQL, projectID)
 	if err != nil {
 		return nil, err
 	}

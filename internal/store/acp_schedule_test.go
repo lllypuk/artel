@@ -1087,6 +1087,38 @@ func TestClaimProjectWorkPinnedQueueNeedsItsOwnPeerCheck(t *testing.T) {
 	mustClaimACPWork(t, s, a, opts, second, domain.Coordinator)
 }
 
+func TestClaimProjectWorkUnsupportedPeerDoesNotLimitFormerRepo(t *testing.T) {
+	for _, kind := range []string{"pinned", "unpinned"} {
+		t.Run(kind, func(t *testing.T) {
+			s := openTest(t)
+			x, y := t.TempDir(), t.TempDir()
+			b := addStoreProject(t, s, x, domain.ReviewModeCoordinator)
+			var peer string
+			if kind == "pinned" {
+				peer = startRequestWithReadyWorkspace(t, s, b, x, "B on X")
+			} else {
+				peer = createStoreRequest(t, s, b, "B on X")
+			}
+			moveStoreProjectRoot(t, s, b, y)
+			a := addStoreProject(t, s, x, domain.ReviewModeCoordinator)
+			first := createStoreRequest(t, s, a, "A1")
+			second := createStoreRequest(t, s, a, "A2")
+			opts := ProjectWorkClaimOptions{
+				MaxConcurrent: 2, ProjectLimits: map[string]int{a: 2, b: 1},
+				WorkspaceRepoDirs: map[string]string{x: x + "/.git", y: y + "/.git"},
+			}
+			mustClaimACPWork(t, s, a, opts, first, domain.Coordinator)
+			mustClaimNoWork(t, s, a, opts, "supported B still limits X")
+			setStoreRequestProtocol(t, s, peer, "future_v99")
+			_, _, _, extra, err := s.ListProjectOpenWorkspaces(t.Context(), a, opts, nil)
+			if err != nil || len(extra) != 0 {
+				t.Errorf("unsupported B still needs workspace inspection: %v err=%v", extra, err)
+			}
+			mustClaimACPWork(t, s, a, opts, second, domain.Coordinator)
+		})
+	}
+}
+
 func setStoreRequestProtocol(t *testing.T, s *Store, reqID, protocol string) {
 	t.Helper()
 	if _, err := s.db.ExecContext(t.Context(),

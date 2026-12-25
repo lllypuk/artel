@@ -3687,6 +3687,42 @@ func TestMetricsReviewFlowCoordinatorQueueTiming(t *testing.T) {
 	})
 }
 
+func TestMetricsReviewFlowBlockedFinalAcceptanceWaitsForReply(t *testing.T) {
+	b := board(t)
+	r := b.createReviewFlow()
+	first := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	card := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	b.end(first)
+	dev := b.start(r, card)
+	b.act(r, card, card, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, card, card, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.end(dev)
+	coord := b.start(r, domain.Coordinator)
+	question := b.act(r, domain.Coordinator, "", "message", RequestInput{Recipient: card, Text: "follow up"})
+	b.end(coord)
+	failed := b.start(r, card)
+	b.end(failed) // No handoff: the manual acceptance below cannot queue final closure.
+	b.act(r, domain.Coordinator, card, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ready"})
+	resume := b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: card, Text: "resume"})
+	reply := b.start(r, card)
+	answer := b.act(r, card, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "answer"})
+	b.end(reply)
+
+	stampRequest(t, b.Store, r, 0, secPtr(1), nil)
+	stampCard(t, b.Store, card, 1)
+	stampTransitions(t, b.Store, card, 5, 8, 25)
+	stampMessage(t, b.Store, question, 12)
+	stampMessage(t, b.Store, resume, 30)
+	stampMessage(t, b.Store, answer, 55)
+	stampTurnTimes(t, b.Store, first.Claim, 0, secPtr(1), secPtr(2), nil, nil)
+	stampTurnTimes(t, b.Store, dev.Claim, 3, secPtr(4), secPtr(9), nil, nil)
+	stampTurnTimes(t, b.Store, coord.Claim, 10, secPtr(11), secPtr(13), nil, nil)
+	stampTurnTimes(t, b.Store, failed.Claim, 14, secPtr(15), secPtr(20), nil, secPtr(30))
+	stampTurnTimes(t, b.Store, reply.Claim, 31, secPtr(32), secPtr(60), nil, nil)
+	assertCoordinatorQueuedFiveSeconds(t, b, r, tsStr(60))
+}
+
 func TestMetricsReviewFlowRevokedAcceptanceDoesNotStartQueue(t *testing.T) {
 	b := board(t)
 	r := b.createReviewFlow()
@@ -3709,7 +3745,11 @@ func TestMetricsReviewFlowRevokedAcceptanceDoesNotStartQueue(t *testing.T) {
 	b.end(dev)
 
 	tr := readStoreTransitions(t, b.Store, r, a)
-	submitted := tr[len(tr)-1].CreatedAt
+	assertCoordinatorQueuedFiveSeconds(t, b, r, tr[len(tr)-1].CreatedAt)
+}
+
+func assertCoordinatorQueuedFiveSeconds(t *testing.T, b workBoard, r, submitted string) {
+	t.Helper()
 	at, err := time.Parse(time.RFC3339Nano, submitted)
 	if err != nil {
 		t.Fatal(err)

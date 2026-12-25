@@ -18,7 +18,7 @@ func (t *requestTx) requireSupportedProtocol() error {
 	return nil
 }
 
-func (t *requestTx) requireNotBlockedForReviewFlow() error {
+func (t *requestTx) requireReviewFlowCloseReady() error {
 	if !t.request.UsesReviewFlow() {
 		return nil
 	}
@@ -28,6 +28,22 @@ func (t *requestTx) requireNotBlockedForReviewFlow() error {
 	}
 	if blocked {
 		return domain.Conflict("request is blocked pending owner recovery")
+	}
+
+	// A terminal request can neither dispatch a pending reply nor accept a
+	// message from a developer already in a turn. Manual participants do not
+	// consume directed flags, so only an ACP coordinator waits on idle ones.
+	var developer string
+	err = t.tx.QueryRowContext(t.ctx, `SELECT coalesce((
+ SELECT participant FROM acp_assignments
+ WHERE request_id=? AND participant!='coordinator'
+  AND (phase IN ('setup','running') OR (? AND directed=1))
+ ORDER BY rowid LIMIT 1), '')`, t.RequestID, t.Claim != "").Scan(&developer)
+	if err != nil {
+		return err
+	}
+	if developer != "" {
+		return domain.Conflict("wait for developer turn before close: " + developer)
 	}
 	return nil
 }
