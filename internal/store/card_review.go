@@ -286,7 +286,7 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 	wasAccepted := c.HasValidAcceptance()
 	action := applyReviewFlowMutation(&c, in, t.Actor, t.now, deps)
 
-	if err := t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID); err != nil {
+	if err := t.saveReviewFlowMove(c, action); err != nil {
 		return domain.RequestCard{}, err
 	}
 	change := domain.CardTransition{
@@ -310,6 +310,23 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 		}
 	}
 	return c, nil
+}
+
+// The queue turn advances on every claim, independently of wall-clock time.
+// Keep its number private to the stored acceptance, never in the API, receipt
+// or transition. A stage advance preserves it; revocation removes it with
+// the acceptance. This also distinguishes a surviving acceptance made by
+// this coordinator turn from one made by an earlier turn.
+func (t *requestTx) saveReviewFlowMove(c domain.RequestCard, action string) error {
+	if c.Acceptance == nil {
+		return t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID)
+	}
+	if action == domain.CardTransitionActionAccept {
+		return t.write(`UPDATE request_cards SET record=json_set(?, '$.acceptance._turn',
+ (SELECT last_turn FROM acp_request_queue WHERE request_id=?)) WHERE id=?`, c, t.RequestID, c.ID)
+	}
+	return t.write(`UPDATE request_cards SET record=json_set(?, '$.acceptance._turn',
+ json_extract(record,'$.acceptance._turn')) WHERE id=?`, c, c.ID)
 }
 
 func checkMoveCommitRevisionGuard(c domain.RequestCard, in RequestInput, guard *RequestCommitGuard) error {

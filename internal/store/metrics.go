@@ -1130,7 +1130,6 @@ type reviewFlowAcceptCardFlags struct {
 	known          bool
 	existed        bool
 	hasReviewStage bool
-	hasDirectedDev bool
 	hasRunnableDev bool
 }
 
@@ -1141,7 +1140,6 @@ func classifyReviewFlowCardForAcceptWake(reqID string, c loadedCard, ds metricsD
 	}
 	flags := reviewFlowAcceptCardFlags{known: true, existed: true}
 	if cardHasDirectedWakeAt(reqID, c.ID, ds, evalTime) {
-		flags.hasDirectedDev = true
 		flags.hasRunnableDev = true
 	}
 	if state == "done" {
@@ -1168,17 +1166,19 @@ func classifyReviewFlowCardForAcceptWake(reqID string, c loadedCard, ds metricsD
 
 func coordinatorReviewFlowAcceptWoke(req loadedRequest, tr loadedTransition, ds metricsDataset) bool {
 	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(req.ID, tr, ds)
+	return reviewFlowCoordinatorReadyAt(req, ds, evalRowID+1, evalTime)
+}
+
+func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutoff int64, evalTime time.Time) bool {
 	if req.StartedAt == nil || req.StartedAt.After(evalTime) {
 		return false
 	}
 	if cardHasOpenOwnerDecisionAt(req.ID, ds, evalTime) || requestHasActiveReviewAt(req.ID, ds, evalTime) {
 		return false
 	}
-	rowCutoff := evalRowID + 1
 	depAcceptedMemo := make(map[string]bool, len(ds.cardsByReq[req.ID]))
 	hasCards := false
 	hasReviewStage := false
-	hasDirectedDev := false
 	hasRunnableDev := false
 	for _, c := range ds.cardsByReq[req.ID] {
 		flags := classifyReviewFlowCardForAcceptWake(req.ID, c, ds, rowCutoff, evalTime, depAcceptedMemo)
@@ -1190,13 +1190,9 @@ func coordinatorReviewFlowAcceptWoke(req loadedRequest, tr loadedTransition, ds 
 		}
 		hasCards = true
 		hasReviewStage = hasReviewStage || flags.hasReviewStage
-		hasDirectedDev = hasDirectedDev || flags.hasDirectedDev
 		hasRunnableDev = hasRunnableDev || flags.hasRunnableDev
 	}
-	if hasReviewStage && !hasDirectedDev {
-		return true
-	}
-	return hasCards && !hasRunnableDev
+	return hasReviewStage || (hasCards && !hasRunnableDev)
 }
 
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
@@ -1264,6 +1260,23 @@ func wakeCandidateImproves(ts time.Time, consumedAt *time.Time, asOf time.Time, 
 	return !found || ts.Before(earliest)
 }
 
+// A directed reply on an accepted card can release the final coordinator
+// wake at turn end, without a new card transition or coordinator message.
+func replyReleasedCoordinator(req loadedRequest, turn loadedTurn, ds metricsDataset) bool {
+	if turn.RequestID != req.ID || turn.Participant == domain.Coordinator || turn.HandedOff != 1 || turn.Blocked {
+		return false
+	}
+	at := *turn.EndedAt
+	c, ok := ds.cardByID[turn.Participant]
+	if !ok || cardHasDirectedWakeAt(req.ID, c.ID, ds, at) {
+		return false
+	}
+	cutoff := requestRowCutoffAt(req.ID, ds, at, math.MaxInt64)
+	_, status, exists, known := reviewFlowCardStateAt(c, ds, cutoff, at)
+	return exists && known && status == domain.CardReviewStatusAccepted &&
+		reviewFlowCoordinatorReadyAt(req, ds, cutoff, at)
+}
+
 func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
 	var earliest time.Time
 	var found bool
@@ -1292,6 +1305,16 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 	for _, rv := range ds.reviews[req.ID] {
 		if reviewWakesCoordinator(rv) {
 			consider(*rv.FinishedAt)
+		}
+	}
+	if req.UsesReviewFlow() {
+		for _, turn := range ds.turns {
+			if turn.EndedAt == nil || !wakeCandidateImproves(*turn.EndedAt, consumedAt, asOf, found, earliest) {
+				continue
+			}
+			if replyReleasedCoordinator(req, turn, ds) {
+				consider(*turn.EndedAt)
+			}
 		}
 	}
 	return earliest, found

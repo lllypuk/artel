@@ -706,6 +706,75 @@ func reopenBoardStore(t *testing.T, dbPath string, projectID string) workBoard {
 	return workBoard{T: t, Store: s, project: projectID}
 }
 
+func TestRecoverACPReviewFlowRevokedAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sibling   string
+		wantBlock bool
+	}{
+		{"only_acceptance_revoked", "", true},
+		{"prior_turn_acceptance_is_not_evidence", "prior", true},
+		{"same_turn_acceptance_survives_stage_advance", "same", false},
+		{"dependent_acceptance_revoked_transitively", "dependent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "artel.sqlite")
+			s, err := Open(t.Context(), dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			p, _ := seed(t, s)
+			b := workBoard{t, s, p.ID}
+			r := b.createReviewFlow()
+			coord := b.start(r, domain.Coordinator)
+			b.act(r, domain.Coordinator, "", "start", RequestInput{})
+			a := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+			b.end(coord)
+			submitDirectCardToReview(b, r, a, strings.Repeat("a", 40))
+			coord = b.start(r, domain.Coordinator)
+			accept := func(id string) {
+				b.act(r, domain.Coordinator, id, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"})
+			}
+			if tc.sibling == "dependent" {
+				accept(a)
+				dep := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{a}})
+				b.end(coord)
+				submitDirectCardToReview(b, r, dep, strings.Repeat("b", 40))
+				b.start(r, domain.Coordinator)
+				accept(dep)
+			} else {
+				if tc.sibling != "" {
+					other := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "independent"})
+					// Submit while A is awaiting the coordinator.
+					b.end(coord)
+					submitDirectCardToReview(b, r, other, strings.Repeat("b", 40))
+					coord = b.start(r, domain.Coordinator)
+					accept(other)
+					if tc.sibling == "prior" {
+						b.end(coord)
+						b.start(r, domain.Coordinator)
+					} else {
+						b.act(r, domain.Coordinator, other, "move", RequestInput{State: "testing", ExpectedVersion: 4, Reason: "testing"})
+					}
+				}
+				accept(a)
+			}
+			b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "verification failed"})
+			if err := b.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b = reopenBoardStore(t, dbPath, p.ID)
+			if tc.wantBlock {
+				assertBlockedWithTurnOutcome(t, b, r, domain.Coordinator, "interrupted", "daemon_restart")
+				b.idle()
+			} else {
+				b.start(r, a)
+			}
+		})
+	}
+}
+
 func TestRecoverACPReviewFlowDependencyRestorationAndCrashBoundaries(t *testing.T) {
 	sha1 := strings.Repeat("1", 40)
 	sha2 := strings.Repeat("2", 40)

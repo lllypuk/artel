@@ -22,6 +22,8 @@
 
 ### Fixed
 
+- A direct message to a developer no longer prevents the coordinator from rechecking a dependent card or finishing the request after the reply.
+- If a coordinator revokes an acceptance before its turn is interrupted, recovery now requires owner intervention unless a valid completed handoff from that turn remains.
 - `artelctl stats` no longer lists assignments as ready while a request review is pending or running. After review, queue time excludes the review interval, including for participants who received a direct message.
 
 ### Removed

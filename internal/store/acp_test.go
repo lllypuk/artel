@@ -1658,6 +1658,65 @@ func TestACPReviewFlowReworkPendingWakeNotDoubledAndSubmittedWaitsForCoordinator
 	b.idle()
 }
 
+func TestACPReviewFlowDirectedMessageDoesNotSuppressReverification(t *testing.T) {
+	b := board(t)
+	r := b.createReviewFlow()
+	coord := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	a := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	dep := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B", DependsOn: []string{a}})
+	b.end(coord)
+
+	submitDirectCardToReview(b, r, a, strings.Repeat("a", 40))
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ready"})
+	b.end(coord)
+	submitDirectCardToReview(b, r, dep, strings.Repeat("b", 40))
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "fix A"})
+	b.end(coord)
+	dev := b.start(r, a)
+	b.act(r, a, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: strings.Repeat("c", 40)})
+	b.end(dev)
+
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: dep, Text: "question for B"})
+	b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "fixed"})
+	b.end(coord)
+	report, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item, ok := queuedItemFromList(report.Live.Queued, domain.Coordinator); !ok || item.QueuedSince == nil {
+		t.Errorf("missing timed coordinator wake for B: %+v", report.Live.Queued)
+	}
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, dep, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 4, Reason: "B still valid"})
+	b.end(coord)
+	// The message still gets its own turn, not an implementation wake.
+	dev = b.start(r, dep)
+	b.act(r, dep, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "answer"})
+	b.end(dev)
+	report, err = b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replyEnd string
+	if err := b.db.QueryRowContext(t.Context(), "SELECT ended_at FROM acp_turns WHERE claim_id=?", dev.Claim).Scan(&replyEnd); err != nil {
+		t.Fatal(err)
+	}
+	if item, ok := queuedItemFromList(report.Live.Queued, domain.Coordinator); !ok || item.QueuedSince == nil || *item.QueuedSince != replyEnd {
+		t.Fatalf("want coordinator queued at reply end %s, got %+v", replyEnd, item)
+	}
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "close", RequestInput{
+		Revision: strings.Repeat("c", 40), Verification: "passed", Summary: "done",
+		CardVersions: []string{a + "@7", dep + "@5"},
+	})
+	b.end(coord)
+	b.idle()
+}
+
 func TestACPReviewFlowNegativeGuardsBlockedDependentAndNoAutoNoHandoffRecovery(t *testing.T) {
 	sha1 := strings.Repeat("a", 40)
 	sha2 := strings.Repeat("b", 40)

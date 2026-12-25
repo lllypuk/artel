@@ -424,7 +424,7 @@ type handoffState struct {
 	hasReviewStageCard   bool
 	hasUnfinishedPending bool
 	hasDeferredDependent bool
-	hasDirectedDeveloper bool
+	legacyDirectedTurn   bool
 	hasRunnableDeveloper bool
 }
 
@@ -432,7 +432,9 @@ func (s handoffState) needsDoneWake() bool {
 	if !s.requestInProgress || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
-	if s.hasReviewStageCard && !s.hasDirectedDeveloper {
+	// A directed reply cannot re-verify a submitted card. In review flow
+	// the review-stage predicate already requires coordinator action.
+	if s.hasReviewStageCard && !s.legacyDirectedTurn {
 		return true
 	}
 	return s.hasCards && !s.hasRunnableDeveloper
@@ -481,6 +483,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
   WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle' AND a.directed=1
+   AND NOT (`+requestUsesReviewFlowSQL+`)
  ),
  EXISTS(
   SELECT 1 FROM request_cards c
@@ -505,7 +508,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
 		&fs.hasReviewStageCard,
 		&fs.hasUnfinishedPending,
 		&fs.hasDeferredDependent,
-		&fs.hasDirectedDeveloper,
+		&fs.legacyDirectedTurn,
 		&fs.hasRunnableDeveloper,
 	)
 	return fs, err
@@ -617,7 +620,15 @@ func (t *requestTx) reviewFlowCardSchedule(v domain.RequestCard, in RequestInput
 		}
 		return recipient, true, true, nil
 	case domain.CardReviewActionRework:
-		return v.ID, true, false, nil
+		// Invalidation has already cleared the revoked acceptances (including
+		// dependents). An older turn's acceptance cannot confirm this turn.
+		_, err = t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET handed_off=1
+ WHERE request_id=? AND participant='coordinator' AND phase='running' AND handed_off=2
+ AND NOT EXISTS (
+  SELECT 1 FROM request_cards c JOIN acp_request_queue q ON q.request_id=c.request_id
+  WHERE c.request_id=? AND json_extract(c.record,'$.acceptance._turn')=q.last_turn
+ )`, t.RequestID, t.RequestID)
+		return v.ID, true, false, err
 	case domain.CardReviewActionResubmit:
 		return domain.Coordinator, true, true, nil
 	default:
@@ -1030,14 +1041,25 @@ func reconcileACPFinishOutcomeTx(
 		}
 		// A pending consultation cannot start implementation. A message received
 		// during this turn, however, makes this developer runnable once idle.
-		var needsReply bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM request_cards c
+		var needsReply, accepted bool
+		err := tx.QueryRowContext(ctx, `SELECT `+cardConsultationPending+`,
+ (`+requestUsesReviewFlowSQL+`) AND coalesce(json_extract(c.record,'$.review_status'),'')='accepted'
+ FROM request_cards c
+ JOIN work_requests r ON r.id=c.request_id
  JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
- WHERE c.request_id=? AND c.id=? AND a.directed=0 AND `+cardConsultationPending+`)`,
-			a.RequestID, a.Participant).Scan(&needsReply)
-		if err != nil || !needsReply {
+ WHERE c.request_id=? AND c.id=? AND a.directed=0`,
+			a.RequestID, a.Participant).Scan(&needsReply, &accepted)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil || (!needsReply && !accepted) {
 			return false, err
+		}
+		// A directed question can defer the final coordinator wake even
+		// after all cards are accepted. Recheck it after the developer replies.
+		if accepted {
+			fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
+			return fs.needsDoneWake(), err
 		}
 	}
 	fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
