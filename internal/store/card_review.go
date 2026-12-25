@@ -305,7 +305,7 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 		return domain.RequestCard{}, err
 	}
 	if in.ReviewAction == domain.CardReviewActionRework && wasAccepted {
-		if err := t.invalidateDependentCardsTx(c.ID, in.Reason); err != nil {
+		if err := t.invalidateDependentCardsTx(c.ID); err != nil {
 			return domain.RequestCard{}, err
 		}
 	}
@@ -381,7 +381,7 @@ func applyReviewFlowMutation(
 	}
 }
 
-func (t *requestTx) invalidateDependentCardsTx(rootCardID, reworkReason string) error {
+func (t *requestTx) invalidateDependentCardsTx(rootCardID string) error {
 	cards, err := t.loadRequestCardsMap()
 	if err != nil {
 		return err
@@ -396,7 +396,7 @@ func (t *requestTx) invalidateDependentCardsTx(rootCardID, reworkReason string) 
 		slices.Sort(dependents[depID])
 	}
 
-	reason := formatDependencyInvalidationReason(rootCardID, reworkReason)
+	reason := formatDependencyInvalidationReason(rootCardID)
 	visited := map[string]bool{rootCardID: true}
 	queue := append([]string{}, dependents[rootCardID]...)
 	for len(queue) > 0 {
@@ -544,8 +544,8 @@ func (t *requestTx) closeReviewFlowCards(cards []domain.VerifiedCard, summary st
 	return nil
 }
 
-func formatDependencyInvalidationReason(rootCardID, reworkReason string) string {
-	return truncateUTF8Bytes(fmt.Sprintf("dependency %s reworked: %s", rootCardID, reworkReason), 4096)
+func formatDependencyInvalidationReason(rootCardID string) string {
+	return truncateUTF8Bytes(fmt.Sprintf("dependency %s reworked", rootCardID), 4096)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

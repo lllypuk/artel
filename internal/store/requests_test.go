@@ -721,6 +721,7 @@ func assertTransitiveInvalidationAndReaccept(
 	if cardDAfter.Version != dBeforeVersion || !cardDAfter.HasValidAcceptance() {
 		t.Fatalf("independent card D must remain untouched: %+v", cardDAfter)
 	}
+	assertDependencyInvalidationReasonIsolation(t, s, reqID, cardA.ID, "API tweak in A", cardB.ID, cardC.ID)
 
 	// Re-submit and re-accept A; verify C cannot be accepted before B.
 	cardA = storeMutateCard(t, s, reqID, cardA.ID, cardA.ID, RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: cardA.Version, Revision: shaANew})
@@ -737,6 +738,32 @@ func assertTransitiveInvalidationAndReaccept(
 		t.Fatalf("re-accepted C mismatch: %+v", cardC)
 	}
 	return cardA, cardB
+}
+
+func assertDependencyInvalidationReasonIsolation(t *testing.T, s *Store, reqID, rootCardID, rootReason string, depCardIDs ...string) {
+	t.Helper()
+	trA := readStoreTransitions(t, s, reqID, rootCardID)
+	if len(trA) == 0 || trA[len(trA)-1].Action != domain.CardTransitionActionRework || trA[len(trA)-1].Reason != rootReason {
+		t.Fatalf("expected full rework reason on %s transition, got %+v", rootCardID, trA)
+	}
+	wantDepReason := "dependency " + rootCardID + " reworked"
+	for _, depCardID := range depCardIDs {
+		raw, err := s.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: depCardID, CardID: depCardID, Action: "transitions"}, RequestQuery{})
+		if err != nil {
+			t.Fatalf("developer read transitions for %s: %v", depCardID, err)
+		}
+		page := raw.(RequestPage)
+		if len(page.Items) == 0 {
+			t.Fatalf("expected transitions for %s", depCardID)
+		}
+		var last domain.CardTransition
+		if err := json.Unmarshal(page.Items[len(page.Items)-1], &last); err != nil {
+			t.Fatalf("decode transition for %s: %v", depCardID, err)
+		}
+		if last.Action != domain.CardTransitionActionDependencyInvalidated || last.Reason != wantDepReason || strings.Contains(last.Reason, rootReason) {
+			t.Fatalf("dependent %s invalidation transition leaked or mismatched reason: %+v", depCardID, last)
+		}
+	}
 }
 
 func assertExplicitReworkOnDependentAfterInvalidation(
