@@ -31,6 +31,7 @@ RE_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 RE_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 RE_BRANCH_NAME = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 RE_PRE_HEAD = re.compile(r"^Checking HEAD ([0-9a-f]{40}|[0-9a-f]{64})$")
+RE_PRE_EXPECTED_CLEAN = re.compile(r"^Expected clean HEAD ([0-9a-f]{40}|[0-9a-f]{64})$")
 RE_PRE_BASE = re.compile(r"^Comparing with base ([0-9a-f]{40}|[0-9a-f]{64})$")
 RE_PRE_PASS = re.compile(r"^Checks passed for ([0-9a-f]{40}|[0-9a-f]{64})$")
 PRE_BASE_UNAVAILABLE = "Diff base unavailable or not an ancestor; running full local checks."
@@ -604,6 +605,7 @@ def parse_pre_mr_artifact(
 
     text = raw_bytes.decode("utf-8", errors="replace")
     heads: list[str] = []
+    clean_heads: list[str] = []
     bases: list[str] = []
     passed_heads: list[str] = []
     base_unavailable = False
@@ -611,6 +613,10 @@ def parse_pre_mr_artifact(
         m_head = RE_PRE_HEAD.match(line)
         if m_head:
             heads.append(m_head.group(1))
+            continue
+        m_clean = RE_PRE_EXPECTED_CLEAN.match(line)
+        if m_clean:
+            clean_heads.append(m_clean.group(1))
             continue
         m_base = RE_PRE_BASE.match(line)
         if m_base:
@@ -628,6 +634,12 @@ def parse_pre_mr_artifact(
     elif expected_head is not None and (len(set(heads)) != 1 or heads[0] != expected_head):
         issues.append("head_mismatch")
 
+    if clean_heads:
+        if expected_head is not None and (len(set(clean_heads)) != 1 or clean_heads[0] != expected_head):
+            issues.append("head_mismatch")
+        if rc == 0:
+            issues.append("dirty_tree_marker_on_zero_rc")
+
     if base_unavailable or not bases:
         issues.append("base_unconfirmed")
     elif expected_base is not None and (len(set(bases)) != 1 or bases[0] != expected_base):
@@ -638,10 +650,27 @@ def parse_pre_mr_artifact(
             issues.append("pass_marker_missing")
         elif expected_head is not None and (len(set(passed_heads)) != 1 or passed_heads[0] != expected_head):
             issues.append("pass_marker_mismatch")
+    else:
+        if passed_heads:
+            issues.append("pass_marker_on_nonzero_rc")
+        has_matching_head = expected_head is not None and (
+            (len(set(heads)) == 1 and heads[0] == expected_head)
+            or (len(set(clean_heads)) == 1 and clean_heads[0] == expected_head)
+        )
+        if not has_matching_head:
+            issues.append("failure_evidence_missing")
 
     unique_issues = sorted(set(issues))
     has_evidence_or_rev_error = any(
-        iss in ("artifact_missing", "head_mismatch", "base_mismatch", "negative_duration")
+        iss
+        in (
+            "artifact_missing",
+            "head_mismatch",
+            "base_mismatch",
+            "negative_duration",
+            "pass_marker_on_nonzero_rc",
+            "failure_evidence_missing",
+        )
         for iss in unique_issues
     )
     if rc != 0:
@@ -825,22 +854,45 @@ def _evaluate_rejections(
     return rejections, orphan_issues
 
 
+def _is_strictly_post_delivery(
+    start_ns: int | None,
+    end_ns: int | None,
+    finished_ns: int | None,
+    del_ns: int,
+) -> bool:
+    """Return True only when a check's known start and all known end/finish times are strictly after delivery."""
+    if start_ns is None or start_ns <= del_ns:
+        return False
+    if end_ns is not None and end_ns <= del_ns:
+        return False
+    if finished_ns is not None and finished_ns <= del_ns:
+        return False
+    return True
+
+
 def _partition_history_at_delivery(
     delivered: dict[str, Any] | None,
     reviews_meta: list[dict[str, Any]],
     pre_meta: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Separate pre-delivery candidate attempts from checks known to have started after delivery.
+    """Separate pre-delivery candidate attempts from checks known to be strictly post-delivery.
 
-    Checks with an unknown start (start_ns is None) stay in the pre-delivery candidate set because
-    they could have started before delivery.
+    Checks with an unknown start or any timestamp at/before delivery stay in the pre-delivery candidate set.
     """
     if delivered is None:
         return reviews_meta, pre_meta
 
     del_ns: int = delivered["at_ns"]
-    pre_del_reviews = [rm for rm in reviews_meta if rm["start_ns"] is None or rm["start_ns"] <= del_ns]
-    pre_del_pre = [pm for pm in pre_meta if pm["start_ns"] is None or pm["start_ns"] <= del_ns]
+    pre_del_reviews = [
+        rm
+        for rm in reviews_meta
+        if not _is_strictly_post_delivery(rm["start_ns"], rm["end_ns"], rm["finished_ns"], del_ns)
+    ]
+    pre_del_pre = [
+        pm
+        for pm in pre_meta
+        if not _is_strictly_post_delivery(pm["start_ns"], pm["end_ns"], None, del_ns)
+    ]
     return pre_del_reviews, pre_del_pre
 
 
@@ -907,7 +959,7 @@ def _evaluate_delivery_evidence(
                     "verdict": rm["verdict"],
                 }
             )
-        if s_ns is None or s_ns <= del_ns:
+        if not _is_strictly_post_delivery(s_ns, e_ns, f_ns, del_ns):
             started_by_del_reviews.append(rm)
 
     latest_rev: dict[str, Any] | None = None
@@ -934,6 +986,13 @@ def _evaluate_delivery_evidence(
             if rm["verdict"] == "unfinished" or (rm["end_ns"] is not None and rm["end_ns"] > del_ns):
                 issues.append("delivery_review_unfinished_at_delivery")
                 break
+        for rm in started_by_del_reviews:
+            if rm["start_ns"] is not None and rm["end_ns"] is not None and rm["end_ns"] < rm["start_ns"]:
+                issues.append("delivery_review_contradictory_interval")
+                break
+            if rm["start_ns"] is not None and rm["start_ns"] > del_ns:
+                issues.append("delivery_review_contradictory_interval")
+                break
         if latest_rev["verdict"] == "pass":
             for rm in started_by_del_reviews:
                 if rm["round"] == latest_rev["round"] or rm["verdict"] == "pass":
@@ -959,7 +1018,7 @@ def _evaluate_delivery_evidence(
                     "status": pm["status"],
                 }
             )
-        if s_ns is None or s_ns <= del_ns:
+        if not _is_strictly_post_delivery(s_ns, e_ns, None, del_ns):
             started_by_del_pre.append(pm)
 
     latest_pre: dict[str, Any] | None = None
@@ -980,6 +1039,13 @@ def _evaluate_delivery_evidence(
         for pm in started_by_del_pre:
             if pm["status"] == "unfinished" or (pm["end_ns"] is not None and pm["end_ns"] > del_ns):
                 issues.append("delivery_pre_mr_unfinished_at_delivery")
+                break
+        for pm in started_by_del_pre:
+            if pm["start_ns"] is not None and pm["end_ns"] is not None and pm["end_ns"] < pm["start_ns"]:
+                issues.append("delivery_pre_mr_contradictory_interval")
+                break
+            if pm["start_ns"] is not None and pm["start_ns"] > del_ns:
+                issues.append("delivery_pre_mr_contradictory_interval")
                 break
         if latest_pre["status"] == "passed":
             for pm in started_by_del_pre:
@@ -1156,6 +1222,23 @@ def _evaluate_protocol_compliance(
                         break
             if intervening_other_rev or open_or_superseding_review:
                 deviations.append(f"pre_mr_linked_to_superseded_review_attempt_{att}")
+            # Sequential Arm B must never overlap a running pre-MR with any review round
+            # (including a review that starts while pre-MR is already running).
+            pe_ns: int | None = pm["end_ns"]
+            for other in reviews_meta:
+                if other["round"] == rm["round"]:
+                    continue
+                rev_starts = [t for t in (other["start_ns"], other["started_ns"]) if t is not None]
+                rev_ends = [t for t in (other["end_ns"], other["finished_ns"]) if t is not None]
+                if not rev_starts or not rev_ends:
+                    continue
+                r_lo = min(rev_starts)
+                r_hi = max(rev_ends)
+                if pe_ns is not None and pe_ns > ps_ns and r_hi > r_lo:
+                    if min(pe_ns, r_hi) > max(ps_ns, r_lo):
+                        deviations.append(f"pre_mr_overlaps_review_attempt_{att}_round_{other['round']}")
+                elif pe_ns is None and r_hi > ps_ns:
+                    deviations.append(f"pre_mr_overlaps_review_attempt_{att}_round_{other['round']}")
         for rej in rejections:
             if rej["pre_mr_blocking_ms"] is not None and rej["pre_mr_blocking_ms"] > 0:
                 deviations.append(f"pre_mr_blocking_on_b_rejection_round_{rej['round']}")
