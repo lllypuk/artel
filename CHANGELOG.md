@@ -4,6 +4,10 @@
 
 ### Added
 
+- **Offline check-order comparison protocol and analyzer (`scripts/check_order.py`):**
+  - Pure-Python standard-library CLI (`stamp` / `report`) for comparing parallel vs post-review `scripts/pre-mr` runs without invoking Git, `revmux`, daemons, or network services.
+  - Verifies `revmux` JSON scope/window/sources and `pre-mr` HEAD/base/pass log markers, computes de-overlapped post-rejection directory blocking (`[verdict, editable)`), reaction latency (`< 60s` without rounding), delivery evidence before merge, protocol compliance, three-pair lead-time medians, repeat costs, and 7-day quality coverage with non-erasable stop signals (`delivery_permission_granted: false`).
+  - Documented A/B pilot protocol and standalone synthetic fixture in `docs/experiments/agent-efficiency/check-order/README.md` (live six-task pilot remains a separate owner-approved step).
 - **Flow units, delivery boundaries, wait tracking, and TUI «Поток» (schema v37):**
   - `artelctl requests create` creates an independent `flow_unit` (`flow_unit_id` returned on `WorkRequest`, separate from `delivery_goal_id`) with immutable boundary `local_acceptance` (default; delivered atomically on `close`) or `target_branch` (`--flow-target <branch>`), immutable project IANA timezone (`--flow-timezone`, default `UTC`), and explicit attempt continuation via `--flow-previous-request UUID` after a terminal attempt (`done` awaiting branch or `closed_external`). First successful `start` records commitment once without resetting on follow-up attempts.
   - Owner-only `artelctl flow confirm`, `flow cancel` (accounting-only, leaving open request execution/blocks unchanged), `flow check-start`, and `flow check-finish` (`POST /v1/flow/{unit}/confirm|cancel|checks|checks/{check}/finish`) record explicit delivery attestations, accounting cancellations, and external check attempts (`pre_mr`, `ci`, `other`) without invoking Git or external commands.

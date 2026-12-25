@@ -1,0 +1,17 @@
+{
+  "scope": {
+    "task": "sample-a1-task",
+    "run": "01-initial"
+  },
+  "stats": {
+    "started_at": "2026-12-25T10:00:00Z",
+    "finished_at": "2026-12-25T10:05:00Z"
+  },
+  "gate_passed": false,
+  "gating_count": 2,
+  "sources": {
+    "expected": 4,
+    "reported": 4,
+    "degraded": []
+  }
+}
