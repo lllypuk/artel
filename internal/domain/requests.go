@@ -190,27 +190,29 @@ type CardTransition struct {
 }
 
 type ChannelMessage struct {
-	ID        string `json:"id"`
-	RequestID string `json:"request_id"`
-	Author    string `json:"author"`
-	Recipient string `json:"recipient"`
-	Text      string `json:"text"`
-	CreatedAt string `json:"created_at"`
+	ID            string                   `json:"id"`
+	RequestID     string                   `json:"request_id"`
+	Author        string                   `json:"author"`
+	Recipient     string                   `json:"recipient"`
+	Text          string                   `json:"text"`
+	ResponderKind ExternalAssistanceSource `json:"responder_kind,omitempty"`
+	CreatedAt     string                   `json:"created_at"`
 }
 
 type RequestDecision struct {
-	ID             string   `json:"id"`
-	RequestID      string   `json:"request_id"`
-	Author         string   `json:"author"`
-	Recipient      string   `json:"recipient"`
-	Question       string   `json:"question"`
-	Options        []string `json:"options"`
-	Recommendation string   `json:"recommendation"`
-	Scope          string   `json:"scope"`
-	Choice         string   `json:"choice"`
-	AnsweredBy     string   `json:"answered_by"`
-	AnsweredAt     string   `json:"answered_at"`
-	CreatedAt      string   `json:"created_at"`
+	ID             string                   `json:"id"`
+	RequestID      string                   `json:"request_id"`
+	Author         string                   `json:"author"`
+	Recipient      string                   `json:"recipient"`
+	Question       string                   `json:"question"`
+	Options        []string                 `json:"options"`
+	Recommendation string                   `json:"recommendation"`
+	Scope          string                   `json:"scope"`
+	Choice         string                   `json:"choice"`
+	AnsweredBy     string                   `json:"answered_by"`
+	AnsweredAt     string                   `json:"answered_at"`
+	ResponderKind  ExternalAssistanceSource `json:"responder_kind,omitempty"`
+	CreatedAt      string                   `json:"created_at"`
 }
 
 func CardStage(s string) bool {

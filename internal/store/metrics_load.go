@@ -97,19 +97,21 @@ type loadedMessage struct {
 	RequestID     string
 	Author        string
 	Recipient     string
+	ResponderKind domain.ExternalAssistanceSource
 	CreatedAt     time.Time
 	ReleasedBlock bool
 }
 
 type loadedDecision struct {
-	RowID      int64
-	ID         string
-	RequestID  string
-	Author     string
-	Recipient  string
-	CreatedAt  time.Time
-	AnsweredAt *time.Time
-	Answered   bool
+	RowID         int64
+	ID            string
+	RequestID     string
+	Author        string
+	Recipient     string
+	ResponderKind domain.ExternalAssistanceSource
+	CreatedAt     time.Time
+	AnsweredAt    *time.Time
+	Answered      bool
 }
 
 type loadedNotificationAttempt struct {
@@ -189,41 +191,71 @@ type loadedTurn struct {
 }
 
 type loadedReview struct {
-	ID         string
-	RequestID  string
-	State      domain.RequestReviewState
-	CreatedAt  time.Time
-	FinishedAt *time.Time
-	StopReason string
+	ID                  string
+	RequestID           string
+	Round               int
+	Cycle               int
+	BaseRevision        string
+	HeadRevision        string
+	State               domain.RequestReviewState
+	CreatedAt           time.Time
+	StartedAt           *time.Time
+	FinishedAt          *time.Time
+	StopReason          string
+	TelemetryStatus     domain.RequestReviewTelemetryStatus
+	TelemetryDurationMS *int64
+	TelemetryTokens     *int64
+}
+
+type loadedBlockEvent struct {
+	Seq         int64
+	EventID     string
+	RequestID   string
+	OccurredAt  time.Time
+	BlockSource string
+	Participant string
+	ReviewID    string
+	ReviewState string
+}
+
+type loadedExternalCompletion struct {
+	RequestID        string
+	Revision         string
+	AssistanceSource domain.ExternalAssistanceSource
+	RecordedAt       time.Time
 }
 
 type metricsDataset struct {
-	projects       map[string]loadedProject
-	requests       []loadedRequest
-	requestByID    map[string]loadedRequest
-	cards          []loadedCard
-	cardByID       map[string]loadedCard
-	cardsByReq     map[string][]loadedCard
-	transitions    map[string][]loadedTransition           // keyed by cardID
-	messages       map[string][]loadedMessage              // keyed by requestID
-	decisions      map[string][]loadedDecision             // keyed by requestID
-	decisionNotifs map[string][]loadedDecisionNotification // keyed by decisionID
-	reviews        map[string][]loadedReview               // keyed by requestID
-	assignments    []loadedAssignment
-	turns          []loadedTurn
+	projects            map[string]loadedProject
+	requests            []loadedRequest
+	requestByID         map[string]loadedRequest
+	cards               []loadedCard
+	cardByID            map[string]loadedCard
+	cardsByReq          map[string][]loadedCard
+	transitions         map[string][]loadedTransition           // keyed by cardID
+	messages            map[string][]loadedMessage              // keyed by requestID
+	decisions           map[string][]loadedDecision             // keyed by requestID
+	decisionNotifs      map[string][]loadedDecisionNotification // keyed by decisionID
+	reviews             map[string][]loadedReview               // keyed by requestID
+	blockEvents         map[string][]loadedBlockEvent           // keyed by requestID
+	externalCompletions map[string]loadedExternalCompletion     // keyed by requestID
+	assignments         []loadedAssignment
+	turns               []loadedTurn
 }
 
 func newMetricsDataset() metricsDataset {
 	return metricsDataset{
-		projects:       make(map[string]loadedProject),
-		requestByID:    make(map[string]loadedRequest),
-		cardByID:       make(map[string]loadedCard),
-		cardsByReq:     make(map[string][]loadedCard),
-		transitions:    make(map[string][]loadedTransition),
-		messages:       make(map[string][]loadedMessage),
-		decisions:      make(map[string][]loadedDecision),
-		decisionNotifs: make(map[string][]loadedDecisionNotification),
-		reviews:        make(map[string][]loadedReview),
+		projects:            make(map[string]loadedProject),
+		requestByID:         make(map[string]loadedRequest),
+		cardByID:            make(map[string]loadedCard),
+		cardsByReq:          make(map[string][]loadedCard),
+		transitions:         make(map[string][]loadedTransition),
+		messages:            make(map[string][]loadedMessage),
+		decisions:           make(map[string][]loadedDecision),
+		decisionNotifs:      make(map[string][]loadedDecisionNotification),
+		reviews:             make(map[string][]loadedReview),
+		blockEvents:         make(map[string][]loadedBlockEvent),
+		externalCompletions: make(map[string]loadedExternalCompletion),
 	}
 }
 
@@ -567,6 +599,7 @@ func loadMessagesForScope(ctx context.Context, tx *sql.Tx, projectID, requestID 
 			RequestID:     m.RequestID,
 			Author:        m.Author,
 			Recipient:     m.Recipient,
+			ResponderKind: m.ResponderKind,
 			CreatedAt:     ts,
 			ReleasedBlock: released != 0,
 		})
@@ -615,14 +648,15 @@ func loadDecisionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID
 			answeredAt = &t
 		}
 		out[d.RequestID] = append(out[d.RequestID], loadedDecision{
-			RowID:      rowID,
-			ID:         d.ID,
-			RequestID:  d.RequestID,
-			Author:     d.Author,
-			Recipient:  d.Recipient,
-			CreatedAt:  createdAt,
-			AnsweredAt: answeredAt,
-			Answered:   d.Choice != "",
+			RowID:         rowID,
+			ID:            d.ID,
+			RequestID:     d.RequestID,
+			Author:        d.Author,
+			Recipient:     d.Recipient,
+			ResponderKind: d.ResponderKind,
+			CreatedAt:     createdAt,
+			AnsweredAt:    answeredAt,
+			Answered:      d.Choice != "",
 		})
 	}
 	return out, rows.Err()
@@ -842,6 +876,12 @@ func loadMetricsDataset(ctx context.Context, tx *sql.Tx, projectID, requestID st
 	if ds.reviews, err = loadReviewsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
+	if ds.blockEvents, err = loadBlockEventsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
+	if ds.externalCompletions, err = loadExternalCompletionsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
 	if ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
@@ -855,9 +895,23 @@ func loadReviewsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID s
 	if err != nil || !exists {
 		return out, err
 	}
-	const base = `SELECT rv.request_id, rv.state, rv.record
+	hasMetrics, err := hasTable(ctx, tx, "request_review_metrics")
+	if err != nil {
+		return out, err
+	}
+	var base string
+	if hasMetrics {
+		base = `SELECT rv.request_id, rv.round, rv.cycle, rv.base_revision, rv.head_revision, rv.state, rv.record,
+ coalesce(rm.telemetry_status,''), rm.duration_ms, rm.tokens
+ FROM request_reviews rv
+ JOIN work_requests w ON w.id=rv.request_id
+ LEFT JOIN request_review_metrics rm ON rm.review_id=rv.id`
+	} else {
+		base = `SELECT rv.request_id, rv.round, rv.cycle, rv.base_revision, rv.head_revision, rv.state, rv.record,
+ '', NULL, NULL
  FROM request_reviews rv
  JOIN work_requests w ON w.id=rv.request_id`
+	}
 	var rows *sql.Rows
 	switch {
 	case requestID != "":
@@ -872,35 +926,157 @@ func loadReviewsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID s
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var reqID, state string
-		var raw []byte
-		if err := rows.Scan(&reqID, &state, &raw); err != nil {
-			return out, err
-		}
-		var rv domain.RequestReview
-		if err := json.Unmarshal(raw, &rv); err != nil {
-			return out, err
-		}
-		createdAt, err := parseRequiredRFC3339(rv.CreatedAt)
+		lr, err := scanLoadedReview(rows)
 		if err != nil {
 			return out, err
 		}
-		var finishedAt *time.Time
-		if rv.FinishedAt != "" {
-			ts, err := parseRequiredRFC3339(rv.FinishedAt)
-			if err != nil {
-				return out, err
-			}
-			finishedAt = &ts
+		out[lr.RequestID] = append(out[lr.RequestID], lr)
+	}
+	return out, rows.Err()
+}
+
+func scanLoadedReview(row rowScanner) (loadedReview, error) {
+	var reqID, baseRev, headRev, state, telStatus string
+	var round, cycle int
+	var raw []byte
+	var telDur, telTok sql.NullInt64
+	if err := row.Scan(&reqID, &round, &cycle, &baseRev, &headRev, &state, &raw, &telStatus, &telDur, &telTok); err != nil {
+		return loadedReview{}, err
+	}
+	var rv domain.RequestReview
+	if err := json.Unmarshal(raw, &rv); err != nil {
+		return loadedReview{}, err
+	}
+	createdAt, err := parseRequiredRFC3339(rv.CreatedAt)
+	if err != nil {
+		return loadedReview{}, err
+	}
+	var startedAt, finishedAt *time.Time
+	if rv.StartedAt != "" {
+		ts, err := parseRequiredRFC3339(rv.StartedAt)
+		if err != nil {
+			return loadedReview{}, err
 		}
-		out[reqID] = append(out[reqID], loadedReview{
-			ID:         rv.ID,
-			RequestID:  reqID,
-			State:      domain.RequestReviewState(state),
-			CreatedAt:  createdAt,
-			FinishedAt: finishedAt,
-			StopReason: rv.StopReason,
+		startedAt = &ts
+	}
+	if rv.FinishedAt != "" {
+		ts, err := parseRequiredRFC3339(rv.FinishedAt)
+		if err != nil {
+			return loadedReview{}, err
+		}
+		finishedAt = &ts
+	}
+	lr := loadedReview{
+		ID:              rv.ID,
+		RequestID:       reqID,
+		Round:           round,
+		Cycle:           cycle,
+		BaseRevision:    baseRev,
+		HeadRevision:    headRev,
+		State:           domain.RequestReviewState(state),
+		CreatedAt:       createdAt,
+		StartedAt:       startedAt,
+		FinishedAt:      finishedAt,
+		StopReason:      rv.StopReason,
+		TelemetryStatus: domain.RequestReviewTelemetryStatus(telStatus),
+	}
+	if telDur.Valid {
+		v := telDur.Int64
+		lr.TelemetryDurationMS = &v
+	}
+	if telTok.Valid {
+		v := telTok.Int64
+		lr.TelemetryTokens = &v
+	}
+	return lr, nil
+}
+
+func loadBlockEventsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedBlockEvent, error) {
+	out := make(map[string][]loadedBlockEvent)
+	exists, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT seq, event_id, request_id, occurred_at, record FROM request_events WHERE kind='work_blocked'`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" AND request_id=? ORDER BY seq", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" AND project_id=? ORDER BY seq", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY seq")
+	}
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var seq int64
+		var eventID, reqID, occurredRaw string
+		var raw []byte
+		if err := rows.Scan(&seq, &eventID, &reqID, &occurredRaw, &raw); err != nil {
+			return out, err
+		}
+		occ, err := parseRequiredRFC3339(occurredRaw)
+		if err != nil {
+			return out, err
+		}
+		var ev domain.RequestEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return out, err
+		}
+		out[reqID] = append(out[reqID], loadedBlockEvent{
+			Seq:         seq,
+			EventID:     eventID,
+			RequestID:   reqID,
+			OccurredAt:  occ,
+			BlockSource: ev.BlockSource,
+			Participant: ev.Participant,
+			ReviewID:    ev.ReviewID,
+			ReviewState: ev.ReviewState,
 		})
+	}
+	return out, rows.Err()
+}
+
+func loadExternalCompletionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string]loadedExternalCompletion, error) {
+	out := make(map[string]loadedExternalCompletion)
+	exists, err := hasTable(ctx, tx, "request_external_completions")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT ec.request_id, ec.claimed_revision, ec.claimed_assistance_source, ec.recorded_at
+ FROM request_external_completions ec
+ JOIN work_requests w ON w.id=ec.request_id`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE ec.request_id=?", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE w.project_id=?", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base)
+	}
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, rev, src, recRaw string
+		if err := rows.Scan(&reqID, &rev, &src, &recRaw); err != nil {
+			return out, err
+		}
+		recAt, err := parseRequiredRFC3339(recRaw)
+		if err != nil {
+			return out, err
+		}
+		out[reqID] = loadedExternalCompletion{
+			RequestID:        reqID,
+			Revision:         rev,
+			AssistanceSource: domain.ExternalAssistanceSource(src),
+			RecordedAt:       recAt,
+		}
 	}
 	return out, rows.Err()
 }

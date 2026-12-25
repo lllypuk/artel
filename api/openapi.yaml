@@ -2863,6 +2863,7 @@ components:
         author: {type: string, description: 'owner, coordinator, an assigned card UUID, or arteld for assignment recovery notices'}
         recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         text: {type: string}
+        responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
         created_at: {type: string, format: date-time}
     RequestPlanCard:
       type: object
@@ -2936,6 +2937,7 @@ components:
         choice: {type: string}
         answered_by: {type: string}
         answered_at: {type: string}
+        responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
         created_at: {type: string, format: date-time}
     WorkOutcome:
       type: object

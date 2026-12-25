@@ -77,6 +77,7 @@ type RequestInput struct {
 	FlowTargetBranch    string                       `json:"flow_target_branch,omitempty"`
 	FlowTimezone        string                       `json:"flow_timezone,omitempty"`
 	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
+	ResponderKind       string                       `json:"responder_kind,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -1240,10 +1241,28 @@ func (t *requestTx) message(in RequestInput) (any, error) {
 	if !validResultText(in.Text, 8192, true) || in.Recipient == t.Actor {
 		return nil, domain.Invalid("message text and distinct recipient required")
 	}
+	var responderKind domain.ExternalAssistanceSource
+	if in.ResponderKind != "" {
+		if t.Actor != domain.RequestOwner {
+			return nil, requestDenied()
+		}
+		responderKind = domain.ExternalAssistanceSource(in.ResponderKind)
+		if !domain.ValidExternalAssistanceSource(responderKind) {
+			return nil, domain.Invalid("responder_kind must be human, initiator_agent, or unknown")
+		}
+	}
 	if err := t.participant(in.Recipient); err != nil {
 		return nil, err
 	}
-	m := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: in.Recipient, Text: in.Text, CreatedAt: t.now}
+	m := domain.ChannelMessage{
+		ID:            uuid.NewV4().String(),
+		RequestID:     t.RequestID,
+		Author:        t.Actor,
+		Recipient:     in.Recipient,
+		Text:          in.Text,
+		ResponderKind: responderKind,
+		CreatedAt:     t.now,
+	}
 	return m, t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", m, m.ID, t.RequestID)
 }
 
@@ -1303,9 +1322,17 @@ func (t *requestTx) answer(in RequestInput) (any, error) {
 	if !slices.Contains(d.Options, in.Choice) {
 		return nil, domain.Invalid("choice must be a proposed option")
 	}
+	var responderKind domain.ExternalAssistanceSource
+	if in.ResponderKind != "" {
+		responderKind = domain.ExternalAssistanceSource(in.ResponderKind)
+		if !domain.ValidExternalAssistanceSource(responderKind) {
+			return nil, domain.Invalid("responder_kind must be human, initiator_agent, or unknown")
+		}
+	}
 	d.Choice = in.Choice
 	d.AnsweredBy = t.Actor
 	d.AnsweredAt = t.now
+	d.ResponderKind = responderKind
 	if err := t.write("UPDATE request_decisions SET record=? WHERE id=?", d, d.ID); err != nil {
 		return nil, err
 	}
