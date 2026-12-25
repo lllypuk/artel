@@ -101,7 +101,10 @@ var projectACPBindingsSchema string
 //go:embed legacy_epic_archive_schema.sql
 var legacyEpicArchiveSchema string
 
-const schemaVersion = 36
+//go:embed flow_schema.sql
+var flowSchema string
+
+const schemaVersion = 37
 
 type Store struct {
 	db                  *sql.DB
@@ -465,6 +468,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateReservedV34,
 		migrateLegacyEpicRemoval,
 		migrateReviewFlowV36,
+		migrateFlowV37,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

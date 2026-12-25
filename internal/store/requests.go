@@ -51,29 +51,32 @@ func migrateRequestTransitionDependsOn(ctx context.Context, tx *sql.Tx, version 
 }
 
 type RequestInput struct {
-	CardVersions    []string                     `json:"card_versions,omitempty"`
-	ProjectID       string                       `json:"project_id,omitempty"`
-	Goal            string                       `json:"goal,omitempty"`
-	Title           string                       `json:"title,omitempty"`
-	DependsOn       []string                     `json:"depends_on,omitempty"`
-	Consultation    bool                         `json:"consultation,omitempty"`
-	State           string                       `json:"state,omitempty"`
-	ReviewAction    string                       `json:"review_action,omitempty"`
-	ExpectedVersion int64                        `json:"expected_version,omitempty"`
-	Revision        string                       `json:"revision,omitempty"`
-	Verification    string                       `json:"verification,omitempty"`
-	Summary         string                       `json:"summary,omitempty"`
-	RetryOf         string                       `json:"retry_of,omitempty"`
-	Reason          string                       `json:"reason,omitempty"`
-	Recipient       string                       `json:"recipient,omitempty"`
-	Text            string                       `json:"text,omitempty"`
-	Question        string                       `json:"question,omitempty"`
-	Options         []string                     `json:"options,omitempty"`
-	Recommendation  string                       `json:"recommendation,omitempty"`
-	Scope           string                       `json:"scope,omitempty"`
-	Choice          string                       `json:"choice,omitempty"`
-	DeliveryGoalID  string                       `json:"delivery_goal_id,omitempty"`
-	DeliveryLimit   *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
+	CardVersions        []string                     `json:"card_versions,omitempty"`
+	ProjectID           string                       `json:"project_id,omitempty"`
+	Goal                string                       `json:"goal,omitempty"`
+	Title               string                       `json:"title,omitempty"`
+	DependsOn           []string                     `json:"depends_on,omitempty"`
+	Consultation        bool                         `json:"consultation,omitempty"`
+	State               string                       `json:"state,omitempty"`
+	ReviewAction        string                       `json:"review_action,omitempty"`
+	ExpectedVersion     int64                        `json:"expected_version,omitempty"`
+	Revision            string                       `json:"revision,omitempty"`
+	Verification        string                       `json:"verification,omitempty"`
+	Summary             string                       `json:"summary,omitempty"`
+	RetryOf             string                       `json:"retry_of,omitempty"`
+	Reason              string                       `json:"reason,omitempty"`
+	Recipient           string                       `json:"recipient,omitempty"`
+	Text                string                       `json:"text,omitempty"`
+	Question            string                       `json:"question,omitempty"`
+	Options             []string                     `json:"options,omitempty"`
+	Recommendation      string                       `json:"recommendation,omitempty"`
+	Scope               string                       `json:"scope,omitempty"`
+	Choice              string                       `json:"choice,omitempty"`
+	DeliveryGoalID      string                       `json:"delivery_goal_id,omitempty"`
+	DeliveryLimit       *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
+	FlowTargetBranch    string                       `json:"flow_target_branch,omitempty"`
+	FlowTimezone        string                       `json:"flow_timezone,omitempty"`
+	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -94,6 +97,7 @@ type requestTx struct {
 	request         domain.Request
 	now             string
 	callbackClients *domain.CallbackClientRegistry
+	skipFlow        bool // test-only hook for pre-v37 migration fixtures
 }
 
 func (s *Store) RequestInstance(ctx context.Context) (string, error) {
@@ -483,7 +487,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 		return Result{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: s.acpNow().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
 	if err = t.authorize(); err != nil {
 		return Result{}, err
 	}
@@ -594,11 +598,16 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	flowLink, err := t.prepareCreateRequestFlow(in)
+	if err != nil {
+		return nil, err
+	}
 	r := domain.Request{
 		ID:              uuid.NewV4().String(),
 		ProjectID:       in.ProjectID,
 		Goal:            in.Goal,
 		DeliveryGoalID:  in.DeliveryGoalID,
+		FlowUnitID:      flowLink.unitID,
 		ProtocolVersion: domain.RequestProtocolReviewFlow,
 		State:           "todo",
 		Coordinator:     domain.Coordinator,
@@ -606,6 +615,9 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		CreatedAt:       t.now,
 	}
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
+		return nil, err
+	}
+	if err := t.persistCreateRequestFlow(flowLink, r.ID); err != nil {
 		return nil, err
 	}
 	if err := applyCreateRequestDeliveryLimitTx(t.ctx, t.tx, r.ID, r.ProjectID, in.DeliveryLimit, t.now); err != nil {
@@ -689,14 +701,22 @@ func (t *requestTx) persistStartedRequest() (any, error) {
 		}
 	}
 	t.request.ReviewRequired = reviewRequired == 1
+	var writeErr error
 	switch {
 	case hasStartedAt && hasReviewReq:
-		return t.request, t.write("UPDATE work_requests SET record=?, started_at=?, review_required=? WHERE id=?", t.request, t.now, reviewRequired, t.RequestID)
+		writeErr = t.write("UPDATE work_requests SET record=?, started_at=?, review_required=? WHERE id=?", t.request, t.now, reviewRequired, t.RequestID)
 	case hasStartedAt:
-		return t.request, t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
+		writeErr = t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
 	default:
-		return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
+		writeErr = t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
 	}
+	if writeErr != nil {
+		return t.request, writeErr
+	}
+	if err := t.recordFlowCommitment(); err != nil {
+		return t.request, err
+	}
+	return t.request, nil
 }
 
 func validRevision(value string) bool {

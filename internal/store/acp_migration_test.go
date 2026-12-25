@@ -89,7 +89,7 @@ func (b workBoard) legacyAction(r, actor, card, action string, in RequestInput) 
 	defer func() { _ = tx.Rollback() }()
 	target := RequestTarget{RequestID: r, Actor: actor, CardID: card, Action: action}
 	// A tied clock across all actions forces the migration to use transaction order.
-	t := requestTx{ctx: b.Context(), tx: tx, RequestTarget: target, now: "2026-11-17T00:00:00Z"}
+	t := requestTx{ctx: b.Context(), tx: tx, RequestTarget: target, now: "2026-11-17T00:00:00Z", skipFlow: true}
 	if err := t.authorize(); err != nil {
 		b.Fatal(err)
 	}

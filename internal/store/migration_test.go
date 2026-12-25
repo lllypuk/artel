@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1715,10 +1716,10 @@ func dumpSingleRecord(t *testing.T, db *sql.DB, query string, args ...any) strin
 	return raw
 }
 
-// Observable failure: upgrading v35 -> v36 or reopening v36 could add unexpected
-// tables, rewrite existing v35 request/card/transition records, break receipt
-// replay, commit user_version=36 on a failed migration, or bypass the v35
-// legacy-epic compatibility gate.
+// Observable failure: upgrading v35 -> current schema or reopening could
+// rewrite existing v35 request/card/transition records, break receipt replay,
+// commit user_version on a failed migration, or bypass the v35 legacy-epic
+// compatibility gate.
 func TestReviewFlowV36MigrationAndCompatibilityGate(t *testing.T) {
 	t.Run("fresh-and-reopen", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "fresh-v36.sqlite")
@@ -1727,23 +1728,23 @@ func TestReviewFlowV36MigrationAndCompatibilityGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		var ver int
-		if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 36 {
-			t.Fatalf("fresh DB version=%d want 36 err=%v", ver, err)
+		if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+			t.Fatalf("fresh DB version=%d want %d err=%v", ver, schemaVersion, err)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
 		reopened, err := Open(t.Context(), path)
 		if err != nil {
-			t.Fatalf("reopen v36 failed: %v", err)
+			t.Fatalf("reopen current schema failed: %v", err)
 		}
 		defer func() { _ = reopened.Close() }()
-		if err := reopened.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 36 {
-			t.Fatalf("reopened DB version=%d want 36 err=%v", ver, err)
+		if err := reopened.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+			t.Fatalf("reopened DB version=%d want %d err=%v", ver, schemaVersion, err)
 		}
 	})
 
-	t.Run("v35-upgrade-preserves-records-and-receipts-without-new-tables", testV35ToV36PreservesRecordsAndReceipts)
+	t.Run("v35-upgrade-preserves-records-and-receipts-without-rewriting", testV35ToV36PreservesRecordsAndReceipts)
 	t.Run("v35-failed-migration-rolls-back-version", testV35ToV36FailedMigrationRollsBack)
 	t.Run("v35-upgrade-rejects-incompatible-legacy-epic-data", testV35ToV36RejectsIncompatibleLegacyEpicData)
 }
@@ -1773,7 +1774,8 @@ func seedV35UpgradeFixture(t *testing.T, path string) v35UpgradeSnapshot {
 	}
 	p := mustCreateProject(t, s, "v35-proj")
 	req := mustCreateWorkRequest(t, s, p.ID, "Open v35 request")
-	mustExecStore(t, s, `UPDATE work_requests SET record=json_remove(record,'$.protocol_version') WHERE id=?`, req.ID)
+	mustExecStore(t, s, `DELETE FROM flow_checks; DELETE FROM flow_attempts; DELETE FROM flow_units; DELETE FROM flow_project_calendars;
+		UPDATE work_requests SET record=json_remove(record,'$.protocol_version','$.flow_unit_id') WHERE id=?`, req.ID)
 	startKey := uuid.NewV4().String()
 	startTarget := RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "start"}
 	startRes, err := s.MutateRequest(t.Context(), startTarget, startKey, RequestInput{})
@@ -1788,7 +1790,7 @@ func seedV35UpgradeFixture(t *testing.T, path string) v35UpgradeSnapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustExecStore(t, s, "PRAGMA user_version=35;")
+	mustExecStore(t, s, "DROP TABLE flow_checks; DROP TABLE flow_attempts; DROP TABLE flow_units; DROP TABLE flow_project_calendars; PRAGMA user_version=35;")
 
 	snap := v35UpgradeSnapshot{
 		reqID:       req.ID,
@@ -1818,14 +1820,16 @@ func testV35ToV36PreservesRecordsAndReceipts(t *testing.T) {
 
 	upgraded, err := Open(t.Context(), path)
 	if err != nil {
-		t.Fatalf("v35->v36 upgrade failed: %v", err)
+		t.Fatalf("v35->current upgrade failed: %v", err)
 	}
 	var ver int
-	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 36 {
-		t.Fatalf("upgraded version=%d want 36 err=%v", ver, err)
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("upgraded version=%d want %d err=%v", ver, schemaVersion, err)
 	}
-	if !reflect.DeepEqual(snap.tables, dumpTableNames(t, upgraded.db)) {
-		t.Fatalf("v35->v36 altered table set:\nbefore=%v\nafter=%v", snap.tables, dumpTableNames(t, upgraded.db))
+	wantTables := append(append([]string(nil), snap.tables...), "flow_attempts", "flow_checks", "flow_project_calendars", "flow_units")
+	slices.Sort(wantTables)
+	if gotTables := dumpTableNames(t, upgraded.db); !reflect.DeepEqual(wantTables, gotTables) {
+		t.Fatalf("v35->current altered table set unexpectedly:\nwant=%v\ngot=%v", wantTables, gotTables)
 	}
 	if got := dumpSingleRecord(t, upgraded.db, "SELECT record FROM work_requests WHERE id=?", snap.reqID); got != snap.reqRecord {
 		t.Fatalf("v35->v36 rewrote work_requests.record:\nbefore=%s\nafter=%s", snap.reqRecord, got)

@@ -79,6 +79,7 @@ type Request struct {
 	ProjectID       string                  `json:"project_id"`
 	Goal            string                  `json:"goal"`
 	DeliveryGoalID  string                  `json:"delivery_goal_id,omitempty"`
+	FlowUnitID      string                  `json:"flow_unit_id,omitempty"`
 	ProtocolVersion string                  `json:"protocol_version,omitempty"`
 	State           string                  `json:"state"`
 	Coordinator     string                  `json:"coordinator"`

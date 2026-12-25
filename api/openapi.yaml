@@ -2757,6 +2757,7 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
+        flow_unit_id: {$ref: '#/components/schemas/UUID'}
         protocol_version:
           type: string
           minLength: 1
