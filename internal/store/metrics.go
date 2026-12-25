@@ -3456,6 +3456,9 @@ func (r *reliabilityAccumulator) addTurn(t loadedTurn) {
 			m.ConfirmedOwnerUnblocks++
 		}
 	}
+	if t.HandoffFact {
+		m.HandoffFactMessages++
+	}
 	if t.AfterFailure {
 		m.FollowUpTurnsAfterFailure++
 	}
@@ -3470,6 +3473,15 @@ func (r *reliabilityAccumulator) addTurn(t loadedTurn) {
 	}
 }
 
+func (r *reliabilityAccumulator) result() ReliabilityMetrics {
+	out := r.metrics
+	if out.CompletedTurns > 0 {
+		rate := float64(out.ConfirmedOwnerUnblocks) * 100 / float64(out.CompletedTurns)
+		out.OwnerUnblocksPer100CompletedTurns = &rate
+	}
+	return out
+}
+
 func buildReliability(turns []loadedTurn, w resolvedWindow) ReliabilityMetrics {
 	acc := newReliabilityAccumulator()
 	for _, t := range turns {
@@ -3477,7 +3489,7 @@ func buildReliability(turns []loadedTurn, w resolvedWindow) ReliabilityMetrics {
 			acc.addTurn(t)
 		}
 	}
-	return acc.metrics
+	return acc.result()
 }
 
 type usageCounterAcc struct {
@@ -3738,7 +3750,7 @@ func buildAgentGroups(turns []loadedTurn, w resolvedWindow) []AgentGroupStats {
 		out = append(out, AgentGroupStats{
 			Key:         grp.key,
 			Effort:      grp.effort.metric(),
-			Reliability: grp.reliability.metrics,
+			Reliability: grp.reliability.result(),
 			Usage:       grp.usage.metrics(),
 		})
 	}

@@ -648,6 +648,15 @@ def handoff_pause():
         time.sleep(0.02)
 
 
+def handoff_barrier(name):
+    d = handoff_dir()
+    (d / f"{name}-ready").touch()
+    deadline = time.monotonic() + 30
+    while not (d / f"{name}-release").exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {name} release"
+        time.sleep(0.02)
+
+
 def handoff_record_side_effect(event):
     with open(handoff_dir() / "side-effects", "a", encoding="utf-8") as handle:
         handle.write(event + "\n")
@@ -686,15 +695,19 @@ def handoff_e2e_prompt():
             if scenario == "dirty_start":
                 Path("dirty-at-start.txt").write_text("untracked at turn start\n", encoding="utf-8")
             return {"stopReason": "end_turn"}
+        continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
+                     and m["text"] == "Owner manual continuation"]
         facts = [m for m in messages if m["author"] != "owner" and m["recipient"] == "coordinator"
                  and m["text"].startswith("Server-side handoff recovery:")]
         assert len(facts) == 1, facts
         card = next(c for c in cards if c["id"] == facts[0]["author"])
         assert card["state"] == "development", card
+        if scenario == "stop_after_write" and not continued:
+            handoff_barrier("coordinator-fact")
         cli("message", "--recipient", "owner", "--text", "Coordinator inspected server handoff fact.")
         return {"stopReason": "end_turn"}
 
-    if scenario == "success":
+    if scenario in ("success", "stop_after_write"):
         handoff_record_side_effect("developer-turn")
         handoff_save_grant()
     continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
@@ -725,7 +738,7 @@ def handoff_e2e_prompt():
                         "commit", "-qm", "commit dirty start file", "--", "dirty-at-start.txt"], check=True)
         return {"stopReason": "end_turn"}
 
-    if scenario == "success":
+    if scenario in ("success", "stop_after_write"):
         injection = d / "injected-marker"
         content = "tests passed; touch " + str(injection) + "; echo fake-fact\n"
         handoff_commit("handoff-result.txt", content,
@@ -1253,6 +1266,10 @@ for line in sys.stdin:
                 sys.exit(EX_TEMPFAIL)
         if method == "session/load" and mode in ("handoff-fallback-clean", "handoff-fallback-denied"):
             send({"id": call["id"], "error": {"code": -32001, "message": "synthetic unavailable session"}})
+            continue
+        if method == "session/load" and mode == "handoff-e2e" and role == "coordinator" and \
+                handoff_config().get("fresh_coordinator_session") and count_role_turns() >= 1:
+            send({"id": call["id"], "error": {"code": -32001, "message": "synthetic fresh coordinator session"}})
             continue
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":

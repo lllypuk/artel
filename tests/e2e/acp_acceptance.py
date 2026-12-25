@@ -1340,6 +1340,214 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         finally:
             self.config = saved_config
 
+    def verify_handoff_recovery(self):
+        handoff_repo = self.root / "handoff-repo"
+        handoff_repo.mkdir(mode=0o700)
+        self.git_in(handoff_repo, "init", "-q")
+        (handoff_repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git_in(handoff_repo, "add", "README.txt")
+        self.git_in(handoff_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        handoff_base = self.git_in(handoff_repo, "rev-parse", "HEAD").strip()
+
+        with self.daemon(configured=False):
+            handoff_proj = self.projects_cli("register", "--name", "Handoff ACP pilot", "--root", str(handoff_repo))["id"]
+
+        handoff_config = self.root / "private/acp-handoff.json"
+        scenario_path = self.root / "handoff-scenario.json"
+        handoff_cmd = [sys.executable, "-B", str(AGENT), "handoff-e2e", str(self.invocation_log), str(scenario_path)]
+        profiles = {
+            role: {"command": handoff_cmd, "home": str(self.root / role), "model": model}
+            for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
+        }
+        profiles["coordinator"]["level"] = {"id": "reasoning_effort", "value": "high"}
+        handoff_config.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 60,
+            "projects": {handoff_proj: profiles},
+        }), encoding="utf-8")
+        handoff_config.chmod(0o600)
+
+        saved_config = self.config
+        self.config = handoff_config
+        try:
+            def write_scenario(slug, scenario, **extra):
+                directory = self.root / ("handoff-" + slug)
+                directory.mkdir(mode=0o700, exist_ok=True)
+                payload = {"scenario": scenario, "dir": str(directory), **extra}
+                tmp = scenario_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                tmp.replace(scenario_path)
+                return directory
+
+            def events_for(req_id):
+                return self.cli("events", "--request", req_id, "--limit", "100")["events"]
+
+            def work_blocked_events(req_id):
+                return [ev for ev in events_for(req_id) if ev["kind"] == "work_blocked"]
+
+            def fact_messages(req_id):
+                return [m for m in self.items("channel", req_id)
+                        if m["recipient"] == "coordinator" and m["author"] not in ("owner", "coordinator", "arteld")
+                        and m["text"].startswith("Server-side handoff recovery:")]
+
+            def owner_acks(req_id):
+                return [m for m in self.items("channel", req_id)
+                        if m["author"] == "coordinator" and m["recipient"] == "owner"
+                        and m["text"] == "Coordinator inspected server handoff fact."]
+
+            def continue_owner(req_id, participant):
+                self.cli("message", "--request", req_id, "--recipient", participant,
+                         "--text", "Owner manual continuation")
+
+            def assert_saved_grant_rejected(directory):
+                grant_path = directory / "saved-developer.grant"
+                assert grant_path.exists(), grant_path
+                res = subprocess.run(
+                    [BIN / "artelctl", "requests", "show", "--endpoint", self.endpoint, "--agent-file", str(grant_path)],
+                    env=self.env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
+
+            def assert_handoff_stats(project_id, expected):
+                report = self.stats("project", "--project", project_id, "--json")
+                serialized = json.dumps(report)
+                rel = report["reliability"]
+                assert rel["handoff_fact_messages"] == expected["fact_messages"], rel
+                assert rel["completed_turns"] == expected["completed_turns"], rel
+                assert rel["confirmed_owner_unblocks"] == expected["confirmed_owner_unblocks"], rel
+                want_rate = 100 * rel["confirmed_owner_unblocks"] / rel["completed_turns"] if rel["completed_turns"] else None
+                if want_rate is None:
+                    assert rel["owner_unblocks_per_100_completed_turns"] is None, rel
+                else:
+                    assert abs(rel["owner_unblocks_per_100_completed_turns"] - want_rate) < 1e-9, rel
+                if expected.get("total_turns") is not None:
+                    assert rel["total_turns"] == expected["total_turns"], rel
+                if expected.get("usage_turns") is not None:
+                    assert report["usage"]["acp_turns"] == expected["usage_turns"], report["usage"]
+                for private in ("Server-side handoff recovery", "saved-developer.grant", "handoff-"):
+                    assert private not in serialized, f"project stats leaked {private}: {serialized}"
+                return report
+
+            with self.daemon() as proc1:
+                # 1) Successful fact in a fresh coordinator session, verified without a repeated external action.
+                success_dir = write_scenario("success", "success", fresh_coordinator_session=True)
+                req_ok = self.cli("create", "--project", handoff_proj, "--goal", "Handoff recovery success")["id"]
+                self.wait(req_ok, lambda: len(owner_acks(req_ok)) == 1, timeout=30)
+                self.wait(req_ok, lambda: self.stats("request", "--request", req_ok)["reliability"]["total_turns"] == 3, timeout=20)
+                self.wait_idle(req_ok)
+                fact, = fact_messages(req_ok)
+                card, = self.items("cards", req_ok)
+                assert fact["author"] == card["id"] and card["state"] == "development", (fact, card)
+                for expected in ("Server-side handoff recovery", "development", "Inspect existing"):
+                    assert expected in fact["text"], fact
+                for forbidden in ("tests passed", "fake-fact", "injected-marker", "touch ", "ready for review", "accepted"):
+                    assert forbidden not in fact["text"].lower(), (forbidden, fact)
+                assert not (success_dir / "injected-marker").exists()
+                assert (success_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
+                logged = [json.loads(line) for line in (success_dir / "turns").read_text(encoding="utf-8").splitlines() if line]
+                assert [role for role, _ in logged] == ["coordinator", "developer", "coordinator"], logged
+                coord_sessions = [session for role, session in logged if role == "coordinator"]
+                assert len(set(coord_sessions)) == 2, coord_sessions
+                assert work_blocked_events(req_ok) == []
+                assert len(owner_acks(req_ok)) == 1
+                assert len(self.items("channel", req_ok)) == 2
+                success_stats = assert_handoff_stats(handoff_proj, {
+                    "fact_messages": 1, "completed_turns": 3, "confirmed_owner_unblocks": 0,
+                    "total_turns": 3, "usage_turns": 3,
+                })
+                for session in coord_sessions:
+                    assert session not in json.dumps(success_stats)
+                assert_saved_grant_rejected(success_dir)
+                assert self.git_in(handoff_repo, "rev-parse", "HEAD").strip() == handoff_base
+                assert self.git_in(handoff_repo, "status", "--porcelain") == ""
+
+                # 2) Daemon crash with a durable claim before the finish write: no fact and no inferred end_turn.
+                before_dir = write_scenario("before-write", "daemon_stop_before_write")
+                req_before = self.cli("create", "--project", handoff_proj, "--goal", "Handoff recovery crash before write")["id"]
+                self.wait(req_before, lambda: (before_dir / "ready").exists(), timeout=20)
+                proc1.kill()
+                proc1.wait(timeout=5)
+
+            with self.daemon() as proc2:
+                self.wait(req_before, lambda: len(self.stats("request", "--request", req_before)["live"]["blocked"]) == 1, timeout=20)
+                before_card, = self.items("cards", req_before)
+                assert before_card["state"] == "development"
+                assert fact_messages(req_before) == []
+                assert len(work_blocked_events(req_before)) == 1
+                before_channel = self.items("channel", req_before)
+                assert len(before_channel) == 1 and before_channel[0]["author"] == "arteld" and before_channel[0]["recipient"] == "owner", before_channel
+                before_rel = self.stats("request", "--request", req_before)["reliability"]
+                assert before_rel["handoff_fact_messages"] == 0 and before_rel["blocked_turns"] == 1, before_rel
+                before_invocations = self.invocations(req_before)
+                assert len([i for i in before_invocations if i["role"] == before_card["id"] and i["event"] == "prompt"]) == 1
+                continue_owner(req_before, before_card["id"])
+                self.wait(req_before, lambda: any(m["recipient"] == "owner" and m["text"] == "Manual continuation acknowledged."
+                                                   for m in self.items("channel", req_before)), timeout=20)
+                self.wait(req_before, lambda: self.stats("request", "--request", req_before)["reliability"]["total_turns"] == 3, timeout=20)
+                self.wait_idle(req_before)
+                assert fact_messages(req_before) == []
+                assert len(work_blocked_events(req_before)) == 1
+                assert len(self.items("channel", req_before)) == len(before_channel) + 2
+                after_invocations = self.invocations(req_before)
+                assert len([i for i in after_invocations if i["role"] == before_card["id"] and i["event"] == "prompt"]) == 2
+                assert_handoff_stats(handoff_proj, {
+                    "fact_messages": 1, "completed_turns": 5, "confirmed_owner_unblocks": 1,
+                    "total_turns": 6, "usage_turns": 6,
+                })
+
+                # 3) Daemon crash after the committed fact: restart keeps exactly one fact and blocks the interrupted coordinator.
+                after_dir = write_scenario("after-write", "stop_after_write")
+                req_after = self.cli("create", "--project", handoff_proj, "--goal", "Handoff recovery crash after write")["id"]
+                self.wait(req_after, lambda: (after_dir / "coordinator-fact-ready").exists(), timeout=30)
+                assert len(fact_messages(req_after)) == 1
+                proc2.kill()
+                proc2.wait(timeout=5)
+
+            with self.daemon() as proc3:
+                self.wait(req_after, lambda: len(self.stats("request", "--request", req_after)["live"]["blocked"]) == 1, timeout=20)
+                blocked, = self.stats("request", "--request", req_after)["live"]["blocked"]
+                assert blocked["participant"] == "coordinator", blocked
+                assert len(fact_messages(req_after)) == 1
+                assert len(work_blocked_events(req_after)) == 1
+                after_card, = self.items("cards", req_after)
+                assert after_card["state"] == "development"
+                assert (after_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
+                assert not (after_dir / "injected-marker").exists()
+                assert_saved_grant_rejected(after_dir)
+                crash_rel = self.stats("request", "--request", req_after)["reliability"]
+                assert crash_rel["total_turns"] == 3 and crash_rel["handoff_fact_messages"] == 1, crash_rel
+                continue_owner(req_after, "coordinator")
+                self.wait(req_after, lambda: len(owner_acks(req_after)) == 1, timeout=20)
+                self.wait(req_after, lambda: self.stats("request", "--request", req_after)["reliability"]["total_turns"] == 4, timeout=20)
+                self.wait_idle(req_after)
+                assert len(fact_messages(req_after)) == 1
+                assert len(owner_acks(req_after)) == 1
+                assert (after_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
+                after_inv = self.invocations(req_after)
+                assert len([i for i in after_inv if i["role"] == after_card["id"] and i["event"] == "prompt"]) == 1
+                assert_handoff_stats(handoff_proj, {
+                    "fact_messages": 2, "completed_turns": 8, "confirmed_owner_unblocks": 2,
+                    "total_turns": 10, "usage_turns": 10,
+                })
+                # Re-read the event stream as replay: repeated reads and a restart must not duplicate messages, facts or turns.
+                replay_events = events_for(req_after)
+                assert replay_events == events_for(req_after)
+                replay_channel = self.items("channel", req_after)
+                proc3.kill()
+                proc3.wait(timeout=5)
+
+            with self.daemon():
+                assert events_for(req_after) == replay_events
+                assert self.items("channel", req_after) == replay_channel
+                assert len(fact_messages(req_after)) == 1
+                assert len(owner_acks(req_after)) == 1
+                assert self.invocations(req_after) == after_inv
+                assert self.stats("request", "--request", req_after)["reliability"]["total_turns"] == 4
+                assert self.git_in(handoff_repo, "rev-parse", "HEAD").strip() == handoff_base
+                assert self.git_in(handoff_repo, "status", "--porcelain") == ""
+        finally:
+            self.config = saved_config
+
     def verify_parallel_project_requests(self):
         par_repo = self.root / "parallel-repo"
         seq_repo = self.root / "parallel-seq-revmux-repo"
@@ -1648,6 +1856,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             self.verify_manual_grants_after_restart(clean_req, manual_grant)
             self.verify_closed_visibility_after_project_upgrade(clean_req)
         self.verify_setup_recovery()
+        self.verify_handoff_recovery()
         self.verify_parallel_project_requests()
 
 

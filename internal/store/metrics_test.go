@@ -4113,3 +4113,235 @@ func TestMetricsReviewFlowDenseDAGAndCycleRejection(t *testing.T) {
 		}
 	})
 }
+
+func insertMetricsSyntheticTurn(
+	t *testing.T,
+	s *Store,
+	projectID, requestID, participant, role string,
+	cardID *string,
+	claimedSec int64,
+	outcome string,
+	failureKind *string,
+	blocked bool,
+	unblockedSec *int64,
+) string {
+	t.Helper()
+	claimID := uuid.NewV4().String()
+	blockedVal := 0
+	if blocked {
+		blockedVal = 1
+	}
+	var unblocked any
+	if unblockedSec != nil {
+		unblocked = tsStr(*unblockedSec)
+	}
+	var failure any
+	if failureKind != nil {
+		failure = *failureKind
+	}
+	mustExecStore(t, s, `INSERT INTO acp_turns(
+ claim_id,project_id,request_id,participant,role,card_id,status,phase,
+ claimed_at,prompt_started_at,ended_at,outcome,failure_kind,handed_off,blocked,unblocked_at
+) VALUES(?,?,?,?,?,?, 'closed','running', ?,?,?,?,?,1,?,?)`,
+		claimID, projectID, requestID, participant, role, cardID,
+		tsStr(claimedSec), tsStr(claimedSec), tsStr(claimedSec+1), outcome, failure, blockedVal, unblocked)
+	return claimID
+}
+
+// Observable failure: metrics could omit server handoff fact messages, multiply
+// turn/usage rows by joining fact markers on the wrong key, compute the owner
+// unblock rate against blocked or open turns instead of completed turns, emit a
+// non-null rate with zero completed turns, or attribute turns by fact-message
+// time instead of turn claimed_at.
+type reliabilityWant struct {
+	totalTurns     int
+	completedTurns int
+	blockedTurns   int
+	confirmed      int
+	factMessages   int
+	rateOK         bool
+	rate           float64
+}
+
+func assertMetricsReliability(t *testing.T, label string, got ReliabilityMetrics, want reliabilityWant) {
+	t.Helper()
+	if got.TotalTurns != want.totalTurns || got.CompletedTurns != want.completedTurns ||
+		got.BlockedTurns != want.blockedTurns || got.ConfirmedOwnerUnblocks != want.confirmed ||
+		got.HandoffFactMessages != want.factMessages {
+		t.Fatalf("%s: reliability=%+v want=%+v", label, got, want)
+	}
+	if want.rateOK {
+		if got.OwnerUnblocksPer100CompletedTurns == nil ||
+			math.Abs(*got.OwnerUnblocksPer100CompletedTurns-want.rate) > 1e-9 {
+			t.Fatalf("%s: owner unblocks rate=%v want=%g", label, got.OwnerUnblocksPer100CompletedTurns, want.rate)
+		}
+		return
+	}
+	if got.OwnerUnblocksPer100CompletedTurns != nil {
+		t.Fatalf("%s: want null owner unblocks rate, got %g", label, *got.OwnerUnblocksPer100CompletedTurns)
+	}
+}
+
+func setupMetricsHandoffFactFixture(t *testing.T) (*handoffFactFixture, string, string) {
+	t.Helper()
+	f := newHandoffFactFixture(t)
+	handoffNoErr(t, f.s.FinishACPWithObservation(t.Context(), f.claim, "", f.validObs()))
+	stampTurnTimes(t, f.s, f.claim.Claim, 100, secPtr(100), secPtr(105), nil, nil)
+
+	var baseCoordClaim string
+	err := f.s.db.QueryRowContext(t.Context(), `SELECT claim_id FROM acp_turns
+ WHERE request_id=? AND role='coordinator' ORDER BY rowid LIMIT 1`, f.requestID).Scan(&baseCoordClaim)
+	handoffNoErr(t, err)
+	stampTurnTimes(t, f.s, baseCoordClaim, 5, secPtr(5), secPtr(6), nil, nil)
+
+	for sec := int64(10); sec <= 26; sec++ {
+		insertMetricsSyntheticTurn(t, f.s, f.projectID, f.requestID, domain.Coordinator, "coordinator", nil, sec, "completed", nil, false, nil)
+	}
+	blockedFailure := "no_handoff"
+	insertMetricsSyntheticTurn(t, f.s, f.projectID, f.requestID, domain.Coordinator, "coordinator", nil, 30, "stalled", &blockedFailure, true, secPtr(40))
+
+	cardID := f.cardID
+	secondFactClaim := insertMetricsSyntheticTurn(t, f.s, f.projectID, f.requestID, cardID, "developer", &cardID, 60, "completed", nil, false, nil)
+	secondMessageID := uuid.NewV4().String()
+	secondMessage := domain.ChannelMessage{
+		ID:        secondMessageID,
+		RequestID: f.requestID,
+		Author:    cardID,
+		Recipient: domain.Coordinator,
+		Text:      acpHandoffFactMessageText(cardID, strings.Repeat("e", 40)),
+		CreatedAt: tsStr(60),
+	}
+	rawMessage, err := json.Marshal(secondMessage)
+	handoffNoErr(t, err)
+	mustExecStore(t, f.s, `INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)`, string(rawMessage), secondMessageID, f.requestID)
+	secondReceiptKey := uuid.NewV4().String()
+	mustExecStore(t, f.s, `INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,'ACP','handoff_fact','fixture',200,'{}')`, secondReceiptKey)
+	mustExecStore(t, f.s, `INSERT INTO acp_handoff_fact_messages(
+ claim_id,request_id,participant,message_id,receipt_key,start_head,head_revision,created_at
+) VALUES(?,?,?,?,?,?,?,?)`,
+		secondFactClaim, f.requestID, cardID, secondMessageID, secondReceiptKey, strings.Repeat("d", 40), strings.Repeat("e", 40), tsStr(60))
+	return f, secondFactClaim, secondReceiptKey
+}
+
+func assertMetricsHandoffFactProjectFull(t *testing.T, f *handoffFactFixture, secondClaim, secondReceiptKey string) {
+	t.Helper()
+	report, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: f.projectID, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(200), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "project full", report.Reliability, reliabilityWant{
+		totalTurns: 21, completedTurns: 20, blockedTurns: 1, confirmed: 1, factMessages: 2, rateOK: true, rate: 5,
+	})
+	if report.Usage.ACPTurns != 21 {
+		t.Fatalf("fact markers inflated usage turns: %+v", report.Usage)
+	}
+	if report.Usage.ModelCalls.Total != nil || report.Usage.Cost.ReportedTurns != 0 {
+		t.Fatalf("fact markers invented model calls or cost: %+v", report.Usage)
+	}
+	raw, err := json.Marshal(report)
+	handoffNoErr(t, err)
+	serialized := string(raw)
+	for _, private := range []string{
+		f.claim.Claim, secondClaim, handoffFactReceiptKey(f), secondReceiptKey,
+		"Server-side handoff recovery", "sess-",
+	} {
+		if strings.Contains(serialized, private) {
+			t.Fatalf("metrics projection leaked private handoff data %q: %s", private, serialized)
+		}
+	}
+}
+
+func assertMetricsHandoffFactWindows(t *testing.T, f *handoffFactFixture) {
+	t.Helper()
+	window, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: f.projectID, Period: MetricsPeriod{From: tsPtr(10), To: tsPtr(100), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	// Half-open [from, to): excludes the turn at 5 and the fact turn claimed at 100.
+	assertMetricsReliability(t, "[10,100)", window.Reliability, reliabilityWant{
+		totalTurns: 19, completedTurns: 18, blockedTurns: 1, confirmed: 1, factMessages: 1, rateOK: true, rate: 100.0 / 18.0,
+	})
+
+	noCompleted, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: f.projectID, Period: MetricsPeriod{From: tsPtr(30), To: tsPtr(60), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	// Only the blocked turn at from=30 is included; the fact turn at to=60 is excluded.
+	assertMetricsReliability(t, "[30,60)", noCompleted.Reliability, reliabilityWant{
+		totalTurns: 1, blockedTurns: 1, confirmed: 1, rateOK: false,
+	})
+
+	zeroRate, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: f.projectID, Period: MetricsPeriod{From: tsPtr(60), To: tsPtr(61), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "[60,61)", zeroRate.Reliability, reliabilityWant{
+		totalTurns: 1, completedTurns: 1, factMessages: 1, rateOK: true, rate: 0,
+	})
+
+	atStart, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: f.projectID, Period: MetricsPeriod{From: tsPtr(100), To: tsPtr(101), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "[100,101)", atStart.Reliability, reliabilityWant{
+		totalTurns: 1, completedTurns: 1, factMessages: 1, rateOK: true, rate: 0,
+	})
+
+	empty, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: f.projectID, Period: MetricsPeriod{From: tsPtr(101), To: tsPtr(106), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "empty [101,106)", empty.Reliability, reliabilityWant{rateOK: false})
+}
+
+func assertMetricsHandoffFactScopes(t *testing.T, f *handoffFactFixture) {
+	t.Helper()
+	requestFull, err := f.s.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: f.requestID, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(200), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "request full", requestFull.Reliability, reliabilityWant{
+		totalTurns: 21, completedTurns: 20, blockedTurns: 1, confirmed: 1, factMessages: 2, rateOK: true, rate: 5,
+	})
+
+	cardID := f.cardID
+	cardFull, err := f.s.CardMetrics(t.Context(), CardMetricsQuery{
+		CardID: cardID, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(200), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "card full", cardFull.Reliability, reliabilityWant{
+		totalTurns: 2, completedTurns: 2, factMessages: 2, rateOK: true, rate: 0,
+	})
+
+	agents, err := f.s.AgentMetrics(t.Context(), AgentMetricsQuery{
+		ProjectID: f.projectID, Role: "developer",
+		Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(200), AsOf: tsAt(210)},
+	})
+	handoffNoErr(t, err)
+	assertMetricsReliability(t, "developer agents totals", agents.Totals.Reliability, reliabilityWant{
+		totalTurns: 2, completedTurns: 2, factMessages: 2, rateOK: true, rate: 0,
+	})
+	var groupTurns, groupFacts int
+	for _, grp := range agents.Groups {
+		groupTurns += grp.Reliability.TotalTurns
+		groupFacts += grp.Reliability.HandoffFactMessages
+		if grp.Reliability.OwnerUnblocksPer100CompletedTurns == nil || *grp.Reliability.OwnerUnblocksPer100CompletedTurns != 0 {
+			t.Fatalf("unexpected agent group owner unblock rate: %+v", grp.Reliability)
+		}
+	}
+	if groupTurns != agents.Totals.Reliability.TotalTurns || groupFacts != agents.Totals.Reliability.HandoffFactMessages {
+		t.Fatalf("agent groups turns=%d facts=%d disagree with totals %+v", groupTurns, groupFacts, agents.Totals.Reliability)
+	}
+}
+
+// Observable failure: metrics could omit server handoff fact messages, multiply
+// turn/usage rows by joining fact markers on the wrong key, compute the owner
+// unblock rate against blocked or open turns instead of completed turns, emit a
+// non-null rate with zero completed turns, or attribute turns by fact-message
+// time instead of turn claimed_at.
+func TestMetricsHandoffRecoveryFactMessagesAndOwnerUnblockRate(t *testing.T) {
+	f, secondClaim, secondReceiptKey := setupMetricsHandoffFactFixture(t)
+	assertMetricsHandoffFactProjectFull(t, f, secondClaim, secondReceiptKey)
+	assertMetricsHandoffFactWindows(t, f)
+	assertMetricsHandoffFactScopes(t, f)
+}

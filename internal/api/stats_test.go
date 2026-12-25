@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -477,6 +478,87 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	sf.call(sf.owner, "GET", "/v1/stats/agents?request_id="+sf.reqDone, "", nil, 500)
+}
+
+func seedStatsHandoffFactMarker(t *testing.T, sf statsFixture) (claimID, receiptKey, messageID, messageText string) {
+	t.Helper()
+	rawDB, err := sql.Open("sqlite", sf.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(t.Context(), `PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	var requestID, participant, claimedAt string
+	if err := rawDB.QueryRowContext(t.Context(), `SELECT claim_id,request_id,participant,claimed_at
+ FROM acp_turns WHERE request_id=? AND role='developer' AND status='closed' ORDER BY rowid LIMIT 1`, sf.reqDone).
+		Scan(&claimID, &requestID, &participant, &claimedAt); err != nil {
+		t.Fatal(err)
+	}
+	messageID = uuid.NewV4().String()
+	receiptKey = uuid.NewV4().String()
+	messageText = "Server-side handoff recovery: PRIVATE_FACT_MESSAGE_TEXT"
+	messageRaw, err := json.Marshal(domain.ChannelMessage{
+		ID: messageID, RequestID: requestID, Author: participant, Recipient: domain.Coordinator,
+		Text: messageText, CreatedAt: claimedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), `INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)`,
+		string(messageRaw), messageID, requestID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), `INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,'ACP','handoff_fact','fixture',200,'{}')`,
+		receiptKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), `INSERT INTO acp_handoff_fact_messages(
+ claim_id,request_id,participant,message_id,receipt_key,start_head,head_revision,created_at
+) VALUES(?,?,?,?,?,?,?,?)`,
+		claimID, requestID, participant, messageID, receiptKey, strings.Repeat("a", 40), strings.Repeat("b", 40), claimedAt); err != nil {
+		t.Fatal(err)
+	}
+	return claimID, receiptKey, messageID, messageText
+}
+
+func assertStatsHandoffReliability(t *testing.T, label string, rel store.ReliabilityMetrics, wantFacts int) {
+	t.Helper()
+	if rel.HandoffFactMessages != wantFacts || rel.CompletedTurns == 0 || rel.OwnerUnblocksPer100CompletedTurns == nil {
+		t.Fatalf("%s: unexpected reliability handoff fields: %+v", label, rel)
+	}
+	wantRate := float64(rel.ConfirmedOwnerUnblocks) * 100 / float64(rel.CompletedTurns)
+	if diff := *rel.OwnerUnblocksPer100CompletedTurns - wantRate; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("%s: owner unblocks rate=%v want=%v (%+v)", label, *rel.OwnerUnblocksPer100CompletedTurns, wantRate, rel)
+	}
+}
+
+func assertStatsHandoffNoPrivateLeak(t *testing.T, label string, raw []byte, private ...string) {
+	t.Helper()
+	for _, value := range private {
+		if strings.Contains(string(raw), value) {
+			t.Fatalf("%s leaked private handoff data %q: %s", label, value, raw)
+		}
+	}
+}
+
+func TestStatsHandoffRecoveryReliabilityFieldsAndPrivacy(t *testing.T) {
+	sf := setupStatsFixture(t)
+	claimID, receiptKey, messageID, messageText := seedStatsHandoffFactMarker(t, sf)
+
+	projectRaw := sf.call(sf.owner, "GET", "/v1/stats/projects/"+sf.project, "", nil, 200)
+	assertStatsHandoffNoPrivateLeak(t, "project stats", projectRaw, claimID, receiptKey, messageID, messageText, "sess-dev-1", "sess-coord-1")
+	projectRep := workDecode[store.ProjectMetricsReport](t, projectRaw)
+	assertStatsHandoffReliability(t, "project", projectRep.Reliability, 1)
+
+	requestRaw := sf.call(sf.owner, "GET", "/v1/stats/requests/"+sf.reqDone, "", nil, 200)
+	assertStatsHandoffNoPrivateLeak(t, "request stats", requestRaw, claimID, receiptKey, messageID, messageText)
+	requestRep := workDecode[store.RequestMetricsReport](t, requestRaw)
+	assertStatsHandoffReliability(t, "request", requestRep.Reliability, 1)
+
+	cardRep := workDecode[store.CardMetricsReport](t, sf.call(sf.owner, "GET", "/v1/stats/tasks/"+sf.cardDone+"?request_id="+sf.reqDone, "", nil, 200))
+	assertStatsHandoffReliability(t, "card", cardRep.Reliability, 1)
 }
 
 func runHTTPStatsBehindClaim(t *testing.T, sf *workAPI, path string) (time.Time, *store.ACPAssignment, []byte) {

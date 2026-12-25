@@ -20,25 +20,40 @@ BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
 AGENT = ROOT / "internal/acp/testdata/agent.py"
 
 
+def assert_handoff_reliability(rel):
+    assert isinstance(rel["handoff_fact_messages"], int) and rel["handoff_fact_messages"] >= 0, rel
+    completed = rel["completed_turns"]
+    confirmed = rel["confirmed_owner_unblocks"]
+    if completed == 0:
+        assert rel["owner_unblocks_per_100_completed_turns"] is None, rel
+    else:
+        want = 100 * confirmed / completed
+        assert abs(rel["owner_unblocks_per_100_completed_turns"] - want) < 1e-9, rel
+
+
 class StatsAcceptance:
     def __init__(self, root):
         self.root = root
         self.repo = root / "repo"
         self.review_repo = root / "review-repo"
+        self.handoff_repo = root / "handoff-repo"
+        self.handoff_scenario_path = root / "private/handoff-scenario.json"
+        self.handoff_scenario_dir = root / "handoff-scenario"
         self.token = root / "private/owner.token"
         self.config = root / "private/acp.json"
         for name in (
-            "repo", "review-repo", "private", "owner-home", "coordinator", "developer",
-            "tmp", "bin", "revmux-config", "revmux-home",
+            "repo", "review-repo", "handoff-repo", "private", "owner-home", "coordinator", "developer",
+            "handoff-coordinator", "handoff-developer", "tmp", "bin", "revmux-config", "revmux-home",
         ):
             (root / name).mkdir(mode=0o700)
+        self.handoff_scenario_dir.mkdir(mode=0o700, exist_ok=True)
         self.env = {
             "PATH": "/usr/bin:/bin",
             "HOME": str(root / "owner-home"),
             "TMPDIR": str(root / "tmp"),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        for repo in (self.repo, self.review_repo):
+        for repo in (self.repo, self.review_repo, self.handoff_repo):
             self.git("init", "-q", repo=repo)
             (repo / "README.txt").write_text("base\n", encoding="utf-8")
             self.git("add", "README.txt", repo=repo)
@@ -46,6 +61,7 @@ class StatsAcceptance:
         self.base_head = self.git("rev-parse", "HEAD").strip()
         self.base_branch = self.git("symbolic-ref", "--short", "HEAD").strip()
         self.review_base_head = self.git("rev-parse", "HEAD", repo=self.review_repo).strip()
+        self.handoff_base_head = self.git("rev-parse", "HEAD", repo=self.handoff_repo).strip()
 
     def git(self, *args, repo=None):
         return subprocess.check_output(["git", *args], cwd=repo or self.repo, env=self.env, text=True, timeout=5)
@@ -210,6 +226,7 @@ sys.exit(0)
                 for attr, payload in (
                     ("project", {"name": "Stats ACP pilot", "root_path": str(self.repo)}),
                     ("review_project", {"name": "Stats revmux pilot", "root_path": str(self.review_repo), "review_mode": "revmux"}),
+                    ("handoff_project", {"name": "Stats handoff pilot", "root_path": str(self.handoff_repo)}),
                 ):
                     conn.request(
                         "POST",
@@ -243,9 +260,19 @@ sys.exit(0)
             "confirm_profile": "hybrid-final",
             "max_rounds": 3,
         }
+        handoff_cmd = [sys.executable, "-B", str(AGENT), "handoff-e2e", "", str(self.handoff_scenario_path)]
+        handoff_profiles = {
+            role: {"command": handoff_cmd, "home": str(self.root / ("handoff-" + role)), "model": model}
+            for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
+        }
+        handoff_profiles["coordinator"]["level"] = {"id": "reasoning_effort", "value": "high"}
         self.config.write_text(json.dumps({
             "artelctl": str(BIN / "artelctl"),
-            "projects": {self.project: profiles, self.review_project: review_profiles},
+            "projects": {
+                self.project: profiles,
+                self.review_project: review_profiles,
+                self.handoff_project: handoff_profiles,
+            },
         }))
         self.config.chmod(0o600)
 
@@ -361,6 +388,11 @@ sys.exit(0)
         assert req_rep["flow"]["state"] == "done"
         assert req_rep["quality"]["review_returns"] == 1
         assert req_rep["autonomy"]["completed_without_recorded_owner_help"] is True
+        assert_handoff_reliability(req_rep["reliability"])
+        assert req_rep["reliability"]["handoff_fact_messages"] == 0
+        assert req_rep["reliability"]["confirmed_owner_unblocks"] == 0
+        if req_rep["reliability"]["completed_turns"] > 0:
+            assert req_rep["reliability"]["owner_unblocks_per_100_completed_turns"] == 0
         usage = req_rep["usage"]
         assert usage["acp_turns"] == 7
         assert usage["model_calls"] == {
@@ -392,6 +424,8 @@ sys.exit(0)
 
     def check_live_and_missing_usage_views(self, r_wait, r_run, r_queue):
         proj = self.stats_cli("project", "--project", self.project, "--json")
+        assert_handoff_reliability(proj["reliability"])
+        assert proj["reliability"]["handoff_fact_messages"] == 0
         serialized = json.dumps(proj)
         for secret_text in ("Which public label?", "What value?", "Review: add a final newline."):
             assert secret_text not in serialized, f"leaked private text: {secret_text}"
@@ -632,6 +666,48 @@ sys.exit(0)
         assert denied.returncode == 1 and "HTTP 401" in denied.stderr, (denied.returncode, denied.stderr)
         return rep1
 
+    def check_handoff_fact_metrics(self):
+        tmp = self.handoff_scenario_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "scenario": "success",
+            "dir": str(self.handoff_scenario_dir),
+            "fresh_coordinator_session": True,
+        }), encoding="utf-8")
+        tmp.replace(self.handoff_scenario_path)
+        r_handoff = self.submit("Handoff stats success", project=self.handoff_project)
+        self.wait_until(
+            "coordinator verified server handoff fact",
+            lambda: any(m["author"] == "coordinator" and m["recipient"] == "owner"
+                        and m["text"] == "Coordinator inspected server handoff fact."
+                        for m in self.req_cli("channel", "--request", r_handoff)["items"]),
+            timeout=30,
+        )
+        self.wait_until(
+            "handoff fact turn closed",
+            lambda: self.stats_cli("request", "--request", r_handoff)["reliability"]["completed_turns"] == 3,
+            timeout=20,
+        )
+        report = self.stats_cli("project", "--project", self.handoff_project, "--json")
+        rel = report["reliability"]
+        assert rel["handoff_fact_messages"] == 1, rel
+        assert rel["completed_turns"] == 3 and rel["confirmed_owner_unblocks"] == 0, rel
+        assert rel["owner_unblocks_per_100_completed_turns"] == 0, rel
+        assert report["usage"]["acp_turns"] == 3, report["usage"]
+        assert_handoff_reliability(rel)
+        serialized = json.dumps(report)
+        logged = [json.loads(line) for line in (self.handoff_scenario_dir / "turns").read_text(encoding="utf-8").splitlines() if line]
+        for _, session in logged:
+            assert session not in serialized, f"stats leaked session {session}"
+        for private in ("Server-side handoff recovery", "saved-developer.grant", "injected-marker"):
+            assert private not in serialized, f"stats leaked {private}: {serialized}"
+        self.wait_until(
+            "handoff request idle",
+            lambda: self.stats_cli("request", "--request", r_handoff)["live"]["running"] == [],
+            timeout=20,
+        )
+        assert self.git("rev-parse", "HEAD", repo=self.handoff_repo).strip() == self.handoff_base_head
+        assert self.git("status", "--porcelain", repo=self.handoff_repo) == ""
+
     def run(self):
         self.bootstrap()
         with self.daemon():
@@ -681,6 +757,7 @@ sys.exit(0)
             c_done = self.check_completed_views(r_done)
             self.check_live_and_missing_usage_views(r_wait, r_run, r_queue)
             self.check_agents_and_historical_and_auth(r_done, c_done, r_wait, hist_from, hist_to)
+            self.check_handoff_fact_metrics()
 
             (run_wt / "stats-release-running").touch()
             flow_ctx = self.check_flow_units_and_restart()

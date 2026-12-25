@@ -4838,7 +4838,7 @@ components:
     ReliabilityMetrics:
       type: object
       additionalProperties: false
-      required: [total_turns, setup_only_attempts, prompted_turns, open_turns, completed_turns, stalled_turns, failed_starts, timeouts, interruptions, daemon_restart_interruptions, released_turns, blocked_turns, by_failure_kind, by_recovery_mode, automatic_setup_retries, automatic_setup_requeues, confirmed_owner_unblocks, follow_up_turns_after_failure, follow_up_after_setup_retry, follow_up_after_auto_requeue, follow_up_after_owner_unblock]
+      required: [total_turns, setup_only_attempts, prompted_turns, open_turns, completed_turns, stalled_turns, failed_starts, timeouts, interruptions, daemon_restart_interruptions, released_turns, blocked_turns, by_failure_kind, by_recovery_mode, automatic_setup_retries, automatic_setup_requeues, confirmed_owner_unblocks, owner_unblocks_per_100_completed_turns, handoff_fact_messages, follow_up_turns_after_failure, follow_up_after_setup_retry, follow_up_after_auto_requeue, follow_up_after_owner_unblock]
       properties:
         total_turns: {type: integer, minimum: 0}
         setup_only_attempts: {type: integer, minimum: 0}
@@ -4857,6 +4857,8 @@ components:
         automatic_setup_retries: {type: integer, minimum: 0}
         automatic_setup_requeues: {type: integer, minimum: 0}
         confirmed_owner_unblocks: {type: integer, minimum: 0}
+        owner_unblocks_per_100_completed_turns: {type: number, minimum: 0, nullable: true}
+        handoff_fact_messages: {type: integer, minimum: 0}
         follow_up_turns_after_failure: {type: integer, minimum: 0}
         follow_up_after_setup_retry: {type: integer, minimum: 0}
         follow_up_after_auto_requeue: {type: integer, minimum: 0}
