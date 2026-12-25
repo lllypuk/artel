@@ -424,20 +424,25 @@ type handoffState struct {
 	hasReviewStageCard   bool
 	hasUnfinishedPending bool
 	hasDeferredDependent bool
-	legacyDirectedTurn   bool
+	reviewFlow           bool
+	hasDirectedDeveloper bool
 	hasRunnableDeveloper bool
 }
 
 func (s handoffState) needsDoneWake() bool {
-	if !s.requestInProgress || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
+	if !s.requestInProgress || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
-	// A directed reply cannot re-verify a submitted card. In review flow
-	// the review-stage predicate already requires coordinator action.
-	if s.hasReviewStageCard && !s.legacyDirectedTurn {
+	// Remember ready review work even behind an assignment block. Only
+	// eligibleACP decides when the wake can run; a directed reply is not
+	// a substitute for re-verification. Legacy review stages meant less.
+	if s.reviewFlow && s.hasReviewStageCard {
 		return true
 	}
-	return s.hasCards && !s.hasRunnableDeveloper
+	if s.hasBlocked {
+		return false
+	}
+	return (s.hasReviewStageCard && !s.hasDirectedDeveloper) || (s.hasCards && !s.hasRunnableDeveloper)
 }
 
 func (s handoffState) isStalledHandoff() bool {
@@ -450,17 +455,18 @@ func (s handoffState) isStalledHandoff() bool {
 func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (handoffState, error) {
 	var fs handoffState
 	err := tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
- EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress'),
- EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=? AND blocked.phase='blocked'),
- EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=? AND rv.state IN ('pending','running')),
- EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')=''),
- EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state')='in_progress'),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesReviewFlowSQL+`),
+ EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.phase='blocked'),
+ EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running')),
+ EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''),
+ EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=?1 AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
-  WHERE c.request_id=? AND `+cardReviewStageSQL+`
+  WHERE c.request_id=?1 AND `+cardReviewStageSQL+`
    AND (
     NOT (`+requestUsesReviewFlowSQL+`)
     OR (
@@ -469,12 +475,12 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
     )
    )
  ),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1 AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND a.phase='idle' AND a.wake>a.consumed
+  WHERE c.request_id=?1 AND a.phase='idle' AND a.wake>a.consumed
    AND `+developerWorkStageSQL+`
    AND (json_extract(r.record,'$.state')!='in_progress' OR NOT `+dependenciesReady+`)
  ),
@@ -482,14 +488,13 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle' AND a.directed=1
-   AND NOT (`+requestUsesReviewFlowSQL+`)
+  WHERE c.request_id=?1 AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle' AND a.directed=1
  ),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase IN ('idle','setup','running')
+  WHERE c.request_id=?1 AND json_extract(r.record,'$.state')='in_progress' AND a.phase IN ('idle','setup','running')
    AND (
     a.directed=1
     OR (
@@ -497,9 +502,10 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
      AND `+developerWorkRunnable+`
     )
    )
- )`, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID).Scan(
+ )`, requestID).Scan(
 		&fs.requestNotDone,
 		&fs.requestInProgress,
+		&fs.reviewFlow,
 		&fs.hasBlocked,
 		&fs.hasActiveReview,
 		&fs.hasOpenDecision,
@@ -508,7 +514,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
 		&fs.hasReviewStageCard,
 		&fs.hasUnfinishedPending,
 		&fs.hasDeferredDependent,
-		&fs.legacyDirectedTurn,
+		&fs.hasDirectedDeveloper,
 		&fs.hasRunnableDeveloper,
 	)
 	return fs, err

@@ -849,7 +849,9 @@ func cardHasOpenOwnerDecisionAt(reqID string, ds metricsDataset, at time.Time) b
 	return false
 }
 
-func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metricsDataset) (int64, time.Time) {
+// A manual move takes effect immediately. In a coordinator turn the
+// fallback runs at finish, and only a completed handoff can trigger it.
+func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metricsDataset) (rowID int64, at time.Time, confirmed bool) {
 	evalRowID := tr.RowID
 	evalTime := tr.CreatedAt
 	for _, t := range ds.turns {
@@ -871,9 +873,9 @@ func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metr
 				}
 			}
 		}
-		break
+		return evalRowID, evalTime, t.HandedOff == 2
 	}
-	return evalRowID, evalTime
+	return evalRowID, evalTime, true
 }
 
 func requestRowCutoffAt(reqID string, ds metricsDataset, at time.Time, maxRowCutoff int64) int64 {
@@ -1165,8 +1167,8 @@ func classifyReviewFlowCardForAcceptWake(reqID string, c loadedCard, ds metricsD
 }
 
 func coordinatorReviewFlowAcceptWoke(req loadedRequest, tr loadedTransition, ds metricsDataset) bool {
-	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(req.ID, tr, ds)
-	return reviewFlowCoordinatorReadyAt(req, ds, evalRowID+1, evalTime)
+	evalRowID, evalTime, confirmed := coordinatorDoneFallbackEvalPoint(req.ID, tr, ds)
+	return confirmed && reviewFlowCoordinatorReadyAt(req, ds, evalRowID+1, evalTime)
 }
 
 func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutoff int64, evalTime time.Time) bool {
@@ -1177,9 +1179,9 @@ func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutof
 		return false
 	}
 	depAcceptedMemo := make(map[string]bool, len(ds.cardsByReq[req.ID]))
-	hasCards := false
-	hasReviewStage := false
-	hasRunnableDev := false
+	// Reuse the live wake decision. Dispatch delays (including a block)
+	// are applied separately by applyQueuedSuppressionFloors.
+	fs := handoffState{requestInProgress: true, reviewFlow: true}
 	for _, c := range ds.cardsByReq[req.ID] {
 		flags := classifyReviewFlowCardForAcceptWake(req.ID, c, ds, rowCutoff, evalTime, depAcceptedMemo)
 		if !flags.known {
@@ -1188,15 +1190,15 @@ func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutof
 		if !flags.existed {
 			continue
 		}
-		hasCards = true
-		hasReviewStage = hasReviewStage || flags.hasReviewStage
-		hasRunnableDev = hasRunnableDev || flags.hasRunnableDev
+		fs.hasCards = true
+		fs.hasReviewStageCard = fs.hasReviewStageCard || flags.hasReviewStage
+		fs.hasRunnableDeveloper = fs.hasRunnableDeveloper || flags.hasRunnableDev
 	}
-	return hasReviewStage || (hasCards && !hasRunnableDev)
+	return fs.needsDoneWake()
 }
 
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
-	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
+	evalRowID, evalTime, _ := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
 	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) || requestHasActiveReviewAt(reqID, ds, evalTime) {
 		return false
 	}

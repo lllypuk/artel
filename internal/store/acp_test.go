@@ -1659,6 +1659,12 @@ func TestACPReviewFlowReworkPendingWakeNotDoubledAndSubmittedWaitsForCoordinator
 }
 
 func TestACPReviewFlowDirectedMessageDoesNotSuppressReverification(t *testing.T) {
+	t.Run("message_before_accept", func(t *testing.T) { checkReverificationWake(t, false) })
+	t.Run("accept_while_blocked", func(t *testing.T) { checkReverificationWake(t, true) })
+}
+
+func checkReverificationWake(t *testing.T, blocked bool) {
+	t.Helper()
 	b := board(t)
 	r := b.createReviewFlow()
 	coord := b.start(r, domain.Coordinator)
@@ -1680,9 +1686,26 @@ func TestACPReviewFlowDirectedMessageDoesNotSuppressReverification(t *testing.T)
 	b.end(dev)
 
 	coord = b.start(r, domain.Coordinator)
-	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: dep, Text: "question for B"})
-	b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "fixed"})
-	b.end(coord)
+	accept := RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "fixed"}
+	if blocked {
+		b.act(r, domain.Coordinator, "", "message", RequestInput{Recipient: dep, Text: "question for B"})
+		b.end(coord)
+		b.end(b.start(r, dep)) // no handoff
+		assertBlockedWithTurnOutcome(t, b, r, dep, "stalled", "no_handoff")
+		// Manual re-acceptance must preserve the coordinator's work but
+		// cannot release the developer's block or dispatch either role.
+		b.act(r, domain.Coordinator, a, "move", accept)
+		b.idle()
+		waiting, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r})
+		if err != nil || len(waiting.Live.Queued) != 0 || len(waiting.Live.Blocked) != 1 {
+			t.Fatalf("expected blocked request without dispatchable work: %+v err=%v", waiting.Live, err)
+		}
+		b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: dep, Text: "resume B"})
+	} else {
+		b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: dep, Text: "question for B"})
+		b.act(r, domain.Coordinator, a, "move", accept)
+		b.end(coord)
+	}
 	report, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r})
 	if err != nil {
 		t.Fatal(err)

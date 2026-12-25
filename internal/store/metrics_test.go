@@ -3687,6 +3687,46 @@ func TestMetricsReviewFlowCoordinatorQueueTiming(t *testing.T) {
 	})
 }
 
+func TestMetricsReviewFlowRevokedAcceptanceDoesNotStartQueue(t *testing.T) {
+	b := board(t)
+	r := b.createReviewFlow()
+	co := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	a := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "A"})
+	other := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "B"})
+	b.end(co)
+	submitDirectCardToReview(b, r, a, strings.Repeat("a", 40))
+	// B is ready for review too. Its presence alone cannot prove that
+	// the coordinator handed off A or received a fresh wake at turn end.
+	b.act(r, other, other, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, other, other, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("b", 40)})
+	co = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ready"})
+	b.act(r, domain.Coordinator, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "fix A"})
+	b.end(co)
+	dev := b.start(r, a)
+	b.act(r, a, a, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: strings.Repeat("c", 40)})
+	b.end(dev)
+
+	tr := readStoreTransitions(t, b.Store, r, a)
+	submitted := tr[len(tr)-1].CreatedAt
+	at, err := time.Parse(time.RFC3339Nano, submitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	period := MetricsPeriod{AsOf: at.Add(5 * time.Second)}
+	req, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLiveQueuedTiming(t, "request", req.Live.Queued, domain.Coordinator, "ready_for_slot", submitted, 5000)
+	assertLiveQueuedTiming(t, "project", project.Live.Queued, domain.Coordinator, "ready_for_slot", submitted, 5000)
+}
+
 func TestMetricsReviewFlowQueueDuringAndAfterReview(t *testing.T) {
 	rb := newReviewStoreBoard(t, domain.ReviewModeRevmux)
 	r := rb.startWithReadyWorkspace()
