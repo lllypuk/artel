@@ -792,6 +792,9 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if err := t.recordCloseSideEffects(eventID, in.Revision); err != nil {
 		return nil, err
 	}
+	if err := t.recordFlowLocalClose(in.Revision); err != nil {
+		return nil, err
+	}
 	return t.request, nil
 }
 

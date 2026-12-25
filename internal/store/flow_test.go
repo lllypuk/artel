@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -297,4 +299,307 @@ func testFlowV37RejectsCorruptAndFuture(t *testing.T) {
 
 func asDomainError(err error, target **domain.Error) bool {
 	return errors.As(err, target)
+}
+
+func assertDomainCode(t *testing.T, err error, want string) {
+	t.Helper()
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != want {
+		t.Fatalf("expected domain error code=%q, got %v", want, err)
+	}
+}
+
+func mustCompleteRequest(t *testing.T, s *Store, reqID, sha string, clock *time.Time, startAt, closeAt time.Time) {
+	t.Helper()
+	*clock = startAt
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("start %s: %v", reqID, err)
+	}
+	resCard, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{Title: "work"})
+	if err != nil {
+		t.Fatalf("add-card %s: %v", reqID, err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(resCard.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: card.ID, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), RequestInput{ExpectedVersion: 1, State: "development"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: card.ID, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), RequestInput{ExpectedVersion: 2, State: "review", Revision: sha}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), RequestInput{ExpectedVersion: 3, State: "review", ReviewAction: domain.CardReviewActionAccept, Reason: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	*clock = closeAt
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{Revision: sha, Verification: "verified", Summary: "done"}); err != nil {
+		t.Fatalf("close %s: %v", reqID, err)
+	}
+}
+
+func mustBlockAndCloseExternal(t *testing.T, s *Store, projectID, reqID, sha string, clock *time.Time, startAt, closeAt time.Time) {
+	t.Helper()
+	b := workBoard{t, s, projectID}
+	*clock = startAt
+	claim := b.start(reqID, domain.Coordinator)
+	b.act(reqID, domain.Coordinator, "", "start", RequestInput{})
+	b.act(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: "blocked card"})
+	if err := b.FinishACP(t.Context(), claim, "manual follow-up needed"); err != nil {
+		t.Fatal(err)
+	}
+	events, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+	if err != nil || len(events.Events) == 0 {
+		t.Fatalf("expected work_blocked event: %+v err=%v", events, err)
+	}
+	var blockEventID string
+	for _, ev := range events.Events {
+		if ev.Kind == domain.RequestEventWorkBlocked {
+			blockEventID = ev.EventID
+		}
+	}
+	if blockEventID == "" {
+		t.Fatalf("missing work_blocked event in %+v", events.Events)
+	}
+	*clock = closeAt
+	src := string(domain.ExternalAssistanceHuman)
+	if _, err := s.RecordExternalCompletion(t.Context(), reqID, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: sha, AssistanceSource: &src}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "finished externally", Revision: sha, BlockEventID: blockEventID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Observable failure: a second attempt could reset committed_at, local_acceptance
+// could allow a second attempt after close, or target_branch confirm could double-deliver
+// or lose idempotency across keys.
+func TestFlowAttemptLinkingLocalAndTargetBranchDelivery(t *testing.T) {
+	base := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	now := base
+	s, p := openFlowTestStore(t, &now)
+	sha1 := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+	mergeSHA := strings.Repeat("c", 40)
+
+	// Target-branch two-attempt flow matching acceptance criterion 3.
+	r1, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "ship task", FlowTargetBranch: "main"})
+	mustCompleteRequest(t, s, r1.ID, sha1, &now, base.Add(10*time.Minute), base.Add(40*time.Minute))
+
+	uMid := mustLoadFlowUnit(t, s, r1.FlowUnitID)
+	if uMid.Outcome != domain.FlowOutcomeOpen || uMid.CommittedAt == nil || *uMid.CommittedAt != "2026-12-25T09:10:00Z" {
+		t.Fatalf("target_branch close must stay open awaiting delivery with preserved committed_at: %+v", uMid)
+	}
+
+	// Second attempt linked via previous request preserves unit and committed_at.
+	now = base.Add(45 * time.Minute)
+	r2, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "fix CI", FlowPreviousRequest: r1.ID})
+	if r2.FlowUnitID != r1.FlowUnitID {
+		t.Fatalf("continuation must keep unit ID: want %s got %s", r1.FlowUnitID, r2.FlowUnitID)
+	}
+	mustCompleteRequest(t, s, r2.ID, sha2, &now, base.Add(46*time.Minute), base.Add(55*time.Minute))
+
+	// Confirm delivery with merge/squash SHA different from accepted SHA.
+	now = base.Add(75 * time.Minute)
+	confirmIn := ConfirmFlowDeliveryInput{
+		RequestID:      r2.ID,
+		Revision:       sha2,
+		DeliveredAt:    base.Add(70 * time.Minute).Format(time.RFC3339Nano),
+		TargetBranch:   "main",
+		TargetRevision: mergeSHA,
+	}
+	confirmKey := uuid.NewV4().String()
+	res1, err := s.ConfirmFlowDelivery(t.Context(), r1.FlowUnitID, confirmKey, confirmIn)
+	if err != nil {
+		t.Fatalf("confirm delivery failed: %v", err)
+	}
+	// Same key replay returns byte-exact receipt; new key with identical fact preserves recorded_at.
+	now = base.Add(90 * time.Minute)
+	resReplay, err := s.ConfirmFlowDelivery(t.Context(), r1.FlowUnitID, confirmKey, confirmIn)
+	if err != nil || string(resReplay.Body) != string(res1.Body) {
+		t.Fatalf("same-key confirm replay failed: err=%v", err)
+	}
+	resDup, err := s.ConfirmFlowDelivery(t.Context(), r1.FlowUnitID, uuid.NewV4().String(), confirmIn)
+	if err != nil || string(resDup.Body) != string(res1.Body) {
+		t.Fatalf("identical new-key confirm must not mutate recorded_at: err=%v\nfirst=%s\ndup=%s", err, res1.Body, resDup.Body)
+	}
+	// Conflicting target SHA fails 409.
+	conflictIn := confirmIn
+	conflictIn.TargetRevision = strings.Repeat("d", 40)
+	_, err = s.ConfirmFlowDelivery(t.Context(), r1.FlowUnitID, uuid.NewV4().String(), conflictIn)
+	assertDomainCode(t, err, "conflict")
+
+	assertConfirmedTargetBranchFinal(t, s, r1.FlowUnitID, r1.ID, sha2, mergeSHA)
+
+	// Local acceptance closes atomically and forbids a second attempt.
+	rLocal, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "local task"})
+	mustCompleteRequest(t, s, rLocal.ID, sha1, &now, base.Add(100*time.Minute), base.Add(110*time.Minute))
+	uLocal := mustLoadFlowUnit(t, s, rLocal.FlowUnitID)
+	if uLocal.Outcome != domain.FlowOutcomeDelivered || uLocal.DeliverySource != domain.FlowDeliverySourceLocalClose {
+		t.Fatalf("expected atomic local_close delivery, got %+v", uLocal)
+	}
+	_, err = s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: p.ID, Goal: "retry after local close", FlowPreviousRequest: rLocal.ID,
+	})
+	assertDomainCode(t, err, "conflict")
+}
+
+func assertConfirmedTargetBranchFinal(t *testing.T, s *Store, unitID, prevReqID, acceptedSHA, mergeSHA string) {
+	t.Helper()
+	uFinal := mustLoadFlowUnit(t, s, unitID)
+	if uFinal.Outcome != domain.FlowOutcomeDelivered || uFinal.DeliverySource != domain.FlowDeliverySourceOwnerConfirmDone {
+		t.Fatalf("unexpected delivery status: %+v", uFinal)
+	}
+	if uFinal.CommittedAt == nil || *uFinal.CommittedAt != "2026-12-25T09:10:00Z" ||
+		uFinal.DeliveredTargetRevision != mergeSHA || uFinal.DeliveredRevision != acceptedSHA {
+		t.Fatalf("unexpected delivery metadata: %+v", uFinal)
+	}
+	attempts, err := s.FlowAttempts(t.Context(), unitID)
+	if err != nil || len(attempts) != 2 || attempts[1].PreviousRequestID == nil || *attempts[1].PreviousRequestID != prevReqID {
+		t.Fatalf("unexpected attempts: %+v err=%v", attempts, err)
+	}
+}
+
+func TestFlowExternalClosureLateMidnightConfirmAndCancel(t *testing.T) {
+	base := time.Date(2026, 12, 24, 22, 0, 0, 0, time.UTC)
+	now := base
+	s, p := openFlowTestStore(t, &now)
+	extSHA := strings.Repeat("e", 40)
+
+	// External closure does not auto-deliver; delivery before midnight can be confirmed next day without rewriting ClosedAt.
+	rExt, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "external finish", FlowTargetBranch: "main"})
+	closedNextDay := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	mustBlockAndCloseExternal(t, s, p.ID, rExt.ID, extSHA, &now, base.Add(10*time.Minute), closedNextDay)
+
+	uBefore := mustLoadFlowUnit(t, s, rExt.FlowUnitID)
+	if uBefore.Outcome != domain.FlowOutcomeOpen {
+		t.Fatalf("close-external must not auto-deliver unit: %+v", uBefore)
+	}
+
+	now = time.Date(2026, 12, 25, 9, 5, 0, 0, time.UTC)
+	deliveredBeforeMidnight := time.Date(2026, 12, 24, 23, 45, 0, 0, time.UTC)
+	if _, err := s.ConfirmFlowDelivery(t.Context(), rExt.FlowUnitID, uuid.NewV4().String(), ConfirmFlowDeliveryInput{
+		RequestID:      rExt.ID,
+		Revision:       extSHA,
+		DeliveredAt:    deliveredBeforeMidnight.Format(time.RFC3339Nano),
+		TargetBranch:   "main",
+		TargetRevision: extSHA, // direct push same SHA
+	}); err != nil {
+		t.Fatalf("late midnight external confirm failed: %v", err)
+	}
+	uAfter := mustLoadFlowUnit(t, s, rExt.FlowUnitID)
+	if uAfter.DeliverySource != domain.FlowDeliverySourceOwnerConfirmExternal ||
+		uAfter.DeliveredAt == nil || *uAfter.DeliveredAt != "2026-12-24T23:45:00Z" ||
+		uAfter.DeliveredRecordedAt == nil || *uAfter.DeliveredRecordedAt != "2026-12-25T09:05:00Z" {
+		t.Fatalf("unexpected external delivered unit: %+v", uAfter)
+	}
+	shown, err := s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: rExt.ID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req := shown.(domain.Request); req.ExternalClosure == nil || req.ExternalClosure.ClosedAt != closedNextDay.Format(time.RFC3339Nano) {
+		t.Fatalf("ExternalClosure.ClosedAt must not be rewritten: %+v", req.ExternalClosure)
+	}
+
+	// Cancel before start prevents later start/close from committing or delivering.
+	rCancelPre, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "cancel before start"})
+	resCancel, err := s.CancelFlowUnit(t.Context(), rCancelPre.FlowUnitID, uuid.NewV4().String(), CancelFlowUnitInput{
+		RequestID: rCancelPre.ID, Reason: "dropped before start",
+	})
+	if err != nil {
+		t.Fatalf("cancel before start failed: %v", err)
+	}
+	var cancelOut domain.FlowCancelResult
+	if err := json.Unmarshal(resCancel.Body, &cancelOut); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelOut.RequestStillOpen || cancelOut.AccountingOnlyNote == "" || cancelOut.Unit.Outcome != domain.FlowOutcomeCancelled {
+		t.Fatalf("unexpected cancel output: %+v", cancelOut)
+	}
+	mustCompleteRequest(t, s, rCancelPre.ID, extSHA, &now, now.Add(time.Minute), now.Add(2*time.Minute))
+	uCancelled := mustLoadFlowUnit(t, s, rCancelPre.FlowUnitID)
+	if uCancelled.Outcome != domain.FlowOutcomeCancelled || uCancelled.CommittedAt != nil || uCancelled.DeliveredAt != nil {
+		t.Fatalf("cancelled unit must stay cancelled after subsequent start/close: %+v", uCancelled)
+	}
+}
+
+func TestFlowNegativeValidationsAndConcurrentOutcomeRace(t *testing.T) {
+	base := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	now := base
+	s, p := openFlowTestStore(t, &now)
+	other := mustCreateProject(t, s, "other-proj")
+	sha := strings.Repeat("1", 40)
+
+	rOpen, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "open target", FlowTargetBranch: "main"})
+	// Cannot continue open request.
+	_, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: p.ID, Goal: "parallel retry", FlowPreviousRequest: rOpen.ID,
+	})
+	assertDomainCode(t, err, "conflict")
+
+	mustCompleteRequest(t, s, rOpen.ID, sha, &now, base.Add(10*time.Minute), base.Add(30*time.Minute))
+	// Cross-project continuation rejected.
+	_, err = s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: other.ID, Goal: "cross project", FlowPreviousRequest: rOpen.ID,
+	})
+	assertDomainCode(t, err, "conflict")
+
+	// Wrong branch, early delivered_at (before close at 09:30), future delivered_at, mismatched SHA all rejected.
+	now = base.Add(40 * time.Minute)
+	badConfirms := []struct {
+		name string
+		in   ConfirmFlowDeliveryInput
+		code string
+	}{
+		{"wrong_branch", ConfirmFlowDeliveryInput{RequestID: rOpen.ID, Revision: sha, DeliveredAt: base.Add(35 * time.Minute).Format(time.RFC3339Nano), TargetBranch: "release", TargetRevision: sha}, "conflict"},
+		{"before_acceptance", ConfirmFlowDeliveryInput{RequestID: rOpen.ID, Revision: sha, DeliveredAt: base.Add(25 * time.Minute).Format(time.RFC3339Nano), TargetBranch: "main", TargetRevision: sha}, "conflict"},
+		{"future_time", ConfirmFlowDeliveryInput{RequestID: rOpen.ID, Revision: sha, DeliveredAt: base.Add(50 * time.Minute).Format(time.RFC3339Nano), TargetBranch: "main", TargetRevision: sha}, "invalid_request"},
+		{"wrong_sha", ConfirmFlowDeliveryInput{RequestID: rOpen.ID, Revision: strings.Repeat("2", 40), DeliveredAt: base.Add(35 * time.Minute).Format(time.RFC3339Nano), TargetBranch: "main", TargetRevision: sha}, "conflict"},
+	}
+	for _, tc := range badConfirms {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.ConfirmFlowDelivery(t.Context(), rOpen.FlowUnitID, uuid.NewV4().String(), tc.in)
+			assertDomainCode(t, err, tc.code)
+		})
+	}
+
+	// Concurrent confirm vs cancel vs continuation on the same awaiting unit: exactly one wins.
+	var wg sync.WaitGroup
+	wins := make(chan string, 3)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		if _, err := s.ConfirmFlowDelivery(t.Context(), rOpen.FlowUnitID, uuid.NewV4().String(), ConfirmFlowDeliveryInput{
+			RequestID: rOpen.ID, Revision: sha, DeliveredAt: base.Add(35 * time.Minute).Format(time.RFC3339Nano), TargetBranch: "main", TargetRevision: sha,
+		}); err == nil {
+			wins <- "confirm"
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := s.CancelFlowUnit(t.Context(), rOpen.FlowUnitID, uuid.NewV4().String(), CancelFlowUnitInput{
+			RequestID: rOpen.ID, Reason: "race cancel",
+		}); err == nil {
+			wins <- "cancel"
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+			ProjectID: p.ID, Goal: "race retry", FlowPreviousRequest: rOpen.ID,
+		}); err == nil {
+			wins <- "retry"
+		}
+	}()
+	wg.Wait()
+	close(wins)
+	var winners []string
+	for w := range wins {
+		winners = append(winners, w)
+	}
+	if len(winners) != 1 {
+		t.Fatalf("expected exactly one winner among confirm/cancel/retry race, got %v", winners)
+	}
 }

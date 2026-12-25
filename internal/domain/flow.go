@@ -141,3 +141,10 @@ type FlowCheck struct {
 	FinishedAt   *string          `json:"finished_at,omitempty"`
 	Outcome      FlowCheckOutcome `json:"outcome,omitempty"`
 }
+
+type FlowCancelResult struct {
+	Unit               FlowUnit `json:"unit"`
+	RequestStillOpen   bool     `json:"request_still_open"`
+	RequestState       string   `json:"request_state"`
+	AccountingOnlyNote string   `json:"accounting_only_note"`
+}
