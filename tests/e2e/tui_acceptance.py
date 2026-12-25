@@ -1270,10 +1270,10 @@ def run_kanban_acceptance(root):
                             assert len(line.rstrip()) <= 58, f"narrow kanban exceeded 58 cols: {line!r}"
 
                         # 7. Flow metrics screen (f -> summary -> Enter list -> Enter unit -> Esc back).
-                        screen.send("\x1b")
-                        screen.wait_for("back to overview before flow", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
                         set_pty_winsize(slave_fd, 28, 110)
                         os.kill(proc.pid, signal.SIGWINCH)
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview before flow", lambda f: "Artel — обзор всех проектов" in f)
                         cli_flow = app.cli("stats", "flow", "--project", app.projects["alpha"])
                         screen.send("f")
                         screen.wait_for(
@@ -1289,7 +1289,7 @@ def run_kanban_acceptance(root):
                         screen.send("\x1b")
                         screen.wait_for("back to flow summary", lambda f: "Поток ·" in f)
                         screen.send("\x1b")
-                        screen.wait_for("back to overview after flow", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
+                        screen.wait_for("back to overview after flow", lambda f: "Artel — обзор всех проектов" in f)
 
                         screen.send("q")
                         assert proc.wait(timeout=5) == 0
