@@ -503,6 +503,99 @@ func TestHandoffRecoveryObserverLoadHistoryAndFallback(t *testing.T) {
 	})
 }
 
+func handoffRecoveryMalformedLoadFallback(t *testing.T, configOptions string) *handoffRecoveryObserver {
+	t.Helper()
+	o := newHandoffRecoveryObserver(true)
+	o.observeRequest("initialize", object{})
+	handoffRecoveryFeed(t, o, "initialize", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`)
+	o.observeRequest("session/load", object{"cwd": "/workspace", "sessionId": "s-load"})
+	handoffRecoveryFeed(t, o, "session/load", fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-load","configOptions":%s}}`, configOptions))
+	if !o.sessionConfirmed || o.sessionID != "s-load" {
+		t.Fatalf("load response should initially confirm old session, confirmed=%v id=%q", o.sessionConfirmed, o.sessionID)
+	}
+	o.observeRequest("session/new", object{"cwd": "/workspace", "mcpServers": []object{}})
+	if o.sessionConfirmed || o.sessionID != "" {
+		t.Fatalf("fallback did not clear stale session attribution: confirmed=%v id=%q", o.sessionConfirmed, o.sessionID)
+	}
+	handoffRecoveryFeed(t, o, "session/new", fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-new","configOptions":%s}}`, handoffRecoveryConfigOptions))
+	if !o.sessionConfirmed || o.sessionID != "s-new" {
+		t.Fatalf("new session not attributed: confirmed=%v id=%q", o.sessionConfirmed, o.sessionID)
+	}
+	o.observeRequest("session/set_config_option", object{"sessionId": "s-new", "configId": "model", "value": "m"})
+	handoffRecoveryFeed(t, o, "session/set_config_option", `{"jsonrpc":"2.0","id":4,"result":{"configOptions":`+handoffRecoveryConfigOptions+`}}`)
+	o.observeRequest("session/prompt", object{"sessionId": "s-new", "prompt": []object{{"type": "text", "text": "local fixture"}}})
+	return o
+}
+
+// Observable failure: a session/load result whose configOptions pass the
+// observer's nonempty-array check but fail typed decoding confirmed the old
+// session before the client fell back to session/new. Stale attribution then
+// treated failed tool updates of the active session as foreign, leaving
+// recovery admissible after a failed tool call.
+func TestHandoffRecoveryObserverMalformedLoadFallbackAttribution(t *testing.T) {
+	malformed := []struct{ name, options string }{
+		{"number", `[1]`},
+		{"string", `["bad"]`},
+		{"object", `[{"id":1}]`},
+	}
+	failed := []struct {
+		name string
+		feed func(t *testing.T, o *handoffRecoveryObserver)
+	}{
+		{"strict failed update", func(t *testing.T, o *handoffRecoveryObserver) {
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed"}`)
+		}},
+		{"case-folded rawOutput failed update", func(t *testing.T, o *handoffRecoveryObserver) {
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed","rawOutput":{"PATH":"/bin","Path":"/usr/bin"}}`)
+		}},
+		{"case-folded status failed update", func(t *testing.T, o *handoffRecoveryObserver) {
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+			handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-new","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","Status":"failed"}}}`)
+		}},
+	}
+	for _, m := range malformed {
+		for _, f := range failed {
+			t.Run(m.name+"/"+f.name, func(t *testing.T) {
+				o := handoffRecoveryMalformedLoadFallback(t, m.options)
+				f.feed(t, o)
+				handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+				if got := o.clearance(); got != HandoffClearanceVeto {
+					t.Fatalf("clearance=%v want veto", got)
+				}
+			})
+		}
+		t.Run(m.name+"/clean fallback keeps new session attribution", func(t *testing.T) {
+			o := handoffRecoveryMalformedLoadFallback(t, m.options)
+			// A failed update from the discarded load session is foreign.
+			handoffRecoveryPromptUpdate(t, o, "s-load", `{"sessionUpdate":"tool_call","toolCallId":"old","kind":"execute","status":"failed"}`)
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+			handoffRecoveryPromptUpdate(t, o, "s-new", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}`)
+			handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+			if got := o.clearance(); got != HandoffClearanceUnknown {
+				t.Fatalf("clearance=%v want unknown (fallback negotiation not clear, not veto)", got)
+			}
+			if !o.sessionConfirmed || o.sessionID != "s-new" {
+				t.Fatalf("active session attribution=%q confirmed=%v want s-new", o.sessionID, o.sessionConfirmed)
+			}
+		})
+	}
+
+	t.Run("conflicting new session response clears stale confirmation", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/new", fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s2","configOptions":%s}}`, handoffRecoveryConfigOptions))
+		if !o.sessionConfirmed || o.sessionID != "s2" {
+			t.Fatalf("conflicting session response kept old attribution: confirmed=%v id=%q", o.sessionConfirmed, o.sessionID)
+		}
+		handoffRecoveryPromptUpdate(t, o, "s2", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed"}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceVeto {
+			t.Fatalf("clearance=%v want veto for active replacement session", got)
+		}
+	})
+}
+
 func TestHandoffRecoveryDefaultsAndBounds(t *testing.T) {
 	t.Run("zero observation defaults to unknown", func(t *testing.T) {
 		var obs TurnObservation
@@ -590,11 +683,16 @@ func TestHandoffRecoveryClientFixtureOutcomes(t *testing.T) {
 	}{
 		{"fallback denial survives session fallback", "handoff-fallback-denied", "developer-prev", false, HandoffClearanceDenied},
 		{"fallback clean turn is not clear", "handoff-fallback-clean", "developer-prev", false, HandoffClearanceUnknown},
+		{"malformed load fallback clean turn is not vetoed", "handoff-fallback-bad-config-clean", "developer-prev", false, HandoffClearanceUnknown},
+		{"malformed load number fallback failed tool update vetoes", "handoff-fallback-bad-config-number", "developer-prev", false, HandoffClearanceVeto},
+		{"malformed load string fallback casefold rawOutput failed update vetoes", "handoff-fallback-bad-config-string", "developer-prev", false, HandoffClearanceVeto},
+		{"malformed load object fallback casefold status failed update vetoes", "handoff-fallback-bad-config-object", "developer-prev", false, HandoffClearanceVeto},
 		{"case-folded rawInput permission fixture is denied", "handoff-permission-casefold", "", false, HandoffClearanceDenied},
 		{"ambiguous stopReason fixture vetoes recovery without changing RPC success", "handoff-ambiguous-stop", "", false, HandoffClearanceVeto},
 		{"approved false fixture is denied without changing RPC success", "handoff-approved-false", "", false, HandoffClearanceDenied},
 		{"load history fixture stays clear when prompt has no new calls", "handoff-load-history", "developer-prev", true, HandoffClearanceClear},
 		{"spontaneous nonzero adapter exit after end_turn vetoes without changing RPC success", "handoff-exit-nonzero", "", false, HandoffClearanceVeto},
+		{"spontaneous SIGABRT after flushed end_turn vetoes without changing RPC success", "handoff-exit-signal", "", false, HandoffClearanceVeto},
 		{"supervisor teardown of adapter alive after end_turn does not veto", "handoff-stay-alive", "", false, HandoffClearanceClear},
 	}
 	for _, tc := range cases {

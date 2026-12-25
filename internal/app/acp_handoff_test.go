@@ -456,6 +456,65 @@ func TestHandoffRecoveryWorkerSupervisorTeardownAllowsPositivePath(t *testing.T)
 	assertHandoffMainRepoUntouched(t, h)
 }
 
+// releaseHandoffFallbackPreviousSession waits for the coordinator's initial
+// turn to pause after creating the developer assignment, seeds a prior
+// developer session so the first developer turn attempts session/load, then
+// releases the coordinator.
+func releaseHandoffFallbackPreviousSession(t *testing.T, h handoffWorkerFixture) {
+	t.Helper()
+	waitHandoffFile(t, filepath.Join(h.scenarioDir, "ready"))
+	defer touchHandoffFile(t, filepath.Join(h.scenarioDir, "release"))
+	if count := handoffDBCount(t, h.f.path,
+		"SELECT count(*) FROM acp_assignments WHERE request_id=? AND participant!='coordinator'", h.reqID); count != 1 {
+		t.Fatalf("developer assignments = %d, want 1", count)
+	}
+	participant := handoffDBQuery(t, h.f.path,
+		"SELECT participant FROM acp_assignments WHERE request_id=? AND participant!='coordinator'", h.reqID)
+	workspace := handoffDBQuery(t, h.f.path, "SELECT workspace FROM acp_request_queue WHERE request_id=?", h.reqID)
+	if participant == "" || workspace == "" {
+		t.Fatal("missing developer assignment participant or workspace")
+	}
+	dev := h.w.Config.Projects[h.p.ID].Developer
+	handoffDBExec(t, h.f.path,
+		"UPDATE acp_assignments SET session=?, profile_key=? WHERE request_id=? AND participant=?",
+		participant+"-prev", dev.Key(workspace), h.reqID, participant)
+}
+
+// Observable failure: a session/load response with malformed configOptions
+// ([1], ["bad"], [{"id":1}]) passed the observer's nonempty-array check,
+// confirmed the discarded session, and differed from the client's typed
+// decode, which fell back to session/new. Without clearing the stale session
+// attribution, failed tool updates of the active replacement session were
+// skipped as foreign and recovery published a server fact despite the failure.
+func TestHandoffRecoveryWorkerMalformedLoadFallback(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	t.Run("clean fallback keeps positive path", func(t *testing.T) {
+		h := setupHandoffWorker(t, "fallback_bad_config_clean", cli)
+		startHandoffWorker(t, h.w)
+		releaseHandoffFallbackPreviousSession(t, h)
+		turns := waitForClosedTurns(t, h.f.s, h.reqID, 3)
+		assertHandoffSuccessTurns(t, turns)
+		cardID := *turns[1].CardID
+		head := gitFixtureCmd(t, h.wtDir, "rev-parse", "HEAD")
+		assertHandoffServerFactMessage(t, h, cardID, head)
+		assertHandoffNoBlockSideEffects(t, h)
+	})
+	for _, tc := range []struct{ scenario, option string }{
+		{"fallback_bad_config_number", "[1]"},
+		{"fallback_bad_config_string", `["bad"]`},
+		{"fallback_bad_config_object", `[{"id":1}]`},
+	} {
+		t.Run("malformed config "+tc.option, func(t *testing.T) {
+			h := setupHandoffWorker(t, tc.scenario, cli)
+			startHandoffWorker(t, h.w)
+			releaseHandoffFallbackPreviousSession(t, h)
+			turns := assertHandoffOldBlock(t, h)
+			finishHandoffManualContinuation(t, h, *turns[1].CardID)
+			assertHandoffMainRepoUntouched(t, h)
+		})
+	}
+}
+
 func handoffRunningDeveloper(t *testing.T, h handoffWorkerFixture) string {
 	t.Helper()
 	return handoffDBQuery(t, h.f.path,
@@ -547,6 +606,7 @@ func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
 		{name: "tool_failure", scenario: "tool_failure"},
 		{name: "tool_failure_casefold", scenario: "tool_failure_casefold"},
 		{name: "adapter_exit_nonzero", scenario: "adapter_exit_nonzero"},
+		{name: "adapter_abort", scenario: "adapter_abort"},
 		{name: "ambiguous_stop", scenario: "ambiguous_stop"},
 		{name: "no_transition", scenario: "no_transition"},
 		{name: "foreign_card", scenario: "foreign_card"},

@@ -61,6 +61,9 @@ type SupervisedResult struct {
 type supervisedStatus struct {
 	ExitCode int  `json:"exit_code"`
 	Signaled bool `json:"signaled"`
+	// Teardown marks a signal termination caused by expected cleanup (this
+	// supervisor's kill or teardown-induced SIGPIPE), not an adapter crash.
+	Teardown bool `json:"teardown,omitempty"`
 }
 
 type pipeReadResult struct {
@@ -150,14 +153,20 @@ func acpSupervisorEntrypoint() {
 	case <-stopped:
 		_ = adapter.Kill()
 		wo := <-exited
-		// Preserve an exit the adapter completed on its own before teardown.
-		// A kill by this supervisor yields Signaled:true and keeps the default
-		// expected-teardown status.
-		if st := processExitStatus(wo.state); !st.Signaled {
-			status = st
+		// Preserve the adapter's own exit status. Only a signal that this
+		// supervisor's cleanup can cause counts as expected teardown; a
+		// spontaneous crash signal stays distinguishable for the caller.
+		status = processExitStatus(wo.state)
+		if status.Signaled && teardownSignal(exitSignal(wo.state)) {
+			status.Teardown = true
 		}
 	case wo := <-exited:
 		status = processExitStatus(wo.state)
+		if status.Signaled && exitSignal(wo.state) == syscall.SIGPIPE && lifetimeClosed(lifetime) {
+			// The parent closed the ACP streams during cleanup; an adapter
+			// write can then terminate it with SIGPIPE as part of teardown.
+			status.Teardown = true
+		}
 	}
 	reapDescendants()
 	_ = json.NewEncoder(statusOut).Encode(status)
@@ -176,6 +185,30 @@ func processExitStatus(st *os.ProcessState) supervisedStatus {
 		return supervisedStatus{ExitCode: ws.ExitStatus(), Signaled: false}
 	}
 	return supervisedStatus{ExitCode: st.ExitCode(), Signaled: false}
+}
+
+func exitSignal(st *os.ProcessState) syscall.Signal {
+	if st == nil {
+		return 0
+	}
+	if ws, ok := st.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return ws.Signal()
+	}
+	return 0
+}
+
+// teardownSignal reports whether a signal termination matches expected
+// cleanup rather than a spontaneous adapter crash.
+func teardownSignal(sig syscall.Signal) bool {
+	return sig == syscall.SIGKILL || sig == syscall.SIGPIPE
+}
+
+// lifetimeClosed polls the kernel pipe state so teardown detection does not
+// depend on when the lifetime reader goroutine is scheduled.
+func lifetimeClosed(lifetime *os.File) bool {
+	fds := []unix.PollFd{{Fd: int32(lifetime.Fd()), Events: unix.POLLIN}} // #nosec G115 -- Valid open descriptor.
+	n, err := unix.Poll(fds, 0)
+	return err == nil && n > 0 && fds[0].Revents&(unix.POLLHUP|unix.POLLERR) != 0
 }
 
 func commandSupervisorEntrypoint() {
@@ -262,11 +295,18 @@ func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes 
 }
 
 // applySupervisedExitVeto keeps a prompted turn's ordinary success but vetoes
-// server-side handoff recovery after a confirmed spontaneous nonzero adapter
-// exit. Expected supervisor teardown of an adapter still running after the
-// prompt reports Signaled:true instead.
+// server-side handoff recovery after a confirmed spontaneous adapter exit: a
+// nonzero exit code or a signal termination that was not expected supervisor
+// teardown. Teardown of an adapter still running after the prompt (this
+// supervisor's kill) and teardown-induced SIGPIPE do not veto.
 func applySupervisedExitVeto(obs *TurnObservation, result *error, st supervisedStatus, statusOK bool) {
-	if !obs.PromptStarted || result == nil || *result != nil || !statusOK || st.Signaled || st.ExitCode == 0 {
+	if !obs.PromptStarted || result == nil || *result != nil || !statusOK {
+		return
+	}
+	if !st.Signaled && st.ExitCode == 0 {
+		return
+	}
+	if st.Signaled && st.Teardown {
 		return
 	}
 	if obs.HandoffClearance != HandoffClearanceDenied {

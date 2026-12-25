@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -694,6 +695,8 @@ def handoff_e2e_prompt():
                 cli("add-card", "--title", "Foreign consultation card", "--consultation")
             if scenario == "dirty_start":
                 Path("dirty-at-start.txt").write_text("untracked at turn start\n", encoding="utf-8")
+            if scenario.startswith("fallback_bad_config_"):
+                handoff_pause()
             return {"stopReason": "end_turn"}
         continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
                      and m["text"] == "Owner manual continuation"]
@@ -753,7 +756,30 @@ def handoff_e2e_prompt():
         handoff_commit("handoff-result.txt", "adapter exits nonzero\n", "implement adapter exit nonzero")
         return "exit-nonzero"
 
+    if scenario == "adapter_abort":
+        handoff_commit("handoff-result.txt", "adapter aborts by signal\n", "implement adapter abort")
+        return "exit-abort"
+
     rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
+
+    if scenario == "fallback_bad_config_clean":
+        return {"stopReason": "end_turn"}
+    if scenario in ("fallback_bad_config_number", "fallback_bad_config_string",
+                    "fallback_bad_config_object"):
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        if scenario == "fallback_bad_config_string":
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+        elif scenario == "fallback_bad_config_object":
+            send({"method": "session/update", "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                           "Status": "failed"}}})
+        else:
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed"})
+        return {"stopReason": "end_turn"}
 
     if scenario == "no_commit_rollback":
         subprocess.run(["git", "reset", "-q", "--hard", request["workspace"]["base_revision"]], check=True)
@@ -1122,6 +1148,13 @@ def send_update(update):
     send({"method": "session/update", "params": {"sessionId": session_id, "update": update}})
 
 
+HANDOFF_FALLBACK_BAD_CONFIG = {
+    "number": [1],
+    "string": ["bad"],
+    "object": [{"id": 1}],
+}
+
+
 def handoff_prompt_result(scenario):
     if scenario == "clean":
         send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
@@ -1151,9 +1184,31 @@ def handoff_prompt_result(scenario):
         send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
                      "status": "completed", "approved": False})
         return {"stopReason": "end_turn"}
-    if scenario in ("fallback-clean", "fallback-denied"):
+    if scenario in ("fallback-clean", "fallback-denied",
+                    "fallback-failed-clean", "fallback-failed-casefold-rawoutput",
+                    "fallback-failed-casefold-status"):
         if scenario == "fallback-denied":
             return handoff_prompt_result("permission")
+        if scenario == "fallback-failed-clean":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed"})
+            return {"stopReason": "end_turn"}
+        if scenario == "fallback-failed-casefold-rawoutput":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+            return {"stopReason": "end_turn"}
+        if scenario == "fallback-failed-casefold-status":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send({"method": "session/update", "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                           "Status": "failed"}}})
+            return {"stopReason": "end_turn"}
         return handoff_prompt_result("clean")
     if scenario == "load-history":
         return {"stopReason": "end_turn"}
@@ -1290,6 +1345,24 @@ for line in sys.stdin:
         if method == "session/load" and mode in ("handoff-fallback-clean", "handoff-fallback-denied"):
             send({"id": call["id"], "error": {"code": -32001, "message": "synthetic unavailable session"}})
             continue
+        fallback_bad = ""
+        if method == "session/load":
+            if mode.startswith("handoff-fallback-bad-config-"):
+                fallback_bad = mode.removeprefix("handoff-fallback-bad-config-")
+            elif mode == "handoff-e2e" and role == "developer" and \
+                    handoff_config().get("scenario", "").startswith("fallback_bad_config_"):
+                fallback_bad = handoff_config()["scenario"].removeprefix("fallback_bad_config_")
+        if fallback_bad:
+            assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+            session_id = params["sessionId"]
+            assert session_id.startswith(role + "-")
+            if fallback_bad == "clean":
+                fallback_bad = "number"
+            send({"id": call["id"], "result": {
+                "sessionId": session_id,
+                "configOptions": HANDOFF_FALLBACK_BAD_CONFIG[fallback_bad],
+            }})
+            continue
         if method == "session/load" and mode == "handoff-e2e" and role == "coordinator" and \
                 handoff_config().get("fresh_coordinator_session") and count_role_turns() >= 1:
             send({"id": call["id"], "error": {"code": -32001, "message": "synthetic fresh coordinator session"}})
@@ -1398,6 +1471,14 @@ for line in sys.stdin:
                                              "result": {"stopReason": "end_turn"}}))
                 sys.stdout.flush()
                 os._exit(1)
+            if result == "exit-abort":
+                # Flush a valid end_turn without a newline, then crash with a
+                # signal so the scanner delivers the frame at EOF after SIGABRT.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGABRT)
             if result == "permission-denied":
                 result = handoff_prompt_result("permission")
             elif result == "permission-casefold":
@@ -1429,9 +1510,22 @@ for line in sys.stdin:
                 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
                 sys.stdout.flush()
                 os._exit(1)
+            if mode == "handoff-exit-signal":
+                # Flush a valid end_turn without a newline, then crash with a
+                # signal so the scanner delivers the frame at EOF after SIGABRT.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGABRT)
             scenario = mode.removeprefix("handoff-")
-            if scenario == "stay-alive":
-                scenario = "clean"
+            scenario = {
+                "stay-alive": "clean",
+                "fallback-bad-config-number": "fallback-failed-clean",
+                "fallback-bad-config-string": "fallback-failed-casefold-rawoutput",
+                "fallback-bad-config-object": "fallback-failed-casefold-status",
+                "fallback-bad-config-clean": "clean",
+            }.get(scenario, scenario)
             result = handoff_prompt_result(scenario)
             send({"id": call["id"], "result": result})
             if mode == "handoff-stay-alive":

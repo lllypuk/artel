@@ -129,8 +129,12 @@ func (o *handoffRecoveryObserver) observeRequest(method string, params object) {
 	case "session/new":
 		if o.loadAttempted || o.sessionConfirmed {
 			// A failed load fallback or a second session is not an
-			// unambiguous single-session negotiation.
+			// unambiguous single-session negotiation. Discard the superseded
+			// session attribution so updates and failures of the active
+			// replacement session are not treated as foreign; sticky denial,
+			// veto and uncertainty stay intact.
 			o.uncertain = true
+			o.resetSessionAttribution()
 		}
 	case "session/set_config_option":
 		if !o.ownsSession(objectString(params, "sessionId")) {
@@ -156,6 +160,16 @@ func (o *handoffRecoveryObserver) ownsSession(id string) bool {
 		return id != "" && id == o.sessionID
 	}
 	return o.loadAttempted && id != "" && id == o.pendingLoadSessionID
+}
+
+// resetSessionAttribution drops the superseded session confirmation and its
+// negotiation state before a fallback or conflicting session response.
+// Sticky denial, veto, uncertainty and tracked calls are preserved.
+func (o *handoffRecoveryObserver) resetSessionAttribution() {
+	o.sessionID = ""
+	o.sessionConfirmed = false
+	o.pendingLoadSessionID = ""
+	o.configConfirmed = 0
 }
 
 var (
@@ -654,9 +668,15 @@ func (o *handoffRecoveryObserver) observeNewSessionResponse(resultRaw json.RawMe
 		return
 	}
 	id := researchString(fields["sessionId"])
-	if id == "" || len(id) > 1024 || (o.sessionConfirmed && o.sessionID != id) {
+	if id == "" || len(id) > 1024 {
 		o.uncertain = true
 		return
+	}
+	if o.sessionConfirmed && o.sessionID != id {
+		// The new response conflicts with a stale confirmation; attribute
+		// the active session to the new ID instead of retaining the old one.
+		o.uncertain = true
+		o.resetSessionAttribution()
 	}
 	if o.loadAttempted {
 		o.uncertain = true

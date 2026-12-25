@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -110,6 +111,7 @@ type researchSupervisorPayload struct {
 type researchSupervisedStatus struct {
 	ExitCode          int  `json:"exit_code"`
 	Signaled          bool `json:"signaled"`
+	Teardown          bool `json:"teardown,omitempty"`
 	DescendantsReaped bool `json:"descendants_reaped"`
 }
 
@@ -532,9 +534,16 @@ func researchSupervisorEntrypoint() {
 	case <-stopped:
 		_ = unix.Kill(-adapter.Pid, unix.SIGKILL)
 		_ = adapter.Kill()
-		<-exited
+		wo := <-exited
+		baseStatus = processExitStatus(wo.state)
+		if baseStatus.Signaled && teardownSignal(exitSignal(wo.state)) {
+			baseStatus.Teardown = true
+		}
 	case wo := <-exited:
 		baseStatus = processExitStatus(wo.state)
+		if baseStatus.Signaled && exitSignal(wo.state) == syscall.SIGPIPE && lifetimeClosed(lifetime) {
+			baseStatus.Teardown = true
+		}
 	}
 	reapDescendants()
 	if payload.OmitReapedReceipt {
@@ -544,6 +553,7 @@ func researchSupervisorEntrypoint() {
 	receipt := researchSupervisedStatus{
 		ExitCode:          baseStatus.ExitCode,
 		Signaled:          baseStatus.Signaled,
+		Teardown:          baseStatus.Teardown,
 		DescendantsReaped: true,
 	}
 	_ = json.NewEncoder(statusOut).Encode(receipt)
@@ -729,6 +739,6 @@ func applyResearchSupervisorWaitOutcome(
 		*result = ErrCleanupPending
 		return false
 	}
-	classifySupervisedSetupStatus(&res.Observation, result, supervisedStatus{ExitCode: st.ExitCode, Signaled: st.Signaled}, true, ctxErr)
+	classifySupervisedSetupStatus(&res.Observation, result, supervisedStatus{ExitCode: st.ExitCode, Signaled: st.Signaled, Teardown: st.Teardown}, true, ctxErr)
 	return true
 }
