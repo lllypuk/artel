@@ -245,13 +245,13 @@ func TestHandoffRecoveryObserverAmbiguityMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate tracked JSON key", func(t *testing.T) {
+	t.Run("duplicate tracked JSON key with failed status vetoes recovery", func(t *testing.T) {
 		o := handoffRecoveryPrime(t, true, "s1")
 		handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
 		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","status":"failed"}}}`)
 		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
-		if got := o.clearance(); got != HandoffClearanceUnknown {
-			t.Fatalf("clearance=%v want unknown", got)
+		if got := o.clearance(); got != HandoffClearanceVeto {
+			t.Fatalf("clearance=%v want veto", got)
 		}
 	})
 
@@ -282,6 +282,169 @@ func TestHandoffRecoveryObserverAmbiguityMatrix(t *testing.T) {
 			if got := o.clearance(); got != HandoffClearanceUnknown {
 				t.Fatalf("%s clearance=%v want unknown", stop, got)
 			}
+		}
+	})
+}
+
+// Observable failure: an explicit failed tool_call or tool_call_update from the
+// current turn could be recorded only after strict payload validation and call
+// tracking, letting a strict-rejected frame, untracked call, or unconfirmed
+// session yield recoverable unknown instead of a veto.
+func TestHandoffRecoveryObserverFailedToolLenientVeto(t *testing.T) {
+	type failedToolCase struct {
+		name  string
+		fresh bool
+		feed  func(t *testing.T, o *handoffRecoveryObserver)
+	}
+	cases := []failedToolCase{
+		{
+			name: "case-folded rawOutput keys fail strict validation but still veto",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed","rawOutput":{"PATH":"/bin","Path":"/usr/bin"}}`)
+			},
+		},
+		{
+			name: "duplicate status keys completed and failed veto",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+				handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","status":"failed"}}}`)
+			},
+		},
+		{
+			name: "excessively nested rawOutput fails strict validation but still vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				deep := strings.Repeat(`{"x":`, maxStrictJSONDepth+4) + `"y"` + strings.Repeat(`}`, maxStrictJSONDepth+4)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed","rawOutput":`+deep+`}`)
+			},
+		},
+		{
+			name: "noncanonical status key with failed value vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","Status":"failed"}`)
+			},
+		},
+		{
+			name: "untracked failed tool update vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"missing","status":"failed"}`)
+			},
+		},
+		{
+			name: "duplicate call id with failed status vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"failed"}`)
+			},
+		},
+		{
+			name: "failed update after terminal call vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}`)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed"}`)
+			},
+		},
+		{
+			name: "failed call at tracking limit vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				for i := range maxHandoffRecoveryCalls {
+					o.calls[fmt.Sprintf("filled-%d", i)] = handoffCallState{status: "completed", terminal: true}
+				}
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"overflow","kind":"execute","status":"failed"}`)
+			},
+		},
+		{
+			name: "failed update with missing toolCallId vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","status":"failed"}`)
+			},
+		},
+		{
+			name: "failed call with oversized toolCallId vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				id := strings.Repeat("x", maxHandoffRecoveryCallIDBytes+1)
+				handoffRecoveryPromptUpdate(t, o, "s1", fmt.Sprintf(`{"sessionUpdate":"tool_call","toolCallId":%q,"kind":"execute","status":"failed"}`, id))
+			},
+		},
+		{
+			name: "failed update with conflicting kind vetoes",
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"edit","status":"in_progress"}`)
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","kind":"execute","status":"failed"}`)
+			},
+		},
+		{
+			name:  "failed update with unconfirmed session metadata vetoes",
+			fresh: true,
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				o.observeRequest("initialize", object{})
+				handoffRecoveryFeed(t, o, "initialize", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`)
+				o.observeRequest("session/new", object{"cwd": "/workspace", "mcpServers": []object{}})
+				// The RPC client accepts this response, but duplicate keys fail
+				// strict session confirmation.
+				handoffRecoveryFeed(t, o, "session/new", `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","sessionId":"s1","configOptions":`+handoffRecoveryConfigOptions+`}}`)
+				o.observeRequest("session/set_config_option", object{"sessionId": "s1", "configId": "model", "value": "m"})
+				handoffRecoveryFeed(t, o, "session/set_config_option", `{"jsonrpc":"2.0","id":3,"result":{"configOptions":`+handoffRecoveryConfigOptions+`}}`)
+				o.observeRequest("session/prompt", object{"sessionId": "s1", "prompt": []object{{"type": "text", "text": "local fixture"}}})
+				handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"failed"}`)
+			},
+		},
+		{
+			name:  "failed tool call during setup vetoes",
+			fresh: true,
+			feed: func(t *testing.T, o *handoffRecoveryObserver) {
+				o.observeRequest("initialize", object{})
+				handoffRecoveryFeed(t, o, "initialize", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`)
+				o.observeRequest("session/new", object{"cwd": "/workspace", "mcpServers": []object{}})
+				handoffRecoveryFeed(t, o, "session/new", fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":%s}}`, handoffRecoveryConfigOptions))
+				o.observeRequest("session/set_config_option", object{"sessionId": "s1", "configId": "model", "value": "m"})
+				handoffRecoveryFeed(t, o, "session/set_config_option", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"failed"}}}`)
+				handoffRecoveryFeed(t, o, "session/set_config_option", `{"jsonrpc":"2.0","id":3,"result":{"configOptions":`+handoffRecoveryConfigOptions+`}}`)
+				o.observeRequest("session/prompt", object{"sessionId": "s1", "prompt": []object{{"type": "text", "text": "local fixture"}}})
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := handoffRecoveryPrime(t, false, "s1")
+			if tc.fresh {
+				o = newHandoffRecoveryObserver(false)
+			}
+			tc.feed(t, o)
+			// A later clean completed frame and end_turn must not erase the veto.
+			handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c2","kind":"execute","status":"in_progress"}`)
+			handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"completed"}`)
+			handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+			if got := o.clearance(); got != HandoffClearanceVeto {
+				t.Fatalf("clearance=%v want veto", got)
+			}
+		})
+	}
+
+	t.Run("foreign session failed update is not attributed to this turn", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryPromptUpdate(t, o, "other", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"failed"}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceUnknown {
+			t.Fatalf("clearance=%v want unknown", got)
+		}
+	})
+
+	t.Run("session/load history failed status is not veto evidence", func(t *testing.T) {
+		o := newHandoffRecoveryObserver(true)
+		o.observeRequest("initialize", object{})
+		handoffRecoveryFeed(t, o, "initialize", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`)
+		o.observeRequest("session/load", object{"cwd": "/workspace", "sessionId": "s-load"})
+		handoffRecoveryFeed(t, o, "session/load", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-load","update":{"sessionUpdate":"tool_call","toolCallId":"history","kind":"edit","status":"failed","rawOutput":{"PATH":"/bin","Path":"/usr/bin"}}}}`)
+		handoffRecoveryFeed(t, o, "session/load", fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"result":{"configOptions":%s}}`, handoffRecoveryConfigOptions))
+		o.observeRequest("session/set_config_option", object{"sessionId": "s-load", "configId": "model", "value": "m"})
+		handoffRecoveryFeed(t, o, "session/set_config_option", `{"jsonrpc":"2.0","id":3,"result":{"configOptions":`+handoffRecoveryConfigOptions+`}}`)
+		o.observeRequest("session/prompt", object{"sessionId": "s-load", "prompt": []object{{"type": "text", "text": "local fixture"}}})
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceUnknown {
+			t.Fatalf("clearance=%v want unknown (strict rejection without veto)", got)
 		}
 	})
 }
@@ -431,6 +594,8 @@ func TestHandoffRecoveryClientFixtureOutcomes(t *testing.T) {
 		{"ambiguous stopReason fixture vetoes recovery without changing RPC success", "handoff-ambiguous-stop", "", false, HandoffClearanceVeto},
 		{"approved false fixture is denied without changing RPC success", "handoff-approved-false", "", false, HandoffClearanceDenied},
 		{"load history fixture stays clear when prompt has no new calls", "handoff-load-history", "developer-prev", true, HandoffClearanceClear},
+		{"spontaneous nonzero adapter exit after end_turn vetoes without changing RPC success", "handoff-exit-nonzero", "", false, HandoffClearanceVeto},
+		{"supervisor teardown of adapter alive after end_turn does not veto", "handoff-stay-alive", "", false, HandoffClearanceClear},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

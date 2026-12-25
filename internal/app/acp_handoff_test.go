@@ -436,6 +436,26 @@ func TestHandoffRecoveryWorkerPublishesSingleServerFact(t *testing.T) {
 	assertHandoffMainRepoUntouched(t, h)
 }
 
+// Observable failure: expected supervisor teardown of an adapter still alive
+// after end_turn could be mistaken for a spontaneous nonzero exit and veto the
+// positive server-side handoff path.
+func TestHandoffRecoveryWorkerSupervisorTeardownAllowsPositivePath(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	h := setupHandoffWorker(t, "adapter_survives_end_turn", cli)
+	startHandoffWorker(t, h.w)
+	turns := waitForClosedTurns(t, h.f.s, h.reqID, 3)
+	assertHandoffSuccessTurns(t, turns)
+	cardID := *turns[1].CardID
+	head := gitFixtureCmd(t, h.wtDir, "rev-parse", "HEAD")
+	if head == h.baseSHA {
+		t.Fatal("developer turn did not advance HEAD")
+	}
+	msg := assertHandoffServerFactMessage(t, h, cardID, head)
+	assertHandoffNoBlockSideEffects(t, h)
+	assertHandoffFactDurableRecords(t, h, cardID, head, msg)
+	assertHandoffMainRepoUntouched(t, h)
+}
+
 func handoffRunningDeveloper(t *testing.T, h handoffWorkerFixture) string {
 	t.Helper()
 	return handoffDBQuery(t, h.f.path,
@@ -525,6 +545,8 @@ func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
 		{name: "permission_denied", scenario: "permission_denied"},
 		{name: "permission_casefold", scenario: "permission_casefold"},
 		{name: "tool_failure", scenario: "tool_failure"},
+		{name: "tool_failure_casefold", scenario: "tool_failure_casefold"},
+		{name: "adapter_exit_nonzero", scenario: "adapter_exit_nonzero"},
 		{name: "ambiguous_stop", scenario: "ambiguous_stop"},
 		{name: "no_transition", scenario: "no_transition"},
 		{name: "foreign_card", scenario: "foreign_card"},

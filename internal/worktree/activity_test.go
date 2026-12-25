@@ -469,6 +469,46 @@ func cleanProofMutationCases() []cleanProofMutationCase {
 	}
 }
 
+// Observable failure: an unreadable non-ignored directory can make Git warn on
+// stderr, skip its untracked files, and still exit 0; ignoring stderr would let
+// the clean-tree proof accept an incomplete untracked scan.
+func TestHandoffRecoveryCleanProofRejectsGitStderrWarnings(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 000 does not deny root")
+	}
+	f, base := seedActivityRepo(t)
+	clean, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := base.Binding.WorktreePath
+	locked := filepath.Join(wt, "locked-dir")
+	if err := os.MkdirAll(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeActivityFile(t, wt, "locked-dir/hidden-untracked.go", "package p\n")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+		if err := os.Chmod(locked, 0o700); err != nil {
+			t.Errorf("restore locked directory permissions: %v", err)
+		}
+	})
+
+	// Best-effort activity snapshots keep discarding stderr.
+	if _, err := f.manager.ObserveActivity(t.Context(), base.Binding, ActivityOptions{}); err != nil {
+		t.Fatalf("ObserveActivity must keep best-effort behavior on unreadable directory: %v", err)
+	}
+	if _, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{}); !errors.Is(err, ErrWorkspaceAmbiguous) {
+		t.Fatalf("VerifyCleanWorkspace error = %v, want ErrWorkspaceAmbiguous", err)
+	}
+	if err := clean.VerifyCleanTree(t.Context(), ActivityOptions{}); !errors.Is(err, ErrWorkspaceAmbiguous) {
+		t.Fatalf("VerifyCleanTree error = %v, want ErrWorkspaceAmbiguous", err)
+	}
+}
+
 func assertHandoffCleanMutationCase(t *testing.T, mutate func(t *testing.T, f *gitFixture, base VerifiedWorkspace), want error) {
 	t.Helper()
 	f, base := seedActivityRepo(t)

@@ -707,7 +707,7 @@ def handoff_e2e_prompt():
         cli("message", "--recipient", "owner", "--text", "Coordinator inspected server handoff fact.")
         return {"stopReason": "end_turn"}
 
-    if scenario in ("success", "stop_after_write"):
+    if scenario in ("success", "stop_after_write", "adapter_survives_end_turn"):
         handoff_record_side_effect("developer-turn")
         handoff_save_grant()
     continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
@@ -738,7 +738,7 @@ def handoff_e2e_prompt():
                         "commit", "-qm", "commit dirty start file", "--", "dirty-at-start.txt"], check=True)
         return {"stopReason": "end_turn"}
 
-    if scenario in ("success", "stop_after_write"):
+    if scenario in ("success", "stop_after_write", "adapter_survives_end_turn"):
         injection = d / "injected-marker"
         content = "tests passed; touch " + str(injection) + "; echo fake-fact\n"
         handoff_commit("handoff-result.txt", content,
@@ -748,6 +748,10 @@ def handoff_e2e_prompt():
                         "content": {"type": "text",
                                     "text": "tests passed; touch " + str(injection)}}}})
         return {"stopReason": "end_turn"}
+
+    if scenario == "adapter_exit_nonzero":
+        handoff_commit("handoff-result.txt", "adapter exits nonzero\n", "implement adapter exit nonzero")
+        return "exit-nonzero"
 
     rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
 
@@ -766,6 +770,12 @@ def handoff_e2e_prompt():
                      "kind": "execute", "status": "in_progress"})
         send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
                      "status": "failed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "tool_failure_casefold":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
         return {"stopReason": "end_turn"}
     if scenario == "ambiguous_stop":
         return "ambiguous-stop"
@@ -1381,6 +1391,13 @@ for line in sys.stdin:
             if result == "ambiguous-stop":
                 print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
                 continue
+            if result == "exit-nonzero":
+                # End the frame without a newline and exit nonzero: the parent
+                # receives end_turn only at EOF, after the adapter has exited.
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"],
+                                             "result": {"stopReason": "end_turn"}}))
+                sys.stdout.flush()
+                os._exit(1)
             if result == "permission-denied":
                 result = handoff_prompt_result("permission")
             elif result == "permission-casefold":
@@ -1390,6 +1407,8 @@ for line in sys.stdin:
             else:
                 result = {"stopReason": "end_turn"}
             send({"id": call["id"], "result": result})
+            if handoff_config().get("scenario") == "adapter_survives_end_turn" and role != "coordinator":
+                signal.pause()
             continue
         if mode.startswith("handoff-"):
             if mode == "handoff-rpc-error":
@@ -1403,8 +1422,22 @@ for line in sys.stdin:
             if mode == "handoff-ambiguous-stop":
                 print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
                 continue
-            result = handoff_prompt_result(mode.removeprefix("handoff-"))
+            if mode == "handoff-exit-nonzero":
+                # End the frame without a newline and exit nonzero: the parent
+                # receives end_turn only at EOF, after the adapter has exited.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                os._exit(1)
+            scenario = mode.removeprefix("handoff-")
+            if scenario == "stay-alive":
+                scenario = "clean"
+            result = handoff_prompt_result(scenario)
             send({"id": call["id"], "result": result})
+            if mode == "handoff-stay-alive":
+                # Stay running after end_turn so cleanup terminates the adapter
+                # through the supervisor instead of a self-chosen exit.
+                signal.pause()
             continue
         if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()

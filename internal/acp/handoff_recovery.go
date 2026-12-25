@@ -259,19 +259,91 @@ func handoffResultApprovedFalse(raw []byte) bool {
 	return false
 }
 
-// observeLenientEvidence records denial evidence the RPC client acts on even
-// when strict whole-frame validation rejects opaque nested tool data.
+// observeLenientEvidence records denial and explicit tool-failure evidence the
+// RPC client acts on even when strict whole-frame validation rejects opaque
+// nested tool data or later call-tracking checks fail. History replayed by
+// session/load and updates provably belonging to another session are not new
+// operation evidence for this turn.
 func (o *handoffRecoveryObserver) observeLenientEvidence(currentMethod string, f frame, raw []byte) {
 	if f.Method == "session/request_permission" {
 		// The client answers every permission request with cancelled.
 		o.denied = true
 	}
-	if f.Method == "session/update" && currentMethod != "session/load" && handoffUpdateApprovedFalse(raw) {
-		o.denied = true
+	if f.Method == "session/update" && currentMethod != "session/load" {
+		if handoffUpdateApprovedFalse(raw) {
+			o.denied = true
+		}
+		o.observeLenientFailedTool(raw)
 	}
 	if f.Method == "" && currentMethod == "session/prompt" && handoffResultApprovedFalse(raw) {
 		o.denied = true
 	}
+}
+
+// observeLenientFailedTool records an explicit failed tool_call or
+// tool_call_update before strict payload validation and call tracking can
+// return uncertain. Skipping is limited to session ids provably different from
+// the confirmed session; an unconfirmed session cannot attribute the failure
+// elsewhere and stays fail-closed.
+func (o *handoffRecoveryObserver) observeLenientFailedTool(raw []byte) {
+	for _, params := range handoffRawMemberValues(raw, "params") {
+		if o.onlyForeignSessionIDs(params) {
+			continue
+		}
+		for _, update := range handoffRawMemberValues(params, "update") {
+			if handoffUpdateFailedTool(update) {
+				o.veto = true
+				return
+			}
+		}
+	}
+}
+
+func (o *handoffRecoveryObserver) onlyForeignSessionIDs(params []byte) bool {
+	if !o.sessionConfirmed || o.sessionID == "" {
+		return false
+	}
+	members := handoffRawMemberValues(params, "sessionId")
+	if len(members) == 0 {
+		return false
+	}
+	for _, member := range members {
+		var id string
+		if json.Unmarshal(member, &id) != nil || id == "" || id == o.sessionID {
+			return false
+		}
+	}
+	return true
+}
+
+func handoffRawStringValues(raw []byte, name string) []string {
+	var values []string
+	for _, member := range handoffRawMemberValues(raw, name) {
+		var value string
+		if json.Unmarshal(member, &value) == nil {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func handoffUpdateFailedTool(raw json.RawMessage) bool {
+	tool := false
+	for _, kind := range handoffRawStringValues(raw, "sessionUpdate") {
+		if kind == "tool_call" || kind == "tool_call_update" {
+			tool = true
+			break
+		}
+	}
+	if !tool {
+		return false
+	}
+	for _, status := range handoffRawStringValues(raw, "status") {
+		if status == "failed" {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *handoffRecoveryObserver) observeFrame(currentMethod string, f frame, raw []byte) {

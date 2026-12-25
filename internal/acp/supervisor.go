@@ -149,7 +149,13 @@ func acpSupervisorEntrypoint() {
 	select {
 	case <-stopped:
 		_ = adapter.Kill()
-		<-exited
+		wo := <-exited
+		// Preserve an exit the adapter completed on its own before teardown.
+		// A kill by this supervisor yields Signaled:true and keeps the default
+		// expected-teardown status.
+		if st := processExitStatus(wo.state); !st.Signaled {
+			status = st
+		}
 	case wo := <-exited:
 		status = processExitStatus(wo.state)
 	}
@@ -255,8 +261,22 @@ func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes 
 	classifySupervisedSetupStatus(obs, result, st, statusOK, ctxErr)
 }
 
+// applySupervisedExitVeto keeps a prompted turn's ordinary success but vetoes
+// server-side handoff recovery after a confirmed spontaneous nonzero adapter
+// exit. Expected supervisor teardown of an adapter still running after the
+// prompt reports Signaled:true instead.
+func applySupervisedExitVeto(obs *TurnObservation, result *error, st supervisedStatus, statusOK bool) {
+	if !obs.PromptStarted || result == nil || *result != nil || !statusOK || st.Signaled || st.ExitCode == 0 {
+		return
+	}
+	if obs.HandoffClearance != HandoffClearanceDenied {
+		obs.HandoffClearance = HandoffClearanceVeto
+	}
+}
+
 func classifySupervisedSetupStatus(obs *TurnObservation, result *error, st supervisedStatus, statusOK bool, ctxErr error) {
 	obs.SetupRetryable = false
+	applySupervisedExitVeto(obs, result, st, statusOK)
 	if ctxErr != nil || obs.PromptStarted || *result == nil {
 		obs.SetupMissingModelOption = false
 		return
