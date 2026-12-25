@@ -1633,7 +1633,7 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/callbacks`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v36, advancing `user_version` to 36 in `migrateReviewFlowV36` for `review_flow_v1` in-stage review actions and intermediate card acceptance right after enforcing the strict fail-closed v34 → v35 legacy epic compatibility gate `ErrIncompatibleLegacyEpicData` in `internal/store/legacy_epic_migrations.go` and archiving eligible unlinked `(request_id, project_id, epic_key)` values once into `legacy_request_epic_keys` over v33 `project_acp_bindings` and v32 `acp_turns` activity columns `activity_kind`/`activity_status`/`activity_observed_at`, with overview and downstream tasks kanban read projections in `internal/store/overview.go` and `internal/store/kanban.go`, overview indexes, per-round review metrics, delivery groups, shared `background_operations`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual `domain.Task` store state). Immediate transactions commit mutation, event and receipt
+  SQLite ownership (schema v37, adding empty `flow_project_calendars` / `flow_units` / `flow_attempts` / `flow_checks` tables in `migrateFlowV37` without historical backfill so pre-v37 binaries fail closed and unlinked historical requests remain untouched, right after schema v36 `migrateReviewFlowV36` for `review_flow_v1` in-stage review actions and intermediate card acceptance, and after enforcing the strict fail-closed v34 → v35 legacy epic compatibility gate `ErrIncompatibleLegacyEpicData` in `internal/store/legacy_epic_migrations.go` and archiving eligible unlinked `(request_id, project_id, epic_key)` values once into `legacy_request_epic_keys` over v33 `project_acp_bindings` and v32 `acp_turns` activity columns `activity_kind`/`activity_status`/`activity_observed_at`, with overview, flow metrics, and downstream tasks kanban read projections in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`, overview indexes, per-round review metrics, delivery groups, shared `background_operations`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual `domain.Task` store state). Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
@@ -1649,6 +1649,24 @@ Root paths are canonical and unique among active projects; no Git/scanning runs.
 Manual completion means only the owner marked it complete, never verified work.
 
 For an uncertain mutation, retry with its original idempotency key and payload. After a version conflict, reread the resource before issuing another edit. See the README for wire limits and audit pagination.
+
+### Flow metrics and delivery accounting (v37, isolated CLI)
+
+Owner-only flow accounting uses `artelctl flow` and `artelctl stats flow` without invoking Git, running commands, or touching existing database history (for a clean pilot start on schema v37, back up the existing `--data-dir` and `--token-file` and start `arteld` with a new private data directory; Artel provides no destructive delete command, and pre-v37 binaries fail closed on v37 databases):
+
+- Create a target-branch flow unit (first unit pins the project IANA timezone, default `UTC`):
+  `artelctl requests create --project "$PROJECT_ID" --goal "Ship feature" --flow-target main --flow-timezone Asia/Yekaterinburg`
+- Link a follow-up attempt after a terminal attempt (`done` awaiting branch or `closed_external`):
+  `artelctl requests create --project "$PROJECT_ID" --goal "Fix CI" --flow-previous-request "$PREV_REQ_ID"`
+- Register external checks (`pre_mr|ci|other`, accounting-only):
+  `artelctl flow check-start --unit "$UNIT_ID" --request "$REQ_ID" --kind ci --attempt 1 --base-revision "$BASE_SHA" --head-revision "$HEAD_SHA"`
+  `artelctl flow check-finish --unit "$UNIT_ID" --check "$CHECK_ID" --outcome passed`
+- Confirm target-branch delivery (explicit owner attestation, never Git-verified by Artel) or cancel accounting only:
+  `artelctl flow confirm --unit "$UNIT_ID" --request "$REQ_ID" --revision "$ACCEPTED_SHA" --delivered-at "2026-12-25T10:10:00Z" --target-branch main --target-revision "$MERGE_SHA"`
+  `artelctl flow cancel --unit "$UNIT_ID" --request "$REQ_ID" --reason "Cancelled commitment accounting"`
+- Read single-snapshot flow summary, paginated lists, and unit history:
+  `artelctl stats flow --project "$PROJECT_ID" --bucket day --list wip`
+  `artelctl stats flow --project "$PROJECT_ID" --snapshot "$SNAPSHOT_ID" --unit "$UNIT_ID"`
 
 ## Delivery and remaining acceptance
 

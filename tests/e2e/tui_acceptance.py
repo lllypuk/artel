@@ -1269,6 +1269,28 @@ def run_kanban_acceptance(root):
                         for line in narrow.splitlines():
                             assert len(line.rstrip()) <= 58, f"narrow kanban exceeded 58 cols: {line!r}"
 
+                        # 7. Flow metrics screen (f -> summary -> Enter list -> Enter unit -> Esc back).
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview before flow", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
+                        set_pty_winsize(slave_fd, 28, 110)
+                        os.kill(proc.pid, signal.SIGWINCH)
+                        cli_flow = app.cli("stats", "flow", "--project", app.projects["alpha"])
+                        screen.send("f")
+                        screen.wait_for(
+                            "flow summary rendered matching CLI WIP",
+                            lambda f: "Поток ·" in f and f"WIP: {cli_flow['summary']['wip']}" in f,
+                        )
+                        screen.send("\r")
+                        screen.wait_for("flow WIP list rendered", lambda f: "Список: wip" in f)
+                        screen.send("\r")
+                        screen.wait_for("flow unit history rendered", lambda f: "Задача " in f and "Попытки" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to flow WIP list", lambda f: "Список: wip" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to flow summary", lambda f: "Поток ·" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview after flow", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
+
                         screen.send("q")
                         assert proc.wait(timeout=5) == 0
                     finally:
@@ -1286,6 +1308,7 @@ def run_kanban_acceptance(root):
             assert "/v1/kanban/goals" not in proxy.paths, proxy.paths
             assert "/v1/kanban/tasks" in proxy.paths, proxy.paths
             assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
+            assert any(p.startswith(f"/v1/stats/projects/{app.projects['alpha']}/flow") for p in proxy.paths), proxy.paths
 
 
 def main():
