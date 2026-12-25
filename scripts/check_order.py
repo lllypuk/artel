@@ -29,6 +29,7 @@ RE_RFC3339 = re.compile(
 )
 RE_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 RE_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+RE_BRANCH_NAME = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 RE_PRE_HEAD = re.compile(r"^Checking HEAD ([0-9a-f]{40}|[0-9a-f]{64})$")
 RE_PRE_BASE = re.compile(r"^Comparing with base ([0-9a-f]{40}|[0-9a-f]{64})$")
 RE_PRE_PASS = re.compile(r"^Checks passed for ([0-9a-f]{40}|[0-9a-f]{64})$")
@@ -57,9 +58,14 @@ class InputSchemaError(Exception):
     """Journal read, security, schema, or uniqueness conflict error (exit code 1)."""
 
 
+class _DuplicateJSONKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys."""
+
+
 class _StrictArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # noqa: D401
-        raise CliUsageError(message)
+        # Do not echo raw user argument values in diagnostics.
+        raise CliUsageError("invalid_cli_arguments")
 
 
 def is_strict_int(value: Any) -> bool:
@@ -74,6 +80,30 @@ def ns_to_ms(delta_ns: int) -> int:
     - -1 ns -> -1 ms (never hides a negative duration as 0 ms)
     """
     return delta_ns // NS_PER_MS
+
+
+def format_ns_utc_rfc3339(ts_ns: int) -> str:
+    """Serialize exact Unix epoch nanoseconds into canonical UTC RFC3339."""
+    sec, frac_ns = divmod(ts_ns, NS_PER_SEC)
+    dt = datetime.fromtimestamp(sec, tz=timezone.utc)
+    base = dt.strftime("%Y-%m-%dT%H:%M:%S")
+    if frac_ns == 0:
+        return base + "Z"
+    frac_str = f"{frac_ns:09d}".rstrip("0")
+    return f"{base}.{frac_str}Z"
+
+
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise _DuplicateJSONKeyError("duplicate_json_key")
+        obj[k] = v
+    return obj
+
+
+def loads_strict_json(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_reject_duplicate_json_pairs)
 
 
 def parse_rfc3339_ns(value: Any, field: str) -> int:
@@ -123,8 +153,13 @@ def validate_sha(value: Any, field: str) -> str:
 def validate_branch(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value or len(value) > 256:
         raise InputSchemaError(f"invalid_branch:{field}")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or value.startswith("-") or ".." in value:
+    if not RE_BRANCH_NAME.match(value):
         raise InputSchemaError(f"invalid_branch:{field}")
+    if value.startswith("-") or value.startswith(".") or value.endswith(".") or value.endswith(".lock") or ".." in value:
+        raise InputSchemaError(f"invalid_branch:{field}")
+    for seg in value.split("/"):
+        if seg.startswith(".") or seg.endswith(".") or seg.endswith(".lock"):
+            raise InputSchemaError(f"invalid_branch:{field}")
     return value
 
 
@@ -139,7 +174,7 @@ def validate_safe_filename(value: Any, field: str) -> str:
 
 
 def read_regular_file_nofollow(path: Path, label: str, *, allow_missing: bool) -> bytes | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError as exc:
@@ -149,6 +184,8 @@ def read_regular_file_nofollow(path: Path, label: str, *, allow_missing: bool) -
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise InputSchemaError(f"unsafe_symlink:{label}") from exc
+        if exc.errno in (errno.ENXIO, errno.EISDIR):
+            raise InputSchemaError(f"unsafe_not_regular_file:{label}") from exc
         raise InputSchemaError(f"file_unreadable:{label}") from exc
     try:
         st = os.fstat(fd)
@@ -350,8 +387,8 @@ def load_journals(journal_paths: list[str]) -> list[dict[str, Any]]:
             if not stripped:
                 continue
             try:
-                raw_obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                raw_obj = loads_strict_json(stripped)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                 raise InputSchemaError(f"invalid_json:journal_{idx}_line_{line_no}") from exc
             normalized, at_ns, key, canonical = validate_event(raw_obj, idx, line_no)
             record = {
@@ -406,8 +443,8 @@ def parse_review_artifact(
         }
 
     try:
-        doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        doc = loads_strict_json(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         issues.append("artifact_invalid_json")
         return {
             "verdict": "error" if rc not in (0, 1) else "unconfirmed",
@@ -438,16 +475,21 @@ def parse_review_artifact(
         }
 
     scope = doc.get("scope")
+    identity_untrusted = duplicate_task_run
     if not isinstance(scope, dict) or not isinstance(scope.get("task"), str) or not isinstance(scope.get("run"), str):
         issues.append("scope_missing")
-    elif expected_task is not None and expected_run is not None:
-        if scope["task"] != expected_task or scope["run"] != expected_run:
-            issues.append("scope_mismatch")
+        identity_untrusted = True
+    elif expected_task is None or expected_run is None:
+        identity_untrusted = True
+    elif scope["task"] != expected_task or scope["run"] != expected_run:
+        issues.append("scope_mismatch")
+        identity_untrusted = True
 
     stats = doc.get("stats")
     started_ns: int | None = None
     finished_ns: int | None = None
     duration_ms: int | None = None
+    window_invalid = False
     if not isinstance(stats, dict):
         issues.append("stats_missing")
     else:
@@ -464,8 +506,16 @@ def parse_review_artifact(
                 issues.append("negative_duration")
             if start_ns is not None and (started_ns < start_ns or finished_ns > end_ns):
                 issues.append("stats_outside_run_window")
+                window_invalid = True
             elif start_ns is None and finished_ns > end_ns:
                 issues.append("stats_outside_run_window")
+                window_invalid = True
+
+    # Never carry timing from foreign, duplicate, or out-of-window artifacts into costs/overlap/waits.
+    if identity_untrusted or window_invalid:
+        started_ns = None
+        finished_ns = None
+        duration_ms = None
 
     gate_passed = doc.get("gate_passed")
     gating_count = doc.get("gating_count")
@@ -553,12 +603,7 @@ def parse_pre_mr_artifact(
         status = "failed" if rc != 0 else "unconfirmed"
         return status, sorted(set(issues))
 
-    try:
-        text = raw_bytes.decode("utf-8", errors="replace")
-    except Exception:
-        issues.append("artifact_unreadable")
-        return ("failed" if rc != 0 else "unconfirmed"), sorted(set(issues))
-
+    text = raw_bytes.decode("utf-8", errors="replace")
     heads: list[str] = []
     bases: list[str] = []
     passed_heads: list[str] = []
@@ -598,11 +643,11 @@ def parse_pre_mr_artifact(
     unique_issues = sorted(set(issues))
     if rc != 0:
         status = "failed"
-    elif "base_unconfirmed" in unique_issues and all(
-        iss in ("base_unconfirmed",) for iss in unique_issues
-    ):
+    elif expected_head is None or expected_base is None:
+        status = "unconfirmed"
+    elif unique_issues == ["base_unconfirmed"]:
         status = "base_unconfirmed"
-    elif unique_issues or expected_head is None or expected_base is None:
+    elif unique_issues:
         status = "unconfirmed"
     else:
         status = "passed"
@@ -655,6 +700,7 @@ def _evaluate_rejections(
     pre_meta: list[dict[str, Any]],
     editables: dict[int, dict[str, Any]],
     first_edits: dict[int, dict[str, Any]],
+    post_delivery_rounds: set[int],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rejections: list[dict[str, Any]] = []
     orphan_issues: list[str] = []
@@ -693,38 +739,43 @@ def _evaluate_rejections(
                 issues.append("editable_before_review_end")
                 contradiction = True
 
+            # Always inspect known pre-mr intervals for contradictions independently of count completeness.
             started_by_ed = [pm for pm in pre_meta if pm["start_ns"] is not None and pm["start_ns"] <= ed_ns]
+            blocking_unknown = False
+            clipped: list[tuple[int, int]] = []
+
             if has_orphan_pre_end:
                 issues.append("pre_start_missing")
-            elif len(started_by_ed) != declared_pre_runs:
+                blocking_unknown = True
+            if len(started_by_ed) != declared_pre_runs:
                 issues.append("pre_runs_mismatch")
-            else:
-                blocking_unknown = False
-                clipped: list[tuple[int, int]] = []
-                for pm in started_by_ed:
-                    ps_ns: int = pm["start_ns"]
-                    pe_ns: int | None = pm["end_ns"]
-                    if pe_ns is None:
-                        issues.append("pre_mr_unfinished_at_editable")
-                        contradiction = True
-                        blocking_unknown = True
-                        continue
-                    if pe_ns < ps_ns:
-                        issues.append("pre_mr_negative_duration")
-                        contradiction = True
-                        blocking_unknown = True
-                        continue
-                    if verdict_ns <= ps_ns < ed_ns:
-                        issues.append("pre_mr_started_after_verdict_before_editable")
-                    if pe_ns > ed_ns:
-                        issues.append("pre_mr_running_past_editable")
-                        contradiction = True
-                    lo = max(ps_ns, verdict_ns)
-                    hi = min(pe_ns, ed_ns)
-                    if hi > lo:
-                        clipped.append((lo, hi))
-                if not blocking_unknown and not (ed_ns < verdict_ns):
-                    pre_mr_blocking_ms = ns_to_ms(union_intervals_ns(clipped))
+                blocking_unknown = True
+
+            for pm in started_by_ed:
+                ps_ns: int = pm["start_ns"]
+                pe_ns: int | None = pm["end_ns"]
+                if pe_ns is None:
+                    issues.append("pre_mr_unfinished_at_editable")
+                    contradiction = True
+                    blocking_unknown = True
+                    continue
+                if pe_ns < ps_ns:
+                    issues.append("pre_mr_negative_duration")
+                    contradiction = True
+                    blocking_unknown = True
+                    continue
+                if verdict_ns <= ps_ns < ed_ns:
+                    issues.append("pre_mr_started_after_verdict_before_editable")
+                if pe_ns > ed_ns:
+                    issues.append("pre_mr_running_past_editable")
+                    contradiction = True
+                lo = max(ps_ns, verdict_ns)
+                hi = min(pe_ns, ed_ns)
+                if hi > lo:
+                    clipped.append((lo, hi))
+
+            if not blocking_unknown and not (ed_ns < verdict_ns):
+                pre_mr_blocking_ms = ns_to_ms(union_intervals_ns(clipped))
 
             if contradiction:
                 under_60s = False
@@ -761,12 +812,76 @@ def _evaluate_rejections(
             }
         )
 
-    for rnd in sorted(set(editables.keys()) - rejected_rounds):
+    for rnd in sorted(set(editables.keys()) - rejected_rounds - post_delivery_rounds):
         orphan_issues.append(f"editable_without_confirmed_rejection_round_{rnd}")
-    for rnd in sorted(set(first_edits.keys()) - rejected_rounds):
+    for rnd in sorted(set(first_edits.keys()) - rejected_rounds - post_delivery_rounds):
         orphan_issues.append(f"first_edit_without_confirmed_rejection_round_{rnd}")
 
     return rejections, orphan_issues
+
+
+def _partition_history_at_delivery(
+    delivered: dict[str, Any] | None,
+    reviews_meta: list[dict[str, Any]],
+    pre_meta: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int]]:
+    """Separate pre-delivery attempts (started <= delivered.at) from post-delivery-only attempts."""
+    if delivered is None:
+        return reviews_meta, pre_meta, [], [], set()
+
+    del_ns: int = delivered["at_ns"]
+    pre_del_reviews: list[dict[str, Any]] = []
+    post_only_reviews: list[dict[str, Any]] = []
+    post_only_rounds: set[int] = set()
+    for rm in reviews_meta:
+        s_ns = rm["start_ns"]
+        e_ns = rm["end_ns"]
+        if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
+            pre_del_reviews.append(rm)
+        else:
+            post_only_reviews.append(rm)
+            post_only_rounds.add(rm["round"])
+
+    pre_del_pre: list[dict[str, Any]] = []
+    post_only_pre: list[dict[str, Any]] = []
+    for pm in pre_meta:
+        s_ns = pm["start_ns"]
+        e_ns = pm["end_ns"]
+        if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
+            pre_del_pre.append(pm)
+        else:
+            post_only_pre.append(pm)
+
+    return pre_del_reviews, pre_del_pre, post_only_reviews, post_only_pre, post_only_rounds
+
+
+def _select_chronological_latest(
+    items: list[dict[str, Any]],
+    *,
+    num_key: str,
+    prefix: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Select the chronologically latest attempt, flagging missing starts or non-monotonic numbering."""
+    issues: list[str] = []
+    if not items:
+        return None, issues
+    if any(it["start_ns"] is None for it in items):
+        issues.append(f"{prefix}_order_ambiguous")
+        return items[-1], issues
+
+    by_time = sorted(items, key=lambda it: (it["start_ns"], it[num_key]))
+    latest_by_time = by_time[-1]
+    latest_by_num = max(items, key=lambda it: it[num_key])
+
+    if latest_by_time[num_key] != latest_by_num[num_key]:
+        issues.append(f"{prefix}_non_monotonic_numbering")
+
+    # Check if another attempt shares the exact same latest start timestamp.
+    same_latest = [it for it in items if it["start_ns"] == latest_by_time["start_ns"]]
+    if len(same_latest) > 1:
+        issues.append(f"{prefix}_order_ambiguous")
+
+    return latest_by_time, issues
 
 
 def _evaluate_delivery_evidence(
@@ -806,10 +921,15 @@ def _evaluate_delivery_evidence(
         if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
             started_by_del_reviews.append(rm)
 
+    latest_rev: dict[str, Any] | None = None
     if not started_by_del_reviews:
         issues.append("delivery_review_missing")
     else:
-        latest_rev = started_by_del_reviews[-1]
+        latest_rev, rev_ord_issues = _select_chronological_latest(
+            started_by_del_reviews, num_key="round", prefix="delivery_review"
+        )
+        issues.extend(rev_ord_issues)
+        assert latest_rev is not None
         if latest_rev["verdict"] != "pass":
             issues.append("delivery_review_not_passed")
         if latest_rev["base"] != del_base or latest_rev["head"] != del_head:
@@ -844,10 +964,15 @@ def _evaluate_delivery_evidence(
         if (s_ns is not None and s_ns <= del_ns) or (s_ns is None and e_ns is not None and e_ns <= del_ns):
             started_by_del_pre.append(pm)
 
+    latest_pre: dict[str, Any] | None = None
     if not started_by_del_pre:
         issues.append("delivery_pre_mr_missing")
     else:
-        latest_pre = started_by_del_pre[-1]
+        latest_pre, pre_ord_issues = _select_chronological_latest(
+            started_by_del_pre, num_key="attempt", prefix="delivery_pre_mr"
+        )
+        issues.extend(pre_ord_issues)
+        assert latest_pre is not None
         if latest_pre["status"] != "passed":
             issues.append("delivery_pre_mr_not_passed")
         if latest_pre["base"] != del_base or latest_pre["head"] != del_head:
@@ -859,6 +984,23 @@ def _evaluate_delivery_evidence(
                 issues.append("delivery_pre_mr_unfinished_at_delivery")
                 break
 
+    # Revision-epoch check: neither confirming check may be separated from delivery by an intervening different revision.
+    if latest_rev is not None and latest_pre is not None and latest_rev["start_ns"] is not None and latest_pre["start_ns"] is not None:
+        all_pre_del_starts: list[tuple[int, str | None, str | None]] = []
+        for rm in started_by_del_reviews:
+            if rm["start_ns"] is not None:
+                all_pre_del_starts.append((rm["start_ns"], rm["base"], rm["head"]))
+        for pm in started_by_del_pre:
+            if pm["start_ns"] is not None:
+                all_pre_del_starts.append((pm["start_ns"], pm["base"], pm["head"]))
+        other_rev_starts = [ts for ts, b, h in all_pre_del_starts if (b, h) != (del_base, del_head)]
+        if other_rev_starts:
+            last_other_ts = max(other_rev_starts)
+            if latest_rev["start_ns"] < last_other_ts:
+                issues.append("delivery_review_stale_across_revision_change")
+            if latest_pre["start_ns"] < last_other_ts:
+                issues.append("delivery_pre_mr_stale_across_revision_change")
+
     unique_issues = sorted(set(issues))
     return (len(unique_issues) == 0), unique_issues, {"reviews": post_reviews, "pre_mr_attempts": post_pre}
 
@@ -868,30 +1010,46 @@ def _evaluate_protocol_compliance(
     reviews_meta: list[dict[str, Any]],
     pre_meta: list[dict[str, Any]],
     rejections: list[dict[str, Any]],
+    orphan_rejection_issues: list[str],
 ) -> dict[str, Any]:
     deviations: list[str] = []
-    unconfirmed: list[str] = []
+    unconfirmed: list[str] = list(orphan_rejection_issues)
     if arm not in ("A", "B"):
         return {
             "status": "unconfirmed",
             "deviations": [],
-            "unconfirmed_reasons": ["commitment_missing"],
+            "unconfirmed_reasons": sorted(set(["commitment_missing", *unconfirmed])),
         }
 
     rev_by_round = {rm["round"]: rm for rm in reviews_meta}
 
+    if not reviews_meta:
+        unconfirmed.append("no_review_rounds")
+
+    # Every review round in BOTH arms must have a confirmed verdict; unconfirmed rounds cannot be silently skipped.
+    for rm in reviews_meta:
+        if rm["verdict"] not in ("pass", "fail"):
+            unconfirmed.append(f"review_unconfirmed_round_{rm['round']}")
+
+    # Every rejection in BOTH arms must have measured editable_delay and pre_mr_blocking without contradiction.
+    for rej in rejections:
+        if rej["editable_delay_ms"] is None or rej["pre_mr_blocking_ms"] is None:
+            unconfirmed.append(f"rejection_measurement_incomplete_round_{rej['round']}")
+        if rej["contradiction"]:
+            deviations.append(f"rejection_contradiction_round_{rej['round']}")
+
     if arm == "A":
-        if not reviews_meta:
-            unconfirmed.append("no_review_rounds")
         pre_by_round: dict[int, list[dict[str, Any]]] = {}
         for pm in pre_meta:
             if pm["round"] is None:
-                unconfirmed.append("pre_start_missing")
+                unconfirmed.append(f"pre_start_missing_attempt_{pm['attempt']}")
             else:
                 pre_by_round.setdefault(pm["round"], []).append(pm)
                 rm = rev_by_round.get(pm["round"])
                 if rm is None:
                     unconfirmed.append(f"pre_mr_round_missing_{pm['attempt']}")
+                elif rm["base"] is None or rm["head"] is None:
+                    unconfirmed.append(f"review_start_missing_round_{pm['round']}")
                 elif rm["base"] != pm["base"] or rm["head"] != pm["head"]:
                     deviations.append(f"pre_mr_round_revision_mismatch_attempt_{pm['attempt']}")
         for rm in reviews_meta:
@@ -905,27 +1063,16 @@ def _evaluate_protocol_compliance(
             if r_start is None or r_end is None or r_end <= r_start:
                 unconfirmed.append(f"review_timing_unknown_round_{rnd}")
                 continue
-            found_overlap = False
-            any_unknown = False
+            # Check EVERY linked attempt so one overlapping attempt cannot mask another non-overlapping/unknown one.
             for pm in linked:
                 if pm["start_ns"] is None or pm["end_ns"] is None or pm["end_ns"] <= pm["start_ns"]:
-                    any_unknown = True
-                    continue
-                if min(pm["end_ns"], r_end) > max(pm["start_ns"], r_start):
-                    found_overlap = True
-            if not found_overlap:
-                if any_unknown:
-                    unconfirmed.append(f"pre_mr_timing_unknown_round_{rnd}")
-                else:
-                    deviations.append(f"no_overlap_with_review_round_{rnd}")
+                    unconfirmed.append(f"pre_mr_timing_unknown_attempt_{pm['attempt']}")
+                elif min(pm["end_ns"], r_end) <= max(pm["start_ns"], r_start):
+                    deviations.append(f"no_overlap_with_review_attempt_{pm['attempt']}")
         for rej in rejections:
             if "pre_mr_started_after_verdict_before_editable" in rej["issues"]:
                 deviations.append(f"pre_mr_started_after_verdict_before_editable_round_{rej['round']}")
-            if rej["contradiction"]:
-                deviations.append(f"rejection_contradiction_round_{rej['round']}")
     else:  # arm == "B"
-        if not reviews_meta:
-            unconfirmed.append("no_review_rounds")
         for pm in pre_meta:
             att = pm["attempt"]
             if pm["start_ns"] is None or pm["round"] is None:
@@ -947,12 +1094,8 @@ def _evaluate_protocol_compliance(
             if pm["start_ns"] < rm["end_ns"]:
                 deviations.append(f"pre_mr_started_before_review_pass_received_attempt_{att}")
         for rej in rejections:
-            if rej["pre_mr_blocking_ms"] is None:
-                unconfirmed.append(f"rejection_blocking_unknown_round_{rej['round']}")
-            elif rej["pre_mr_blocking_ms"] > 0:
+            if rej["pre_mr_blocking_ms"] is not None and rej["pre_mr_blocking_ms"] > 0:
                 deviations.append(f"pre_mr_blocking_on_b_rejection_round_{rej['round']}")
-            if rej["contradiction"]:
-                deviations.append(f"rejection_contradiction_round_{rej['round']}")
 
     deviations = sorted(set(deviations))
     unconfirmed = sorted(set(unconfirmed))
@@ -1008,7 +1151,7 @@ def _evaluate_quality(
     )
     return {
         "observed": True,
-        "checked_at": ld["at"],
+        "checked_at": format_ns_utc_rfc3339(latest["at_ns"]),
         "pre_mr_first_defects": ld["pre_mr_first_defects"],
         "pre_mr_after_review_pass_defects": ld["pre_mr_after_review_pass_defects"],
         "missed_7d": ld["missed_7d"],
@@ -1040,6 +1183,8 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
     duplicate_task_runs = {tr for tr, owners in task_run_owners.items() if len(owners) > 1}
 
     goals_out: list[dict[str, Any]] = []
+    goal_lead_time_ns: dict[str, int | None] = {}
+
     for goal_id in sorted(by_goal.keys()):
         g_recs = by_goal[goal_id]
         commitment: dict[str, Any] | None = None
@@ -1076,9 +1221,6 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         all_rounds = sorted(set(review_starts.keys()) | set(review_ends.keys()))
         reviews_out: list[dict[str, Any]] = []
         reviews_meta: list[dict[str, Any]] = []
-        seen_review_revs: set[tuple[str, str]] = set()
-        same_sha_review_repeats = 0
-        check_intervals_ns: list[tuple[int, int]] = []
 
         for rnd in all_rounds:
             rs = review_starts.get(rnd)
@@ -1088,13 +1230,6 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
             task = rs["data"]["task"] if rs else None
             run = rs["data"]["run"] if rs else None
             is_dup_tr = (task, run) in duplicate_task_runs if (task is not None and run is not None) else False
-
-            if base is not None and head is not None:
-                rev_key = (base, head)
-                if rev_key in seen_review_revs:
-                    same_sha_review_repeats += 1
-                else:
-                    seen_review_revs.add(rev_key)
 
             if rs is not None and re_rec is None:
                 issues = ["review_unfinished"]
@@ -1153,12 +1288,6 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                     if parsed["finished_ns"] is not None
                     else None
                 )
-                if (
-                    parsed["started_ns"] is not None
-                    and parsed["finished_ns"] is not None
-                    and parsed["finished_ns"] > parsed["started_ns"]
-                ):
-                    check_intervals_ns.append((parsed["started_ns"], parsed["finished_ns"]))
                 rev_entry = {
                     "round": rnd,
                     "base": base,
@@ -1194,8 +1323,6 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         all_attempts = sorted(set(pre_starts.keys()) | set(pre_ends.keys()))
         pre_out: list[dict[str, Any]] = []
         pre_meta: list[dict[str, Any]] = []
-        seen_pre_revs: set[tuple[str, str]] = set()
-        same_sha_pre_repeats = 0
 
         for att in all_attempts:
             ps = pre_starts.get(att)
@@ -1203,13 +1330,6 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
             base = ps["data"]["base"] if ps else None
             head = ps["data"]["head"] if ps else None
             linked_round = ps["data"]["round"] if ps else None
-
-            if base is not None and head is not None:
-                rev_key = (base, head)
-                if rev_key in seen_pre_revs:
-                    same_sha_pre_repeats += 1
-                else:
-                    seen_pre_revs.add(rev_key)
 
             extra_issues: list[str] = []
             if ps is not None and linked_round in review_starts:
@@ -1250,8 +1370,6 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                     delta_ns = pe["at_ns"] - ps["at_ns"]
                     duration_ms = ns_to_ms(delta_ns)
                     neg = delta_ns < 0
-                    if delta_ns > 0:
-                        check_intervals_ns.append((ps["at_ns"], pe["at_ns"]))
                 else:
                     extra_issues.append("pre_start_missing")
                 status, p_issues = parse_pre_mr_artifact(
@@ -1263,7 +1381,7 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                     negative_duration=neg,
                 )
                 all_issues = sorted(set([*p_issues, *extra_issues]))
-                if status == "passed" and all_issues:
+                if status in ("passed", "base_unconfirmed") and extra_issues:
                     status = "unconfirmed"
                 pre_out.append(
                     {
@@ -1290,12 +1408,46 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                     }
                 )
 
-        # Revision transitions across chronological checks in this goal
+        # Partition history at delivery for pilot metrics (rejections, protocol, check costs, first-pass).
+        pre_del_reviews, pre_del_pre, _, _, post_only_rounds = _partition_history_at_delivery(
+            delivered, reviews_meta, pre_meta
+        )
+        pre_del_round_set = {rm["round"] for rm in pre_del_reviews}
+        pre_del_att_set = {pm["attempt"] for pm in pre_del_pre}
+
+        seen_review_revs: set[tuple[str, str]] = set()
+        same_sha_review_repeats = 0
+        check_intervals_ns: list[tuple[int, int]] = []
+        for rm in pre_del_reviews:
+            if rm["base"] is not None and rm["head"] is not None:
+                rev_key = (rm["base"], rm["head"])
+                if rev_key in seen_review_revs:
+                    same_sha_review_repeats += 1
+                else:
+                    seen_review_revs.add(rev_key)
+            if rm["started_ns"] is not None and rm["finished_ns"] is not None and rm["finished_ns"] > rm["started_ns"]:
+                check_intervals_ns.append((rm["started_ns"], rm["finished_ns"]))
+
+        seen_pre_revs: set[tuple[str, str]] = set()
+        same_sha_pre_repeats = 0
+        for pm in pre_del_pre:
+            if pm["base"] is not None and pm["head"] is not None:
+                rev_key = (pm["base"], pm["head"])
+                if rev_key in seen_pre_revs:
+                    same_sha_pre_repeats += 1
+                else:
+                    seen_pre_revs.add(rev_key)
+            if pm["start_ns"] is not None and pm["end_ns"] is not None and pm["end_ns"] > pm["start_ns"]:
+                check_intervals_ns.append((pm["start_ns"], pm["end_ns"]))
+
+        # Revision transitions across chronological pre-delivery checks in this goal
         rev_events: list[tuple[int, int, str, str]] = []
-        for rs in review_starts.values():
-            rev_events.append((rs["at_ns"], 0, rs["data"]["base"], rs["data"]["head"]))
-        for ps in pre_starts.values():
-            rev_events.append((ps["at_ns"], 1, ps["data"]["base"], ps["data"]["head"]))
+        for rm in pre_del_reviews:
+            if rm["start_ns"] is not None and rm["base"] is not None and rm["head"] is not None:
+                rev_events.append((rm["start_ns"], 0, rm["base"], rm["head"]))
+        for pm in pre_del_pre:
+            if pm["start_ns"] is not None and pm["base"] is not None and pm["head"] is not None:
+                rev_events.append((pm["start_ns"], 1, pm["base"], pm["head"]))
         rev_events.sort()
         revision_changes = 0
         prev_rev: tuple[str, str] | None = None
@@ -1305,31 +1457,38 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                 revision_changes += 1
             prev_rev = cur
 
-        review_dur_known = [r["duration_ms"] for r in reviews_out if r["duration_ms"] is not None]
-        pre_dur_known = [p["duration_ms"] for p in pre_out if p["duration_ms"] is not None]
-        review_repeat_durs = [r["duration_ms"] for r in reviews_out[1:] if r["duration_ms"] is not None and r["duration_ms"] > 0]
-        pre_repeat_durs = [p["duration_ms"] for p in pre_out[1:] if p["duration_ms"] is not None and p["duration_ms"] > 0]
+        pre_del_reviews_out = [r for r in reviews_out if r["round"] in pre_del_round_set]
+        pre_del_pre_out = [p for p in pre_out if p["attempt"] in pre_del_att_set]
+
+        review_dur_known = [r["duration_ms"] for r in pre_del_reviews_out if r["duration_ms"] is not None]
+        pre_dur_known = [p["duration_ms"] for p in pre_del_pre_out if p["duration_ms"] is not None]
+        review_repeat_durs = [r["duration_ms"] for r in pre_del_reviews_out[1:] if r["duration_ms"] is not None and r["duration_ms"] > 0]
+        pre_repeat_durs = [p["duration_ms"] for p in pre_del_pre_out[1:] if p["duration_ms"] is not None and p["duration_ms"] > 0]
         calendar_check_union_ms = ns_to_ms(union_intervals_ns(check_intervals_ns))
 
-        rejections, orphan_rejection_issues = _evaluate_rejections(reviews_meta, pre_meta, editables, first_edits)
+        rejections, orphan_rejection_issues = _evaluate_rejections(
+            pre_del_reviews, pre_del_pre, editables, first_edits, post_only_rounds
+        )
         delivery_complete, delivery_issues, post_delivery = _evaluate_delivery_evidence(delivered, reviews_meta, pre_meta)
         arm = commitment["data"]["arm"] if commitment else None
-        protocol = _evaluate_protocol_compliance(arm, reviews_meta, pre_meta, rejections)
+        protocol = _evaluate_protocol_compliance(arm, pre_del_reviews, pre_del_pre, rejections, orphan_rejection_issues)
         quality = _evaluate_quality(qualities, delivered)
 
+        lead_time_ns: int | None = None
         lead_time_ms: int | None = None
         goal_issues = list(orphan_rejection_issues)
         if commitment is None:
             goal_issues.append("commitment_missing")
         if delivered is not None and commitment is not None:
-            lt_ns = delivered["at_ns"] - commitment["at_ns"]
-            lead_time_ms = ns_to_ms(lt_ns)
-            if lt_ns <= 0:
+            lead_time_ns = delivered["at_ns"] - commitment["at_ns"]
+            lead_time_ms = ns_to_ms(lead_time_ns)
+            if lead_time_ns <= 0:
                 goal_issues.append("non_positive_lead_time")
+        goal_lead_time_ns[goal_id] = lead_time_ns
 
         first_pass_review: bool | None = None
-        if reviews_out:
-            r1 = reviews_out[0]
+        if pre_del_reviews_out:
+            r1 = pre_del_reviews_out[0]
             if r1["round"] == 1 and r1["verdict"] == "pass":
                 first_pass_review = True
             elif r1["round"] == 1 and r1["verdict"] == "fail":
@@ -1337,8 +1496,8 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         first_pass_clean = (
             first_pass_review is True
             and delivery_complete
-            and len(reviews_out) == 1
-            and len(pre_out) == 1
+            and len(pre_del_reviews_out) == 1
+            and len(pre_del_pre_out) == 1
         )
 
         goal_entry = {
@@ -1363,11 +1522,11 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
             "reviews": reviews_out,
             "pre_mr_attempts": pre_out,
             "check_costs": {
-                "review_count": len(reviews_out),
+                "review_count": len(pre_del_reviews_out),
                 "review_duration_known_count": len(review_dur_known),
                 "review_duration_sum_ms": sum(review_dur_known),
                 "review_repeat_time_ms": sum(review_repeat_durs),
-                "pre_mr_count": len(pre_out),
+                "pre_mr_count": len(pre_del_pre_out),
                 "pre_mr_duration_known_count": len(pre_dur_known),
                 "pre_mr_duration_sum_ms": sum(pre_dur_known),
                 "pre_mr_repeat_time_ms": sum(pre_repeat_durs),
@@ -1389,7 +1548,7 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
         )
     )
 
-    pairs_out, summary = _build_pairs_and_summary(goals_out)
+    pairs_out, summary = _build_pairs_and_summary(goals_out, goal_lead_time_ns)
     return {
         "schema_version": SCHEMA_VERSION,
         "delivery_permission_granted": False,
@@ -1399,21 +1558,27 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _build_pairs_and_summary(goals_out: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _build_pairs_and_summary(
+    goals_out: list[dict[str, Any]],
+    goal_lead_time_ns: dict[str, int | None],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     by_pair: dict[int, dict[str, dict[str, Any]]] = {1: {}, 2: {}, 3: {}}
     for g in goals_out:
         if g["pair"] in (1, 2, 3) and g["arm"] in ("A", "B"):
             by_pair[g["pair"]][g["arm"]] = g
 
     pairs_out: list[dict[str, Any]] = []
-    complete_a_lts: list[int] = []
-    complete_b_lts: list[int] = []
+    complete_a_ns: list[int] = []
+    complete_b_ns: list[int] = []
 
     for pair_num in (1, 2, 3):
         ga = by_pair[pair_num].get("A")
         gb = by_pair[pair_num].get("B")
-        lta = ga["lead_time_ms"] if ga else None
-        ltb = gb["lead_time_ms"] if gb else None
+        lta_ms = ga["lead_time_ms"] if ga else None
+        ltb_ms = gb["lead_time_ms"] if gb else None
+        lta_ns = goal_lead_time_ns.get(ga["goal"]) if ga else None
+        ltb_ns = goal_lead_time_ns.get(gb["goal"]) if gb else None
+
         complete_lt = (
             ga is not None
             and gb is not None
@@ -1421,30 +1586,29 @@ def _build_pairs_and_summary(goals_out: list[dict[str, Any]]) -> tuple[list[dict
             and gb["delivered"]
             and ga["delivery_evidence_complete"]
             and gb["delivery_evidence_complete"]
-            and lta is not None
-            and ltb is not None
-            and lta > 0
-            and ltb > 0
+            and lta_ns is not None
+            and ltb_ns is not None
+            and lta_ns > 0
+            and ltb_ns > 0
         )
-        delta_ms: int | None = (ltb - lta) if (lta is not None and ltb is not None) else None
+        delta_ms: int | None = (ltb_ms - lta_ms) if (complete_lt and lta_ms is not None and ltb_ms is not None) else None
         red_ratio: float | None = None
         red_pct: float | None = None
-        if lta is not None and ltb is not None and lta > 0:
-            ratio = 1.0 - (ltb / lta)
+        if complete_lt:
+            assert lta_ns is not None and ltb_ns is not None
+            ratio = 1.0 - (ltb_ns / lta_ns)
             red_ratio = round(ratio, 6)
             red_pct = round(ratio * 100.0, 4)
-        if complete_lt:
-            assert lta is not None and ltb is not None
-            complete_a_lts.append(lta)
-            complete_b_lts.append(ltb)
+            complete_a_ns.append(lta_ns)
+            complete_b_ns.append(ltb_ns)
         pairs_out.append(
             {
                 "pair": pair_num,
                 "goal_a": ga["goal"] if ga else None,
                 "goal_b": gb["goal"] if gb else None,
                 "complete_for_lead_time": complete_lt,
-                "lead_time_a_ms": lta,
-                "lead_time_b_ms": ltb,
+                "lead_time_a_ms": lta_ms,
+                "lead_time_b_ms": ltb_ms,
                 "lead_time_delta_ms": delta_ms,
                 "lead_time_reduction_ratio": red_ratio,
                 "lead_time_reduction_pct": red_pct,
@@ -1453,15 +1617,20 @@ def _build_pairs_and_summary(goals_out: list[dict[str, Any]]) -> tuple[list[dict
             }
         )
 
-    pair_count_complete = len(complete_a_lts)
-    median_a_ms = median_int(complete_a_lts) if pair_count_complete == 3 else None
-    median_b_ms = median_int(complete_b_lts) if pair_count_complete == 3 else None
+    pair_count_complete = len(complete_a_ns)
+    median_a_ns = median_int(complete_a_ns) if pair_count_complete == 3 else None
+    median_b_ns = median_int(complete_b_ns) if pair_count_complete == 3 else None
+    median_a_ms = ns_to_ms(median_a_ns) if median_a_ns is not None else None
+    median_b_ms = ns_to_ms(median_b_ns) if median_b_ns is not None else None
     overall_ratio: float | None = None
     overall_pct: float | None = None
-    if median_a_ms is not None and median_b_ms is not None and median_a_ms > 0:
-        ratio = 1.0 - (median_b_ms / median_a_ms)
+    meets_20pct_exact: bool | None = None
+    if median_a_ns is not None and median_b_ns is not None and median_a_ns > 0:
+        ratio = 1.0 - (median_b_ns / median_a_ns)
         overall_ratio = round(ratio, 6)
         overall_pct = round(ratio * 100.0, 4)
+        # Exact integer comparison without truncation or display rounding: (1 - B/A) >= 0.20 <=> 5*B <= 4*A.
+        meets_20pct_exact = (5 * median_b_ns) <= (4 * median_a_ns)
 
     rejection_latency_by_arm: dict[str, Any] = {}
     first_pass_by_arm: dict[str, Any] = {}
@@ -1569,6 +1738,10 @@ def _build_pairs_and_summary(goals_out: list[dict[str, Any]]) -> tuple[list[dict
         blocking_reasons.append("incomplete_delivery_evidence")
     if total_goals < 6 or window_7d_complete_count < total_goals:
         blocking_reasons.append("incomplete_7d_quality_window")
+    if any(r["editable_delay_ms"] is None or r["pre_mr_blocking_ms"] is None for r in all_rejections):
+        blocking_reasons.append("incomplete_rejection_measurements")
+    if any(g["issues"] for g in goals_out):
+        blocking_reasons.append("goal_integrity_issues")
 
     b_rej_stats = rejection_latency_by_arm["B"]
     if b_rej_stats["rejection_count"] == 0:
@@ -1578,7 +1751,7 @@ def _build_pairs_and_summary(goals_out: list[dict[str, Any]]) -> tuple[list[dict
     elif b_rej_stats["all_under_60s"] is False:
         blocking_reasons.append("b_editable_not_under_60s")
 
-    if overall_pct is not None and overall_pct < 20.0:
+    if meets_20pct_exact is False:
         blocking_reasons.append("lead_time_reduction_below_20pct")
 
     blocking_reasons = sorted(set(blocking_reasons))
@@ -1587,6 +1760,8 @@ def _build_pairs_and_summary(goals_out: list[dict[str, Any]]) -> tuple[list[dict
         "protocol_unconfirmed",
         "incomplete_delivery_evidence",
         "incomplete_7d_quality_window",
+        "incomplete_rejection_measurements",
+        "goal_integrity_issues",
         "no_measured_b_rejection",
         "incomplete_b_rejection_measurements",
     }

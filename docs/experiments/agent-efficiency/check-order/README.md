@@ -39,16 +39,21 @@ python3 -B scripts/check_order.py stamp commitment \
 base="$(git rev-parse --verify origin/main)"
 head="$(git rev-parse --verify HEAD)"
 
-# 3. Метки вокруг штатной обёртки надзора за revmux (саму обёртку не заменять)
+# 3. Вариант A (параллельно): координатор запускает штатную обёртку надзора за revmux
+#    (не заменяя её), а второй процесс одновременно запускает шаг 4 в том же каталоге.
+#    В варианте B шаг 4 запускается только после получения полного прохода в review_end.
 python3 -B scripts/check_order.py stamp review_start \
   --goal g1 --round 1 --base "$base" --head "$head" \
   --task g1-review --run 01-initial >> "$EVENTS"
+# В варианте A параллельный процесс pre-mr стартует здесь (до ожидания review_end):
+#   pre_runs=$((pre_runs + 1))  # счётчик ведёт координатор до запуска процесса
+#   ( ... шаг 4 пишет в "$CHECKS" ... ) &
 # ... штатный запуск и контроль revmux, сохранение отчёта в "$LOG_DIR/review-01.json" и кода выхода в $rev_rc ...
 python3 -B scripts/check_order.py stamp review_end \
   --goal g1 --round 1 --rc "$rev_rc" --report-file review-01.json >> "$EVENTS"
 
 # 4. Метки непосредственно вокруг неизменённого scripts/pre-mr с сохранением кода выхода при set -e
-pre_runs=$((pre_runs + 1))
+#    (в варианте A выполняется параллельно с шагом 3 и пишет в "$CHECKS"; в варианте B — после pass)
 python3 -B scripts/check_order.py stamp pre_start \
   --goal g1 --round 1 --attempt "$pre_runs" --base "$base" --head "$head" >> "$CHECKS"
 set +e
@@ -58,7 +63,7 @@ set -e
 python3 -B scripts/check_order.py stamp pre_end \
   --goal g1 --attempt "$pre_runs" --rc "$pre_rc" --log-file pre-mr-01.txt >> "$CHECKS"
 
-# 5. На отклонённом раунде — после получения отказа и фактического освобождения файлов
+# 5. На отклонённом раунде — после получения отказа и фактического освобождения файлов (wait в A)
 python3 -B scripts/check_order.py stamp editable \
   --goal g1 --round 1 --pre-runs "$pre_runs" >> "$EVENTS"
 python3 -B scripts/check_order.py stamp first_edit \
@@ -73,10 +78,22 @@ python3 -B scripts/check_order.py stamp quality \
   --missed-7d 0 >> "$EVENTS"
 ```
 
-Сборка итогового JSON-отчёта по всем журналам выборки:
+Сборка отчёта по одной цели:
 
 ```sh
 python3 -B scripts/check_order.py report "$LOG_DIR/events.jsonl" "$LOG_DIR/checks.jsonl"
+```
+
+Сборка итогового отчёта по всей выборке из шести целей (передать журналы всех шести приватных каталогов):
+
+```sh
+python3 -B scripts/check_order.py report \
+  "$G1_DIR/events.jsonl" "$G1_DIR/checks.jsonl" \
+  "$G2_DIR/events.jsonl" "$G2_DIR/checks.jsonl" \
+  "$G3_DIR/events.jsonl" "$G3_DIR/checks.jsonl" \
+  "$G4_DIR/events.jsonl" "$G4_DIR/checks.jsonl" \
+  "$G5_DIR/events.jsonl" "$G5_DIR/checks.jsonl" \
+  "$G6_DIR/events.jsonl" "$G6_DIR/checks.jsonl"
 ```
 
 Коды выхода: `0` — корректный (в том числе неполный) отчёт; `1` — ошибка чтения журнала, небезопасный артефакт, неверная схема или конфликтующий дубль; `2` — ошибка аргументов CLI.

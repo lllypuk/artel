@@ -850,7 +850,7 @@ class CheckOrderTask2Tests(unittest.TestCase):
             rep = json.loads(proc.stdout)
             goals = {g["goal"]: g for g in rep["goals"]}
             self.assertEqual(goals["gA"]["protocol"]["status"], "violated")
-            self.assertIn("no_overlap_with_review_round_1", goals["gA"]["protocol"]["deviations"])
+            self.assertIn("no_overlap_with_review_attempt_1", goals["gA"]["protocol"]["deviations"])
             self.assertEqual(goals["gB"]["protocol"]["status"], "violated")
             self.assertIn("pre_mr_started_before_review_pass_received_attempt_1", goals["gB"]["protocol"]["deviations"])
             self.assertIsNone(rep["summary"]["quality_summary"]["total_pre_mr_first_defects"])
@@ -906,6 +906,276 @@ class CheckOrderTask3ExampleTests(unittest.TestCase):
             self.assertEqual(goal_m["protocol"]["status"], "unconfirmed")
             self.assertIsNone(rep_missing["summary"]["rejection_latency_by_arm"]["A"]["editable_delay"]["median_ms"])
             self.assertIn("editable_without_confirmed_rejection_round_1", goal_m["issues"])
+
+
+class CheckOrderReviewFixTests(unittest.TestCase):
+    def test_foreign_and_out_of_window_review_drops_timing_and_cannot_create_arm_a_overlap(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-fix-") as td:
+            root = Path(td)
+            write_review_json(
+                root / "foreign.json",
+                task="other-task",
+                run="01",
+                started_at="2026-12-25T10:00:01Z",
+                finished_at="2026-12-25T10:04:00Z",
+                gate_passed=True,
+                gating_count=0,
+            )
+            write_pre_mr_log(root / "p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            j = root / "events.jsonl"
+            write_jsonl(
+                j,
+                [
+                    {"v": 1, "goal": "gA", "event": "commitment", "at": "2026-12-25T09:50:00Z", "pair": 1, "arm": "A", "target_branch": "main"},
+                    {"v": 1, "goal": "gA", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "real-task", "run": "01"},
+                    {"v": 1, "goal": "gA", "event": "review_end", "at": "2026-12-25T10:05:00Z", "round": 1, "rc": 0, "report_file": "foreign.json"},
+                    {"v": 1, "goal": "gA", "event": "pre_start", "at": "2026-12-25T10:00:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gA", "event": "pre_end", "at": "2026-12-25T10:10:00Z", "attempt": 1, "rc": 0, "log_file": "p1.log"},
+                ],
+            )
+            proc = run_cli("report", str(j), cwd=root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            goal = json.loads(proc.stdout)["goals"][0]
+            self.assertIsNone(goal["reviews"][0]["duration_ms"])
+            self.assertIsNone(goal["reviews"][0]["notification_wait_ms"])
+            self.assertEqual(goal["check_costs"]["review_duration_sum_ms"], 0)
+            self.assertEqual(goal["protocol"]["status"], "unconfirmed")
+            self.assertIn("review_unconfirmed_round_1", goal["protocol"]["unconfirmed_reasons"])
+
+    def test_arm_b_unconfirmed_earlier_review_and_arm_a_missing_review_start_and_second_attempt_masking(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-fix-") as td:
+            root = Path(td)
+            # Arm B: round 1 missing report (no linked pre-mr), round 2 passes -> must stay unconfirmed!
+            write_review_json(root / "b-r2.json", task="tb", run="02", started_at="2026-12-25T10:20:00Z", finished_at="2026-12-25T10:25:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "b-p1.log", head=HEAD_2, base=BASE_A, passed=True)
+            # Arm A1: review_end without review_start -> unconfirmed (NOT violated revision mismatch!)
+            write_review_json(root / "a1-r1.json", task="ta1", run="01", started_at="2026-12-25T10:00:00Z", finished_at="2026-12-25T10:05:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "a1-p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            # Arm A2: attempt 1 overlaps review, attempt 2 starts after review -> violated (not masked!)
+            write_review_json(root / "a2-r1.json", task="ta2", run="01", started_at="2026-12-25T10:00:00Z", finished_at="2026-12-25T10:05:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "a2-p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            write_pre_mr_log(root / "a2-p2.log", head=HEAD_1, base=BASE_A, passed=True)
+            j = root / "events.jsonl"
+            write_jsonl(
+                j,
+                [
+                    {"v": 1, "goal": "gB", "event": "commitment", "at": "2026-12-25T10:00:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "gB", "event": "review_start", "at": "2026-12-25T10:05:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "tb", "run": "01"},
+                    {"v": 1, "goal": "gB", "event": "review_end", "at": "2026-12-25T10:10:00Z", "round": 1, "rc": 1, "report_file": "missing.json"},
+                    {"v": 1, "goal": "gB", "event": "review_start", "at": "2026-12-25T10:20:00Z", "round": 2, "base": BASE_A, "head": HEAD_2, "task": "tb", "run": "02"},
+                    {"v": 1, "goal": "gB", "event": "review_end", "at": "2026-12-25T10:25:05Z", "round": 2, "rc": 0, "report_file": "b-r2.json"},
+                    {"v": 1, "goal": "gB", "event": "pre_start", "at": "2026-12-25T10:25:10Z", "round": 2, "attempt": 1, "base": BASE_A, "head": HEAD_2},
+                    {"v": 1, "goal": "gB", "event": "pre_end", "at": "2026-12-25T10:35:00Z", "attempt": 1, "rc": 0, "log_file": "b-p1.log"},
+                    {"v": 1, "goal": "gA1", "event": "commitment", "at": "2026-12-25T09:50:00Z", "pair": 1, "arm": "A", "target_branch": "main"},
+                    {"v": 1, "goal": "gA1", "event": "review_end", "at": "2026-12-25T10:05:05Z", "round": 1, "rc": 0, "report_file": "a1-r1.json"},
+                    {"v": 1, "goal": "gA1", "event": "pre_start", "at": "2026-12-25T10:00:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gA1", "event": "pre_end", "at": "2026-12-25T10:10:00Z", "attempt": 1, "rc": 0, "log_file": "a1-p1.log"},
+                    {"v": 1, "goal": "gA2", "event": "commitment", "at": "2026-12-25T09:50:00Z", "pair": 2, "arm": "A", "target_branch": "main"},
+                    {"v": 1, "goal": "gA2", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "ta2", "run": "01"},
+                    {"v": 1, "goal": "gA2", "event": "review_end", "at": "2026-12-25T10:05:05Z", "round": 1, "rc": 0, "report_file": "a2-r1.json"},
+                    {"v": 1, "goal": "gA2", "event": "pre_start", "at": "2026-12-25T10:00:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gA2", "event": "pre_end", "at": "2026-12-25T10:04:00Z", "attempt": 1, "rc": 0, "log_file": "a2-p1.log"},
+                    {"v": 1, "goal": "gA2", "event": "pre_start", "at": "2026-12-25T10:10:00Z", "round": 1, "attempt": 2, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gA2", "event": "pre_end", "at": "2026-12-25T10:20:00Z", "attempt": 2, "rc": 0, "log_file": "a2-p2.log"},
+                ],
+            )
+            proc = run_cli("report", str(j), cwd=root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            goals = {g["goal"]: g for g in json.loads(proc.stdout)["goals"]}
+            self.assertEqual(goals["gB"]["protocol"]["status"], "unconfirmed")
+            self.assertIn("review_unconfirmed_round_1", goals["gB"]["protocol"]["unconfirmed_reasons"])
+            self.assertEqual(goals["gA1"]["protocol"]["status"], "unconfirmed")
+            self.assertIn("review_start_missing_round_1", goals["gA1"]["protocol"]["unconfirmed_reasons"])
+            self.assertEqual(goals["gA2"]["protocol"]["status"], "violated")
+            self.assertIn("no_overlap_with_review_attempt_2", goals["gA2"]["protocol"]["deviations"])
+
+    def test_exact_20pct_gate_rejects_96m_plus_1ms_and_sub_ms_excess(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-fix-") as td:
+            root = Path(td)
+            events: list[dict[str, object]] = []
+            _add_clean_delivered_goal(root, events, goal="p1A", pair=1, arm="A", lead_minutes=100, with_rejection=True)
+            _add_clean_delivered_goal(root, events, goal="p1B", pair=1, arm="B", lead_minutes=80, with_rejection=True, editable_delay_sec=20.0)
+            _add_clean_delivered_goal(root, events, goal="p2A", pair=2, arm="A", lead_minutes=120, with_rejection=False)
+            _add_clean_delivered_goal(root, events, goal="p2B", pair=2, arm="B", lead_minutes=96, with_rejection=False)
+            _add_clean_delivered_goal(root, events, goal="p3A", pair=3, arm="A", lead_minutes=160, with_rejection=False)
+            _add_clean_delivered_goal(root, events, goal="p3B", pair=3, arm="B", lead_minutes=155, with_rejection=False)
+
+            # Shift p2B delivered by +1 ms (and also test +1 ns!) above 96 minutes
+            for extra_ts in ("2026-12-25T11:36:00.001Z", "2026-12-25T11:36:00.000000001Z"):
+                mod_events = []
+                for ev in events:
+                    if ev["goal"] == "p2B" and ev["event"] == "delivered":
+                        ev = dict(ev, at=extra_ts)
+                    elif ev["goal"] == "p2B" and ev["event"] == "quality":
+                        ev = dict(ev, at="2027-01-01T11:36:01Z")
+                    mod_events.append(ev)
+                j = root / "just_below.jsonl"
+                write_jsonl(j, mod_events)
+                proc = run_cli("report", str(j), cwd=root)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                rep = json.loads(proc.stdout)
+                self.assertEqual(rep["summary"]["evaluation"]["status"], "criteria_not_met", extra_ts)
+                self.assertIn("lead_time_reduction_below_20pct", rep["summary"]["evaluation"]["blocking_reasons"])
+
+    def test_delivery_non_monotonic_numbering_revision_epoch_and_post_delivery_rejection_isolation(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-fix-") as td:
+            root = Path(td)
+            # Goal 1: attempt 2 passes at 10:10, attempt 1 fails later at 10:20 -> delivery MUST NOT pass!
+            write_review_json(root / "g1-r1.json", task="t1", run="01", started_at="2026-12-25T10:01:00Z", finished_at="2026-12-25T10:05:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "g1-p2.log", head=HEAD_1, base=BASE_A, passed=True)
+            write_pre_mr_log(root / "g1-p1.log", head=HEAD_1, base=BASE_A, passed=False)
+
+            # Goal 2: H1 passes review+pre-mr, then H2 review fails, then H1 review passes again without re-running pre-mr -> stale across revision change!
+            write_review_json(root / "g2-r1.json", task="t2", run="01", started_at="2026-12-25T10:01:00Z", finished_at="2026-12-25T10:05:00Z", gate_passed=True, gating_count=0)
+            write_pre_mr_log(root / "g2-p1.log", head=HEAD_1, base=BASE_A, passed=True)
+            write_review_json(root / "g2-r2.json", task="t2", run="02", started_at="2026-12-25T10:16:00Z", finished_at="2026-12-25T10:20:00Z", gate_passed=False, gating_count=1)
+            write_review_json(root / "g2-r3.json", task="t2", run="03", started_at="2026-12-25T10:22:00Z", finished_at="2026-12-25T10:26:00Z", gate_passed=True, gating_count=0)
+
+            j = root / "epoch.jsonl"
+            write_jsonl(
+                j,
+                [
+                    {"v": 1, "goal": "g1", "event": "commitment", "at": "2026-12-25T10:00:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "g1", "event": "review_start", "at": "2026-12-25T10:01:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "t1", "run": "01"},
+                    {"v": 1, "goal": "g1", "event": "review_end", "at": "2026-12-25T10:05:05Z", "round": 1, "rc": 0, "report_file": "g1-r1.json"},
+                    {"v": 1, "goal": "g1", "event": "pre_start", "at": "2026-12-25T10:10:00Z", "round": 1, "attempt": 2, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "g1", "event": "pre_end", "at": "2026-12-25T10:15:00Z", "attempt": 2, "rc": 0, "log_file": "g1-p2.log"},
+                    {"v": 1, "goal": "g1", "event": "pre_start", "at": "2026-12-25T10:20:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "g1", "event": "pre_end", "at": "2026-12-25T10:25:00Z", "attempt": 1, "rc": 1, "log_file": "g1-p1.log"},
+                    {"v": 1, "goal": "g1", "event": "delivered", "at": "2026-12-25T10:30:00Z", "base": BASE_A, "head": HEAD_1, "merge_sha": MERGE_1, "owner_wait_ms": None},
+                    {"v": 1, "goal": "g2", "event": "commitment", "at": "2026-12-25T10:00:00Z", "pair": 2, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "g2", "event": "review_start", "at": "2026-12-25T10:01:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "t2", "run": "01"},
+                    {"v": 1, "goal": "g2", "event": "review_end", "at": "2026-12-25T10:05:05Z", "round": 1, "rc": 0, "report_file": "g2-r1.json"},
+                    {"v": 1, "goal": "g2", "event": "pre_start", "at": "2026-12-25T10:06:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "g2", "event": "pre_end", "at": "2026-12-25T10:15:00Z", "attempt": 1, "rc": 0, "log_file": "g2-p1.log"},
+                    {"v": 1, "goal": "g2", "event": "review_start", "at": "2026-12-25T10:16:00Z", "round": 2, "base": BASE_A, "head": HEAD_2, "task": "t2", "run": "02"},
+                    {"v": 1, "goal": "g2", "event": "review_end", "at": "2026-12-25T10:20:05Z", "round": 2, "rc": 1, "report_file": "g2-r2.json"},
+                    {"v": 1, "goal": "g2", "event": "editable", "at": "2026-12-25T10:20:20Z", "round": 2, "pre_runs": 1},
+                    {"v": 1, "goal": "g2", "event": "review_start", "at": "2026-12-25T10:22:00Z", "round": 3, "base": BASE_A, "head": HEAD_1, "task": "t2", "run": "03"},
+                    {"v": 1, "goal": "g2", "event": "review_end", "at": "2026-12-25T10:26:05Z", "round": 3, "rc": 0, "report_file": "g2-r3.json"},
+                    {"v": 1, "goal": "g2", "event": "delivered", "at": "2026-12-25T10:30:00Z", "base": BASE_A, "head": HEAD_1, "merge_sha": MERGE_1, "owner_wait_ms": None},
+                ],
+            )
+            proc = run_cli("report", str(j), cwd=root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            goals = {g["goal"]: g for g in json.loads(proc.stdout)["goals"]}
+            self.assertFalse(goals["g1"]["delivery_evidence_complete"])
+            self.assertIn("delivery_pre_mr_not_passed", goals["g1"]["delivery_evidence_issues"])
+            self.assertIn("delivery_pre_mr_non_monotonic_numbering", goals["g1"]["delivery_evidence_issues"])
+            self.assertFalse(goals["g2"]["delivery_evidence_complete"])
+            self.assertIn("delivery_pre_mr_stale_across_revision_change", goals["g2"]["delivery_evidence_issues"])
+
+            # Post-delivery failed review on six clean first-pass goals MUST NOT supply missing B rejection!
+            events6: list[dict[str, object]] = []
+            _add_clean_delivered_goal(root, events6, goal="p1A", pair=1, arm="A", lead_minutes=100, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p1B", pair=1, arm="B", lead_minutes=80, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p2A", pair=2, arm="A", lead_minutes=120, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p2B", pair=2, arm="B", lead_minutes=96, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p3A", pair=3, arm="A", lead_minutes=160, with_rejection=False)
+            _add_clean_delivered_goal(root, events6, goal="p3B", pair=3, arm="B", lead_minutes=155, with_rejection=False)
+            # Append a failed review + editable AFTER p1B delivered at 11:20
+            write_review_json(root / "p1B-post.json", task="t-p1B", run="post", started_at="2026-12-25T11:30:00Z", finished_at="2026-12-25T11:35:00Z", gate_passed=False, gating_count=1)
+            events6.extend(
+                [
+                    {"v": 1, "goal": "p1B", "event": "review_start", "at": "2026-12-25T11:30:00Z", "round": 2, "base": BASE_A, "head": HEAD_2, "task": "t-p1B", "run": "post"},
+                    {"v": 1, "goal": "p1B", "event": "review_end", "at": "2026-12-25T11:35:05Z", "round": 2, "rc": 1, "report_file": "p1B-post.json"},
+                    {"v": 1, "goal": "p1B", "event": "editable", "at": "2026-12-25T11:35:20Z", "round": 2, "pre_runs": 1},
+                ]
+            )
+            j6 = root / "post_del_rej.jsonl"
+            write_jsonl(j6, events6)
+            proc6 = run_cli("report", str(j6), cwd=root)
+            self.assertEqual(proc6.returncode, 0, proc6.stderr)
+            rep6 = json.loads(proc6.stdout)
+            p1b = {g["goal"]: g for g in rep6["goals"]}["p1B"]
+            self.assertEqual(p1b["rejections"], [])
+            self.assertTrue(p1b["first_pass_clean"])
+            self.assertEqual(rep6["summary"]["rejection_latency_by_arm"]["B"]["rejection_count"], 0)
+            self.assertIn("no_measured_b_rejection", rep6["summary"]["evaluation"]["blocking_reasons"])
+
+    def test_named_pipe_duplicate_json_keys_canonical_quality_at_and_branch_and_cli_sanitization(self):
+        with tempfile.TemporaryDirectory(prefix="check-order-fix-") as td:
+            root = Path(td)
+            # Named pipe as journal and as artifact must return exit 1 promptly without hanging
+            fifo_j = root / "pipe.jsonl"
+            os.mkfifo(fifo_j)
+            proc_fj = run_cli("report", str(fifo_j), cwd=root)
+            self.assertEqual(proc_fj.returncode, 1)
+
+            fifo_art = root / "pipe.json"
+            os.mkfifo(fifo_art)
+            j_fa = root / "use_pipe.jsonl"
+            write_jsonl(
+                j_fa,
+                [
+                    {"v": 1, "goal": "g1", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "t", "run": "r"},
+                    {"v": 1, "goal": "g1", "event": "review_end", "at": "2026-12-25T10:01:00Z", "round": 1, "rc": 0, "report_file": "pipe.json"},
+                ],
+            )
+            proc_fa = run_cli("report", str(j_fa), cwd=root)
+            self.assertEqual(proc_fa.returncode, 1)
+
+            # Equivalent quality timestamps across reversed journals -> identical canonical UTC checked_at
+            q_z = root / "q_z.jsonl"
+            q_off = root / "q_off.jsonl"
+            write_jsonl(q_z, [{"v": 1, "goal": "gq", "event": "quality", "at": "2027-01-01T10:00:00Z", "pre_mr_first_defects": 0, "pre_mr_after_review_pass_defects": 0, "missed_7d": 0, "missed_major": False, "missed_critical": False, "data_loss": False, "duplicate_action": False}])
+            write_jsonl(q_off, [{"v": 1, "goal": "gq", "event": "quality", "at": "2027-01-01T15:00:00+05:00", "pre_mr_first_defects": 0, "pre_mr_after_review_pass_defects": 0, "missed_7d": 0, "missed_major": False, "missed_critical": False, "data_loss": False, "duplicate_action": False}])
+            p_ab = run_cli("report", str(q_z), str(q_off), cwd=root)
+            p_ba = run_cli("report", str(q_off), str(q_z), cwd=root)
+            self.assertEqual(p_ab.returncode, 0, p_ab.stderr)
+            self.assertEqual(p_ab.stdout, p_ba.stdout)
+            self.assertEqual(json.loads(p_ab.stdout)["goals"][0]["quality"]["checked_at"], "2027-01-01T10:00:00Z")
+
+            # Duplicate JSON key in journal -> exit 1; duplicate JSON key in review artifact -> unconfirmed
+            dup_j = root / "dup_key.jsonl"
+            dup_j.write_text('{"v":1,"goal":"g1","event":"quality","at":"2027-01-01T10:00:00Z","pre_mr_first_defects":0,"pre_mr_after_review_pass_defects":0,"missed_major":true,"missed_major":false}\n', encoding="utf-8")
+            self.assertEqual(run_cli("report", str(dup_j), cwd=root).returncode, 1)
+
+            dup_art = root / "dup_art.json"
+            dup_art.write_text('{"scope":{"task":"t","run":"r"},"stats":{"started_at":"2026-12-25T10:00:01Z","finished_at":"2026-12-25T10:00:30Z"},"gate_passed":false,"gate_passed":true,"gating_count":0,"sources":{"expected":2,"reported":2,"degraded":[]}}', encoding="utf-8")
+            j_da = root / "j_da.jsonl"
+            write_jsonl(
+                j_da,
+                [
+                    {"v": 1, "goal": "g1", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "t", "run": "r"},
+                    {"v": 1, "goal": "g1", "event": "review_end", "at": "2026-12-25T10:01:00Z", "round": 1, "rc": 0, "report_file": "dup_art.json"},
+                ],
+            )
+            p_da = run_cli("report", str(j_da), cwd=root)
+            self.assertEqual(p_da.returncode, 0, p_da.stderr)
+            self.assertEqual(json.loads(p_da.stdout)["goals"][0]["reviews"][0]["verdict"], "unconfirmed")
+            self.assertIn("artifact_invalid_json", json.loads(p_da.stdout)["goals"][0]["reviews"][0]["issues"])
+
+            # Invalid branch names rejected; CLI error never echoes raw argument value
+            secret_arg = "/private/secret/canary_value_77"
+            proc_cli = run_cli("stamp", "commitment", "--goal", "g1", "--pair", secret_arg, "--arm", "A", "--target-branch", "main", cwd=root)
+            self.assertEqual(proc_cli.returncode, 2)
+            self.assertNotIn(secret_arg, proc_cli.stdout + proc_cli.stderr)
+            proc_br = run_cli("stamp", "commitment", "--goal", "g1", "--pair", "1", "--arm", "A", "--target-branch", "/abs/path", cwd=root)
+            self.assertEqual(proc_br.returncode, 2)
+
+            # pre_runs_mismatch still detects pre_mr_running_past_editable contradiction
+            write_review_json(root / "r_mm.json", task="tmm", run="01", started_at="2026-12-25T10:00:00Z", finished_at="2026-12-25T10:05:00Z", gate_passed=False, gating_count=1)
+            write_pre_mr_log(root / "p_mm.log", head=HEAD_1, base=BASE_A, passed=True)
+            j_mm = root / "mm_contra.jsonl"
+            write_jsonl(
+                j_mm,
+                [
+                    {"v": 1, "goal": "gMM", "event": "commitment", "at": "2026-12-25T09:50:00Z", "pair": 1, "arm": "B", "target_branch": "main"},
+                    {"v": 1, "goal": "gMM", "event": "review_start", "at": "2026-12-25T10:00:00Z", "round": 1, "base": BASE_A, "head": HEAD_1, "task": "tmm", "run": "01"},
+                    {"v": 1, "goal": "gMM", "event": "review_end", "at": "2026-12-25T10:05:02Z", "round": 1, "rc": 1, "report_file": "r_mm.json"},
+                    {"v": 1, "goal": "gMM", "event": "pre_start", "at": "2026-12-25T10:00:00Z", "round": 1, "attempt": 1, "base": BASE_A, "head": HEAD_1},
+                    {"v": 1, "goal": "gMM", "event": "pre_end", "at": "2026-12-25T10:06:00Z", "attempt": 1, "rc": 0, "log_file": "p_mm.log"},
+                    {"v": 1, "goal": "gMM", "event": "editable", "at": "2026-12-25T10:05:20Z", "round": 1, "pre_runs": 0},
+                ],
+            )
+            p_mm = run_cli("report", str(j_mm), cwd=root)
+            self.assertEqual(p_mm.returncode, 0, p_mm.stderr)
+            rej_mm = json.loads(p_mm.stdout)["goals"][0]["rejections"][0]
+            self.assertTrue(rej_mm["contradiction"])
+            self.assertFalse(rej_mm["under_60s"])
+            self.assertIn("pre_runs_mismatch", rej_mm["issues"])
+            self.assertIn("pre_mr_running_past_editable", rej_mm["issues"])
 
 
 if __name__ == "__main__":
