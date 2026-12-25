@@ -1372,7 +1372,9 @@ func TestReviewFlowDependenciesReadyDenseDAGAndCycles(t *testing.T) {
 	target := cardIDs[prereqCount]
 	start := time.Now()
 	assertDepsReadyParity(t, b.Store, req, target, true, "25-card dense DAG")
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	// 15s allows for pure-Go SQLite under -race CPU contention (~2.6s) while
+	// still failing immediately on an exponential 33.5M-path regression.
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Fatalf("dense 25-card DAG readiness took too long: %v", elapsed)
 	}
 

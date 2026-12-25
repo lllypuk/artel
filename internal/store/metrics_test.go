@@ -3945,7 +3945,9 @@ func TestMetricsReviewFlowDenseDAGAndCycleRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		// 10s allows for -race CPU contention while still failing immediately on
+		// an unmemoized 33.5M-visit historical dependency walk.
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
 			t.Fatalf("dense 26-card DAG RequestMetrics+ProjectMetrics took too long: %v", elapsed)
 		}
 
