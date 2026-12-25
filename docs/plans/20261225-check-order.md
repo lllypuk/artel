@@ -94,8 +94,14 @@
 
 **Файлы:** проверить итоговый diff, `scripts/check_order.py`, `tests/test_check_order.py`, `docs/experiments/agent-efficiency/check-order/`, `Makefile` и `scripts/pre-mr`.
 
-- [ ] Сверить критерии 1–5 с результатами на одной ревизии. Выполнить `python3 -B scripts/check_order.py report docs/experiments/agent-efficiency/check-order/example/events.jsonl` и сопоставить с опубликованным примером. Не запускать реальный пилот и не подключаться к рабочей Артели.
-- [ ] `git diff --check` и `make check`. Для GitLab MR на чистом итоговом коммите обязателен `bash scripts/pre-mr "$base"` с проверенным SHA целевого `main` (включает `make check`, без лишнего повтора на том же снимке). Сохранить ревизии и результаты обязательного ревью и проверок. Не менять правила ревью ради эксперимента.
+- [x] Сверить критерии 1–5 с результатами на одной ревизии. Выполнить `python3 -B scripts/check_order.py report docs/experiments/agent-efficiency/check-order/example/events.jsonl` и сопоставить с опубликованным примером. Не запускать реальный пилот и не подключаться к рабочей Артели.
+- [x] `git diff --check` и `make check`. Для GitLab MR на чистом итоговом коммите обязателен `bash scripts/pre-mr "$base"` с проверенным SHA целевого `main` (включает `make check`, без лишнего повтора на том же снимке). Сохранить ревизии и результаты обязательного ревью и проверок. Не менять правила ревью ради эксперимента.
+
+**Зафиксированные результаты приёмки (ветка `feature/check-order`, база `40768f4b58645e2696241166ba1a3585b75d7ecd`):**
+- Код заморожен на `a8aac0f` (изменены только `scripts/check_order.py`, `tests/test_check_order.py`, `docs/experiments/agent-efficiency/check-order/`, `docs/plans/20261225-check-order.md`, `docs/plans/README.md`, `CHANGELOG.md`; `arteld`, БД, API, `artelctl`, `artel-efficiency`, TUI, `scripts/pre-mr`, `Makefile`, CI и глобальные навыки не изменялись).
+- `revmux` (`degraded: []` во всех раундах): `01-initial` (`hybrid`, 4/4, `gating_count: 12`) → `02-after-fix` (`hybrid-final`, 2/2, `gating_count: 5`) → `03-after-fix` (`hybrid-final`, 2/2, `gating_count: 5`) → `04-after-fix` (`hybrid-final`, 2/2, `gating_count: 3`) → `05-after-fix` (`hybrid-final`, 2/2, `gating_count: 3`) → по прямому разрешению владельца `06-after-fix` (`hybrid-final --force`, 2/2, `gating_count: 1`) → `07-after-fix` (`hybrid-final --force`, 2/2, **`gate_passed: true`, `gating_count: 0`, `findings_count: 0`**).
+- `bash scripts/pre-mr 40768f4b58645e2696241166ba1a3585b75d7ecd` (`go mod verify`, `make lint` с `golangci-lint 2.16.0`, `make test` с 32 Python- и всеми Go-тестами, `make test-race`, `make build`, `make observer-check`, все 7 E2E-наборов) выполнен на чистой итоговой ревизии; пример `docs/experiments/agent-efficiency/check-order/example/events.jsonl` сверен с документацией.
+- Ограничения: живой пилот на шести задачах, ручная сверка владельца и публикация (`push`/MR/`merge`/выкат) не выполнялись.
 
 ## После автоматической приёмки — отдельное решение владельца
 
