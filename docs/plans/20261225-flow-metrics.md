@@ -55,7 +55,7 @@
 
 ## Порядок реализации
 
-### 1. Ввести единицу потока и первый старт
+### Task 1: Ввести единицу потока и первый старт
 
 **Файлы:** создать `internal/domain/flow.go`, `internal/store/flow_schema.sql`, `internal/store/flow.go`, `internal/store/flow_test.go`; изменить `internal/store/store.go`, `internal/store/migration_test.go`, `internal/store/acp_migration_test.go`, `internal/domain/requests.go`, `internal/store/requests.go`.
 
@@ -65,7 +65,7 @@
 - [ ] Проверить откат DDL/записи, повторное открытие, ложную версию, невалидную зону/ветку. В `TestReviewFlowV36MigrationAndCompatibilityGate` отделить точную историческую границу от актуальной `schemaVersion`, сохранить проверки барьера v35 и replay. Исторический `workBoard.legacyAction` вызывает современный мутатор без таблиц потока. Подготовить старые фикстуры без v37-записей на стороне тестов; проверить также `metrics_test.go` и `request_workspaces_test.go`. Не отключать обязательную проверку схемы v37 в рабочем коде.
 - [ ] `go test ./internal/store -run 'Test(Flow|ReviewFlowV36|V34ToV35|ACPV8|MetricsV11|RequestWorkspacesV11)'` и `make lint test build`.
 
-### 2. Связать попытки и сделать поставку однократной
+### Task 2: Связать попытки и сделать поставку однократной
 
 **Файлы:** изменить `internal/store/flow.go`, `internal/store/flow_test.go`, `internal/store/requests.go`, `internal/store/request_external_closure.go`, `internal/domain/flow.go`; сверить `internal/store/request_external_completions.go`.
 
@@ -74,7 +74,7 @@
 - [ ] Проверить другую роль/проект, архив, блокировку, старый ID и SHA, неверную ветку, раннее штатное подтверждение, внешнюю поставку до полуночи с оформлением на следующий день, отмену до/после старта, дубль с другим ключом и конкурентные `confirm`/`cancel`/повтор. Сбой перед commit не оставляет частичной поставки.
 - [ ] `go test ./internal/store -run 'Test(Flow|CloseExternalRequest|ReviewFlow)'` и `make lint test build`.
 
-### 3. Записать попытки проверок и источник ответа
+### Task 3: Записать попытки проверок и источник ответа
 
 **Файлы:** создать `internal/store/flow_checks.go`, `internal/store/flow_checks_test.go`; изменить `internal/domain/flow.go`, `internal/domain/requests.go`, `internal/store/requests.go`, `internal/store/acp.go`, `internal/store/metrics_load.go`; сверить `internal/store/request_events.go`, `internal/store/request_reviews.go`.
 
@@ -83,7 +83,7 @@
 - [ ] Отклонить чужую проверку, невалидный SHA, подмену встроенного ревью, второй конфликтующий исход, попытку участника выдать себя за владельца. Проверить, что статистика не даёт разрешения на поставку и не будит исполнителей.
 - [ ] `go test ./internal/store -run 'Test(Flow|ACPReviewFlow|RequestReviewsMetrics)'` и `make lint test build`.
 
-### 4. Рассчитать поток и ожидания на одном снимке
+### Task 4: Рассчитать поток и ожидания на одном снимке
 
 **Файлы:** создать `internal/store/flow_metrics.go`, `internal/store/flow_metrics_types.go`, `internal/store/flow_metrics_test.go`; использовать `internal/store/metrics_load.go`, `internal/store/metrics_intervals.go`, `internal/store/metrics.go`, `internal/store/request_review_stats.go`.
 
@@ -93,7 +93,7 @@
 - [ ] Регрессии: `close` 09:55 → CI 10:00–10:08 → поставка 10:10 даёт 8 минут CI, а не 0. Проверить исчерпание лимита без хода ACP, `degraded` без блокировки, дубль ACP/события, смешанную помощь в двух попытках и раздельное покрытие расхода.
 - [ ] `go test ./internal/store -run 'Test(Flow|MetricsReviewFlow|MetricsLive)'` и `make lint test build`.
 
-### 5. Открыть контракт владельцу через HTTP и CLI
+### Task 5: Открыть контракт владельцу через HTTP и CLI
 
 **Файлы:** создать `internal/api/flow.go`, `internal/api/flow_test.go`, `cmd/artelctl/flow.go`, `cmd/artelctl/flow_test.go`; изменить `internal/api/domain.go`, `internal/api/requests.go`, `internal/api/stats.go`, `cmd/artelctl/main.go`, `cmd/artelctl/requests.go`, `cmd/artelctl/stats.go`, `api/openapi.yaml`.
 
@@ -102,7 +102,7 @@
 - [ ] Проверить scope владельца, отказ participant/observer, неподдерживаемые поля, повтор параметра, неверный период, устаревшие страницы после позднего подтверждения и чужой курсор, пропуски и ограничение ответа. Не отдавать тексты вопросов, причины исправлений или служебные полномочия в отчёте.
 - [ ] `go test ./internal/api ./cmd/artelctl -run 'Test(Flow|Stats|Request)'` и `make lint test build`.
 
-### 6. Добавить в TUI переход от показателя к работе
+### Task 6: Добавить в TUI переход от показателя к работе
 
 **Файлы:** создать `internal/tui/flow.go`, `internal/tui/flow_render.go`, `internal/tui/flow_test.go`; изменить `internal/tui/model.go`, `internal/tui/runner.go`, `internal/tui/render.go`; использовать `internal/tui/client.go`, `internal/tui/report.go`.
 
@@ -111,7 +111,7 @@
 - [ ] Проверить узкий терминал, пустой проект, несколько страниц, потерю связи, смену проекта при незавершённом чтении и отсутствие перехода к чужому запросу. Сравнивать длительности по одному снимку, не по часам двух отдельных запросов.
 - [ ] `go test ./internal/tui -run 'Test(Flow|RequestReport|Kanban)'` и `make lint test build`.
 
-### 7. Зафиксировать контракт и подготовить сценарий приёмки
+### Task 7: Зафиксировать контракт и подготовить сценарий приёмки
 
 **Файлы:** изменить `docs/metrics.md`, `docs/development.md`, `docs/tui.md`, `docs/plans/README.md`, `docs/roadmap.md`, `CHANGELOG.md` (`Unreleased`), `tests/e2e/stats_acceptance.py`, `tests/e2e/tui_acceptance.py`.
 
@@ -120,7 +120,7 @@
 - [ ] Подготовить изолированные сценарии CLI/PTY: две попытки, рестарт, повтор подтверждения, сверка списка и истории. Негативные проверки — отмена, неверная ревизия, потеря соединения; не дублировать все комбинации store.
 - [ ] `python3 -B -m unittest discover -s tests -p 'test_documentation.py'`, `git diff --check`, `make lint test build`. Полные сценарии запустить только на следующем шаге.
 
-### 8. Итоговая автоматическая приёмка
+### Task 8: Итоговая автоматическая приёмка
 
 **Файлы:** проверить итоговый diff, `Makefile`, `tests/e2e/stats_acceptance.py`, `tests/e2e/tui_acceptance.py`, `scripts/pre-mr`.
 
