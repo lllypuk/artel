@@ -23,7 +23,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal delivery_goal_id"},
+	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"start":          {"POST", "/{request}/start", ""},
@@ -39,11 +39,11 @@ var requestCommands = map[string]requestCommand{
 	"approve-card":   {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
 	"move":           {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action"},
 	"transitions":    {"GET", "/{request}/cards/{card}/transitions", "after limit"},
-	"message":        {"POST", "/{request}/channel", "recipient text"},
+	"message":        {"POST", "/{request}/channel", "recipient text responder_kind"},
 	"channel":        {"GET", "/{request}/channel", "after limit"},
 	"ask":            {"POST", "/{request}/decisions", "question scope options recommendation"},
 	"decisions":      {"GET", "/{request}/decisions", "after limit"},
-	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
+	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
 const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
@@ -62,6 +62,9 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 	name := strings.ReplaceAll(field, "_", "-")
 	if field == "project_id" {
 		name = "project"
+	}
+	if field == "flow_target_branch" {
+		name = "flow-target"
 	}
 	if field == "card_versions" {
 		name = "card-version"
@@ -101,6 +104,11 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 		case "review_action":
 			if !domain.CardReviewAction(value) {
 				return errors.New("invalid review-action (expected accept, rework or resubmit)")
+			}
+			c.body[field] = value
+		case "responder_kind":
+			if !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(value)) {
+				return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 			}
 			c.body[field] = value
 		default:

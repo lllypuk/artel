@@ -113,6 +113,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountTaskResults(mux, s)
 	mountRequests(ctx, mux, s, cfg.workspaces)
 	mountStats(mux, s)
+	mountFlow(mux, s)
 	mountOverview(mux, s)
 	mountKanban(mux, s, cfg.workspaces)
 	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment)
@@ -154,7 +155,7 @@ func publicError(w http.ResponseWriter, err error) {
 		status = 401
 	case "not_found":
 		status = 404
-	case "conflict", "reset_required":
+	case "conflict", "reset_required", "stale_snapshot":
 		status = 409
 	}
 	data, _ := json.Marshal(e)

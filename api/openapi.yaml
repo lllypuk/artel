@@ -36,6 +36,9 @@ paths:
                 goal: {type: string}
                 delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
                 delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
+                flow_target_branch: {type: string, minLength: 1, maxLength: 255}
+                flow_timezone: {type: string, minLength: 1, maxLength: 128}
+                flow_previous_request: {$ref: '#/components/schemas/UUID'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -558,6 +561,7 @@ paths:
               properties:
                 recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
                 text: {type: string}
+                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -693,6 +697,7 @@ paths:
               required: [choice]
               properties:
                 choice: {type: string}
+                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -2518,6 +2523,147 @@ paths:
           content:
             text/event-stream:
               schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/stats/projects/{project}/flow:
+    parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
+    get:
+      operationId: getProjectFlowStats
+      description: Read single-snapshot flow throughput, lead times, WIP, waits, optional list pages, and single-unit history for one project.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/StatsFrom'}
+        - {$ref: '#/components/parameters/StatsTo'}
+        - {name: bucket, in: query, schema: {type: string, enum: [day, week]}}
+        - {name: list, in: query, schema: {type: string, enum: [delivered, wip, incoming, awaiting_delivery, cancelled, unlinked, all]}}
+        - {name: unit, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: snapshot, in: query, schema: {type: string, minLength: 1}}
+        - {name: after, in: query, schema: {type: string, minLength: 1}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100}}
+      responses:
+        '200':
+          description: Single-snapshot project flow metrics report
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectFlowMetricsReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/flow/{unit}/confirm:
+    parameters:
+      - {name: unit, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    post:
+      operationId: confirmFlowDelivery
+      description: Record an owner attestation that a flow unit reached delivery. Does not invoke Git or network checks.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_id, revision, delivered_at]
+              properties:
+                request_id: {$ref: '#/components/schemas/UUID'}
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                delivered_at: {type: string, format: date-time}
+                target_branch: {type: string, minLength: 1, maxLength: 255}
+                target_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+      responses:
+        '200':
+          description: Confirmed flow unit
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FlowUnit'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/flow/{unit}/cancel:
+    parameters:
+      - {name: unit, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    post:
+      operationId: cancelFlowUnit
+      description: Cancel flow accounting for a unit without modifying request execution, blocks, or scheduling.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_id, reason]
+              properties:
+                request_id: {$ref: '#/components/schemas/UUID'}
+                reason: {type: string, minLength: 1, maxLength: 8192}
+      responses:
+        '200':
+          description: Flow accounting cancellation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FlowCancelResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/flow/{unit}/checks:
+    parameters:
+      - {name: unit, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    post:
+      operationId: startFlowCheck
+      description: Register the start of an external verification check (accounting only; never runs commands).
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_id, kind, attempt, base_revision, head_revision]
+              properties:
+                request_id: {$ref: '#/components/schemas/UUID'}
+                kind: {type: string, enum: [pre_mr, ci, other]}
+                attempt: {type: integer, minimum: 1}
+                base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+      responses:
+        '201':
+          description: Registered flow check start
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FlowCheck'}
+        '200':
+          description: Existing identical flow check
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FlowCheck'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/flow/{unit}/checks/{check}/finish:
+    parameters:
+      - {name: unit, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+      - {name: check, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    post:
+      operationId: finishFlowCheck
+      description: Record the finish time and outcome of an external verification check.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outcome]
+              properties:
+                outcome: {type: string, enum: [passed, failed, cancelled, unknown]}
+      responses:
+        '200':
+          description: Finished flow check
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FlowCheck'}
         default: {$ref: '#/components/responses/Error'}
   /v1/stats/projects/{project}:
     parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
@@ -6434,3 +6580,76 @@ components:
         files:
           type: array
           items: {type: string, minLength: 1}
+    FlowUnit:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, boundary, timezone, arrived_at, committed_at, current_attempt_seq, current_request_id, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        boundary: {type: string, enum: [local_acceptance, target_branch]}
+        target_branch: {type: string}
+        timezone: {type: string}
+        arrived_at: {type: string, format: date-time}
+        committed_at: {type: string, format: date-time, nullable: true}
+        current_attempt_seq: {type: integer, minimum: 1}
+        current_request_id: {$ref: '#/components/schemas/UUID'}
+        outcome: {type: string, enum: [delivered, cancelled]}
+        delivery_source: {type: string, enum: [local_close, owner_confirm_done, owner_confirm_external]}
+        delivered_at: {type: string, format: date-time, nullable: true}
+        delivered_recorded_at: {type: string, format: date-time, nullable: true}
+        delivered_request_id: {$ref: '#/components/schemas/UUID', nullable: true}
+        delivered_revision: {type: string}
+        delivered_target_branch: {type: string}
+        delivered_target_revision: {type: string}
+        cancelled_at: {type: string, format: date-time, nullable: true}
+        cancelled_request_id: {$ref: '#/components/schemas/UUID', nullable: true}
+        cancelled_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    FlowCancelResult:
+      type: object
+      additionalProperties: false
+      required: [unit, request_still_open, request_state, accounting_only_note]
+      properties:
+        unit: {$ref: '#/components/schemas/FlowUnit'}
+        request_still_open: {type: boolean}
+        request_state: {type: string}
+        accounting_only_note: {type: string}
+    FlowCheck:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, unit_id, request_id, kind, attempt, base_revision, head_revision, started_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [pre_mr, ci, other]}
+        attempt: {type: integer, minimum: 1}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time, nullable: true}
+        outcome: {type: string, enum: [passed, failed, cancelled, unknown]}
+    ProjectFlowMetricsReport:
+      type: object
+      additionalProperties: true
+      required: [project_id, archived, snapshot_id, window, summary, series]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        archived: {type: boolean}
+        snapshot_id: {type: string, minLength: 1}
+        window:
+          type: object
+          required: [as_of, from, to, timezone, bucket]
+          properties:
+            as_of: {type: string, format: date-time}
+            from: {type: string, format: date-time}
+            to: {type: string, format: date-time}
+            timezone: {type: string}
+            bucket: {type: string, enum: [day, week]}
+        summary: {type: object}
+        series: {type: array, items: {type: object}}
+        list: {type: object}
+        unit: {type: object}

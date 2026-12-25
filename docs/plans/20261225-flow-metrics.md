@@ -97,10 +97,10 @@
 
 **Файлы:** создать `internal/api/flow.go`, `internal/api/flow_test.go`, `cmd/artelctl/flow.go`, `cmd/artelctl/flow_test.go`; изменить `internal/api/domain.go`, `internal/api/requests.go`, `internal/api/stats.go`, `cmd/artelctl/main.go`, `cmd/artelctl/requests.go`, `cmd/artelctl/stats.go`, `api/openapi.yaml`.
 
-- [ ] Проверить JSON, коды возврата, `--help`, повтор после потери ответа и неизменность старых команд. Провести новые поля через обе таблицы команд `requests` и строгий декодер.
-- [ ] Добавить чтение `stats flow` и owner-only `POST /v1/flow/{unit}/confirm`, `/cancel`, `/checks`, `/checks/{check}/finish` для соответствующих команд `flow`. Использовать существующие `Idempotency-Key` и `--request-id`; `--request` идентифицирует попытку, не ключ повтора. Документировать запросы и ответы в OpenAPI.
-- [ ] Проверить scope владельца, отказ participant/observer, неподдерживаемые поля, повтор параметра, неверный период, устаревшие страницы после позднего подтверждения и чужой курсор, пропуски и ограничение ответа. Не отдавать тексты вопросов, причины исправлений или служебные полномочия в отчёте.
-- [ ] `go test ./internal/api ./cmd/artelctl -run 'Test(Flow|Stats|Request)'` и `make lint test build`.
+- [x] Проверить JSON, коды возврата, `--help`, повтор после потери ответа и неизменность старых команд. Провести новые поля через обе таблицы команд `requests` и строгий декодер.
+- [x] Добавить чтение `stats flow` и owner-only `POST /v1/flow/{unit}/confirm`, `/cancel`, `/checks`, `/checks/{check}/finish` для соответствующих команд `flow`. Использовать существующие `Idempotency-Key` и `--request-id`; `--request` идентифицирует попытку, не ключ повтора. Документировать запросы и ответы в OpenAPI.
+- [x] Проверить scope владельца, отказ participant/observer, неподдерживаемые поля, повтор параметра, неверный период, устаревшие страницы после позднего подтверждения и чужой курсор, пропуски и ограничение ответа. Не отдавать тексты вопросов, причины исправлений или служебные полномочия в отчёте.
+- [x] `go test ./internal/api ./cmd/artelctl -run 'Test(Flow|Stats|Request)'` и `make lint test build`.
 
 ### Task 6: Добавить в TUI переход от показателя к работе
 

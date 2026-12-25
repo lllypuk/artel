@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
@@ -38,11 +38,11 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
 	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
-	{"POST", "/{request}/channel", "message", "recipient text", ""},
+	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
 	{"GET", "/{request}/channel", "channel", "", ""},
 	{"POST", "/{request}/decisions", "ask", "question scope options recommendation", ""},
 	{"GET", "/{request}/decisions", "decisions", "", ""},
-	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", ""},
+	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", "responder_kind"},
 }
 
 func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {

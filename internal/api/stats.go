@@ -17,6 +17,9 @@ func mountStats(mux *http.ServeMux, s *store.Store) {
 	mux.HandleFunc("GET /v1/stats/projects/{project}", func(w http.ResponseWriter, r *http.Request) {
 		handleProjectStats(w, r, s)
 	})
+	mux.HandleFunc("GET /v1/stats/projects/{project}/flow", func(w http.ResponseWriter, r *http.Request) {
+		handleProjectFlowStats(w, r, s)
+	})
 	mux.HandleFunc("GET /v1/stats/requests/{request}", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestStats(w, r, s)
 	})
