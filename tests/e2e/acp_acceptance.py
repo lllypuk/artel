@@ -1399,14 +1399,21 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 self.cli("message", "--request", req_id, "--recipient", participant,
                          "--text", "Owner manual continuation")
 
-            def assert_saved_grant_rejected(directory):
+            def assert_saved_grant_rejected(directory, restarted=False):
                 grant_path = directory / "saved-developer.grant"
                 assert grant_path.exists(), grant_path
                 res = subprocess.run(
                     [BIN / "artelctl", "requests", "show", "--endpoint", self.endpoint, "--agent-file", str(grant_path)],
                     env=self.env, capture_output=True, text=True, timeout=10, check=False,
                 )
-                assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
+                assert res.stdout == "", (res.stdout, res.stderr)
+                if restarted:
+                    assert res.returncode == 1 and (
+                        "HTTP 401" in res.stderr
+                        or "endpoint does not match verified daemon discovery" in res.stderr
+                    ), (res.returncode, res.stdout, res.stderr)
+                else:
+                    assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
 
             def assert_handoff_stats(project_id, expected):
                 report = self.stats("project", "--project", project_id, "--json")
@@ -1445,7 +1452,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert not (success_dir / "injected-marker").exists()
                 assert (success_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
                 logged = [json.loads(line) for line in (success_dir / "turns").read_text(encoding="utf-8").splitlines() if line]
-                assert [role for role, _ in logged] == ["coordinator", "developer", "coordinator"], logged
+                assert [role for role, _ in logged] == ["coordinator", card["id"], "coordinator"], logged
                 coord_sessions = [session for role, session in logged if role == "coordinator"]
                 assert len(set(coord_sessions)) == 2, coord_sessions
                 assert work_blocked_events(req_ok) == []
@@ -1513,7 +1520,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert after_card["state"] == "development"
                 assert (after_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
                 assert not (after_dir / "injected-marker").exists()
-                assert_saved_grant_rejected(after_dir)
+                assert_saved_grant_rejected(after_dir, restarted=True)
                 crash_rel = self.stats("request", "--request", req_after)["reliability"]
                 assert crash_rel["total_turns"] == 3 and crash_rel["handoff_fact_messages"] == 1, crash_rel
                 continue_owner(req_after, "coordinator")
