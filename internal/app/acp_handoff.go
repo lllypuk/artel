@@ -196,39 +196,13 @@ func (w *ACPWorkers) finishACPWork(
 	if !ok {
 		return finishPlain()
 	}
-	verified, err := workspaces.VerifyCleanTurnWorkspace(ctx, ws)
-	if err != nil {
-		return finishPlain()
-	}
-	if verified.BranchRevision != verified.HeadRevision || verified.Binding.Branch != branch || verified.HeadRevision == startHead {
-		return finishPlain()
-	}
-	ancestor, err := verified.AncestorOfHead(ctx, startHead, handoffActivityOptions())
-	if err != nil || !ancestor {
-		return finishPlain()
-	}
-	attempted := false
-	if workspaces.beforeHandoffTipLockHook != nil {
-		workspaces.beforeHandoffTipLockHook()
-	}
-	lockErr := verified.WithLockedTip(ctx, func() error {
-		if err := verified.VerifyCleanTree(ctx, handoffActivityOptions()); err != nil {
-			return err
-		}
+	finished, err := workspaces.FinishVerifiedHandoffTurn(ctx, ws, branch, startHead, func(ev *store.ACPHandoffFinishEvidence) error {
 		obsWithEvidence := obs
-		obsWithEvidence.HandoffEvidence = &store.ACPHandoffFinishEvidence{
-			Branch:               branch,
-			StartHead:            startHead,
-			HeadRevision:         verified.HeadRevision,
-			CleanTree:            true,
-			StartHeadIsAncestor:  true,
-			VerifiedUnderTipLock: true,
-		}
-		attempted = true
+		obsWithEvidence.HandoffEvidence = ev
 		return w.Database.FinishACPWithObservation(ctx, a, reason, obsWithEvidence)
 	})
-	if attempted {
-		return lockErr
+	if finished {
+		return err
 	}
 	return finishPlain()
 }

@@ -450,6 +450,22 @@ func cleanProofMutationCases() []cleanProofMutationCase {
 		{"detached head branch mismatch", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
 			f.git(base.Binding.WorktreePath, "checkout", "-q", "--detach")
 		}, ErrBranchMismatch},
+		{"assume-unchanged edit", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			wt := base.Binding.WorktreePath
+			f.git(wt, "update-index", "--assume-unchanged", "base.txt")
+			writeActivityFile(t, wt, "base.txt", "hidden assume-unchanged edit\n")
+		}, ErrWorkspaceAmbiguous},
+		{"skip-worktree edit", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			wt := base.Binding.WorktreePath
+			f.git(wt, "update-index", "--skip-worktree", "base.txt")
+			writeActivityFile(t, wt, "base.txt", "hidden skip-worktree edit\n")
+		}, ErrWorkspaceAmbiguous},
+		{"core.ignorestat assume-unchanged edit", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			wt := base.Binding.WorktreePath
+			f.git(wt, "config", "core.ignorestat", "true")
+			f.git(wt, "update-index", "--really-refresh")
+			writeActivityFile(t, wt, "base.txt", "hidden ignorestat edit\n")
+		}, ErrWorkspaceAmbiguous},
 	}
 }
 
@@ -530,6 +546,30 @@ func TestHandoffRecoveryCleanWorkspaceDrift(t *testing.T) {
 		})
 		if !errors.Is(err, ErrWorkspaceAmbiguous) {
 			t.Fatalf("expected ErrWorkspaceAmbiguous on concurrent HEAD change, got %v", err)
+		}
+	})
+	t.Run("tree-only change after read fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(t *testing.T, wt string)
+		}{
+			{"edited tracked file", func(t *testing.T, wt string) {
+				writeActivityFile(t, wt, "base.txt", "changed after read\n")
+			}},
+			{"untracked non-ignored file", func(t *testing.T, wt string) {
+				writeActivityFile(t, wt, "after-read.go", "package p\n")
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f, base := seedActivityRepo(t)
+				wt := base.Binding.WorktreePath
+				_, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{
+					AfterReadHook: func() { tc.mutate(t, wt) },
+				})
+				if !errors.Is(err, ErrWorktreeDirty) {
+					t.Fatalf("expected ErrWorktreeDirty after post-read tree change, got %v", err)
+				}
+			})
 		}
 	})
 	t.Run("dirty worktree is never repaired or cleaned", func(t *testing.T) {

@@ -965,6 +965,10 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	turnCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	reason, obs, releaseKey, releaseMeta, err := p.w.turn(turnCtx, p.instance, snap, a, profile, claimedRepoDir, p.lock, p.workspaces)
+	// Capture turn deadline expiry after supervised cleanup and before cancelling
+	// the turn context. A successful prompt whose cleanup crossed the deadline
+	// must not authorize server-side handoff recovery on the live daemon context.
+	turnExpired := turnCtx.Err() != nil
 	cancel()
 	// On daemon shutdown leave the exact durable phase for startup reconciliation.
 	if ctx.Err() != nil {
@@ -982,6 +986,9 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	if err = p.w.checkAdmission(); err != nil {
 		return err
+	}
+	if turnExpired {
+		obs.HandoffClearance = store.HandoffClearanceVeto
 	}
 	return p.w.finishACPWork(ctx, p.workspaces, a, profile, reason, obs, releaseKey, releaseMeta)
 }

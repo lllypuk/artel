@@ -370,6 +370,57 @@ func (w *RequestWorkspaces) VerifyCleanTurnWorkspace(ctx context.Context, bindin
 	})
 }
 
+// FinishVerifiedHandoffTurn serializes clean-turn verification, the ancestry
+// check, the optional test hook, and the tip-locked finish callback under the
+// same project workspace lock used by request mutations and delivery paths. It
+// returns finished=false without calling apply when the lock, verification, or
+// ancestry check fails, so the caller can keep the previous finish path.
+func (w *RequestWorkspaces) FinishVerifiedHandoffTurn(
+	ctx context.Context,
+	ws store.RequestWorkspace,
+	branch, startHead string,
+	apply func(ev *store.ACPHandoffFinishEvidence) error,
+) (bool, error) {
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return false, nil
+	}
+	defer unlock()
+	verified, err := w.VerifyCleanTurnWorkspace(ctx, ws)
+	if err != nil {
+		return false, nil
+	}
+	if verified.BranchRevision != verified.HeadRevision || verified.Binding.Branch != branch || verified.HeadRevision == startHead {
+		return false, nil
+	}
+	ancestor, err := verified.AncestorOfHead(ctx, startHead, handoffActivityOptions())
+	if err != nil || !ancestor {
+		return false, nil
+	}
+	if w.beforeHandoffTipLockHook != nil {
+		w.beforeHandoffTipLockHook()
+	}
+	attempted := false
+	lockErr := verified.WithLockedTip(ctx, func() error {
+		if err := verified.VerifyCleanTree(ctx, handoffActivityOptions()); err != nil {
+			return err
+		}
+		attempted = true
+		return apply(&store.ACPHandoffFinishEvidence{
+			Branch:               branch,
+			StartHead:            startHead,
+			HeadRevision:         verified.HeadRevision,
+			CleanTree:            true,
+			StartHeadIsAncestor:  true,
+			VerifiedUnderTipLock: true,
+		})
+	})
+	if !attempted {
+		return false, nil
+	}
+	return true, lockErr
+}
+
 // Prepare ensures the request's linked Git worktree and branch are pinned,
 // created, and verified under a per-project lock without altering dirty edits.
 func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot string) (worktree.VerifiedWorkspace, error) {

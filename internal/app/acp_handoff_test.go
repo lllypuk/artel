@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -522,6 +523,9 @@ func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
 		act      func(t *testing.T, h handoffWorkerFixture) func()
 	}{
 		{name: "permission_denied", scenario: "permission_denied"},
+		{name: "permission_casefold", scenario: "permission_casefold"},
+		{name: "tool_failure", scenario: "tool_failure"},
+		{name: "ambiguous_stop", scenario: "ambiguous_stop"},
 		{name: "no_transition", scenario: "no_transition"},
 		{name: "foreign_card", scenario: "foreign_card"},
 		{name: "dirty_start", scenario: "dirty_start"},
@@ -629,6 +633,8 @@ func runHandoffRaceScenario(t *testing.T, cli, scenario string, interleave func(
 	h := setupHandoffWorker(t, scenario, cli)
 	reached := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBarrier := func() { releaseOnce.Do(func() { close(release) }) }
 	var once sync.Once
 	h.w.Workspaces.SetBeforeHandoffTipLockHookForTest(func() {
 		once.Do(func() {
@@ -637,13 +643,16 @@ func runHandoffRaceScenario(t *testing.T, cli, scenario string, interleave func(
 		})
 	})
 	startHandoffWorker(t, h.w)
+	// Registered after the worker stop cleanup so a t.Fatal in interleave runs
+	// this first and cannot deadlock cleanup waiting on the blocked hook.
+	t.Cleanup(releaseBarrier)
 	select {
 	case <-reached:
 	case <-time.After(15 * time.Second):
 		t.Fatal("finish verification did not reach tip lock boundary")
 	}
 	interleave(t, h)
-	close(release)
+	releaseBarrier()
 	turns := assertHandoffOldBlock(t, h)
 	finishHandoffManualContinuation(t, h, *turns[1].CardID)
 	assertHandoffMainRepoUntouched(t, h)
@@ -681,4 +690,68 @@ func TestHandoffRecoveryWorkerRestartBeforeWriteBlocksWithoutFact(t *testing.T) 
 	turns := assertHandoffOldBlock(t, h)
 	finishHandoffManualContinuation(t, h, *turns[1].CardID)
 	assertHandoffMainRepoUntouched(t, h)
+}
+
+// Observable failure: a successful prompt whose supervised cleanup crossed the
+// turn deadline could authorize recovery on the live daemon context and publish
+// a server fact message.
+func TestHandoffRecoveryWorkerTurnDeadlineExpiryDuringCleanupBlocksFact(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	h := setupHandoffWorker(t, "success", cli)
+	h.w.Config.TurnTimeoutSeconds = 3
+	var once sync.Once
+	expired := make(chan struct{}, 1)
+	restore := app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		obs, err := acp.Run(ctx, turn)
+		if err == nil && turn.Participant != domain.Coordinator {
+			once.Do(func() {
+				<-ctx.Done()
+				expired <- struct{}{}
+			})
+		}
+		return obs, err
+	})
+	t.Cleanup(restore)
+	startHandoffWorker(t, h.w)
+	turns := assertHandoffOldBlock(t, h)
+	select {
+	case <-expired:
+	default:
+		t.Fatal("developer turn did not reach turn deadline expiry after cleanup")
+	}
+	finishHandoffManualContinuation(t, h, *turns[1].CardID)
+	assertHandoffMainRepoUntouched(t, h)
+}
+
+// Observable failure: finish verification and WithLockedTip outside the project
+// workspace lock could contend with concurrent request mutations using the same
+// Git ref locks.
+func TestHandoffRecoveryWorkerFinishVerificationHoldsProjectLock(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	h := setupHandoffWorker(t, "success", cli)
+	lockObserved := make(chan bool, 1)
+	var once sync.Once
+	h.w.Workspaces.SetBeforeHandoffTipLockHookForTest(func() {
+		once.Do(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			unlock, err := h.w.Workspaces.LockProjectRootForTest(ctx, h.p.RootPath)
+			if err == nil {
+				unlock()
+				lockObserved <- false
+				return
+			}
+			lockObserved <- errors.Is(err, context.DeadlineExceeded)
+		})
+	})
+	startHandoffWorker(t, h.w)
+	waitForClosedTurns(t, h.f.s, h.reqID, 3)
+	select {
+	case held := <-lockObserved:
+		if !held {
+			t.Fatal("finish verification ran without holding the project workspace lock")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("finish hook did not run")
+	}
 }

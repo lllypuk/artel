@@ -174,6 +174,7 @@ func (c *rpc) incoming(f frame) error {
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
+		c.handoff.observeDenied()
 		reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
 	} else {
 		reply["error"] = object{"code": -32601, "message": "Unsupported client method"}

@@ -7,16 +7,21 @@ import (
 	"unicode/utf8"
 )
 
-// HandoffClearance summarizes whether one ACP run produced complete evidence
-// that every tool operation succeeded and no permission was denied. Its zero
-// value is unknown so callers fail closed unless a trusted profile declared a
-// complete operation signal and the observed sequence matched it.
+// HandoffClearance summarizes what one ACP run proved about tool operations
+// and permission answers. Its zero value is unknown: unknown neither proves
+// clearance nor by itself blocks server-side handoff recovery. Denied and veto
+// block recovery; clear additionally requires a trusted complete signal and a
+// matching observed sequence.
 type HandoffClearance uint8
 
 const (
 	HandoffClearanceUnknown HandoffClearance = iota
 	HandoffClearanceDenied
 	HandoffClearanceClear
+	// HandoffClearanceVeto marks an observed operation failure or an ambiguous
+	// terminal prompt response that must block recovery independently of
+	// telemetry completeness.
+	HandoffClearanceVeto
 )
 
 func (c HandoffClearance) String() string {
@@ -25,6 +30,8 @@ func (c HandoffClearance) String() string {
 		return "denied"
 	case HandoffClearanceClear:
 		return "clear"
+	case HandoffClearanceVeto:
+		return "veto"
 	default:
 		return "unknown"
 	}
@@ -33,6 +40,7 @@ func (c HandoffClearance) String() string {
 const (
 	maxHandoffRecoveryCalls       = 1024
 	maxHandoffRecoveryCallIDBytes = 256
+	maxHandoffRecoveryKindBytes   = 256
 )
 
 type handoffCallState struct {
@@ -50,6 +58,7 @@ type handoffCallState struct {
 type handoffRecoveryObserver struct {
 	complete             bool
 	denied               bool
+	veto                 bool
 	uncertain            bool
 	initConfirmed        bool
 	sessionID            string
@@ -75,12 +84,21 @@ func (o *handoffRecoveryObserver) fail() {
 	}
 }
 
+func (o *handoffRecoveryObserver) observeDenied() {
+	if o != nil {
+		o.denied = true
+	}
+}
+
 func (o *handoffRecoveryObserver) clearance() HandoffClearance {
 	if o == nil {
 		return HandoffClearanceUnknown
 	}
 	if o.denied {
 		return HandoffClearanceDenied
+	}
+	if o.veto {
+		return HandoffClearanceVeto
 	}
 	if !o.complete || o.uncertain || !o.initConfirmed || !o.sessionConfirmed ||
 		o.configConfirmed == 0 || o.prompts != 1 || o.stopReason != "end_turn" {
@@ -179,37 +197,126 @@ func handoffStrictFields(raw []byte, keys map[string]string) (map[string]json.Ra
 	return researchFields(raw, keys)
 }
 
+// handoffRawMemberValues returns direct object member values whose key matches
+// name case-insensitively without rejecting duplicate or opaque nested data.
+// Denial and terminal-ambiguity scanning use it so strict validation of
+// unrelated tool data cannot hide evidence the RPC client acts on.
+func handoffRawMemberValues(raw []byte, name string) []json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	var values []json.RawMessage
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return nil
+		}
+		if strings.EqualFold(key, name) {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func handoffLiteralFalse(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "false"
+}
+
+// handoffUpdateApprovedFalse finds approved:false inside params.update even
+// when opaque tool data or duplicate keys make the whole update fail strict
+// validation.
+func handoffUpdateApprovedFalse(raw []byte) bool {
+	for _, params := range handoffRawMemberValues(raw, "params") {
+		for _, update := range handoffRawMemberValues(params, "update") {
+			for _, approved := range handoffRawMemberValues(update, "approved") {
+				if handoffLiteralFalse(approved) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func handoffResultApprovedFalse(raw []byte) bool {
+	for _, result := range handoffRawMemberValues(raw, "result") {
+		for _, approved := range handoffRawMemberValues(result, "approved") {
+			if handoffLiteralFalse(approved) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// observeLenientEvidence records denial evidence the RPC client acts on even
+// when strict whole-frame validation rejects opaque nested tool data.
+func (o *handoffRecoveryObserver) observeLenientEvidence(currentMethod string, f frame, raw []byte) {
+	if f.Method == "session/request_permission" {
+		// The client answers every permission request with cancelled.
+		o.denied = true
+	}
+	if f.Method == "session/update" && currentMethod != "session/load" && handoffUpdateApprovedFalse(raw) {
+		o.denied = true
+	}
+	if f.Method == "" && currentMethod == "session/prompt" && handoffResultApprovedFalse(raw) {
+		o.denied = true
+	}
+}
+
 func (o *handoffRecoveryObserver) observeFrame(currentMethod string, f frame, raw []byte) {
 	if o == nil {
 		return
 	}
+	o.observeLenientEvidence(currentMethod, f, raw)
+	terminalPromptResponse := currentMethod == "session/prompt" && f.Method == ""
 	fields, ok := handoffStrictFields(raw, frameCanonicalKeys)
 	if !ok || fields["jsonrpc"] == nil {
+		if terminalPromptResponse {
+			o.veto = true
+		}
 		o.uncertain = true
 		return
 	}
 	if f.Method != "" {
-		if fields["result"] != nil || fields["error"] != nil {
-			o.uncertain = true
-			return
-		}
-		if len(f.ID) == 0 {
-			if f.Method != "session/update" {
-				o.uncertain = true
-				return
-			}
-			o.observeUpdate(currentMethod, fields["params"])
-			return
-		}
-		o.observeIncomingRequest(f, fields["params"])
+		o.observeRequestFrame(currentMethod, f, fields)
 		return
 	}
 	if fields["id"] == nil || fields["method"] != nil || fields["params"] != nil ||
 		fields["error"] != nil || fields["result"] == nil {
+		if terminalPromptResponse {
+			o.veto = true
+		}
 		o.uncertain = true
 		return
 	}
 	o.observeResponse(currentMethod, fields["result"])
+}
+
+func (o *handoffRecoveryObserver) observeRequestFrame(currentMethod string, f frame, fields map[string]json.RawMessage) {
+	if fields["result"] != nil || fields["error"] != nil {
+		o.uncertain = true
+		return
+	}
+	if len(f.ID) == 0 {
+		if f.Method != "session/update" {
+			o.uncertain = true
+			return
+		}
+		o.observeUpdate(currentMethod, fields["params"])
+		return
+	}
+	o.observeIncomingRequest(f, fields["params"])
 }
 
 func (o *handoffRecoveryObserver) observeIncomingRequest(f frame, paramsRaw json.RawMessage) {
@@ -218,6 +325,10 @@ func (o *handoffRecoveryObserver) observeIncomingRequest(f frame, paramsRaw json
 		o.uncertain = true
 		return
 	}
+	// Our client answers every permission request with outcome cancelled.
+	// Record denial before validating opaque params or session ownership so a
+	// cancellation the client sends is never downgraded to harmless unknown.
+	o.denied = true
 	fields, ok := handoffStrictFields(paramsRaw, handoffPermissionParamKeys)
 	if !ok {
 		o.uncertain = true
@@ -232,10 +343,7 @@ func (o *handoffRecoveryObserver) observeIncomingRequest(f frame, paramsRaw json
 	id := researchString(fields["sessionId"])
 	if id == "" || !o.ownsSession(id) {
 		o.uncertain = true
-		return
 	}
-	// Our client answers every permission request with outcome cancelled.
-	o.denied = true
 }
 
 func (o *handoffRecoveryObserver) observeUpdate(currentMethod string, paramsRaw json.RawMessage) {
@@ -272,6 +380,10 @@ func (o *handoffRecoveryObserver) observeUpdate(currentMethod string, paramsRaw 
 		o.denied = true
 	}
 	if currentMethod != "session/prompt" {
+		if (kind == "tool_call" || kind == "tool_call_update") &&
+			researchString(update["status"]) == "failed" && o.ownsSession(sessionID) {
+			o.veto = true
+		}
 		o.observeSetupUpdate(sessionID, kind)
 		return
 	}
@@ -353,7 +465,7 @@ func handoffToolFields(fields map[string]json.RawMessage) (id, kind, status stri
 	}
 	if raw := fields["kind"]; raw != nil {
 		kind = researchString(raw)
-		if kind == "" {
+		if kind == "" || len(kind) > maxHandoffRecoveryKindBytes {
 			return "", "", "", false
 		}
 	}
@@ -385,7 +497,7 @@ func (o *handoffRecoveryObserver) startToolCall(id, callKind, status string) {
 		return
 	}
 	if status == "failed" {
-		o.uncertain = true
+		o.veto = true
 	}
 	o.calls[id] = handoffCallState{kind: callKind, status: status, terminal: handoffTerminalStatus(status)}
 }
@@ -412,7 +524,7 @@ func (o *handoffRecoveryObserver) advanceToolCall(id, callKind, status string) {
 		if handoffTerminalStatus(status) {
 			current.terminal = true
 			if status == "failed" {
-				o.uncertain = true
+				o.veto = true
 			}
 		}
 	}
@@ -493,16 +605,21 @@ func (o *handoffRecoveryObserver) observeConfigResponse(resultRaw json.RawMessag
 func (o *handoffRecoveryObserver) observePromptResponse(resultRaw json.RawMessage) {
 	fields, ok := handoffStrictFields(resultRaw, handoffPromptResultKeys)
 	if !ok {
+		// Recovery needs an unambiguous terminal response; ordinary handoff
+		// classification still uses the permissive decoder.
+		o.veto = true
 		o.uncertain = true
 		return
 	}
 	if denied, valid := handoffApprovedFlag(fields["approved"]); !valid {
+		o.veto = true
 		o.uncertain = true
 	} else if denied {
 		o.denied = true
 	}
 	stop := researchString(fields["stopReason"])
 	if stop == "" {
+		o.veto = true
 		o.uncertain = true
 		return
 	}

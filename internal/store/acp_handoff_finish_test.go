@@ -438,6 +438,13 @@ func TestHandoffRecoveryExcludesDeniedAndUncertainOutcomes(t *testing.T) {
 		handoffNoErr(t, f.s.FinishACPWithObservation(t.Context(), f.claim, "", obs))
 		assertHandoffFactBlocked(t, f)
 	})
+	t.Run("veto_clearance_keeps_old_block", func(t *testing.T) {
+		f := newHandoffFactFixture(t)
+		obs := f.validObs()
+		obs.HandoffClearance = HandoffClearanceVeto
+		handoffNoErr(t, f.s.FinishACPWithObservation(t.Context(), f.claim, "", obs))
+		assertHandoffFactBlocked(t, f)
+	})
 	for _, tc := range []struct {
 		name string
 		obs  ACPTurnFinish

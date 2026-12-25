@@ -759,6 +759,16 @@ def handoff_e2e_prompt():
         return {"stopReason": "end_turn"}
     if scenario == "permission_denied":
         return "permission-denied"
+    if scenario == "permission_casefold":
+        return "permission-casefold"
+    if scenario == "tool_failure":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "failed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "ambiguous_stop":
+        return "ambiguous-stop"
     if scenario == "end_turn_missing":
         return "max-tokens"
     if scenario == "prompt_error":
@@ -1109,10 +1119,13 @@ def handoff_prompt_result(scenario):
         send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
                      "status": "completed"})
         return {"stopReason": "end_turn"}
-    if scenario == "permission":
+    if scenario in ("permission", "permission-casefold"):
+        tool_call = {"toolCallId": "handoff-call-1"}
+        if scenario == "permission-casefold":
+            tool_call["rawInput"] = {"PATH": "/bin", "Path": "/usr/bin"}
         send({"id": 9001, "method": "session/request_permission", "params": {
             "sessionId": session_id,
-            "toolCall": {"toolCallId": "handoff-call-1"},
+            "toolCall": tool_call,
             "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}],
         }})
         reply = json.loads(sys.stdin.readline())
@@ -1365,8 +1378,13 @@ for line in sys.stdin:
             if result == "rpc-error":
                 send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
                 continue
+            if result == "ambiguous-stop":
+                print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
+                continue
             if result == "permission-denied":
                 result = handoff_prompt_result("permission")
+            elif result == "permission-casefold":
+                result = handoff_prompt_result("permission-casefold")
             elif result == "max-tokens":
                 result = {"stopReason": "max_tokens"}
             else:
@@ -1382,6 +1400,9 @@ for line in sys.stdin:
                 sys.exit(1)
             if mode == "handoff-hang":
                 signal.pause()
+            if mode == "handoff-ambiguous-stop":
+                print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
+                continue
             result = handoff_prompt_result(mode.removeprefix("handoff-"))
             send({"id": call["id"], "result": result})
             continue

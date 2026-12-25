@@ -2,6 +2,8 @@
 
 План для обсуждения · 25 декабря 2026 · P1 · база `main` на `d9501fd`. [Бэклог, п. 4](README.md#поток-задач-и-повторное-ревью) · [наблюдения 23 декабря](../experiments/agent-efficiency/20261223/README.md#сверка-после-шести-слияний) · [автономная работа](../development.md#autonomous-requests-through-acp) · [метрики](../metrics.md#reliability-reliability).
 
+> Ревизия 25 декабря после revmux 01-initial: `HandoffClearance` дополнен `veto`; отказ разрешения фиксируется в месте фактической отправки клиентом `cancelled` и при `approved:false` независимо от строгого разбора непрозрачных данных; явный `status=failed` текущего вызова инструмента, неоднозначный терминальный ответ `prompt` и истёкший дедлайн хода при уборке ветуют восстановление; проверка чистоты отклоняет записи индекса `assume-unchanged`/`skip-worktree` и повторяется после проверки привязки; финиш проверяется под project lock; v38 проверяет метаданные индексов и внешних ключей; `SaveRequestPlan` пишет claim-связь через общий wrapper. Чекбоксы Task 1–6 не менялись.
+
 > Ревизия 25 декабря после Task 1: владелец выбрал восстановление передачи результата силами самой Артели по сохранённым фактам, без дополнительного вызова модели. Прежний контракт с дополнительным `prompt`, `no_tools_option` и бюджетом попытки отклонён; Task 1 (наблюдение `HandoffClearance`) сохранён, контрольная точка доверия адаптеру отменена. `HandoffSignalComplete` для рабочих профилей не выставляется.
 
 ## Результат и границы
@@ -30,7 +32,7 @@
 - `internal/store/acp.go`: `FinishACPWithObservation` — одна немедленная транзакция (`resolveACPFinishTransition` → `reconcileACPFinishOutcomeTx` → `recordACPBlockTx` → `finishACPTurn` → обновление назначения → post-wake → commit). `recordACPBlockTx` пишет блок-сообщение, событие `work_blocked`, уведомление, колбэк и реакции. `wakeRecipient`/`upsertWakeAssignment` для сообщения разработчика выставляет `directed=1` только получателю (его `wake` не меняется) и не разблокирует заблокированного (это делает только адресное сообщение владельца).
 - `internal/store/acp_turns.go`: в `acp_turns` нет стартового `HEAD`; `request_workspaces` хранит только `base_revision` создания worktree. В `StartACPPromptWithMeta` уже есть транзакция и `ACPTurnStart`-мета — место для снимка старта и отметки порядка вставки канала.
 - `internal/worktree`: `VerifiedWorkspace.WithLockedTip` (`ref.go`) перепроверяет commit под ref-локами Git; read-only примитивы `activity.go` (`ObserveActivity`, `gitRunActivity*`, `isAncestorActivityRO`, `rejectUnsafeActivityGitFilters`) не запускают фильтры, fsmonitor и не меняют индекс. `ObserveActivity` сравнивает изменённые пути с `BaseRevision`, а не с `HEAD`, и не доказывает чистоту.
-- `internal/acp/handoff_recovery.go` (Task 1): `HandoffClearanceDenied` фиксируется при `session/request_permission`/`approved:false` и липкий; `clear` недостижим без `HandoffSignalComplete`, который для рабочих профилей не выставляется.
+- `internal/acp/handoff_recovery.go` (Task 1): `HandoffClearanceDenied` фиксируется при фактической отправке `cancelled` на `session/request_permission` и при `approved:false` (липкий, включая случаи, когда строгий разбор непрозрачных данных или проверка сессии не проходят); `HandoffClearanceVeto` липко фиксирует явный `status=failed`, неоднозначный терминальный ответ и истёкший дедлайн хода; `clear` недостижим без `HandoffSignalComplete`, который для рабочих профилей не выставляется.
 - Отвергнуты: дополнительный `prompt` модели, `no_tools_option`/`HandoffSignalComplete` для рабочих профилей, второй `claim` и бюджет попыток, обычное повторное назначение через `wake++`, `HEAD` или карточка как самостоятельный признак завершения, изменение карточки/стадии/ревью силами Артели.
 
 ## Контракт восстановления
@@ -42,7 +44,7 @@
 Для хода (`FinishACPWithObservation` с наблюдением; упрощённый `FinishACP` без наблюдения и `RecoverACP` путь не включают):
 
 - `phase='running'`, актуальный открытый `claim`, `PromptFinished`, `StopReason=end_turn`, успешный возврат после уборки процесса, без `setupReason`, ошибки, таймаута, отмены контекста и `IsRecovery`; `handed_off=0` (иначе действует прежняя логика);
-- `HandoffClearance != denied`; `unknown` допустим, `clear` не требуется, `HandoffSignalComplete` не выставляется;
+- `HandoffClearance` допускает положительный путь (`denied` и `veto` отклоняются; `unknown` допустим, `clear` не требуется, `HandoffSignalComplete` не выставляется); `veto` фиксирует наблюдаемый отказ операции, неоднозначный терминальный ответ или истёкший дедлайн хода;
 - запрос протокола review-flow в состоянии `in_progress`, проект не архивирован, активного ревью нет, карточка принадлежит участнику и находится в `development`; привязка, профиль и рабочая копия актуальны;
 - владелец не вмешался: после отметки порядка вставки канала на старте хода не появилось адресного сообщения владельца этому участнику; уже записанное указание владельца имеет приоритет.
 

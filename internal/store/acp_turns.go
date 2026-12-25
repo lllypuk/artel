@@ -100,12 +100,16 @@ type ACPTurnUsage struct {
 	Cost              *ACPTurnCost
 }
 
-// Handoff clearance values carried in memory by ACPTurnFinish. Durable
-// recovery bookkeeping is introduced with a later schema migration.
+// Handoff clearance values carried in memory by ACPTurnFinish. They are
+// distinct from the durable recovery bookkeeping introduced in schema v38
+// (acp_claim_receipts, acp_turn_starts, acp_handoff_fact_messages). Unknown
+// neither proves clearance nor by itself vetoes recovery; denied and veto
+// block the positive path.
 const (
 	HandoffClearanceUnknown = "unknown"
 	HandoffClearanceDenied  = "denied"
 	HandoffClearanceClear   = "clear"
+	HandoffClearanceVeto    = "veto"
 )
 
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -21,7 +22,7 @@ func migrateACPHandoffV38(ctx context.Context, tx *sql.Tx, version int) error {
 			return fmt.Errorf("upgrade ACP handoff schema v38: %w", err)
 		}
 	}
-	return requireSchemaQueries(ctx, tx, []string{
+	if err := requireSchemaQueries(ctx, tx, []string{
 		"SELECT receipt_key FROM acp_claim_receipts INDEXED BY acp_claim_receipts_receipt LIMIT 0",
 		"SELECT r.receipt_key,r.request_id,r.claim,r.participant FROM acp_claim_receipts r INDEXED BY acp_claim_receipts_claim LIMIT 0",
 		"SELECT r.receipt_key,r.request_id,r.claim,r.participant FROM acp_claim_receipts r JOIN mutation_receipts m ON m.key=r.receipt_key JOIN work_requests w ON w.id=r.request_id JOIN acp_assignments a ON a.request_id=r.request_id AND a.participant=r.participant LIMIT 0",
@@ -33,7 +34,135 @@ func migrateACPHandoffV38(ctx context.Context, tx *sql.Tx, version int) error {
 		"SELECT receipt_key FROM acp_handoff_fact_messages INDEXED BY acp_handoff_fact_messages_receipt LIMIT 0",
 		"SELECT f.claim_id,f.request_id,f.participant,f.message_id,f.receipt_key,f.start_head,f.head_revision,f.created_at FROM acp_handoff_fact_messages f INDEXED BY acp_handoff_fact_messages_request LIMIT 0",
 		"SELECT f.claim_id,f.request_id,f.participant,f.message_id,f.receipt_key,f.start_head,f.head_revision,f.created_at FROM acp_handoff_fact_messages f JOIN acp_turns t ON t.claim_id=f.claim_id JOIN request_channel c ON c.id=f.message_id JOIN mutation_receipts m ON m.key=f.receipt_key JOIN work_requests w ON w.id=f.request_id JOIN acp_assignments a ON a.request_id=f.request_id AND a.participant=f.participant LIMIT 0",
-	}, "invalid ACP handoff v38 schema")
+	}, "invalid ACP handoff v38 schema"); err != nil {
+		return err
+	}
+	return requireHandoffSchemaMetadata(ctx, tx)
+}
+
+// requireHandoffSchemaMetadata checks index uniqueness/columns and foreign-key
+// mappings through SQLite metadata. Name-only probes accept a non-unique index
+// with the expected name or correctly shaped tables without required links.
+func requireHandoffSchemaMetadata(ctx context.Context, tx *sql.Tx) error {
+	for _, want := range []struct {
+		table   string
+		name    string
+		unique  bool
+		columns []string
+	}{
+		{"acp_claim_receipts", "acp_claim_receipts_receipt", true, []string{"receipt_key"}},
+		{"acp_claim_receipts", "acp_claim_receipts_claim", false, []string{"request_id", "claim", "participant"}},
+		{"acp_turn_starts", "acp_turn_starts_claim", true, []string{"claim_id"}},
+		{"acp_handoff_fact_messages", "acp_handoff_fact_messages_claim", true, []string{"claim_id"}},
+		{"acp_handoff_fact_messages", "acp_handoff_fact_messages_message", true, []string{"message_id"}},
+		{"acp_handoff_fact_messages", "acp_handoff_fact_messages_receipt", true, []string{"receipt_key"}},
+		{"acp_handoff_fact_messages", "acp_handoff_fact_messages_request", false, []string{"request_id"}},
+	} {
+		if err := requireHandoffIndex(ctx, tx, want.table, want.name, want.unique, want.columns); err != nil {
+			return err
+		}
+	}
+	for _, want := range []struct {
+		table, parent string
+		from, to      []string
+	}{
+		{"acp_claim_receipts", "mutation_receipts", []string{"receipt_key"}, []string{"key"}},
+		{"acp_claim_receipts", "work_requests", []string{"request_id"}, []string{"id"}},
+		{"acp_claim_receipts", "acp_assignments", []string{"request_id", "participant"}, []string{"request_id", "participant"}},
+		{"acp_turn_starts", "acp_turns", []string{"claim_id"}, []string{"claim_id"}},
+		{"acp_turn_starts", "work_requests", []string{"request_id"}, []string{"id"}},
+		{"acp_turn_starts", "acp_assignments", []string{"request_id", "participant"}, []string{"request_id", "participant"}},
+		{"acp_handoff_fact_messages", "acp_turns", []string{"claim_id"}, []string{"claim_id"}},
+		{"acp_handoff_fact_messages", "work_requests", []string{"request_id"}, []string{"id"}},
+		{"acp_handoff_fact_messages", "request_channel", []string{"message_id"}, []string{"id"}},
+		{"acp_handoff_fact_messages", "mutation_receipts", []string{"receipt_key"}, []string{"key"}},
+		{"acp_handoff_fact_messages", "acp_assignments", []string{"request_id", "participant"}, []string{"request_id", "participant"}},
+	} {
+		if err := requireHandoffForeignKey(ctx, tx, want.table, want.parent, want.from, want.to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requireHandoffIndex(ctx context.Context, tx *sql.Tx, table, name string, wantUnique bool, wantColumns []string) error {
+	invalid := errors.New("invalid ACP handoff v38 schema")
+	rows, err := tx.QueryContext(ctx, `SELECT "unique" FROM pragma_index_list(?) WHERE name=?`, table, name)
+	if err != nil {
+		return invalid
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		return invalid
+	}
+	var unique int
+	if err := rows.Scan(&unique); err != nil || rows.Next() || rows.Err() != nil {
+		return invalid
+	}
+	if (unique == 1) != wantUnique {
+		return invalid
+	}
+	_ = rows.Close()
+	colRows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_index_info(?) ORDER BY seqno`, name)
+	if err != nil {
+		return invalid
+	}
+	defer func() { _ = colRows.Close() }()
+	var columns []string
+	for colRows.Next() {
+		var column string
+		if err := colRows.Scan(&column); err != nil {
+			return invalid
+		}
+		columns = append(columns, column)
+	}
+	if err := colRows.Err(); err != nil || !slices.Equal(columns, wantColumns) {
+		return invalid
+	}
+	return nil
+}
+
+func requireHandoffForeignKey(ctx context.Context, tx *sql.Tx, table, parent string, wantFrom, wantTo []string) error {
+	invalid := errors.New("invalid ACP handoff v38 schema")
+	rows, err := tx.QueryContext(ctx, `SELECT id, seq, "table", "from", "to" FROM pragma_foreign_key_list(?) ORDER BY id, seq`, table)
+	if err != nil {
+		return invalid
+	}
+	defer func() { _ = rows.Close() }()
+	type foreignKey struct {
+		parent   string
+		from, to []string
+	}
+	keys := make(map[int64]*foreignKey)
+	var order []int64
+	for rows.Next() {
+		var id, seq int64
+		var parentName, fromColumn string
+		var toColumn sql.NullString
+		if err := rows.Scan(&id, &seq, &parentName, &fromColumn, &toColumn); err != nil {
+			return invalid
+		}
+		key := keys[id]
+		if key == nil {
+			key = &foreignKey{parent: parentName}
+			keys[id] = key
+			order = append(order, id)
+		}
+		key.from = append(key.from, fromColumn)
+		if toColumn.Valid {
+			key.to = append(key.to, toColumn.String)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return invalid
+	}
+	for _, id := range order {
+		key := keys[id]
+		if key.parent == parent && slices.Equal(key.from, wantFrom) && slices.Equal(key.to, wantTo) {
+			return nil
+		}
+	}
+	return invalid
 }
 
 // validVerifiedTurnStart documents that a start snapshot is only recorded when

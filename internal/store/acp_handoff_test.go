@@ -49,6 +49,17 @@ func handoffExpectSQLFail(t *testing.T, s *Store, query string, args ...any) {
 	}
 }
 
+func handoffExpectUniqueFail(t *testing.T, s *Store, query string, args ...any) {
+	t.Helper()
+	_, err := s.db.ExecContext(t.Context(), query, args...)
+	if err == nil {
+		t.Fatalf("query unexpectedly succeeded: %s", query)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "unique constraint failed") {
+		t.Fatalf("query failed for non-uniqueness reason: %v", err)
+	}
+}
+
 func handoffDropV38(t *testing.T, s *Store) {
 	t.Helper()
 	mustExecStore(t, s, `DROP TABLE acp_claim_receipts;
@@ -645,9 +656,15 @@ func assertHandoffMarkerConstraints(t *testing.T, f handoffConstraintFixture) {
  claim_id,request_id,participant,message_id,receipt_key,start_head,head_revision,created_at
 ) VALUES(?,?,?,?,?,?,?,?)`, f.claim.Claim, f.reqID, f.cardID, f.message, f.moveKey, handoffTestHeadA, handoffTestHeadB, "2026-12-25T10:00:00Z")
 	handoffNoErr(t, err)
-	handoffExpectSQLFail(t, f.s, `INSERT INTO acp_handoff_fact_messages(
+	extraMessageRow := handoffInsertChannelMessage(t, f.s, f.reqID, f.cardID, domain.Coordinator, "duplicate claim fixture")
+	_ = extraMessageRow
+	var extraMessageID string
+	handoffNoErr(t, f.s.db.QueryRowContext(t.Context(), "SELECT id FROM request_channel WHERE request_id=? ORDER BY rowid DESC LIMIT 1", f.reqID).Scan(&extraMessageID))
+	extraReceipt := uuid.NewV4().String()
+	handoffInsertReceipt(t, f.s, extraReceipt)
+	handoffExpectUniqueFail(t, f.s, `INSERT INTO acp_handoff_fact_messages(
  claim_id,request_id,participant,message_id,receipt_key,start_head,head_revision,created_at
-) VALUES(?,?,?,?,?,?,?,?)`, f.claim.Claim, f.reqID, f.cardID, uuid.NewV4().String(), uuid.NewV4().String(), handoffTestHeadA, handoffTestHeadB, "2026-12-25T10:00:00Z")
+) VALUES(?,?,?,?,?,?,?,?)`, f.claim.Claim, f.reqID, f.cardID, extraMessageID, extraReceipt, handoffTestHeadA, handoffTestHeadB, "2026-12-25T10:00:00Z")
 	_, err = f.s.db.ExecContext(t.Context(), `INSERT INTO acp_handoff_fact_messages(
  claim_id,request_id,participant,message_id,receipt_key,start_head,head_revision,created_at
 ) VALUES(?,?,?,?,?,?,?,?)`, f.claim2.Claim, f.req2, domain.Coordinator, f.message2, f.receipt2, handoffTestHeadA, handoffTestHeadB, "2026-12-25T10:00:00Z")
@@ -668,6 +685,87 @@ func TestHandoffRecoveryV38UniquenessChecksAndForeignKeyLinks(t *testing.T) {
 	assertHandoffLinkConstraints(t, f)
 	assertHandoffSnapshotConstraints(t, f)
 	assertHandoffMarkerConstraints(t, f)
+}
+
+func TestHandoffRecoveryV38SchemaMetadataRequirements(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate string
+	}{
+		{
+			name: "non-unique claim index",
+			mutate: `DROP INDEX acp_handoff_fact_messages_claim;
+				CREATE INDEX acp_handoff_fact_messages_claim ON acp_handoff_fact_messages(claim_id);`,
+		},
+		{
+			name: "unique index with wrong columns",
+			mutate: `DROP INDEX acp_handoff_fact_messages_claim;
+				CREATE UNIQUE INDEX acp_handoff_fact_messages_claim ON acp_handoff_fact_messages(request_id);`,
+		},
+		{
+			name: "table without required foreign keys",
+			mutate: `DROP TABLE acp_claim_receipts;
+				CREATE TABLE acp_claim_receipts (
+				 receipt_key TEXT NOT NULL,
+				 request_id TEXT NOT NULL,
+				 claim TEXT NOT NULL CHECK(length(claim) > 0),
+				 participant TEXT NOT NULL CHECK(length(participant) > 0)
+				);
+				CREATE UNIQUE INDEX acp_claim_receipts_receipt ON acp_claim_receipts(receipt_key);
+				CREATE INDEX acp_claim_receipts_claim ON acp_claim_receipts(request_id, claim, participant);`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "v38-metadata.sqlite")
+			s, err := Open(t.Context(), path)
+			handoffNoErr(t, err)
+			handoffNoErr(t, s.Close())
+			raw, err := sql.Open("sqlite", path)
+			handoffNoErr(t, err)
+			if _, err := raw.ExecContext(t.Context(), tc.mutate); err != nil {
+				_ = raw.Close()
+				t.Fatalf("tamper v38 schema: %v", err)
+			}
+			handoffNoErr(t, raw.Close())
+			reopened, err := Open(t.Context(), path)
+			if err == nil {
+				_ = reopened.Close()
+				t.Fatalf("tampered v38 schema (%s) unexpectedly opened", tc.name)
+			}
+			if !strings.Contains(err.Error(), "invalid ACP handoff v38 schema") {
+				t.Fatalf("tampered schema error = %v, want invalid ACP handoff v38 schema", err)
+			}
+		})
+	}
+}
+
+func TestHandoffRecoveryClaimReceiptLinksSaveRequestPlan(t *testing.T) {
+	s := openTest(t)
+	p := mustCreateProject(t, s, "handoff-plan-link")
+	req := mustStartPlanRequest(t, s, p.ID, "handoff plan link")
+	card := mustAddPlanCard(t, s, req.ID, "Plan card", nil, false)
+
+	manualKey := uuid.NewV4().String()
+	manualTarget := RequestTarget{Actor: domain.Coordinator, RequestID: req.ID}
+	manualInput := SaveRequestPlanInput{ExpectedVersion: 0, Text: "manual plan", CardIDs: []string{card.ID}}
+	mustSaveRequestPlan(t, s, manualTarget, manualKey, manualInput)
+	handoffExpectCount(t, s, 1, "SELECT count(*) FROM mutation_receipts WHERE key=?", manualKey)
+	handoffExpectCount(t, s, 0, "SELECT count(*) FROM acp_claim_receipts WHERE receipt_key=?", manualKey)
+
+	coord := mustClaimAndStartTarget(t, s, p.ID, req.ID, domain.Coordinator, "sess-plan-link")
+	claimedTarget := RequestTarget{Actor: domain.Coordinator, RequestID: req.ID, Claim: coord.Claim}
+	planKey := uuid.NewV4().String()
+	planInput := SaveRequestPlanInput{ExpectedVersion: 1, Text: "claimed plan", CardIDs: []string{card.ID}}
+	mustSaveRequestPlan(t, s, claimedTarget, planKey, planInput)
+	handoffExpectCount(t, s, 1, "SELECT count(*) FROM acp_claim_receipts WHERE receipt_key=? AND request_id=? AND claim=? AND participant=?",
+		planKey, req.ID, coord.Claim, domain.Coordinator)
+	handoffExpectCount(t, s, 1, "SELECT count(*) FROM mutation_receipts WHERE key=?", planKey)
+
+	// Replaying the committed plan key returns the saved receipt without
+	// creating another claim link or plan version.
+	mustSaveRequestPlan(t, s, claimedTarget, planKey, planInput)
+	handoffExpectCount(t, s, 1, "SELECT count(*) FROM acp_claim_receipts WHERE receipt_key=?", planKey)
+	handoffExpectCount(t, s, 2, "SELECT count(*) FROM request_plan_versions WHERE request_id=?", req.ID)
 }
 
 func TestHandoffRecoveryReceiptKeyDeterministicCanonicalUUID(t *testing.T) {

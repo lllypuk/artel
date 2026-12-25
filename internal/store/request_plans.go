@@ -186,7 +186,7 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 		return Result{}, err
 	}
 	result := Result{Status: 200, Body: body}
-	if err := resultReceipt(ctx, tx, m, result); err != nil {
+	if err := resultReceiptWithClaim(ctx, tx, m, result, t.RequestTarget); err != nil {
 		return Result{}, err
 	}
 	return result, tx.Commit()

@@ -128,12 +128,58 @@ func TestHandoffRecoveryObserverDenialMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("foreign session permission request is not clear", func(t *testing.T) {
+	t.Run("foreign session permission request is still denied", func(t *testing.T) {
 		o := handoffRecoveryPrime(t, true, "s1")
 		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"other","toolCall":{"toolCallId":"c1"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
 		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
-		if got := o.clearance(); got != HandoffClearanceUnknown {
-			t.Fatalf("clearance=%v want unknown", got)
+		if got := o.clearance(); got != HandoffClearanceDenied {
+			t.Fatalf("clearance=%v want denied", got)
+		}
+	})
+
+	t.Run("missing session permission request is still denied", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"c1"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceDenied {
+			t.Fatalf("clearance=%v want denied", got)
+		}
+	})
+
+	t.Run("case-folded rawInput keys do not hide cancelled permission", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1","rawInput":{"PATH":"/bin","Path":"/usr/bin"}},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
+		handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+		handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceDenied {
+			t.Fatalf("clearance=%v want denied", got)
+		}
+	})
+
+	t.Run("malformed permission envelope is still denied", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":9,"method":"session/request_permission","result":null,"params":{"sessionId":"s1","toolCall":{"toolCallId":"c1"},"options":[]}}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceDenied {
+			t.Fatalf("clearance=%v want denied", got)
+		}
+	})
+
+	t.Run("approved false survives strict rejection of unrelated update data", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","approved":false,"rawInput":{"PATH":"/bin","Path":"/usr/bin"}}}}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceDenied {
+			t.Fatalf("clearance=%v want denied", got)
+		}
+	})
+
+	t.Run("approved false survives ambiguous prompt result envelope", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","stopReason":"refusal","approved":false}}`)
+		if got := o.clearance(); got != HandoffClearanceDenied {
+			t.Fatalf("clearance=%v want denied", got)
 		}
 	})
 }
@@ -142,14 +188,15 @@ func TestHandoffRecoveryObserverAmbiguityMatrix(t *testing.T) {
 	cases := []struct {
 		name   string
 		update string
+		want   HandoffClearance
 	}{
-		{"incomplete call", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`},
-		{"failed call", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"failed"}`},
-		{"unknown update", `{"sessionUpdate":"future_handoff_operation","toolCallId":"c1","status":"completed"}`},
-		{"foreign session", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`},
-		{"duplicate call id", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`},
-		{"update without call", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}`},
-		{"bad status", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"queued"}`},
+		{"incomplete call", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`, HandoffClearanceUnknown},
+		{"failed call", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"failed"}`, HandoffClearanceVeto},
+		{"unknown update", `{"sessionUpdate":"future_handoff_operation","toolCallId":"c1","status":"completed"}`, HandoffClearanceUnknown},
+		{"foreign session", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`, HandoffClearanceUnknown},
+		{"duplicate call id", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`, HandoffClearanceUnknown},
+		{"update without call", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}`, HandoffClearanceUnknown},
+		{"bad status", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"queued"}`, HandoffClearanceUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -166,11 +213,37 @@ func TestHandoffRecoveryObserverAmbiguityMatrix(t *testing.T) {
 			handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c2","kind":"execute","status":"in_progress"}`)
 			handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"completed"}`)
 			handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
-			if got := o.clearance(); got != HandoffClearanceUnknown {
-				t.Fatalf("clearance=%v want unknown", got)
+			if got := o.clearance(); got != tc.want {
+				t.Fatalf("clearance=%v want %v", got, tc.want)
 			}
 		})
 	}
+
+	t.Run("failed tool update vetoes even without complete contract", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, false, "s1")
+		handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress"}`)
+		handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed"}`)
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceVeto {
+			t.Fatalf("clearance=%v want veto", got)
+		}
+	})
+
+	t.Run("ambiguous terminal stopReason vetoes recovery", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"refusal","stopReason":"end_turn"}}`)
+		if got := o.clearance(); got != HandoffClearanceVeto {
+			t.Fatalf("clearance=%v want veto", got)
+		}
+	})
+
+	t.Run("noncanonical terminal stopReason key vetoes recovery", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		handoffRecoveryFeed(t, o, "session/prompt", `{"jsonrpc":"2.0","id":4,"result":{"StopReason":"end_turn"}}`)
+		if got := o.clearance(); got != HandoffClearanceVeto {
+			t.Fatalf("clearance=%v want veto", got)
+		}
+	})
 
 	t.Run("duplicate tracked JSON key", func(t *testing.T) {
 		o := handoffRecoveryPrime(t, true, "s1")
@@ -313,6 +386,16 @@ func TestHandoffRecoveryDefaultsAndBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("oversized tool kind is unknown", func(t *testing.T) {
+		o := handoffRecoveryPrime(t, true, "s1")
+		kind := strings.Repeat("k", maxHandoffRecoveryKindBytes+1)
+		handoffRecoveryPromptUpdate(t, o, "s1", fmt.Sprintf(`{"sessionUpdate":"tool_call","toolCallId":"c1","kind":%q,"status":"in_progress"}`, kind))
+		handoffRecoveryPromptResult(t, o, `{"stopReason":"end_turn"}`)
+		if got := o.clearance(); got != HandoffClearanceUnknown {
+			t.Fatalf("clearance=%v want unknown", got)
+		}
+	})
+
 	t.Run("tool kind conflict is unknown", func(t *testing.T) {
 		o := handoffRecoveryPrime(t, true, "s1")
 		handoffRecoveryPromptUpdate(t, o, "s1", `{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"edit","status":"in_progress"}`)
@@ -324,56 +407,50 @@ func TestHandoffRecoveryDefaultsAndBounds(t *testing.T) {
 	})
 }
 
+func runHandoffFixtureOutcome(t *testing.T, mode, previous string) (TurnObservation, error) {
+	t.Helper()
+	turn := fixtureTurn(t, mode, "developer")
+	turn.PreviousSession = previous
+	turn.HandoffSignalComplete = true
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	return Run(ctx, turn)
+}
+
 func TestHandoffRecoveryClientFixtureOutcomes(t *testing.T) {
-	t.Run("fallback denial survives session fallback", func(t *testing.T) {
-		turn := fixtureTurn(t, "handoff-fallback-denied", "developer")
-		turn.PreviousSession = "developer-prev"
-		turn.HandoffSignalComplete = true
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		obs, err := Run(ctx, turn)
-		if err != nil || !obs.PromptFinished || obs.StopReason == nil || *obs.StopReason != "end_turn" {
-			t.Fatalf("fallback prompt failed: obs=%+v err=%v", obs, err)
-		}
-		if obs.HandoffClearance != HandoffClearanceDenied {
-			t.Fatalf("clearance=%v want denied", obs.HandoffClearance)
-		}
-	})
-
-	t.Run("fallback clean turn is not clear", func(t *testing.T) {
-		turn := fixtureTurn(t, "handoff-fallback-clean", "developer")
-		turn.PreviousSession = "developer-prev"
-		turn.HandoffSignalComplete = true
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		obs, err := Run(ctx, turn)
-		if err != nil || !obs.PromptFinished || obs.HandoffClearance != HandoffClearanceUnknown {
-			t.Fatalf("fallback clean turn: obs=%+v err=%v", obs, err)
-		}
-	})
-
-	t.Run("approved false fixture is denied without changing RPC success", func(t *testing.T) {
-		turn := fixtureTurn(t, "handoff-approved-false", "developer")
-		turn.HandoffSignalComplete = true
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		obs, err := Run(ctx, turn)
-		if err != nil || !obs.PromptFinished || obs.StopReason == nil || *obs.StopReason != "end_turn" || obs.HandoffClearance != HandoffClearanceDenied {
-			t.Fatalf("approved false turn: obs=%+v err=%v", obs, err)
-		}
-	})
-
-	t.Run("load history fixture stays clear when prompt has no new calls", func(t *testing.T) {
-		turn := fixtureTurn(t, "handoff-load-history", "developer")
-		turn.PreviousSession = "developer-prev"
-		turn.HandoffSignalComplete = true
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		obs, err := Run(ctx, turn)
-		if err != nil || !obs.SessionReused || obs.HandoffClearance != HandoffClearanceClear {
-			t.Fatalf("load history turn: obs=%+v err=%v", obs, err)
-		}
-	})
+	cases := []struct {
+		name          string
+		mode          string
+		previous      string
+		wantReused    bool
+		wantClearance HandoffClearance
+	}{
+		{"fallback denial survives session fallback", "handoff-fallback-denied", "developer-prev", false, HandoffClearanceDenied},
+		{"fallback clean turn is not clear", "handoff-fallback-clean", "developer-prev", false, HandoffClearanceUnknown},
+		{"case-folded rawInput permission fixture is denied", "handoff-permission-casefold", "", false, HandoffClearanceDenied},
+		{"ambiguous stopReason fixture vetoes recovery without changing RPC success", "handoff-ambiguous-stop", "", false, HandoffClearanceVeto},
+		{"approved false fixture is denied without changing RPC success", "handoff-approved-false", "", false, HandoffClearanceDenied},
+		{"load history fixture stays clear when prompt has no new calls", "handoff-load-history", "developer-prev", true, HandoffClearanceClear},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs, err := runHandoffFixtureOutcome(t, tc.mode, tc.previous)
+			if err != nil || !obs.PromptFinished {
+				t.Fatalf("fixture turn failed: obs=%+v err=%v", obs, err)
+			}
+			if obs.SessionReused != tc.wantReused {
+				t.Fatalf("SessionReused=%v want %v", obs.SessionReused, tc.wantReused)
+			}
+			if tc.wantReused || tc.wantClearance != HandoffClearanceUnknown {
+				if obs.StopReason == nil || *obs.StopReason != "end_turn" {
+					t.Fatalf("StopReason=%v want end_turn", obs.StopReason)
+				}
+			}
+			if obs.HandoffClearance != tc.wantClearance {
+				t.Fatalf("clearance=%v want %v", obs.HandoffClearance, tc.wantClearance)
+			}
+		})
+	}
 }
 
 func TestHandoffRecoveryClientFailureOutcomes(t *testing.T) {

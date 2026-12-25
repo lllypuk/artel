@@ -154,6 +154,12 @@ func (m Manager) VerifyCleanWorkspace(ctx context.Context, binding store.Request
 	if after.HeadRevision != before.HeadRevision || after.BranchRevision != before.BranchRevision || after.Binding != before.Binding {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree changed during clean verification", ErrWorkspaceAmbiguous)
 	}
+	// A tree-only change (edited tracked file or new non-ignored file) does not
+	// alter refs or binding, so cleanliness must be re-proved after binding
+	// revalidation before the caller records a clean start snapshot.
+	if err := verifyCleanTreeRelativeToHead(checkCtx, after, opts.MaxBytes); err != nil {
+		return VerifiedWorkspace{}, err
+	}
 	return after, nil
 }
 
@@ -228,6 +234,13 @@ func verifyCleanTreeRelativeToHead(ctx context.Context, verified VerifiedWorkspa
 		if len(raw) != 0 {
 			return ErrWorktreeDirty
 		}
+	}
+	hidden, err := worktreeHasHiddenIndexFlags(ctx, verified.Binding)
+	if err != nil {
+		return err
+	}
+	if hidden {
+		return fmt.Errorf("%w: assume-unchanged or skip-worktree index entries prevent a clean-tree proof", ErrWorkspaceAmbiguous)
 	}
 	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, verified.Binding)
 	if err != nil {
@@ -538,6 +551,71 @@ func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorks
 		return nil, false, err
 	}
 	return out, hasSubmodules, nil
+}
+
+// worktreeHasHiddenIndexFlags scans `git ls-files -v -z` read-only without
+// buffering the full index and reports assume-unchanged (lowercase tag) or
+// skip-worktree (S) entries. Such entries hide edits from `git diff` and the
+// untracked scan, so a clean-tree proof cannot be established without changing
+// the index.
+func worktreeHasHiddenIndexFlags(ctx context.Context, binding store.RequestWorkspace) (bool, error) {
+	wtPath := binding.WorktreePath
+	gitDir := binding.Identity.AdminGitDir
+	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", "-v", "-z", "--")
+	cmd := gitCommand(ctx, wtPath, true, args...)
+	cmd.Env = researchGitEnv(true)
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	found, scanErr := scanNULRecordsForHiddenIndexFlag(stdout)
+	waitErr := cmd.Wait()
+	if cmd.Process != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
+		_ = cmd.Cancel()
+	}
+	if scanErr != nil {
+		return false, scanErr
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, waitErr
+	}
+	return found, nil
+}
+
+func scanNULRecordsForHiddenIndexFlag(r io.Reader) (bool, error) {
+	buf := make([]byte, 16*1024)
+	atRecordStart := true
+	found := false
+	for {
+		n, err := r.Read(buf)
+		for i := range n {
+			b := buf[i]
+			if b == 0 {
+				atRecordStart = true
+				continue
+			}
+			if found || !atRecordStart {
+				continue
+			}
+			atRecordStart = false
+			if b == 'S' || (b >= 'a' && b <= 'z') {
+				found = true
+			}
+		}
+		if err == io.EOF {
+			return found, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 }
 
 // worktreeHasGitlinkEntries inspects only the superproject index for mode 160000
