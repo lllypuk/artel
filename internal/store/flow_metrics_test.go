@@ -404,6 +404,7 @@ func TestFlowMetricsRevmuxRound1Regressions(t *testing.T) {
 	t.Run("subsecond-ordering-and-pacific-apia-skipped-date", testFlowSubsecondAndSkippedDate)
 	t.Run("late-midnight-external-assist-and-closure-decisions", testFlowLateAssistAndClosureDecisions)
 	t.Run("incoming-block-and-reconciled-turn-unknown", testFlowIncomingBlockAndReconciledTurn)
+	t.Run("revmux-round2-reconciled-prior-day-santiago-default-and-undelivered-ext", testFlowRound2Regressions)
 }
 
 func testFlowSnapshotAuthAndCardFingerprint(t *testing.T) {
@@ -534,5 +535,60 @@ func testFlowIncomingBlockAndReconciledTurn(t *testing.T) {
 	}
 	if it.Waits.ActiveACPMS != 0 || it.Waits.UnknownIntervals == 0 {
 		t.Fatalf("reconciled turn without EndedAt must count as unknown instead of active ACP: %+v", it.Waits)
+	}
+}
+
+func testFlowRound2Regressions(t *testing.T) {
+	// 1. America/Santiago 2026-09-06 midnight DST spring-forward: default 28-day window must yield exactly 28 buckets starting 2026-08-10.
+	loc, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asOfSantiago := time.Date(2026, 9, 6, 12, 0, 0, 0, loc).UTC()
+	now := asOfSantiago.Add(-24 * time.Hour)
+	s, p := openFlowTestStore(t, &now)
+	mustCreateFlowRequest(t, s, RequestInput{ProjectID: p.ID, Goal: "santiago", FlowTimezone: "America/Santiago"})
+	repSan, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, AsOf: asOfSantiago})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repSan.Series) != 28 || repSan.Series[0].Label != "2026-08-10" {
+		t.Fatalf("expected 28 daily buckets starting 2026-08-10 in America/Santiago, got %d starting %q", len(repSan.Series), repSan.Series[0].Label)
+	}
+
+	// 2. Crashed turn claimed Dec 24 23:00 and reconciled Dec 25 09:00 must NOT count as active ACP on Dec 24 slice,
+	//    AND external completion recorded Dec 25 10:00 on an UNDELIVERED Dec 24 WIP unit must NOT leak into Dec 24 slice!
+	dec24 := time.Date(2026, 12, 24, 23, 0, 0, 0, time.UTC)
+	now2 := dec24
+	s2, p2 := openFlowTestStore(t, &now2)
+	b2 := workBoard{t, s2, p2.ID}
+	r, _, _ := mustCreateFlowRequest(t, s2, RequestInput{ProjectID: p2.ID, Goal: "undelivered wip"})
+	b2.start(r.ID, domain.Coordinator)
+	b2.act(r.ID, domain.Coordinator, "", "start", RequestInput{})
+	now2 = time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	if err := b2.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now2 = time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	human := string(domain.ExternalAssistanceHuman)
+	if _, err := s2.RecordExternalCompletion(t.Context(), r.ID, uuid.NewV4().String(), RecordExternalCompletionInput{
+		Revision: strings.Repeat("7", 40), AssistanceSource: &human,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	from24 := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	to25 := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	rep24, err := s2.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: p2.ID, From: &from24, To: &to25, AsOf: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC), UnitID: r.FlowUnitID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep24.Unit.Item.Waits.ActiveACPMS != 0 || rep24.Unit.Item.Waits.UnknownIntervals == 0 {
+		t.Fatalf("turn reconciled next day must not count as active ACP on Dec 24: %+v", rep24.Unit.Item.Waits)
+	}
+	if rep24.Unit.Item.ExternalAssisted || rep24.Summary.Autonomy.RequestsWithHuman != 0 {
+		t.Fatalf("post-cutoff external completion on undelivered Dec 24 WIP must not leak into Dec 24 slice: item=%+v aut=%+v", rep24.Unit.Item, rep24.Summary.Autonomy)
 	}
 }

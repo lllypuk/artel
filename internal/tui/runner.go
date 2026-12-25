@@ -903,10 +903,10 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		}
 		// Suspend background polling while stale or pinned to paginated drill-down
 		// so overview polls never overwrite stale notices or issue unpinned cursors.
+		// Keep displayed SnapshotID intact while summary refresh is in flight.
 		if cur.Flow.Stale || cur.Flow.Mode != FlowModeSummary || r.state.Status != StatusFresh {
 			return
 		}
-		cur.Flow.SnapshotID = ""
 		cur.Flow.Loading = true
 		cur.Flow.ActiveQuery = cur.Flow.queryKey()
 		r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: false})

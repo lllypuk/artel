@@ -61,6 +61,10 @@ func renderFlowBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 	case FlowModeSummary:
 		all = append(all, renderFlowSummaryLines(f, width)...)
 	case FlowModeList:
+		if !f.hasFreshLoadedData() {
+			all = append(all, styledLine{text: " Загрузка списка задач…", style: ansiDim})
+			break
+		}
 		headerCount := len(all) + 1 // title + notices + list header line
 		listLines := renderFlowListLines(f)
 		all = append(all, listLines...)
@@ -68,6 +72,10 @@ func renderFlowBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 			selectedLine = headerCount + f.SelectedIdx
 		}
 	case FlowModeUnit:
+		if !f.hasFreshLoadedData() {
+			all = append(all, styledLine{text: " Загрузка истории задачи…", style: ansiDim})
+			break
+		}
 		all = append(all, renderFlowUnitLines(f)...)
 	}
 	if selectedLine >= 0 && bodyHeight > 0 {

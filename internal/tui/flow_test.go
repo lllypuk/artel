@@ -193,11 +193,18 @@ func assertTUIFlowDrillDownAndBack(t *testing.T, st *State, rep store.ProjectFlo
 		}
 	}
 
-	// Next page ('n') and previous page ('b') preserve cursor stack.
+	// Next page ('n') while pending blocks duplicate 'n' or 'Enter' until fresh page arrives.
 	nextAct := st.HandleKey(Key{Code: KeyRune, Rune: 'n'}, 20)
 	if nextAct.FlowParams == nil || nextAct.FlowParams.After != "cursor-page-2" {
 		t.Fatalf("expected next cursor fetch, got %+v", nextAct)
 	}
+	if dupNext := st.HandleKey(Key{Code: KeyRune, Rune: 'n'}, 20); dupNext.Kind != ActionNone {
+		t.Fatalf("duplicate 'n' while page fetch pending must be ignored, got %+v", dupNext)
+	}
+	if pendingEnter := st.HandleKey(Key{Code: KeyEnter}, 20); pendingEnter.Kind != ActionNone {
+		t.Fatalf("Enter while page fetch pending must not open obsolete row, got %+v", pendingEnter)
+	}
+	st.ApplyFlow(FlowUpdate{QueryKey: st.CurrentView().Flow.ActiveQuery, Report: rep})
 	prevAct := st.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 20)
 	if prevAct.FlowParams == nil || prevAct.FlowParams.After != "" {
 		t.Fatalf("expected back page fetch with empty cursor, got %+v", prevAct)

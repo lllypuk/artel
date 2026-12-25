@@ -330,10 +330,20 @@ func resolveDefaultOrExplicitFlowWindow(from, to *time.Time, asOf time.Time, loc
 		if t != nil && t.Before(asOf) {
 			anchor = t.In(loc)
 		}
-		dayStart := time.Date(anchor.Year(), anchor.Month(), anchor.Day(), 0, 0, 0, 0, loc)
-		defaultFrom := dayStart.AddDate(0, 0, -(DefaultFlowWindowDays - 1)).UTC()
+		anchorCivil := time.Date(anchor.Year(), anchor.Month(), anchor.Day(), 0, 0, 0, 0, time.UTC)
+		startCivil := anchorCivil.AddDate(0, 0, -(DefaultFlowWindowDays - 1))
+		startLocal, ok := resolveCivilDateStart(startCivil.Year(), startCivil.Month(), startCivil.Day(), loc)
+		if !ok {
+			_, startLocal = nextValidCivilStart(startCivil, 1, loc, startCivil.Add(-48*time.Hour))
+		}
+		defaultFrom := startLocal.UTC()
 		if t != nil && !t.After(defaultFrom) {
-			defaultFrom = t.AddDate(0, 0, -DefaultFlowWindowDays).UTC()
+			earlierCivil := anchorCivil.AddDate(0, 0, -DefaultFlowWindowDays)
+			earlierLocal, ok := resolveCivilDateStart(earlierCivil.Year(), earlierCivil.Month(), earlierCivil.Day(), loc)
+			if !ok {
+				_, earlierLocal = nextValidCivilStart(earlierCivil, 1, loc, earlierCivil.Add(-48*time.Hour))
+			}
+			defaultFrom = earlierLocal.UTC()
 		}
 		f = &defaultFrom
 	}
@@ -341,7 +351,13 @@ func resolveDefaultOrExplicitFlowWindow(from, to *time.Time, asOf time.Time, loc
 	if w.from.After(w.endAt) {
 		return resolvedWindow{}, domain.Invalid("period start cannot be after observation time")
 	}
-	maxEnd := w.from.In(loc).AddDate(0, 0, MaxFlowWindowDays).UTC()
+	fromLocal := w.from.In(loc)
+	maxCivil := time.Date(fromLocal.Year(), fromLocal.Month(), fromLocal.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, MaxFlowWindowDays)
+	maxLocal, ok := resolveCivilDateStart(maxCivil.Year(), maxCivil.Month(), maxCivil.Day(), loc)
+	if !ok {
+		_, maxLocal = nextValidCivilStart(maxCivil, 1, loc, maxCivil.Add(-48*time.Hour))
+	}
+	maxEnd := time.Date(maxLocal.Year(), maxLocal.Month(), maxLocal.Day(), fromLocal.Hour(), fromLocal.Minute(), fromLocal.Second(), fromLocal.Nanosecond(), loc).UTC()
 	if w.endAt.After(maxEnd) {
 		return resolvedWindow{}, domain.Invalid("period cannot exceed 366 calendar days")
 	}
@@ -828,7 +844,7 @@ func projectFlowUnit(ds flowProjectDataset, u loadedFlowUnit, timelines map[stri
 			nextLinked = &t
 		}
 		obsEnd := computeAttemptObsEnd(nextLinked, delivered, cancelled, w.endAt)
-		ah, ab, ec, act := projectAttempt(ds, a, obsEnd, timelines, w)
+		ah, ab, ec, act := projectAttempt(ds, a, obsEnd, delivered != nil, timelines, w)
 		attemptHistories = append(attemptHistories, ah)
 		unitBundle.append(ab)
 		if ec != nil {
@@ -890,7 +906,7 @@ func computeAttemptObsEnd(nextLinked, delivered, cancelled *time.Time, windowEnd
 	return end
 }
 
-func projectAttempt(ds flowProjectDataset, a loadedFlowAttempt, obsEnd time.Time, timelines map[string]cardTimeline, w resolvedWindow) (FlowAttemptHistory, waitIntervalBundle, *loadedExternalCompletion, *time.Time) {
+func projectAttempt(ds flowProjectDataset, a loadedFlowAttempt, obsEnd time.Time, unitDeliveredAtCutoff bool, timelines map[string]cardTimeline, w resolvedWindow) (FlowAttemptHistory, waitIntervalBundle, *loadedExternalCompletion, *time.Time) {
 	req := ds.metrics.requestByID[a.RequestID]
 	obsStart := req.CreatedAt
 	if a.LinkedAt.Before(obsStart) {
@@ -928,7 +944,7 @@ func projectAttempt(ds flowProjectDataset, a loadedFlowAttempt, obsEnd time.Time
 
 	var ecPtr *loadedExternalCompletion
 	var domEC *domain.ExternalCompletion
-	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && !ec.RecordedAt.After(w.asOf) {
+	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && externalCompletionVisibleAt(ec, unitDeliveredAtCutoff, w) {
 		c := ec
 		ecPtr = &c
 		domEC = &domain.ExternalCompletion{
@@ -1077,15 +1093,26 @@ func collectAttemptExternalCheckWaits(checks []loadedFlowCheck, obsStart, obsEnd
 	}
 }
 
+func externalCompletionVisibleAt(ec loadedExternalCompletion, unitDeliveredAtCutoff bool, w resolvedWindow) bool {
+	if w.beforeEnd(ec.RecordedAt) {
+		return true
+	}
+	return unitDeliveredAtCutoff && !ec.RecordedAt.After(w.asOf)
+}
+
 func collectAttemptActiveACP(turns []loadedTurn, reqID string, obsStart, obsEnd time.Time, w resolvedWindow, b *waitIntervalBundle, mark func(time.Time)) {
 	for _, t := range turns {
 		if t.RequestID != reqID || !w.beforeEnd(t.ClaimedAt) || !t.ClaimedAt.Before(obsEnd) {
 			continue
 		}
 		mark(t.ClaimedAt)
-		if t.EndedAt == nil && t.ReconciledAt != nil && w.beforeEnd(*t.ReconciledAt) {
-			mark(*t.ReconciledAt)
-			b.unknownCount++
+		if t.EndedAt == nil && t.ReconciledAt != nil {
+			if w.beforeEnd(*t.ReconciledAt) {
+				mark(*t.ReconciledAt)
+			}
+			if _, ok := clipToObsAndWindow(t.ClaimedAt, *t.ReconciledAt, obsStart, obsEnd, w); ok {
+				b.unknownCount++
+			}
 			continue
 		}
 		tEnd := obsEnd
@@ -1662,19 +1689,14 @@ func buildFlowSummary(ds flowProjectDataset, projected []projectedUnit, unlinked
 		}
 	}
 
-	autonomy := buildFlowAutonomySummary(ds, tp.Total, extAssistedDelivered, lateExtDeclaredDelivered, w)
-	var linkedTurns []loadedTurn
-	var linkedReviews []loadedReview
-	for _, t := range ds.metrics.turns {
-		if _, ok := ds.attemptByRQ[t.RequestID]; ok {
-			linkedTurns = append(linkedTurns, t)
+	deliveredUnitsAtCutoff := make(map[string]bool, len(projected))
+	for _, pu := range projected {
+		if pu.item.State == FlowUnitStateDelivered {
+			deliveredUnitsAtCutoff[pu.unit.ID] = true
 		}
 	}
-	for reqID, revs := range ds.metrics.reviews {
-		if _, ok := ds.attemptByRQ[reqID]; ok {
-			linkedReviews = append(linkedReviews, revs...)
-		}
-	}
+	autonomy := buildFlowAutonomySummary(ds, deliveredUnitsAtCutoff, tp.Total, extAssistedDelivered, lateExtDeclaredDelivered, w)
+	linkedTurns, linkedReviews := linkedTurnsAndReviews(ds)
 
 	return FlowSummary{
 		Throughput: tp,
@@ -1694,6 +1716,22 @@ func buildFlowSummary(ds flowProjectDataset, projected []projectedUnit, unlinked
 		UnlinkedRequests:      len(unlinked),
 		CancelledOpenRequests: cancelledOpen,
 	}
+}
+
+func linkedTurnsAndReviews(ds flowProjectDataset) ([]loadedTurn, []loadedReview) {
+	var turns []loadedTurn
+	for _, t := range ds.metrics.turns {
+		if _, ok := ds.attemptByRQ[t.RequestID]; ok {
+			turns = append(turns, t)
+		}
+	}
+	var reviews []loadedReview
+	for reqID, revs := range ds.metrics.reviews {
+		if _, ok := ds.attemptByRQ[reqID]; ok {
+			reviews = append(reviews, revs...)
+		}
+	}
+	return turns, reviews
 }
 
 func buildLeadTimeDistribution(points []FlowLeadTimePoint) FlowLeadTimeDistribution {
@@ -1729,7 +1767,7 @@ func buildLeadTimeDistribution(points []FlowLeadTimePoint) FlowLeadTimeDistribut
 	}
 }
 
-func buildFlowAutonomySummary(ds flowProjectDataset, deliveredTotal, extAssistedDelivered, lateExtDeclared int, w resolvedWindow) FlowAutonomySummary {
+func buildFlowAutonomySummary(ds flowProjectDataset, deliveredUnitsAtCutoff map[string]bool, deliveredTotal, extAssistedDelivered, lateExtDeclared int, w resolvedWindow) FlowAutonomySummary {
 	var out FlowAutonomySummary
 	out.DeliveredUnitsInWindow = deliveredTotal
 	out.ExternalAssistedDeliveredUnits = extAssistedDelivered
@@ -1740,11 +1778,12 @@ func buildFlowAutonomySummary(ds flowProjectDataset, deliveredTotal, extAssisted
 	}
 
 	for _, req := range ds.metrics.requests {
-		if _, linked := ds.attemptByRQ[req.ID]; !linked || !w.containsTime(req.CreatedAt) {
+		att, linked := ds.attemptByRQ[req.ID]
+		if !linked || !w.containsTime(req.CreatedAt) {
 			continue
 		}
 		out.LinkedRequestsCreated++
-		hasInterv, hasHuman, hasInit, hasUnk := classifyRequestInterventions(ds, req, w)
+		hasInterv, hasHuman, hasInit, hasUnk := classifyRequestInterventions(ds, req, deliveredUnitsAtCutoff[att.UnitID], w)
 		if hasHuman {
 			out.RequestsWithHuman++
 		}
@@ -1775,7 +1814,7 @@ func buildFlowAutonomySummary(ds flowProjectDataset, deliveredTotal, extAssisted
 	return out
 }
 
-func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, w resolvedWindow) (hasInterv, hasHuman, hasInit, hasUnk bool) {
+func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unitDeliveredAtCutoff bool, w resolvedWindow) (hasInterv, hasHuman, hasInit, hasUnk bool) {
 	markSource := func(src domain.ExternalAssistanceSource) {
 		switch src {
 		case domain.ExternalAssistanceHuman:
@@ -1806,7 +1845,7 @@ func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, w re
 	if requestHadBlockAt(ds, req.ID, w) {
 		hasInterv = true
 	}
-	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && !ec.RecordedAt.After(w.asOf) {
+	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && externalCompletionVisibleAt(ec, unitDeliveredAtCutoff, w) {
 		hasInterv = true
 		markSource(ec.AssistanceSource)
 	}
