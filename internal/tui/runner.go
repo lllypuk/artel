@@ -55,6 +55,7 @@ type detailResult struct {
 	agentCompare         *AgentCompareDetail
 	acceptance           *RequestAcceptanceDetail
 	kanbanTasks          *KanbanTasksUpdate
+	flow                 *FlowUpdate
 }
 
 type pendingDetailAction struct {
@@ -366,6 +367,12 @@ func actionTargetKey(action Action) string {
 	switch action.View {
 	case ViewKanbanTasks:
 		return fmt.Sprintf("kanban:tasks:%s:%s:%d", action.ProjectID, action.After, action.Limit)
+	case ViewFlow:
+		if action.FlowParams != nil {
+			p := action.FlowParams
+			return fmt.Sprintf("flow:%s:%s:%s:%s:%s:%s:%d", p.ProjectID, p.Bucket, p.List, p.UnitID, p.SnapshotID, p.After, p.Limit)
+		}
+		return "flow:" + action.ProjectID
 	case ViewAttention:
 		if action.Attention != nil {
 			return "attn:" + action.Attention.Key
@@ -412,6 +419,11 @@ func (r *runner) cancelDetailFetch() {
 func (r *runner) currentFingerprintForAction(action Action) string {
 	switch action.View {
 	case ViewKanbanTasks:
+		if !r.state.Snapshot.FetchedAt.IsZero() {
+			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
+		}
+		return r.state.Snapshot.ServerAsOf
+	case ViewFlow:
 		if !r.state.Snapshot.FetchedAt.IsZero() {
 			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
 		}
@@ -485,6 +497,8 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 	switch action.View {
 	case ViewKanbanTasks:
 		r.launchKanbanTasksFetch(detCtx, seq, next)
+	case ViewFlow:
+		r.launchFlowFetch(detCtx, seq, next)
 	case ViewAttention:
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
@@ -878,6 +892,19 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewKanbanTasks:
 		r.cancelFilesFetch()
 		r.refreshOpenKanbanTasks(cur.KanbanTasks, manual)
+	case ViewFlow:
+		r.cancelFilesFetch()
+		if cur.Flow != nil && cur.Flow.ProjectID != "" && (manual || r.state.Status == StatusFresh) {
+			if manual && cur.Flow.StaleNotice != "" {
+				cur.Flow.SnapshotID = ""
+				cur.Flow.Mode = FlowModeSummary
+				cur.Flow.CurrentCursor = ""
+				cur.Flow.CursorStack = nil
+			}
+			cur.Flow.Loading = true
+			cur.Flow.ActiveQuery = cur.Flow.queryKey()
+			r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: manual})
+		}
 	case ViewAttention:
 		r.cancelFilesFetch()
 		r.refreshOpenAttentionDetail(cur.Attention, manual)
@@ -2074,6 +2101,12 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
 		}
 		r.state.ApplyKanbanTasks(*det.kanbanTasks)
+	}
+	if det.flow != nil {
+		if det.flow.Err == nil {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		}
+		r.state.ApplyFlow(*det.flow)
 	}
 	if det.request != nil || det.requestMetricsOnly {
 		r.maybeStartRequestFilesFetch(false)

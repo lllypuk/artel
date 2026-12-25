@@ -935,6 +935,110 @@ func (c *Client) GetRequestFiles(ctx context.Context, requestID string) (Request
 	return page.snapshot(requestID)
 }
 
+// ErrFlowStaleSnapshot reports HTTP 409 stale_snapshot when paginated flow data changed.
+var ErrFlowStaleSnapshot = errors.New("flow snapshot stale")
+
+// FlowFetchParams configures GET /v1/stats/projects/{project}/flow.
+type FlowFetchParams struct {
+	ProjectID  string
+	From       string
+	To         string
+	Bucket     string
+	List       string
+	UnitID     string
+	SnapshotID string
+	After      string
+	Limit      int
+}
+
+func buildProjectFlowPath(p FlowFetchParams) (string, error) {
+	if !isCanonicalUUID(p.ProjectID) {
+		return "", fmt.Errorf("%w: invalid project id", ErrUnavailable)
+	}
+	if p.UnitID != "" && !isCanonicalUUID(p.UnitID) {
+		return "", fmt.Errorf("%w: invalid unit id", ErrUnavailable)
+	}
+	v := url.Values{}
+	for k, val := range map[string]string{
+		"from":     p.From,
+		"to":       p.To,
+		"bucket":   p.Bucket,
+		"list":     p.List,
+		"unit":     p.UnitID,
+		"snapshot": p.SnapshotID,
+		"after":    p.After,
+	} {
+		if val != "" {
+			v.Set(k, val)
+		}
+	}
+	if p.Limit > 0 {
+		v.Set("limit", strconv.Itoa(p.Limit))
+	}
+	path := "/v1/stats/projects/" + p.ProjectID + "/flow"
+	if encoded := v.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	return path, nil
+}
+
+// GetProjectFlow fetches one single-snapshot flow report (summary, optional list
+// page, or optional unit history) within the 4 MiB response cap.
+func (c *Client) GetProjectFlow(ctx context.Context, p FlowFetchParams) (store.ProjectFlowMetricsReport, error) {
+	path, err := buildProjectFlowPath(p)
+	if err != nil {
+		return store.ProjectFlowMetricsReport{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+path, nil)
+	if err != nil {
+		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	// #nosec G704 -- Numeric IPv4 loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
+	resp, err := c.http.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return store.ProjectFlowMetricsReport{}, context.Canceled
+		}
+		return store.ProjectFlowMetricsReport{}, ErrUnavailable
+	}
+	defer func() { _ = resp.Body.Close() }()
+	const flowMaxBytes = 4 * 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(resp.Body, flowMaxBytes+1))
+	if err != nil {
+		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: read failed", ErrUnavailable)
+	}
+	if len(data) > flowMaxBytes {
+		return store.ProjectFlowMetricsReport{}, ErrResponseTooLarge
+	}
+	return decodeProjectFlowResponse(resp.StatusCode, data, p.ProjectID)
+}
+
+func decodeProjectFlowResponse(status int, data []byte, expectedProjectID string) (store.ProjectFlowMetricsReport, error) {
+	if status == http.StatusConflict {
+		var apiErr struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(data, &apiErr) == nil && apiErr.Code == "stale_snapshot" {
+			return store.ProjectFlowMetricsReport{}, ErrFlowStaleSnapshot
+		}
+	}
+	if status != http.StatusOK {
+		return store.ProjectFlowMetricsReport{}, classifyHTTPStatus(status)
+	}
+	var rep store.ProjectFlowMetricsReport
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rep); err != nil || dec.Decode(new(any)) != io.EOF {
+		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: malformed flow JSON", ErrUnavailable)
+	}
+	if rep.ProjectID != expectedProjectID || rep.SnapshotID == "" || rep.Series == nil {
+		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: incomplete flow report", ErrUnavailable)
+	}
+	return rep, nil
+}
+
 func sleepContext(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
