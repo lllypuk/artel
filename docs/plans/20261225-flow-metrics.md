@@ -124,8 +124,13 @@
 
 **Файлы:** проверить итоговый diff, `Makefile`, `tests/e2e/stats_acceptance.py`, `tests/e2e/tui_acceptance.py`, `scripts/pre-mr`.
 
-- [ ] Сверить критерии 1–5 с тестами на одной ревизии. На изолированном процессе и временной БД проверить восстановление идентичности единицы, квитанций и исхода через рестарт, совпадение CLI и TUI, отсутствие дублей и побочных запусков.
-- [ ] `git diff --check` и `make check` (включая race и все E2E). При подготовке GitLab MR выполнить на чистой итоговой ревизии `bash scripts/pre-mr "$base"` с проверенным SHA целевого `main` вместо дублирования `make check`. Обязательное ревью перед MR — по правилам репозитория. Сохранить SHA, команды, результаты и ограничения.
+- [x] Сверить критерии 1–5 с тестами на одной ревизии. На изолированном процессе и временной БД проверить восстановление идентичности единицы, квитанций и исхода через рестарт, совпадение CLI и TUI, отсутствие дублей и побочных запусков.
+- [x] `git diff --check` и `make check` (включая race и все E2E). При подготовке GitLab MR выполнить на чистой итоговой ревизии `bash scripts/pre-mr "$base"` с проверенным SHA целевого `main` вместо дублирования `make check`. Обязательное ревью перед MR — по правилам репозитория. Сохранить SHA, команды, результаты и ограничения.
+
+**Зафиксированные результаты приёмки (ветка `feature/flow-metrics-exec`, база `c12e6c91c4233fef1c9750db2f4650139d7ecbb6`):**
+- Код заморожен на `053b1a7`; цикл `revmux` прошёл по профилям `01-initial` (`hybrid`, 4/4, `degraded: []`, `gating_count: 21`) → `02-after-fix` (`hybrid-final`, 2/2, `degraded: []`, `gating_count: 5`) → `03-after-fix` (`hybrid-final`, 2/2, `degraded: []`, `gating_count: 3`) → `04-after-fix` (`hybrid-final`, 2/2, `degraded: []`, `gating_count: 2`) → `05-after-fix` (`hybrid-final`, 2/2, `degraded: []`, `gate_passed: true`, `gating_count: 0`, `findings_count: 0`, без `--force`).
+- `bash scripts/pre-mr c12e6c91c4233fef1c9750db2f4650139d7ecbb6` (`go mod verify`, `make lint` с `golangci-lint 2.16.0`, `make test`, `make test-race`, `make build`, `make observer-check`, все 7 E2E-наборов включая `stats_acceptance.py` и `tui_acceptance.py`) выполнен на чистой итоговой ревизии.
+- Ограничения: ручная проверка владельцем на тестовых данных и отдельный живой пилот остаются следующими шагами; рабочий демон, production-БД, службы и глобальные профили не изменялись; push/MR/merge/выкат не выполнялись.
 
 ## После автоматической приёмки
 
