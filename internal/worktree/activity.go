@@ -39,15 +39,19 @@ const (
 // treated as a valid snapshot.
 var ErrActivityOutputLimit = errors.New("worktree activity output exceeded stream limit")
 
+// ErrWorktreeDirty reports that a verified request worktree has staged,
+// unstaged, or non-ignored untracked changes relative to its bound HEAD.
+var ErrWorktreeDirty = errors.New("worktree has uncommitted changes")
+
 // ActivityOptions tunes timeouts, bounds, and test hooks for ObserveActivity.
 type ActivityOptions struct {
 	Timeout  time.Duration
 	MaxPaths int
 	MaxBytes int
 
-	// AfterReadHook is an optional test hook invoked after the first Git path
-	// read and before post-read re-verification to test concurrent commits and
-	// binding drift deterministically.
+	// AfterReadHook is an optional test hook invoked after the first read-only
+	// Git read and before post-read re-verification to test concurrent commits
+	// and binding drift deterministically.
 	AfterReadHook func()
 }
 
@@ -121,6 +125,118 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 		}, nil
 	}
 	return WorkspaceActivity{}, fmt.Errorf("%w: worktree observation could not stabilize", ErrWorkspaceAmbiguous)
+}
+
+// VerifyCleanWorkspace verifies a ready request workspace binding read-only
+// without creating or repairing the checkout. It proves that the worktree is
+// on its bound branch, HEAD matches the branch tip, and the index, working
+// tree, and non-ignored untracked files are clean relative to HEAD. Any Git
+// failure, unsafe filter, submodule uncertainty, or concurrent drift fails
+// closed.
+func (m Manager) VerifyCleanWorkspace(ctx context.Context, binding store.RequestWorkspace, opts ActivityOptions) (VerifiedWorkspace, error) {
+	opts = normalizeActivityOptions(opts)
+	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	before, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	if err := verifyCleanTreeRelativeToHead(checkCtx, before, opts.MaxBytes); err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	if opts.AfterReadHook != nil {
+		opts.AfterReadHook()
+	}
+	after, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	if after.HeadRevision != before.HeadRevision || after.BranchRevision != before.BranchRevision || after.Binding != before.Binding {
+		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree changed during clean verification", ErrWorkspaceAmbiguous)
+	}
+	return after, nil
+}
+
+// VerifyCleanTree re-checks that the verified worktree still points at its
+// verified HEAD and stays clean relative to it using only read-only Git
+// primitives. Callers may invoke it under WithLockedTip before committing a
+// verified finish.
+func (v VerifiedWorkspace) VerifyCleanTree(ctx context.Context, opts ActivityOptions) error {
+	opts = normalizeActivityOptions(opts)
+	if v.Binding.State != store.RequestWorkspaceReady {
+		return ErrWorkspaceNotReady
+	}
+	if !validAnyCommitSHA(v.HeadRevision) || v.HeadRevision != v.BranchRevision {
+		return fmt.Errorf("%w: verified worktree head mismatch", ErrRevisionMismatch)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	return verifyCleanTreeRelativeToHead(checkCtx, v, opts.MaxBytes)
+}
+
+// AncestorOfHead reports whether ancestor is a commit object in the bound
+// repository and an ancestor of the verified worktree HEAD. It performs only
+// read-only Git queries and fails closed on uncertainty.
+func (v VerifiedWorkspace) AncestorOfHead(ctx context.Context, ancestor string, opts ActivityOptions) (bool, error) {
+	opts = normalizeActivityOptions(opts)
+	if v.Binding.State != store.RequestWorkspaceReady {
+		return false, ErrWorkspaceNotReady
+	}
+	if !validAnyCommitSHA(v.HeadRevision) || !validAnyCommitSHA(ancestor) || len(v.HeadRevision) != len(ancestor) {
+		return false, fmt.Errorf("%w: canonical commit SHA required", ErrInvalidInput)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	objectFormat := "sha1"
+	if len(v.HeadRevision) == 64 {
+		objectFormat = "sha256"
+	}
+	commitOK, err := isCommitObjectActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, objectFormat, opts.MaxBytes)
+	if err != nil {
+		return false, err
+	}
+	if !commitOK {
+		return false, fmt.Errorf("%w: ancestor %s is not a commit object", ErrAncestryViolation, ancestor)
+	}
+	return isAncestorActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, v.HeadRevision, opts.MaxBytes)
+}
+
+func verifyCleanTreeRelativeToHead(ctx context.Context, verified VerifiedWorkspace, maxBytes int) error {
+	wtPath := verified.Binding.WorktreePath
+	gitDir := verified.Binding.Identity.AdminGitDir
+	if err := rejectUnsafeActivityGitFilters(ctx, wtPath, maxBytes); err != nil {
+		return err
+	}
+	head, _, err := gitRunActivityString(ctx, wtPath, gitDir, wtPath, maxBytes,
+		"rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil || head != verified.HeadRevision {
+		return gitFailure(err, fmt.Errorf("%w: worktree HEAD does not match verified revision", ErrBranchMismatch))
+	}
+	queries := [][]string{
+		// Index vs HEAD: staged changes even if reverted or deleted on disk.
+		{"diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-only", "-z", verified.HeadRevision, "--"},
+		// Working tree vs HEAD: unstaged edits and deletions.
+		{"diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-only", "-z", verified.HeadRevision, "--"},
+		// New untracked non-ignored files in the worktree.
+		{"ls-files", "--others", "--exclude-standard", "-z", "--"},
+	}
+	for _, args := range queries {
+		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, maxBytes, args...)
+		if err != nil {
+			return err
+		}
+		if len(raw) != 0 {
+			return ErrWorktreeDirty
+		}
+	}
+	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, verified.Binding)
+	if err != nil {
+		return err
+	}
+	if hasSubmodules {
+		return fmt.Errorf("%w: submodule entries prevent a clean-tree proof", ErrWorkspaceAmbiguous)
+	}
+	return nil
 }
 
 func (m Manager) verifyActivityBinding(ctx context.Context, binding store.RequestWorkspace, maxBytes int) (VerifiedWorkspace, error) {

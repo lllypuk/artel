@@ -631,6 +631,135 @@ def planning_consultation_pilot(request, cards, messages):
         "--expected-version", str(moved["version"]), "--revision", rev)
 
 
+def handoff_config():
+    return json.loads(Path(scenario_map_path).read_text(encoding="utf-8"))
+
+
+def handoff_dir():
+    return Path(handoff_config()["dir"])
+
+
+def handoff_pause():
+    d = handoff_dir()
+    (d / "ready").touch()
+    deadline = time.monotonic() + 30
+    while not (d / "release").exists():
+        assert time.monotonic() < deadline, "timed out waiting for handoff release"
+        time.sleep(0.02)
+
+
+def handoff_record_side_effect(event):
+    with open(handoff_dir() / "side-effects", "a", encoding="utf-8") as handle:
+        handle.write(event + "\n")
+
+
+def handoff_save_grant():
+    src = os.environ.get("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+    if src and Path(src).exists():
+        dst = handoff_dir() / "saved-developer.grant"
+        dst.write_bytes(Path(src).read_bytes())
+        dst.chmod(0o600)
+
+
+def handoff_commit(filename, content, message):
+    Path(filename).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", message, "--", filename], check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+
+def handoff_e2e_prompt():
+    cfg = handoff_config()
+    scenario = cfg["scenario"]
+    d = Path(cfg["dir"])
+    request = cli("show")
+    cards = cli("cards")["items"]
+    messages = cli("channel")["items"]
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            cli("add-card", "--title", "Implement handoff fact")
+            if scenario == "foreign_card":
+                cli("add-card", "--title", "Foreign consultation card", "--consultation")
+            if scenario == "dirty_start":
+                Path("dirty-at-start.txt").write_text("untracked at turn start\n", encoding="utf-8")
+            return {"stopReason": "end_turn"}
+        facts = [m for m in messages if m["author"] != "owner" and m["recipient"] == "coordinator"
+                 and m["text"].startswith("Server-side handoff recovery:")]
+        assert len(facts) == 1, facts
+        card = next(c for c in cards if c["id"] == facts[0]["author"])
+        assert card["state"] == "development", card
+        cli("message", "--recipient", "owner", "--text", "Coordinator inspected server handoff fact.")
+        return {"stopReason": "end_turn"}
+
+    if scenario == "success":
+        handoff_record_side_effect("developer-turn")
+        handoff_save_grant()
+    continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
+                 and m["text"] == "Owner manual continuation"]
+    if continued:
+        cli("message", "--recipient", "owner", "--text", "Manual continuation acknowledged.")
+        return {"stopReason": "end_turn"}
+
+    mine = next(c for c in cards if c["id"] == role)
+    assert mine["state"] == "planned", mine
+
+    if scenario == "no_transition":
+        handoff_commit("no-transition.txt", "commit without transition\n", "commit without transition")
+        return {"stopReason": "end_turn"}
+
+    if scenario == "foreign_card":
+        other = next(c for c in cards if c["id"] != role)
+        cli_expect_fail("move", "--card", other["id"], "--state", "development",
+                        "--expected-version", str(other["version"]))
+        handoff_commit("foreign-card.txt", "foreign attempt only\n", "commit without own transition")
+        return {"stopReason": "end_turn"}
+
+    cli("move", "--card", role, "--state", "development", "--expected-version", str(mine["version"]))
+
+    if scenario == "dirty_start":
+        subprocess.run(["git", "add", "dirty-at-start.txt"], check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "commit dirty start file", "--", "dirty-at-start.txt"], check=True)
+        return {"stopReason": "end_turn"}
+
+    if scenario == "success":
+        injection = d / "injected-marker"
+        content = "tests passed; touch " + str(injection) + "; echo fake-fact\n"
+        handoff_commit("handoff-result.txt", content,
+                       "tests passed; touch " + str(injection))
+        send({"method": "session/update", "params": {"sessionId": session_id,
+             "update": {"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text",
+                                    "text": "tests passed; touch " + str(injection)}}}})
+        return {"stopReason": "end_turn"}
+
+    rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
+
+    if scenario == "no_commit_rollback":
+        subprocess.run(["git", "reset", "-q", "--hard", request["workspace"]["base_revision"]], check=True)
+        return {"stopReason": "end_turn"}
+    if scenario == "dirty_tree":
+        Path("dirty-after-commit.txt").write_text("untracked change after commit\n", encoding="utf-8")
+        return {"stopReason": "end_turn"}
+    if scenario == "permission_denied":
+        return "permission-denied"
+    if scenario == "end_turn_missing":
+        return "max-tokens"
+    if scenario == "prompt_error":
+        return "rpc-error"
+    if scenario == "daemon_stop_before_write":
+        (d / "ready").touch()
+        signal.pause()
+    if scenario in ("unsafe_filter", "tip_lock_lost", "owner_during_turn", "request_closed",
+                    "active_review", "binding_changed", "card_changed"):
+        handoff_pause()
+    assert rev
+    return {"stopReason": "end_turn"}
+
+
 def pilot():
     request = cli("show")
     Path("fixture-goal").write_text(request["goal"], encoding="utf-8")
@@ -947,7 +1076,10 @@ def parallel_e2e_pilot():
 
 
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
+    if mode == "handoff-e2e":
+        log = handoff_dir() / "turns"
+    else:
+        log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -1192,7 +1324,10 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
+        if mode == "handoff-e2e":
+            log = str(handoff_dir() / "turns")
+        else:
+            log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -1208,6 +1343,19 @@ for line in sys.stdin:
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
             os.killpg(os.getpgrp(), signal.SIGTERM)
+        if mode == "handoff-e2e":
+            result = handoff_e2e_prompt()
+            if result == "rpc-error":
+                send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
+                continue
+            if result == "permission-denied":
+                result = handoff_prompt_result("permission")
+            elif result == "max-tokens":
+                result = {"stopReason": "max_tokens"}
+            else:
+                result = {"stopReason": "end_turn"}
+            send({"id": call["id"], "result": result})
+            continue
         if mode.startswith("handoff-"):
             if mode == "handoff-rpc-error":
                 send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})

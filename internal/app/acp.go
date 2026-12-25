@@ -983,7 +983,7 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	if err = p.w.checkAdmission(); err != nil {
 		return err
 	}
-	return p.w.Database.FinishACPWithObservation(ctx, a, reason, obs)
+	return p.w.finishACPWork(ctx, p.workspaces, a, profile, reason, obs, releaseKey, releaseMeta)
 }
 
 func signalSlotWake(wake chan<- struct{}) {
@@ -1471,6 +1471,29 @@ func (w *ACPWorkers) preflightTurn(
 	return verified, planningSkill, blockedPaths, "", store.ACPTurnFinish{}, nil
 }
 
+func (w *ACPWorkers) persistPromptStart(
+	ctx context.Context,
+	a *store.ACPAssignment,
+	session, key string,
+	info acp.SessionInfo,
+	verified worktree.VerifiedWorkspace,
+	workspaces *RequestWorkspaces,
+) (store.ACPTurnStart, error) {
+	reused := info.SessionReused
+	meta := store.ACPTurnStart{
+		Adapter:        info.Adapter,
+		AdapterVersion: info.AdapterVersion,
+		SessionReused:  &reused,
+	}
+	if handoffRecoveryCandidate(a) {
+		if branch, head, ok := w.verifyHandoffTurnStart(ctx, workspaces, verified); ok {
+			meta.VerifiedBranch = &branch
+			meta.VerifiedHead = &head
+		}
+	}
+	return meta, w.Database.StartACPPromptWithMeta(ctx, a, session, key, meta)
+}
+
 func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntimeSnapshot, a *store.ACPAssignment, p acp.Profile, claimedRepoDir string, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	artelctl := snap.Resolved.Config.Artelctl
 	key := p.Key(a.Workspace)
@@ -1502,13 +1525,7 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 				persistErr = err
 				return err
 			}
-			reused := info.SessionReused
-			startMeta = store.ACPTurnStart{
-				Adapter:        info.Adapter,
-				AdapterVersion: info.AdapterVersion,
-				SessionReused:  &reused,
-			}
-			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, turnPersistedSession(s, isolated), key, startMeta)
+			startMeta, persistErr = w.persistPromptStart(ctx, a, turnPersistedSession(s, isolated), key, info, verified, workspaces)
 			if persistErr == nil {
 				observe = bufferACPActivity(activityCtx, func(ctx context.Context, sample observedACPActivity) {
 					_, _ = w.Database.RecordACPActivity(ctx, a, sample.activity, sample.at)

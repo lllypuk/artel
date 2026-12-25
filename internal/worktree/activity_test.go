@@ -375,3 +375,230 @@ func TestObserveActivityEnvVariantsAndSubmoduleSafety(t *testing.T) {
 		}
 	})
 }
+
+// Observable failure: the handoff start and finish checks could accept a dirty
+// or substituted worktree, miss staged-but-reverted changes, run Git filters or
+// fsmonitor, update the index, recreate a lost worktree, or trust a HEAD that
+// changed during the read.
+func TestHandoffRecoveryCleanWorkspaceProof(t *testing.T) {
+	f, base := seedActivityRepo(t)
+	idxBytes, idxMTime, idxIno := captureIndexFingerprint(t, base.Binding.Identity.AdminGitDir)
+	verified, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified.HeadRevision != base.HeadRevision || verified.BranchRevision != base.HeadRevision || verified.Binding.Branch != base.Binding.Branch {
+		t.Fatalf("unexpected verified clean state: %+v", verified)
+	}
+	assertIndexUnchanged(t, base.Binding.Identity.AdminGitDir, idxBytes, idxMTime, idxIno)
+
+	for _, tc := range cleanProofMutationCases() {
+		t.Run(tc.name, func(t *testing.T) { assertHandoffCleanMutationCase(t, tc.mutate, tc.want) })
+	}
+	t.Run("ignored file does not dirty clean proof", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		writeActivityFile(t, base.Binding.WorktreePath, "skip.ignored", "ignored\n")
+		if _, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{}); err != nil {
+			t.Fatalf("ignored file must not block clean proof: %v", err)
+		}
+	})
+	t.Run("committed clean change advances verified head", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		wt := base.Binding.WorktreePath
+		writeActivityFile(t, wt, "committed.go", "package p\n")
+		f.git(wt, "add", "committed.go")
+		f.git(wt, "commit", "-q", "-m", "committed change")
+		head := f.git(wt, "rev-parse", "HEAD")
+		verified, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verified.HeadRevision != head || verified.BranchRevision != head {
+			t.Fatalf("verified head = %+v, want %s", verified, head)
+		}
+	})
+}
+
+type cleanProofMutationCase struct {
+	name   string
+	mutate func(t *testing.T, f *gitFixture, base VerifiedWorkspace)
+	want   error
+}
+
+func cleanProofMutationCases() []cleanProofMutationCase {
+	return []cleanProofMutationCase{
+		{"unstaged edit", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			writeActivityFile(t, base.Binding.WorktreePath, "base.txt", "changed on disk\n")
+		}, ErrWorktreeDirty},
+		{"staged new file", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			writeActivityFile(t, base.Binding.WorktreePath, "staged.go", "package p\n")
+			f.git(base.Binding.WorktreePath, "add", "staged.go")
+		}, ErrWorktreeDirty},
+		{"staged change reverted on disk", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			writeActivityFile(t, base.Binding.WorktreePath, "base.txt", "staged only\n")
+			f.git(base.Binding.WorktreePath, "add", "base.txt")
+			writeActivityFile(t, base.Binding.WorktreePath, "base.txt", "initial\n")
+		}, ErrWorktreeDirty},
+		{"unstaged tracked deletion", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			if err := os.Remove(filepath.Join(base.Binding.WorktreePath, "to_delete.txt")); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrWorktreeDirty},
+		{"untracked non-ignored file", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			writeActivityFile(t, base.Binding.WorktreePath, "untracked.go", "package p\n")
+		}, ErrWorktreeDirty},
+		{"detached head branch mismatch", func(t *testing.T, f *gitFixture, base VerifiedWorkspace) {
+			f.git(base.Binding.WorktreePath, "checkout", "-q", "--detach")
+		}, ErrBranchMismatch},
+	}
+}
+
+func assertHandoffCleanMutationCase(t *testing.T, mutate func(t *testing.T, f *gitFixture, base VerifiedWorkspace), want error) {
+	t.Helper()
+	f, base := seedActivityRepo(t)
+	mutate(t, f, base)
+	idxBytes, idxMTime, idxIno := captureIndexFingerprint(t, base.Binding.Identity.AdminGitDir)
+	_, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+	if !errors.Is(err, want) {
+		t.Fatalf("VerifyCleanWorkspace error = %v, want %v", err, want)
+	}
+	assertIndexUnchanged(t, base.Binding.Identity.AdminGitDir, idxBytes, idxMTime, idxIno)
+}
+
+// Observable failure: security-relevant Git state (unsafe filters, fsmonitor,
+// unavailable Git, mismatched binding) or concurrent drift could be accepted
+// as a clean verified head or repaired during the read.
+func TestHandoffRecoveryCleanWorkspaceSecurity(t *testing.T) {
+	t.Run("unsafe filter rejected before running", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		wt := base.Binding.WorktreePath
+		marker := filepath.Join(t.TempDir(), "filter-clean-ran")
+		f.git(f.repo, "config", "filter.evil.clean", "touch "+marker)
+		writeActivityFile(t, wt, ".gitattributes", "*.txt filter=evil\n")
+		writeActivityFile(t, wt, "base.txt", "trigger clean\n")
+		idxBytes, idxMTime, idxIno := captureIndexFingerprint(t, base.Binding.Identity.AdminGitDir)
+		_, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+		if !errors.Is(err, ErrUnsafeGitFilter) {
+			t.Fatalf("expected ErrUnsafeGitFilter, got %v", err)
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("filter.clean marker was created: %v", statErr)
+		}
+		assertIndexUnchanged(t, base.Binding.Identity.AdminGitDir, idxBytes, idxMTime, idxIno)
+	})
+	t.Run("fsmonitor never runs", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		marker := filepath.Join(t.TempDir(), "fsmonitor-ran")
+		f.git(f.repo, "config", "core.fsmonitor", "touch "+marker)
+		if _, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{}); err != nil {
+			t.Fatalf("clean proof with fsmonitor configured failed: %v", err)
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("fsmonitor marker was created: %v", statErr)
+		}
+	})
+	t.Run("unavailable git fails closed", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		t.Setenv("PATH", t.TempDir())
+		if _, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{}); err == nil {
+			t.Fatal("VerifyCleanWorkspace succeeded without available git")
+		}
+	})
+	t.Run("binding mismatch fails closed", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		bad := base.Binding
+		bad.ProjectRoot = t.TempDir()
+		if _, err := f.manager.VerifyCleanWorkspace(t.Context(), bad, ActivityOptions{}); err == nil {
+			t.Fatal("VerifyCleanWorkspace accepted a mismatched project binding")
+		}
+		if _, err := os.Stat(base.Binding.WorktreePath); err != nil {
+			t.Fatalf("worktree was modified on binding mismatch: %v", err)
+		}
+	})
+}
+
+func TestHandoffRecoveryCleanWorkspaceDrift(t *testing.T) {
+	t.Run("concurrent head change fails closed", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		wt := base.Binding.WorktreePath
+		_, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{
+			AfterReadHook: func() {
+				writeActivityFile(t, wt, "concurrent.go", "package p\n")
+				f.git(wt, "add", "concurrent.go")
+				f.git(wt, "commit", "-q", "-m", "concurrent commit")
+			},
+		})
+		if !errors.Is(err, ErrWorkspaceAmbiguous) {
+			t.Fatalf("expected ErrWorkspaceAmbiguous on concurrent HEAD change, got %v", err)
+		}
+	})
+	t.Run("dirty worktree is never repaired or cleaned", func(t *testing.T) {
+		f, base := seedActivityRepo(t)
+		wt := base.Binding.WorktreePath
+		writeActivityFile(t, wt, "base.txt", "keep my edit\n")
+		writeActivityFile(t, wt, "keep.go", "package p\n")
+		_, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+		if !errors.Is(err, ErrWorktreeDirty) {
+			t.Fatalf("expected ErrWorktreeDirty, got %v", err)
+		}
+		raw, readErr := os.ReadFile(filepath.Join(wt, "base.txt")) // #nosec G304 -- Test temp worktree.
+		if readErr != nil || string(raw) != "keep my edit\n" {
+			t.Fatalf("worktree edit was altered: %q %v", raw, readErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(wt, "keep.go")); statErr != nil {
+			t.Fatalf("untracked file was removed: %v", statErr)
+		}
+	})
+}
+
+// Observable failure: a stale verified HEAD could be trusted after a new
+// commit or dirty edit, ancestry checks could accept false or missing commits,
+// or the finish recheck could skip HEAD verification.
+func TestHandoffRecoveryVerifiedWorkspaceTreeAndAncestryChecks(t *testing.T) {
+	f, base := seedActivityRepo(t)
+	wt := base.Binding.WorktreePath
+	verifiedBase, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeActivityFile(t, wt, "next.go", "package p\n")
+	f.git(wt, "add", "next.go")
+	f.git(wt, "commit", "-q", "-m", "next")
+	nextHead := f.git(wt, "rev-parse", "HEAD")
+
+	verifiedNext, err := f.manager.VerifyCleanWorkspace(t.Context(), base.Binding, ActivityOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifiedNext.HeadRevision != nextHead {
+		t.Fatalf("verified head = %s, want %s", verifiedNext.HeadRevision, nextHead)
+	}
+	ok, err := verifiedNext.AncestorOfHead(t.Context(), verifiedBase.HeadRevision, ActivityOptions{})
+	if err != nil || !ok {
+		t.Fatalf("base must be ancestor of next: ok=%v err=%v", ok, err)
+	}
+	ok, err = verifiedBase.AncestorOfHead(t.Context(), nextHead, ActivityOptions{})
+	if err != nil || ok {
+		t.Fatalf("next must not be ancestor of base: ok=%v err=%v", ok, err)
+	}
+	if _, err := verifiedNext.AncestorOfHead(t.Context(), "not-a-sha", ActivityOptions{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid ancestor error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := verifiedNext.AncestorOfHead(t.Context(), strings.Repeat("f", 40), ActivityOptions{}); !errors.Is(err, ErrAncestryViolation) {
+		t.Fatalf("missing ancestor error = %v, want ErrAncestryViolation", err)
+	}
+
+	if err := verifiedBase.VerifyCleanTree(t.Context(), ActivityOptions{}); !errors.Is(err, ErrBranchMismatch) {
+		t.Fatalf("stale verified HEAD clean recheck = %v, want ErrBranchMismatch", err)
+	}
+	writeActivityFile(t, wt, "dirty.go", "package p\n")
+	if err := verifiedNext.VerifyCleanTree(t.Context(), ActivityOptions{}); !errors.Is(err, ErrWorktreeDirty) {
+		t.Fatalf("dirty tree under lock recheck = %v, want ErrWorktreeDirty", err)
+	}
+	if err := os.Remove(filepath.Join(wt, "dirty.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifiedNext.VerifyCleanTree(t.Context(), ActivityOptions{}); err != nil {
+		t.Fatalf("clean tree recheck after removing untracked file failed: %v", err)
+	}
+}

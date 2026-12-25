@@ -31,6 +31,7 @@ type RequestWorkspaces struct {
 	reviewPolicies             map[string]store.ReviewPolicy
 	checkoutCleanupLockTimeout time.Duration
 	beforeMutateLockHook       func(store.RequestTarget)
+	beforeHandoffTipLockHook   func()
 }
 
 // NewRequestWorkspaces constructs a RequestWorkspaces backed by s and dataDir.
@@ -357,6 +358,16 @@ func ReviewPoliciesFromACP(cfg acp.Config) map[string]store.ReviewPolicy {
 		}
 	}
 	return out
+}
+
+// VerifyCleanTurnWorkspace verifies a ready request workspace and clean tree
+// read-only without creating or repairing a checkout. Any Git, binding, filter,
+// or cleanliness deviation fails closed.
+func (w *RequestWorkspaces) VerifyCleanTurnWorkspace(ctx context.Context, binding store.RequestWorkspace) (worktree.VerifiedWorkspace, error) {
+	return w.currentManager().VerifyCleanWorkspace(ctx, binding, worktree.ActivityOptions{
+		Timeout:  WorkspaceActivityTimeout,
+		MaxBytes: worktree.DefaultActivityMaxBytes,
+	})
 }
 
 // Prepare ensures the request's linked Git worktree and branch are pinned,
