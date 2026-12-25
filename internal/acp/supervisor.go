@@ -66,6 +66,10 @@ type supervisedStatus struct {
 	Teardown bool `json:"teardown,omitempty"`
 }
 
+type adapterWaitOutcome struct {
+	state *os.ProcessState
+}
+
 type pipeReadResult struct {
 	data      []byte
 	truncated bool
@@ -138,36 +142,14 @@ func acpSupervisorEntrypoint() {
 	if err != nil {
 		os.Exit(127)
 	}
-	type waitOutcome struct {
-		state *os.ProcessState
-	}
-	exited := make(chan waitOutcome, 1)
+	exited := make(chan adapterWaitOutcome, 1)
 	go func() {
 		st, _ := adapter.Wait()
-		exited <- waitOutcome{state: st}
+		exited <- adapterWaitOutcome{state: st}
 	}()
 	stopped := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, lifetime); close(stopped) }()
-	status := supervisedStatus{ExitCode: -1, Signaled: true}
-	select {
-	case <-stopped:
-		_ = adapter.Kill()
-		wo := <-exited
-		// Preserve the adapter's own exit status. Only a signal that this
-		// supervisor's cleanup can cause counts as expected teardown; a
-		// spontaneous crash signal stays distinguishable for the caller.
-		status = processExitStatus(wo.state)
-		if status.Signaled && teardownSignal(exitSignal(wo.state)) {
-			status.Teardown = true
-		}
-	case wo := <-exited:
-		status = processExitStatus(wo.state)
-		if status.Signaled && exitSignal(wo.state) == syscall.SIGPIPE && lifetimeClosed(lifetime) {
-			// The parent closed the ACP streams during cleanup; an adapter
-			// write can then terminate it with SIGPIPE as part of teardown.
-			status.Teardown = true
-		}
-	}
+	status := waitSupervisedAdapter(exited, stopped, adapter.Kill, func() bool { return lifetimeClosed(lifetime) })
 	reapDescendants()
 	_ = json.NewEncoder(statusOut).Encode(status)
 	_ = statusOut.Close()
@@ -195,6 +177,47 @@ func exitSignal(st *os.ProcessState) syscall.Signal {
 		return ws.Signal()
 	}
 	return 0
+}
+
+// waitSupervisedAdapter waits for the adapter to exit or for the parent to
+// close the lifetime pipe, whichever happens first. When the lifetime closes it
+// prefers an exit already observed by the waiter, so an independent adapter
+// exit is never attributed to cleanup. A signal counts as expected teardown
+// only when this supervisor successfully killed a still-running adapter or
+// when the parent closed the pipes and teardown-induced SIGPIPE terminated it.
+func waitSupervisedAdapter(exited <-chan adapterWaitOutcome, stopped <-chan struct{}, kill func() error, lifetimeClosed func() bool) supervisedStatus {
+	classify := func(wo adapterWaitOutcome, killErr error) supervisedStatus {
+		status := processExitStatus(wo.state)
+		if status.Signaled && teardownForSignal(exitSignal(wo.state), killErr, lifetimeClosed()) {
+			status.Teardown = true
+		}
+		return status
+	}
+	select {
+	case <-stopped:
+		select {
+		case wo := <-exited:
+			return classify(wo, os.ErrProcessDone)
+		default:
+			killErr := kill()
+			return classify(<-exited, killErr)
+		}
+	case wo := <-exited:
+		return classify(wo, os.ErrProcessDone)
+	}
+}
+
+// teardownForSignal reports whether a signal termination is expected supervisor
+// teardown. killErr is nil only when this supervisor's kill successfully
+// targeted a still-running adapter; an exit already observed before cleanup
+// passes os.ErrProcessDone and keeps a spontaneous crash (including SIGKILL)
+// distinguishable. SIGPIPE after the parent closed the lifetime pipe is
+// teardown-induced even if the adapter exited before Kill was attempted.
+func teardownForSignal(sig syscall.Signal, killErr error, lifetimeClosed bool) bool {
+	if sig == syscall.SIGPIPE && lifetimeClosed {
+		return true
+	}
+	return killErr == nil && teardownSignal(sig)
 }
 
 // teardownSignal reports whether a signal termination matches expected

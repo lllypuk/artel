@@ -2,8 +2,12 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -663,6 +667,132 @@ func TestHandoffRecoveryDefaultsAndBounds(t *testing.T) {
 	})
 }
 
+func handoffRecoverySignalProcessState(t *testing.T, sig syscall.Signal) *os.ProcessState {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("import os, resource, signal\nresource.setrlimit(resource.RLIMIT_CORE, (0, 0))\nsignal.signal(signal.SIGPIPE, signal.SIG_DFL)\nos.kill(os.getpid(), %d)\n", int(sig))
+	// #nosec G204 -- Fixed local python3 from PATH in an isolated signal fixture.
+	err = exec.CommandContext(t.Context(), python, "-c", script).Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("signal %d fixture did not terminate by signal: %v", int(sig), err)
+	}
+	return exitErr.ProcessState
+}
+
+func handoffRecoveryAssertSpontaneousVeto(t *testing.T, status supervisedStatus) {
+	t.Helper()
+	if !status.Signaled || status.ExitCode != -1 || status.Teardown {
+		t.Fatalf("status=%+v want spontaneous signal without teardown", status)
+	}
+	obs := TurnObservation{PromptStarted: true}
+	var result error
+	applySupervisedExitVeto(&obs, &result, status, true)
+	if obs.HandoffClearance != HandoffClearanceVeto {
+		t.Fatalf("clearance=%v want veto", obs.HandoffClearance)
+	}
+}
+
+func handoffRecoveryStoppedKillOutcome(t *testing.T, state *os.ProcessState, killErr error) supervisedStatus {
+	t.Helper()
+	exited := make(chan adapterWaitOutcome, 1)
+	stopped := make(chan struct{})
+	close(stopped)
+	return waitSupervisedAdapter(exited, stopped, func() error {
+		exited <- adapterWaitOutcome{state: state}
+		return killErr
+	}, func() bool { return true })
+}
+
+// Observable failure: when the supervisor picked the stopped branch while an
+// independent SIGKILL exit had already been reaped (or adapter.Kill returned
+// os.ErrProcessDone), it marked the existing SIGKILL status as teardown and
+// bypassed the recovery veto. The stopped branch must preserve the real crash
+// status and veto recovery.
+func TestHandoffRecoveryStoppedBranchSIGKILLVetoes(t *testing.T) {
+	sigkill := handoffRecoverySignalProcessState(t, syscall.SIGKILL)
+	t.Run("already observed exit before cleanup", func(t *testing.T) {
+		exited := make(chan adapterWaitOutcome, 1)
+		exited <- adapterWaitOutcome{state: sigkill}
+		stopped := make(chan struct{})
+		close(stopped)
+		killed := false
+		status := waitSupervisedAdapter(exited, stopped, func() error {
+			killed = true
+			return nil
+		}, func() bool { return true })
+		if killed {
+			t.Fatal("supervisor killed an adapter whose exit was already observed")
+		}
+		handoffRecoveryAssertSpontaneousVeto(t, status)
+	})
+	t.Run("Kill reports process already done", func(t *testing.T) {
+		status := handoffRecoveryStoppedKillOutcome(t, sigkill, os.ErrProcessDone)
+		handoffRecoveryAssertSpontaneousVeto(t, status)
+	})
+}
+
+// Observable failure: expected supervisor kill of an adapter still alive after
+// end_turn must stay teardown and must not veto recovery.
+func TestHandoffRecoveryStoppedBranchSuccessfulKillDoesNotVeto(t *testing.T) {
+	sigkill := handoffRecoverySignalProcessState(t, syscall.SIGKILL)
+	status := handoffRecoveryStoppedKillOutcome(t, sigkill, nil)
+	if !status.Signaled || status.ExitCode != -1 || !status.Teardown {
+		t.Fatalf("status=%+v want teardown SIGKILL", status)
+	}
+	obs := TurnObservation{PromptStarted: true, HandoffClearance: HandoffClearanceClear}
+	var result error
+	applySupervisedExitVeto(&obs, &result, status, true)
+	if obs.HandoffClearance != HandoffClearanceClear {
+		t.Fatalf("clearance=%v want unchanged clear", obs.HandoffClearance)
+	}
+}
+
+func TestHandoffRecoveryObservedSIGKILLRemainsSpontaneous(t *testing.T) {
+	sigkill := handoffRecoverySignalProcessState(t, syscall.SIGKILL)
+	exited := make(chan adapterWaitOutcome, 1)
+	exited <- adapterWaitOutcome{state: sigkill}
+	stopped := make(chan struct{})
+	status := waitSupervisedAdapter(exited, stopped, func() error {
+		t.Fatal("kill must not run after an observed exit")
+		return nil
+	}, func() bool { return true })
+	handoffRecoveryAssertSpontaneousVeto(t, status)
+}
+
+func TestHandoffRecoveryTeardownInducedSIGPIPE(t *testing.T) {
+	sigpipe := handoffRecoverySignalProcessState(t, syscall.SIGPIPE)
+	t.Run("stopped branch after reaped exit stays teardown", func(t *testing.T) {
+		status := handoffRecoveryStoppedKillOutcome(t, sigpipe, os.ErrProcessDone)
+		if !status.Signaled || status.ExitCode != -1 || !status.Teardown {
+			t.Fatalf("status=%+v want teardown SIGPIPE", status)
+		}
+	})
+	for _, tc := range []struct {
+		name           string
+		lifetimeClosed bool
+		wantTeardown   bool
+	}{
+		{"closed lifetime stays teardown", true, true},
+		{"open lifetime is spontaneous", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exited := make(chan adapterWaitOutcome, 1)
+			exited <- adapterWaitOutcome{state: sigpipe}
+			status := waitSupervisedAdapter(exited, make(chan struct{}), func() error {
+				t.Fatal("kill must not run after an observed exit")
+				return nil
+			}, func() bool { return tc.lifetimeClosed })
+			if !status.Signaled || status.ExitCode != -1 || status.Teardown != tc.wantTeardown {
+				t.Fatalf("status=%+v want teardown=%v", status, tc.wantTeardown)
+			}
+		})
+	}
+}
+
 func runHandoffFixtureOutcome(t *testing.T, mode, previous string) (TurnObservation, error) {
 	t.Helper()
 	turn := fixtureTurn(t, mode, "developer")
@@ -693,6 +823,7 @@ func TestHandoffRecoveryClientFixtureOutcomes(t *testing.T) {
 		{"load history fixture stays clear when prompt has no new calls", "handoff-load-history", "developer-prev", true, HandoffClearanceClear},
 		{"spontaneous nonzero adapter exit after end_turn vetoes without changing RPC success", "handoff-exit-nonzero", "", false, HandoffClearanceVeto},
 		{"spontaneous SIGABRT after flushed end_turn vetoes without changing RPC success", "handoff-exit-signal", "", false, HandoffClearanceVeto},
+		{"independent SIGKILL after flushed end_turn vetoes without changing RPC success", "handoff-exit-sigkill", "", false, HandoffClearanceVeto},
 		{"supervisor teardown of adapter alive after end_turn does not veto", "handoff-stay-alive", "", false, HandoffClearanceClear},
 	}
 	for _, tc := range cases {

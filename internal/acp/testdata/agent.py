@@ -760,6 +760,10 @@ def handoff_e2e_prompt():
         handoff_commit("handoff-result.txt", "adapter aborts by signal\n", "implement adapter abort")
         return "exit-abort"
 
+    if scenario == "adapter_sigkill":
+        handoff_commit("handoff-result.txt", "adapter is killed by SIGKILL\n", "implement adapter sigkill")
+        return "exit-sigkill"
+
     rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
 
     if scenario == "fallback_bad_config_clean":
@@ -1479,6 +1483,14 @@ for line in sys.stdin:
                 sys.stdout.flush()
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                 os.kill(os.getpid(), signal.SIGABRT)
+            if result == "exit-sigkill":
+                # Flush a valid end_turn without a newline, then die to an
+                # independent SIGKILL so the scanner delivers the frame at EOF.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGKILL)
             if result == "permission-denied":
                 result = handoff_prompt_result("permission")
             elif result == "permission-casefold":
@@ -1518,6 +1530,14 @@ for line in sys.stdin:
                 sys.stdout.flush()
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                 os.kill(os.getpid(), signal.SIGABRT)
+            if mode == "handoff-exit-sigkill":
+                # Flush a valid end_turn without a newline, then die to an
+                # independent SIGKILL so the scanner delivers the frame at EOF.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGKILL)
             scenario = mode.removeprefix("handoff-")
             scenario = {
                 "stay-alive": "clean",

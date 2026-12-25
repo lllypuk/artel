@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -519,32 +518,18 @@ func researchSupervisorEntrypoint() {
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
-	type waitOutcome struct {
-		state *os.ProcessState
-	}
-	exited := make(chan waitOutcome, 1)
+	exited := make(chan adapterWaitOutcome, 1)
 	go func() {
 		st, _ := adapter.Wait()
-		exited <- waitOutcome{state: st}
+		exited <- adapterWaitOutcome{state: st}
 	}()
 	stopped := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, lifetime); close(stopped) }()
-	baseStatus := supervisedStatus{ExitCode: -1, Signaled: true}
-	select {
-	case <-stopped:
+	kill := func() error {
 		_ = unix.Kill(-adapter.Pid, unix.SIGKILL)
-		_ = adapter.Kill()
-		wo := <-exited
-		baseStatus = processExitStatus(wo.state)
-		if baseStatus.Signaled && teardownSignal(exitSignal(wo.state)) {
-			baseStatus.Teardown = true
-		}
-	case wo := <-exited:
-		baseStatus = processExitStatus(wo.state)
-		if baseStatus.Signaled && exitSignal(wo.state) == syscall.SIGPIPE && lifetimeClosed(lifetime) {
-			baseStatus.Teardown = true
-		}
+		return adapter.Kill()
 	}
+	baseStatus := waitSupervisedAdapter(exited, stopped, kill, func() bool { return lifetimeClosed(lifetime) })
 	reapDescendants()
 	if payload.OmitReapedReceipt {
 		_ = statusOut.Close()
