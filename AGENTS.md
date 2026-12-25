@@ -31,7 +31,8 @@ Before opening a GitLab MR, run `bash scripts/pre-mr <main-ref-or-sha>` on the c
 - Manual state changes do not run agents, verify MRs or deploy anything. Opt-in Pi observation is telemetry only, never delivery, writer assignment or task completion. Keep observer auth/store/polling/mutations separate from owner manual state/drafts; do not collect dialogue/tool payloads. Do not add slash commands or bot tools. The separate opt-in delivery mode (stage 4a) sends one owner's task message to the explicitly bound Pi session only after `artelctl delivery enable`; it never auto-resends unknown outcomes, never prompts busy sessions and never activates from observer config alone.
 - Preserve Git history, architecture, experiments and historical completed plans. Cleanup inventory: `docs/legacy-cleanup.md`.
 - Tests use temporary paths, private HOME and ephemeral ports; never production data/services or real credentials. Do not change desktop settings.
-- No main push, merge, deployment, package installation or service activation. No global Pi/agterm/Omarchy changes; standalone observer artifact is explicitly loaded, never auto-discovered.
+- Ordinary pushes, including to `main`, are allowed to Sasha’s own GitLab and GitHub repositories. Verify the destination and follow the parent directory’s approval rules and all required checks. This permission does not cover force-pushes.
+- No deployment, package installation or service activation. No global Pi/agterm/Omarchy changes; standalone observer artifact is explicitly loaded, never auto-discovered.
 
 ## Layout
 
