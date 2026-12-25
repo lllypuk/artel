@@ -565,6 +565,28 @@ func testFlowRound2Regressions(t *testing.T) {
 	_, err = s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: p.ID, From: &from366, To: &tooLong366, AsOf: asOfSantiago})
 	assertDomainCode(t, err, "invalid_request")
 
+	// America/Nuuk 2026-03-28 skips 23:00-23:59 directly into 2026-03-29T00:00-01:00:
+	// a valid 366-day range from 2025-03-27T23:30-02:00 to 2026-03-28T12:00-02:00 (and up to 2026-03-29T00:00-01:00) must be accepted.
+	nuuk, err := time.LoadLocation("America/Nuuk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowNuuk := time.Date(2026, 3, 29, 12, 0, 0, 0, nuuk).UTC()
+	sNuuk, pNuuk := openFlowTestStore(t, &nowNuuk)
+	mustCreateFlowRequest(t, sNuuk, RequestInput{ProjectID: pNuuk.ID, Goal: "nuuk", FlowTimezone: "America/Nuuk"})
+	fromNuuk := time.Date(2025, 3, 27, 23, 30, 0, 0, nuuk).UTC()
+	toNuukMid := time.Date(2026, 3, 28, 12, 0, 0, 0, nuuk).UTC()
+	toNuukGapEnd := time.Date(2026, 3, 29, 0, 0, 0, 0, nuuk).UTC()
+	if _, err := sNuuk.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: pNuuk.ID, From: &fromNuuk, To: &toNuukMid, AsOf: nowNuuk}); err != nil {
+		t.Fatalf("valid America/Nuuk 366-day range rejected: %v", err)
+	}
+	if _, err := sNuuk.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: pNuuk.ID, From: &fromNuuk, To: &toNuukGapEnd, AsOf: nowNuuk}); err != nil {
+		t.Fatalf("valid America/Nuuk 366-day boundary at gap end rejected: %v", err)
+	}
+	toNuukTooLong := toNuukGapEnd.Add(time.Second)
+	_, err = sNuuk.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: pNuuk.ID, From: &fromNuuk, To: &toNuukTooLong, AsOf: nowNuuk})
+	assertDomainCode(t, err, "invalid_request")
+
 	// 2. Crashed turn claimed Dec 24 23:00 and reconciled Dec 25 09:00 must NOT count as active ACP on Dec 24 slice,
 	//    AND external completion recorded Dec 25 10:00 on an UNDELIVERED Dec 24 WIP unit must NOT leak into Dec 24 slice!
 	dec24 := time.Date(2026, 12, 24, 23, 0, 0, 0, time.UTC)

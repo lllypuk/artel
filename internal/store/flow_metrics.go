@@ -376,13 +376,16 @@ func resolveCivilWallClock(y int, m time.Month, d, hour, min, sec, nsec int, loc
 		return cand
 	}
 	// Requested local wall time fell inside a spring-forward gap: advance to the
-	// earliest valid instant on that civil date after the skipped wall clock.
-	for probe := dayStart; probe.Year() == y && probe.Month() == m && probe.Day() == d; probe = probe.Add(time.Minute) {
+	// earliest valid instant at or after the skipped wall clock (including when
+	// the skipped hour is the final hour of the day, e.g. America/Nuuk).
+	probe := dayStart
+	for probe.Year() == y && probe.Month() == m && probe.Day() == d {
 		if probe.Hour() > hour || (probe.Hour() == hour && probe.Minute() >= min) {
 			return probe
 		}
+		probe = probe.Add(time.Minute)
 	}
-	return dayStart
+	return probe
 }
 
 func encodeFlowSnapshotToken(tok flowSnapshotToken, macKey []byte) (string, error) {

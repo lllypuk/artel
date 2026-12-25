@@ -546,20 +546,23 @@ func (f *FlowViewState) syncSelectedUnitID() {
 	}
 }
 
+func (s *State) underlyingFlowState() *FlowViewState {
+	for i := len(s.Views) - 1; i >= 0; i-- {
+		if s.Views[i].Kind == ViewFlow && s.Views[i].Flow != nil {
+			return s.Views[i].Flow
+		}
+		if s.Views[i].Kind != ViewHelp {
+			return nil
+		}
+	}
+	return nil
+}
+
 // ApplyFlow updates the active FlowViewState (including when ViewHelp is
 // overlaid on top of ViewFlow) while discarding stale responses belonging to a
 // superseded project/period/page query.
 func (s *State) ApplyFlow(upd FlowUpdate) {
-	var f *FlowViewState
-	for i := len(s.Views) - 1; i >= 0; i-- {
-		if s.Views[i].Kind == ViewFlow && s.Views[i].Flow != nil {
-			f = s.Views[i].Flow
-			break
-		}
-		if s.Views[i].Kind != ViewHelp {
-			return
-		}
-	}
+	f := s.underlyingFlowState()
 	if f == nil {
 		return
 	}

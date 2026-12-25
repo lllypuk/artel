@@ -352,6 +352,23 @@ func TestTUIFlowListViewportScrollKeepsSelectionVisible(t *testing.T) {
 	if act.FlowParams == nil || act.FlowParams.UnitID != items[20].UnitID {
 		t.Fatalf("Enter must open scrolled-to row 20 (%s), got %+v", items[20].UnitID, act)
 	}
+
+	// Runner regression: opening ViewHelp while a pinned Flow fetch is in flight
+	// must NOT cancel the matching in-flight Flow fetch on background refresh.
+	r := &runner{
+		state:          st,
+		detailInFlight: true,
+		detailTarget:   st.CurrentView().Flow.ActiveQuery,
+		detailSeq:      7,
+	}
+	st.HandleKey(Key{Code: KeyRune, Rune: '?'}, 12)
+	if st.CurrentView().Kind != ViewHelp {
+		t.Fatalf("expected ViewHelp, got %s", st.CurrentView().Kind)
+	}
+	r.refreshOpenDetail(false)
+	if !r.detailInFlight || r.detailSeq != 7 {
+		t.Fatalf("ViewHelp refresh cancelled matching in-flight Flow fetch: inFlight=%v seq=%d", r.detailInFlight, r.detailSeq)
+	}
 }
 
 // Observable failure: TUI Client.GetProjectFlow could diverge from daemon HTTP

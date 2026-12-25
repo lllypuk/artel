@@ -893,23 +893,7 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		r.refreshOpenKanbanTasks(cur.KanbanTasks, manual)
 	case ViewFlow:
 		r.cancelFilesFetch()
-		if cur.Flow == nil || cur.Flow.ProjectID == "" {
-			return
-		}
-		if manual {
-			act := cur.Flow.prepareManualRefresh(cur)
-			r.startDetailFetch(pendingDetailAction{action: act, force: true})
-			return
-		}
-		// Suspend background polling while stale or pinned to paginated drill-down
-		// so overview polls never overwrite stale notices or issue unpinned cursors.
-		// Keep displayed SnapshotID intact while summary refresh is in flight.
-		if cur.Flow.Stale || cur.Flow.Mode != FlowModeSummary || r.state.Status != StatusFresh {
-			return
-		}
-		cur.Flow.Loading = true
-		cur.Flow.ActiveQuery = cur.Flow.queryKey()
-		r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: false})
+		r.refreshOpenFlow(cur, manual)
 	case ViewAttention:
 		r.cancelFilesFetch()
 		r.refreshOpenAttentionDetail(cur.Attention, manual)
@@ -931,12 +915,40 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewRequestAcceptance:
 		r.cancelFilesFetch()
 		r.refreshOpenRequestAcceptance(cur.Acceptance, manual)
+	case ViewHelp:
+		r.cancelFilesFetch()
+		if f := r.state.underlyingFlowState(); f != nil && r.detailInFlight && r.detailTarget == f.ActiveQuery {
+			return
+		}
+		if r.detailInFlight {
+			r.cancelDetailFetch()
+		}
 	default:
 		r.cancelFilesFetch()
 		if r.detailInFlight {
 			r.cancelDetailFetch()
 		}
 	}
+}
+
+func (r *runner) refreshOpenFlow(cur *ViewFrame, manual bool) {
+	if cur.Flow == nil || cur.Flow.ProjectID == "" {
+		return
+	}
+	if manual {
+		act := cur.Flow.prepareManualRefresh(cur)
+		r.startDetailFetch(pendingDetailAction{action: act, force: true})
+		return
+	}
+	// Suspend background polling while stale or pinned to paginated drill-down
+	// so overview polls never overwrite stale notices or issue unpinned cursors.
+	// Keep displayed SnapshotID intact while summary refresh is in flight.
+	if cur.Flow.Stale || cur.Flow.Mode != FlowModeSummary || r.state.Status != StatusFresh {
+		return
+	}
+	cur.Flow.Loading = true
+	cur.Flow.ActiveQuery = cur.Flow.queryKey()
+	r.startDetailFetch(pendingDetailAction{action: cur.Flow.fetchAction(), force: false})
 }
 
 func questionNeedsAutoRefresh(att *AttentionDetail, fpChanged, missing bool) bool {
