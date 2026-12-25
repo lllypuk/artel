@@ -434,6 +434,8 @@ def parse_review_artifact(
             "verdict": "error" if rc not in (0, 1) else "unconfirmed",
             "started_ns": None,
             "finished_ns": None,
+            "raw_started_ns": None,
+            "raw_finished_ns": None,
             "duration_ms": None,
             "gate_passed": None,
             "gating_count": None,
@@ -451,6 +453,8 @@ def parse_review_artifact(
             "verdict": "error" if rc not in (0, 1) else "unconfirmed",
             "started_ns": None,
             "finished_ns": None,
+            "raw_started_ns": None,
+            "raw_finished_ns": None,
             "duration_ms": None,
             "gate_passed": None,
             "gating_count": None,
@@ -466,6 +470,8 @@ def parse_review_artifact(
             "verdict": "error" if rc not in (0, 1) else "unconfirmed",
             "started_ns": None,
             "finished_ns": None,
+            "raw_started_ns": None,
+            "raw_finished_ns": None,
             "duration_ms": None,
             "gate_passed": None,
             "gating_count": None,
@@ -512,7 +518,10 @@ def parse_review_artifact(
                 issues.append("stats_outside_run_window")
                 window_invalid = True
 
-    # Never carry timing from foreign, duplicate, or out-of-window artifacts into costs/overlap/waits.
+    # Keep identity-matched artifact timestamps separately for delivery cutoff / contradiction checks,
+    # while still clearing metrics timestamps whenever identity or run window is invalid.
+    raw_started_ns = None if identity_untrusted else started_ns
+    raw_finished_ns = None if identity_untrusted else finished_ns
     if identity_untrusted or window_invalid:
         started_ns = None
         finished_ns = None
@@ -573,6 +582,8 @@ def parse_review_artifact(
         "verdict": verdict,
         "started_ns": started_ns,
         "finished_ns": finished_ns,
+        "raw_started_ns": raw_started_ns,
+        "raw_finished_ns": raw_finished_ns,
         "duration_ms": duration_ms,
         "gate_passed": gate_passed,
         "gating_count": gating_count,
@@ -640,10 +651,13 @@ def parse_pre_mr_artifact(
         if rc == 0:
             issues.append("dirty_tree_marker_on_zero_rc")
 
-    if base_unavailable or not bases:
+    if bases:
+        if expected_base is not None and (len(set(bases)) != 1 or bases[0] != expected_base):
+            issues.append("base_mismatch")
+        if base_unavailable:
+            issues.append("base_marker_conflict")
+    elif base_unavailable or not bases:
         issues.append("base_unconfirmed")
-    elif expected_base is not None and (len(set(bases)) != 1 or bases[0] != expected_base):
-        issues.append("base_mismatch")
 
     if rc == 0:
         if not passed_heads:
@@ -667,6 +681,7 @@ def parse_pre_mr_artifact(
             "artifact_missing",
             "head_mismatch",
             "base_mismatch",
+            "base_marker_conflict",
             "negative_duration",
             "pass_marker_on_nonzero_rc",
             "failure_evidence_missing",
@@ -859,14 +874,16 @@ def _is_strictly_post_delivery(
     end_ns: int | None,
     finished_ns: int | None,
     del_ns: int,
+    *,
+    raw_started_ns: int | None = None,
+    raw_finished_ns: int | None = None,
 ) -> bool:
-    """Return True only when a check's known start and all known end/finish times are strictly after delivery."""
+    """Return True only when a check's known start and all known end/finish/artifact times are strictly after delivery."""
     if start_ns is None or start_ns <= del_ns:
         return False
-    if end_ns is not None and end_ns <= del_ns:
-        return False
-    if finished_ns is not None and finished_ns <= del_ns:
-        return False
+    for ts in (end_ns, finished_ns, raw_started_ns, raw_finished_ns):
+        if ts is not None and ts <= del_ns:
+            return False
     return True
 
 
@@ -886,7 +903,14 @@ def _partition_history_at_delivery(
     pre_del_reviews = [
         rm
         for rm in reviews_meta
-        if not _is_strictly_post_delivery(rm["start_ns"], rm["end_ns"], rm["finished_ns"], del_ns)
+        if not _is_strictly_post_delivery(
+            rm["start_ns"],
+            rm["end_ns"],
+            rm["finished_ns"],
+            del_ns,
+            raw_started_ns=rm.get("raw_started_ns"),
+            raw_finished_ns=rm.get("raw_finished_ns"),
+        )
     ]
     pre_del_pre = [
         pm
@@ -959,7 +983,14 @@ def _evaluate_delivery_evidence(
                     "verdict": rm["verdict"],
                 }
             )
-        if not _is_strictly_post_delivery(s_ns, e_ns, f_ns, del_ns):
+        if not _is_strictly_post_delivery(
+            s_ns,
+            e_ns,
+            f_ns,
+            del_ns,
+            raw_started_ns=rm.get("raw_started_ns"),
+            raw_finished_ns=rm.get("raw_finished_ns"),
+        ):
             started_by_del_reviews.append(rm)
 
     latest_rev: dict[str, Any] | None = None
@@ -1409,6 +1440,8 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                         "end_ns": None,
                         "started_ns": None,
                         "finished_ns": None,
+                        "raw_started_ns": None,
+                        "raw_finished_ns": None,
                         "duration_ms": None,
                     }
                 )
@@ -1462,6 +1495,8 @@ def build_report(records: list[dict[str, Any]]) -> dict[str, Any]:
                         "end_ns": re_rec["at_ns"],
                         "started_ns": parsed["started_ns"],
                         "finished_ns": parsed["finished_ns"],
+                        "raw_started_ns": parsed["raw_started_ns"],
+                        "raw_finished_ns": parsed["raw_finished_ns"],
                         "duration_ms": parsed["duration_ms"],
                     }
                 )
