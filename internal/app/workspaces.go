@@ -863,46 +863,48 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 	return fn(workdir)
 }
 
-// ReadRequest executes a request read, performing a narrow read-only Git
-// bound-branch tip verification ONLY when an open multi-card request has
-// acceptance waivers without a check run or review yet.
+// ReadRequest executes a request read, verifying the live bound branch tip in
+// Git for open all-cards-accepted requests so close readiness matches Git
+// ValidateCloseRevisions (catching both multi-card waived tips AND branch
+// advances past stale runs/reviews).
 func (w *RequestWorkspaces) ReadRequest(ctx context.Context, target store.RequestTarget, q store.RequestQuery) (any, error) {
 	switch target.Action {
 	case "show", "result", "checks":
-		if tip := w.ResolveVerifiedCandidateRevision(ctx, target.RequestID); tip != "" {
-			q.ResolvedCandidateRevision = tip
+		if hint, ok := w.ResolveVerifiedCandidateHint(ctx, target.RequestID); ok {
+			q.ResolvedCandidate = hint
 		}
 	case "list":
 		if probes, err := w.store.ListCandidateRevisionProbeInputs(ctx, q.ProjectID); err == nil && len(probes) > 0 {
 			m := w.currentManager()
-			resolved := make(map[string]string, len(probes))
+			resolved := make(map[string]store.CandidateRevisionHint, len(probes))
 			for _, p := range probes {
 				if tip, vErr := m.VerifyCandidateTipForCards(ctx, p.Workspace, p.CardRevs); vErr == nil && tip != "" {
-					resolved[p.RequestID] = tip
+					resolved[p.RequestID] = store.CandidateRevisionHint{Revision: tip}
+				} else {
+					resolved[p.RequestID] = store.CandidateRevisionHint{Invalid: true}
 				}
 			}
 			if len(resolved) > 0 {
-				q.ResolvedCandidateRevisions = resolved
+				q.ResolvedCandidates = resolved
 			}
 		}
 	}
 	return w.store.ReadRequest(ctx, target, q)
 }
 
-// ResolveVerifiedCandidateRevision returns the Git-verified bound branch tip
-// containing every accepted card for an open multi-card request with waivers
-// (and empty string whenever SQLite already has an authoritative revision or
-// Git ancestry cannot be proven).
-func (w *RequestWorkspaces) ResolveVerifiedCandidateRevision(ctx context.Context, requestID string) string {
+// ResolveVerifiedCandidateHint returns the Git-verified bound branch tip (or
+// Invalid=true when the bound branch fails candidate-tip verification) for an
+// open all-cards-accepted request.
+func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, requestID string) (store.CandidateRevisionHint, bool) {
 	probe, needed, err := w.store.CandidateRevisionProbeInput(ctx, requestID)
 	if err != nil || !needed {
-		return ""
+		return store.CandidateRevisionHint{}, false
 	}
 	tip, err := w.currentManager().VerifyCandidateTipForCards(ctx, probe.Workspace, probe.CardRevs)
-	if err != nil {
-		return ""
+	if err != nil || tip == "" {
+		return store.CandidateRevisionHint{Invalid: true}, true
 	}
-	return tip
+	return store.CandidateRevisionHint{Revision: tip}, true
 }
 
 // MutateRequest executes a request API mutation, preserving authorization and

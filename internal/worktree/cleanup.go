@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -120,7 +121,11 @@ func (m Manager) InspectWorktreeForCleanup(
 	if hasGitOperationInProgress(binding.Identity.AdminGitDir) {
 		addReason("git_operation_in_progress")
 	}
-	out.Clean = checkCleanupIgnoredClean(ctx, binding.Identity.AdminGitDir, binding.WorktreePath, addReason)
+	if nested, nErr := hasNestedGitMetadata(binding.WorktreePath); nErr != nil || nested {
+		addReason("nested_git_repository")
+	}
+	out.Clean = checkCleanupIgnoredClean(ctx, binding.Identity.AdminGitDir, binding.WorktreePath, addReason) &&
+		!slices.Contains(out.Reasons, "nested_git_repository")
 
 	anc, err := isAncestor(ctx, defaultGitTimeout, binding.ProjectRoot, verified.HeadRevision, targetRev)
 	if err != nil || !anc {
@@ -443,6 +448,9 @@ func verifyQuarantinedWorktreeBeforeDelete(ctx context.Context, binding store.Re
 	if hasSubs, sErr := worktreeHasGitlinkEntries(ctx, stagedBinding, rejectGitStderr); sErr != nil || hasSubs {
 		return fmt.Errorf("%w: submodule entries detected before removal", ErrWorkspaceAmbiguous)
 	}
+	if nested, nErr := hasNestedGitMetadata(stagedPath); nErr != nil || nested {
+		return fmt.Errorf("%w: nested git repository detected before removal", ErrWorktreeDirty)
+	}
 	var lateReasons []string
 	if !checkCleanupIgnoredClean(ctx, adminDir, stagedPath, func(r string) {
 		lateReasons = append(lateReasons, r)
@@ -692,6 +700,42 @@ func allCleanupPathsAbsentStrict(binding store.RequestWorkspace, extra []string)
 		}
 	}
 	return true
+}
+
+// hasNestedGitMetadata walks worktreePath without following symlinks and
+// reports true if any subdirectory contains a nested '.git' directory, file,
+// or symlink (excluding the top-level worktree '.git' file). Any directory
+// read error fails closed.
+func hasNestedGitMetadata(worktreePath string) (bool, error) {
+	found := false
+	errStop := errors.New("nested git found")
+	err := filepath.WalkDir(worktreePath, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == worktreePath {
+			return nil
+		}
+		rel, err := filepath.Rel(worktreePath, path)
+		if err != nil {
+			return err
+		}
+		if rel == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == ".git" {
+			found = true
+			return errStop
+		}
+		return nil
+	})
+	if errors.Is(err, errStop) {
+		return true, nil
+	}
+	return found, err
 }
 
 // WorktreePathExists reports whether path still exists on disk.

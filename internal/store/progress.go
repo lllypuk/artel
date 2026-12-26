@@ -18,6 +18,18 @@ func buildRequestProgressTx(
 	outcomes []domain.AcceptanceCheckOutcome,
 	candidateRev string,
 ) (domain.RequestProgressSummary, error) {
+	return buildRequestProgressTxWithHint(ctx, tx, req, criteria, outcomes, candidateRev, false)
+}
+
+func buildRequestProgressTxWithHint(
+	ctx context.Context,
+	tx *sql.Tx,
+	req domain.Request,
+	criteria *domain.RequestAcceptanceCriteria,
+	outcomes []domain.AcceptanceCheckOutcome,
+	candidateRev string,
+	candidateInvalid bool,
+) (domain.RequestProgressSummary, error) {
 	if !req.HasSupportedProtocol() {
 		checksTotal := 0
 		if criteria != nil {
@@ -73,15 +85,10 @@ func buildRequestProgressTx(
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
 	}
-
-	reviewSatisfied := false
-	if req.ReviewRequired {
-		reviewSatisfied, err = latestReviewSatisfiedTx(ctx, tx, req, candidateRev)
-		if err != nil {
-			return domain.RequestProgressSummary{}, err
-		}
+	reviewSatisfied, err := resolveProgressReviewSatisfiedTx(ctx, tx, req, candidateRev, candidateInvalid)
+	if err != nil {
+		return domain.RequestProgressSummary{}, err
 	}
-
 	checksTotal := 0
 	if criteria != nil {
 		checksTotal = len(criteria.Checks)
@@ -89,8 +96,8 @@ func buildRequestProgressTx(
 	return domain.BuildRequestProgressSummary(domain.RequestProgressInput{
 		State:                    req.State,
 		HasResult:                req.Result != nil && validRevision(req.Result.Revision),
-		Blocked:                  blocked,
-		CheckAdmissionBlocked:    checkAdmissionBlocked,
+		Blocked:                  blocked || candidateInvalid,
+		CheckAdmissionBlocked:    checkAdmissionBlocked || candidateInvalid,
 		TotalCards:               totalCards,
 		AcceptedCards:            acceptedCards,
 		ReworkCards:              reworkCards,
@@ -102,6 +109,13 @@ func buildRequestProgressTx(
 		ReviewRequired:           req.ReviewRequired,
 		ReviewSatisfied:          reviewSatisfied,
 	}), nil
+}
+
+func resolveProgressReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domain.Request, candidateRev string, candidateInvalid bool) (bool, error) {
+	if !req.ReviewRequired || candidateInvalid {
+		return false, nil
+	}
+	return latestReviewSatisfiedTx(ctx, tx, req, candidateRev)
 }
 
 func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (blocked, checkAdmissionBlocked bool, err error) {

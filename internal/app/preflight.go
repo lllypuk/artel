@@ -274,7 +274,7 @@ func loadHeadTreeSnapshotIndex(ctx context.Context, projectRoot, headRev string)
 	if err := validateSnapshotSymlinkGraph(symlinks, regularFiles, dirs); err != nil {
 		return headTreeSnapshotIndex{headRev: headRev, errReason: "unsafe_symlink_in_head"}
 	}
-	if err := verifyRawGitRegularBlobs(ctx, gitBin, projectRoot, entries); err != nil {
+	if err := verifyRawGitSnapshotBlobs(ctx, gitBin, projectRoot, entries); err != nil {
 		return headTreeSnapshotIndex{headRev: headRev, errReason: err.Error()}
 	}
 	return headTreeSnapshotIndex{
@@ -392,15 +392,16 @@ func parseGitSymlinkBatchStream(br *bufio.Reader, uniqueOIDs []string) (map[stri
 	return targets, nil
 }
 
-// verifyRawGitRegularBlobs streams `git cat-file --batch-check` metadata (with
-// GIT_NO_LAZY_FETCH=1 and zero blob body reads) to prove every regular file
-// blob in HEAD exists locally and the cumulative exported snapshot size stays
-// within acceptanceSnapshotMaxBytes (128 MiB).
-func verifyRawGitRegularBlobs(ctx context.Context, gitBin, repoDir string, entries []gitTreeEntry) error {
+// verifyRawGitSnapshotBlobs streams `git cat-file --batch-check` metadata (with
+// GIT_NO_LAZY_FETCH=1 and zero blob body reads) to prove EVERY exported blob in
+// HEAD (regular files AND symlinks) exists locally and that the combined
+// exported snapshot size matches readBatchBlobsIntoDir's acceptanceSnapshotMaxBytes
+// (128 MiB) budget.
+func verifyRawGitSnapshotBlobs(ctx context.Context, gitBin, repoDir string, entries []gitTreeEntry) error {
 	oidCounts := make(map[string]int64)
 	uniqueOIDs := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.mode != "100644" && e.mode != "100755" {
+		if e.mode != "100644" && e.mode != "100755" && e.mode != "120000" {
 			continue
 		}
 		if oidCounts[e.oid] == 0 {
@@ -430,7 +431,7 @@ func verifyRawGitRegularBlobs(ctx context.Context, gitBin, repoDir string, entri
 	if err := cmd.Start(); err != nil {
 		return errors.New("snapshot_blob_unavailable")
 	}
-	checkErr := parseGitRegularBlobMetaStream(bufio.NewReader(stdout), uniqueOIDs, oidCounts)
+	checkErr := parseGitSnapshotBlobMetaStream(bufio.NewReader(stdout), uniqueOIDs, oidCounts)
 	if checkErr != nil {
 		cancel()
 		_ = stdout.Close()
@@ -443,7 +444,7 @@ func verifyRawGitRegularBlobs(ctx context.Context, gitBin, repoDir string, entri
 	return nil
 }
 
-func parseGitRegularBlobMetaStream(br *bufio.Reader, uniqueOIDs []string, oidCounts map[string]int64) error {
+func parseGitSnapshotBlobMetaStream(br *bufio.Reader, uniqueOIDs []string, oidCounts map[string]int64) error {
 	var totalBytes int64
 	for _, oid := range uniqueOIDs {
 		line, err := br.ReadString('\n')

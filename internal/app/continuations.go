@@ -73,13 +73,13 @@ func (w *RequestWorkspaces) InspectRequestChain(
 }
 
 func (w *RequestWorkspaces) enrichOpenChainNodeProgress(ctx context.Context, n *domain.RequestChainNode) {
-	tip := w.ResolveVerifiedCandidateRevision(ctx, n.RequestID)
-	if tip == "" {
+	hint, ok := w.ResolveVerifiedCandidateHint(ctx, n.RequestID)
+	if !ok {
 		return
 	}
 	raw, err := w.store.ReadRequest(ctx, store.RequestTarget{
 		Action: "show", Actor: domain.RequestOwner, RequestID: n.RequestID,
-	}, store.RequestQuery{ResolvedCandidateRevision: tip})
+	}, store.RequestQuery{ResolvedCandidate: hint})
 	if err != nil {
 		return
 	}

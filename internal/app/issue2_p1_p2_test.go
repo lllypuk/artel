@@ -1418,4 +1418,74 @@ func TestMultiCardWaiverOnlyProgressUsesGitVerifiedBoundBranchTip(t *testing.T) 
 	if p := rawChecks.(domain.RequestAcceptanceSnapshot).Progress; p == nil || p.ChecksWaived != 1 || p.ResultReadiness != domain.ResultReadyToClose {
 		t.Fatalf("expected checks?revision=B progress ready_to_close, got %+v", p)
 	}
+
+	// revmux 06 [1]: Adding an integration commit C on the bound branch without
+	// updating cards MUST invalidate stale close readiness for B!
+	assertAdvancingBranchDropsStaleCloseReadiness(t, ws, created.ID, started.Workspace.Path)
+}
+
+func assertAdvancingBranchDropsStaleCloseReadiness(t *testing.T, ws *RequestWorkspaces, reqID, wtPath string) {
+	t.Helper()
+	_ = os.WriteFile(filepath.Join(wtPath, "integ_c.txt"), []byte("c\n"), 0o600)
+	runAcceptanceTestGit(t, wtPath, "add", "integ_c.txt")
+	runAcceptanceTestGit(t, wtPath, "commit", "-m", "integ C")
+	shaC := runAcceptanceTestGit(t, wtPath, "rev-parse", "HEAD")
+	rawMoved, err := ws.ReadRequest(t.Context(), store.RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawMoved.(domain.Request).Progress; p == nil || p.ResultReadiness == domain.ResultReadyToClose || p.ChecksWaived != 0 {
+		t.Fatalf("advancing bound branch to C must drop stale ready_to_close for B, got %+v", p)
+	}
+	rawChecksC, err := ws.ReadRequest(t.Context(), store.RequestTarget{Action: "checks", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{Revision: shaC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawChecksC.(domain.RequestAcceptanceSnapshot).Progress; p == nil || p.ResultReadiness == domain.ResultReadyToClose {
+		t.Fatalf("checks?revision=C must not claim ready_to_close before C is verified/waived, got %+v", p)
+	}
+}
+
+// Observable failure (revmux 06 [2]): a nested .git repository initialized
+// inside a tracked subdirectory is invisible to git status, so cleanup MUST
+// detect and refuse it (nested_git_repository) instead of deleting its history.
+func TestWorktreeCleanupRefusesNestedGitRepoInTrackedSubdir(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(repoDir, "vendor", "lib"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "vendor", "lib", "pkg.js"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runAcceptanceTestGit(t, repoDir, "add", "vendor/lib/pkg.js")
+	runAcceptanceTestGit(t, repoDir, "commit", "-m", "add vendor lib")
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, nil)
+	ws := NewRequestWorkspaces(s, dataDir)
+
+	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "nested git check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	sha, started := completeSingleCardRequest(t, s, ws, req.ID, "ok.txt", "ok\n", nil, nil)
+	runAcceptanceTestGit(t, repoDir, "merge", "--no-ff", "-m", "merge nested", sha)
+
+	// Initialize an independent nested git repo inside tracked vendor/lib/!
+	nestedDir := filepath.Join(started.Workspace.Path, "vendor", "lib")
+	runAcceptanceTestGit(t, nestedDir, "init", "-b", "nested-local")
+	runAcceptanceTestGit(t, nestedDir, "add", "pkg.js")
+	runAcceptanceTestGit(t, nestedDir, "commit", "-m", "nested history")
+
+	prev, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", []string{req.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev.EligibleCount != 0 || prev.SkippedCount != 1 || !slices.Contains(prev.Skipped[0].SkipReasons, "nested_git_repository") {
+		t.Fatalf("expected nested_git_repository skip, got %+v", prev)
+	}
 }
