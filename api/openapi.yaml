@@ -105,7 +105,6 @@ paths:
                   maxItems: 24
                   items: {type: string, minLength: 1, maxLength: 512}
                 delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
-                delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
                 flow_target_branch: {type: string, minLength: 1, maxLength: 255}
                 flow_timezone: {type: string, minLength: 1, maxLength: 128}
                 flow_previous_request: {$ref: '#/components/schemas/UUID'}

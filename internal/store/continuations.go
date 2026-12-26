@@ -55,6 +55,7 @@ func migrateContinuationsAndCleanupV40(ctx context.Context, tx *sql.Tx, version 
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT request_id,parent_request_id,root_request_id,project_id,chain_depth,pinned_base_revision,pinned_repo_common_dir,carried_unmet_checks_json,carried_notes_json,parent_team_json,created_at FROM request_continuations LIMIT 0",
 		"SELECT project_id,key,payload_hash,status,body,created_at FROM worktree_cleanup_receipts LIMIT 0",
+		"SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at FROM worktree_cleanup_intents LIMIT 0",
 		"SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,cleaned_at,cleaned_target_branch,cleaned_target_revision,worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker FROM request_workspaces LIMIT 0",
 	}, "invalid v40 continuations/cleanup schema")
 }
@@ -261,10 +262,18 @@ func (t *requestTx) verifyFollowUpParentWorkspace(parent domain.Request, guard *
 	if !hasParentWS || (parentWS.State != RequestWorkspaceReady && parentWS.State != RequestWorkspaceCleaned) {
 		return RequestWorkspace{}, domain.Conflict("parent request workspace provenance is unavailable")
 	}
+	var currentRoot string
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT root_path FROM projects WHERE id=?", parent.ProjectID).Scan(&currentRoot); err != nil {
+		return RequestWorkspace{}, err
+	}
+	if currentRoot != parentWS.ProjectRoot {
+		return RequestWorkspace{}, domain.Conflict("project root changed since parent request; restore matching repository root before creating follow-up")
+	}
 	if guard != nil && guard.VerifiedFollowUpParent != nil {
 		vp := guard.VerifiedFollowUpParent
 		if vp.ParentRequestID != parent.ID || vp.ProjectID != parent.ProjectID ||
-			vp.ResultRevision != parent.Result.Revision || vp.RepoCommonDir != parentWS.RepoCommonDir {
+			vp.ResultRevision != parent.Result.Revision || vp.RepoCommonDir != parentWS.RepoCommonDir ||
+			vp.ProjectRoot != currentRoot {
 			return RequestWorkspace{}, domain.Conflict("parent request revision or repository binding changed before follow-up commit")
 		}
 	}
@@ -399,15 +408,28 @@ func (t *requestTx) mergeFollowUpAcceptanceChecks(projectID, parentID string, ex
 	if err != nil {
 		return nil, err
 	}
-	var parentSpecs []domain.AcceptanceCheckSpec
+	// Current project baseline wins on overlapping check IDs so updating a
+	// project baseline profile never permanently blocks follow-ups to older
+	// completed requests; parent-only checks are preserved, and caller extras
+	// are still strictly validated against the combined baseline.
+	combined := append([]domain.AcceptanceCheckSpec(nil), projectChecks...)
+	seen := make(map[string]struct{}, len(combined))
+	for _, b := range combined {
+		seen[b.ID] = struct{}{}
+	}
 	if parentCriteria != nil {
-		parentSpecs = parentCriteria.Checks
+		for _, ps := range parentCriteria.Checks {
+			if _, exists := seen[ps.ID]; exists {
+				continue
+			}
+			seen[ps.ID] = struct{}{}
+			combined = append(combined, ps)
+		}
 	}
-	withParent, err := domain.MergeProjectAndRequestAcceptanceChecks(projectChecks, parentSpecs)
-	if err != nil {
-		return nil, err
+	if len(combined) > domain.MaxAcceptanceChecksPerRequest {
+		return nil, domain.Invalid(fmt.Sprintf("combined project baseline and parent acceptance checks exceed limit %d", domain.MaxAcceptanceChecksPerRequest))
 	}
-	return domain.MergeProjectAndRequestAcceptanceChecks(withParent, extra)
+	return domain.MergeProjectAndRequestAcceptanceChecks(combined, extra)
 }
 
 func extractParentWaivedCheckIDs(res *domain.RequestResult) []string {

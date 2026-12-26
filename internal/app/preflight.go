@@ -1,10 +1,16 @@
 package app
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -139,7 +145,7 @@ func (r *ProjectReadiness) Preflight(ctx context.Context, projectID string, chec
 			execOK = false
 		}
 	}
-	verifierOK := !verifierCheck.Required || verifierCheck.Status == CheckPass
+	verifierOK := (!verifierCheck.Required && !verifierCheck.Configured) || verifierCheck.Status == CheckPass
 	for _, rc := range requiredOutcomes {
 		if !rc.Available {
 			verifierOK = false
@@ -255,15 +261,18 @@ func loadHeadTreeSnapshotIndex(ctx context.Context, projectRoot, headRev string)
 	if err != nil {
 		return headTreeSnapshotIndex{headRev: headRev, errReason: "invalid_git_tree"}
 	}
-	symlinks := make(map[string]string)
+	var symlinkEntries []gitTreeEntry
 	for _, e := range entries {
 		if e.mode == "120000" {
-			_, cleanRel, skip, vErr := validateSnapshotPath("/snapshot", e.path)
-			if vErr != nil || skip {
-				return headTreeSnapshotIndex{headRev: headRev, errReason: "invalid_git_tree"}
-			}
-			symlinks[filepath.ToSlash(cleanRel)] = e.oid
+			symlinkEntries = append(symlinkEntries, e)
 		}
+	}
+	symlinks, err := readRawGitSymlinkTargets(ctx, gitBin, projectRoot, symlinkEntries)
+	if err != nil {
+		return headTreeSnapshotIndex{headRev: headRev, errReason: "invalid_git_tree"}
+	}
+	if err := validateSnapshotSymlinkGraph(symlinks, regularFiles, dirs); err != nil {
+		return headTreeSnapshotIndex{headRev: headRev, errReason: "unsafe_symlink_in_head"}
 	}
 	return headTreeSnapshotIndex{
 		headRev:      headRev,
@@ -272,6 +281,58 @@ func loadHeadTreeSnapshotIndex(ctx context.Context, projectRoot, headRev string)
 		dirs:         dirs,
 		symlinks:     symlinks,
 	}
+}
+
+func readRawGitSymlinkTargets(ctx context.Context, gitBin, repoDir string, symlinkEntries []gitTreeEntry) (map[string]string, error) {
+	symlinks := make(map[string]string, len(symlinkEntries))
+	if len(symlinkEntries) == 0 {
+		return symlinks, nil
+	}
+	var inBuf bytes.Buffer
+	for _, e := range symlinkEntries {
+		inBuf.WriteString(e.oid)
+		inBuf.WriteByte('\n')
+	}
+	// #nosec G204 -- trusted absolute git binary reading raw symlink blob targets
+	cmd := exec.CommandContext(ctx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch")
+	cmd.Env = safeGitEnv()
+	cmd.Stdin = &inBuf
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(bytes.NewReader(out))
+	for _, e := range symlinkEntries {
+		headerLine, err := br.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		parts := strings.Fields(strings.TrimSpace(headerLine))
+		if len(parts) != 3 || parts[0] != e.oid || parts[1] != "blob" {
+			return nil, errors.New("unexpected cat-file batch header")
+		}
+		size, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || size < 0 || size > 4096 {
+			return nil, errors.New("invalid symlink target size")
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return nil, err
+		}
+		if _, err := br.ReadByte(); err != nil { // trailing LF
+			return nil, err
+		}
+		_, cleanRel, skip, vErr := validateSnapshotPath("/snapshot", e.path)
+		if vErr != nil || skip {
+			return nil, errors.New("invalid symlink path")
+		}
+		target := string(buf)
+		if strings.ContainsRune(target, 0) || filepath.IsAbs(target) || strings.HasPrefix(target, "/") {
+			return nil, errors.New("unsafe symlink target")
+		}
+		symlinks[filepath.ToSlash(cleanRel)] = target
+	}
+	return symlinks, nil
 }
 
 func (r *ProjectReadiness) buildVerifierPreflight(
@@ -653,15 +714,56 @@ func checkRequiredCommittedPath(headTree *headTreeSnapshotIndex, relPath string)
 		}
 		return PathPreflightStatus{Path: relPath, Available: false, Reason: reason}
 	}
-	slashRel := filepath.ToSlash(clean)
-	if _, ok := headTree.regularFiles[slashRel]; ok {
+	finalPath, reason := resolveHeadTreePath(headTree, filepath.ToSlash(clean))
+	if reason != "" {
+		return PathPreflightStatus{Path: relPath, Available: false, Reason: reason}
+	}
+	if _, ok := headTree.regularFiles[finalPath]; ok {
 		return PathPreflightStatus{Path: relPath, Available: true}
 	}
-	if _, ok := headTree.dirs[slashRel]; ok {
-		return PathPreflightStatus{Path: relPath, Available: true}
-	}
-	if _, isLink := headTree.symlinks[slashRel]; isLink {
+	if _, ok := headTree.dirs[finalPath]; ok {
 		return PathPreflightStatus{Path: relPath, Available: true}
 	}
 	return PathPreflightStatus{Path: relPath, Available: false, Reason: "not_committed_in_head"}
+}
+
+func resolveHeadTreePath(headTree *headTreeSnapshotIndex, slashPath string) (string, string) {
+	// Resolve component-by-component through validated committed symlinks so
+	// paths through valid in-tree directory symlinks resolve accurately and
+	// dangling/escaping links fail closed.
+	pending := strings.Split(slashPath, "/")
+	var resolved []string
+	expansions := 0
+	for len(pending) > 0 {
+		comp := pending[0]
+		pending = pending[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(resolved) == 0 {
+				return "", "unsafe_symlink"
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+		resolved = append(resolved, comp)
+		cur := strings.Join(resolved, "/")
+		if target, isLink := headTree.symlinks[cur]; isLink {
+			expansions++
+			nextParts := strings.Split(target, "/")
+			if expansions > acceptanceSymlinkMaxExpansions || len(nextParts)+len(pending) > acceptanceSymlinkMaxPending {
+				return "", "unsafe_symlink"
+			}
+			resolved = resolved[:len(resolved)-1]
+			pending = append(nextParts, pending...)
+			continue
+		}
+		if len(pending) > 0 {
+			if _, isDir := headTree.dirs[cur]; !isDir {
+				return "", "not_committed_in_head"
+			}
+		}
+	}
+	return strings.Join(resolved, "/"), ""
 }

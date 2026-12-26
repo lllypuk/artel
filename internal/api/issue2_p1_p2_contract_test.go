@@ -65,12 +65,14 @@ func TestIssue2P1P2OpenAPIContractsAndAuthBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. GET /v1/projects/{id}/preflight validates against OpenAPI.
+	// 1. GET /v1/projects/{id}/preflight validates against OpenAPI and rejects malformed query escaping (revmux 01 [2]).
 	preflightBody := request(t, ownerH, http.MethodGet, "/v1/projects/"+proj.ID+"/preflight", "", "", http.StatusOK)
 	var pf app.ProjectPreflightReport
 	if err := json.Unmarshal(preflightBody, &pf); err != nil || pf.Project.ID != proj.ID {
 		t.Fatalf("unexpected preflight response: %s (%v)", preflightBody, err)
 	}
+	request(t, ownerH, http.MethodGet, "/v1/projects/"+proj.ID+"/preflight?check=%ZZ", "", "", http.StatusBadRequest)
+	request(t, ownerH, http.MethodGet, "/v1/projects/"+proj.ID+"/worktrees/cleanup-preview?target_branch=main&request_id=%ZZ", "", "", http.StatusBadRequest)
 
 	// Create, start, submit, accept, and close parent request A.
 	reqBody := request(t, ownerH, http.MethodPost, "/acp/v1/requests",
@@ -114,10 +116,13 @@ func TestIssue2P1P2OpenAPIContractsAndAuthBoundaries(t *testing.T) {
 	request(t, coordH, http.MethodPost, "/acp/v1/requests/"+reqA.ID+"/close",
 		`{"revision":"`+shaA+`","verification":"ok","summary":"done A","card_versions":["`+card.ID+`@4"]}`, uuid.NewV4().String(), http.StatusOK)
 
-	// 2. Agent grant is forbidden from follow-up and chain (per-request isolation).
+	// 2. Agent grant is forbidden from follow-up and chain (per-request isolation);
+	// follow-up rejects undeclared delivery_limit field (revmux 01 [1]).
 	request(t, coordH, http.MethodPost, "/acp/v1/requests/"+reqA.ID+"/follow-up",
 		`{"goal":"forbidden"}`, uuid.NewV4().String(), http.StatusForbidden)
 	request(t, coordH, http.MethodGet, "/acp/v1/requests/"+reqA.ID+"/chain", "", "", http.StatusForbidden)
+	request(t, ownerH, http.MethodPost, "/acp/v1/requests/"+reqA.ID+"/follow-up",
+		`{"goal":"bad limit","delivery_limit":"local_only"}`, uuid.NewV4().String(), http.StatusBadRequest)
 
 	// 3. Owner creates follow-up B and reads chain -> both validate against OpenAPI!
 	fuBody := request(t, ownerH, http.MethodPost, "/acp/v1/requests/"+reqA.ID+"/follow-up",

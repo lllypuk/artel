@@ -33,4 +33,16 @@ CREATE TABLE IF NOT EXISTS worktree_cleanup_receipts (
  PRIMARY KEY(project_id, key)
 );
 
+CREATE TABLE IF NOT EXISTS worktree_cleanup_intents (
+ project_id TEXT NOT NULL REFERENCES projects(id),
+ key TEXT NOT NULL,
+ payload_hash TEXT NOT NULL CHECK(length(payload_hash) > 0),
+ target_branch TEXT NOT NULL CHECK(length(target_branch) > 0),
+ target_revision TEXT NOT NULL CHECK(length(target_revision) IN (40, 64)),
+ preview_digest TEXT NOT NULL CHECK(length(preview_digest) > 0),
+ items_json TEXT NOT NULL CHECK(json_valid(items_json)),
+ created_at TEXT NOT NULL CHECK(length(created_at) > 0),
+ PRIMARY KEY(project_id, key)
+);
+
 PRAGMA user_version=40;

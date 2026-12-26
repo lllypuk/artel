@@ -96,8 +96,18 @@ func (r *ProjectReadiness) EvaluateTeamSuggestion(
 	snap := r.snapshot()
 	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, projectID)
 	projectPermitted := rep.Checks.Project.Status == CheckPass && rep.Checks.Workspace.Status == CheckPass
-	evaluateContinuationRole(&coord, rep, projectPermitted, hasACPProj, rep.Configured.CoordinatorProfile, acpProj.Coordinator, rep.Checks.ACP.Coordinator)
-	evaluateContinuationRole(&dev, rep, projectPermitted, hasACPProj, rep.Configured.DeveloperProfile, acpProj.Developer, rep.Checks.ACP.Developer)
+	execPreflight := buildExecutorPreflight(snap, hasACPProj, acpProj, rep.Checks.ACP)
+	coordToolsOK := len(execPreflight) > 0 && execPreflight[0].Status == CheckPass
+	devToolsOK := len(execPreflight) > 1 && execPreflight[1].Status == CheckPass
+	var coordPreflightIssues, devPreflightIssues []ReadinessIssue
+	if len(execPreflight) > 0 {
+		coordPreflightIssues = execPreflight[0].Issues
+	}
+	if len(execPreflight) > 1 {
+		devPreflightIssues = execPreflight[1].Issues
+	}
+	evaluateContinuationRole(&coord, rep, projectPermitted, hasACPProj, coordToolsOK, rep.Configured.CoordinatorProfile, acpProj.Coordinator, rep.Checks.ACP.Coordinator, coordPreflightIssues)
+	evaluateContinuationRole(&dev, rep, projectPermitted, hasACPProj, devToolsOK, rep.Configured.DeveloperProfile, acpProj.Developer, rep.Checks.ACP.Developer, devPreflightIssues)
 
 	return domain.ContinuationTeamSuggestion{
 		Coordinator: coord,
@@ -109,39 +119,59 @@ func (r *ProjectReadiness) EvaluateTeamSuggestion(
 func evaluateContinuationRole(
 	dst *domain.ContinuationTeamRole,
 	rep ProjectReadinessReport,
-	projectPermitted, hasACPProj bool,
+	projectPermitted, hasACPProj, rolePreflightOK bool,
 	currentProfileRef *domain.ProfileRef,
 	currentProfile acp.Profile,
 	roleCheck RoleReadinessCheck,
+	preflightIssues []ReadinessIssue,
 ) {
 	if dst.SuggestedProfile == nil && currentProfileRef != nil {
 		dst.SuggestedProfile = cloneConfiguredProfileRef(currentProfileRef)
 	}
-	dst.PermissionsOK = projectPermitted && rep.Configured.ACPProjectConfigured && hasACPProj
-	dst.Available = dst.PermissionsOK && rep.Checks.ACP.Artelctl.Status == CheckPass && roleCheck.Status == CheckPass
-	for _, iss := range rep.Checks.Project.Issues {
-		dst.Issues = append(dst.Issues, iss.Code)
-	}
-	for _, iss := range rep.Checks.Workspace.Issues {
-		dst.Issues = append(dst.Issues, iss.Code)
-	}
-	for _, iss := range rep.Checks.ACP.Issues {
-		dst.Issues = append(dst.Issues, iss.Code)
-	}
-	for _, iss := range rep.Checks.ACP.Artelctl.Issues {
-		dst.Issues = append(dst.Issues, iss.Code)
-	}
-	for _, iss := range roleCheck.Issues {
-		dst.Issues = append(dst.Issues, iss.Code)
-	}
-	if dst.SuggestedProfile != nil && (currentProfileRef == nil ||
-		currentProfileRef.Name != dst.SuggestedProfile.Name ||
-		(dst.SuggestedProfile.Version != "" && currentProfileRef.Version != dst.SuggestedProfile.Version)) {
+	dst.PermissionsOK = projectPermitted && rep.Configured.ACPProjectConfigured && hasACPProj && rep.Checks.ACP.Status == CheckPass
+	dst.Available = dst.PermissionsOK && rep.Checks.ACP.Artelctl.Status == CheckPass && roleCheck.Status == CheckPass && rolePreflightOK
+	dst.Issues = collectUniqueIssueCodes(dst.Issues,
+		rep.Checks.Project.Issues,
+		rep.Checks.Workspace.Issues,
+		rep.Checks.ACP.Issues,
+		rep.Checks.ACP.Artelctl.Issues,
+		roleCheck.Issues,
+		preflightIssues,
+	)
+	if suggestedProfileChanged(dst.SuggestedProfile, currentProfileRef) {
 		dst.Available = false
-		dst.Issues = append(dst.Issues, "suggested_profile_changed")
+		dst.Issues = appendUniqueString(dst.Issues, "suggested_profile_changed")
 	}
 	if dst.ObservedModel != "" && (!hasACPProj || currentProfile.Model != dst.ObservedModel) {
 		dst.Available = false
-		dst.Issues = append(dst.Issues, "observed_model_changed")
+		dst.Issues = appendUniqueString(dst.Issues, "observed_model_changed")
 	}
+}
+
+func collectUniqueIssueCodes(dst []string, groups ...[]ReadinessIssue) []string {
+	for _, group := range groups {
+		for _, iss := range group {
+			dst = appendUniqueString(dst, iss.Code)
+		}
+	}
+	return dst
+}
+
+func appendUniqueString(dst []string, val string) []string {
+	for _, existing := range dst {
+		if existing == val {
+			return dst
+		}
+	}
+	return append(dst, val)
+}
+
+func suggestedProfileChanged(suggested, current *domain.ProfileRef) bool {
+	if suggested == nil {
+		return false
+	}
+	if current == nil || current.Name != suggested.Name {
+		return true
+	}
+	return suggested.Version != "" && current.Version != suggested.Version
 }

@@ -376,7 +376,7 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 	}
 	defer closeResultClient(client)
 	switch command {
-	case "start", "move", "close", "request-review", "run-checks":
+	case "start", "move", "close", "request-review", "run-checks", "follow-up", "chain":
 		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
 	}
 	if err = c.prepare(); err != nil {
@@ -410,6 +410,13 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 }
 
 func printRequestPostReceipt(command string, data json.RawMessage, key string, out, errOut io.Writer) int {
+	if command == "follow-up" {
+		var fu domain.FollowUpCreateResult
+		if err := json.Unmarshal(data, &fu); err != nil || !validCanonicalID(fu.Request.ID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), fu.Request.ID, key)
+	}
 	if command == "run-checks" {
 		var runs []struct {
 			ID         string `json:"id"`

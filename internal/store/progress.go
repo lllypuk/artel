@@ -17,6 +17,22 @@ func buildRequestProgressTx(
 	outcomes []domain.AcceptanceCheckOutcome,
 	candidateRev string,
 ) (domain.RequestProgressSummary, error) {
+	if !req.HasSupportedProtocol() {
+		checksTotal := 0
+		if criteria != nil {
+			checksTotal = len(criteria.Checks)
+		}
+		return domain.BuildRequestProgressSummary(domain.RequestProgressInput{
+			State:                 req.State,
+			HasResult:             req.Result != nil && validRevision(req.Result.Revision),
+			Blocked:               true,
+			CheckAdmissionBlocked: true,
+			ChecksTotal:           checksTotal,
+			CheckOutcomes:         outcomes,
+			ReviewRequired:        req.ReviewRequired,
+			ReviewSatisfied:       false,
+		}), nil
+	}
 	cardsByID, err := loadRequestCardsMapTx(ctx, tx, req.ID)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
@@ -52,7 +68,7 @@ func buildRequestProgressTx(
 		}
 	}
 
-	blocked, err := requestProgressBlockedTx(ctx, tx, req)
+	blocked, checkAdmissionBlocked, err := requestProgressBlockersTx(ctx, tx, req)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
 	}
@@ -73,6 +89,7 @@ func buildRequestProgressTx(
 		State:                    req.State,
 		HasResult:                req.Result != nil && validRevision(req.Result.Revision),
 		Blocked:                  blocked,
+		CheckAdmissionBlocked:    checkAdmissionBlocked,
 		TotalCards:               totalCards,
 		AcceptedCards:            acceptedCards,
 		ReworkCards:              reworkCards,
@@ -86,29 +103,41 @@ func buildRequestProgressTx(
 	}), nil
 }
 
-func requestProgressBlockedTx(ctx context.Context, tx *sql.Tx, req domain.Request) (bool, error) {
+func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (blocked, checkAdmissionBlocked bool, err error) {
 	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
-	blocked, err := rt.isRequestBlocked()
-	if err != nil || blocked {
-		return blocked, err
+	reqBlocked, err := rt.isRequestBlocked()
+	if err != nil {
+		return false, false, err
 	}
 	var openDecision bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil || openDecision {
-		return openDecision, err
-	}
-	if !req.UsesReviewFlow() {
-		return false, nil
-	}
-	hasACP, err := hasTable(ctx, tx, "acp_assignments")
-	if err != nil || !hasACP {
-		return false, err
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil {
+		return false, false, err
 	}
 	var activeDev bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+	if hasACP, hErr := hasTable(ctx, tx, "acp_assignments"); hErr != nil {
+		return false, false, hErr
+	} else if hasACP {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM acp_assignments
  WHERE request_id=? AND participant!='coordinator' AND phase IN ('setup','running')
-)`, req.ID).Scan(&activeDev)
-	return activeDev, err
+)`, req.ID).Scan(&activeDev); err != nil {
+			return false, false, err
+		}
+	}
+	var activeReview bool
+	if hasReviews, hErr := hasTable(ctx, tx, "request_reviews"); hErr != nil {
+		return false, false, hErr
+	} else if hasReviews {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM request_reviews
+ WHERE request_id=? AND state IN ('pending','running')
+)`, req.ID).Scan(&activeReview); err != nil {
+			return false, false, err
+		}
+	}
+	blocked = reqBlocked || openDecision || (req.UsesReviewFlow() && activeDev)
+	checkAdmissionBlocked = openDecision || activeDev || activeReview
+	return blocked, checkAdmissionBlocked, nil
 }
 
 func loadRequestCardsMapTx(ctx context.Context, tx *sql.Tx, requestID string) (map[string]domain.RequestCard, error) {

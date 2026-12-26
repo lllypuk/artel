@@ -21,6 +21,12 @@ type evaluatedCleanupCandidate struct {
 	item domain.WorktreeCleanupItem
 }
 
+type cleanupIntentItem struct {
+	RequestID      string                     `json:"request_id"`
+	ResultRevision string                     `json:"result_revision"`
+	Item           domain.WorktreeCleanupItem `json:"item"`
+}
+
 // PreviewWorktreeCleanup performs a read-only inspection of projectID's
 // request worktrees against an explicit local target branch (refs/heads/<target>).
 // It never mutates Git, disk, or SQLite and returns a deterministic
@@ -42,14 +48,16 @@ func (w *RequestWorkspaces) PreviewWorktreeCleanup(
 		return domain.WorktreeCleanupPreview{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	preview, _, err := w.buildCleanupPreviewLocked(ctx, projectID, projectRoot, targetBranch, cands)
+	preview, _, _, err := w.buildCleanupPreviewLocked(ctx, projectID, projectRoot, targetBranch, cands)
 	return preview, err
 }
 
 // ExecuteWorktreeCleanup removes ONLY clean, unused, locally-merged worktree
 // directories matching a confirmed preview_digest while preserving local
 // branches (artel/request/<id>). Every safety invariant is re-verified under
-// the per-project lock before deleting each worktree.
+// the per-project lock and verify-only Git ref locks before deleting each
+// worktree, and unfinished intents survive daemon restarts without false
+// stale-preview errors on idempotent retry.
 func (w *RequestWorkspaces) ExecuteWorktreeCleanup(
 	ctx context.Context,
 	projectID, key string,
@@ -84,19 +92,22 @@ func (w *RequestWorkspaces) ExecuteWorktreeCleanup(
 	}
 	defer unlock()
 
-	// Re-check receipt under lock in case a concurrent duplicate finished first.
 	if replay, found, err := w.store.LookupWorktreeCleanupReceipt(ctx, projectID, key, payloadHash); err != nil {
 		return store.Result{}, err
 	} else if found {
 		return replay, nil
 	}
+	if intent, found, err := w.store.LookupWorktreeCleanupIntent(ctx, projectID, key, payloadHash); err != nil {
+		return store.Result{}, err
+	} else if found {
+		return w.resumeCleanupIntentLocked(ctx, projectID, key, payloadHash, projectRoot, intent)
+	}
 
-	// Reload store state under lock for full TOCTOU re-verification.
 	cands, projectRoot, err := w.store.ListProjectWorkspacesForCleanup(ctx, projectID, in.RequestIDs)
 	if err != nil {
 		return store.Result{}, err
 	}
-	livePreview, evaluated, err := w.buildCleanupPreviewLocked(ctx, projectID, projectRoot, in.TargetBranch, cands)
+	livePreview, evaluated, targetRepoCommonDir, err := w.buildCleanupPreviewLocked(ctx, projectID, projectRoot, in.TargetBranch, cands)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -104,13 +115,189 @@ func (w *RequestWorkspaces) ExecuteWorktreeCleanup(
 		return store.Result{}, domain.Conflict("worktree cleanup preview is stale; re-run preview before confirming")
 	}
 
-	cleaned, skipped := w.applyCleanupCandidatesLocked(ctx, projectID, projectRoot, in.TargetBranch, livePreview, evaluated)
-	out := domain.WorktreeCleanupResult{
+	intentItems := make([]cleanupIntentItem, 0, len(evaluated))
+	for _, ev := range evaluated {
+		intentItems = append(intentItems, cleanupIntentItem{
+			RequestID:      ev.cand.RequestID,
+			ResultRevision: ev.cand.ResultRevision,
+			Item:           ev.item,
+		})
+	}
+	itemsJSON, err := json.Marshal(intentItems)
+	if err != nil {
+		return store.Result{}, err
+	}
+	if err := w.store.SaveWorktreeCleanupIntent(ctx, store.WorktreeCleanupIntent{
 		ProjectID:      projectID,
+		Key:            key,
+		PayloadHash:    payloadHash,
 		TargetBranch:   in.TargetBranch,
 		TargetRevision: livePreview.TargetRevision,
-		BranchPolicy:   worktreeCleanupBranchPolicyKeep,
 		PreviewDigest:  livePreview.PreviewDigest,
+		ItemsJSON:      string(itemsJSON),
+	}); err != nil {
+		return store.Result{}, err
+	}
+
+	cleaned, skipped := w.applyCleanupCandidatesLocked(ctx, projectID, projectRoot, targetRepoCommonDir, in.TargetBranch, livePreview, evaluated)
+	return w.finalizeCleanupReceipt(ctx, projectID, key, payloadHash, in.TargetBranch, livePreview.TargetRevision, livePreview.PreviewDigest, cleaned, skipped)
+}
+
+// RecoverInterruptedWorktreeCleanups reconciles any request_workspaces left in
+// 'cleaning' state after a daemon crash: intact checkouts roll back to 'ready',
+// while already-removed checkouts with a recorded cleanup intent finish to
+// 'cleaned' so neither the workspace nor an idempotent retry gets stuck.
+func (w *RequestWorkspaces) RecoverInterruptedWorktreeCleanups(ctx context.Context) error {
+	cleaning, err := w.store.ListCleaningWorkspaces(ctx)
+	if err != nil {
+		return err
+	}
+	if len(cleaning) == 0 {
+		return nil
+	}
+	intentTargets := map[string]struct{ branch, rev string }{}
+	if intents, iErr := w.store.ListWorktreeCleanupIntents(ctx); iErr == nil {
+		for _, intent := range intents {
+			var items []cleanupIntentItem
+			if json.Unmarshal([]byte(intent.ItemsJSON), &items) != nil {
+				continue
+			}
+			for _, ii := range items {
+				if ii.Item.Eligible {
+					intentTargets[ii.RequestID] = struct{ branch, rev string }{intent.TargetBranch, intent.TargetRevision}
+				}
+			}
+		}
+	}
+	m := w.currentManager()
+	for _, ws := range cleaning {
+		unlock, lErr := w.lockPath(ctx, ws.ProjectRoot)
+		if lErr != nil {
+			continue
+		}
+		intact, gone := m.ReconcileInterruptedCleanup(ctx, ws)
+		switch {
+		case intact:
+			_ = w.store.RollbackWorktreeCleanup(ctx, ws.RequestID)
+		case gone:
+			if target, ok := intentTargets[ws.RequestID]; ok {
+				_, _ = w.store.FinishWorktreeCleanup(ctx, ws.RequestID, target.branch, target.rev)
+			}
+		}
+		unlock()
+	}
+	return nil
+}
+
+func (w *RequestWorkspaces) resumeCleanupIntentLocked(
+	ctx context.Context,
+	projectID, key, payloadHash, projectRoot string,
+	intent store.WorktreeCleanupIntent,
+) (store.Result, error) {
+	var intentItems []cleanupIntentItem
+	if err := json.Unmarshal([]byte(intent.ItemsJSON), &intentItems); err != nil {
+		return store.Result{}, err
+	}
+	m := w.currentManager()
+	_, targetRepoCommonDir, _ := m.ResolveLocalTargetBranchHead(ctx, projectRoot, "", intent.TargetBranch)
+
+	cleaned := []domain.WorktreeCleanupItem{}
+	skipped := []domain.WorktreeCleanupItem{}
+	for _, ii := range intentItems {
+		if !ii.Item.Eligible {
+			skipped = append(skipped, ii.Item)
+			continue
+		}
+		ws, found, err := w.store.RequestWorkspace(ctx, ii.RequestID)
+		if err != nil {
+			return store.Result{}, err
+		}
+		if !found {
+			item := ii.Item
+			item.Eligible = false
+			item.SkipReasons = append(item.SkipReasons, "workspace_missing")
+			skipped = append(skipped, item)
+			continue
+		}
+		switch ws.State {
+		case store.RequestWorkspaceCleaned:
+			item := ii.Item
+			item.WorkspaceState = ws.State
+			item.Cleaned = true
+			item.BranchKept = true
+			cleaned = append(cleaned, item)
+		case store.RequestWorkspaceCleaning:
+			item, ok := w.reconcileCleaningIntentItem(ctx, m, ws, intent, ii)
+			if ok {
+				cleaned = append(cleaned, item)
+			} else {
+				skipped = append(skipped, item)
+			}
+		case store.RequestWorkspaceReady:
+			ev := evaluatedCleanupCandidate{
+				cand: store.CleanupWorkspaceCandidate{
+					RequestID:      ii.RequestID,
+					ProjectID:      projectID,
+					ResultRevision: ii.ResultRevision,
+					Workspace:      ws,
+				},
+				item: ii.Item,
+			}
+			item, ok := w.removeOneVerifiedCleanupCandidate(ctx, m, projectID, projectRoot, targetRepoCommonDir, intent.TargetBranch, intent.TargetRevision, ev)
+			if ok {
+				cleaned = append(cleaned, item)
+			} else {
+				skipped = append(skipped, item)
+			}
+		default:
+			item := ii.Item
+			item.Eligible = false
+			item.SkipReasons = append(item.SkipReasons, "workspace_not_ready")
+			skipped = append(skipped, item)
+		}
+	}
+	return w.finalizeCleanupReceipt(ctx, projectID, key, payloadHash, intent.TargetBranch, intent.TargetRevision, intent.PreviewDigest, cleaned, skipped)
+}
+
+func (w *RequestWorkspaces) reconcileCleaningIntentItem(
+	ctx context.Context,
+	m worktree.Manager,
+	ws store.RequestWorkspace,
+	intent store.WorktreeCleanupIntent,
+	ii cleanupIntentItem,
+) (domain.WorktreeCleanupItem, bool) {
+	intact, gone := m.ReconcileInterruptedCleanup(ctx, ws)
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer persistCancel()
+	if gone {
+		if updatedWS, err := w.store.FinishWorktreeCleanup(persistCtx, ws.RequestID, intent.TargetBranch, intent.TargetRevision); err == nil {
+			item := ii.Item
+			item.WorkspaceState = updatedWS.State
+			item.Cleaned = true
+			item.BranchKept = true
+			return item, true
+		}
+	}
+	if intact {
+		_ = w.store.RollbackWorktreeCleanup(persistCtx, ws.RequestID)
+	}
+	item := ii.Item
+	item.Eligible = false
+	item.SkipReasons = append(item.SkipReasons, "cleanup_interrupted")
+	return item, false
+}
+
+func (w *RequestWorkspaces) finalizeCleanupReceipt(
+	ctx context.Context,
+	projectID, key, payloadHash, targetBranch, targetRev, previewDigest string,
+	cleaned, skipped []domain.WorktreeCleanupItem,
+) (store.Result, error) {
+	out := domain.WorktreeCleanupResult{
+		ProjectID:      projectID,
+		TargetBranch:   targetBranch,
+		TargetRevision: targetRev,
+		BranchPolicy:   worktreeCleanupBranchPolicyKeep,
+		PreviewDigest:  previewDigest,
 		Cleaned:        cleaned,
 		Skipped:        skipped,
 		CleanedCount:   len(cleaned),
@@ -132,7 +319,7 @@ func (w *RequestWorkspaces) ExecuteWorktreeCleanup(
 
 func (w *RequestWorkspaces) applyCleanupCandidatesLocked(
 	ctx context.Context,
-	projectID, projectRoot, targetBranch string,
+	projectID, projectRoot, targetRepoCommonDir, targetBranch string,
 	livePreview domain.WorktreeCleanupPreview,
 	evaluated []evaluatedCleanupCandidate,
 ) (cleaned, skipped []domain.WorktreeCleanupItem) {
@@ -144,7 +331,7 @@ func (w *RequestWorkspaces) applyCleanupCandidatesLocked(
 		if !ev.item.Eligible {
 			continue
 		}
-		item, ok := w.removeOneVerifiedCleanupCandidate(ctx, m, projectID, projectRoot, targetBranch, livePreview.TargetRevision, ev)
+		item, ok := w.removeOneVerifiedCleanupCandidate(ctx, m, projectID, projectRoot, targetRepoCommonDir, targetBranch, livePreview.TargetRevision, ev)
 		if ok {
 			cleaned = append(cleaned, item)
 		} else {
@@ -157,7 +344,7 @@ func (w *RequestWorkspaces) applyCleanupCandidatesLocked(
 func (w *RequestWorkspaces) removeOneVerifiedCleanupCandidate(
 	ctx context.Context,
 	m worktree.Manager,
-	projectID, projectRoot, targetBranch, expectedTargetRev string,
+	projectID, projectRoot, targetRepoCommonDir, targetBranch, expectedTargetRev string,
 	ev evaluatedCleanupCandidate,
 ) (domain.WorktreeCleanupItem, bool) {
 	ws := ev.cand.Workspace
@@ -167,10 +354,11 @@ func (w *RequestWorkspaces) removeOneVerifiedCleanupCandidate(
 		item.SkipReasons = append(item.SkipReasons, reason)
 		return item, false
 	}
-	// Re-verify target branch SHA and per-worktree cleanliness (including
-	// ignored/untracked files) immediately before removing THIS worktree.
-	curTargetRev, _, tErr := m.ResolveLocalTargetBranchHead(ctx, projectRoot, "", targetBranch)
-	if tErr != nil || curTargetRev != expectedTargetRev {
+	if targetRepoCommonDir != "" && ws.RepoCommonDir != targetRepoCommonDir {
+		return skipWith("repository_mismatch")
+	}
+	curTargetRev, curRepoDir, tErr := m.ResolveLocalTargetBranchHead(ctx, projectRoot, targetRepoCommonDir, targetBranch)
+	if tErr != nil || curTargetRev != expectedTargetRev || (targetRepoCommonDir != "" && curRepoDir != targetRepoCommonDir) {
 		return skipWith("target_branch_changed_before_remove")
 	}
 	recheck := m.InspectWorktreeForCleanup(ctx, ws, ev.cand.ResultRevision, targetBranch, expectedTargetRev)
@@ -181,18 +369,26 @@ func (w *RequestWorkspaces) removeOneVerifiedCleanupCandidate(
 		return skipWith("worktree_changed_before_remove")
 	}
 
-	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	defer persistCancel()
-	if err := w.store.BeginWorktreeCleanup(persistCtx, projectID, ws.RequestID, ws); err != nil {
+	beginCtx, beginCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	beginErr := w.store.BeginWorktreeCleanup(beginCtx, projectID, ws.RequestID, ws)
+	beginCancel()
+	if beginErr != nil {
 		return skipWith("state_changed_before_remove")
 	}
-	if rmErr := m.RemoveCleanedWorktree(ctx, ws); rmErr != nil {
-		if worktree.WorktreePathExists(ws.WorktreePath) {
-			_ = w.store.RollbackWorktreeCleanup(persistCtx, ws.RequestID)
+
+	rmErr := m.RemoveCleanedWorktreeFenced(ctx, ws, targetBranch, expectedTargetRev, ev.item.HeadRevision)
+	// Start a fresh bounded persistence context AFTER Git removal returns so a
+	// slow Git operation cannot expire the final SQLite state update.
+	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer finishCancel()
+	if rmErr != nil {
+		// Only roll back to ready if the full checkout still verifies intact.
+		if _, vErr := m.Verify(finishCtx, ws); vErr == nil {
+			_ = w.store.RollbackWorktreeCleanup(finishCtx, ws.RequestID)
 		}
 		return skipWith("worktree_remove_failed")
 	}
-	updatedWS, finErr := w.store.FinishWorktreeCleanup(persistCtx, ws.RequestID, targetBranch, expectedTargetRev)
+	updatedWS, finErr := w.store.FinishWorktreeCleanup(finishCtx, ws.RequestID, targetBranch, expectedTargetRev)
 	if finErr != nil {
 		return skipWith("cleanup_state_persist_failed")
 	}
@@ -207,11 +403,11 @@ func (w *RequestWorkspaces) buildCleanupPreviewLocked(
 	ctx context.Context,
 	projectID, projectRoot, targetBranch string,
 	cands []store.CleanupWorkspaceCandidate,
-) (domain.WorktreeCleanupPreview, []evaluatedCleanupCandidate, error) {
+) (domain.WorktreeCleanupPreview, []evaluatedCleanupCandidate, string, error) {
 	m := w.currentManager()
-	targetRev, _, err := m.ResolveLocalTargetBranchHead(ctx, projectRoot, "", targetBranch)
+	targetRev, targetRepoCommonDir, err := m.ResolveLocalTargetBranchHead(ctx, projectRoot, "", targetBranch)
 	if err != nil {
-		return domain.WorktreeCleanupPreview{}, nil, MapWorkspaceAPIError(err)
+		return domain.WorktreeCleanupPreview{}, nil, "", MapWorkspaceAPIError(err)
 	}
 
 	eligible := []domain.WorktreeCleanupItem{}
@@ -230,7 +426,12 @@ func (w *RequestWorkspaces) buildCleanupPreviewLocked(
 			ResultRevision: cand.ResultRevision,
 		}
 		reasons := append([]string{}, cand.StoreReasons...)
-		if ws.State == store.RequestWorkspaceReady {
+		if ws.RepoCommonDir != targetRepoCommonDir {
+			reasons = append(reasons, "repository_mismatch")
+		}
+		// Never run live Git probes on workspaces already excluded by store
+		// blockers or repository identity mismatch.
+		if ws.State == store.RequestWorkspaceReady && len(reasons) == 0 {
 			gitInspect := m.InspectWorktreeForCleanup(ctx, ws, cand.ResultRevision, targetBranch, targetRev)
 			item.HeadRevision = gitInspect.HeadRevision
 			item.Merged = gitInspect.Merged
@@ -262,7 +463,7 @@ func (w *RequestWorkspaces) buildCleanupPreviewLocked(
 		SkippedCount:   len(skipped),
 		GeneratedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	return preview, evaluated, nil
+	return preview, evaluated, targetRepoCommonDir, nil
 }
 
 func computeCleanupPreviewDigest(projectID, targetBranch, targetRev string, evaluated []evaluatedCleanupCandidate) string {

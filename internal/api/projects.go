@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -301,7 +302,11 @@ func handleProjectPreflight(w http.ResponseWriter, r *http.Request, readiness *a
 	}
 	var checks []string
 	if r.URL.RawQuery != "" {
-		params := r.URL.Query()
+		params, qErr := url.ParseQuery(r.URL.RawQuery)
+		if qErr != nil {
+			publicError(w, domain.Invalid("invalid query parameter encoding"))
+			return
+		}
 		for k, vals := range params {
 			if k != "check" {
 				publicError(w, domain.Invalid("unknown query parameter"))
@@ -339,7 +344,11 @@ func handleWorktreeCleanupPreview(w http.ResponseWriter, r *http.Request, worksp
 		publicError(w, domain.Invalid("canonical project UUID required"))
 		return
 	}
-	params := r.URL.Query()
+	params, qErr := url.ParseQuery(r.URL.RawQuery)
+	if qErr != nil {
+		publicError(w, domain.Invalid("invalid query parameter encoding"))
+		return
+	}
 	var targetBranch string
 	var reqIDs []string
 	for k, vals := range params {

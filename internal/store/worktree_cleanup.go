@@ -339,7 +339,8 @@ func (s *Store) LookupWorktreeCleanupReceipt(ctx context.Context, projectID, key
 	return Result{Status: status, Body: body}, true, tx.Commit()
 }
 
-// SaveWorktreeCleanupReceipt stores an idempotent cleanup response for (projectID, key).
+// SaveWorktreeCleanupReceipt stores an idempotent cleanup response for (projectID, key)
+// and deletes any matching in-progress cleanup intent in the same transaction.
 func (s *Store) SaveWorktreeCleanupReceipt(ctx context.Context, projectID, key, payloadHash string, res Result) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -353,5 +354,143 @@ func (s *Store) SaveWorktreeCleanupReceipt(ctx context.Context, projectID, key, 
 	if err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM worktree_cleanup_intents WHERE project_id=? AND key=?", projectID, key); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// WorktreeCleanupIntent persists the accepted cleanup operation before removing
+// any directories so retries after a crash between FinishWorktreeCleanup and
+// SaveWorktreeCleanupReceipt can resume or reconstruct the receipt deterministically.
+type WorktreeCleanupIntent struct {
+	ProjectID      string
+	Key            string
+	PayloadHash    string
+	TargetBranch   string
+	TargetRevision string
+	PreviewDigest  string
+	ItemsJSON      string
+	CreatedAt      string
+}
+
+// SaveWorktreeCleanupIntent durably records an accepted cleanup intent.
+func (s *Store) SaveWorktreeCleanupIntent(ctx context.Context, intent WorktreeCleanupIntent) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := intent.CreatedAt
+	if now == "" {
+		now = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO worktree_cleanup_intents(
+ project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at
+) VALUES(?,?,?,?,?,?,?,?)`,
+		intent.ProjectID, intent.Key, intent.PayloadHash, intent.TargetBranch,
+		intent.TargetRevision, intent.PreviewDigest, intent.ItemsJSON, now)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// LookupWorktreeCleanupIntent returns an unfinished cleanup intent for (projectID, key).
+func (s *Store) LookupWorktreeCleanupIntent(ctx context.Context, projectID, key, payloadHash string) (WorktreeCleanupIntent, bool, error) {
+	if !observerUUID(projectID) || !observerUUID(key) {
+		return WorktreeCleanupIntent{}, false, domain.Invalid("canonical project and idempotency UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return WorktreeCleanupIntent{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var out WorktreeCleanupIntent
+	err = tx.QueryRowContext(ctx, `SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at
+ FROM worktree_cleanup_intents WHERE project_id=? AND key=?`, projectID, key).Scan(
+		&out.ProjectID, &out.Key, &out.PayloadHash, &out.TargetBranch,
+		&out.TargetRevision, &out.PreviewDigest, &out.ItemsJSON, &out.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorktreeCleanupIntent{}, false, tx.Commit()
+	}
+	if err != nil {
+		return WorktreeCleanupIntent{}, false, err
+	}
+	if out.PayloadHash != payloadHash {
+		return WorktreeCleanupIntent{}, false, domain.Conflict("idempotency key already used with a different cleanup payload")
+	}
+	return out, true, tx.Commit()
+}
+
+// ListCleaningWorkspaces returns every workspace currently left in 'cleaning'
+// state (for startup or pre-cleanup recovery).
+func (s *Store) ListCleaningWorkspaces(ctx context.Context) ([]RequestWorkspace, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, "SELECT request_id FROM request_workspaces WHERE state=?", RequestWorkspaceCleaning)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	out := make([]RequestWorkspace, 0, len(ids))
+	for _, id := range ids {
+		ws, found, err := loadRequestWorkspace(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			out = append(out, ws)
+		}
+	}
+	return out, tx.Commit()
+}
+
+// ListWorktreeCleanupIntents returns all unfinished cleanup intents for
+// startup crash reconciliation.
+func (s *Store) ListWorktreeCleanupIntents(ctx context.Context) ([]WorktreeCleanupIntent, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at
+ FROM worktree_cleanup_intents ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []WorktreeCleanupIntent
+	for rows.Next() {
+		var intent WorktreeCleanupIntent
+		if err := rows.Scan(
+			&intent.ProjectID, &intent.Key, &intent.PayloadHash, &intent.TargetBranch,
+			&intent.TargetRevision, &intent.PreviewDigest, &intent.ItemsJSON, &intent.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, intent)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, tx.Commit()
 }

@@ -144,6 +144,10 @@ func runResolvedDaemon(
 		defer func() { _ = cleanupLock.Close() }()
 	}
 	workspaces := app.NewRequestWorkspacesWithRuntime(database, opts.paths.DataDir, runtime)
+	if err = workspaces.RecoverInterruptedWorktreeCleanups(ctx); err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteld: cannot reconcile interrupted worktree cleanups")
+		return 1
+	}
 	readiness := app.NewProjectReadinessWithRuntime(database, opts.paths, instance, runtime)
 	projectAttachment := app.NewProjectAttachmentService(database, runtime, readiness, opts.paths, instance, checkLocks)
 	record, tlsConfig, err := local.NewDaemonTLS(listener.Addr().String(), instance)

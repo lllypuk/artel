@@ -79,6 +79,7 @@ type RequestProgressInput struct {
 	State                    string
 	HasResult                bool
 	Blocked                  bool
+	CheckAdmissionBlocked    bool
 	TotalCards               int
 	AcceptedCards            int
 	ReworkCards              int
@@ -133,17 +134,17 @@ func tallyCheckOutcomes(out *RequestProgressSummary, outcomes []AcceptanceCheckO
 			out.ChecksWaived++
 		case string(AcceptanceCheckQueued), string(AcceptanceCheckRunning):
 			running = true
-		case string(AcceptanceCheckUnavailable):
+		case string(AcceptanceCheckUnavailable),
+			string(AcceptanceCheckTimedOut),
+			string(AcceptanceCheckError),
+			string(AcceptanceCheckInterrupted):
 			out.ChecksUnavailable++
 			reason := oc.CheckID
 			if oc.Summary != "" {
 				reason = oc.CheckID + ": " + oc.Summary
 			}
 			unavailReasons = append(unavailReasons, reason)
-		case string(AcceptanceCheckFailed),
-			string(AcceptanceCheckTimedOut),
-			string(AcceptanceCheckError),
-			string(AcceptanceCheckInterrupted):
+		case string(AcceptanceCheckFailed):
 			out.ChecksFailed++
 		}
 	}
@@ -171,6 +172,8 @@ func classifyVerificationReadiness(in RequestProgressInput, out RequestProgressS
 		return VerificationChecksFailed
 	case in.HasCandidateRevision && out.ChecksPassed+out.ChecksWaived == in.ChecksTotal:
 		return VerificationChecksSatisfied
+	case in.CheckAdmissionBlocked:
+		return VerificationNotReadyForChecks
 	default:
 		return VerificationReadyForChecks
 	}

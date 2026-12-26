@@ -25,7 +25,7 @@ var requestRoutes = []requestRoute{
 	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
-	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	{"GET", "/{request}/chain", "chain", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
 	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
@@ -61,6 +61,7 @@ func handleWorkRequestChain(w http.ResponseWriter, r *http.Request, target store
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
 	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
 	chain, err := workspaces.InspectRequestChain(ctx, target.RequestID, readiness)
 	if err != nil {
 		publicError(w, err)

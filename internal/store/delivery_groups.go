@@ -1114,6 +1114,9 @@ func resolveSingleMemberRepoBindingTx(ctx context.Context, tx *sql.Tx, requestID
 		}
 	}
 	if hasWS {
+		if ws.State == RequestWorkspaceCleaning || ws.State == RequestWorkspaceCleaned {
+			return "", "", domain.Conflict("delivery group member workspace is cleaning or already cleaned")
+		}
 		if ws.ProjectRoot == "" || ws.RepoCommonDir == "" {
 			return "", "", domain.Conflict("delivery group member has incomplete source repository binding")
 		}

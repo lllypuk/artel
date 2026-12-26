@@ -863,3 +863,302 @@ func newTestCheckRuntime(t *testing.T, dataDir, projectID string, checks map[str
 	}
 	return rt
 }
+
+// Observable failures (revmux 01 [8], [11]):
+//   - Preflight must fail when a verifier profile is configured and broken even
+//     if the project has no baseline acceptance_checks.
+//   - Preflight must fail when required_paths points at a committed dangling symlink.
+func TestPreflightConfiguredVerifierAndDanglingSymlink(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	if err := os.Symlink("nonexistent-target.js", filepath.Join(repoDir, "dangling.js")); err != nil {
+		t.Fatal(err)
+	}
+	runAcceptanceTestGit(t, repoDir, "add", "dangling.js")
+	runAcceptanceTestGit(t, repoDir, "commit", "-m", "add dangling symlink")
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	// Project with NO baseline acceptance_checks.
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, nil)
+
+	verifierDir := t.TempDir()
+	agentDir := t.TempDir()
+	goodVerifier := writeTestExecScript(t, verifierDir, "ok-verifier", "#!/bin/sh\nexit 0\n")
+	fakeAgent := writeTestExecScript(t, agentDir, "fake-agent", "#!/bin/sh\nexit 0\n")
+	coordHome := filepath.Join(t.TempDir(), "coord-home")
+	devHome := filepath.Join(t.TempDir(), "dev-home")
+	_ = os.Mkdir(coordHome, 0o700)
+	_ = os.Mkdir(devHome, 0o700)
+
+	makeReadiness := func(check acp.DeliveryCheck) *ProjectReadiness {
+		return NewProjectReadiness(s, local.Paths{DataDir: dataDir}, "inst", true, acp.Config{
+			Artelctl: fakeAgent,
+			Projects: map[string]acp.Project{
+				proj.ID: {
+					Coordinator: acp.Profile{Command: []string{fakeAgent}, Home: coordHome, Model: "m1"},
+					Developer:   acp.Profile{Command: []string{fakeAgent}, Home: devHome, Model: "m1"},
+					DeliveryChecks: &acp.DeliveryChecksConfig{
+						Default:        "p_opt",
+						TimeoutSeconds: 10,
+						Checks:         map[string]acp.DeliveryCheck{"p_opt": check},
+					},
+				},
+			},
+		})
+	}
+
+	// [8]: Configured verifier with missing tool fails preflight even with zero baseline checks.
+	repBroken, err := makeReadiness(acp.DeliveryCheck{
+		Command:       []string{goodVerifier},
+		Isolation:     acp.DeliveryCheckIsolationExternal,
+		RequiredTools: []string{"missing-verifier-tool-xyz"},
+	}).Preflight(t.Context(), proj.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repBroken.Ready || repBroken.EnvironmentStatus != domain.EnvironmentUnavailable || repBroken.Verifier.Status != CheckFail {
+		t.Fatalf("broken configured verifier must fail preflight even without baseline checks: %+v", repBroken)
+	}
+
+	// [11]: Committed dangling symlink in required_paths MUST fail preflight.
+	repDangling, err := makeReadiness(acp.DeliveryCheck{
+		Command:       []string{goodVerifier},
+		Isolation:     acp.DeliveryCheckIsolationExternal,
+		RequiredPaths: []string{"dangling.js"},
+	}).Preflight(t.Context(), proj.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repDangling.Ready || repDangling.Verifier.Status != CheckFail {
+		t.Fatalf("dangling committed symlink must fail preflight: %+v", repDangling)
+	}
+}
+
+// Observable failures (revmux 01 [19], [20], [21], [22], [23]):
+//   - Open decision blocks check readiness (not_ready_for_checks).
+//   - Interrupted acceptance check maps to environment_unavailable (not checks_failed).
+//   - Updating project baseline check profile does NOT block follow-up creation.
+//   - Project root drift rejects follow-up creation.
+//   - Delivery group creation rejects cleaned worktree members.
+func TestRevmux01ProgressFollowUpAndDeliveryGroupHardening(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	otherRepoDir, _ := initAcceptanceCheckGitRepo(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, []domain.AcceptanceCheckSpec{
+		{ID: "chk_a", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_v1"},
+	})
+	rt := newTestCheckRuntime(t, dataDir, proj.ID, map[string]acp.DeliveryCheck{
+		"p_v1": {Command: []string{"/bin/true"}},
+		"p_v2": {Command: []string{"/bin/true"}},
+	})
+	ws := NewRequestWorkspacesWithRuntime(s, dataDir, rt)
+
+	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "revmux01 hardening"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created domain.Request
+	_ = json.Unmarshal(res.Body, &created)
+	cardID, headSHA := startAndAcceptSingleTestCard(t, ws, created.ID)
+
+	// [19] & [20]: Open decision blocks check readiness; interrupted check maps to environment_unavailable.
+	assertProgressDecisionAndInterrupted(t, s, ws, proj.ID, created.ID, cardID, headSHA)
+
+	// Waive check and close parent request.
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: created.ID, CheckID: "chk_a"},
+		uuid.NewV4().String(), store.RequestInput{CriteriaVersion: 1, Revision: headSHA, Scope: "pilot", Reason: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: created.ID},
+		uuid.NewV4().String(), store.RequestInput{Revision: headSHA, Verification: "ok", Summary: "done", CardVersions: []string{cardID + "@4"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// [21], [22], [23]: Baseline update, cleaned delivery group rejection, and project root drift.
+	assertFollowUpBaselineDriftAndDeliveryGroup(t, s, ws, proj, repoDir, otherRepoDir, created.ID, headSHA)
+}
+
+func assertProgressDecisionAndInterrupted(t *testing.T, s *store.Store, ws *RequestWorkspaces, projID, reqID, cardID, headSHA string) {
+	t.Helper()
+	decRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "ask", Actor: domain.Coordinator, RequestID: reqID},
+		uuid.NewV4().String(), store.RequestInput{Question: "confirm?", Scope: "pilot", Options: []string{"yes", "no"}, Recommendation: "yes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec domain.RequestDecision
+	_ = json.Unmarshal(decRes.Body, &dec)
+	vBlocked, err := s.ReadRequest(t.Context(), store.RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := vBlocked.(domain.Request).Progress; p == nil || p.VerificationReadiness != domain.VerificationNotReadyForChecks {
+		t.Fatalf("open decision must yield not_ready_for_checks, got %+v", p)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "answer", Actor: domain.RequestOwner, RequestID: reqID, DecisionID: dec.ID},
+		uuid.NewV4().String(), store.RequestInput{Choice: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID},
+		uuid.NewV4().String(), store.RequestInput{Revision: headSHA, CardVersions: []string{cardID + "@4"}}); err != nil {
+		t.Fatal(err)
+	}
+	work, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{})
+	if err != nil || work == nil || work.AcceptanceCheck == nil {
+		t.Fatalf("claim check: %v %v", work, err)
+	}
+	if _, err := s.FinishAcceptanceCheck(t.Context(), work.AcceptanceCheck, store.AcceptanceCheckFinish{
+		State: domain.AcceptanceCheckInterrupted, Summary: "daemon restarted mid-check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vInt, _ := s.ReadRequest(t.Context(), store.RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{})
+	if p := vInt.(domain.Request).Progress; p == nil || p.VerificationReadiness != domain.VerificationEnvUnavailable || p.ResultReadiness != domain.ResultEnvUnavailable {
+		t.Fatalf("interrupted check must yield environment_unavailable, got %+v", p)
+	}
+}
+
+func assertFollowUpBaselineDriftAndDeliveryGroup(t *testing.T, s *store.Store, ws *RequestWorkspaces, proj domain.Project, repoDir, otherRepoDir, reqID, headSHA string) {
+	t.Helper()
+	updatedChecks := []domain.AcceptanceCheckSpec{
+		{ID: "chk_a", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_v2"},
+	}
+	if _, err := New(s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+proj.ID, Command{
+		Action: EditProject, ProjectID: proj.ID, ExpectedVersion: proj.Version, AcceptanceChecks: &updatedChecks,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fuRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "follow-up", Actor: domain.RequestOwner, RequestID: reqID},
+		uuid.NewV4().String(), store.RequestInput{Goal: "follow-up after baseline profile update"})
+	if err != nil {
+		t.Fatalf("follow-up must survive baseline profile update: %v", err)
+	}
+	var fu domain.FollowUpCreateResult
+	_ = json.Unmarshal(fuRes.Body, &fu)
+	if fu.Request.AcceptanceCriteria == nil || len(fu.Request.AcceptanceCriteria.Checks) != 1 || fu.Request.AcceptanceCriteria.Checks[0].Profile != "p_v2" {
+		t.Fatalf("expected updated baseline profile p_v2 on follow-up, got %+v", fu.Request.AcceptanceCriteria)
+	}
+	runAcceptanceTestGit(t, repoDir, "merge", "--no-ff", "-m", "merge parent", headSHA)
+	prev, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", nil)
+	if err != nil || prev.EligibleCount != 1 {
+		t.Fatalf("preview: %v %+v", err, prev)
+	}
+	if _, err := ws.ExecuteWorktreeCleanup(t.Context(), proj.ID, uuid.NewV4().String(), domain.WorktreeCleanupExecuteInput{
+		TargetBranch: "main", PreviewDigest: prev.PreviewDigest, Confirm: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), store.CreateDeliveryGroupInput{
+		Actor:         domain.RequestOwner,
+		ProjectID:     proj.ID,
+		SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		TargetBranch:  "main",
+		Members:       []domain.DeliveryGroupMemberSpec{{RequestID: reqID}},
+	}); err == nil {
+		t.Fatal("delivery group must reject cleaned request workspace")
+	}
+	if _, err := New(s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+proj.ID, Command{
+		Action: EditProject, ProjectID: proj.ID, ExpectedVersion: proj.Version + 1, RootPath: &otherRepoDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "follow-up", Actor: domain.RequestOwner, RequestID: reqID},
+		uuid.NewV4().String(), store.RequestInput{Goal: "follow-up after root drift"}); err == nil {
+		t.Fatal("expected follow-up rejected after project root_path drifted")
+	}
+}
+
+// Observable failures (revmux 01 [9], [10]):
+//   - Crash while workspace is in 'cleaning' before delete recovers back to 'ready'.
+//   - Crash after RemoveCleanedWorktreeFenced + FinishWorktreeCleanup (before
+//     SaveWorktreeCleanupReceipt) resumes from durable intent on same-key retry
+//     and replays 200 OK instead of 409 stale-preview.
+func TestWorktreeCleanupCrashRecoveryAndIntentResume(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, nil)
+	ws := NewRequestWorkspaces(s, dataDir)
+
+	// 1. Create and merge two closed requests R1 and R2.
+	mkMerged := func(name string) (string, string, domain.Request) {
+		res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
+			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r domain.Request
+		_ = json.Unmarshal(res.Body, &r)
+		sha, started := completeSingleCardRequest(t, s, ws, r.ID, name+".txt", name+"\n", nil, nil)
+		runAcceptanceTestGit(t, repoDir, "merge", "--no-ff", "-m", "merge "+name, sha)
+		return r.ID, sha, started
+	}
+	r1, _, _ := mkMerged("crash_intact")
+	r2, sha2, _ := mkMerged("crash_post_delete")
+
+	// Case A: simulate crash while R1 is in 'cleaning' with intact checkout on disk.
+	ws1, ok, err := s.RequestWorkspace(t.Context(), r1)
+	if err != nil || !ok {
+		t.Fatalf("load ws1: %v %v", ok, err)
+	}
+	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, r1, ws1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ws1After, _, _ := s.RequestWorkspace(t.Context(), r1)
+	if ws1After.State != store.RequestWorkspaceReady {
+		t.Fatalf("expected intact cleaning workspace rolled back to ready, got %s", ws1After.State)
+	}
+
+	// Case B: simulate crash AFTER worktree removal + BEFORE SaveWorktreeCleanupReceipt for R2.
+	prev, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", []string{r2})
+	if err != nil || prev.EligibleCount != 1 {
+		t.Fatalf("preview r2: %v %+v", err, prev)
+	}
+	execKey := uuid.NewV4().String()
+	in := domain.WorktreeCleanupExecuteInput{
+		TargetBranch:  "main",
+		PreviewDigest: prev.PreviewDigest,
+		Confirm:       true,
+		RequestIDs:    []string{r2},
+	}
+	payloadHash, err := hashCleanupExecuteInput(proj.ID, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemsJSON, _ := json.Marshal([]cleanupIntentItem{{RequestID: r2, ResultRevision: sha2, Item: prev.Eligible[0]}})
+	if err := s.SaveWorktreeCleanupIntent(t.Context(), store.WorktreeCleanupIntent{
+		ProjectID: proj.ID, Key: execKey, PayloadHash: payloadHash,
+		TargetBranch: "main", TargetRevision: prev.TargetRevision,
+		PreviewDigest: prev.PreviewDigest, ItemsJSON: string(itemsJSON),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ws2, _, _ := s.RequestWorkspace(t.Context(), r2)
+	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, r2, ws2); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.currentManager().RemoveCleanedWorktreeFenced(t.Context(), ws2, "main", prev.TargetRevision, sha2); err != nil {
+		t.Fatal(err)
+	}
+	// Daemon restarts: RecoverInterruptedWorktreeCleanups finishes cleaning -> cleaned via durable intent.
+	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ws2Rec, _, _ := s.RequestWorkspace(t.Context(), r2)
+	if ws2Rec.State != store.RequestWorkspaceCleaned {
+		t.Fatalf("expected gone cleaning workspace finished to cleaned on startup recovery, got %s", ws2Rec.State)
+	}
+	// Caller retries ExecuteWorktreeCleanup with the same idempotency key -> MUST return 200 OK (not 409 stale)!
+	res, err := ws.ExecuteWorktreeCleanup(t.Context(), proj.ID, execKey, in)
+	if err != nil {
+		t.Fatalf("same-key retry after crash before receipt failed: %v", err)
+	}
+	var out domain.WorktreeCleanupResult
+	if err := json.Unmarshal(res.Body, &out); err != nil || out.CleanedCount != 1 || out.Cleaned[0].RequestID != r2 {
+		t.Fatalf("unexpected resumed cleanup receipt: %s (%v)", res.Body, err)
+	}
+}

@@ -112,3 +112,70 @@ func TestProjectsPreflightAndWorktreesRepeatableFlagsCLI(t *testing.T) {
 		t.Fatalf("cleanup execute failed: code=%d input=%+v err=%s", code, gotExecInput, errOut.String())
 	}
 }
+
+// Observable failure (revmux 01 [4], [5]): artelctl requests follow-up must
+// decode the nested FollowUpCreateResult.Request.ID (not fail on empty top-level
+// id) and artelctl requests chain must succeed cleanly.
+func TestRequestsFollowUpAndChainCLI(t *testing.T) {
+	privDir := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(privDir, "owner.token")
+	if _, err := local.InitToken(tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	parentID := uuid.NewV4().String()
+	childID := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/acp/v1/requests/" + parentID + "/follow-up":
+			_ = json.NewEncoder(w).Encode(domain.FollowUpCreateResult{
+				Request: domain.Request{
+					ID:        childID,
+					ProjectID: projID,
+					Goal:      "child goal",
+					State:     "todo",
+				},
+				Continuation: domain.RequestContinuation{
+					ParentRequestID:    parentID,
+					RootRequestID:      parentID,
+					ChainDepth:         1,
+					PinnedBaseRevision: "0123456789abcdef0123456789abcdef01234567",
+				},
+			})
+		case "/acp/v1/requests/" + childID + "/chain":
+			_ = json.NewEncoder(w).Encode(domain.RequestChain{
+				RootRequestID:   parentID,
+				TargetRequestID: childID,
+				ProjectID:       projID,
+				Nodes:           []domain.RequestChainNode{{RequestID: parentID, Goal: "p"}, {RequestID: childID, Goal: "child goal"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	var out, errOut bytes.Buffer
+	code := requests([]string{
+		"follow-up", "--endpoint", srv.URL, "--token-file", tokenFile,
+		"--request", parentID, "--goal", "child goal",
+	}, &out, &errOut)
+	if code != 0 || !bytes.Contains(out.Bytes(), []byte(childID)) {
+		t.Fatalf("requests follow-up failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = requests([]string{
+		"chain", "--endpoint", srv.URL, "--token-file", tokenFile,
+		"--request", childID,
+	}, &out, &errOut)
+	if code != 0 || !bytes.Contains(out.Bytes(), []byte(parentID)) {
+		t.Fatalf("requests chain failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+}
