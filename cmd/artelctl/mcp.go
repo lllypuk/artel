@@ -675,6 +675,28 @@ func mcpArgCursor(args map[string]json.RawMessage, name string) (string, bool, e
 	return "", false, fmt.Errorf("%s must be a non-negative integer cursor", name)
 }
 
+func appendMCPChecksQuery(q url.Values, args map[string]json.RawMessage) error {
+	if rev, ok, err := mcpArgString(args, "revision", false); err != nil {
+		return err
+	} else if ok && rev != "" {
+		q.Set("revision", rev)
+	}
+	if wAfter, ok, err := mcpArgCursor(args, "waivers_after"); err != nil {
+		return err
+	} else if ok && wAfter != "" {
+		q.Set("waivers_after", wAfter)
+	}
+	if wLimit, ok, err := mcpArgInt64(args, "waivers_limit", false); err != nil {
+		return err
+	} else if ok {
+		if wLimit < 1 {
+			return errors.New("waivers_limit must be positive")
+		}
+		q.Set("waivers_limit", strconv.FormatInt(wLimit, 10))
+	}
+	return nil
+}
+
 func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values, error) {
 	q := url.Values{}
 	if toolName == "artel_plan" {
@@ -689,10 +711,8 @@ func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values
 		return q, nil
 	}
 	if toolName == "artel_checks" {
-		if rev, ok, err := mcpArgString(args, "revision", false); err != nil {
+		if err := appendMCPChecksQuery(q, args); err != nil {
 			return nil, err
-		} else if ok && rev != "" {
-			q.Set("revision", rev)
 		}
 	}
 	if after, ok, err := mcpArgCursor(args, "after"); err != nil {
@@ -1303,15 +1323,17 @@ var mcpToolCatalog = []mcpToolSpec{
 	},
 	{
 		Name:        "artel_checks",
-		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request (optional revision, after, limit).",
+		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request (optional revision, after, limit, waivers_after, waivers_limit).",
 		Method:      http.MethodGet,
 		PathSuffix:  "/checks",
 		Schema: mcpSchema(map[string]any{
-			"revision": mcpStrProp("Optional exact commit SHA to inspect check outcomes against"),
-			"after":    mcpIntProp("Optional integer pagination cursor from runs_next_after"),
-			"limit":    mcpIntProp("Optional maximum runs to return"),
+			"revision":      mcpStrProp("Optional exact commit SHA to inspect check outcomes against"),
+			"after":         mcpIntProp("Optional integer pagination cursor from runs_next_after"),
+			"limit":         mcpIntProp("Optional maximum runs to return"),
+			"waivers_after": mcpIntProp("Optional integer pagination cursor from waivers_next_after"),
+			"waivers_limit": mcpIntProp("Optional maximum waivers to return"),
 		}),
-		AllowedArgs: mcpAllowed("revision", "after", "limit"),
+		AllowedArgs: mcpAllowed("revision", "after", "limit", "waivers_after", "waivers_limit"),
 	},
 	{
 		Name:            "artel_run_checks",

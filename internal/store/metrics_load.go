@@ -213,6 +213,7 @@ type loadedBlockEvent struct {
 	EventID     string
 	RequestID   string
 	OccurredAt  time.Time
+	ResolvedAt  *time.Time
 	BlockSource string
 	Participant string
 	ReviewID    string
@@ -1041,7 +1042,64 @@ func loadBlockEventsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 			ReviewState: ev.ReviewState,
 		})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if err := attachAcceptanceBlockResolutionsTx(ctx, tx, projectID, requestID, out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func attachAcceptanceBlockResolutionsTx(ctx context.Context, tx *sql.Tx, projectID, requestID string, events map[string][]loadedBlockEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	exists, err := hasTable(ctx, tx, "request_acceptance_block_resolutions")
+	if err != nil || !exists {
+		return err
+	}
+	const base = `SELECT r.request_id, r.block_event_id, r.resolved_at
+ FROM request_acceptance_block_resolutions r
+ JOIN work_requests w ON w.id=r.request_id`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE r.request_id=?", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE w.project_id=?", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	resByEvent := make(map[string]time.Time)
+	for rows.Next() {
+		var reqID, evID, resolvedRaw string
+		if err := rows.Scan(&reqID, &evID, &resolvedRaw); err != nil {
+			return err
+		}
+		rt, err := parseRequiredRFC3339(resolvedRaw)
+		if err != nil {
+			return err
+		}
+		resByEvent[reqID+"\x00"+evID] = rt
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for reqID, list := range events {
+		for i := range list {
+			if rt, ok := resByEvent[reqID+"\x00"+list[i].EventID]; ok {
+				copied := rt
+				list[i].ResolvedAt = &copied
+			}
+		}
+		events[reqID] = list
+	}
+	return nil
 }
 
 func loadExternalCompletionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string]loadedExternalCompletion, error) {

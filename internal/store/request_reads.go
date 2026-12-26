@@ -12,6 +12,8 @@ type RequestQuery struct {
 	ProjectID, Participant, Revision string
 	After                            int64
 	Limit                            int
+	WaiversAfter                     int64
+	WaiversLimit                     int
 }
 
 // The CLI reads at most 4 MiB per response. Count encoded bytes, including

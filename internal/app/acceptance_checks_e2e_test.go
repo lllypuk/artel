@@ -96,7 +96,7 @@ func writeTestVerifierScript(t *testing.T, dir, name, script string) string {
 	return p
 }
 
-func setupAcceptanceE2EEnv(t *testing.T) *acceptanceE2EEnv {
+func setupAcceptanceE2EEnv(t *testing.T, browserIsolation string) *acceptanceE2EEnv {
 	t.Helper()
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
@@ -123,7 +123,7 @@ func setupAcceptanceE2EEnv(t *testing.T) *acceptanceE2EEnv {
 
 	jsVerifier := writeTestVerifierScript(t, verifiersDir, "check_js.sh", "#!/bin/sh\ntest ! -e .git && test -f \"$ARTEL_CHECK_WORKDIR/vendor/required.js\" || { echo 'required JS bundle missing' >&2; exit 1; }\necho 'js bundle ok'\n")
 	dbVerifier := writeTestVerifierScript(t, verifiersDir, "check_db.sh", "#!/bin/sh\necho 'row1' > \"$ARTEL_CHECK_TMPDB_DIR/app.db\" && grep -q row1 \"$ARTEL_CHECK_TMPDB_DIR/app.db\" && echo 'temp db ok'\n")
-	brVerifier := writeTestVerifierScript(t, verifiersDir, "check_browser.sh", "#!/bin/sh\ngrep -q '<form' /work/form.html || { echo 'form markup missing' >&2; exit 1; }\necho 'browser form ok'\n")
+	brVerifier := writeTestVerifierScript(t, verifiersDir, "check_browser.sh", "#!/bin/sh\ngrep -q '<form' \"$ARTEL_CHECK_WORKDIR/form.html\" || { echo 'form markup missing' >&2; exit 1; }\necho 'browser form ok'\n")
 	fakeBin := writeTestVerifierScript(t, verifiersDir, "fake-agent", "#!/bin/sh\nsleep 5\n")
 
 	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
@@ -151,7 +151,7 @@ func setupAcceptanceE2EEnv(t *testing.T) *acceptanceE2EEnv {
 					Checks: map[string]acp.DeliveryCheck{
 						"art_js":   {Command: []string{jsVerifier}, Isolation: acp.DeliveryCheckIsolationExternal},
 						"integ_db": {Command: []string{dbVerifier}},
-						"br_form":  {Command: []string{brVerifier}, Isolation: acp.DeliveryCheckIsolationBwrap},
+						"br_form":  {Command: []string{brVerifier}, Isolation: browserIsolation},
 					},
 				},
 			},
@@ -240,7 +240,7 @@ func TestAcceptanceChecksE2ESyntheticReproThroughAPIAndIsolatedBwrap(t *testing.
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		t.Skip("bwrap unavailable on host")
 	}
-	env := setupAcceptanceE2EEnv(t)
+	env := setupAcceptanceE2EEnv(t, acp.DeliveryCheckIsolationBwrap)
 	sha1 := submitAndAcceptFormWithoutJS(t, env)
 	assertCloseRejectedAndCheckFailsOnSHA1(t, env, sha1)
 	sha2 := fixJSBundleAndAcceptOnSHA2(t, env)
@@ -354,7 +354,9 @@ func runAllQueuedChecks(t *testing.T, workers *app.ACPWorkers, s *store.Store, p
 // and an active ACPWorkers.Run loop must dispatch queued acceptance checks and
 // persist terminal passed outcomes end-to-end.
 func TestAcceptanceChecksAdmissionGuardAndWorkerPoolDispatch(t *testing.T) {
-	env := setupAcceptanceE2EEnv(t)
+	// Uses external verifier mode for all 3 checks so real ACPWorkers.Run
+	// dispatch is always exercised even on external-only hosts without bwrap.
+	env := setupAcceptanceE2EEnv(t, acp.DeliveryCheckIsolationExternal)
 	sha1 := submitAndAcceptFormWithoutJS(t, env)
 
 	// 1. Unserviced daemon (no --acp-config) rejects run-checks fail-closed before queuing.
@@ -370,9 +372,6 @@ func TestAcceptanceChecksAdmissionGuardAndWorkerPoolDispatch(t *testing.T) {
 
 	// 2. Fix JS bundle on sha2 and verify real ACPWorkers.Run dispatches all 3 checks!
 	sha2 := fixJSBundleAndAcceptOnSHA2(t, env)
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Skip("bwrap unavailable on host for browser check worker dispatch")
-	}
 	if rec := httpJSONReq(t, env.handler, "POST", "/acp/v1/requests/"+env.reqID+"/checks/run", env.coordCred.Token, domain.Coordinator, uuid.NewV4().String(), map[string]any{"revision": sha2}); rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
 		t.Fatalf("run-checks sha2: %d %s", rec.Code, rec.Body.String())
 	}

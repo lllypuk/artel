@@ -670,6 +670,9 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 		}
 		for _, ev := range ds.metrics.blockEvents[r.ID] {
 			writeLine("be", ev.EventID, ev.Participant, ev.OccurredAt.Format(time.RFC3339Nano))
+			if ev.ResolvedAt != nil {
+				writeLine("ber", ev.EventID, formatFlowOptTime(ev.ResolvedAt))
+			}
 		}
 		if ec, ok := ds.metrics.externalCompletions[r.ID]; ok {
 			writeLine("ec", ec.RequestID, ec.Revision, string(ec.AssistanceSource), ec.RecordedAt.Format(time.RFC3339Nano))
@@ -1242,6 +1245,11 @@ func collectEventBlockWaits(events []loadedBlockEvent, releaseMsgs []loadedMessa
 			respKind = relMsg.ResponderKind
 			hasResp = true
 		}
+		if ev.ResolvedAt != nil && w.beforeEnd(*ev.ResolvedAt) && ev.ResolvedAt.Before(end) {
+			end = *ev.ResolvedAt
+			respKind = ""
+			hasResp = false
+		}
 		if iv, ok := clipToObsAndWindow(ev.OccurredAt, end, obsStart, obsEnd, w); ok {
 			b.blocks = append(b.blocks, iv)
 			addResponderWait(b, iv, hasResp, respKind)
@@ -1562,9 +1570,16 @@ func hasOpenBlockAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool 
 	}
 	msgs := ds.metrics.messages[reqID]
 	for _, ev := range ds.metrics.blockEvents[reqID] {
-		if ev.Participant != "" && w.beforeEnd(ev.OccurredAt) && !hasReleaseMessageAfter(msgs, ev.Participant, ev.OccurredAt, w) {
-			return true
+		if ev.Participant == "" || !w.beforeEnd(ev.OccurredAt) {
+			continue
 		}
+		if hasReleaseMessageAfter(msgs, ev.Participant, ev.OccurredAt, w) {
+			continue
+		}
+		if ev.ResolvedAt != nil && w.beforeEnd(*ev.ResolvedAt) {
+			continue
+		}
+		return true
 	}
 	for _, t := range ds.metrics.turns {
 		if t.RequestID != reqID || !t.Blocked {

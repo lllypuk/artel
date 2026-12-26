@@ -59,8 +59,8 @@ type ProjectWorkClaimOptions struct {
 	Profile            func(participant, workspace string) ACPTurnProfile
 }
 
-// ClaimedProjectWork holds at most one claimed unit of work (an ACP turn or a
-// revmux review) for a single project slot.
+// ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
+// revmux review, or a queued acceptance check) for a single project slot.
 type ClaimedProjectWork struct {
 	Assignment      *ACPAssignment
 	Review          *ClaimedReview
@@ -108,13 +108,13 @@ func normalizeConcurrencyLimit(limit int) int {
 }
 
 // ListProjectOpenWorkspaces returns the registered root_path for projectID (if
-// active) and the distinct candidate workspaces of ready pending revmux reviews
-// and eligible ACP assignments, plus active root_path entries for any
-// extraProjectIDs/stricter neighbors and distinct unpinned open/active queue
-// and active background-operation workspaces of other projects so callers can
-// refresh missing live Git repository identities before claiming
-// shared-repository capacity without overwriting current project roots or
-// persisted workspace pins.
+// active) and the distinct candidate workspaces of ready pending revmux reviews,
+// queued acceptance checks, and eligible ACP assignments, plus active root_path
+// entries for any extraProjectIDs/stricter neighbors and distinct unpinned
+// open/active queue and active background-operation workspaces of other
+// projects so callers can refresh missing live Git repository identities before
+// claiming shared-repository capacity without overwriting current project roots
+// or persisted workspace pins.
 func (s *Store) ListProjectOpenWorkspaces(
 	ctx context.Context,
 	projectID string,
@@ -315,10 +315,10 @@ GROUP BY project_id, workspace`,
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (a pending revmux review or an eligible ACP assignment) for projectID
-// while enforcing both the project concurrency limit, the strictest active
-// limit per pinned repository root, and strict single-executor exclusivity per
-// request.
+// work (a pending revmux review, a queued acceptance check, or an eligible ACP
+// assignment) for projectID while enforcing both the project concurrency limit,
+// the strictest active limit per pinned repository root, and strict
+// single-executor exclusivity per request.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
 	maxRounds := normalizeReviewMaxRounds(opts.ReviewMaxRounds)

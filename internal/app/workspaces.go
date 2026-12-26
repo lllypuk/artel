@@ -29,7 +29,6 @@ type RequestWorkspaces struct {
 	locks                      map[string]chan struct{}
 	policiesMu                 sync.RWMutex
 	reviewPolicies             map[string]store.ReviewPolicy
-	acceptanceCheckPolicies    map[string]store.AcceptanceCheckPolicy
 	checkoutCleanupLockTimeout time.Duration
 	beforeMutateLockHook       func(store.RequestTarget)
 	beforeHandoffTipLockHook   func()
@@ -326,51 +325,28 @@ func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	return &copyP
 }
 
-// SetAcceptanceCheckPolicies sets per-project acceptance check servicing
-// policies for tests or non-runtime setups.
-func (w *RequestWorkspaces) SetAcceptanceCheckPolicies(policies map[string]store.AcceptanceCheckPolicy) {
-	w.policiesMu.Lock()
-	defer w.policiesMu.Unlock()
-	w.acceptanceCheckPolicies = make(map[string]store.AcceptanceCheckPolicy, len(policies))
-	for id, p := range policies {
-		w.acceptanceCheckPolicies[id] = store.AcceptanceCheckPolicy{
-			Unavailable: p.Unavailable,
-			Profiles:    maps.Clone(p.Profiles),
-		}
-	}
-}
-
 func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
 	w.policiesMu.RLock()
 	rt := w.runtime
-	policies := w.acceptanceCheckPolicies
 	w.policiesMu.RUnlock()
-	if rt != nil {
-		snap := rt.Snapshot()
-		if snap == nil || !snap.ACPLoaded {
-			return &store.AcceptanceCheckPolicy{Unavailable: true}
-		}
-		projChecks, ok := snap.DeliveryChecks[projectID]
-		if !ok || len(projChecks.Checks) == 0 {
-			return &store.AcceptanceCheckPolicy{Unavailable: true}
-		}
-		profiles := make(map[string]bool, len(projChecks.Checks))
-		for name := range projChecks.Checks {
-			profiles[name] = true
-		}
-		return &store.AcceptanceCheckPolicy{Profiles: profiles}
-	}
-	if policies == nil {
+	if rt == nil {
 		return &store.AcceptanceCheckPolicy{Unavailable: true}
 	}
-	p, ok := policies[projectID]
-	if !ok {
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
 		return &store.AcceptanceCheckPolicy{Unavailable: true}
 	}
-	return &store.AcceptanceCheckPolicy{
-		Unavailable: p.Unavailable,
-		Profiles:    maps.Clone(p.Profiles),
+	projChecks, ok := snap.DeliveryChecks[projectID]
+	if !ok || len(projChecks.Checks) == 0 {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
 	}
+	profiles := make(map[string]bool, len(projChecks.Checks))
+	digests := make(map[string]string, len(projChecks.Checks))
+	for name, spec := range projChecks.Checks {
+		profiles[name] = true
+		digests[name] = acceptanceCheckConfigDigest(spec, projChecks.Timeout)
+	}
+	return &store.AcceptanceCheckPolicy{Profiles: profiles, ProfileDigests: digests}
 }
 
 func (w *RequestWorkspaces) reviewPolicyForProject(projectID string) *store.ReviewPolicy {

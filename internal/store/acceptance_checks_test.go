@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -542,6 +544,16 @@ func assertSha1WaiverRejectedOnSha2AndPrivacy(t *testing.T, s *Store, projID, re
 		t.Fatalf("waiver on sha1 must NOT satisfy browser_b on sha2, got %v", err)
 	}
 
+	// Pass all checks on sha2 and assert checks_passed BEFORE mutating cards,
+	// so the subsequent stale-pass assertion starts from a real passing attempt.
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha2, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckPassed, ExitCode: &zero, Summary: "ok sha2"}
+	})
+	passedSnapRaw, err := s.ReadRequest(t.Context(), RequestTarget{Action: "checks", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
+	if err != nil || passedSnapRaw.(domain.RequestAcceptanceSnapshot).Status != domain.AcceptanceStatusChecksPassed {
+		t.Fatalf("expected checks_passed before card mutation, got %+v err=%v", passedSnapRaw, err)
+	}
+
 	card2Res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Title: "second-card"})
 	if err != nil {
 		t.Fatal(err)
@@ -550,7 +562,7 @@ func assertSha1WaiverRejectedOnSha2AndPrivacy(t *testing.T, s *Store, projID, re
 	if err := json.Unmarshal(card2Res.Body, &card2); err != nil {
 		t.Fatal(err)
 	}
-	devSnapRaw, err := s.ReadRequest(t.Context(), RequestTarget{Action: "checks", Actor: card2.ID, RequestID: reqID}, RequestQuery{Limit: 1})
+	devSnapRaw, err := s.ReadRequest(t.Context(), RequestTarget{Action: "checks", Actor: card2.ID, RequestID: reqID}, RequestQuery{Limit: 1, WaiversLimit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,6 +616,12 @@ func TestAcceptanceChecksCallbacksWaiverScopingPrivacyAndQueueFairness(t *testin
 	var coordPhase string
 	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", reqID, domain.Coordinator).Scan(&coordPhase); err != nil || coordPhase == "blocked" {
 		t.Fatalf("waiving last infra blocker must unblock coordinator for rework, got phase=%q err=%v", coordPhase, err)
+	}
+	// After waiving browser_b while old :blocked callback is still dispatching,
+	// a FRESH pending replacement callback with distinct :failed source_id must exist!
+	cbAfterWaiver, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, State: domain.CallbackStatePending})
+	if err != nil || len(cbAfterWaiver.Callbacks) != 1 || !strings.HasSuffix(cbAfterWaiver.Callbacks[0].SourceID, ":failed") || cbAfterWaiver.Callbacks[0].Participant != "" {
+		t.Fatalf("expected fresh pending :failed replacement callback after waiver while old :blocked is dispatching, got %+v err=%v", cbAfterWaiver.Callbacks, err)
 	}
 	assertSha1WaiverRejectedOnSha2AndPrivacy(t, s, projID, reqID, cardID)
 }
@@ -676,4 +694,241 @@ func TestAcceptanceChecksPreWaiverForeignBlockAndExternalClosure(t *testing.T) {
 		t.Fatalf("retrying run-checks must supersede old pending acceptance_check notifications, got %+v err=%v", nAfterRetry.Notifications, err)
 	}
 	assertOwnerForeignBlockAdmissionGuards(t, s, checks)
+}
+
+// Observable failure: when both revmux review and acceptance checks are
+// required on the same request, satisfying either gate alone must still reject
+// close (HTTP 409) until both pass for the exact revision.
+func TestAcceptanceChecksJointRevmuxCloseGate(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_1", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p1"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE projects SET review_mode='revmux' WHERE id=?", projID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE work_requests SET review_required=1 WHERE id=?", reqID); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+
+	// 1. Pass acceptance checks ONLY -> close must still fail because revmux review is missing!
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || w == nil || w.AcceptanceCheck == nil {
+		t.Fatalf("claim check: %+v err=%v", w, err)
+	}
+	if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, AcceptanceCheckFinish{State: domain.AcceptanceCheckPassed, ExitCode: &zero, Summary: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: sha1, Verification: "checks passed only", Summary: "should fail without revmux",
+	}); err == nil || !strings.Contains(err.Error(), "review") {
+		t.Fatalf("close with only checks passed (missing revmux) must fail, got %v", err)
+	}
+
+	// 2. Request and pass revmux review -> now BOTH gates are satisfied and close succeeds!
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: sha1, Verification: "verified scenario",
+	}); err != nil {
+		t.Fatalf("request-review: %v", err)
+	}
+	rvWork, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || rvWork == nil || rvWork.Review == nil {
+		t.Fatalf("claim review: %+v err=%v", rvWork, err)
+	}
+	if _, err := s.FinishReview(t.Context(), rvWork.Review, ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, GatingCount: 0,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2},
+	}, 3); err != nil {
+		t.Fatalf("FinishReview: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: sha1, Verification: "both checks and revmux passed", Summary: "done",
+	}); err != nil {
+		t.Fatalf("close after both gates passed should succeed: %v", err)
+	}
+}
+
+// Observable failure: hard acceptance-check blocks must materialize block
+// reactions (both active and late-bound without ACP misclassification), preserve
+// check metadata in ScopedBlockReactionEvents, prevent cross-revision waivers
+// from clearing another revision's block, support independent waiver pagination,
+// and permit external closure on a current acceptance-check coordinator block.
+func assertCrossRevWaiverAndPagination(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Title: "extra"}); err != nil {
+		t.Fatal(err)
+	}
+	shaOther := strings.Repeat("e", 40)
+	for _, chkID := range []string{"integ_a", "browser_b"} {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: chkID}, uuid.NewV4().String(), RequestInput{
+			CriteriaVersion: 1, Revision: shaOther, Scope: "other-sha", Reason: "waive different sha",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var phase string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", reqID, domain.Coordinator).Scan(&phase); err != nil || phase != "blocked" {
+		t.Fatalf("waiving revision B must NOT release coordinator block on revision A, got phase=%q err=%v", phase, err)
+	}
+	wPage1Raw, err := s.ReadRequest(t.Context(), RequestTarget{Action: "checks", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{WaiversLimit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wPage1 := wPage1Raw.(domain.RequestAcceptanceSnapshot)
+	if len(wPage1.Waivers) != 1 || wPage1.WaiversNextAfter == 0 {
+		t.Fatalf("expected waiver page 1 with WaiversNextAfter, got waivers=%d next=%d", len(wPage1.Waivers), wPage1.WaiversNextAfter)
+	}
+	wPage2Raw, err := s.ReadRequest(t.Context(), RequestTarget{Action: "checks", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{WaiversAfter: wPage1.WaiversNextAfter, WaiversLimit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wPage2 := wPage2Raw.(domain.RequestAcceptanceSnapshot)
+	if len(wPage2.Waivers) != 1 || wPage2.Waivers[0].ID == wPage1.Waivers[0].ID {
+		t.Fatalf("expected distinct second waiver page, got page1=%+v page2=%+v", wPage1.Waivers, wPage2.Waivers)
+	}
+}
+
+func TestAcceptanceChecksBlockReactionsExternalClosureAndWaiverCursor(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	one := 1
+
+	verifier1 := strings.Repeat("1", 64)
+	if _, err := s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID: "triage-1", TokenVerifier: verifier1,
+	}); err != nil {
+		t.Fatalf("CreateBlockReactionBinding active: %v", err)
+	}
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "unavailable"}
+	})
+	verifier2 := strings.Repeat("2", 64)
+	lateRes, err := s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID: "triage-2", TokenVerifier: verifier2,
+	})
+	if err != nil {
+		t.Fatalf("CreateBlockReactionBinding late: %v", err)
+	}
+	var lateBinding domain.BlockReactionBinding
+	if err := json.Unmarshal(lateRes.Body, &lateBinding); err != nil {
+		t.Fatal(err)
+	}
+	rPage, err := s.ListBlockReactions(t.Context(), BlockReactionQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(rPage.Reactions) != 2 {
+		t.Fatalf("expected 2 acceptance_check block reactions (active + late), got %+v err=%v", rPage.Reactions, err)
+	}
+	for _, r := range rPage.Reactions {
+		if r.BlockSource != domain.RequestBlockSourceAcceptanceCheck || r.Participant != domain.Coordinator {
+			t.Fatalf("reaction misclassified (must be acceptance_check/coordinator): %+v", r)
+		}
+	}
+	evPage, err := s.ScopedBlockReactionEvents(t.Context(), lateBinding.ID, verifier2, ScopedBlockReactionEventQuery{Limit: 10})
+	if err != nil || len(evPage.Events) != 1 || evPage.Events[0].CheckRunID == "" || evPage.Events[0].CheckState != string(domain.AcceptanceCheckUnavailable) {
+		t.Fatalf("ScopedBlockReactionEvents must preserve check_run_id and check_state, got %+v err=%v", evPage.Events, err)
+	}
+	assertCrossRevWaiverAndPagination(t, s, reqID)
+
+	if _, err := s.RecordExternalCompletion(t.Context(), reqID, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: sha1}); err != nil {
+		t.Fatalf("RecordExternalCompletion: %v", err)
+	}
+	if _, err := s.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "landed manually", Revision: sha1, BlockEventID: evPage.Events[0].EventID,
+	}); err != nil {
+		t.Fatalf("CloseExternalRequest against current acceptance_check block must succeed: %v", err)
+	}
+}
+
+func mustQueryWIPFlowReport(t *testing.T, s *Store, projID string, fromT, toT time.Time, wantBlocked bool) ProjectFlowMetricsReport {
+	t.Helper()
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT, List: "wip",
+	})
+	if err != nil {
+		t.Fatalf("ProjectFlowMetrics(%s): %v", toT.Format(time.RFC3339), err)
+	}
+	if rep.List == nil || len(rep.List.Items) != 1 {
+		t.Fatalf("expected 1 WIP item at %s, got %+v", toT.Format(time.RFC3339), rep.List)
+	}
+	gotBlocked := slices.Contains(rep.List.Items[0].WaitReasons, "blocked")
+	if gotBlocked != wantBlocked {
+		t.Fatalf("at %s expected blocked=%v, got %v (reasons=%v)", toT.Format(time.RFC3339), wantBlocked, gotBlocked, rep.List.Items[0].WaitReasons)
+	}
+	return rep
+}
+
+// Observable failure (Navigator #136): resolving a hard acceptance_check
+// coordinator block via owner waiver must close the block wait in flow metrics
+// at the waiver timestamp (attributed to unknown, never fabricated human) and
+// reflect open vs closed accurately across as-of historical snapshots.
+func TestAcceptanceChecksFlowMetricsBlockResolutionAsOf(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	tStart := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	now := tStart
+	s.SetACPClock(func() time.Time { return now })
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE work_requests SET started_at=? WHERE id=?", tStart.Add(-5*time.Minute).Format(time.RFC3339Nano), reqID); err != nil {
+		t.Fatal(err)
+	}
+	one := 1
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || w == nil || w.AcceptanceCheck == nil {
+		t.Fatalf("claim: %+v err=%v", w, err)
+	}
+	if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, AcceptanceCheckFinish{
+		State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "unavailable",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fromT := tStart.Add(-time.Hour)
+	toBefore := tStart.Add(time.Minute)
+	toAfter := tStart.Add(15 * time.Minute)
+	snapBefore := mustQueryWIPFlowReport(t, s, projID, fromT, toBefore, true)
+
+	now = tStart.Add(2 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waived at 10:02",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = mustQueryWIPFlowReport(t, s, projID, fromT, toBefore, true)
+	snapAfter := mustQueryWIPFlowReport(t, s, projID, fromT, toAfter, false)
+
+	wantMS := int64(2 * time.Minute / time.Millisecond)
+	if snapAfter.Summary.Waits.BlockWaitMS != wantMS || snapAfter.Summary.Waits.HumanResponderWaitMS != 0 || snapAfter.Summary.Waits.UnknownResponderWaitMS != wantMS {
+		t.Fatalf("expected 2m unknown block wait and 0 human wait, got %+v", snapAfter.Summary.Waits)
+	}
+	if snapAfter.SnapshotID == snapBefore.SnapshotID {
+		t.Fatalf("snapshot_id must change when acceptance block resolution is recorded")
+	}
 }

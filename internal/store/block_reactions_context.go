@@ -440,6 +440,8 @@ func (s *Store) ScopedBlockReactionEvents(ctx context.Context, bindingID, verifi
 		ev.Participant = payload.Participant
 		ev.ReviewID = payload.ReviewID
 		ev.ReviewState = payload.ReviewState
+		ev.CheckRunID = payload.CheckRunID
+		ev.CheckState = payload.CheckState
 		page.Events = append(page.Events, ev)
 	}
 	if err = rows.Err(); err != nil {

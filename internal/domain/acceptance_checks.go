@@ -132,6 +132,7 @@ type AcceptanceCheckRun struct {
 	Profile         string                  `json:"profile"`
 	Revision        string                  `json:"revision"`
 	Cards           []VerifiedCard          `json:"cards,omitempty"`
+	ConfigDigest    string                  `json:"config_digest,omitempty"`
 	State           AcceptanceCheckRunState `json:"state"`
 	ExitCode        *int                    `json:"exit_code,omitempty"`
 	Summary         string                  `json:"summary,omitempty"`
@@ -210,7 +211,7 @@ func ValidAcceptanceCheckID(id string) bool {
 
 // ValidAcceptanceCheckProfile reports whether profile is a safe named profile ID.
 func ValidAcceptanceCheckProfile(profile string) bool {
-	if len(profile) == 0 || len(profile) > 64 {
+	if len(profile) == 0 || len(profile) > 64 || strings.Contains(profile, "..") {
 		return false
 	}
 	for i := 0; i < len(profile); i++ {

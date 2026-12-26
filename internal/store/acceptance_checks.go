@@ -19,11 +19,12 @@ import (
 var ErrAcceptanceCheckClaimMismatch = errors.New("acceptance check claim no longer active")
 
 // AcceptanceCheckPolicy describes whether the running daemon currently
-// services acceptance checks for a project and which named check profiles are
-// configured in the trusted runtime snapshot.
+// services acceptance checks for a project, which named check profiles are
+// configured in the trusted runtime snapshot, and their resolved config digests.
 type AcceptanceCheckPolicy struct {
-	Unavailable bool
-	Profiles    map[string]bool
+	Unavailable    bool
+	Profiles       map[string]bool
+	ProfileDigests map[string]string
 }
 
 // ClaimedAcceptanceCheck holds all durable inputs needed by the daemon worker
@@ -49,12 +50,102 @@ func migrateAcceptanceChecksV39(ctx context.Context, tx *sql.Tx, version int) er
 		if _, err := tx.ExecContext(ctx, acceptanceChecksSchema); err != nil {
 			return fmt.Errorf("upgrade acceptance checks schema v39: %w", err)
 		}
+		if version >= 18 {
+			if err := upgradeBlockReactionsForAcceptanceChecksV39(ctx, tx); err != nil {
+				return err
+			}
+		}
 	}
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT request_id,project_id,version,criteria_json,created_at FROM request_acceptance_criteria LIMIT 0",
 		"SELECT id,request_id,project_id,run_group_id,attempt,criteria_version,check_id,kind,source,profile,revision,cards_json,state,claim,superseded_by,record FROM request_acceptance_runs LIMIT 0",
 		"SELECT id,request_id,project_id,criteria_version,check_id,revision,record FROM request_acceptance_waivers LIMIT 0",
+		"SELECT id,request_id,block_event_id,participant,resolved_at,resolved_by,reason FROM request_acceptance_block_resolutions LIMIT 0",
 	}, "invalid acceptance checks v39 schema")
+}
+
+func upgradeBlockReactionsForAcceptanceChecksV39(ctx context.Context, tx *sql.Tx) error {
+	exists, err := hasTable(ctx, tx, "block_reactions")
+	if err != nil || !exists {
+		return err
+	}
+	var ddl string
+	err = tx.QueryRowContext(ctx, "SELECT coalesce(sql,'') FROM sqlite_master WHERE type='table' AND name='block_reactions'").Scan(&ddl)
+	if err != nil {
+		return fmt.Errorf("inspect block_reactions ddl for v39: %w", err)
+	}
+	if strings.Contains(ddl, "'acceptance_check'") {
+		return nil
+	}
+	const rebuildSQL = `
+ALTER TABLE block_reactions RENAME TO block_reactions_v38;
+DROP INDEX IF EXISTS block_reactions_dedupe_live;
+DROP INDEX IF EXISTS block_reactions_binding_seq;
+DROP INDEX IF EXISTS block_reactions_request_seq;
+DROP INDEX IF EXISTS block_reactions_project_seq;
+
+CREATE TABLE block_reactions (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ id TEXT NOT NULL UNIQUE,
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ project_id TEXT NOT NULL REFERENCES projects(id),
+ binding_id TEXT NOT NULL REFERENCES block_reaction_bindings(id),
+ recipient_id TEXT NOT NULL,
+ source_id TEXT NOT NULL,
+ block_source TEXT NOT NULL CHECK(block_source IN ('acp','review','acceptance_check')),
+ participant TEXT NOT NULL DEFAULT '',
+ review_id TEXT NOT NULL DEFAULT '',
+ review_state TEXT NOT NULL DEFAULT '',
+ event_id TEXT NOT NULL DEFAULT '',
+ acp_claim_id TEXT NOT NULL DEFAULT '',
+ state TEXT NOT NULL CHECK(state IN ('pending','received','analyzing','unknown','recommended','superseded','dismissed')),
+ version INTEGER NOT NULL CHECK(version >= 1),
+ attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+ active_attempt_id TEXT NOT NULL DEFAULT '',
+ received_by TEXT NOT NULL DEFAULT '',
+ last_failure_reason TEXT NOT NULL DEFAULT '',
+ unknown_reason TEXT NOT NULL DEFAULT '',
+ resolution TEXT NOT NULL DEFAULT '',
+ superseded_reason TEXT NOT NULL DEFAULT '',
+ replacement_reaction_id TEXT NOT NULL DEFAULT '',
+ recommendation_json TEXT CHECK(recommendation_json IS NULL OR json_valid(recommendation_json)),
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ received_at TEXT,
+ analysis_started_at TEXT,
+ last_attempt_at TEXT,
+ recommended_at TEXT,
+ superseded_at TEXT,
+ dismissed_at TEXT,
+ resolved_at TEXT
+);
+INSERT INTO block_reactions(
+ seq,id,request_id,project_id,binding_id,recipient_id,source_id,block_source,
+ participant,review_id,review_state,event_id,acp_claim_id,state,version,
+ attempt_count,active_attempt_id,received_by,last_failure_reason,unknown_reason,
+ resolution,superseded_reason,replacement_reaction_id,recommendation_json,
+ created_at,updated_at,received_at,analysis_started_at,last_attempt_at,
+ recommended_at,superseded_at,dismissed_at,resolved_at
+) SELECT
+ seq,id,request_id,project_id,binding_id,recipient_id,source_id,block_source,
+ participant,review_id,review_state,event_id,acp_claim_id,state,version,
+ attempt_count,active_attempt_id,received_by,last_failure_reason,unknown_reason,
+ resolution,superseded_reason,replacement_reaction_id,recommendation_json,
+ created_at,updated_at,received_at,analysis_started_at,last_attempt_at,
+ recommended_at,superseded_at,dismissed_at,resolved_at
+FROM block_reactions_v38;
+DROP TABLE block_reactions_v38;
+CREATE UNIQUE INDEX block_reactions_dedupe_live
+ ON block_reactions(request_id, recipient_id, source_id)
+ WHERE state IN ('pending','received','analyzing','unknown','recommended','dismissed');
+CREATE INDEX block_reactions_binding_seq ON block_reactions(binding_id, seq);
+CREATE INDEX block_reactions_request_seq ON block_reactions(request_id, seq);
+CREATE INDEX block_reactions_project_seq ON block_reactions(project_id, seq);
+`
+	if _, err := tx.ExecContext(ctx, rebuildSQL); err != nil {
+		return fmt.Errorf("upgrade block_reactions table for v39: %w", err)
+	}
+	return nil
 }
 
 func loadProjectAcceptanceChecksTx(ctx context.Context, tx *sql.Tx, projectID string) ([]domain.AcceptanceCheckSpec, error) {
@@ -474,17 +565,22 @@ func filterRunCardsForActor(cards []domain.VerifiedCard, actor string) []domain.
 	return own
 }
 
-func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAcceptanceSnapshot, error) {
-	if q.After < 0 {
-		return domain.RequestAcceptanceSnapshot{}, domain.Invalid("invalid request page")
-	}
-	limit := q.Limit
+func normalizeChecksPageLimit(limit int) int {
 	if limit == 0 {
-		limit = 100
+		return 100
 	}
 	if limit > 500 {
-		limit = 500
+		return 500
 	}
+	return limit
+}
+
+func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAcceptanceSnapshot, error) {
+	if q.After < 0 || q.WaiversAfter < 0 {
+		return domain.RequestAcceptanceSnapshot{}, domain.Invalid("invalid request page")
+	}
+	runsLimit := normalizeChecksPageLimit(q.Limit)
+	waiversLimit := normalizeChecksPageLimit(q.WaiversLimit)
 	rev, err := t.effectiveInspectionRevision(q.Revision)
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
@@ -510,19 +606,16 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}
-	remaining := requestResponseBytes - len(baseEncoded) - 1024
-	if remaining < 0 {
-		remaining = 0
-	}
-	runs, runsNext, runsTrunc, usedRuns, err := t.loadAcceptanceRunsPage(q.After, limit, remaining)
+	remaining := max(requestResponseBytes-len(baseEncoded)-1024, 0)
+	// Reserve at least 25% of the remaining budget so run history never starves
+	// waiver pagination from making forward progress.
+	runsBudget := (remaining * 3) / 4
+	runs, runsNext, runsTrunc, usedRuns, err := t.loadAcceptanceRunsPage(q.After, runsLimit, runsBudget)
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}
-	remaining -= usedRuns
-	if remaining < 0 {
-		remaining = 0
-	}
-	waivers, waiversNext, waiversTrunc, err := t.loadAcceptanceWaiversBounded(remaining)
+	waiversBudget := max(remaining-usedRuns, 0)
+	waivers, waiversNext, waiversTrunc, err := t.loadAcceptanceWaiversPage(q.WaiversAfter, waiversLimit, waiversBudget)
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}
@@ -569,7 +662,6 @@ func (t *requestTx) loadAcceptanceRunsPage(after int64, limit, budget int) (out 
 		}
 		if usedBytes+len(encoded)+1 > budget {
 			if len(out) == 0 {
-				// Strip full card list on oversized single run so caller still receives bounded run metadata.
 				run.Cards = nil
 				encoded, err = json.Marshal(run)
 				if err != nil {
@@ -588,14 +680,14 @@ func (t *requestTx) loadAcceptanceRunsPage(after int64, limit, budget int) (out 
 	return out, nextAfter, truncated, usedBytes, rows.Err()
 }
 
-func (t *requestTx) loadAcceptanceWaiversBounded(budget int) (out []domain.AcceptanceCheckWaiver, nextAfter int64, truncated bool, err error) {
+func (t *requestTx) loadAcceptanceWaiversPage(after int64, limit, budget int) (out []domain.AcceptanceCheckWaiver, nextAfter int64, truncated bool, err error) {
 	out = []domain.AcceptanceCheckWaiver{}
 	exists, err := hasTable(t.ctx, t.tx, "request_acceptance_waivers")
 	if err != nil || !exists {
 		return out, 0, false, err
 	}
 	rows, err := t.tx.QueryContext(t.ctx, `SELECT rowid, record FROM request_acceptance_waivers
- WHERE request_id=? ORDER BY rowid ASC`, t.RequestID)
+ WHERE request_id=? AND rowid>? ORDER BY rowid ASC LIMIT ?`, t.RequestID, after, limit+1)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -603,6 +695,11 @@ func (t *requestTx) loadAcceptanceWaiversBounded(budget int) (out []domain.Accep
 	var cursor int64
 	used := 0
 	for rows.Next() {
+		if len(out) == limit {
+			nextAfter = cursor
+			truncated = true
+			break
+		}
 		var rowID int64
 		var raw []byte
 		if err := rows.Scan(&rowID, &raw); err != nil {
@@ -617,9 +714,11 @@ func (t *requestTx) loadAcceptanceWaiversBounded(budget int) (out []domain.Accep
 			return nil, 0, false, err
 		}
 		if used+len(encoded)+1 > budget {
-			nextAfter = cursor
-			truncated = true
-			break
+			if len(out) > 0 {
+				nextAfter = cursor
+				truncated = true
+				break
+			}
 		}
 		used += len(encoded) + 1
 		cursor = rowID
@@ -768,23 +867,27 @@ func (t *requestTx) runChecks(in RequestInput, guard *RequestCommitGuard) (any, 
 	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded"); err != nil {
 		return nil, err
 	}
-	created, err := t.insertQueuedAcceptanceRuns(criteria, cards, runGroupID, nextAttempt, in.Revision)
+	created, err := t.insertQueuedAcceptanceRuns(criteria, cards, runGroupID, nextAttempt, in.Revision, policy)
 	if err != nil {
 		return nil, err
 	}
-	if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor); err != nil {
+	if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor, t.now, "owner_run_checks"); err != nil {
 		return nil, err
 	}
 	return created, nil
 }
 
-func (t *requestTx) insertQueuedAcceptanceRuns(criteria *domain.RequestAcceptanceCriteria, cards []domain.VerifiedCard, runGroupID string, nextAttempt int, revision string) ([]domain.AcceptanceCheckRun, error) {
+func (t *requestTx) insertQueuedAcceptanceRuns(criteria *domain.RequestAcceptanceCriteria, cards []domain.VerifiedCard, runGroupID string, nextAttempt int, revision string, policy *AcceptanceCheckPolicy) ([]domain.AcceptanceCheckRun, error) {
 	cardsJSON, err := json.Marshal(cards)
 	if err != nil {
 		return nil, err
 	}
 	created := make([]domain.AcceptanceCheckRun, 0, len(criteria.Checks))
 	for _, spec := range criteria.Checks {
+		var digest string
+		if policy != nil && policy.ProfileDigests != nil {
+			digest = policy.ProfileDigests[spec.Profile]
+		}
 		run := domain.AcceptanceCheckRun{
 			ID:              uuid.NewV4().String(),
 			RequestID:       t.RequestID,
@@ -798,6 +901,7 @@ func (t *requestTx) insertQueuedAcceptanceRuns(criteria *domain.RequestAcceptanc
 			Profile:         spec.Profile,
 			Revision:        revision,
 			Cards:           cards,
+			ConfigDigest:    digest,
 			State:           domain.AcceptanceCheckQueued,
 			RequestedBy:     t.Actor,
 			CreatedAt:       t.now,
@@ -863,11 +967,35 @@ func supersedePriorAcceptanceRunsTx(ctx context.Context, tx *sql.Tx, requestID, 
 	return nil
 }
 
+func acceptanceCheckSourceID(runGroupID, participant string) string {
+	if participant == domain.Coordinator {
+		return "acceptance_check:" + runGroupID + ":blocked"
+	}
+	return "acceptance_check:" + runGroupID + ":failed"
+}
+
+func parseAcceptanceCheckSourceID(sourceID string) (runGroupID string, blockedMode, ok bool) {
+	rest := strings.TrimPrefix(sourceID, "acceptance_check:")
+	if rest == "" || rest == sourceID {
+		return "", false, false
+	}
+	if before, found := strings.CutSuffix(rest, ":blocked"); found && before != "" {
+		return before, true, true
+	}
+	if before, found := strings.CutSuffix(rest, ":failed"); found && before != "" {
+		return before, false, true
+	}
+	return rest, false, true
+}
+
 func supersedeAcceptanceBlockSignalsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
 	if err := supersedeAcceptanceBlockNotificationsTx(ctx, tx, requestID, now, reason); err != nil {
 		return err
 	}
-	return supersedeAcceptanceBlockCallbacksTx(ctx, tx, requestID, now, reason)
+	if err := supersedeAcceptanceBlockCallbacksTx(ctx, tx, requestID, now, reason); err != nil {
+		return err
+	}
+	return supersedeAcceptanceBlockReactionsTx(ctx, tx, requestID, now, reason)
 }
 
 func latestBlockSourceIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
@@ -906,20 +1034,35 @@ func latestCoordinatorBlockIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, 
 	return eventID, blockSource == domain.RequestBlockSourceAcceptanceCheck, nil
 }
 
-func releaseAcceptanceCheckBlockIfOwnerTx(ctx context.Context, tx *sql.Tx, requestID, actor string) error {
+func releaseAcceptanceCheckBlockIfOwnerTx(ctx context.Context, tx *sql.Tx, requestID, actor, now, reason string) error {
 	if actor != domain.RequestOwner {
 		return nil
 	}
-	return releaseAcceptanceCheckCoordBlockTx(ctx, tx, requestID)
+	return releaseAcceptanceCheckCoordBlockTx(ctx, tx, requestID, now, actor, reason)
 }
 
-func releaseAcceptanceCheckCoordBlockTx(ctx context.Context, tx *sql.Tx, requestID string) error {
-	isCheckBlock, err := latestBlockSourceIsAcceptanceCheckTx(ctx, tx, requestID)
-	if err != nil || !isCheckBlock {
+func releaseAcceptanceCheckCoordBlockTx(ctx context.Context, tx *sql.Tx, requestID, now, resolvedBy, reason string) error {
+	evID, isAccCoordBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, requestID)
+	if err != nil || !isAccCoordBlock {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
+	res, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
  WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, domain.Coordinator)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 || evID == "" {
+		return err
+	}
+	hasResTable, err := hasTable(ctx, tx, "request_acceptance_block_resolutions")
+	if err != nil || !hasResTable {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO request_acceptance_block_resolutions(
+ id,request_id,block_event_id,participant,resolved_at,resolved_by,reason
+) VALUES(?,?,?,?,?,?,?)`,
+		uuid.NewV4().String(), requestID, evID, domain.Coordinator, now, resolvedBy, reason)
 	return err
 }
 
@@ -928,8 +1071,8 @@ func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil || !exists {
 		return false, err
 	}
-	runGroupID := strings.TrimPrefix(n.SourceID, "acceptance_check:")
-	if runGroupID == "" || runGroupID == n.SourceID {
+	runGroupID, blockedMode, ok := parseAcceptanceCheckSourceID(n.SourceID)
+	if !ok {
 		return false, nil
 	}
 	var revision, projectID string
@@ -948,17 +1091,30 @@ func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil || len(reasons) == 0 {
 		return false, err
 	}
-	if n.Participant == domain.Coordinator {
+	if blockedMode || n.Participant == domain.Coordinator {
 		var blocked bool
-		err = tx.QueryRowContext(ctx,
+		if err := tx.QueryRowContext(ctx,
 			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-			n.RequestID, domain.Coordinator).Scan(&blocked)
-		return blocked, err
+			n.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+			return false, err
+		}
+		_, isAcc, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, n.RequestID)
+		return isAcc, err
 	}
 	return true, nil
 }
 
 func acceptanceCheckBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
+	if r.SourceID != "" {
+		return acceptanceCheckNotificationSourceActiveTx(ctx, tx, domain.RequestNotification{
+			RequestID:   r.RequestID,
+			Kind:        domain.NotificationKindWorkBlocked,
+			SourceID:    r.SourceID,
+			BlockSource: r.BlockSource,
+			Participant: r.Participant,
+			EventID:     r.EventID,
+		})
+	}
 	if r.Participant != domain.Coordinator {
 		return false, nil
 	}
@@ -976,11 +1132,8 @@ func acceptanceCheckBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx,
 		return false, nil
 	}
 	groupID, revision, projectID, ok, err := loadLatestUnsupersededRunGroupMetaTx(ctx, tx, r.RequestID)
-	if err != nil || !ok {
+	if err != nil || !ok || groupID == "" {
 		return false, err
-	}
-	if groupID == "" {
-		return false, nil
 	}
 	if active, err := hasActiveAcceptanceChecksTx(ctx, tx, r.RequestID); err != nil || active {
 		return false, err
@@ -1041,7 +1194,7 @@ func resolveActiveAcceptanceBlockCandidateTx(
 	}
 	return notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
-		SourceID:    "acceptance_check:" + groupID,
+		SourceID:    acceptanceCheckSourceID(groupID, participant),
 		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
 		Participant: participant,
 		EventID:     evID,
@@ -1148,6 +1301,13 @@ func (t *requestTx) maybeWakeCoordinatorAfterWaiver(waivedRev string) error {
 	if err != nil || (inspectedRev != "" && inspectedRev != waivedRev) {
 		return err
 	}
+	groupID, groupRev, _, hasGroup, err := loadLatestUnsupersededRunGroupMetaTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if hasGroup && groupRev != waivedRev {
+		return nil
+	}
 	criteria, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, waivedRev)
 	if evalErr != nil || criteria == nil {
 		return evalErr
@@ -1160,19 +1320,18 @@ func (t *requestTx) maybeWakeCoordinatorAfterWaiver(waivedRev string) error {
 		if err != nil || !isCheckBlock {
 			return err
 		}
-		if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor); err != nil {
+		if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor, t.now, "owner_waiver"); err != nil {
 			return err
 		}
 		return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
 	}
-	return t.maybeUnblockCoordinatorForRemainingCodeFailures(criteria.Version, waivedRev)
+	if !hasGroup {
+		return nil
+	}
+	return t.maybeUnblockCoordinatorForRemainingCodeFailures(criteria.Version, groupID, waivedRev)
 }
 
-func (t *requestTx) maybeUnblockCoordinatorForRemainingCodeFailures(criteriaVersion int64, waivedRev string) error {
-	groupID, groupRev, _, ok, err := loadLatestUnsupersededRunGroupMetaTx(t.ctx, t.tx, t.RequestID)
-	if err != nil || !ok || groupRev != waivedRev {
-		return err
-	}
+func (t *requestTx) maybeUnblockCoordinatorForRemainingCodeFailures(criteriaVersion int64, groupID, waivedRev string) error {
 	if active, err := hasActiveAcceptanceChecksTx(t.ctx, t.tx, t.RequestID); err != nil || active {
 		return err
 	}
@@ -1202,7 +1361,7 @@ func (t *requestTx) maybeUnblockCoordinatorForRemainingCodeFailures(criteriaVers
 	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
 		return err
 	}
-	if err := releaseAcceptanceCheckCoordBlockTx(t.ctx, t.tx, t.RequestID); err != nil {
+	if err := releaseAcceptanceCheckCoordBlockTx(t.ctx, t.tx, t.RequestID, t.now, t.Actor, "owner_waiver_rework"); err != nil {
 		return err
 	}
 	if err := setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false); err != nil {
@@ -1491,7 +1650,7 @@ func reconcileAcceptanceRunGroupFinishTx(
 		if err := supersedeAcceptanceBlockSignalsTx(ctx, tx, finished.RequestID, now, "acceptance_checks_resolved"); err != nil {
 			return err
 		}
-		if err := releaseAcceptanceCheckCoordBlockTx(ctx, tx, finished.RequestID); err != nil {
+		if err := releaseAcceptanceCheckCoordBlockTx(ctx, tx, finished.RequestID, now, "system", "acceptance_checks_resolved"); err != nil {
 			return err
 		}
 		return setCoordinatorReviewAssignment(ctx, tx, finished.RequestID, false)
@@ -1507,7 +1666,7 @@ func reconcileAcceptanceRunGroupFinishTx(
 		return insertAcceptanceCheckBlockedEventTx(ctx, tx, clients, finished.RequestID, finished.ProjectID, now, finished.RunGroupID, hardBlock.ID, hardBlock.State, domain.Coordinator)
 	}
 	notice := fmt.Sprintf("Required acceptance checks failed on %s (attempt %d): %s. Close remains blocked; coordinator has been woken to inspect findings and request developer fixes.", shortRev(finished.Revision), finished.Attempt, strings.Join(details, "; "))
-	if err := releaseAcceptanceCheckCoordBlockTx(ctx, tx, finished.RequestID); err != nil {
+	if err := releaseAcceptanceCheckCoordBlockTx(ctx, tx, finished.RequestID, now, "system", "acceptance_checks_rework"); err != nil {
 		return err
 	}
 	if err := postReviewOwnerNotice(ctx, tx, finished.RequestID, now, notice); err != nil {
@@ -1546,7 +1705,7 @@ func insertAcceptanceCheckBlockedEventTx(
 	}); err != nil {
 		return err
 	}
-	sourceID := "acceptance_check:" + runGroupID
+	sourceID := acceptanceCheckSourceID(runGroupID, participant)
 	if err := materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
 		SourceID:    sourceID,
@@ -1556,8 +1715,16 @@ func insertAcceptanceCheckBlockedEventTx(
 	}); err != nil {
 		return err
 	}
-	return materializeCallbackForActiveBindingTx(ctx, tx, clients, requestID, now, callbackCandidate{
+	if err := materializeCallbackForActiveBindingTx(ctx, tx, clients, requestID, now, callbackCandidate{
 		Kind:        domain.CallbackKindWorkBlocked,
+		SourceID:    sourceID,
+		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+		Participant: participant,
+		EventID:     eventID,
+	}); err != nil {
+		return err
+	}
+	return materializeBlockReactionsForActiveBindingsTx(ctx, tx, requestID, now, blockReactionCandidate{
 		SourceID:    sourceID,
 		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
 		Participant: participant,
@@ -1567,9 +1734,9 @@ func insertAcceptanceCheckBlockedEventTx(
 
 // RecoverAcceptanceChecks runs during daemon startup recovery. Any check left
 // running across a crash/restart is recorded as interrupted immediately (never
-// passed) and blocks close; the group is evaluated once no sibling checks
-// remain queued or running, emitting work_blocked and any bound deliveries
-// only if an unwaived failure remains.
+// passed) and blocks close unless covered by a matching owner waiver; the group
+// is evaluated once no sibling checks remain queued or running, emitting
+// work_blocked and any bound deliveries only if an unwaived failure remains.
 func (s *Store) RecoverAcceptanceChecks(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -53,4 +53,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS request_acceptance_waivers_unique
 CREATE INDEX IF NOT EXISTS request_acceptance_waivers_project
  ON request_acceptance_waivers(project_id);
 
+CREATE TABLE IF NOT EXISTS request_acceptance_block_resolutions (
+ id TEXT PRIMARY KEY,
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ block_event_id TEXT NOT NULL CHECK(length(block_event_id) > 0),
+ participant TEXT NOT NULL CHECK(length(participant) > 0),
+ resolved_at TEXT NOT NULL CHECK(length(resolved_at) > 0),
+ resolved_by TEXT NOT NULL CHECK(length(resolved_by) > 0),
+ reason TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS request_acceptance_block_resolutions_event
+ ON request_acceptance_block_resolutions(request_id, block_event_id);
+CREATE INDEX IF NOT EXISTS request_acceptance_block_resolutions_request
+ ON request_acceptance_block_resolutions(request_id, resolved_at);
+
 PRAGMA user_version=39;

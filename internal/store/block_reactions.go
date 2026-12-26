@@ -448,8 +448,22 @@ func materializeLateBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID 
 			return err
 		}
 	}
+	acCand, acActive, acceptanceCoversCoord, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	if err != nil {
+		return err
+	}
+	if acActive {
+		if err := insertBlockReactionIfAbsentTx(ctx, tx, b, blockReactionCandidate{
+			SourceID:    acCand.SourceID,
+			BlockSource: acCand.BlockSource,
+			Participant: acCand.Participant,
+			EventID:     acCand.EventID,
+		}, now); err != nil {
+			return err
+		}
+	}
 	for _, participant := range blockedList {
-		if participant == domain.Coordinator && reviewCoversCoord {
+		if participant == domain.Coordinator && (reviewCoversCoord || acceptanceCoversCoord) {
 			continue
 		}
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)
@@ -508,6 +522,25 @@ func supersedeReviewBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID,
  WHERE request_id=? AND block_source=? AND state IN ('analyzing','unknown','recommended')
    AND (superseded_at IS NULL OR superseded_reason=?)`,
 		now, reason, now, requestID, domain.RequestBlockSourceReview, domain.BlockReactionSupersededBindingRevoked)
+	return err
+}
+
+func supersedeAcceptanceBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
+	exists, err := hasTable(ctx, tx, "block_reactions")
+	if err != nil || !exists {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE block_reactions SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND block_source=? AND state IN ('pending','received')`,
+		now, reason, now, requestID, domain.RequestBlockSourceAcceptanceCheck); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE block_reactions SET superseded_at=COALESCE(superseded_at,?), superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND block_source=? AND state IN ('analyzing','unknown','recommended')
+   AND (superseded_at IS NULL OR superseded_reason=?)`,
+		now, reason, now, requestID, domain.RequestBlockSourceAcceptanceCheck, domain.BlockReactionSupersededBindingRevoked)
 	return err
 }
 

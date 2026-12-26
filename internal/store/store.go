@@ -307,7 +307,10 @@ func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error)
 	if err := s.db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&applicationID); err != nil {
 		return false, err
 	}
-	return version == 15 && applicationID == 1095914546, nil
+	if applicationID != 1095914546 {
+		return false, nil
+	}
+	return version == 15 || (version >= 18 && version < 39), nil
 }
 
 func (s *Store) migrateTx(ctx context.Context) error {

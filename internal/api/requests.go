@@ -253,30 +253,51 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 		if !paged || len(values) != 1 {
 			return q, domain.Invalid("invalid request query")
 		}
-		switch name {
-		case "project_id":
-			if action != "list" {
-				return q, domain.Invalid("project filter unavailable")
-			}
-			q.ProjectID = values[0]
-		case "revision":
-			if action != "checks" {
-				return q, domain.Invalid("revision filter unavailable")
-			}
-			q.Revision = values[0]
-		case "after":
-			q.After, err = strconv.ParseInt(values[0], 10, 64)
-		case "limit":
-			q.Limit, err = strconv.Atoi(values[0])
-			if q.Limit <= 0 {
-				return q, domain.Invalid("positive page size required")
-			}
-		default:
-			return q, domain.Invalid("unknown request query")
-		}
-		if err != nil {
-			return q, domain.Invalid("invalid request page")
+		if err := applyWorkQueryParam(&q, action, name, values[0]); err != nil {
+			return q, err
 		}
 	}
 	return q, nil
+}
+
+func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) error {
+	var err error
+	switch name {
+	case "project_id":
+		if action != "list" {
+			return domain.Invalid("project filter unavailable")
+		}
+		q.ProjectID = value
+	case "revision":
+		if action != "checks" {
+			return domain.Invalid("revision filter unavailable")
+		}
+		q.Revision = value
+	case "waivers_after":
+		if action != "checks" {
+			return domain.Invalid("waivers pagination unavailable")
+		}
+		q.WaiversAfter, err = strconv.ParseInt(value, 10, 64)
+	case "waivers_limit":
+		if action != "checks" {
+			return domain.Invalid("waivers pagination unavailable")
+		}
+		q.WaiversLimit, err = strconv.Atoi(value)
+		if err == nil && q.WaiversLimit <= 0 {
+			return domain.Invalid("positive page size required")
+		}
+	case "after":
+		q.After, err = strconv.ParseInt(value, 10, 64)
+	case "limit":
+		q.Limit, err = strconv.Atoi(value)
+		if err == nil && q.Limit <= 0 {
+			return domain.Invalid("positive page size required")
+		}
+	default:
+		return domain.Invalid("unknown request query")
+	}
+	if err != nil {
+		return domain.Invalid("invalid request page")
+	}
+	return nil
 }
