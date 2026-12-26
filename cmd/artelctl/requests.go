@@ -31,7 +31,7 @@ var requestCommands = map[string]requestCommand{
 	"request-review": {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
 	"reviews":        {"GET", "/{request}/reviews", "after limit"},
 	"review":         {"GET", "/{request}/reviews/{review}", ""},
-	"checks":         {"GET", "/{request}/checks", ""},
+	"checks":         {"GET", "/{request}/checks", "after limit revision"},
 	"run-checks":     {"POST", "/{request}/checks/run", "revision card_versions"},
 	"waive-check":    {"POST", "/{request}/checks/{check}/waive", "criteria_version revision scope reason"},
 	"result":         {"GET", "/{request}/result", ""},

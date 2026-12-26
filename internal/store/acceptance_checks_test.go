@@ -466,3 +466,214 @@ func TestAcceptanceChecksNotificationLifecycleAndUnservicedReconcile(t *testing.
 		t.Fatalf("expected active pending acceptance_check work_blocked notification, got %+v", page.Notifications)
 	}
 }
+
+func runAndFinishTwoChecks(t *testing.T, s *Store, projID, reqID, actor, rev string, finishFor func(checkID string) AcceptanceCheckFinish) {
+	t.Helper()
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: actor, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: rev}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+		if err != nil || w == nil || w.AcceptanceCheck == nil {
+			t.Fatalf("claim #%d: %+v err=%v", i, w, err)
+		}
+		if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, finishFor(w.AcceptanceCheck.Run.CheckID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertLateBindingsAndCallbackClaim(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	if _, err := s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: "agterm", SessionID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nPage, err := s.ListNotifications(t.Context(), NotificationQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(nPage.Notifications) != 1 || nPage.Notifications[0].BlockSource != domain.RequestBlockSourceAcceptanceCheck || nPage.Notifications[0].Participant != domain.Coordinator {
+		t.Fatalf("late notification binding must reconstruct acceptance_check coord block without ACP duplicate, got %+v err=%v", nPage.Notifications, err)
+	}
+	if _, err := s.PutCallbackBinding(t.Context(), reqID, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cbPage, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(cbPage.Callbacks) != 1 || cbPage.Callbacks[0].BlockSource != domain.RequestBlockSourceAcceptanceCheck {
+		t.Fatalf("late callback binding must reconstruct acceptance_check callback, got %+v err=%v", cbPage.Callbacks, err)
+	}
+	cb := cbPage.Callbacks[0]
+	if _, err := s.ClaimCallback(t.Context(), cb.ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cb.Version,
+		BindingID:       cb.BindingID,
+		ConversationID:  cb.ConversationID,
+		ReceiverID:      "dispatcher-1",
+	}); err != nil {
+		t.Fatalf("ClaimCallback on active acceptance_check callback must succeed, got %v", err)
+	}
+}
+
+func assertSha1WaiverRejectedOnSha2AndPrivacy(t *testing.T, s *Store, projID, reqID, cardID string) {
+	t.Helper()
+	zero, one := 0, 1
+	sha2 := strings.Repeat("b", 40)
+	for _, step := range []struct {
+		actor string
+		in    RequestInput
+	}{
+		{domain.Coordinator, RequestInput{State: "review", ExpectedVersion: 4, ReviewAction: "rework", Reason: "fix integ_a"}},
+		{cardID, RequestInput{State: "review", ExpectedVersion: 5, ReviewAction: "resubmit", Revision: sha2}},
+		{domain.Coordinator, RequestInput{State: "review", ExpectedVersion: 6, ReviewAction: "accept", Reason: "ok sha2"}},
+	} {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: step.actor, RequestID: reqID, CardID: cardID}, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha2, func(checkID string) AcceptanceCheckFinish {
+		if checkID == "browser_b" {
+			return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "still failing on sha2"}
+		}
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckPassed, ExitCode: &zero, Summary: "ok"}
+	})
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: sha2, Verification: "v", Summary: "s",
+	}); err == nil || !strings.Contains(err.Error(), "browser_b") {
+		t.Fatalf("waiver on sha1 must NOT satisfy browser_b on sha2, got %v", err)
+	}
+
+	card2Res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Title: "second-card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card2 domain.RequestCard
+	if err := json.Unmarshal(card2Res.Body, &card2); err != nil {
+		t.Fatal(err)
+	}
+	devSnapRaw, err := s.ReadRequest(t.Context(), RequestTarget{Action: "checks", Actor: card2.ID, RequestID: reqID}, RequestQuery{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devSnap := devSnapRaw.(domain.RequestAcceptanceSnapshot)
+	if len(devSnap.Runs) != 1 || devSnap.RunsNextAfter == 0 || !devSnap.Truncated {
+		t.Fatalf("expected paginated 1-run snapshot with RunsNextAfter, got runs=%d next=%d trunc=%v", len(devSnap.Runs), devSnap.RunsNextAfter, devSnap.Truncated)
+	}
+	if len(devSnap.Runs[0].Cards) != 0 {
+		t.Fatalf("developer checks read must not expose other developer cards, got %+v", devSnap.Runs[0].Cards)
+	}
+	if devSnap.Status == domain.AcceptanceStatusChecksPassed {
+		t.Fatalf("unready multi-card request must never report checks_passed, got %+v", devSnap)
+	}
+}
+
+// Observable failure: regressions covering callback claimability & late-binding,
+// superseding signals on retry/waiver, mixed waived-infra + failed rework waking,
+// waiver rejection on a new SHA, developer card-privacy filtering, pagination,
+// and fair-queue rotation.
+func TestAcceptanceChecksCallbacksWaiverScopingPrivacyAndQueueFairness(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, cardID, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	one := 1
+
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(checkID string) AcceptanceCheckFinish {
+		if checkID == "browser_b" {
+			return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "bwrap unavailable"}
+		}
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "integ failed"}
+	})
+	var served, lastTurn int64
+	if err := s.db.QueryRowContext(t.Context(), "SELECT served, last_turn FROM acp_request_queue WHERE request_id=?", reqID).Scan(&served, &lastTurn); err != nil || served != 1 || lastTurn < 1 {
+		t.Fatalf("expected fair-queue cursor advance on acceptance claim, got served=%d lastTurn=%d err=%v", served, lastTurn, err)
+	}
+	assertLateBindingsAndCallbackClaim(t, s, reqID)
+
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "browser checked manually",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var coordPhase string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", reqID, domain.Coordinator).Scan(&coordPhase); err != nil || coordPhase == "blocked" {
+		t.Fatalf("waiving last infra blocker must unblock coordinator for rework, got phase=%q err=%v", coordPhase, err)
+	}
+	assertSha1WaiverRejectedOnSha2AndPrivacy(t, s, projID, reqID, cardID)
+}
+
+func assertOwnerForeignBlockAdmissionGuards(t *testing.T, s *Store, checks []domain.AcceptanceCheckSpec) {
+	t.Helper()
+	_, req2, _, sha2 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE acp_assignments SET phase='running' WHERE request_id=? AND participant=?", req2, domain.Coordinator); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: req2}, uuid.NewV4().String(), RequestInput{Revision: sha2}); err == nil || !strings.Contains(err.Error(), "coordinator turn is active") {
+		t.Fatalf("owner run-checks must reject running coordinator, got %v", err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE acp_assignments SET phase='blocked' WHERE request_id=? AND participant=?", req2, domain.Coordinator); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: req2}, uuid.NewV4().String(), RequestInput{Revision: sha2}); err == nil || !strings.Contains(err.Error(), "another workflow stage") {
+		t.Fatalf("owner run-checks must reject non-acceptance coordinator block, got %v", err)
+	}
+}
+
+// Observable failure: pre-existing waiver on an unavailable check must not
+// block coordinator when only code failures remain; late binding must
+// reconstruct non-blocking failures and supersede them on retry; owner
+// run-checks must fail closed while coordinator is running or blocked by ACP.
+func TestAcceptanceChecksPreWaiverForeignBlockAndExternalClosure(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	one := 1
+
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waived before run",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(checkID string) AcceptanceCheckFinish {
+		if checkID == "browser_b" {
+			return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "browser unavailable"}
+		}
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "integ failed"}
+	})
+	var phase string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", reqID, domain.Coordinator).Scan(&phase); err != nil || phase == "blocked" {
+		t.Fatalf("pre-waived unavailable check must not block coordinator when only code failure remains, got phase=%q err=%v", phase, err)
+	}
+
+	if _, err := s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: "agterm", SessionID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nPage, err := s.ListNotifications(t.Context(), NotificationQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(nPage.Notifications) != 1 || nPage.Notifications[0].BlockSource != domain.RequestBlockSourceAcceptanceCheck {
+		t.Fatalf("late bind must reconstruct non-blocking acceptance_check failure, got %+v err=%v", nPage.Notifications, err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	nAfterRetry, err := s.ListNotifications(t.Context(), NotificationQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(nAfterRetry.Notifications) != 0 {
+		t.Fatalf("retrying run-checks must supersede old pending acceptance_check notifications, got %+v err=%v", nAfterRetry.Notifications, err)
+	}
+	assertOwnerForeignBlockAdmissionGuards(t, s, checks)
+}

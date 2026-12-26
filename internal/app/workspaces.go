@@ -29,6 +29,7 @@ type RequestWorkspaces struct {
 	locks                      map[string]chan struct{}
 	policiesMu                 sync.RWMutex
 	reviewPolicies             map[string]store.ReviewPolicy
+	acceptanceCheckPolicies    map[string]store.AcceptanceCheckPolicy
 	checkoutCleanupLockTimeout time.Duration
 	beforeMutateLockHook       func(store.RequestTarget)
 	beforeHandoffTipLockHook   func()
@@ -323,6 +324,53 @@ func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	}
 	copyP := p
 	return &copyP
+}
+
+// SetAcceptanceCheckPolicies sets per-project acceptance check servicing
+// policies for tests or non-runtime setups.
+func (w *RequestWorkspaces) SetAcceptanceCheckPolicies(policies map[string]store.AcceptanceCheckPolicy) {
+	w.policiesMu.Lock()
+	defer w.policiesMu.Unlock()
+	w.acceptanceCheckPolicies = make(map[string]store.AcceptanceCheckPolicy, len(policies))
+	for id, p := range policies {
+		w.acceptanceCheckPolicies[id] = store.AcceptanceCheckPolicy{
+			Unavailable: p.Unavailable,
+			Profiles:    maps.Clone(p.Profiles),
+		}
+	}
+}
+
+func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
+	w.policiesMu.RLock()
+	rt := w.runtime
+	policies := w.acceptanceCheckPolicies
+	w.policiesMu.RUnlock()
+	if rt != nil {
+		snap := rt.Snapshot()
+		if snap == nil || !snap.ACPLoaded {
+			return &store.AcceptanceCheckPolicy{Unavailable: true}
+		}
+		projChecks, ok := snap.DeliveryChecks[projectID]
+		if !ok || len(projChecks.Checks) == 0 {
+			return &store.AcceptanceCheckPolicy{Unavailable: true}
+		}
+		profiles := make(map[string]bool, len(projChecks.Checks))
+		for name := range projChecks.Checks {
+			profiles[name] = true
+		}
+		return &store.AcceptanceCheckPolicy{Profiles: profiles}
+	}
+	if policies == nil {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	p, ok := policies[projectID]
+	if !ok {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	return &store.AcceptanceCheckPolicy{
+		Unavailable: p.Unavailable,
+		Profiles:    maps.Clone(p.Profiles),
+	}
 }
 
 func (w *RequestWorkspaces) reviewPolicyForProject(projectID string) *store.ReviewPolicy {
@@ -844,6 +892,7 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 // revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
 	var policy *store.ReviewPolicy
+	var checksPolicy *store.AcceptanceCheckPolicy
 	if target.Action == "request-review" {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
 			policy = w.reviewPolicyForProject(projectID)
@@ -851,7 +900,14 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 			policy = &store.ReviewPolicy{Unavailable: true}
 		}
 	}
-	plan, err := w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
+	if target.Action == "run-checks" {
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
+			checksPolicy = w.acceptanceCheckPolicyForProject(projectID)
+		} else {
+			checksPolicy = &store.AcceptanceCheckPolicy{Unavailable: true}
+		}
+	}
+	plan, err := w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -872,7 +928,10 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if target.Action == "request-review" {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
-	plan, err = w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
+	if target.Action == "run-checks" {
+		checksPolicy = w.acceptanceCheckPolicyForProject(plan.ProjectID)
+	}
+	plan, err = w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -881,10 +940,11 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	}
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ReviewPolicy: policy,
+			ReviewPolicy:     policy,
+			AcceptancePolicy: checksPolicy,
 		})
 	}
-	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy)
+	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy, checksPolicy)
 }
 
 func (w *RequestWorkspaces) executeWorkspaceMutation(
@@ -894,6 +954,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	in store.RequestInput,
 	plan store.RequestMutationPlan,
 	policy *store.ReviewPolicy,
+	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
 	var verified worktree.VerifiedWorkspace
 	var err error
@@ -910,7 +971,8 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
 	default:
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ReviewPolicy: policy,
+			ReviewPolicy:     policy,
+			AcceptancePolicy: checksPolicy,
 		})
 	}
 	if err != nil {
@@ -922,6 +984,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		ExpectedMoveRevision:  plan.EffectiveRevision,
 		ExpectedCloseCards:    plan.CloseCards,
 		ReviewPolicy:          policy,
+		AcceptancePolicy:      checksPolicy,
 	}
 	if plan.Action == "start" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)

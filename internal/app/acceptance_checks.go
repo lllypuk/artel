@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,18 +22,24 @@ import (
 )
 
 const (
-	acceptanceSnapshotMaxBytes    = 128 << 20 // 128 MiB clean source snapshot cap
-	acceptanceSnapshotMaxEntries  = 20000
-	acceptanceCheckMaxMemoryBytes = 4 << 30 // 4 GiB RLIMIT_AS cap
-	acceptanceCheckMaxFSizeBytes  = 256 << 20
-	acceptanceCheckMaxOpenFiles   = 1024
-	acceptanceCheckMaxOutputBytes = 4096
+	acceptanceSnapshotMaxBytes     = 128 << 20 // 128 MiB clean source snapshot cap
+	acceptanceSnapshotMaxMetaBytes = 16 << 20  // 16 MiB ls-tree metadata stream cap
+	acceptanceSnapshotMaxEntries   = 20000
+	acceptanceSymlinkMaxExpansions = 40
+	acceptanceSymlinkMaxPending    = 4096
+	acceptanceCheckMaxMemoryBytes  = 4 << 30 // 4 GiB RLIMIT_AS cap
+	acceptanceCheckMaxFSizeBytes   = 256 << 20
+	acceptanceCheckMaxOpenFiles    = 1024
+	acceptanceCheckMaxOutputBytes  = 4096
 )
+
+const acceptanceLaunchWrapperScript = `marker=$1; shift; [ -x "$1" ] || exit 126; printf 1 > "$marker" || exit 126; exec "$@"`
 
 var (
 	// Test seams for fail-closed unavailable verification.
 	lookupAcceptanceBwrapBin   = findTrustedBwrapBinary
 	lookupAcceptancePrlimitBin = findTrustedPrlimitBinary
+	lookupAcceptanceShBin      = findTrustedShBinary
 )
 
 func findTrustedSystemBinary(name string) (string, error) {
@@ -62,6 +69,10 @@ func findTrustedPrlimitBinary() (string, error) {
 	return findTrustedSystemBinary("prlimit")
 }
 
+func findTrustedShBinary() (string, error) {
+	return findTrustedSystemBinary("sh")
+}
+
 func (w *ACPWorkers) runAcceptanceCheck(
 	ctx context.Context,
 	snap *ACPRuntimeSnapshot,
@@ -78,6 +89,9 @@ func (w *ACPWorkers) runAcceptanceCheck(
 		return nil
 	}
 	if errors.Is(runErr, acp.ErrCleanupPending) {
+		return runErr
+	}
+	if runErr != nil && finish.State == "" {
 		return runErr
 	}
 	if err := w.checkAdmission(); err != nil {
@@ -111,14 +125,14 @@ func (w *ACPWorkers) executeClaimedAcceptanceCheck(
 			Summary: fmt.Sprintf("acceptance check profile %q is missing or invalid", claimed.Run.Profile),
 		}, nil
 	}
-	gitBin, err := (&TrustedDeliveryUnitCheckRunner{}).resolveTrustedGit()
+	gitBin, err := resolveTrustedGitBinary()
 	if err != nil {
 		return store.AcceptanceCheckFinish{
 			State:   domain.AcceptanceCheckUnavailable,
 			Summary: "trusted git executable unavailable",
 		}, nil
 	}
-	if reason, bindErr := w.verifyAcceptanceCheckBinding(ctx, claimed, rawCfg); bindErr != nil {
+	if reason, bindErr := w.verifyAcceptanceCheckBinding(ctx, snap, claimed, rawCfg); bindErr != nil {
 		return store.AcceptanceCheckFinish{}, bindErr
 	} else if reason != "" {
 		return store.AcceptanceCheckFinish{
@@ -143,7 +157,7 @@ func (w *ACPWorkers) executeClaimedAcceptanceCheck(
 	if timeout <= 0 {
 		timeout = defaultDeliveryCheckTimeout
 	}
-	return RunIsolatedAcceptanceCheck(ctx, IsolatedAcceptanceCheckInput{
+	return runIsolatedAcceptanceCheck(ctx, isolatedAcceptanceCheckInput{
 		GitBin:        gitBin,
 		RepoDir:       claimed.Workspace.WorktreePath,
 		RepoCommonDir: claimed.Workspace.RepoCommonDir,
@@ -161,15 +175,26 @@ func (w *ACPWorkers) executeClaimedAcceptanceCheck(
 
 func (w *ACPWorkers) verifyAcceptanceCheckBinding(
 	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
 	claimed *store.ClaimedAcceptanceCheck,
 	rawCfg *acp.DeliveryChecksConfig,
 ) (string, error) {
 	if w.Database == nil {
 		return "", nil
 	}
-	binding, bound, err := w.Database.ProjectACPBinding(ctx, claimed.ProjectID)
+	binding, bound, err := w.Database.DispatchProjectACPBinding(ctx, claimed.ProjectID, claimed.ProjectRoot)
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		return "project registration is archived or root changed before check dispatch", nil
+	}
 	if err != nil {
 		return "", err
+	}
+	if snap != nil {
+		if expected, expectedBound := snap.Resolved.BoundProjects[claimed.ProjectID]; expectedBound {
+			if !bound || !sameProjectACPBinding(binding, expected) {
+				return "bound check profile or project binding changed before dispatch", nil
+			}
+		}
 	}
 	if !bound {
 		return "", nil
@@ -192,10 +217,10 @@ func (w *ACPWorkers) verifyAcceptanceCheckBinding(
 	return "", nil
 }
 
-// IsolatedAcceptanceCheckInput describes one owner-configured check run against
+// isolatedAcceptanceCheckInput describes one owner-configured check run against
 // a pinned Git revision via an external trusted verifier (default) or an
 // opt-in empty-root bubblewrap sandbox ("bwrap").
-type IsolatedAcceptanceCheckInput struct {
+type isolatedAcceptanceCheckInput struct {
 	GitBin        string
 	RepoDir       string
 	RepoCommonDir string
@@ -210,39 +235,69 @@ type IsolatedAcceptanceCheckInput struct {
 	CleanupLock   *os.File
 }
 
-// RunIsolatedAcceptanceCheck exports an exact raw Git tree snapshot of
-// in.Revision via ls-tree + cat-file --batch (bypassing .gitattributes
-// export-ignore/export-subst, smudge filters, and replace refs, without .git),
-// enforces mandatory prlimit resource caps fail-closed, prepares private
-// ephemeral HOME/TMPDIR/TMPDB directories with a token-free environment, and
-// runs the owner-configured verifier in external mode (default) or strict
-// empty-root bwrap mode (failing closed as unavailable when bwrap is absent).
-// Summaries are strictly structured and never copy raw stdout/stderr into
-// channel messages or API outcomes.
-func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckInput) (store.AcceptanceCheckFinish, error) {
+type acceptanceWrapperBins struct {
+	useBwrap   bool
+	bwrapBin   string
+	prlimitBin string
+	shBin      string
+}
+
+func resolveAcceptanceWrapperBins(isolation string) (acceptanceWrapperBins, string) {
+	prlimitBin, err := lookupAcceptancePrlimitBin()
+	if err != nil {
+		return acceptanceWrapperBins{}, "mandatory resource limiter (prlimit) unavailable"
+	}
+	shBin, err := lookupAcceptanceShBin()
+	if err != nil {
+		return acceptanceWrapperBins{}, "trusted POSIX shell unavailable for check launcher"
+	}
+	useBwrap := isolation == acp.DeliveryCheckIsolationBwrap
+	var bwrapBin string
+	if useBwrap {
+		bwrapBin, err = lookupAcceptanceBwrapBin()
+		if err != nil {
+			return acceptanceWrapperBins{}, "isolated check sandbox (bwrap) unavailable"
+		}
+		if !within("/usr", prlimitBin) {
+			return acceptanceWrapperBins{}, "mandatory resource limiter (prlimit) unavailable inside bwrap"
+		}
+		if !within("/usr", shBin) {
+			return acceptanceWrapperBins{}, "trusted POSIX shell unavailable inside bwrap"
+		}
+	}
+	return acceptanceWrapperBins{
+		useBwrap:   useBwrap,
+		bwrapBin:   bwrapBin,
+		prlimitBin: prlimitBin,
+		shBin:      shBin,
+	}, ""
+}
+
+// runIsolatedAcceptanceCheck exports an exact raw Git tree snapshot of
+// in.Revision via streaming ls-tree + cat-file --batch (bypassing
+// .gitattributes export-ignore/export-subst, smudge filters, and replace refs,
+// without .git, validating the resolved symlink graph), enforces mandatory
+// prlimit resource caps fail-closed, verifies wrapper launch via a private
+// marker handshake, prepares private ephemeral HOME/TMPDIR/TMPDB directories
+// with a token-free environment, and runs the owner-configured verifier in
+// external mode (default) or strict empty-root bwrap mode (failing closed as
+// unavailable when bwrap is absent or cannot initialize). Summaries are
+// strictly structured and never copy raw stdout/stderr into channel messages
+// or API outcomes.
+func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckInput) (store.AcceptanceCheckFinish, error) {
 	if len(in.Command) == 0 {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "empty check command"}, nil
 	}
 	if !acp.ValidDeliveryCheckIsolation(in.Isolation) {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "unsupported check isolation mode"}, nil
 	}
-	prlimitBin, err := lookupAcceptancePrlimitBin()
-	if err != nil {
-		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "mandatory resource limiter (prlimit) unavailable"}, nil
+	bins, binErrMsg := resolveAcceptanceWrapperBins(in.Isolation)
+	if binErrMsg != "" {
+		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: binErrMsg}, nil
 	}
-	useBwrap := in.Isolation == acp.DeliveryCheckIsolationBwrap
-	var bwrapBin string
-	if useBwrap {
-		bwrapBin, err = lookupAcceptanceBwrapBin()
-		if err != nil {
-			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "isolated check sandbox (bwrap) unavailable"}, nil
-		}
-		if !within("/usr", prlimitBin) {
-			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "mandatory resource limiter (prlimit) unavailable inside bwrap"}, nil
-		}
-	}
+	var err error
 	if in.GitBin == "" {
-		in.GitBin, err = (&TrustedDeliveryUnitCheckRunner{}).resolveTrustedGit()
+		in.GitBin, err = resolveTrustedGitBinary()
 		if err != nil {
 			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "trusted git executable unavailable"}, nil
 		}
@@ -251,13 +306,13 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 	if err != nil {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "configured check executable unavailable or inside protected root"}, nil
 	}
-	sandboxRoot, workDir, homeDir, tmpDir, tmpDBDir, err := createAcceptanceSandboxDirs(in.Protected)
+	dirs, err := createAcceptanceSandboxDirs(in.Protected)
 	if err != nil {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "failed to prepare isolated check directories"}, nil
 	}
-	defer func() { _ = os.RemoveAll(sandboxRoot) }()
+	defer func() { _ = os.RemoveAll(dirs.root) }()
 
-	if err := exportExactRevisionTreeSnapshot(ctx, in.GitBin, in.RepoDir, in.Revision, workDir); err != nil {
+	if err := exportExactRevisionTreeSnapshot(ctx, in.GitBin, in.RepoDir, in.Revision, dirs.work); err != nil {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckError, Summary: fmt.Sprintf("failed to export pinned revision snapshot (%s)", in.CheckID)}, nil
 	}
 
@@ -265,7 +320,8 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 	if timeout <= 0 {
 		timeout = defaultDeliveryCheckTimeout
 	}
-	runCmd, runDir, runEnv := prepareAcceptanceCheckCommand(useBwrap, bwrapBin, prlimitBin, stableExec, in, sandboxRoot, workDir, homeDir, tmpDir, tmpDBDir, timeout)
+	markerHostPath := filepath.Join(dirs.launch, "started")
+	runCmd, runDir, runEnv := prepareAcceptanceCheckCommand(bins, stableExec, in, dirs, markerHostPath, timeout)
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -278,13 +334,14 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 		MaxStderrBytes: acceptanceCheckMaxOutputBytes,
 		CleanupLock:    in.CleanupLock,
 	})
-	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, res, runErr)
+	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, markerHostPath, res, runErr)
 }
 
 func classifySupervisedAcceptanceOutcome(
 	parentCtx, runCtx context.Context,
-	in IsolatedAcceptanceCheckInput,
+	in isolatedAcceptanceCheckInput,
 	timeout time.Duration,
+	markerHostPath string,
 	res acp.SupervisedResult,
 	runErr error,
 ) (store.AcceptanceCheckFinish, error) {
@@ -302,6 +359,12 @@ func classifySupervisedAcceptanceOutcome(
 			State:   domain.AcceptanceCheckError,
 			Summary: fmt.Sprintf("check %s (%s) execution error (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, runErr
+	}
+	if _, statErr := os.Stat(markerHostPath); statErr != nil {
+		return store.AcceptanceCheckFinish{
+			State:   domain.AcceptanceCheckUnavailable,
+			Summary: fmt.Sprintf("check %s (%s) isolation wrapper setup failed before verifier launch (profile %s)", in.CheckID, in.CheckKind, in.Profile),
+		}, nil
 	}
 	if res.Signaled || res.ExitCode < 0 {
 		return store.AcceptanceCheckFinish{
@@ -324,14 +387,23 @@ func classifySupervisedAcceptanceOutcome(
 	}, nil
 }
 
-func createAcceptanceSandboxDirs(protected []string) (root, work, home, tmp, tmpDB string, err error) {
+type acceptanceSandboxDirs struct {
+	root   string
+	work   string
+	home   string
+	tmp    string
+	tmpDB  string
+	launch string
+}
+
+func createAcceptanceSandboxDirs(protected []string) (acceptanceSandboxDirs, error) {
 	baseDir := resolveEphemeralCheckBaseDir(protected)
-	root, err = os.MkdirTemp(baseDir, "artel-accept-*")
+	root, err := os.MkdirTemp(baseDir, "artel-accept-*")
 	if err != nil && baseDir != "/tmp" {
 		root, err = os.MkdirTemp("/tmp", "artel-accept-*")
 	}
 	if err != nil {
-		return "", "", "", "", "", err
+		return acceptanceSandboxDirs{}, err
 	}
 	if resolved, evalErr := filepath.EvalSymlinks(root); evalErr == nil && filepath.IsAbs(resolved) {
 		root = resolved
@@ -339,19 +411,23 @@ func createAcceptanceSandboxDirs(protected []string) (root, work, home, tmp, tmp
 	// #nosec G302 -- Ephemeral sandbox staging directory requires 0700 owner permissions.
 	if err = os.Chmod(root, 0o700); err != nil {
 		_ = os.RemoveAll(root)
-		return "", "", "", "", "", err
+		return acceptanceSandboxDirs{}, err
 	}
-	work = filepath.Join(root, "work")
-	home = filepath.Join(root, "home")
-	tmp = filepath.Join(root, "tmp")
-	tmpDB = filepath.Join(root, "tmpdb")
-	for _, dir := range []string{work, home, tmp, tmpDB} {
+	dirs := acceptanceSandboxDirs{
+		root:   root,
+		work:   filepath.Join(root, "work"),
+		home:   filepath.Join(root, "home"),
+		tmp:    filepath.Join(root, "tmp"),
+		tmpDB:  filepath.Join(root, "tmpdb"),
+		launch: filepath.Join(root, "launch"),
+	}
+	for _, dir := range []string{dirs.work, dirs.home, dirs.tmp, dirs.tmpDB, dirs.launch} {
 		if err = os.Mkdir(dir, 0o700); err != nil {
 			_ = os.RemoveAll(root)
-			return "", "", "", "", "", err
+			return acceptanceSandboxDirs{}, err
 		}
 	}
-	return root, work, home, tmp, tmpDB, nil
+	return dirs, nil
 }
 
 type gitTreeEntry struct {
@@ -371,9 +447,10 @@ func safeGitEnv() []string {
 }
 
 // exportExactRevisionTreeSnapshot materializes the exact raw Git tree of
-// revision using --no-replace-objects ls-tree -r -z and cat-file --batch,
-// immune to .gitattributes export-ignore/export-subst, smudge filters, and
-// replace refs. Gitlinks (submodules) fail closed.
+// revision using streaming --no-replace-objects ls-tree -r -z and
+// cat-file --batch, immune to .gitattributes export-ignore/export-subst,
+// smudge filters, and replace refs. Gitlinks (submodules) and any symlink
+// resolving outside the snapshot root fail closed.
 func exportExactRevisionTreeSnapshot(ctx context.Context, gitBin, repoDir, revision, destDir string) error {
 	exportCtx, cancel := context.WithTimeout(ctx, deliveryCheckGitTimeout)
 	defer cancel()
@@ -389,55 +466,102 @@ func exportExactRevisionTreeSnapshot(ctx context.Context, gitBin, repoDir, revis
 }
 
 func listRawGitTreeEntries(ctx context.Context, gitBin, repoDir, revision string) ([]gitTreeEntry, error) {
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// #nosec G204 -- trusted absolute git binary inspecting a verified hex SHA
-	cmd := exec.CommandContext(ctx, gitBin, "--no-replace-objects", "-C", repoDir, "ls-tree", "-r", "-z", revision)
+	cmd := exec.CommandContext(listCtx, gitBin, "--no-replace-objects", "-C", repoDir, "ls-tree", "-r", "-z", revision)
 	cmd.Env = safeGitEnv()
-	out, err := cmd.Output()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	records := bytes.Split(out, []byte{0})
-	entries := make([]gitTreeEntry, 0, len(records))
-	for _, rec := range records {
-		if len(rec) == 0 {
-			continue
-		}
-		if len(entries) >= acceptanceSnapshotMaxEntries {
-			return nil, errors.New("revision snapshot exceeds file entry limit")
-		}
-		meta, relPath, ok := bytes.Cut(rec, []byte{'\t'})
-		if !ok {
-			return nil, errors.New("malformed ls-tree entry")
-		}
-		fields := strings.Fields(string(meta))
-		if len(fields) != 3 {
-			return nil, errors.New("malformed ls-tree metadata")
-		}
-		entry := gitTreeEntry{
-			mode: fields[0],
-			kind: fields[1],
-			oid:  fields[2],
-			path: string(relPath),
-		}
-		if entry.mode == "160000" || entry.kind == "commit" {
-			return nil, errors.New("gitlink/submodule entries are unsupported in acceptance check snapshots")
-		}
-		if entry.kind != "blob" {
-			return nil, errors.New("unexpected non-blob git tree entry")
-		}
-		entries = append(entries, entry)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	entries, readErr := readRawGitTreeStream(stdout)
+	if readErr != nil {
+		cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return nil, readErr
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, err
 	}
 	return entries, nil
 }
 
+func readRawGitTreeStream(r io.Reader) ([]gitTreeEntry, error) {
+	limited := io.LimitReader(r, acceptanceSnapshotMaxMetaBytes+1)
+	br := bufio.NewReader(limited)
+	var entries []gitTreeEntry
+	var metaBytes int64
+	for {
+		rec, err := br.ReadBytes(0)
+		metaBytes += int64(len(rec))
+		if metaBytes > acceptanceSnapshotMaxMetaBytes {
+			return nil, errors.New("revision snapshot tree metadata exceeds limit")
+		}
+		if len(rec) > 0 && rec[len(rec)-1] == 0 {
+			rec = rec[:len(rec)-1]
+		}
+		if len(rec) > 0 {
+			entry, parseErr := parseRawGitTreeRecord(rec)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if len(entries) >= acceptanceSnapshotMaxEntries {
+				return nil, errors.New("revision snapshot exceeds file entry limit")
+			}
+			entries = append(entries, entry)
+		}
+		if errors.Is(err, io.EOF) {
+			return entries, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func parseRawGitTreeRecord(rec []byte) (gitTreeEntry, error) {
+	meta, relPath, ok := bytes.Cut(rec, []byte{'\t'})
+	if !ok {
+		return gitTreeEntry{}, errors.New("malformed ls-tree entry")
+	}
+	fields := strings.Fields(string(meta))
+	if len(fields) != 3 {
+		return gitTreeEntry{}, errors.New("malformed ls-tree metadata")
+	}
+	entry := gitTreeEntry{
+		mode: fields[0],
+		kind: fields[1],
+		oid:  fields[2],
+		path: string(relPath),
+	}
+	if entry.mode == "160000" || entry.kind == "commit" {
+		return gitTreeEntry{}, errors.New("gitlink/submodule entries are unsupported in acceptance check snapshots")
+	}
+	if entry.kind != "blob" {
+		return gitTreeEntry{}, errors.New("unexpected non-blob git tree entry")
+	}
+	return entry, nil
+}
+
 func materializeRawGitBlobs(ctx context.Context, gitBin, repoDir, destDir string, entries []gitTreeEntry) error {
+	blobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var inBuf bytes.Buffer
 	for _, e := range entries {
 		inBuf.WriteString(e.oid)
 		inBuf.WriteByte('\n')
 	}
 	// #nosec G204 -- trusted absolute git binary reading raw blobs by object ID
-	cmd := exec.CommandContext(ctx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch")
+	cmd := exec.CommandContext(blobCtx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch")
 	cmd.Env = safeGitEnv()
 	cmd.Stdin = &inBuf
 	stdout, err := cmd.StdoutPipe()
@@ -449,44 +573,50 @@ func materializeRawGitBlobs(ctx context.Context, gitBin, repoDir, destDir string
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	readErr := readBatchBlobsIntoDir(stdout, destDir, entries)
-	waitErr := cmd.Wait()
+	symlinks, readErr := readBatchBlobsIntoDir(stdout, destDir, entries)
 	if readErr != nil {
+		cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
 		return readErr
 	}
-	return waitErr
+	if err := cmd.Wait(); err != nil {
+		return err
+	}
+	return validateSnapshotSymlinkGraph(symlinks)
 }
 
-func readBatchBlobsIntoDir(r io.Reader, destDir string, entries []gitTreeEntry) error {
+func readBatchBlobsIntoDir(r io.Reader, destDir string, entries []gitTreeEntry) (map[string]string, error) {
 	br := bufio.NewReader(r)
 	var totalBytes int64
+	symlinks := make(map[string]string)
 	for _, e := range entries {
 		headerLine, err := br.ReadString('\n')
 		if err != nil {
-			return err
+			return nil, err
 		}
 		parts := strings.Fields(strings.TrimSpace(headerLine))
 		if len(parts) != 3 || parts[0] != e.oid || parts[1] != "blob" {
-			return errors.New("unexpected cat-file batch header")
+			return nil, errors.New("unexpected cat-file batch header")
 		}
 		size, err := strconv.ParseInt(parts[2], 10, 64)
 		if err != nil || size < 0 || totalBytes+size > acceptanceSnapshotMaxBytes {
-			return errors.New("revision snapshot exceeds size limit")
+			return nil, errors.New("revision snapshot exceeds size limit")
 		}
-		if err := writeSnapshotBlobEntry(br, destDir, e, size); err != nil {
-			return err
+		if err := writeSnapshotBlobEntry(br, destDir, e, size, symlinks); err != nil {
+			return nil, err
 		}
 		trailing, err := br.ReadByte()
 		if err != nil || trailing != '\n' {
-			return errors.New("malformed cat-file batch delimiter")
+			return nil, errors.New("malformed cat-file batch delimiter")
 		}
 		totalBytes += size
 	}
-	return nil
+	return symlinks, nil
 }
 
-func writeSnapshotBlobEntry(r io.Reader, destDir string, e gitTreeEntry, size int64) error {
-	target, skip, err := validateSnapshotPath(destDir, e.path)
+func writeSnapshotBlobEntry(r io.Reader, destDir string, e gitTreeEntry, size int64, symlinks map[string]string) error {
+	target, cleanRel, skip, err := validateSnapshotPath(destDir, e.path)
 	if err != nil || skip {
 		return err
 	}
@@ -495,7 +625,12 @@ func writeSnapshotBlobEntry(r io.Reader, destDir string, e gitTreeEntry, size in
 		if err != nil || int64(len(linkBytes)) != size {
 			return errors.New("failed to read symlink blob")
 		}
-		return extractSnapshotSymlink(destDir, target, string(linkBytes))
+		linkTarget := string(linkBytes)
+		if err := extractSnapshotSymlink(destDir, target, linkTarget); err != nil {
+			return err
+		}
+		symlinks[filepath.ToSlash(cleanRel)] = linkTarget
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
@@ -523,30 +658,36 @@ func writeSnapshotBlobEntry(r io.Reader, destDir string, e gitTreeEntry, size in
 	return nil
 }
 
-func validateSnapshotPath(destDir, name string) (string, bool, error) {
-	clean := filepath.Clean(name)
+func validateSnapshotPath(destDir, name string) (target, clean string, skip bool, err error) {
+	if strings.ContainsRune(name, 0) {
+		return "", "", false, errors.New("invalid NUL byte in snapshot entry path")
+	}
+	clean = filepath.Clean(name)
 	if clean == "." || clean == "" {
-		return "", true, nil
+		return "", "", true, nil
 	}
 	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return "", false, errors.New("invalid snapshot entry path")
+		return "", "", false, errors.New("invalid snapshot entry path")
 	}
 	if clean == ".git" || strings.HasPrefix(clean, ".git"+string(os.PathSeparator)) {
-		return "", false, errors.New("snapshot must not contain .git metadata")
+		return "", "", false, errors.New("snapshot must not contain .git metadata")
 	}
 	// #nosec G305 -- clean is verified relative without traversal and checked with within(destDir, target) below
-	target := filepath.Join(destDir, clean)
+	target = filepath.Join(destDir, clean)
 	if !within(destDir, target) {
-		return "", false, errors.New("snapshot entry escapes destination")
+		return "", "", false, errors.New("snapshot entry escapes destination")
 	}
-	return target, false, nil
+	return target, clean, false, nil
 }
 
 func extractSnapshotSymlink(destDir, target, linkTarget string) error {
-	if filepath.IsAbs(linkTarget) {
+	if linkTarget == "" || strings.ContainsRune(linkTarget, 0) {
+		return errors.New("invalid symlink target in snapshot")
+	}
+	if strings.HasPrefix(linkTarget, "/") || filepath.IsAbs(linkTarget) {
 		return errors.New("absolute symlink disallowed in snapshot")
 	}
-	// #nosec G305 -- linkTarget is verified relative and checked with within(destDir, resolved) immediately below
+	// #nosec G305 -- linkTarget is verified relative; full symlink graph containment is validated after extraction
 	resolved := filepath.Clean(filepath.Join(filepath.Dir(target), linkTarget))
 	if !within(destDir, resolved) {
 		return errors.New("symlink escapes snapshot destination")
@@ -555,6 +696,66 @@ func extractSnapshotSymlink(destDir, target, linkTarget string) error {
 		return err
 	}
 	return os.Symlink(linkTarget, target)
+}
+
+// validateSnapshotSymlinkGraph resolves every symlink in the snapshot
+// component by component (including intermediate symlinks and dangling
+// targets) with bounded expansion, rejecting any path that traverses above the
+// snapshot root, targets .git, or loops.
+func validateSnapshotSymlinkGraph(symlinks map[string]string) error {
+	for relPath, target := range symlinks {
+		if err := resolveContainedSymlinkTarget(relPath, target, symlinks); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveContainedSymlinkTarget(relPath, target string, symlinks map[string]string) error {
+	var resolved []string
+	parent := path.Dir(relPath)
+	if parent != "." && parent != "" {
+		resolved = strings.Split(parent, "/")
+	}
+	pending := strings.Split(target, "/")
+	expansions := 0
+	for len(pending) > 0 {
+		comp := pending[0]
+		pending = pending[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(resolved) == 0 {
+				return errors.New("symlink escapes snapshot destination")
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+		resolved = append(resolved, comp)
+		if resolved[0] == ".git" {
+			return errors.New("symlink targets disallowed .git metadata")
+		}
+		cur := strings.Join(resolved, "/")
+		nextTarget, isLink := symlinks[cur]
+		if !isLink {
+			continue
+		}
+		expansions++
+		if expansions > acceptanceSymlinkMaxExpansions {
+			return errors.New("symlink expansion limit exceeded in snapshot")
+		}
+		if strings.HasPrefix(nextTarget, "/") || filepath.IsAbs(nextTarget) {
+			return errors.New("absolute symlink disallowed in snapshot")
+		}
+		resolved = resolved[:len(resolved)-1]
+		nextParts := strings.Split(nextTarget, "/")
+		if len(nextParts)+len(pending) > acceptanceSymlinkMaxPending {
+			return errors.New("symlink path depth limit exceeded in snapshot")
+		}
+		pending = append(nextParts, pending...)
+	}
+	return nil
 }
 
 func prlimitCommandPrefix(prlimitBin string, timeout time.Duration) []string {
@@ -569,42 +770,50 @@ func prlimitCommandPrefix(prlimitBin string, timeout time.Duration) []string {
 	}
 }
 
+func launchWrappedVerifierCommand(prlimitBin, shBin, markerPath, execInside string, rawArgs []string, timeout time.Duration) []string {
+	cmd := prlimitCommandPrefix(prlimitBin, timeout)
+	cmd = append(cmd, shBin, "-c", acceptanceLaunchWrapperScript, "_", markerPath, execInside)
+	cmd = append(cmd, rawArgs...)
+	return cmd
+}
+
 func prepareAcceptanceCheckCommand(
-	useBwrap bool,
-	bwrapBin, prlimitBin, stableExec string,
-	in IsolatedAcceptanceCheckInput,
-	sandboxRoot, workDir, homeDir, tmpDir, tmpDBDir string,
+	bins acceptanceWrapperBins,
+	stableExec string,
+	in isolatedAcceptanceCheckInput,
+	dirs acceptanceSandboxDirs,
+	markerHostPath string,
 	timeout time.Duration,
 ) (cmd []string, dir string, env []string) {
-	if useBwrap {
-		cmd = buildEmptyRootBwrapCommand(bwrapBin, prlimitBin, stableExec, in.Command[1:], in, workDir, homeDir, tmpDir, tmpDBDir, timeout)
-		return cmd, sandboxRoot, []string{"PATH=" + local.TrustedSystemPATH}
+	if bins.useBwrap {
+		cmd = buildEmptyRootBwrapCommand(bins, stableExec, in.Command[1:], in, dirs, timeout)
+		return cmd, dirs.root, []string{"PATH=" + local.TrustedSystemPATH}
 	}
-	cmd = append(prlimitCommandPrefix(prlimitBin, timeout), stableExec)
-	cmd = append(cmd, in.Command[1:]...)
+	cmd = launchWrappedVerifierCommand(bins.prlimitBin, bins.shBin, markerHostPath, stableExec, in.Command[1:], timeout)
 	env = []string{
 		"PATH=" + local.TrustedSystemPATH,
-		"HOME=" + homeDir,
-		"TMPDIR=" + tmpDir,
-		"ARTEL_CHECK_WORKDIR=" + workDir,
-		"ARTEL_CHECK_TMPDB_DIR=" + tmpDBDir,
+		"HOME=" + dirs.home,
+		"TMPDIR=" + dirs.tmp,
+		"ARTEL_CHECK_WORKDIR=" + dirs.work,
+		"ARTEL_CHECK_TMPDB_DIR=" + dirs.tmpDB,
 		"ARTEL_CHECK_REVISION=" + in.Revision,
 		"ARTEL_CHECK_ID=" + in.CheckID,
 		"ARTEL_CHECK_KIND=" + string(in.CheckKind),
 		"ARTEL_CHECK_PROFILE=" + in.Profile,
 	}
-	return cmd, workDir, env
+	return cmd, dirs.work, env
 }
 
 func buildEmptyRootBwrapCommand(
-	bwrapBin, prlimitBin, stableExec string,
+	bins acceptanceWrapperBins,
+	stableExec string,
 	rawArgs []string,
-	in IsolatedAcceptanceCheckInput,
-	workDir, homeDir, tmpDir, tmpDBDir string,
+	in isolatedAcceptanceCheckInput,
+	dirs acceptanceSandboxDirs,
 	timeout time.Duration,
 ) []string {
 	args := []string{
-		bwrapBin,
+		bins.bwrapBin,
 		"--unshare-all",
 		"--die-with-parent",
 		"--new-session",
@@ -647,10 +856,12 @@ func buildEmptyRootBwrapCommand(
 		"--dir", "/tmp",
 		"--dir", "/tmpdb",
 		"--dir", "/verifier",
-		"--bind", workDir, "/work",
-		"--bind", homeDir, "/home/check",
-		"--bind", tmpDir, "/tmp",
-		"--bind", tmpDBDir, "/tmpdb",
+		"--dir", "/.artel-launch",
+		"--bind", dirs.work, "/work",
+		"--bind", dirs.home, "/home/check",
+		"--bind", dirs.tmp, "/tmp",
+		"--bind", dirs.tmpDB, "/tmpdb",
+		"--bind", dirs.launch, "/.artel-launch",
 		"--chdir", "/work",
 		"--setenv", "PATH", "/usr/bin:/bin",
 		"--setenv", "HOME", "/home/check",
@@ -669,8 +880,6 @@ func buildEmptyRootBwrapCommand(
 		args = append(args, "--ro-bind", stableExec, execInside)
 	}
 	args = append(args, "--")
-	args = append(args, prlimitCommandPrefix(prlimitBin, timeout)...)
-	args = append(args, execInside)
-	args = append(args, rawArgs...)
+	args = append(args, launchWrappedVerifierCommand(bins.prlimitBin, bins.shBin, "/.artel-launch/started", execInside, rawArgs, timeout)...)
 	return args
 }

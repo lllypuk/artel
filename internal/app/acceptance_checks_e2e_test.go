@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -123,7 +124,7 @@ func setupAcceptanceE2EEnv(t *testing.T) *acceptanceE2EEnv {
 	jsVerifier := writeTestVerifierScript(t, verifiersDir, "check_js.sh", "#!/bin/sh\ntest ! -e .git && test -f \"$ARTEL_CHECK_WORKDIR/vendor/required.js\" || { echo 'required JS bundle missing' >&2; exit 1; }\necho 'js bundle ok'\n")
 	dbVerifier := writeTestVerifierScript(t, verifiersDir, "check_db.sh", "#!/bin/sh\necho 'row1' > \"$ARTEL_CHECK_TMPDB_DIR/app.db\" && grep -q row1 \"$ARTEL_CHECK_TMPDB_DIR/app.db\" && echo 'temp db ok'\n")
 	brVerifier := writeTestVerifierScript(t, verifiersDir, "check_browser.sh", "#!/bin/sh\ngrep -q '<form' /work/form.html || { echo 'form markup missing' >&2; exit 1; }\necho 'browser form ok'\n")
-	fakeBin := writeTestVerifierScript(t, verifiersDir, "fake-agent", "#!/bin/sh\nexit 0\n")
+	fakeBin := writeTestVerifierScript(t, verifiersDir, "fake-agent", "#!/bin/sh\nsleep 5\n")
 
 	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
 	if err != nil {
@@ -160,6 +161,8 @@ func setupAcceptanceE2EEnv(t *testing.T) *acceptanceE2EEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ws = app.NewRequestWorkspacesWithRuntime(s, dataDir, runtime)
+	h = api.Protect(ownerTok, "127.0.0.1:0", api.New(t.Context(), s, api.WithRequestWorkspaces(ws)), local.DaemonRecord{Endpoint: "https://127.0.0.1:1"})
 	workers := &app.ACPWorkers{
 		Config: cfg, Runtime: runtime, Database: s,
 		Paths: local.Paths{DataDir: dataDir, TokenFile: tokenFile}, OwnerToken: ownerTok,
@@ -343,5 +346,79 @@ func runAllQueuedChecks(t *testing.T, workers *app.ACPWorkers, s *store.Store, p
 		if err != nil {
 			t.Fatalf("execute claimed check #%d: %v", i, err)
 		}
+	}
+}
+
+// Observable failure: a daemon started without --acp-config must reject
+// run-checks at admission (HTTP 409) instead of queuing eternal unserviced rows,
+// and an active ACPWorkers.Run loop must dispatch queued acceptance checks and
+// persist terminal passed outcomes end-to-end.
+func TestAcceptanceChecksAdmissionGuardAndWorkerPoolDispatch(t *testing.T) {
+	env := setupAcceptanceE2EEnv(t)
+	sha1 := submitAndAcceptFormWithoutJS(t, env)
+
+	// 1. Unserviced daemon (no --acp-config) rejects run-checks fail-closed before queuing.
+	noACPRT, err := app.NewACPRuntime(t.Context(), env.store, env.workers.Paths, "inst", false, acp.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noACPWS := app.NewRequestWorkspacesWithRuntime(env.store, env.workers.Paths.DataDir, noACPRT)
+	noACPH := api.Protect(env.ownerTok, "127.0.0.1:0", api.New(t.Context(), env.store, api.WithRequestWorkspaces(noACPWS)), local.DaemonRecord{Endpoint: "https://127.0.0.1:1"})
+	if rec := httpJSONReq(t, noACPH, "POST", "/acp/v1/requests/"+env.reqID+"/checks/run", env.ownerTok, "", uuid.NewV4().String(), map[string]any{"revision": sha1}); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "not configured") {
+		t.Fatalf("unserviced daemon must reject run-checks with 409, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Fix JS bundle on sha2 and verify real ACPWorkers.Run dispatches all 3 checks!
+	sha2 := fixJSBundleAndAcceptOnSHA2(t, env)
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bwrap unavailable on host for browser check worker dispatch")
+	}
+	if rec := httpJSONReq(t, env.handler, "POST", "/acp/v1/requests/"+env.reqID+"/checks/run", env.coordCred.Token, domain.Coordinator, uuid.NewV4().String(), map[string]any{"revision": sha2}); rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("run-checks sha2: %d %s", rec.Code, rec.Body.String())
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(t.Context())
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- env.workers.Run(workerCtx) }()
+	workersStopped := false
+	stopWorkers := func() {
+		if !workersStopped {
+			workersStopped = true
+			cancelWorkers()
+			if runErr := <-doneCh; runErr != nil && !errors.Is(runErr, context.Canceled) {
+				t.Errorf("ACPWorkers.Run error: %v", runErr)
+			}
+		}
+	}
+	defer stopWorkers()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		rec := httpJSONReq(t, env.handler, "GET", "/acp/v1/requests/"+env.reqID+"/checks", env.ownerTok, "", "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("checks read: %d %s", rec.Code, rec.Body.String())
+		}
+		var snap domain.RequestAcceptanceSnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.Status == domain.AcceptanceStatusChecksPassed {
+			stopWorkers()
+			if err := env.store.RecoverACP(t.Context()); err != nil {
+				t.Fatalf("RecoverACP after worker stop: %v", err)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for ACPWorkers.Run to complete checks; last status=%s checks=%+v", snap.Status, snap.Checks)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	finalClose := httpJSONReq(t, env.handler, "POST", "/acp/v1/requests/"+env.reqID+"/close", env.coordCred.Token, domain.Coordinator, uuid.NewV4().String(), map[string]any{
+		"revision": sha2, "verification": "worker-dispatched checks passed", "summary": "Closed after worker pool dispatch",
+	})
+	if finalClose.Code != http.StatusOK || !strings.Contains(finalClose.Body.String(), `"state":"done"`) {
+		t.Fatalf("close after worker pool dispatch failed: %d %s", finalClose.Code, finalClose.Body.String())
 	}
 }

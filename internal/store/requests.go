@@ -276,6 +276,7 @@ type RequestCommitGuard struct {
 	ExpectedMoveRevision  string
 	ExpectedCloseCards    []domain.VerifiedCard
 	ReviewPolicy          *ReviewPolicy
+	AcceptancePolicy      *AcceptanceCheckPolicy
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -303,6 +304,20 @@ func requestMutation(target RequestTarget, key string, in RequestInput) Mutation
 // PrepareRequestMutationWithPolicy validates authorization, idempotency, and
 // state preconditions with an explicit project review policy override.
 func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target RequestTarget, key string, in RequestInput, policy *ReviewPolicy) (RequestMutationPlan, error) {
+	return s.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, nil)
+}
+
+// PrepareRequestMutationWithPolicies validates authorization, idempotency, and
+// state preconditions with explicit project review and acceptance-check
+// runtime policies.
+func (s *Store) PrepareRequestMutationWithPolicies(
+	ctx context.Context,
+	target RequestTarget,
+	key string,
+	in RequestInput,
+	policy *ReviewPolicy,
+	checksPolicy *AcceptanceCheckPolicy,
+) (RequestMutationPlan, error) {
 	if !observerUUID(key) {
 		return RequestMutationPlan{}, domain.Invalid("canonical idempotency UUID required")
 	}
@@ -350,10 +365,10 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err != nil {
 		return RequestMutationPlan{}, err
 	}
-	return t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy)
+	return t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy, checksPolicy)
 }
 
-func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
+func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
 	switch t.Action {
 	case "start":
 		if t.request.State != "todo" {
@@ -373,7 +388,7 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 	case "request-review":
 		return t.planRequestReviewAction(in, projectRoot, ws, hasWS, policy)
 	case "run-checks":
-		return t.planRunChecksAction(in, projectRoot, ws, hasWS)
+		return t.planRunChecksAction(in, projectRoot, ws, hasWS, checksPolicy)
 	default:
 		return RequestMutationPlan{}, nil
 	}

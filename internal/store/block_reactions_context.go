@@ -23,6 +23,8 @@ func workBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.B
 		return acpBlockReactionSourceActiveTx(ctx, tx, r)
 	case domain.RequestBlockSourceReview:
 		return reviewBlockReactionSourceActiveTx(ctx, tx, r)
+	case domain.RequestBlockSourceAcceptanceCheck:
+		return acceptanceCheckBlockReactionSourceActiveTx(ctx, tx, r)
 	default:
 		return false, nil
 	}

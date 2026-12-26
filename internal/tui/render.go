@@ -1221,7 +1221,7 @@ func acceptanceStatusRU(status domain.RequestAcceptanceStatus) (string, string) 
 	case domain.AcceptanceStatusChecksUnavailable:
 		return "обязательные проверки недоступны / заблокированы", ansiRed
 	case domain.AcceptanceStatusChecksWaived:
-		return "закрыто с исключением владельца (waiver)", ansiYellow
+		return "проверки: исключение владельца (waiver)", ansiYellow
 	case domain.AcceptanceStatusChecksPassed:
 		return "обязательные проверки пройдены", ansiGreen
 	default:

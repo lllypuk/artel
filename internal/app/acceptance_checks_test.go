@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"net"
 	"os"
@@ -15,31 +14,33 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
+func runAcceptanceTestGit(t *testing.T, repoDir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-C", repoDir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)
+	// #nosec G204 -- isolated temp git repo
+	cmd := exec.CommandContext(t.Context(), "git", full...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e.com",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e.com",
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func initAcceptanceCheckGitRepo(t *testing.T) (repoDir, sha string) {
 	t.Helper()
 	repoDir = filepath.Join(t.TempDir(), "repo")
 	if err := os.Mkdir(repoDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	runGit := func(args ...string) string {
-		full := append([]string{"-C", repoDir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)
-		// #nosec G204 -- isolated temp git repo
-		cmd := exec.CommandContext(t.Context(), "git", full...)
-		cmd.Env = []string{
-			"PATH=" + os.Getenv("PATH"),
-			"HOME=" + t.TempDir(),
-			"GIT_CONFIG_GLOBAL=/dev/null",
-			"GIT_CONFIG_NOSYSTEM=1",
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e.com",
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e.com",
-		}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	runGit("init", "-b", "main")
+	runAcceptanceTestGit(t, repoDir, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(repoDir, "app.js"), []byte("console.log('ok');\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +50,9 @@ func initAcceptanceCheckGitRepo(t *testing.T) (repoDir, sha string) {
 	if err := os.WriteFile(filepath.Join(repoDir, "ignored_by_export.txt"), []byte("tracked-despite-export-ignore\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "app.js", ".gitattributes", "ignored_by_export.txt")
-	runGit("commit", "-m", "add app.js and export-ignore file")
-	return repoDir, runGit("rev-parse", "HEAD")
+	runAcceptanceTestGit(t, repoDir, "add", "app.js", ".gitattributes", "ignored_by_export.txt")
+	runAcceptanceTestGit(t, repoDir, "commit", "-m", "add app.js and export-ignore file")
+	return repoDir, runAcceptanceTestGit(t, repoDir, "rev-parse", "HEAD")
 }
 
 // Observable failure: a sandboxed verifier using --ro-bind / / or falling back
@@ -140,7 +141,7 @@ print("isolated check verified")
 		t.Fatal(err)
 	}
 
-	fin, err := RunIsolatedAcceptanceCheck(t.Context(), IsolatedAcceptanceCheckInput{
+	fin, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
 		RepoDir:       repoDir,
 		RepoCommonDir: filepath.Join(repoDir, ".git"),
 		Revision:      sha,
@@ -153,26 +154,22 @@ print("isolated check verified")
 		Protected:     []string{repoDir, filepath.Join(repoDir, ".git")},
 	})
 	if err != nil {
-		t.Fatalf("RunIsolatedAcceptanceCheck error: %v", err)
+		t.Fatalf("runIsolatedAcceptanceCheck error: %v", err)
 	}
 	if fin.State != domain.AcceptanceCheckPassed || fin.ExitCode == nil || *fin.ExitCode != 0 {
 		t.Fatalf("expected isolated check passed, got %+v", fin)
 	}
-	assertIsolatedAcceptanceNegativeCases(t, repoDir, sha, verifierDir)
 }
 
-func assertIsolatedAcceptanceNegativeCases(t *testing.T, repoDir, sha, verifierDir string) {
-	t.Helper()
+// Observable failure: external mode, fail-closed missing/broken wrappers, and
+// privacy-safe structured summaries must be verified even on hosts without bwrap.
+func TestRunIsolatedAcceptanceCheckExternalAndFailClosedWrappers(t *testing.T) {
+	repoDir, sha := initAcceptanceCheckGitRepo(t)
+	verifierDir := t.TempDir()
+
 	// Non-zero exit produces failed with fixed structured summary (never echoes raw stderr secrets).
-	failScript := filepath.Join(verifierDir, "fail.sh")
-	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho 'CANARY_SECRET_STDERR_999' >&2\nexit 2\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// #nosec G302 -- test fixture executable
-	if err := os.Chmod(failScript, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	finFail, err := RunIsolatedAcceptanceCheck(t.Context(), IsolatedAcceptanceCheckInput{
+	failScript := writeExecScript(t, verifierDir, "fail.sh", "#!/bin/sh\necho 'CANARY_SECRET_STDERR_999' >&2\nexit 2\n")
+	finFail, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
 		RepoDir:       repoDir,
 		RepoCommonDir: filepath.Join(repoDir, ".git"),
 		Revision:      sha,
@@ -191,7 +188,7 @@ func assertIsolatedAcceptanceNegativeCases(t *testing.T, repoDir, sha, verifierD
 	origPrlimit := lookupAcceptancePrlimitBin
 	t.Cleanup(func() { lookupAcceptancePrlimitBin = origPrlimit })
 	lookupAcceptancePrlimitBin = func() (string, error) { return "", errors.New("missing prlimit") }
-	finNoLim, err := RunIsolatedAcceptanceCheck(t.Context(), IsolatedAcceptanceCheckInput{
+	finNoLim, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
 		RepoDir:       repoDir,
 		RepoCommonDir: filepath.Join(repoDir, ".git"),
 		Revision:      sha,
@@ -205,13 +202,31 @@ func assertIsolatedAcceptanceNegativeCases(t *testing.T, repoDir, sha, verifierD
 	if err != nil || finNoLim.State != domain.AcceptanceCheckUnavailable {
 		t.Fatalf("missing prlimit must fail closed as unavailable, got %+v err=%v", finNoLim, err)
 	}
+
+	// Installed prlimit that exits non-zero during setup (before launching verifier) MUST record unavailable, NOT failed.
+	brokenPrlimit := writeExecScript(t, verifierDir, "broken-prlimit", "#!/bin/sh\nexit 1\n")
+	lookupAcceptancePrlimitBin = func() (string, error) { return brokenPrlimit, nil }
+	finBrokenLim, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
+		RepoDir:       repoDir,
+		RepoCommonDir: filepath.Join(repoDir, ".git"),
+		Revision:      sha,
+		CheckID:       "js_bundle",
+		CheckKind:     domain.AcceptanceCheckKindArtifact,
+		Profile:       "art",
+		Command:       []string{failScript},
+		Timeout:       10 * time.Second,
+		Protected:     []string{repoDir, filepath.Join(repoDir, ".git")},
+	})
+	if err != nil || finBrokenLim.State != domain.AcceptanceCheckUnavailable {
+		t.Fatalf("wrapper setup error in prlimit must record unavailable (not failed), got %+v err=%v", finBrokenLim, err)
+	}
 	lookupAcceptancePrlimitBin = origPrlimit
 
-	// Missing bwrap MUST fail closed as unavailable without host fallback!
-	origLookup := lookupAcceptanceBwrapBin
-	t.Cleanup(func() { lookupAcceptanceBwrapBin = origLookup })
+	// Missing bwrap MUST fail closed as unavailable without host fallback.
+	origBwrap := lookupAcceptanceBwrapBin
+	t.Cleanup(func() { lookupAcceptanceBwrapBin = origBwrap })
 	lookupAcceptanceBwrapBin = func() (string, error) { return "", errors.New("missing bwrap") }
-	finUnavail, err := RunIsolatedAcceptanceCheck(t.Context(), IsolatedAcceptanceCheckInput{
+	finUnavail, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
 		RepoDir:       repoDir,
 		RepoCommonDir: filepath.Join(repoDir, ".git"),
 		Revision:      sha,
@@ -227,17 +242,29 @@ func assertIsolatedAcceptanceNegativeCases(t *testing.T, repoDir, sha, verifierD
 		t.Fatalf("missing bwrap must fail closed as unavailable without host fallback, got %+v err=%v", finUnavail, err)
 	}
 
-	// Default external verifier mode works even when bwrap is absent, running on
-	// a clean snapshot without .git and with a stripped token-free environment.
-	extScript := filepath.Join(verifierDir, "ext.sh")
-	if err := os.WriteFile(extScript, []byte("#!/bin/sh\ntest ! -e .git && test -f app.js && test -z \"$ARTEL_TOKEN_FILE\" && test -n \"$ARTEL_CHECK_TMPDB_DIR\" && echo 'external ok'\n"), 0o600); err != nil {
-		t.Fatal(err)
+	// Installed bwrap that exits non-zero during userns setup MUST record unavailable, NOT failed.
+	brokenBwrap := writeExecScript(t, verifierDir, "broken-bwrap", "#!/bin/sh\nexit 1\n")
+	lookupAcceptanceBwrapBin = func() (string, error) { return brokenBwrap, nil }
+	finBrokenBwrap, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
+		RepoDir:       repoDir,
+		RepoCommonDir: filepath.Join(repoDir, ".git"),
+		Revision:      sha,
+		CheckID:       "js_bundle",
+		CheckKind:     domain.AcceptanceCheckKindArtifact,
+		Profile:       "art",
+		Command:       []string{failScript},
+		Isolation:     acp.DeliveryCheckIsolationBwrap,
+		Timeout:       10 * time.Second,
+		Protected:     []string{repoDir, filepath.Join(repoDir, ".git")},
+	})
+	if err != nil || finBrokenBwrap.State != domain.AcceptanceCheckUnavailable {
+		t.Fatalf("wrapper setup error in bwrap must record unavailable (not failed), got %+v err=%v", finBrokenBwrap, err)
 	}
-	// #nosec G302 -- test fixture executable
-	if err := os.Chmod(extScript, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	finExt, err := RunIsolatedAcceptanceCheck(t.Context(), IsolatedAcceptanceCheckInput{
+
+	// Default external verifier mode works even when bwrap is absent.
+	lookupAcceptanceBwrapBin = func() (string, error) { return "", errors.New("missing bwrap") }
+	extScript := writeExecScript(t, verifierDir, "ext.sh", "#!/bin/sh\ntest ! -e .git && test -f app.js && test -z \"$ARTEL_TOKEN_FILE\" && test -n \"$ARTEL_CHECK_TMPDB_DIR\" && echo 'external ok'\n")
+	finExt, err := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
 		RepoDir:       repoDir,
 		RepoCommonDir: filepath.Join(repoDir, ".git"),
 		Revision:      sha,
@@ -253,16 +280,9 @@ func assertIsolatedAcceptanceNegativeCases(t *testing.T, repoDir, sha, verifierD
 	}
 
 	// Timeout reaps process tree cleanly and returns timed_out (never passed).
-	lookupAcceptanceBwrapBin = origLookup
-	sleepScript := filepath.Join(verifierDir, "sleep.sh")
-	if err := os.WriteFile(sleepScript, []byte("#!/bin/sh\nsleep 30\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// #nosec G302 -- test fixture executable
-	if err := os.Chmod(sleepScript, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	finTimeout, _ := RunIsolatedAcceptanceCheck(t.Context(), IsolatedAcceptanceCheckInput{
+	lookupAcceptanceBwrapBin = origBwrap
+	sleepScript := writeExecScript(t, verifierDir, "sleep.sh", "#!/bin/sh\nsleep 30\n")
+	finTimeout, _ := runIsolatedAcceptanceCheck(t.Context(), isolatedAcceptanceCheckInput{
 		RepoDir:       repoDir,
 		RepoCommonDir: filepath.Join(repoDir, ".git"),
 		Revision:      sha,
@@ -276,7 +296,116 @@ func assertIsolatedAcceptanceNegativeCases(t *testing.T, repoDir, sha, verifierD
 	if finTimeout.State != domain.AcceptanceCheckTimedOut {
 		t.Fatalf("expected timed_out, got %+v", finTimeout)
 	}
-	_ = context.Background()
+}
+
+// Observable failure: a Git tree containing an intermediate symlink (`a -> .`)
+// paired with `artifact -> a/a/../../outside` passes lexical filepath.Clean
+// but resolves outside the snapshot root on the OS filesystem.
+func TestSnapshotExportRejectsSymlinkGraphEscapeAndLoops(t *testing.T) {
+	gitBin, err := resolveTrustedGitBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		symlinks map[string]string
+		wantErr  bool
+	}{
+		{
+			name:     "intermediate_symlink_escape",
+			symlinks: map[string]string{"a": ".", "artifact": "a/a/../../outside"},
+			wantErr:  true,
+		},
+		{
+			name:     "dangling_escape_after_symlink",
+			symlinks: map[string]string{"sub/a": "..", "sub/dangling": "a/../outside-missing"},
+			wantErr:  true,
+		},
+		{
+			name:     "symlink_loop",
+			symlinks: map[string]string{"l1": "l2", "l2": "l1"},
+			wantErr:  true,
+		},
+		{
+			name:     "valid_internal_chain",
+			symlinks: map[string]string{"sub/link1": "../app.js", "sub/link2": "link1"},
+			wantErr:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repoDir, _ := initAcceptanceCheckGitRepo(t)
+			for rel, target := range tc.symlinks {
+				full := filepath.Join(repoDir, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, full); err != nil {
+					t.Fatal(err)
+				}
+				runAcceptanceTestGit(t, repoDir, "add", rel)
+			}
+			runAcceptanceTestGit(t, repoDir, "commit", "-m", tc.name)
+			sha := runAcceptanceTestGit(t, repoDir, "rev-parse", "HEAD")
+
+			dest := t.TempDir()
+			err := exportExactRevisionTreeSnapshot(t.Context(), gitBin, repoDir, sha, dest)
+			if tc.wantErr && err == nil {
+				t.Fatalf("case %s: expected snapshot export error, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("case %s: expected valid export, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+// Observable failure: delivery-groups verify must fail closed when a shared
+// delivery_checks profile requires isolation="bwrap" instead of executing it on host.
+func TestDeliveryUnitVerifyRejectsBwrapIsolationProfile(t *testing.T) {
+	verifierDir := t.TempDir()
+	marker := filepath.Join(verifierDir, "ran-on-host")
+	script := writeExecScript(t, verifierDir, "bwrap-only.sh", "#!/bin/sh\ntouch "+marker+"\nexit 0\n")
+	projID := "11111111-1111-4111-8111-111111111111"
+	cfg := acp.Config{
+		Projects: map[string]acp.Project{
+			projID: {
+				DeliveryChecks: &acp.DeliveryChecksConfig{
+					Default:        "bwrap_check",
+					TimeoutSeconds: 10,
+					Checks: map[string]acp.DeliveryCheck{
+						"bwrap_check": {Command: []string{script}, Isolation: acp.DeliveryCheckIsolationBwrap},
+					},
+				},
+			},
+		},
+	}
+	runner := NewDeliveryUnitCheckRunnerFromACP(cfg)
+	_, err := runner.RunNamedCheck(t.Context(), DeliveryUnitVerifyRequest{
+		ProjectID:         projID,
+		ProjectRoot:       t.TempDir(),
+		Workdir:           t.TempDir(),
+		AssembledRevision: "0123456789abcdef0123456789abcdef01234567",
+	}, "bwrap_check")
+	if err == nil || !strings.Contains(err.Error(), `isolation="bwrap"`) {
+		t.Fatalf("expected conflict rejecting bwrap profile in delivery-groups verify, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("bwrap-designated verifier must never execute on host via delivery-groups verify")
+	}
+}
+
+func writeExecScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G302 -- test fixture executable
+	if err := os.Chmod(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func strconvItoa(n int) string {

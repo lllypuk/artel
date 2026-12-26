@@ -177,14 +177,17 @@ type AcceptanceCheckOutcome struct {
 // RequestAcceptanceSnapshot is the full inspection view returned by the
 // acceptance checks read endpoints.
 type RequestAcceptanceSnapshot struct {
-	RequestID string                     `json:"request_id"`
-	ProjectID string                     `json:"project_id"`
-	Criteria  *RequestAcceptanceCriteria `json:"criteria,omitempty"`
-	Status    RequestAcceptanceStatus    `json:"status"`
-	Revision  string                     `json:"revision,omitempty"`
-	Checks    []AcceptanceCheckOutcome   `json:"checks"`
-	Runs      []AcceptanceCheckRun       `json:"runs"`
-	Waivers   []AcceptanceCheckWaiver    `json:"waivers"`
+	RequestID        string                     `json:"request_id"`
+	ProjectID        string                     `json:"project_id"`
+	Criteria         *RequestAcceptanceCriteria `json:"criteria,omitempty"`
+	Status           RequestAcceptanceStatus    `json:"status"`
+	Revision         string                     `json:"revision,omitempty"`
+	Checks           []AcceptanceCheckOutcome   `json:"checks"`
+	Runs             []AcceptanceCheckRun       `json:"runs"`
+	RunsNextAfter    int64                      `json:"runs_next_after,omitempty"`
+	Waivers          []AcceptanceCheckWaiver    `json:"waivers"`
+	WaiversNextAfter int64                      `json:"waivers_next_after,omitempty"`
+	Truncated        bool                       `json:"truncated,omitempty"`
 }
 
 // ValidAcceptanceCheckID reports whether id is a canonical check identifier.

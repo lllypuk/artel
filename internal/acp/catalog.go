@@ -232,6 +232,10 @@ type ResolvedConfig struct {
 	// CatalogReviews preserves pending rounds only for startup reconciliation.
 	// A matching reviewer alone never authorizes claims.
 	CatalogReviews map[string]bool `json:"-"`
+	// CatalogDeliveryChecks preserves queued acceptance checks only for
+	// startup reconciliation (including archived/pending-identity projects).
+	// A matching delivery-checks binding alone never authorizes claims.
+	CatalogDeliveryChecks map[string]bool `json:"-"`
 	// PendingIdentity holds catalog-verified bindings awaiting a live Git
 	// check. They retain their queued work but cannot authorize execution.
 	PendingIdentity map[string]domain.ProjectACPBinding `json:"-"`
@@ -277,6 +281,14 @@ func ResolveBindings(base Config, projects map[string]domain.Project, bindings [
 					resolved.CatalogReviews = make(map[string]bool)
 				}
 				resolved.CatalogReviews[b.ProjectID] = true
+			}
+		}
+		if b.DeliveryChecks != nil {
+			if dc, ok := base.DeliveryCheckProfiles[b.DeliveryChecks.Name]; ok && dc.Version() == b.DeliveryChecks.Version {
+				if resolved.CatalogDeliveryChecks == nil {
+					resolved.CatalogDeliveryChecks = make(map[string]bool)
+				}
+				resolved.CatalogDeliveryChecks[b.ProjectID] = true
 			}
 		}
 		if proj.Archived {

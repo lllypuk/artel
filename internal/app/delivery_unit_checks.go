@@ -190,6 +190,9 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
+	if spec.Isolation == acp.DeliveryCheckIsolationBwrap {
+		return DeliveryUnitCheckOutcome{}, domain.Conflict(fmt.Sprintf("delivery check profile %q requires isolation=\"bwrap\", which is not supported by delivery-groups verify", checkName))
+	}
 	gitBin, err := r.resolveTrustedGit()
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err

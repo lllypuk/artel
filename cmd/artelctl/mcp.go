@@ -688,6 +688,13 @@ func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values
 		}
 		return q, nil
 	}
+	if toolName == "artel_checks" {
+		if rev, ok, err := mcpArgString(args, "revision", false); err != nil {
+			return nil, err
+		} else if ok && rev != "" {
+			q.Set("revision", rev)
+		}
+	}
 	if after, ok, err := mcpArgCursor(args, "after"); err != nil {
 		return nil, err
 	} else if ok && after != "" {
@@ -1296,11 +1303,15 @@ var mcpToolCatalog = []mcpToolSpec{
 	},
 	{
 		Name:        "artel_checks",
-		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request.",
+		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request (optional revision, after, limit).",
 		Method:      http.MethodGet,
 		PathSuffix:  "/checks",
-		Schema:      mcpSchema(map[string]any{}),
-		AllowedArgs: mcpAllowed(),
+		Schema: mcpSchema(map[string]any{
+			"revision": mcpStrProp("Optional exact commit SHA to inspect check outcomes against"),
+			"after":    mcpIntProp("Optional integer pagination cursor from runs_next_after"),
+			"limit":    mcpIntProp("Optional maximum runs to return"),
+		}),
+		AllowedArgs: mcpAllowed("revision", "after", "limit"),
 	},
 	{
 		Name:            "artel_run_checks",

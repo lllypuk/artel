@@ -135,11 +135,7 @@ func runResolvedDaemon(
 ) int {
 	listener := resources.listener
 	initialSnap := runtime.Snapshot()
-	servicedChecks := make(map[string]bool, len(initialSnap.DeliveryChecks))
-	for pid := range initialSnap.DeliveryChecks {
-		servicedChecks[pid] = true
-	}
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, servicedChecks)
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1

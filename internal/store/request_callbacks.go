@@ -681,8 +681,23 @@ func materializeLateCallbackBlocksTx(ctx context.Context, tx *sql.Tx, requestID 
 			return err
 		}
 	}
+	acCand, acActive, acceptanceCoversCoord, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	if err != nil {
+		return err
+	}
+	if acActive {
+		if err := insertCallbackIfAbsentTx(ctx, tx, b, callbackCandidate{
+			Kind:        domain.CallbackKindWorkBlocked,
+			SourceID:    acCand.SourceID,
+			BlockSource: acCand.BlockSource,
+			Participant: acCand.Participant,
+			EventID:     acCand.EventID,
+		}, now); err != nil {
+			return err
+		}
+	}
 	for _, participant := range blockedList {
-		if participant == domain.Coordinator && reviewCoversCoord {
+		if participant == domain.Coordinator && (reviewCoversCoord || acceptanceCoversCoord) {
 			continue
 		}
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)
@@ -772,6 +787,24 @@ func supersedeReviewBlockCallbacksTx(ctx context.Context, tx *sql.Tx, requestID,
 	return err
 }
 
+func supersedeAcceptanceBlockCallbacksTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
+	exists, err := hasTable(ctx, tx, "request_callbacks")
+	if err != nil || !exists {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE request_callbacks SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=? AND state='pending'`,
+		now, reason, now, requestID, domain.CallbackKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE request_callbacks SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=? AND state IN ('dispatching','unknown','accepted','processing') AND superseded_at IS NULL`,
+		now, reason, now, requestID, domain.CallbackKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck)
+	return err
+}
+
 func supersedeRequestOpenCallbacksTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
 	exists, err := hasTable(ctx, tx, "request_callbacks")
 	if err != nil || !exists {
@@ -794,6 +827,7 @@ func callbackSourceActiveTx(ctx context.Context, tx *sql.Tx, c domain.RequestCal
 	return notificationSourceActiveTx(ctx, tx, domain.RequestNotification{
 		RequestID:   c.RequestID,
 		Kind:        c.Kind,
+		SourceID:    c.SourceID,
 		DecisionID:  c.DecisionID,
 		BlockSource: c.BlockSource,
 		Participant: c.Participant,

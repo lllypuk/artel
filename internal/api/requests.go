@@ -248,7 +248,7 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 	if err != nil {
 		return q, domain.Invalid("invalid request query")
 	}
-	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews"
+	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews" || action == "checks"
 	for name, values := range params {
 		if !paged || len(values) != 1 {
 			return q, domain.Invalid("invalid request query")
@@ -259,6 +259,11 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 				return q, domain.Invalid("project filter unavailable")
 			}
 			q.ProjectID = values[0]
+		case "revision":
+			if action != "checks" {
+				return q, domain.Invalid("revision filter unavailable")
+			}
+			q.Revision = values[0]
 		case "after":
 			q.After, err = strconv.ParseInt(values[0], 10, 64)
 		case "limit":

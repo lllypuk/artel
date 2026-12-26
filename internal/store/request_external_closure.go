@@ -155,6 +155,11 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 	if active {
 		return domain.Conflict("request has active ACP work or a pending or running review")
 	}
+	if activeChecks, err := hasActiveAcceptanceChecksTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if activeChecks {
+		return domain.Conflict("request has active acceptance checks")
+	}
 	block := domain.BlockReaction{RequestID: requestID, EventID: eventID}
 	err := tx.QueryRowContext(ctx, `SELECT
  coalesce(json_extract(record,'$.block_source'),''),
