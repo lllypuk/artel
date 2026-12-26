@@ -512,7 +512,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	if err != nil {
 		return Result{}, err
 	}
-	if err = resultReceipt(ctx, tx, m, result); err != nil {
+	if err = resultReceiptWithClaim(ctx, tx, m, result, target); err != nil {
 		return Result{}, err
 	}
 	return result, tx.Commit()
@@ -1263,7 +1263,21 @@ func (t *requestTx) message(in RequestInput) (any, error) {
 		ResponderKind: responderKind,
 		CreatedAt:     t.now,
 	}
-	return m, t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", m, m.ID, t.RequestID)
+	return m, t.writeChannelMessageRecordTx(m)
+}
+
+// appendChannelMessageTx writes an addressed message and applies its standard
+// wake/handoff scheduling inside the caller's active transaction. It is shared
+// by request message mutations and server-side handoff fact messages.
+func (t *requestTx) appendChannelMessageTx(message domain.ChannelMessage) error {
+	if err := t.writeChannelMessageRecordTx(message); err != nil {
+		return err
+	}
+	return t.scheduleChannelMessageTx(message)
+}
+
+func (t *requestTx) writeChannelMessageRecordTx(message domain.ChannelMessage) error {
+	return t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", message, message.ID, t.RequestID)
 }
 
 func (t *requestTx) ask(in RequestInput) (any, error) {

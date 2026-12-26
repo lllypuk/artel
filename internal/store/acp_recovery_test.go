@@ -1059,3 +1059,50 @@ func TestRecoverACPSkipsUnknownProtocolAndPreservesSchedulerIsolation(t *testing
 	// not occupy the single project slot or starve ready supported siblings.
 	assertSupportedSiblingClaimable(t, b, reqSupReady)
 }
+
+func TestHandoffRecoveryRecoverACPNeverSynthesizesFactMessage(t *testing.T) {
+	t.Run("running_turn_recovered_twice", func(t *testing.T) {
+		f := newHandoffFactFixture(t)
+		handoffNoErr(t, f.s.RecoverACP(t.Context()))
+		handoffNoErr(t, f.s.RecoverACP(t.Context()))
+		assertHandoffFactAbsent(t, f)
+		assertHandoffFactAssignmentBlocked(t, f)
+		turn, err := f.s.ACPTurn(t.Context(), f.claim.Claim)
+		handoffNoErr(t, err)
+		if turn.Outcome == nil || *turn.Outcome != "interrupted" || turn.FailureKind == nil || *turn.FailureKind != "daemon_restart" || !turn.Blocked || turn.HandedOff != 0 {
+			t.Fatalf("turn after RecoverACP = %+v, want interrupted/daemon_restart blocked", turn)
+		}
+		if n := countWorkBlockedEvents(t, f.s, f.requestID); n != 1 {
+			t.Fatalf("work_blocked events after repeated RecoverACP = %d, want 1", n)
+		}
+		if notices := arteldBlockNotices(t, f.s, f.requestID); len(notices) != 1 {
+			t.Fatalf("block notices after repeated RecoverACP = %+v, want 1", notices)
+		}
+	})
+	t.Run("setup_turn_recovered_twice", func(t *testing.T) {
+		f := newHandoffFactBase(t)
+		claim, err := f.s.ClaimACP(t.Context(), f.projectID)
+		handoffNoErr(t, err)
+		if claim == nil || claim.RequestID != f.requestID || claim.Participant != f.cardID {
+			t.Fatalf("claim setup = %+v", claim)
+		}
+		f.claim = claim
+		handoffNoErr(t, f.s.RecoverACP(t.Context()))
+		handoffNoErr(t, f.s.RecoverACP(t.Context()))
+		assertHandoffFactAbsent(t, f)
+		var phase, claimID string
+		var retries int
+		handoffNoErr(t, f.s.db.QueryRowContext(t.Context(),
+			"SELECT phase,claim,setup_retry_count FROM acp_assignments WHERE request_id=? AND participant=?",
+			f.requestID, f.cardID).Scan(&phase, &claimID, &retries))
+		if phase != "idle" || claimID != "" || retries != 1 {
+			t.Fatalf("setup assignment after RecoverACP = phase=%q claim=%q retries=%d, want idle/''/1", phase, claimID, retries)
+		}
+		turn, err := f.s.ACPTurn(t.Context(), f.claim.Claim)
+		handoffNoErr(t, err)
+		if turn.Outcome == nil || *turn.Outcome != "interrupted" || turn.FailureKind == nil || *turn.FailureKind != "daemon_restart" || turn.Blocked {
+			t.Fatalf("setup turn after RecoverACP = %+v, want interrupted/daemon_restart unblocked", turn)
+		}
+		handoffExpectCount(t, f.s, 2, "SELECT count(*) FROM acp_turns WHERE request_id=?", f.requestID)
+	})
+}

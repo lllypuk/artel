@@ -188,6 +188,7 @@ type loadedTurn struct {
 	AfterSetupRetry      bool
 	AfterAutoRequeue     bool
 	AfterOwnerUnblock    bool
+	HandoffFact          bool
 }
 
 type loadedReview struct {
@@ -699,7 +700,8 @@ func loadAssignmentsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 
 func scanLoadedTurn(row rowScanner) (loadedTurn, error) {
 	var rowID int64
-	raw, err := scanACPTurnCore(row, []any{&rowID}, nil)
+	var hasHandoffFact int
+	raw, err := scanACPTurnCore(row, []any{&rowID}, []any{&hasHandoffFact})
 	if err != nil {
 		return loadedTurn{}, err
 	}
@@ -751,13 +753,15 @@ func scanLoadedTurn(row rowScanner) (loadedTurn, error) {
 		ConfiguredLevelID:    raw.ConfiguredLevelID,
 		ConfiguredLevelValue: raw.ConfiguredLevelValue,
 		Usage:                raw.Usage,
+		HandoffFact:          hasHandoffFact != 0,
 	}, nil
 }
 
 func loadTurnsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedTurn, error) {
 	var rows *sql.Rows
 	var err error
-	base := "SELECT rowid," + acpTurnCoreColumns + " FROM acp_turns"
+	base := `SELECT rowid,` + acpTurnCoreColumns + `,
+ EXISTS(SELECT 1 FROM acp_handoff_fact_messages f WHERE f.claim_id=acp_turns.claim_id) FROM acp_turns`
 	switch {
 	case requestID != "":
 		rows, err = tx.QueryContext(ctx, base+" WHERE request_id=? ORDER BY claimed_at, rowid", requestID)

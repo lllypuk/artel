@@ -965,6 +965,10 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	turnCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	reason, obs, releaseKey, releaseMeta, err := p.w.turn(turnCtx, p.instance, snap, a, profile, claimedRepoDir, p.lock, p.workspaces)
+	// Capture turn deadline expiry after supervised cleanup and before cancelling
+	// the turn context. A successful prompt whose cleanup crossed the deadline
+	// must not authorize server-side handoff recovery on the live daemon context.
+	turnExpired := turnCtx.Err() != nil
 	cancel()
 	// On daemon shutdown leave the exact durable phase for startup reconciliation.
 	if ctx.Err() != nil {
@@ -983,7 +987,10 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	if err = p.w.checkAdmission(); err != nil {
 		return err
 	}
-	return p.w.Database.FinishACPWithObservation(ctx, a, reason, obs)
+	if turnExpired {
+		obs.HandoffClearance = store.HandoffClearanceVeto
+	}
+	return p.w.finishACPWork(ctx, p.workspaces, a, profile, reason, obs, releaseKey, releaseMeta)
 }
 
 func signalSlotWake(wake chan<- struct{}) {
@@ -1089,6 +1096,7 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 		PrePromptSessionCost: toStoreTurnCost(obs.PrePromptSessionCost),
 		SessionCost:          toStoreTurnCost(obs.SessionCost),
 		ExplicitTurnCost:     obs.ExplicitTurnCost,
+		HandoffClearance:     obs.HandoffClearance.String(),
 	}
 }
 
@@ -1470,6 +1478,29 @@ func (w *ACPWorkers) preflightTurn(
 	return verified, planningSkill, blockedPaths, "", store.ACPTurnFinish{}, nil
 }
 
+func (w *ACPWorkers) persistPromptStart(
+	ctx context.Context,
+	a *store.ACPAssignment,
+	session, key string,
+	info acp.SessionInfo,
+	verified worktree.VerifiedWorkspace,
+	workspaces *RequestWorkspaces,
+) (store.ACPTurnStart, error) {
+	reused := info.SessionReused
+	meta := store.ACPTurnStart{
+		Adapter:        info.Adapter,
+		AdapterVersion: info.AdapterVersion,
+		SessionReused:  &reused,
+	}
+	if handoffRecoveryCandidate(a) {
+		if branch, head, ok := w.verifyHandoffTurnStart(ctx, workspaces, verified); ok {
+			meta.VerifiedBranch = &branch
+			meta.VerifiedHead = &head
+		}
+	}
+	return meta, w.Database.StartACPPromptWithMeta(ctx, a, session, key, meta)
+}
+
 func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntimeSnapshot, a *store.ACPAssignment, p acp.Profile, claimedRepoDir string, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	artelctl := snap.Resolved.Config.Artelctl
 	key := p.Key(a.Workspace)
@@ -1501,13 +1532,7 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 				persistErr = err
 				return err
 			}
-			reused := info.SessionReused
-			startMeta = store.ACPTurnStart{
-				Adapter:        info.Adapter,
-				AdapterVersion: info.AdapterVersion,
-				SessionReused:  &reused,
-			}
-			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, turnPersistedSession(s, isolated), key, startMeta)
+			startMeta, persistErr = w.persistPromptStart(ctx, a, turnPersistedSession(s, isolated), key, info, verified, workspaces)
 			if persistErr == nil {
 				observe = bufferACPActivity(activityCtx, func(ctx context.Context, sample observedACPActivity) {
 					_, _ = w.Database.RecordACPActivity(ctx, a, sample.activity, sample.at)

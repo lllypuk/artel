@@ -71,10 +71,15 @@ func (s *Store) RecordACPActivity(ctx context.Context, a *ACPAssignment, activit
 }
 
 // ACPTurnStart carries adapter and session attributes confirmed before prompting.
+// VerifiedBranch and VerifiedHead carry the caller-verified workspace branch and
+// HEAD; both are optional together and omitted by older callers, which leaves
+// the start snapshot unwritten and the handoff recovery positive path unavailable.
 type ACPTurnStart struct {
 	Adapter        *string
 	AdapterVersion *string
 	SessionReused  *bool
+	VerifiedBranch *string
+	VerifiedHead   *string
 }
 
 // ACPTurnCost represents a monetary cost reported with an explicit currency code.
@@ -95,6 +100,18 @@ type ACPTurnUsage struct {
 	Cost              *ACPTurnCost
 }
 
+// Handoff clearance values carried in memory by ACPTurnFinish. They are
+// distinct from the durable recovery bookkeeping introduced in schema v38
+// (acp_claim_receipts, acp_turn_starts, acp_handoff_fact_messages). Unknown
+// neither proves clearance nor by itself vetoes recovery; denied and veto
+// block the positive path.
+const (
+	HandoffClearanceUnknown = "unknown"
+	HandoffClearanceDenied  = "denied"
+	HandoffClearanceClear   = "clear"
+	HandoffClearanceVeto    = "veto"
+)
+
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.
 type ACPTurnFinish struct {
 	Adapter                 *string
@@ -111,6 +128,11 @@ type ACPTurnFinish struct {
 	PrePromptSessionCost    *ACPTurnCost
 	SessionCost             *ACPTurnCost
 	ExplicitTurnCost        bool
+	HandoffClearance        string
+	// HandoffEvidence carries caller-verified finish workspace facts from a
+	// tip-lock protected read. Nil leaves server-side handoff recovery off;
+	// older callers do not set it.
+	HandoffEvidence *ACPHandoffFinishEvidence
 }
 
 // ACPTurn represents one durable ACP turn observation row.

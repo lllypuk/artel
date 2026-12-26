@@ -110,6 +110,7 @@ type researchSupervisorPayload struct {
 type researchSupervisedStatus struct {
 	ExitCode          int  `json:"exit_code"`
 	Signaled          bool `json:"signaled"`
+	Teardown          bool `json:"teardown,omitempty"`
 	DescendantsReaped bool `json:"descendants_reaped"`
 }
 
@@ -508,34 +509,25 @@ func researchSupervisorEntrypoint() {
 	lifetime := os.NewFile(3, "research turn lifetime")
 	statusOut := os.NewFile(4, "research turn status")
 	var payload researchSupervisorPayload
-	if json.NewDecoder(lifetime).Decode(&payload) != nil || len(payload.Command) == 0 ||
+	dec := json.NewDecoder(lifetime)
+	if dec.Decode(&payload) != nil || len(payload.Command) == 0 ||
 		!absolute(payload.Command[0]) || !absolute(payload.Executable) {
 		os.Exit(127)
 	}
+	lifetimeTail := io.MultiReader(dec.Buffered(), lifetime)
 	started := startResearchAdapter(payload.Executable, payload.Command)
 	adapter, exitCode := started.proc, started.exitCode
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
-	type waitOutcome struct {
-		state *os.ProcessState
+	pid := adapter.Pid
+	kill := func(pidfd int) error {
+		killErr := signalAdapterPID(pid, pidfd, unix.SIGKILL)
+		_ = unix.Kill(-pid, unix.SIGKILL)
+		return killErr
 	}
-	exited := make(chan waitOutcome, 1)
-	go func() {
-		st, _ := adapter.Wait()
-		exited <- waitOutcome{state: st}
-	}()
-	stopped := make(chan struct{})
-	go func() { _, _ = io.Copy(io.Discard, lifetime); close(stopped) }()
-	baseStatus := supervisedStatus{ExitCode: -1, Signaled: true}
-	select {
-	case <-stopped:
-		_ = unix.Kill(-adapter.Pid, unix.SIGKILL)
-		_ = adapter.Kill()
-		<-exited
-	case wo := <-exited:
-		baseStatus = processExitStatus(wo.state)
-	}
+	baseStatus := superviseAdapterProcess(pid, lifetimeTail, kill)
+	_ = adapter.Release()
 	reapDescendants()
 	if payload.OmitReapedReceipt {
 		_ = statusOut.Close()
@@ -544,6 +536,7 @@ func researchSupervisorEntrypoint() {
 	receipt := researchSupervisedStatus{
 		ExitCode:          baseStatus.ExitCode,
 		Signaled:          baseStatus.Signaled,
+		Teardown:          baseStatus.Teardown,
 		DescendantsReaped: true,
 	}
 	_ = json.NewEncoder(statusOut).Encode(receipt)
@@ -618,9 +611,15 @@ func runSupervisedResearch(ctx context.Context, t ResearchTurn, maxOutput int) (
 	}
 	cancel := context.AfterFunc(ctx, stop)
 	defer func() {
-		cancel()
-		stop()
+		cancelUnfired := cancel()
+		if result == nil && ctx.Err() == nil && cancelUnfired {
+			_, _ = writer.Write([]byte(supervisorNormalTeardownMark))
+			_ = writer.Close()
+		} else {
+			stop()
+		}
 		finalizeResearchSupervisorWait(cmd, statusCh, ctx.Err(), &res, &result)
+		stop()
 	}()
 
 	researchTestMu.RLock()
@@ -729,6 +728,6 @@ func applyResearchSupervisorWaitOutcome(
 		*result = ErrCleanupPending
 		return false
 	}
-	classifySupervisedSetupStatus(&res.Observation, result, supervisedStatus{ExitCode: st.ExitCode, Signaled: st.Signaled}, true, ctxErr)
+	classifySupervisedSetupStatus(&res.Observation, result, supervisedStatus{ExitCode: st.ExitCode, Signaled: st.Signaled, Teardown: st.Teardown}, true, ctxErr)
 	return true
 }

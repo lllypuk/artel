@@ -31,6 +31,7 @@ type RequestWorkspaces struct {
 	reviewPolicies             map[string]store.ReviewPolicy
 	checkoutCleanupLockTimeout time.Duration
 	beforeMutateLockHook       func(store.RequestTarget)
+	beforeHandoffTipLockHook   func()
 }
 
 // NewRequestWorkspaces constructs a RequestWorkspaces backed by s and dataDir.
@@ -357,6 +358,73 @@ func ReviewPoliciesFromACP(cfg acp.Config) map[string]store.ReviewPolicy {
 		}
 	}
 	return out
+}
+
+// VerifyCleanTurnWorkspace verifies a ready request workspace and clean tree
+// read-only without creating or repairing a checkout. Any Git, binding, filter,
+// or cleanliness deviation fails closed.
+func (w *RequestWorkspaces) VerifyCleanTurnWorkspace(ctx context.Context, binding store.RequestWorkspace) (worktree.VerifiedWorkspace, error) {
+	return w.currentManager().VerifyCleanWorkspace(ctx, binding, worktree.ActivityOptions{
+		Timeout:  WorkspaceActivityTimeout,
+		MaxBytes: worktree.DefaultActivityMaxBytes,
+	})
+}
+
+// FinishVerifiedHandoffTurn serializes clean-turn verification, the ancestry
+// check, the optional test hook, and the tip-locked finish callback under the
+// same project workspace lock used by request mutations and delivery paths. It
+// returns finished=false without calling apply when the lock, verification, or
+// ancestry check fails, so the caller can keep the previous finish path.
+func (w *RequestWorkspaces) FinishVerifiedHandoffTurn(
+	ctx context.Context,
+	ws store.RequestWorkspace,
+	branch, startHead string,
+	apply func(ev *store.ACPHandoffFinishEvidence) error,
+) (bool, error) {
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return false, nil
+	}
+	defer unlock()
+	verified, err := w.VerifyCleanTurnWorkspace(ctx, ws)
+	if err != nil {
+		return false, nil
+	}
+	if verified.BranchRevision != verified.HeadRevision || verified.Binding.Branch != branch || verified.HeadRevision == startHead {
+		return false, nil
+	}
+	ancestor, err := verified.AncestorOfHead(ctx, startHead, handoffActivityOptions())
+	if err != nil || !ancestor {
+		return false, nil
+	}
+	if w.beforeHandoffTipLockHook != nil {
+		w.beforeHandoffTipLockHook()
+	}
+	attempted := false
+	lockErr := verified.WithLockedTip(ctx, func() error {
+		rechecked, err := w.VerifyCleanTurnWorkspace(ctx, ws)
+		if err != nil {
+			return err
+		}
+		if rechecked.Binding != verified.Binding ||
+			rechecked.HeadRevision != verified.HeadRevision ||
+			rechecked.BranchRevision != verified.BranchRevision {
+			return fmt.Errorf("%w: worktree changed before tip-locked finish", worktree.ErrWorkspaceAmbiguous)
+		}
+		attempted = true
+		return apply(&store.ACPHandoffFinishEvidence{
+			Branch:               branch,
+			StartHead:            startHead,
+			HeadRevision:         verified.HeadRevision,
+			CleanTree:            true,
+			StartHeadIsAncestor:  true,
+			VerifiedUnderTipLock: true,
+		})
+	})
+	if !attempted {
+		return false, nil
+	}
+	return true, lockErr
 }
 
 // Prepare ensures the request's linked Git worktree and branch are pinned,

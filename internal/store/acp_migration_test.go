@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // Open through the normal upgrade path after populating the historical v8
@@ -384,4 +386,39 @@ func TestACPV8MigrationAvoidsAssumingDeveloperAcknowledgment(t *testing.T) {
 	b.idle()
 	b.act(v.request, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "the developer clarified the second revision; review it"})
 	v.finishReview(b)
+}
+
+// Observable failure: old schema migrations could fail once v38 tables exist
+// in a historical fixture, or historical v8 receipts could be retroactively
+// linked or fail to replay after the upgrade.
+func TestHandoffRecoveryV8MigrationLeavesHistoricalRowsWithoutV38Links(t *testing.T) {
+	old, upgrade := newV8Board(t)
+	r := old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: old.project, Goal: "v8 historical request"})
+	key := uuid.NewV4().String()
+	in := RequestInput{ProjectID: old.project, Goal: "v8 replayable request"}
+	old.sql(`INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,'ACP','create',?,200,?)`,
+		key, observerHash(struct {
+			Target RequestTarget
+			Input  RequestInput
+		}{RequestTarget{Action: "create", Actor: domain.RequestOwner}, in}), `{"id":"legacy"}`)
+	b := upgrade()
+	var ver int
+	if err := b.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("v8 upgrade version=%d want %d err=%v", ver, schemaVersion, err)
+	}
+	for _, table := range []string{"acp_claim_receipts", "acp_turn_starts", "acp_handoff_fact_messages"} {
+		if n := handoffCount(t, b.Store, "SELECT count(*) FROM "+table); n != 0 {
+			t.Fatalf("v8 upgrade backfilled %s rows=%d", table, n)
+		}
+	}
+	replay, err := b.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, key, in)
+	if err != nil || string(replay.Body) != `{"id":"legacy"}` {
+		t.Fatalf("v8 receipt replay failed: err=%v body=%s", err, replay.Body)
+	}
+	if n := handoffCount(t, b.Store, "SELECT count(*) FROM acp_claim_receipts WHERE receipt_key=?", key); n != 0 {
+		t.Fatalf("v8 replay created v38 link=%d", n)
+	}
+	if r == "" {
+		t.Fatal("missing historical request")
+	}
 }

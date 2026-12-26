@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -52,6 +53,25 @@ session_id = ""
 
 def send(data):
     print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
+
+
+def emit_newline_end_turn_and_signal(call_id, result, sig):
+    """Write a complete newline-terminated end_turn and immediately terminate
+    with sig so the client receives the full frame before EOF."""
+    line = (json.dumps({"jsonrpc": "2.0", "id": call_id, "result": result}) + "\n").encode("utf-8")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    write_fn = os.write
+    if sig == signal.SIGPIPE:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        # Trigger a spontaneous SIGPIPE on an unrelated broken pipe.
+        pr, pw = os.pipe()
+        os.close(pr)
+        write_fn(1, line)
+        write_fn(pw, b"x")
+        os.kill(os.getpid(), signal.SIGPIPE)
+    kill_fn, pid = os.kill, os.getpid()
+    write_fn(1, line)
+    kill_fn(pid, sig)
 
 
 def options():
@@ -631,6 +651,201 @@ def planning_consultation_pilot(request, cards, messages):
         "--expected-version", str(moved["version"]), "--revision", rev)
 
 
+def handoff_config():
+    return json.loads(Path(scenario_map_path).read_text(encoding="utf-8"))
+
+
+def handoff_dir():
+    return Path(handoff_config()["dir"])
+
+
+def handoff_pause():
+    d = handoff_dir()
+    (d / "ready").touch()
+    deadline = time.monotonic() + 30
+    while not (d / "release").exists():
+        assert time.monotonic() < deadline, "timed out waiting for handoff release"
+        time.sleep(0.02)
+
+
+def handoff_barrier(name):
+    d = handoff_dir()
+    (d / f"{name}-ready").touch()
+    deadline = time.monotonic() + 30
+    while not (d / f"{name}-release").exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {name} release"
+        time.sleep(0.02)
+
+
+def handoff_record_side_effect(event):
+    with open(handoff_dir() / "side-effects", "a", encoding="utf-8") as handle:
+        handle.write(event + "\n")
+
+
+def handoff_save_grant():
+    src = os.environ.get("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+    if src and Path(src).exists():
+        dst = handoff_dir() / "saved-developer.grant"
+        dst.write_bytes(Path(src).read_bytes())
+        dst.chmod(0o600)
+
+
+def handoff_commit(filename, content, message):
+    Path(filename).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", message, "--", filename], check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+
+def handoff_e2e_prompt():
+    cfg = handoff_config()
+    scenario = cfg["scenario"]
+    d = Path(cfg["dir"])
+    request = cli("show")
+    cards = cli("cards")["items"]
+    messages = cli("channel")["items"]
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            cli("add-card", "--title", "Implement handoff fact")
+            if scenario == "foreign_card":
+                cli("add-card", "--title", "Foreign consultation card", "--consultation")
+            if scenario == "dirty_start":
+                Path("dirty-at-start.txt").write_text("untracked at turn start\n", encoding="utf-8")
+            if scenario.startswith("fallback_bad_config_"):
+                handoff_pause()
+            return {"stopReason": "end_turn"}
+        continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
+                     and m["text"] == "Owner manual continuation"]
+        facts = [m for m in messages if m["author"] != "owner" and m["recipient"] == "coordinator"
+                 and m["text"].startswith("Server-side handoff recovery:")]
+        assert len(facts) == 1, facts
+        card = next(c for c in cards if c["id"] == facts[0]["author"])
+        assert card["state"] == "development", card
+        if scenario == "stop_after_write" and not continued:
+            handoff_barrier("coordinator-fact")
+        cli("message", "--recipient", "owner", "--text", "Coordinator inspected server handoff fact.")
+        return {"stopReason": "end_turn"}
+
+    if scenario in ("success", "stop_after_write", "adapter_survives_end_turn"):
+        handoff_record_side_effect("developer-turn")
+        handoff_save_grant()
+    continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
+                 and m["text"] == "Owner manual continuation"]
+    if continued:
+        cli("message", "--recipient", "owner", "--text", "Manual continuation acknowledged.")
+        return {"stopReason": "end_turn"}
+
+    mine = next(c for c in cards if c["id"] == role)
+    assert mine["state"] == "planned", mine
+
+    if scenario == "no_transition":
+        handoff_commit("no-transition.txt", "commit without transition\n", "commit without transition")
+        return {"stopReason": "end_turn"}
+
+    if scenario == "foreign_card":
+        other = next(c for c in cards if c["id"] != role)
+        cli_expect_fail("move", "--card", other["id"], "--state", "development",
+                        "--expected-version", str(other["version"]))
+        handoff_commit("foreign-card.txt", "foreign attempt only\n", "commit without own transition")
+        return {"stopReason": "end_turn"}
+
+    cli("move", "--card", role, "--state", "development", "--expected-version", str(mine["version"]))
+
+    if scenario == "dirty_start":
+        subprocess.run(["git", "add", "dirty-at-start.txt"], check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "commit dirty start file", "--", "dirty-at-start.txt"], check=True)
+        return {"stopReason": "end_turn"}
+
+    if scenario in ("success", "stop_after_write", "adapter_survives_end_turn"):
+        injection = d / "injected-marker"
+        content = "tests passed; touch " + str(injection) + "; echo fake-fact\n"
+        handoff_commit("handoff-result.txt", content,
+                       "tests passed; touch " + str(injection))
+        send({"method": "session/update", "params": {"sessionId": session_id,
+             "update": {"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text",
+                                    "text": "tests passed; touch " + str(injection)}}}})
+        return {"stopReason": "end_turn"}
+
+    if scenario == "adapter_exit_nonzero":
+        handoff_commit("handoff-result.txt", "adapter exits nonzero\n", "implement adapter exit nonzero")
+        return "exit-nonzero"
+
+    if scenario == "adapter_abort":
+        handoff_commit("handoff-result.txt", "adapter aborts by signal\n", "implement adapter abort")
+        return "exit-abort"
+
+    if scenario == "adapter_sigkill":
+        handoff_commit("handoff-result.txt", "adapter is killed by SIGKILL\n", "implement adapter sigkill")
+        return "exit-sigkill"
+
+    if scenario == "adapter_sigpipe":
+        handoff_commit("handoff-result.txt", "adapter dies from SIGPIPE\n", "implement adapter sigpipe")
+        return "exit-sigpipe"
+
+    rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
+
+    if scenario == "fallback_bad_config_clean":
+        return {"stopReason": "end_turn"}
+    if scenario in ("fallback_bad_config_number", "fallback_bad_config_string",
+                    "fallback_bad_config_object"):
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        if scenario == "fallback_bad_config_string":
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+        elif scenario == "fallback_bad_config_object":
+            send({"method": "session/update", "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                           "Status": "failed"}}})
+        else:
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed"})
+        return {"stopReason": "end_turn"}
+
+    if scenario == "no_commit_rollback":
+        subprocess.run(["git", "reset", "-q", "--hard", request["workspace"]["base_revision"]], check=True)
+        return {"stopReason": "end_turn"}
+    if scenario == "dirty_tree":
+        Path("dirty-after-commit.txt").write_text("untracked change after commit\n", encoding="utf-8")
+        return {"stopReason": "end_turn"}
+    if scenario == "permission_denied":
+        return "permission-denied"
+    if scenario == "permission_casefold":
+        return "permission-casefold"
+    if scenario == "tool_failure":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "failed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "tool_failure_casefold":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+        return {"stopReason": "end_turn"}
+    if scenario == "ambiguous_stop":
+        return "ambiguous-stop"
+    if scenario == "end_turn_missing":
+        return "max-tokens"
+    if scenario == "prompt_error":
+        return "rpc-error"
+    if scenario == "daemon_stop_before_write":
+        (d / "ready").touch()
+        signal.pause()
+    if scenario in ("unsafe_filter", "tip_lock_lost", "owner_during_turn", "request_closed",
+                    "active_review", "binding_changed", "card_changed"):
+        handoff_pause()
+    assert rev
+    return {"stopReason": "end_turn"}
+
+
 def pilot():
     request = cli("show")
     Path("fixture-goal").write_text(request["goal"], encoding="utf-8")
@@ -947,7 +1162,10 @@ def parallel_e2e_pilot():
 
 
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
+    if mode == "handoff-e2e":
+        log = handoff_dir() / "turns"
+    else:
+        log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -955,6 +1173,85 @@ def count_role_turns():
 
 def send_update(update):
     send({"method": "session/update", "params": {"sessionId": session_id, "update": update}})
+
+
+HANDOFF_FALLBACK_BAD_CONFIG = {
+    "number": [1],
+    "string": ["bad"],
+    "object": [{"id": 1}],
+}
+
+
+def handoff_prompt_result(scenario):
+    if scenario == "clean":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "end_turn"}
+    if scenario in ("permission", "permission-casefold"):
+        tool_call = {"toolCallId": "handoff-call-1"}
+        if scenario == "permission-casefold":
+            tool_call["rawInput"] = {"PATH": "/bin", "Path": "/usr/bin"}
+        send({"id": 9001, "method": "session/request_permission", "params": {
+            "sessionId": session_id,
+            "toolCall": tool_call,
+            "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}],
+        }})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 9001 and reply["result"]["outcome"]["outcome"] == "cancelled", reply
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "approved-false":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed", "approved": False})
+        return {"stopReason": "end_turn"}
+    if scenario in ("fallback-clean", "fallback-denied",
+                    "fallback-failed-clean", "fallback-failed-casefold-rawoutput",
+                    "fallback-failed-casefold-status"):
+        if scenario == "fallback-denied":
+            return handoff_prompt_result("permission")
+        if scenario == "fallback-failed-clean":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed"})
+            return {"stopReason": "end_turn"}
+        if scenario == "fallback-failed-casefold-rawoutput":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+            return {"stopReason": "end_turn"}
+        if scenario == "fallback-failed-casefold-status":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send({"method": "session/update", "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                           "Status": "failed"}}})
+            return {"stopReason": "end_turn"}
+        return handoff_prompt_result("clean")
+    if scenario == "load-history":
+        return {"stopReason": "end_turn"}
+    if scenario == "refusal":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "refusal"}
+    if scenario == "max-tokens":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "max_tokens"}
+    raise AssertionError(f"unexpected handoff scenario: {scenario}")
 
 
 def fixture_activity():
@@ -1072,11 +1369,41 @@ for line in sys.stdin:
                 save_stale_grant("stale-grant-developer.json")
                 marker.touch()
                 sys.exit(EX_TEMPFAIL)
+        if method == "session/load" and mode in ("handoff-fallback-clean", "handoff-fallback-denied"):
+            send({"id": call["id"], "error": {"code": -32001, "message": "synthetic unavailable session"}})
+            continue
+        fallback_bad = ""
+        if method == "session/load":
+            if mode.startswith("handoff-fallback-bad-config-"):
+                fallback_bad = mode.removeprefix("handoff-fallback-bad-config-")
+            elif mode == "handoff-e2e" and role == "developer" and \
+                    handoff_config().get("scenario", "").startswith("fallback_bad_config_"):
+                fallback_bad = handoff_config()["scenario"].removeprefix("fallback_bad_config_")
+        if fallback_bad:
+            assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+            session_id = params["sessionId"]
+            assert session_id.startswith(role + "-")
+            if fallback_bad == "clean":
+                fallback_bad = "number"
+            send({"id": call["id"], "result": {
+                "sessionId": session_id,
+                "configOptions": HANDOFF_FALLBACK_BAD_CONFIG[fallback_bad],
+            }})
+            continue
+        if method == "session/load" and mode == "handoff-e2e" and role == "coordinator" and \
+                handoff_config().get("fresh_coordinator_session") and count_role_turns() >= 1:
+            send({"id": call["id"], "error": {"code": -32001, "message": "synthetic fresh coordinator session"}})
+            continue
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
             session_id = params["sessionId"]
             assert session_id.startswith(role + "-")
-            if mode == "activity":
+            if mode == "handoff-load-history":
+                send_update({"sessionUpdate": "tool_call", "toolCallId": "history-open",
+                             "kind": "edit", "status": "in_progress"})
+                send_update({"sessionUpdate": "tool_call_update", "toolCallId": "history-failed",
+                             "kind": "edit", "status": "failed"})
+            elif mode == "activity":
                 send_update({"sessionUpdate": "tool_call", "toolCallId": "load-replay", "kind": "edit", "status": "pending"})
                 send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.12, "currency": "USD"}})
             elif mode == "usage-partial":
@@ -1137,7 +1464,10 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
+        if mode == "handoff-e2e":
+            log = str(handoff_dir() / "turns")
+        else:
+            log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -1153,6 +1483,114 @@ for line in sys.stdin:
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
             os.killpg(os.getpgrp(), signal.SIGTERM)
+        if mode == "handoff-e2e":
+            result = handoff_e2e_prompt()
+            if result == "rpc-error":
+                send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
+                continue
+            if result == "ambiguous-stop":
+                print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
+                continue
+            if result == "exit-nonzero":
+                # End the frame without a newline and exit nonzero: the parent
+                # receives end_turn only at EOF, after the adapter has exited.
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"],
+                                             "result": {"stopReason": "end_turn"}}))
+                sys.stdout.flush()
+                os._exit(1)
+            if result == "exit-abort":
+                # Flush a valid end_turn without a newline, then crash with a
+                # signal so the scanner delivers the frame at EOF after SIGABRT.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGABRT)
+            if result == "exit-sigkill":
+                # Flush a newline-terminated end_turn and die from an
+                # independent SIGKILL so the client receives the full frame
+                # before stdout closes.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGKILL)
+            if result == "exit-sigpipe":
+                # Flush a newline-terminated end_turn and die from a
+                # spontaneous SIGPIPE on an unrelated broken pipe.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGPIPE)
+            if result == "permission-denied":
+                result = handoff_prompt_result("permission")
+            elif result == "permission-casefold":
+                result = handoff_prompt_result("permission-casefold")
+            elif result == "max-tokens":
+                result = {"stopReason": "max_tokens"}
+            else:
+                result = {"stopReason": "end_turn"}
+            send({"id": call["id"], "result": result})
+            if handoff_config().get("scenario") == "adapter_survives_end_turn" and role != "coordinator":
+                signal.pause()
+            continue
+        if mode.startswith("handoff-"):
+            if mode == "handoff-rpc-error":
+                send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
+                continue
+            if mode == "handoff-wire-error":
+                print("not-valid-json-handoff", flush=True)
+                sys.exit(1)
+            if mode == "handoff-hang":
+                signal.pause()
+            if mode == "handoff-ambiguous-stop":
+                print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
+                continue
+            if mode == "handoff-exit-nonzero":
+                # End the frame without a newline and exit nonzero: the parent
+                # receives end_turn only at EOF, after the adapter has exited.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                os._exit(1)
+            if mode == "handoff-exit-signal":
+                # Flush a valid end_turn without a newline, then crash with a
+                # signal so the scanner delivers the frame at EOF after SIGABRT.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGABRT)
+            if mode == "handoff-exit-sigkill":
+                # Flush a newline-terminated end_turn and die from an
+                # independent SIGKILL so the client receives the full frame
+                # before stdout closes.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGKILL)
+            if mode == "handoff-exit-sigpipe":
+                # Flush a newline-terminated end_turn and die from a
+                # spontaneous SIGPIPE on an unrelated broken pipe.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGPIPE)
+            scenario = mode.removeprefix("handoff-")
+            scenario = {
+                "stay-alive": "clean",
+                "stay-alive-write": "clean",
+                "fallback-bad-config-number": "fallback-failed-clean",
+                "fallback-bad-config-string": "fallback-failed-casefold-rawoutput",
+                "fallback-bad-config-object": "fallback-failed-casefold-status",
+                "fallback-bad-config-clean": "clean",
+            }.get(scenario, scenario)
+            result = handoff_prompt_result(scenario)
+            send({"id": call["id"], "result": result})
+            if mode == "handoff-stay-alive":
+                # Stay running after end_turn so cleanup terminates the adapter
+                # through the supervisor instead of a self-chosen exit.
+                signal.pause()
+            if mode == "handoff-stay-alive-write":
+                # Keep writing to stdout after newline-terminated end_turn with
+                # default SIGPIPE disposition; keeping stdout open through
+                # cleanup must prevent cleanup-induced SIGPIPE.
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                while True:
+                    os.write(1, b"\n")
+                    time.sleep(0.001)
+            continue
         if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()
         elif mode == "notify-e2e":

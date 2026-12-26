@@ -75,6 +75,7 @@ type TurnObservation struct {
 	PrePromptSessionCost    *Cost
 	SessionCost             *Cost
 	ExplicitTurnCost        bool
+	HandoffClearance        HandoffClearance
 	setupTransportClosed    bool
 }
 

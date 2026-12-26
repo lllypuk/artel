@@ -43,6 +43,7 @@ type rpc struct {
 	rawFrame       []byte
 	research       *researchExchange
 	activity       *promptActivity
+	handoff        *handoffRecoveryObserver
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -68,28 +69,37 @@ func (e rpcError) Error() string {
 func (c *rpc) call(method string, params object, result any) error {
 	c.method = method
 	defer func() { c.method = "" }()
+	c.handoff.observeRequest(method, params)
 	c.sequence++
 	if err := c.in.Encode(object{"jsonrpc": "2.0", "id": c.sequence, "method": method, "params": params}); err != nil {
+		c.handoff.fail()
 		return errTransportClosed
 	}
 	for {
 		f, err := c.readFrame()
 		if err != nil {
+			c.handoff.fail()
 			return err
 		}
 		if f.Method != "" {
+			c.handoff.observeFrame(method, f, c.rawFrame)
 			if err := c.incoming(f); err != nil {
+				c.handoff.fail()
 				return err
 			}
 			continue
 		}
 		if string(f.ID) != strconv.Itoa(c.sequence) {
+			c.handoff.fail()
 			return errWire
 		}
+		c.handoff.observeFrame(method, f, c.rawFrame)
 		if f.Error != nil {
+			c.handoff.fail()
 			return rpcError{method: method, code: f.Error.Code}
 		}
 		if len(f.Result) == 0 || json.Unmarshal(f.Result, result) != nil {
+			c.handoff.fail()
 			return errWire
 		}
 		return nil
@@ -164,6 +174,7 @@ func (c *rpc) incoming(f frame) error {
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
+		c.handoff.observeDenied()
 		reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
 	} else {
 		reply["error"] = object{"code": -32601, "message": "Unsupported client method"}
@@ -472,9 +483,12 @@ type Turn struct {
 	RequestID, Participant, PreviousSession, Prompt string
 	BeforePrompt                                    func(sessionID string, info SessionInfo) error
 	// OnActivity runs on the ACP reader and must return without waiting on I/O.
-	OnActivity   func(domain.ACPActivity)
-	CleanupLock  *os.File
-	BlockedPaths []string
+	OnActivity func(domain.ACPActivity)
+	// HandoffSignalComplete declares that a trusted adapter reports every tool
+	// operation and every permission denial; only then may a clean stream be clear.
+	HandoffSignalComplete bool
+	CleanupLock           *os.File
+	BlockedPaths          []string
 }
 
 func (t Turn) environment() []string {
@@ -483,7 +497,9 @@ func (t Turn) environment() []string {
 		"ARTEL_ACP_PARTICIPANT=" + t.Participant, "ARTEL_REQUEST_CREDENTIAL_FILE=" + t.CredentialFile}
 }
 
-func (c *rpc) run(t Turn) (TurnObservation, error) {
+func (c *rpc) run(t Turn) (obs TurnObservation, err error) {
+	c.handoff = newHandoffRecoveryObserver(t.HandoffSignalComplete)
+	defer func() { obs.HandoffClearance = c.handoff.clearance() }()
 	var init struct {
 		Version      int `json:"protocolVersion"`
 		Capabilities struct {
@@ -627,5 +643,9 @@ func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	if _, err := VerifyRoleLaunchWithBlockedPaths(t.Profile.Command, t.Artelctl, t.BlockedPaths...); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, fmt.Errorf("configured ACP command unavailable: %w", err)
 	}
-	return runSupervised(ctx, t)
+	obs, err := runSupervised(ctx, t)
+	if obs.HandoffClearance == HandoffClearanceClear && (err != nil || ctx.Err() != nil) {
+		obs.HandoffClearance = HandoffClearanceUnknown
+	}
+	return obs, err
 }

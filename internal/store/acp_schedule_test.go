@@ -1334,3 +1334,23 @@ func TestFinishReviewRejectsUnknownProtocolForAllOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestHandoffRecoveryDoesNotUnblockBlockedCoordinator(t *testing.T) {
+	f := newHandoffFactFixture(t)
+	mustExecStore(t, f.s, "UPDATE acp_assignments SET phase='blocked',directed=0 WHERE request_id=? AND participant=?", f.requestID, domain.Coordinator)
+	coordWake, coordConsumed, _, _ := handoffFactAssignmentState(t, f.s, f.requestID, domain.Coordinator)
+	devWake, devConsumed, devDirected, _ := handoffFactAssignmentState(t, f.s, f.requestID, f.cardID)
+	handoffNoErr(t, f.s.FinishACPWithObservation(t.Context(), f.claim, "", f.validObs()))
+	assertHandoffFactRecorded(t, f)
+	assertNoHandoffFactSideEffects(t, f.s, f.requestID)
+	cw, cc, cd, cphase := handoffFactAssignmentState(t, f.s, f.requestID, domain.Coordinator)
+	if cw != coordWake || cc != coordConsumed || !cd || cphase != "blocked" {
+		t.Fatalf("blocked coordinator = wake=%d consumed=%d directed=%v phase=%q, want (%d,%d,true,blocked)",
+			cw, cc, cd, cphase, coordWake, coordConsumed)
+	}
+	dw, dc, dd, dphase := handoffFactAssignmentState(t, f.s, f.requestID, f.cardID)
+	if dw != devWake || dc != devConsumed || dd != devDirected || dphase != "idle" {
+		t.Fatalf("developer assignment = (%d,%d,directed=%v,phase=%q), want (%d,%d,%v,idle)",
+			dw, dc, dd, dphase, devWake, devConsumed, devDirected)
+	}
+}
