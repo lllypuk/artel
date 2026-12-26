@@ -677,6 +677,9 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 		if ec, ok := ds.metrics.externalCompletions[r.ID]; ok {
 			writeLine("ec", ec.RequestID, ec.Revision, string(ec.AssistanceSource), ec.RecordedAt.Format(time.RFC3339Nano))
 		}
+		for _, aw := range ds.metrics.acceptanceWaivers[r.ID] {
+			writeLine("aw", aw.ID, aw.CheckID, aw.Revision, aw.CreatedAt.Format(time.RFC3339Nano))
+		}
 	}
 	for _, t := range ds.metrics.turns {
 		writeLine("t", t.ClaimID, t.Status, t.ClaimedAt.Format(time.RFC3339Nano), formatFlowOptTime(t.EndedAt), formatFlowOptTime(t.ReconciledAt), formatFlowOptTime(t.UnblockedAt), strconv.FormatBool(t.Blocked))
@@ -1883,6 +1886,12 @@ func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unit
 	}
 	if requestHadBlockAt(ds, req.ID, w) {
 		hasInterv = true
+	}
+	for _, aw := range ds.metrics.acceptanceWaivers[req.ID] {
+		if w.beforeEnd(aw.CreatedAt) {
+			hasInterv = true
+			hasUnk = true
+		}
 	}
 	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && externalCompletionVisibleAt(ec, unitDeliveredAtCutoff, w) {
 		hasInterv = true

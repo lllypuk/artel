@@ -1268,3 +1268,97 @@ func TestAcceptanceChecksCoordinatorQueueTimeSetAfterCompletionAndWaiver(t *test
 	setNow(t0.Add(9 * time.Minute))
 	assertCoordinatorQueuedSince(t, s, reqID, waivedAt)
 }
+
+// Observable failure (bugs+impl-1 / revmux 05): when two ordinary failed checks
+// emit a participant-less work_blocked event, the coordinator hits an unrelated
+// ACP block, and the owner waives the representative failure (emitting a newer
+// participant-less acceptance_check event), owner run-checks MUST still be
+// rejected because the coordinator's block is ACP, not acceptance_check.
+func TestAcceptanceChecksOwnerRetryRejectedOverACPBlockAfterReworkWaiver(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	one := 1
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "assertion failed"}
+	})
+	// Coordinator wakes for rework and hits an unrelated ACP timeout block.
+	triggerCoordinatorACPBlock(t, s, projID, "timeout")
+	// Owner waives representative failure integ_a -> emits a newer participant-less acceptance_check event for browser_b.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "integ_a"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waive first failure",
+	}); err != nil {
+		t.Fatalf("waive integ_a: %v", err)
+	}
+	// Owner run-checks must still be rejected while coordinator is blocked by ACP!
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err == nil {
+		t.Fatal("owner run-checks must be rejected when coordinator is blocked by ACP even after participant-less rework waiver event")
+	}
+}
+
+// Observable failure (adversarial-2 / revmux 05): a linked request whose
+// required check is satisfied only by an owner waiver (with no owner message,
+// decision, or participant-scoped block) must be classified by flow metrics as
+// accepted_with_intervention (unknown responder, 0 autonomous_accepted) and
+// recording the waiver must invalidate the prior flow SnapshotID.
+func TestAcceptanceChecksWaiverCountsAsFlowInterventionAndInvalidatesSnapshot(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	t0 := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	now := t0
+	s.SetACPClock(func() time.Time { return now })
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	fromT := t0.Add(-time.Hour)
+	toT := t0.Add(time.Hour)
+	snapBefore, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = t0.Add(2 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "pre-waive without run",
+	}); err != nil {
+		t.Fatalf("waive: %v", err)
+	}
+	if _, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT, SnapshotID: snapBefore.SnapshotID,
+	}); err == nil || !strings.Contains(err.Error(), "snapshot") {
+		t.Fatalf("waiver must invalidate prior flow SnapshotID, got %v", err)
+	}
+
+	now = t0.Add(4 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Summary: "closed with waiver", Verification: "waived", Revision: sha1,
+	}); err != nil {
+		t.Fatalf("close after waiver: %v", err)
+	}
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	au := rep.Summary.Autonomy
+	if au.AutonomousAccepted != 0 || au.AcceptedWithIntervention != 1 || au.RequestsWithUnknownResponder != 1 || au.RequestsWithHuman != 0 {
+		t.Fatalf("waived close must count as accepted_with_intervention (unknown responder), got %+v", au)
+	}
+}

@@ -820,7 +820,7 @@ func (t *requestTx) requireRunChecksReady() error {
 	case "setup", "running":
 		return domain.Conflict("coordinator turn is active")
 	case "blocked":
-		isCheckBlock, err := latestBlockSourceIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
+		_, isCheckBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
 		if err != nil {
 			return err
 		}
