@@ -1574,28 +1574,22 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 
 func configureTurnMCPBridge(turn *acp.Turn, p acp.Profile, artelctl, endpoint, grantFile string, a *store.ACPAssignment, skill *planningSkillTurn) bool {
 	sandboxed := acp.ProfileUsesSandbox(p.Command)
-	if acp.SupportsArtelStdioMCP(p.Command) {
-		turn.MCPServer = &acp.MCPStdioServer{
-			Name:    "artel",
-			Command: artelctl,
-			Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile},
-		}
-		turn.MCPPrompt = assignmentMCPPromptWithPlanningSkill(a, skill)
-		return true
+	if !sandboxed {
+		return false
 	}
-	if sandboxed {
-		// Unrecognized --sandbox command (for example a renamed/wrapped agy binary):
-		// attach only if initialize negotiates canonical adapter "agy"; non-Agy
-		// sandboxed adapters keep empty mcpServers and their existing CLI prompt.
-		turn.MCPServer = &acp.MCPStdioServer{
-			Name:    "artel",
-			Command: artelctl,
-			Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile},
-		}
-		turn.MCPRequireAdapter = "agy"
-		turn.MCPPrompt = assignmentMCPPromptWithPlanningSkill(a, skill)
+	// Known sandboxed Agy invocations allow unknown/missing adapter identity as
+	// fallback, while a recognized non-Agy identity (e.g. codex) always vetoes
+	// MCP attachment. Unrecognized --sandbox commands attach only if initialize
+	// negotiates canonical adapter "agy".
+	turn.MCPServer = &acp.MCPStdioServer{
+		Name:    "artel",
+		Command: artelctl,
+		Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile},
 	}
-	return sandboxed
+	turn.MCPTargetAdapter = "agy"
+	turn.MCPAllowUnknownAdapter = acp.SupportsArtelStdioMCP(p.Command)
+	turn.MCPPrompt = assignmentMCPPromptWithPlanningSkill(a, skill)
+	return true
 }
 
 func finishTurnObservation(runObs acp.TurnObservation, key string, sandboxed bool, tracker *ACPClaimActivityTracker, claim string) store.ACPTurnFinish {
@@ -1661,9 +1655,22 @@ Use shell tools to run %s requests COMMAND --endpoint %s --agent-file %s [flags]
 
 func assignmentMCPPrompt(a *store.ACPAssignment) string {
 	common := fmt.Sprintf(`You are Artel's assigned %s for request %s. Work only in this project's local workspace. The delivery boundary is a locally verified git revision. Do not push, publish the branch, open remote PRs, deploy or perform network delivery. Inspect recorded state and local git before acting, especially after interruption. Never repeat an external action with unknown outcome.
-Use the attached "artel" MCP tools (artel_show, artel_cards, artel_card, artel_transitions, artel_move, artel_channel, artel_message, artel_decisions, artel_plan, and for coordinator artel_start, artel_add_card, artel_approve_card, artel_save_plan, artel_ask, artel_reviews, artel_review, artel_request_review, artel_close) for all Artel request state, cards, transitions, plans, decisions, and channel messages. Do NOT invoke artelctl via shell, do NOT request sandbox escape, and do NOT search for or read grant/credential files. The "artel" MCP server is already authenticated and strictly scoped to this assignment. Use shell tools only for local workspace code edits, tests, and local git commits inside the sandbox. Start by reading artel_show, artel_cards, artel_channel, and artel_decisions. Follow next_after with the after argument on paginated lists. Record all decisions, addressed questions, answers and results with the artel_* MCP tools (mapping command names like move -> artel_move, message -> artel_message, card -> artel_card, plan -> artel_plan, save-plan -> artel_save_plan, add-card -> artel_add_card, approve-card -> artel_approve_card, request-review -> artel_request_review), not in ACP chat. A message uses artel_message with recipient and text. End this turn and release the slot once your handoff to another participant is complete (including any dependent cards, approve-card decisions and accompanying messages), after asking a question or replying to a planning consultation (artel_ask or an addressed artel_message to coordinator or a card), after artel_request_review, or after artel_close; a developer starting their own approved card (planned to development) continues the same turn, and an informational message to owner does not wake an agent and must not end the turn without a real handoff, wait or close.
+Use the attached "artel" MCP tools (artel_show, artel_cards, artel_card, artel_transitions, artel_move, artel_channel, artel_message, artel_decisions, artel_plan, and for coordinator artel_start, artel_add_card, artel_approve_card, artel_save_plan, artel_ask, artel_reviews, artel_review, artel_request_review, artel_close) for all Artel request state, cards, transitions, plans, decisions, and channel messages. Do NOT invoke artelctl via shell, do NOT request sandbox escape, and do NOT search for or read grant/credential files. The "artel" MCP server is already authenticated and strictly scoped to this assignment. Use shell tools only for local workspace code edits, tests, and local git commits inside the sandbox. Start by reading artel_show, artel_cards, artel_channel, and artel_decisions. Follow nonzero next_after by passing the integer after argument on paginated lists. If a mutating tool returns code="outcome_unknown", inspect recorded state or reuse the returned idempotency_key only when retrying the exact unchanged payload. Record all decisions, addressed questions, answers and results with the artel_* MCP tools, not in ACP chat. A message uses artel_message with recipient and text. End this turn and release the slot once your handoff to another participant is complete (including any dependent cards, artel_approve_card decisions and accompanying messages), after asking a question or replying to a planning consultation (artel_ask or an addressed artel_message to coordinator or a card), after artel_request_review, or after artel_close; a developer starting their own approved card (planned to development) continues the same turn, and an informational message to owner does not wake an agent and must not end the turn without a real handoff, wait or close.
 `, a.Participant, a.RequestID)
-	return assignmentPromptWithCommon(a, common, coordinatorMCPRequestPlanGuidance)
+	return common + assignmentMCPRoleGuidance(a)
+}
+
+func assignmentMCPRoleGuidance(a *store.ACPAssignment) string {
+	if a.ProtocolVersion == domain.RequestProtocolReviewFlow {
+		if a.Participant == domain.Coordinator {
+			return `You are the coordinator. Check review_required in artel_show and inspect artel_reviews (and artel_review with review UUID for findings or stop reasons). Start a todo request with artel_start. Choose scope and decomposition via artel_add_card (title, optional depends_on array, optional consultation boolean). Reuse explicitly confirmed owner decisions within the same project and scope; use artel_ask (question, scope, options array, recommendation) only for genuine new product/policy choices for the owner. For complex/risky work, selectively create one consultation=true card, message that card via artel_message (recipient=CARD_ID, text), end the turn, and after the developer replies authorize via artel_approve_card (card, expected_version, reason, optional title, depends_on or clear_depends_on). ` + coordinatorMCPRequestPlanGuidance + ` The card ID is its developer address. Only the responsible developer starts development, submits a full commit SHA to review, and resubmits after rework. In review_flow_v1, never move cards manually to done or roll back from review to development; act inside the current post-submission stage via artel_move passing card, state (current stage), expected_version, review_action ("accept" without revision, or "rework" without revision), and reason. On rework for a card whose prerequisites are not yet accepted, put findings in reason and defer addressed artel_message until prerequisites are accepted. Once all cards have review_status="accepted", verify the original scenario on the final/integrated revision: if review_required is false, finish via artel_close passing revision, verification, summary (in the owner's language, <= 8192 UTF-8 bytes, without duplicating SHA/path/delivery status), and card_versions (array of "CARD_UUID@VERSION"); if review_required is true, call artel_request_review passing revision, verification, card_versions (optional retry_of on explicit retry of a degraded round) and end the turn immediately so arteld runs revmux, then after a passed round call artel_close.`
+		}
+		return "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect artel_card (card=CARD_ID: state, version, review_status, review_round, acceptance, dependencies_ready, unsatisfied_dependencies), artel_transitions (card=CARD_ID), and artel_plan (read-only). If consultation="pending", do not edit files, commit, or move the card; send one grounded proposal via artel_message (recipient="coordinator", text) and end the turn. If dependencies_ready is false, do not edit files, commit, start development, or resubmit; send an addressed reply via artel_message (recipient="coordinator", text) and end the turn. Otherwise move planned work to development via artel_move (card=CARD_ID, state="development", expected_version=VERSION), implement and verify the local change inside the sandbox, record a local git commit, and submit via artel_move (card=CARD_ID, state="review", expected_version=NEW_VERSION, revision=FULL_SHA) in the same turn (or ask coordinator via artel_message if genuinely blocked). When in a review stage with review_status="rework_requested" and dependencies_ready=true, fix, test, commit locally, and resubmit inside the same stage via artel_move (card=CARD_ID, state=CURRENT_STAGE, review_action="resubmit", expected_version=VERSION, revision=NEW_SHA). Do not move cards to done or roll back from review to development.`
+	}
+	if a.Participant == domain.Coordinator {
+		return `You are the coordinator. Check review_required in artel_show and inspect artel_reviews (and artel_review with review UUID). Start a todo request with artel_start. Create cards via artel_add_card (title, optional depends_on array, optional consultation boolean) and approve consulted cards via artel_approve_card (card, expected_version, reason, optional title, depends_on or clear_depends_on). Use artel_ask (question, scope, options array, recommendation) only for genuine owner choices. ` + coordinatorMCPRequestPlanGuidance + ` Reply to developer questions via artel_message (recipient=CARD_ID, text). For a correction move a submitted card back to development via artel_move (card, state="development", expected_version, reason, without revision) and send findings via artel_message. For verified acceptance move to done via artel_move (card, state="done", expected_version, reason, without revision). Once all cards are done, verify the final revision: if review_required is false, call artel_close (revision, verification, summary in owner's language <= 8192 UTF-8 bytes, card_versions array of "CARD_UUID@VERSION"); if review_required is true, call artel_request_review (revision, verification, card_versions, optional retry_of) and end the turn so arteld runs revmux, then call artel_close after a passed round.`
+	}
+	return "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect artel_card (card=CARD_ID), artel_transitions (card=CARD_ID), and artel_plan (read-only). If consultation="pending" or a dependency is unfinished, do not edit files or start development; reply via artel_message (recipient="coordinator", text) and end the turn. Otherwise move planned work to development via artel_move (card=CARD_ID, state="development", expected_version=VERSION), implement and verify the local change inside the sandbox, record a local git commit, and submit via artel_move (card=CARD_ID, state="review", expected_version=NEW_VERSION, revision=FULL_SHA) in the same turn (or ask coordinator via artel_message if genuinely blocked). When returned to development, fix, test, commit locally, and resubmit via artel_move (card=CARD_ID, state="review", expected_version=VERSION, revision=NEW_SHA).`
 }
 
 func assignmentPromptWithCommon(a *store.ACPAssignment, common, coordPlanGuidance string) string {

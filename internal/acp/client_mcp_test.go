@@ -29,7 +29,8 @@ func TestMCPStdioAttachmentRotationAndPermissionDenialCount(t *testing.T) {
 	py := `#!/usr/bin/env python3
 import sys, json, pathlib
 cap = pathlib.Path(sys.argv[1])
-ask_perm = len(sys.argv) > 2 and sys.argv[2] == "ask-perm"
+agent_name = sys.argv[2] if len(sys.argv) > 2 else "agy-acp"
+ask_perm = len(sys.argv) > 3 and sys.argv[3] == "ask-perm"
 for line in sys.stdin:
     msg = json.loads(line)
     mid = msg.get("id")
@@ -37,7 +38,7 @@ for line in sys.stdin:
     with cap.open("a") as f:
         f.write(json.dumps({"method": m, "params": msg.get("params")}) + "\n")
     if m == "initialize":
-        res = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "mock-agy", "version": "1.0"}}
+        res = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": agent_name, "version": "1.0"}}
     elif m == "session/new":
         res = {"sessionId": "sess-1", "configOptions": [{"id": "model", "type": "select", "category": "model", "currentValue": "m1", "options": [{"value": "m1"}]}]}
     elif m == "session/load":
@@ -64,19 +65,21 @@ for line in sys.stdin:
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	obs1, err := Run(ctx, Turn{
-		Profile:   Profile{Command: []string{script, captureFile}, Home: home, Model: "m1"},
+		Profile:   Profile{Command: []string{script, captureFile, "agy-acp"}, Home: home, Model: "m1"},
 		Workspace: workspace, Artelctl: artelctl,
 		Prompt: "SHELL_PROMPT_MUST_NOT_BE_USED", MCPPrompt: "MCP_PROMPT_TURN_1",
-		MCPServer: &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp", "--endpoint", "https://127.0.0.1:7331", "--agent-file", "/tmp/claim1.grant"}},
+		MCPTargetAdapter: "agy",
+		MCPServer:        &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp", "--endpoint", "https://127.0.0.1:7331", "--agent-file", "/tmp/claim1.grant"}},
 	})
 	if err != nil || !obs1.MCPAttached || obs1.PermissionDenials != 0 {
 		t.Fatalf("turn 1 unexpected: obs=%+v err=%v", obs1, err)
 	}
 	obs2, err := Run(ctx, Turn{
-		Profile:   Profile{Command: []string{script, captureFile, "ask-perm"}, Home: home, Model: "m1"},
+		Profile:   Profile{Command: []string{script, captureFile, "agy-acp", "ask-perm"}, Home: home, Model: "m1"},
 		Workspace: workspace, Artelctl: artelctl, PreviousSession: "sess-1",
 		Prompt: "SHELL_PROMPT_MUST_NOT_BE_USED", MCPPrompt: "MCP_PROMPT_TURN_2",
-		MCPServer: &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp", "--endpoint", "https://127.0.0.1:7331", "--agent-file", "/tmp/claim2.grant"}},
+		MCPTargetAdapter: "agy",
+		MCPServer:        &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp", "--endpoint", "https://127.0.0.1:7331", "--agent-file", "/tmp/claim2.grant"}},
 	})
 	if err != nil || !obs2.MCPAttached || !obs2.SessionReused || obs2.PermissionDenials != 1 || obs2.HandoffClearance != HandoffClearanceDenied {
 		t.Fatalf("turn 2 unexpected: obs=%+v err=%v", obs2, err)
@@ -141,30 +144,73 @@ func assertCapturedMCPFrames(t *testing.T, captureFile, wantArtelctl string) {
 
 func assertAdapterGatedMCPAttachment(t *testing.T, script, home, workspace, artelctl string) {
 	t.Helper()
-	// mock-acp.py reports agentInfo.name="mock-agy" (adapter "agy").
-	// Requiring "codex" must leave mcpServers=[] and fall back to shell Prompt!
-	capSkip := filepath.Join(home, "captured-skip.jsonl")
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	obs, err := Run(ctx, Turn{
-		Profile:           Profile{Command: []string{script, capSkip}, Home: home, Model: "m1"},
-		Workspace:         workspace,
-		Artelctl:          artelctl,
-		Prompt:            "CLI_FALLBACK_PROMPT",
-		MCPPrompt:         "MCP_SHOULD_NOT_ATTACH",
-		MCPRequireAdapter: "codex",
-		MCPServer:         &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
-	})
-	if err != nil || obs.MCPAttached {
-		t.Fatalf("expected MCPAttached=false when negotiated adapter != MCPRequireAdapter: obs=%+v err=%v", obs, err)
+	cases := []struct {
+		name         string
+		agentName    string
+		allowUnknown bool
+		wantAttached bool
+		wantPrompt   string
+		forbidPrompt string
+	}{
+		{
+			// Recognized non-Agy identity ("codex-acp" -> "codex") must ALWAYS veto MCP even when allowUnknown=true.
+			name:         "recognized_non_agy_vetoes_fallback",
+			agentName:    "codex-acp",
+			allowUnknown: true,
+			wantAttached: false,
+			wantPrompt:   "CLI_FALLBACK_PROMPT",
+			forbidPrompt: "MCP_SHOULD_NOT_ATTACH",
+		},
+		{
+			// Unrecognized adapter skips MCP when allowUnknown=false.
+			name:         "unknown_adapter_skips_without_fallback",
+			agentName:    "custom-agent",
+			allowUnknown: false,
+			wantAttached: false,
+			wantPrompt:   "CLI_FALLBACK_PROMPT",
+			forbidPrompt: "MCP_SHOULD_NOT_ATTACH",
+		},
+		{
+			// Unrecognized adapter falls back to MCP when allowUnknown=true.
+			name:         "unknown_adapter_attaches_with_fallback",
+			agentName:    "custom-agent",
+			allowUnknown: true,
+			wantAttached: true,
+			wantPrompt:   "MCP_SHOULD_NOT_ATTACH",
+			forbidPrompt: "CLI_FALLBACK_PROMPT",
+		},
 	}
-	// #nosec G304 -- reading temporary test capture file
-	raw, err := os.ReadFile(capSkip)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), "CLI_FALLBACK_PROMPT") || strings.Contains(string(raw), "MCP_SHOULD_NOT_ATTACH") {
-		t.Fatalf("expected CLI fallback prompt when MCP skipped:\n%s", raw)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			capFile := filepath.Join(home, "captured-"+tc.name+".jsonl")
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, Turn{
+				Profile:                Profile{Command: []string{script, capFile, tc.agentName}, Home: home, Model: "m1"},
+				Workspace:              workspace,
+				Artelctl:               artelctl,
+				Prompt:                 "CLI_FALLBACK_PROMPT",
+				MCPPrompt:              "MCP_SHOULD_NOT_ATTACH",
+				MCPTargetAdapter:       "agy",
+				MCPAllowUnknownAdapter: tc.allowUnknown,
+				MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+			})
+			if err != nil || obs.MCPAttached != tc.wantAttached {
+				t.Fatalf("case %s: expected MCPAttached=%v, got obs=%+v err=%v", tc.name, tc.wantAttached, obs, err)
+			}
+			// #nosec G304 -- reading temporary test capture file
+			raw, err := os.ReadFile(capFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(raw)
+			if !strings.Contains(text, tc.wantPrompt) || strings.Contains(text, tc.forbidPrompt) {
+				t.Fatalf("case %s: unexpected captured prompt:\n%s", tc.name, text)
+			}
+			if !tc.wantAttached && !strings.Contains(text, `"mcpServers": []`) && !strings.Contains(text, `"mcpServers":[]`) {
+				t.Fatalf("case %s: expected empty mcpServers when skipped:\n%s", tc.name, text)
+			}
+		})
 	}
 }
 

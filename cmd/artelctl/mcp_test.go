@@ -125,13 +125,14 @@ func runMCPGit(t *testing.T, dir string, args ...string) string {
 	fullArgs := append([]string{"-C", dir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)
 	// #nosec G204 -- test git command on temporary directory with isolated config
 	cmd := exec.CommandContext(t.Context(), "git", fullArgs...)
-	cmd.Env = append(os.Environ(),
-		"HOME="+t.TempDir(),
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
-	)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -519,43 +520,141 @@ func assertMCPStrictArgumentsHelpAndReceiptValidation(t *testing.T, env *mcpTest
 	if code := mcpCmd([]string{"--help"}, strings.NewReader(""), &hOut, &hErr); code != 0 || !strings.Contains(hOut.String(), "Usage: artelctl mcp") || hErr.Len() != 0 {
 		t.Fatalf("--help unexpected: code=%d out=%q err=%q", code, hOut.String(), hErr.String())
 	}
-	// Explicit null/empty idempotency_key and duplicate JSON keys must be rejected BEFORE any HTTP POST.
-	badFrames := []string{
+	assertMCPRejectsMalformedFramesAndArgs(t, env, grantFile, endpoint)
+	assertMCPBatchFrames(t, grantFile, endpoint)
+	assertMCPReceiptValidation(t, env.requestID)
+}
+
+func assertMCPRejectsMalformedFramesAndArgs(t *testing.T, env *mcpTestEnv, grantFile, endpoint string) {
+	t.Helper()
+	// Explicit null/empty args and duplicate/case-folded keys must be rejected BEFORE any HTTP POST.
+	badToolFrames := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write","idempotency_key":null}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write","idempotency_key":""}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","recipient":"coordinator","text":"must-not-write"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"artel_add_card","arguments":{"title":"must-not-write","consultation":null}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"artel_move","arguments":{"card":"` + uuid.NewV4().String() + `","state":"development","expected_version":1,"reason":null}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"artel_transitions","arguments":{"card":"` + uuid.NewV4().String() + `","after":null}}}`,
 	}
 	var in, out, errOut bytes.Buffer
-	for _, f := range badFrames {
+	for _, f := range badToolFrames {
 		in.WriteString(f + "\n")
 	}
 	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &in, &out, &errOut); code != 0 {
-		t.Fatalf("badFrames exit=%d err=%q", code, errOut.String())
+		t.Fatalf("badToolFrames exit=%d err=%q", code, errOut.String())
 	}
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != len(badToolFrames) {
+		t.Fatalf("expected %d responses, got %d: %s", len(badToolFrames), len(lines), out.String())
+	}
+	for _, line := range lines {
 		var r mcpRPCResponse
 		if err := json.Unmarshal([]byte(line), &r); err != nil {
 			t.Fatal(err)
 		}
 		assertMCPToolError(t, r.Result, "invalid_request", "")
 	}
+
+	// Malformed envelopes, duplicate/case-folded params/keys, invalid IDs, and invalid UTF-8 must return JSON-RPC errors without HTTP dispatch.
+	var protoIn, protoOut, protoErr bytes.Buffer
+	protoCases := []struct {
+		raw      []byte
+		wantCode int
+	}{
+		{[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write"},"ARGUMENTS":{"recipient":"owner","text":"must-not-write"}}}`), -32602},
+		{[]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","METHOD":"ping","params":{}}`), -32600},
+		{[]byte(`{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write"}}}`), -32600},
+		{[]byte(`{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write"}}}`), -32600},
+		{[]byte(`{"jsonrpc":"2.0","id":[1],"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write"}}}`), -32600},
+		{[]byte("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\",\"x\":\"\xff\"}"), -32700},
+	}
+	for _, pc := range protoCases {
+		protoIn.Write(pc.raw)
+		protoIn.WriteByte('\n')
+	}
+	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &protoIn, &protoOut, &protoErr); code != 0 {
+		t.Fatalf("protoCases exit=%d err=%q", code, protoErr.String())
+	}
+	protoLines := strings.Split(strings.TrimSpace(protoOut.String()), "\n")
+	if len(protoLines) != len(protoCases) {
+		t.Fatalf("expected %d proto responses, got %d: %s", len(protoCases), len(protoLines), protoOut.String())
+	}
+	for i, line := range protoLines {
+		var r mcpRPCResponse
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Error == nil || r.Error.Code != protoCases[i].wantCode {
+			t.Fatalf("proto case #%d expected JSON-RPC error %d, got %+v", i, protoCases[i].wantCode, r)
+		}
+	}
+
 	chRaw, err := env.store.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: env.requestID}, store.RequestQuery{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(mustJSON(t, chRaw), "must-not-write") {
-		t.Fatalf("invalid idempotency_key or duplicate JSON field must not create a message: %s", mustJSON(t, chRaw))
+		t.Fatalf("invalid arguments or malformed JSON-RPC frames must not create a message: %s", mustJSON(t, chRaw))
 	}
-	// Receipt validation rejects non-canonical ID and foreign request_id on save_plan.
+}
+
+func assertMCPBatchFrames(t *testing.T, grantFile, endpoint string) {
+	t.Helper()
+	var in, out, errOut bytes.Buffer
+	in.WriteString(`[{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}]` + "\n")
+	in.WriteString(`[]` + "\n")
+	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &in, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("batch MCP failed: code=%d err=%q", code, errOut.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 batch output lines, got %d: %s", len(lines), out.String())
+	}
+	var batchResp []mcpRPCResponse
+	if err := json.Unmarshal([]byte(lines[0]), &batchResp); err != nil || len(batchResp) != 2 {
+		t.Fatalf("expected 2-item batch response array (excluding notification), got %q err=%v", lines[0], err)
+	}
+	if batchResp[0].Error != nil || batchResp[1].Error != nil {
+		t.Fatalf("expected successful batch entries, got %+v", batchResp)
+	}
+	var emptyResp mcpRPCResponse
+	if err := json.Unmarshal([]byte(lines[1]), &emptyResp); err != nil || emptyResp.Error == nil || emptyResp.Error.Code != -32600 {
+		t.Fatalf("expected -32600 for empty batch [], got %q err=%v", lines[1], err)
+	}
+}
+
+func assertMCPReceiptValidation(t *testing.T, expectedRequestID string) {
+	t.Helper()
+	foreignID := uuid.NewV4().String()
+	itemID := uuid.NewV4().String()
 	msgSpec, _ := lookupMCPTool("artel_message", domain.Coordinator)
 	planSpec, _ := lookupMCPTool("artel_save_plan", domain.Coordinator)
-	if validMCPSuccessReceipt(msgSpec, env.requestID, []byte(`{"id":"not-a-uuid"}`)) {
+	startSpec, _ := lookupMCPTool("artel_start", domain.Coordinator)
+	closeSpec, _ := lookupMCPTool("artel_close", domain.Coordinator)
+
+	if validMCPSuccessReceipt(msgSpec, expectedRequestID, []byte(`{"id":"not-a-uuid","request_id":"`+expectedRequestID+`"}`)) {
 		t.Fatal("non-canonical mutation receipt ID must be rejected")
 	}
-	if validMCPSuccessReceipt(planSpec, env.requestID, []byte(`{"request_id":"`+uuid.NewV4().String()+`","version":1}`)) {
+	if validMCPSuccessReceipt(msgSpec, expectedRequestID, []byte(`{"id":"`+itemID+`","request_id":"`+foreignID+`"}`)) {
+		t.Fatal("artel_message receipt with mismatched request_id must be rejected")
+	}
+	if !validMCPSuccessReceipt(msgSpec, expectedRequestID, []byte(`{"id":"`+itemID+`","request_id":"`+expectedRequestID+`"}`)) {
+		t.Fatal("valid artel_message receipt should pass")
+	}
+	if validMCPSuccessReceipt(startSpec, expectedRequestID, []byte(`{"id":"`+foreignID+`"}`)) {
+		t.Fatal("artel_start receipt with mismatched id must be rejected")
+	}
+	if validMCPSuccessReceipt(closeSpec, expectedRequestID, []byte(`{"id":"`+foreignID+`"}`)) {
+		t.Fatal("artel_close receipt with mismatched id must be rejected")
+	}
+	if !validMCPSuccessReceipt(startSpec, expectedRequestID, []byte(`{"id":"`+expectedRequestID+`"}`)) ||
+		!validMCPSuccessReceipt(closeSpec, expectedRequestID, []byte(`{"id":"`+expectedRequestID+`"}`)) {
+		t.Fatal("valid artel_start/artel_close receipts should pass")
+	}
+	if validMCPSuccessReceipt(planSpec, expectedRequestID, []byte(`{"request_id":"`+foreignID+`","version":1}`)) {
 		t.Fatal("save_plan receipt with foreign request_id must be rejected")
 	}
-	if !validMCPSuccessReceipt(planSpec, env.requestID, []byte(`{"request_id":"`+env.requestID+`","version":1}`)) {
+	if !validMCPSuccessReceipt(planSpec, expectedRequestID, []byte(`{"request_id":"`+expectedRequestID+`","version":1}`)) {
 		t.Fatal("valid save_plan receipt for expected request_id should pass")
 	}
 }

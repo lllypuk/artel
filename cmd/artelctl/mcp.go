@@ -14,8 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -24,8 +24,9 @@ import (
 const mcpUsage = "Usage: artelctl mcp --endpoint URL --agent-file PATH"
 
 const (
-	mcpProtocolVersion = "2025-11-25"
-	mcpMaxFrameBytes   = 2 * 1024 * 1024
+	mcpProtocolVersion  = "2025-11-25"
+	mcpMaxFrameBytes    = 2 * 1024 * 1024
+	mcpMaxResponseBytes = 32 * 1024 * 1024
 )
 
 type mcpRPCRequest struct {
@@ -62,11 +63,6 @@ type mcpToolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
-}
-
-type mcpToolCallParams struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
 }
 
 type mcpContentBlock struct {
@@ -141,26 +137,176 @@ func serveMCPStdio(in io.Reader, out io.Writer, client resultOwnerClient, grant 
 		if len(line) == 0 {
 			continue
 		}
-		var req mcpRPCRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			if writeErr := enc.Encode(mcpRPCResponse{
+		if !utf8.Valid(line) {
+			if err := enc.Encode(mcpRPCResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &mcpRPCError{Code: -32700, Message: "Parse error"},
-			}); writeErr != nil {
-				return writeErr
+			}); err != nil {
+				return err
 			}
 			continue
 		}
-		if len(req.ID) == 0 {
+		if line[0] == '[' {
+			if err := handleMCPBatchLine(enc, client, grant, line); err != nil {
+				return err
+			}
 			continue
 		}
-		resp := dispatchMCPRequest(client, grant, req)
-		if err := enc.Encode(resp); err != nil {
-			return err
+		if resp, send := handleMCPSingleMessage(client, grant, line); send {
+			if err := enc.Encode(resp); err != nil {
+				return err
+			}
 		}
 	}
 	return scanner.Err()
+}
+
+func handleMCPBatchLine(enc *json.Encoder, client resultOwnerClient, grant app.RequestCredential, line []byte) error {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(line, &rawItems); err != nil {
+		return enc.Encode(mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32700, Message: "Parse error"},
+		})
+	}
+	if len(rawItems) == 0 {
+		return enc.Encode(mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request"},
+		})
+	}
+	responses := make([]mcpRPCResponse, 0, len(rawItems))
+	for _, raw := range rawItems {
+		if resp, send := handleMCPSingleMessage(client, grant, bytes.TrimSpace(raw)); send {
+			responses = append(responses, resp)
+		}
+	}
+	if len(responses) == 0 {
+		return nil
+	}
+	return enc.Encode(responses)
+}
+
+func handleMCPSingleMessage(client resultOwnerClient, grant app.RequestCredential, raw []byte) (mcpRPCResponse, bool) {
+	fields, parseErr := decodeStrictJSONObject(raw)
+	if parseErr != nil {
+		if errors.Is(parseErr, errMCPDuplicateKey) {
+			return mcpRPCResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request"},
+			}, true
+		}
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32700, Message: "Parse error"},
+		}, true
+	}
+	req, hasID, valid := parseMCPRPCEnvelope(fields)
+	if !valid {
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request"},
+		}, true
+	}
+	if !hasID {
+		return mcpRPCResponse{}, false
+	}
+	return dispatchMCPRequest(client, grant, req), true
+}
+
+func parseMCPRPCEnvelope(fields map[string]json.RawMessage) (mcpRPCRequest, bool, bool) {
+	var req mcpRPCRequest
+	if rawVer, ok := fields["jsonrpc"]; !ok || json.Unmarshal(rawVer, &req.JSONRPC) != nil || req.JSONRPC != "2.0" {
+		return mcpRPCRequest{}, false, false
+	}
+	if rawMethod, ok := fields["method"]; !ok || json.Unmarshal(rawMethod, &req.Method) != nil || req.Method == "" {
+		return mcpRPCRequest{}, false, false
+	}
+	if rawParams, ok := fields["params"]; ok {
+		req.Params = rawParams
+	}
+	rawID, hasID := fields["id"]
+	if !hasID {
+		return req, false, true
+	}
+	if !validMCPRequestID(rawID) {
+		return mcpRPCRequest{}, false, false
+	}
+	req.ID = rawID
+	return req, true, true
+}
+
+func validMCPRequestID(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		return json.Unmarshal(trimmed, &s) == nil
+	}
+	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		if bytes.ContainsAny(trimmed, ".eE") {
+			return false
+		}
+		var n int64
+		return json.Unmarshal(trimmed, &n) == nil
+	}
+	return false
+}
+
+var errMCPDuplicateKey = errors.New("duplicate JSON key")
+
+func decodeStrictJSONObject(raw []byte) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !utf8.Valid(trimmed) {
+		return nil, errors.New("invalid JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("expected JSON object")
+	}
+	out := make(map[string]json.RawMessage)
+	seenFold := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("invalid JSON key")
+		}
+		folded := strings.ToLower(key)
+		if _, dup := seenFold[folded]; dup {
+			return nil, fmt.Errorf("%w: %q", errMCPDuplicateKey, key)
+		}
+		seenFold[folded] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return nil, errors.New("invalid JSON object")
+	}
+	var trailing any
+	if !errors.Is(dec.Decode(&trailing), io.EOF) {
+		return nil, errors.New("trailing data after JSON object")
+	}
+	return out, nil
 }
 
 func dispatchMCPRequest(client resultOwnerClient, grant app.RequestCredential, req mcpRPCRequest) mcpRPCResponse {
@@ -249,15 +395,25 @@ func lookupMCPTool(name, participant string) (mcpToolSpec, bool) {
 }
 
 func handleMCPToolCall(client resultOwnerClient, grant app.RequestCredential, rawParams json.RawMessage) (mcpToolCallResult, *mcpRPCError) {
-	var params mcpToolCallParams
-	if len(rawParams) == 0 || json.Unmarshal(rawParams, &params) != nil || strings.TrimSpace(params.Name) == "" {
+	pFields, err := decodeStrictJSONObject(rawParams)
+	if err != nil {
 		return mcpToolCallResult{}, &mcpRPCError{Code: -32602, Message: "Invalid params"}
 	}
-	spec, ok := lookupMCPTool(params.Name, grant.Participant)
+	var toolName string
+	rawName, hasName := pFields["name"]
+	if !hasName || json.Unmarshal(rawName, &toolName) != nil || strings.TrimSpace(toolName) == "" {
+		return mcpToolCallResult{}, &mcpRPCError{Code: -32602, Message: "Invalid params"}
+	}
+	for k := range pFields {
+		if k != "name" && k != "arguments" && k != "_meta" {
+			return mcpToolCallResult{}, &mcpRPCError{Code: -32602, Message: "Invalid params"}
+		}
+	}
+	spec, ok := lookupMCPTool(toolName, grant.Participant)
 	if !ok {
 		return mcpToolErrorResult("forbidden", "tool is unavailable for this assignment"), nil
 	}
-	args, err := decodeMCPArguments(params.Arguments, spec.AllowedArgs)
+	args, err := decodeMCPArguments(pFields["arguments"], spec.AllowedArgs)
 	if err != nil {
 		return mcpToolErrorResult("invalid_request", err.Error()), nil
 	}
@@ -270,58 +426,34 @@ func handleMCPToolCall(client resultOwnerClient, grant app.RequestCredential, ra
 
 func decodeMCPArguments(raw json.RawMessage, allowed map[string]struct{}) (map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 {
 		return map[string]json.RawMessage{}, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	tok, err := dec.Token()
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	out, err := decodeStrictJSONObject(trimmed)
 	if err != nil {
-		return nil, errors.New("tool arguments must be a JSON object")
+		return nil, err
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, errors.New("tool arguments must be a JSON object")
-	}
-	out := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, errors.New("invalid tool arguments JSON")
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, errors.New("invalid tool argument key")
-		}
-		if _, dup := out[key]; dup {
-			return nil, fmt.Errorf("duplicate argument %q", key)
-		}
+	for key := range out {
 		if _, known := allowed[key]; !known {
 			return nil, fmt.Errorf("unknown argument %q", key)
 		}
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return nil, fmt.Errorf("invalid value for argument %q", key)
-		}
-		out[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil || endTok != json.Delim('}') {
-		return nil, errors.New("invalid tool arguments JSON")
-	}
-	var trailing any
-	if !errors.Is(dec.Decode(&trailing), io.EOF) {
-		return nil, errors.New("trailing data after tool arguments")
 	}
 	return out, nil
 }
 
 func mcpArgString(args map[string]json.RawMessage, name string, required bool) (string, bool, error) {
 	raw, ok := args[name]
-	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ok {
 		if required {
 			return "", false, fmt.Errorf("%s is required", name)
 		}
 		return "", false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", false, fmt.Errorf("%s must not be null", name)
 	}
 	var v string
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -335,11 +467,14 @@ func mcpArgString(args map[string]json.RawMessage, name string, required bool) (
 
 func mcpArgInt64(args map[string]json.RawMessage, name string, required bool) (int64, bool, error) {
 	raw, ok := args[name]
-	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ok {
 		if required {
 			return 0, false, fmt.Errorf("%s is required", name)
 		}
 		return 0, false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, false, fmt.Errorf("%s must not be null", name)
 	}
 	var v int64
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -350,8 +485,11 @@ func mcpArgInt64(args map[string]json.RawMessage, name string, required bool) (i
 
 func mcpArgBool(args map[string]json.RawMessage, name string) (bool, bool, error) {
 	raw, ok := args[name]
-	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ok {
 		return false, false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return false, false, fmt.Errorf("%s must not be null", name)
 	}
 	var v bool
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -362,11 +500,14 @@ func mcpArgBool(args map[string]json.RawMessage, name string) (bool, bool, error
 
 func mcpArgStringSlice(args map[string]json.RawMessage, name string, required bool) ([]string, bool, error) {
 	raw, ok := args[name]
-	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ok {
 		if required {
 			return nil, false, fmt.Errorf("%s is required", name)
 		}
 		return nil, false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, false, fmt.Errorf("%s must not be null", name)
 	}
 	var v []string
 	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
@@ -432,8 +573,11 @@ func resolveMCPIdempotencyKey(args map[string]json.RawMessage) (string, error) {
 
 func mcpArgCursor(args map[string]json.RawMessage, name string) (string, bool, error) {
 	raw, ok := args[name]
-	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ok {
 		return "", false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", false, fmt.Errorf("%s must not be null", name)
 	}
 	var n int64
 	if err := json.Unmarshal(raw, &n); err == nil {
@@ -704,8 +848,8 @@ func executeMCPToolHTTP(client resultOwnerClient, spec mcpToolSpec, expectedRequ
 		return mcpAmbiguousOrTransportError(spec.Method, key, "arteld request failed or timed out before confirmation", "arteld request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, api.MaxSnapshot+1))
-	if readErr != nil || len(data) > api.MaxSnapshot {
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, mcpMaxResponseBytes+1))
+	if readErr != nil || len(data) > mcpMaxResponseBytes {
 		return mcpAmbiguousOrTransportError(spec.Method, key, "arteld response was interrupted or exceeded size limit", "failed to read arteld response")
 	}
 	return decodeMCPHTTPResult(spec, expectedRequestID, key, resp.StatusCode, data)
@@ -759,10 +903,17 @@ func validMCPSuccessReceipt(spec mcpToolSpec, expectedRequestID string, data []b
 		}
 		return json.Unmarshal(trimmed, &receipt) == nil && receipt.RequestID == expectedRequestID && receipt.Version >= 1
 	}
-	var receipt struct {
-		ID string `json:"id"`
+	if spec.Name == "artel_start" || spec.Name == "artel_close" {
+		var receipt struct {
+			ID string `json:"id"`
+		}
+		return json.Unmarshal(trimmed, &receipt) == nil && receipt.ID == expectedRequestID
 	}
-	return json.Unmarshal(trimmed, &receipt) == nil && validCanonicalID(receipt.ID)
+	var receipt struct {
+		ID        string `json:"id"`
+		RequestID string `json:"request_id"`
+	}
+	return json.Unmarshal(trimmed, &receipt) == nil && validCanonicalID(receipt.ID) && receipt.RequestID == expectedRequestID
 }
 
 func mcpOutcomeUnknownResult(key, detail string) mcpToolCallResult {

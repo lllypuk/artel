@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -40,13 +41,13 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 			wantSubstr: "after a permission or tool approval was denied during the turn",
 		},
 		{
-			name: "sandboxed_with_mcp_attached_unreachable",
+			name: "sandboxed_with_mcp_configured_unreachable",
 			obs: store.ACPTurnFinish{
 				ProfileSandboxed: true,
 				MCPAttached:      true,
 				ChannelState:     store.ACPChannelUnreachable,
 			},
-			wantSubstr: "sandboxed adapter had the Artel stdio MCP bridge attached",
+			wantSubstr: "sandboxed adapter had the Artel stdio MCP bridge configured",
 		},
 		{
 			name: "sandboxed_without_mcp_unreachable",
@@ -139,6 +140,7 @@ func runStalledDiagnosticCase(t *testing.T, obs store.ACPTurnFinish, wantSubstr 
 type sandboxReadinessFixture struct {
 	store       *store.Store
 	paths       local.Paths
+	ownerToken  string
 	instance    string
 	projectID   string
 	artelctlBin string
@@ -161,7 +163,8 @@ func setupSandboxReadinessFixture(t *testing.T) sandboxReadinessFixture {
 		}
 	}
 	tokenFile := filepath.Join(privateDir, "owner.token")
-	if _, err := local.InitToken(tokenFile); err != nil {
+	ownerTok, err := local.InitToken(tokenFile)
+	if err != nil {
 		t.Fatal(err)
 	}
 	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
@@ -177,13 +180,14 @@ func setupSandboxReadinessFixture(t *testing.T) sandboxReadinessFixture {
 		fullArgs := append([]string{"-C", repo, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)
 		// #nosec G204 -- test git command on temporary directory with isolated config
 		cmd := exec.CommandContext(t.Context(), "git", fullArgs...)
-		cmd.Env = append(os.Environ(),
-			"HOME="+t.TempDir(),
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + t.TempDir(),
 			"GIT_CONFIG_GLOBAL=/dev/null",
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e.com",
 			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e.com",
-		)
+		}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
@@ -219,7 +223,7 @@ func setupSandboxReadinessFixture(t *testing.T) sandboxReadinessFixture {
 	}
 	return sandboxReadinessFixture{
 		store: s, paths: local.Paths{DataDir: dataDir, TokenFile: tokenFile},
-		instance: instance, projectID: proj.ID,
+		ownerToken: ownerTok, instance: instance, projectID: proj.ID,
 		artelctlBin: fakeBin("artelctl"), agyBin: fakeBin("agy"), codexBin: fakeBin("codex-acp"), agentHome: agentHome,
 	}
 }
@@ -269,7 +273,8 @@ func assertConfigureTurnMCPBridge(t *testing.T, fx sandboxReadinessFixture, agyD
 		t.Fatal("expected ProfileUsesSandbox=true for sandboxed agy profile")
 	}
 	if tAgy.MCPServer == nil || tAgy.MCPServer.Name != "artel" || tAgy.MCPServer.Command != fx.artelctlBin ||
-		len(tAgy.MCPServer.Args) != 5 || tAgy.MCPServer.Args[0] != "mcp" || !strings.Contains(tAgy.MCPPrompt, "artel_move") {
+		len(tAgy.MCPServer.Args) != 5 || tAgy.MCPServer.Args[0] != "mcp" ||
+		tAgy.MCPTargetAdapter != "agy" || !tAgy.MCPAllowUnknownAdapter {
 		t.Fatalf("unexpected sandboxed Agy MCP configuration: %+v", tAgy)
 	}
 	nonAgySandbox := acp.Profile{Command: []string{fx.codexBin, "--sandbox"}, Home: fx.agentHome, Model: "m1"}
@@ -277,20 +282,152 @@ func assertConfigureTurnMCPBridge(t *testing.T, fx sandboxReadinessFixture, agyD
 	if !configureTurnMCPBridge(&tNonAgy, nonAgySandbox, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", a, nil) {
 		t.Fatal("expected ProfileUsesSandbox=true for non-Agy --sandbox profile")
 	}
-	if tNonAgy.MCPRequireAdapter != "agy" {
-		t.Fatalf("generic --sandbox profile must require negotiated adapter \"agy\", got %+v", tNonAgy)
+	if tNonAgy.MCPTargetAdapter != "agy" || tNonAgy.MCPAllowUnknownAdapter {
+		t.Fatalf("generic --sandbox profile must target adapter \"agy\" without unknown fallback, got %+v", tNonAgy)
 	}
-	// Verify coordinator MCP prompt uses artel_save_plan/card_ids/idempotency_key rather than CLI flags.
-	coordAssign := &store.ACPAssignment{RequestID: uuid.NewV4().String(), Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow}
-	var tCoordAgy acp.Turn
-	configureTurnMCPBridge(&tCoordAgy, agyDev, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", coordAssign, nil)
-	if !strings.Contains(tCoordAgy.MCPPrompt, "artel_save_plan") || !strings.Contains(tCoordAgy.MCPPrompt, "card_ids") ||
-		!strings.Contains(tCoordAgy.MCPPrompt, "idempotency_key") || strings.Contains(tCoordAgy.MCPPrompt, "save-plan --expected-version") {
-		t.Fatalf("coordinator MCP prompt must use MCP save-plan guidance without CLI flags: %s", tCoordAgy.MCPPrompt)
-	}
+	assertMCPPromptsUseMCPToolSchemaWithoutCLIFlags(t, fx, agyDev)
 	var tPlain acp.Turn
 	if configureTurnMCPBridge(&tPlain, plainDev, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", a, nil) || tPlain.MCPServer != nil {
 		t.Fatalf("non-sandboxed profile must not attach MCP bridge: %+v", tPlain)
+	}
+}
+
+func assertMCPPromptsUseMCPToolSchemaWithoutCLIFlags(t *testing.T, fx sandboxReadinessFixture, agyProfile acp.Profile) {
+	t.Helper()
+	forbiddenCLIFlags := []string{
+		"--card-version", "--expected-version", "--review-action", "--request-id",
+		"--card ", "--state ", "--revision ", "--reason ", "--recipient ", "--summary",
+	}
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	cases := []struct {
+		name     string
+		assign   *store.ACPAssignment
+		required []string
+	}{
+		{
+			name:     "coordinator_review_flow",
+			assign:   &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow},
+			required: []string{"artel_save_plan", "card_ids", "idempotency_key", "artel_move", "review_action", "artel_request_review", "artel_close", "card_versions"},
+		},
+		{
+			name:     "developer_review_flow",
+			assign:   &store.ACPAssignment{RequestID: reqID, Participant: cardID, ProtocolVersion: domain.RequestProtocolReviewFlow},
+			required: []string{"artel_card", "artel_move", "expected_version", "review_action", "artel_message", "idempotency_key"},
+		},
+		{
+			name:     "coordinator_legacy",
+			assign:   &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator},
+			required: []string{"artel_save_plan", "artel_move", "artel_request_review", "artel_close", "card_versions"},
+		},
+		{
+			name:     "developer_legacy",
+			assign:   &store.ACPAssignment{RequestID: reqID, Participant: cardID},
+			required: []string{"artel_card", "artel_move", "expected_version", "artel_message"},
+		},
+	}
+	for _, tc := range cases {
+		var turn acp.Turn
+		configureTurnMCPBridge(&turn, agyProfile, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", tc.assign, nil)
+		for _, want := range tc.required {
+			if !strings.Contains(turn.MCPPrompt, want) {
+				t.Fatalf("%s MCP prompt missing %q:\n%s", tc.name, want, turn.MCPPrompt)
+			}
+		}
+		for _, bad := range forbiddenCLIFlags {
+			if strings.Contains(turn.MCPPrompt, bad) {
+				t.Fatalf("%s MCP prompt leaked CLI flag %q:\n%s", tc.name, bad, turn.MCPPrompt)
+			}
+		}
+	}
+}
+
+func TestACPWorkersTurnRecordsSandboxedMCPUnreachableChannelDiagnostic(t *testing.T) {
+	fx := setupSandboxReadinessFixture(t)
+	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: fx.projectID, Goal: "Worker-side MCP stall diagnostic test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := fx.store.ClaimACP(t.Context(), fx.projectID)
+	if err != nil || claim == nil {
+		t.Fatalf("claim failed: %+v err=%v", claim, err)
+	}
+	agyProfile := acp.Profile{Command: acp.SandboxedAgyCommand(fx.agyBin), Home: fx.agentHome, Model: "gemini-4-neon", Options: acp.AgyAutoOptions()}
+	cfg := acp.Config{
+		Artelctl: fx.artelctlBin,
+		Projects: map[string]acp.Project{
+			fx.projectID: {Coordinator: agyProfile, Developer: agyProfile},
+		},
+	}
+	tracker := NewACPClaimActivityTracker()
+	ws := NewRequestWorkspaces(fx.store, fx.paths.DataDir)
+	workers := &ACPWorkers{
+		Config:        cfg,
+		Database:      fx.store,
+		Paths:         fx.paths,
+		OwnerToken:    fx.ownerToken,
+		Endpoint:      "https://127.0.0.1:7331",
+		Workspaces:    ws,
+		ClaimActivity: tracker,
+	}
+	if err := prepareGrantDirectory(workers.grantDirectory(fx.instance)); err != nil {
+		t.Fatal(err)
+	}
+	inspectRepo, _ := currentRepoInspector()
+	repoInfo, err := inspectRepo(t.Context(), claim.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &ACPRuntimeSnapshot{Resolved: acp.ResolvedConfig{Config: cfg}}
+
+	origRunACP := runACP
+	t.Cleanup(func() { runACP = origRunACP })
+	runACP = func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if turn.MCPServer == nil || turn.MCPTargetAdapter != "agy" || !turn.MCPAllowUnknownAdapter {
+			t.Errorf("expected worker to configure sandboxed Agy MCP server, got %+v", turn)
+		}
+		adapter, version, stop := "agy", "1.6.4", "end_turn"
+		if err := turn.BeforePrompt("sess-mcp-stall", acp.SessionInfo{Adapter: &adapter, AdapterVersion: &version}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		// Simulate adapter completing the turn without issuing any authenticated Artel HTTP/MCP call.
+		return acp.TurnObservation{
+			Adapter:        &adapter,
+			AdapterVersion: &version,
+			PromptStarted:  true,
+			PromptFinished: true,
+			StopReason:     &stop,
+			MCPAttached:    true,
+		}, nil
+	}
+
+	reason, obs, _, _, turnErr := workers.turn(t.Context(), fx.instance, snap, claim, agyProfile, repoInfo.CommonDir, nil, ws)
+	if turnErr != nil || reason != "" {
+		t.Fatalf("workers.turn unexpected error: reason=%q err=%v", reason, turnErr)
+	}
+	if !obs.ProfileSandboxed || !obs.MCPAttached || obs.ChannelState != store.ACPChannelUnreachable {
+		t.Fatalf("expected ProfileSandboxed=true MCPAttached=true ChannelState=unreachable, got %+v", obs)
+	}
+	if err := fx.store.FinishACPWithObservation(t.Context(), claim, "", obs); err != nil {
+		t.Fatal(err)
+	}
+	chRaw, err := fx.store.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: req.ID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(chRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "sandboxed adapter had the Artel stdio MCP bridge configured"
+	if !strings.Contains(string(b), want) {
+		t.Fatalf("expected worker-side work_blocked notice %q, got %s", want, b)
 	}
 }
 

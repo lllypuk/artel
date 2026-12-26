@@ -920,7 +920,7 @@ func stalledACPReason(obs ACPTurnFinish) string {
 	if obs.ChannelState == ACPChannelUnreachable {
 		switch {
 		case obs.ProfileSandboxed && obs.MCPAttached:
-			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (sandboxed adapter had the Artel stdio MCP bridge attached; inspect adapter MCP support, the card and channel before resuming)"
+			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (sandboxed adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
 		case obs.ProfileSandboxed:
 			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (adapter ran with --sandbox without an Artel MCP bridge; in-sandbox CLI or loopback access may be blocked; inspect the card and channel before resuming)"
 		default:
