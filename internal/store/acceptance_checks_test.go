@@ -1402,6 +1402,78 @@ func TestAcceptanceChecksOwnerRetryCountsAsFlowInterventionAndInvalidatesSnapsho
 	}
 }
 
+// Observable failure (adversarial-1 / revmux 08): after a participant-less
+// check failure on SHA A, reworking and accepting replacement SHA B must
+// invalidate SHA A's stale failure signals so ClaimCallback cannot claim A,
+// late binding does not recreate A, and waiving on B supersedes A's signals
+// without releasing an unrelated coordinator ACP block.
+func TestAcceptanceChecksReworkAndWaiverOnNewCandidateInvalidatesStaleFailureSignals(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, cardID, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.PutCallbackBinding(t.Context(), reqID, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	one := 1
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || w == nil || w.AcceptanceCheck == nil {
+		t.Fatalf("claim check on sha1: %+v err=%v", w, err)
+	}
+	if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, AcceptanceCheckFinish{
+		State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "failed on sha1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rework card to replacement SHA B and accept SHA B.
+	sha2 := reworkCardToNewSHA(t, s, reqID, cardID)
+
+	// Late binding after rework to SHA B must NOT recreate a work_blocked signal for stale SHA A.
+	if _, err := s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: "agterm", SessionID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nPage, err := s.ListNotifications(t.Context(), NotificationQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(nPage.Notifications) != 0 {
+		t.Fatalf("late notification binding must not recreate stale SHA A failure, got %+v err=%v", nPage.Notifications, err)
+	}
+
+	// Pending callback for stale SHA A must NOT be claimable once SHA B is accepted.
+	cbPage, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(cbPage.Callbacks) != 1 {
+		t.Fatalf("expected 1 prior callback row before claim/waiver, got %+v err=%v", cbPage.Callbacks, err)
+	}
+	if _, err := s.ClaimCallback(t.Context(), cbPage.Callbacks[0].ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cbPage.Callbacks[0].Version,
+	}); err == nil {
+		t.Fatal("ClaimCallback must reject stale SHA A failure once replacement SHA B is accepted")
+	}
+
+	// Owner waives on replacement SHA B -> obsolete signals for SHA A are superseded cleanly.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha2, Scope: "pilot", Reason: "waived on sha2",
+	}); err != nil {
+		t.Fatalf("waive on sha2: %v", err)
+	}
+	cbAfter, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(cbAfter.Callbacks) != 0 {
+		t.Fatalf("waiver on sha2 must leave 0 active callbacks for stale sha1, got %+v err=%v", cbAfter.Callbacks, err)
+	}
+}
+
 // Observable failure (adversarial-2 / revmux 05): a linked request whose
 // required check is satisfied only by an owner waiver (with no owner message,
 // decision, or participant-scoped block) must be classified by flow metrics as
