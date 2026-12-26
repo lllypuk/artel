@@ -79,14 +79,15 @@ type PilotManifest struct {
 
 // PilotInvariants fixes the conditions held constant across baseline and self_check.
 type PilotInvariants struct {
-	Project             string `json:"project"`
-	CoordinatorProfile  string `json:"coordinator_profile"`
-	DeveloperProfile    string `json:"developer_profile"`
-	ReviewProfile       string `json:"review_profile"`
-	ChecksProfile       string `json:"checks_profile"`
-	CheckOrderMode      string `json:"check_order_mode"`
-	PermissionsBoundary string `json:"permissions_boundary"`
-	MaxReviewRounds     int    `json:"max_review_rounds"`
+	Project              string `json:"project"`
+	CoordinatorProfile   string `json:"coordinator_profile"`
+	DeveloperProfile     string `json:"developer_profile"`
+	ReviewProfile        string `json:"review_profile"`
+	ReviewConfirmProfile string `json:"review_confirm_profile,omitempty"`
+	ChecksProfile        string `json:"checks_profile"`
+	CheckOrderMode       string `json:"check_order_mode"`
+	PermissionsBoundary  string `json:"permissions_boundary"`
+	MaxReviewRounds      int    `json:"max_review_rounds"`
 }
 
 // PilotPair holds two pre-registered comparable goals (baseline and self_check).
@@ -228,11 +229,13 @@ type PilotFlowHistoryArtifact struct {
 // PilotFlowUnitArtifact mirrors store.FlowUnitHistory.
 type PilotFlowUnitArtifact struct {
 	Item struct {
-		UnitID string `json:"unit_id"`
+		UnitID        string `json:"unit_id"`
+		AttemptsCount *int   `json:"attempts_count"`
 	} `json:"item"`
 	Attempts []struct {
-		AttemptSeq int    `json:"attempt_seq"`
-		RequestID  string `json:"request_id"`
+		AttemptSeq   int    `json:"attempt_seq"`
+		RequestID    string `json:"request_id"`
+		ReviewRounds *int   `json:"review_rounds"`
 	} `json:"attempts"`
 }
 
@@ -242,12 +245,17 @@ type PilotRequestReviewStatsArtifact struct {
 	ProjectID string        `json:"project_id"`
 	RequestID string        `json:"request_id"`
 	Window    MetricsWindow `json:"window"`
-	ACP       struct {
+	Revmux    struct {
+		TotalRounds  *int `json:"total_rounds"`
+		ActiveRounds *int `json:"active_rounds"`
+	} `json:"revmux"`
+	ACP struct {
 		Totals struct {
 			Usage UsageMetrics `json:"usage"`
 		} `json:"totals"`
 	} `json:"acp"`
-	Rounds []PilotRequestReviewRoundArtifact `json:"rounds"`
+	Rounds    []PilotRequestReviewRoundArtifact `json:"rounds"`
+	HasRounds bool                              `json:"-"`
 }
 
 // PilotRequestReviewRoundArtifact mirrors store.RequestReviewRoundMetrics.
@@ -278,6 +286,12 @@ type PilotRevmuxFinding struct {
 	Severity string `json:"severity"`
 }
 
+// PilotRevmuxAgent captures one reviewer entry in a revmux sources.agents roster.
+type PilotRevmuxAgent struct {
+	Name     string `json:"name"`
+	Degraded *bool  `json:"degraded"`
+}
+
 // PilotRevmuxArtifact captures the verifiable metadata fields of a saved revmux JSON report.
 type PilotRevmuxArtifact struct {
 	Scope struct {
@@ -285,10 +299,13 @@ type PilotRevmuxArtifact struct {
 		Run  string `json:"run"`
 	} `json:"scope"`
 	Sources *struct {
-		Expected *int     `json:"expected"`
-		Reported *int     `json:"reported"`
-		Degraded []string `json:"degraded"`
+		Expected *int               `json:"expected"`
+		Reported *int               `json:"reported"`
+		Degraded []string           `json:"degraded"`
+		Agents   []PilotRevmuxAgent `json:"agents"`
 	} `json:"sources"`
+	HasDegraded bool                 `json:"-"`
+	HasAgents   bool                 `json:"-"`
 	GatePassed  *bool                `json:"gate_passed"`
 	GatingCount *int                 `json:"gating_count"`
 	Findings    []PilotRevmuxFinding `json:"findings"`

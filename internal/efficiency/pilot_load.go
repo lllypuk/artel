@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -120,6 +121,41 @@ func readBoundedNoFollowFile(path string) ([]byte, os.FileInfo, error) {
 	return data, opened, err
 }
 
+func statRootedRegularLeaf(root *os.Root, rel, cleaned string) (os.FileInfo, error) {
+	segs := strings.Split(cleaned, string(filepath.Separator))
+	cur := ""
+	var leafInfo os.FileInfo
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, fmt.Errorf("artifact path %q has unsafe path segment", rel)
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		info, err := root.Lstat(cur)
+		if err != nil {
+			return nil, fmt.Errorf("artifact path %q: %w", rel, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("artifact path %q: symlink component not permitted", rel)
+		}
+		if i == len(segs)-1 {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("artifact %q: expected regular file", rel)
+			}
+			if info.Size() > maxInputBytes {
+				return nil, fmt.Errorf("artifact %q: exceeds %d byte limit", rel, maxInputBytes)
+			}
+			leafInfo = info
+		} else if !info.IsDir() {
+			return nil, fmt.Errorf("artifact path %q: intermediate component is not a directory", rel)
+		}
+	}
+	return leafInfo, nil
+}
+
 func readRootedArtifactFile(root *os.Root, baseDir string, manifestInfo os.FileInfo, rel string) ([]byte, string, os.FileInfo, error) {
 	trimmed := strings.TrimSpace(rel)
 	if trimmed == "" {
@@ -132,26 +168,11 @@ func readRootedArtifactFile(root *os.Root, baseDir string, manifestInfo os.FileI
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return nil, "", nil, fmt.Errorf("artifact path %q escapes manifest directory", rel)
 	}
-	// Check every intermediate component inside the root for symlinks before opening.
-	cur := ""
-	for _, seg := range strings.Split(cleaned, string(filepath.Separator)) {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, "", nil, fmt.Errorf("artifact path %q has unsafe path segment", rel)
-		}
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = filepath.Join(cur, seg)
-		}
-		info, err := root.Lstat(cur)
-		if err != nil {
-			return nil, "", nil, fmt.Errorf("artifact path %q: %w", rel, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, "", nil, fmt.Errorf("artifact path %q: symlink component not permitted", rel)
-		}
+	leafInfo, err := statRootedRegularLeaf(root, rel, cleaned)
+	if err != nil {
+		return nil, "", nil, err
 	}
-	f, err := root.Open(cleaned)
+	f, err := root.OpenFile(cleaned, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("open artifact %q: %w", rel, err)
 	}
@@ -160,8 +181,8 @@ func readRootedArtifactFile(root *os.Root, baseDir string, manifestInfo os.FileI
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("stat artifact %q: %w", rel, err)
 	}
-	if !opened.Mode().IsRegular() {
-		return nil, "", nil, fmt.Errorf("artifact %q: expected regular file", rel)
+	if !opened.Mode().IsRegular() || !os.SameFile(leafInfo, opened) {
+		return nil, "", nil, fmt.Errorf("artifact %q: file changed or not regular", rel)
 	}
 	if opened.Size() > maxInputBytes {
 		return nil, "", nil, fmt.Errorf("artifact %q: exceeds %d byte limit", rel, maxInputBytes)
@@ -181,7 +202,7 @@ func loadPilotFlowHistory(root *os.Root, baseDir string, manifestInfo os.FileInf
 	if err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file: %w", err)
 	}
-	if err := rejectCaseInsensitiveDuplicateJSONKeys(data); err != nil {
+	if err := rejectDuplicateAndNonCanonicalKeys(data, nil); err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 	}
 	var fh PilotFlowHistoryArtifact
@@ -199,7 +220,7 @@ func loadPilotSourceArtifact(root *os.Root, baseDir string, manifestInfo os.File
 	if err != nil {
 		return PilotArtifactRef{}, nil, err
 	}
-	if err := rejectCaseInsensitiveDuplicateJSONKeys(data); err != nil {
+	if err := rejectDuplicateAndNonCanonicalKeys(data, nil); err != nil {
 		return PilotArtifactRef{}, nil, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
 	}
 	ref := PilotArtifactRef{
@@ -243,6 +264,7 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 		if strings.TrimSpace(revStats.RequestID) == "" {
 			return errors.New("stats reviews artifact missing request_id")
 		}
+		revStats.HasRounds = jsonFieldPresent(keys, "rounds")
 		ref.ReviewStats = &revStats
 		return nil
 	}
@@ -275,6 +297,10 @@ func parsePilotRevmuxArtifact(data []byte, ref *PilotArtifactRef) error {
 		return errors.New("revmux artifact missing scope.task or scope.run")
 	}
 	rev.HasFindings = jsonFieldPresent(keys, "findings")
+	if srcObj := jsonObject(keys, "sources"); srcObj != nil {
+		rev.HasDegraded = jsonFieldPresent(srcObj, "degraded")
+		rev.HasAgents = jsonFieldPresent(srcObj, "agents")
+	}
 	ref.RevmuxReport = &rev
 	return nil
 }
@@ -295,70 +321,26 @@ func parsePilotManualArtifact(data []byte, relPath string) error {
 	return nil
 }
 
-// rejectCaseInsensitiveDuplicateJSONKeys rejects both exact duplicate keys and
-// case-insensitive key aliases (which Go's encoding/json matches silently).
-func rejectCaseInsensitiveDuplicateJSONKeys(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := checkJSONValueNoDupKeys(dec); err != nil {
-		return err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("unexpected trailing JSON token")
-	}
-	return nil
-}
-
-func checkJSONValueNoDupKeys(dec *json.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seenLower := make(map[string]string)
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return errors.New("expected JSON object key")
-			}
-			lower := strings.ToLower(key)
-			if prev, exists := seenLower[lower]; exists {
-				if prev == key {
-					return fmt.Errorf("duplicate JSON key %q", key)
-				}
-				return fmt.Errorf("case-aliased duplicate JSON key %q (conflicts with %q)", key, prev)
-			}
-			seenLower[lower] = key
-			if err := checkJSONValueNoDupKeys(dec); err != nil {
-				return err
+// simpleFoldCanonical maps each rune to the minimum rune in its Unicode simple
+// case-folding equivalence class, matching encoding/json's strings.EqualFold matching.
+func simpleFoldCanonical(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < minR {
+				minR = next
 			}
 		}
-		_, err := dec.Token()
-		return err
-	case '[':
-		for dec.More() {
-			if err := checkJSONValueNoDupKeys(dec); err != nil {
-				return err
-			}
-		}
-		_, err := dec.Token()
-		return err
-	default:
-		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+		b.WriteRune(minR)
 	}
+	return b.String()
 }
 
-// rejectDuplicateAndNonCanonicalKeys verifies that every JSON object key in a
-// typed manifest matches the exact case-sensitive json tag on the target struct
-// and has no case-insensitive duplicates.
+// rejectDuplicateAndNonCanonicalKeys verifies that every JSON object has no
+// Unicode-fold-aliased duplicate keys and, when rootType is non-nil, that every
+// key matches the exact case-sensitive json tag on the target struct.
 func rejectDuplicateAndNonCanonicalKeys(data []byte, rootType reflect.Type) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := checkTypedJSONValue(dec, rootType); err != nil {
@@ -394,7 +376,7 @@ func checkTypedJSONValue(dec *json.Decoder, typ reflect.Type) error {
 
 func checkTypedJSONObject(dec *json.Decoder, typ reflect.Type) error {
 	fieldMap := structJSONFieldTypes(typ)
-	seenLower := make(map[string]string)
+	seenFold := make(map[string]string)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -404,14 +386,14 @@ func checkTypedJSONObject(dec *json.Decoder, typ reflect.Type) error {
 		if !ok {
 			return errors.New("expected JSON object key")
 		}
-		lower := strings.ToLower(key)
-		if prev, exists := seenLower[lower]; exists {
+		folded := simpleFoldCanonical(key)
+		if prev, exists := seenFold[folded]; exists {
 			if prev == key {
 				return fmt.Errorf("duplicate JSON key %q", key)
 			}
 			return fmt.Errorf("case-aliased duplicate JSON key %q (conflicts with %q)", key, prev)
 		}
-		seenLower[lower] = key
+		seenFold[folded] = key
 		var childType reflect.Type
 		if fieldMap != nil {
 			ft, known := fieldMap[key]

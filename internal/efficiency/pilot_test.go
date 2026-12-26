@@ -11,6 +11,7 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/efficiency"
 	"github.com/lllypuk/artel/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 func i64(v int64) *int64     { return &v }
@@ -259,30 +260,28 @@ func TestPilotContinueDecisionAndAdvisorySignalsAndRendering(t *testing.T) {
 	}
 }
 
-func TestPilotRealStoreCLIExportsCompatibility(t *testing.T) {
-	// Exercise REAL store.ProjectFlowMetricsReport and store.RequestReviewsMetricsReport
-	// marshalled by Go, proving full wire compatibility with `artelctl stats flow --unit`
-	// and `artelctl stats reviews --request`.
-	m := makeBaselineWinning3PairManifest()
-	m.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/real-flow-unit.json"
-	m.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/real-stats-reviews.json"
-
+func makeRealStoreExports() (store.ProjectFlowMetricsReport, store.RequestReviewsMetricsReport) {
 	flowExport := store.ProjectFlowMetricsReport{
 		ProjectID: "proj-1",
 		Unit: &store.FlowUnitHistory{
-			Item: store.FlowUnitListItem{UnitID: "unit-real-1"},
+			Item: store.FlowUnitListItem{UnitID: "unit-real-1", AttemptsCount: 1},
 			Attempts: []store.FlowAttemptHistory{
-				{AttemptSeq: 1, RequestID: "req-1s"},
+				{AttemptSeq: 1, RequestID: "req-1s", ReviewRounds: 1},
 			},
 		},
 	}
-
 	tok1 := int64(2600)
 	tok2 := int64(2400)
+	dur1 := int64(15000)
+	dur2 := int64(12000)
 	revExport := store.RequestReviewsMetricsReport{
 		ProjectID: "proj-1",
 		RequestID: "req-1b",
 		Window:    store.MetricsWindow{AsOf: "2026-12-26T10:00:00Z"},
+		Revmux: store.RequestReviewRevmuxSummary{
+			TotalRounds:  2,
+			ActiveRounds: 0,
+		},
 		ACP: store.RequestReviewACPSummary{
 			Totals: store.RequestReviewACPTotals{
 				Usage: store.UsageMetrics{
@@ -311,7 +310,7 @@ func TestPilotRealStoreCLIExportsCompatibility(t *testing.T) {
 				GatingCount: iPtr(1),
 				Degraded:    bPtr(false),
 				Sources:     &store.RequestReviewSourcesSummary{Expected: 4, Reported: 4, DegradedCount: 0},
-				Revmux:      domain.RequestReviewTelemetry{Status: "available", Tokens: &tok1},
+				Revmux:      domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete, Tokens: &tok1, DurationMS: &dur1},
 			},
 			{
 				Round:       2,
@@ -323,10 +322,21 @@ func TestPilotRealStoreCLIExportsCompatibility(t *testing.T) {
 				GatingCount: iPtr(0),
 				Degraded:    bPtr(false),
 				Sources:     &store.RequestReviewSourcesSummary{Expected: 2, Reported: 2, DegradedCount: 0},
-				Revmux:      domain.RequestReviewTelemetry{Status: "available", Tokens: &tok2},
+				Revmux:      domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete, Tokens: &tok2, DurationMS: &dur2},
 			},
 		},
 	}
+	return flowExport, revExport
+}
+
+func TestPilotRealStoreCLIExportsCompatibility(t *testing.T) {
+	// Exercise REAL store.ProjectFlowMetricsReport and store.RequestReviewsMetricsReport
+	// marshalled by Go, proving full wire compatibility with `artelctl stats flow --unit`
+	// and `artelctl stats reviews --request`.
+	m := makeBaselineWinning3PairManifest()
+	m.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/real-flow-unit.json"
+	m.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/real-stats-reviews.json"
+	flowExport, revExport := makeRealStoreExports()
 
 	rep, err := writeManifestAndAnalyze(t, m, map[string]any{
 		"artifacts/real-flow-unit.json":     flowExport,
@@ -340,10 +350,17 @@ func TestPilotRealStoreCLIExportsCompatibility(t *testing.T) {
 			rep.Decision, rep.CompletenessGaps, rep.ProtocolViolations)
 	}
 
-	// Dropping an attempt recorded in store.ProjectFlowMetricsReport must be caught.
-	flowExport.Unit.Attempts = append(flowExport.Unit.Attempts, store.FlowAttemptHistory{AttemptSeq: 2, RequestID: "req-dropped"})
+	// Dropping an attempt recorded in store.ProjectFlowMetricsReport must block BOTH token decision AND monetary savings.
+	flowDrop := flowExport
+	flowDrop.Unit = &store.FlowUnitHistory{
+		Item: store.FlowUnitListItem{UnitID: "unit-real-1", AttemptsCount: 2},
+		Attempts: []store.FlowAttemptHistory{
+			{AttemptSeq: 1, RequestID: "req-1s", ReviewRounds: 1},
+			{AttemptSeq: 2, RequestID: "req-dropped", ReviewRounds: 0},
+		},
+	}
 	repDrop, err := writeManifestAndAnalyze(t, m, map[string]any{
-		"artifacts/real-flow-unit.json":     flowExport,
+		"artifacts/real-flow-unit.json":     flowDrop,
 		"artifacts/real-stats-reviews.json": revExport,
 	})
 	if err != nil {
@@ -352,19 +369,122 @@ func TestPilotRealStoreCLIExportsCompatibility(t *testing.T) {
 	if repDrop.Decision != efficiency.PilotDecisionIncompleteData {
 		t.Fatalf("dropped flow attempt must yield incomplete_data, got %s", repDrop.Decision)
 	}
+	if len(repDrop.CostComparison) != 1 || repDrop.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("dropped flow attempt must block monetary_savings_confirmed, got %+v", repDrop.CostComparison)
+	}
 
-	// Degraded round in stats reviews must be caught even if manifest claims passed.
-	flowExport.Unit.Attempts = flowExport.Unit.Attempts[:1]
-	revExport.Rounds[1].Degraded = bPtr(true)
-	repDeg, err := writeManifestAndAnalyze(t, m, map[string]any{
-		"artifacts/real-flow-unit.json":     flowExport,
+	// Flow history recording more review_rounds than manifest must yield incomplete_data.
+	flowExtraRev := flowExport
+	flowExtraRev.Unit = &store.FlowUnitHistory{
+		Item:     store.FlowUnitListItem{UnitID: "unit-real-1", AttemptsCount: 1},
+		Attempts: []store.FlowAttemptHistory{{AttemptSeq: 1, RequestID: "req-1s", ReviewRounds: 2}},
+	}
+	repExtraRev, err := writeManifestAndAnalyze(t, m, map[string]any{
+		"artifacts/real-flow-unit.json":     flowExtraRev,
 		"artifacts/real-stats-reviews.json": revExport,
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || repExtraRev.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("flow history review_rounds > manifest rounds must yield incomplete_data: err=%v rep=%v", err, repExtraRev)
 	}
-	if repDeg.Decision != efficiency.PilotDecisionIncompleteData {
-		t.Fatalf("degraded round in stats reviews must yield incomplete_data, got %s", repDeg.Decision)
+}
+
+func TestPilotRealStoreReviewStateProfileAndRoundValidation(t *testing.T) {
+	m := makeBaselineWinning3PairManifest()
+	m.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/real-flow-unit.json"
+	m.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/real-stats-reviews.json"
+	flowExport, revExport := makeRealStoreExports()
+
+	// Contradictory state=failed with gate_passed=true must yield incomplete_data.
+	revBadState := revExport
+	revBadState.Rounds = append([]store.RequestReviewRoundMetrics(nil), revExport.Rounds...)
+	revBadState.Rounds[1].State = domain.RequestReviewFailed
+	if rep, err := writeManifestAndAnalyze(t, m, map[string]any{
+		"artifacts/real-flow-unit.json":     flowExport,
+		"artifacts/real-stats-reviews.json": revBadState,
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("state=failed with gate_passed=true must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Non-complete telemetry status ("partial") must yield incomplete_data.
+	revPartial := revExport
+	revPartial.Rounds = append([]store.RequestReviewRoundMetrics(nil), revExport.Rounds...)
+	revPartial.Rounds[1].Revmux.Status = domain.RequestReviewTelemetryPartial
+	if rep, err := writeManifestAndAnalyze(t, m, map[string]any{
+		"artifacts/real-flow-unit.json":     flowExport,
+		"artifacts/real-stats-reviews.json": revPartial,
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("partial telemetry status must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Using hybrid-final on round 1 must yield protocol_violation.
+	revWrongProf := revExport
+	revWrongProf.Rounds = append([]store.RequestReviewRoundMetrics(nil), revExport.Rounds...)
+	revWrongProf.Rounds[0].Profile = "hybrid-final"
+	if rep, err := writeManifestAndAnalyze(t, m, map[string]any{
+		"artifacts/real-flow-unit.json":     flowExport,
+		"artifacts/real-stats-reviews.json": revWrongProf,
+	}); err != nil || rep.Decision != efficiency.PilotDecisionProtocolViolation {
+		t.Fatalf("hybrid-final on round 1 must yield protocol_violation: err=%v rep=%v", err, rep)
+	}
+
+	// Truncated rounds (total_rounds=2, only 1 exported) must fail.
+	revTrunc := revExport
+	revTrunc.Rounds = revExport.Rounds[:1]
+	if rep, err := writeManifestAndAnalyze(t, m, map[string]any{
+		"artifacts/real-flow-unit.json":     flowExport,
+		"artifacts/real-stats-reviews.json": revTrunc,
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("truncated stats reviews rounds must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Linked stats reviews duration_ms > total_acceptance_ms must fail even if manifest omits duration_ms.
+	revLongDur := revExport
+	revLongDur.Rounds = append([]store.RequestReviewRoundMetrics(nil), revExport.Rounds...)
+	longDur := int64(500_000)
+	revLongDur.Rounds[1].Revmux.DurationMS = &longDur
+	if rep, err := writeManifestAndAnalyze(t, m, map[string]any{
+		"artifacts/real-flow-unit.json":     flowExport,
+		"artifacts/real-stats-reviews.json": revLongDur,
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("linked stats reviews duration_ms > total_acceptance_ms must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Round-number mismatch (stats reviews round 2 matched to manifest round 1) must fail and not verify first pass.
+	mRoundMismatch := makeBaselineWinning3PairManifest()
+	mRoundMismatch.Pairs[0].Goals[1].Attempts[0].SourceFile = "artifacts/real-stats-reviews-r2.json"
+	revR2Only := revExport
+	revR2Only.RequestID = "req-1s"
+	revR2Only.Revmux = store.RequestReviewRevmuxSummary{TotalRounds: 1, ActiveRounds: 0}
+	revR2Only.ACP.Totals.Usage.ACPTurns = 4
+	revR2Only.ACP.Totals.Usage.InputTokens = store.UsageCounter{Total: i64(3000), ReportedTurns: 4, TotalTurns: 4}
+	revR2Only.ACP.Totals.Usage.OutputTokens = store.UsageCounter{Total: i64(1000), ReportedTurns: 4, TotalTurns: 4}
+	revR2Only.ACP.Totals.Usage.CachedReadTokens = store.UsageCounter{Total: i64(5000), ReportedTurns: 4, TotalTurns: 4}
+	revR2Only.ACP.Totals.Usage.CachedWriteTokens = store.UsageCounter{Total: i64(500), ReportedTurns: 4, TotalTurns: 4}
+	revR2Only.ACP.Totals.Usage.TotalTokens = store.UsageCounter{Total: i64(9500), ReportedTurns: 4, TotalTurns: 4}
+	revR2Only.ACP.Totals.Usage.Cost = store.UsageCostSummary{
+		ByCurrency:    []store.CurrencyCost{{Currency: "USD", Total: f64(1.0), ReportedTurns: 4}},
+		ReportedTurns: 4,
+		TotalTurns:    4,
+	}
+	tokSC := int64(2400)
+	revR2Only.Rounds = []store.RequestReviewRoundMetrics{{
+		Round:       2,
+		RevmuxTask:  "t1s",
+		RevmuxRun:   "01-initial",
+		Profile:     "hybrid",
+		State:       domain.RequestReviewPassed,
+		GatePassed:  bPtr(true),
+		GatingCount: iPtr(0),
+		Degraded:    bPtr(false),
+		Sources:     &store.RequestReviewSourcesSummary{Expected: 4, Reported: 4, DegradedCount: 0},
+		Revmux:      domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete, Tokens: &tokSC},
+	}}
+	repRM, err := writeManifestAndAnalyze(t, mRoundMismatch, map[string]any{
+		"artifacts/real-stats-reviews-r2.json": revR2Only,
+	})
+	if err != nil || repRM.Decision != efficiency.PilotDecisionIncompleteData || repRM.SelfCheck.Goals[0].VerifiedFirstPass {
+		t.Fatalf("stats reviews round 2 mismatching manifest round 1 must fail: err=%v decision=%v firstPass=%v",
+			err, repRM.Decision, repRM.SelfCheck.Goals[0].VerifiedFirstPass)
 	}
 }
 
@@ -406,6 +526,12 @@ func TestPilotFailedFirstAttemptCounterexampleAndZeroAccepted(t *testing.T) {
 	}
 	if rep.Decision != efficiency.PilotDecisionNoBenefit || rep.EconomyClaimAllowed {
 		t.Fatalf("failed first attempt spend must block savings: decision=%s economy=%t", rep.Decision, rep.EconomyClaimAllowed)
+	}
+	if rep.SelfCheck.AllStages.Total == nil || *rep.SelfCheck.AllStages.Total != 465 {
+		t.Fatalf("expected self_check total 465 including failed attempts, got %v", rep.SelfCheck.AllStages.Total)
+	}
+	if rep.Criteria.TokensPerAcceptedReduced == nil || *rep.Criteria.TokensPerAcceptedReduced {
+		t.Fatalf("expected tokens_per_accepted_reduced=false when failed attempt tokens are counted")
 	}
 
 	// Fully measured pilot with 0 accepted self-check goals must be no_benefit, not incomplete_data.
@@ -519,6 +645,13 @@ func TestPilotCostCoverageDecimalEqualityAndReviewHistoryIntegrity(t *testing.T)
 	mBaseRej.Pairs[0].Goals[0].Outcome = efficiency.PilotOutcomeRejectedOrIncomplete
 	mBaseRej.Pairs[0].Goals[0].RoundsToAccept = nil
 	mBaseRej.Pairs[0].Goals[0].ReviewReturns = nil
+	mBaseRej.Pairs[0].Goals[1].Attempts[1].Status = efficiency.PilotAttemptStatusFailed
+	mBaseRej.Pairs[0].Goals[1].Attempts = append(mBaseRej.Pairs[0].Goals[1].Attempts, efficiency.PilotAttempt{
+		AttemptID: "p1-sc-rev-2", Kind: efficiency.PilotAttemptReviewRound, Status: efficiency.PilotAttemptStatusPassed,
+		Round: iPtr(2), ReviewTask: "t1s", ReviewRun: "02-after-fix", Turns: iPtr(1),
+		Usage: makeVerifiedUsage(500, 200, 400, 100, 1, 0.10),
+	})
+	mBaseRej.Pairs[0].Goals[1].RoundsToAccept = iPtr(2)
 	mBaseRej.Pairs[0].Goals[1].ReviewReturns = []efficiency.PilotReviewReturn{{
 		AttemptID: "p1-sc-rev-1", Round: 1, FindingID: "sc-f1", RuleID: "R1",
 		Condition: "c", ObservedFailure: "f", Reproduction: "r", Classification: efficiency.PilotReturnNewDefect,
@@ -530,23 +663,63 @@ func TestPilotCostCoverageDecimalEqualityAndReviewHistoryIntegrity(t *testing.T)
 	if repBaseRej.Pairs[0].SelfCheckImproved == nil || *repBaseRej.Pairs[0].SelfCheckImproved {
 		t.Fatalf("baseline_unaccepted with fewer returns than self_check must not count as rework win: %+v", repBaseRej.Pairs[0])
 	}
+}
 
-	// Mismatched attempt.turns vs usage.total_turns must yield incomplete_data.
-	mTurn := makeBaselineWinning3PairManifest()
-	mTurn.Pairs[2].Goals[1].Attempts[0].Turns = iPtr(1) // usage.total_turns is 4
-	repTurn, err := writeManifestAndAnalyze(t, mTurn, nil)
-	if err != nil || repTurn.Decision != efficiency.PilotDecisionIncompleteData {
-		t.Fatalf("attempt.turns != usage.total_turns must yield incomplete_data: err=%v rep=%v", err, repTurn)
+func TestPilotReviewHistoryChronologyAndCostTurnOverflow(t *testing.T) {
+	// Passed review_round carrying a blocking return without any artifact must yield incomplete_data.
+	mPassRet := makeBaselineWinning3PairManifest()
+	mPassRet.Pairs[0].Goals[1].ReviewReturns = []efficiency.PilotReviewReturn{{
+		AttemptID: "p1-sc-rev-1", Round: 1, FindingID: "sc-pass-f1", RuleID: "R1",
+		Condition: "c", ObservedFailure: "f", Reproduction: "r", Classification: efficiency.PilotReturnNewDefect,
+	}}
+	if rep, err := writeManifestAndAnalyze(t, mPassRet, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("passed review_round with blocking return must yield incomplete_data: err=%v rep=%v", err, rep)
 	}
 
-	// Turn overflow across attempts must yield incomplete_data, not wrapped turns.
+	// Lone round 2 without round 1, and out-of-order [round 2 failed, round 1 passed] must yield incomplete_data.
+	mRound2Only := makeBaselineWinning3PairManifest()
+	mRound2Only.Pairs[0].Goals[1].Attempts[1].Round = iPtr(2)
+	if rep, err := writeManifestAndAnalyze(t, mRound2Only, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.SelfCheck.Goals[0].VerifiedFirstPass {
+		t.Fatalf("lone round 2 must yield incomplete_data and verified_first_pass=false: err=%v rep=%v", err, rep)
+	}
+	mReordered := makeBaselineWinning3PairManifest()
+	gB0 := &mReordered.Pairs[0].Goals[0]
+	gB0.Attempts[1], gB0.Attempts[2] = gB0.Attempts[2], gB0.Attempts[1]
+	gB0.Attempts[1].Status = efficiency.PilotAttemptStatusFailed
+	gB0.Attempts[2].Status = efficiency.PilotAttemptStatusPassed
+	gB0.ReviewReturns = nil
+	if rep, err := writeManifestAndAnalyze(t, mReordered, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("out-of-order review rounds must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Huge finite costs summing past float64 max must mark overflow without failing JSON encoding.
+	mCostOv := makeBaselineWinning3PairManifest()
+	mCostOv.Pairs[0].Goals[0].Attempts[0].Usage.CostByCurrency[0].Amount = f64(1e308)
+	mCostOv.Pairs[0].Goals[0].Attempts[1].Usage.CostByCurrency[0].Amount = f64(1e308)
+	repCostOv, err := writeManifestAndAnalyze(t, mCostOv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repCostOv.CostComparison[0].MonetarySavingsConfirmed != nil || !repCostOv.Baseline.CostByCurrency[0].Overflow {
+		t.Fatalf("1e308+1e308 cost sum must mark overflow and leave savings nil: %+v %+v",
+			repCostOv.Baseline.CostByCurrency[0], repCostOv.CostComparison[0])
+	}
+	if _, err := efficiency.FormatPilotJSON(repCostOv); err != nil {
+		t.Fatalf("JSON encoding must not fail on overflowed cost sum: %v", err)
+	}
+
+	// Mismatched attempt.turns vs usage.total_turns and turn overflow must yield incomplete_data.
+	mTurn := makeBaselineWinning3PairManifest()
+	mTurn.Pairs[2].Goals[1].Attempts[0].Turns = iPtr(1)
+	if rep, err := writeManifestAndAnalyze(t, mTurn, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("attempt.turns != usage.total_turns must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
 	mOv := makeBaselineWinning3PairManifest()
 	mOv.Pairs[2].Goals[1].Attempts[0].Turns = iPtr(math.MaxInt)
 	mOv.Pairs[2].Goals[1].Attempts[0].Usage.ReportedTurns = math.MaxInt
 	mOv.Pairs[2].Goals[1].Attempts[0].Usage.TotalTurns = math.MaxInt
-	repOv, err := writeManifestAndAnalyze(t, mOv, nil)
-	if err != nil || repOv.Decision != efficiency.PilotDecisionIncompleteData {
-		t.Fatalf("turn accumulator overflow must yield incomplete_data: err=%v rep=%v", err, repOv)
+	if rep, err := writeManifestAndAnalyze(t, mOv, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("turn accumulator overflow must yield incomplete_data: err=%v rep=%v", err, rep)
 	}
 }
 
@@ -627,5 +800,224 @@ func TestPilotCaseAliasedStopSignalAndSecurityGuards(t *testing.T) {
 	mSelf.Pairs[0].Goals[0].Attempts[0].SourceFile = "pilot.json"
 	if _, err := writeManifestAndAnalyze(t, mSelf, nil); err == nil || !strings.Contains(err.Error(), "must not alias the manifest") {
 		t.Fatalf("artifact aliasing manifest must be rejected, got %v", err)
+	}
+}
+
+func TestPilotStopPrecedenceAccountingContractsAndRound2Guards(t *testing.T) {
+	// Valid stop signal (data_loss=true) beats protocol_violation + incomplete_data.
+	mStop := makeBaselineWinning3PairManifest()
+	mStop.Pairs[0].Goals[1].PostAcceptance7d.DataLoss = bPtr(true)
+	mStop.Pairs[0].Goals[1].CheckOrderMode = "parallel" // also protocol_violation
+	mStop.Pairs[1].Goals[0].OwnerManualMS = nil         // also incomplete_data
+	repStop, err := writeManifestAndAnalyze(t, mStop, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repStop.Decision != efficiency.PilotDecisionStop || !repStop.StopTriggered || repStop.EconomyClaimAllowed {
+		t.Fatalf("valid data_loss stop must override violation+incomplete: decision=%s stop=%t econ=%t",
+			repStop.Decision, repStop.StopTriggered, repStop.EconomyClaimAllowed)
+	}
+
+	// Missing stop declaration, aggregate_only accounting, unreconciled cancelled zero, and duplicate request_id.
+	mNilStop := makeBaselineWinning3PairManifest()
+	mNilStop.Pairs[0].Goals[1].PostAcceptance7d.DataLoss = nil
+	if rep, err := writeManifestAndAnalyze(t, mNilStop, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("nil data_loss must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+	mAgg := makeBaselineWinning3PairManifest()
+	mAgg.Pairs[0].Goals[0].Attempts[0].Usage.TokenAccountingBasis = efficiency.PilotAccountingAggregateOnly
+	if rep, err := writeManifestAndAnalyze(t, mAgg, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("aggregate_only basis must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+	mZero := makeBaselineWinning3PairManifest()
+	mZero.Pairs[0].Goals[0].Attempts[0].Status = efficiency.PilotAttemptStatusCancelled
+	mZero.Pairs[0].Goals[0].Attempts[0].Usage = makeVerifiedUsage(0, 1000, 5000, 500, 6, 1.0)
+	if rep, err := writeManifestAndAnalyze(t, mZero, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("unreconciled cancelled zero counter must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+	mDupReq := makeBaselineWinning3PairManifest()
+	mDupReq.Pairs[1].Goals[0].Attempts[0].RequestID = mDupReq.Pairs[0].Goals[0].Attempts[0].RequestID
+	if _, err := writeManifestAndAnalyze(t, mDupReq, nil); err == nil || !strings.Contains(err.Error(), "duplicate acp_request") {
+		t.Fatalf("duplicate request_id must be rejected, got %v", err)
+	}
+}
+
+func TestPilotACPCostCounterAndProfileReconciliation(t *testing.T) {
+	// Linked ACP export with empty by_currency and missing cost turns leaves monetary_savings_confirmed=nil without blocking token decision.
+	mEmptyCost := makeBaselineWinning3PairManifest()
+	mEmptyCost.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/req-empty-cost.json"
+	reqEmptyCost := map[string]any{
+		"project_id": "proj-1",
+		"request_id": "req-1b",
+		"window":     map[string]any{"as_of": "2026-12-26T10:00:00Z"},
+		"usage": map[string]any{
+			"acp_turns":           6,
+			"input_tokens":        map[string]any{"total": 4000, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"output_tokens":       map[string]any{"total": 1000, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"cached_read_tokens":  map[string]any{"total": 5000, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"cached_write_tokens": map[string]any{"total": 500, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"total_tokens":        map[string]any{"total": 10500, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"cost":                map[string]any{"by_currency": []any{}, "reported_turns": 0, "missing_turns": 6, "total_turns": 6},
+		},
+	}
+	repEmptyCost, err := writeManifestAndAnalyze(t, mEmptyCost, map[string]any{
+		"artifacts/req-empty-cost.json": reqEmptyCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repEmptyCost.Decision != efficiency.PilotDecisionContinuePilot {
+		t.Fatalf("missing artifact cost must not block token decision, got %s (gaps=%v)", repEmptyCost.Decision, repEmptyCost.CompletenessGaps)
+	}
+	if len(repEmptyCost.CostComparison) != 1 || repEmptyCost.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("empty export cost must leave MonetarySavingsConfirmed=nil, got %+v", repEmptyCost.CostComparison)
+	}
+
+	// ACP counter denominator > acp_turns must yield incomplete_data.
+	reqBadDenom := map[string]any{
+		"project_id": "proj-1",
+		"request_id": "req-1b",
+		"window":     map[string]any{"as_of": "2026-12-26T10:00:00Z"},
+		"usage": map[string]any{
+			"acp_turns":           6,
+			"input_tokens":        map[string]any{"total": 4000, "reported_turns": 7, "missing_turns": 0, "total_turns": 7},
+			"output_tokens":       map[string]any{"total": 1000, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"cached_read_tokens":  map[string]any{"total": 5000, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"cached_write_tokens": map[string]any{"total": 500, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"total_tokens":        map[string]any{"total": 10500, "reported_turns": 6, "missing_turns": 0, "total_turns": 6},
+			"cost":                map[string]any{"by_currency": []any{}, "reported_turns": 0, "missing_turns": 6, "total_turns": 6},
+		},
+	}
+	if rep, err := writeManifestAndAnalyze(t, mEmptyCost, map[string]any{"artifacts/req-empty-cost.json": reqBadDenom}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("counter reported_turns=7 on acp_turns=6 must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Request export with wrong developer profile must yield protocol_violation.
+	reqWrongDev := map[string]any{
+		"project_id": "proj-1",
+		"request_id": "req-1b",
+		"window":     map[string]any{"as_of": "2026-12-26T10:00:00Z"},
+		"usage":      reqEmptyCost["usage"],
+		"agents": []map[string]any{{
+			"key": map[string]any{"role": "developer", "profile_key": "other-dev-profile", "configured_model": "model-a"},
+		}},
+	}
+	if rep, err := writeManifestAndAnalyze(t, mEmptyCost, map[string]any{"artifacts/req-empty-cost.json": reqWrongDev}); err != nil || rep.Decision != efficiency.PilotDecisionProtocolViolation {
+		t.Fatalf("wrong developer profile in stats request must yield protocol_violation: err=%v rep=%v", err, rep)
+	}
+}
+
+func TestPilotRevmuxSourcesDurationSortedFindingsAndLoaderGuards(t *testing.T) {
+	// Revmux artifact: omitted degraded, degraded agents roster, duration_ms > total_acceptance_ms, and deterministic sorted missing findings.
+	mRev := makeBaselineWinning3PairManifest()
+	mRev.Pairs[0].Goals[1].Attempts[1].SourceFile = "artifacts/rev.json"
+	if rep, err := writeManifestAndAnalyze(t, mRev, map[string]any{
+		"artifacts/rev.json": map[string]any{
+			"scope":        map[string]any{"task": "t1s", "run": "01-initial"},
+			"sources":      map[string]any{"expected": 4, "reported": 4},
+			"gate_passed":  true,
+			"gating_count": 0,
+			"findings":     []any{},
+			"stats":        map[string]any{"tokens": 2400},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.SelfCheck.Goals[0].VerifiedFirstPass {
+		t.Fatalf("omitted sources.degraded must fail: err=%v decision=%v firstPass=%v", err, rep.Decision, rep.SelfCheck.Goals[0].VerifiedFirstPass)
+	}
+	if rep, err := writeManifestAndAnalyze(t, mRev, map[string]any{
+		"artifacts/rev.json": map[string]any{
+			"scope": map[string]any{"task": "t1s", "run": "01-initial"},
+			"sources": map[string]any{
+				"expected": 2, "reported": 2, "degraded": []string{},
+				"agents": []map[string]any{
+					{"name": "a1", "degraded": false},
+					{"name": "a2", "degraded": true},
+				},
+			},
+			"gate_passed":  true,
+			"gating_count": 0,
+			"findings":     []any{},
+			"stats":        map[string]any{"tokens": 2400},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("degraded agent in revmux roster must fail: err=%v rep=%v", err, rep)
+	}
+	if rep, err := writeManifestAndAnalyze(t, mRev, map[string]any{
+		"artifacts/rev.json": map[string]any{
+			"scope":        map[string]any{"task": "t1s", "run": "01-initial"},
+			"sources":      map[string]any{"expected": 2, "reported": 2, "degraded": []string{}},
+			"gate_passed":  true,
+			"gating_count": 0,
+			"findings":     []any{},
+			"stats":        map[string]any{"tokens": 2400, "duration_ms": 2_000_000},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("revmux duration_ms > total_acceptance_ms must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// Deterministic ordering of missing gating findings diagnostics.
+	mMiss := makeBaselineWinning3PairManifest()
+	mMiss.Pairs[0].Goals[1].Attempts[1].Status = efficiency.PilotAttemptStatusFailed
+	mMiss.Pairs[0].Goals[1].Attempts[1].SourceFile = "artifacts/rev-miss.json"
+	repMiss, err := writeManifestAndAnalyze(t, mMiss, map[string]any{
+		"artifacts/rev-miss.json": map[string]any{
+			"scope":        map[string]any{"task": "t1s", "run": "01-initial"},
+			"sources":      map[string]any{"expected": 2, "reported": 2, "degraded": []string{}},
+			"gate_passed":  false,
+			"gating_count": 2,
+			"findings":     []map[string]any{{"id": "z-bug", "severity": "major"}, {"id": "a-bug", "severity": "critical"}},
+			"stats":        map[string]any{"tokens": 2400},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxA, idxZ := -1, -1
+	for i, g := range repMiss.CompletenessGaps {
+		if strings.Contains(g, `"a-bug"`) {
+			idxA = i
+		}
+		if strings.Contains(g, `"z-bug"`) {
+			idxZ = i
+		}
+	}
+	if idxA < 0 || idxZ < 0 || idxA >= idxZ {
+		t.Fatalf("missing gating findings must be sorted deterministically, got gaps=%v", repMiss.CompletenessGaps)
+	}
+}
+
+func TestPilotUnicodeFoldKeyAndFIFOArtifactRejection(t *testing.T) {
+	dir := t.TempDir()
+	artDir := filepath.Join(dir, "artifacts")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(artDir, "longs.json"),
+		[]byte(`{"scope":{"task":"t1s","run":"01-initial"},"gate_passed":false,"gate_pa`+"\u017f"+`sed":true,"gating_count":0,"findings":[],"sources":{"expected":1,"reported":1,"degraded":[]},"stats":{"tokens":2400}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mLongS := makeBaselineWinning3PairManifest()
+	mLongS.Pairs[0].Goals[1].Attempts[1].SourceFile = "artifacts/longs.json"
+	rawLongS, _ := json.Marshal(mLongS)
+	pLongS := filepath.Join(dir, "pilot-longs.json")
+	if err := os.WriteFile(pLongS, rawLongS, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := efficiency.LoadPilotManifest(pLongS); err == nil || !strings.Contains(err.Error(), "case-aliased") {
+		t.Fatalf("Unicode long-s aliased duplicate key must be rejected, got %v", err)
+	}
+
+	fifoPath := filepath.Join(artDir, "pipe.json")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo failed: %v", err)
+	}
+	mFIFO := makeBaselineWinning3PairManifest()
+	mFIFO.Pairs[0].Goals[1].Attempts[1].SourceFile = "artifacts/pipe.json"
+	rawFIFO, _ := json.Marshal(mFIFO)
+	pFIFO := filepath.Join(dir, "pilot-fifo.json")
+	if err := os.WriteFile(pFIFO, rawFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := efficiency.LoadPilotManifest(pFIFO); err == nil || !strings.Contains(err.Error(), "expected regular file") {
+		t.Fatalf("FIFO source_file must be rejected without hanging, got %v", err)
 	}
 }
