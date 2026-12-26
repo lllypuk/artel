@@ -581,12 +581,10 @@ func inferReviewProfilesByPhase(
 		grp := resolveReviewAttemptRequestKey(att, statsReviewReqByAttempt, soleACPReqID)
 		if prof := statsReviewProfileByAttempt[att.AttemptID]; prof != "" {
 			out[att.AttemptID] = prof
+		} else if hasCompletedByGroup[grp] {
+			out[att.AttemptID] = effectiveReviewConfirmProfile(inv)
 		} else if !unresolvedByGroup[grp] {
-			if hasCompletedByGroup[grp] {
-				out[att.AttemptID] = effectiveReviewConfirmProfile(inv)
-			} else {
-				out[att.AttemptID] = inv.ReviewProfile
-			}
+			out[att.AttemptID] = inv.ReviewProfile
 		}
 		updateReviewGroupPhase(att, grp, artifacts, statsReviewStateByAttempt, hasCompletedByGroup, unresolvedByGroup)
 	}
@@ -1021,6 +1019,14 @@ func reconcileFlowHistoryWindow(goalID string, win *PilotFlowWindowArtifact, arm
 			fmt.Sprintf("goal %s: flow_history_file uses historical cutoff window.to (%s) before window.as_of (%s)", goalID, toStr, asOfStr))
 		return false
 	}
+	if fromStr := strings.TrimSpace(win.From); fromStr != "" {
+		if _, errFrom := time.Parse(time.RFC3339Nano, fromStr); errFrom != nil {
+			armAcc.registryIncomplete = true
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: flow_history_file has invalid window.from timestamp %q", goalID, fromStr))
+			return false
+		}
+	}
 	return true
 }
 
@@ -1044,7 +1050,9 @@ func recordFlowAttemptReviewTelemetry(
 			fmt.Sprintf("goal %s: flow_history_file request %q has negative review_telemetry.known_duration_ms", goalID, reqID))
 		return false
 	}
-	flowCtx.knownRevDurByReq[reqID] = *tel.KnownDurationMS
+	if *tel.KnownDurationMS > flowCtx.knownRevDurByReq[reqID] {
+		flowCtx.knownRevDurByReq[reqID] = *tel.KnownDurationMS
+	}
 	return true
 }
 
@@ -1123,6 +1131,14 @@ func reconcileFlowAttemptStateAndUsage(
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("goal %s attempt %s: flow_history_file attempt state %q is not closed (stale snapshot)",
 				goal.GoalID, manAtt.AttemptID, state))
+	}
+	if createdStr := strings.TrimSpace(createdAt); createdStr != "" {
+		if _, err := time.Parse(time.RFC3339Nano, createdStr); err != nil {
+			ok = false
+			armAcc.registryIncomplete = true
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s attempt %s: flow_history_file has invalid attempt created_at %q", goal.GoalID, manAtt.AttemptID, createdStr))
+		}
 	}
 	if !reconcileFlowAttemptWaits(goal.GoalID, manAtt.RequestID, waits, linkedACPWallClockMS, flowCtx, armAcc, report) {
 		ok = false
@@ -2242,7 +2258,8 @@ func isCanonicalUUIDString(s string) bool {
 func checkSingleReviewGroupRounds(goalID, grp string, atts []PilotAttempt, report *PilotReport) bool {
 	ok := true
 	seenRounds := make(map[int]struct{}, len(atts))
-	seenCycles := make(map[int]struct{})
+	artelLastCycle := 0
+	artelNextOrd := 1
 	for idx, att := range atts {
 		if att.Round == nil {
 			continue
@@ -2261,23 +2278,22 @@ func checkSingleReviewGroupRounds(goalID, grp string, atts []PilotAttempt, repor
 					goalID, grp, att.AttemptID, r, idx+1))
 		}
 		if reqID, cycle, runOrd, isArtel := parseArtelRevmuxIdentity(att.ReviewTask, att.ReviewRun); isArtel {
-			if !checkArtelReviewAttemptIdentity(goalID, att, r, reqID, cycle, runOrd, seenCycles, report) {
+			if !checkArtelReviewAttemptIdentity(goalID, grp, att, reqID, cycle, runOrd, &artelLastCycle, &artelNextOrd, report) {
 				ok = false
 			}
-			seenCycles[cycle] = struct{}{}
 		}
 	}
 	return ok
 }
 
 func checkArtelReviewAttemptIdentity(
-	goalID string,
+	goalID, grp string,
 	att PilotAttempt,
-	declaredRound int,
 	scopeReqID string,
 	cycle int,
 	runOrd int,
-	seenCycles map[int]struct{},
+	lastCycle *int,
+	nextOrd *int,
 	report *PilotReport,
 ) bool {
 	ok := true
@@ -2287,25 +2303,47 @@ func checkArtelReviewAttemptIdentity(
 			fmt.Sprintf("goal %s attempt %s: Artel revmux task %q references request %q != manifest request_id %q",
 				goalID, att.AttemptID, att.ReviewTask, scopeReqID, att.RequestID))
 	}
-	if runOrd > declaredRound {
+	if strings.HasPrefix(grp, "req:") && strings.TrimPrefix(grp, "req:") != scopeReqID {
 		ok = false
 		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("goal %s attempt %s: Artel revmux run %q implies ordinal >= %d, contradicting declared round %d",
-				goalID, att.AttemptID, att.ReviewRun, runOrd, declaredRound))
+			fmt.Sprintf("goal %s attempt %s: Artel revmux task %q references request %q != resolved group %q",
+				goalID, att.AttemptID, att.ReviewTask, scopeReqID, grp))
 	}
-	if cycle == 1 && declaredRound == 1 && att.ReviewRun != "01-initial" {
+	if runOrd < 1 {
 		ok = false
 		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("goal %s attempt %s: Artel revmux round 1 expects run \"01-initial\", got %q", goalID, att.AttemptID, att.ReviewRun))
+			fmt.Sprintf("goal %s attempt %s: Artel revmux run %q missing numeric ordinal", goalID, att.AttemptID, att.ReviewRun))
+		return ok
 	}
-	if cycle > 1 {
-		if _, hadPrev := seenCycles[cycle-1]; !hadPrev {
+	switch {
+	case *lastCycle == 0:
+		if cycle != 1 || runOrd != 1 || att.ReviewRun != "01-initial" {
 			ok = false
 			report.CompletenessGaps = append(report.CompletenessGaps,
-				fmt.Sprintf("goal %s attempt %s: Artel revmux cycle %d (%s/%s) missing preceding cycle %d review",
-					goalID, att.AttemptID, cycle, att.ReviewTask, att.ReviewRun, cycle-1))
+				fmt.Sprintf("goal %s attempt %s: first Artel revmux run must be cycle 1 \"01-initial\", got cycle %d %q",
+					goalID, att.AttemptID, cycle, att.ReviewRun))
 		}
+	case cycle == *lastCycle:
+		if runOrd != *nextOrd {
+			ok = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s attempt %s: Artel revmux cycle %d expected run ordinal %d, got %d (%q)",
+					goalID, att.AttemptID, cycle, *nextOrd, runOrd, att.ReviewRun))
+		}
+	case cycle == *lastCycle+1:
+		if runOrd != 1 {
+			ok = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s attempt %s: Artel revmux cycle %d must start at run ordinal 1, got %d (%q)",
+					goalID, att.AttemptID, cycle, runOrd, att.ReviewRun))
+		}
+	default:
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("goal %s attempt %s: Artel revmux cycle %d out of sequence after cycle %d", goalID, att.AttemptID, cycle, *lastCycle))
 	}
+	*lastCycle = cycle
+	*nextOrd = runOrd + 1
 	return ok
 }
 
