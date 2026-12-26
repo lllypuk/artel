@@ -1067,13 +1067,23 @@ func parseAcceptanceCheckSourceID(sourceID string) (runGroupID, checkRunID strin
 }
 
 func supersedeAcceptanceBlockSignalsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
-	if err := supersedeAcceptanceBlockNotificationsTx(ctx, tx, requestID, now, reason); err != nil {
+	if err := supersedeAcceptanceBlockNotificationsTx(ctx, tx, requestID, now, reason, false); err != nil {
 		return err
 	}
-	if err := supersedeAcceptanceBlockCallbacksTx(ctx, tx, requestID, now, reason); err != nil {
+	if err := supersedeAcceptanceBlockCallbacksTx(ctx, tx, requestID, now, reason, false); err != nil {
 		return err
 	}
-	return supersedeAcceptanceBlockReactionsTx(ctx, tx, requestID, now, reason)
+	return supersedeAcceptanceBlockReactionsTx(ctx, tx, requestID, now, reason, false)
+}
+
+func supersedeParticipantlessAcceptanceBlockSignalsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
+	if err := supersedeAcceptanceBlockNotificationsTx(ctx, tx, requestID, now, reason, true); err != nil {
+		return err
+	}
+	if err := supersedeAcceptanceBlockCallbacksTx(ctx, tx, requestID, now, reason, true); err != nil {
+		return err
+	}
+	return supersedeAcceptanceBlockReactionsTx(ctx, tx, requestID, now, reason, true)
 }
 
 func latestBlockSourceIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {

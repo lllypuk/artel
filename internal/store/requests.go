@@ -1025,9 +1025,15 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 		return nil, err
 	}
 	if hasCreatedAt {
-		return c, t.write("INSERT INTO request_cards(record,id,request_id,created_at) VALUES(?,?,?,?)", c, id, t.RequestID, t.now)
+		if err := t.write("INSERT INTO request_cards(record,id,request_id,created_at) VALUES(?,?,?,?)", c, id, t.RequestID, t.now); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID); err != nil {
+			return nil, err
+		}
 	}
-	return c, t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID)
+	return c, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
 }
 
 func (t *requestTx) hasCompletedConsultationExchange(cardID string) (bool, error) {
@@ -1282,7 +1288,11 @@ func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error
 		return nil, err
 	}
 	if t.request.UsesReviewFlow() {
-		return t.moveReviewFlow(c, in, guard)
+		res, err := t.moveReviewFlow(c, in, guard)
+		if err != nil {
+			return nil, err
+		}
+		return res, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
 	}
 	if err = t.validateMove(c, in); err != nil {
 		return nil, err
@@ -1316,7 +1326,7 @@ func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error
 			return nil, err
 		}
 	}
-	return c, nil
+	return c, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
 }
 
 func (t *requestTx) message(in RequestInput) (any, error) {

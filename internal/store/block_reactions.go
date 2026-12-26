@@ -525,21 +525,25 @@ func supersedeReviewBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID,
 	return err
 }
 
-func supersedeAcceptanceBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
+func supersedeAcceptanceBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string, participantlessOnly bool) error {
 	exists, err := hasTable(ctx, tx, "block_reactions")
 	if err != nil || !exists {
 		return err
 	}
+	partClause := ""
+	if participantlessOnly {
+		partClause = " AND participant=''"
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE block_reactions SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND block_source=? AND state IN ('pending','received')`,
+ WHERE request_id=? AND block_source=? AND state IN ('pending','received')`+partClause,
 		now, reason, now, requestID, domain.RequestBlockSourceAcceptanceCheck); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
 		`UPDATE block_reactions SET superseded_at=COALESCE(superseded_at,?), superseded_reason=?, version=version+1, updated_at=?
  WHERE request_id=? AND block_source=? AND state IN ('analyzing','unknown','recommended')
-   AND (superseded_at IS NULL OR superseded_reason=?)`,
+   AND (superseded_at IS NULL OR superseded_reason=?)`+partClause,
 		now, reason, now, requestID, domain.RequestBlockSourceAcceptanceCheck, domain.BlockReactionSupersededBindingRevoked)
 	return err
 }

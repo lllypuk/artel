@@ -1427,15 +1427,9 @@ func TestAcceptanceChecksReworkAndWaiverOnNewCandidateInvalidatesStaleFailureSig
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
 		t.Fatal(err)
 	}
-	w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
-	if err != nil || w == nil || w.AcceptanceCheck == nil {
-		t.Fatalf("claim check on sha1: %+v err=%v", w, err)
-	}
-	if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, AcceptanceCheckFinish{
+	finishSingleClaimedCheck(t, s, projID, AcceptanceCheckFinish{
 		State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "failed on sha1",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}, time.Now().UTC(), func(time.Time) {})
 
 	// Rework card to replacement SHA B and accept SHA B.
 	sha2 := reworkCardToNewSHA(t, s, reqID, cardID)
@@ -1451,18 +1445,23 @@ func TestAcceptanceChecksReworkAndWaiverOnNewCandidateInvalidatesStaleFailureSig
 		t.Fatalf("late notification binding must not recreate stale SHA A failure, got %+v err=%v", nPage.Notifications, err)
 	}
 
-	// Pending callback for stale SHA A must NOT be claimable once SHA B is accepted.
-	cbPage, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
-	if err != nil || len(cbPage.Callbacks) != 1 {
-		t.Fatalf("expected 1 prior callback row before claim/waiver, got %+v err=%v", cbPage.Callbacks, err)
+	// Before waiver on B: active callbacks and late notifications must already be empty,
+	// ClaimCallback on stale A must be rejected, and full history must preserve A as superseded.
+	cbActiveBefore, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(cbActiveBefore.Callbacks) != 0 {
+		t.Fatalf("expected 0 active callbacks after rework to sha2, got %+v err=%v", cbActiveBefore.Callbacks, err)
 	}
-	if _, err := s.ClaimCallback(t.Context(), cbPage.Callbacks[0].ID, uuid.NewV4().String(), ClaimCallbackInput{
-		ExpectedVersion: cbPage.Callbacks[0].Version,
+	cbHistory, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID})
+	if err != nil || len(cbHistory.Callbacks) != 1 || cbHistory.Callbacks[0].State != domain.CallbackStateSuperseded || cbHistory.Callbacks[0].SupersededReason != "acceptance_checks_superseded" {
+		t.Fatalf("expected preserved superseded callback history for sha1, got %+v err=%v", cbHistory.Callbacks, err)
+	}
+	if _, err := s.ClaimCallback(t.Context(), cbHistory.Callbacks[0].ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cbHistory.Callbacks[0].Version,
 	}); err == nil {
-		t.Fatal("ClaimCallback must reject stale SHA A failure once replacement SHA B is accepted")
+		t.Fatal("ClaimCallback must reject superseded SHA A failure once replacement SHA B is accepted")
 	}
 
-	// Owner waives on replacement SHA B -> obsolete signals for SHA A are superseded cleanly.
+	// Owner waives on replacement SHA B -> still 0 active callbacks/notifications, history preserved.
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
 		CriteriaVersion: 1, Revision: sha2, Scope: "pilot", Reason: "waived on sha2",
 	}); err != nil {

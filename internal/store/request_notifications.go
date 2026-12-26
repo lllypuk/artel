@@ -1090,20 +1090,24 @@ func supersedeReviewBlockNotificationsTx(ctx context.Context, tx *sql.Tx, reques
 	return err
 }
 
-func supersedeAcceptanceBlockNotificationsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
+func supersedeAcceptanceBlockNotificationsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string, participantlessOnly bool) error {
 	exists, err := hasTable(ctx, tx, "request_notifications")
 	if err != nil || !exists {
 		return err
 	}
+	partClause := ""
+	if participantlessOnly {
+		partClause = " AND participant=''"
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_notifications SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND kind=? AND block_source=? AND state='pending'`,
+ WHERE request_id=? AND kind=? AND block_source=? AND state='pending'`+partClause,
 		now, reason, now, requestID, domain.NotificationKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
 		`UPDATE request_notifications SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND kind=? AND block_source=? AND state IN ('delivering','unknown','queued') AND superseded_at IS NULL`,
+ WHERE request_id=? AND kind=? AND block_source=? AND state IN ('delivering','unknown','queued') AND superseded_at IS NULL`+partClause,
 		now, reason, now, requestID, domain.NotificationKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck)
 	return err
 }

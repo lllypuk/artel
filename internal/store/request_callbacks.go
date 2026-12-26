@@ -787,20 +787,24 @@ func supersedeReviewBlockCallbacksTx(ctx context.Context, tx *sql.Tx, requestID,
 	return err
 }
 
-func supersedeAcceptanceBlockCallbacksTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
+func supersedeAcceptanceBlockCallbacksTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string, participantlessOnly bool) error {
 	exists, err := hasTable(ctx, tx, "request_callbacks")
 	if err != nil || !exists {
 		return err
 	}
+	partClause := ""
+	if participantlessOnly {
+		partClause = " AND participant=''"
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_callbacks SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND kind=? AND block_source=? AND state='pending'`,
+ WHERE request_id=? AND kind=? AND block_source=? AND state='pending'`+partClause,
 		now, reason, now, requestID, domain.CallbackKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
 		`UPDATE request_callbacks SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND kind=? AND block_source=? AND state IN ('dispatching','unknown','accepted','processing') AND superseded_at IS NULL`,
+ WHERE request_id=? AND kind=? AND block_source=? AND state IN ('dispatching','unknown','accepted','processing') AND superseded_at IS NULL`+partClause,
 		now, reason, now, requestID, domain.CallbackKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck)
 	return err
 }
