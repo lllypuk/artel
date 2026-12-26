@@ -420,7 +420,7 @@ func (o *handoffRecoveryObserver) observeIncomingRequest(f frame, paramsRaw json
 		o.uncertain = true
 		return
 	}
-	// Our client answers every permission request with outcome cancelled.
+	// Unapproved permission requests are answered with outcome cancelled.
 	// Record denial before validating opaque params or session ownership so a
 	// cancellation the client sends is never downgraded to harmless unknown.
 	o.denied = true

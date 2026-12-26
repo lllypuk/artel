@@ -278,6 +278,12 @@ func runCoordMCPSetup(t *testing.T, env *mcpTestEnv) (domain.RequestCard, domain
 func assertStaleSavePlanConflictAndErrorStats(t *testing.T, env *mcpTestEnv, claim, grant, cardID string) {
 	t.Helper()
 	env.tracker.Begin(claim)
+	okResps, okCode, _ := env.runMCPFrames(grant, []string{
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"artel_show","arguments":{}}}`,
+	})
+	if okCode != 0 || len(okResps) != 1 || strings.Contains(mustJSON(t, okResps[0].Result), `"isError":true`) {
+		t.Fatalf("artel_show call failed: code=%d resps=%+v", okCode, okResps)
+	}
 	conflictResps, code, _ := env.runMCPFrames(grant, []string{
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"artel_save_plan","arguments":{"expected_version":1,"text":"stale v1 before v0","card_ids":["` + cardID + `"]}}}`,
 	})
@@ -285,8 +291,8 @@ func assertStaleSavePlanConflictAndErrorStats(t *testing.T, env *mcpTestEnv, cla
 		t.Fatalf("stale save_plan call failed: code=%d resps=%+v", code, conflictResps)
 	}
 	assertMCPPlanZeroConflict(t, conflictResps[0].Result)
-	if stats, tracked := env.tracker.ConsumeStats(claim); !tracked || stats.Calls != 1 || stats.Errors != 1 {
-		t.Fatalf("expected save_plan 409 to record Calls=1 Errors=1, got stats=%+v tracked=%v", stats, tracked)
+	if stats, tracked := env.tracker.ConsumeStats(claim); !tracked || stats.Calls != 2 || stats.Errors != 1 {
+		t.Fatalf("expected 1 OK + 1 409 save_plan to record Calls=2 Errors=1, got stats=%+v tracked=%v", stats, tracked)
 	}
 }
 
@@ -901,6 +907,28 @@ func TestArtelctlMCPStatusFileRecordsSafeCounters(t *testing.T) {
 	}
 	if !st.Started || !st.Initialized || !st.ToolsListed || st.ToolCalls != 1 {
 		t.Fatalf("unexpected MCP bridge status counters: %+v", st)
+	}
+	assertReplacementBridgeUpdatesStatusFile(t, env, grant, statusFile)
+}
+
+func assertReplacementBridgeUpdatesStatusFile(t *testing.T, env *mcpTestEnv, grant, statusFile string) {
+	t.Helper()
+	// A replacement MCP bridge within the same turn (e.g. session/load -> session/new fallback)
+	// must be able to update the existing artel_mcp_status_v1 status file.
+	var in2, out2, errOut2 bytes.Buffer
+	in2.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}` + "\n")
+	in2.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artel_show","arguments":{}}}` + "\n")
+	in2.WriteString(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_show","arguments":{}}}` + "\n")
+	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", statusFile}, &in2, &out2, &errOut2); code != 0 {
+		t.Fatalf("replacement bridge mcpCmd failed: code=%d err=%q", code, errOut2.String())
+	}
+	raw2, err := local.ReadPrivateFile(statusFile)
+	if err != nil {
+		t.Fatalf("read replaced status file: %v", err)
+	}
+	var st2 mcpBridgeStatus
+	if err := json.Unmarshal(raw2, &st2); err != nil || !st2.Started || !st2.Initialized || st2.ToolCalls != 2 {
+		t.Fatalf("expected replacement bridge status ToolCalls=2, got %+v err=%v", st2, err)
 	}
 }
 

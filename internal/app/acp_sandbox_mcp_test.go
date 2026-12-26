@@ -43,11 +43,28 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 		{
 			name: "sandboxed_with_mcp_configured_unreachable",
 			obs: store.ACPTurnFinish{
-				ProfileSandboxed: true,
-				MCPAttached:      true,
-				ChannelState:     store.ACPChannelUnreachable,
+				ProfileSandboxed:  true,
+				MCPAttached:       true,
+				MCPStatusObserved: true,
+				MCPStarted:        true,
+				MCPInitialized:    true,
+				ChannelState:      store.ACPChannelUnreachable,
 			},
-			wantSubstr: "sandboxed adapter had the Artel stdio MCP bridge configured",
+			wantSubstr: "adapter had the Artel stdio MCP bridge configured",
+		},
+		{
+			name: "missing_mcp_status_does_not_mask_prompt_permission_denial",
+			obs: store.ACPTurnFinish{
+				ArtelTransport:           acp.ArtelTransportMCP,
+				ProfileSandboxed:         true,
+				MCPAttached:              true,
+				MCPStatusObserved:        false,
+				PermissionDenials:        1,
+				PermissionPromptDenials:  1,
+				PermissionDeniedNonArtel: 1,
+				ChannelState:             store.ACPChannelUnreachable,
+			},
+			wantSubstr: "category=permission_denied_tool, stage=prompt, scope=unknown_or_non_artel_tool",
 		},
 		{
 			name: "sandboxed_without_mcp_unreachable",

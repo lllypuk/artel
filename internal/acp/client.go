@@ -89,7 +89,7 @@ func (c *rpc) call(method string, params object, result any) error {
 			var approvedOptID string
 			var permissionApproved bool
 			if len(f.ID) > 0 && f.Method == "session/request_permission" {
-				approvedOptID, permissionApproved = c.allowScopedArtelMCPPermission(f.Params)
+				approvedOptID, permissionApproved = c.allowScopedArtelMCPPermissionFrame(c.rawFrame)
 			}
 			c.handoff.observeFrameWithPermission(method, f, c.rawFrame, permissionApproved)
 			if err := c.incoming(f, approvedOptID, permissionApproved); err != nil {
@@ -199,26 +199,9 @@ func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) e
 	return nil
 }
 
-type strictPermissionRequestParams struct {
-	SessionID string          `json:"sessionId"`
-	ToolCall  json.RawMessage `json:"toolCall"`
-	Options   json.RawMessage `json:"options"`
-}
-
-type strictPermissionToolCall struct {
-	Name     string          `json:"name"`
-	RawInput json.RawMessage `json:"rawInput"`
-	Args     json.RawMessage `json:"args"`
-}
-
-type strictPermissionOption struct {
-	OptionID string `json:"optionId"`
-	Kind     string `json:"kind"`
-}
-
-// decodeStrictObjectNoKeyCollision decodes a single JSON object rejecting
-// duplicate or Unicode/ASCII case-colliding keys.
-func decodeStrictObjectNoKeyCollision(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+// decodeStrictUniqueJSONObject decodes one JSON object rejecting duplicate or
+// Unicode simple-fold colliding keys (using strings.EqualFold).
+func decodeStrictUniqueJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) < 2 || trimmed[0] != '{' {
 		return nil, false
@@ -229,7 +212,7 @@ func decodeStrictObjectNoKeyCollision(raw json.RawMessage) (map[string]json.RawM
 		return nil, false
 	}
 	out := make(map[string]json.RawMessage)
-	seenFold := make(map[string]struct{})
+	keys := make([]string, 0, 8)
 	for dec.More() {
 		kTok, err := dec.Token()
 		if err != nil {
@@ -239,11 +222,12 @@ func decodeStrictObjectNoKeyCollision(raw json.RawMessage) (map[string]json.RawM
 		if !ok {
 			return nil, false
 		}
-		fold := strings.ToLower(key)
-		if _, dup := seenFold[fold]; dup {
-			return nil, false
+		for _, prev := range keys {
+			if strings.EqualFold(prev, key) {
+				return nil, false
+			}
 		}
-		seenFold[fold] = struct{}{}
+		keys = append(keys, key)
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
 			return nil, false
@@ -260,13 +244,48 @@ func decodeStrictObjectNoKeyCollision(raw json.RawMessage) (map[string]json.RawM
 	return out, true
 }
 
-func extractStrictSingleAliasString(fields map[string]json.RawMessage, aliases ...string) (string, bool) {
+func decodeExactJSONString(fields map[string]json.RawMessage, exactKey string) (string, bool) {
+	raw, exists := fields[exactKey]
+	if !exists {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil || s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func hasFoldedKeyOtherThan(fields map[string]json.RawMessage, exactKey string) bool {
+	for k := range fields {
+		if k != exactKey && strings.EqualFold(k, exactKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractStrictSingleAliasString(fields map[string]json.RawMessage, accepted ...string) (string, bool) {
 	var found string
 	matched := 0
-	for _, k := range aliases {
-		raw, exists := fields[k]
-		if !exists {
+	for k, raw := range fields {
+		isCandidate := false
+		isAcceptedExact := false
+		for _, alias := range accepted {
+			if k == alias {
+				isCandidate = true
+				isAcceptedExact = true
+				break
+			}
+			if strings.EqualFold(k, alias) {
+				isCandidate = true
+			}
+		}
+		if !isCandidate {
 			continue
+		}
+		if !isAcceptedExact {
+			return "", false
 		}
 		var s string
 		if json.Unmarshal(raw, &s) != nil || s == "" {
@@ -282,7 +301,7 @@ func extractStrictSingleAliasString(fields map[string]json.RawMessage, aliases .
 }
 
 func extractStrictMCPPermissionTarget(raw json.RawMessage) (server, tool string, ok bool) {
-	fields, valid := decodeStrictObjectNoKeyCollision(raw)
+	fields, valid := decodeStrictUniqueJSONObject(raw)
 	if !valid {
 		return "", "", false
 	}
@@ -303,22 +322,42 @@ func selectUnambiguousAllowOnceOption(rawOptions json.RawMessage) (string, bool)
 	seenIDs := make(map[string]struct{}, len(rawElems))
 	var chosen string
 	for _, elem := range rawElems {
-		if _, ok := decodeStrictObjectNoKeyCollision(elem); !ok {
+		optFields, ok := decodeStrictUniqueJSONObject(elem)
+		if !ok || hasFoldedKeyOtherThan(optFields, "optionId") || hasFoldedKeyOtherThan(optFields, "kind") {
 			return "", false
 		}
-		var opt strictPermissionOption
-		if json.Unmarshal(elem, &opt) != nil || opt.OptionID == "" {
+		optID, idOK := decodeExactJSONString(optFields, "optionId")
+		kind, kindOK := decodeExactJSONString(optFields, "kind")
+		if !idOK || !kindOK {
 			return "", false
 		}
-		if _, dup := seenIDs[opt.OptionID]; dup {
+		if _, dup := seenIDs[optID]; dup {
 			return "", false
 		}
-		seenIDs[opt.OptionID] = struct{}{}
-		if opt.Kind == "allow_once" && chosen == "" {
-			chosen = opt.OptionID
+		seenIDs[optID] = struct{}{}
+		if kind == "allow_once" && chosen == "" {
+			chosen = optID
 		}
 	}
 	return chosen, chosen != ""
+}
+
+// allowScopedArtelMCPPermissionFrame validates the full raw JSON-RPC envelope
+// before delegating to allowScopedArtelMCPPermission so duplicate/ambiguous
+// envelope fields (such as duplicate params) can never approve a request.
+func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool) {
+	fields, ok := handoffStrictFields(rawFrame, frameCanonicalKeys)
+	if !ok || fields["result"] != nil || fields["error"] != nil || fields["id"] == nil || fields["params"] == nil {
+		return "", false
+	}
+	var ver, method string
+	if json.Unmarshal(fields["jsonrpc"], &ver) != nil || ver != "2.0" {
+		return "", false
+	}
+	if json.Unmarshal(fields["method"], &method) != nil || method != "session/request_permission" {
+		return "", false
+	}
+	return c.allowScopedArtelMCPPermission(fields["params"])
 }
 
 // allowScopedArtelMCPPermission returns (optionID, true) ONLY when every strict
@@ -326,46 +365,60 @@ func selectUnambiguousAllowOnceOption(rawOptions json.RawMessage) (string, bool)
 //   - never in research mode;
 //   - only during session/prompt on the active sessionID (never during connect);
 //   - only when Artel explicitly attached its scoped stdio MCP server for this turn;
-//   - strict JSON key uniqueness (no duplicate or case-colliding keys) across
-//     params, toolCall, rawInput, args, and options;
+//   - strict Unicode simple-fold key uniqueness across params, toolCall, rawInput,
+//     args, and options, with exact key lookups (no case-insensitive struct folding);
+//   - params must not carry an explicit approved=false or non-boolean approved flag;
 //   - only for exact MCP dispatch (toolCall.name == "call_mcp_tool") targeting
 //     this turn's MCP server name AND a tool in this participant's exact allowlist;
-//   - no competing or ill-typed alias keys; if toolCall.args is supplied (even
-//     empty/malformed), it must also decode unambiguously and match rawInput;
+//   - no competing or case-variant aliases; if any key folds to "args", it must be
+//     exact "args" and decode unambiguously to the same server and tool as rawInput;
 //   - only via an unambiguous single-use "allow_once" option with unique optionId
 //     (never "allow_always" or duplicate optionIds).
+func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool string, ok bool) {
+	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
+	if !valid || hasFoldedKeyOtherThan(tcFields, "name") || hasFoldedKeyOtherThan(tcFields, "rawInput") ||
+		hasFoldedKeyOtherThan(tcFields, "args") {
+		return "", "", false
+	}
+	tcName, nameOK := decodeExactJSONString(tcFields, "name")
+	if !nameOK || tcName != "call_mcp_tool" {
+		return "", "", false
+	}
+	server, tool, ok = extractStrictMCPPermissionTarget(tcFields["rawInput"])
+	if !ok {
+		return "", "", false
+	}
+	if rawArgs, hasArgs := tcFields["args"]; hasArgs {
+		argServer, argTool, argOK := extractStrictMCPPermissionTarget(rawArgs)
+		if !argOK || argServer != server || argTool != tool {
+			return "", "", false
+		}
+	}
+	return server, tool, true
+}
+
 func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
 	if c.research != nil || c.method != "session/prompt" || !c.obs.MCPAttached ||
 		c.mcpServerName == "" || len(c.mcpAllowedTools) == 0 || c.sessionID == "" {
 		return "", false
 	}
-	top, ok := decodeStrictObjectNoKeyCollision(raw)
-	if !ok {
+	top, ok := decodeStrictUniqueJSONObject(raw)
+	if !ok || hasFoldedKeyOtherThan(top, "sessionId") || hasFoldedKeyOtherThan(top, "toolCall") ||
+		hasFoldedKeyOtherThan(top, "options") || hasFoldedKeyOtherThan(top, "approved") {
 		return "", false
 	}
-	var p strictPermissionRequestParams
-	if json.Unmarshal(raw, &p) != nil || p.SessionID != c.sessionID {
-		return "", false
-	}
-	tcFields, ok := decodeStrictObjectNoKeyCollision(top["toolCall"])
-	if !ok {
-		return "", false
-	}
-	var tc strictPermissionToolCall
-	if json.Unmarshal(top["toolCall"], &tc) != nil || tc.Name != "call_mcp_tool" {
-		return "", false
-	}
-	server, tool, ok := extractStrictMCPPermissionTarget(tcFields["rawInput"])
-	if !ok {
-		return "", false
-	}
-	if rawArgs, hasArgs := tcFields["args"]; hasArgs {
-		argServer, argTool, argOK := extractStrictMCPPermissionTarget(rawArgs)
-		if !argOK || argServer != server || argTool != tool {
+	if rawApproved, hasApproved := top["approved"]; hasApproved {
+		var approved bool
+		if json.Unmarshal(rawApproved, &approved) != nil || !approved {
 			return "", false
 		}
 	}
-	if server != c.mcpServerName {
+	sessID, sessOK := decodeExactJSONString(top, "sessionId")
+	if !sessOK || sessID != c.sessionID {
+		return "", false
+	}
+	server, tool, ok := extractScopedArtelMCPToolCall(top["toolCall"])
+	if !ok || server != c.mcpServerName {
 		return "", false
 	}
 	if _, allowed := c.mcpAllowedTools[tool]; !allowed {
@@ -382,13 +435,13 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 		return
 	}
 	c.obs.PermissionPromptDenials++
-	var p strictPermissionRequestParams
-	if json.Unmarshal(raw, &p) == nil {
-		var tc strictPermissionToolCall
-		if json.Unmarshal(p.ToolCall, &tc) == nil && tc.Name == "call_mcp_tool" {
-			if server, _, ok := extractStrictMCPPermissionTarget(tc.RawInput); ok && server == c.mcpServerName && c.mcpServerName != "" {
-				c.obs.PermissionDeniedArtelMCP++
-				return
+	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
+		if tcFields, tcOK := decodeStrictUniqueJSONObject(top["toolCall"]); tcOK {
+			if name, nOK := decodeExactJSONString(tcFields, "name"); nOK && name == "call_mcp_tool" {
+				if server, _, tOK := extractStrictMCPPermissionTarget(tcFields["rawInput"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
+					c.obs.PermissionDeniedArtelMCP++
+					return
+				}
 			}
 		}
 	}
@@ -708,7 +761,7 @@ type Turn struct {
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
 	// MCPServer attaches a per-turn scoped stdio MCP server in session/new and
-	// session/load for sandboxed adapters (never used in research mode).
+	// session/load when MCP transport is selected (never used in research mode).
 	MCPServer *MCPStdioServer
 	// MCPTargetAdapter optionally scopes MCPServer attachment to a canonical
 	// adapter slug (e.g. "agy"). A recognized different adapter always vetoes

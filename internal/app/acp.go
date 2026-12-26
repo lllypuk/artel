@@ -1671,7 +1671,7 @@ func finishTurnObservation(runObs acp.TurnObservation, key string, transportCfg 
 	obs.ProfileKey = key
 	obs.ProfileSandboxed = transportCfg.sandboxed
 	obs.ArtelTransport = transportCfg.transport
-	if obs.ArtelTransport == acp.ArtelTransportMCP && !obs.MCPAttached {
+	if obs.ArtelTransport == acp.ArtelTransportMCP && runObs.PromptStarted && !obs.MCPAttached {
 		// Auto mode vetoed by non-Agy adapter identity fell back to CLI.
 		obs.ArtelTransport = acp.ArtelTransportCLI
 	}

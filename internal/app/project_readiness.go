@@ -315,12 +315,8 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		(!reviewCheck.Required || reviewCheck.Status == CheckPass) &&
 		(!verifierCheck.Required || verifierCheck.Status == CheckPass)
 
-	coordTransport, _ := acpProj.Coordinator.EffectiveArtelTransport()
-	devTransport, _ := acpProj.Developer.EffectiveArtelTransport()
-	hasSandboxedOrMCPRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) ||
-		acp.ProfileUsesSandbox(acpProj.Developer.Command) ||
-		coordTransport == acp.ArtelTransportMCP ||
-		devTransport == acp.ArtelTransportMCP)
+	hasSandboxedRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) ||
+		acp.ProfileUsesSandbox(acpProj.Developer.Command))
 	return ProjectReadinessReport{
 		Ready:      ready,
 		Project:    summary,
@@ -332,7 +328,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 			Review:    reviewCheck,
 			Verifier:  verifierCheck,
 		},
-		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedOrMCPRole),
+		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
 	}, nil
 }

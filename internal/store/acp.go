@@ -926,7 +926,7 @@ func stalledACPReason(obs ACPTurnFinish) string {
 	if obs.PermissionConnectDenials > 0 {
 		return "turn ended without a recorded handoff (category=permission_denied_connect, stage=connect" + meta + "): Artel cancelled interactive permission request(s) during ACP session setup; inspect adapter sandbox/MCP permissions before resuming"
 	}
-	if obs.MCPAttached && obs.APICalls == 0 && ((!obs.MCPStatusObserved && obs.ChannelState == ACPChannelUnreachable) || (obs.MCPStatusObserved && (!obs.MCPStarted || !obs.MCPInitialized))) {
+	if obs.MCPAttached && obs.APICalls == 0 && obs.MCPStatusObserved && (!obs.MCPStarted || !obs.MCPInitialized) {
 		return "turn ended without a recorded handoff (category=mcp_not_connected, stage=connect" + meta + "): sandboxed/MCP adapter did not start or initialize the Artel stdio MCP bridge; inspect adapter MCP support, binary path, and sandbox rules before resuming"
 	}
 	if obs.PermissionDenials > 0 {
@@ -934,6 +934,9 @@ func stalledACPReason(obs ACPTurnFinish) string {
 	}
 	if obs.HandoffClearance == HandoffClearanceDenied {
 		return stalledAdapterClearanceDeniedReason(obs, meta)
+	}
+	if obs.MCPAttached && obs.APICalls == 0 && !obs.MCPStatusObserved && obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=mcp_not_connected, stage=connect" + meta + "): sandboxed/MCP adapter did not start or initialize the Artel stdio MCP bridge; inspect adapter MCP support, binary path, and sandbox rules before resuming"
 	}
 	if obs.ChannelState == ACPChannelUnreachable {
 		return stalledUnreachableReason(obs, meta)
@@ -1361,7 +1364,7 @@ func resolveACPSetupFailureTransition(
 			return tr
 		}
 		tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%d retries after %d attempts): %s", row.setupRetryCount, row.setupRetryCount+1, setupReason)
-		return tr
+		return appendConnectDenialDiagnostic(tr, obs)
 	}
 	sameProfilePriorPrompt := row.profileKey != "" && obs.ProfileKey != "" && obs.ProfileKey == row.profileKey
 	if obs.SetupMissingModelOption && sameProfilePriorPrompt {
@@ -1381,8 +1384,12 @@ func resolveACPSetupFailureTransition(
 		case row.setupRetryCount > 0:
 			tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%s after %d attempts): %s", formatRetryCount(row.setupRetryCount), row.setupRetryCount+1, setupReason)
 		}
-		return tr
+		return appendConnectDenialDiagnostic(tr, obs)
 	}
+	return appendConnectDenialDiagnostic(tr, obs)
+}
+
+func appendConnectDenialDiagnostic(tr acpFinishTransition, obs ACPTurnFinish) acpFinishTransition {
 	if tr.next == "blocked" && tr.reason != "" && obs.PermissionConnectDenials > 0 && !strings.Contains(tr.reason, "category=permission_denied_connect") {
 		tr.reason += " (category=permission_denied_connect, stage=connect" + formatSafeTurnDiagnosticMeta(obs) + ")"
 	}

@@ -347,6 +347,27 @@ func TestScopedArtelMCPPermissionApprovalAndFailClosedDenials(t *testing.T) {
 			name: "duplicate_option_id_across_allow_always_and_allow_once",
 			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"dup","kind":"allow_always"},{"optionId":"dup","kind":"allow_once"}]}`,
 		},
+		{
+			name: "case_variant_args_rejected",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"},"ARGS":{"ServerName":"evil","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "unrecognized_case_variant_alias_rejected",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"SERVERNAME":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "explicit_approved_false_rejected",
+			raw:  `{"sessionId":"sess-1","approved":false,"toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "unicode_simple_fold_key_collision_rejected",
+			raw:  "{\"sessionId\":\"sess-1\",\"toolCall\":{\"name\":\"call_mcp_tool\",\"rawInput\":{\"ServerName\":\"artel\",\"ToolName\":\"artel_card\",\"k\":1,\"\u212a\":2}},\"options\":[{\"optionId\":\"a\",\"kind\":\"allow_once\"}]}",
+		},
+	}
+	// Duplicate params in raw JSON-RPC envelope must also fail closed!
+	dupEnv := []byte(`{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"name":"run_command"}},"params":{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}}`)
+	if optID, ok := baseRPC().allowScopedArtelMCPPermissionFrame(dupEnv); ok || optID != "" {
+		t.Fatalf("duplicate params in raw RPC envelope must be rejected, got ok=%v optID=%q", ok, optID)
 	}
 	for _, tc := range deniedCases {
 		t.Run(tc.name, func(t *testing.T) {

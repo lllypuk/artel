@@ -82,11 +82,14 @@ type mcpToolCallResult struct {
 	IsError bool              `json:"isError,omitempty"`
 }
 
+const mcpBridgeStatusMarker = "artel_mcp_status_v1"
+
 type mcpBridgeStatus struct {
-	Started     bool `json:"started"`
-	Initialized bool `json:"initialized"`
-	ToolsListed bool `json:"tools_listed"`
-	ToolCalls   int  `json:"tool_calls"`
+	Marker      string `json:"marker"`
+	Started     bool   `json:"started"`
+	Initialized bool   `json:"initialized"`
+	ToolsListed bool   `json:"tools_listed"`
+	ToolCalls   int    `json:"tool_calls"`
 }
 
 type mcpStatusWriter struct {
@@ -95,11 +98,23 @@ type mcpStatusWriter struct {
 	created bool
 }
 
+func isExistingArtelMCPStatusFile(path string) bool {
+	raw, err := local.ReadPrivateFile(path)
+	if err != nil {
+		return false
+	}
+	var st mcpBridgeStatus
+	return json.Unmarshal(raw, &st) == nil && st.Marker == mcpBridgeStatusMarker && st.Started
+}
+
 func newMCPStatusWriter(path string) *mcpStatusWriter {
 	if path == "" {
 		return nil
 	}
-	w := &mcpStatusWriter{path: path, status: mcpBridgeStatus{Started: true}}
+	w := &mcpStatusWriter{
+		path:   path,
+		status: mcpBridgeStatus{Marker: mcpBridgeStatusMarker, Started: true},
+	}
 	w.flush()
 	return w
 }
@@ -113,10 +128,14 @@ func (w *mcpStatusWriter) flush() {
 		return
 	}
 	if !w.created {
-		// Never overwrite an existing unrelated private file on first publication.
+		// Create exclusively on first write; only replace an existing file if it
+		// already carries our own turn MCP status marker (for example, when a
+		// replacement bridge starts on session/load -> session/new fallback).
 		if err := local.WritePrivateFile(w.path, raw, false); err != nil {
-			w.path = ""
-			return
+			if !isExistingArtelMCPStatusFile(w.path) || local.WritePrivateFile(w.path, raw, true) != nil {
+				w.path = ""
+				return
+			}
 		}
 		w.created = true
 		return
