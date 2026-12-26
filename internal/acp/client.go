@@ -501,6 +501,9 @@ type Turn struct {
 	// MCPServer attaches a per-turn scoped stdio MCP server in session/new and
 	// session/load for sandboxed adapters (never used in research mode).
 	MCPServer *MCPStdioServer
+	// MCPRequireAdapter optionally restricts MCPServer attachment to runs whose
+	// negotiated initialize agentInfo identifies that canonical adapter (e.g. "agy").
+	MCPRequireAdapter string
 	// MCPPrompt overrides Prompt when MCPServer is attached to the session.
 	MCPPrompt    string
 	BeforePrompt func(sessionID string, info SessionInfo) error
@@ -621,9 +624,19 @@ func (c *rpc) prompt(text, sessionID string) (TurnObservation, error) {
 	}
 	return c.obs, nil
 }
+func (c *rpc) shouldAttachMCP(t Turn) bool {
+	if c.research != nil || t.MCPServer == nil || t.MCPServer.Name == "" || t.MCPServer.Command == "" {
+		return false
+	}
+	if t.MCPRequireAdapter == "" {
+		return true
+	}
+	return c.obs.Adapter != nil && *c.obs.Adapter == t.MCPRequireAdapter
+}
+
 func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 	mcpServers := []object{}
-	attachMCP := c.research == nil && t.MCPServer != nil && t.MCPServer.Name != "" && t.MCPServer.Command != ""
+	attachMCP := c.shouldAttachMCP(t)
 	if attachMCP {
 		args := t.MCPServer.Args
 		if args == nil {

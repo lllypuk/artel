@@ -122,9 +122,16 @@ func seedMCPProjectAndRequest(t *testing.T, s *store.Store, repo string) (string
 
 func runMCPGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	// #nosec G204 -- test git command on temporary directory
-	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+	fullArgs := append([]string{"-C", dir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)
+	// #nosec G204 -- test git command on temporary directory with isolated config
+	cmd := exec.CommandContext(t.Context(), "git", fullArgs...)
+	cmd.Env = append(os.Environ(),
+		"HOME="+t.TempDir(),
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -236,7 +243,7 @@ func runCoordMCPSetup(t *testing.T, env *mcpTestEnv) (domain.RequestCard, domain
 
 	resps, code, errOut := env.runMCPFrames(grant, []string{
 		`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":{"progressToken":"p1"},"name":"artel_start","arguments":{}}}`,
@@ -249,15 +256,36 @@ func runCoordMCPSetup(t *testing.T, env *mcpTestEnv) (domain.RequestCard, domain
 	if resps[0].Error == nil || resps[0].Error.Code != -32601 {
 		t.Fatalf("server/discover should return -32601, got %+v", resps[0])
 	}
+	if !strings.Contains(mustJSON(t, resps[1].Result), `"protocolVersion":"2025-03-26"`) {
+		t.Fatalf("initialize must echo supported protocolVersion 2025-03-26: %s", mustJSON(t, resps[1].Result))
+	}
 	if !strings.Contains(mustJSON(t, resps[2].Result), `"artel_close"`) {
 		t.Fatalf("coordinator tools/list must include artel_close: %s", mustJSON(t, resps[2].Result))
 	}
 	c1 := extractMCPToolCard(t, resps[4].Result)
 	c2 := extractMCPToolCard(t, resps[5].Result)
+	conflictResps, code, _ := env.runMCPFrames(grant, []string{
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"artel_save_plan","arguments":{"expected_version":1,"text":"stale v1 before v0","card_ids":["` + c1.ID + `"]}}}`,
+	})
+	if code != 0 || len(conflictResps) != 1 {
+		t.Fatalf("stale save_plan call failed: code=%d resps=%+v", code, conflictResps)
+	}
+	assertMCPPlanZeroConflict(t, conflictResps[0].Result)
 	if err := env.store.FinishACP(t.Context(), coordClaim, ""); err != nil {
 		t.Fatal(err)
 	}
 	return c1, c2
+}
+
+func assertMCPPlanZeroConflict(t *testing.T, res any) {
+	t.Helper()
+	var wrapped mcpToolCallResult
+	if err := json.Unmarshal([]byte(mustJSON(t, res)), &wrapped); err != nil || !wrapped.IsError || len(wrapped.Content) != 1 {
+		t.Fatalf("expected MCP 409 error for stale save_plan, got %+v", res)
+	}
+	if !strings.Contains(wrapped.Content[0].Text, `"current_version":0`) || !strings.Contains(wrapped.Content[0].Text, `"code":"conflict"`) {
+		t.Fatalf("MCP 409 must preserve explicit current_version:0, got %q", wrapped.Content[0].Text)
+	}
 }
 
 func startDevMCPTurnWithCommit(t *testing.T, env *mcpTestEnv, cardID string) (*store.ACPAssignment, app.RequestCredential, string, string) {
@@ -455,11 +483,24 @@ func TestArtelctlMCPAmbiguousPostReturnsIdempotencyKeyAndPreventsDuplicate(t *te
 	cred.Daemon = &proxyRec
 	grantFile := env.writeGrant("proxy-coord.grant", cred)
 
-	errPayload := runTruncatedMCPMessage(t, proxyRec.Endpoint, grantFile)
+	errKey := runTruncatedMCPMessage(t, proxyRec.Endpoint, grantFile)
+	// Prove the first POST actually committed durably BEFORE retrying.
+	beforeRaw, err := env.store.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: env.requestID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeCh struct {
+		Items []domain.ChannelMessage `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(mustJSON(t, beforeRaw)), &beforeCh); err != nil || len(beforeCh.Items) != 1 || beforeCh.Items[0].Text != "dedup check" {
+		t.Fatalf("expected first truncated POST to be durably committed before retry, got %s", mustJSON(t, beforeRaw))
+	}
+	committedID := beforeCh.Items[0].ID
+
 	var in2, out2, err2 bytes.Buffer
-	in2.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"dedup check","idempotency_key":"` + errPayload + `"}}}` + "\n")
-	if code := mcpCmd([]string{"--endpoint", proxyRec.Endpoint, "--agent-file", grantFile}, &in2, &out2, &err2); code != 0 || strings.Contains(out2.String(), `"isError":true`) {
-		t.Fatalf("idempotent retry failed: code=%d out=%s err=%s", code, out2.String(), err2.String())
+	in2.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"dedup check","idempotency_key":"` + errKey + `"}}}` + "\n")
+	if code := mcpCmd([]string{"--endpoint", proxyRec.Endpoint, "--agent-file", grantFile}, &in2, &out2, &err2); code != 0 || strings.Contains(out2.String(), `"isError":true`) || !strings.Contains(out2.String(), committedID) {
+		t.Fatalf("idempotent retry must return original committed message ID %s: code=%d out=%s err=%s", committedID, code, out2.String(), err2.String())
 	}
 	chRaw, err := env.store.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: env.requestID}, store.RequestQuery{})
 	if err != nil {
@@ -467,6 +508,55 @@ func TestArtelctlMCPAmbiguousPostReturnsIdempotencyKeyAndPreventsDuplicate(t *te
 	}
 	if strings.Count(mustJSON(t, chRaw), "dedup check") != 1 {
 		t.Fatalf("expected exactly 1 committed message after idempotent retry, got %s", mustJSON(t, chRaw))
+	}
+	assertMCPStrictArgumentsHelpAndReceiptValidation(t, env, grantFile, proxyRec.Endpoint)
+}
+
+func assertMCPStrictArgumentsHelpAndReceiptValidation(t *testing.T, env *mcpTestEnv, grantFile, endpoint string) {
+	t.Helper()
+	// --help must write usage to stdout and NOTHING to stderr.
+	var hOut, hErr bytes.Buffer
+	if code := mcpCmd([]string{"--help"}, strings.NewReader(""), &hOut, &hErr); code != 0 || !strings.Contains(hOut.String(), "Usage: artelctl mcp") || hErr.Len() != 0 {
+		t.Fatalf("--help unexpected: code=%d out=%q err=%q", code, hOut.String(), hErr.String())
+	}
+	// Explicit null/empty idempotency_key and duplicate JSON keys must be rejected BEFORE any HTTP POST.
+	badFrames := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write","idempotency_key":null}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write","idempotency_key":""}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","recipient":"coordinator","text":"must-not-write"}}}`,
+	}
+	var in, out, errOut bytes.Buffer
+	for _, f := range badFrames {
+		in.WriteString(f + "\n")
+	}
+	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &in, &out, &errOut); code != 0 {
+		t.Fatalf("badFrames exit=%d err=%q", code, errOut.String())
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var r mcpRPCResponse
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		assertMCPToolError(t, r.Result, "invalid_request", "")
+	}
+	chRaw, err := env.store.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: env.requestID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mustJSON(t, chRaw), "must-not-write") {
+		t.Fatalf("invalid idempotency_key or duplicate JSON field must not create a message: %s", mustJSON(t, chRaw))
+	}
+	// Receipt validation rejects non-canonical ID and foreign request_id on save_plan.
+	msgSpec, _ := lookupMCPTool("artel_message", domain.Coordinator)
+	planSpec, _ := lookupMCPTool("artel_save_plan", domain.Coordinator)
+	if validMCPSuccessReceipt(msgSpec, env.requestID, []byte(`{"id":"not-a-uuid"}`)) {
+		t.Fatal("non-canonical mutation receipt ID must be rejected")
+	}
+	if validMCPSuccessReceipt(planSpec, env.requestID, []byte(`{"request_id":"`+uuid.NewV4().String()+`","version":1}`)) {
+		t.Fatal("save_plan receipt with foreign request_id must be rejected")
+	}
+	if !validMCPSuccessReceipt(planSpec, env.requestID, []byte(`{"request_id":"`+env.requestID+`","version":1}`)) {
+		t.Fatal("valid save_plan receipt for expected request_id should pass")
 	}
 }
 

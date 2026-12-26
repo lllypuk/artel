@@ -81,7 +81,7 @@ type mcpToolCallResult struct {
 
 func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("artelctl mcp", flag.ContinueOnError)
-	fs.SetOutput(errOut)
+	fs.SetOutput(io.Discard)
 	var endpoint, agentFile string
 	fs.StringVar(&endpoint, "endpoint", "", "local loopback arteld URL")
 	fs.StringVar(&agentFile, "agent-file", "", "private per-turn assignment claim credential file")
@@ -177,7 +177,7 @@ func dispatchMCPRequest(client resultOwnerClient, grant app.RequestCredential, r
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": mcpProtocolVersion,
+				"protocolVersion": negotiateMCPProtocolVersion(req.Params),
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "artel", "version": "1"},
 			},
@@ -203,6 +203,19 @@ func dispatchMCPRequest(client resultOwnerClient, grant app.RequestCredential, r
 			Error:   &mcpRPCError{Code: -32601, Message: "Method not found"},
 		}
 	}
+}
+
+func negotiateMCPProtocolVersion(rawParams json.RawMessage) string {
+	var initParams struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if len(rawParams) > 0 && json.Unmarshal(rawParams, &initParams) == nil {
+		switch initParams.ProtocolVersion {
+		case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+			return initParams.ProtocolVersion
+		}
+	}
+	return mcpProtocolVersion
 }
 
 func mcpToolDefsForParticipant(participant string) []mcpToolDef {
@@ -252,7 +265,7 @@ func handleMCPToolCall(client resultOwnerClient, grant app.RequestCredential, ra
 	if err != nil {
 		return mcpToolErrorResult("invalid_request", err.Error()), nil
 	}
-	return executeMCPToolHTTP(client, spec, path, key, body), nil
+	return executeMCPToolHTTP(client, spec, grant.RequestID, path, key, body), nil
 }
 
 func decodeMCPArguments(raw json.RawMessage, allowed map[string]struct{}) (map[string]json.RawMessage, error) {
@@ -260,14 +273,44 @@ func decodeMCPArguments(raw json.RawMessage, allowed map[string]struct{}) (map[s
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return map[string]json.RawMessage{}, nil
 	}
-	var out map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &out); err != nil || out == nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, errors.New("tool arguments must be a JSON object")
 	}
-	for k := range out {
-		if _, ok := allowed[k]; !ok {
-			return nil, fmt.Errorf("unknown argument %q", k)
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, errors.New("tool arguments must be a JSON object")
+	}
+	out := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid tool arguments JSON")
 		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("invalid tool argument key")
+		}
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("duplicate argument %q", key)
+		}
+		if _, known := allowed[key]; !known {
+			return nil, fmt.Errorf("unknown argument %q", key)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("invalid value for argument %q", key)
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return nil, errors.New("invalid tool arguments JSON")
+	}
+	var trailing any
+	if !errors.Is(dec.Decode(&trailing), io.EOF) {
+		return nil, errors.New("trailing data after tool arguments")
 	}
 	return out, nil
 }
@@ -364,11 +407,7 @@ func buildMCPToolHTTP(spec mcpToolSpec, requestID string, args map[string]json.R
 		}
 		return path, "", nil, nil
 	}
-	rawKey, _, err := mcpArgString(args, "idempotency_key", false)
-	if err != nil {
-		return "", "", nil, err
-	}
-	key, err := resultKey(rawKey)
+	key, err := resolveMCPIdempotencyKey(args)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -377,6 +416,18 @@ func buildMCPToolHTTP(spec mcpToolSpec, requestID string, args map[string]json.R
 		return "", "", nil, err
 	}
 	return path, key, body, nil
+}
+
+func resolveMCPIdempotencyKey(args map[string]json.RawMessage) (string, error) {
+	raw, present := args["idempotency_key"]
+	if !present {
+		return resultKey("")
+	}
+	var key string
+	if err := json.Unmarshal(raw, &key); err != nil || !validCanonicalID(key) {
+		return "", errors.New("idempotency_key must be a canonical UUID")
+	}
+	return key, nil
 }
 
 func mcpArgCursor(args map[string]json.RawMessage, name string) (string, bool, error) {
@@ -641,7 +692,7 @@ func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) 
 	return body, nil
 }
 
-func executeMCPToolHTTP(client resultOwnerClient, spec mcpToolSpec, path, key string, body any) mcpToolCallResult {
+func executeMCPToolHTTP(client resultOwnerClient, spec mcpToolSpec, expectedRequestID, path, key string, body any) mcpToolCallResult {
 	reqClient := client
 	if spec.LongTimeout && client.client != nil {
 		cloned := *client.client
@@ -657,7 +708,7 @@ func executeMCPToolHTTP(client resultOwnerClient, spec mcpToolSpec, path, key st
 	if readErr != nil || len(data) > api.MaxSnapshot {
 		return mcpAmbiguousOrTransportError(spec.Method, key, "arteld response was interrupted or exceeded size limit", "failed to read arteld response")
 	}
-	return decodeMCPHTTPResult(spec, key, resp.StatusCode, data)
+	return decodeMCPHTTPResult(spec, expectedRequestID, key, resp.StatusCode, data)
 }
 
 func mcpAmbiguousOrTransportError(method, key, postDetail, getMsg string) mcpToolCallResult {
@@ -667,13 +718,13 @@ func mcpAmbiguousOrTransportError(method, key, postDetail, getMsg string) mcpToo
 	return mcpToolErrorResult("transport_error", getMsg)
 }
 
-func decodeMCPHTTPResult(spec mcpToolSpec, key string, statusCode int, data []byte) mcpToolCallResult {
+func decodeMCPHTTPResult(spec mcpToolSpec, expectedRequestID, key string, statusCode int, data []byte) mcpToolCallResult {
 	if statusCode >= 500 && statusCode <= 599 && spec.Method == http.MethodPost && key != "" {
 		return mcpOutcomeUnknownResult(key, fmt.Sprintf("arteld returned HTTP %d", statusCode))
 	}
 	validSuccess := statusCode == http.StatusOK || (spec.Method == http.MethodPost && statusCode == http.StatusCreated)
 	if validSuccess {
-		if !validMCPSuccessReceipt(spec, data) {
+		if !validMCPSuccessReceipt(spec, expectedRequestID, data) {
 			if spec.Method == http.MethodPost && key != "" {
 				return mcpOutcomeUnknownResult(key, "arteld returned an unreadable mutation receipt")
 			}
@@ -681,17 +732,19 @@ func decodeMCPHTTPResult(spec mcpToolSpec, key string, statusCode int, data []by
 		}
 		return mcpToolCallResult{Content: []mcpContentBlock{{Type: "text", Text: string(data)}}}
 	}
-	var apiErr struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(data, &apiErr) == nil && apiErr.Code != "" && apiErr.Message != "" {
-		return mcpToolErrorResult(apiErr.Code, apiErr.Message)
+	var domErr domain.Error
+	if json.Unmarshal(data, &domErr) == nil && domErr.Code != "" && domErr.Message != "" {
+		if encoded, err := json.Marshal(domErr); err == nil {
+			return mcpToolCallResult{
+				Content: []mcpContentBlock{{Type: "text", Text: string(encoded)}},
+				IsError: true,
+			}
+		}
 	}
 	return mcpToolErrorResult("api_error", fmt.Sprintf("API rejected operation (HTTP %d)", statusCode))
 }
 
-func validMCPSuccessReceipt(spec mcpToolSpec, data []byte) bool {
+func validMCPSuccessReceipt(spec mcpToolSpec, expectedRequestID string, data []byte) bool {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return false
@@ -704,12 +757,12 @@ func validMCPSuccessReceipt(spec mcpToolSpec, data []byte) bool {
 			RequestID string `json:"request_id"`
 			Version   int64  `json:"version"`
 		}
-		return json.Unmarshal(trimmed, &receipt) == nil && validCanonicalID(receipt.RequestID) && receipt.Version >= 1
+		return json.Unmarshal(trimmed, &receipt) == nil && receipt.RequestID == expectedRequestID && receipt.Version >= 1
 	}
 	var receipt struct {
 		ID string `json:"id"`
 	}
-	return json.Unmarshal(trimmed, &receipt) == nil && strings.TrimSpace(receipt.ID) != ""
+	return json.Unmarshal(trimmed, &receipt) == nil && validCanonicalID(receipt.ID)
 }
 
 func mcpOutcomeUnknownResult(key, detail string) mcpToolCallResult {

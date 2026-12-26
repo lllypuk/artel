@@ -174,9 +174,16 @@ func setupSandboxReadinessFixture(t *testing.T) sandboxReadinessFixture {
 		t.Fatal(err)
 	}
 	runGit := func(args ...string) {
-		// #nosec G204 -- test git command on temporary directory
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e.com")
+		fullArgs := append([]string{"-C", repo, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)
+		// #nosec G204 -- test git command on temporary directory with isolated config
+		cmd := exec.CommandContext(t.Context(), "git", fullArgs...)
+		cmd.Env = append(os.Environ(),
+			"HOME="+t.TempDir(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e.com",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e.com",
+		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
@@ -270,8 +277,16 @@ func assertConfigureTurnMCPBridge(t *testing.T, fx sandboxReadinessFixture, agyD
 	if !configureTurnMCPBridge(&tNonAgy, nonAgySandbox, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", a, nil) {
 		t.Fatal("expected ProfileUsesSandbox=true for non-Agy --sandbox profile")
 	}
-	if tNonAgy.MCPServer != nil || tNonAgy.MCPPrompt != "" {
-		t.Fatalf("non-Agy --sandbox profile must keep existing CLI prompt and empty mcpServers, got %+v", tNonAgy)
+	if tNonAgy.MCPRequireAdapter != "agy" {
+		t.Fatalf("generic --sandbox profile must require negotiated adapter \"agy\", got %+v", tNonAgy)
+	}
+	// Verify coordinator MCP prompt uses artel_save_plan/card_ids/idempotency_key rather than CLI flags.
+	coordAssign := &store.ACPAssignment{RequestID: uuid.NewV4().String(), Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow}
+	var tCoordAgy acp.Turn
+	configureTurnMCPBridge(&tCoordAgy, agyDev, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", coordAssign, nil)
+	if !strings.Contains(tCoordAgy.MCPPrompt, "artel_save_plan") || !strings.Contains(tCoordAgy.MCPPrompt, "card_ids") ||
+		!strings.Contains(tCoordAgy.MCPPrompt, "idempotency_key") || strings.Contains(tCoordAgy.MCPPrompt, "save-plan --expected-version") {
+		t.Fatalf("coordinator MCP prompt must use MCP save-plan guidance without CLI flags: %s", tCoordAgy.MCPPrompt)
 	}
 	var tPlain acp.Turn
 	if configureTurnMCPBridge(&tPlain, plainDev, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", a, nil) || tPlain.MCPServer != nil {

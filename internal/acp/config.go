@@ -141,11 +141,19 @@ func SandboxedAgyCommand(binary string) []string {
 	return []string{binary, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
 }
 
+func unwrapLaunchCommand(command []string) []string {
+	if spec, err := parseLaunch(command); err == nil && len(spec.targetCommand) > 0 {
+		return spec.targetCommand
+	}
+	return command
+}
+
 // ProfileUsesSandbox reports whether a configured adapter command explicitly
 // enables a terminal sandbox (--sandbox) where host CLI binaries or loopback
 // TCP may be unreachable from inside shell tools.
 func ProfileUsesSandbox(command []string) bool {
-	for _, arg := range command {
+	target := unwrapLaunchCommand(command)
+	for _, arg := range target {
 		if arg == "--sandbox" {
 			return true
 		}
@@ -153,17 +161,19 @@ func ProfileUsesSandbox(command []string) bool {
 	return false
 }
 
-// SupportsArtelStdioMCP reports whether a profile uses a known sandboxed ACP
+// SupportsArtelStdioMCP reports whether a profile uses a known sandboxed Agy
 // invocation that launches per-turn stdio mcpServers outside the terminal
-// sandbox (currently sandboxed agy acp --sandbox). Non-Agy adapters with
-// --sandbox keep their existing CLI path and empty mcpServers unless opted in.
+// sandbox (including /usr/bin/env wrappers and versioned/resolved binary names
+// produced by artelctl init). Unrelated sandboxed adapters remain excluded
+// unless they negotiate adapter identity "agy" at runtime.
 func SupportsArtelStdioMCP(command []string) bool {
-	if len(command) < 3 || filepath.Base(command[0]) != "agy" {
+	target := unwrapLaunchCommand(command)
+	if len(target) < 3 {
 		return false
 	}
 	hasACP := false
 	hasSandbox := false
-	for _, arg := range command[1:] {
+	for _, arg := range target[1:] {
 		switch arg {
 		case "acp":
 			hasACP = true
@@ -171,7 +181,26 @@ func SupportsArtelStdioMCP(command []string) bool {
 			hasSandbox = true
 		}
 	}
-	return hasACP && hasSandbox
+	if !hasACP || !hasSandbox {
+		return false
+	}
+	if filepath.Base(target[0]) == "agy" {
+		return true
+	}
+	gen := SandboxedAgyCommand(target[0])
+	return len(target) == len(gen) && equalStrings(target[1:], gen[1:])
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func AgyAutoOptions() []Option {

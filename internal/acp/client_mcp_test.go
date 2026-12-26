@@ -81,11 +81,12 @@ for line in sys.stdin:
 	if err != nil || !obs2.MCPAttached || !obs2.SessionReused || obs2.PermissionDenials != 1 || obs2.HandoffClearance != HandoffClearanceDenied {
 		t.Fatalf("turn 2 unexpected: obs=%+v err=%v", obs2, err)
 	}
-	assertCapturedMCPFrames(t, captureFile)
+	assertCapturedMCPFrames(t, captureFile, artelctl)
+	assertAdapterGatedMCPAttachment(t, script, home, workspace, artelctl)
 	assertSandboxProfileClassifiers(t)
 }
 
-func assertCapturedMCPFrames(t *testing.T, captureFile string) {
+func assertCapturedMCPFrames(t *testing.T, captureFile, wantArtelctl string) {
 	t.Helper()
 	// #nosec G304 -- reading temporary test capture file
 	raw, err := os.ReadFile(captureFile)
@@ -93,7 +94,7 @@ func assertCapturedMCPFrames(t *testing.T, captureFile string) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, want := range []string{"/tmp/claim1.grant", "/tmp/claim2.grant", "MCP_PROMPT_TURN_1", "MCP_PROMPT_TURN_2"} {
+	for _, want := range []string{"MCP_PROMPT_TURN_1", "MCP_PROMPT_TURN_2"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("captured ACP frames missing %q:\n%s", want, text)
 		}
@@ -104,33 +105,82 @@ func assertCapturedMCPFrames(t *testing.T, captureFile string) {
 	if !strings.Contains(text, `"outcome": "cancelled"`) && !strings.Contains(text, `"outcome":"cancelled"`) {
 		t.Fatalf("expected permission request cancelled:\n%s", text)
 	}
-	var foundNew bool
+	wantGrants := map[string]string{
+		"session/new":  "/tmp/claim1.grant",
+		"session/load": "/tmp/claim2.grant",
+	}
+	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
 		var entry struct {
-			Method string         `json:"method"`
-			Params map[string]any `json:"params"`
+			Method string `json:"method"`
+			Params struct {
+				MCPServers []MCPStdioServer `json:"mcpServers"`
+			} `json:"params"`
 		}
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.Method == "session/new" {
-			servers, _ := entry.Params["mcpServers"].([]any)
-			if len(servers) != 1 {
-				t.Fatalf("expected 1 mcpServer in session/new, got %+v", entry.Params)
-			}
-			foundNew = true
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue
 		}
+		wantGrant, ok := wantGrants[entry.Method]
+		if !ok {
+			continue
+		}
+		if len(entry.Params.MCPServers) != 1 {
+			t.Fatalf("%s expected 1 mcpServer, got %+v", entry.Method, entry.Params.MCPServers)
+		}
+		srv := entry.Params.MCPServers[0]
+		if srv.Name != "artel" || srv.Command != wantArtelctl || len(srv.Args) != 5 ||
+			srv.Args[0] != "mcp" || srv.Args[4] != wantGrant {
+			t.Fatalf("%s unexpected mcpServer entry: %+v", entry.Method, srv)
+		}
+		seen[entry.Method] = true
 	}
-	if !foundNew {
-		t.Fatal("missing captured session/new frame")
+	if !seen["session/new"] || !seen["session/load"] {
+		t.Fatalf("missing captured session frames: %+v", seen)
+	}
+}
+
+func assertAdapterGatedMCPAttachment(t *testing.T, script, home, workspace, artelctl string) {
+	t.Helper()
+	// mock-acp.py reports agentInfo.name="mock-agy" (adapter "agy").
+	// Requiring "codex" must leave mcpServers=[] and fall back to shell Prompt!
+	capSkip := filepath.Join(home, "captured-skip.jsonl")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	obs, err := Run(ctx, Turn{
+		Profile:           Profile{Command: []string{script, capSkip}, Home: home, Model: "m1"},
+		Workspace:         workspace,
+		Artelctl:          artelctl,
+		Prompt:            "CLI_FALLBACK_PROMPT",
+		MCPPrompt:         "MCP_SHOULD_NOT_ATTACH",
+		MCPRequireAdapter: "codex",
+		MCPServer:         &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+	})
+	if err != nil || obs.MCPAttached {
+		t.Fatalf("expected MCPAttached=false when negotiated adapter != MCPRequireAdapter: obs=%+v err=%v", obs, err)
+	}
+	// #nosec G304 -- reading temporary test capture file
+	raw, err := os.ReadFile(capSkip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "CLI_FALLBACK_PROMPT") || strings.Contains(string(raw), "MCP_SHOULD_NOT_ATTACH") {
+		t.Fatalf("expected CLI fallback prompt when MCP skipped:\n%s", raw)
 	}
 }
 
 func assertSandboxProfileClassifiers(t *testing.T) {
 	t.Helper()
-	if !ProfileUsesSandbox(SandboxedAgyCommand("/usr/bin/agy")) || ProfileUsesSandbox([]string{"/usr/bin/codex-acp"}) {
+	if !ProfileUsesSandbox(SandboxedAgyCommand("/usr/bin/agy")) ||
+		!ProfileUsesSandbox([]string{"/usr/bin/env", "FOO=1", "/opt/agy-1.2", "acp", "--sandbox"}) ||
+		ProfileUsesSandbox([]string{"/usr/bin/codex-acp"}) {
 		t.Fatal("ProfileUsesSandbox classification mismatch")
 	}
 	if !SupportsArtelStdioMCP(SandboxedAgyCommand("/usr/bin/agy")) ||
+		!SupportsArtelStdioMCP([]string{"/usr/bin/env", "FOO=1", "/usr/bin/agy", "acp", "--sandbox"}) ||
+		!SupportsArtelStdioMCP(SandboxedAgyCommand("/opt/agy-1.2")) ||
+		!SupportsArtelStdioMCP(append([]string{"/usr/bin/env", "FOO=1"}, SandboxedAgyCommand("/opt/agy-1.2")...)) ||
 		SupportsArtelStdioMCP([]string{"/usr/bin/codex-acp", "--sandbox"}) ||
 		SupportsArtelStdioMCP([]string{"/usr/bin/agy", "acp"}) {
-		t.Fatal("SupportsArtelStdioMCP must only match sandboxed agy acp profiles")
+		t.Fatal("SupportsArtelStdioMCP classification mismatch")
 	}
 }
