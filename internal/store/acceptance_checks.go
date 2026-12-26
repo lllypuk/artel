@@ -581,11 +581,115 @@ func (t *requestTx) effectiveInspectionRevision(explicitRevision string) (string
 	if !ready || len(cards) == 0 {
 		return "", nil
 	}
+	return t.resolveReadyInspectionRevision(criteria, latestRun, cards)
+}
+
+func (t *requestTx) resolveReadyInspectionRevision(
+	criteria *domain.RequestAcceptanceCriteria,
+	latestRun *domain.AcceptanceCheckRun,
+	cards []domain.VerifiedCard,
+) (string, error) {
 	if latestRun != nil && slices.Equal(cards, latestRun.Cards) {
 		return latestRun.Revision, nil
 	}
-	if len(cards) == 1 && cards[0].Revision != "" {
-		return cards[0].Revision, nil
+	if reviewRev, err := t.latestReviewRevisionForCards(cards); err != nil {
+		return "", err
+	} else if reviewRev != "" {
+		return reviewRev, nil
+	}
+	if shared := sharedCardRevision(cards); shared != "" {
+		return shared, nil
+	}
+	return t.latestFullWaiverRevision(criteria)
+}
+
+func (t *requestTx) latestReviewRevisionForCards(cards []domain.VerifiedCard) (string, error) {
+	hasReviews, err := hasTable(t.ctx, t.tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return "", err
+	}
+	var raw []byte
+	err = t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1", t.RequestID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var rev domain.RequestReview
+	if err := json.Unmarshal(raw, &rev); err != nil {
+		return "", err
+	}
+	if rev.HeadRevision != "" && slices.Equal(cards, rev.Cards) {
+		return rev.HeadRevision, nil
+	}
+	return "", nil
+}
+
+func sharedCardRevision(cards []domain.VerifiedCard) string {
+	if len(cards) == 0 || cards[0].Revision == "" {
+		return ""
+	}
+	first := cards[0].Revision
+	for _, c := range cards[1:] {
+		if c.Revision != first {
+			return ""
+		}
+	}
+	return first
+}
+
+// latestFullWaiverRevision infers the candidate revision for a multi-card
+// request whose checks were satisfied exclusively via waivers (no check run or
+// review yet), requiring every waiver to cover criteria.Version and post-date
+// the latest accepted card timestamp so stale waivers before a rework never win.
+func (t *requestTx) latestFullWaiverRevision(criteria *domain.RequestAcceptanceCriteria) (string, error) {
+	if criteria == nil || len(criteria.Checks) == 0 {
+		return "", nil
+	}
+	waivers, err := loadRequestAcceptanceWaiversTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || len(waivers) == 0 {
+		return "", err
+	}
+	cardsMap, err := loadRequestCardsMapTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return "", err
+	}
+	var latestAcceptedAt string
+	for _, c := range cardsMap {
+		if c.Acceptance != nil && c.Acceptance.AcceptedAt > latestAcceptedAt {
+			latestAcceptedAt = c.Acceptance.AcceptedAt
+		}
+	}
+	requiredIDs := make(map[string]struct{}, len(criteria.Checks))
+	for _, spec := range criteria.Checks {
+		requiredIDs[spec.ID] = struct{}{}
+	}
+	// Walk newest waivers first to find the most recent revision where all
+	// required checks have valid waivers for criteria.Version.
+	byRev := make(map[string]map[string]struct{})
+	var revOrder []string
+	for i := len(waivers) - 1; i >= 0; i-- {
+		w := waivers[i]
+		if w.CriteriaVersion != criteria.Version || !validRevision(w.Revision) {
+			continue
+		}
+		if _, ok := requiredIDs[w.CheckID]; !ok {
+			continue
+		}
+		if latestAcceptedAt != "" && w.CreatedAt < latestAcceptedAt {
+			continue
+		}
+		if byRev[w.Revision] == nil {
+			byRev[w.Revision] = make(map[string]struct{})
+			revOrder = append(revOrder, w.Revision)
+		}
+		byRev[w.Revision][w.CheckID] = struct{}{}
+	}
+	for _, r := range revOrder {
+		if len(byRev[r]) == len(requiredIDs) {
+			return r, nil
+		}
 	}
 	return "", nil
 }

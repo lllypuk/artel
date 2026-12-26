@@ -430,26 +430,40 @@ func (s *Store) LookupWorktreeCleanupIntent(ctx context.Context, projectID, key,
 	return out, true, tx.Commit()
 }
 
+// CleaningWorkspace pairs a workspace left in 'cleaning' state with its owning
+// project_id so startup recovery looks up the exact (project_id, cleanup_key)
+// intent without cross-project collisions.
+type CleaningWorkspace struct {
+	ProjectID string
+	Workspace RequestWorkspace
+}
+
 // ListCleaningWorkspaces returns every workspace currently left in 'cleaning'
-// state (for startup or pre-cleanup recovery).
-func (s *Store) ListCleaningWorkspaces(ctx context.Context) ([]RequestWorkspace, error) {
+// state alongside its owning project_id (for startup recovery).
+func (s *Store) ListCleaningWorkspaces(ctx context.Context) ([]CleaningWorkspace, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, "SELECT request_id FROM request_workspaces WHERE state=?", RequestWorkspaceCleaning)
+	rows, err := tx.QueryContext(ctx, `SELECT w.request_id, r.project_id
+ FROM request_workspaces w
+ JOIN work_requests r ON r.id = w.request_id
+ WHERE w.state=?`, RequestWorkspaceCleaning)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	type pair struct {
+		reqID, projID string
+	}
+	var pairs []pair
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var p pair
+		if err := rows.Scan(&p.reqID, &p.projID); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		ids = append(ids, id)
+		pairs = append(pairs, p)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -458,54 +472,23 @@ func (s *Store) ListCleaningWorkspaces(ctx context.Context) ([]RequestWorkspace,
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	out := make([]RequestWorkspace, 0, len(ids))
-	for _, id := range ids {
-		ws, found, err := loadRequestWorkspace(ctx, tx, id)
+	out := make([]CleaningWorkspace, 0, len(pairs))
+	for _, p := range pairs {
+		ws, found, err := loadRequestWorkspace(ctx, tx, p.reqID)
 		if err != nil {
 			return nil, err
 		}
 		if found {
-			out = append(out, ws)
+			out = append(out, CleaningWorkspace{ProjectID: p.projID, Workspace: ws})
 		}
-	}
-	return out, tx.Commit()
-}
-
-// ListWorktreeCleanupIntents returns all unfinished cleanup intents for
-// startup crash reconciliation.
-func (s *Store) ListWorktreeCleanupIntents(ctx context.Context) ([]WorktreeCleanupIntent, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at
- FROM worktree_cleanup_intents ORDER BY created_at ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []WorktreeCleanupIntent
-	for rows.Next() {
-		var intent WorktreeCleanupIntent
-		if err := rows.Scan(
-			&intent.ProjectID, &intent.Key, &intent.PayloadHash, &intent.TargetBranch,
-			&intent.TargetRevision, &intent.PreviewDigest, &intent.ItemsJSON, &intent.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, intent)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	return out, tx.Commit()
 }
 
 // LookupWorktreeCleanupIntentByKey returns the unfinished cleanup intent owned
-// by cleanupKey (matched directly against request_workspaces.cleanup_key).
-func (s *Store) LookupWorktreeCleanupIntentByKey(ctx context.Context, cleanupKey string) (WorktreeCleanupIntent, bool, error) {
-	if !observerUUID(cleanupKey) {
+// by (projectID, cleanupKey) matched directly against request_workspaces.cleanup_key.
+func (s *Store) LookupWorktreeCleanupIntentByKey(ctx context.Context, projectID, cleanupKey string) (WorktreeCleanupIntent, bool, error) {
+	if !observerUUID(projectID) || !observerUUID(cleanupKey) {
 		return WorktreeCleanupIntent{}, false, nil
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -515,7 +498,7 @@ func (s *Store) LookupWorktreeCleanupIntentByKey(ctx context.Context, cleanupKey
 	defer func() { _ = tx.Rollback() }()
 	var out WorktreeCleanupIntent
 	err = tx.QueryRowContext(ctx, `SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at
- FROM worktree_cleanup_intents WHERE key=? LIMIT 1`, cleanupKey).Scan(
+ FROM worktree_cleanup_intents WHERE project_id=? AND key=?`, projectID, cleanupKey).Scan(
 		&out.ProjectID, &out.Key, &out.PayloadHash, &out.TargetBranch,
 		&out.TargetRevision, &out.PreviewDigest, &out.ItemsJSON, &out.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {

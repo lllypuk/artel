@@ -160,7 +160,8 @@ func (w *RequestWorkspaces) RecoverInterruptedWorktreeCleanups(ctx context.Conte
 		return nil
 	}
 	m := w.currentManager()
-	for _, ws := range cleaning {
+	for _, cw := range cleaning {
+		ws := cw.Workspace
 		unlock, lErr := w.lockPath(ctx, ws.ProjectRoot)
 		if lErr != nil {
 			continue
@@ -170,7 +171,7 @@ func (w *RequestWorkspaces) RecoverInterruptedWorktreeCleanups(ctx context.Conte
 		case intact:
 			_ = w.store.RollbackWorktreeCleanup(ctx, ws.RequestID, ws.CleanupKey)
 		case gone:
-			if intent, ok, iErr := w.store.LookupWorktreeCleanupIntentByKey(ctx, ws.CleanupKey); iErr == nil && ok {
+			if intent, ok, iErr := w.store.LookupWorktreeCleanupIntentByKey(ctx, cw.ProjectID, ws.CleanupKey); iErr == nil && ok {
 				_, _ = w.store.FinishWorktreeCleanup(ctx, ws.RequestID, ws.CleanupKey, intent.TargetBranch, intent.TargetRevision)
 			}
 		}
@@ -295,16 +296,19 @@ func (w *RequestWorkspaces) reconcileCleaningIntentItem(
 		item.BranchKept = true
 		return item, true, nil
 	}
-	item := ii.Item
-	item.Eligible = false
-	item.WorkspaceState = store.RequestWorkspaceCleaning
 	if intact {
-		if rbErr := w.store.RollbackWorktreeCleanup(persistCtx, ws.RequestID, key); rbErr == nil {
-			item.WorkspaceState = store.RequestWorkspaceReady
+		if rbErr := w.store.RollbackWorktreeCleanup(persistCtx, ws.RequestID, key); rbErr != nil {
+			return domain.WorktreeCleanupItem{}, false, rbErr
 		}
+		item := ii.Item
+		item.Eligible = false
+		item.WorkspaceState = store.RequestWorkspaceReady
+		item.SkipReasons = append(item.SkipReasons, "cleanup_interrupted")
+		return item, false, nil
 	}
-	item.SkipReasons = append(item.SkipReasons, "cleanup_interrupted")
-	return item, false, nil
+	// Workspace remains unresolved in 'cleaning' state: fail loudly without
+	// saving a 200 receipt so the durable intent survives for retry/startup recovery.
+	return domain.WorktreeCleanupItem{}, false, domain.Conflict("worktree cleanup interrupted and unresolved; retry after filesystem recovery")
 }
 
 func (w *RequestWorkspaces) finalizeCleanupReceipt(
@@ -418,13 +422,15 @@ func (w *RequestWorkspaces) removeOneVerifiedCleanupCandidate(
 			item.BranchKept = true
 			return item, true, nil
 		}
-		actualState := store.RequestWorkspaceCleaning
 		if intact {
-			if rbErr := w.store.RollbackWorktreeCleanup(finishCtx, ws.RequestID, key); rbErr == nil {
-				actualState = store.RequestWorkspaceReady
+			if rbErr := w.store.RollbackWorktreeCleanup(finishCtx, ws.RequestID, key); rbErr != nil {
+				return domain.WorktreeCleanupItem{}, false, rbErr
 			}
+			return skipWith(store.RequestWorkspaceReady, "worktree_remove_failed")
 		}
-		return skipWith(actualState, "worktree_remove_failed")
+		// Workspace remains in 'cleaning' (e.g., partial .deleting failure):
+		// fail loudly and preserve durable intent instead of retiring it with HTTP 200.
+		return domain.WorktreeCleanupItem{}, false, MapWorkspaceAPIError(rmErr)
 	}
 	updatedWS, finErr := w.store.FinishWorktreeCleanup(finishCtx, ws.RequestID, key, targetBranch, expectedTargetRev)
 	if finErr != nil {

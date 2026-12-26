@@ -1208,3 +1208,92 @@ func assertOverlappingCleanupIntentDoesNotTakeCredit(t *testing.T, s *store.Stor
 		t.Fatalf("intent A must not take credit for cleanup B: %s (%v)", resA.Body, err)
 	}
 }
+
+// Observable failures (revmux 03 [21], [23], [25]):
+//   - Active index.lock in worktree admin dir blocks cleanup preview & execution.
+//   - Recovery refuses to delete a relocated worktree's admin dir (git worktree move).
+//   - Recovery finishes an already-emptied admin dir left after marker-last unlink.
+func TestRevmux03CleanupIndexLockMovedWorktreeAndEmptyAdminDir(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, nil)
+	ws := NewRequestWorkspaces(s, dataDir)
+
+	mkMerged := func(name string) (string, string) {
+		res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
+			uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r domain.Request
+		_ = json.Unmarshal(res.Body, &r)
+		sha, _ := completeSingleCardRequest(t, s, ws, r.ID, name+".txt", name+"\n", nil, nil)
+		runAcceptanceTestGit(t, repoDir, "merge", "--no-ff", "-m", "merge "+name, sha)
+		return r.ID, sha
+	}
+	rMoved, _ := mkMerged("moved_wt")
+	rEmpty, shaEmpty := mkMerged("empty_admin")
+
+	// [25]: Active index.lock skips cleanup with git_operation_in_progress.
+	wsMoved, _, _ := s.RequestWorkspace(t.Context(), rMoved)
+	idxLock := filepath.Join(wsMoved.Identity.AdminGitDir, "index.lock")
+	if err := os.WriteFile(idxLock, []byte("lock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevLocked, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", []string{rMoved})
+	if err != nil || prevLocked.EligibleCount != 0 || !slices.Contains(prevLocked.Skipped[0].SkipReasons, "git_operation_in_progress") {
+		t.Fatalf("expected index.lock to block cleanup preview, got %+v (%v)", prevLocked, err)
+	}
+	_ = os.Remove(idxLock)
+
+	// [23]: Relocated worktree (gitdir backpointer moved) MUST NOT have its admin dir deleted on recovery!
+	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, rMoved, uuid.NewV4().String(), wsMoved); err != nil {
+		t.Fatal(err)
+	}
+	movedDest := filepath.Join(t.TempDir(), "relocated-wt")
+	runAcceptanceTestGit(t, repoDir, "worktree", "move", wsMoved.WorktreePath, movedDest)
+	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Lstat(wsMoved.Identity.AdminGitDir); statErr != nil {
+		t.Fatalf("recovery deleted relocated worktree admin dir: %v", statErr)
+	}
+	wsMovedAfter, _, _ := s.RequestWorkspace(t.Context(), rMoved)
+	if wsMovedAfter.State == store.RequestWorkspaceCleaned {
+		t.Fatal("relocated worktree must not be marked cleaned")
+	}
+
+	// [21]: Crash after marker-last unlink leaves an empty admin dir -> recovery removes it & finishes to cleaned.
+	prevEmpty, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", []string{rEmpty})
+	if err != nil || prevEmpty.EligibleCount != 1 {
+		t.Fatalf("preview empty: %v %+v", err, prevEmpty)
+	}
+	keyEmpty := uuid.NewV4().String()
+	inEmpty := domain.WorktreeCleanupExecuteInput{TargetBranch: "main", PreviewDigest: prevEmpty.PreviewDigest, Confirm: true, RequestIDs: []string{rEmpty}}
+	hashEmpty, _ := hashCleanupExecuteInput(proj.ID, inEmpty)
+	itemsEmpty, _ := json.Marshal([]cleanupIntentItem{{RequestID: rEmpty, ResultRevision: shaEmpty, Item: prevEmpty.Eligible[0]}})
+	if err := s.SaveWorktreeCleanupIntent(t.Context(), store.WorktreeCleanupIntent{
+		ProjectID: proj.ID, Key: keyEmpty, PayloadHash: hashEmpty,
+		TargetBranch: "main", TargetRevision: prevEmpty.TargetRevision,
+		PreviewDigest: prevEmpty.PreviewDigest, ItemsJSON: string(itemsEmpty),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wsEmpty, _, _ := s.RequestWorkspace(t.Context(), rEmpty)
+	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, rEmpty, keyEmpty, wsEmpty); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(wsEmpty.WorktreePath)
+	_ = os.RemoveAll(wsEmpty.Identity.AdminGitDir)
+	if err := os.Mkdir(wsEmpty.Identity.AdminGitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wsEmptyAfter, _, _ := s.RequestWorkspace(t.Context(), rEmpty)
+	if wsEmptyAfter.State != store.RequestWorkspaceCleaned {
+		t.Fatalf("expected empty-admin-dir workspace finished to cleaned, got %s", wsEmptyAfter.State)
+	}
+}
