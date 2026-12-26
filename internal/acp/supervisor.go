@@ -25,6 +25,8 @@ const (
 	commandSupervisorName        = "arteld-command-supervisor"
 	researchSupervisorName       = "arteld-acp-research-supervisor"
 	cleanupTimeout               = 5 * time.Second
+	stopConfirmTimeout           = 250 * time.Millisecond
+	stopConfirmPollInterval      = 1 * time.Millisecond
 	supervisorNormalTeardownMark = "T\n"
 	defaultMaxCmdStdout          = 8 << 20
 	defaultMaxCmdStderr          = 64 << 10
@@ -84,6 +86,7 @@ const (
 	adapterExited
 	adapterStoppedBySupervisor
 	adapterStoppedExternally
+	adapterStopUnconfirmed
 )
 
 type adapterCheckResult struct {
@@ -317,6 +320,12 @@ func superviseAdapterProcess(pid int, lifetime io.Reader, kill func(pidfd int) e
 }
 
 func confirmAdapterAliveByStop(pid, pidfd int) adapterCheckResult {
+	return confirmAdapterAliveByStopWith(pid, pidfd, stopConfirmTimeout, func(sig unix.Signal) error {
+		return signalAdapterPID(pid, pidfd, sig)
+	})
+}
+
+func confirmAdapterAliveByStopWith(pid, pidfd int, timeout time.Duration, sendSignal func(unix.Signal) error) adapterCheckResult {
 	for {
 		var ws unix.WaitStatus
 		wpid, err := unix.Wait4(pid, &ws, unix.WNOHANG|unix.WUNTRACED, nil)
@@ -324,10 +333,13 @@ func confirmAdapterAliveByStop(pid, pidfd int) adapterCheckResult {
 			continue
 		}
 		if err != nil {
-			return adapterCheckResult{
-				kind:   adapterExited,
-				status: supervisedStatus{ExitCode: -1, Signaled: true},
+			if errors.Is(err, unix.ECHILD) {
+				return adapterCheckResult{
+					kind:   adapterExited,
+					status: supervisedStatus{ExitCode: -1, Signaled: true},
+				}
 			}
+			return adapterCheckResult{kind: adapterStopUnconfirmed}
 		}
 		if wpid > 0 {
 			if ws.Stopped() {
@@ -340,35 +352,60 @@ func confirmAdapterAliveByStop(pid, pidfd int) adapterCheckResult {
 		}
 		break
 	}
-	if err := signalAdapterPID(pid, pidfd, unix.SIGSTOP); err != nil {
-		return adapterCheckResult{
-			kind:   adapterExited,
-			status: reapAdapterBlocking(pid, false),
+	if err := sendSignal(unix.SIGSTOP); err != nil {
+		if status, exited := tryReapAdapter(pid); exited {
+			return adapterCheckResult{kind: adapterExited, status: status}
 		}
+		return adapterCheckResult{kind: adapterStopUnconfirmed}
 	}
+	deadline := time.Now().Add(timeout)
 	for {
 		var ws unix.WaitStatus
-		wpid, err := unix.Wait4(pid, &ws, unix.WUNTRACED, nil)
+		wpid, err := unix.Wait4(pid, &ws, unix.WNOHANG|unix.WUNTRACED, nil)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
-		if err != nil || wpid <= 0 {
+		if err != nil {
+			if errors.Is(err, unix.ECHILD) {
+				return adapterCheckResult{
+					kind:   adapterExited,
+					status: supervisedStatus{ExitCode: -1, Signaled: true},
+				}
+			}
+			return adapterCheckResult{kind: adapterStopUnconfirmed}
+		}
+		if wpid > 0 {
+			if ws.Stopped() {
+				if ws.StopSignal() == unix.SIGSTOP {
+					return adapterCheckResult{kind: adapterStoppedBySupervisor}
+				}
+				return adapterCheckResult{kind: adapterStoppedExternally}
+			}
 			return adapterCheckResult{
 				kind:   adapterExited,
-				status: supervisedStatus{ExitCode: -1, Signaled: true},
+				status: waitStatusToSupervised(ws, false),
 			}
 		}
-		if ws.Stopped() {
-			if ws.StopSignal() == unix.SIGSTOP {
-				return adapterCheckResult{kind: adapterStoppedBySupervisor}
-			}
-			return adapterCheckResult{kind: adapterStoppedExternally}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return adapterCheckResult{kind: adapterStopUnconfirmed}
 		}
-		return adapterCheckResult{
-			kind:   adapterExited,
-			status: waitStatusToSupervised(ws, false),
+		sleepFor := min(remaining, stopConfirmPollInterval)
+		if pidfd >= 0 {
+			pollAdapterExit(pidfd, sleepFor)
+		} else {
+			time.Sleep(sleepFor)
 		}
 	}
+}
+
+func pollAdapterExit(pidfd int, timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	ms := max(int(timeout/time.Millisecond), 1)
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}} // #nosec G115 -- Valid open descriptor.
+	_, _ = unix.Poll(fds, ms)
 }
 
 // signalAdapterPID delivers sig via pidfd when available, falling back to

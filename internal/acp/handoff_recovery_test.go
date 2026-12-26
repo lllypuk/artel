@@ -810,6 +810,29 @@ func TestHandoffRecoverySuperviseRealProcessModes(t *testing.T) {
 		})
 		handoffRecoveryAssertSpontaneousVeto(t, status)
 	})
+
+	t.Run("SIGSTOP failure or unconfirmed stop falls back to immediate non-teardown SIGKILL", func(t *testing.T) {
+		pid, release := startPaused(t)
+		defer release()
+		check := confirmAdapterAliveByStopWith(pid, -1, 15*time.Millisecond, func(unix.Signal) error {
+			return unix.EPERM
+		})
+		if check.kind != adapterStopUnconfirmed {
+			t.Fatalf("SIGSTOP error kind=%v want adapterStopUnconfirmed", check.kind)
+		}
+		// Simulate SIGSTOP cleared by SIGCONT before observation (send no stop).
+		check = confirmAdapterAliveByStopWith(pid, -1, 15*time.Millisecond, func(unix.Signal) error {
+			return nil
+		})
+		if check.kind != adapterStopUnconfirmed {
+			t.Fatalf("timeout kind=%v want adapterStopUnconfirmed", check.kind)
+		}
+		if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		status := reapAdapterBlocking(pid, false)
+		handoffRecoveryAssertSpontaneousVeto(t, status)
+	})
 }
 
 // Observable failure: when normal teardown arrives alongside an already-waitable
@@ -890,6 +913,25 @@ func TestHandoffRecoveryStoppedBranchSIGKILLVetoes(t *testing.T) {
 		})
 		if !killed {
 			t.Fatal("supervisor must kill externally stopped adapter")
+		}
+		handoffRecoveryAssertSpontaneousVeto(t, status)
+	})
+	t.Run("unconfirmed stop kills immediately with Teardown=false", func(t *testing.T) {
+		killed := false
+		status := waitSupervisedAdapter(adapterSupervision{
+			tryWait:          func() (supervisedStatus, bool) { return supervisedStatus{}, false },
+			waitEvent:        func() supervisorStopKind { return supervisorStopNormal },
+			confirmAliveStop: func() adapterCheckResult { return adapterCheckResult{kind: adapterStopUnconfirmed} },
+			kill: func() error {
+				killed = true
+				return nil
+			},
+			waitBlocking: func(teardownAllowed bool, killErr error) supervisedStatus {
+				return waitStatusToSupervised(sigkill, teardownAllowed && killErr == nil)
+			},
+		})
+		if !killed {
+			t.Fatal("supervisor must kill adapter when stop confirmation times out or fails")
 		}
 		handoffRecoveryAssertSpontaneousVeto(t, status)
 	})
