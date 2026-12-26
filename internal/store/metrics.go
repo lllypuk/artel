@@ -1648,7 +1648,7 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 	unblockTimes = append(unblockTimes, extra...)
 	if !hasRequestTurn {
 		for _, m := range ds.messages[reqID] {
-			if m.Author == "arteld" && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
+			if m.Author == "arteld" && !m.NonBlockingNotice && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
 				if !slices.ContainsFunc(unblockTimes, func(u time.Time) bool { return !u.Before(m.CreatedAt) }) {
 					return time.Time{}, false
 				}

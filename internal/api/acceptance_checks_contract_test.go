@@ -130,6 +130,12 @@ func TestAcceptanceChecksOpenAPIContractAndStrictSpecValidation(t *testing.T) {
 		t.Fatalf("expected acceptance_check work_blocked event, got %s", eventsBody)
 	}
 
+	// OpenAPI validation of GET /v1/stats/requests/{id} while blocked by acceptance_check_unavailable!
+	statsBody := request(t, h, http.MethodGet, "/v1/stats/requests/"+req.ID, "", "", http.StatusOK)
+	if !strings.Contains(string(statsBody), `"kind":"acceptance_check_unavailable"`) {
+		t.Fatalf("expected LiveBlocker.kind=acceptance_check_unavailable in stats request, got %s", statsBody)
+	}
+
 	// 5. POST /acp/v1/requests/{id}/checks/{check}/waive validates against AcceptanceCheckWaiver!
 	request(t, h, http.MethodPost, "/acp/v1/requests/"+req.ID+"/checks/br_form/waive",
 		`{"criteria_version":1,"revision":"`+sha1+`","scope":"pilot","reason":"verified manually"}`,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -92,14 +93,15 @@ type loadedTransition struct {
 }
 
 type loadedMessage struct {
-	RowID         int64
-	ID            string
-	RequestID     string
-	Author        string
-	Recipient     string
-	ResponderKind domain.ExternalAssistanceSource
-	CreatedAt     time.Time
-	ReleasedBlock bool
+	RowID             int64
+	ID                string
+	RequestID         string
+	Author            string
+	Recipient         string
+	ResponderKind     domain.ExternalAssistanceSource
+	CreatedAt         time.Time
+	ReleasedBlock     bool
+	NonBlockingNotice bool
 }
 
 type loadedDecision struct {
@@ -238,6 +240,7 @@ type loadedAcceptanceRun struct {
 	Revision        string
 	State           domain.AcceptanceCheckRunState
 	Summary         string
+	RequestedBy     string
 	SupersededBy    string
 	CreatedAt       time.Time
 	FinishedAt      *time.Time
@@ -624,15 +627,19 @@ func loadMessagesForScope(ctx context.Context, tx *sql.Tx, projectID, requestID 
 		if err != nil {
 			return nil, err
 		}
+		nonBlocking := m.Author == "arteld" &&
+			(strings.HasPrefix(m.Text, "Required acceptance checks failed on ") ||
+				strings.HasPrefix(m.Text, "Owner waived blocking infrastructure checks on "))
 		out[m.RequestID] = append(out[m.RequestID], loadedMessage{
-			RowID:         rowID,
-			ID:            m.ID,
-			RequestID:     m.RequestID,
-			Author:        m.Author,
-			Recipient:     m.Recipient,
-			ResponderKind: m.ResponderKind,
-			CreatedAt:     ts,
-			ReleasedBlock: released != 0,
+			RowID:             rowID,
+			ID:                m.ID,
+			RequestID:         m.RequestID,
+			Author:            m.Author,
+			Recipient:         m.Recipient,
+			ResponderKind:     m.ResponderKind,
+			CreatedAt:         ts,
+			ReleasedBlock:     released != 0,
+			NonBlockingNotice: nonBlocking,
 		})
 	}
 	return out, rows.Err()
@@ -1145,6 +1152,7 @@ func loadAcceptanceRunsForScope(ctx context.Context, tx *sql.Tx, projectID, requ
 			Revision:        run.Revision,
 			State:           domain.AcceptanceCheckRunState(state),
 			Summary:         run.Summary,
+			RequestedBy:     run.RequestedBy,
 			SupersededBy:    supersededBy,
 			CreatedAt:       createdAt,
 			FinishedAt:      finishedAt,

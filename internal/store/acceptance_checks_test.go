@@ -1281,15 +1281,25 @@ func TestAcceptanceChecksOwnerRetryRejectedOverACPBlockAfterReworkWaiver(t *test
 	}
 	defer func() { _ = s.Close() }()
 
+	t0 := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
+	now := t0
+	s.SetACPClock(func() time.Time { return now })
+
 	checks := []domain.AcceptanceCheckSpec{
 		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
 		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
 	}
 	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
 	one := 1
+	now = t0.Add(time.Minute)
 	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(_ string) AcceptanceCheckFinish {
 		return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "assertion failed"}
 	})
+	// Turnless path (#156): non-blocking acceptance_check rework notice must not suppress QueuedSince!
+	checkDoneAt := now
+	now = t0.Add(2 * time.Minute)
+	assertCoordinatorQueuedSince(t, s, reqID, checkDoneAt)
+
 	// Coordinator wakes for rework and hits an unrelated ACP timeout block.
 	triggerCoordinatorACPBlock(t, s, projID, "timeout")
 	// Owner waives representative failure integ_a -> emits a newer participant-less acceptance_check event for browser_b.
@@ -1301,6 +1311,71 @@ func TestAcceptanceChecksOwnerRetryRejectedOverACPBlockAfterReworkWaiver(t *test
 	// Owner run-checks must still be rejected while coordinator is blocked by ACP!
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err == nil {
 		t.Fatal("owner run-checks must be rejected when coordinator is blocked by ACP even after participant-less rework waiver event")
+	}
+}
+
+// Observable failure (adversarial-1 / revmux 06): an owner-initiated run-checks
+// retry after an ordinary verifier failure (with no owner message, decision, or
+// waiver) must count as an intervention (unknown responder, 0 autonomous_accepted)
+// and invalidate prior flow SnapshotID, while coordinator-requested runs remain
+// autonomous.
+func TestAcceptanceChecksOwnerRetryCountsAsFlowInterventionAndInvalidatesSnapshot(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	t0 := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	now := t0
+	s.SetACPClock(func() time.Time { return now })
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	one, zero := 1, 0
+	now = t0.Add(time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	finishSingleClaimedCheck(t, s, projID, AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "flaky"}, t0.Add(2*time.Minute), func(ts time.Time) { now = ts })
+
+	fromT := t0.Add(-time.Hour)
+	toT := t0.Add(time.Hour)
+	snapBefore, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner explicitly retries run-checks while coordinator is idle; retry passes -> coordinator closes.
+	now = t0.Add(3 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatalf("owner run-checks retry: %v", err)
+	}
+	if _, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT, SnapshotID: snapBefore.SnapshotID,
+	}); err == nil || !strings.Contains(err.Error(), "snapshot") {
+		t.Fatalf("owner run-checks retry must invalidate prior flow SnapshotID, got %v", err)
+	}
+	finishSingleClaimedCheck(t, s, projID, AcceptanceCheckFinish{State: domain.AcceptanceCheckPassed, ExitCode: &zero, Summary: "green"}, t0.Add(4*time.Minute), func(ts time.Time) { now = ts })
+	now = t0.Add(5 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Summary: "closed after owner retry", Verification: "passed on retry", Revision: sha1,
+	}); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	rep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toT, AsOf: toT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	au := rep.Summary.Autonomy
+	if au.AutonomousAccepted != 0 || au.AcceptedWithIntervention != 1 || au.RequestsWithUnknownResponder != 1 || au.RequestsWithHuman != 0 {
+		t.Fatalf("owner-retried close must count as accepted_with_intervention (unknown responder), got %+v", au)
 	}
 }
 

@@ -4714,7 +4714,7 @@ components:
       additionalProperties: false
       required: [kind, outcome, failure_kind, stop_reason, turn_phase, adapter, profile_key, configured_model]
       properties:
-        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked]}
+        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked, acceptance_check_unavailable, acceptance_check_timed_out, acceptance_check_interrupted, acceptance_check_error, acceptance_check_blocked]}
         outcome: {$ref: '#/components/schemas/NullableString'}
         failure_kind: {$ref: '#/components/schemas/NullableString'}
         stop_reason: {$ref: '#/components/schemas/NullableString'}
