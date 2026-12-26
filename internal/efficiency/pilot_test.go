@@ -518,6 +518,7 @@ func TestPilotFailedFirstAttemptCounterexampleAndZeroAccepted(t *testing.T) {
 				g.Attempts[0].Usage = makeVerifiedUsage(30, 10, 10, 10, 2, 0.3)
 				g.Attempts[0].Turns = iPtr(2)
 				g.Attempts[1].Usage = makeVerifiedUsage(10, 5, 5, 5, 1, 0.1)
+				g.Attempts[1].RequestID = g.Attempts[0].RequestID
 				g.Attempts = append([]efficiency.PilotAttempt{{
 					AttemptID: g.GoalID + "-acp-failed-0",
 					Kind:      efficiency.PilotAttemptACPRequest,
@@ -1673,5 +1674,135 @@ func TestPilotRound6StatusAutonomyWallClockAndRetryProfileGuards(t *testing.T) {
 		},
 	}); err != nil || rep.Decision != efficiency.PilotDecisionProtocolViolation {
 		t.Fatalf("retry after blocked round 1 must remain in initial profile and detect model drift: err=%v rep=%v", err, rep)
+	}
+}
+
+func TestPilotRound7ClosedExternalFlowOverflowReverseAndNonOverlapGuards(t *testing.T) {
+	validWin := map[string]any{"as_of": "2026-12-26T10:30:00Z", "from": "2026-11-28T10:30:00Z", "to": "2026-12-26T10:30:00Z"}
+
+	// 1. stats reviews request_state=closed_external contradicts accepted_autonomous without external_completion field.
+	mClosedExt := makeBaselineWinning3PairManifest()
+	mClosedExt.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/rev-ext.json"
+	_, revExport := makeRealStoreExports()
+	revClosedExt := revExport
+	revClosedExt.RequestState = "closed_external"
+	if rep, err := writeManifestAndAnalyze(t, mClosedExt, map[string]any{"artifacts/rev-ext.json": revClosedExt}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("closed_external stats reviews must block accepted_autonomous and monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+
+	// 2. Flow-history usage overflow (total:null, overflow:true) and missing_turns (3/4) must fail & block monetary savings.
+	mFlow := makeBaselineWinning3PairManifest()
+	mFlow.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-ov.json"
+	if rep, err := writeManifestAndAnalyze(t, mFlow, map[string]any{
+		"artifacts/fh-ov.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "created_at": "2026-12-26T10:00:00Z", "review_rounds": 1,
+					"usage": map[string]any{"acp_turns": 4, "total_tokens": map[string]any{"total": nil, "overflow": true, "reported_turns": 4, "total_turns": 4}},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("flow usage overflow must fail and block monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+	if rep, err := writeManifestAndAnalyze(t, mFlow, map[string]any{
+		"artifacts/fh-ov.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "created_at": "2026-12-26T10:00:00Z", "review_rounds": 1,
+					"usage": map[string]any{
+						"acp_turns":           4,
+						"input_tokens":        map[string]any{"total": 2000, "reported_turns": 3, "missing_turns": 1, "total_turns": 4},
+						"output_tokens":       map[string]any{"total": 1000, "reported_turns": 4, "total_turns": 4},
+						"cached_read_tokens":  map[string]any{"total": 5000, "reported_turns": 4, "total_turns": 4},
+						"cached_write_tokens": map[string]any{"total": 500, "reported_turns": 4, "total_turns": 4},
+						"total_tokens":        map[string]any{"total": 8500, "reported_turns": 3, "missing_turns": 1, "total_turns": 4},
+					},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("flow usage missing_turns must fail and block monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+
+	// 3. Flow-history omitting manifest ACP request B must fail & block monetary savings.
+	mFlowMiss := makeBaselineWinning3PairManifest()
+	gFM := &mFlowMiss.Pairs[0].Goals[1]
+	gFM.FlowHistoryFile = "artifacts/fh-a-only.json"
+	gFM.Attempts[1].RequestID = "req-1s"
+	gFM.Attempts = append(gFM.Attempts, efficiency.PilotAttempt{
+		AttemptID: "p1-sc-acp-b", Kind: efficiency.PilotAttemptACPRequest, Status: efficiency.PilotAttemptStatusBlocked,
+		RequestID: "req-1s-b", Turns: iPtr(1), Usage: makeVerifiedUsage(100, 50, 50, 10, 1, 0.05),
+	})
+	if rep, err := writeManifestAndAnalyze(t, mFlowMiss, map[string]any{
+		"artifacts/fh-a-only.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item":     map[string]any{"unit_id": "u1", "attempts_count": 1},
+				"attempts": []map[string]any{{"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("manifest ACP request absent from flow_history must fail and block monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+}
+
+func TestPilotRound7TerminalBindingNonOverlapAndAmbiguousStandaloneFail(t *testing.T) {
+	// 1. Without flow history: completed A (with passing review bound to A) followed by completed B (no review) must fail!
+	mNoFlow := makeBaselineWinning3PairManifest()
+	gNF := &mNoFlow.Pairs[0].Goals[1]
+	gNF.Attempts[1].RequestID = "req-1s"
+	gNF.Attempts = append(gNF.Attempts, efficiency.PilotAttempt{
+		AttemptID: "p1-sc-acp-b", Kind: efficiency.PilotAttemptACPRequest, Status: efficiency.PilotAttemptStatusCompleted,
+		RequestID: "req-1s-b", Turns: iPtr(2), Usage: makeVerifiedUsage(500, 100, 200, 50, 2, 0.2),
+	})
+	if rep, err := writeManifestAndAnalyze(t, mNoFlow, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.SelfCheck.Goals[0].VerifiedFirstPass || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("terminal review on A when terminal ACP is B must fail: err=%v decision=%v firstPass=%v cost=%+v", err, rep.Decision, rep.SelfCheck.Goals[0].VerifiedFirstPass, rep.CostComparison)
+	}
+
+	// 2. Stats reviews request_id mismatch on review attempt must block monetary_savings_confirmed.
+	mReqMis := makeBaselineWinning3PairManifest()
+	mReqMis.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/rev-mis.json"
+	mReqMis.Pairs[0].Goals[0].Attempts = append(mReqMis.Pairs[0].Goals[0].Attempts, efficiency.PilotAttempt{
+		AttemptID: "p1-base-acp-2", Kind: efficiency.PilotAttemptACPRequest, Status: efficiency.PilotAttemptStatusCompleted,
+		RequestID: "req-1b-2", Turns: iPtr(1), Usage: makeVerifiedUsage(100, 50, 50, 10, 1, 0.05),
+	})
+	mReqMis.Pairs[0].Goals[0].Attempts[1].RequestID = "req-1b-2"
+	mReqMis.Pairs[0].Goals[0].Attempts[2].RequestID = "req-1b-2"
+	_, revExport := makeRealStoreExports()
+	if rep, err := writeManifestAndAnalyze(t, mReqMis, map[string]any{"artifacts/rev-mis.json": revExport}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("stats reviews request_id mismatch must block monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+
+	// 3. Same-request Artel-scheduled ACP wall_clock_active_ms (90k) + stats reviews review duration (45k) > total_acceptance_ms (105k).
+	mNonOv := makeBaselineWinning3PairManifest()
+	mNonOv.Pairs[0].Goals[0].Attempts[0].SourceFile = "artifacts/rev-nonov.json"
+	mNonOv.Pairs[0].Goals[0].TotalAcceptanceMS = i64(105_000)
+	revNonOv := revExport
+	revNonOv.ACP.Totals.Effort.Total.WallClockActiveMS = i64(90_000)
+	d1, d2 := int64(25_000), int64(20_000)
+	revNonOv.Rounds[0].Revmux.DurationMS = &d1
+	revNonOv.Rounds[1].Revmux.DurationMS = &d2
+	if rep, err := writeManifestAndAnalyze(t, mNonOv, map[string]any{"artifacts/rev-nonov.json": revNonOv}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("Artel-scheduled ACP (90k) + review (45k) > total_acceptance_ms (105k) must fail: err=%v rep=%v", err, rep)
+	}
+
+	// 4. Clean standalone failing revmux report paired with manifest status=blocked without stats reviews must fail.
+	mAmbig := makeBaselineWinning3PairManifest()
+	gA := &mAmbig.Pairs[0].Goals[0]
+	gA.Attempts[1].Status = efficiency.PilotAttemptStatusBlocked
+	gA.Attempts[1].SourceFile = "artifacts/rev-fail-clean.json"
+	if rep, err := writeManifestAndAnalyze(t, mAmbig, map[string]any{
+		"artifacts/rev-fail-clean.json": map[string]any{
+			"scope": map[string]any{"task": "t1b", "run": "01-initial"}, "sources": map[string]any{"expected": 2, "reported": 2, "degraded": []string{}},
+			"gate_passed": false, "gating_count": 1, "findings": []map[string]any{{"id": "f-1", "severity": "major"}},
+			"stats": map[string]any{"tokens": 2600},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("clean standalone failing revmux paired with blocked status without stats reviews must fail: err=%v rep=%v", err, rep)
 	}
 }
