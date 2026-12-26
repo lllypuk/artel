@@ -360,6 +360,41 @@ func assertConfigureTurnMCPBridge(t *testing.T, fx sandboxReadinessFixture, agyD
 	if cfgPlain.sandboxed || cfgPlain.transport != acp.ArtelTransportCLI || tPlain.MCPServer != nil {
 		t.Fatalf("non-sandboxed default profile must use CLI without MCP bridge: cfg=%+v turn=%+v", cfgPlain, tPlain)
 	}
+	assertVersionedSandboxedLauncherDeferredMCP(t, fx, agyDev, plainDev, a)
+}
+
+func assertVersionedSandboxedLauncherDeferredMCP(t *testing.T, fx sandboxReadinessFixture, agyDev, plainDev acp.Profile, a *store.ACPAssignment) {
+	t.Helper()
+	// Versioned/wrapped sandboxed launcher (e.g. /opt/agy-1.6.4 acp --sandbox) with omitted
+	// artel_transport must resolve to default MCP (with MCPAllowUnknownAdapter=false so
+	// initialize identifies agy dynamically) and pass readiness without changing profile version.
+	versionedBin := filepath.Join(filepath.Dir(fx.agyBin), "agy-1.6.4")
+	if err := os.WriteFile(versionedBin, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G302 -- test fixture executable
+	if err := os.Chmod(versionedBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	versionedDev := agyDev
+	versionedDev.Command = []string{versionedBin, "acp", "--sandbox"}
+	versionedDev.ArtelTransport = ""
+	var tVer acp.Turn
+	cfgVer := configureTurnMCPBridge(&tVer, versionedDev, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", a, nil)
+	if !cfgVer.sandboxed || cfgVer.transport != acp.ArtelTransportMCP || tVer.MCPServer == nil ||
+		tVer.MCPTargetAdapter != "agy" || tVer.MCPAllowUnknownAdapter || tVer.MCPRequired {
+		t.Fatalf("versioned sandboxed launcher must defer MCP decision to initialize without fail-closed preflight rejection: cfg=%+v turn=%+v", cfgVer, tVer)
+	}
+	cfgVerRead := acp.Config{
+		Artelctl: fx.artelctlBin,
+		Projects: map[string]acp.Project{
+			fx.projectID: {Coordinator: plainDev, Developer: versionedDev},
+		},
+	}
+	repVer, err := NewProjectReadiness(fx.store, fx.paths, fx.instance, true, cfgVerRead).Check(t.Context(), fx.projectID)
+	if err != nil || !repVer.Ready || repVer.Checks.ACP.Developer.ArtelTransport != acp.ArtelTransportMCP || repVer.Checks.ACP.Developer.ArtelTransportCheck != "not_checked" {
+		t.Fatalf("versioned sandboxed launcher should pass readiness with auto MCP not_checked, got %+v err=%v", repVer.Checks.ACP.Developer, err)
+	}
 }
 
 func assertConfigureTurnMCPDecouplingAndReadiness(t *testing.T, fx sandboxReadinessFixture, agyDev, plainDev acp.Profile, a *store.ACPAssignment) {

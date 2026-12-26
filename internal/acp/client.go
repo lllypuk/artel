@@ -199,8 +199,8 @@ func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) e
 	return nil
 }
 
-// decodeStrictUniqueJSONObject decodes one JSON object rejecting duplicate or
-// Unicode simple-fold colliding keys (using strings.EqualFold).
+// decodeStrictUniqueJSONObject decodes one JSON object in O(n) time, rejecting
+// duplicate or Unicode simple-fold colliding keys via foldKey.
 func decodeStrictUniqueJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) < 2 || trimmed[0] != '{' {
@@ -212,7 +212,7 @@ func decodeStrictUniqueJSONObject(raw json.RawMessage) (map[string]json.RawMessa
 		return nil, false
 	}
 	out := make(map[string]json.RawMessage)
-	keys := make([]string, 0, 8)
+	seen := make(map[string]struct{})
 	for dec.More() {
 		kTok, err := dec.Token()
 		if err != nil {
@@ -222,12 +222,11 @@ func decodeStrictUniqueJSONObject(raw json.RawMessage) (map[string]json.RawMessa
 		if !ok {
 			return nil, false
 		}
-		for _, prev := range keys {
-			if strings.EqualFold(prev, key) {
-				return nil, false
-			}
+		folded := foldKey(key)
+		if _, dup := seen[folded]; dup {
+			return nil, false
 		}
-		keys = append(keys, key)
+		seen[folded] = struct{}{}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
 			return nil, false
@@ -342,12 +341,36 @@ func selectUnambiguousAllowOnceOption(rawOptions json.RawMessage) (string, bool)
 	return chosen, chosen != ""
 }
 
+func isValidJSONRPCScalarID(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		return json.Unmarshal(trimmed, &s) == nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil {
+			return false
+		}
+		_, err := dec.Token()
+		return errors.Is(err, io.EOF)
+	default:
+		return false
+	}
+}
+
 // allowScopedArtelMCPPermissionFrame validates the full raw JSON-RPC envelope
-// before delegating to allowScopedArtelMCPPermission so duplicate/ambiguous
-// envelope fields (such as duplicate params) can never approve a request.
+// (including scalar JSON-RPC id and strict unique keys) before delegating to
+// allowScopedArtelMCPPermission so duplicate/ambiguous envelopes can never
+// approve a request.
 func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool) {
 	fields, ok := handoffStrictFields(rawFrame, frameCanonicalKeys)
-	if !ok || fields["result"] != nil || fields["error"] != nil || fields["id"] == nil || fields["params"] == nil {
+	if !ok || fields["result"] != nil || fields["error"] != nil || fields["params"] == nil || !isValidJSONRPCScalarID(fields["id"]) {
 		return "", false
 	}
 	var ver, method string
@@ -360,20 +383,6 @@ func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool)
 	return c.allowScopedArtelMCPPermission(fields["params"])
 }
 
-// allowScopedArtelMCPPermission returns (optionID, true) ONLY when every strict
-// boundary holds:
-//   - never in research mode;
-//   - only during session/prompt on the active sessionID (never during connect);
-//   - only when Artel explicitly attached its scoped stdio MCP server for this turn;
-//   - strict Unicode simple-fold key uniqueness across params, toolCall, rawInput,
-//     args, and options, with exact key lookups (no case-insensitive struct folding);
-//   - params must not carry an explicit approved=false or non-boolean approved flag;
-//   - only for exact MCP dispatch (toolCall.name == "call_mcp_tool") targeting
-//     this turn's MCP server name AND a tool in this participant's exact allowlist;
-//   - no competing or case-variant aliases; if any key folds to "args", it must be
-//     exact "args" and decode unambiguously to the same server and tool as rawInput;
-//   - only via an unambiguous single-use "allow_once" option with unique optionId
-//     (never "allow_always" or duplicate optionIds).
 func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool string, ok bool) {
 	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
 	if !valid || hasFoldedKeyOtherThan(tcFields, "name") || hasFoldedKeyOtherThan(tcFields, "rawInput") ||
@@ -397,6 +406,20 @@ func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool st
 	return server, tool, true
 }
 
+// allowScopedArtelMCPPermission returns (optionID, true) ONLY when every strict
+// boundary holds:
+//   - never in research mode;
+//   - only during session/prompt on the active sessionID (never during connect);
+//   - only when Artel explicitly attached its scoped stdio MCP server for this turn;
+//   - strict Unicode simple-fold key uniqueness across params, toolCall, rawInput,
+//     args, and options, with exact key lookups (no case-insensitive struct folding);
+//   - params must not carry an explicit approved=false or non-boolean approved flag;
+//   - only for exact MCP dispatch (toolCall.name == "call_mcp_tool") targeting
+//     this turn's MCP server name AND a tool in this participant's exact allowlist;
+//   - no competing or case-variant aliases; if any key folds to "args", it must be
+//     exact "args" and decode unambiguously to the same server and tool as rawInput;
+//   - only via an unambiguous single-use "allow_once" option with unique optionId
+//     (never "allow_always" or duplicate optionIds).
 func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
 	if c.research != nil || c.method != "session/prompt" || !c.obs.MCPAttached ||
 		c.mcpServerName == "" || len(c.mcpAllowedTools) == 0 || c.sessionID == "" {
@@ -436,13 +459,9 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 	}
 	c.obs.PermissionPromptDenials++
 	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
-		if tcFields, tcOK := decodeStrictUniqueJSONObject(top["toolCall"]); tcOK {
-			if name, nOK := decodeExactJSONString(tcFields, "name"); nOK && name == "call_mcp_tool" {
-				if server, _, tOK := extractStrictMCPPermissionTarget(tcFields["rawInput"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
-					c.obs.PermissionDeniedArtelMCP++
-					return
-				}
-			}
+		if server, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
+			c.obs.PermissionDeniedArtelMCP++
+			return
 		}
 	}
 	c.obs.PermissionDeniedNonArtel++
@@ -962,6 +981,9 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		c.obs.LoadFallback = true
 		c.sessionID = ""
 		c.obs.PrePromptSessionCost = nil
+		if attachMCP {
+			clearTurnMCPStatusFile(t.MCPServer)
+		}
 		delete(params, "sessionId")
 		s = session{}
 	}
@@ -974,6 +996,20 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 	c.sessionID = s.ID
 	c.obs.MCPAttached = attachMCP
 	return s, false, nil
+}
+
+// clearTurnMCPStatusFile removes any MCP bridge status written by a failed
+// session/load attempt so finishTurnObservation reflects only the active
+// replacement session/new bridge.
+func clearTurnMCPStatusFile(srv *MCPStdioServer) {
+	if srv == nil {
+		return
+	}
+	for i := 0; i+1 < len(srv.Args); i++ {
+		if srv.Args[i] == "--status-file" && srv.Args[i+1] != "" {
+			_ = os.Remove(srv.Args[i+1])
+		}
+	}
 }
 
 // Run executes one bounded turn. A new process lets waiting assignments

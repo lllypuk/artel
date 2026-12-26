@@ -289,8 +289,10 @@ The config must be an owner-owned 0600 regular file under a 0700 parent, with an
 `"mcp"` или `"cli"`). Модель не может менять транспорт или расширять права;
 изменение `artel_transport` меняет `Profile.Key` (версию профиля).
 
-- `"auto"` (или поле не задано): для `agy` с `--sandbox` выбирается `"mcp"`, для
-  остальных профилей — `"cli"`.
+- `"auto"` (или поле не задано): для профилей с `--sandbox` выбирается `"mcp"`
+  (с проверкой идентификации адаптера `agy` в `initialize`, сохраняя совместимость
+  с версионированными путями вроде `/opt/agy-1.6.4 acp --sandbox` без изменения
+  версии закреплённого профиля), для остальных профилей — `"cli"`.
 - `"mcp"`: `arteld` подключает ограниченный stdio MCP-мост
   `artelctl mcp --endpoint <URL> --agent-file <grant> --status-file <status>` в
   `session/new` и `session/load` (обновляя грант на каждом ходе и никогда в
@@ -349,17 +351,19 @@ The config must be an owner-owned 0600 regular file under a 0700 parent, with an
 
 При блокировке не повторяйте ход с неизменными условиями: сначала проверьте
 категорию в канале, состояние карточки (`artelctl requests transitions`,
-`artelctl requests card`) и рабочее дерево, устраните причину в окружении/правах
-(для закреплённого именованного профиля не редактируйте его на месте — создайте
-новый профиль или привяжите обновлённую версию; для inline-профиля обновите
-`--acp-config` и перезапустите `arteld`), затем возобновите исполнителя адресным
-`artelctl requests message`.
+`artelctl requests card`) и рабочее дерево. Устраните причину в окружении,
+авторизации или внешней изоляции и затем возобновите исполнителя адресным
+`artelctl requests message`. Для закреплённого именованного профиля не меняйте
+его на месте (это вызовет `acp_binding_profile_version_mismatch`, а повторный
+`projects attach` для уже привязанного проекта возвращает `HTTP 409`); для
+inline-профиля в `projects.<id>` можно обновить `--acp-config` и перезапустить
+`arteld` перед отправкой `requests message`.
 
 **Матрица проверенных вариантов для `agy` 1.6.4 (`gemini-4-neon`, `thought_level=high`, `mode=auto`):**
 
 | Вариант | Конфигурация | `readiness` / `preflight` | Фактический результат (изолированный стенд) | Минимальные условия и восстановление |
 | --- | --- | --- | --- | --- |
-| **1. Рекомендуемый** | `agy acp --sandbox`, `artel_transport: "mcp"` (или `"auto"`) | `ready=true`, `sandboxed=true`, `artel_transport="mcp"`, `artel_transport_check="not_checked"` | **Работает** в `session/new` и в `session/load` при доработке после `rework` с обновлённым грантом: `artel_card → development → коммит → artel_message → review / resubmit`, без дубликатов переходов (восстановление ранее заблокированной старой сессии после обновления версии требует явного `requests message` и не проверялось отдельно как live-сценарий) | `agy >= 1.6.4`, `mode=auto`, валидная авторизация в отдельном `HOME`, точечное `allow_once` в `arteld`. После сбоя — исправить профиль/авторизацию и отправить `requests message`. |
+| **1. Рекомендуемый** | `agy acp --sandbox`, `artel_transport: "mcp"` (или `"auto"`) | `ready=true`, `sandboxed=true`, `artel_transport="mcp"`, `artel_transport_check="not_checked"` | **Работает** в `session/new` и в `session/load` при доработке после `rework` с обновлённым грантом: `artel_card → development → коммит → artel_message → review / resubmit`, без дубликатов переходов (восстановление ранее заблокированной старой сессии после обновления версии требует явного `requests message` и не проверялось отдельно как live-сценарий) | `agy >= 1.6.4`, `mode=auto`, валидная авторизация в отдельном `HOME`, точечное `allow_once` в `arteld`. После сбоя — устранить причину в авторизации/окружении (или inline `--acp-config`) и отправить `requests message`. |
 | **2. Неподдерживаемый** | `agy acp --sandbox`, `artel_transport: "cli"` | `projects attach`: `HTTP 409` / `exit 1`; `readiness` и `preflight`: `HTTP 200` (`ready=false`, `sandbox_cli_transport_unsupported`, `artel_transport_check="unavailable"`) / `exit 3` | Блокируется до выдачи работы (включая runtime preflight для inline-профилей): встроенный `--sandbox` изолирует shell-команды от хостового `artelctl`, файла гранта и loopback `arteld` | Переключить профиль на `artel_transport: "mcp"` или перенести запуск во внешнюю изоляцию (вариант 3). Не отключать `--sandbox` на рабочем хосте. |
 | **3A. Внешняя изоляция + MCP** | `agy acp` без `--sandbox` внутри `bwrap` (`--ro-bind / /`, `--tmpfs /home`, `--tmpfs /tmp`), `artel_transport: "mcp"` | `ready=true`, `sandboxed=false`, `artel_transport="mcp"`, `artel_transport_check="not_checked"` | **Работает** (`session/new`: `artel_card → development → коммит → artel_message → review → accept`), подтверждая независимость MCP от `--sandbox` | Только во внешней изоляции (не на голом хосте!). Примонтировать отдельный `HOME`, каталог worktrees, `.git` репозитория, каталог грантов `artel-acp-<hash>` и read-only `artelctl`, сохранить доступ к loopback `arteld` и API модели. |
 | **3B. Внешняя изоляция + CLI** | `agy acp` без `--sandbox` внутри `bwrap`, `artel_transport: "cli"` | `ready=true`, `sandboxed=false`, `artel_transport="cli"`, `artel_transport_check="ready"` | **Частично / зависит от политики разрешений адаптера:** вызовы `artelctl` доходят до `arteld` (`api_calls>0`), но при эскалации shell-команды в `mode=auto` Artel отменяет неизвестный permission request (`category=permission_denied_tool, scope=unknown_or_non_artel_tool`) | Требует внешней изоляции + явных неинтерактивных правил разрешений адаптера для нужных команд в рабочей копии; для `agy` предпочтителен вариант 1 или 3A (`mcp`). |
@@ -494,7 +498,7 @@ Claude Code uses the exact same core ACP scheduler, worktree isolation, claim-sc
 **Prerequisites:**
 - Install the ACP adapter [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) (`@agentclientprotocol/claude-agent-acp`) separately into a trusted directory outside the repository and daemon data directory (for example, `npm install --prefix /opt/artel/claude-acp --ignore-scripts @agentclientprotocol/claude-agent-acp`). **A plain `claude` CLI executable alone does not prove ACP support**; pointing a profile at a non-ACP `claude` binary fails closed before `session/prompt` (`invalid or interrupted ACP exchange`) without leaking stdout/stderr, and a bare `agentInfo.name: "claude"` is not classified as `adapter: "claude"`.
 - Ensure Node (and any runtime executable required by your adapter installation) is available on `arteld`'s stripped worker `PATH` (`dirname(artelctl):/usr/local/bin:/usr/bin:/bin`), or invoke it explicitly via `/usr/bin/env PATH=... /path/to/claude-agent-acp` or `["/abs/path/to/node", "/abs/path/to/claude-agent-acp/dist/index.js"]`.
-- Prepare a dedicated private profile `HOME` directory (mode `0700`, outside the checkout and daemon data dir) and set its canonical absolute path as the profile's `"home"` field (for example `/srv/artel/claude-home`). Sign in with `HOME` set to that profile `home` directory (leaving your personal `~/.claude` untouched), and configure noninteractive permissions under `<profile-home>/.claude/settings.json` (and/or via the optional ACP `options` entry below) for local Git, worktree edits, reading the assignment file, and calling `artelctl` on loopback, because Artel's ACP client always cancels interactive `session/request_permission` prompts.
+- Prepare a dedicated private profile `HOME` directory (mode `0700`, outside the checkout and daemon data dir) and set its canonical absolute path as the profile's `"home"` field (for example `/srv/artel/claude-home`). Sign in with `HOME` set to that profile `home` directory (leaving your personal `~/.claude` untouched), and configure noninteractive permissions under `<profile-home>/.claude/settings.json` (and/or via the optional ACP `options` entry below) for local Git, worktree edits, reading the assignment file, and calling `artelctl` on loopback, because Artel's ACP client cancels all interactive `session/request_permission` prompts except the strictly scoped `allow_once` for Artel's attached MCP tools when `artel_transport: "mcp"` is active.
 
 **Role profile example** (replace the chosen `coordinator` or `developer` role in `projects.<project-id>`, substituting your absolute adapter path, private `HOME`, and an exact `model` / optional `level` / optional `options` advertised by your installed `claude-agent-acp` version):
 

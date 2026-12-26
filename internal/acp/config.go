@@ -268,8 +268,9 @@ type Profile struct {
 // EffectiveArtelTransport resolves the owner-selected Artel access channel
 // independently of terminal isolation (--sandbox):
 //   - explicit "mcp" or "cli" always wins (never silently downgraded);
-//   - empty or "auto" selects "mcp" for known sandboxed Agy invocations and
-//     "cli" otherwise.
+//   - empty or "auto" selects "mcp" for --sandbox profiles (preserving dynamic
+//     adapter identification in initialize for versioned/wrapped Agy launchers
+//     such as /opt/agy-1.6.4 acp --sandbox) and "cli" otherwise.
 func (p Profile) EffectiveArtelTransport() (transport, source string) {
 	switch p.ArtelTransport {
 	case ArtelTransportMCP:
@@ -277,7 +278,7 @@ func (p Profile) EffectiveArtelTransport() (transport, source string) {
 	case ArtelTransportCLI:
 		return ArtelTransportCLI, "explicit"
 	default:
-		if SupportsArtelStdioMCP(p.Command) {
+		if ProfileUsesSandbox(p.Command) {
 			return ArtelTransportMCP, "default"
 		}
 		return ArtelTransportCLI, "default"
