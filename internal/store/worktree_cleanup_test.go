@@ -171,3 +171,76 @@ func seedStoreCleanupDoneRequest(t *testing.T, s *Store, projID, dataDir string)
 	}
 	return reqID
 }
+
+// Observable failure (revmux 08 [1] + Navigator #215): an idle developer
+// assignment with directed=1 blocks a claimed ACP coordinator in
+// requireReviewFlowCloseReady, so Progress must report not_ready / not_ready_for_checks
+// for claimed callers while leaving manual coordinator callers unaffected.
+func TestDirectedIdleDeveloperBlocksClaimedCoordinatorProgressOnly(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	s, err := Open(ctx, filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	projID := seedStoreCleanupTestProject(t, s)
+	now := "2026-12-26T00:00:00Z"
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	shaA := strings.Repeat("a", 40)
+	req := domain.Request{
+		ID:              reqID,
+		ProjectID:       projID,
+		Goal:            "directed dev check",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		State:           "in_progress",
+		Coordinator:     domain.Coordinator,
+		CreatedAt:       now,
+	}
+	reqRaw, _ := json.Marshal(req)
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO work_requests(id,project_id,record,started_at,review_required) VALUES(?,?,?,?,0)",
+		reqID, projID, string(reqRaw), now); err != nil {
+		t.Fatal(err)
+	}
+	card := domain.RequestCard{
+		ID: cardID, RequestID: reqID, Title: "c1", Developer: cardID,
+		State: "review", ReviewStatus: domain.CardReviewStatusAccepted, Revision: shaA, Version: 4,
+		Acceptance: &domain.CardAcceptance{Version: 4, Revision: shaA, Author: domain.Coordinator, Reason: "ok", AcceptedAt: now},
+	}
+	cardRaw, _ := json.Marshal(card)
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO request_cards(id,request_id,record) VALUES(?,?,?)",
+		cardID, reqID, string(cardRaw)); err != nil {
+		t.Fatal(err)
+	}
+	claimID := uuid.NewV4().String()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO acp_assignments(
+ request_id,participant,wake,consumed,directed,phase,claim
+) VALUES(?,'coordinator',1,1,0,'running',?)`, reqID, claimID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO acp_assignments(
+ request_id,participant,wake,consumed,directed,phase
+) VALUES(?,?,1,0,1,'idle')`, reqID, cardID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claimed ACP coordinator: directed=1 idle developer MUST block close readiness!
+	rawClaimed, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.Coordinator, RequestID: reqID, Claim: claimID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawClaimed.(domain.Request).Progress; p == nil || p.ResultReadiness != domain.ResultNotReady {
+		t.Fatalf("claimed coordinator must see not_ready when idle developer has directed=1, got %+v", p)
+	}
+
+	// Manual coordinator (no Claim): NOT blocked by directed=1!
+	rawManual, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.Coordinator, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawManual.(domain.Request).Progress; p == nil || p.ResultReadiness != domain.ResultReadyToClose {
+		t.Fatalf("manual coordinator must remain ready_to_close when idle developer has directed=1, got %+v", p)
+	}
+}

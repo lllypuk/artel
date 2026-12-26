@@ -864,16 +864,22 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 }
 
 // ReadRequest executes a request read, verifying the live bound branch tip in
-// Git for open all-cards-accepted requests so close readiness matches Git
-// ValidateCloseRevisions (catching both multi-card waived tips AND branch
-// advances past stale runs/reviews).
+// Git for open all-cards-accepted requests and attaching the project's live
+// verifier policy so close and check readiness match Git ValidateCloseRevisions
+// and run-checks admission.
 func (w *RequestWorkspaces) ReadRequest(ctx context.Context, target store.RequestTarget, q store.RequestQuery) (any, error) {
 	switch target.Action {
 	case "show", "result", "checks":
 		if hint, ok := w.ResolveVerifiedCandidateHint(ctx, target.RequestID); ok {
 			q.ResolvedCandidate = hint
 		}
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil && projectID != "" {
+			q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(projectID)
+		}
 	case "list":
+		if q.ProjectID != "" {
+			q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(q.ProjectID)
+		}
 		if probes, err := w.store.ListCandidateRevisionProbeInputs(ctx, q.ProjectID); err == nil && len(probes) > 0 {
 			m := w.currentManager()
 			resolved := make(map[string]store.CandidateRevisionHint, len(probes))

@@ -43,7 +43,7 @@ func (w *RequestWorkspaces) InspectRequestChain(
 					}
 				}
 			}
-			w.enrichOpenChainNodeProgress(ctx, n)
+			w.enrichOpenChainNodeProgress(ctx, chain.ProjectID, n)
 		}
 		if n.RequestID == chain.TargetRequestID {
 			targetBase = n.BaseRevision
@@ -73,14 +73,15 @@ func (w *RequestWorkspaces) InspectRequestChain(
 	return chain, nil
 }
 
-func (w *RequestWorkspaces) enrichOpenChainNodeProgress(ctx context.Context, n *domain.RequestChainNode) {
+func (w *RequestWorkspaces) enrichOpenChainNodeProgress(ctx context.Context, projectID string, n *domain.RequestChainNode) {
 	hint, ok := w.ResolveVerifiedCandidateHint(ctx, n.RequestID)
-	if !ok {
+	policy := w.acceptanceCheckPolicyForProject(projectID)
+	if !ok && policy == nil {
 		return
 	}
 	raw, err := w.store.ReadRequest(ctx, store.RequestTarget{
 		Action: "show", Actor: domain.RequestOwner, RequestID: n.RequestID,
-	}, store.RequestQuery{ResolvedCandidate: hint})
+	}, store.RequestQuery{ResolvedCandidate: hint, AcceptancePolicy: policy})
 	if err != nil {
 		return
 	}

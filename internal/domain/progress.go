@@ -76,21 +76,22 @@ type RequestProgressSummary struct {
 // RequestProgressInput carries the durable facts needed to compute a
 // RequestProgressSummary without duplicating stage logic across layers.
 type RequestProgressInput struct {
-	State                    string
-	HasResult                bool
-	Blocked                  bool
-	CheckAdmissionBlocked    bool
-	TotalCards               int
-	AcceptedCards            int
-	ReworkCards              int
-	ReverifyCards            int
-	PendingConsultationCards int
-	HasCandidateRevision     bool
-	ActiveChecksRunning      bool
-	ChecksTotal              int
-	CheckOutcomes            []AcceptanceCheckOutcome
-	ReviewRequired           bool
-	ReviewSatisfied          bool
+	State                     string
+	HasResult                 bool
+	Blocked                   bool
+	CheckAdmissionBlocked     bool
+	TotalCards                int
+	AcceptedCards             int
+	ReworkCards               int
+	ReverifyCards             int
+	PendingConsultationCards  int
+	HasCandidateRevision      bool
+	ActiveChecksRunning       bool
+	VerifierUnavailableReason string
+	ChecksTotal               int
+	CheckOutcomes             []AcceptanceCheckOutcome
+	ReviewRequired            bool
+	ReviewSatisfied           bool
 }
 
 // BuildRequestProgressSummary deterministically derives the four separated
@@ -110,6 +111,13 @@ func BuildRequestProgressSummary(in RequestProgressInput) RequestProgressSummary
 	}
 	running := tallyCheckOutcomes(&out, in.CheckOutcomes) || in.ActiveChecksRunning
 	out.VerificationReadiness = classifyVerificationReadiness(in, out, running)
+	if out.VerificationReadiness == VerificationEnvUnavailable && in.VerifierUnavailableReason != "" {
+		out.EnvironmentStatus = EnvironmentUnavailable
+		if !slices.Contains(out.EnvironmentUnavailableReasons, in.VerifierUnavailableReason) {
+			out.EnvironmentUnavailableReasons = append(out.EnvironmentUnavailableReasons, in.VerifierUnavailableReason)
+			slices.Sort(out.EnvironmentUnavailableReasons)
+		}
+	}
 	out.ResultReadiness = classifyResultReadiness(in, out)
 	return out
 }
@@ -173,6 +181,8 @@ func classifyVerificationReadiness(in RequestProgressInput, out RequestProgressS
 		return VerificationChecksFailed
 	case in.HasCandidateRevision && out.ChecksPassed+out.ChecksWaived == in.ChecksTotal:
 		return VerificationChecksSatisfied
+	case in.VerifierUnavailableReason != "":
+		return VerificationEnvUnavailable
 	case in.CheckAdmissionBlocked:
 		return VerificationNotReadyForChecks
 	default:

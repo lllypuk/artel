@@ -1386,7 +1386,8 @@ func TestMultiCardWaiverOnlyProgressUsesGitVerifiedBoundBranchTip(t *testing.T) 
 	shaA := acceptCard("card A", "card_a.txt")
 	shaB := acceptCard("card B", "card_b.txt")
 
-	// Waive against older non-tip A: MUST NOT report ready_to_close!
+	// Waive against older non-tip A: MUST NOT report ready_to_close, AND with no
+	// ACP verifier runtime configured, Progress MUST report environment_unavailable (revmux 08 [0])!
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: created.ID, CheckID: "chk_a"},
 		uuid.NewV4().String(), store.RequestInput{CriteriaVersion: 1, Revision: shaA, Scope: "pilot", Reason: "old"}); err != nil {
 		t.Fatal(err)
@@ -1395,11 +1396,16 @@ func TestMultiCardWaiverOnlyProgressUsesGitVerifiedBoundBranchTip(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := rawOld.(domain.Request).Progress; p == nil || p.ResultReadiness == domain.ResultReadyToClose || p.ChecksWaived != 0 {
-		t.Fatalf("waiver on non-tip A must not mark tip B ready_to_close, got %+v", p)
+	if p := rawOld.(domain.Request).Progress; p == nil ||
+		p.VerificationReadiness != domain.VerificationEnvUnavailable ||
+		p.EnvironmentStatus != domain.EnvironmentUnavailable ||
+		p.ResultReadiness != domain.ResultEnvUnavailable ||
+		p.ChecksWaived != 0 {
+		t.Fatalf("without verifier worker, unsatisfied checks at tip B must report environment_unavailable, got %+v", p)
 	}
 
-	// Waive against Git-verified integrated tip B: show AND checks?revision=B MUST report ready_to_close!
+	// Waive against Git-verified integrated tip B: even without a verifier worker,
+	// already-waived checks MUST still report checks_satisfied & ready_to_close!
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: created.ID, CheckID: "chk_a"},
 		uuid.NewV4().String(), store.RequestInput{CriteriaVersion: 1, Revision: shaB, Scope: "pilot", Reason: "tip"}); err != nil {
 		t.Fatal(err)

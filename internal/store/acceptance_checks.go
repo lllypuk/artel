@@ -866,7 +866,11 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 			progressOutcomes = curOutcomes
 		}
 	}
-	prog, err := buildRequestProgressTxWithHint(t.ctx, t.tx, reqForProgress, criteria, progressOutcomes, progressRev, q.ResolvedCandidate.Invalid)
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, reqForProgress, criteria, progressOutcomes, progressRev, progressReadOpts{
+		CandidateInvalid: q.ResolvedCandidate.Invalid,
+		AcceptancePolicy: q.AcceptancePolicy,
+		CallerClaim:      t.Claim,
+	})
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}

@@ -14,10 +14,12 @@ type RequestQuery struct {
 	Limit                            int
 	WaiversAfter                     int64
 	WaiversLimit                     int
-	// Internal Git-verified candidate tip hints populated only by app.RequestWorkspaces
-	// for open all-cards-accepted requests so close readiness matches Git tip.
+	// Internal Git-verified candidate tip hints and verifier availability policy
+	// populated only by app.RequestWorkspaces so close/check readiness matches
+	// live Git and run-checks admission.
 	ResolvedCandidate  CandidateRevisionHint            `json:"-"`
 	ResolvedCandidates map[string]CandidateRevisionHint `json:"-"`
+	AcceptancePolicy   *AcceptanceCheckPolicy           `json:"-"`
 }
 
 // The CLI reads at most 4 MiB per response. Count encoded bytes, including
@@ -41,7 +43,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	}
 	switch t.Action {
 	case "show":
-		return t.readShowRequest(q.ResolvedCandidate)
+		return t.readShowRequest(q.ResolvedCandidate, q.AcceptancePolicy)
 	case "checks":
 		return t.loadAcceptanceSnapshot(q)
 	case "card":
@@ -56,7 +58,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	case "review":
 		return t.review(t.ReviewID)
 	case "result":
-		return t.readRequestResult(q.ResolvedCandidate)
+		return t.readRequestResult(q.ResolvedCandidate, q.AcceptancePolicy)
 	case "credential":
 		return nil, t.participant(q.Participant)
 	case "transitions":
@@ -67,7 +69,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	return t.page(q)
 }
 
-func (t *requestTx) readShowRequest(hint CandidateRevisionHint) (domain.Request, error) {
+func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *AcceptanceCheckPolicy) (domain.Request, error) {
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.Request{}, err
@@ -90,7 +92,11 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint) (domain.Request,
 	if err != nil {
 		return domain.Request{}, err
 	}
-	prog, err := buildRequestProgressTxWithHint(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev, hint.Invalid)
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev, progressReadOpts{
+		CandidateInvalid: hint.Invalid,
+		AcceptancePolicy: policy,
+		CallerClaim:      t.Claim,
+	})
 	if err != nil {
 		return domain.Request{}, err
 	}
@@ -98,7 +104,7 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint) (domain.Request,
 	return t.request, nil
 }
 
-func (t *requestTx) readRequestResult(hint CandidateRevisionHint) (domain.RequestOutcome, error) {
+func (t *requestTx) readRequestResult(hint CandidateRevisionHint, policy *AcceptanceCheckPolicy) (domain.RequestOutcome, error) {
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.RequestOutcome{}, err
@@ -119,7 +125,11 @@ func (t *requestTx) readRequestResult(hint CandidateRevisionHint) (domain.Reques
 	if err != nil {
 		return domain.RequestOutcome{}, err
 	}
-	prog, err := buildRequestProgressTxWithHint(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev, hint.Invalid)
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev, progressReadOpts{
+		CandidateInvalid: hint.Invalid,
+		AcceptancePolicy: policy,
+		CallerClaim:      t.Claim,
+	})
 	if err != nil {
 		return domain.RequestOutcome{}, err
 	}
@@ -321,7 +331,7 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
 			return out, err
 		}
-		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode, q.ResolvedCandidates)
+		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode, q.ResolvedCandidates, q.AcceptancePolicy)
 		if err != nil {
 			return out, err
 		}
@@ -345,6 +355,7 @@ func (t *requestTx) hydrateListedRequest(
 	hasReviewCols, reqRequired bool,
 	projMode string,
 	hints map[string]CandidateRevisionHint,
+	policy *AcceptanceCheckPolicy,
 ) ([]byte, error) {
 	var req domain.Request
 	if err := json.Unmarshal(data, &req); err != nil {
@@ -382,7 +393,11 @@ func (t *requestTx) hydrateListedRequest(
 	if err != nil {
 		return nil, err
 	}
-	prog, err := buildRequestProgressTxWithHint(t.ctx, t.tx, req, req.AcceptanceCriteria, req.AcceptanceChecks, candidateRev, hint.Invalid)
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, req, req.AcceptanceCriteria, req.AcceptanceChecks, candidateRev, progressReadOpts{
+		CandidateInvalid: hint.Invalid,
+		AcceptancePolicy: policy,
+		CallerClaim:      t.Claim,
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -10,6 +10,12 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
+type progressReadOpts struct {
+	CandidateInvalid bool
+	AcceptancePolicy *AcceptanceCheckPolicy
+	CallerClaim      string
+}
+
 func buildRequestProgressTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -18,17 +24,17 @@ func buildRequestProgressTx(
 	outcomes []domain.AcceptanceCheckOutcome,
 	candidateRev string,
 ) (domain.RequestProgressSummary, error) {
-	return buildRequestProgressTxWithHint(ctx, tx, req, criteria, outcomes, candidateRev, false)
+	return buildRequestProgressTxWithOpts(ctx, tx, req, criteria, outcomes, candidateRev, progressReadOpts{})
 }
 
-func buildRequestProgressTxWithHint(
+func buildRequestProgressTxWithOpts(
 	ctx context.Context,
 	tx *sql.Tx,
 	req domain.Request,
 	criteria *domain.RequestAcceptanceCriteria,
 	outcomes []domain.AcceptanceCheckOutcome,
 	candidateRev string,
-	candidateInvalid bool,
+	opts progressReadOpts,
 ) (domain.RequestProgressSummary, error) {
 	if !req.HasSupportedProtocol() {
 		checksTotal := 0
@@ -81,35 +87,47 @@ func buildRequestProgressTxWithHint(
 		}
 	}
 
-	blocked, checkAdmissionBlocked, activeChecks, err := requestProgressBlockersTx(ctx, tx, req)
+	blocked, checkAdmissionBlocked, activeChecks, err := requestProgressBlockersTx(ctx, tx, req, opts.CallerClaim)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
 	}
-	reviewSatisfied, err := resolveProgressReviewSatisfiedTx(ctx, tx, req, candidateRev, candidateInvalid)
+	reviewSatisfied, err := resolveProgressReviewSatisfiedTx(ctx, tx, req, candidateRev, opts.CandidateInvalid)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
 	}
-	checksTotal := 0
-	if criteria != nil {
-		checksTotal = len(criteria.Checks)
-	}
+	checksTotal, verifierUnavailReason := progressCriteriaPolicySummary(criteria, opts.AcceptancePolicy)
 	return domain.BuildRequestProgressSummary(domain.RequestProgressInput{
-		State:                    req.State,
-		HasResult:                req.Result != nil && validRevision(req.Result.Revision),
-		Blocked:                  blocked || candidateInvalid,
-		CheckAdmissionBlocked:    checkAdmissionBlocked || candidateInvalid,
-		TotalCards:               totalCards,
-		AcceptedCards:            acceptedCards,
-		ReworkCards:              reworkCards,
-		ReverifyCards:            reverifyCards,
-		PendingConsultationCards: pendingConsultation,
-		HasCandidateRevision:     candidateRev != "",
-		ActiveChecksRunning:      activeChecks,
-		ChecksTotal:              checksTotal,
-		CheckOutcomes:            outcomes,
-		ReviewRequired:           req.ReviewRequired,
-		ReviewSatisfied:          reviewSatisfied,
+		State:                     req.State,
+		HasResult:                 req.Result != nil && validRevision(req.Result.Revision),
+		Blocked:                   blocked || opts.CandidateInvalid,
+		CheckAdmissionBlocked:     checkAdmissionBlocked || opts.CandidateInvalid,
+		TotalCards:                totalCards,
+		AcceptedCards:             acceptedCards,
+		ReworkCards:               reworkCards,
+		ReverifyCards:             reverifyCards,
+		PendingConsultationCards:  pendingConsultation,
+		HasCandidateRevision:      candidateRev != "",
+		ActiveChecksRunning:       activeChecks,
+		VerifierUnavailableReason: verifierUnavailReason,
+		ChecksTotal:               checksTotal,
+		CheckOutcomes:             outcomes,
+		ReviewRequired:            req.ReviewRequired,
+		ReviewSatisfied:           reviewSatisfied,
 	}), nil
+}
+
+func progressCriteriaPolicySummary(criteria *domain.RequestAcceptanceCriteria, policy *AcceptanceCheckPolicy) (int, string) {
+	if criteria == nil {
+		return 0, ""
+	}
+	n := len(criteria.Checks)
+	if n == 0 || policy == nil {
+		return n, ""
+	}
+	if err := validateRunChecksPolicy(criteria, policy); err != nil {
+		return n, err.Error()
+	}
+	return n, ""
 }
 
 func resolveProgressReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domain.Request, candidateRev string, candidateInvalid bool) (bool, error) {
@@ -119,7 +137,7 @@ func resolveProgressReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domai
 	return latestReviewSatisfiedTx(ctx, tx, req, candidateRev)
 }
 
-func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (blocked, checkAdmissionBlocked, activeChecks bool, err error) {
+func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request, callerClaim string) (blocked, checkAdmissionBlocked, activeChecks bool, err error) {
 	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
 	reqBlocked, err := rt.isRequestBlocked()
 	if err != nil {
@@ -129,7 +147,7 @@ func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil {
 		return false, false, false, err
 	}
-	activeDev, blockedDev, coordBlockedNonCheck, err := requestACPProgressBlockersTx(ctx, tx, req)
+	activeDev, blockedDev, coordBlockedNonCheck, err := requestACPProgressBlockersTx(ctx, tx, req, callerClaim)
 	if err != nil {
 		return false, false, false, err
 	}
@@ -153,15 +171,18 @@ func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 	return blocked, checkAdmissionBlocked, activeChecks, nil
 }
 
-func requestACPProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (activeDev, blockedDev, coordBlockedNonCheck bool, err error) {
+func requestACPProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request, callerClaim string) (activeDev, blockedDev, coordBlockedNonCheck bool, err error) {
 	hasACP, err := hasTable(ctx, tx, "acp_assignments")
 	if err != nil || !hasACP {
 		return false, false, false, err
 	}
+	// Match requireReviewFlowCloseReady (card_review.go): a claimed ACP
+	// coordinator must also yield when an idle developer has directed=1.
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM acp_assignments
- WHERE request_id=? AND participant!='coordinator' AND phase IN ('setup','running')
-)`, req.ID).Scan(&activeDev); err != nil {
+ WHERE request_id=? AND participant!='coordinator'
+  AND (phase IN ('setup','running') OR (? AND directed=1))
+)`, req.ID, req.UsesReviewFlow() && callerClaim != "").Scan(&activeDev); err != nil {
 		return false, false, false, err
 	}
 	if !req.UsesReviewFlow() {
