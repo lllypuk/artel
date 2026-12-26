@@ -283,37 +283,95 @@ func loadHeadTreeSnapshotIndex(ctx context.Context, projectRoot, headRev string)
 	}
 }
 
+const (
+	maxSymlinkTargetBytes      = 4096
+	maxSymlinkTotalStreamBytes = 1 << 20 // 1 MiB total symlink target stream budget
+)
+
 func readRawGitSymlinkTargets(ctx context.Context, gitBin, repoDir string, symlinkEntries []gitTreeEntry) (map[string]string, error) {
 	symlinks := make(map[string]string, len(symlinkEntries))
 	if len(symlinkEntries) == 0 {
 		return symlinks, nil
 	}
-	var inBuf bytes.Buffer
+	uniqueOIDs := make([]string, 0, len(symlinkEntries))
+	seenOID := make(map[string]struct{}, len(symlinkEntries))
 	for _, e := range symlinkEntries {
-		inBuf.WriteString(e.oid)
-		inBuf.WriteByte('\n')
+		if _, ok := seenOID[e.oid]; ok {
+			continue
+		}
+		seenOID[e.oid] = struct{}{}
+		uniqueOIDs = append(uniqueOIDs, e.oid)
 	}
-	// #nosec G204 -- trusted absolute git binary reading raw symlink blob targets
-	cmd := exec.CommandContext(ctx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch")
-	cmd.Env = safeGitEnv()
-	cmd.Stdin = &inBuf
-	out, err := cmd.Output()
+	oidTargets, err := streamGitSymlinkBlobTargets(ctx, gitBin, repoDir, uniqueOIDs)
 	if err != nil {
 		return nil, err
 	}
-	br := bufio.NewReader(bytes.NewReader(out))
 	for _, e := range symlinkEntries {
+		_, cleanRel, skip, vErr := validateSnapshotPath("/snapshot", e.path)
+		if vErr != nil || skip {
+			return nil, errors.New("invalid symlink path")
+		}
+		target, ok := oidTargets[e.oid]
+		if !ok {
+			return nil, errors.New("missing symlink target blob")
+		}
+		symlinks[filepath.ToSlash(cleanRel)] = target
+	}
+	return symlinks, nil
+}
+
+func streamGitSymlinkBlobTargets(ctx context.Context, gitBin, repoDir string, uniqueOIDs []string) (map[string]string, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var inBuf bytes.Buffer
+	for _, oid := range uniqueOIDs {
+		inBuf.WriteString(oid)
+		inBuf.WriteByte('\n')
+	}
+	// #nosec G204 -- trusted absolute git binary streaming raw symlink blob targets with GIT_NO_LAZY_FETCH=1
+	cmd := exec.CommandContext(streamCtx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch")
+	cmd.Env = safeGitEnv()
+	cmd.Stdin = &inBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	targets, readErr := parseGitSymlinkBatchStream(bufio.NewReader(stdout), uniqueOIDs)
+	if readErr != nil {
+		cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return nil, readErr
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, err
+	}
+	return targets, nil
+}
+
+func parseGitSymlinkBatchStream(br *bufio.Reader, uniqueOIDs []string) (map[string]string, error) {
+	targets := make(map[string]string, len(uniqueOIDs))
+	var totalBytes int64
+	for _, oid := range uniqueOIDs {
 		headerLine, err := br.ReadString('\n')
 		if err != nil {
 			return nil, err
 		}
 		parts := strings.Fields(strings.TrimSpace(headerLine))
-		if len(parts) != 3 || parts[0] != e.oid || parts[1] != "blob" {
+		if len(parts) != 3 || parts[0] != oid || parts[1] != "blob" {
 			return nil, errors.New("unexpected cat-file batch header")
 		}
 		size, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil || size < 0 || size > 4096 {
+		if err != nil || size < 0 || size > maxSymlinkTargetBytes {
 			return nil, errors.New("invalid symlink target size")
+		}
+		totalBytes += size
+		if totalBytes > maxSymlinkTotalStreamBytes {
+			return nil, errors.New("symlink target stream exceeded budget")
 		}
 		buf := make([]byte, size)
 		if _, err := io.ReadFull(br, buf); err != nil {
@@ -322,17 +380,13 @@ func readRawGitSymlinkTargets(ctx context.Context, gitBin, repoDir string, symli
 		if _, err := br.ReadByte(); err != nil { // trailing LF
 			return nil, err
 		}
-		_, cleanRel, skip, vErr := validateSnapshotPath("/snapshot", e.path)
-		if vErr != nil || skip {
-			return nil, errors.New("invalid symlink path")
-		}
 		target := string(buf)
 		if strings.ContainsRune(target, 0) || filepath.IsAbs(target) || strings.HasPrefix(target, "/") {
 			return nil, errors.New("unsafe symlink target")
 		}
-		symlinks[filepath.ToSlash(cleanRel)] = target
+		targets[oid] = target
 	}
-	return symlinks, nil
+	return targets, nil
 }
 
 func (r *ProjectReadiness) buildVerifierPreflight(

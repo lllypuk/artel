@@ -56,7 +56,7 @@ func migrateContinuationsAndCleanupV40(ctx context.Context, tx *sql.Tx, version 
 		"SELECT request_id,parent_request_id,root_request_id,project_id,chain_depth,pinned_base_revision,pinned_repo_common_dir,carried_unmet_checks_json,carried_notes_json,parent_team_json,created_at FROM request_continuations LIMIT 0",
 		"SELECT project_id,key,payload_hash,status,body,created_at FROM worktree_cleanup_receipts LIMIT 0",
 		"SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at FROM worktree_cleanup_intents LIMIT 0",
-		"SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,cleaned_at,cleaned_target_branch,cleaned_target_revision,worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker FROM request_workspaces LIMIT 0",
+		"SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,cleaned_at,cleaned_target_branch,cleaned_target_revision,cleanup_key,worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker FROM request_workspaces LIMIT 0",
 	}, "invalid v40 continuations/cleanup schema")
 }
 
@@ -69,7 +69,7 @@ func upgradeRequestWorkspacesForCleanupV40(ctx context.Context, tx *sql.Tx) erro
 	if err := tx.QueryRowContext(ctx, "SELECT coalesce(sql,'') FROM sqlite_master WHERE type='table' AND name='request_workspaces'").Scan(&ddl); err != nil {
 		return fmt.Errorf("inspect request_workspaces ddl for v40: %w", err)
 	}
-	if strings.Contains(ddl, "'cleaned'") {
+	if strings.Contains(ddl, "'cleaned'") && strings.Contains(ddl, "cleanup_key") {
 		return nil
 	}
 	// Never rename the existing table before creating the replacement (modern
@@ -89,6 +89,7 @@ CREATE TABLE request_workspaces_v40_new (
  cleaned_at TEXT,
  cleaned_target_branch TEXT NOT NULL DEFAULT '',
  cleaned_target_revision TEXT NOT NULL DEFAULT '',
+ cleanup_key TEXT NOT NULL DEFAULT '',
  worktree_dev TEXT,
  worktree_ino TEXT,
  git_file_dev TEXT,
@@ -99,20 +100,22 @@ CREATE TABLE request_workspaces_v40_new (
  UNIQUE(worktree_path),
  UNIQUE(admin_marker),
  CHECK(
-  (state = 'binding' AND ready_at IS NULL AND cleaned_at IS NULL AND cleaned_target_branch = '' AND cleaned_target_revision = '' AND worktree_dev IS NULL AND worktree_ino IS NULL AND git_file_dev IS NULL AND git_file_ino IS NULL AND admin_git_dir IS NULL AND admin_marker IS NULL)
+  (state = 'binding' AND ready_at IS NULL AND cleaned_at IS NULL AND cleaned_target_branch = '' AND cleaned_target_revision = '' AND cleanup_key = '' AND worktree_dev IS NULL AND worktree_ino IS NULL AND git_file_dev IS NULL AND git_file_ino IS NULL AND admin_git_dir IS NULL AND admin_marker IS NULL)
   OR
-  (state IN ('ready','cleaning') AND ready_at IS NOT NULL AND cleaned_at IS NULL AND cleaned_target_branch = '' AND cleaned_target_revision = '' AND worktree_dev IS NOT NULL AND worktree_ino IS NOT NULL AND git_file_dev IS NOT NULL AND git_file_ino IS NOT NULL AND admin_git_dir IS NOT NULL AND admin_marker IS NOT NULL)
+  (state = 'ready' AND ready_at IS NOT NULL AND cleaned_at IS NULL AND cleaned_target_branch = '' AND cleaned_target_revision = '' AND cleanup_key = '' AND worktree_dev IS NOT NULL AND worktree_ino IS NOT NULL AND git_file_dev IS NOT NULL AND git_file_ino IS NOT NULL AND admin_git_dir IS NOT NULL AND admin_marker IS NOT NULL)
   OR
-  (state = 'cleaned' AND ready_at IS NOT NULL AND cleaned_at IS NOT NULL AND length(cleaned_target_branch) > 0 AND length(cleaned_target_revision) IN (40, 64) AND worktree_dev IS NOT NULL AND worktree_ino IS NOT NULL AND git_file_dev IS NOT NULL AND git_file_ino IS NOT NULL AND admin_git_dir IS NOT NULL AND admin_marker IS NOT NULL)
+  (state = 'cleaning' AND ready_at IS NOT NULL AND cleaned_at IS NULL AND cleaned_target_branch = '' AND cleaned_target_revision = '' AND length(cleanup_key) > 0 AND worktree_dev IS NOT NULL AND worktree_ino IS NOT NULL AND git_file_dev IS NOT NULL AND git_file_ino IS NOT NULL AND admin_git_dir IS NOT NULL AND admin_marker IS NOT NULL)
+  OR
+  (state = 'cleaned' AND ready_at IS NOT NULL AND cleaned_at IS NOT NULL AND length(cleaned_target_branch) > 0 AND length(cleaned_target_revision) IN (40, 64) AND length(cleanup_key) > 0 AND worktree_dev IS NOT NULL AND worktree_ino IS NOT NULL AND git_file_dev IS NOT NULL AND git_file_ino IS NOT NULL AND admin_git_dir IS NOT NULL AND admin_marker IS NOT NULL)
  )
 );
 INSERT INTO request_workspaces_v40_new(
  request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,
- created_at,ready_at,cleaned_at,cleaned_target_branch,cleaned_target_revision,
+ created_at,ready_at,cleaned_at,cleaned_target_branch,cleaned_target_revision,cleanup_key,
  worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
 ) SELECT
  request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,
- created_at,ready_at,NULL,'','',
+ created_at,ready_at,NULL,'','','',
  worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
 FROM request_workspaces;
 DROP TABLE request_workspaces;

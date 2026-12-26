@@ -16,7 +16,11 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const cleanupQuarantineDirName = ".cleanup-quarantine"
+const (
+	cleanupQuarantineDirName = ".cleanup-quarantine"
+	cleanupStageSuffix       = ".staged"
+	cleanupDeleteSuffix      = ".deleting"
+)
 
 // CleanupGitInspection reports the read-only Git safety verdict for one
 // request worktree relative to an explicit local target branch.
@@ -47,6 +51,9 @@ func (m Manager) ResolveLocalTargetBranchHead(
 	}
 	if expectedRepoCommonDir != "" && repo.commonDir != expectedRepoCommonDir {
 		return "", "", fmt.Errorf("%w: expected %s, got %s", ErrRepositoryMismatch, expectedRepoCommonDir, repo.commonDir)
+	}
+	if isSymbolicBranchRef(ctx, projectRoot, "refs/heads/"+targetBranch) {
+		return "", "", fmt.Errorf("%w: local target branch refs/heads/%s must not be a symbolic ref", ErrInvalidRepository, targetBranch)
 	}
 	sha, found, err := lookupBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
 	if err != nil {
@@ -274,35 +281,87 @@ func (m Manager) RemoveCleanedWorktreeFenced(
 	}
 
 	// Atomically quarantine the worktree directory inside the 0700 worktreesRoot
-	// before the final ignored/untracked scan so an external editor creating a
-	// file at binding.WorktreePath cannot race with deletion.
+	// before final HEAD/lock/clean verification so an external editor creating a
+	// file or switching HEAD at binding.WorktreePath cannot race with deletion.
 	quarantineRoot := filepath.Join(worktreesRoot, cleanupQuarantineDirName)
 	if err := local.EnsurePrivateDir(quarantineRoot); err != nil {
 		return fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
-	quarantinePath := filepath.Join(quarantineRoot, binding.RequestID+"-"+uuid.NewV4().String())
-	if err := os.Rename(binding.WorktreePath, quarantinePath); err != nil {
+	baseToken := binding.RequestID + "-" + uuid.NewV4().String()
+	stagedPath := filepath.Join(quarantineRoot, baseToken+cleanupStageSuffix)
+	if err := os.Rename(binding.WorktreePath, stagedPath); err != nil {
 		return fmt.Errorf("%w: failed to quarantine worktree: %w", ErrWorkspaceAmbiguous, err)
 	}
 
-	// Final strict clean + ignored scan on the quarantined directory!
-	var lateReasons []string
-	if !checkCleanupIgnoredClean(ctx, binding.Identity.AdminGitDir, quarantinePath, func(r string) {
-		lateReasons = append(lateReasons, r)
-	}) || len(lateReasons) > 0 {
-		// Restore the quarantined worktree back to its original path untouched!
-		_ = os.Rename(quarantinePath, binding.WorktreePath)
-		return fmt.Errorf("%w: worktree changed before removal (%s)", ErrWorktreeDirty, strings.Join(lateReasons, ","))
+	// Final strict verification inside reversible .staged quarantine:
+	// - linked worktree HEAD is STILL symbolic ref refs/heads/<branch> at expectedHeadRev (not detached!)
+	// - worktree is NOT locked and has NO in-progress Git operation
+	// - zero dirty/untracked/ignored files, zero hidden index flags, zero gitlinks, zero unsafe filters
+	if verifyErr := verifyQuarantinedWorktreeBeforeDelete(ctx, binding, stagedPath, expectedHeadRev); verifyErr != nil {
+		_ = os.Rename(stagedPath, binding.WorktreePath)
+		return verifyErr
+	}
+
+	// Point-of-no-return marker: rename .staged -> .deleting BEFORE removing any
+	// byte so interrupted recovery NEVER restores a partially deleted checkout.
+	deletingPath := filepath.Join(quarantineRoot, baseToken+cleanupDeleteSuffix)
+	if err := os.Rename(stagedPath, deletingPath); err != nil {
+		_ = os.Rename(stagedPath, binding.WorktreePath)
+		return fmt.Errorf("%w: failed to mark worktree for deletion: %w", ErrWorkspaceAmbiguous, err)
 	}
 
 	// Delete the quarantined directory and the verified per-worktree admin dir.
-	if err := os.RemoveAll(quarantinePath); err != nil {
+	if err := os.RemoveAll(deletingPath); err != nil {
 		return fmt.Errorf("%w: remove quarantined worktree: %w", ErrInvalidRepository, err)
 	}
 	if err := os.RemoveAll(binding.Identity.AdminGitDir); err != nil {
 		return fmt.Errorf("%w: remove worktree admin dir: %w", ErrInvalidRepository, err)
 	}
 	return nil
+}
+
+func verifyQuarantinedWorktreeBeforeDelete(ctx context.Context, binding store.RequestWorkspace, stagedPath, expectedHeadRev string) error {
+	adminDir := binding.Identity.AdminGitDir
+	if hasGitOperationInProgress(adminDir) {
+		return fmt.Errorf("%w: git operation started before removal", ErrWorktreeDirty)
+	}
+	if _, err := os.Lstat(filepath.Join(adminDir, "locked")); err == nil {
+		return fmt.Errorf("%w: worktree locked before removal", ErrWorktreeDirty)
+	}
+	headSym, _, err := gitRunActivityString(ctx, stagedPath, adminDir, stagedPath, DefaultActivityMaxBytes, rejectGitStderr,
+		"symbolic-ref", "--quiet", "HEAD")
+	if err != nil || headSym != "refs/heads/"+binding.Branch {
+		return fmt.Errorf("%w: linked worktree HEAD detached or switched before removal", ErrBranchMismatch)
+	}
+	headSHA, _, err := gitRunActivityString(ctx, stagedPath, adminDir, stagedPath, DefaultActivityMaxBytes, rejectGitStderr,
+		"rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil || headSHA != expectedHeadRev {
+		return fmt.Errorf("%w: linked worktree HEAD changed before removal", ErrRevisionMismatch)
+	}
+	if err := rejectUnsafeActivityGitFilters(ctx, stagedPath, DefaultActivityMaxBytes, rejectGitStderr); err != nil {
+		return err
+	}
+	stagedBinding := binding
+	stagedBinding.WorktreePath = stagedPath
+	if hidden, hErr := worktreeHasHiddenIndexFlags(ctx, stagedBinding); hErr != nil || hidden {
+		return fmt.Errorf("%w: hidden index flags detected before removal", ErrWorkspaceAmbiguous)
+	}
+	if hasSubs, sErr := worktreeHasGitlinkEntries(ctx, stagedBinding, rejectGitStderr); sErr != nil || hasSubs {
+		return fmt.Errorf("%w: submodule entries detected before removal", ErrWorkspaceAmbiguous)
+	}
+	var lateReasons []string
+	if !checkCleanupIgnoredClean(ctx, adminDir, stagedPath, func(r string) {
+		lateReasons = append(lateReasons, r)
+	}) || len(lateReasons) > 0 {
+		return fmt.Errorf("%w: worktree changed before removal (%s)", ErrWorktreeDirty, strings.Join(lateReasons, ","))
+	}
+	return nil
+}
+
+func isSymbolicBranchRef(ctx context.Context, gitDirOrRepo, fullRef string) bool {
+	_, _, err := gitRunActivityString(ctx, gitDirOrRepo, "", "", DefaultActivityMaxBytes, false,
+		"symbolic-ref", "--quiet", fullRef)
+	return err == nil
 }
 
 func lockCleanupRefsVerifyOnly(ctx context.Context, repoCommonDir, targetBranch, expectedTargetRev, reqBranch, expectedHeadRev string) (func(), error) {
@@ -324,7 +383,16 @@ func lockCleanupRefsVerifyOnly(ctx context.Context, repoCommonDir, targetBranch,
 	defer func() { _ = commonDirFile.Close() }()
 
 	verifyLines := fmt.Sprintf("verify %s %s\nverify %s %s", targetRef, expectedTargetRev, reqRef, expectedHeadRev)
-	return runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, verifyLines)
+	release, err := runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, verifyLines)
+	if err != nil {
+		return nil, err
+	}
+	// Under the held verify-only ref locks, confirm neither ref is symbolic.
+	if isSymbolicBranchRef(ctx, repoCommonDir, targetRef) || isSymbolicBranchRef(ctx, repoCommonDir, reqRef) {
+		release()
+		return nil, fmt.Errorf("%w: cleanup target and request branches must be direct local refs", ErrInvalidRepository)
+	}
+	return release, nil
 }
 
 func verifyAdminDirOwnership(binding store.RequestWorkspace) error {
@@ -344,9 +412,13 @@ func verifyAdminDirOwnership(binding store.RequestWorkspace) error {
 }
 
 // ReconcileInterruptedCleanup inspects a workspace left in 'cleaning' state
-// after a daemon crash: restores any quarantined checkout back to WorktreePath,
-// returns intact=true if the live checkout still verifies cleanly, or gone=true
-// if both the checkout and its verified admin dir were already removed.
+// after a daemon crash:
+//   - Any '.deleting' quarantine entry is past the point of no return: finish
+//     deleting it and the verified admin dir, returning gone=true (NEVER restore).
+//   - Any '.staged' quarantine entry has zero bytes deleted: restore it back to
+//     WorktreePath and verify intact, returning intact=true.
+//   - If the live WorktreePath is already gone and only the verified admin dir
+//     remains, remove the verified admin dir and return gone=true.
 func (m Manager) ReconcileInterruptedCleanup(ctx context.Context, binding store.RequestWorkspace) (intact, gone bool) {
 	worktreesRoot, err := worktreesRootPath(m.DataDir)
 	if err != nil {
@@ -354,25 +426,69 @@ func (m Manager) ReconcileInterruptedCleanup(ctx context.Context, binding store.
 	}
 	quarantineRoot := filepath.Join(worktreesRoot, cleanupQuarantineDirName)
 	prefix := binding.RequestID + "-"
+	var stagedPaths, deletingPaths []string
 	if entries, rErr := os.ReadDir(quarantineRoot); rErr == nil {
 		for _, ent := range entries {
-			if strings.HasPrefix(ent.Name(), prefix) {
-				qPath := filepath.Join(quarantineRoot, ent.Name())
-				if !WorktreePathExists(binding.WorktreePath) {
-					_ = os.Rename(qPath, binding.WorktreePath)
-				}
+			name := ent.Name()
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			full := filepath.Join(quarantineRoot, name)
+			if strings.HasSuffix(name, cleanupDeleteSuffix) {
+				deletingPaths = append(deletingPaths, full)
+			} else if strings.HasSuffix(name, cleanupStageSuffix) {
+				stagedPaths = append(stagedPaths, full)
 			}
 		}
 	}
-	readyView := binding
-	readyView.State = store.RequestWorkspaceReady
-	if _, vErr := m.Verify(ctx, readyView); vErr == nil {
-		return true, false
+
+	// Past point of no return: finish forward, never roll back!
+	if len(deletingPaths) > 0 {
+		for _, dp := range deletingPaths {
+			_ = os.RemoveAll(dp)
+		}
+		removeVerifiedAdminDirIfPresent(binding)
+		return false, !WorktreePathExists(binding.WorktreePath) && !WorktreePathExists(binding.Identity.AdminGitDir) && !anyPathExists(deletingPaths)
 	}
+
+	// Reversible pre-delete stage: restore intact checkout if live path is absent.
+	if len(stagedPaths) > 0 && !WorktreePathExists(binding.WorktreePath) {
+		_ = os.Rename(stagedPaths[0], binding.WorktreePath)
+	}
+
+	if WorktreePathExists(binding.WorktreePath) {
+		readyView := binding
+		readyView.State = store.RequestWorkspaceReady
+		if _, vErr := m.Verify(ctx, readyView); vErr == nil {
+			return true, false
+		}
+		return false, false
+	}
+
+	// Checkout and quarantine are gone; finish removing verified admin dir if left behind.
+	removeVerifiedAdminDirIfPresent(binding)
 	if !WorktreePathExists(binding.WorktreePath) && !WorktreePathExists(binding.Identity.AdminGitDir) {
 		return false, true
 	}
 	return false, false
+}
+
+func removeVerifiedAdminDirIfPresent(binding store.RequestWorkspace) {
+	if !WorktreePathExists(binding.Identity.AdminGitDir) {
+		return
+	}
+	if verifyAdminDirOwnership(binding) == nil {
+		_ = os.RemoveAll(binding.Identity.AdminGitDir)
+	}
+}
+
+func anyPathExists(paths []string) bool {
+	for _, p := range paths {
+		if WorktreePathExists(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // WorktreePathExists reports whether path still exists on disk.

@@ -216,10 +216,13 @@ func requestReferencedByOpenDeliveryGroupTx(ctx context.Context, tx *sql.Tx, req
 	return count > 0, err
 }
 
-// BeginWorktreeCleanup durably marks a ready worktree as 'cleaning' before
-// removing the directory so a crash mid-remove is never misclassified as a
-// tampered ready checkout.
-func (s *Store) BeginWorktreeCleanup(ctx context.Context, projectID, requestID string, expected RequestWorkspace) error {
+// BeginWorktreeCleanup durably marks a ready worktree as 'cleaning' bound to
+// cleanupKey before removing the directory so a crash mid-remove is uniquely
+// owned by the cleanup operation that initiated it.
+func (s *Store) BeginWorktreeCleanup(ctx context.Context, projectID, requestID, cleanupKey string, expected RequestWorkspace) error {
+	if !observerUUID(cleanupKey) {
+		return domain.Invalid("canonical cleanup idempotency UUID required")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -253,8 +256,8 @@ func (s *Store) BeginWorktreeCleanup(ctx context.Context, projectID, requestID s
 	if len(reasons) > 0 {
 		return domain.Conflict("request workspace is no longer eligible for cleanup: " + reasons[0])
 	}
-	res, err := tx.ExecContext(ctx, "UPDATE request_workspaces SET state=? WHERE request_id=? AND state=?",
-		RequestWorkspaceCleaning, requestID, RequestWorkspaceReady)
+	res, err := tx.ExecContext(ctx, "UPDATE request_workspaces SET state=?, cleanup_key=? WHERE request_id=? AND state=?",
+		RequestWorkspaceCleaning, cleanupKey, requestID, RequestWorkspaceReady)
 	if err != nil {
 		return err
 	}
@@ -265,11 +268,12 @@ func (s *Store) BeginWorktreeCleanup(ctx context.Context, projectID, requestID s
 	return tx.Commit()
 }
 
-// FinishWorktreeCleanup transitions a cleaning worktree to 'cleaned', retaining
-// its historical branch, base_revision, and checkout identity metadata.
-func (s *Store) FinishWorktreeCleanup(ctx context.Context, requestID, targetBranch, targetRev string) (RequestWorkspace, error) {
-	if !domain.ValidDeliveryBranchName(targetBranch) || !validRevision(targetRev) {
-		return RequestWorkspace{}, domain.Invalid("canonical target branch and revision required")
+// FinishWorktreeCleanup transitions a cleaning worktree owned by cleanupKey to
+// 'cleaned', retaining its historical branch, base_revision, cleanup_key, and
+// checkout identity metadata.
+func (s *Store) FinishWorktreeCleanup(ctx context.Context, requestID, cleanupKey, targetBranch, targetRev string) (RequestWorkspace, error) {
+	if !observerUUID(cleanupKey) || !domain.ValidDeliveryBranchName(targetBranch) || !validRevision(targetRev) {
+		return RequestWorkspace{}, domain.Invalid("canonical cleanup key, target branch and revision required")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -280,14 +284,14 @@ func (s *Store) FinishWorktreeCleanup(ctx context.Context, requestID, targetBran
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := tx.ExecContext(ctx, `UPDATE request_workspaces
  SET state=?, cleaned_at=?, cleaned_target_branch=?, cleaned_target_revision=?
- WHERE request_id=? AND state=?`,
-		RequestWorkspaceCleaned, now, targetBranch, targetRev, requestID, RequestWorkspaceCleaning)
+ WHERE request_id=? AND state=? AND cleanup_key=?`,
+		RequestWorkspaceCleaned, now, targetBranch, targetRev, requestID, RequestWorkspaceCleaning, cleanupKey)
 	if err != nil {
 		return RequestWorkspace{}, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil || n != 1 {
-		return RequestWorkspace{}, domain.Conflict("request workspace is not in cleaning state")
+		return RequestWorkspace{}, domain.Conflict("request workspace is not in cleaning state for this cleanup key")
 	}
 	ws, _, err := loadRequestWorkspace(ctx, tx, requestID)
 	if err != nil {
@@ -296,16 +300,19 @@ func (s *Store) FinishWorktreeCleanup(ctx context.Context, requestID, targetBran
 	return ws, tx.Commit()
 }
 
-// RollbackWorktreeCleanup restores a cleaning worktree back to 'ready' if
-// removal failed cleanly while the worktree remained intact on disk.
-func (s *Store) RollbackWorktreeCleanup(ctx context.Context, requestID string) error {
+// RollbackWorktreeCleanup restores a cleaning worktree owned by cleanupKey back
+// to 'ready' if removal failed cleanly while the worktree remained intact on disk.
+func (s *Store) RollbackWorktreeCleanup(ctx context.Context, requestID, cleanupKey string) error {
+	if !observerUUID(cleanupKey) {
+		return domain.Invalid("canonical cleanup idempotency UUID required")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, "UPDATE request_workspaces SET state=? WHERE request_id=? AND state=?",
-		RequestWorkspaceReady, requestID, RequestWorkspaceCleaning)
+	_, err = tx.ExecContext(ctx, "UPDATE request_workspaces SET state=?, cleanup_key='' WHERE request_id=? AND state=? AND cleanup_key=?",
+		RequestWorkspaceReady, requestID, RequestWorkspaceCleaning, cleanupKey)
 	if err != nil {
 		return err
 	}
@@ -493,4 +500,29 @@ func (s *Store) ListWorktreeCleanupIntents(ctx context.Context) ([]WorktreeClean
 		return nil, err
 	}
 	return out, tx.Commit()
+}
+
+// LookupWorktreeCleanupIntentByKey returns the unfinished cleanup intent owned
+// by cleanupKey (matched directly against request_workspaces.cleanup_key).
+func (s *Store) LookupWorktreeCleanupIntentByKey(ctx context.Context, cleanupKey string) (WorktreeCleanupIntent, bool, error) {
+	if !observerUUID(cleanupKey) {
+		return WorktreeCleanupIntent{}, false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return WorktreeCleanupIntent{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var out WorktreeCleanupIntent
+	err = tx.QueryRowContext(ctx, `SELECT project_id,key,payload_hash,target_branch,target_revision,preview_digest,items_json,created_at
+ FROM worktree_cleanup_intents WHERE key=? LIMIT 1`, cleanupKey).Scan(
+		&out.ProjectID, &out.Key, &out.PayloadHash, &out.TargetBranch,
+		&out.TargetRevision, &out.PreviewDigest, &out.ItemsJSON, &out.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorktreeCleanupIntent{}, false, tx.Commit()
+	}
+	if err != nil {
+		return WorktreeCleanupIntent{}, false, err
+	}
+	return out, true, tx.Commit()
 }

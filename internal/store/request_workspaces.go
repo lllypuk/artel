@@ -46,6 +46,7 @@ type RequestWorkspace struct {
 	CleanedAt             string                   `json:"cleaned_at,omitempty"`
 	CleanedTargetBranch   string                   `json:"cleaned_target_branch,omitempty"`
 	CleanedTargetRevision string                   `json:"cleaned_target_revision,omitempty"`
+	CleanupKey            string                   `json:"-"`
 	Identity              RequestWorkspaceIdentity `json:"-"`
 }
 
@@ -120,19 +121,19 @@ func domainRequestWorkspace(ws RequestWorkspace, found bool) *domain.RequestWork
 func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
 	var ws RequestWorkspace
 	var readyAt, cleanedAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString
-	var cleanedBranch, cleanedRev sql.NullString
-	hasCleaned, err := hasColumn(ctx, tx, "request_workspaces", "cleaned_at")
+	var cleanedBranch, cleanedRev, cleanupKey sql.NullString
+	hasCleaned, err := hasColumn(ctx, tx, "request_workspaces", "cleanup_key")
 	if err != nil {
 		return RequestWorkspace{}, false, err
 	}
 	if hasCleaned {
 		err = tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
- cleaned_at,cleaned_target_branch,cleaned_target_revision,
+ cleaned_at,cleaned_target_branch,cleaned_target_revision,cleanup_key,
  worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
  FROM request_workspaces WHERE request_id=?`, requestID).Scan(
 			&ws.RequestID, &ws.ProjectRoot, &ws.RepoCommonDir, &ws.BaseRevision,
 			&ws.Branch, &ws.WorktreePath, &ws.State, &ws.CreatedAt, &readyAt,
-			&cleanedAt, &cleanedBranch, &cleanedRev,
+			&cleanedAt, &cleanedBranch, &cleanedRev, &cleanupKey,
 			&wtDev, &wtIno, &gfDev, &gfIno, &adminDir, &adminMarker)
 	} else {
 		err = tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
@@ -159,6 +160,9 @@ func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (Re
 	}
 	if cleanedRev.Valid {
 		ws.CleanedTargetRevision = cleanedRev.String
+	}
+	if cleanupKey.Valid {
+		ws.CleanupKey = cleanupKey.String
 	}
 	ws.Identity = RequestWorkspaceIdentity{
 		WorktreeDev: wtDev.String,

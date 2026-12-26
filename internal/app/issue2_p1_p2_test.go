@@ -1102,7 +1102,7 @@ func TestWorktreeCleanupCrashRecoveryAndIntentResume(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("load ws1: %v %v", ok, err)
 	}
-	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, r1, ws1); err != nil {
+	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, r1, uuid.NewV4().String(), ws1); err != nil {
 		t.Fatal(err)
 	}
 	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
@@ -1113,8 +1113,22 @@ func TestWorktreeCleanupCrashRecoveryAndIntentResume(t *testing.T) {
 		t.Fatalf("expected intact cleaning workspace rolled back to ready, got %s", ws1After.State)
 	}
 
-	// Case B: simulate crash AFTER worktree removal + BEFORE SaveWorktreeCleanupReceipt for R2.
-	prev, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", []string{r2})
+	// [24]: Symbolic target ref refs/heads/sym -> refs/heads/main MUST be rejected!
+	runAcceptanceTestGit(t, repoDir, "symbolic-ref", "refs/heads/sym", "refs/heads/main")
+	if _, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "sym", []string{r1}); err == nil {
+		t.Fatal("expected symbolic target ref refs/heads/sym to be rejected")
+	}
+
+	// Case B ([4], [23]): simulate crash AFTER checkout removal, BEFORE AdminGitDir removal & receipt save for R2!
+	assertPartialDeleteRecoveryAndResume(t, s, ws, proj.ID, r2, sha2)
+
+	// Case C ([3]): Overlapping intent A saved before B cleaned R1 -> retrying A MUST NOT take credit for B's removal!
+	assertOverlappingCleanupIntentDoesNotTakeCredit(t, s, ws, proj.ID, r1)
+}
+
+func assertPartialDeleteRecoveryAndResume(t *testing.T, s *store.Store, ws *RequestWorkspaces, projectID, reqID, sha string) {
+	t.Helper()
+	prev, err := ws.PreviewWorktreeCleanup(t.Context(), projectID, "main", []string{reqID})
 	if err != nil || prev.EligibleCount != 1 {
 		t.Fatalf("preview r2: %v %+v", err, prev)
 	}
@@ -1123,42 +1137,74 @@ func TestWorktreeCleanupCrashRecoveryAndIntentResume(t *testing.T) {
 		TargetBranch:  "main",
 		PreviewDigest: prev.PreviewDigest,
 		Confirm:       true,
-		RequestIDs:    []string{r2},
+		RequestIDs:    []string{reqID},
 	}
-	payloadHash, err := hashCleanupExecuteInput(proj.ID, in)
+	payloadHash, err := hashCleanupExecuteInput(projectID, in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	itemsJSON, _ := json.Marshal([]cleanupIntentItem{{RequestID: r2, ResultRevision: sha2, Item: prev.Eligible[0]}})
+	itemsJSON, _ := json.Marshal([]cleanupIntentItem{{RequestID: reqID, ResultRevision: sha, Item: prev.Eligible[0]}})
 	if err := s.SaveWorktreeCleanupIntent(t.Context(), store.WorktreeCleanupIntent{
-		ProjectID: proj.ID, Key: execKey, PayloadHash: payloadHash,
+		ProjectID: projectID, Key: execKey, PayloadHash: payloadHash,
 		TargetBranch: "main", TargetRevision: prev.TargetRevision,
 		PreviewDigest: prev.PreviewDigest, ItemsJSON: string(itemsJSON),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ws2, _, _ := s.RequestWorkspace(t.Context(), r2)
-	if err := s.BeginWorktreeCleanup(t.Context(), proj.ID, r2, ws2); err != nil {
+	ws2, _, _ := s.RequestWorkspace(t.Context(), reqID)
+	if err := s.BeginWorktreeCleanup(t.Context(), projectID, reqID, execKey, ws2); err != nil {
 		t.Fatal(err)
 	}
-	if err := ws.currentManager().RemoveCleanedWorktreeFenced(t.Context(), ws2, "main", prev.TargetRevision, sha2); err != nil {
+	if err := os.RemoveAll(ws2.WorktreePath); err != nil {
 		t.Fatal(err)
 	}
-	// Daemon restarts: RecoverInterruptedWorktreeCleanups finishes cleaning -> cleaned via durable intent.
 	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	ws2Rec, _, _ := s.RequestWorkspace(t.Context(), r2)
+	ws2Rec, _, _ := s.RequestWorkspace(t.Context(), reqID)
 	if ws2Rec.State != store.RequestWorkspaceCleaned {
-		t.Fatalf("expected gone cleaning workspace finished to cleaned on startup recovery, got %s", ws2Rec.State)
+		t.Fatalf("expected partial-delete cleaning workspace finished to cleaned on startup recovery, got %s", ws2Rec.State)
 	}
-	// Caller retries ExecuteWorktreeCleanup with the same idempotency key -> MUST return 200 OK (not 409 stale)!
-	res, err := ws.ExecuteWorktreeCleanup(t.Context(), proj.ID, execKey, in)
+	if _, statErr := os.Lstat(ws2.Identity.AdminGitDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected leftover admin git dir removed on startup recovery, err=%v", statErr)
+	}
+	res, err := ws.ExecuteWorktreeCleanup(t.Context(), projectID, execKey, in)
 	if err != nil {
 		t.Fatalf("same-key retry after crash before receipt failed: %v", err)
 	}
 	var out domain.WorktreeCleanupResult
-	if err := json.Unmarshal(res.Body, &out); err != nil || out.CleanedCount != 1 || out.Cleaned[0].RequestID != r2 {
+	if err := json.Unmarshal(res.Body, &out); err != nil || out.CleanedCount != 1 || out.Cleaned[0].RequestID != reqID {
 		t.Fatalf("unexpected resumed cleanup receipt: %s (%v)", res.Body, err)
+	}
+}
+
+func assertOverlappingCleanupIntentDoesNotTakeCredit(t *testing.T, s *store.Store, ws *RequestWorkspaces, projectID, reqID string) {
+	t.Helper()
+	prev1, err := ws.PreviewWorktreeCleanup(t.Context(), projectID, "main", []string{reqID})
+	if err != nil || prev1.EligibleCount != 1 {
+		t.Fatalf("preview r1: %v %+v", err, prev1)
+	}
+	keyA := uuid.NewV4().String()
+	inA := domain.WorktreeCleanupExecuteInput{TargetBranch: "main", PreviewDigest: prev1.PreviewDigest, Confirm: true, RequestIDs: []string{reqID}}
+	hashA, _ := hashCleanupExecuteInput(projectID, inA)
+	itemsA, _ := json.Marshal([]cleanupIntentItem{{RequestID: reqID, ResultRevision: prev1.Eligible[0].ResultRevision, Item: prev1.Eligible[0]}})
+	if err := s.SaveWorktreeCleanupIntent(t.Context(), store.WorktreeCleanupIntent{
+		ProjectID: projectID, Key: keyA, PayloadHash: hashA,
+		TargetBranch: "main", TargetRevision: prev1.TargetRevision,
+		PreviewDigest: prev1.PreviewDigest, ItemsJSON: string(itemsA),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.ExecuteWorktreeCleanup(t.Context(), projectID, uuid.NewV4().String(), inA); err != nil {
+		t.Fatalf("cleanup B failed: %v", err)
+	}
+	resA, err := ws.ExecuteWorktreeCleanup(t.Context(), projectID, keyA, inA)
+	if err != nil {
+		t.Fatalf("retry A failed: %v", err)
+	}
+	var outA domain.WorktreeCleanupResult
+	if err := json.Unmarshal(resA.Body, &outA); err != nil || outA.CleanedCount != 0 || outA.SkippedCount != 1 ||
+		!slices.Contains(outA.Skipped[0].SkipReasons, "already_cleaned_by_other_operation") {
+		t.Fatalf("intent A must not take credit for cleanup B: %s (%v)", resA.Body, err)
 	}
 }

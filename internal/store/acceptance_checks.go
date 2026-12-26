@@ -661,7 +661,25 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 	}
 	reqForProgress := t.request
 	reqForProgress.ReviewRequired = reviewRequired
-	prog, err := buildRequestProgressTx(t.ctx, t.tx, reqForProgress, criteria, outcomes, rev)
+	// Request-wide progress always reflects the request's CURRENT candidate/result
+	// revision, never an arbitrary historical ?revision=... query filter.
+	progressRev := rev
+	progressOutcomes := outcomes
+	if q.Revision != "" {
+		currentRev, curErr := t.effectiveInspectionRevision("")
+		if curErr != nil {
+			return domain.RequestAcceptanceSnapshot{}, curErr
+		}
+		progressRev = currentRev
+		if currentRev != rev {
+			_, _, curOutcomes, _, evalErr := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, currentRev)
+			if evalErr != nil {
+				return domain.RequestAcceptanceSnapshot{}, evalErr
+			}
+			progressOutcomes = curOutcomes
+		}
+	}
+	prog, err := buildRequestProgressTx(t.ctx, t.tx, reqForProgress, criteria, progressOutcomes, progressRev)
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}

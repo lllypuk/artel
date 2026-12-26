@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -113,16 +114,9 @@ func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil {
 		return false, false, err
 	}
-	var activeDev bool
-	if hasACP, hErr := hasTable(ctx, tx, "acp_assignments"); hErr != nil {
-		return false, false, hErr
-	} else if hasACP {
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM acp_assignments
- WHERE request_id=? AND participant!='coordinator' AND phase IN ('setup','running')
-)`, req.ID).Scan(&activeDev); err != nil {
-			return false, false, err
-		}
+	activeDev, blockedDev, coordBlockedNonCheck, err := requestACPProgressBlockersTx(ctx, tx, req)
+	if err != nil {
+		return false, false, err
 	}
 	var activeReview bool
 	if hasReviews, hErr := hasTable(ctx, tx, "request_reviews"); hErr != nil {
@@ -136,8 +130,44 @@ func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 		}
 	}
 	blocked = reqBlocked || openDecision || (req.UsesReviewFlow() && activeDev)
-	checkAdmissionBlocked = openDecision || activeDev || activeReview
+	checkAdmissionBlocked = openDecision || activeDev || blockedDev || coordBlockedNonCheck || activeReview
 	return blocked, checkAdmissionBlocked, nil
+}
+
+func requestACPProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (activeDev, blockedDev, coordBlockedNonCheck bool, err error) {
+	hasACP, err := hasTable(ctx, tx, "acp_assignments")
+	if err != nil || !hasACP {
+		return false, false, false, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments
+ WHERE request_id=? AND participant!='coordinator' AND phase IN ('setup','running')
+)`, req.ID).Scan(&activeDev); err != nil {
+		return false, false, false, err
+	}
+	if !req.UsesReviewFlow() {
+		return activeDev, false, false, nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments
+ WHERE request_id=? AND participant!='coordinator' AND phase='blocked'
+)`, req.ID).Scan(&blockedDev); err != nil {
+		return false, false, false, err
+	}
+	var coordPhase string
+	cErr := tx.QueryRowContext(ctx, `SELECT phase FROM acp_assignments
+ WHERE request_id=? AND participant=?`, req.ID, domain.Coordinator).Scan(&coordPhase)
+	if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
+		return false, false, false, cErr
+	}
+	if coordPhase == "blocked" {
+		_, isCheckBlock, bErr := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, req.ID)
+		if bErr != nil {
+			return false, false, false, bErr
+		}
+		coordBlockedNonCheck = !isCheckBlock
+	}
+	return activeDev, blockedDev, coordBlockedNonCheck, nil
 }
 
 func loadRequestCardsMapTx(ctx context.Context, tx *sql.Tx, requestID string) (map[string]domain.RequestCard, error) {
