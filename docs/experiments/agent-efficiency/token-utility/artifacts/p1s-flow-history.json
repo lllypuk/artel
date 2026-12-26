@@ -1,7 +1,11 @@
 {
   "project_id": "proj-synthetic-example",
-  "unit": {"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
-  "attempts": [
-    {"attempt_number": 1, "request_id": "22222222-2222-4222-8222-222222222222"}
-  ]
+  "unit": {
+    "item": {
+      "unit_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    },
+    "attempts": [
+      {"attempt_seq": 1, "request_id": "22222222-2222-4222-8222-222222222222"}
+    ]
+  }
 }

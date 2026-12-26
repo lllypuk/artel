@@ -109,32 +109,71 @@ func runPilot(args []string, out, errOut io.Writer) int {
 
 	loaded, err := efficiency.LoadPilotManifest(manifestPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: load failed: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: load failed: %s\n", efficiency.SanitizeDiagnostic(err.Error()))
 		return 1
 	}
 	report, err := efficiency.AnalyzePilot(loaded)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: analyze failed: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: analyze failed: %s\n", efficiency.SanitizeDiagnostic(err.Error()))
 		return 1
 	}
 	rendered, err := renderPilotFormat(report, format)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: render failed: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: render failed: %s\n", efficiency.SanitizeDiagnostic(err.Error()))
 		return 1
 	}
 	if outputPath != "" {
 		clean := filepath.Clean(outputPath)
-		if err := ensureOutputNotInput(clean, loaded.InputPaths); err != nil {
-			_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: %v\n", err)
-			return 1
-		}
-		if err := os.WriteFile(clean, rendered, 0o600); err != nil {
-			_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: write output failed: %v\n", err)
+		if err := writePilotOutputAtomic(clean, rendered, loaded.InputPaths); err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: %s\n", efficiency.SanitizeDiagnostic(err.Error()))
 			return 1
 		}
 		return 0
 	}
 	return writeAll(out, rendered)
+}
+
+func writePilotOutputAtomic(outputPath string, data []byte, inputPaths []string) error {
+	if err := ensureOutputNotInput(outputPath, inputPaths); err != nil {
+		return err
+	}
+	if linfo, err := os.Lstat(outputPath); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write output through symlink %s", outputPath)
+	}
+	dir := filepath.Dir(outputPath)
+	tmp, err := os.CreateTemp(dir, ".artel-efficiency-out-*")
+	if err != nil {
+		return fmt.Errorf("write output failed: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write output failed: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write output failed: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write output failed: %w", err)
+	}
+	if err := ensureOutputNotInput(outputPath, inputPaths); err != nil {
+		return err
+	}
+	if linfo, err := os.Lstat(outputPath); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write output through symlink %s", outputPath)
+	}
+	if err := os.Rename(tmpName, outputPath); err != nil {
+		return fmt.Errorf("write output failed: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 func ensureOutputNotInput(outputPath string, inputPaths []string) error {

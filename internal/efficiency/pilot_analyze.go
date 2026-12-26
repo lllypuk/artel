@@ -2,8 +2,10 @@ package efficiency
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -57,7 +59,7 @@ func AnalyzePilot(loaded *LoadedPilot) (*PilotReport, error) {
 
 	report.Baseline = baseAcc.finalize()
 	report.SelfCheck = scAcc.finalize()
-	report.CostComparison = comparePilotCosts(report.Baseline, report.SelfCheck)
+	report.CostComparison = comparePilotCosts(baseAcc, scAcc, report.Baseline, report.SelfCheck)
 
 	finalizePilotDecision(report)
 	return report, nil
@@ -78,9 +80,9 @@ type pilotTokenAccumulator struct {
 	writeKnown    bool
 	thoughtKnown  bool
 	totalKnown    bool
-	reportedTurns int
-	missingTurns  int
-	totalTurns    int
+	reportedTurns int64
+	missingTurns  int64
+	totalTurns    int64
 	overflow      bool
 	complete      bool
 }
@@ -99,10 +101,10 @@ func newPilotTokenAccumulator() *pilotTokenAccumulator {
 
 func (a *pilotTokenAccumulator) addUsage(u PilotStageUsage, complete bool) {
 	a.attempts++
-	a.reportedTurns += u.ReportedTurns
-	a.missingTurns += u.MissingTurns
-	a.totalTurns += u.TotalTurns
-	if u.Overflow {
+	addCheckedCount(&a.reportedTurns, &a.overflow, int64(u.ReportedTurns))
+	addCheckedCount(&a.missingTurns, &a.overflow, int64(u.MissingTurns))
+	addCheckedCount(&a.totalTurns, &a.overflow, int64(u.TotalTurns))
+	if u.Overflow || a.overflow {
 		a.overflow = true
 		a.complete = false
 	}
@@ -118,6 +120,18 @@ func (a *pilotTokenAccumulator) addUsage(u PilotStageUsage, complete bool) {
 		a.hasThought = true
 		addNullableInt64(&a.thought, &a.thoughtKnown, &a.overflow, u.Thought)
 	}
+}
+
+func addCheckedCount(sum *int64, overflow *bool, delta int64) {
+	if *overflow {
+		return
+	}
+	next, ov := addInt64Checked(*sum, delta)
+	if ov {
+		*overflow = true
+		return
+	}
+	*sum = next
 }
 
 func addNullableInt64(sum *int64, known *bool, overflow *bool, val *int64) {
@@ -179,13 +193,24 @@ func (a *pilotTokenAccumulator) result() PilotTokenTotals {
 }
 
 type pilotCostAccumulator struct {
-	currency      string
-	sum           float64
-	known         bool
-	reportedTurns int
-	missingTurns  int
-	totalTurns    int
-	overflow      bool
+	currency        string
+	exactSum        *big.Rat
+	known           bool
+	reportedTurns   int64
+	missingTurns    int64
+	totalTurns      int64
+	attemptsCovered int
+	mismatchFound   bool
+	overflow        bool
+}
+
+func floatToExactDecimalRat(v float64) (*big.Rat, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, false
+	}
+	s := strconv.FormatFloat(v, 'f', -1, 64)
+	r, ok := new(big.Rat).SetString(s)
+	return r, ok
 }
 
 type pilotArmAccumulator struct {
@@ -197,8 +222,9 @@ type pilotArmAccumulator struct {
 	acceptedManual    int
 	rejected          int
 	totalAttempts     int
-	totalTurns        int
+	totalTurns        int64
 	turnsKnown        bool
+	turnsOverflow     bool
 	repeatFindings    int
 	sameRuleFindings  int
 	newDefectFindings int
@@ -229,33 +255,56 @@ func newPilotArmAccumulator(arm string) *pilotArmAccumulator {
 	}
 }
 
-func (a *pilotArmAccumulator) addCost(rec PilotCostRecord) {
-	cur := strings.TrimSpace(rec.Currency)
-	acc, ok := a.costs[cur]
-	if !ok {
-		acc = &pilotCostAccumulator{currency: cur, known: true}
-		a.costs[cur] = acc
-	}
-	acc.reportedTurns += rec.ReportedTurns
-	acc.missingTurns += rec.MissingTurns
-	acc.totalTurns += rec.TotalTurns
-	if rec.Overflow {
-		acc.overflow = true
-		acc.known = false
-	}
-	if rec.Amount == nil {
-		acc.known = false
-		return
-	}
-	if acc.known && !acc.overflow {
-		next, ov := addFloat64Checked(acc.sum, *rec.Amount)
-		if ov {
+func (a *pilotArmAccumulator) addAttemptCosts(att PilotAttempt, artifactCostMismatch map[string]bool) {
+	for _, rec := range att.Usage.CostByCurrency {
+		cur := strings.ToUpper(strings.TrimSpace(rec.Currency))
+		acc, ok := a.costs[cur]
+		if !ok {
+			acc = &pilotCostAccumulator{currency: cur, exactSum: new(big.Rat), known: true}
+			a.costs[cur] = acc
+		}
+		acc.attemptsCovered++
+		addCheckedCount(&acc.reportedTurns, &acc.overflow, int64(rec.ReportedTurns))
+		addCheckedCount(&acc.missingTurns, &acc.overflow, int64(rec.MissingTurns))
+		addCheckedCount(&acc.totalTurns, &acc.overflow, int64(rec.TotalTurns))
+		if rec.Overflow || acc.overflow {
 			acc.overflow = true
 			acc.known = false
-			return
 		}
-		acc.sum = next
+		// Cost turn count must cover the attempt's usage turns.
+		if rec.TotalTurns != att.Usage.TotalTurns || rec.MissingTurns > 0 {
+			acc.mismatchFound = true
+		}
+		if artifactCostMismatch[cur] {
+			acc.mismatchFound = true
+		}
+		if rec.Amount == nil {
+			acc.known = false
+			continue
+		}
+		if acc.known && !acc.overflow {
+			rat, ok := floatToExactDecimalRat(*rec.Amount)
+			if !ok {
+				acc.overflow = true
+				acc.known = false
+				continue
+			}
+			acc.exactSum.Add(acc.exactSum, rat)
+		}
 	}
+	for cur := range artifactCostMismatch {
+		if acc, ok := a.costs[cur]; ok {
+			acc.mismatchFound = true
+		} else {
+			a.costs[cur] = &pilotCostAccumulator{currency: cur, exactSum: new(big.Rat), known: false, mismatchFound: true}
+		}
+	}
+}
+
+func (a *pilotArmAccumulator) isCostComplete(c *pilotCostAccumulator) bool {
+	return c.known && !c.overflow && !c.mismatchFound &&
+		c.missingTurns == 0 && c.totalTurns > 0 && c.reportedTurns == c.totalTurns &&
+		a.totalAttempts > 0 && c.attemptsCovered == a.totalAttempts
 }
 
 func (a *pilotArmAccumulator) finalize() PilotArmSummary {
@@ -282,8 +331,8 @@ func (a *pilotArmAccumulator) finalize() PilotArmSummary {
 		CostByCurrency:             a.finalizeCosts(),
 		Goals:                      a.goals,
 	}
-	if a.turnsKnown {
-		summary.TotalTurns = intPtr(a.totalTurns)
+	if a.turnsKnown && !a.turnsOverflow {
+		summary.TotalTurns = int64Ptr(a.totalTurns)
 	}
 	if a.ownerManualKnown && !a.timeOverflow {
 		summary.OwnerManualMS = int64Ptr(a.ownerManualMS)
@@ -309,17 +358,17 @@ func (a *pilotArmAccumulator) finalizeCosts() []PilotCostTotals {
 	out := make([]PilotCostTotals, 0, len(keys))
 	for _, k := range keys {
 		c := a.costs[k]
-		complete := c.known && !c.overflow && c.missingTurns == 0 && c.totalTurns > 0 && c.reportedTurns == c.totalTurns
 		item := PilotCostTotals{
 			Currency:      c.currency,
 			ReportedTurns: c.reportedTurns,
 			MissingTurns:  c.missingTurns,
 			TotalTurns:    c.totalTurns,
 			Overflow:      c.overflow,
-			Complete:      complete,
+			Complete:      a.isCostComplete(c),
 		}
-		if c.known && !c.overflow {
-			item.Total = float64Ptr(c.sum)
+		if c.known && !c.overflow && c.exactSum != nil {
+			f, _ := c.exactSum.Float64()
+			item.Total = float64Ptr(f)
 		}
 		out = append(out, item)
 	}
@@ -338,32 +387,31 @@ func evaluatePilotGoal(
 	collectGoalAdvisorySizeSignals(pairID, goal, report)
 
 	goalTok := newPilotTokenAccumulator()
-	goalTurns := 0
+	var goalTurns int64
 	goalTurnsKnown := true
+	goalTurnsOverflow := false
 	goalComplete := reconcileGoalAttemptRegistry(goal, inv, loaded, report)
 
+	var maxAttemptDurMS int64
 	for _, att := range goal.Attempts {
 		armAcc.totalAttempts++
-		if att.Turns == nil {
-			goalTurnsKnown = false
-			armAcc.turnsKnown = false
-		} else {
-			goalTurns += *att.Turns
-			armAcc.totalTurns += *att.Turns
+		if att.DurationMS != nil && *att.DurationMS > maxAttemptDurMS {
+			maxAttemptDurMS = *att.DurationMS
 		}
-		attComplete := checkAttemptUsageAndArtifact(goal.GoalID, att, inv, loaded.Artifacts, report)
+		if !addAttemptComparableTurns(goal.GoalID, att, &goalTurns, &goalTurnsKnown, &goalTurnsOverflow, armAcc, report) {
+			goalComplete = false
+		}
+		attComplete, costMismatch := checkAttemptUsageAndArtifact(goal.GoalID, att, inv, loaded.Artifacts, report)
 		if !attComplete {
 			goalComplete = false
 		}
 		goalTok.addUsage(att.Usage, attComplete)
 		armAcc.byStage[att.Kind].addUsage(att.Usage, attComplete)
 		armAcc.allStages.addUsage(att.Usage, attComplete)
-		for _, c := range att.Usage.CostByCurrency {
-			armAcc.addCost(c)
-		}
+		armAcc.addAttemptCosts(att, costMismatch)
 	}
 
-	if !reconcileGoalReviewReturnsWithArtifacts(goal, loaded.Artifacts, report) {
+	if !reconcileGoalReviewHistoryAndArtifacts(goal, inv, loaded.Artifacts, report) {
 		goalComplete = false
 	}
 
@@ -373,7 +421,7 @@ func evaluatePilotGoal(
 	armAcc.newDefectFindings += newDefect
 	armAcc.totalReturns += len(goal.ReviewReturns)
 
-	if !recordGoalTimesAndOutcome(goal, armAcc, report) {
+	if !recordGoalTimesAndOutcome(goal, maxAttemptDurMS, armAcc, report) {
 		goalComplete = false
 	}
 
@@ -400,14 +448,49 @@ func evaluatePilotGoal(
 		Tokens:                    tokResult,
 		Complete:                  goalComplete,
 	}
-	if goalTurnsKnown {
-		summary.Turns = intPtr(goalTurns)
+	if goalTurnsKnown && !goalTurnsOverflow {
+		summary.Turns = int64Ptr(goalTurns)
 	}
 	armAcc.goals = append(armAcc.goals, summary)
 	return summary
 }
 
-func recordGoalTimesAndOutcome(goal PilotGoal, armAcc *pilotArmAccumulator, report *PilotReport) bool {
+func addAttemptComparableTurns(
+	goalID string,
+	att PilotAttempt,
+	goalTurns *int64,
+	goalTurnsKnown *bool,
+	goalTurnsOverflow *bool,
+	armAcc *pilotArmAccumulator,
+	report *PilotReport,
+) bool {
+	comparableTurns := int64(att.Usage.TotalTurns)
+	if att.Turns != nil && int64(*att.Turns) != comparableTurns {
+		*goalTurnsKnown = false
+		armAcc.turnsKnown = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("goal %s attempt %s: turns (%d) != usage.total_turns (%d)",
+				goalID, att.AttemptID, *att.Turns, att.Usage.TotalTurns))
+		return false
+	}
+	if comparableTurns <= 0 {
+		*goalTurnsKnown = false
+		armAcc.turnsKnown = false
+		return false
+	}
+	addCheckedCount(goalTurns, goalTurnsOverflow, comparableTurns)
+	addCheckedCount(&armAcc.totalTurns, &armAcc.turnsOverflow, comparableTurns)
+	if *goalTurnsOverflow || armAcc.turnsOverflow {
+		*goalTurnsKnown = false
+		armAcc.turnsKnown = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("goal %s attempt %s: turn count overflow", goalID, att.AttemptID))
+		return false
+	}
+	return true
+}
+
+func recordGoalTimesAndOutcome(goal PilotGoal, maxAttemptDurMS int64, armAcc *pilotArmAccumulator, report *PilotReport) bool {
 	complete := true
 	if goal.OwnerManualMS == nil {
 		complete = false
@@ -421,7 +504,17 @@ func recordGoalTimesAndOutcome(goal PilotGoal, armAcc *pilotArmAccumulator, repo
 		armAcc.totalAcceptKnown = false
 		report.CompletenessGaps = append(report.CompletenessGaps, fmt.Sprintf("goal %s: missing total_acceptance_ms", goal.GoalID))
 	} else {
+		if maxAttemptDurMS > 0 && *goal.TotalAcceptanceMS < maxAttemptDurMS {
+			complete = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: total_acceptance_ms (%d) is shorter than longest attempt duration_ms (%d)",
+					goal.GoalID, *goal.TotalAcceptanceMS, maxAttemptDurMS))
+		}
 		addNullableInt64(&armAcc.totalAcceptMS, &armAcc.totalAcceptKnown, &armAcc.timeOverflow, goal.TotalAcceptanceMS)
+	}
+	if armAcc.timeOverflow {
+		complete = false
+		report.CompletenessGaps = append(report.CompletenessGaps, fmt.Sprintf("goal %s: time duration sum overflow", goal.GoalID))
 	}
 	if goal.PostAcceptance7d.DataLoss == nil || goal.PostAcceptance7d.DuplicateExternalAction == nil {
 		complete = false
@@ -455,99 +548,252 @@ func recordGoalTimesAndOutcome(goal PilotGoal, armAcc *pilotArmAccumulator, repo
 func reconcileGoalAttemptRegistry(goal PilotGoal, inv PilotInvariants, loaded *LoadedPilot, report *PilotReport) bool {
 	complete := true
 	presentReqIDs := make(map[string]struct{})
-	presentReviewRuns := make(map[string]struct{})
+	presentReviewRuns := make(map[string]PilotAttempt)
 	for _, att := range goal.Attempts {
 		if att.Kind == PilotAttemptACPRequest {
-			presentReqIDs[strings.TrimSpace(att.RequestID)] = struct{}{}
+			presentReqIDs[att.RequestID] = struct{}{}
 		}
 		if att.Kind == PilotAttemptReviewRound {
-			presentReviewRuns[strings.TrimSpace(att.ReviewTask)+"\x00"+strings.TrimSpace(att.ReviewRun)] = struct{}{}
+			presentReviewRuns[att.ReviewTask+"\x00"+att.ReviewRun] = att
 		}
 	}
 	for _, reqID := range goal.ExpectedRequestIDs {
-		id := strings.TrimSpace(reqID)
-		if id == "" {
-			continue
-		}
-		if _, ok := presentReqIDs[id]; !ok {
+		if _, ok := presentReqIDs[reqID]; !ok {
 			complete = false
 			report.CompletenessGaps = append(report.CompletenessGaps,
-				fmt.Sprintf("goal %s: expected_request_ids entry %q missing from attempts (dropped attempt)", goal.GoalID, id))
+				fmt.Sprintf("goal %s: expected_request_ids entry %q missing from attempts (dropped attempt)", goal.GoalID, reqID))
 		}
 	}
 	if fh, ok := loaded.FlowHistory[goal.GoalID]; ok {
-		if strings.TrimSpace(fh.ProjectID) != "" && fh.ProjectID != inv.Project {
+		if fh.ProjectID != inv.Project {
 			complete = false
 			report.CompletenessGaps = append(report.CompletenessGaps,
 				fmt.Sprintf("goal %s: flow_history_file project_id %q != pilot invariant %q", goal.GoalID, fh.ProjectID, inv.Project))
 		}
-		for _, a := range fh.Attempts {
-			if _, ok := presentReqIDs[strings.TrimSpace(a.RequestID)]; !ok {
-				complete = false
-				report.CompletenessGaps = append(report.CompletenessGaps,
-					fmt.Sprintf("goal %s: flow_history_file request %q (attempt #%d) missing from manifest attempts",
-						goal.GoalID, a.RequestID, a.AttemptNumber))
+		if fh.Unit != nil {
+			for _, a := range fh.Unit.Attempts {
+				if _, ok := presentReqIDs[a.RequestID]; !ok {
+					complete = false
+					report.CompletenessGaps = append(report.CompletenessGaps,
+						fmt.Sprintf("goal %s: flow_history_file request %q (attempt_seq=%d) missing from manifest attempts",
+							goal.GoalID, a.RequestID, a.AttemptSeq))
+				}
 			}
 		}
 	}
+	if !reconcileStatsReviewsRounds(goal, inv, loaded.Artifacts, presentReviewRuns, report) {
+		complete = false
+	}
+	return complete
+}
+
+func reconcileStatsReviewsRounds(
+	goal PilotGoal,
+	inv PilotInvariants,
+	artifacts map[string]PilotArtifactRef,
+	presentReviewRuns map[string]PilotAttempt,
+	report *PilotReport,
+) bool {
+	complete := true
+	returnsByAttempt := make(map[string]int)
+	for _, ret := range goal.ReviewReturns {
+		returnsByAttempt[ret.AttemptID]++
+	}
 	for _, att := range goal.Attempts {
-		ref, ok := loaded.Artifacts[att.AttemptID]
+		ref, ok := artifacts[att.AttemptID]
 		if !ok || ref.ReviewStats == nil {
 			continue
 		}
 		for _, r := range ref.ReviewStats.Rounds {
-			key := strings.TrimSpace(r.Task) + "\x00" + strings.TrimSpace(r.Run)
-			if _, present := presentReviewRuns[key]; !present {
+			key := r.RevmuxTask + "\x00" + r.RevmuxRun
+			manAtt, present := presentReviewRuns[key]
+			if !present {
 				complete = false
 				report.CompletenessGaps = append(report.CompletenessGaps,
 					fmt.Sprintf("goal %s: stats reviews round %d (%s/%s) missing from manifest review_round attempts",
-						goal.GoalID, r.Round, r.Task, r.Run))
+						goal.GoalID, r.Round, r.RevmuxTask, r.RevmuxRun))
+				continue
+			}
+			if !reconcileSingleStatsReviewRound(goal.GoalID, inv, manAtt, r, returnsByAttempt[manAtt.AttemptID], report) {
+				complete = false
 			}
 		}
 	}
 	return complete
 }
 
-func reconcileGoalReviewReturnsWithArtifacts(goal PilotGoal, artifacts map[string]PilotArtifactRef, report *PilotReport) bool {
+func reviewProfileAllowedByPolicy(invProfile, actual string) bool {
+	if actual == invProfile {
+		return true
+	}
+	if invProfile == "hybrid" && actual == "hybrid-final" {
+		return true
+	}
+	return false
+}
+
+func reconcileSingleStatsReviewRound(
+	goalID string,
+	inv PilotInvariants,
+	manAtt PilotAttempt,
+	r PilotRequestReviewRoundArtifact,
+	manReturnCount int,
+	report *PilotReport,
+) bool {
+	ok := true
+	prefix := fmt.Sprintf("goal %s attempt %s", goalID, manAtt.AttemptID)
+	if r.Profile != "" && !reviewProfileAllowedByPolicy(inv.ReviewProfile, r.Profile) {
+		report.ProtocolViolations = append(report.ProtocolViolations,
+			fmt.Sprintf("%s: stats reviews round profile %q violates pilot invariant %q", prefix, r.Profile, inv.ReviewProfile))
+	}
+	if (r.Degraded != nil && *r.Degraded) || r.Sources == nil || r.Sources.Expected <= 0 ||
+		r.Sources.Reported != r.Sources.Expected || r.Sources.DegradedCount > 0 {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: stats reviews round %d degraded or incomplete source coverage", prefix, r.Round))
+	}
+	if r.GatePassed == nil || r.GatingCount == nil {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: stats reviews round %d missing gate_passed or gating_count", prefix, r.Round))
+	} else {
+		if (*r.GatePassed && manAtt.Status != PilotAttemptStatusPassed) || (!*r.GatePassed && manAtt.Status == PilotAttemptStatusPassed) {
+			ok = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("%s: manifest status %q contradicts stats reviews gate_passed=%t", prefix, manAtt.Status, *r.GatePassed))
+		}
+		if manReturnCount != *r.GatingCount {
+			ok = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("%s: review_returns count (%d) != stats reviews gating_count (%d)", prefix, manReturnCount, *r.GatingCount))
+		}
+	}
+	if r.Revmux.Tokens == nil {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: stats reviews round %d missing revmux.tokens", prefix, r.Round))
+	} else if manAtt.Usage.Total != nil && *r.Revmux.Tokens != *manAtt.Usage.Total {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: manifest total (%d) != stats reviews revmux.tokens (%d)", prefix, *manAtt.Usage.Total, *r.Revmux.Tokens))
+	}
+	return ok
+}
+
+func reconcileGoalReviewHistoryAndArtifacts(goal PilotGoal, inv PilotInvariants, artifacts map[string]PilotArtifactRef, report *PilotReport) bool {
 	complete := true
 	returnsByAttempt := make(map[string][]PilotReviewReturn)
 	for _, ret := range goal.ReviewReturns {
 		returnsByAttempt[ret.AttemptID] = append(returnsByAttempt[ret.AttemptID], ret)
 	}
+
+	acpCount := 0
+	var reviewAttempts []PilotAttempt
 	for _, att := range goal.Attempts {
-		if att.Kind != PilotAttemptReviewRound {
-			continue
+		switch att.Kind {
+		case PilotAttemptACPRequest:
+			acpCount++
+		case PilotAttemptReviewRound:
+			reviewAttempts = append(reviewAttempts, att)
 		}
+	}
+
+	if len(reviewAttempts) > inv.MaxReviewRounds {
+		report.ProtocolViolations = append(report.ProtocolViolations,
+			fmt.Sprintf("goal %s: recorded review_round attempts (%d) exceed max_review_rounds (%d)",
+				goal.GoalID, len(reviewAttempts), inv.MaxReviewRounds))
+	}
+
+	if isPilotOutcomeAccepted(goal.Outcome) {
+		if acpCount == 0 {
+			complete = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: accepted goal missing acp_request attempt", goal.GoalID))
+		}
+		if len(reviewAttempts) == 0 {
+			complete = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: accepted goal missing review_round attempt", goal.GoalID))
+		} else {
+			lastRev := reviewAttempts[len(reviewAttempts)-1]
+			if lastRev.Status != PilotAttemptStatusPassed {
+				complete = false
+				report.CompletenessGaps = append(report.CompletenessGaps,
+					fmt.Sprintf("goal %s: accepted goal final review_round %s has status %q (expected passed)",
+						goal.GoalID, lastRev.AttemptID, lastRev.Status))
+			}
+			if goal.RoundsToAccept != nil && *goal.RoundsToAccept != len(reviewAttempts) {
+				complete = false
+				report.CompletenessGaps = append(report.CompletenessGaps,
+					fmt.Sprintf("goal %s: rounds_to_accept (%d) != recorded review_round attempts (%d)",
+						goal.GoalID, *goal.RoundsToAccept, len(reviewAttempts)))
+			}
+		}
+	}
+
+	for _, att := range reviewAttempts {
 		ref, ok := artifacts[att.AttemptID]
 		if !ok || ref.RevmuxReport == nil {
 			continue
 		}
-		rev := ref.RevmuxReport
-		rets := returnsByAttempt[att.AttemptID]
-		if len(rets) != rev.GatingCount {
+		if !reconcileRevmuxReturnsAndGate(goal.GoalID, att, ref.RevmuxReport, returnsByAttempt[att.AttemptID], report) {
 			complete = false
-			report.CompletenessGaps = append(report.CompletenessGaps,
-				fmt.Sprintf("goal %s attempt %s: review_returns count (%d) != revmux gating_count (%d)",
-					goal.GoalID, att.AttemptID, len(rets), rev.GatingCount))
-		}
-		if len(rev.Findings) > 0 {
-			validIDs := make(map[string]struct{}, len(rev.Findings))
-			for _, f := range rev.Findings {
-				if f.Severity == "critical" || f.Severity == "major" || f.Severity == "" {
-					validIDs[f.ID] = struct{}{}
-				}
-			}
-			for _, ret := range rets {
-				if _, found := validIDs[ret.FindingID]; !found {
-					complete = false
-					report.CompletenessGaps = append(report.CompletenessGaps,
-						fmt.Sprintf("goal %s attempt %s: finding_id %q not found in gating findings of revmux artifact",
-							goal.GoalID, att.AttemptID, ret.FindingID))
-				}
-			}
 		}
 	}
 	return complete
+}
+
+func reconcileRevmuxReturnsAndGate(goalID string, att PilotAttempt, rev *PilotRevmuxArtifact, rets []PilotReviewReturn, report *PilotReport) bool {
+	ok := true
+	prefix := fmt.Sprintf("goal %s attempt %s", goalID, att.AttemptID)
+	if rev.GatePassed == nil || rev.GatingCount == nil || !rev.HasFindings {
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: revmux artifact missing required gate_passed, gating_count, or findings", prefix))
+		return false
+	}
+	gatingIDs := make(map[string]struct{})
+	for _, f := range rev.Findings {
+		if f.Severity == "critical" || f.Severity == "major" {
+			if _, dup := gatingIDs[f.ID]; dup {
+				ok = false
+				report.CompletenessGaps = append(report.CompletenessGaps,
+					fmt.Sprintf("%s: revmux artifact has duplicate gating finding id %q", prefix, f.ID))
+			}
+			gatingIDs[f.ID] = struct{}{}
+		}
+	}
+	if len(gatingIDs) != *rev.GatingCount {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: revmux gating_count (%d) != derived major/critical findings (%d)", prefix, *rev.GatingCount, len(gatingIDs)))
+	}
+	if *rev.GatePassed != (*rev.GatingCount == 0) {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: revmux gate_passed (%t) inconsistent with gating_count (%d)", prefix, *rev.GatePassed, *rev.GatingCount))
+	}
+	if (*rev.GatePassed && att.Status != PilotAttemptStatusPassed) || (!*rev.GatePassed && att.Status == PilotAttemptStatusPassed) {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: manifest status %q contradicts revmux gate_passed=%t", prefix, att.Status, *rev.GatePassed))
+	}
+	retIDs := make(map[string]struct{}, len(rets))
+	for _, r := range rets {
+		retIDs[r.FindingID] = struct{}{}
+		if _, found := gatingIDs[r.FindingID]; !found {
+			ok = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("%s: review_return finding_id %q not present in revmux gating findings", prefix, r.FindingID))
+		}
+	}
+	for id := range gatingIDs {
+		if _, found := retIDs[id]; !found {
+			ok = false
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("%s: revmux gating finding %q missing from manifest review_returns", prefix, id))
+		}
+	}
+	return ok
 }
 
 func isGoalVerifiedFirstPass(goal PilotGoal, artifacts map[string]PilotArtifactRef) bool {
@@ -555,7 +801,6 @@ func isGoalVerifiedFirstPass(goal PilotGoal, artifacts map[string]PilotArtifactR
 		return false
 	}
 	reviewAttempts := 0
-	passedReview := false
 	for _, att := range goal.Attempts {
 		if att.Kind != PilotAttemptReviewRound {
 			continue
@@ -565,13 +810,17 @@ func isGoalVerifiedFirstPass(goal PilotGoal, artifacts map[string]PilotArtifactR
 			return false
 		}
 		if ref, ok := artifacts[att.AttemptID]; ok && ref.RevmuxReport != nil {
-			if !ref.RevmuxReport.GatePassed || ref.RevmuxReport.GatingCount != 0 {
+			rev := ref.RevmuxReport
+			if rev.GatePassed == nil || !*rev.GatePassed || rev.GatingCount == nil || *rev.GatingCount != 0 {
+				return false
+			}
+			if rev.Sources == nil || rev.Sources.Expected == nil || rev.Sources.Reported == nil ||
+				*rev.Sources.Expected <= 0 || *rev.Sources.Reported != *rev.Sources.Expected || len(rev.Sources.Degraded) > 0 {
 				return false
 			}
 		}
-		passedReview = true
 	}
-	return reviewAttempts == 1 && passedReview
+	return reviewAttempts == 1
 }
 
 func checkGoalProtocolAndStops(pairID int, goal PilotGoal, inv PilotInvariants, report *PilotReport) {
@@ -623,21 +872,21 @@ func checkSelfCheckCompliance(goal PilotGoal, report *PilotReport) {
 				fmt.Sprintf("goal %s: self_check rule #%d missing required fields", goal.GoalID, i+1))
 		}
 	}
-	if !sc.DevScenarioTableChecked {
+	if sc.DevScenarioTableChecked == nil || !*sc.DevScenarioTableChecked {
 		report.ProtocolViolations = append(report.ProtocolViolations,
-			fmt.Sprintf("goal %s: self_check dev_scenario_table_checked must be true", goal.GoalID))
+			fmt.Sprintf("goal %s: self_check dev_scenario_table_checked must be explicitly true", goal.GoalID))
 	}
 	if strings.TrimSpace(sc.CoordIndependentCase) == "" {
 		report.ProtocolViolations = append(report.ProtocolViolations,
 			fmt.Sprintf("goal %s: self_check coord_independent_case is required", goal.GoalID))
 	}
-	if sc.ExtraAgentOrMandatoryModel {
+	if sc.ExtraAgentOrMandatoryModel == nil || *sc.ExtraAgentOrMandatoryModel {
 		report.ProtocolViolations = append(report.ProtocolViolations,
-			fmt.Sprintf("goal %s: self_check added extra agent or mandatory model call", goal.GoalID))
+			fmt.Sprintf("goal %s: self_check extra_agent_or_mandatory_model_call must be explicitly false", goal.GoalID))
 	}
-	if sc.FullPerCardReviewAdded {
+	if sc.FullPerCardReviewAdded == nil || *sc.FullPerCardReviewAdded {
 		report.ProtocolViolations = append(report.ProtocolViolations,
-			fmt.Sprintf("goal %s: self_check added full per-card review", goal.GoalID))
+			fmt.Sprintf("goal %s: self_check full_per_card_review_added must be explicitly false", goal.GoalID))
 	}
 }
 
@@ -660,10 +909,11 @@ func countGoalReturns(goal PilotGoal, report *PilotReport) (repeats, sameRule, n
 	return repeats, sameRule, newDefect
 }
 
-func checkAttemptUsageAndArtifact(goalID string, att PilotAttempt, inv PilotInvariants, artifacts map[string]PilotArtifactRef, report *PilotReport) bool {
+func checkAttemptUsageAndArtifact(goalID string, att PilotAttempt, inv PilotInvariants, artifacts map[string]PilotArtifactRef, report *PilotReport) (bool, map[string]bool) {
 	u := att.Usage
 	complete := true
 	prefix := fmt.Sprintf("goal %s attempt %s", goalID, att.AttemptID)
+	costMismatch := make(map[string]bool)
 
 	if u.TokenAccountingBasis != PilotAccountingUncachedSplitVerified {
 		complete = false
@@ -692,11 +942,11 @@ func checkAttemptUsageAndArtifact(goalID string, att PilotAttempt, inv PilotInva
 		complete = false
 	}
 	if ref, ok := artifacts[att.AttemptID]; ok {
-		if !reconcileAttemptWithArtifact(prefix, att, inv, ref, report) {
+		if !reconcileAttemptWithArtifact(prefix, att, inv, ref, costMismatch, report) {
 			complete = false
 		}
 	}
-	return complete
+	return complete, costMismatch
 }
 
 func checkSplitTotalReconciles(prefix string, u PilotStageUsage, report *PilotReport) bool {
@@ -742,12 +992,12 @@ func checkZeroReconciliation(prefix string, att PilotAttempt, report *PilotRepor
 	return false
 }
 
-func reconcileAttemptWithArtifact(prefix string, att PilotAttempt, inv PilotInvariants, ref PilotArtifactRef, report *PilotReport) bool {
+func reconcileAttemptWithArtifact(prefix string, att PilotAttempt, inv PilotInvariants, ref PilotArtifactRef, costMismatch map[string]bool, report *PilotReport) bool {
 	switch {
 	case ref.RequestReport != nil:
-		return reconcileACPUsageArtifact(prefix, att, inv, ref.RequestReport.ProjectID, ref.RequestReport.RequestID, ref.RequestReport.Window, ref.RequestReport.Usage, report)
+		return reconcileACPUsageArtifact(prefix, att, inv, ref, ref.RequestReport.ProjectID, ref.RequestReport.RequestID, ref.RequestReport.Window, ref.RequestReport.Usage, costMismatch, report)
 	case ref.ReviewStats != nil:
-		return reconcileACPUsageArtifact(prefix, att, inv, ref.ReviewStats.ProjectID, ref.ReviewStats.RequestID, ref.ReviewStats.Window, ref.ReviewStats.ACP.Totals.Usage, report)
+		return reconcileACPUsageArtifact(prefix, att, inv, ref, ref.ReviewStats.ProjectID, ref.ReviewStats.RequestID, ref.ReviewStats.Window, ref.ReviewStats.ACP.Totals.Usage, costMismatch, report)
 	case ref.RevmuxReport != nil:
 		return reconcileRevmuxArtifact(prefix, att, ref.RevmuxReport, report)
 	default:
@@ -755,9 +1005,24 @@ func reconcileAttemptWithArtifact(prefix string, att PilotAttempt, inv PilotInva
 	}
 }
 
-func reconcileACPUsageArtifact(prefix string, att PilotAttempt, inv PilotInvariants, artProjID, artReqID string, win MetricsWindow, artUsage UsageMetrics, report *PilotReport) bool {
+func reconcileACPUsageArtifact(
+	prefix string,
+	att PilotAttempt,
+	inv PilotInvariants,
+	ref PilotArtifactRef,
+	artProjID, artReqID string,
+	win MetricsWindow,
+	artUsage UsageMetrics,
+	costMismatch map[string]bool,
+	report *PilotReport,
+) bool {
 	ok := true
-	if strings.TrimSpace(artProjID) != "" && artProjID != inv.Project {
+	if !ref.HasUsage || !ref.HasWindow {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file missing required usage or window section", prefix))
+	}
+	if artProjID != inv.Project {
 		ok = false
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("%s: source_file project_id %q != pilot invariant %q", prefix, artProjID, inv.Project))
@@ -772,23 +1037,28 @@ func reconcileACPUsageArtifact(prefix string, att PilotAttempt, inv PilotInvaria
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("%s: source_file uses narrowed window (from/to set); full lifetime snapshot required", prefix))
 	}
-	for name, counter := range map[string]UsageCounter{
-		"input_tokens":        artUsage.InputTokens,
-		"output_tokens":       artUsage.OutputTokens,
-		"cached_read_tokens":  artUsage.CachedReadTokens,
-		"cached_write_tokens": artUsage.CachedWriteTokens,
-		"total_tokens":        artUsage.TotalTokens,
-	} {
-		if counter.Overflow || counter.MissingTurns > 0 {
+	orderedCounters := []struct {
+		name    string
+		counter UsageCounter
+	}{
+		{"input_tokens", artUsage.InputTokens},
+		{"output_tokens", artUsage.OutputTokens},
+		{"cached_read_tokens", artUsage.CachedReadTokens},
+		{"cached_write_tokens", artUsage.CachedWriteTokens},
+		{"total_tokens", artUsage.TotalTokens},
+	}
+	for _, c := range orderedCounters {
+		if c.counter.Overflow || c.counter.MissingTurns > 0 || c.counter.CoverageUnknown || c.counter.Total == nil {
 			ok = false
 			report.CompletenessGaps = append(report.CompletenessGaps,
-				fmt.Sprintf("%s: source_file %s incomplete (missing_turns=%d overflow=%t)",
-					prefix, name, counter.MissingTurns, counter.Overflow))
+				fmt.Sprintf("%s: source_file %s incomplete (missing_turns=%d overflow=%t unknown_cov=%t)",
+					prefix, c.name, c.counter.MissingTurns, c.counter.Overflow, c.counter.CoverageUnknown))
 		}
 	}
 	if !reconcileACPCounterValues(prefix, att.Usage, artUsage, report) {
 		ok = false
 	}
+	reconcileArtifactCosts(att.Usage, artUsage.Cost, costMismatch)
 	return ok
 }
 
@@ -811,12 +1081,39 @@ func reconcileACPCounterValues(prefix string, man PilotStageUsage, art UsageMetr
 				fmt.Sprintf("%s: manifest %s (%d) != source_file %s (%d)", prefix, c.name, *c.manVal, c.name, *c.artVal))
 		}
 	}
-	if art.ACPTurns > 0 && man.TotalTurns != art.ACPTurns {
+	if man.TotalTurns != art.ACPTurns {
 		ok = false
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("%s: manifest total_turns (%d) != source_file acp_turns (%d)", prefix, man.TotalTurns, art.ACPTurns))
 	}
 	return ok
+}
+
+func reconcileArtifactCosts(man PilotStageUsage, artCost UsageCostSummary, costMismatch map[string]bool) {
+	if len(artCost.ByCurrency) == 0 && artCost.MissingTurns == 0 {
+		return
+	}
+	manMap := make(map[string]PilotCostRecord, len(man.CostByCurrency))
+	for _, c := range man.CostByCurrency {
+		manMap[strings.ToUpper(strings.TrimSpace(c.Currency))] = c
+	}
+	for _, ac := range artCost.ByCurrency {
+		cur := strings.ToUpper(strings.TrimSpace(ac.Currency))
+		if artCost.MissingTurns > 0 || ac.Overflow || ac.Total == nil {
+			costMismatch[cur] = true
+			continue
+		}
+		mc, exists := manMap[cur]
+		if !exists || mc.Amount == nil {
+			costMismatch[cur] = true
+			continue
+		}
+		rArt, okA := floatToExactDecimalRat(*ac.Total)
+		rMan, okM := floatToExactDecimalRat(*mc.Amount)
+		if !okA || !okM || rArt.Cmp(rMan) != 0 {
+			costMismatch[cur] = true
+		}
+	}
 }
 
 func reconcileRevmuxArtifact(prefix string, att PilotAttempt, rev *PilotRevmuxArtifact, report *PilotReport) bool {
@@ -827,13 +1124,17 @@ func reconcileRevmuxArtifact(prefix string, att PilotAttempt, rev *PilotRevmuxAr
 			fmt.Sprintf("%s: source_file revmux scope (%s/%s) != attempt (%s/%s)",
 				prefix, rev.Scope.Task, rev.Scope.Run, att.ReviewTask, att.ReviewRun))
 	}
-	if len(rev.Sources.Degraded) > 0 || (rev.Sources.Expected > 0 && rev.Sources.Reported < rev.Sources.Expected) {
+	if rev.Sources == nil || rev.Sources.Expected == nil || rev.Sources.Reported == nil ||
+		*rev.Sources.Expected <= 0 || *rev.Sources.Reported != *rev.Sources.Expected || len(rev.Sources.Degraded) > 0 {
 		ok = false
 		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: source_file revmux run degraded or incomplete (%d/%d sources, degraded=%d)",
-				prefix, rev.Sources.Reported, rev.Sources.Expected, len(rev.Sources.Degraded)))
+			fmt.Sprintf("%s: source_file revmux run degraded or missing/mismatched sources", prefix))
 	}
-	if rev.Stats.Tokens != nil && att.Usage.Total != nil && *rev.Stats.Tokens != *att.Usage.Total {
+	if rev.Stats.Tokens == nil {
+		ok = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file revmux missing stats.tokens", prefix))
+	} else if att.Usage.Total != nil && *rev.Stats.Tokens != *att.Usage.Total {
 		ok = false
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("%s: manifest total (%d) != source_file revmux tokens (%d)", prefix, *att.Usage.Total, *rev.Stats.Tokens))
@@ -909,21 +1210,24 @@ func comparePilotPair(pair PilotPair, base, sc PilotGoalSummary) PilotPairCompar
 		return cmp
 	}
 	if sc.Accepted && !base.Accepted {
-		improved := true
+		// Acceptance advantage is tracked separately; count rework improvement only
+		// when the pair also demonstrates strictly fewer repeats/returns without regression.
+		improved := sc.RepeatFindings <= base.RepeatFindings &&
+			sc.TotalReviewReturns <= base.TotalReviewReturns &&
+			(sc.RepeatFindings < base.RepeatFindings || sc.TotalReviewReturns < base.TotalReviewReturns)
 		cmp.ComparisonMode = "baseline_unaccepted"
 		cmp.SelfCheckImproved = &improved
-		cmp.Detail = "self_check accepted while baseline remained unaccepted"
+		cmp.Detail = fmt.Sprintf("self_check accepted while baseline unaccepted (baseline repeats=%d returns=%d vs self_check repeats=%d returns=%d)",
+			base.RepeatFindings, base.TotalReviewReturns, sc.RepeatFindings, sc.TotalReviewReturns)
 		return cmp
 	}
 
 	if base.VerifiedFirstPass && sc.VerifiedFirstPass {
 		cmp.ComparisonMode = "first_round_turns_and_attempts"
 		if base.Turns == nil || sc.Turns == nil {
-			cmp.Detail = "both goals verified round-1 pass, but turn counts are unknown"
+			cmp.Detail = "both goals verified round-1 pass, but comparable turn counts are unknown"
 			return cmp
 		}
-		// Strict dominance without adding heterogeneous units: strictly fewer turns
-		// with no more attempts, or strictly fewer attempts with no more turns.
 		improved := (*sc.Turns < *base.Turns && sc.Attempts <= base.Attempts) ||
 			(*sc.Turns <= *base.Turns && sc.Attempts < base.Attempts)
 		cmp.SelfCheckImproved = &improved
@@ -933,69 +1237,71 @@ func comparePilotPair(pair PilotPair, base, sc PilotGoalSummary) PilotPairCompar
 	}
 
 	cmp.ComparisonMode = "repeats_and_rework"
-	baseRounds := 0
-	if base.RoundsToAccept != nil {
-		baseRounds = *base.RoundsToAccept
-	}
-	scRounds := 0
-	if sc.RoundsToAccept != nil {
-		scRounds = *sc.RoundsToAccept
-	}
-	// Strict dominance: no regression on repeats or total rework returns, with at least
-	// one strictly smaller (or equal repeats & returns with strictly fewer review rounds).
 	improved := sc.RepeatFindings <= base.RepeatFindings &&
 		sc.TotalReviewReturns <= base.TotalReviewReturns &&
-		(sc.RepeatFindings < base.RepeatFindings || sc.TotalReviewReturns < base.TotalReviewReturns || scRounds < baseRounds)
+		(sc.RepeatFindings < base.RepeatFindings || sc.TotalReviewReturns < base.TotalReviewReturns)
 	cmp.SelfCheckImproved = &improved
-	cmp.Detail = fmt.Sprintf("baseline repeats=%d returns=%d rounds=%d vs self_check repeats=%d returns=%d rounds=%d",
-		base.RepeatFindings, base.TotalReviewReturns, baseRounds, sc.RepeatFindings, sc.TotalReviewReturns, scRounds)
+	cmp.Detail = fmt.Sprintf("baseline repeats=%d returns=%d vs self_check repeats=%d returns=%d",
+		base.RepeatFindings, base.TotalReviewReturns, sc.RepeatFindings, sc.TotalReviewReturns)
 	return cmp
 }
 
-func comparePilotCosts(base, sc PilotArmSummary) []PilotCurrencyComparison {
-	baseMap := make(map[string]PilotCostTotals, len(base.CostByCurrency))
-	scMap := make(map[string]PilotCostTotals, len(sc.CostByCurrency))
-	currencies := make(map[string]struct{})
-	for _, c := range base.CostByCurrency {
-		baseMap[c.Currency] = c
-		currencies[c.Currency] = struct{}{}
+func comparePilotCosts(baseAcc, scAcc *pilotArmAccumulator, base, sc PilotArmSummary) []PilotCurrencyComparison {
+	keys := sortedUnionKeys(baseAcc.costs, scAcc.costs)
+	out := make([]PilotCurrencyComparison, 0, len(keys))
+	for _, cur := range keys {
+		out = append(out, compareSinglePilotCurrency(cur, baseAcc, scAcc, base.AcceptedGoals, sc.AcceptedGoals))
 	}
-	for _, c := range sc.CostByCurrency {
-		scMap[c.Currency] = c
-		currencies[c.Currency] = struct{}{}
+	return out
+}
+
+func sortedUnionKeys(a, b map[string]*pilotCostAccumulator) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		seen[k] = struct{}{}
 	}
-	keys := make([]string, 0, len(currencies))
-	for k := range currencies {
+	for k := range b {
+		seen[k] = struct{}{}
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
 
-	out := make([]PilotCurrencyComparison, 0, len(keys))
-	for _, cur := range keys {
-		b, hasB := baseMap[cur]
-		s, hasS := scMap[cur]
-		item := PilotCurrencyComparison{Currency: cur}
-		if hasB && b.Total != nil {
-			item.BaselineTotal = b.Total
-			if base.AcceptedGoals > 0 && b.Complete {
-				item.BaselinePerAccepted = float64Ptr(*b.Total / float64(base.AcceptedGoals))
-			}
+func compareSinglePilotCurrency(cur string, baseAcc, scAcc *pilotArmAccumulator, baseAccepted, scAccepted int) PilotCurrencyComparison {
+	b, hasB := baseAcc.costs[cur]
+	s, hasS := scAcc.costs[cur]
+	item := PilotCurrencyComparison{Currency: cur}
+	bComplete := hasB && baseAcc.isCostComplete(b)
+	sComplete := hasS && scAcc.isCostComplete(s)
+	if hasB && b.known && !b.overflow {
+		bf, _ := b.exactSum.Float64()
+		item.BaselineTotal = float64Ptr(bf)
+		if baseAccepted > 0 && bComplete {
+			perB, _ := new(big.Rat).Quo(b.exactSum, big.NewRat(int64(baseAccepted), 1)).Float64()
+			item.BaselinePerAccepted = float64Ptr(perB)
 		}
-		if hasS && s.Total != nil {
-			item.SelfCheckTotal = s.Total
-			if sc.AcceptedGoals > 0 && s.Complete {
-				item.SelfCheckPerAccepted = float64Ptr(*s.Total / float64(sc.AcceptedGoals))
-			}
-		}
-		if hasB && hasS && b.Complete && s.Complete && item.BaselinePerAccepted != nil && item.SelfCheckPerAccepted != nil {
-			saved := *item.SelfCheckPerAccepted < *item.BaselinePerAccepted
-			item.MonetarySavingsConfirmed = &saved
-		} else {
-			item.CompletenessNote = "monetary cost comparison incomplete or unavailable in one or both arms"
-		}
-		out = append(out, item)
 	}
-	return out
+	if hasS && s.known && !s.overflow {
+		sf, _ := s.exactSum.Float64()
+		item.SelfCheckTotal = float64Ptr(sf)
+		if scAccepted > 0 && sComplete {
+			perS, _ := new(big.Rat).Quo(s.exactSum, big.NewRat(int64(scAccepted), 1)).Float64()
+			item.SelfCheckPerAccepted = float64Ptr(perS)
+		}
+	}
+	if bComplete && sComplete && baseAccepted > 0 && scAccepted > 0 {
+		lhs := new(big.Rat).Mul(s.exactSum, big.NewRat(int64(baseAccepted), 1))
+		rhs := new(big.Rat).Mul(b.exactSum, big.NewRat(int64(scAccepted), 1))
+		saved := lhs.Cmp(rhs) < 0
+		item.MonetarySavingsConfirmed = &saved
+	} else {
+		item.CompletenessNote = "monetary cost comparison incomplete or unavailable across all attempts in one or both arms"
+	}
+	return item
 }
 
 func computePilotCriteria(report *PilotReport) PilotDecisionCriteria {
@@ -1026,7 +1332,6 @@ func evalPilotTokenReduction(base, sc PilotArmSummary) *bool {
 		base.AcceptedGoals <= 0 || sc.AcceptedGoals <= 0 {
 		return nil
 	}
-	// Exact cross-multiplication: scTotal * baseAccepted < baseTotal * scAccepted.
 	lhs := new(big.Int).Mul(big.NewInt(*sc.AllStages.Total), big.NewInt(int64(base.AcceptedGoals)))
 	rhs := new(big.Int).Mul(big.NewInt(*base.AllStages.Total), big.NewInt(int64(sc.AcceptedGoals)))
 	reduced := lhs.Cmp(rhs) < 0
@@ -1050,8 +1355,6 @@ func evalPilotTotalTimeWithin10Pct(base, sc PilotArmSummary) *bool {
 		base.AcceptedGoals <= 0 || sc.AcceptedGoals <= 0 {
 		return nil
 	}
-	// Exact per-accepted-goal <= +10% check:
-	// 10 * scTotalMS * baseAccepted <= 11 * baseTotalMS * scAccepted.
 	lhs := new(big.Int).Mul(big.NewInt(10), big.NewInt(*sc.TotalAcceptanceMS))
 	lhs.Mul(lhs, big.NewInt(int64(base.AcceptedGoals)))
 	rhs := new(big.Int).Mul(big.NewInt(11), big.NewInt(*base.TotalAcceptanceMS))
@@ -1060,14 +1363,24 @@ func evalPilotTotalTimeWithin10Pct(base, sc PilotArmSummary) *bool {
 	return &within
 }
 
+func pilotAccountingComplete(report *PilotReport, criteria PilotDecisionCriteria) bool {
+	return len(report.CompletenessGaps) == 0 &&
+		report.Baseline.AllStages.Complete && report.SelfCheck.AllStages.Complete &&
+		report.Baseline.OwnerManualMS != nil && report.SelfCheck.OwnerManualMS != nil &&
+		report.Baseline.TotalAcceptanceMS != nil && report.SelfCheck.TotalAcceptanceMS != nil &&
+		criteria.PairsImprovementMet != nil
+}
+
+func pilotContinueCriteriaMet(criteria PilotDecisionCriteria) bool {
+	return criteria.TokensPerAcceptedReduced != nil && *criteria.TokensPerAcceptedReduced &&
+		criteria.PairsImprovementMet != nil && *criteria.PairsImprovementMet &&
+		criteria.OwnerManualNotIncreased != nil && *criteria.OwnerManualNotIncreased &&
+		criteria.TotalTimeWithin10Pct != nil && *criteria.TotalTimeWithin10Pct
+}
+
 func finalizePilotDecision(report *PilotReport) {
 	report.StopTriggered = len(report.StopSignals) > 0
 	criteria := computePilotCriteria(report)
-
-	criteriaComplete := criteria.TokensPerAcceptedReduced != nil &&
-		criteria.PairsImprovementMet != nil &&
-		criteria.OwnerManualNotIncreased != nil &&
-		criteria.TotalTimeWithin10Pct != nil
 
 	switch {
 	case report.StopTriggered:
@@ -1078,12 +1391,15 @@ func finalizePilotDecision(report *PilotReport) {
 		report.Decision = PilotDecisionProtocolViolation
 		report.EconomyClaimAllowed = false
 		criteria.Summary = "protocol invariant violated; cannot declare pilot benefit"
-	case len(report.CompletenessGaps) > 0 || !criteriaComplete:
+	case !pilotAccountingComplete(report, criteria):
 		report.Decision = PilotDecisionIncompleteData
 		report.EconomyClaimAllowed = false
 		criteria.Summary = "incomplete data or unreconciled counters; fix accounting before claiming savings"
-	case *criteria.TokensPerAcceptedReduced && *criteria.PairsImprovementMet &&
-		*criteria.OwnerManualNotIncreased && *criteria.TotalTimeWithin10Pct:
+	case report.SelfCheck.AcceptedGoals == 0 || report.Baseline.AcceptedGoals == 0:
+		report.Decision = PilotDecisionNoBenefit
+		report.EconomyClaimAllowed = false
+		criteria.Summary = "complete accounting, but zero accepted goals in at least one arm; cannot claim token utility improvement"
+	case pilotContinueCriteriaMet(criteria):
 		report.Decision = PilotDecisionContinuePilot
 		report.EconomyClaimAllowed = true
 		criteria.Summary = "all 3-pair criteria met; warrants continuing pilot (not changing global project rules)"

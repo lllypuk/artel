@@ -39,7 +39,7 @@
 
 Порядок приоритета итогового `decision` (fail-closed):
 
-1. **`stop` (не стирается):** если по любой цели зафиксирован пропуск `major`/`critical` за 7 суток после приёмки (`missed_major_or_critical > 0`), потеря данных (`data_loss: true`) или повтор внешнего действия (`duplicate_external_action: true`). Все поля `post_acceptance_7d` nullable: пропуск поля означает неполноту, а не `false`. `economy_claim_allowed = false`.
+1. **`stop` (не стирается):** если по любой цели зафиксирован пропуск `major`/`critical` за 7 суток после приёмки (`missed_major_or_critical > 0`), потеря данных (`data_loss: true`) или повтор внешнего действия (`duplicate_external_action: true`). Все поля `post_acceptance_7d` nullable: `data_loss` и `duplicate_external_action` должны быть явно указаны для **каждой** цели (включая непринятые), а `observed: true` и `missed_major_or_critical` — для каждой принятой цели; пропуск обязательного поля означает `incomplete_data`, а не `false`. `economy_claim_allowed = false`.
 2. **`protocol_violation`:** нарушение инвариантов пилота (число правил `> 5`, лишний агент/модель, самопроверка в `baseline` или её отсутствие в `self_check`, непроверенные места правила при `repeat`, неровное число пар `!= 3`).
 3. **`incomplete_data`:** любой пробел полноты токенов, неподтверждённый ноль, переполнение, неизвестный `owner_manual_ms` или `total_acceptance_ms`, пропуск попытки/раунда из реестра либо незавершённое 7-суточное наблюдение. `economy_claim_allowed = false`.
 4. **`continue_pilot`:** все 3 пары полные, без нарушений и стоп-сигналов, и одновременно выполнены четыре условия:

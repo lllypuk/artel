@@ -116,12 +116,13 @@ type PilotGoal struct {
 }
 
 // PilotSelfCheck records the structured pre-review self-check used in the self_check arm.
+// Boolean control fields are nullable so omission is never mistaken for explicit false.
 type PilotSelfCheck struct {
 	Rules                      []PilotSelfCheckRule `json:"rules"`
-	DevScenarioTableChecked    bool                 `json:"dev_scenario_table_checked"`
+	DevScenarioTableChecked    *bool                `json:"dev_scenario_table_checked"`
 	CoordIndependentCase       string               `json:"coord_independent_case"`
-	ExtraAgentOrMandatoryModel bool                 `json:"extra_agent_or_mandatory_model_call"`
-	FullPerCardReviewAdded     bool                 `json:"full_per_card_review_added"`
+	ExtraAgentOrMandatoryModel *bool                `json:"extra_agent_or_mandatory_model_call"`
+	FullPerCardReviewAdded     *bool                `json:"full_per_card_review_added"`
 }
 
 // PilotSelfCheckRule captures one state/permission invariant selected by the coordinator.
@@ -138,6 +139,7 @@ type PilotAttempt struct {
 	Kind       string          `json:"kind"`
 	Status     string          `json:"status"`
 	RequestID  string          `json:"request_id,omitempty"`
+	Round      *int            `json:"round,omitempty"`
 	ReviewTask string          `json:"review_task,omitempty"`
 	ReviewRun  string          `json:"review_run,omitempty"`
 	SourceFile string          `json:"source_file,omitempty"`
@@ -209,22 +211,65 @@ type PilotArtifactRef struct {
 	RelPath       string
 	FullPath      string
 	Kind          string
+	HasUsage      bool
+	HasWindow     bool
 	RequestReport *RequestMetricsReport
 	ReviewStats   *PilotRequestReviewStatsArtifact
 	RevmuxReport  *PilotRevmuxArtifact
 }
 
-// PilotFlowHistoryArtifact captures the verifiable attempt list of a saved
-// `artelctl stats flow --unit UUID --json` snapshot.
+// PilotFlowHistoryArtifact mirrors the relevant fields of store.ProjectFlowMetricsReport
+// emitted by `artelctl stats flow --unit UUID --json`.
 type PilotFlowHistoryArtifact struct {
-	ProjectID string `json:"project_id"`
-	Unit      struct {
-		ID string `json:"id"`
-	} `json:"unit"`
+	ProjectID string                 `json:"project_id"`
+	Unit      *PilotFlowUnitArtifact `json:"unit"`
+}
+
+// PilotFlowUnitArtifact mirrors store.FlowUnitHistory.
+type PilotFlowUnitArtifact struct {
+	Item struct {
+		UnitID string `json:"unit_id"`
+	} `json:"item"`
 	Attempts []struct {
-		AttemptNumber int    `json:"attempt_number"`
-		RequestID     string `json:"request_id"`
+		AttemptSeq int    `json:"attempt_seq"`
+		RequestID  string `json:"request_id"`
 	} `json:"attempts"`
+}
+
+// PilotRequestReviewStatsArtifact mirrors store.RequestReviewsMetricsReport
+// emitted by `artelctl stats reviews --request UUID --json`.
+type PilotRequestReviewStatsArtifact struct {
+	ProjectID string        `json:"project_id"`
+	RequestID string        `json:"request_id"`
+	Window    MetricsWindow `json:"window"`
+	ACP       struct {
+		Totals struct {
+			Usage UsageMetrics `json:"usage"`
+		} `json:"totals"`
+	} `json:"acp"`
+	Rounds []PilotRequestReviewRoundArtifact `json:"rounds"`
+}
+
+// PilotRequestReviewRoundArtifact mirrors store.RequestReviewRoundMetrics.
+type PilotRequestReviewRoundArtifact struct {
+	Round       int    `json:"round"`
+	RevmuxTask  string `json:"revmux_task"`
+	RevmuxRun   string `json:"revmux_run"`
+	Profile     string `json:"profile"`
+	State       string `json:"state"`
+	GatePassed  *bool  `json:"gate_passed"`
+	GatingCount *int   `json:"gating_count"`
+	Degraded    *bool  `json:"degraded"`
+	Sources     *struct {
+		Expected      int `json:"expected"`
+		Reported      int `json:"reported"`
+		DegradedCount int `json:"degraded_count"`
+	} `json:"sources"`
+	Revmux struct {
+		Status     string `json:"status"`
+		Tokens     *int64 `json:"tokens"`
+		DurationMS *int64 `json:"duration_ms"`
+	} `json:"revmux"`
 }
 
 // PilotRevmuxFinding captures finding identity and severity from a saved revmux JSON report.
@@ -239,14 +284,15 @@ type PilotRevmuxArtifact struct {
 		Task string `json:"task"`
 		Run  string `json:"run"`
 	} `json:"scope"`
-	Sources struct {
-		Expected int      `json:"expected"`
-		Reported int      `json:"reported"`
+	Sources *struct {
+		Expected *int     `json:"expected"`
+		Reported *int     `json:"reported"`
 		Degraded []string `json:"degraded"`
 	} `json:"sources"`
-	GatePassed  bool                 `json:"gate_passed"`
-	GatingCount int                  `json:"gating_count"`
+	GatePassed  *bool                `json:"gate_passed"`
+	GatingCount *int                 `json:"gating_count"`
 	Findings    []PilotRevmuxFinding `json:"findings"`
+	HasFindings bool                 `json:"-"`
 	Stats       struct {
 		DurationMS *int64 `json:"duration_ms"`
 		Tokens     *int64 `json:"tokens"`
@@ -305,7 +351,7 @@ type PilotArmSummary struct {
 	AcceptedWithManualFollowup int                         `json:"accepted_with_manual_followup"`
 	RejectedOrIncompleteGoals  int                         `json:"rejected_or_incomplete_goals"`
 	TotalAttempts              int                         `json:"total_attempts"`
-	TotalTurns                 *int                        `json:"total_turns"`
+	TotalTurns                 *int64                      `json:"total_turns"`
 	RepeatFindings             int                         `json:"repeat_findings"`
 	SameRuleOtherCaseFindings  int                         `json:"same_rule_other_case_findings"`
 	NewDefectFindings          int                         `json:"new_defect_findings"`
@@ -329,9 +375,9 @@ type PilotTokenTotals struct {
 	CacheWrite    *int64 `json:"cache_write"`
 	Thought       *int64 `json:"thought,omitempty"`
 	Total         *int64 `json:"total"`
-	ReportedTurns int    `json:"reported_turns"`
-	MissingTurns  int    `json:"missing_turns"`
-	TotalTurns    int    `json:"total_turns"`
+	ReportedTurns int64  `json:"reported_turns"`
+	MissingTurns  int64  `json:"missing_turns"`
+	TotalTurns    int64  `json:"total_turns"`
 	Overflow      bool   `json:"overflow"`
 	Complete      bool   `json:"complete"`
 }
@@ -340,9 +386,9 @@ type PilotTokenTotals struct {
 type PilotCostTotals struct {
 	Currency      string   `json:"currency"`
 	Total         *float64 `json:"total"`
-	ReportedTurns int      `json:"reported_turns"`
-	MissingTurns  int      `json:"missing_turns"`
-	TotalTurns    int      `json:"total_turns"`
+	ReportedTurns int64    `json:"reported_turns"`
+	MissingTurns  int64    `json:"missing_turns"`
+	TotalTurns    int64    `json:"total_turns"`
 	Overflow      bool     `json:"overflow"`
 	Complete      bool     `json:"complete"`
 }
@@ -356,7 +402,7 @@ type PilotGoalSummary struct {
 	Accepted                  bool             `json:"accepted"`
 	VerifiedFirstPass         bool             `json:"verified_first_pass"`
 	Attempts                  int              `json:"attempts"`
-	Turns                     *int             `json:"turns"`
+	Turns                     *int64           `json:"turns"`
 	RoundsToAccept            *int             `json:"rounds_to_accept,omitempty"`
 	RepeatFindings            int              `json:"repeat_findings"`
 	SameRuleOtherCaseFindings int              `json:"same_rule_other_case_findings"`

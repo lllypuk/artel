@@ -6,6 +6,53 @@ import (
 	"strings"
 )
 
+// SanitizeDiagnostic strips control characters and ANSI escape sequences from
+// user-derived diagnostics before printing to a terminal stderr/stdout stream.
+func SanitizeDiagnostic(raw string) string {
+	return sanitizeInline(raw)
+}
+
+var markdownProseEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	"`", "\\`",
+	"*", `\*`,
+	"_", `\_`,
+	"[", `\[`,
+	"]", `\]`,
+	"<", `&lt;`,
+	">", `&gt;`,
+	"|", `\|`,
+	"!", `\!`,
+	"#", `\#`,
+)
+
+func escapeMarkdownProse(raw string) string {
+	return markdownProseEscaper.Replace(sanitizeInline(raw))
+}
+
+func markdownCodeSpan(raw string) string {
+	clean := sanitizeInline(raw)
+	// Avoid breaking Markdown tables when placed inside a table cell.
+	clean = strings.ReplaceAll(clean, "|", `\|`)
+	maxRun := 0
+	curRun := 0
+	for _, r := range clean {
+		if r == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(clean, "`") || strings.HasSuffix(clean, "`") || strings.HasPrefix(clean, " ") || strings.HasSuffix(clean, " ") {
+		return fence + " " + clean + " " + fence
+	}
+	return fence + clean + fence
+}
+
 // FormatPilotJSON marshals a PilotReport as indented deterministic JSON.
 func FormatPilotJSON(report *PilotReport) ([]byte, error) {
 	data, err := json.MarshalIndent(report, "", "  ")
@@ -61,24 +108,25 @@ func FormatPilotText(report *PilotReport) string {
 	return b.String()
 }
 
-// FormatPilotMarkdown renders a Markdown report for a PilotReport.
+// FormatPilotMarkdown renders a Markdown report for a PilotReport with escaped prose
+// and safe code spans so manifest strings cannot inject active Markdown or HTML.
 func FormatPilotMarkdown(report *PilotReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Token Utility Pilot: %s (`%s`)\n\n", sanitizeInline(report.Title), sanitizeInline(report.PilotID))
-	fmt.Fprintf(&b, "- **Decision:** `%s` (`economy_claim_allowed=%t`, `rule_change_authorized=%t`, `stop_triggered=%t`)\n",
-		sanitizeInline(report.Decision), report.EconomyClaimAllowed, report.RuleChangeAuthorized, report.StopTriggered)
-	fmt.Fprintf(&b, "- **Summary:** %s\n", sanitizeInline(report.Criteria.Summary))
-	fmt.Fprintf(&b, "- **Invariants:** project `%s`, coordinator `%s`, developer `%s`, review `%s`, check order `%s`, max review rounds `%d`\n\n",
-		sanitizeInline(report.Invariants.Project), sanitizeInline(report.Invariants.CoordinatorProfile),
-		sanitizeInline(report.Invariants.DeveloperProfile), sanitizeInline(report.Invariants.ReviewProfile),
-		sanitizeInline(report.Invariants.CheckOrderMode), report.Invariants.MaxReviewRounds)
+	fmt.Fprintf(&b, "# Token Utility Pilot: %s (%s)\n\n", escapeMarkdownProse(report.Title), markdownCodeSpan(report.PilotID))
+	fmt.Fprintf(&b, "- **Decision:** %s (`economy_claim_allowed=%t`, `rule_change_authorized=%t`, `stop_triggered=%t`)\n",
+		markdownCodeSpan(report.Decision), report.EconomyClaimAllowed, report.RuleChangeAuthorized, report.StopTriggered)
+	fmt.Fprintf(&b, "- **Summary:** %s\n", escapeMarkdownProse(report.Criteria.Summary))
+	fmt.Fprintf(&b, "- **Invariants:** project %s, coordinator %s, developer %s, review %s, check order %s, max review rounds `%d`\n\n",
+		markdownCodeSpan(report.Invariants.Project), markdownCodeSpan(report.Invariants.CoordinatorProfile),
+		markdownCodeSpan(report.Invariants.DeveloperProfile), markdownCodeSpan(report.Invariants.ReviewProfile),
+		markdownCodeSpan(report.Invariants.CheckOrderMode), report.Invariants.MaxReviewRounds)
 
 	b.WriteString("## Arm Comparison\n\n")
 	b.WriteString("| Arm | Accepted / Total | Autonomous | Tokens / Accepted | Uncached Input / Accepted | Total Tokens | Owner Manual (ms) | Total Time (ms) | Repeats / Returns |\n")
 	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
 	for _, arm := range []PilotArmSummary{report.Baseline, report.SelfCheck} {
-		fmt.Fprintf(&b, "| `%s` | %d / %d | %d | %s | %s | %s | %s | %s | %d / %d |\n",
-			sanitizeInline(arm.Arm), arm.AcceptedGoals, arm.GoalsTotal, arm.AcceptedWithoutOwnerHelp,
+		fmt.Fprintf(&b, "| %s | %d / %d | %d | %s | %s | %s | %s | %s | %d / %d |\n",
+			markdownCodeSpan(arm.Arm), arm.AcceptedGoals, arm.GoalsTotal, arm.AcceptedWithoutOwnerHelp,
 			fmtOptFloat(arm.TokensPerAcceptedResult), fmtOptFloat(arm.UncachedPerAcceptedResult),
 			fmtOptInt64(arm.AllStages.Total), fmtOptInt64(arm.OwnerManualMS), fmtOptInt64(arm.TotalAcceptanceMS),
 			arm.RepeatFindings, arm.TotalReviewReturns)
@@ -90,17 +138,29 @@ func FormatPilotMarkdown(report *PilotReport) string {
 	for _, arm := range []PilotArmSummary{report.Baseline, report.SelfCheck} {
 		for _, stage := range []string{PilotAttemptACPRequest, PilotAttemptReviewRound, PilotAttemptManualFollowup} {
 			st := arm.ByStage[stage]
-			fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s | %s | %s | %s | %t |\n",
-				sanitizeInline(arm.Arm), stage, fmtOptInt64(st.InputUncached), fmtOptInt64(st.Output),
+			fmt.Fprintf(&b, "| %s | `%s` | %s | %s | %s | %s | %s | %t |\n",
+				markdownCodeSpan(arm.Arm), stage, fmtOptInt64(st.InputUncached), fmtOptInt64(st.Output),
 				fmtOptInt64(st.CacheRead), fmtOptInt64(st.CacheWrite), fmtOptInt64(st.Total), st.Complete)
+		}
+	}
+
+	if len(report.CostComparison) > 0 {
+		b.WriteString("\n## Cost Comparison (Separate From Tokens)\n\n")
+		b.WriteString("| Currency | Baseline Total | Self-Check Total | Baseline / Accepted | Self-Check / Accepted | Savings Confirmed | Note |\n")
+		b.WriteString("| --- | ---: | ---: | ---: | ---: | --- | --- |\n")
+		for _, c := range report.CostComparison {
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s |\n",
+				markdownCodeSpan(c.Currency), fmtOptFloat(c.BaselineTotal), fmtOptFloat(c.SelfCheckTotal),
+				fmtOptFloat(c.BaselinePerAccepted), fmtOptFloat(c.SelfCheckPerAccepted),
+				fmtOptBool(c.MonetarySavingsConfirmed), escapeMarkdownProse(c.CompletenessNote))
 		}
 	}
 
 	b.WriteString("\n## Pairs\n\n")
 	for _, p := range report.Pairs {
-		fmt.Fprintf(&b, "- **Pair %d** (`%s` vs `%s`, `%s`, improved=%s): %s\n",
-			p.PairID, sanitizeInline(p.BaselineGoalID), sanitizeInline(p.SelfCheckGoalID),
-			sanitizeInline(p.ComparisonMode), fmtOptBool(p.SelfCheckImproved), sanitizeInline(p.Detail))
+		fmt.Fprintf(&b, "- **Pair %d** (%s vs %s, %s, improved=%s): %s\n",
+			p.PairID, markdownCodeSpan(p.BaselineGoalID), markdownCodeSpan(p.SelfCheckGoalID),
+			markdownCodeSpan(p.ComparisonMode), fmtOptBool(p.SelfCheckImproved), escapeMarkdownProse(p.Detail))
 	}
 	writePilotMarkdownList(&b, "Stop Signals", report.StopSignals)
 	writePilotMarkdownList(&b, "Protocol Violations", report.ProtocolViolations)
@@ -108,9 +168,9 @@ func FormatPilotMarkdown(report *PilotReport) string {
 	if len(report.AdvisorySizeSignals) > 0 {
 		b.WriteString("\n## Advisory Size Signals\n\n")
 		for _, s := range report.AdvisorySizeSignals {
-			fmt.Fprintf(&b, "- Pair %d `%s` (`%s`): `%s` (%s, threshold %s; advisory only)\n",
-				s.PairID, sanitizeInline(s.GoalID), sanitizeInline(s.Arm),
-				sanitizeInline(s.Signal), sanitizeInline(s.Observed), sanitizeInline(s.Threshold))
+			fmt.Fprintf(&b, "- Pair %d %s (%s): %s (%s, threshold %s; advisory only)\n",
+				s.PairID, markdownCodeSpan(s.GoalID), markdownCodeSpan(s.Arm),
+				markdownCodeSpan(s.Signal), escapeMarkdownProse(s.Observed), escapeMarkdownProse(s.Threshold))
 		}
 	}
 	return b.String()
@@ -124,6 +184,12 @@ func writePilotArmText(b *strings.Builder, arm PilotArmSummary) {
 		fmtOptInt64(arm.AllStages.InputUncached), fmtOptInt64(arm.AllStages.Output),
 		fmtOptInt64(arm.AllStages.CacheRead), fmtOptInt64(arm.AllStages.CacheWrite),
 		fmtOptInt64(arm.AllStages.Total), arm.AllStages.Complete)
+	for _, stage := range []string{PilotAttemptACPRequest, PilotAttemptReviewRound, PilotAttemptManualFollowup} {
+		st := arm.ByStage[stage]
+		fmt.Fprintf(b, "  stage %s: attempts=%d uncached=%s output=%s cache_read=%s cache_write=%s total=%s complete=%t\n",
+			stage, st.Attempts, fmtOptInt64(st.InputUncached), fmtOptInt64(st.Output),
+			fmtOptInt64(st.CacheRead), fmtOptInt64(st.CacheWrite), fmtOptInt64(st.Total), st.Complete)
+	}
 	fmt.Fprintf(b, "  per_accepted: tokens=%s uncached=%s | owner_manual_ms=%s total_acceptance_ms=%s\n",
 		fmtOptFloat(arm.TokensPerAcceptedResult), fmtOptFloat(arm.UncachedPerAcceptedResult),
 		fmtOptInt64(arm.OwnerManualMS), fmtOptInt64(arm.TotalAcceptanceMS))
@@ -145,7 +211,7 @@ func writePilotMarkdownList(b *strings.Builder, title string, items []string) {
 	}
 	fmt.Fprintf(b, "\n## %s\n\n", title)
 	for _, it := range items {
-		fmt.Fprintf(b, "- %s\n", sanitizeInline(it))
+		fmt.Fprintf(b, "- %s\n", escapeMarkdownProse(it))
 	}
 }
 

@@ -8,34 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-// PilotRequestReviewStatsArtifact captures the verifiable subset of a saved
-// `artelctl stats reviews --request UUID --json` snapshot.
-type PilotRequestReviewStatsArtifact struct {
-	ProjectID string        `json:"project_id"`
-	RequestID string        `json:"request_id"`
-	Window    MetricsWindow `json:"window"`
-	ACP       struct {
-		Totals struct {
-			Usage UsageMetrics `json:"usage"`
-		} `json:"totals"`
-	} `json:"acp"`
-	Rounds []struct {
-		Round  int    `json:"round"`
-		Task   string `json:"revmux_task"`
-		Run    string `json:"revmux_run"`
-		Revmux struct {
-			Tokens struct {
-				Total *int64 `json:"total"`
-			} `json:"tokens"`
-		} `json:"revmux"`
-	} `json:"rounds"`
-}
 
 // LoadPilotManifest reads and strictly validates a token-utility pilot manifest
 // and any linked local source artifacts without network, daemon, or Git access.
@@ -44,11 +22,11 @@ func LoadPilotManifest(path string) (*LoadedPilot, error) {
 	if cleanPath == "" || cleanPath == "." {
 		return nil, errors.New("manifest path must be non-empty")
 	}
-	data, err := readBoundedNoFollowFile(cleanPath)
+	data, manifestInfo, err := readBoundedNoFollowFile(cleanPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
+	if err := rejectDuplicateAndNonCanonicalKeys(data, reflect.TypeOf(PilotManifest{})); err != nil {
 		return nil, fmt.Errorf("%s: %w", cleanPath, err)
 	}
 	manifest, err := decodeStrictJSON[PilotManifest](data)
@@ -60,16 +38,23 @@ func LoadPilotManifest(path string) (*LoadedPilot, error) {
 	}
 
 	baseDir := filepath.Dir(cleanPath)
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("%s: open manifest directory: %w", cleanPath, err)
+	}
+	defer func() { _ = root.Close() }()
+
 	artifacts := make(map[string]PilotArtifactRef)
 	flowHistories := make(map[string]PilotFlowHistoryArtifact)
 	inputPaths := []string{cleanPath}
+	var seenAttemptArtifactInfos []os.FileInfo
 
 	for _, pair := range manifest.Pairs {
 		for _, goal := range pair.Goals {
 			if strings.TrimSpace(goal.FlowHistoryFile) != "" {
-				fh, fullPath, err := loadPilotFlowHistory(baseDir, goal.FlowHistoryFile)
+				fh, fullPath, err := loadPilotFlowHistory(root, baseDir, manifestInfo, goal.FlowHistoryFile)
 				if err != nil {
-					return nil, fmt.Errorf("goal %s: %w", goal.GoalID, err)
+					return nil, fmt.Errorf("goal %q: %w", goal.GoalID, err)
 				}
 				flowHistories[goal.GoalID] = fh
 				inputPaths = append(inputPaths, fullPath)
@@ -78,10 +63,16 @@ func LoadPilotManifest(path string) (*LoadedPilot, error) {
 				if strings.TrimSpace(att.SourceFile) == "" {
 					continue
 				}
-				ref, err := loadPilotSourceArtifact(baseDir, att)
+				ref, artInfo, err := loadPilotSourceArtifact(root, baseDir, manifestInfo, att)
 				if err != nil {
-					return nil, fmt.Errorf("goal %s attempt %s: %w", goal.GoalID, att.AttemptID, err)
+					return nil, fmt.Errorf("goal %q attempt %q: %w", goal.GoalID, att.AttemptID, err)
 				}
+				for _, prev := range seenAttemptArtifactInfos {
+					if os.SameFile(prev, artInfo) {
+						return nil, fmt.Errorf("goal %q attempt %q: source_file %q reuses an artifact already bound to another attempt", goal.GoalID, att.AttemptID, att.SourceFile)
+					}
+				}
+				seenAttemptArtifactInfos = append(seenAttemptArtifactInfos, artInfo)
 				artifacts[att.AttemptID] = ref
 				inputPaths = append(inputPaths, ref.FullPath)
 			}
@@ -97,100 +88,119 @@ func LoadPilotManifest(path string) (*LoadedPilot, error) {
 	}, nil
 }
 
-func readBoundedNoFollowFile(path string) ([]byte, error) {
+func readBoundedNoFollowFile(path string) ([]byte, os.FileInfo, error) {
 	clean := filepath.Clean(path)
 	linfo, err := os.Lstat(clean)
 	if err != nil {
-		return nil, fmt.Errorf("lstat %s: %w", clean, err)
+		return nil, nil, fmt.Errorf("lstat %s: %w", clean, err)
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s: symlinks are not permitted", clean)
+		return nil, nil, fmt.Errorf("%s: symlinks are not permitted", clean)
 	}
 	if !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: expected regular file", clean)
+		return nil, nil, fmt.Errorf("%s: expected regular file", clean)
 	}
 	if linfo.Size() > maxInputBytes {
-		return nil, fmt.Errorf("%s: file exceeds %d byte limit", clean, maxInputBytes)
+		return nil, nil, fmt.Errorf("%s: file exceeds %d byte limit", clean, maxInputBytes)
 	}
-	// #nosec G304 -- Offline pilot analyzer intentionally reads local manifest/artifact files with O_NOFOLLOW|O_NONBLOCK.
+	// #nosec G304 -- Offline pilot analyzer intentionally reads local manifest files with O_NOFOLLOW|O_NONBLOCK.
 	f, err := os.OpenFile(clean, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", clean, err)
+		return nil, nil, fmt.Errorf("open %s: %w", clean, err)
 	}
 	defer func() { _ = f.Close() }()
 	opened, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", clean, err)
+		return nil, nil, fmt.Errorf("stat %s: %w", clean, err)
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(linfo, opened) {
-		return nil, fmt.Errorf("%s: file changed or not regular", clean)
+		return nil, nil, fmt.Errorf("%s: file changed or not regular", clean)
 	}
-	return readBoundedReader(f, clean)
+	data, err := readBoundedReader(f, clean)
+	return data, opened, err
 }
 
-func resolveContainedRelFile(baseDir, rel string) (string, error) {
+func readRootedArtifactFile(root *os.Root, baseDir string, manifestInfo os.FileInfo, rel string) ([]byte, string, os.FileInfo, error) {
 	trimmed := strings.TrimSpace(rel)
 	if trimmed == "" {
-		return "", errors.New("relative artifact path must be non-empty")
+		return nil, "", nil, errors.New("artifact path must be non-empty")
 	}
 	if filepath.IsAbs(trimmed) {
-		return "", fmt.Errorf("artifact path %q must be relative to manifest directory", rel)
+		return nil, "", nil, fmt.Errorf("artifact path %q must be relative to manifest directory", rel)
 	}
 	cleaned := filepath.Clean(trimmed)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("artifact path %q escapes manifest directory", rel)
+		return nil, "", nil, fmt.Errorf("artifact path %q escapes manifest directory", rel)
 	}
-	cur := filepath.Clean(baseDir)
-	parts := strings.Split(cleaned, string(filepath.Separator))
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return "", fmt.Errorf("artifact path %q has unsafe path segment", rel)
+	// Check every intermediate component inside the root for symlinks before opening.
+	cur := ""
+	for _, seg := range strings.Split(cleaned, string(filepath.Separator)) {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, "", nil, fmt.Errorf("artifact path %q has unsafe path segment", rel)
 		}
-		cur = filepath.Join(cur, part)
-		info, err := os.Lstat(cur)
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		info, err := root.Lstat(cur)
 		if err != nil {
-			return "", fmt.Errorf("artifact path %q: %w", rel, err)
+			return nil, "", nil, fmt.Errorf("artifact path %q: %w", rel, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("artifact path %q: symlink component not permitted", rel)
+			return nil, "", nil, fmt.Errorf("artifact path %q: symlink component not permitted", rel)
 		}
 	}
-	return cur, nil
+	f, err := root.Open(cleaned)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("open artifact %q: %w", rel, err)
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("stat artifact %q: %w", rel, err)
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, "", nil, fmt.Errorf("artifact %q: expected regular file", rel)
+	}
+	if opened.Size() > maxInputBytes {
+		return nil, "", nil, fmt.Errorf("artifact %q: exceeds %d byte limit", rel, maxInputBytes)
+	}
+	if os.SameFile(manifestInfo, opened) {
+		return nil, "", nil, fmt.Errorf("artifact %q must not alias the manifest file", rel)
+	}
+	data, err := readBoundedReader(f, rel)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return data, filepath.Join(baseDir, cleaned), opened, nil
 }
 
-func loadPilotFlowHistory(baseDir, rel string) (PilotFlowHistoryArtifact, string, error) {
-	fullPath, err := resolveContainedRelFile(baseDir, rel)
+func loadPilotFlowHistory(root *os.Root, baseDir string, manifestInfo os.FileInfo, rel string) (PilotFlowHistoryArtifact, string, error) {
+	data, fullPath, _, err := readRootedArtifactFile(root, baseDir, manifestInfo, rel)
 	if err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file: %w", err)
 	}
-	data, err := readBoundedNoFollowFile(fullPath)
-	if err != nil {
-		return PilotFlowHistoryArtifact{}, "", err
-	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
+	if err := rejectCaseInsensitiveDuplicateJSONKeys(data); err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 	}
 	var fh PilotFlowHistoryArtifact
 	if err := json.Unmarshal(data, &fh); err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: invalid JSON: %w", rel, err)
 	}
-	if strings.TrimSpace(fh.Unit.ID) == "" {
-		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: missing unit.id", rel)
+	if fh.Unit == nil || strings.TrimSpace(fh.Unit.Item.UnitID) == "" {
+		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: missing unit.item.unit_id", rel)
 	}
 	return fh, fullPath, nil
 }
 
-func loadPilotSourceArtifact(baseDir string, att PilotAttempt) (PilotArtifactRef, error) {
-	fullPath, err := resolveContainedRelFile(baseDir, att.SourceFile)
+func loadPilotSourceArtifact(root *os.Root, baseDir string, manifestInfo os.FileInfo, att PilotAttempt) (PilotArtifactRef, os.FileInfo, error) {
+	data, fullPath, artInfo, err := readRootedArtifactFile(root, baseDir, manifestInfo, att.SourceFile)
 	if err != nil {
-		return PilotArtifactRef{}, err
+		return PilotArtifactRef{}, nil, err
 	}
-	data, err := readBoundedNoFollowFile(fullPath)
-	if err != nil {
-		return PilotArtifactRef{}, err
-	}
-	if err := rejectDuplicateJSONKeys(data); err != nil {
-		return PilotArtifactRef{}, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
+	if err := rejectCaseInsensitiveDuplicateJSONKeys(data); err != nil {
+		return PilotArtifactRef{}, nil, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
 	}
 	ref := PilotArtifactRef{
 		AttemptID: att.AttemptID,
@@ -201,24 +211,18 @@ func loadPilotSourceArtifact(baseDir string, att PilotAttempt) (PilotArtifactRef
 	switch att.Kind {
 	case PilotAttemptACPRequest:
 		if err := parsePilotACPArtifact(data, &ref); err != nil {
-			return PilotArtifactRef{}, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
+			return PilotArtifactRef{}, nil, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
 		}
 	case PilotAttemptReviewRound:
-		var rev PilotRevmuxArtifact
-		if err := json.Unmarshal(data, &rev); err != nil {
-			return PilotArtifactRef{}, fmt.Errorf("source_file %q: invalid revmux JSON: %w", att.SourceFile, err)
+		if err := parsePilotRevmuxArtifact(data, &ref); err != nil {
+			return PilotArtifactRef{}, nil, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
 		}
-		if strings.TrimSpace(rev.Scope.Task) == "" || strings.TrimSpace(rev.Scope.Run) == "" {
-			return PilotArtifactRef{}, fmt.Errorf("source_file %q: revmux artifact missing scope.task or scope.run", att.SourceFile)
-		}
-		ref.RevmuxReport = &rev
 	default:
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(data, &obj); err != nil {
-			return PilotArtifactRef{}, fmt.Errorf("source_file %q: expected JSON object: %w", att.SourceFile, err)
+		if err := parsePilotManualArtifact(data, ref.RelPath); err != nil {
+			return PilotArtifactRef{}, nil, fmt.Errorf("source_file %q: %w", att.SourceFile, err)
 		}
 	}
-	return ref, nil
+	return ref, artInfo, nil
 }
 
 func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
@@ -226,11 +230,12 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 	if err != nil {
 		return err
 	}
-	// Reject card-level (`stats task`) snapshots masquerading as request-level reports.
 	if _, hasCardID := keys["card_id"]; hasCardID {
 		return errors.New("expected request-level stats snapshot, got card/task report (card_id present)")
 	}
+	ref.HasWindow = jsonFieldPresent(keys, "window")
 	if _, hasACP := keys["acp"]; hasACP {
+		ref.HasUsage = jsonFieldPresent(jsonObject(jsonObject(keys, "acp"), "totals"), "usage")
 		var revStats PilotRequestReviewStatsArtifact
 		if err := json.Unmarshal(data, &revStats); err != nil {
 			return fmt.Errorf("invalid stats reviews JSON: %w", err)
@@ -241,24 +246,58 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 		ref.ReviewStats = &revStats
 		return nil
 	}
-	var req ReportRequestWrapper
-	if err := json.Unmarshal(data, &req.Report); err != nil {
+	ref.HasUsage = jsonFieldPresent(keys, "usage")
+	var req ReportRequestMetrics
+	if err := json.Unmarshal(data, &req); err != nil {
 		return fmt.Errorf("invalid stats request JSON: %w", err)
 	}
-	if strings.TrimSpace(req.Report.RequestID) == "" {
+	if strings.TrimSpace(req.RequestID) == "" {
 		return errors.New("stats request artifact missing request_id")
 	}
-	ref.RequestReport = &req.Report
+	copyReq := RequestMetricsReport(req)
+	ref.RequestReport = &copyReq
 	return nil
 }
 
-// ReportRequestWrapper isolates RequestMetricsReport decoding while retaining
-// RequestMetricsReport.UnmarshalJSON strictness.
-type ReportRequestWrapper struct {
-	Report RequestMetricsReport
+// ReportRequestMetrics aliases RequestMetricsReport for direct strict unmarshalling.
+type ReportRequestMetrics = RequestMetricsReport
+
+func parsePilotRevmuxArtifact(data []byte, ref *PilotArtifactRef) error {
+	_, keys, err := parseJSONObjectKeys(ref.RelPath, data)
+	if err != nil {
+		return err
+	}
+	var rev PilotRevmuxArtifact
+	if err := json.Unmarshal(data, &rev); err != nil {
+		return fmt.Errorf("invalid revmux JSON: %w", err)
+	}
+	if strings.TrimSpace(rev.Scope.Task) == "" || strings.TrimSpace(rev.Scope.Run) == "" {
+		return errors.New("revmux artifact missing scope.task or scope.run")
+	}
+	rev.HasFindings = jsonFieldPresent(keys, "findings")
+	ref.RevmuxReport = &rev
+	return nil
 }
 
-func rejectDuplicateJSONKeys(data []byte) error {
+func parsePilotManualArtifact(data []byte, relPath string) error {
+	_, keys, err := parseJSONObjectKeys(relPath, data)
+	if err != nil {
+		return err
+	}
+	if _, hasReq := keys["request_id"]; hasReq {
+		return errors.New("manual_followup source_file must not be an ACP request report (request_id present)")
+	}
+	if _, hasScope := keys["scope"]; hasScope {
+		if _, hasGate := keys["gate_passed"]; hasGate {
+			return errors.New("manual_followup source_file must not be a revmux report")
+		}
+	}
+	return nil
+}
+
+// rejectCaseInsensitiveDuplicateJSONKeys rejects both exact duplicate keys and
+// case-insensitive key aliases (which Go's encoding/json matches silently).
+func rejectCaseInsensitiveDuplicateJSONKeys(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := checkJSONValueNoDupKeys(dec); err != nil {
 		return err
@@ -280,7 +319,7 @@ func checkJSONValueNoDupKeys(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
-		seen := make(map[string]struct{})
+		seenLower := make(map[string]string)
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -290,10 +329,14 @@ func checkJSONValueNoDupKeys(dec *json.Decoder) error {
 			if !ok {
 				return errors.New("expected JSON object key")
 			}
-			if _, exists := seen[key]; exists {
-				return fmt.Errorf("duplicate JSON key %q", key)
+			lower := strings.ToLower(key)
+			if prev, exists := seenLower[lower]; exists {
+				if prev == key {
+					return fmt.Errorf("duplicate JSON key %q", key)
+				}
+				return fmt.Errorf("case-aliased duplicate JSON key %q (conflicts with %q)", key, prev)
 			}
-			seen[key] = struct{}{}
+			seenLower[lower] = key
 			if err := checkJSONValueNoDupKeys(dec); err != nil {
 				return err
 			}
@@ -313,12 +356,131 @@ func checkJSONValueNoDupKeys(dec *json.Decoder) error {
 	}
 }
 
+// rejectDuplicateAndNonCanonicalKeys verifies that every JSON object key in a
+// typed manifest matches the exact case-sensitive json tag on the target struct
+// and has no case-insensitive duplicates.
+func rejectDuplicateAndNonCanonicalKeys(data []byte, rootType reflect.Type) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := checkTypedJSONValue(dec, rootType); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
+}
+
+func checkTypedJSONValue(dec *json.Decoder, typ reflect.Type) error {
+	for typ != nil && typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return checkTypedJSONObject(dec, typ)
+	case '[':
+		return checkTypedJSONArray(dec, typ)
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func checkTypedJSONObject(dec *json.Decoder, typ reflect.Type) error {
+	fieldMap := structJSONFieldTypes(typ)
+	seenLower := make(map[string]string)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		lower := strings.ToLower(key)
+		if prev, exists := seenLower[lower]; exists {
+			if prev == key {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			return fmt.Errorf("case-aliased duplicate JSON key %q (conflicts with %q)", key, prev)
+		}
+		seenLower[lower] = key
+		var childType reflect.Type
+		if fieldMap != nil {
+			ft, known := fieldMap[key]
+			if !known {
+				return fmt.Errorf("unknown or non-canonical JSON key %q", key)
+			}
+			childType = ft
+		}
+		if err := checkTypedJSONValue(dec, childType); err != nil {
+			return err
+		}
+	}
+	_, err := dec.Token()
+	return err
+}
+
+func checkTypedJSONArray(dec *json.Decoder, typ reflect.Type) error {
+	var elemType reflect.Type
+	if typ != nil && (typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array) {
+		elemType = typ.Elem()
+	}
+	for dec.More() {
+		if err := checkTypedJSONValue(dec, elemType); err != nil {
+			return err
+		}
+	}
+	_, err := dec.Token()
+	return err
+}
+
+func structJSONFieldTypes(typ reflect.Type) map[string]reflect.Type {
+	if typ == nil || typ.Kind() != reflect.Struct {
+		return nil
+	}
+	fields := make(map[string]reflect.Type, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+	return fields
+}
+
+func validateStrictID(label, value string) error {
+	if value == "" || strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%s is required", label)
+	}
+	if value != strings.TrimSpace(value) {
+		return fmt.Errorf("%s %q must not have leading or trailing whitespace", label, value)
+	}
+	return nil
+}
+
 func validatePilotManifestStructure(m *PilotManifest) error {
 	if m.SchemaVersion != PilotSchemaVersion {
 		return fmt.Errorf("unsupported schema_version %q (expected %q)", m.SchemaVersion, PilotSchemaVersion)
 	}
-	if strings.TrimSpace(m.PilotID) == "" {
-		return errors.New("pilot_id is required")
+	if err := validateStrictID("pilot_id", m.PilotID); err != nil {
+		return err
 	}
 	if strings.TrimSpace(m.Title) == "" {
 		return errors.New("title is required")
@@ -336,8 +498,8 @@ func validatePilotManifestStructure(m *PilotManifest) error {
 }
 
 func validatePilotInvariants(inv PilotInvariants) error {
-	if strings.TrimSpace(inv.Project) == "" {
-		return errors.New("invariants.project is required")
+	if err := validateStrictID("invariants.project", inv.Project); err != nil {
+		return err
 	}
 	if strings.TrimSpace(inv.CoordinatorProfile) == "" || strings.TrimSpace(inv.DeveloperProfile) == "" {
 		return errors.New("invariants.coordinator_profile and developer_profile are required")
@@ -370,7 +532,8 @@ func validatePilotPairs(pairs []PilotPair) error {
 		acpRequestIDs: make(map[string]string),
 		reviewRuns:    make(map[string]string),
 	}
-	for _, pair := range pairs {
+	for i := range pairs {
+		pair := &pairs[i]
 		if pair.PairID < 1 {
 			return fmt.Errorf("pair_id must be >= 1, got %d", pair.PairID)
 		}
@@ -385,8 +548,8 @@ func validatePilotPairs(pairs []PilotPair) error {
 			return fmt.Errorf("pair %d: expected exactly 2 goals (baseline and self_check), got %d", pair.PairID, len(pair.Goals))
 		}
 		seenArms := make(map[string]struct{}, 2)
-		for _, goal := range pair.Goals {
-			if err := validatePilotGoal(pair.PairID, goal, seenArms, &uniq); err != nil {
+		for j := range pair.Goals {
+			if err := validatePilotGoal(pair.PairID, &pair.Goals[j], seenArms, &uniq); err != nil {
 				return err
 			}
 		}
@@ -400,45 +563,50 @@ func validatePilotPairs(pairs []PilotPair) error {
 	return nil
 }
 
-func validatePilotGoal(pairID int, goal PilotGoal, seenArms map[string]struct{}, uniq *pilotUniquenessSet) error {
-	if strings.TrimSpace(goal.GoalID) == "" {
-		return fmt.Errorf("pair %d: goal_id is required", pairID)
+func validatePilotGoal(pairID int, goal *PilotGoal, seenArms map[string]struct{}, uniq *pilotUniquenessSet) error {
+	if err := validateStrictID(fmt.Sprintf("pair %d goal_id", pairID), goal.GoalID); err != nil {
+		return err
 	}
 	if _, dup := uniq.goalIDs[goal.GoalID]; dup {
 		return fmt.Errorf("duplicate goal_id %q", goal.GoalID)
 	}
 	uniq.goalIDs[goal.GoalID] = struct{}{}
 	if goal.Arm != PilotArmBaseline && goal.Arm != PilotArmSelfCheck {
-		return fmt.Errorf("goal %s: invalid arm %q", goal.GoalID, goal.Arm)
+		return fmt.Errorf("goal %q: invalid arm %q", goal.GoalID, goal.Arm)
 	}
 	if _, dup := seenArms[goal.Arm]; dup {
 		return fmt.Errorf("pair %d: duplicate arm %q", pairID, goal.Arm)
 	}
 	seenArms[goal.Arm] = struct{}{}
 	if strings.TrimSpace(goal.AcceptanceBound) == "" {
-		return fmt.Errorf("goal %s: acceptance_boundary is required", goal.GoalID)
+		return fmt.Errorf("goal %q: acceptance_boundary is required", goal.GoalID)
 	}
 	if !isValidPilotOutcome(goal.Outcome) {
-		return fmt.Errorf("goal %s: invalid outcome %q", goal.GoalID, goal.Outcome)
+		return fmt.Errorf("goal %q: invalid outcome %q", goal.GoalID, goal.Outcome)
 	}
-	if err := validatePilotGoalNumericFields(goal); err != nil {
+	for _, expID := range goal.ExpectedRequestIDs {
+		if err := validateStrictID(fmt.Sprintf("goal %q expected_request_ids entry", goal.GoalID), expID); err != nil {
+			return err
+		}
+	}
+	if err := validatePilotGoalNumericFields(*goal); err != nil {
 		return err
 	}
 	if len(goal.Attempts) == 0 {
-		return fmt.Errorf("goal %s: attempts must be non-empty", goal.GoalID)
+		return fmt.Errorf("goal %q: attempts must be non-empty", goal.GoalID)
 	}
-	reviewAttemptIDs := make(map[string]struct{})
-	for _, att := range goal.Attempts {
-		if err := validatePilotAttempt(goal.GoalID, att, uniq); err != nil {
+	reviewAttemptRounds := make(map[string]*int)
+	for i := range goal.Attempts {
+		if err := validatePilotAttempt(goal.GoalID, &goal.Attempts[i], uniq); err != nil {
 			return err
 		}
-		if att.Kind == PilotAttemptReviewRound {
-			reviewAttemptIDs[att.AttemptID] = struct{}{}
+		if goal.Attempts[i].Kind == PilotAttemptReviewRound {
+			reviewAttemptRounds[goal.Attempts[i].AttemptID] = goal.Attempts[i].Round
 		}
 	}
 	seenReturnKeys := make(map[string]struct{}, len(goal.ReviewReturns))
 	for _, ret := range goal.ReviewReturns {
-		if err := validatePilotReviewReturn(goal.GoalID, ret, reviewAttemptIDs, seenReturnKeys); err != nil {
+		if err := validatePilotReviewReturn(goal.GoalID, ret, reviewAttemptRounds, seenReturnKeys); err != nil {
 			return err
 		}
 	}
@@ -447,95 +615,112 @@ func validatePilotGoal(pairID int, goal PilotGoal, seenArms map[string]struct{},
 
 func validatePilotGoalNumericFields(goal PilotGoal) error {
 	if goal.OwnerManualMS != nil && *goal.OwnerManualMS < 0 {
-		return fmt.Errorf("goal %s: owner_manual_ms must be >= 0", goal.GoalID)
+		return fmt.Errorf("goal %q: owner_manual_ms must be >= 0", goal.GoalID)
 	}
 	if goal.TotalAcceptanceMS != nil && *goal.TotalAcceptanceMS < 0 {
-		return fmt.Errorf("goal %s: total_acceptance_ms must be >= 0", goal.GoalID)
+		return fmt.Errorf("goal %q: total_acceptance_ms must be >= 0", goal.GoalID)
 	}
 	if goal.RoundsToAccept != nil && *goal.RoundsToAccept < 1 {
-		return fmt.Errorf("goal %s: rounds_to_accept must be >= 1", goal.GoalID)
+		return fmt.Errorf("goal %q: rounds_to_accept must be >= 1", goal.GoalID)
 	}
 	if goal.PostAcceptance7d.MissedMajorOrCritical != nil && *goal.PostAcceptance7d.MissedMajorOrCritical < 0 {
-		return fmt.Errorf("goal %s: missed_major_or_critical must be >= 0", goal.GoalID)
+		return fmt.Errorf("goal %q: missed_major_or_critical must be >= 0", goal.GoalID)
 	}
 	return nil
 }
 
-func validatePilotAttempt(goalID string, att PilotAttempt, uniq *pilotUniquenessSet) error {
-	if strings.TrimSpace(att.AttemptID) == "" {
-		return fmt.Errorf("goal %s: attempt_id is required", goalID)
+func validatePilotAttempt(goalID string, att *PilotAttempt, uniq *pilotUniquenessSet) error {
+	if err := validateStrictID(fmt.Sprintf("goal %q attempt_id", goalID), att.AttemptID); err != nil {
+		return err
 	}
 	if _, dup := uniq.attemptIDs[att.AttemptID]; dup {
 		return fmt.Errorf("duplicate attempt_id %q", att.AttemptID)
 	}
 	uniq.attemptIDs[att.AttemptID] = struct{}{}
 	if !isValidPilotAttemptKind(att.Kind) {
-		return fmt.Errorf("goal %s attempt %s: invalid kind %q", goalID, att.AttemptID, att.Kind)
+		return fmt.Errorf("goal %q attempt %q: invalid kind %q", goalID, att.AttemptID, att.Kind)
 	}
 	if !isValidPilotAttemptStatus(att.Status) {
-		return fmt.Errorf("goal %s attempt %s: invalid status %q", goalID, att.AttemptID, att.Status)
+		return fmt.Errorf("goal %q attempt %q: invalid status %q", goalID, att.AttemptID, att.Status)
 	}
-	if err := validatePilotAttemptIdentity(goalID, att, uniq); err != nil {
+	if err := validatePilotAttemptIdentity(goalID, *att, uniq); err != nil {
 		return err
 	}
 	if att.Turns != nil && *att.Turns < 0 {
-		return fmt.Errorf("goal %s attempt %s: turns must be >= 0", goalID, att.AttemptID)
+		return fmt.Errorf("goal %q attempt %q: turns must be >= 0", goalID, att.AttemptID)
 	}
 	if att.DurationMS != nil && *att.DurationMS < 0 {
-		return fmt.Errorf("goal %s attempt %s: duration_ms must be >= 0", goalID, att.AttemptID)
+		return fmt.Errorf("goal %q attempt %q: duration_ms must be >= 0", goalID, att.AttemptID)
 	}
-	return validatePilotStageUsage(goalID, att.AttemptID, att.Usage)
+	return validatePilotStageUsage(goalID, att.AttemptID, &att.Usage)
 }
 
 func validatePilotAttemptIdentity(goalID string, att PilotAttempt, uniq *pilotUniquenessSet) error {
-	if att.Kind == PilotAttemptACPRequest {
-		reqID := strings.TrimSpace(att.RequestID)
-		if reqID == "" {
-			return fmt.Errorf("goal %s attempt %s: acp_request requires request_id", goalID, att.AttemptID)
+	switch att.Kind {
+	case PilotAttemptACPRequest:
+		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q request_id", goalID, att.AttemptID), att.RequestID); err != nil {
+			return err
 		}
-		if prev, dup := uniq.acpRequestIDs[reqID]; dup {
-			return fmt.Errorf("duplicate acp_request request_id %q (attempts %s and %s)", reqID, prev, att.AttemptID)
+		if att.ReviewTask != "" || att.ReviewRun != "" || att.Round != nil {
+			return fmt.Errorf("goal %q attempt %q: acp_request must not set review_task/review_run/round", goalID, att.AttemptID)
 		}
-		uniq.acpRequestIDs[reqID] = att.AttemptID
-	}
-	if att.Kind == PilotAttemptReviewRound {
-		task := strings.TrimSpace(att.ReviewTask)
-		run := strings.TrimSpace(att.ReviewRun)
-		if task == "" || run == "" {
-			return fmt.Errorf("goal %s attempt %s: review_round requires review_task and review_run", goalID, att.AttemptID)
+		if prev, dup := uniq.acpRequestIDs[att.RequestID]; dup {
+			return fmt.Errorf("duplicate acp_request request_id %q (attempts %q and %q)", att.RequestID, prev, att.AttemptID)
 		}
-		key := task + "\x00" + run
+		uniq.acpRequestIDs[att.RequestID] = att.AttemptID
+	case PilotAttemptReviewRound:
+		if att.RequestID != "" {
+			return fmt.Errorf("goal %q attempt %q: review_round must not set request_id", goalID, att.AttemptID)
+		}
+		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_task", goalID, att.AttemptID), att.ReviewTask); err != nil {
+			return err
+		}
+		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_run", goalID, att.AttemptID), att.ReviewRun); err != nil {
+			return err
+		}
+		if att.Round != nil && *att.Round < 1 {
+			return fmt.Errorf("goal %q attempt %q: review_round round must be >= 1", goalID, att.AttemptID)
+		}
+		key := att.ReviewTask + "\x00" + att.ReviewRun
 		if prev, dup := uniq.reviewRuns[key]; dup {
-			return fmt.Errorf("duplicate review_round (%s, %s) across attempts %s and %s", task, run, prev, att.AttemptID)
+			return fmt.Errorf("duplicate review_round (%q, %q) across attempts %q and %q", att.ReviewTask, att.ReviewRun, prev, att.AttemptID)
 		}
 		uniq.reviewRuns[key] = att.AttemptID
+	case PilotAttemptManualFollowup:
+		if att.RequestID != "" || att.ReviewTask != "" || att.ReviewRun != "" || att.Round != nil {
+			return fmt.Errorf("goal %q attempt %q: manual_followup must not set request_id/review_task/review_run/round", goalID, att.AttemptID)
+		}
 	}
 	return nil
 }
 
-func validatePilotStageUsage(goalID, attemptID string, u PilotStageUsage) error {
+func validatePilotStageUsage(goalID, attemptID string, u *PilotStageUsage) error {
 	switch u.TokenAccountingBasis {
 	case PilotAccountingUncachedSplitVerified, PilotAccountingAggregateOnly, PilotAccountingUnknown:
 	default:
-		return fmt.Errorf("goal %s attempt %s: invalid token_accounting_basis %q", goalID, attemptID, u.TokenAccountingBasis)
+		return fmt.Errorf("goal %q attempt %q: invalid token_accounting_basis %q", goalID, attemptID, u.TokenAccountingBasis)
 	}
-	for name, ptr := range map[string]*int64{
-		"input_uncached": u.InputUncached,
-		"output":         u.Output,
-		"cache_read":     u.CacheRead,
-		"cache_write":    u.CacheWrite,
-		"thought":        u.Thought,
-		"total":          u.Total,
-	} {
-		if ptr != nil && *ptr < 0 {
-			return fmt.Errorf("goal %s attempt %s: usage.%s must be >= 0", goalID, attemptID, name)
+	orderedCounters := []struct {
+		name string
+		ptr  *int64
+	}{
+		{"input_uncached", u.InputUncached},
+		{"output", u.Output},
+		{"cache_read", u.CacheRead},
+		{"cache_write", u.CacheWrite},
+		{"thought", u.Thought},
+		{"total", u.Total},
+	}
+	for _, c := range orderedCounters {
+		if c.ptr != nil && *c.ptr < 0 {
+			return fmt.Errorf("goal %q attempt %q: usage.%s must be >= 0", goalID, attemptID, c.name)
 		}
 	}
 	if u.ReportedTurns < 0 || u.MissingTurns < 0 || u.TotalTurns < 0 {
-		return fmt.Errorf("goal %s attempt %s: turn counts must be >= 0", goalID, attemptID)
+		return fmt.Errorf("goal %q attempt %q: turn counts must be >= 0", goalID, attemptID)
 	}
-	if u.ReportedTurns+u.MissingTurns != u.TotalTurns {
-		return fmt.Errorf("goal %s attempt %s: reported_turns (%d) + missing_turns (%d) != total_turns (%d)",
+	if int64(u.ReportedTurns)+int64(u.MissingTurns) != int64(u.TotalTurns) {
+		return fmt.Errorf("goal %q attempt %q: reported_turns (%d) + missing_turns (%d) != total_turns (%d)",
 			goalID, attemptID, u.ReportedTurns, u.MissingTurns, u.TotalTurns)
 	}
 	return validatePilotCostRecords(goalID, attemptID, u.CostByCurrency)
@@ -543,52 +728,60 @@ func validatePilotStageUsage(goalID, attemptID string, u PilotStageUsage) error 
 
 func validatePilotCostRecords(goalID, attemptID string, costs []PilotCostRecord) error {
 	seenCur := make(map[string]struct{}, len(costs))
-	for _, c := range costs {
-		cur := strings.TrimSpace(c.Currency)
+	for i := range costs {
+		cur := strings.ToUpper(strings.TrimSpace(costs[i].Currency))
 		if cur == "" {
-			return fmt.Errorf("goal %s attempt %s: cost currency must be non-empty", goalID, attemptID)
+			return fmt.Errorf("goal %q attempt %q: cost currency must be non-empty", goalID, attemptID)
 		}
+		costs[i].Currency = cur
 		if _, dup := seenCur[cur]; dup {
-			return fmt.Errorf("goal %s attempt %s: duplicate cost currency %q", goalID, attemptID, cur)
+			return fmt.Errorf("goal %q attempt %q: duplicate cost currency %q", goalID, attemptID, cur)
 		}
 		seenCur[cur] = struct{}{}
-		if c.Amount != nil && *c.Amount < 0 {
-			return fmt.Errorf("goal %s attempt %s: cost amount for %s must be >= 0", goalID, attemptID, cur)
+		if costs[i].Amount != nil && *costs[i].Amount < 0 {
+			return fmt.Errorf("goal %q attempt %q: cost amount for %s must be >= 0", goalID, attemptID, cur)
 		}
-		if c.ReportedTurns < 0 || c.MissingTurns < 0 || c.TotalTurns < 0 || c.ReportedTurns+c.MissingTurns != c.TotalTurns {
-			return fmt.Errorf("goal %s attempt %s: inconsistent cost turn counts for %s", goalID, attemptID, cur)
+		if costs[i].ReportedTurns < 0 || costs[i].MissingTurns < 0 || costs[i].TotalTurns < 0 ||
+			int64(costs[i].ReportedTurns)+int64(costs[i].MissingTurns) != int64(costs[i].TotalTurns) {
+			return fmt.Errorf("goal %q attempt %q: inconsistent cost turn counts for %s", goalID, attemptID, cur)
 		}
 	}
 	return nil
 }
 
-func validatePilotReviewReturn(goalID string, ret PilotReviewReturn, reviewAttemptIDs, seenKeys map[string]struct{}) error {
+func validatePilotReviewReturn(goalID string, ret PilotReviewReturn, reviewAttemptRounds map[string]*int, seenKeys map[string]struct{}) error {
 	if ret.Round < 1 {
-		return fmt.Errorf("goal %s: review return round must be >= 1", goalID)
+		return fmt.Errorf("goal %q: review return round must be >= 1", goalID)
 	}
-	attID := strings.TrimSpace(ret.AttemptID)
-	if attID == "" {
-		return fmt.Errorf("goal %s finding %s: attempt_id referencing a review_round attempt is required", goalID, ret.FindingID)
+	if err := validateStrictID(fmt.Sprintf("goal %q review return attempt_id", goalID), ret.AttemptID); err != nil {
+		return err
 	}
-	if _, ok := reviewAttemptIDs[attID]; !ok {
-		return fmt.Errorf("goal %s finding %s: attempt_id %q does not match any review_round attempt on this goal", goalID, ret.FindingID, attID)
+	attRound, ok := reviewAttemptRounds[ret.AttemptID]
+	if !ok {
+		return fmt.Errorf("goal %q finding %q: attempt_id %q does not match any review_round attempt on this goal", goalID, ret.FindingID, ret.AttemptID)
 	}
-	if strings.TrimSpace(ret.FindingID) == "" || strings.TrimSpace(ret.RuleID) == "" {
-		return fmt.Errorf("goal %s: review return requires finding_id and rule_id", goalID)
+	if attRound != nil && *attRound != ret.Round {
+		return fmt.Errorf("goal %q finding %q: return round %d != attempt %q round %d", goalID, ret.FindingID, ret.Round, ret.AttemptID, *attRound)
 	}
-	dedupKey := attID + "\x00" + strings.TrimSpace(ret.FindingID)
+	if err := validateStrictID(fmt.Sprintf("goal %q review return finding_id", goalID), ret.FindingID); err != nil {
+		return err
+	}
+	if err := validateStrictID(fmt.Sprintf("goal %q review return rule_id", goalID), ret.RuleID); err != nil {
+		return err
+	}
+	dedupKey := ret.AttemptID + "\x00" + ret.FindingID
 	if _, dup := seenKeys[dedupKey]; dup {
-		return fmt.Errorf("goal %s: duplicate review return finding_id %q on attempt %q", goalID, ret.FindingID, attID)
+		return fmt.Errorf("goal %q: duplicate review return finding_id %q on attempt %q", goalID, ret.FindingID, ret.AttemptID)
 	}
 	seenKeys[dedupKey] = struct{}{}
 	if strings.TrimSpace(ret.Condition) == "" || strings.TrimSpace(ret.ObservedFailure) == "" || strings.TrimSpace(ret.Reproduction) == "" {
-		return fmt.Errorf("goal %s finding %s: condition, observed_failure, and reproduction are required", goalID, ret.FindingID)
+		return fmt.Errorf("goal %q finding %q: condition, observed_failure, and reproduction are required", goalID, ret.FindingID)
 	}
 	switch ret.Classification {
 	case PilotReturnRepeat, PilotReturnSameRuleOtherCase, PilotReturnNewDefect:
 		return nil
 	default:
-		return fmt.Errorf("goal %s finding %s: invalid classification %q", goalID, ret.FindingID, ret.Classification)
+		return fmt.Errorf("goal %q finding %q: invalid classification %q", goalID, ret.FindingID, ret.Classification)
 	}
 }
 
