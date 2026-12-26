@@ -1012,6 +1012,49 @@ func runningTimeoutACPReason(handedOff int) string {
 	return fmt.Sprintf("ACP turn timed out in running phase (prompt delivery and execution unconfirmed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
 }
 
+func safeRPCFailureStage(stage string) string {
+	switch stage {
+	case "initialize", "session_new", "session_load", "session_config", "session_prompt":
+		return stage
+	default:
+		return "unknown"
+	}
+}
+
+func safeRPCFailureCategory(category string) string {
+	switch category {
+	case "unexpected_html_response":
+		return category
+	default:
+		return "unknown"
+	}
+}
+
+func formatSafeRPCFailureMeta(obs ACPTurnFinish) string {
+	stage := safeRPCFailureStage(obs.FailureStage)
+	adapter := "unknown"
+	if obs.Adapter != nil && *obs.Adapter != "" {
+		adapter = *obs.Adapter
+		if obs.AdapterVersion != nil && *obs.AdapterVersion != "" {
+			adapter += "@" + *obs.AdapterVersion
+		}
+	}
+	parts := []string{"stage=" + stage, "adapter=" + adapter}
+	if obs.RPCCode != nil {
+		parts = append(parts, fmt.Sprintf("rpc_code=%d", *obs.RPCCode))
+	}
+	parts = append(parts, "category="+safeRPCFailureCategory(obs.RPCErrorCategory))
+	return strings.Join(parts, ", ")
+}
+
+func runningRPCErrorACPReason(obs ACPTurnFinish) string {
+	meta := formatSafeRPCFailureMeta(obs)
+	if safeRPCFailureCategory(obs.RPCErrorCategory) == "unexpected_html_response" {
+		return unknownACP + " (" + meta + "; adapter returned HTML instead of a model response; check proxy/network env such as NODE_USE_ENV_PROXY and HTTPS_PROXY/NO_PROXY, adapter SDK compatibility, and auth before resuming)"
+	}
+	return unknownACP + " (" + meta + ")"
+}
+
 // FinishACP uses the same durable evidence for a lost prompt response and for
 // restart. A committed candidate/result resolves an interrupted turn. An
 // interim message proves a handoff only when the adapter confirms end_turn.
@@ -1327,6 +1370,9 @@ func resolveACPFinishTransition(
 		case !obs.IsRecovery && obs.FailureKind == "timeout":
 			tr.reason = runningTimeoutACPReason(row.handedOff)
 			tr.next = "blocked"
+		case !obs.IsRecovery && obs.FailureKind == "rpc_error":
+			tr.reason = runningRPCErrorACPReason(obs)
+			tr.next = "blocked"
 		default:
 			tr.reason = unknownACP
 			tr.next = "blocked"
@@ -1390,8 +1436,14 @@ func resolveACPSetupFailureTransition(
 }
 
 func appendConnectDenialDiagnostic(tr acpFinishTransition, obs ACPTurnFinish) acpFinishTransition {
-	if tr.next == "blocked" && tr.reason != "" && obs.PermissionConnectDenials > 0 && !strings.Contains(tr.reason, "category=permission_denied_connect") {
+	if tr.next != "blocked" || tr.reason == "" {
+		return tr
+	}
+	if obs.PermissionConnectDenials > 0 && !strings.Contains(tr.reason, "category=permission_denied_connect") {
 		tr.reason += " (category=permission_denied_connect, stage=connect" + formatSafeTurnDiagnosticMeta(obs) + ")"
+	}
+	if !obs.IsRecovery && obs.RPCCode != nil && !strings.Contains(tr.reason, "rpc_code=") {
+		tr.reason += " (" + formatSafeRPCFailureMeta(obs) + ")"
 	}
 	return tr
 }

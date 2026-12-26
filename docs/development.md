@@ -489,7 +489,40 @@ Either role accepts the same profile shape. The scheduler, assignment credential
 }
 ```
 
-Install the tested pair in an adapter directory with `npm install --prefix /opt/artel/pi --ignore-scripts @openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.5.2`, choosing a writable path. Configure the provider under the dedicated HOME. Pi advertises model values as `provider/model-id` and uses `thinking` for the optional reasoning level on supported models. This ACP path works without the observer extension or an interactive Pi session. [Pi ACP adapter](https://github.com/openma-ai/pi-acp).
+Install the tested pair in an adapter directory with `npm install --prefix /opt/artel/pi --ignore-scripts @openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.5.2`, choosing a writable path (also verified with `@openma/pi-acp@0.1.9`, `@earendil-works/pi-coding-agent@1.12.0`, Node `26.13.1`, `openai-codex/gpt-6.3-astra`, `level: {"id": "thinking", "value": "high"}`). Configure the provider under the dedicated HOME. Pi advertises model values as `provider/model-id` and uses `thinking` for the optional reasoning level on supported models. This ACP path works without the observer extension or an interactive Pi session. [Pi ACP adapter](https://github.com/openma-ai/pi-acp).
+
+**Прокси и чистое окружение для `@openma/pi-acp` (диагностика `rpc_error` с HTML).**
+Обычный `pi` CLI (`@earendil-works/pi-coding-agent@1.12.0`) при старте вызывает `applyHttpProxySettings(settings.httpProxy)` и `configureHttpDispatcher` (`undici.EnvHttpProxyAgent`), тогда как `@openma/pi-acp@0.1.9` запускает `createAgentSession` напрямую через SDK без настройки `undici`, а встроенный `fetch` в Node.js (`v24`/`v26`) игнорирует `HTTP_PROXY`/`HTTPS_PROXY` без флага `NODE_USE_ENV_PROXY=1`. В результате в среде, где провайдер модели доступен только через прокси, `session/new` проходит, но `session/prompt` идёт в обход прокси и может вернуть JSON-RPC `-32000` с HTML-страницей (например, «Unable to load site»).
+
+`arteld` намеренно не наследует произвольные переменные родительской оболочки и не отключает TLS. Если доступ к провайдеру требует прокси, передайте `NODE_USE_ENV_PROXY=1`, `HTTP_PROXY`, `HTTPS_PROXY` и `NO_PROXY=localhost,127.0.0.1,::1` **явно** в доверенной команде профиля через `/usr/bin/env`, и используйте отдельный чистый `--agent-dir` (только с нужной авторизацией и без автоустанавливаемых npm `packages` в `settings.json`, которые могут писать в `stdout` и нарушать JSON-RPC):
+
+```json
+{
+  "command": [
+    "/usr/bin/env",
+    "NODE_USE_ENV_PROXY=1",
+    "HTTP_PROXY=http://127.0.0.1:2080",
+    "HTTPS_PROXY=http://127.0.0.1:2080",
+    "NO_PROXY=localhost,127.0.0.1,::1",
+    "/usr/bin/node",
+    "/opt/artel/pi/node_modules/@openma/pi-acp/dist/bin.js",
+    "--agent-dir", "/srv/artel/pi-agent",
+    "--session-dir", "/srv/artel/pi-sessions",
+    "--pi-package-dir", "/opt/artel/pi/node_modules/@earendil-works/pi-coding-agent",
+    "--no-delegation",
+    "--model", "openai-codex/gpt-6.3-astra:high",
+    "--quiet-startup"
+  ],
+  "home": "/srv/artel/pi-home",
+  "model": "openai-codex/gpt-6.3-astra",
+  "level": {"id": "thinking", "value": "high"}
+}
+```
+
+**Диагностика `rpc_error`, отсутствие слепых повторов и живой smoke-тест.**
+`artelctl projects readiness` проверяет только локальные файлы/пути и никогда не делает платных запросов к модели (`live_session_not_checked` и `adapter_auth_and_model_not_checked` в `unverified`). Для подтверждения работоспособности модели выполните отдельный явный smoke-тест во временном репозитории (проверяя реальный `session/new`, `session/load` и проход карточки `planned → development → review`).
+
+Если адаптер возвращает JSON-RPC ошибку (в том числе в фазе `running` после начала `session/prompt`), Артель останавливает назначение со статусом `blocked` (`turn outcome unknown`), не выполняет слепых повторов и записывает в канал только безопасные поля: этап (`stage=initialize | session_new | session_load | session_config | session_prompt | unknown`), адаптер и версию (`adapter=pi@0.1.9`), числовой код RPC (`rpc_code=-32000`) и категорию (`category=unexpected_html_response` при HTML-документе в ответе ошибки, иначе явно `category=unknown`) — без сырого тела RPC, HTML, URL с параметрами, заголовков, токенов, переменных окружения и текста заданий. При уже подтверждённой финальной передаче (`handed_off=2`) поздняя ошибка RPC не теряет принятый результат. После сбоя `turn outcome unknown` проверьте рабочее дерево, карточку и канал, исправьте окружение/профиль и возобновите работу явным `artelctl requests message`.
 
 #### Claude Code (`claude-agent-acp`) as a coordinator or developer
 

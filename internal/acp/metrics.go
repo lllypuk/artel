@@ -28,6 +28,90 @@ const (
 	FailureWireError  = "wire_error"
 )
 
+const (
+	RPCErrorCategoryUnknown                = "unknown"
+	RPCErrorCategoryUnexpectedHTMLResponse = "unexpected_html_response"
+)
+
+const maxRPCErrorInspectBytes = 64 * 1024
+
+// SafeRPCStage maps known ACP JSON-RPC method names to a fixed privacy-safe
+// stage identifier. Unrecognized or empty methods map to "unknown".
+func SafeRPCStage(method string) string {
+	switch method {
+	case "initialize":
+		return "initialize"
+	case "session/new":
+		return "session_new"
+	case "session/load":
+		return "session_load"
+	case "session/set_config_option":
+		return "session_config"
+	case "session/prompt":
+		return "session_prompt"
+	default:
+		return "unknown"
+	}
+}
+
+// classifyRPCErrorCategory inspects untrusted JSON-RPC error message/data
+// strictly in memory and returns only a fixed privacy-safe enum value.
+// It never retains, logs, or returns any fragment of the untrusted payload.
+func classifyRPCErrorCategory(message string, data json.RawMessage) string {
+	if containsHTMLDocumentMarker(message) {
+		return RPCErrorCategoryUnexpectedHTMLResponse
+	}
+	if len(data) > 0 {
+		bounded := data
+		if len(bounded) > maxRPCErrorInspectBytes {
+			bounded = bounded[:maxRPCErrorInspectBytes]
+		}
+		if jsonDataContainsHTMLDocumentMarker(bounded) {
+			return RPCErrorCategoryUnexpectedHTMLResponse
+		}
+	}
+	return RPCErrorCategoryUnknown
+}
+
+func containsHTMLDocumentMarker(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if len(s) > maxRPCErrorInspectBytes {
+		s = s[:maxRPCErrorInspectBytes]
+	}
+	low := strings.ToLower(s)
+	if strings.Contains(low, "<!doctype html") ||
+		strings.Contains(low, "<html") ||
+		strings.Contains(low, "</html>") {
+		return true
+	}
+	return (strings.Contains(low, "<head") && strings.Contains(low, "<body")) ||
+		(strings.Contains(low, "<body") && strings.Contains(low, "</body>"))
+}
+
+func jsonDataContainsHTMLDocumentMarker(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	const maxTokens = 256
+	scannedBytes := 0
+	for i := 0; i < maxTokens && scannedBytes < maxRPCErrorInspectBytes; i++ {
+		tok, err := dec.Token()
+		if err != nil {
+			if len(raw) > maxRPCErrorInspectBytes {
+				return containsHTMLDocumentMarker(string(raw[:maxRPCErrorInspectBytes]))
+			}
+			return false
+		}
+		if s, ok := tok.(string); ok {
+			scannedBytes += len(s)
+			if containsHTMLDocumentMarker(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ProfileMeta holds privacy-safe profile attributes derived from configuration.
 type ProfileMeta struct {
 	Key        string
@@ -67,6 +151,9 @@ type TurnObservation struct {
 	SessionInfo
 	StopReason               *string
 	FailureKind              string
+	FailureStage             string
+	RPCCode                  *int
+	RPCErrorCategory         string
 	SetupRetryable           bool
 	SetupMissingModelOption  bool
 	PromptStarted            bool

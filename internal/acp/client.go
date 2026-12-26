@@ -56,7 +56,9 @@ type frame struct {
 	Params  json.RawMessage `json:"params"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
-		Code int `json:"code"`
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	} `json:"error"`
 }
 type object = map[string]any
@@ -105,6 +107,10 @@ func (c *rpc) call(method string, params object, result any) error {
 		c.handoff.observeFrame(method, f, c.rawFrame)
 		if f.Error != nil {
 			c.handoff.fail()
+			code := f.Error.Code
+			c.obs.FailureStage = SafeRPCStage(method)
+			c.obs.RPCCode = &code
+			c.obs.RPCErrorCategory = classifyRPCErrorCategory(f.Error.Message, f.Error.Data)
 			return rpcError{method: method, code: f.Error.Code}
 		}
 		if len(f.Result) == 0 || json.Unmarshal(f.Result, result) != nil {
@@ -979,6 +985,9 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		}
 		c.loadFallback = true
 		c.obs.LoadFallback = true
+		c.obs.FailureStage = ""
+		c.obs.RPCCode = nil
+		c.obs.RPCErrorCategory = ""
 		c.sessionID = ""
 		c.obs.PrePromptSessionCost = nil
 		if attachMCP {

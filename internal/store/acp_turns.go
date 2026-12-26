@@ -126,6 +126,9 @@ type ACPTurnFinish struct {
 	AdapterVersion           *string
 	ProfileKey               string
 	FailureKind              string
+	FailureStage             string
+	RPCCode                  *int
+	RPCErrorCategory         string
 	SetupRetryable           bool
 	SetupMissingModelOption  bool
 	StopReason               *string
