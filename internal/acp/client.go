@@ -56,7 +56,7 @@ type frame struct {
 	Params  json.RawMessage `json:"params"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
-		Code    int             `json:"code"`
+		Code    *int            `json:"code"`
 		Message string          `json:"message"`
 		Data    json.RawMessage `json:"data"`
 	} `json:"error"`
@@ -65,11 +65,14 @@ type object = map[string]any
 
 type rpcError struct {
 	method string
-	code   int
+	code   *int
 }
 
 func (e rpcError) Error() string {
-	return fmt.Sprintf("%s refused (ACP code %d)", e.method, e.code)
+	if e.code == nil {
+		return fmt.Sprintf("%s refused (ACP code unknown)", e.method)
+	}
+	return fmt.Sprintf("%s refused (ACP code %d)", e.method, *e.code)
 }
 
 func (c *rpc) call(method string, params object, result any) error {
@@ -107,11 +110,15 @@ func (c *rpc) call(method string, params object, result any) error {
 		c.handoff.observeFrame(method, f, c.rawFrame)
 		if f.Error != nil {
 			c.handoff.fail()
-			code := f.Error.Code
 			c.obs.FailureStage = SafeRPCStage(method)
-			c.obs.RPCCode = &code
+			if f.Error.Code != nil {
+				code := *f.Error.Code
+				c.obs.RPCCode = &code
+			} else {
+				c.obs.RPCCode = nil
+			}
 			c.obs.RPCErrorCategory = classifyRPCErrorCategory(f.Error.Message, f.Error.Data)
-			return rpcError{method: method, code: f.Error.Code}
+			return rpcError{method: method, code: c.obs.RPCCode}
 		}
 		if len(f.Result) == 0 || json.Unmarshal(f.Result, result) != nil {
 			c.handoff.fail()

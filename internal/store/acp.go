@@ -1004,12 +1004,16 @@ func formatSafeTurnDiagnosticMeta(obs ACPTurnFinish) string {
 	return ", " + strings.Join(parts, ", ")
 }
 
-func runningTimeoutACPReason(handedOff int) string {
+func runningTimeoutACPReason(handedOff int, obs ACPTurnFinish) string {
 	handoffStatus := "no handoff recorded"
 	if handedOff == 1 {
 		handoffStatus = "interim handoff recorded without confirmed completion"
 	}
-	return fmt.Sprintf("ACP turn timed out in running phase (prompt delivery and execution unconfirmed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
+	base := fmt.Sprintf("ACP turn timed out in running phase (prompt delivery and execution unconfirmed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
+	if obs.RPCCode != nil || obs.RPCErrorCategory != "" {
+		return base + " (" + formatSafeRPCFailureMeta(obs) + ")"
+	}
+	return base
 }
 
 func safeRPCFailureStage(stage string) string {
@@ -1042,6 +1046,8 @@ func formatSafeRPCFailureMeta(obs ACPTurnFinish) string {
 	parts := []string{"stage=" + stage, "adapter=" + adapter}
 	if obs.RPCCode != nil {
 		parts = append(parts, fmt.Sprintf("rpc_code=%d", *obs.RPCCode))
+	} else {
+		parts = append(parts, "rpc_code=unknown")
 	}
 	parts = append(parts, "category="+safeRPCFailureCategory(obs.RPCErrorCategory))
 	return strings.Join(parts, ", ")
@@ -1368,7 +1374,7 @@ func resolveACPFinishTransition(
 			tr.reason = stalledACPReason(obs)
 			tr.next = "blocked"
 		case !obs.IsRecovery && obs.FailureKind == "timeout":
-			tr.reason = runningTimeoutACPReason(row.handedOff)
+			tr.reason = runningTimeoutACPReason(row.handedOff, obs)
 			tr.next = "blocked"
 		case !obs.IsRecovery && obs.FailureKind == "rpc_error":
 			tr.reason = runningRPCErrorACPReason(obs)
@@ -1442,7 +1448,7 @@ func appendConnectDenialDiagnostic(tr acpFinishTransition, obs ACPTurnFinish) ac
 	if obs.PermissionConnectDenials > 0 && !strings.Contains(tr.reason, "category=permission_denied_connect") {
 		tr.reason += " (category=permission_denied_connect, stage=connect" + formatSafeTurnDiagnosticMeta(obs) + ")"
 	}
-	if !obs.IsRecovery && obs.RPCCode != nil && !strings.Contains(tr.reason, "rpc_code=") {
+	if !obs.IsRecovery && (obs.RPCCode != nil || obs.RPCErrorCategory != "") && !strings.Contains(tr.reason, "rpc_code=") {
 		tr.reason += " (" + formatSafeRPCFailureMeta(obs) + ")"
 	}
 	return tr
