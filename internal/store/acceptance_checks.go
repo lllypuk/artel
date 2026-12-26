@@ -655,11 +655,22 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 	if outcomes == nil {
 		outcomes = []domain.AcceptanceCheckOutcome{}
 	}
+	reviewRequired, err := t.resolvedReviewRequired()
+	if err != nil {
+		return domain.RequestAcceptanceSnapshot{}, err
+	}
+	reqForProgress := t.request
+	reqForProgress.ReviewRequired = reviewRequired
+	prog, err := buildRequestProgressTx(t.ctx, t.tx, reqForProgress, criteria, outcomes, rev)
+	if err != nil {
+		return domain.RequestAcceptanceSnapshot{}, err
+	}
 	snap := domain.RequestAcceptanceSnapshot{
 		RequestID: t.RequestID,
 		ProjectID: t.request.ProjectID,
 		Criteria:  criteria,
 		Status:    status,
+		Progress:  &prog,
 		Revision:  rev,
 		Checks:    outcomes,
 		Runs:      []domain.AcceptanceCheckRun{},
@@ -2022,6 +2033,24 @@ func insertAcceptanceCheckBlockedEventTx(
 		Participant: participant,
 		EventID:     eventID,
 	})
+}
+
+// ProjectAcceptanceChecks returns the project-level baseline required
+// acceptance check specifications (or empty slice when none are configured).
+func (s *Store) ProjectAcceptanceChecks(ctx context.Context, projectID string) ([]domain.AcceptanceCheckSpec, error) {
+	if !observerUUID(projectID) {
+		return nil, domain.Invalid("canonical project UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	checks, err := loadProjectAcceptanceChecksTx(ctx, tx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	return checks, tx.Commit()
 }
 
 // RecoverAcceptanceChecks runs during daemon startup recovery. Any check left

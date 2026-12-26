@@ -150,10 +150,18 @@ func TestRequestResultAndNotificationDetailsTextModeCLI(t *testing.T) {
 	callNotificationsCLI(t, 2, "details", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", uuid.NewV4().String(), "--format", "yaml")
 	callNotificationsCLI(t, 2, "details", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", uuid.NewV4().String(), "--format", "")
 
-	// Open request before start: no result yet, no status assumption.
+	// Open request before start: no result yet, separated status lines clearly show not_ready.
 	openText, _ := callRequestsCLI(t, 0, "result", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req.ID, "--format", "text")
-	if strings.TrimSpace(openText) != "Результат запроса ещё не записан." {
-		t.Fatalf("unexpected open result text: %q", openText)
+	for _, want := range []string{
+		"Результат запроса ещё не записан.",
+		"Приёмка карточек: no_cards",
+		"Готовность к проверке: not_required",
+		"Окружение: available",
+		"Готовность результата: not_ready",
+	} {
+		if !strings.Contains(openText, want) {
+			t.Fatalf("expected %q in open result text: %q", want, openText)
+		}
 	}
 
 	var started domain.Request

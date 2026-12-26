@@ -111,7 +111,10 @@ var acpHandoffSchema string
 //go:embed acceptance_checks_schema.sql
 var acceptanceChecksSchema string
 
-const schemaVersion = 39
+//go:embed v40_schema.sql
+var v40Schema string
+
+const schemaVersion = 40
 
 type Store struct {
 	db                  *sql.DB
@@ -310,7 +313,7 @@ func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error)
 	if applicationID != 1095914546 {
 		return false, nil
 	}
-	return version == 15 || (version >= 18 && version < 39), nil
+	return version == 15 || (version >= 12 && version < 40), nil
 }
 
 func (s *Store) migrateTx(ctx context.Context) error {
@@ -488,6 +491,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateFlowV37,
 		migrateACPHandoffV38,
 		migrateAcceptanceChecksV39,
+		migrateContinuationsAndCleanupV40,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

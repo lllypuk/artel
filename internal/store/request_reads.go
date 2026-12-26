@@ -37,20 +37,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	}
 	switch t.Action {
 	case "show":
-		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return nil, err
-		}
-		reviewRequired, err := t.resolvedReviewRequired()
-		if err != nil {
-			return nil, err
-		}
-		t.request.Workspace = domainRequestWorkspace(ws, found)
-		t.request.ReviewRequired = reviewRequired
-		if err := t.enrichRequestAcceptance(&t.request); err != nil {
-			return nil, err
-		}
-		return t.request, nil
+		return t.readShowRequest()
 	case "checks":
 		return t.loadAcceptanceSnapshot(q)
 	case "card":
@@ -65,14 +52,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	case "review":
 		return t.review(t.ReviewID)
 	case "result":
-		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return nil, err
-		}
-		return domain.RequestOutcome{
-			Workspace: domainRequestWorkspace(ws, found),
-			Result:    t.request.Result,
-		}, nil
+		return t.readRequestResult()
 	case "credential":
 		return nil, t.participant(q.Participant)
 	case "transitions":
@@ -81,6 +61,70 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		}
 	}
 	return t.page(q)
+}
+
+func (t *requestTx) readShowRequest() (domain.Request, error) {
+	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	reviewRequired, err := t.resolvedReviewRequired()
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.Workspace = domainRequestWorkspace(ws, found)
+	t.request.ReviewRequired = reviewRequired
+	if err := t.enrichRequestAcceptance(&t.request); err != nil {
+		return domain.Request{}, err
+	}
+	cont, _, err := loadRequestContinuationTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.Continuation = cont
+	candidateRev, err := t.effectiveInspectionRevision("")
+	if err != nil {
+		return domain.Request{}, err
+	}
+	prog, err := buildRequestProgressTx(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.Progress = &prog
+	return t.request, nil
+}
+
+func (t *requestTx) readRequestResult() (domain.RequestOutcome, error) {
+	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	reviewRequired, err := t.resolvedReviewRequired()
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	t.request.ReviewRequired = reviewRequired
+	if err := t.enrichRequestAcceptance(&t.request); err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	cont, _, err := loadRequestContinuationTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	candidateRev, err := t.effectiveInspectionRevision("")
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	prog, err := buildRequestProgressTx(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev)
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	return domain.RequestOutcome{
+		Workspace:    domainRequestWorkspace(ws, found),
+		Result:       t.request.Result,
+		Progress:     &prog,
+		Continuation: cont,
+	}, nil
 }
 
 func (t *requestTx) pageQuery() (string, []any, error) {
@@ -273,28 +317,7 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
 			return out, err
 		}
-		var req domain.Request
-		if err := json.Unmarshal(data, &req); err != nil {
-			return out, err
-		}
-		if hasReviewCols {
-			if domain.IsRequestClosed(req.State) {
-				req.ReviewRequired = reqRequired
-			} else {
-				req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
-			}
-		}
-		if baseRev.Valid {
-			req.Workspace = &domain.RequestWorkspace{
-				BaseRevision: baseRev.String,
-				Branch:       branch.String,
-				Path:         wtPath.String,
-				State:        wsState.String,
-			}
-		} else {
-			req.Workspace = nil
-		}
-		encoded, err := json.Marshal(req)
+		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode)
 		if err != nil {
 			return out, err
 		}
@@ -310,4 +333,53 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		out.Items = append(out.Items, encoded)
 	}
 	return out, rows.Err()
+}
+
+func (t *requestTx) hydrateListedRequest(
+	data []byte,
+	baseRev, branch, wtPath, wsState sql.NullString,
+	hasReviewCols, reqRequired bool,
+	projMode string,
+) ([]byte, error) {
+	var req domain.Request
+	if err := json.Unmarshal(data, &req); err != nil {
+		return nil, err
+	}
+	if hasReviewCols {
+		if domain.IsRequestClosed(req.State) {
+			req.ReviewRequired = reqRequired
+		} else {
+			req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
+		}
+	}
+	if baseRev.Valid {
+		req.Workspace = &domain.RequestWorkspace{
+			BaseRevision: baseRev.String,
+			Branch:       branch.String,
+			Path:         wtPath.String,
+			State:        wsState.String,
+		}
+		if wsFull, hasFull, wsErr := loadRequestWorkspace(t.ctx, t.tx, req.ID); wsErr == nil && hasFull {
+			req.Workspace = domainRequestWorkspace(wsFull, true)
+		}
+	}
+	if cont, _, cErr := loadRequestContinuationTx(t.ctx, t.tx, req.ID); cErr != nil {
+		return nil, cErr
+	} else if cont != nil {
+		req.Continuation = cont
+	}
+	itemTx := requestTx{ctx: t.ctx, tx: t.tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
+	if err := itemTx.enrichRequestAcceptance(&req); err != nil {
+		return nil, err
+	}
+	candidateRev, err := itemTx.effectiveInspectionRevision("")
+	if err != nil {
+		return nil, err
+	}
+	prog, err := buildRequestProgressTx(t.ctx, t.tx, req, req.AcceptanceCriteria, req.AcceptanceChecks, candidateRev)
+	if err != nil {
+		return nil, err
+	}
+	req.Progress = &prog
+	return json.Marshal(req)
 }

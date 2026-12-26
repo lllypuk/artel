@@ -299,6 +299,17 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		}
 		handoff = t.Action == "close"
 		completed = handoff
+	case domain.FollowUpCreateResult:
+		t.RequestID = v.Request.ID
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_request_queue(request_id,project_id,workspace,last_turn)
+ SELECT ?,p.id,p.root_path,max(
+  coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0),
+  coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=p.id),0)
+ )
+ FROM projects p WHERE p.id=?`, v.Request.ID, v.Request.ProjectID); err != nil {
+			return err
+		}
+		recipient = domain.Coordinator
 	case domain.RequestCard:
 		var err error
 		recipient, handoff, completed, err = t.cardSchedule(v, in)

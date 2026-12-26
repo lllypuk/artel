@@ -80,6 +80,7 @@ type RequestInput struct {
 	ResponderKind       string                       `json:"responder_kind,omitempty"`
 	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
 	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
+	Notes               []string                     `json:"notes,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -236,6 +237,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('delivery_groups') WHERE name=?"
 	case "delivery_group_members":
 		query = "SELECT count(*) FROM pragma_table_info('delivery_group_members') WHERE name=?"
+	case "request_workspaces":
+		query = "SELECT count(*) FROM pragma_table_info('request_workspaces') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}
@@ -271,12 +274,13 @@ type RequestMutationPlan struct {
 // inside the SQLite write transaction. Live Git validation precedes that
 // transaction.
 type RequestCommitGuard struct {
-	RequireReadyWorkspace bool
-	ExpectedWorkspace     *RequestWorkspace
-	ExpectedMoveRevision  string
-	ExpectedCloseCards    []domain.VerifiedCard
-	ReviewPolicy          *ReviewPolicy
-	AcceptancePolicy      *AcceptanceCheckPolicy
+	RequireReadyWorkspace  bool
+	ExpectedWorkspace      *RequestWorkspace
+	ExpectedMoveRevision   string
+	ExpectedCloseCards     []domain.VerifiedCard
+	ReviewPolicy           *ReviewPolicy
+	AcceptancePolicy       *AcceptanceCheckPolicy
+	VerifiedFollowUpParent *VerifiedFollowUpParent
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -343,13 +347,13 @@ func (s *Store) PrepareRequestMutationWithPolicies(
 			return RequestMutationPlan{}, err
 		}
 	}
-	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "run-checks" {
+	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "run-checks" && target.Action != "follow-up" {
 		return RequestMutationPlan{}, nil
 	}
 	if err = t.writableProject(t.request.ProjectID); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if domain.IsRequestClosed(t.request.State) {
+	if target.Action != "follow-up" && domain.IsRequestClosed(t.request.State) {
 		return RequestMutationPlan{}, domain.Conflict("request is closed")
 	}
 	var projectRoot string
@@ -370,6 +374,24 @@ func (s *Store) PrepareRequestMutationWithPolicies(
 
 func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
 	switch t.Action {
+	case "follow-up":
+		if t.Actor != domain.RequestOwner {
+			return RequestMutationPlan{}, requestDenied()
+		}
+		if t.request.State != "done" || t.request.Result == nil || !validRevision(t.request.Result.Revision) {
+			return RequestMutationPlan{}, domain.Conflict("follow-up requires a completed parent request with a verified result revision")
+		}
+		if !hasWS || (ws.State != RequestWorkspaceReady && ws.State != RequestWorkspaceCleaned) {
+			return RequestMutationPlan{}, domain.Conflict("parent request workspace provenance is unavailable")
+		}
+		return RequestMutationPlan{
+			NeedsWorkspaceOp:  true,
+			Action:            "follow-up",
+			ProjectID:         t.request.ProjectID,
+			ProjectRoot:       projectRoot,
+			Workspace:         ws,
+			EffectiveRevision: t.request.Result.Revision,
+		}, nil
 	case "start":
 		if t.request.State != "todo" {
 			return RequestMutationPlan{}, domain.Conflict("request already started")
@@ -685,6 +707,9 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return nil, err
 	}
+	if t.Action == "follow-up" {
+		return t.createFollowUpRequest(in, guard)
+	}
 	if domain.IsRequestClosed(t.request.State) {
 		return nil, domain.Conflict("request is closed")
 	}
@@ -706,6 +731,10 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	if t.request.State != "in_progress" {
 		return nil, domain.Conflict("request must be in progress")
 	}
+	return t.mutateInProgressRequest(in, guard)
+}
+
+func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	switch t.Action {
 	case "close":
 		return t.close(in, guard)

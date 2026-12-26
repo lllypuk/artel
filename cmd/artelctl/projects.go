@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ const (
 	maxRootPathComponents         = 1024
 )
 
-const projectsUsage = `Usage: artelctl projects <register|attach|profiles|list|readiness|delivery-policy|delivery-grouping-policy> [flags]
+const projectsUsage = `Usage: artelctl projects <register|attach|profiles|list|readiness|preflight|worktrees|delivery-policy|delivery-grouping-policy> [flags]
 
 Commands:
   register                  Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
@@ -39,6 +40,8 @@ Commands:
   profiles                  List privacy-safe trusted named ACP profiles loaded in arteld via GET /v1/acp/profiles
   list                      List registered projects via GET /v1/projects without /v1/snapshot ([--name], [--root], [--include-archived])
   readiness                 Inspect non-executing local readiness via GET /v1/projects/{id}/readiness (--project UUID)
+  preflight                 Inspect non-executing executor and verifier dependency preflight via GET /v1/projects/{id}/preflight (--project UUID, [--check PROFILE]...)
+  worktrees                 Preview or execute confirmed merged worktree cleanup (cleanup-preview|cleanup)
   delivery-policy           Inspect or update owner delivery boundary permissions via /v1/projects/{id}/delivery-policy (show|set)
   delivery-grouping-policy  Inspect or update owner PR grouping mode bounds via /v1/projects/{id}/delivery-grouping-policy (show|set)
 
@@ -130,6 +133,10 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 		return runProjectsList(args[1:], out, errOut)
 	case "readiness":
 		return runProjectsReadiness(args[1:], out, errOut)
+	case "preflight":
+		return runProjectsPreflight(args[1:], out, errOut)
+	case "worktrees":
+		return runProjectsWorktrees(args[1:], out, errOut)
 	case "delivery-policy":
 		return runProjectsDeliveryPolicy(args[1:], out, errOut)
 	case "delivery-grouping-policy":
@@ -171,7 +178,7 @@ func parseProjectsFlags(fs *flag.FlagSet, args []string, opts *projectCLIOptions
 		if f.Name == "review-mode" {
 			opts.hasReviewMode = true
 		}
-		if f.Name == "json" || f.Name == "include-archived" {
+		if f.Name == "json" || f.Name == "include-archived" || f.Name == "confirm" {
 			return
 		}
 		if emptyFlag == "" && f.Value.String() == "" {
@@ -934,5 +941,164 @@ func validProjectReadinessChecks(checks app.ProjectReadinessChecks) bool {
 		validCheckStatus(checks.ACP.Coordinator.Status) && checks.ACP.Coordinator.Issues != nil &&
 		validCheckStatus(checks.ACP.Developer.Status) && checks.ACP.Developer.Issues != nil &&
 		validCheckStatus(checks.Review.Status) && checks.Review.Issues != nil &&
-		domain.ValidReviewMode(checks.Review.Mode)
+		domain.ValidReviewMode(checks.Review.Mode) &&
+		validCheckStatus(checks.Verifier.Status) && checks.Verifier.Profiles != nil && checks.Verifier.Issues != nil
+}
+
+func runProjectsPreflight(args []string, out, errOut io.Writer) int {
+	var opts projectCLIOptions
+	var checks []string
+	fs := newProjectsFlagSet("preflight", &opts, "Run non-executing dependency and tool preflight inside executor and verifier environments.")
+	fs.StringVar(&opts.projectID, "project", "", "registered project UUID (required)")
+	fs.Func("check", "optional named verifier profile to inspect (repeatable)", func(v string) error {
+		if !acp.ValidDeliveryCheckName(v) {
+			return errors.New("invalid check profile")
+		}
+		checks = append(checks, v)
+		return nil
+	})
+	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return projectsFail(errOut, 2, msg)
+	}
+	if !validCanonicalID(opts.projectID) {
+		return projectsFail(errOut, 2, "canonical --project UUID required")
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	endpointPath := "/v1/projects/" + opts.projectID + "/preflight"
+	if len(checks) > 0 {
+		q := url.Values{}
+		for _, c := range checks {
+			q.Add("check", c)
+		}
+		endpointPath += "?" + q.Encode()
+	}
+	var report app.ProjectPreflightReport
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, endpointPath, "", projectReadinessClientTimeout, nil, &report)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, "", true))
+	}
+	if printOutput(out, strings.TrimSpace(string(raw))) != 0 {
+		return projectsFail(errOut, 1, "could not write stdout")
+	}
+	if !report.Ready {
+		return projectNotReadyExitCode
+	}
+	return 0
+}
+
+const worktreesUsage = "Usage: artelctl projects worktrees <cleanup-preview|cleanup> [flags]"
+
+func runProjectsWorktrees(args []string, out, errOut io.Writer) int {
+	if len(args) < 1 {
+		return projectsFail(errOut, 2, worktreesUsage)
+	}
+	if args[0] == "--help" || args[0] == "-h" {
+		return printOutput(out, worktreesUsage)
+	}
+	switch args[0] {
+	case "cleanup-preview":
+		return runWorktreeCleanupPreview(args[1:], out, errOut)
+	case "cleanup":
+		return runWorktreeCleanupExecute(args[1:], out, errOut)
+	default:
+		return projectsFail(errOut, 2, worktreesUsage)
+	}
+}
+
+func runWorktreeCleanupPreview(args []string, out, errOut io.Writer) int {
+	var opts projectCLIOptions
+	var targetBranch string
+	var requestIDs []string
+	fs := newProjectsFlagSet("worktrees cleanup-preview", &opts, "Preview clean unused worktrees proven merged into a local target branch.")
+	fs.StringVar(&opts.projectID, "project", "", "registered project UUID (required)")
+	fs.StringVar(&targetBranch, "target-branch", "", "local target branch name, e.g. main (required)")
+	fs.Func("request", "optional request UUID filter (repeatable)", func(v string) error {
+		if !validCanonicalID(v) {
+			return errors.New("canonical request UUID required")
+		}
+		requestIDs = append(requestIDs, v)
+		return nil
+	})
+	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return projectsFail(errOut, 2, msg)
+	}
+	if !validCanonicalID(opts.projectID) || !domain.ValidDeliveryBranchName(targetBranch) {
+		return projectsFail(errOut, 2, "canonical --project UUID and --target-branch required")
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	q := url.Values{}
+	q.Set("target_branch", targetBranch)
+	for _, id := range requestIDs {
+		q.Add("request_id", id)
+	}
+	var preview domain.WorktreeCleanupPreview
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+opts.projectID+"/worktrees/cleanup-preview?"+q.Encode(), "", projectReadinessClientTimeout, nil, &preview)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, "", true))
+	}
+	if printOutput(out, strings.TrimSpace(string(raw))) != 0 {
+		return projectsFail(errOut, 1, "could not write stdout")
+	}
+	return 0
+}
+
+func runWorktreeCleanupExecute(args []string, out, errOut io.Writer) int {
+	var opts projectCLIOptions
+	var targetBranch, previewDigest string
+	var confirm bool
+	var requestIDs []string
+	fs := newProjectsFlagSet("worktrees cleanup", &opts, "Remove confirmed clean merged worktree directories while preserving local branches.")
+	fs.StringVar(&opts.projectID, "project", "", "registered project UUID (required)")
+	fs.StringVar(&targetBranch, "target-branch", "", "local target branch name, e.g. main (required)")
+	fs.StringVar(&previewDigest, "preview-digest", "", "preview_digest returned by cleanup-preview (required)")
+	fs.BoolVar(&confirm, "confirm", false, "explicit owner confirmation required to delete eligible worktree directories")
+	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for this cleanup operation")
+	fs.Func("request", "optional request UUID filter matching preview (repeatable)", func(v string) error {
+		if !validCanonicalID(v) {
+			return errors.New("canonical request UUID required")
+		}
+		requestIDs = append(requestIDs, v)
+		return nil
+	})
+	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return projectsFail(errOut, 2, msg)
+	}
+	if !validCanonicalID(opts.projectID) || !domain.ValidDeliveryBranchName(targetBranch) || strings.TrimSpace(previewDigest) == "" || !confirm {
+		return projectsFail(errOut, 2, "canonical --project, --target-branch, --preview-digest, and --confirm are required")
+	}
+	key, err := resultKey(opts.requestID)
+	if err != nil {
+		return projectsFail(errOut, 2, err.Error())
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	body := domain.WorktreeCleanupExecuteInput{
+		TargetBranch:  targetBranch,
+		PreviewDigest: previewDigest,
+		Confirm:       confirm,
+		RequestIDs:    requestIDs,
+	}
+	var res domain.WorktreeCleanupResult
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/projects/"+opts.projectID+"/worktrees/cleanup", key, projectReadinessClientTimeout, body, &res)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, key, true))
+	}
+	if printOutput(out, strings.TrimSpace(string(raw))) != 0 {
+		return projectsFail(errOut, 1, "could not write stdout; retry with --request-id "+key)
+	}
+	return 0
 }

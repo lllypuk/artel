@@ -78,6 +78,64 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequest'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/follow-up:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: createFollowUpWorkRequest
+      description: >-
+        Owner-only creation of a linked follow-up request anchored strictly to the parent's
+        verified result.revision (never falling back to project HEAD), carrying forward
+        project baseline and parent acceptance criteria without inheriting waivers or remote
+        delivery permissions, preserving parent history, and returning a live team suggestion.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [goal]
+              properties:
+                goal: {type: string, minLength: 1, maxLength: 16384}
+                notes:
+                  type: array
+                  maxItems: 24
+                  items: {type: string, minLength: 1, maxLength: 512}
+                delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
+                delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
+                flow_target_branch: {type: string, minLength: 1, maxLength: 255}
+                flow_timezone: {type: string, minLength: 1, maxLength: 128}
+                flow_previous_request: {$ref: '#/components/schemas/UUID'}
+                acceptance_checks:
+                  type: array
+                  maxItems: 16
+                  items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
+      responses:
+        '200':
+          description: Follow-up request created with pinned base revision and live team suggestion
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FollowUpCreateResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/chain:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getWorkRequestChain
+      description: >-
+        Owner-only read-only view of the continuation chain containing this request,
+        including per-request local diff, combined delivery diff from the root base revision,
+        and live team permission/availability re-check.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Ordered continuation chain and diff summaries
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestChain'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/start:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     post:
@@ -1974,6 +2032,77 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectReadiness'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/preflight:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getProjectPreflight
+      summary: Perform non-executing dependency and tool preflight inside executor and verifier environments (owner only)
+      parameters:
+        - name: check
+          in: query
+          required: false
+          schema:
+            type: array
+            items: {$ref: '#/components/schemas/ProfileName'}
+      responses:
+        '200':
+          description: Read-only preflight report for executor roles and trusted verifier profiles
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectPreflightReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/worktrees/cleanup-preview:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: previewProjectWorktreeCleanup
+      summary: Preview clean unused worktrees proven merged into an explicit local target branch (owner only)
+      parameters:
+        - name: target_branch
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 255}
+        - name: request_id
+          in: query
+          required: false
+          schema:
+            type: array
+            items: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Read-only worktree cleanup preview with deterministic preview_digest
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorktreeCleanupPreview'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/worktrees/cleanup:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      operationId: executeProjectWorktreeCleanup
+      summary: Remove confirmed clean unused merged worktree directories while preserving local branches (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_branch, preview_digest, confirm]
+              properties:
+                target_branch: {type: string, minLength: 1, maxLength: 255}
+                preview_digest: {type: string, minLength: 1, maxLength: 128}
+                confirm: {type: boolean}
+                request_ids:
+                  type: array
+                  items: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Confirmed worktree cleanup result (local branches preserved)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorktreeCleanupResult'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/delivery-policy:
     parameters: [{$ref: '#/components/parameters/ID'}]
     get:
@@ -2939,8 +3068,16 @@ components:
           description: Canonical path of the linked Git worktree directory for this request.
         state:
           type: string
-          enum: [binding, ready]
-          description: Stored SQLite binding state (binding during preparation, ready once checkout identity is recorded).
+          enum: [binding, ready, cleaning, cleaned]
+          description: Stored SQLite binding state (binding during preparation, ready once checkout identity is recorded, cleaning during confirmed removal, cleaned once worktree directory was removed with local branch retained).
+        cleaned_at:
+          type: string
+          format: date-time
+        cleaned_target_branch:
+          type: string
+        cleaned_target_revision:
+          type: string
+          pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
     WorkResult:
       type: object
       nullable: true
@@ -3063,6 +3200,7 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         criteria: {$ref: '#/components/schemas/RequestAcceptanceCriteria'}
         status: {type: string, enum: [not_required, awaiting_checks, checks_running, checks_failed, checks_unavailable, checks_passed, checks_waived]}
+        progress: {$ref: '#/components/schemas/RequestProgressSummary'}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         checks:
           type: array
@@ -3076,6 +3214,154 @@ components:
           items: {$ref: '#/components/schemas/AcceptanceCheckWaiver'}
         waivers_next_after: {type: integer, format: int64, minimum: 0}
         truncated: {type: boolean}
+    RequestProgressSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - cards_acceptance
+        - total_cards
+        - accepted_cards
+        - rework_cards
+        - reverify_cards
+        - pending_consultation_cards
+        - verification_readiness
+        - checks_total
+        - checks_passed
+        - checks_waived
+        - checks_failed
+        - checks_unavailable
+        - review_required
+        - review_satisfied
+        - environment_status
+        - result_readiness
+      properties:
+        cards_acceptance: {type: string, enum: [no_cards, in_progress, all_accepted]}
+        total_cards: {type: integer, minimum: 0}
+        accepted_cards: {type: integer, minimum: 0}
+        rework_cards: {type: integer, minimum: 0}
+        reverify_cards: {type: integer, minimum: 0}
+        pending_consultation_cards: {type: integer, minimum: 0}
+        verification_readiness: {type: string, enum: [not_required, not_ready_for_checks, ready_for_checks, checks_running, checks_failed, environment_unavailable, checks_satisfied]}
+        checks_total: {type: integer, minimum: 0}
+        checks_passed: {type: integer, minimum: 0}
+        checks_waived: {type: integer, minimum: 0}
+        checks_failed: {type: integer, minimum: 0}
+        checks_unavailable: {type: integer, minimum: 0}
+        review_required: {type: boolean}
+        review_satisfied: {type: boolean}
+        environment_status: {type: string, enum: [available, unavailable]}
+        environment_unavailable_reasons:
+          type: array
+          items: {type: string}
+        result_readiness: {type: string, enum: [not_ready, awaiting_verification, environment_unavailable, ready_to_close, ready, closed_external]}
+    ContinuationTeamRole:
+      type: object
+      additionalProperties: false
+      required: [role, available, permissions_ok]
+      properties:
+        role: {type: string, enum: [coordinator, developer]}
+        suggested_profile: {$ref: '#/components/schemas/ProfileRef'}
+        observed_adapter: {type: string}
+        observed_model: {type: string}
+        available: {type: boolean}
+        permissions_ok: {type: boolean}
+        issues:
+          type: array
+          items: {type: string}
+    ContinuationTeamSnapshot:
+      type: object
+      additionalProperties: false
+      required: [coordinator, developer]
+      properties:
+        coordinator: {$ref: '#/components/schemas/ContinuationTeamRole'}
+        developer: {$ref: '#/components/schemas/ContinuationTeamRole'}
+    ContinuationTeamSuggestion:
+      type: object
+      additionalProperties: false
+      required: [coordinator, developer, can_reuse_all]
+      properties:
+        coordinator: {$ref: '#/components/schemas/ContinuationTeamRole'}
+        developer: {$ref: '#/components/schemas/ContinuationTeamRole'}
+        can_reuse_all: {type: boolean}
+    RequestContinuation:
+      type: object
+      additionalProperties: false
+      required: [parent_request_id, root_request_id, chain_depth, pinned_base_revision, created_at]
+      properties:
+        parent_request_id: {$ref: '#/components/schemas/UUID'}
+        root_request_id: {$ref: '#/components/schemas/UUID'}
+        chain_depth: {type: integer, minimum: 1}
+        pinned_base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        carried_unmet_checks:
+          type: array
+          items: {type: string}
+        carried_notes:
+          type: array
+          items: {type: string}
+        parent_team: {$ref: '#/components/schemas/ContinuationTeamSnapshot'}
+        created_at: {type: string, format: date-time}
+    FollowUpCreateResult:
+      type: object
+      additionalProperties: false
+      required: [request, continuation, delivery_permissions_inherited]
+      properties:
+        request: {$ref: '#/components/schemas/WorkRequest'}
+        continuation: {$ref: '#/components/schemas/RequestContinuation'}
+        team_suggestion: {$ref: '#/components/schemas/ContinuationTeamSuggestion'}
+        delivery_permissions_inherited: {type: boolean}
+    RequestChainNode:
+      type: object
+      additionalProperties: false
+      required: [request_id, chain_depth, state, goal, created_at]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        parent_request_id: {$ref: '#/components/schemas/UUID'}
+        chain_depth: {type: integer, minimum: 0}
+        state: {type: string, enum: [todo, in_progress, done, closed_external]}
+        goal: {type: string}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        result_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        workspace_state: {type: string, enum: [binding, ready, cleaning, cleaned]}
+        acceptance_status: {type: string, enum: [not_required, awaiting_checks, checks_running, checks_failed, checks_unavailable, checks_passed, checks_waived]}
+        progress: {$ref: '#/components/schemas/RequestProgressSummary'}
+        local_diff_range: {type: string}
+        carried_unmet_checks:
+          type: array
+          items: {type: string}
+        carried_notes:
+          type: array
+          items: {type: string}
+        created_at: {type: string, format: date-time}
+    ChainDiffSummary:
+      type: object
+      additionalProperties: false
+      required: [base_revision, head_revision, range, available, commit_count, files]
+      properties:
+        base_revision: {type: string}
+        head_revision: {type: string}
+        range: {type: string}
+        available: {type: boolean}
+        unavailable_reason: {type: string}
+        commit_count: {type: integer, minimum: 0}
+        files:
+          type: array
+          items: {type: string}
+        truncated: {type: boolean}
+    RequestChain:
+      type: object
+      additionalProperties: false
+      required: [root_request_id, target_request_id, project_id, nodes]
+      properties:
+        root_request_id: {$ref: '#/components/schemas/UUID'}
+        target_request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        nodes:
+          type: array
+          items: {$ref: '#/components/schemas/RequestChainNode'}
+        local_diff: {$ref: '#/components/schemas/ChainDiffSummary'}
+        combined_diff: {$ref: '#/components/schemas/ChainDiffSummary'}
+        team_suggestion: {$ref: '#/components/schemas/ContinuationTeamSuggestion'}
     WorkRequest:
       allOf:
         - $ref: '#/components/schemas/WorkRequestReceipt'
@@ -3117,6 +3403,8 @@ components:
         acceptance_checks:
           type: array
           items: {$ref: '#/components/schemas/AcceptanceCheckOutcome'}
+        progress: {$ref: '#/components/schemas/RequestProgressSummary'}
+        continuation: {$ref: '#/components/schemas/RequestContinuation'}
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
         external_closure: {$ref: '#/components/schemas/ExternalRequestClosure'}
@@ -3291,6 +3579,8 @@ components:
       properties:
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
+        progress: {$ref: '#/components/schemas/RequestProgressSummary'}
+        continuation: {$ref: '#/components/schemas/RequestContinuation'}
     WorkCredential:
       type: object
       additionalProperties: false
@@ -4540,15 +4830,168 @@ components:
         issues:
           type: array
           items: {$ref: '#/components/schemas/ReadinessIssue'}
+    ToolPreflightStatus:
+      type: object
+      additionalProperties: false
+      required: [name, available]
+      properties:
+        name: {type: string}
+        available: {type: boolean}
+        reason: {type: string}
+    PathPreflightStatus:
+      type: object
+      additionalProperties: false
+      required: [path, available]
+      properties:
+        path: {type: string}
+        available: {type: boolean}
+        reason: {type: string}
+    ExecutorRolePreflight:
+      type: object
+      additionalProperties: false
+      required: [role, status, sandbox_isolated, tools, issues]
+      properties:
+        role: {type: string, enum: [coordinator, developer]}
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        sandbox_isolated: {type: boolean}
+        tools:
+          type: array
+          items: {$ref: '#/components/schemas/ToolPreflightStatus'}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    VerifierProfilePreflight:
+      type: object
+      additionalProperties: false
+      required: [profile, isolation, status, executable_ok, prlimit_ok, tools, paths, issues]
+      properties:
+        profile: {type: string}
+        isolation: {type: string}
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        executable_ok: {type: boolean}
+        prlimit_ok: {type: boolean}
+        bwrap_ok: {type: boolean}
+        tools:
+          type: array
+          items: {$ref: '#/components/schemas/ToolPreflightStatus'}
+        paths:
+          type: array
+          items: {$ref: '#/components/schemas/PathPreflightStatus'}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    RequiredCheckPreflight:
+      type: object
+      additionalProperties: false
+      required: [check_id, kind, profile, available]
+      properties:
+        check_id: {type: string}
+        kind: {type: string, enum: [artifact, integration, browser]}
+        profile: {type: string}
+        available: {type: boolean}
+        reason: {type: string}
+    VerifierReadinessCheck:
+      type: object
+      additionalProperties: false
+      required: [status, required, configured, profiles, issues]
+      properties:
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        required: {type: boolean}
+        configured: {type: boolean}
+        prlimit_ok: {type: boolean}
+        profiles:
+          type: array
+          items: {$ref: '#/components/schemas/VerifierProfilePreflight'}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    ProjectPreflightReport:
+      type: object
+      additionalProperties: false
+      required: [ready, environment_status, project, executor, verifier, required_checks, unverified]
+      properties:
+        ready: {type: boolean}
+        environment_status: {type: string, enum: [available, unavailable]}
+        project: {$ref: '#/components/schemas/ProjectSummary'}
+        executor:
+          type: array
+          items: {$ref: '#/components/schemas/ExecutorRolePreflight'}
+        verifier: {$ref: '#/components/schemas/VerifierReadinessCheck'}
+        required_checks:
+          type: array
+          items: {$ref: '#/components/schemas/RequiredCheckPreflight'}
+        unverified:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessUnverifiedItem'}
+    WorktreeCleanupItem:
+      type: object
+      additionalProperties: false
+      required: [request_id, request_state, branch, worktree_path, workspace_state, merged, clean, eligible]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        request_state: {type: string}
+        branch: {type: string}
+        worktree_path: {type: string}
+        workspace_state: {type: string}
+        base_revision: {type: string}
+        head_revision: {type: string}
+        result_revision: {type: string}
+        merged: {type: boolean}
+        clean: {type: boolean}
+        eligible: {type: boolean}
+        cleaned: {type: boolean}
+        branch_kept: {type: boolean}
+        skip_reasons:
+          type: array
+          items: {type: string}
+    WorktreeCleanupPreview:
+      type: object
+      additionalProperties: false
+      required: [project_id, target_branch, target_revision, branch_policy, preview_digest, eligible, skipped, eligible_count, skipped_count, generated_at]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        target_branch: {type: string}
+        target_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        branch_policy: {type: string, enum: [keep_local_branch]}
+        preview_digest: {type: string}
+        eligible:
+          type: array
+          items: {$ref: '#/components/schemas/WorktreeCleanupItem'}
+        skipped:
+          type: array
+          items: {$ref: '#/components/schemas/WorktreeCleanupItem'}
+        eligible_count: {type: integer, minimum: 0}
+        skipped_count: {type: integer, minimum: 0}
+        generated_at: {type: string, format: date-time}
+    WorktreeCleanupResult:
+      type: object
+      additionalProperties: false
+      required: [project_id, target_branch, target_revision, branch_policy, preview_digest, cleaned, skipped, cleaned_count, skipped_count, completed_at]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        target_branch: {type: string}
+        target_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        branch_policy: {type: string, enum: [keep_local_branch]}
+        preview_digest: {type: string}
+        cleaned:
+          type: array
+          items: {$ref: '#/components/schemas/WorktreeCleanupItem'}
+        skipped:
+          type: array
+          items: {$ref: '#/components/schemas/WorktreeCleanupItem'}
+        cleaned_count: {type: integer, minimum: 0}
+        skipped_count: {type: integer, minimum: 0}
+        completed_at: {type: string, format: date-time}
     ProjectReadinessChecks:
       type: object
       additionalProperties: false
-      required: [project, workspace, acp, review]
+      required: [project, workspace, acp, review, verifier]
       properties:
         project: {$ref: '#/components/schemas/BasicReadinessCheck'}
         workspace: {$ref: '#/components/schemas/WorkspaceReadinessCheck'}
         acp: {$ref: '#/components/schemas/ACPReadinessCheck'}
         review: {$ref: '#/components/schemas/ReviewReadinessCheck'}
+        verifier: {$ref: '#/components/schemas/VerifierReadinessCheck'}
     ProjectReadiness:
       type: object
       additionalProperties: false

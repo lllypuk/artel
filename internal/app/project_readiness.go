@@ -154,6 +154,7 @@ type ProjectReadinessChecks struct {
 	Workspace WorkspaceReadinessCheck `json:"workspace"`
 	ACP       ACPReadinessCheck       `json:"acp"`
 	Review    ReviewReadinessCheck    `json:"review"`
+	Verifier  VerifierReadinessCheck  `json:"verifier"`
 }
 
 // ProjectReadinessReport is the owner-only diagnostic snapshot for a project.
@@ -298,11 +299,17 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	_, bound := snap.Resolved.BoundProjects[p.ID]
 	acpCheck := r.buildACPCheck(snap, p.ID, bound, hasACPProj, acpProj, p.RootPath, wsInspect, boundaryRoots, rootErr)
 	reviewCheck := r.buildReviewCheckWithRoots(snap, summary.ReviewMode, bound, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, boundaryRoots, wsInspect.GitRepository, rootErr)
+	reqChecks, reqErr := r.store.ProjectAcceptanceChecks(ctx, p.ID)
+	if reqErr != nil {
+		return ProjectReadinessReport{}, reqErr
+	}
+	verifierCheck, _ := r.buildVerifierPreflight(snap, p.RootPath, hasACPProj, acpProj, reqChecks, nil)
 
 	ready := projectCheck.Status == CheckPass &&
 		wsCheck.Status == CheckPass &&
 		acpCheck.Status == CheckPass &&
-		(!reviewCheck.Required || reviewCheck.Status == CheckPass)
+		(!reviewCheck.Required || reviewCheck.Status == CheckPass) &&
+		(!verifierCheck.Required || verifierCheck.Status == CheckPass)
 
 	hasSandboxedRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) || acp.ProfileUsesSandbox(acpProj.Developer.Command))
 	return ProjectReadinessReport{
@@ -314,6 +321,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 			Workspace: wsCheck,
 			ACP:       acpCheck,
 			Review:    reviewCheck,
+			Verifier:  verifierCheck,
 		},
 		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),

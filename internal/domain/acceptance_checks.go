@@ -182,6 +182,7 @@ type RequestAcceptanceSnapshot struct {
 	ProjectID        string                     `json:"project_id"`
 	Criteria         *RequestAcceptanceCriteria `json:"criteria,omitempty"`
 	Status           RequestAcceptanceStatus    `json:"status"`
+	Progress         *RequestProgressSummary    `json:"progress,omitempty"`
 	Revision         string                     `json:"revision,omitempty"`
 	Checks           []AcceptanceCheckOutcome   `json:"checks"`
 	Runs             []AcceptanceCheckRun       `json:"runs"`

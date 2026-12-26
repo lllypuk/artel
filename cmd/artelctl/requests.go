@@ -26,6 +26,8 @@ var requestCommands = map[string]requestCommand{
 	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
+	"follow-up":      {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	"chain":          {"GET", "/{request}/chain", ""},
 	"start":          {"POST", "/{request}/start", ""},
 	"close":          {"POST", "/{request}/close", "revision verification summary card_versions"},
 	"request-review": {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
@@ -49,7 +51,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -71,6 +73,8 @@ func requestFieldFlagName(field string) string {
 		return "card-version"
 	case "options":
 		return "option"
+	case "notes":
+		return "note"
 	case "acceptance_checks":
 		return "check"
 	default:
@@ -102,7 +106,7 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 
 func (c *requestCLI) setPostFieldValue(field, value string) error {
 	switch field {
-	case "options", "depends_on", "card_versions":
+	case "options", "depends_on", "card_versions", "notes":
 		if field == "depends_on" {
 			c.dependsOnSet = true
 		}

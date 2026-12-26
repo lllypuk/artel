@@ -106,17 +106,38 @@ func sanitizeOutcomeInline(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
+func formatOutcomeProgressLines(p *domain.RequestProgressSummary) []string {
+	if p == nil {
+		return nil
+	}
+	lines := []string{
+		"Приёмка карточек: " + string(p.CardsAcceptance),
+		"Готовность к проверке: " + string(p.VerificationReadiness),
+		"Окружение: " + string(p.EnvironmentStatus),
+		"Готовность результата: " + string(p.ResultReadiness),
+	}
+	return lines
+}
+
 // formatRequestOutcomeText renders one RequestOutcome into a concise,
 // terminal-safe owner view shared by `artelctl requests result --format text`
 // and `artelctl notifications details --format text` for request_completed.
 func formatRequestOutcomeText(outcome *domain.RequestOutcome) string {
 	if outcome == nil || outcome.Result == nil {
 		lines := []string{"Результат запроса ещё не записан."}
+		if outcome != nil {
+			lines = append(lines, formatOutcomeProgressLines(outcome.Progress)...)
+			if outcome.Continuation != nil {
+				lines = append(lines, "Продолжение запроса: "+sanitizeOutcomeInline(outcome.Continuation.ParentRequestID)+" (база "+sanitizeOutcomeInline(outcome.Continuation.PinnedBaseRevision)+")")
+			}
+		}
 		if outcome != nil && outcome.Workspace != nil {
 			if branch := sanitizeOutcomeInline(outcome.Workspace.Branch); branch != "" {
 				lines = append(lines, "Ветка: "+branch)
 			}
-			if path := sanitizeOutcomeInline(outcome.Workspace.Path); path != "" {
+			if outcome.Workspace.State == "cleaned" {
+				lines = append(lines, "Рабочая копия: очищена (локальная ветка сохранена)")
+			} else if path := sanitizeOutcomeInline(outcome.Workspace.Path); path != "" {
 				lines = append(lines, "Рабочая копия: "+path)
 			}
 		}
@@ -150,10 +171,16 @@ func formatRequestOutcomeText(outcome *domain.RequestOutcome) string {
 		if branch := sanitizeOutcomeInline(outcome.Workspace.Branch); branch != "" {
 			meta = append(meta, "Ветка: "+branch)
 		}
-		if path := sanitizeOutcomeInline(outcome.Workspace.Path); path != "" {
+		if outcome.Workspace.State == "cleaned" {
+			meta = append(meta, "Рабочая копия: очищена (локальная ветка сохранена)")
+		} else if path := sanitizeOutcomeInline(outcome.Workspace.Path); path != "" {
 			meta = append(meta, "Рабочая копия: "+path)
 		}
 	}
+	if outcome.Continuation != nil {
+		meta = append(meta, "Продолжение запроса: "+sanitizeOutcomeInline(outcome.Continuation.ParentRequestID)+" (база "+sanitizeOutcomeInline(outcome.Continuation.PinnedBaseRevision)+")")
+	}
+	meta = append(meta, formatOutcomeProgressLines(outcome.Progress)...)
 	meta = append(meta, localDeliveryNotice)
 	sections = append(sections, strings.Join(meta, "\n"))
 

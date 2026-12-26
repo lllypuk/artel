@@ -1230,7 +1230,46 @@ func acceptanceStatusRU(status domain.RequestAcceptanceStatus) (string, string) 
 }
 
 func appendRequestAcceptanceLines(lines []styledLine, req *domain.Request, secret string) []styledLine {
-	if req == nil || req.AcceptanceCriteria == nil || len(req.AcceptanceCriteria.Checks) == 0 {
+	if req == nil {
+		return lines
+	}
+	if req.Continuation != nil {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf(" Продолжение: от %s (база %s, глубина %d)", ShortID(req.Continuation.ParentRequestID), ShortID(req.Continuation.PinnedBaseRevision), req.Continuation.ChainDepth),
+			style: ansiCyan,
+		})
+		if len(req.Continuation.CarriedUnmetChecks) > 0 {
+			lines = append(lines, styledLine{
+				text:  "   Незакрытые проверки родителя: " + SanitizeInline(strings.Join(req.Continuation.CarriedUnmetChecks, ", ")),
+				style: ansiYellow,
+			})
+		}
+	}
+	if req.Progress != nil {
+		p := req.Progress
+		envStyle := ansiGreen
+		if p.EnvironmentStatus == domain.EnvironmentUnavailable {
+			envStyle = ansiRed
+		}
+		lines = append(lines, styledLine{
+			text: fmt.Sprintf(" Статусы: карточки=%s (%d/%d) · проверки=%s · окружение=%s · результат=%s",
+				p.CardsAcceptance, p.AcceptedCards, p.TotalCards, p.VerificationReadiness, p.EnvironmentStatus, p.ResultReadiness),
+			style: envStyle,
+		})
+		for _, r := range p.EnvironmentUnavailableReasons {
+			lines = append(lines, styledLine{
+				text:  "   ! окружение недоступно: " + SanitizeInline(RedactSecret(r, secret)),
+				style: ansiRed,
+			})
+		}
+	}
+	if req.Workspace != nil && req.Workspace.State == "cleaned" {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf(" Worktree очищен (слит в %s), локальная ветка сохранена", SanitizeInline(req.Workspace.CleanedTargetBranch)),
+			style: ansiDim,
+		})
+	}
+	if req.AcceptanceCriteria == nil || len(req.AcceptanceCriteria.Checks) == 0 {
 		return lines
 	}
 	label, style := acceptanceStatusRU(req.AcceptanceStatus)

@@ -216,6 +216,7 @@ type Profile struct {
 	Level         *Level         `json:"level,omitempty"`
 	Options       []Option       `json:"options,omitempty"`
 	PlanningSkill *PlanningSkill `json:"planning_skill,omitempty"`
+	RequiredTools []string       `json:"required_tools,omitempty"`
 }
 
 // ReviewConfig configures the trusted local revmux execution environment for a
@@ -245,10 +246,14 @@ func ValidDeliveryCheckIsolation(mode string) bool {
 }
 
 // DeliveryCheck configures one named trusted local check command with a fixed
-// argument vector (no shell, no caller-supplied parameters).
+// argument vector (no shell, no caller-supplied parameters). Optional
+// RequiredTools and RequiredPaths allow non-executing preflight verification
+// of verifier dependencies inside the verifier's own runtime environment.
 type DeliveryCheck struct {
-	Command   []string `json:"command"`
-	Isolation string   `json:"isolation,omitempty"`
+	Command       []string `json:"command"`
+	Isolation     string   `json:"isolation,omitempty"`
+	RequiredTools []string `json:"required_tools,omitempty"`
+	RequiredPaths []string `json:"required_paths,omitempty"`
 }
 
 // DeliveryChecksConfig configures named trusted local verifier profiles for
@@ -263,8 +268,10 @@ type DeliveryChecksConfig struct {
 }
 
 type rawDeliveryCheck struct {
-	Command   []json.RawMessage `json:"command"`
-	Isolation string            `json:"isolation,omitempty"`
+	Command       []json.RawMessage `json:"command"`
+	Isolation     string            `json:"isolation,omitempty"`
+	RequiredTools []string          `json:"required_tools,omitempty"`
+	RequiredPaths []string          `json:"required_paths,omitempty"`
 }
 
 type rawDeliveryChecksConfig struct {
@@ -434,7 +441,15 @@ func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksCon
 		if !ValidDeliveryCheckIsolation(chk.Isolation) {
 			return nil, errors.New("invalid ACP project delivery checks config")
 		}
-		checks[name] = DeliveryCheck{Command: cmd, Isolation: chk.Isolation}
+		if !validRequiredTools(chk.RequiredTools) || !validRequiredRepoPaths(chk.RequiredPaths) {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		checks[name] = DeliveryCheck{
+			Command:       cmd,
+			Isolation:     chk.Isolation,
+			RequiredTools: append([]string(nil), chk.RequiredTools...),
+			RequiredPaths: append([]string(nil), chk.RequiredPaths...),
+		}
 	}
 	if _, ok := checks[raw.Default]; !ok {
 		return nil, errors.New("invalid ACP project delivery checks config")
@@ -444,6 +459,60 @@ func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksCon
 		TimeoutSeconds: timeout,
 		Checks:         checks,
 	}, nil
+}
+
+func validRequiredTools(tools []string) bool {
+	if len(tools) > 32 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(tools))
+	for _, tool := range tools {
+		if len(tool) == 0 || len(tool) > 64 || !utf8.ValidString(tool) {
+			return false
+		}
+		if strings.ContainsAny(tool, "/\\\x00") || tool == "." || tool == ".." {
+			return false
+		}
+		for i := range len(tool) {
+			if tool[i] <= 0x20 || tool[i] >= 0x7f {
+				return false
+			}
+		}
+		if _, dup := seen[tool]; dup {
+			return false
+		}
+		seen[tool] = struct{}{}
+	}
+	return true
+}
+
+func validRequiredRepoPaths(paths []string) bool {
+	if len(paths) > 32 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if len(p) == 0 || len(p) > 256 || !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
+			return false
+		}
+		if filepath.IsAbs(p) || strings.ContainsRune(p, '\\') {
+			return false
+		}
+		clean := filepath.Clean(p)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || clean == ".git" || strings.HasPrefix(clean, ".git/") {
+			return false
+		}
+		for i := range len(p) {
+			if p[i] < 0x20 || p[i] == 0x7f {
+				return false
+			}
+		}
+		if _, dup := seen[clean]; dup {
+			return false
+		}
+		seen[clean] = struct{}{}
+	}
+	return true
 }
 
 func (s *PlanningSkill) valid() bool {
@@ -472,6 +541,9 @@ func (p Profile) valid() bool {
 		return false
 	}
 	if !p.PlanningSkill.valid() {
+		return false
+	}
+	if !validRequiredTools(p.RequiredTools) {
 		return false
 	}
 	if len(p.Options) > MaxProfileOptions {

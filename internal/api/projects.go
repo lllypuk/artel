@@ -21,7 +21,7 @@ type projectListDTO struct {
 	Items []app.ProjectSummary `json:"items"`
 }
 
-func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService) {
+func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService, workspaces *app.RequestWorkspaces) {
 	mux.HandleFunc("GET /v1/acp/profiles", func(w http.ResponseWriter, r *http.Request) {
 		handleListACPProfiles(w, r, attachment)
 	})
@@ -36,6 +36,15 @@ func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectRea
 	})
 	mux.HandleFunc("GET /v1/projects/{id}/readiness", func(w http.ResponseWriter, r *http.Request) {
 		handleProjectReadiness(w, r, readiness)
+	})
+	mux.HandleFunc("GET /v1/projects/{id}/preflight", func(w http.ResponseWriter, r *http.Request) {
+		handleProjectPreflight(w, r, readiness)
+	})
+	mux.HandleFunc("GET /v1/projects/{id}/worktrees/cleanup-preview", func(w http.ResponseWriter, r *http.Request) {
+		handleWorktreeCleanupPreview(w, r, workspaces)
+	})
+	mux.HandleFunc("POST /v1/projects/{id}/worktrees/cleanup", func(w http.ResponseWriter, r *http.Request) {
+		handleWorktreeCleanupExecute(w, r, workspaces)
 	})
 }
 
@@ -282,4 +291,128 @@ func handleProjectReadiness(w http.ResponseWriter, r *http.Request, readiness *a
 		return
 	}
 	send(w, http.StatusOK, data)
+}
+
+func handleProjectPreflight(w http.ResponseWriter, r *http.Request, readiness *app.ProjectReadiness) {
+	projectID := r.PathValue("id")
+	if !validNonNilUUID(projectID) {
+		publicError(w, domain.Invalid("canonical project UUID required"))
+		return
+	}
+	var checks []string
+	if r.URL.RawQuery != "" {
+		params := r.URL.Query()
+		for k, vals := range params {
+			if k != "check" {
+				publicError(w, domain.Invalid("unknown query parameter"))
+				return
+			}
+			for _, v := range vals {
+				if v == "" {
+					publicError(w, domain.Invalid("non-empty check profile parameter required"))
+					return
+				}
+				checks = append(checks, v)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), readinessCheckTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(readinessCheckTimeout + 5*time.Second))
+
+	report, err := readiness.Preflight(ctx, projectID, checks)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
+}
+
+func handleWorktreeCleanupPreview(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {
+	projectID := r.PathValue("id")
+	if !validNonNilUUID(projectID) {
+		publicError(w, domain.Invalid("canonical project UUID required"))
+		return
+	}
+	params := r.URL.Query()
+	var targetBranch string
+	var reqIDs []string
+	for k, vals := range params {
+		switch k {
+		case "target_branch":
+			if len(vals) != 1 || vals[0] == "" {
+				publicError(w, domain.Invalid("single non-empty target_branch parameter required"))
+				return
+			}
+			targetBranch = vals[0]
+		case "request_id":
+			for _, v := range vals {
+				if !validNonNilUUID(v) {
+					publicError(w, domain.Invalid("canonical request_id UUID required"))
+					return
+				}
+				reqIDs = append(reqIDs, v)
+			}
+		default:
+			publicError(w, domain.Invalid("unknown query parameter"))
+			return
+		}
+	}
+	if targetBranch == "" {
+		publicError(w, domain.Invalid("target_branch query parameter required"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+
+	preview, err := workspaces.PreviewWorktreeCleanup(ctx, projectID, targetBranch, reqIDs)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(preview)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
+}
+
+func handleWorktreeCleanupExecute(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown query parameter"))
+		return
+	}
+	projectID := r.PathValue("id")
+	if !validNonNilUUID(projectID) {
+		publicError(w, domain.Invalid("canonical project UUID required"))
+		return
+	}
+	m, ok := resultMutation(r)
+	if !ok {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+		return
+	}
+	var in domain.WorktreeCleanupExecuteInput
+	allowed := []string{"target_branch", "preview_digest", "confirm", "request_ids"}
+	required := []string{"target_branch", "preview_digest", "confirm"}
+	if _, ok := decodeResultJSONFields(w, r, &in, allowed, required); !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+
+	res, err := workspaces.ExecuteWorktreeCleanup(ctx, projectID, m.Key, in)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, res.Status, res.Body)
 }

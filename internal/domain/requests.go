@@ -63,15 +63,20 @@ type ExternalRequestClosure struct {
 }
 
 type RequestWorkspace struct {
-	BaseRevision string `json:"base_revision"`
-	Branch       string `json:"branch"`
-	Path         string `json:"path"`
-	State        string `json:"state"`
+	BaseRevision          string `json:"base_revision"`
+	Branch                string `json:"branch"`
+	Path                  string `json:"path"`
+	State                 string `json:"state"`
+	CleanedAt             string `json:"cleaned_at,omitempty"`
+	CleanedTargetBranch   string `json:"cleaned_target_branch,omitempty"`
+	CleanedTargetRevision string `json:"cleaned_target_revision,omitempty"`
 }
 
 type RequestOutcome struct {
-	Workspace *RequestWorkspace `json:"workspace"`
-	Result    *RequestResult    `json:"result"`
+	Workspace    *RequestWorkspace       `json:"workspace"`
+	Result       *RequestResult          `json:"result"`
+	Progress     *RequestProgressSummary `json:"progress,omitempty"`
+	Continuation *RequestContinuation    `json:"continuation,omitempty"`
 }
 
 type Request struct {
@@ -87,6 +92,8 @@ type Request struct {
 	AcceptanceCriteria *RequestAcceptanceCriteria `json:"acceptance_criteria,omitempty"`
 	AcceptanceStatus   RequestAcceptanceStatus    `json:"acceptance_status,omitempty"`
 	AcceptanceChecks   []AcceptanceCheckOutcome   `json:"acceptance_checks,omitempty"`
+	Progress           *RequestProgressSummary    `json:"progress,omitempty"`
+	Continuation       *RequestContinuation       `json:"continuation,omitempty"`
 	Workspace          *RequestWorkspace          `json:"workspace"`
 	Result             *RequestResult             `json:"result"`
 	ExternalClosure    *ExternalRequestClosure    `json:"external_closure,omitempty"`

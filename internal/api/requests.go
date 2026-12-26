@@ -25,6 +25,8 @@ var requestRoutes = []requestRoute{
 	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
+	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	{"GET", "/{request}/chain", "chain", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
 	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of"},
@@ -48,7 +50,56 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", "responder_kind"},
 }
 
-func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker) {
+func handleWorkRequestChain(w http.ResponseWriter, r *http.Request, target store.RequestTarget, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness) {
+	if target.Actor != domain.RequestOwner {
+		publicError(w, &domain.Error{Code: "forbidden", Message: "operation outside assignment"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown request query"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	chain, err := workspaces.InspectRequestChain(ctx, target.RequestID, readiness)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(chain)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, 200, data)
+}
+
+func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, result store.Result) store.Result {
+	if result.Status != 200 || readiness == nil {
+		return result
+	}
+	var fu domain.FollowUpCreateResult
+	if err := json.Unmarshal(result.Body, &fu); err != nil {
+		return result
+	}
+	sug := readiness.EvaluateTeamSuggestion(ctx, fu.Request.ProjectID, fu.Continuation.ParentTeam)
+	fu.TeamSuggestion = &sug
+	if enriched, err := json.Marshal(fu); err == nil {
+		result.Body = enriched
+	}
+	return result
+}
+
+func needsWorkspaceTimeout(action string) bool {
+	switch action {
+	case "start", "move", "close", "request-review", "run-checks", "follow-up":
+		return true
+	default:
+		return false
+	}
+}
+
+func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
 	})
@@ -62,49 +113,69 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestPlans(mux, s, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
-			target, credential, err := requestIdentity(r, s, route.action)
-			if err != nil {
-				publicError(w, err)
-				return
-			}
-			claimActivity.RecordCall(target.Claim)
-			if route.method == "GET" {
-				readWorkRequest(w, r, s, target, credential)
-				return
-			}
-			if r.URL.RawQuery != "" {
-				publicError(w, domain.Invalid("unknown request query"))
-				return
-			}
-			m, ok := resultMutation(r)
-			if !ok {
-				publicError(w, domain.Invalid("canonical Idempotency-Key required"))
-				return
-			}
-			var in store.RequestInput
-			if !decodeWorkRequestInput(w, r, route, &in) {
-				return
-			}
-			ctx := r.Context()
-			if route.action == "start" || route.action == "move" || route.action == "close" || route.action == "request-review" || route.action == "run-checks" {
-				// Once accepted, start may create a Git branch. Finish that operation
-				// and store its receipt even if the client disconnects mid-checkout.
-				if route.action == "start" {
-					ctx = serverCtx
-				}
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, app.WorkspaceTimeout)
-				defer cancel()
-				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
-			}
-			result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
-			if err != nil {
-				publicError(w, err)
-				return
-			}
-			send(w, result.Status, result.Body)
+			handleWorkRequestRoute(serverCtx, w, r, s, workspaces, readiness, claimActivity, route)
 		})
 	}
+}
+
+func handleWorkRequestRoute(
+	serverCtx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	s *store.Store,
+	workspaces *app.RequestWorkspaces,
+	readiness *app.ProjectReadiness,
+	claimActivity *app.ACPClaimActivityTracker,
+	route requestRoute,
+) {
+	target, credential, err := requestIdentity(r, s, route.action)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	claimActivity.RecordCall(target.Claim)
+	if route.action == "chain" {
+		handleWorkRequestChain(w, r, target, workspaces, readiness)
+		return
+	}
+	if route.method == "GET" {
+		readWorkRequest(w, r, s, target, credential)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown request query"))
+		return
+	}
+	m, ok := resultMutation(r)
+	if !ok {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+		return
+	}
+	var in store.RequestInput
+	if !decodeWorkRequestInput(w, r, route, &in) {
+		return
+	}
+	ctx := r.Context()
+	if needsWorkspaceTimeout(route.action) {
+		// Once accepted, start may create a Git branch. Finish that operation
+		// and store its receipt even if the client disconnects mid-checkout.
+		if route.action == "start" {
+			ctx = serverCtx
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, app.WorkspaceTimeout)
+		defer cancel()
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	}
+	result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if route.action == "follow-up" {
+		result = enrichFollowUpResult(ctx, readiness, result)
+	}
+	send(w, result.Status, result.Body)
 }
 
 func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
@@ -120,7 +191,7 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 			return false
 		}
 	}
-	if route.action == "create" {
+	if route.action == "create" || route.action == "follow-up" {
 		if rawChecks, present := fields["acceptance_checks"]; present {
 			if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
 				publicError(w, err)

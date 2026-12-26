@@ -935,6 +935,23 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	var verified worktree.VerifiedWorkspace
 	var err error
 	switch plan.Action {
+	case "follow-up":
+		repoCommonDir, vErr := w.currentManager().VerifyFollowUpParentRevision(
+			ctx, plan.ProjectRoot, plan.Workspace.RepoCommonDir, plan.Workspace.BaseRevision, plan.EffectiveRevision,
+		)
+		if vErr != nil {
+			return store.Result{}, MapWorkspaceAPIError(vErr)
+		}
+		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
+			VerifiedFollowUpParent: &store.VerifiedFollowUpParent{
+				ParentRequestID: target.RequestID,
+				ProjectID:       plan.ProjectID,
+				ResultRevision:  plan.EffectiveRevision,
+				BaseRevision:    plan.Workspace.BaseRevision,
+				RepoCommonDir:   repoCommonDir,
+				ProjectRoot:     plan.ProjectRoot,
+			},
+		})
 	case "start":
 		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":

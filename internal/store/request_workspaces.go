@@ -15,6 +15,8 @@ import (
 const (
 	RequestWorkspaceBinding      = "binding"
 	RequestWorkspaceReady        = "ready"
+	RequestWorkspaceCleaning     = "cleaning"
+	RequestWorkspaceCleaned      = "cleaned"
 	RequestWorkspaceBranchPrefix = "artel/request/"
 )
 
@@ -32,16 +34,19 @@ type RequestWorkspaceIdentity struct {
 // RequestWorkspace records the durable local Git branch and linked worktree
 // binding for one autonomous work request.
 type RequestWorkspace struct {
-	RequestID     string                   `json:"request_id"`
-	ProjectRoot   string                   `json:"project_root"`
-	RepoCommonDir string                   `json:"repo_common_dir"`
-	BaseRevision  string                   `json:"base_revision"`
-	Branch        string                   `json:"branch"`
-	WorktreePath  string                   `json:"worktree_path"`
-	State         string                   `json:"state"`
-	CreatedAt     string                   `json:"created_at"`
-	ReadyAt       string                   `json:"ready_at,omitempty"`
-	Identity      RequestWorkspaceIdentity `json:"-"`
+	RequestID             string                   `json:"request_id"`
+	ProjectRoot           string                   `json:"project_root"`
+	RepoCommonDir         string                   `json:"repo_common_dir"`
+	BaseRevision          string                   `json:"base_revision"`
+	Branch                string                   `json:"branch"`
+	WorktreePath          string                   `json:"worktree_path"`
+	State                 string                   `json:"state"`
+	CreatedAt             string                   `json:"created_at"`
+	ReadyAt               string                   `json:"ready_at,omitempty"`
+	CleanedAt             string                   `json:"cleaned_at,omitempty"`
+	CleanedTargetBranch   string                   `json:"cleaned_target_branch,omitempty"`
+	CleanedTargetRevision string                   `json:"cleaned_target_revision,omitempty"`
+	Identity              RequestWorkspaceIdentity `json:"-"`
 }
 
 func migrateRequestWorkspaces(ctx context.Context, tx *sql.Tx, version int) error {
@@ -102,22 +107,41 @@ func domainRequestWorkspace(ws RequestWorkspace, found bool) *domain.RequestWork
 		return nil
 	}
 	return &domain.RequestWorkspace{
-		BaseRevision: ws.BaseRevision,
-		Branch:       ws.Branch,
-		Path:         ws.WorktreePath,
-		State:        ws.State,
+		BaseRevision:          ws.BaseRevision,
+		Branch:                ws.Branch,
+		Path:                  ws.WorktreePath,
+		State:                 ws.State,
+		CleanedAt:             ws.CleanedAt,
+		CleanedTargetBranch:   ws.CleanedTargetBranch,
+		CleanedTargetRevision: ws.CleanedTargetRevision,
 	}
 }
 
 func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
 	var ws RequestWorkspace
-	var readyAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
+	var readyAt, cleanedAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString
+	var cleanedBranch, cleanedRev sql.NullString
+	hasCleaned, err := hasColumn(ctx, tx, "request_workspaces", "cleaned_at")
+	if err != nil {
+		return RequestWorkspace{}, false, err
+	}
+	if hasCleaned {
+		err = tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
+ cleaned_at,cleaned_target_branch,cleaned_target_revision,
  worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
  FROM request_workspaces WHERE request_id=?`, requestID).Scan(
-		&ws.RequestID, &ws.ProjectRoot, &ws.RepoCommonDir, &ws.BaseRevision,
-		&ws.Branch, &ws.WorktreePath, &ws.State, &ws.CreatedAt, &readyAt,
-		&wtDev, &wtIno, &gfDev, &gfIno, &adminDir, &adminMarker)
+			&ws.RequestID, &ws.ProjectRoot, &ws.RepoCommonDir, &ws.BaseRevision,
+			&ws.Branch, &ws.WorktreePath, &ws.State, &ws.CreatedAt, &readyAt,
+			&cleanedAt, &cleanedBranch, &cleanedRev,
+			&wtDev, &wtIno, &gfDev, &gfIno, &adminDir, &adminMarker)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
+ worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
+ FROM request_workspaces WHERE request_id=?`, requestID).Scan(
+			&ws.RequestID, &ws.ProjectRoot, &ws.RepoCommonDir, &ws.BaseRevision,
+			&ws.Branch, &ws.WorktreePath, &ws.State, &ws.CreatedAt, &readyAt,
+			&wtDev, &wtIno, &gfDev, &gfIno, &adminDir, &adminMarker)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return RequestWorkspace{}, false, nil
 	}
@@ -126,6 +150,15 @@ func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (Re
 	}
 	if readyAt.Valid {
 		ws.ReadyAt = readyAt.String
+	}
+	if cleanedAt.Valid {
+		ws.CleanedAt = cleanedAt.String
+	}
+	if cleanedBranch.Valid {
+		ws.CleanedTargetBranch = cleanedBranch.String
+	}
+	if cleanedRev.Valid {
+		ws.CleanedTargetRevision = cleanedRev.String
 	}
 	ws.Identity = RequestWorkspaceIdentity{
 		WorktreeDev: wtDev.String,

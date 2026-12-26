@@ -98,6 +98,7 @@ func cloneProfile(p Profile) Profile {
 		ps := *p.PlanningSkill
 		out.PlanningSkill = &ps
 	}
+	out.RequiredTools = slices.Clone(p.RequiredTools)
 	return out
 }
 
@@ -137,7 +138,12 @@ func cloneDeliveryChecksConfig(d *DeliveryChecksConfig) *DeliveryChecksConfig {
 	if len(d.Checks) > 0 {
 		out.Checks = make(map[string]DeliveryCheck, len(d.Checks))
 		for name, chk := range d.Checks {
-			out.Checks[name] = DeliveryCheck{Command: slices.Clone(chk.Command), Isolation: chk.Isolation}
+			out.Checks[name] = DeliveryCheck{
+				Command:       slices.Clone(chk.Command),
+				Isolation:     chk.Isolation,
+				RequiredTools: slices.Clone(chk.RequiredTools),
+				RequiredPaths: slices.Clone(chk.RequiredPaths),
+			}
 		}
 	}
 	return out

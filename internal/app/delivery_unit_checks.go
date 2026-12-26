@@ -44,8 +44,10 @@ var (
 // DeliveryUnitCheckSpec defines one owner-configured trusted local check with a
 // fixed argument vector (never executed through a shell).
 type DeliveryUnitCheckSpec struct {
-	Command   []string
-	Isolation string
+	Command       []string
+	Isolation     string
+	RequiredTools []string
+	RequiredPaths []string
 }
 
 // ProjectDeliveryChecks binds named trusted local checks and the active default
@@ -75,8 +77,10 @@ func buildProjectDeliveryChecks(cfg acp.Config) map[string]ProjectDeliveryChecks
 		specs := make(map[string]DeliveryUnitCheckSpec, len(proj.DeliveryChecks.Checks))
 		for name, chk := range proj.DeliveryChecks.Checks {
 			specs[name] = DeliveryUnitCheckSpec{
-				Command:   append([]string(nil), chk.Command...),
-				Isolation: chk.Isolation,
+				Command:       append([]string(nil), chk.Command...),
+				Isolation:     chk.Isolation,
+				RequiredTools: append([]string(nil), chk.RequiredTools...),
+				RequiredPaths: append([]string(nil), chk.RequiredPaths...),
 			}
 		}
 		timeout := time.Duration(proj.DeliveryChecks.TimeoutSeconds) * time.Second
@@ -122,8 +126,10 @@ func NewTrustedDeliveryUnitCheckRunner(projects map[string]ProjectDeliveryChecks
 		specs := make(map[string]DeliveryUnitCheckSpec, len(cfg.Checks))
 		for name, chk := range cfg.Checks {
 			specs[name] = DeliveryUnitCheckSpec{
-				Command:   append([]string(nil), chk.Command...),
-				Isolation: chk.Isolation,
+				Command:       append([]string(nil), chk.Command...),
+				Isolation:     chk.Isolation,
+				RequiredTools: append([]string(nil), chk.RequiredTools...),
+				RequiredPaths: append([]string(nil), chk.RequiredPaths...),
 			}
 		}
 		copied[projectID] = ProjectDeliveryChecks{
