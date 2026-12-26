@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Run Go tests sharded across independent OS processes per heavy package.
+
+Running each shard in its own compiled .test process avoids modernc.org/libc's
+process-wide allocator lock under -race and preserves per-process isolation for
+tests that use t.Setenv, os.Chdir, or package-level test hooks.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# Default shard caps for packages that dominate wall time. Every discovered
+# top-level test/example/fuzz target is partitioned strictly across its shards.
+PACKAGE_MAX_SHARDS = {
+    "internal/store": 16,
+    "internal/app": 16,
+    "internal/api": 6,
+    "internal/acp": 6,
+    "cmd/artelctl": 6,
+    "internal/worktree": 4,
+    "internal/tui": 4,
+    "internal/revmuxrun": 3,
+    "internal/notifications": 3,
+    "internal/blockreactions": 3,
+    "cmd/arteld": 3,
+}
+
+NO_TESTS_WARNING = "testing: warning: no tests to run"
+TOP_LEVEL_RESULT_RE = re.compile(r"^--- (PASS|SKIP|FAIL): ([^\s/]+) \(")
+
+
+def default_workers():
+    env_val = os.environ.get("ARTEL_TEST_WORKERS", "").strip()
+    if env_val:
+        try:
+            n = int(env_val)
+            if n > 0:
+                return n
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 1
+    return max(1, min(cpus, 24))
+
+
+def short_pkg_name(import_path):
+    if "/artel/" in import_path:
+        return import_path.split("/artel/", 1)[1]
+    return import_path
+
+
+def shard_count_for(import_path, test_count, workers):
+    if workers <= 1 or test_count < 10:
+        return 1
+    short = short_pkg_name(import_path)
+    cap = PACKAGE_MAX_SHARDS.get(short, 1)
+    if cap <= 1:
+        return 1
+    # Keep at least ~5 tests per shard so process startup stays negligible
+    # while tail shards remain small enough to saturate available cores.
+    by_size = max(1, test_count // 5)
+    return max(1, min(cap, workers, by_size))
+
+
+def partition_tests(tests, shards):
+    if shards <= 1 or len(tests) <= 1:
+        return [list(tests)] if tests else []
+    shards = min(shards, len(tests))
+    buckets = [[] for _ in range(shards)]
+    for idx, name in enumerate(tests):
+        buckets[idx % shards].append(name)
+    non_empty = [b for b in buckets if b]
+    # Invariant: disjoint partition covering every test exactly once.
+    flattened = [name for b in non_empty for name in b]
+    if len(flattened) != len(tests) or set(flattened) != set(tests):
+        raise AssertionError("shard partition invariant violated")
+    return non_empty
+
+
+def build_exact_run_regex(test_names):
+    return "^(" + "|".join(re.escape(name) for name in test_names) + ")$"
+
+
+def discover_packages(targets, race, env):
+    fmt = "{{.ImportPath}}\t{{.Dir}}\t{{len .TestGoFiles}}\t{{len .XTestGoFiles}}"
+    cmd = ["go", "list"]
+    if race:
+        cmd.append("-race")
+    cmd.extend(["-f", fmt, *targets])
+    res = subprocess.run(
+        cmd,
+        capture_output=True, text=True, env=env, check=False,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr or res.stdout)
+        raise SystemExit(res.returncode)
+    pkgs = []
+    for line in sorted(res.stdout.splitlines()):
+        if not line.strip():
+            continue
+        imp, pkg_dir, t_count, xt_count = line.split("\t")
+        pkgs.append({
+            "import_path": imp,
+            "dir": pkg_dir,
+            "has_tests": (int(t_count) + int(xt_count)) > 0,
+        })
+    return pkgs
+
+
+def list_runnable_tests(bin_path, pkg_dir, env):
+    res = subprocess.run(
+        [bin_path, "-test.list", "^(Test|Example|Fuzz)"],
+        cwd=pkg_dir, capture_output=True, text=True, env=env, check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"list tests failed for {bin_path} (rc={res.returncode}): {res.stderr or res.stdout}")
+    names = []
+    seen = set()
+    for line in res.stdout.splitlines():
+        name = line.strip()
+        if not name or not (name.startswith("Test") or name.startswith("Example") or name.startswith("Fuzz")):
+            continue
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+class ProcessRegistry:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs = set()
+        self._aborted = False
+
+    def register(self, proc):
+        with self._lock:
+            if self._aborted:
+                self._kill_proc(proc)
+                return False
+            self._procs.add(proc)
+            return True
+
+    def unregister(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def terminate_all(self):
+        with self._lock:
+            self._aborted = True
+            procs = list(self._procs)
+        for proc in procs:
+            self._kill_proc(proc)
+
+    @staticmethod
+    def _kill_proc(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def parse_completed_top_level_tests(output):
+    completed = set()
+    for line in output.splitlines():
+        m = TOP_LEVEL_RESULT_RE.match(line)
+        if m:
+            completed.add(m.group(2))
+    return completed
+
+
+def verify_shard_execution(planned_tests, rc, output):
+    if rc != 0:
+        return rc, output, set()
+    if NO_TESTS_WARNING in output:
+        return 1, output + "\nERROR: shard matched zero tests\n", set()
+    completed = parse_completed_top_level_tests(output)
+    # Every planned Test* and Fuzz* function must actually run and report a
+    # top-level terminal result (PASS or SKIP). (Example* without an Output
+    # comment is listed by -test.list but skipped by Go without emitting a
+    # result line, so only require result lines for Test* and Fuzz*.)
+    required = {name for name in planned_tests if name.startswith(("Test", "Fuzz"))}
+    missing = sorted(required - completed)
+    if missing:
+        detail = ", ".join(missing[:10])
+        if len(missing) > 10:
+            detail += f" (+{len(missing) - 10} more)"
+        return 1, output + f"\nERROR: shard did not execute planned tests: {detail}\n", completed
+    return 0, output, completed
+
+
+def run_shard(task, timeout, env, registry):
+    cmd = [
+        task["bin"],
+        "-test.v",
+        "-test.paniconexit0",
+        "-test.count=1",
+        f"-test.timeout={timeout}",
+        "-test.run",
+        build_exact_run_regex(task["tests"]),
+    ]
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=task["dir"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    if not registry.register(proc):
+        proc.communicate()
+        return {**task, "rc": 130, "elapsed": time.monotonic() - start, "output": "interrupted\n", "executed": 0}
+    try:
+        out, _ = proc.communicate()
+        rc = proc.returncode
+    finally:
+        registry.unregister(proc)
+    elapsed = time.monotonic() - start
+    rc, out, completed = verify_shard_execution(task["tests"], rc, out)
+    return {**task, "rc": rc, "elapsed": elapsed, "output": out, "executed": len(completed)}
+
+
+def compile_test_binary(pkg, idx, temp_dir, race, env):
+    bin_path = str(Path(temp_dir) / f"pkg-{idx:03d}.test")
+    cmd = ["go", "test"]
+    if race:
+        cmd.append("-race")
+    cmd.extend(["-c", "-o", bin_path, pkg["import_path"]])
+    res = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"compile {pkg['import_path']} failed (rc={res.returncode}):\n{res.stdout}{res.stderr}")
+    return bin_path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run Go tests sharded across OS processes.")
+    parser.add_argument("--race", action="store_true", help="Enable Go race detector.")
+    parser.add_argument("--timeout", default="20m", help="Per-shard Go test timeout.")
+    parser.add_argument("--workers", type=int, default=default_workers(), help="Max concurrent test processes.")
+    parser.add_argument("targets", nargs="*", default=["./..."], help="Go package patterns.")
+    args = parser.parse_args(argv)
+
+    if args.workers < 1:
+        sys.stderr.write("--workers must be >= 1\n")
+        return 2
+
+    env = dict(os.environ, LC_ALL="C")
+    pkgs = discover_packages(args.targets, args.race, env)
+    if not pkgs:
+        sys.stderr.write("no Go packages matched\n")
+        return 1
+
+    # On single-core hosts run plain go test directly without sharding overhead.
+    if args.workers == 1:
+        cmd = ["go", "test", "-count=1", f"-timeout={args.timeout}"]
+        if args.race:
+            cmd.append("-race")
+        cmd.extend(args.targets)
+        return subprocess.call(cmd, env=env)
+
+    testable = [p for p in pkgs if p["has_tests"]]
+    no_test = [p for p in pkgs if not p["has_tests"]]
+
+    # Verify non-test packages still compile cleanly.
+    if no_test:
+        build_cmd = ["go", "build"]
+        if args.race:
+            build_cmd.append("-race")
+        build_cmd.extend(p["import_path"] for p in no_test)
+        res = subprocess.run(build_cmd, capture_output=True, text=True, env=env, check=False)
+        if res.returncode != 0:
+            sys.stderr.write(res.stdout + res.stderr)
+            return res.returncode
+
+    registry = ProcessRegistry()
+    temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
+
+    def handle_signal(signum, _frame):
+        registry.terminate_all()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        os._exit(128 + signum)
+
+    prev_int = signal.signal(signal.SIGINT, handle_signal)
+    prev_term = signal.signal(signal.SIGTERM, handle_signal)
+    overall_start = time.monotonic()
+    try:
+        # Compile test binaries with bounded concurrency (Go shares its build cache safely).
+        compile_workers = min(args.workers, 8, max(1, len(testable)))
+        compiled = {}
+        with ThreadPoolExecutor(max_workers=compile_workers) as pool:
+            futs = {
+                pool.submit(compile_test_binary, pkg, idx, temp_dir, args.race, env): pkg
+                for idx, pkg in enumerate(testable)
+            }
+            for fut in as_completed(futs):
+                pkg = futs[fut]
+                compiled[pkg["import_path"]] = fut.result()
+
+        tasks = []
+        for pkg in testable:
+            bin_path = compiled[pkg["import_path"]]
+            tests = list_runnable_tests(bin_path, pkg["dir"], env)
+            if not tests:
+                raise RuntimeError(f"package {pkg['import_path']} has test files but listed zero runnable tests")
+            shards = shard_count_for(pkg["import_path"], len(tests), args.workers)
+            buckets = partition_tests(tests, shards)
+            for shard_idx, bucket in enumerate(buckets):
+                tasks.append({
+                    "import_path": pkg["import_path"],
+                    "dir": pkg["dir"],
+                    "bin": bin_path,
+                    "shard": shard_idx + 1,
+                    "total_shards": len(buckets),
+                    "tests": bucket,
+                })
+
+        # Launch largest/sharded packages first so long tails start immediately.
+        tasks.sort(key=lambda t: (-t["total_shards"], -len(t["tests"]), t["import_path"], t["shard"]))
+
+        pkg_elapsed = {}
+        pkg_shards_done = {}
+        pkg_executed = {}
+        pkg_failed = set()
+        failures = []
+        total_executed = 0
+
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futs = [pool.submit(run_shard, task, args.timeout, env, registry) for task in tasks]
+            for fut in as_completed(futs):
+                res = fut.result()
+                imp = res["import_path"]
+                pkg_elapsed[imp] = max(pkg_elapsed.get(imp, 0.0), res["elapsed"])
+                pkg_shards_done[imp] = pkg_shards_done.get(imp, 0) + 1
+                pkg_executed[imp] = pkg_executed.get(imp, 0) + res["executed"]
+                total_executed += res["executed"]
+                if res["rc"] != 0:
+                    pkg_failed.add(imp)
+                    failures.append(res)
+                if pkg_shards_done[imp] == res["total_shards"]:
+                    status = "FAIL" if imp in pkg_failed else "ok  "
+                    shard_note = f" ({res['total_shards']} shards, {pkg_executed[imp]} tests)" if res["total_shards"] > 1 else ""
+                    print(f"{status}\t{imp}\t{pkg_elapsed[imp]:.3f}s{shard_note}", flush=True)
+
+        for p in no_test:
+            print(f"?   \t{p['import_path']}\t[no test files]", flush=True)
+
+        if failures:
+            for fail in sorted(failures, key=lambda r: (r["import_path"], r["shard"])):
+                sys.stderr.write(
+                    f"\n--- FAIL {fail['import_path']} shard {fail['shard']}/{fail['total_shards']} (rc={fail['rc']}) ---\n"
+                    f"{fail['output']}\n"
+                )
+            return 1
+
+        total_elapsed = time.monotonic() - overall_start
+        mode = "race" if args.race else "standard"
+        print(
+            f"go tests ({mode}, {args.workers} workers, {len(tasks)} shards, {total_executed} tests): ok in {total_elapsed:.1f}s",
+            flush=True,
+        )
+        return 0
+    except RuntimeError as exc:
+        sys.stderr.write(f"run-go-tests error: {exc}\n")
+        return 1
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

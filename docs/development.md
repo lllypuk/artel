@@ -20,8 +20,16 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
   unit/public SDK/PTY, service/CLI recovery, ACP request, stats, notifications, callbacks, block-reactions, and TUI PTY E2E acceptance).
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
-`make test` includes documentation/CLI smoke tests. Tests build their own daemon
-and CLI and execute the marked examples below against private temporary paths.
+`make test` includes documentation/CLI smoke tests. Both `make test` and
+`make test-race` run Go packages via `scripts/run-go-tests`, which compiles each
+testable package once and shards heavy packages across independent OS processes
+while proving every discovered top-level `Test*`/`Fuzz*` target actually ran
+(override concurrency with `ARTEL_TEST_WORKERS=1` for plain sequential `go test`).
+Tests build their own daemon and CLI and execute the marked examples below
+against private temporary paths. `make check` runs the seven end-to-end suites
+concurrently (`E2E_JOBS=4` by default; set `E2E_JOBS=1` for sequential runs),
+with each suite isolated behind its own `scripts/with-test-binaries` invocation
+and private `ownerLockBase`.
 `make test-e2e` exercises the service, CLI and pinned observer, including an intentional failure and cleanup probe.
 
 ## GitLab CI

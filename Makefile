@@ -2,6 +2,8 @@
 
 GOLANGCI_LINT ?= golangci-lint
 export GOLANGCI_LINT
+E2E_JOBS ?= 4
+export E2E_JOBS
 
 preflight:
 	./scripts/preflight
@@ -19,10 +21,10 @@ lint: preflight
 
 test: preflight
 	python3 -B -m unittest discover -s tests -p 'test_*.py'
-	go test ./...
+	python3 -B scripts/run-go-tests ./...
 
 test-race: preflight
-	go test -race -timeout=20m ./...
+	python3 -B scripts/run-go-tests --race --timeout 20m ./...
 
 test-e2e: preflight observer-build
 	./scripts/e2e
@@ -62,10 +64,4 @@ check:
 	$(MAKE) test-race
 	$(MAKE) build
 	$(MAKE) observer-check
-	$(MAKE) test-e2e
-	$(MAKE) test-acp-e2e
-	$(MAKE) test-stats-e2e
-	$(MAKE) test-notifications-e2e
-	$(MAKE) test-callbacks-e2e
-	$(MAKE) test-block-reactions-e2e
-	$(MAKE) test-tui-e2e
+	$(MAKE) -j$(E2E_JOBS) test-e2e test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e

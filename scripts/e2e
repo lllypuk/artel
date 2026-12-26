@@ -2,13 +2,81 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
-if test -z "${ARTEL_TEST_BIN_DIR:-}"; then
-    exec "$ROOT/scripts/with-test-binaries" "$ROOT/scripts/e2e"
-fi
-timeout --signal=TERM --kill-after=10s 180s env -i PATH="$PATH" LANG=C.UTF-8 \
-    TMPDIR=/tmp ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$ROOT/integrations/pi-observer/tests/result_pty.py"
+
 # Required dependencies are checked explicitly; missing pinned Pi is not a skip.
 node "$ROOT/integrations/pi-observer/tests/preflight.mjs"
-timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/tests/e2e/observer_acceptance.py"
-timeout --signal=TERM --kill-after=10s 70s python3 -B "$ROOT/tests/e2e/observer_acceptance.py" --negative-probe
-timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/integrations/pi-observer/tests/questions_pty.py"
+
+# When the caller already supplied ARTEL_TEST_BIN_DIR (or disabled parallelism),
+# run sequentially so sub-suites never contend on a shared ownerLockBase.
+if test -n "${ARTEL_TEST_BIN_DIR:-}" || test "${E2E_JOBS:-4}" = "1"; then
+    if test -z "${ARTEL_TEST_BIN_DIR:-}"; then
+        exec "$ROOT/scripts/with-test-binaries" "$ROOT/scripts/e2e"
+    fi
+    timeout --signal=TERM --kill-after=10s 180s env -i PATH="$PATH" LANG=C.UTF-8 \
+        TMPDIR=/tmp ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$ROOT/integrations/pi-observer/tests/result_pty.py"
+    timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/tests/e2e/observer_acceptance.py"
+    timeout --signal=TERM --kill-after=10s 70s python3 -B "$ROOT/tests/e2e/observer_acceptance.py" --negative-probe
+    timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/integrations/pi-observer/tests/questions_pty.py"
+    exit 0
+fi
+
+# Otherwise run the four independent suites concurrently, each inside its own
+# scripts/with-test-binaries invocation (isolated ownerLockBase, temp dir, HOME, ports).
+log_dir=$(mktemp -d /tmp/artel-e2e-logs.XXXXXXXX)
+pids=""
+cleanup() {
+    for p in $pids; do
+        kill "$p" 2>/dev/null || true
+    done
+    rm -rf -- "$log_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+"$ROOT/scripts/with-test-binaries" sh -c '
+    exec timeout --signal=TERM --kill-after=10s 180s env -i PATH="$PATH" LANG=C.UTF-8 \
+        TMPDIR=/tmp ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$1"
+' _ "$ROOT/integrations/pi-observer/tests/result_pty.py" >"$log_dir/result_pty.log" 2>&1 &
+p1=$!
+pids="$pids $p1"
+
+"$ROOT/scripts/with-test-binaries" \
+    timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/tests/e2e/observer_acceptance.py" \
+    >"$log_dir/observer_acceptance.log" 2>&1 &
+p2=$!
+pids="$pids $p2"
+
+"$ROOT/scripts/with-test-binaries" \
+    timeout --signal=TERM --kill-after=10s 70s python3 -B "$ROOT/tests/e2e/observer_acceptance.py" --negative-probe \
+    >"$log_dir/observer_negative.log" 2>&1 &
+p3=$!
+pids="$pids $p3"
+
+"$ROOT/scripts/with-test-binaries" \
+    timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/integrations/pi-observer/tests/questions_pty.py" \
+    >"$log_dir/questions_pty.log" 2>&1 &
+p4=$!
+pids="$pids $p4"
+
+status=0
+for spec in \
+    "result_pty:$p1:$log_dir/result_pty.log" \
+    "observer_acceptance:$p2:$log_dir/observer_acceptance.log" \
+    "observer_negative:$p3:$log_dir/observer_negative.log" \
+    "questions_pty:$p4:$log_dir/questions_pty.log"
+do
+    name=${spec%%:*}
+    rest=${spec#*:}
+    pid=${rest%%:*}
+    log=${rest#*:}
+    rc=0
+    wait "$pid" || rc=$?
+    cat "$log"
+    if test "$rc" -ne 0; then
+        echo "scripts/e2e: $name failed (exit $rc)" >&2
+        status=$rc
+    fi
+done
+pids=""
+exit "$status"

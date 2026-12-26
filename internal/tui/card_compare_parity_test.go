@@ -392,7 +392,7 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 	s.ApplyCardHistory(ch)
 	hPlain := strings.Join(tui.RenderPlainLines(s, 140, 60, base.Add(20*time.Minute)), "\n")
 	hFlat := strings.Join(strings.Fields(hPlain), " ")
-	devStage := cliTask.Flow.StageTime["development"]
+	chDevTotalMS := assertOngoingDevelopmentParity(t, cliTask, ch)
 	for _, want := range []string{
 		"ИСТОРИЯ КАРТОЧКИ — Зависимая с част. покрытием",
 		"Стадия: разработка · Открыта: неизв. (незавершённый интервал)",
@@ -400,7 +400,7 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 		"Ожид. завис.: неизв. · Очередь: неизв. · Акт. разраб.: 30с (неполн., без 1 ход.)",
 		"Токены разраб.: 1200 (неполн.: 1/2 ход.)",
 		"Запланирована: неизв.",
-		fmt.Sprintf("Разработка: %s (идёт сейчас)", tui.FormatReportDurationMS(devStage.TotalMS)),
+		fmt.Sprintf("Разработка: %s (идёт сейчас)", tui.FormatReportDurationMS(chDevTotalMS)),
 		"Подтверждённых ревизий не записано.",
 		"0. Начальная стадия «запланирована» · длит. неизв. (нет даты создания)",
 		"Переходы по стадиям (1):",
@@ -410,6 +410,35 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 			t.Fatalf("partial/ongoing card2 history mismatch: missing %q in:\n%s", want, hPlain)
 		}
 	}
+}
+
+func assertOngoingDevelopmentParity(t *testing.T, cliTask store.CardMetricsReport, ch tui.CardHistoryDetail) *int64 {
+	t.Helper()
+	if ch.TaskMetrics == nil {
+		t.Fatalf("expected CardHistory.TaskMetrics to be populated")
+	}
+	cliDevStage := cliTask.Flow.StageTime["development"]
+	chDevStage := ch.TaskMetrics.Flow.StageTime["development"]
+	if cliDevStage.TotalMS == nil || chDevStage.TotalMS == nil {
+		t.Fatalf("expected known ongoing development duration: cli=%+v tui=%+v", cliDevStage, chDevStage)
+	}
+	cliAsOf, err := time.Parse(time.RFC3339Nano, cliTask.Window.AsOf)
+	if err != nil {
+		t.Fatalf("parse cliTask Window.AsOf %q: %v", cliTask.Window.AsOf, err)
+	}
+	chAsOf, err := time.Parse(time.RFC3339Nano, ch.TaskMetrics.Window.AsOf)
+	if err != nil {
+		t.Fatalf("parse ch.TaskMetrics Window.AsOf %q: %v", ch.TaskMetrics.Window.AsOf, err)
+	}
+	expectedDeltaMS := chAsOf.Sub(cliAsOf).Milliseconds()
+	actualDeltaMS := *chDevStage.TotalMS - *cliDevStage.TotalMS
+	// The two live HTTP reads are sequential, so an open interval grows by the
+	// elapsed window.as_of difference (within ±1ms integer millisecond rounding).
+	if expectedDeltaMS < 0 || actualDeltaMS < expectedDeltaMS-1 || actualDeltaMS > expectedDeltaMS+1 {
+		t.Fatalf("ongoing development duration mismatch: cli=%dms (as_of=%s) tui=%dms (as_of=%s) expected_delta=%dms actual_delta=%dms",
+			*cliDevStage.TotalMS, cliTask.Window.AsOf, *chDevStage.TotalMS, ch.TaskMetrics.Window.AsOf, expectedDeltaMS, actualDeltaMS)
+	}
+	return chDevStage.TotalMS
 }
 
 const (

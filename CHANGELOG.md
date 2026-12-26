@@ -33,8 +33,11 @@
 - `arteltui` opens the live downstream tasks Kanban board directly (`b` or `t` from the overview, backed by `GET /v1/kanban/tasks` with `project_id` filtering only) alongside on-demand active workspace files and request reports.
 - Native research runs exclusively through a trusted adapter's native sandbox (`mode: "native"` or omitted `mode` with `trusted_adapter: true`, dedicated `profile`, `sandbox_option`, and `policy_file`) with Linux process supervision, detached worktree verification, and post-turn Git checks.
 - Linux CI and `scripts/pre-mr` run the full Go package suite (including `internal/acp` and `internal/app`) in both normal and `-race` modes directly on Linux without booting research VMs.
+- `make test`, `make test-race`, and `make check` now shard heavy Go test packages across independent OS processes via `scripts/run-go-tests` (avoiding single-process `modernc.org/libc` allocator lock contention under `-race` while proving every discovered top-level test executes), cache the `internal/app` fixture `artelctl` build per test process, and run the isolated E2E suites concurrently (`E2E_JOBS`, default `4`, each with its own `scripts/with-test-binaries` `ownerLockBase`; set `ARTEL_TEST_WORKERS=1` / `E2E_JOBS=1` for sequential runs).
 
 ### Fixed
+
+- `TestCardCompareRealSQLiteAndCLIParity` in `internal/tui` now validates ongoing development duration against the exact `window.as_of` delta (±1 ms) between sequential live HTTP reads instead of failing sporadically across 1-second boundaries.
 
 - A direct message to a developer no longer prevents the coordinator from rechecking a dependent card or finishing the request after the reply. Rechecks that become ready during a block are retained until owner recovery.
 - In `review_flow_v1`, autonomous closure waits for directed developer turns. Even manual closure cannot interrupt a developer during ACP setup or execution. Manual-only workflows do not require ACP to consume messages.

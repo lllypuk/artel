@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -24,9 +26,20 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
+var (
+	fixtureCLIOnce sync.Once
+	fixtureCLIPath string
+	fixtureCLIErr  error
+	fixtureCLIDir  string
+)
+
 func TestMain(m *testing.M) {
 	acp.SupervisorEntrypoint()
-	os.Exit(m.Run())
+	code := m.Run()
+	if fixtureCLIDir != "" {
+		_ = os.RemoveAll(fixtureCLIDir)
+	}
+	os.Exit(code)
 }
 
 func acpEventually(t *testing.T, ready func() bool) {
@@ -45,12 +58,27 @@ func acpEventually(t *testing.T, ready func() bool) {
 
 func buildFixtureCLI(t *testing.T) string {
 	t.Helper()
-	ctl := filepath.Join(t.TempDir(), "artelctl")
-	// #nosec G204 -- Only build this repository's CLI to the private fixture directory.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-tags", "artel_e2e", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+filepath.Dir(ctl), "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
-		t.Fatal(err, string(out))
+	fixtureCLIOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "artel-app-fixture-cli-*")
+		if err != nil {
+			fixtureCLIErr = err
+			return
+		}
+		fixtureCLIDir = dir
+		ctl := filepath.Join(dir, "artelctl")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		// #nosec G204 -- Only build this repository's CLI to the private fixture directory.
+		if out, err := exec.CommandContext(ctx, "go", "build", "-tags", "artel_e2e", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+dir, "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
+			fixtureCLIErr = fmt.Errorf("%w: %s", err, string(out))
+			return
+		}
+		fixtureCLIPath = ctl
+	})
+	if fixtureCLIErr != nil {
+		t.Fatal(fixtureCLIErr)
 	}
-	return ctl
+	return fixtureCLIPath
 }
 
 func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, handler http.Handler) *local.DaemonRecord {
@@ -60,8 +88,11 @@ func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, ha
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(nil)
-	t.Cleanup(server.Close)
 	address := server.Listener.Addr().String()
+	_, port, _ := strings.Cut(address, ":")
+	dir := filepath.Join(local.OwnerDirectory(filepath.Dir(cli)), "fixtures", port)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(server.Close)
 	record, config, err := local.NewDaemonTLS(address, instance)
 	if err != nil {
 		t.Fatal(err)
@@ -70,8 +101,6 @@ func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, ha
 	server.Config.Handler = api.Protect(token, address, handler, record)
 	server.StartTLS()
 
-	_, port, _ := strings.Cut(address, ":")
-	dir := filepath.Join(local.OwnerDirectory(filepath.Dir(cli)), "fixtures", port)
 	lock, err := local.AcquireOwner(dir)
 	if err != nil {
 		t.Fatal(err)
