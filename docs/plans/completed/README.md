@@ -4,6 +4,8 @@
 
 ## Artel v3
 
+[v0.3.0 · 5. Польза на токен: самопроверка перед первым ревью](20261226-token-utility-pilot.md) реализован в `main` (`99d56d7`): добавлен офлайн-анализатор `artel-efficiency pilot` (`artel_token_utility_pilot_v1`), протокол пилота и воспроизводимая синтетическая фикстура ([`token-utility/README.md`](../../experiments/agent-efficiency/token-utility/README.md)). Живой пилот на трёх парах целей остаётся отдельным шагом.
+
 [v0.3.0 · 4. Восстановление после `no_handoff` силами Артели](20261225-no-handoff-recovery.md) реализован в `main` (`d7417fd`, схема v38): после штатного `end_turn` без передачи в `review_flow_v1` `arteld` проверяет claim-scoped квитанцию перехода своей карточки в `development` и новый чистый проверенный `HEAD`, в той же транзакции записывает одно серверное факт-сообщение координатору без вызова модели и экспортирует `handoff_fact_messages` и `owner_unblocks_per_100_completed_turns` в `reliability`. Живой пилот остаётся отдельным шагом.
 
 [v0.3.0 · 3. Срок проверки: когда запускать полный `pre-mr`](20261225-check-order.md) реализован в `main`: добавлен офлайн-инструмент `scripts/check_order.py` (`stamp` / `report`), протокол A/B-сравнения и автономная фикстура ([`check-order/README.md`](../../experiments/agent-efficiency/check-order/README.md)). Живой пилот на шести задачах остаётся отдельным шагом.
