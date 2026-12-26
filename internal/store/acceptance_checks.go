@@ -1112,26 +1112,26 @@ func latestCoordinatorBlockIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, 
 	return eventID, blockSource == domain.RequestBlockSourceAcceptanceCheck, nil
 }
 
-func releaseAcceptanceCheckBlockIfOwnerTx(ctx context.Context, tx *sql.Tx, requestID, actor, now, reason string) error {
-	if actor != domain.RequestOwner {
-		return nil
+func coordinatorBlockedByAcceptanceEventTx(ctx context.Context, tx *sql.Tx, requestID, expectedEventID string) (string, bool, error) {
+	var blocked bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+		requestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+		return "", false, err
 	}
-	return releaseAcceptanceCheckCoordBlockTx(ctx, tx, requestID, now, actor, reason)
+	evID, isAccCoordBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, requestID)
+	if err != nil || !isAccCoordBlock || evID == "" {
+		return "", false, err
+	}
+	if expectedEventID != "" && evID != expectedEventID {
+		return "", false, nil
+	}
+	return evID, true, nil
 }
 
-func releaseAcceptanceCheckCoordBlockTx(ctx context.Context, tx *sql.Tx, requestID, now, resolvedBy, reason string) error {
-	evID, isAccCoordBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, requestID)
-	if err != nil || !isAccCoordBlock {
-		return err
-	}
-	res, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
- WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, domain.Coordinator)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 || evID == "" {
-		return err
+func recordAcceptanceBlockResolutionTx(ctx context.Context, tx *sql.Tx, requestID, eventID, now, resolvedBy, reason string) error {
+	if eventID == "" {
+		return nil
 	}
 	hasResTable, err := hasTable(ctx, tx, "request_acceptance_block_resolutions")
 	if err != nil || !hasResTable {
@@ -1140,8 +1140,36 @@ func releaseAcceptanceCheckCoordBlockTx(ctx context.Context, tx *sql.Tx, request
 	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO request_acceptance_block_resolutions(
  id,request_id,block_event_id,participant,resolved_at,resolved_by,reason
 ) VALUES(?,?,?,?,?,?,?)`,
-		uuid.NewV4().String(), requestID, evID, domain.Coordinator, now, resolvedBy, reason)
+		uuid.NewV4().String(), requestID, eventID, domain.Coordinator, now, resolvedBy, reason)
 	return err
+}
+
+func releaseAcceptanceCheckBlockIfOwnerTx(ctx context.Context, tx *sql.Tx, requestID, actor, now, reason string) error {
+	if actor != domain.RequestOwner {
+		return nil
+	}
+	return releaseAcceptanceCheckCoordBlockTx(ctx, tx, requestID, now, actor, reason)
+}
+
+func releaseAcceptanceCheckCoordBlockTx(ctx context.Context, tx *sql.Tx, requestID, now, resolvedBy, reason string) error {
+	return releaseAcceptanceCheckCoordBlockForEventTx(ctx, tx, requestID, "", now, resolvedBy, reason)
+}
+
+func releaseAcceptanceCheckCoordBlockForEventTx(ctx context.Context, tx *sql.Tx, requestID, expectedEventID, now, resolvedBy, reason string) error {
+	evID, owned, err := coordinatorBlockedByAcceptanceEventTx(ctx, tx, requestID, expectedEventID)
+	if err != nil || !owned {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
+ WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, domain.Coordinator)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	return recordAcceptanceBlockResolutionTx(ctx, tx, requestID, evID, now, resolvedBy, reason)
 }
 
 func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n domain.RequestNotification) (bool, error) {
@@ -1398,22 +1426,57 @@ func (t *requestTx) maybeWakeCoordinatorAfterWaiver(waivedRev string) error {
 		return evalErr
 	}
 	if len(remainingReasons) == 0 {
-		if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
-			return err
-		}
-		isCheckBlock, err := latestBlockSourceIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
-		if err != nil || !isCheckBlock {
-			return err
-		}
-		if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor, t.now, "owner_waiver"); err != nil {
-			return err
-		}
-		return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
+		return t.wakeCoordinatorWhenChecksClear(groupID, hasGroup)
 	}
 	if !hasGroup {
 		return nil
 	}
 	return t.reconcileRemainingFailuresAfterWaiver(criteria.Version, groupID, waivedRev)
+}
+
+func (t *requestTx) wakeCoordinatorWhenChecksClear(groupID string, hasGroup bool) error {
+	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
+		return err
+	}
+	var prevEventID string
+	var hadGroupEvent bool
+	if hasGroup {
+		var err error
+		_, prevEventID, _, hadGroupEvent, err = lookupLatestAcceptanceBlockEventForGroupTx(t.ctx, t.tx, t.RequestID, groupID)
+		if err != nil {
+			return err
+		}
+	}
+	var coordBlocked bool
+	if err := t.tx.QueryRowContext(t.ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+		t.RequestID, domain.Coordinator).Scan(&coordBlocked); err != nil {
+		return err
+	}
+	if coordBlocked {
+		expectedEv := ""
+		if hasGroup {
+			if !hadGroupEvent || prevEventID == "" {
+				return nil
+			}
+			expectedEv = prevEventID
+		}
+		if _, owned, err := coordinatorBlockedByAcceptanceEventTx(t.ctx, t.tx, t.RequestID, expectedEv); err != nil || !owned {
+			return err
+		}
+		if err := releaseAcceptanceCheckCoordBlockForEventTx(t.ctx, t.tx, t.RequestID, expectedEv, t.now, t.Actor, "owner_waiver"); err != nil {
+			return err
+		}
+		return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
+	}
+	if hadGroupEvent {
+		return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
+	}
+	isCheckBlock, err := latestBlockSourceIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || !isCheckBlock {
+		return err
+	}
+	return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
 }
 
 func (t *requestTx) reconcileRemainingFailuresAfterWaiver(criteriaVersion int64, groupID, waivedRev string) error {
@@ -1443,20 +1506,17 @@ func (t *requestTx) reconcileRemainingFailuresAfterWaiver(criteriaVersion int64,
 }
 
 func (t *requestTx) transitionHardBlockToReworkAfterWaiver(groupID, waivedRev string, codeFail *domain.AcceptanceCheckRun, details []string) (bool, error) {
-	_, isAccCoordBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
-	if err != nil || !isAccCoordBlock {
+	_, prevEventID, _, found, err := lookupLatestAcceptanceBlockEventForGroupTx(t.ctx, t.tx, t.RequestID, groupID)
+	if err != nil || !found || prevEventID == "" {
 		return false, err
 	}
-	var blocked bool
-	if err := t.tx.QueryRowContext(t.ctx,
-		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-		t.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+	if _, owned, err := coordinatorBlockedByAcceptanceEventTx(t.ctx, t.tx, t.RequestID, prevEventID); err != nil || !owned {
 		return false, err
 	}
 	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
 		return false, err
 	}
-	if err := releaseAcceptanceCheckCoordBlockTx(t.ctx, t.tx, t.RequestID, t.now, t.Actor, "owner_waiver_rework"); err != nil {
+	if err := releaseAcceptanceCheckCoordBlockForEventTx(t.ctx, t.tx, t.RequestID, prevEventID, t.now, t.Actor, "owner_waiver_rework"); err != nil {
 		return false, err
 	}
 	if err := setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false); err != nil {
@@ -1470,7 +1530,7 @@ func (t *requestTx) transitionHardBlockToReworkAfterWaiver(groupID, waivedRev st
 }
 
 func (t *requestTx) replaceWaivedRepresentativeBlockSignal(groupID string, runs []domain.AcceptanceCheckRun, waiverByCheck map[string]domain.AcceptanceCheckWaiver, hardBlock, codeFail *domain.AcceptanceCheckRun) error {
-	prevRunID, _, _, found, err := lookupLatestAcceptanceBlockEventForGroupTx(t.ctx, t.tx, t.RequestID, groupID)
+	prevRunID, prevEventID, _, found, err := lookupLatestAcceptanceBlockEventForGroupTx(t.ctx, t.tx, t.RequestID, groupID)
 	if err != nil || !found || prevRunID == "" {
 		return err
 	}
@@ -1484,14 +1544,26 @@ func (t *requestTx) replaceWaivedRepresentativeBlockSignal(groupID string, runs 
 	if !prevWaived {
 		return nil
 	}
-	rep, participant := hardBlock, domain.Coordinator
-	if rep == nil {
-		rep, participant = codeFail, ""
+	if hardBlock != nil {
+		_, owned, err := coordinatorBlockedByAcceptanceEventTx(t.ctx, t.tx, t.RequestID, prevEventID)
+		if err != nil {
+			return err
+		}
+		if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
+			return err
+		}
+		if !owned {
+			return nil
+		}
+		if err := recordAcceptanceBlockResolutionTx(t.ctx, t.tx, t.RequestID, prevEventID, t.now, t.Actor, "acceptance_check_waiver_replaced"); err != nil {
+			return err
+		}
+		return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, hardBlock.ID, hardBlock.State, domain.Coordinator)
 	}
 	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
 		return err
 	}
-	return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, rep.ID, rep.State, participant)
+	return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, codeFail.ID, codeFail.State, "")
 }
 
 type queuedAcceptanceCheckCandidate struct {

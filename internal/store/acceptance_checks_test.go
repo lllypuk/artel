@@ -904,10 +904,11 @@ func mustQueryWIPFlowReport(t *testing.T, s *Store, projID string, fromT, toT ti
 	return rep
 }
 
-// Observable failure (Navigator #136): resolving a hard acceptance_check
-// coordinator block via owner waiver must close the block wait in flow metrics
-// at the waiver timestamp (attributed to unknown, never fabricated human) and
-// reflect open vs closed accurately across as-of historical snapshots.
+// Observable failure (Navigator #136, #147 / bugs+impl-1): resolving a hard
+// acceptance_check coordinator block via two sequential partial waivers must
+// close the displaced block event E1 at the first waiver (10:02) without
+// unblocking the coordinator, close E2 at the second waiver (10:04), and count
+// exactly 4m of unknown block wait at 10:15 (never 15m).
 func TestAcceptanceChecksFlowMetricsBlockResolutionAsOf(t *testing.T) {
 	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
 	if err != nil {
@@ -920,6 +921,7 @@ func TestAcceptanceChecksFlowMetricsBlockResolutionAsOf(t *testing.T) {
 	s.SetACPClock(func() time.Time { return now })
 
 	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
 		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
 	}
 	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
@@ -927,40 +929,42 @@ func TestAcceptanceChecksFlowMetricsBlockResolutionAsOf(t *testing.T) {
 		t.Fatal(err)
 	}
 	one := 1
-	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
-		t.Fatal(err)
-	}
-	w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
-	if err != nil || w == nil || w.AcceptanceCheck == nil {
-		t.Fatalf("claim: %+v err=%v", w, err)
-	}
-	if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, AcceptanceCheckFinish{
-		State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "unavailable",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "unavailable"}
+	})
 	fromT := tStart.Add(-time.Hour)
 	toBefore := tStart.Add(time.Minute)
+	toBetween := tStart.Add(3 * time.Minute)
 	toAfter := tStart.Add(15 * time.Minute)
 	snapBefore := mustQueryWIPFlowReport(t, s, projID, fromT, toBefore, true)
 
+	// 10:02: waive representative check integ_a -> E1 resolved at 10:02, E2(browser_b) opens at 10:02.
 	now = tStart.Add(2 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "integ_a"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waived A at 10:02",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = mustQueryWIPFlowReport(t, s, projID, fromT, toBetween, true)
+
+	// 10:04: waive remaining browser_b -> E2 resolved at 10:04, coordinator released.
+	now = tStart.Add(4 * time.Minute)
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "browser_b"}, uuid.NewV4().String(), RequestInput{
-		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waived at 10:02",
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waived B at 10:04",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	_ = mustQueryWIPFlowReport(t, s, projID, fromT, toBefore, true)
+	_ = mustQueryWIPFlowReport(t, s, projID, fromT, toBetween, true)
 	snapAfter := mustQueryWIPFlowReport(t, s, projID, fromT, toAfter, false)
 
-	wantMS := int64(2 * time.Minute / time.Millisecond)
+	wantMS := int64(4 * time.Minute / time.Millisecond)
 	if snapAfter.Summary.Waits.BlockWaitMS != wantMS || snapAfter.Summary.Waits.HumanResponderWaitMS != 0 || snapAfter.Summary.Waits.UnknownResponderWaitMS != wantMS {
-		t.Fatalf("expected 2m unknown block wait and 0 human wait, got %+v", snapAfter.Summary.Waits)
+		t.Fatalf("expected 4m unknown block wait and 0 human wait, got %+v", snapAfter.Summary.Waits)
 	}
 	if snapAfter.SnapshotID == snapBefore.SnapshotID {
 		t.Fatalf("snapshot_id must change when acceptance block resolution is recorded")
 	}
-	// Repeating the pre-waiver SnapshotID with the EXACT SAME window must fail with stale_snapshot!
 	if _, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
 		ProjectID: projID, From: &fromT, To: &toBefore, AsOf: toBefore, SnapshotID: snapBefore.SnapshotID,
 	}); err == nil || !strings.Contains(err.Error(), "snapshot") {
@@ -1059,4 +1063,208 @@ func TestMigrationV38ToV39PreservesBlockReactionAttemptsForeignKey(t *testing.T)
  VALUES(?,?,?,2,'h2','retryable_failure',?)`, uuid.NewV4().String(), reactionID, bindingID, now); err != nil {
 		t.Fatalf("inserting new block_reaction_attempts row after v38->v39 upgrade failed: %v", err)
 	}
+}
+
+func triggerCoordinatorACPBlock(t *testing.T, s *Store, projID, outcome string) {
+	t.Helper()
+	a, err := s.ClaimACP(t.Context(), projID)
+	if err != nil || a == nil || a.Participant != domain.Coordinator {
+		t.Fatalf("ClaimACP coordinator: %+v err=%v", a, err)
+	}
+	if err := s.StartACPPrompt(t.Context(), a, "sess-"+uuid.NewV4().String(), "coord-prof"); err != nil {
+		t.Fatal(err)
+	}
+	if outcome == "" {
+		if err := s.FinishACP(t.Context(), a, ""); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := s.FinishACPWithObservation(t.Context(), a, outcome, ACPTurnFinish{FailureKind: outcome}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertLiveAcceptanceBlockerOverridesStaleACP(t *testing.T, s *Store, checks []domain.AcceptanceCheckSpec, t0 time.Time, setNow func(time.Time)) {
+	t.Helper()
+	projID2, reqID2, _, sha2 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	setNow(t0.Add(5 * time.Minute))
+	triggerCoordinatorACPBlock(t, s, projID2, "timeout")
+	setNow(t0.Add(6 * time.Minute))
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "message", Actor: domain.RequestOwner, RequestID: reqID2}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "recover and recheck",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	one := 1
+	setNow(t0.Add(7 * time.Minute))
+	runAndFinishTwoChecks(t, s, projID2, reqID2, domain.Coordinator, sha2, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "bwrap missing"}
+	})
+	setNow(t0.Add(8 * time.Minute))
+	repAcc, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID2})
+	if err != nil || len(repAcc.Live.Blocked) != 1 {
+		t.Fatalf("expected 1 live blocker, got %+v err=%v", repAcc.Live.Blocked, err)
+	}
+	lb := repAcc.Live.Blocked[0]
+	if lb.Blocker.Kind != "acceptance_check_unavailable" || lb.BlockedSince == nil || lb.ElapsedMS == nil || lb.Blocker.Outcome != nil {
+		t.Fatalf("live blocker must report acceptance_check_unavailable with timestamp and no stale ACP outcome, got %+v", lb)
+	}
+	ov, err := s.Overview(t.Context(), OverviewQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matchedOV bool
+	for _, ob := range ov.Blockers {
+		if ob.RequestID == reqID2 && ob.BlockedSince != nil && *ob.BlockedSince == *lb.BlockedSince {
+			matchedOV = true
+		}
+	}
+	if !matchedOV {
+		t.Fatalf("live blocker BlockedSince %v did not match Overview for %s: %+v", *lb.BlockedSince, reqID2, ov.Blockers)
+	}
+}
+
+// Observable failure (adversarial-1 / Navigator #148):
+// 1. After an owner message releases an acceptance block and the coordinator
+// hits an unrelated ACP block, waiving A and then B must NEVER emit a
+// coordinator acceptance block or release/wake the ACP-blocked coordinator.
+// 2. When a coordinator previously had a released ACP timeout and later hits an
+// acceptance_check block, RequestMetrics.Live.Blocked must report the active
+// acceptance_check kind and timestamp (never the stale ACP timeout).
+func TestAcceptanceChecksPartialWaiverNeverHijacksACPBlockAndLiveBlocker(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	t0 := time.Date(2026, 12, 26, 11, 0, 0, 0, time.UTC)
+	now := t0
+	s.SetACPClock(func() time.Time { return now })
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	one := 1
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "verifier down"}
+	})
+	now = t0.Add(time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "message", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "investigate please",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(2 * time.Minute)
+	triggerCoordinatorACPBlock(t, s, projID, "timeout")
+
+	now = t0.Add(3 * time.Minute)
+	for _, cid := range []string{"integ_a", "browser_b"} {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: cid}, uuid.NewV4().String(), RequestInput{
+			CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waive " + cid,
+		}); err != nil {
+			t.Fatalf("waive %s: %v", cid, err)
+		}
+	}
+	var phase string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", reqID, domain.Coordinator).Scan(&phase); err != nil || phase != "blocked" {
+		t.Fatalf("waivers hijacked unrelated ACP block! phase=%q err=%v", phase, err)
+	}
+	now = t0.Add(4 * time.Minute)
+	repACP, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID})
+	if err != nil || len(repACP.Live.Blocked) != 1 || repACP.Live.Blocked[0].Blocker.Kind != "timeout" {
+		t.Fatalf("expected live blocker to remain ACP timeout, got %+v err=%v", repACP.Live.Blocked, err)
+	}
+	assertLiveAcceptanceBlockerOverridesStaleACP(t, s, checks, t0, func(ts time.Time) { now = ts })
+}
+
+func runCoordinatorChecksTurn(t *testing.T, s *Store, projID, reqID, sha1, session string, at time.Time, setNow func(time.Time)) {
+	t.Helper()
+	a, err := s.ClaimACP(t.Context(), projID)
+	if err != nil || a == nil || a.Participant != domain.Coordinator {
+		t.Fatalf("ClaimACP: %+v err=%v", a, err)
+	}
+	if err := s.StartACPPrompt(t.Context(), a, session, "coord-prof"); err != nil {
+		t.Fatal(err)
+	}
+	setNow(at)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, Claim: a.Claim, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishACP(t.Context(), a, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func finishSingleClaimedCheck(t *testing.T, s *Store, projID string, fin AcceptanceCheckFinish, at time.Time, setNow func(time.Time)) {
+	t.Helper()
+	w, err := s.ClaimProjectWork(t.Context(), projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || w == nil || w.AcceptanceCheck == nil {
+		t.Fatalf("ClaimProjectWork check: %+v err=%v", w, err)
+	}
+	setNow(at)
+	if _, err := s.FinishAcceptanceCheck(t.Context(), w.AcceptanceCheck, fin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCoordinatorQueuedSince(t *testing.T, s *Store, reqID string, wantAt time.Time) {
+	t.Helper()
+	rep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID})
+	if err != nil || len(rep.Live.Queued) != 1 || rep.Live.Queued[0].QueuedSince == nil || rep.Live.Queued[0].ElapsedMS == nil {
+		t.Fatalf("expected coordinator QueuedSince and ElapsedMS, got %+v err=%v", rep.Live.Queued, err)
+	}
+	if *rep.Live.Queued[0].QueuedSince != wantAt.Format(time.RFC3339Nano) {
+		t.Fatalf("expected QueuedSince=%s, got %s", wantAt.Format(time.RFC3339Nano), *rep.Live.Queued[0].QueuedSince)
+	}
+}
+
+// Observable failure (bugs+impl-3): after a coordinator turn calls run-checks
+// and finishes, both (a) a passing check completion (even with an addressed
+// owner message sent mid-run) and (b) a coordinator-waking waiver must populate
+// QueuedSince and ElapsedMS on RequestMetrics.Live.Queued.
+func TestAcceptanceChecksCoordinatorQueueTimeSetAfterCompletionAndWaiver(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	now := t0
+	setNow := func(ts time.Time) { now = ts }
+	s.SetACPClock(func() time.Time { return now })
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "art_js", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_art"},
+	}
+	projID, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+
+	runCoordinatorChecksTurn(t, s, projID, reqID, sha1, "sess-1", t0.Add(time.Minute), setNow)
+	setNow(t0.Add(2 * time.Minute))
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "message", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "please close once green",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zero, one := 0, 1
+	checkDoneAt := t0.Add(3 * time.Minute)
+	finishSingleClaimedCheck(t, s, projID, AcceptanceCheckFinish{State: domain.AcceptanceCheckPassed, ExitCode: &zero, Summary: "ok"}, checkDoneAt, setNow)
+	setNow(t0.Add(4 * time.Minute))
+	assertCoordinatorQueuedSince(t, s, reqID, checkDoneAt)
+
+	runCoordinatorChecksTurn(t, s, projID, reqID, sha1, "sess-2", t0.Add(5*time.Minute), setNow)
+	finishSingleClaimedCheck(t, s, projID, AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "unavailable"}, t0.Add(6*time.Minute), setNow)
+	waivedAt := t0.Add(8 * time.Minute)
+	setNow(waivedAt)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "art_js"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waived",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setNow(t0.Add(9 * time.Minute))
+	assertCoordinatorQueuedSince(t, s, reqID, waivedAt)
 }

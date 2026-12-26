@@ -218,6 +218,8 @@ type loadedBlockEvent struct {
 	Participant string
 	ReviewID    string
 	ReviewState string
+	CheckRunID  string
+	CheckState  string
 }
 
 type loadedExternalCompletion struct {
@@ -228,11 +230,26 @@ type loadedExternalCompletion struct {
 }
 
 type loadedAcceptanceRun struct {
-	RequestID    string
-	State        domain.AcceptanceCheckRunState
-	SupersededBy string
-	CreatedAt    time.Time
-	FinishedAt   *time.Time
+	ID              string
+	RunGroupID      string
+	RequestID       string
+	CheckID         string
+	CriteriaVersion int64
+	Revision        string
+	State           domain.AcceptanceCheckRunState
+	Summary         string
+	SupersededBy    string
+	CreatedAt       time.Time
+	FinishedAt      *time.Time
+}
+
+type loadedAcceptanceWaiver struct {
+	ID              string
+	RequestID       string
+	CriteriaVersion int64
+	CheckID         string
+	Revision        string
+	CreatedAt       time.Time
 }
 
 type metricsDataset struct {
@@ -248,6 +265,7 @@ type metricsDataset struct {
 	decisionNotifs      map[string][]loadedDecisionNotification // keyed by decisionID
 	reviews             map[string][]loadedReview               // keyed by requestID
 	acceptanceRuns      map[string][]loadedAcceptanceRun        // keyed by requestID
+	acceptanceWaivers   map[string][]loadedAcceptanceWaiver     // keyed by requestID
 	blockEvents         map[string][]loadedBlockEvent           // keyed by requestID
 	externalCompletions map[string]loadedExternalCompletion     // keyed by requestID
 	assignments         []loadedAssignment
@@ -266,6 +284,7 @@ func newMetricsDataset() metricsDataset {
 		decisionNotifs:      make(map[string][]loadedDecisionNotification),
 		reviews:             make(map[string][]loadedReview),
 		acceptanceRuns:      make(map[string][]loadedAcceptanceRun),
+		acceptanceWaivers:   make(map[string][]loadedAcceptanceWaiver),
 		blockEvents:         make(map[string][]loadedBlockEvent),
 		externalCompletions: make(map[string]loadedExternalCompletion),
 	}
@@ -903,6 +922,9 @@ func loadMetricsAuxScopes(ctx context.Context, tx *sql.Tx, projectID, requestID 
 	if ds.acceptanceRuns, err = loadAcceptanceRunsForScope(ctx, tx, projectID, requestID); err != nil {
 		return err
 	}
+	if ds.acceptanceWaivers, err = loadAcceptanceWaiversForScope(ctx, tx, projectID, requestID); err != nil {
+		return err
+	}
 	if ds.blockEvents, err = loadBlockEventsForScope(ctx, tx, projectID, requestID); err != nil {
 		return err
 	}
@@ -1059,6 +1081,8 @@ func loadBlockEventsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 			Participant: ev.Participant,
 			ReviewID:    ev.ReviewID,
 			ReviewState: ev.ReviewState,
+			CheckRunID:  ev.CheckRunID,
+			CheckState:  ev.CheckState,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -1113,11 +1137,63 @@ func loadAcceptanceRunsForScope(ctx context.Context, tx *sql.Tx, projectID, requ
 			finishedAt = &ft
 		}
 		out[reqID] = append(out[reqID], loadedAcceptanceRun{
-			RequestID:    reqID,
-			State:        domain.AcceptanceCheckRunState(state),
-			SupersededBy: supersededBy,
-			CreatedAt:    createdAt,
-			FinishedAt:   finishedAt,
+			ID:              run.ID,
+			RunGroupID:      run.RunGroupID,
+			RequestID:       reqID,
+			CheckID:         run.CheckID,
+			CriteriaVersion: run.CriteriaVersion,
+			Revision:        run.Revision,
+			State:           domain.AcceptanceCheckRunState(state),
+			Summary:         run.Summary,
+			SupersededBy:    supersededBy,
+			CreatedAt:       createdAt,
+			FinishedAt:      finishedAt,
+		})
+	}
+	return out, rows.Err()
+}
+
+func loadAcceptanceWaiversForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedAcceptanceWaiver, error) {
+	out := make(map[string][]loadedAcceptanceWaiver)
+	exists, err := hasTable(ctx, tx, "request_acceptance_waivers")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT request_id, record FROM request_acceptance_waivers`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE request_id=? ORDER BY rowid ASC", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE project_id=? ORDER BY rowid ASC", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY rowid ASC")
+	}
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID string
+		var raw []byte
+		if err := rows.Scan(&reqID, &raw); err != nil {
+			return out, err
+		}
+		var w domain.AcceptanceCheckWaiver
+		if err := json.Unmarshal(raw, &w); err != nil {
+			return out, err
+		}
+		createdAt, err := parseRequiredRFC3339(w.CreatedAt)
+		if err != nil {
+			return out, err
+		}
+		out[reqID] = append(out[reqID], loadedAcceptanceWaiver{
+			ID:              w.ID,
+			RequestID:       reqID,
+			CriteriaVersion: w.CriteriaVersion,
+			CheckID:         w.CheckID,
+			Revision:        w.Revision,
+			CreatedAt:       createdAt,
 		})
 	}
 	return out, rows.Err()

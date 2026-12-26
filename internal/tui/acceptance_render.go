@@ -353,9 +353,13 @@ func formatAcceptanceBlockerSummary(d *RequestAcceptanceDetail, b store.LiveBloc
 		return formatLiveBlockerSummary(b, d.CardTitles, secret)
 	}
 	rev := resolveAcceptanceBlockerReview(d)
+	knownSrc := ""
+	if strings.HasPrefix(b.Blocker.Kind, "acceptance_check_") {
+		knownSrc = domain.RequestBlockSourceAcceptanceCheck
+	}
 	src, _ := resolveBlockerTarget(
 		b.Participant,
-		"",
+		knownSrc,
 		derefString(b.BlockedSince),
 		nil,
 		rev.review,
