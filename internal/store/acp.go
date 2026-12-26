@@ -926,7 +926,7 @@ func stalledACPReason(obs ACPTurnFinish) string {
 	if obs.PermissionConnectDenials > 0 {
 		return "turn ended without a recorded handoff (category=permission_denied_connect, stage=connect" + meta + "): Artel cancelled interactive permission request(s) during ACP session setup; inspect adapter sandbox/MCP permissions before resuming"
 	}
-	if obs.MCPAttached && obs.MCPStatusObserved && (!obs.MCPStarted || !obs.MCPInitialized) {
+	if obs.MCPAttached && obs.APICalls == 0 && ((!obs.MCPStatusObserved && obs.ChannelState == ACPChannelUnreachable) || (obs.MCPStatusObserved && (!obs.MCPStarted || !obs.MCPInitialized))) {
 		return "turn ended without a recorded handoff (category=mcp_not_connected, stage=connect" + meta + "): sandboxed/MCP adapter did not start or initialize the Artel stdio MCP bridge; inspect adapter MCP support, binary path, and sandbox rules before resuming"
 	}
 	if obs.PermissionDenials > 0 {
@@ -967,8 +967,8 @@ func stalledAdapterClearanceDeniedReason(obs ACPTurnFinish, meta string) string 
 
 func stalledUnreachableReason(obs ACPTurnFinish, meta string) string {
 	switch {
-	case obs.ProfileSandboxed && obs.MCPAttached:
-		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (sandboxed adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
+	case obs.MCPAttached:
+		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
 	case obs.ProfileSandboxed:
 		return "turn ended without a recorded handoff (category=cli_unavailable, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (adapter ran with --sandbox without an Artel MCP bridge; in-sandbox CLI or loopback access may be blocked; configure artel_transport=mcp or an externally isolated environment before resuming)"
 	default:
@@ -987,6 +987,9 @@ func formatSafeTurnDiagnosticMeta(obs ACPTurnFinish) string {
 			adapter += "@" + *obs.AdapterVersion
 		}
 		parts = append(parts, "adapter="+adapter)
+	}
+	if obs.LoadFallback {
+		parts = append(parts, "load_fallback=true")
 	}
 	if obs.PermissionApprovals > 0 || obs.PermissionDenials > 0 || obs.MCPToolCalls > 0 || obs.APICalls > 0 || obs.APIErrors > 0 {
 		parts = append(parts, fmt.Sprintf("approvals=%d denials=%d mcp_calls=%d api_calls=%d api_errors=%d",
@@ -1379,6 +1382,9 @@ func resolveACPSetupFailureTransition(
 			tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%s after %d attempts): %s", formatRetryCount(row.setupRetryCount), row.setupRetryCount+1, setupReason)
 		}
 		return tr
+	}
+	if tr.next == "blocked" && tr.reason != "" && obs.PermissionConnectDenials > 0 && !strings.Contains(tr.reason, "category=permission_denied_connect") {
+		tr.reason += " (category=permission_denied_connect, stage=connect" + formatSafeTurnDiagnosticMeta(obs) + ")"
 	}
 	return tr
 }

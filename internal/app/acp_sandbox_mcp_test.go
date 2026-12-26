@@ -536,13 +536,13 @@ func TestACPWorkersTurnRecordsSandboxedMCPUnreachableChannelDiagnostic(t *testin
 		return fakeSandboxedMCPNoCallTurn(t, turn, simulateInitialized)
 	}
 
-	// Sub-case 1: adapter never launched artelctl mcp (no status file written) -> mcp_not_connected.
+	// Sub-case 1: adapter never launched artelctl mcp (no status file written, 0 API calls) -> mcp_not_connected.
 	reason, obs, _, _, turnErr := workers.turn(t.Context(), fx.instance, snap, claim, agyProfile, repoInfo.CommonDir, nil, ws)
 	if turnErr != nil || reason != "" {
 		t.Fatalf("workers.turn unexpected error: reason=%q err=%v", reason, turnErr)
 	}
-	if !obs.ProfileSandboxed || !obs.MCPAttached || !obs.MCPStatusObserved || obs.MCPStarted || obs.ChannelState != store.ACPChannelUnreachable {
-		t.Fatalf("expected ProfileSandboxed=true MCPAttached=true MCPStatusObserved=true MCPStarted=false ChannelState=unreachable, got %+v", obs)
+	if !obs.ProfileSandboxed || !obs.MCPAttached || obs.MCPStatusObserved || obs.MCPStarted || obs.ChannelState != store.ACPChannelUnreachable {
+		t.Fatalf("expected ProfileSandboxed=true MCPAttached=true MCPStatusObserved=false MCPStarted=false ChannelState=unreachable, got %+v", obs)
 	}
 	if err := fx.store.FinishACPWithObservation(t.Context(), claim, "", obs); err != nil {
 		t.Fatal(err)
@@ -552,6 +552,7 @@ func TestACPWorkersTurnRecordsSandboxedMCPUnreachableChannelDiagnostic(t *testin
 	// Sub-case 2: owner resumes, adapter starts & initializes MCP bridge but model makes 0 API calls -> no_api_call.
 	simulateInitialized = true
 	assertSandboxedMCPInitializedButNoAPICall(t, fx, workers, snap, agyProfile, repoInfo.CommonDir, ws, req.ID)
+	assertInlineSandboxedCLIFailsWorkerPreflightBeforeRunACP(t, fx, workers, snap, agyProfile, repoInfo.CommonDir, ws)
 }
 
 func fakeSandboxedMCPNoCallTurn(t *testing.T, turn acp.Turn, writeStatus bool) (acp.TurnObservation, error) {
@@ -604,7 +605,42 @@ func assertSandboxedMCPInitializedButNoAPICall(t *testing.T, fx sandboxReadiness
 		t.Fatal(err)
 	}
 	assertChannelContains(t, fx.store, reqID, "category=no_api_call, stage=prompt, transport=mcp, adapter=agy@1.6.4")
-	assertChannelContains(t, fx.store, reqID, "sandboxed adapter had the Artel stdio MCP bridge configured")
+	assertChannelContains(t, fx.store, reqID, "adapter had the Artel stdio MCP bridge configured")
+}
+
+func assertInlineSandboxedCLIFailsWorkerPreflightBeforeRunACP(t *testing.T, fx sandboxReadinessFixture, workers *ACPWorkers, snap *ACPRuntimeSnapshot, agyProfile acp.Profile, commonDir string, ws *RequestWorkspaces) {
+	t.Helper()
+	sandboxCLI := agyProfile
+	sandboxCLI.ArtelTransport = acp.ArtelTransportCLI
+	called := false
+	prev := runACP
+	runACP = func(_ context.Context, _ acp.Turn) (acp.TurnObservation, error) {
+		called = true
+		return acp.TurnObservation{}, nil
+	}
+	defer func() { runACP = prev }()
+
+	reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: fx.projectID, Goal: "Inline sandbox+cli preflight block test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := fx.store.ClaimACP(t.Context(), fx.projectID)
+	if err != nil || claim == nil {
+		t.Fatalf("claim inline sandbox+cli: %+v err=%v", claim, err)
+	}
+	reason, obs, _, _, turnErr := workers.turn(t.Context(), fx.instance, snap, claim, sandboxCLI, commonDir, nil, ws)
+	if turnErr != nil || !strings.Contains(reason, "terminal sandbox (--sandbox) blocks host artelctl CLI") || obs.FailureKind != acp.FailurePreflight {
+		t.Fatalf("expected inline sandbox+cli worker preflight block, got reason=%q obs=%+v err=%v", reason, obs, turnErr)
+	}
+	if called {
+		t.Fatal("runACP must NEVER be invoked for sandboxed CLI profile")
+	}
 }
 
 func assertChannelContains(t *testing.T, s *store.Store, reqID, want string) {

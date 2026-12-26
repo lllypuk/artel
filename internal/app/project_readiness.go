@@ -119,7 +119,7 @@ type RoleReadinessCheck struct {
 	Required             bool             `json:"required"`
 	ExecutableOK         *bool            `json:"executable_ok"`
 	HomeOK               *bool            `json:"home_ok"`
-	Sandboxed            bool             `json:"sandboxed,omitempty"`
+	Sandboxed            *bool            `json:"sandboxed,omitempty"`
 	ArtelTransport       string           `json:"artel_transport,omitempty"`
 	ArtelTransportSource string           `json:"artel_transport_source,omitempty"`
 	ArtelTransportCheck  string           `json:"artel_transport_check,omitempty"`
@@ -755,12 +755,13 @@ func (r *ProjectReadiness) checkRoleProfileWithRoots(snap *ACPRuntimeSnapshot, p
 	skillOK := verifyPlanningSkillPathAgainstRoots(profile.PlanningSkill, r.paths, r.instance, worktreesRoot, repoBoundaryRoots, len(launchBlockedPaths) > 0, &out.Issues)
 
 	transport, transportSource := profile.EffectiveArtelTransport()
-	out.Sandboxed = acp.ProfileUsesSandbox(profile.Command)
+	sandboxed := acp.ProfileUsesSandbox(profile.Command)
+	out.Sandboxed = &sandboxed
 	out.ArtelTransport = transport
 	out.ArtelTransportSource = transportSource
 	artelctlOK := artelctl != "" && checkArtelctlExecutable(artelctl).Status == CheckPass
 	switch {
-	case out.Sandboxed && transport == acp.ArtelTransportCLI:
+	case sandboxed && transport == acp.ArtelTransportCLI:
 		out.ArtelTransportCheck = "unavailable"
 		appendUniqueIssue(&out.Issues, "sandbox_cli_transport_unsupported",
 			"terminal sandbox (--sandbox) blocks host artelctl CLI and loopback TCP; configure artel_transport=mcp or use an externally isolated environment")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -330,6 +331,22 @@ func TestScopedArtelMCPPermissionApprovalAndFailClosedDenials(t *testing.T) {
 			setup: func(r *rpc) { r.research = &researchExchange{} },
 			raw:   `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
 		},
+		{
+			name: "duplicate_or_case_colliding_json_keys",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","servername":"evil","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "competing_server_aliases",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","server":"evil","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "explicitly_supplied_empty_args",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"},"args":{}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "duplicate_option_id_across_allow_always_and_allow_once",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"dup","kind":"allow_always"},{"optionId":"dup","kind":"allow_once"}]}`,
+		},
 	}
 	for _, tc := range deniedCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -348,5 +365,111 @@ func TestScopedArtelMCPPermissionApprovalAndFailClosedDenials(t *testing.T) {
 				t.Fatalf("expected PermissionConnectDenials=1, got %+v", rc.obs)
 			}
 		})
+	}
+	assertScopedArtelMCPWireApprovalAndHandoffClearance(t)
+}
+
+func assertScopedArtelMCPWireApprovalAndHandoffClearance(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "ws")
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "wire-perm-adapter.py")
+	body := `#!/usr/bin/env python3
+import json, sys
+mode = sys.argv[1]
+log_path = sys.argv[2]
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method", "")
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.6.4"},"agentCapabilities":{"loadSession":True}}})
+    elif m == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-wire","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"m1"}]}]}})
+    elif m == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"m1"}]}]}})
+    elif m == "session/prompt":
+        if mode == "approve_only":
+            send({"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"s-wire","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"},"args":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}})
+        else:
+            send({"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"s-wire","toolCall":{"name":"run_command","rawInput":{"CommandLine":"id"}},"options":[{"optionId":"allow","kind":"allow_once"}]}})
+        resp = sys.stdin.readline().strip()
+        with open(log_path, "w") as f:
+            f.write(resp + "\n")
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+`
+	writeExecutableTestFile(t, script, body)
+	artelctl := filepath.Join(dir, "artelctl")
+	writeExecutableTestFile(t, artelctl, "#!/bin/sh\nexit 0\n")
+
+	// 1. Valid artel_card -> selected + HandoffClearance NOT denied.
+	log1 := filepath.Join(dir, "wire-approve.log")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	obs1, err := Run(ctx, Turn{
+		Profile:               Profile{Command: []string{script, "approve_only", log1}, Home: home, Model: "m1"},
+		Workspace:             workspace,
+		Artelctl:              artelctl,
+		Prompt:                "cli",
+		MCPPrompt:             "mcp",
+		MCPServer:             &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPTargetAdapter:      "agy",
+		MCPAllowedTools:       ArtelMCPToolsForParticipant("card-uuid-1"),
+		HandoffSignalComplete: true,
+	})
+	if err != nil {
+		t.Fatalf("wire approve_only failed: %v", err)
+	}
+	if obs1.PermissionApprovals != 1 || obs1.PermissionDenials != 0 || obs1.HandoffClearance == HandoffClearanceDenied {
+		t.Fatalf("expected 1 approval, 0 denials, non-denied HandoffClearance, got %+v", obs1)
+	}
+	// #nosec G304 -- temp test file
+	raw1, err := os.ReadFile(log1)
+	if err != nil || !strings.Contains(string(raw1), `"outcome":"selected"`) || !strings.Contains(string(raw1), `"optionId":"allow"`) {
+		t.Fatalf("expected wire selected/allow reply, got %q err=%v", string(raw1), err)
+	}
+
+	// 2. Non-Artel shell tool -> cancelled + HandoffClearanceDenied.
+	log2 := filepath.Join(dir, "wire-deny.log")
+	obs2, err := Run(ctx, Turn{
+		Profile:               Profile{Command: []string{script, "deny_shell", log2}, Home: home, Model: "m1"},
+		Workspace:             workspace,
+		Artelctl:              artelctl,
+		Prompt:                "cli",
+		MCPPrompt:             "mcp",
+		MCPServer:             &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPTargetAdapter:      "agy",
+		MCPAllowedTools:       ArtelMCPToolsForParticipant("card-uuid-1"),
+		HandoffSignalComplete: true,
+	})
+	if err != nil {
+		t.Fatalf("wire deny_shell failed: %v", err)
+	}
+	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 1 || obs2.PermissionDeniedNonArtel != 1 || obs2.HandoffClearance != HandoffClearanceDenied {
+		t.Fatalf("expected 0 approvals, 1 non-artel denial, HandoffClearanceDenied, got %+v", obs2)
+	}
+	// #nosec G304 -- temp test file
+	raw2, err := os.ReadFile(log2)
+	if err != nil || !strings.Contains(string(raw2), `"outcome":"cancelled"`) {
+		t.Fatalf("expected wire cancelled reply, got %q err=%v", string(raw2), err)
 	}
 }

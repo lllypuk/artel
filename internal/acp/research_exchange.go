@@ -94,7 +94,7 @@ func (c *rpc) handleResearchGateFrame(raw []byte, ok bool) error {
 	if err != nil || f.Method == "" {
 		return errWire
 	}
-	return c.incoming(f)
+	return c.incoming(f, "", false)
 }
 
 var researchParamsKeys = map[string]string{"SESSIONID": "sessionId", "UPDATE": "update"}

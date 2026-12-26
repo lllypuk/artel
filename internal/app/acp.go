@@ -1068,8 +1068,10 @@ func prepareGrantDirectory(dir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		// Endpoints and assignment files from a previous daemon are stale.
-		if strings.HasSuffix(entry.Name(), ".grant") || strings.HasPrefix(entry.Name(), ".artel-") {
+		// Endpoints, grants, and per-turn MCP status files from a previous daemon are stale.
+		if strings.HasSuffix(entry.Name(), ".grant") ||
+			strings.HasSuffix(entry.Name(), ".mcp-status.json") ||
+			strings.HasPrefix(entry.Name(), ".artel-") {
 			if err = root.Remove(entry.Name()); err != nil {
 				return err
 			}
@@ -1128,6 +1130,9 @@ func pendingMissingModelProfileMismatch(a *store.ACPAssignment, key string) bool
 func (w *ACPWorkers) validateTurnPrerequisites(a *store.ACPAssignment, p acp.Profile, artelctl string) string {
 	if !w.safeRoots(a.Workspace, p.Home) {
 		return "workspace or profile home unavailable, changed, or overlaps private daemon state"
+	}
+	if transport, _ := p.EffectiveArtelTransport(); acp.ProfileUsesSandbox(p.Command) && transport == acp.ArtelTransportCLI {
+		return "terminal sandbox (--sandbox) blocks host artelctl CLI and loopback TCP; configure artel_transport=mcp or use an externally isolated environment"
 	}
 	info, err := os.Stat(artelctl)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
@@ -1666,9 +1671,13 @@ func finishTurnObservation(runObs acp.TurnObservation, key string, transportCfg 
 	obs.ProfileKey = key
 	obs.ProfileSandboxed = transportCfg.sandboxed
 	obs.ArtelTransport = transportCfg.transport
+	if obs.ArtelTransport == acp.ArtelTransportMCP && !obs.MCPAttached {
+		// Auto mode vetoed by non-Agy adapter identity fell back to CLI.
+		obs.ArtelTransport = acp.ArtelTransportCLI
+	}
 	if transportCfg.statusFile != "" && obs.MCPAttached {
-		obs.MCPStatusObserved = true
 		if st, ok := readTurnMCPBridgeStatus(transportCfg.statusFile); ok {
+			obs.MCPStatusObserved = true
 			obs.MCPStarted = st.Started
 			obs.MCPInitialized = st.Initialized
 			obs.MCPToolsListed = st.ToolsListed

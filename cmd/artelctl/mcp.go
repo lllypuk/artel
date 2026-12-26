@@ -90,8 +90,9 @@ type mcpBridgeStatus struct {
 }
 
 type mcpStatusWriter struct {
-	path   string
-	status mcpBridgeStatus
+	path    string
+	status  mcpBridgeStatus
+	created bool
 }
 
 func newMCPStatusWriter(path string) *mcpStatusWriter {
@@ -109,6 +110,15 @@ func (w *mcpStatusWriter) flush() {
 	}
 	raw, err := json.Marshal(w.status)
 	if err != nil {
+		return
+	}
+	if !w.created {
+		// Never overwrite an existing unrelated private file on first publication.
+		if err := local.WritePrivateFile(w.path, raw, false); err != nil {
+			w.path = ""
+			return
+		}
+		w.created = true
 		return
 	}
 	_ = local.WritePrivateFile(w.path, raw, true)
@@ -154,6 +164,9 @@ func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	if statusFile != "" && !filepath.IsAbs(statusFile) {
 		return resultFail(errOut, "mcp", 2, "status-file must be an absolute path")
+	}
+	if statusFile != "" && filepath.Clean(statusFile) == filepath.Clean(agentFile) {
+		return resultFail(errOut, "mcp", 2, "status-file must differ from agent-file")
 	}
 	client, grant, err := newMCPClaimClient(endpoint, agentFile)
 	if err != nil {

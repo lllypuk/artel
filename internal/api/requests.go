@@ -119,6 +119,48 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	}
 }
 
+type claimActivityResponseWriter struct {
+	http.ResponseWriter
+	tracker       *app.ACPClaimActivityTracker
+	claim         string
+	wroteHeader   bool
+	recordedError bool
+}
+
+func (w *claimActivityResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if code >= 400 && !w.recordedError {
+			w.recordedError = true
+			w.tracker.RecordError(w.claim)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *claimActivityResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *claimActivityResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func trackClaimActivity(w http.ResponseWriter, claimActivity *app.ACPClaimActivityTracker, claim string) http.ResponseWriter {
+	claimActivity.RecordCall(claim)
+	if claimActivity == nil || claim == "" {
+		return w
+	}
+	return &claimActivityResponseWriter{
+		ResponseWriter: w,
+		tracker:        claimActivity,
+		claim:          claim,
+	}
+}
+
 func handleWorkRequestRoute(
 	serverCtx context.Context,
 	w http.ResponseWriter,
@@ -134,29 +176,26 @@ func handleWorkRequestRoute(
 		publicError(w, err)
 		return
 	}
-	claimActivity.RecordCall(target.Claim)
+	w = trackClaimActivity(w, claimActivity, target.Claim)
 	if route.action == "chain" {
 		handleWorkRequestChain(w, r, target, workspaces, readiness)
 		return
 	}
 	if route.method == "GET" {
-		readWorkRequest(w, r, s, workspaces, claimActivity, target, credential)
+		readWorkRequest(w, r, s, workspaces, target, credential)
 		return
 	}
 	if r.URL.RawQuery != "" {
-		claimActivity.RecordError(target.Claim)
 		publicError(w, domain.Invalid("unknown request query"))
 		return
 	}
 	m, ok := resultMutation(r)
 	if !ok {
-		claimActivity.RecordError(target.Claim)
 		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
 		return
 	}
 	var in store.RequestInput
 	if !decodeWorkRequestInput(w, r, route, &in) {
-		claimActivity.RecordError(target.Claim)
 		return
 	}
 	ctx := r.Context()
@@ -173,7 +212,6 @@ func handleWorkRequestRoute(
 	}
 	result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
 	if err != nil {
-		claimActivity.RecordError(target.Claim)
 		publicError(w, err)
 		return
 	}
@@ -299,10 +337,9 @@ func resolveRequestCredential(t store.RequestTarget, secret, instance, actor, be
 	return t, grant, nil
 }
 
-func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker, t store.RequestTarget, grant app.RequestCredential) {
+func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces, t store.RequestTarget, grant app.RequestCredential) {
 	q, err := workQuery(r, t.Action)
 	if err != nil {
-		claimActivity.RecordError(t.Claim)
 		publicError(w, err)
 		return
 	}
@@ -313,7 +350,6 @@ func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, wor
 		value, err = s.ReadRequest(r.Context(), t, q)
 	}
 	if err != nil {
-		claimActivity.RecordError(t.Claim)
 		publicError(w, err)
 		return
 	}

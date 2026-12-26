@@ -26,7 +26,7 @@ func handleReadRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Stor
 		publicError(w, err)
 		return
 	}
-	claimActivity.RecordCall(target.Claim)
+	w = trackClaimActivity(w, claimActivity, target.Claim)
 	version, err := parseRequestPlanQuery(r)
 	if err != nil {
 		publicError(w, err)
@@ -51,7 +51,7 @@ func handleSaveRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Stor
 		publicError(w, err)
 		return
 	}
-	claimActivity.RecordCall(target.Claim)
+	w = trackClaimActivity(w, claimActivity, target.Claim)
 	if r.URL.RawQuery != "" {
 		publicError(w, domain.Invalid("unknown request query"))
 		return

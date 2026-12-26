@@ -278,9 +278,9 @@ func handoffResultApprovedFalse(raw []byte) bool {
 // nested tool data or later call-tracking checks fail. History replayed by
 // session/load and updates provably belonging to another session are not new
 // operation evidence for this turn.
-func (o *handoffRecoveryObserver) observeLenientEvidence(currentMethod string, f frame, raw []byte) {
-	if f.Method == "session/request_permission" {
-		// The client answers every permission request with cancelled.
+func (o *handoffRecoveryObserver) observeLenientEvidence(currentMethod string, f frame, raw []byte, permissionApproved bool) {
+	if f.Method == "session/request_permission" && !permissionApproved {
+		// Unapproved permission requests are answered with cancelled.
 		o.denied = true
 	}
 	if f.Method == "session/update" && currentMethod != "session/load" {
@@ -361,10 +361,19 @@ func handoffUpdateFailedTool(raw json.RawMessage) bool {
 }
 
 func (o *handoffRecoveryObserver) observeFrame(currentMethod string, f frame, raw []byte) {
+	o.observeFrameWithPermission(currentMethod, f, raw, false)
+}
+
+func (o *handoffRecoveryObserver) observeFrameWithPermission(currentMethod string, f frame, raw []byte, permissionApproved bool) {
 	if o == nil {
 		return
 	}
-	o.observeLenientEvidence(currentMethod, f, raw)
+	o.observeLenientEvidence(currentMethod, f, raw, permissionApproved)
+	if f.Method == "session/request_permission" && permissionApproved {
+		// Artel approved a strictly scoped single-use allow_once for its own
+		// attached MCP server tool; do not mark the turn denied or uncertain.
+		return
+	}
 	terminalPromptResponse := currentMethod == "session/prompt" && f.Method == ""
 	fields, ok := handoffStrictFields(raw, frameCanonicalKeys)
 	if !ok || fields["jsonrpc"] == nil {

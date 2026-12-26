@@ -268,17 +268,26 @@ func runCoordMCPSetup(t *testing.T, env *mcpTestEnv) (domain.RequestCard, domain
 	}
 	c1 := extractMCPToolCard(t, resps[4].Result)
 	c2 := extractMCPToolCard(t, resps[5].Result)
+	assertStaleSavePlanConflictAndErrorStats(t, env, coordClaim.Claim, grant, c1.ID)
+	if err := env.store.FinishACP(t.Context(), coordClaim, ""); err != nil {
+		t.Fatal(err)
+	}
+	return c1, c2
+}
+
+func assertStaleSavePlanConflictAndErrorStats(t *testing.T, env *mcpTestEnv, claim, grant, cardID string) {
+	t.Helper()
+	env.tracker.Begin(claim)
 	conflictResps, code, _ := env.runMCPFrames(grant, []string{
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"artel_save_plan","arguments":{"expected_version":1,"text":"stale v1 before v0","card_ids":["` + c1.ID + `"]}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"artel_save_plan","arguments":{"expected_version":1,"text":"stale v1 before v0","card_ids":["` + cardID + `"]}}}`,
 	})
 	if code != 0 || len(conflictResps) != 1 {
 		t.Fatalf("stale save_plan call failed: code=%d resps=%+v", code, conflictResps)
 	}
 	assertMCPPlanZeroConflict(t, conflictResps[0].Result)
-	if err := env.store.FinishACP(t.Context(), coordClaim, ""); err != nil {
-		t.Fatal(err)
+	if stats, tracked := env.tracker.ConsumeStats(claim); !tracked || stats.Calls != 1 || stats.Errors != 1 {
+		t.Fatalf("expected save_plan 409 to record Calls=1 Errors=1, got stats=%+v tracked=%v", stats, tracked)
 	}
-	return c1, c2
 }
 
 func assertMCPPlanZeroConflict(t *testing.T, res any) {
@@ -853,11 +862,7 @@ func TestArtelctlMCPStatusFileRecordsSafeCounters(t *testing.T) {
 	cred.Daemon = &env.record
 	grant := env.writeGrant("status-coord.grant", cred)
 
-	// Relative --status-file must be rejected cleanly with exit code 2.
-	var relOut, relErr bytes.Buffer
-	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", "relative.json"}, strings.NewReader(""), &relOut, &relErr); code != 2 {
-		t.Fatalf("expected exit 2 for relative --status-file, got code=%d err=%q", code, relErr.String())
-	}
+	assertMCPStatusFileSafetyGuards(t, env, grant)
 
 	statusFile := filepath.Join(env.grantDir, "mcp-status.json")
 	frames := []string{
@@ -896,5 +901,28 @@ func TestArtelctlMCPStatusFileRecordsSafeCounters(t *testing.T) {
 	}
 	if !st.Started || !st.Initialized || !st.ToolsListed || st.ToolCalls != 1 {
 		t.Fatalf("unexpected MCP bridge status counters: %+v", st)
+	}
+}
+
+func assertMCPStatusFileSafetyGuards(t *testing.T, env *mcpTestEnv, grant string) {
+	t.Helper()
+	var relOut, relErr bytes.Buffer
+	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", "relative.json"}, strings.NewReader(""), &relOut, &relErr); code != 2 {
+		t.Fatalf("expected exit 2 for relative --status-file, got code=%d err=%q", code, relErr.String())
+	}
+	var sameOut, sameErr bytes.Buffer
+	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", grant}, strings.NewReader(""), &sameOut, &sameErr); code != 2 {
+		t.Fatalf("expected exit 2 when --status-file == --agent-file, got code=%d err=%q", code, sameErr.String())
+	}
+	existingPath := filepath.Join(env.grantDir, "existing-sentinel.json")
+	if err := local.WritePrivateFile(existingPath, []byte("DO_NOT_CLOBBER"), false); err != nil {
+		t.Fatal(err)
+	}
+	var exOut, exErr bytes.Buffer
+	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", existingPath}, strings.NewReader(""), &exOut, &exErr); code != 0 {
+		t.Fatalf("mcpCmd with pre-existing status file exited %d err=%q", code, exErr.String())
+	}
+	if keepRaw, err := local.ReadPrivateFile(existingPath); err != nil || string(keepRaw) != "DO_NOT_CLOBBER" {
+		t.Fatalf("pre-existing private file at --status-file was modified: %q err=%v", string(keepRaw), err)
 	}
 }

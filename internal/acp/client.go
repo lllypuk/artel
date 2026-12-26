@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -84,8 +86,13 @@ func (c *rpc) call(method string, params object, result any) error {
 			return err
 		}
 		if f.Method != "" {
-			c.handoff.observeFrame(method, f, c.rawFrame)
-			if err := c.incoming(f); err != nil {
+			var approvedOptID string
+			var permissionApproved bool
+			if len(f.ID) > 0 && f.Method == "session/request_permission" {
+				approvedOptID, permissionApproved = c.allowScopedArtelMCPPermission(f.Params)
+			}
+			c.handoff.observeFrameWithPermission(method, f, c.rawFrame, permissionApproved)
+			if err := c.incoming(f, approvedOptID, permissionApproved); err != nil {
 				c.handoff.fail()
 				return err
 			}
@@ -140,7 +147,7 @@ func scannerError(out *bufio.Scanner) error {
 	return errWire
 }
 
-func (c *rpc) incoming(f frame) error {
+func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) error {
 	if c.research != nil {
 		if err := c.research.checkUpdate(f, c.sessionID); err != nil {
 			return err
@@ -176,9 +183,9 @@ func (c *rpc) incoming(f frame) error {
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
-		if optionID, ok := c.allowScopedArtelMCPPermission(f.Params); ok {
+		if permissionApproved {
 			c.obs.PermissionApprovals++
-			reply["result"] = object{"outcome": object{"outcome": "selected", "optionId": optionID}}
+			reply["result"] = object{"outcome": object{"outcome": "selected", "optionId": approvedOptID}}
 		} else {
 			c.recordCancelledPermission(f.Params)
 			reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
@@ -192,36 +199,126 @@ func (c *rpc) incoming(f frame) error {
 	return nil
 }
 
-type permissionRequestParams struct {
-	SessionID string `json:"sessionId"`
-	ToolCall  struct {
-		Name     string         `json:"name"`
-		RawInput map[string]any `json:"rawInput"`
-		Args     map[string]any `json:"args"`
-	} `json:"toolCall"`
-	Options []struct {
-		OptionID string `json:"optionId"`
-		Kind     string `json:"kind"`
-	} `json:"options"`
+type strictPermissionRequestParams struct {
+	SessionID string          `json:"sessionId"`
+	ToolCall  json.RawMessage `json:"toolCall"`
+	Options   json.RawMessage `json:"options"`
 }
 
-func extractMCPPermissionTarget(m map[string]any) (server, tool string, ok bool) {
-	if len(m) == 0 {
+type strictPermissionToolCall struct {
+	Name     string          `json:"name"`
+	RawInput json.RawMessage `json:"rawInput"`
+	Args     json.RawMessage `json:"args"`
+}
+
+type strictPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Kind     string `json:"kind"`
+}
+
+// decodeStrictObjectNoKeyCollision decodes a single JSON object rejecting
+// duplicate or Unicode/ASCII case-colliding keys.
+func decodeStrictObjectNoKeyCollision(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	out := make(map[string]json.RawMessage)
+	seenFold := make(map[string]struct{})
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return nil, false
+		}
+		fold := strings.ToLower(key)
+		if _, dup := seenFold[fold]; dup {
+			return nil, false
+		}
+		seenFold[fold] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, false
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return out, true
+}
+
+func extractStrictSingleAliasString(fields map[string]json.RawMessage, aliases ...string) (string, bool) {
+	var found string
+	matched := 0
+	for _, k := range aliases {
+		raw, exists := fields[k]
+		if !exists {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) != nil || s == "" {
+			return "", false
+		}
+		matched++
+		found = s
+	}
+	if matched != 1 {
+		return "", false
+	}
+	return found, true
+}
+
+func extractStrictMCPPermissionTarget(raw json.RawMessage) (server, tool string, ok bool) {
+	fields, valid := decodeStrictObjectNoKeyCollision(raw)
+	if !valid {
 		return "", "", false
 	}
-	readStr := func(keys ...string) string {
-		for _, k := range keys {
-			if v, exists := m[k]; exists {
-				if s, isStr := v.(string); isStr && s != "" {
-					return s
-				}
-			}
-		}
-		return ""
+	server, sOK := extractStrictSingleAliasString(fields, "ServerName", "serverName", "server_name", "server")
+	tool, tOK := extractStrictSingleAliasString(fields, "ToolName", "toolName", "tool_name", "tool")
+	return server, tool, sOK && tOK
+}
+
+func selectUnambiguousAllowOnceOption(rawOptions json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(rawOptions)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return "", false
 	}
-	server = readStr("ServerName", "serverName", "server_name", "server")
-	tool = readStr("ToolName", "toolName", "tool_name", "tool")
-	return server, tool, server != "" && tool != ""
+	var rawElems []json.RawMessage
+	if json.Unmarshal(trimmed, &rawElems) != nil || len(rawElems) == 0 {
+		return "", false
+	}
+	seenIDs := make(map[string]struct{}, len(rawElems))
+	var chosen string
+	for _, elem := range rawElems {
+		if _, ok := decodeStrictObjectNoKeyCollision(elem); !ok {
+			return "", false
+		}
+		var opt strictPermissionOption
+		if json.Unmarshal(elem, &opt) != nil || opt.OptionID == "" {
+			return "", false
+		}
+		if _, dup := seenIDs[opt.OptionID]; dup {
+			return "", false
+		}
+		seenIDs[opt.OptionID] = struct{}{}
+		if opt.Kind == "allow_once" && chosen == "" {
+			chosen = opt.OptionID
+		}
+	}
+	return chosen, chosen != ""
 }
 
 // allowScopedArtelMCPPermission returns (optionID, true) ONLY when every strict
@@ -229,28 +326,41 @@ func extractMCPPermissionTarget(m map[string]any) (server, tool string, ok bool)
 //   - never in research mode;
 //   - only during session/prompt on the active sessionID (never during connect);
 //   - only when Artel explicitly attached its scoped stdio MCP server for this turn;
+//   - strict JSON key uniqueness (no duplicate or case-colliding keys) across
+//     params, toolCall, rawInput, args, and options;
 //   - only for exact MCP dispatch (toolCall.name == "call_mcp_tool") targeting
 //     this turn's MCP server name AND a tool in this participant's exact allowlist;
-//   - if both rawInput and args are present, their server and tool names must agree;
-//   - only via a single-use "allow_once" option (never "allow_always").
+//   - no competing or ill-typed alias keys; if toolCall.args is supplied (even
+//     empty/malformed), it must also decode unambiguously and match rawInput;
+//   - only via an unambiguous single-use "allow_once" option with unique optionId
+//     (never "allow_always" or duplicate optionIds).
 func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
 	if c.research != nil || c.method != "session/prompt" || !c.obs.MCPAttached ||
 		c.mcpServerName == "" || len(c.mcpAllowedTools) == 0 || c.sessionID == "" {
 		return "", false
 	}
-	var p permissionRequestParams
-	if json.Unmarshal(raw, &p) != nil {
-		return "", false
-	}
-	if p.SessionID != c.sessionID || p.ToolCall.Name != "call_mcp_tool" {
-		return "", false
-	}
-	server, tool, ok := extractMCPPermissionTarget(p.ToolCall.RawInput)
+	top, ok := decodeStrictObjectNoKeyCollision(raw)
 	if !ok {
 		return "", false
 	}
-	if len(p.ToolCall.Args) > 0 {
-		argServer, argTool, argOK := extractMCPPermissionTarget(p.ToolCall.Args)
+	var p strictPermissionRequestParams
+	if json.Unmarshal(raw, &p) != nil || p.SessionID != c.sessionID {
+		return "", false
+	}
+	tcFields, ok := decodeStrictObjectNoKeyCollision(top["toolCall"])
+	if !ok {
+		return "", false
+	}
+	var tc strictPermissionToolCall
+	if json.Unmarshal(top["toolCall"], &tc) != nil || tc.Name != "call_mcp_tool" {
+		return "", false
+	}
+	server, tool, ok := extractStrictMCPPermissionTarget(tcFields["rawInput"])
+	if !ok {
+		return "", false
+	}
+	if rawArgs, hasArgs := tcFields["args"]; hasArgs {
+		argServer, argTool, argOK := extractStrictMCPPermissionTarget(rawArgs)
 		if !argOK || argServer != server || argTool != tool {
 			return "", false
 		}
@@ -261,12 +371,7 @@ func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) 
 	if _, allowed := c.mcpAllowedTools[tool]; !allowed {
 		return "", false
 	}
-	for _, opt := range p.Options {
-		if opt.Kind == "allow_once" && opt.OptionID != "" {
-			return opt.OptionID, true
-		}
-	}
-	return "", false
+	return selectUnambiguousAllowOnceOption(top["options"])
 }
 
 func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
@@ -277,11 +382,14 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 		return
 	}
 	c.obs.PermissionPromptDenials++
-	var p permissionRequestParams
-	if json.Unmarshal(raw, &p) == nil && p.ToolCall.Name == "call_mcp_tool" {
-		if server, _, ok := extractMCPPermissionTarget(p.ToolCall.RawInput); ok && server == c.mcpServerName && c.mcpServerName != "" {
-			c.obs.PermissionDeniedArtelMCP++
-			return
+	var p strictPermissionRequestParams
+	if json.Unmarshal(raw, &p) == nil {
+		var tc strictPermissionToolCall
+		if json.Unmarshal(p.ToolCall, &tc) == nil && tc.Name == "call_mcp_tool" {
+			if server, _, ok := extractStrictMCPPermissionTarget(tc.RawInput); ok && server == c.mcpServerName && c.mcpServerName != "" {
+				c.obs.PermissionDeniedArtelMCP++
+				return
+			}
 		}
 	}
 	c.obs.PermissionDeniedNonArtel++
@@ -659,7 +767,9 @@ func (c *rpc) run(t Turn) (obs TurnObservation, err error) {
 	c.obs.Adapter, c.obs.AdapterVersion = parseAgentInfo(init.AgentInfo)
 	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
-		c.obs.FailureKind = FailureSession
+		if c.obs.FailureKind == "" {
+			c.obs.FailureKind = FailureSession
+		}
 		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		var refused rpcError
 		if c.research != nil && errors.As(err, &refused) {
