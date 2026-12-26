@@ -205,6 +205,23 @@ func loadPilotFlowHistory(root *os.Root, baseDir string, manifestInfo os.FileInf
 	if err := rejectDuplicateAndNonCanonicalKeys(data, nil); err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 	}
+	_, keys, err := parseJSONObjectKeys(rel, data)
+	if err != nil {
+		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
+	}
+	if err := requireCanonicalArtifactKeys(keys, "project_id", "unit"); err != nil {
+		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
+	}
+	if unitObj := jsonObject(keys, "unit"); unitObj != nil {
+		if err := requireCanonicalArtifactKeys(unitObj, "item", "attempts"); err != nil {
+			return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
+		}
+		if itemObj := jsonObject(unitObj, "item"); itemObj != nil {
+			if err := requireCanonicalArtifactKeys(itemObj, "unit_id", "attempts_count"); err != nil {
+				return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
+			}
+		}
+	}
 	var fh PilotFlowHistoryArtifact
 	if err := json.Unmarshal(data, &fh); err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: invalid JSON: %w", rel, err)
@@ -251,12 +268,28 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 	if err != nil {
 		return err
 	}
+	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
+		return err
+	}
 	if _, hasCardID := keys["card_id"]; hasCardID {
 		return errors.New("expected request-level stats snapshot, got card/task report (card_id present)")
 	}
 	ref.HasWindow = jsonFieldPresent(keys, "window")
 	if _, hasACP := keys["acp"]; hasACP {
-		ref.HasUsage = jsonFieldPresent(jsonObject(jsonObject(keys, "acp"), "totals"), "usage")
+		acpObj := jsonObject(keys, "acp")
+		if err := requireCanonicalArtifactKeys(acpObj, "totals"); err != nil {
+			return err
+		}
+		totalsObj := jsonObject(acpObj, "totals")
+		if err := requireCanonicalArtifactKeys(totalsObj, "usage"); err != nil {
+			return err
+		}
+		if revObj := jsonObject(keys, "revmux"); revObj != nil {
+			if err := requireCanonicalArtifactKeys(revObj, "total_rounds", "active_rounds"); err != nil {
+				return err
+			}
+		}
+		ref.HasUsage = jsonFieldPresent(totalsObj, "usage")
 		var revStats PilotRequestReviewStatsArtifact
 		if err := json.Unmarshal(data, &revStats); err != nil {
 			return fmt.Errorf("invalid stats reviews JSON: %w", err)
@@ -289,6 +322,14 @@ func parsePilotRevmuxArtifact(data []byte, ref *PilotArtifactRef) error {
 	if err != nil {
 		return err
 	}
+	if err := requireCanonicalArtifactKeys(keys, "scope", "sources", "gate_passed", "gating_count", "findings", "stats"); err != nil {
+		return err
+	}
+	if srcObj := jsonObject(keys, "sources"); srcObj != nil {
+		if err := requireCanonicalArtifactKeys(srcObj, "expected", "reported", "degraded", "agents"); err != nil {
+			return err
+		}
+	}
 	var rev PilotRevmuxArtifact
 	if err := json.Unmarshal(data, &rev); err != nil {
 		return fmt.Errorf("invalid revmux JSON: %w", err)
@@ -298,8 +339,8 @@ func parsePilotRevmuxArtifact(data []byte, ref *PilotArtifactRef) error {
 	}
 	rev.HasFindings = jsonFieldPresent(keys, "findings")
 	if srcObj := jsonObject(keys, "sources"); srcObj != nil {
-		rev.HasDegraded = jsonFieldPresent(srcObj, "degraded")
-		rev.HasAgents = jsonFieldPresent(srcObj, "agents")
+		_, rev.HasDegraded = srcObj["degraded"]
+		_, rev.HasAgents = srcObj["agents"]
 	}
 	ref.RevmuxReport = &rev
 	return nil
@@ -310,12 +351,31 @@ func parsePilotManualArtifact(data []byte, relPath string) error {
 	if err != nil {
 		return err
 	}
+	if err := requireCanonicalArtifactKeys(keys, "request_id", "scope", "gate_passed"); err != nil {
+		return err
+	}
 	if _, hasReq := keys["request_id"]; hasReq {
 		return errors.New("manual_followup source_file must not be an ACP request report (request_id present)")
 	}
 	if _, hasScope := keys["scope"]; hasScope {
 		if _, hasGate := keys["gate_passed"]; hasGate {
 			return errors.New("manual_followup source_file must not be a revmux report")
+		}
+	}
+	return nil
+}
+
+// requireCanonicalArtifactKeys rejects non-canonical case-folded spellings of known
+// structural JSON keys so json.Unmarshal cannot populate fields missed by presence checks.
+func requireCanonicalArtifactKeys(keys map[string]json.RawMessage, canonical ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	for k := range keys {
+		for _, want := range canonical {
+			if k != want && strings.EqualFold(k, want) {
+				return fmt.Errorf("non-canonical JSON key %q (expected %q)", k, want)
+			}
 		}
 	}
 	return nil
@@ -652,7 +712,9 @@ func validatePilotAttemptIdentity(goalID string, att PilotAttempt, uniq *pilotUn
 		uniq.acpRequestIDs[att.RequestID] = att.AttemptID
 	case PilotAttemptReviewRound:
 		if att.RequestID != "" {
-			return fmt.Errorf("goal %q attempt %q: review_round must not set request_id", goalID, att.AttemptID)
+			if err := validateStrictID(fmt.Sprintf("goal %q attempt %q request_id", goalID, att.AttemptID), att.RequestID); err != nil {
+				return err
+			}
 		}
 		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_task", goalID, att.AttemptID), att.ReviewTask); err != nil {
 			return err

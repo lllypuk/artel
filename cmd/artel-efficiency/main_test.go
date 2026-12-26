@@ -358,7 +358,21 @@ func TestCLIPilotSubcommandAndOutputOverwriteProtection(t *testing.T) {
 	if code := run([]string{"pilot", "--manifest", tmpManifest, "--format", "json", "--output", goodOut}, &out, &errOut); code != 0 || out.Len() != 0 {
 		t.Fatalf("pilot --output failed: code=%d err=%s stdout=%q", code, errOut.String(), out.String())
 	}
-	if _, err := os.Stat(goodOut); err != nil {
+	assertWrittenPilotReportJSON(t, goodOut, efficiency.PilotDecisionContinuePilot)
+}
+
+func assertWrittenPilotReportJSON(t *testing.T, path, wantDecision string) {
+	t.Helper()
+	rawOut, err := os.ReadFile(path) // #nosec G304 -- reading temporary test output file
+	if err != nil {
 		t.Fatalf("expected output report file: %v", err)
+	}
+	var decoded efficiency.PilotReport
+	if err := json.Unmarshal(rawOut, &decoded); err != nil {
+		t.Fatalf("decode pilot JSON report: %v (raw=%q)", err, string(rawOut))
+	}
+	if decoded.Decision != wantDecision || !decoded.EconomyClaimAllowed || decoded.RuleChangeAuthorized {
+		t.Fatalf("unexpected decoded pilot report: decision=%s econ=%t rule=%t",
+			decoded.Decision, decoded.EconomyClaimAllowed, decoded.RuleChangeAuthorized)
 	}
 }

@@ -288,8 +288,10 @@ type PilotRevmuxFinding struct {
 
 // PilotRevmuxAgent captures one reviewer entry in a revmux sources.agents roster.
 type PilotRevmuxAgent struct {
-	Name     string `json:"name"`
-	Degraded *bool  `json:"degraded"`
+	Name           string `json:"name"`
+	RequestedModel string `json:"requested_model"`
+	ActualModel    string `json:"actual_model"`
+	Degraded       *bool  `json:"degraded"`
 }
 
 // PilotRevmuxArtifact captures the verifiable metadata fields of a saved revmux JSON report.
@@ -360,27 +362,28 @@ type PilotDecisionCriteria struct {
 
 // PilotArmSummary aggregates all goals (including unaccepted ones) in one arm.
 type PilotArmSummary struct {
-	Arm                        string                      `json:"arm"`
-	GoalsTotal                 int                         `json:"goals_total"`
-	AcceptedGoals              int                         `json:"accepted_goals"`
-	AcceptedWithoutOwnerHelp   int                         `json:"accepted_without_owner_help"`
-	AcceptedWithOwnerHelp      int                         `json:"accepted_with_owner_help"`
-	AcceptedWithManualFollowup int                         `json:"accepted_with_manual_followup"`
-	RejectedOrIncompleteGoals  int                         `json:"rejected_or_incomplete_goals"`
-	TotalAttempts              int                         `json:"total_attempts"`
-	TotalTurns                 *int64                      `json:"total_turns"`
-	RepeatFindings             int                         `json:"repeat_findings"`
-	SameRuleOtherCaseFindings  int                         `json:"same_rule_other_case_findings"`
-	NewDefectFindings          int                         `json:"new_defect_findings"`
-	TotalReviewReturns         int                         `json:"total_review_returns"`
-	OwnerManualMS              *int64                      `json:"owner_manual_ms"`
-	TotalAcceptanceMS          *int64                      `json:"total_acceptance_ms"`
-	ByStage                    map[string]PilotTokenTotals `json:"by_stage"`
-	AllStages                  PilotTokenTotals            `json:"all_stages"`
-	TokensPerAcceptedResult    *float64                    `json:"tokens_per_accepted_result"`
-	UncachedPerAcceptedResult  *float64                    `json:"uncached_input_per_accepted_result"`
-	CostByCurrency             []PilotCostTotals           `json:"cost_by_currency"`
-	Goals                      []PilotGoalSummary          `json:"goals"`
+	Arm                        string                       `json:"arm"`
+	GoalsTotal                 int                          `json:"goals_total"`
+	AcceptedGoals              int                          `json:"accepted_goals"`
+	AcceptedWithoutOwnerHelp   int                          `json:"accepted_without_owner_help"`
+	AcceptedWithOwnerHelp      int                          `json:"accepted_with_owner_help"`
+	AcceptedWithManualFollowup int                          `json:"accepted_with_manual_followup"`
+	RejectedOrIncompleteGoals  int                          `json:"rejected_or_incomplete_goals"`
+	TotalAttempts              int                          `json:"total_attempts"`
+	TotalTurns                 *int64                       `json:"total_turns"`
+	RepeatFindings             int                          `json:"repeat_findings"`
+	SameRuleOtherCaseFindings  int                          `json:"same_rule_other_case_findings"`
+	NewDefectFindings          int                          `json:"new_defect_findings"`
+	TotalReviewReturns         int                          `json:"total_review_returns"`
+	OwnerManualMS              *int64                       `json:"owner_manual_ms"`
+	TotalAcceptanceMS          *int64                       `json:"total_acceptance_ms"`
+	ByStage                    map[string]PilotTokenTotals  `json:"by_stage"`
+	AllStages                  PilotTokenTotals             `json:"all_stages"`
+	TokensPerAcceptedResult    *float64                     `json:"tokens_per_accepted_result"`
+	UncachedPerAcceptedResult  *float64                     `json:"uncached_input_per_accepted_result"`
+	CostByCurrency             []PilotCostTotals            `json:"cost_by_currency"`
+	CostByStage                map[string][]PilotCostTotals `json:"cost_by_stage,omitempty"`
+	Goals                      []PilotGoalSummary           `json:"goals"`
 }
 
 // PilotTokenTotals holds exact summed split token counters and completeness status.

@@ -21,8 +21,8 @@
 
 - Все цели и попытки регистрируются заранее. **Непринятые цели не исключаются** из манифеста; их расход и время входят в числитель показателей на принятый результат.
 - По каждой попытке раздельно фиксируются `input_uncached`, `output`, `cache_read`, `cache_write`, `thought` (при наличии), `total`, покрытие ходов и стоимость отдельно по валютам.
-- Разность `total - cache_read` (`NonCachedReadRemainder`) никогда не подставляется вместо `input_uncached`. При `token_accounting_basis != "uncached_split_verified"`, пробелах покрытия, переполнении или неподтверждённом нуле в попытке с `reported_turns > 0` анализатор возвращает `incomplete_data` и `economy_claim_allowed: false`.
-- Попытки сверяются с привязанными локальными артефактами (`artelctl stats request`, `artelctl stats reviews`, `artelctl stats flow --unit` и `revmux` JSON) по точному равенству сопоставимых счётчиков и составу раундов/запросов/блокеров.
+- Разность `total - cache_read` (`NonCachedReadRemainder`) никогда не подставляется вместо `input_uncached`. При `token_accounting_basis != "uncached_split_verified"`, пробелах покрытия, переполнении или неподтверждённом нуле в попытке с `reported_turns > 0` заявление экономии блокируется (`economy_claim_allowed: false`), и анализатор возвращает `incomplete_data`, если не сработали более приоритетные `stop` или `protocol_violation`.
+- Попытки сверяются с привязанными локальными артефактами (`artelctl stats request`, `artelctl stats reviews`, `artelctl stats flow --project PROJECT_UUID --unit UNIT_UUID --json` и `revmux` JSON) по точному равенству сопоставимых счётчиков и составу раундов/запросов/блокеров.
 - Каждое блокирующее замечание привязывается к `attempt_id` раунда ревью и классифицируется как `repeat`, `same_rule_other_case` или `new_defect` с указанием `condition`, `observed_failure`, `reproduction` и (для `repeat`) проверкой всех мест правила до следующего раунда.
 
 ## Запуск на синтетическом примере
