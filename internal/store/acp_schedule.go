@@ -59,17 +59,19 @@ type ProjectWorkClaimOptions struct {
 	Profile            func(participant, workspace string) ACPTurnProfile
 }
 
-// ClaimedProjectWork holds at most one claimed unit of work (an ACP turn or a
-// revmux review) for a single project slot.
+// ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
+// revmux review, or a queued acceptance check) for a single project slot.
 type ClaimedProjectWork struct {
-	Assignment *ACPAssignment
-	Review     *ClaimedReview
-	RepoDir    string
+	Assignment      *ACPAssignment
+	Review          *ClaimedReview
+	AcceptanceCheck *ClaimedAcceptanceCheck
+	RepoDir         string
 }
 
 const (
 	requestNoActiveExecutor = `NOT EXISTS (SELECT 1 FROM acp_assignments req_busy WHERE req_busy.request_id=r.id AND req_busy.phase IN ('setup','running'))
- AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')`
+ AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
+ AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs req_ac WHERE req_ac.request_id=r.id AND req_ac.state='running')`
 
 	// projectActiveSlotsCount is used by the legacy single-slot ClaimACPWithProfile
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
@@ -87,6 +89,12 @@ const (
    WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running'
     AND ` + requestSupportedProtocolSQL + `)
   +
+  (SELECT count(*) FROM request_acceptance_runs acbusy
+   JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
+   JOIN work_requests r ON r.id=acbusy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND acbusy.state='running'
+    AND ` + requestSupportedProtocolSQL + `)
+  +
   (SELECT count(*) FROM background_operations obusy
    WHERE (obusy.project_id=p.id OR obusy.workspace=q.workspace) AND obusy.state IN ('setup','running'))
  )`
@@ -100,13 +108,13 @@ func normalizeConcurrencyLimit(limit int) int {
 }
 
 // ListProjectOpenWorkspaces returns the registered root_path for projectID (if
-// active) and the distinct candidate workspaces of ready pending revmux reviews
-// and eligible ACP assignments, plus active root_path entries for any
-// extraProjectIDs/stricter neighbors and distinct unpinned open/active queue
-// and active background-operation workspaces of other projects so callers can
-// refresh missing live Git repository identities before claiming
-// shared-repository capacity without overwriting current project roots or
-// persisted workspace pins.
+// active) and the distinct candidate workspaces of ready pending revmux reviews,
+// queued acceptance checks, and eligible ACP assignments, plus active root_path
+// entries for any extraProjectIDs/stricter neighbors and distinct unpinned
+// open/active queue and active background-operation workspaces of other
+// projects so callers can refresh missing live Git repository identities before
+// claiming shared-repository capacity without overwriting current project roots
+// or persisted workspace pins.
 func (s *Store) ListProjectOpenWorkspaces(
 	ctx context.Context,
 	projectID string,
@@ -265,6 +273,15 @@ func listUnpinnedOtherProjectWorkspacesTx(
   AND `+requestSupportedProtocolSQL+`
   AND COALESCE(rw.repo_common_dir, '') = ''
  UNION ALL
+ SELECT bq.project_id AS project_id, bq.workspace AS workspace, 1 AS is_active
+ FROM request_acceptance_runs acbusy
+ JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
+ JOIN work_requests r ON r.id=acbusy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=acbusy.request_id
+ WHERE bq.project_id!=? AND acbusy.state='running'
+  AND `+requestSupportedProtocolSQL+`
+  AND COALESCE(rw.repo_common_dir, '') = ''
+ UNION ALL
  SELECT obusy.project_id AS project_id, obusy.workspace AS workspace, 1 AS is_active
  FROM background_operations obusy
  WHERE obusy.project_id!=? AND obusy.state IN ('setup','running')
@@ -273,7 +290,7 @@ func listUnpinnedOtherProjectWorkspacesTx(
   AND COALESCE(rw.repo_common_dir, '') = ''
 )
 GROUP BY project_id, workspace`,
-		projectID, projectID, projectID, projectID)
+		projectID, projectID, projectID, projectID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -298,10 +315,10 @@ GROUP BY project_id, workspace`,
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (a pending revmux review or an eligible ACP assignment) for projectID
-// while enforcing both the project concurrency limit, the strictest active
-// limit per pinned repository root, and strict single-executor exclusivity per
-// request.
+// work (a pending revmux review, a queued acceptance check, or an eligible ACP
+// assignment) for projectID while enforcing both the project concurrency limit,
+// the strictest active limit per pinned repository root, and strict
+// single-executor exclusivity per request.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
 	maxRounds := normalizeReviewMaxRounds(opts.ReviewMaxRounds)
@@ -383,8 +400,14 @@ func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (in
    WHERE bq.project_id=? AND rbusy.state='running'
     AND `+requestSupportedProtocolSQL+`)
   +
+  (SELECT count(*) FROM request_acceptance_runs acbusy
+   JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
+   JOIN work_requests r ON r.id=acbusy.request_id
+   WHERE bq.project_id=? AND acbusy.state='running'
+    AND `+requestSupportedProtocolSQL+`)
+  +
   (SELECT count(*) FROM background_operations obusy
-   WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID).Scan(&active)
+   WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID, projectID).Scan(&active)
 	return active, err
 }
 
@@ -565,6 +588,14 @@ SELECT rbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, ''
  WHERE rbusy.state='running'
   AND `+requestSupportedProtocolSQL+`
 UNION ALL
+SELECT acbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
+ FROM request_acceptance_runs acbusy
+ JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
+ JOIN work_requests r ON r.id=acbusy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=acbusy.request_id
+ WHERE acbusy.state='running'
+  AND `+requestSupportedProtocolSQL+`
+UNION ALL
 SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
  WHERE obusy.state IN ('setup','running')`)
@@ -650,11 +681,23 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND `+requestNoActiveExecutor+`
  UNION
  SELECT q.workspace AS workspace
+ FROM request_acceptance_runs ac
+ JOIN work_requests r ON r.id=ac.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
+  AND ac.state='queued' AND ac.superseded_by=''
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+  AND `+requestNoActiveExecutor+`
+ UNION
+ SELECT q.workspace AS workspace
  `+eligibleACP+`
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
-)`, projectID, projectID, nowMS)
+)`, projectID, projectID, projectID, nowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -829,6 +872,33 @@ func listProjectCandidatesTx(
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
  UNION ALL
+ SELECT 'acceptance_check' AS kind,
+  r.id AS request_id,
+  ac.id AS review_id,
+  '' AS participant,
+  q.workspace AS workspace,
+  COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  '' AS session,
+  '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
+  0 AS setup_missing_model_retries,
+  q.last_turn AS last_turn,
+  q.served AS served,
+  r.rowid AS req_rowid,
+  1 AS is_coord,
+  1 AS directed,
+  ac.rowid AS tie_order
+ FROM request_acceptance_runs ac
+ JOIN work_requests r ON r.id=ac.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
+  AND ac.state='queued' AND ac.superseded_by=''
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+  AND `+requestNoActiveExecutor+`
+ UNION ALL
  SELECT 'acp' AS kind,
   r.id AS request_id,
   '' AS review_id,
@@ -853,6 +923,7 @@ func listProjectCandidatesTx(
 SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, protocol_version, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
+		projectID,
 		projectID,
 		projectID, nowMS)
 	if err != nil {
@@ -924,6 +995,38 @@ func (s *Store) commitClaimWithRepo(tx *sql.Tx, claim, repoDir string) error {
 		return err
 	}
 	return nil
+}
+
+func (s *Store) commitAcceptanceCheckClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	now time.Time,
+) (*ClaimedProjectWork, bool, error) {
+	acCand, err := loadQueuedAcceptanceCheckByIDTx(ctx, tx, cand.reviewID)
+	if err != nil || acCand == nil {
+		return nil, false, err
+	}
+	claimed, staleStopped, err := claimAcceptanceCheckCandidateTx(ctx, tx, s.CallbackClients(), projectID, acCand, now.UTC().Format("2006-01-02T15:04:05.999999999Z"))
+	if err != nil {
+		return nil, false, err
+	}
+	claimID := ""
+	if !staleStopped && claimed != nil {
+		claimID = claimed.Claim
+	}
+	if err := s.commitClaimWithRepo(tx, claimID, candRepoDir); err != nil {
+		return nil, false, err
+	}
+	if staleStopped {
+		return nil, true, nil
+	}
+	if claimed == nil {
+		return nil, false, nil
+	}
+	return &ClaimedProjectWork{AcceptanceCheck: claimed, RepoDir: candRepoDir}, false, nil
 }
 
 func (s *Store) commitReviewClaimTx(
@@ -1043,6 +1146,9 @@ func (s *Store) claimProjectWorkOnce(
 	}
 	if cand.kind == "review" {
 		return s.commitReviewClaimTx(ctx, tx, projectID, cand, candRepoDir, maxRounds)
+	}
+	if cand.kind == "acceptance_check" {
+		return s.commitAcceptanceCheckClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
 	}
 	work, err := s.commitACPAssignmentClaimTx(ctx, tx, projectID, cand, candRepoDir, now, opts.Profile)
 	return work, false, err

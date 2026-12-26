@@ -39,6 +39,10 @@ paths:
                 flow_target_branch: {type: string, minLength: 1, maxLength: 255}
                 flow_timezone: {type: string, minLength: 1, maxLength: 128}
                 flow_previous_request: {$ref: '#/components/schemas/UUID'}
+                acceptance_checks:
+                  type: array
+                  maxItems: 16
+                  items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -200,6 +204,83 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequestReview'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/checks:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getWorkAcceptanceChecks
+      description: Read required acceptance criteria, current outcomes, and independently paginated run and waiver history. Developer reads filter runs[].cards to the caller's own card.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: revision, in: query, schema: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}}
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+        - {name: waivers_after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: waivers_limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded acceptance check snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestAcceptanceSnapshot'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/checks/run:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: runWorkAcceptanceChecks
+      description: Coordinator or owner queues isolated trusted acceptance checks for the verified local revision and card versions.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                card_versions: {type: array, uniqueItems: true, items: {type: string}, description: Required for multi-card requests (optional for a single card). Each entry is CARD_UUID@VERSION.}
+      responses:
+        '200':
+          description: Queued acceptance check runs (compact receipt omitting repeated card snapshots)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/AcceptanceCheckRun'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/checks/{check}/waive:
+    parameters:
+      - {$ref: '#/components/parameters/WorkRequestID'}
+      - {name: check, in: path, required: true, schema: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}}
+    post:
+      operationId: waiveWorkAcceptanceCheck
+      description: Owner-only audited waiver for one required acceptance check on an exact (criteria_version, check_id, revision).
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [criteria_version, revision, scope, reason]
+              properties:
+                criteria_version: {type: integer, format: int64, minimum: 1}
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                scope: {type: string, minLength: 1, maxLength: 512}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: Recorded owner waiver audit entry
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AcceptanceCheckWaiver'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/result:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -2885,6 +2966,116 @@ components:
               card_id: {$ref: '#/components/schemas/UUID'}
               version: {$ref: '#/components/schemas/Version'}
               revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        criteria_version: {type: integer, format: int64, minimum: 1}
+        acceptance_checks:
+          type: array
+          items: {$ref: '#/components/schemas/AcceptanceCheckOutcome'}
+    AcceptanceCheckSpec:
+      type: object
+      additionalProperties: false
+      required: [id, kind, profile]
+      properties:
+        id: {type: string, minLength: 1, maxLength: 64, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        kind: {type: string, enum: [artifact, integration, browser]}
+        source: {type: string, enum: [trusted_verifier]}
+        profile: {$ref: '#/components/schemas/ProfileName'}
+    RequestAcceptanceCriteria:
+      type: object
+      additionalProperties: false
+      required: [version, checks]
+      properties:
+        version: {type: integer, format: int64, minimum: 1}
+        checks:
+          type: array
+          items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
+    AcceptanceCheckOutcome:
+      type: object
+      additionalProperties: false
+      required: [check_id, kind, source, profile, status]
+      properties:
+        check_id: {type: string}
+        kind: {type: string, enum: [artifact, integration, browser]}
+        source: {type: string, enum: [trusted_verifier]}
+        profile: {type: string}
+        status: {type: string, enum: [missing, stale_revision, queued, running, passed, failed, unavailable, timed_out, error, interrupted, waived]}
+        run_id: {$ref: '#/components/schemas/UUID'}
+        waiver_id: {$ref: '#/components/schemas/UUID'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        summary: {type: string}
+        waiver_scope: {type: string}
+        waiver_reason: {type: string}
+    AcceptanceCheckRun:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, project_id, run_group_id, attempt, criteria_version, check_id, kind, source, profile, revision, state, requested_by, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        run_group_id: {$ref: '#/components/schemas/UUID'}
+        attempt: {type: integer, minimum: 1}
+        criteria_version: {type: integer, format: int64, minimum: 1}
+        check_id: {type: string}
+        kind: {type: string, enum: [artifact, integration, browser]}
+        source: {type: string, enum: [trusted_verifier]}
+        profile: {type: string}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        cards:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [card_id, version, revision]
+            properties:
+              card_id: {$ref: '#/components/schemas/UUID'}
+              version: {$ref: '#/components/schemas/Version'}
+              revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        config_digest: {type: string}
+        state: {type: string, enum: [queued, running, passed, failed, unavailable, timed_out, error, interrupted]}
+        exit_code: {type: integer}
+        summary: {type: string}
+        superseded_by: {$ref: '#/components/schemas/UUID'}
+        requested_by: {type: string}
+        created_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+    AcceptanceCheckWaiver:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, project_id, criteria_version, check_id, revision, scope, reason, waived_by, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        criteria_version: {type: integer, format: int64, minimum: 1}
+        check_id: {type: string}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        scope: {type: string}
+        reason: {type: string}
+        waived_by: {type: string}
+        created_at: {type: string, format: date-time}
+    RequestAcceptanceSnapshot:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, status, checks, runs, waivers]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        criteria: {$ref: '#/components/schemas/RequestAcceptanceCriteria'}
+        status: {type: string, enum: [not_required, awaiting_checks, checks_running, checks_failed, checks_unavailable, checks_passed, checks_waived]}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        checks:
+          type: array
+          items: {$ref: '#/components/schemas/AcceptanceCheckOutcome'}
+        runs:
+          type: array
+          items: {$ref: '#/components/schemas/AcceptanceCheckRun'}
+        runs_next_after: {type: integer, format: int64, minimum: 0}
+        waivers:
+          type: array
+          items: {$ref: '#/components/schemas/AcceptanceCheckWaiver'}
+        waivers_next_after: {type: integer, format: int64, minimum: 0}
+        truncated: {type: boolean}
     WorkRequest:
       allOf:
         - $ref: '#/components/schemas/WorkRequestReceipt'
@@ -2921,6 +3112,11 @@ components:
         state: {type: string, enum: [todo, in_progress, done, closed_external]}
         coordinator: {type: string, enum: [coordinator]}
         review_required: {type: boolean}
+        acceptance_criteria: {$ref: '#/components/schemas/RequestAcceptanceCriteria'}
+        acceptance_status: {type: string, enum: [not_required, awaiting_checks, checks_running, checks_failed, checks_unavailable, checks_passed, checks_waived]}
+        acceptance_checks:
+          type: array
+          items: {$ref: '#/components/schemas/AcceptanceCheckOutcome'}
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
         external_closure: {$ref: '#/components/schemas/ExternalRequestClosure'}
@@ -3328,6 +3524,22 @@ components:
         participant: {type: string, enum: [coordinator]}
         review_id: {$ref: '#/components/schemas/UUID'}
         review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+    WorkRequestAcceptanceCheckBlockedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, block_source, check_run_id, check_state]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [work_blocked]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        block_source: {type: string, enum: [acceptance_check]}
+        participant: {type: string, enum: [coordinator]}
+        check_run_id: {$ref: '#/components/schemas/UUID'}
+        check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
     WorkRequestEvent:
       oneOf:
         - {$ref: '#/components/schemas/WorkRequestDecisionRequestedEvent'}
@@ -3337,6 +3549,7 @@ components:
         - {$ref: '#/components/schemas/WorkRequestClosedExternalEvent'}
         - {$ref: '#/components/schemas/WorkRequestACPBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestAcceptanceCheckBlockedEvent'}
     WorkRequestEventPage:
       type: object
       additionalProperties: false
@@ -3391,7 +3604,7 @@ components:
         attempt_count: {type: integer, minimum: 0}
         active_attempt_id: {$ref: '#/components/schemas/UUID'}
         decision_id: {$ref: '#/components/schemas/UUID'}
-        block_source: {type: string, enum: [acp, review]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
         participant: {type: string}
         review_id: {$ref: '#/components/schemas/UUID'}
         review_state: {type: string, enum: [failed, degraded, error, interrupted]}
@@ -3401,7 +3614,7 @@ components:
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected, daemon_restart, abandoned_attempt]}
         confirmed_by: {type: string, enum: [attempt, explicit_confirm, owner_resolve]}
         resolution: {type: string, enum: [pending, queued, confirmed, dismissed]}
-        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, acceptance_checks_superseded, acceptance_checks_waived, acceptance_checks_resolved, request_closed, binding_revoked, binding_changed, source_inactive]}
         replacement_notification_id: {$ref: '#/components/schemas/UUID'}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
@@ -3577,7 +3790,7 @@ components:
         attempt_count: {type: integer, minimum: 0}
         active_attempt_id: {$ref: '#/components/schemas/UUID'}
         decision_id: {$ref: '#/components/schemas/UUID'}
-        block_source: {type: string, enum: [acp, review]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
         participant: {type: string}
         review_id: {$ref: '#/components/schemas/UUID'}
         review_state: {type: string, enum: [failed, degraded, error, interrupted]}
@@ -3589,7 +3802,7 @@ components:
         last_failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, unsupported_client, temporary_error]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_response, transport_disconnected, daemon_restart, abandoned_attempt]}
         resolution: {type: string, enum: [pending, accepted, processing, replied, dismissed]}
-        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, acceptance_checks_superseded, acceptance_checks_waived, acceptance_checks_resolved, request_closed, binding_revoked, binding_changed, source_inactive]}
         replacement_callback_id: {$ref: '#/components/schemas/UUID'}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
@@ -3997,6 +4210,10 @@ components:
         root_path: {type: string, description: Existing absolute directory; canonical root unique among active projects}
         description: {type: string, description: At most 16 KiB UTF-8}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        acceptance_checks:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
     EditProject:
       type: object
       additionalProperties: false
@@ -4007,6 +4224,10 @@ components:
         root_path: {type: string}
         description: {type: string, description: At most 16 KiB UTF-8}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        acceptance_checks:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
         archived: {type: boolean, description: Archive requires no queued/in_progress tasks; unarchive rechecks root uniqueness}
     ProjectReceipt:
       description: Current project responses always include review_mode. Byte-exact replays of receipts stored before schema v13 can omit it.
@@ -4019,6 +4240,10 @@ components:
         root_path: {type: string}
         description: {type: string}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        acceptance_checks:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
         version: {$ref: '#/components/schemas/Version'}
         queue_version: {$ref: '#/components/schemas/Version'}
         archived: {type: boolean}
@@ -4489,7 +4714,7 @@ components:
       additionalProperties: false
       required: [kind, outcome, failure_kind, stop_reason, turn_phase, adapter, profile_key, configured_model]
       properties:
-        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked]}
+        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked, acceptance_check_unavailable, acceptance_check_timed_out, acceptance_check_interrupted, acceptance_check_error, acceptance_check_blocked]}
         outcome: {$ref: '#/components/schemas/NullableString'}
         failure_kind: {$ref: '#/components/schemas/NullableString'}
         stop_reason: {$ref: '#/components/schemas/NullableString'}
@@ -5252,6 +5477,11 @@ components:
         - acp_turn_timeout
         - acp_turn_interrupted
         - acp_blocked_unknown
+        - acceptance_check_failed
+        - acceptance_check_unavailable
+        - acceptance_check_timed_out
+        - acceptance_check_interrupted
+        - acceptance_check_error
     BlockRecommendedAction:
       type: string
       enum:
@@ -5260,6 +5490,7 @@ components:
         - retry_degraded_review
         - inspect_review_error
         - inspect_acp_block
+        - inspect_acceptance_checks
         - inspect_workspace_and_git
         - manual_owner_decision
     CreateBlockReactionBinding:
@@ -5375,7 +5606,7 @@ components:
         binding_id: {$ref: '#/components/schemas/UUID'}
         recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
         source_id: {type: string, minLength: 1}
-        block_source: {type: string, enum: [acp, review]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
         participant: {type: string}
         review_id: {$ref: '#/components/schemas/UUID'}
         review_state: {type: string, enum: [failed, degraded, error, interrupted]}
@@ -5388,7 +5619,7 @@ components:
         last_failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected, daemon_restart, abandoned_attempt]}
         resolution: {type: string, enum: [received, dismissed]}
-        superseded_reason: {type: string, enum: [block_cleared, review_superseded, request_closed, binding_revoked, source_inactive]}
+        superseded_reason: {type: string, enum: [block_cleared, review_superseded, acceptance_checks_superseded, acceptance_checks_waived, acceptance_checks_resolved, request_closed, binding_revoked, source_inactive]}
         replacement_reaction_id: {$ref: '#/components/schemas/UUID'}
         recommendation:
           type: object
@@ -5576,13 +5807,26 @@ components:
         request_state: {type: string, enum: [todo, in_progress, done, closed_external]}
         review_required: {type: boolean}
         block_active: {type: boolean}
-        block_source: {type: string, enum: [acp, review]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
         cause_code: {$ref: '#/components/schemas/BlockCauseCode'}
         participant: {type: string}
         event_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         review: {$ref: '#/components/schemas/BlockReactionReviewContext'}
         acp: {$ref: '#/components/schemas/BlockReactionACPContext'}
+        acceptance_check: {$ref: '#/components/schemas/BlockReactionAcceptanceCheckContext'}
+    BlockReactionAcceptanceCheckContext:
+      type: object
+      additionalProperties: false
+      required: [check_run_id, check_id, check_kind, check_state, profile, revision]
+      properties:
+        check_run_id: {$ref: '#/components/schemas/UUID'}
+        check_id: {type: string}
+        check_kind: {type: string, enum: [artifact, integration, browser]}
+        check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
+        profile: {type: string}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        summary: {type: string}
     DeliveryAction:
       type: string
       enum: [publish_branch, create_pull_request, merge_target_branch, release]
@@ -6411,7 +6655,7 @@ components:
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
         card_title: {type: string, nullable: true}
-        block_source: {type: string, enum: [acp, review]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
         blocker_kind: {type: string, minLength: 1}
         outcome: {type: string, nullable: true}
         failure_kind: {type: string, nullable: true}
@@ -6497,7 +6741,7 @@ components:
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
         card_title: {type: string, nullable: true}
-        block_source: {type: string, enum: [acp, review]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
         blocker_kind: {type: string, minLength: 1}
         outcome: {type: string, nullable: true}
         failure_kind: {type: string, nullable: true}

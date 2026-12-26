@@ -194,8 +194,8 @@ func assertHandoffV37Upgraded(t *testing.T, upgraded *Store, f handoffV37Fixture
 	t.Helper()
 	var ver int
 	handoffNoErr(t, upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver))
-	if ver != schemaVersion || schemaVersion != 38 {
-		t.Fatalf("user_version=%d schemaVersion=%d (v38)", ver, schemaVersion)
+	if ver != schemaVersion || schemaVersion < 38 {
+		t.Fatalf("user_version=%d schemaVersion=%d (>= v38)", ver, schemaVersion)
 	}
 	for _, table := range []string{"acp_claim_receipts", "acp_turn_starts", "acp_handoff_fact_messages"} {
 		handoffExpectCount(t, upgraded, 0, "SELECT count(*) FROM "+table)
@@ -324,8 +324,8 @@ func runHandoffV38FutureVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v38-future.sqlite")
 	s, err := Open(t.Context(), path)
 	handoffNoErr(t, err)
-	if schemaVersion != 38 {
-		t.Fatalf("expected v38 schemaVersion, got %d", schemaVersion)
+	if schemaVersion < 38 {
+		t.Fatalf("expected >= v38 schemaVersion, got %d", schemaVersion)
 	}
 	future := schemaVersion + 1
 	mustExecStore(t, s, fmt.Sprintf("PRAGMA user_version=%d;", future))

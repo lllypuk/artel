@@ -649,36 +649,49 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 		}
 	}
 	for _, r := range ds.metrics.requests {
-		writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt))
-		for _, card := range ds.metrics.cardsByReq[r.ID] {
-			writeLine("card", card.ID, card.State, card.ReviewStatus, strconv.FormatInt(card.Version, 10), formatFlowOptTime(card.CreatedAt))
-			for _, tr := range ds.metrics.transitions[card.ID] {
-				writeLine("tr", strconv.FormatInt(tr.RowID, 10), tr.From, tr.To, tr.Action, tr.CreatedAt.Format(time.RFC3339Nano))
-			}
-		}
-		for _, chk := range ds.checksByReq[r.ID] {
-			writeLine("c", chk.ID, string(chk.Kind), strconv.Itoa(chk.Attempt), chk.StartedAt, formatFlowOptTime(chk.FinishedAtTime), string(chk.Outcome))
-		}
-		for _, rv := range ds.metrics.reviews[r.ID] {
-			writeLine("rv", rv.ID, string(rv.State), rv.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(rv.StartedAt), formatFlowOptTime(rv.FinishedAt), string(rv.TelemetryStatus))
-		}
-		for _, d := range ds.metrics.decisions[r.ID] {
-			writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
-		}
-		for _, m := range ds.metrics.messages[r.ID] {
-			writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
-		}
-		for _, ev := range ds.metrics.blockEvents[r.ID] {
-			writeLine("be", ev.EventID, ev.Participant, ev.OccurredAt.Format(time.RFC3339Nano))
-		}
-		if ec, ok := ds.metrics.externalCompletions[r.ID]; ok {
-			writeLine("ec", ec.RequestID, ec.Revision, string(ec.AssistanceSource), ec.RecordedAt.Format(time.RFC3339Nano))
-		}
+		writeFlowRequestFingerprint(writeLine, ds, r)
 	}
 	for _, t := range ds.metrics.turns {
 		writeLine("t", t.ClaimID, t.Status, t.ClaimedAt.Format(time.RFC3339Nano), formatFlowOptTime(t.EndedAt), formatFlowOptTime(t.ReconciledAt), formatFlowOptTime(t.UnblockedAt), strconv.FormatBool(t.Blocked))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProjectDataset, r loadedRequest) {
+	writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt))
+	for _, card := range ds.metrics.cardsByReq[r.ID] {
+		writeLine("card", card.ID, card.State, card.ReviewStatus, strconv.FormatInt(card.Version, 10), formatFlowOptTime(card.CreatedAt))
+		for _, tr := range ds.metrics.transitions[card.ID] {
+			writeLine("tr", strconv.FormatInt(tr.RowID, 10), tr.From, tr.To, tr.Action, tr.CreatedAt.Format(time.RFC3339Nano))
+		}
+	}
+	for _, chk := range ds.checksByReq[r.ID] {
+		writeLine("c", chk.ID, string(chk.Kind), strconv.Itoa(chk.Attempt), chk.StartedAt, formatFlowOptTime(chk.FinishedAtTime), string(chk.Outcome))
+	}
+	for _, rv := range ds.metrics.reviews[r.ID] {
+		writeLine("rv", rv.ID, string(rv.State), rv.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(rv.StartedAt), formatFlowOptTime(rv.FinishedAt), string(rv.TelemetryStatus))
+	}
+	for _, d := range ds.metrics.decisions[r.ID] {
+		writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
+	}
+	for _, m := range ds.metrics.messages[r.ID] {
+		writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
+	}
+	for _, ev := range ds.metrics.blockEvents[r.ID] {
+		writeLine("be", ev.EventID, ev.Participant, ev.OccurredAt.Format(time.RFC3339Nano))
+		if ev.ResolvedAt != nil {
+			writeLine("ber", ev.EventID, formatFlowOptTime(ev.ResolvedAt))
+		}
+	}
+	if ec, ok := ds.metrics.externalCompletions[r.ID]; ok {
+		writeLine("ec", ec.RequestID, ec.Revision, string(ec.AssistanceSource), ec.RecordedAt.Format(time.RFC3339Nano))
+	}
+	for _, ar := range ds.metrics.acceptanceRuns[r.ID] {
+		writeLine("ar", ar.ID, string(ar.State), ar.RequestedBy, ar.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(ar.FinishedAt))
+	}
+	for _, aw := range ds.metrics.acceptanceWaivers[r.ID] {
+		writeLine("aw", aw.ID, aw.CheckID, aw.Revision, aw.CreatedAt.Format(time.RFC3339Nano))
+	}
 }
 
 func formatFlowOptTime(t *time.Time) string {
@@ -1242,6 +1255,11 @@ func collectEventBlockWaits(events []loadedBlockEvent, releaseMsgs []loadedMessa
 			respKind = relMsg.ResponderKind
 			hasResp = true
 		}
+		if ev.ResolvedAt != nil && w.beforeEnd(*ev.ResolvedAt) && ev.ResolvedAt.Before(end) {
+			end = *ev.ResolvedAt
+			respKind = ""
+			hasResp = false
+		}
 		if iv, ok := clipToObsAndWindow(ev.OccurredAt, end, obsStart, obsEnd, w); ok {
 			b.blocks = append(b.blocks, iv)
 			addResponderWait(b, iv, hasResp, respKind)
@@ -1562,9 +1580,16 @@ func hasOpenBlockAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool 
 	}
 	msgs := ds.metrics.messages[reqID]
 	for _, ev := range ds.metrics.blockEvents[reqID] {
-		if ev.Participant != "" && w.beforeEnd(ev.OccurredAt) && !hasReleaseMessageAfter(msgs, ev.Participant, ev.OccurredAt, w) {
-			return true
+		if ev.Participant == "" || !w.beforeEnd(ev.OccurredAt) {
+			continue
 		}
+		if hasReleaseMessageAfter(msgs, ev.Participant, ev.OccurredAt, w) {
+			continue
+		}
+		if ev.ResolvedAt != nil && w.beforeEnd(*ev.ResolvedAt) {
+			continue
+		}
+		return true
 	}
 	for _, t := range ds.metrics.turns {
 		if t.RequestID != reqID || !t.Blocked {
@@ -1868,6 +1893,18 @@ func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unit
 	}
 	if requestHadBlockAt(ds, req.ID, w) {
 		hasInterv = true
+	}
+	for _, ar := range ds.metrics.acceptanceRuns[req.ID] {
+		if ar.RequestedBy == domain.RequestOwner && w.beforeEnd(ar.CreatedAt) {
+			hasInterv = true
+			hasUnk = true
+		}
+	}
+	for _, aw := range ds.metrics.acceptanceWaivers[req.ID] {
+		if w.beforeEnd(aw.CreatedAt) {
+			hasInterv = true
+			hasUnk = true
+		}
 	}
 	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && externalCompletionVisibleAt(ec, unitDeliveredAtCutoff, w) {
 		hasInterv = true

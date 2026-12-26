@@ -9,9 +9,11 @@ import (
 )
 
 type RequestQuery struct {
-	ProjectID, Participant string
-	After                  int64
-	Limit                  int
+	ProjectID, Participant, Revision string
+	After                            int64
+	Limit                            int
+	WaiversAfter                     int64
+	WaiversLimit                     int
 }
 
 // The CLI reads at most 4 MiB per response. Count encoded bytes, including
@@ -45,7 +47,12 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		}
 		t.request.Workspace = domainRequestWorkspace(ws, found)
 		t.request.ReviewRequired = reviewRequired
+		if err := t.enrichRequestAcceptance(&t.request); err != nil {
+			return nil, err
+		}
 		return t.request, nil
+	case "checks":
+		return t.loadAcceptanceSnapshot(q)
 	case "card":
 		c, err := t.card(t.CardID)
 		if err != nil {

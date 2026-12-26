@@ -260,8 +260,11 @@ func runCoordMCPSetup(t *testing.T, env *mcpTestEnv) (domain.RequestCard, domain
 	if !strings.Contains(mustJSON(t, resps[1].Result), `"protocolVersion":"2025-03-26"`) {
 		t.Fatalf("initialize must echo supported protocolVersion 2025-03-26: %s", mustJSON(t, resps[1].Result))
 	}
-	if !strings.Contains(mustJSON(t, resps[2].Result), `"artel_close"`) {
-		t.Fatalf("coordinator tools/list must include artel_close: %s", mustJSON(t, resps[2].Result))
+	if !strings.Contains(mustJSON(t, resps[2].Result), `"artel_close"`) ||
+		!strings.Contains(mustJSON(t, resps[2].Result), `"artel_checks"`) ||
+		!strings.Contains(mustJSON(t, resps[2].Result), `"artel_run_checks"`) ||
+		strings.Contains(mustJSON(t, resps[2].Result), `"artel_waive`) {
+		t.Fatalf("coordinator tools/list must include artel_close/artel_checks/artel_run_checks and never artel_waive*: %s", mustJSON(t, resps[2].Result))
 	}
 	c1 := extractMCPToolCard(t, resps[4].Result)
 	c2 := extractMCPToolCard(t, resps[5].Result)
@@ -332,8 +335,10 @@ func assertDevMCPJourneyAndIsolation(t *testing.T, env *mcpTestEnv, devGrant, ca
 	if code != 0 || errOut != "" || len(resps) != 10 {
 		t.Fatalf("dev MCP failed: code=%d err=%q len=%d", code, errOut, len(resps))
 	}
-	if strings.Contains(mustJSON(t, resps[0].Result), `"artel_close"`) {
-		t.Fatalf("developer tools/list must not expose coordinator tools: %s", mustJSON(t, resps[0].Result))
+	if strings.Contains(mustJSON(t, resps[0].Result), `"artel_close"`) ||
+		strings.Contains(mustJSON(t, resps[0].Result), `"artel_run_checks"`) ||
+		!strings.Contains(mustJSON(t, resps[0].Result), `"artel_checks"`) {
+		t.Fatalf("developer tools/list must expose artel_checks and hide coordinator tools: %s", mustJSON(t, resps[0].Result))
 	}
 	for _, idx := range []int{1, 2, 3, 4, 5} {
 		if strings.Contains(mustJSON(t, resps[idx].Result), `"isError":true`) {

@@ -75,19 +75,22 @@ type RequestOutcome struct {
 }
 
 type Request struct {
-	ID              string                  `json:"id"`
-	ProjectID       string                  `json:"project_id"`
-	Goal            string                  `json:"goal"`
-	DeliveryGoalID  string                  `json:"delivery_goal_id,omitempty"`
-	FlowUnitID      string                  `json:"flow_unit_id,omitempty"`
-	ProtocolVersion string                  `json:"protocol_version,omitempty"`
-	State           string                  `json:"state"`
-	Coordinator     string                  `json:"coordinator"`
-	ReviewRequired  bool                    `json:"review_required"`
-	Workspace       *RequestWorkspace       `json:"workspace"`
-	Result          *RequestResult          `json:"result"`
-	ExternalClosure *ExternalRequestClosure `json:"external_closure,omitempty"`
-	CreatedAt       string                  `json:"created_at"`
+	ID                 string                     `json:"id"`
+	ProjectID          string                     `json:"project_id"`
+	Goal               string                     `json:"goal"`
+	DeliveryGoalID     string                     `json:"delivery_goal_id,omitempty"`
+	FlowUnitID         string                     `json:"flow_unit_id,omitempty"`
+	ProtocolVersion    string                     `json:"protocol_version,omitempty"`
+	State              string                     `json:"state"`
+	Coordinator        string                     `json:"coordinator"`
+	ReviewRequired     bool                       `json:"review_required"`
+	AcceptanceCriteria *RequestAcceptanceCriteria `json:"acceptance_criteria,omitempty"`
+	AcceptanceStatus   RequestAcceptanceStatus    `json:"acceptance_status,omitempty"`
+	AcceptanceChecks   []AcceptanceCheckOutcome   `json:"acceptance_checks,omitempty"`
+	Workspace          *RequestWorkspace          `json:"workspace"`
+	Result             *RequestResult             `json:"result"`
+	ExternalClosure    *ExternalRequestClosure    `json:"external_closure,omitempty"`
+	CreatedAt          string                     `json:"created_at"`
 }
 
 // IsLegacyProtocol reports whether the request uses the pre-v0.3.0 workflow.
@@ -115,12 +118,14 @@ type VerifiedCard struct {
 }
 
 type RequestResult struct {
-	Cards        []VerifiedCard `json:"cards"`
-	Revision     string         `json:"revision"`
-	Verification string         `json:"verification"`
-	Summary      string         `json:"summary,omitempty"`
-	Author       string         `json:"author"`
-	CreatedAt    string         `json:"created_at"`
+	Cards            []VerifiedCard           `json:"cards"`
+	Revision         string                   `json:"revision"`
+	Verification     string                   `json:"verification"`
+	Summary          string                   `json:"summary,omitempty"`
+	CriteriaVersion  int64                    `json:"criteria_version,omitempty"`
+	AcceptanceChecks []AcceptanceCheckOutcome `json:"acceptance_checks,omitempty"`
+	Author           string                   `json:"author"`
+	CreatedAt        string                   `json:"created_at"`
 }
 
 // CardDependencyAcceptance pins the accepted version and revision of one direct

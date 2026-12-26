@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS block_reactions (
  binding_id TEXT NOT NULL REFERENCES block_reaction_bindings(id),
  recipient_id TEXT NOT NULL,
  source_id TEXT NOT NULL,
- block_source TEXT NOT NULL CHECK(block_source IN ('acp','review')),
+ block_source TEXT NOT NULL CHECK(block_source IN ('acp','review','acceptance_check')),
  participant TEXT NOT NULL DEFAULT '',
  review_id TEXT NOT NULL DEFAULT '',
  review_state TEXT NOT NULL DEFAULT '',

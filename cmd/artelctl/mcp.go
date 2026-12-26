@@ -675,6 +675,28 @@ func mcpArgCursor(args map[string]json.RawMessage, name string) (string, bool, e
 	return "", false, fmt.Errorf("%s must be a non-negative integer cursor", name)
 }
 
+func appendMCPChecksQuery(q url.Values, args map[string]json.RawMessage) error {
+	if rev, ok, err := mcpArgString(args, "revision", false); err != nil {
+		return err
+	} else if ok && rev != "" {
+		q.Set("revision", rev)
+	}
+	if wAfter, ok, err := mcpArgCursor(args, "waivers_after"); err != nil {
+		return err
+	} else if ok && wAfter != "" {
+		q.Set("waivers_after", wAfter)
+	}
+	if wLimit, ok, err := mcpArgInt64(args, "waivers_limit", false); err != nil {
+		return err
+	} else if ok {
+		if wLimit < 1 {
+			return errors.New("waivers_limit must be positive")
+		}
+		q.Set("waivers_limit", strconv.FormatInt(wLimit, 10))
+	}
+	return nil
+}
+
 func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values, error) {
 	q := url.Values{}
 	if toolName == "artel_plan" {
@@ -687,6 +709,11 @@ func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values
 			q.Set("version", strconv.FormatInt(v, 10))
 		}
 		return q, nil
+	}
+	if toolName == "artel_checks" {
+		if err := appendMCPChecksQuery(q, args); err != nil {
+			return nil, err
+		}
 	}
 	if after, ok, err := mcpArgCursor(args, "after"); err != nil {
 		return nil, err
@@ -722,6 +749,8 @@ func buildMCPPostBody(toolName string, args map[string]json.RawMessage) (map[str
 		return buildMCPAskBody(args)
 	case "artel_request_review":
 		return buildMCPRequestReviewBody(args)
+	case "artel_run_checks":
+		return buildMCPRunChecksBody(args)
 	case "artel_close":
 		return buildMCPCloseBody(args)
 	default:
@@ -889,6 +918,20 @@ func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any,
 	return body, nil
 }
 
+func buildMCPRunChecksBody(args map[string]json.RawMessage) (map[string]any, error) {
+	rev, _, err := mcpArgString(args, "revision", true)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"revision": rev}
+	if cv, ok, err := mcpArgStringSlice(args, "card_versions", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["card_versions"] = cv
+	}
+	return body, nil
+}
+
 func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) {
 	rev, _, err := mcpArgString(args, "revision", true)
 	if err != nil {
@@ -977,6 +1020,21 @@ func validMCPSuccessReceipt(spec mcpToolSpec, expectedRequestID string, data []b
 			Version   int64  `json:"version"`
 		}
 		return json.Unmarshal(trimmed, &receipt) == nil && receipt.RequestID == expectedRequestID && receipt.Version >= 1
+	}
+	if spec.Name == "artel_run_checks" {
+		var runs []struct {
+			ID        string `json:"id"`
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(trimmed, &runs) != nil || len(runs) == 0 {
+			return false
+		}
+		for _, r := range runs {
+			if !validCanonicalID(r.ID) || r.RequestID != expectedRequestID {
+				return false
+			}
+		}
+		return true
 	}
 	if spec.Name == "artel_start" || spec.Name == "artel_close" {
 		var receipt struct {
@@ -1262,6 +1320,34 @@ var mcpToolCatalog = []mcpToolSpec{
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "revision", "verification"),
 		AllowedArgs: mcpAllowed("revision", "verification", "card_versions", "retry_of", "idempotency_key"),
+	},
+	{
+		Name:        "artel_checks",
+		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request (optional revision, after, limit, waivers_after, waivers_limit).",
+		Method:      http.MethodGet,
+		PathSuffix:  "/checks",
+		Schema: mcpSchema(map[string]any{
+			"revision":      mcpStrProp("Optional exact commit SHA to inspect check outcomes against"),
+			"after":         mcpIntProp("Optional integer pagination cursor from runs_next_after"),
+			"limit":         mcpIntProp("Optional maximum runs to return"),
+			"waivers_after": mcpIntProp("Optional integer pagination cursor from waivers_next_after"),
+			"waivers_limit": mcpIntProp("Optional maximum waivers to return"),
+		}),
+		AllowedArgs: mcpAllowed("revision", "after", "limit", "waivers_after", "waivers_limit"),
+	},
+	{
+		Name:            "artel_run_checks",
+		Description:     "Coordinator only: queue trusted isolated acceptance checks for the verified local revision and card versions.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/checks/run",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema: mcpSchema(map[string]any{
+			"revision":        mcpStrProp("Full verified local commit SHA"),
+			"card_versions":   mcpStrArrayProp("Required for multi-card requests (optional for a single card): every card as CARD_UUID@VERSION"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "revision"),
+		AllowedArgs: mcpAllowed("revision", "card_versions", "idempotency_key"),
 	},
 	{
 		Name:            "artel_close",

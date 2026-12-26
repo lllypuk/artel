@@ -89,6 +89,8 @@ func (r *ACPRuntime) recoverAvailableBindings(ctx context.Context, generation ui
 	next := *prev
 	next.Resolved.Config.Projects = maps.Clone(prev.Resolved.Config.Projects)
 	next.Resolved.BoundProjects = maps.Clone(prev.Resolved.BoundProjects)
+	next.Resolved.CatalogReviews = maps.Clone(prev.Resolved.CatalogReviews)
+	next.Resolved.CatalogDeliveryChecks = maps.Clone(prev.Resolved.CatalogDeliveryChecks)
 	next.Resolved.PendingIdentity = maps.Clone(prev.Resolved.PendingIdentity)
 	next.Resolved.BindingIssues = maps.Clone(prev.Resolved.BindingIssues)
 	next.ProjectRepoDirs = maps.Clone(prev.ProjectRepoDirs)

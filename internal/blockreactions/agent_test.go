@@ -800,3 +800,29 @@ func TestScopedWatchAndAgentExitResetRequiredOnDatabaseAndPortChange(t *testing.
 		})
 	}
 }
+
+func TestDeterministicAnalyzerClassifiesAcceptanceCheckBlock(t *testing.T) {
+	analyzer := DeterministicAnalyzer{}
+	acRes := analyzer.Analyze(t.Context(), domain.BlockReaction{
+		ID:          "33333333-3333-4333-8333-333333333333",
+		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+	}, domain.BlockReactionContext{
+		RequestID:   "11111111-1111-4111-8111-111111111111",
+		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+		CauseCode:   domain.BlockCauseAcceptanceCheckUnavailable,
+		EventID:     "22222222-2222-4222-8222-222222222222",
+		AcceptanceCheck: &domain.BlockReactionAcceptanceCheckContext{
+			CheckRunID: "44444444-4444-4444-8444-444444444444",
+			CheckID:    "browser_form",
+			CheckKind:  "browser",
+			CheckState: "unavailable",
+			Profile:    "br_form",
+			Revision:   strings.Repeat("a", 40),
+		},
+	})
+	if acRes.Outcome != domain.BlockReactionAttemptRecommended || acRes.Recommendation == nil ||
+		acRes.Recommendation.Classification != domain.BlockCauseAcceptanceCheckUnavailable ||
+		acRes.Recommendation.RecommendedAction != domain.BlockActionInspectAcceptanceChecks {
+		t.Fatalf("expected typed acceptance_check recommendation, got %+v", acRes)
+	}
+}

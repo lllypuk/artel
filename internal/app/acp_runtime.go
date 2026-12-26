@@ -34,20 +34,21 @@ func (e *runtimeAdmissionError) Unwrap() error { return e.err }
 // Consumers read the current pointer lock-free and must never mutate maps or
 // slices exposed by a snapshot.
 type ACPRuntimeSnapshot struct {
-	bindingGeneration   uint64 // unchanged when only live repository mappings advance
-	Generation          uint64
-	ACPLoaded           bool
-	BaseConfig          acp.Config
-	Resolved            acp.ResolvedConfig
-	ProjectLimits       map[string]int
-	ProjectRoots        map[string]string
-	ProjectRepoDirs     map[string]string
-	WorkspaceRepoDirs   map[string]string
-	ForbiddenRoots      []string
-	ResearchDeniedPaths []string
-	ReviewPolicies      map[string]store.ReviewPolicy
-	DeliveryChecks      map[string]ProjectDeliveryChecks
-	ServicedReviews     map[string]bool
+	bindingGeneration        uint64 // unchanged when only live repository mappings advance
+	Generation               uint64
+	ACPLoaded                bool
+	BaseConfig               acp.Config
+	Resolved                 acp.ResolvedConfig
+	ProjectLimits            map[string]int
+	ProjectRoots             map[string]string
+	ProjectRepoDirs          map[string]string
+	WorkspaceRepoDirs        map[string]string
+	ForbiddenRoots           []string
+	ResearchDeniedPaths      []string
+	ReviewPolicies           map[string]store.ReviewPolicy
+	DeliveryChecks           map[string]ProjectDeliveryChecks
+	ServicedReviews          map[string]bool
+	ServicedAcceptanceChecks map[string]bool
 }
 
 // ACPRuntime manages atomic publication of immutable ACPRuntimeSnapshot values
@@ -396,14 +397,26 @@ func buildACPRuntimeSnapshot(
 	maps.Copy(wsRepoDirsCopy, workspaceRepoDirs)
 
 	var servicedReviews map[string]bool
+	var servicedAcceptanceChecks map[string]bool
 	if acpLoaded {
 		servicedReviews = ServicedReviewProjectsFromACP(cfg)
 		maps.Copy(servicedReviews, resolved.CatalogReviews)
-		// ServicedReviews is only for startup reconciliation, in both
-		// arteld and standalone workers. Claims use the verified cfg above.
+		servicedAcceptanceChecks = make(map[string]bool, len(cfg.Projects)+len(resolved.CatalogDeliveryChecks)+len(resolved.PendingIdentity))
+		for id, proj := range cfg.Projects {
+			if proj.DeliveryChecks != nil {
+				servicedAcceptanceChecks[id] = true
+			}
+		}
+		maps.Copy(servicedAcceptanceChecks, resolved.CatalogDeliveryChecks)
+		// ServicedReviews and ServicedAcceptanceChecks are only for startup
+		// reconciliation, in both arteld and standalone workers. Claims use
+		// the verified cfg above.
 		for id, binding := range resolved.PendingIdentity {
 			if binding.Review != nil {
 				servicedReviews[id] = true
+			}
+			if binding.DeliveryChecks != nil {
+				servicedAcceptanceChecks[id] = true
 			}
 		}
 	}
@@ -414,20 +427,22 @@ func buildACPRuntimeSnapshot(
 		ACPLoaded:         acpLoaded,
 		BaseConfig:        acp.CloneConfig(baseConfig),
 		Resolved: acp.ResolvedConfig{
-			Config:          cfg,
-			BoundProjects:   maps.Clone(resolved.BoundProjects),
-			CatalogReviews:  maps.Clone(resolved.CatalogReviews),
-			PendingIdentity: maps.Clone(resolved.PendingIdentity),
-			BindingIssues:   acp.CloneBindingIssues(resolved.BindingIssues),
+			Config:                cfg,
+			BoundProjects:         maps.Clone(resolved.BoundProjects),
+			CatalogReviews:        maps.Clone(resolved.CatalogReviews),
+			CatalogDeliveryChecks: maps.Clone(resolved.CatalogDeliveryChecks),
+			PendingIdentity:       maps.Clone(resolved.PendingIdentity),
+			BindingIssues:         acp.CloneBindingIssues(resolved.BindingIssues),
 		},
-		ProjectLimits:       limits,
-		ProjectRoots:        projectRootsCopy,
-		ProjectRepoDirs:     repoDirsCopy,
-		WorkspaceRepoDirs:   wsRepoDirsCopy,
-		ForbiddenRoots:      forbidden,
-		ResearchDeniedPaths: researchDenied,
-		ReviewPolicies:      ReviewPoliciesFromACP(cfg),
-		DeliveryChecks:      buildProjectDeliveryChecks(cfg),
-		ServicedReviews:     servicedReviews,
+		ProjectLimits:            limits,
+		ProjectRoots:             projectRootsCopy,
+		ProjectRepoDirs:          repoDirsCopy,
+		WorkspaceRepoDirs:        wsRepoDirsCopy,
+		ForbiddenRoots:           forbidden,
+		ResearchDeniedPaths:      researchDenied,
+		ReviewPolicies:           ReviewPoliciesFromACP(cfg),
+		DeliveryChecks:           buildProjectDeliveryChecks(cfg),
+		ServicedReviews:          servicedReviews,
+		ServicedAcceptanceChecks: servicedAcceptanceChecks,
 	}
 }

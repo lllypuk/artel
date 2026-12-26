@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3198,7 +3199,7 @@ func TestProjectReviewModeRequiresBoundReviewer(t *testing.T) {
 				t.Fatalf("project missing: %v", err)
 			}
 			if blocked {
-				if saved != p {
+				if !reflect.DeepEqual(saved, p) {
 					t.Fatalf("partial edit after conflict: %+v", saved)
 				}
 				if _, found, err := f.s.LookupMutationReceipt(ctx, store.Mutation{Key: key}); err != nil || found {

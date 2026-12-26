@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
@@ -30,6 +30,9 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of"},
 	{"GET", "/{request}/reviews", "reviews", "", ""},
 	{"GET", "/{request}/reviews/{review}", "review", "", ""},
+	{"GET", "/{request}/checks", "checks", "", ""},
+	{"POST", "/{request}/checks/run", "run-checks", "revision", "card_versions"},
+	{"POST", "/{request}/checks/{check}/waive", "waive-check", "criteria_version revision scope reason", ""},
 	{"GET", "/{request}/result", "result", "", ""},
 	{"GET", "/{request}/credentials/{participant}", "credential", "", ""},
 	{"POST", "/{request}/cards", "add-card", "title", "depends_on consultation"},
@@ -83,7 +86,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 				return
 			}
 			ctx := r.Context()
-			if route.action == "start" || route.action == "move" || route.action == "close" || route.action == "request-review" {
+			if route.action == "start" || route.action == "move" || route.action == "close" || route.action == "request-review" || route.action == "run-checks" {
 				// Once accepted, start may create a Git branch. Finish that operation
 				// and store its receipt even if the client disconnects mid-checkout.
 				if route.action == "start" {
@@ -118,6 +121,12 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 		}
 	}
 	if route.action == "create" {
+		if rawChecks, present := fields["acceptance_checks"]; present {
+			if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+				publicError(w, err)
+				return false
+			}
+		}
 		for _, pair := range []struct {
 			key, val string
 		}{
@@ -148,7 +157,7 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 }
 
 func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {
-	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision"), ReviewID: r.PathValue("review")}
+	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision"), ReviewID: r.PathValue("review"), CheckID: r.PathValue("check")}
 	var grant app.RequestCredential
 	secret, _ := r.Context().Value(requestSecretKey{}).(string)
 	denied := &domain.Error{Code: "unauthorized", Message: "valid request credential required"}
@@ -160,6 +169,9 @@ func requestIdentity(r *http.Request, s *store.Store, action string) (store.Requ
 		if id != "" && !validUUID(id) {
 			return t, grant, domain.Invalid("canonical resource UUID required")
 		}
+	}
+	if t.CheckID != "" && !domain.ValidAcceptanceCheckID(t.CheckID) {
+		return t, grant, domain.Invalid("canonical acceptance check identifier required")
 	}
 	headers := r.Header.Values("X-Artel-Participant")
 	claimHeaders := r.Header.Values("X-Artel-Claim")
@@ -242,30 +254,56 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 	if err != nil {
 		return q, domain.Invalid("invalid request query")
 	}
-	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews"
+	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews" || action == "checks"
 	for name, values := range params {
 		if !paged || len(values) != 1 {
 			return q, domain.Invalid("invalid request query")
 		}
-		switch name {
-		case "project_id":
-			if action != "list" {
-				return q, domain.Invalid("project filter unavailable")
-			}
-			q.ProjectID = values[0]
-		case "after":
-			q.After, err = strconv.ParseInt(values[0], 10, 64)
-		case "limit":
-			q.Limit, err = strconv.Atoi(values[0])
-			if q.Limit <= 0 {
-				return q, domain.Invalid("positive page size required")
-			}
-		default:
-			return q, domain.Invalid("unknown request query")
-		}
-		if err != nil {
-			return q, domain.Invalid("invalid request page")
+		if err := applyWorkQueryParam(&q, action, name, values[0]); err != nil {
+			return q, err
 		}
 	}
 	return q, nil
+}
+
+func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) error {
+	var err error
+	switch name {
+	case "project_id":
+		if action != "list" {
+			return domain.Invalid("project filter unavailable")
+		}
+		q.ProjectID = value
+	case "revision":
+		if action != "checks" {
+			return domain.Invalid("revision filter unavailable")
+		}
+		q.Revision = value
+	case "waivers_after":
+		if action != "checks" {
+			return domain.Invalid("waivers pagination unavailable")
+		}
+		q.WaiversAfter, err = strconv.ParseInt(value, 10, 64)
+	case "waivers_limit":
+		if action != "checks" {
+			return domain.Invalid("waivers pagination unavailable")
+		}
+		q.WaiversLimit, err = strconv.Atoi(value)
+		if err == nil && q.WaiversLimit <= 0 {
+			return domain.Invalid("positive page size required")
+		}
+	case "after":
+		q.After, err = strconv.ParseInt(value, 10, 64)
+	case "limit":
+		q.Limit, err = strconv.Atoi(value)
+		if err == nil && q.Limit <= 0 {
+			return domain.Invalid("positive page size required")
+		}
+	default:
+		return domain.Invalid("unknown request query")
+	}
+	if err != nil {
+		return domain.Invalid("invalid request page")
+	}
+	return nil
 }

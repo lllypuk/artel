@@ -427,11 +427,30 @@ func applyLiveBlockerRefresh(item *AttentionItem, b store.LiveBlockedItem, secre
 	bc := b.Blocker
 	bc.StopReason = redactStringPtr(b.Blocker.StopReason, secret)
 	acpSince := derefString(b.BlockedSince)
-	if item.BlockSource == domain.RequestBlockSourceReview {
+	switch item.BlockSource {
+	case domain.RequestBlockSourceReview:
 		// Only supersede a known review blocker if a newer ACP turn blocked after that review.
 		acpT, okACP := parseRFC3339Time(acpSince)
 		revT, okRev := overviewReviewTimestamp(item.Review)
 		if !okACP || !okRev || !acpT.After(revT) {
+			return
+		}
+		item.BlockSource = domain.RequestBlockSourceACP
+		item.Review = nil
+	case domain.RequestBlockSourceAcceptanceCheck:
+		if strings.HasPrefix(b.Blocker.Kind, "acceptance_check_") {
+			item.Blocker = &bc
+			item.BlockerKind = blockerKindRU(b.Blocker.Kind)
+			item.ElapsedMS = b.ElapsedMS
+			if acpSince != "" {
+				item.Since = acpSince
+			}
+			return
+		}
+		// Preserve Overview acceptance-check metadata unless a newer verified ACP turn superseded it.
+		acpT, okACP := parseRFC3339Time(acpSince)
+		accT, okAcc := parseRFC3339Time(item.Since)
+		if !hasACPBlockerMetadata(&b.Blocker) || !okACP || !okAcc || !acpT.After(accT) {
 			return
 		}
 		item.BlockSource = domain.RequestBlockSourceACP
@@ -643,7 +662,11 @@ func populateRequestBlockerNotices(detail *RequestDetail, msgs []domain.ChannelM
 	}
 	for _, b := range detail.Metrics.Live.Blocked {
 		blockedSince := derefString(b.BlockedSince)
-		src, revID := resolveBlockerTarget(b.Participant, "", blockedSince, nil, latestRev, hasACPBlockerMetadata(&b.Blocker))
+		knownSrc := ""
+		if strings.HasPrefix(b.Blocker.Kind, "acceptance_check_") {
+			knownSrc = domain.RequestBlockSourceAcceptanceCheck
+		}
+		src, revID := resolveBlockerTarget(b.Participant, knownSrc, blockedSince, nil, latestRev, hasACPBlockerMetadata(&b.Blocker))
 		notice := latestArteldNotice(msgs, b.Participant, revID, src, blockedSince, secret)
 		kind := blockerKindRU(b.Blocker.Kind)
 		if src == domain.RequestBlockSourceReview && latestRev != nil {
@@ -730,6 +753,8 @@ func resolveBlockerTarget(
 		return domain.RequestBlockSourceACP, ""
 	}
 	switch knownSource {
+	case domain.RequestBlockSourceAcceptanceCheck:
+		return domain.RequestBlockSourceAcceptanceCheck, ""
 	case domain.RequestBlockSourceReview:
 		if latestReview != nil && domain.ValidRequestBlockReviewState(string(latestReview.State)) {
 			if itemReview == nil {
@@ -778,12 +803,20 @@ func isReviewChannelNotice(clean string) bool {
 	return strings.Contains(clean, "Request review round ")
 }
 
+func isAcceptanceCheckChannelNotice(clean string) bool {
+	return strings.HasPrefix(clean, "Required acceptance checks ") ||
+		strings.HasPrefix(clean, "Owner waived blocking infrastructure checks ")
+}
+
 // latestArteldNotice selects the most relevant recent arteld channel notice
 // strictly scoped to the active blocker's source, participant, review ID, and
 // block time so an older review notice or another participant's ACP block never
 // overrides the current cause (bugs+impl-1 / adversarial-4).
 func latestArteldNotice(msgs []domain.ChannelMessage, participant, reviewID, blockSource, blockedSince, secret string) string {
 	blkTime, hasBlkTime := parseRFC3339Time(blockedSince)
+	if blockSource == domain.RequestBlockSourceAcceptanceCheck {
+		return latestAcceptanceCheckArteldNotice(msgs, blkTime, hasBlkTime, secret)
+	}
 	if blockSource == domain.RequestBlockSourceReview {
 		return latestReviewArteldNotice(msgs, reviewID, blkTime, hasBlkTime, secret)
 	}
@@ -791,6 +824,26 @@ func latestArteldNotice(msgs []domain.ChannelMessage, participant, reviewID, blo
 		return latestACPArteldNotice(msgs, participant, blkTime, hasBlkTime, secret)
 	}
 	return latestUnknownSourceArteldNotice(msgs, participant, blkTime, hasBlkTime, secret)
+}
+
+func latestAcceptanceCheckArteldNotice(msgs []domain.ChannelMessage, blkTime time.Time, hasBlkTime bool, secret string) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Author != "arteld" {
+			continue
+		}
+		clean := SanitizeMultiline(RedactSecret(m.Text, secret))
+		if clean == "" || !isAcceptanceCheckChannelNotice(clean) {
+			continue
+		}
+		if hasBlkTime {
+			if msgTime, ok := parseRFC3339Time(m.CreatedAt); ok && msgTime.Before(blkTime.Add(-2*time.Second)) {
+				continue
+			}
+		}
+		return clean
+	}
+	return ""
 }
 
 func latestReviewArteldNotice(msgs []domain.ChannelMessage, reviewID string, blkTime time.Time, hasBlkTime bool, secret string) string {
@@ -823,7 +876,7 @@ func latestACPArteldNotice(msgs []domain.ChannelMessage, participant string, blk
 			continue
 		}
 		clean := SanitizeMultiline(RedactSecret(m.Text, secret))
-		if clean == "" || isReviewChannelNotice(clean) || isACPNoticeForOtherParticipant(clean, participant) {
+		if clean == "" || isReviewChannelNotice(clean) || isAcceptanceCheckChannelNotice(clean) || isACPNoticeForOtherParticipant(clean, participant) {
 			continue
 		}
 		if hasBlkTime {
@@ -997,6 +1050,18 @@ func blockerKindRU(kind string) string {
 		return "ревью: ошибка выполнения revmux"
 	case "review_interrupted":
 		return "ревью: прервано"
+	case "acceptance_check_unavailable":
+		return "приёмка: проверяющий недоступен"
+	case "acceptance_check_timed_out":
+		return "приёмка: таймаут проверки"
+	case "acceptance_check_interrupted":
+		return "приёмка: проверка прервана"
+	case "acceptance_check_error":
+		return "приёмка: ошибка выполнения проверки"
+	case "acceptance_check_failed":
+		return "приёмка: проверка не пройдена"
+	case "acceptance_check_blocked":
+		return "приёмка: заблокировано обязательной проверкой"
 	default:
 		s := SanitizeInline(kind)
 		if s == "" {

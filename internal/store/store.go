@@ -108,7 +108,10 @@ var flowSchema string
 //go:embed acp_handoff_schema.sql
 var acpHandoffSchema string
 
-const schemaVersion = 38
+//go:embed acceptance_checks_schema.sql
+var acceptanceChecksSchema string
+
+const schemaVersion = 39
 
 type Store struct {
 	db                  *sql.DB
@@ -304,7 +307,10 @@ func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error)
 	if err := s.db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&applicationID); err != nil {
 		return false, err
 	}
-	return version == 15 && applicationID == 1095914546, nil
+	if applicationID != 1095914546 {
+		return false, nil
+	}
+	return version == 15 || (version >= 18 && version < 39), nil
 }
 
 func (s *Store) migrateTx(ctx context.Context) error {
@@ -481,6 +487,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateReviewFlowV36,
 		migrateFlowV37,
 		migrateACPHandoffV38,
+		migrateAcceptanceChecksV39,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

@@ -421,10 +421,15 @@ func indexLiveRequestBlockers(ds metricsDataset, asOf time.Time) (reqBlocked map
 			reqBlocked[a.RequestID] = true
 		}
 	}
-	// A pending or running review excludes the entire request from eligibleACP,
-	// even when a participant has a directed wake.
+	// A pending or running review or acceptance check excludes the entire
+	// request from eligibleACP, even when a participant has a directed wake.
 	for reqID := range ds.reviews {
 		if requestHasActiveReviewAt(reqID, ds, asOf) {
+			reqBlocked[reqID] = true
+		}
+	}
+	for reqID := range ds.acceptanceRuns {
+		if requestHasActiveAcceptanceCheckAt(reqID, ds, asOf) {
 			reqBlocked[reqID] = true
 		}
 	}
@@ -536,9 +541,104 @@ func classifyBlockerKind(turn *loadedTurn) string {
 	return "assignment_blocked"
 }
 
+func findOpenBlockedTurn(turns []loadedTurn) *loadedTurn {
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Blocked && turns[i].UnblockedAt == nil {
+			t := turns[i]
+			return &t
+		}
+	}
+	return nil
+}
+
+func hasMetricsOwnerReleaseAfter(msgs []loadedMessage, participant string, since, asOf time.Time) bool {
+	for _, m := range msgs {
+		if m.Author == domain.RequestOwner && m.ReleasedBlock && m.Recipient == participant &&
+			!m.CreatedAt.Before(since) && !m.CreatedAt.After(asOf) {
+			return true
+		}
+	}
+	return false
+}
+
+func latestOpenAcceptanceBlockEvent(reqID string, ds metricsDataset, asOf time.Time) *loadedBlockEvent {
+	events := ds.blockEvents[reqID]
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Participant != domain.Coordinator || ev.OccurredAt.After(asOf) {
+			continue
+		}
+		if ev.BlockSource != domain.RequestBlockSourceAcceptanceCheck {
+			return nil
+		}
+		if ev.ResolvedAt != nil && !ev.ResolvedAt.After(asOf) {
+			return nil
+		}
+		if hasMetricsOwnerReleaseAfter(ds.messages[reqID], domain.Coordinator, ev.OccurredAt, asOf) {
+			return nil
+		}
+		return &ev
+	}
+	return nil
+}
+
+func findAcceptanceRunSummary(runs []loadedAcceptanceRun, checkRunID string) string {
+	if checkRunID == "" {
+		return ""
+	}
+	for _, r := range runs {
+		if r.ID == checkRunID {
+			return r.Summary
+		}
+	}
+	return ""
+}
+
+func liveAcceptanceBlockedItem(a loadedAssignment, req loadedRequest, role string, cardID, cardStage *string, ds metricsDataset, turns []loadedTurn, asOf time.Time) (LiveBlockedItem, bool) {
+	if a.Participant != domain.Coordinator {
+		return LiveBlockedItem{}, false
+	}
+	ev := latestOpenAcceptanceBlockEvent(a.RequestID, ds, asOf)
+	if ev == nil {
+		return LiveBlockedItem{}, false
+	}
+	if openTurn := findOpenBlockedTurn(turns); openTurn != nil {
+		if start := openTurn.blockStartedAt(); start != nil && start.After(ev.OccurredAt) {
+			return LiveBlockedItem{}, false
+		}
+	}
+	kind := "acceptance_check_blocked"
+	if ev.CheckState != "" {
+		kind = "acceptance_check_" + ev.CheckState
+	}
+	blocker := LiveBlocker{Kind: kind}
+	if summary := findAcceptanceRunSummary(ds.acceptanceRuns[a.RequestID], ev.CheckRunID); summary != "" {
+		sr := truncateOverviewPreview(summary, overviewQuestionPreviewRunes)
+		blocker.StopReason = &sr
+	}
+	since := ev.OccurredAt.Format(time.RFC3339Nano)
+	ms := max(int64(0), asOf.Sub(ev.OccurredAt).Milliseconds())
+	return LiveBlockedItem{
+		ProjectID:    a.ProjectID,
+		RequestID:    a.RequestID,
+		CardID:       cardID,
+		Participant:  a.Participant,
+		Role:         role,
+		RequestState: req.State,
+		CardStage:    cardStage,
+		BlockedSince: &since,
+		ElapsedMS:    &ms,
+		Blocker:      blocker,
+	}, true
+}
+
 func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDataset, idx assignmentTurnIndex, asOf time.Time) LiveBlockedItem {
 	role, cardID, cardStage := assignmentRoleAndCard(ds, a.Participant)
-	turn := findBlockedTurn(idx.byAssign[a.RequestID+"\x00"+a.Participant])
+	turns := idx.byAssign[a.RequestID+"\x00"+a.Participant]
+	if item, ok := liveAcceptanceBlockedItem(a, req, role, cardID, cardStage, ds, turns, asOf); ok {
+		return item
+	}
+	turn := findBlockedTurn(turns)
 	blocker := LiveBlocker{Kind: classifyBlockerKind(turn)}
 	var blockedSince *string
 	var elapsed *int64
@@ -1173,7 +1273,7 @@ func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutof
 	if req.StartedAt == nil || req.StartedAt.After(evalTime) {
 		return false
 	}
-	if cardHasOpenOwnerDecisionAt(req.ID, ds, evalTime) || requestHasActiveReviewAt(req.ID, ds, evalTime) {
+	if cardHasOpenOwnerDecisionAt(req.ID, ds, evalTime) || requestHasActiveReviewAt(req.ID, ds, evalTime) || requestHasActiveAcceptanceCheckAt(req.ID, ds, evalTime) {
 		return false
 	}
 	depAcceptedMemo := make(map[string]bool, len(ds.cardsByReq[req.ID]))
@@ -1201,7 +1301,7 @@ func reviewFlowCoordinatorReadyAt(req loadedRequest, ds metricsDataset, rowCutof
 
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
 	evalRowID, evalTime, _ := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
-	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) || requestHasActiveReviewAt(reqID, ds, evalTime) {
+	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) || requestHasActiveReviewAt(reqID, ds, evalTime) || requestHasActiveAcceptanceCheckAt(reqID, ds, evalTime) {
 		return false
 	}
 	rowCutoff := evalRowID + 1
@@ -1311,6 +1411,7 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 			consider(*rv.FinishedAt)
 		}
 	}
+	considerAcceptanceCheckCoordinatorWakes(req.ID, ds, consider)
 	if req.UsesReviewFlow() {
 		for _, turn := range ds.turns {
 			if turn.EndedAt == nil || !wakeCandidateImproves(*turn.EndedAt, consumedAt, asOf, found, earliest) {
@@ -1404,6 +1505,89 @@ func (t *loadedTurn) blockStartedAt() *time.Time {
 	return cmp.Or(t.EndedAt, t.ReconciledAt)
 }
 
+func isHardAcceptanceCheckState(state domain.AcceptanceCheckRunState) bool {
+	return state == domain.AcceptanceCheckUnavailable ||
+		state == domain.AcceptanceCheckTimedOut ||
+		state == domain.AcceptanceCheckInterrupted ||
+		state == domain.AcceptanceCheckError
+}
+
+func countGroupUnwaivedFailures(runs []loadedAcceptanceRun, waived map[string]bool) (hard, codeFail int) {
+	for _, r := range runs {
+		if r.State == domain.AcceptanceCheckPassed || waived[r.CheckID] {
+			continue
+		}
+		if isHardAcceptanceCheckState(r.State) {
+			hard++
+		} else {
+			codeFail++
+		}
+	}
+	return hard, codeFail
+}
+
+func considerAcceptanceCheckCoordinatorWakes(reqID string, ds metricsDataset, consider func(time.Time)) {
+	runs := ds.acceptanceRuns[reqID]
+	if len(runs) == 0 {
+		return
+	}
+	groups := make(map[string][]loadedAcceptanceRun)
+	var groupOrder []string
+	for _, r := range runs {
+		if _, ok := groups[r.RunGroupID]; !ok {
+			groupOrder = append(groupOrder, r.RunGroupID)
+		}
+		groups[r.RunGroupID] = append(groups[r.RunGroupID], r)
+	}
+	waivers := ds.acceptanceWaivers[reqID]
+	for _, gid := range groupOrder {
+		considerAcceptanceGroupWakes(groups[gid], waivers, consider)
+	}
+}
+
+func considerAcceptanceGroupWakes(group []loadedAcceptanceRun, waivers []loadedAcceptanceWaiver, consider func(time.Time)) {
+	if len(group) == 0 {
+		return
+	}
+	var groupEnd time.Time
+	for _, r := range group {
+		if r.FinishedAt == nil {
+			return
+		}
+		if r.FinishedAt.After(groupEnd) {
+			groupEnd = *r.FinishedAt
+		}
+	}
+	criteriaVersion, rev := group[0].CriteriaVersion, group[0].Revision
+	waived := make(map[string]bool)
+	var later []loadedAcceptanceWaiver
+	for _, w := range waivers {
+		if w.CriteriaVersion != criteriaVersion || w.Revision != rev {
+			continue
+		}
+		if !w.CreatedAt.After(groupEnd) {
+			waived[w.CheckID] = true
+		} else {
+			later = append(later, w)
+		}
+	}
+	hard, codeFail := countGroupUnwaivedFailures(group, waived)
+	if hard == 0 {
+		consider(groupEnd)
+	}
+	for _, w := range later {
+		if waived[w.CheckID] {
+			continue
+		}
+		waived[w.CheckID] = true
+		nextHard, nextFail := countGroupUnwaivedFailures(group, waived)
+		if (hard > 0 && nextHard == 0) || (codeFail > 0 && nextFail == 0 && nextHard == 0) {
+			consider(w.CreatedAt)
+		}
+		hard, codeFail = nextHard, nextFail
+	}
+}
+
 func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
 	for i := range ds.turns {
 		t := &ds.turns[i]
@@ -1414,7 +1598,28 @@ func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
 			return true
 		}
 	}
-	return false
+	return latestOpenAcceptanceBlockEvent(reqID, ds, at) != nil
+}
+
+func collectUnblockFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, []time.Time) {
+	var unblockTimes []time.Time
+	for _, m := range ds.messages[reqID] {
+		if m.ReleasedBlock && !m.CreatedAt.After(asOf) {
+			unblockTimes = append(unblockTimes, m.CreatedAt)
+			if m.CreatedAt.After(eligible) {
+				eligible = m.CreatedAt
+			}
+		}
+	}
+	for _, ev := range ds.blockEvents[reqID] {
+		if ev.ResolvedAt != nil && !ev.ResolvedAt.After(asOf) {
+			unblockTimes = append(unblockTimes, *ev.ResolvedAt)
+			if ev.ResolvedAt.After(eligible) {
+				eligible = *ev.ResolvedAt
+			}
+		}
+	}
+	return eligible, unblockTimes
 }
 
 func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
@@ -1438,17 +1643,12 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 			}
 		}
 	}
-	for _, m := range ds.messages[reqID] {
-		if m.ReleasedBlock && !m.CreatedAt.After(asOf) {
-			unblockTimes = append(unblockTimes, m.CreatedAt)
-			if m.CreatedAt.After(eligible) {
-				eligible = m.CreatedAt
-			}
-		}
-	}
+	var extra []time.Time
+	eligible, extra = collectUnblockFloors(eligible, reqID, ds, asOf)
+	unblockTimes = append(unblockTimes, extra...)
 	if !hasRequestTurn {
 		for _, m := range ds.messages[reqID] {
-			if m.Author == "arteld" && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
+			if m.Author == "arteld" && !m.NonBlockingNotice && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
 				if !slices.ContainsFunc(unblockTimes, func(u time.Time) bool { return !u.Before(m.CreatedAt) }) {
 					return time.Time{}, false
 				}
@@ -1456,6 +1656,20 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 		}
 	}
 	return eligible, true
+}
+
+func applyReviewAndAcceptanceFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) time.Time {
+	for _, rv := range ds.reviews[reqID] {
+		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
+			eligible = *end
+		}
+	}
+	for _, run := range ds.acceptanceRuns[reqID] {
+		if end := run.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
+			eligible = *end
+		}
+	}
+	return eligible
 }
 
 func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, idleFloor *time.Time, asOf time.Time) (time.Time, bool) {
@@ -1467,11 +1681,7 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 	if !ok {
 		return time.Time{}, false
 	}
-	for _, rv := range ds.reviews[a.RequestID] {
-		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
-			eligible = *end
-		}
-	}
+	eligible = applyReviewAndAcceptanceFloors(eligible, a.RequestID, ds, asOf)
 	if a.Participant == domain.Coordinator {
 		for _, d := range ds.decisions[a.RequestID] {
 			if !d.Answered || d.AnsweredAt == nil {
@@ -1491,6 +1701,18 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 		return time.Time{}, false
 	}
 	return eligible, true
+}
+
+func requestHasActiveAcceptanceCheckAt(reqID string, ds metricsDataset, asOf time.Time) bool {
+	for _, run := range ds.acceptanceRuns[reqID] {
+		if run.SupersededBy != "" {
+			continue
+		}
+		if !run.CreatedAt.After(asOf) && (run.FinishedAt == nil || run.FinishedAt.After(asOf)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isDeveloperWorkStage(state string) bool {

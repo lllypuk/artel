@@ -325,6 +325,30 @@ func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	return &copyP
 }
 
+func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
+	w.policiesMu.RLock()
+	rt := w.runtime
+	w.policiesMu.RUnlock()
+	if rt == nil {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	projChecks, ok := snap.DeliveryChecks[projectID]
+	if !ok || len(projChecks.Checks) == 0 {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	profiles := make(map[string]bool, len(projChecks.Checks))
+	digests := make(map[string]string, len(projChecks.Checks))
+	for name, spec := range projChecks.Checks {
+		profiles[name] = true
+		digests[name] = acceptanceCheckConfigDigest(spec, projChecks.Timeout)
+	}
+	return &store.AcceptanceCheckPolicy{Profiles: profiles, ProfileDigests: digests}
+}
+
 func (w *RequestWorkspaces) reviewPolicyForProject(projectID string) *store.ReviewPolicy {
 	if p := w.reviewPolicy(projectID); p != nil {
 		return p
@@ -844,6 +868,7 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 // revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
 	var policy *store.ReviewPolicy
+	var checksPolicy *store.AcceptanceCheckPolicy
 	if target.Action == "request-review" {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
 			policy = w.reviewPolicyForProject(projectID)
@@ -851,7 +876,14 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 			policy = &store.ReviewPolicy{Unavailable: true}
 		}
 	}
-	plan, err := w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
+	if target.Action == "run-checks" {
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
+			checksPolicy = w.acceptanceCheckPolicyForProject(projectID)
+		} else {
+			checksPolicy = &store.AcceptanceCheckPolicy{Unavailable: true}
+		}
+	}
+	plan, err := w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -872,7 +904,10 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if target.Action == "request-review" {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
-	plan, err = w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
+	if target.Action == "run-checks" {
+		checksPolicy = w.acceptanceCheckPolicyForProject(plan.ProjectID)
+	}
+	plan, err = w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -881,10 +916,11 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	}
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ReviewPolicy: policy,
+			ReviewPolicy:     policy,
+			AcceptancePolicy: checksPolicy,
 		})
 	}
-	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy)
+	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy, checksPolicy)
 }
 
 func (w *RequestWorkspaces) executeWorkspaceMutation(
@@ -894,6 +930,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	in store.RequestInput,
 	plan store.RequestMutationPlan,
 	policy *store.ReviewPolicy,
+	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
 	var verified worktree.VerifiedWorkspace
 	var err error
@@ -902,7 +939,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
-	case "close", "request-review":
+	case "close", "request-review", "run-checks":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision
@@ -910,7 +947,8 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
 	default:
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ReviewPolicy: policy,
+			ReviewPolicy:     policy,
+			AcceptancePolicy: checksPolicy,
 		})
 	}
 	if err != nil {
@@ -922,6 +960,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		ExpectedMoveRevision:  plan.EffectiveRevision,
 		ExpectedCloseCards:    plan.CloseCards,
 		ReviewPolicy:          policy,
+		AcceptancePolicy:      checksPolicy,
 	}
 	if plan.Action == "start" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)

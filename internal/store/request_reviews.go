@@ -420,6 +420,11 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	if active {
 		return domain.Conflict("request review is already pending or running")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("request acceptance checks are in progress")
+	}
 	return nil
 }
 
