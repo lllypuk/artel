@@ -45,7 +45,7 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", "responder_kind"},
 }
 
-func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
+func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
 	})
@@ -56,7 +56,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestCallbacks(mux, s)
 	mountBlockReactions(serverCtx, mux, s)
 	mountRequestExternalCompletion(mux, s)
-	mountRequestPlans(mux, s)
+	mountRequestPlans(mux, s, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			target, credential, err := requestIdentity(r, s, route.action)
@@ -64,6 +64,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 				publicError(w, err)
 				return
 			}
+			claimActivity.RecordCall(target.Claim)
 			if route.method == "GET" {
 				readWorkRequest(w, r, s, target, credential)
 				return

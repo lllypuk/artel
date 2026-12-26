@@ -141,6 +141,70 @@ func SandboxedAgyCommand(binary string) []string {
 	return []string{binary, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
 }
 
+func unwrapLaunchCommand(command []string) []string {
+	if spec, err := parseLaunch(command); err == nil && len(spec.targetCommand) > 0 {
+		return spec.targetCommand
+	}
+	return command
+}
+
+// ProfileUsesSandbox reports whether a configured adapter command explicitly
+// enables a terminal sandbox (--sandbox) where host CLI binaries or loopback
+// TCP may be unreachable from inside shell tools.
+func ProfileUsesSandbox(command []string) bool {
+	target := unwrapLaunchCommand(command)
+	for _, arg := range target {
+		if arg == "--sandbox" {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsArtelStdioMCP reports whether a profile's command shape matches a
+// sandboxed Agy invocation eligible for the missing-identity MCP fallback
+// (including /usr/bin/env wrappers and versioned/resolved binary names using
+// the flags produced by SandboxedAgyCommand). The ACP client makes the final
+// attachment decision after initialize: recognized non-Agy adapters always
+// veto MCP attachment regardless of command shape, while unrecognized commands
+// attach only if initialize negotiates canonical adapter identity "agy".
+func SupportsArtelStdioMCP(command []string) bool {
+	target := unwrapLaunchCommand(command)
+	if len(target) < 3 {
+		return false
+	}
+	hasACP := false
+	hasSandbox := false
+	for _, arg := range target[1:] {
+		switch arg {
+		case "acp":
+			hasACP = true
+		case "--sandbox":
+			hasSandbox = true
+		}
+	}
+	if !hasACP || !hasSandbox {
+		return false
+	}
+	if filepath.Base(target[0]) == "agy" {
+		return true
+	}
+	gen := SandboxedAgyCommand(target[0])
+	return len(target) == len(gen) && equalStrings(target[1:], gen[1:])
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func AgyAutoOptions() []Option {
 	return []Option{{ID: "mode", Value: "auto"}}
 }

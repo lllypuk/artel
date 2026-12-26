@@ -76,6 +76,8 @@ type TurnObservation struct {
 	SessionCost             *Cost
 	ExplicitTurnCost        bool
 	HandoffClearance        HandoffClearance
+	PermissionDenials       int
+	MCPAttached             bool
 	setupTransportClosed    bool
 }
 
