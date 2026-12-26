@@ -234,6 +234,14 @@ type PilotFlowHistoryArtifact struct {
 	Unit      *PilotFlowUnitArtifact   `json:"unit"`
 }
 
+// PilotFlowReviewTelemetry mirrors store.FlowReviewTelemetryCoverage.
+type PilotFlowReviewTelemetry struct {
+	TotalRounds     *int   `json:"total_rounds"`
+	CompleteRounds  *int   `json:"complete_rounds"`
+	KnownDurationMS *int64 `json:"known_duration_ms"`
+	KnownTokens     *int64 `json:"known_tokens"`
+}
+
 // PilotFlowUnitArtifact mirrors store.FlowUnitHistory.
 type PilotFlowUnitArtifact struct {
 	Item struct {
@@ -241,9 +249,10 @@ type PilotFlowUnitArtifact struct {
 		AttemptsCount *int   `json:"attempts_count"`
 	} `json:"item"`
 	Attempts []struct {
-		AttemptSeq   int    `json:"attempt_seq"`
-		RequestID    string `json:"request_id"`
-		ReviewRounds *int   `json:"review_rounds"`
+		AttemptSeq      int                       `json:"attempt_seq"`
+		RequestID       string                    `json:"request_id"`
+		ReviewRounds    *int                      `json:"review_rounds"`
+		ReviewTelemetry *PilotFlowReviewTelemetry `json:"review_telemetry"`
 	} `json:"attempts"`
 }
 

@@ -273,8 +273,13 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 	if err != nil {
 		return err
 	}
-	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "request_state", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
+	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "request_state", "flow", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
 		return err
+	}
+	if flowObj := jsonObject(keys, "flow"); flowObj != nil {
+		if err := requireCanonicalArtifactKeys(flowObj, "state"); err != nil {
+			return err
+		}
 	}
 	if _, hasCardID := keys["card_id"]; hasCardID {
 		return errors.New("expected request-level stats snapshot, got card/task report (card_id present)")
