@@ -112,6 +112,14 @@ const (
 	HandoffClearanceVeto    = "veto"
 )
 
+// ACP channel reachability observed in memory for one turn claim.
+// Empty string means unobserved (for example in standalone store tests).
+const (
+	ACPChannelUnknown     = ""
+	ACPChannelReached     = "reached"
+	ACPChannelUnreachable = "unreachable"
+)
+
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.
 type ACPTurnFinish struct {
 	Adapter                 *string
@@ -129,6 +137,10 @@ type ACPTurnFinish struct {
 	SessionCost             *ACPTurnCost
 	ExplicitTurnCost        bool
 	HandoffClearance        string
+	PermissionDenials       int
+	MCPAttached             bool
+	ProfileSandboxed        bool
+	ChannelState            string
 	// HandoffEvidence carries caller-verified finish workspace facts from a
 	// tip-lock protected read. Nil leaves server-side handoff recovery off;
 	// older callers do not set it.

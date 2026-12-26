@@ -304,6 +304,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		acpCheck.Status == CheckPass &&
 		(!reviewCheck.Required || reviewCheck.Status == CheckPass)
 
+	hasSandboxedRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) || acp.ProfileUsesSandbox(acpProj.Developer.Command))
 	return ProjectReadinessReport{
 		Ready:      ready,
 		Project:    summary,
@@ -314,7 +315,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 			ACP:       acpCheck,
 			Review:    reviewCheck,
 		},
-		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured),
+		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
 	}, nil
 }
@@ -1012,7 +1013,7 @@ func appendUniqueIssue(issues *[]ReadinessIssue, code, message string) {
 	*issues = append(*issues, ReadinessIssue{Code: code, Message: message})
 }
 
-func buildUnverified(mode domain.ReviewMode, revmuxConfigured bool) []UnverifiedItem {
+func buildUnverified(mode domain.ReviewMode, revmuxConfigured, hasSandboxedRole bool) []UnverifiedItem {
 	items := []UnverifiedItem{
 		{
 			Code:    "adapter_execution_not_run",
@@ -1030,6 +1031,12 @@ func buildUnverified(mode domain.ReviewMode, revmuxConfigured bool) []Unverified
 			Code:    "worktree_creation_not_executed",
 			Message: "Git worktree creation was checked read-only without creating a branch, directory, or running checkout hooks",
 		},
+	}
+	if hasSandboxedRole {
+		items = append(items, UnverifiedItem{
+			Code:    "sandbox_artel_access_not_checked",
+			Message: "Host-only readiness checked executables on the host; in-sandbox access to artelctl, loopback arteld, and the ACP stdio MCP bridge was not executed",
+		})
 	}
 	if mode == domain.ReviewModeRevmux || revmuxConfigured {
 		items = append(items, UnverifiedItem{

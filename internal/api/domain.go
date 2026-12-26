@@ -38,6 +38,15 @@ type serverConfig struct {
 	projectAttachment *app.ProjectAttachmentService
 	revisionDelivery  *app.RevisionDeliveryService
 	deliveryGroups    *app.DeliveryGroupService
+	claimActivity     *app.ACPClaimActivityTracker
+}
+
+// WithClaimActivity attaches an optional in-memory tracker that records when
+// an authenticated active turn claim reaches arteld over HTTP.
+func WithClaimActivity(t *app.ACPClaimActivityTracker) Option {
+	return func(c *serverConfig) {
+		c.claimActivity = t
+	}
 }
 
 // WithACPRuntime configures the shared ACPRuntime refreshed after committed
@@ -111,7 +120,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
-	mountRequests(ctx, mux, s, cfg.workspaces)
+	mountRequests(ctx, mux, s, cfg.workspaces, cfg.claimActivity)
 	mountStats(mux, s)
 	mountFlow(mux, s)
 	mountOverview(mux, s)

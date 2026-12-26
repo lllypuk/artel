@@ -141,6 +141,39 @@ func SandboxedAgyCommand(binary string) []string {
 	return []string{binary, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
 }
 
+// ProfileUsesSandbox reports whether a configured adapter command explicitly
+// enables a terminal sandbox (--sandbox) where host CLI binaries or loopback
+// TCP may be unreachable from inside shell tools.
+func ProfileUsesSandbox(command []string) bool {
+	for _, arg := range command {
+		if arg == "--sandbox" {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsArtelStdioMCP reports whether a profile uses a known sandboxed ACP
+// invocation that launches per-turn stdio mcpServers outside the terminal
+// sandbox (currently sandboxed agy acp --sandbox). Non-Agy adapters with
+// --sandbox keep their existing CLI path and empty mcpServers unless opted in.
+func SupportsArtelStdioMCP(command []string) bool {
+	if len(command) < 3 || filepath.Base(command[0]) != "agy" {
+		return false
+	}
+	hasACP := false
+	hasSandbox := false
+	for _, arg := range command[1:] {
+		switch arg {
+		case "acp":
+			hasACP = true
+		case "--sandbox":
+			hasSandbox = true
+		}
+	}
+	return hasACP && hasSandbox
+}
+
 func AgyAutoOptions() []Option {
 	return []Option{{ID: "mode", Value: "auto"}}
 }

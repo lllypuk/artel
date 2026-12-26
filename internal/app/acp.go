@@ -85,6 +85,10 @@ type ACPWorkers struct {
 	// lock only when CleanupLock is nil.
 	CleanupLock *os.File
 	Workspaces  *RequestWorkspaces
+	// ClaimActivity optionally tracks whether active turn claims reach arteld
+	// over authenticated HTTP so stalled turns can distinguish channel failure
+	// from ordinary no_handoff.
+	ClaimActivity *ACPClaimActivityTracker
 	// CheckAdmission fences new claims and launches when daemon ownership is lost.
 	CheckAdmission func() error
 }
@@ -1097,6 +1101,8 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 		SessionCost:          toStoreTurnCost(obs.SessionCost),
 		ExplicitTurnCost:     obs.ExplicitTurnCost,
 		HandoffClearance:     obs.HandoffClearance.String(),
+		PermissionDenials:    obs.PermissionDenials,
+		MCPAttached:          obs.MCPAttached,
 	}
 }
 
@@ -1545,9 +1551,13 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 				observe(activity)
 			}
 		}}
+	sandboxed := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
+	if w.ClaimActivity != nil {
+		w.ClaimActivity.Begin(a.Claim)
+		defer w.ClaimActivity.Cancel(a.Claim)
+	}
 	runObs, err := runACP(ctx, turn)
-	obs := toStoreTurnFinish(runObs)
-	obs.ProfileKey = key
+	obs := finishTurnObservation(runObs, key, sandboxed, w.ClaimActivity, a.Claim)
 	if err != nil {
 		reason, fErr := acpTurnFailure(err, persistErr, ctx.Err())
 		if persistErr != nil || ctx.Err() != nil {
@@ -1560,6 +1570,34 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 		return reason, obs, key, startMeta, fErr
 	}
 	return "", obs, key, startMeta, nil
+}
+
+func configureTurnMCPBridge(turn *acp.Turn, p acp.Profile, artelctl, endpoint, grantFile string, a *store.ACPAssignment, skill *planningSkillTurn) bool {
+	if acp.SupportsArtelStdioMCP(p.Command) {
+		turn.MCPServer = &acp.MCPStdioServer{
+			Name:    "artel",
+			Command: artelctl,
+			Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile},
+		}
+		turn.MCPPrompt = assignmentMCPPromptWithPlanningSkill(a, skill)
+	}
+	return acp.ProfileUsesSandbox(p.Command)
+}
+
+func finishTurnObservation(runObs acp.TurnObservation, key string, sandboxed bool, tracker *ACPClaimActivityTracker, claim string) store.ACPTurnFinish {
+	obs := toStoreTurnFinish(runObs)
+	obs.ProfileKey = key
+	obs.ProfileSandboxed = sandboxed
+	if tracker != nil {
+		if reached, tracked := tracker.Consume(claim); tracked {
+			if reached {
+				obs.ChannelState = store.ACPChannelReached
+			} else {
+				obs.ChannelState = store.ACPChannelUnreachable
+			}
+		}
+	}
+	return obs
 }
 
 func acpTurnFailure(runErr, persistErr, ctxErr error) (string, error) {
@@ -1602,6 +1640,17 @@ func assignmentPrompt(a *store.ACPAssignment, cli, endpoint, grant string) strin
 	common := fmt.Sprintf(`You are Artel's assigned %s for request %s. Work only in this project's local workspace. The delivery boundary is a locally verified git revision. Do not push, publish the branch, open remote PRs, deploy or perform network delivery. Inspect recorded state and local git before acting, especially after interruption. Never repeat an external action with unknown outcome.
 Use shell tools to run %s requests COMMAND --endpoint %s --agent-file %s [flags]. This private assignment file determines the request. Never read or print its contents. Start by reading show, cards, channel and decisions. Follow next_after with --after on paginated lists. Read COMMAND --help for exact options. Record all decisions, addressed questions, answers and results with these commands, not in ACP chat. A message uses --recipient ADDRESS --text TEXT. End this turn and release the slot once your handoff to another participant is complete (including any dependent cards, approve-card decisions and accompanying messages), after asking a question or replying to a planning consultation (ask or an addressed message to coordinator or a card), after request-review, or after close; a developer starting their own approved card (planned to development) continues the same turn, and an informational message to owner does not wake an agent and must not end the turn without a real handoff, wait or close.
 `, a.Participant, a.RequestID, shellLiteral(cli), shellLiteral(endpoint), shellLiteral(grant))
+	return assignmentPromptWithCommon(a, common)
+}
+
+func assignmentMCPPrompt(a *store.ACPAssignment) string {
+	common := fmt.Sprintf(`You are Artel's assigned %s for request %s. Work only in this project's local workspace. The delivery boundary is a locally verified git revision. Do not push, publish the branch, open remote PRs, deploy or perform network delivery. Inspect recorded state and local git before acting, especially after interruption. Never repeat an external action with unknown outcome.
+Use the attached "artel" MCP tools (artel_show, artel_cards, artel_card, artel_transitions, artel_move, artel_channel, artel_message, artel_decisions, artel_plan, and for coordinator artel_start, artel_add_card, artel_approve_card, artel_save_plan, artel_ask, artel_reviews, artel_review, artel_request_review, artel_close) for all Artel request state, cards, transitions, plans, decisions, and channel messages. Do NOT invoke artelctl via shell, do NOT request sandbox escape, and do NOT search for or read grant/credential files. The "artel" MCP server is already authenticated and strictly scoped to this assignment. Use shell tools only for local workspace code edits, tests, and local git commits inside the sandbox. Start by reading artel_show, artel_cards, artel_channel, and artel_decisions. Follow next_after with the after argument on paginated lists. Record all decisions, addressed questions, answers and results with the artel_* MCP tools (mapping command names like move -> artel_move, message -> artel_message, card -> artel_card, plan -> artel_plan, save-plan -> artel_save_plan, add-card -> artel_add_card, approve-card -> artel_approve_card, request-review -> artel_request_review), not in ACP chat. A message uses artel_message with recipient and text. End this turn and release the slot once your handoff to another participant is complete (including any dependent cards, approve-card decisions and accompanying messages), after asking a question or replying to a planning consultation (artel_ask or an addressed artel_message to coordinator or a card), after artel_request_review, or after artel_close; a developer starting their own approved card (planned to development) continues the same turn, and an informational message to owner does not wake an agent and must not end the turn without a real handoff, wait or close.
+`, a.Participant, a.RequestID)
+	return assignmentPromptWithCommon(a, common)
+}
+
+func assignmentPromptWithCommon(a *store.ACPAssignment, common string) string {
 	if a.ProtocolVersion == domain.RequestProtocolReviewFlow {
 		if a.Participant == domain.Coordinator {
 			return common + `You are the coordinator. Also check review_required in show and read reviews (and review --review UUID for findings or stop reasons). Start a todo request with start. ` + coordinatorAutonomyGuidance + ` ` + coordinatorPlanningConsultationGuidance + ` ` + coordinatorRequestPlanGuidance + ` ` + coordinatorReviewFlowGuidance + coordinatorCloseSummaryGuidance

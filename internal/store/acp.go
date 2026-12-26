@@ -900,6 +900,36 @@ func (s *Store) ReleaseACPSetup(ctx context.Context, a *ACPAssignment, profileKe
 const unknownACP = "turn outcome unknown; inspect the workspace, card, channel and any external outcome before resuming"
 const stalledACP = "turn ended without a recorded handoff; inspect the card and channel before resuming"
 
+// stalledACPReason returns a privacy-safe diagnostic reason when an ACP turn
+// finishes without a recorded handoff. It distinguishes cancelled interactive
+// permission requests, adapter-reported denials, and turns where no
+// authenticated Artel API call was observed from an ordinary no_handoff stall.
+func stalledACPReason(obs ACPTurnFinish) string {
+	if obs.PermissionDenials > 0 {
+		if obs.ChannelState == ACPChannelUnreachable {
+			return "turn ended without a recorded handoff after Artel cancelled interactive permission request(s) and no authenticated Artel API call was observed by arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+		}
+		return "turn ended without a recorded handoff after Artel cancelled interactive permission request(s); inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	if obs.HandoffClearance == HandoffClearanceDenied {
+		if obs.ChannelState == ACPChannelUnreachable {
+			return "turn ended without a recorded handoff after a permission or tool approval was denied and no authenticated Artel API call was observed by arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+		}
+		return "turn ended without a recorded handoff after a permission or tool approval was denied during the turn; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	if obs.ChannelState == ACPChannelUnreachable {
+		switch {
+		case obs.ProfileSandboxed && obs.MCPAttached:
+			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (sandboxed adapter had the Artel stdio MCP bridge attached; inspect adapter MCP support, the card and channel before resuming)"
+		case obs.ProfileSandboxed:
+			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (adapter ran with --sandbox without an Artel MCP bridge; in-sandbox CLI or loopback access may be blocked; inspect the card and channel before resuming)"
+		default:
+			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (artelctl CLI or loopback channel may be unavailable to the adapter; inspect adapter environment, the card and channel before resuming)"
+		}
+	}
+	return stalledACP
+}
+
 func runningTimeoutACPReason(handedOff int) string {
 	handoffStatus := "no handoff recorded"
 	if handedOff == 1 {
@@ -1055,6 +1085,7 @@ func reconcileACPFinishOutcomeTx(
 	a *ACPAssignment,
 	row acpAssignmentFinishRow,
 	setupReason string,
+	obs ACPTurnFinish,
 	tr *acpFinishTransition,
 ) (wakeCoordinator bool, err error) {
 	if row.phase != "running" || tr.next != "idle" {
@@ -1096,7 +1127,7 @@ func reconcileACPFinishOutcomeTx(
 	}
 	if row.handedOff == 1 && setupReason == "" && fs.isStalledHandoff() {
 		tr.next = "blocked"
-		tr.reason = stalledACP
+		tr.reason = stalledACPReason(obs)
 		return false, nil
 	}
 	return false, nil
@@ -1150,7 +1181,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		row.handedOff = 1
 	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
-	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
+	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, obs, &tr)
 	if err != nil {
 		return err
 	}
@@ -1217,7 +1248,7 @@ func resolveACPFinishTransition(
 			tr.reason = ""
 			tr.next = "idle"
 		case setupReason == "":
-			tr.reason = stalledACP
+			tr.reason = stalledACPReason(obs)
 			tr.next = "blocked"
 		case !obs.IsRecovery && obs.FailureKind == "timeout":
 			tr.reason = runningTimeoutACPReason(row.handedOff)

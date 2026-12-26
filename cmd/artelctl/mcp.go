@@ -1,0 +1,1007 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const mcpUsage = "Usage: artelctl mcp --endpoint URL --agent-file PATH"
+
+const (
+	mcpProtocolVersion = "2025-11-25"
+	mcpMaxFrameBytes   = 2 * 1024 * 1024
+)
+
+type mcpRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type mcpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mcpRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mcpRPCError    `json:"error,omitempty"`
+}
+
+type mcpToolSpec struct {
+	Name            string
+	Description     string
+	Method          string
+	PathSuffix      string
+	CoordinatorOnly bool
+	LongTimeout     bool
+	Schema          map[string]any
+	AllowedArgs     map[string]struct{}
+}
+
+type mcpToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type mcpToolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type mcpContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpToolCallResult struct {
+	Content []mcpContentBlock `json:"content"`
+	IsError bool              `json:"isError,omitempty"`
+}
+
+func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("artelctl mcp", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	var endpoint, agentFile string
+	fs.StringVar(&endpoint, "endpoint", "", "local loopback arteld URL")
+	fs.StringVar(&agentFile, "agent-file", "", "private per-turn assignment claim credential file")
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return printOutput(out, mcpUsage)
+	} else if err != nil || fs.NArg() != 0 {
+		return resultFail(errOut, "mcp", 2, mcpUsage)
+	}
+	endpoint = strings.TrimSpace(endpoint)
+	agentFile = strings.TrimSpace(agentFile)
+	if endpoint == "" || local.Endpoint(endpoint) != nil {
+		return resultFail(errOut, "mcp", 2, "invalid loopback endpoint")
+	}
+	if agentFile == "" {
+		return resultFail(errOut, "mcp", 2, "private assignment credential required")
+	}
+	client, grant, err := newMCPClaimClient(endpoint, agentFile)
+	if err != nil {
+		return resultFail(errOut, "mcp", 1, err.Error())
+	}
+	defer closeResultClient(client)
+	if err := serveMCPStdio(in, out, client, grant); err != nil {
+		return resultFail(errOut, "mcp", 1, "MCP stdio transport failed")
+	}
+	return 0
+}
+
+func newMCPClaimClient(endpoint, agentFile string) (resultOwnerClient, app.RequestCredential, error) {
+	var grant app.RequestCredential
+	data, err := local.ReadPrivateFile(agentFile)
+	if err != nil || json.Unmarshal(data, &grant) != nil ||
+		!validCanonicalID(grant.RequestID) || len(grant.Token) != 64 ||
+		(grant.Participant != domain.Coordinator && !validCanonicalID(grant.Participant)) ||
+		!validCanonicalID(grant.Claim) {
+		return resultOwnerClient{}, app.RequestCredential{}, errors.New("invalid assignment claim credential")
+	}
+	if grant.Daemon == nil {
+		return resultOwnerClient{}, app.RequestCredential{}, errors.New("assignment credential has no verified daemon identity")
+	}
+	conn, err := local.PinnedDaemon(endpoint, *grant.Daemon)
+	if err != nil {
+		return resultOwnerClient{}, app.RequestCredential{}, err
+	}
+	client := newAuthenticatedClient(conn, grant.Token)
+	client.participant = grant.Participant
+	client.claim = grant.Claim
+	return client, grant, nil
+}
+
+func serveMCPStdio(in io.Reader, out io.Writer, client resultOwnerClient, grant app.RequestCredential) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), mcpMaxFrameBytes)
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var req mcpRPCRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			if writeErr := enc.Encode(mcpRPCResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &mcpRPCError{Code: -32700, Message: "Parse error"},
+			}); writeErr != nil {
+				return writeErr
+			}
+			continue
+		}
+		if len(req.ID) == 0 {
+			continue
+		}
+		resp := dispatchMCPRequest(client, grant, req)
+		if err := enc.Encode(resp); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func dispatchMCPRequest(client resultOwnerClient, grant app.RequestCredential, req mcpRPCRequest) mcpRPCResponse {
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request"},
+		}
+	}
+	switch req.Method {
+	case "initialize":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": mcpProtocolVersion,
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "artel", "version": "1"},
+			},
+		}
+	case "ping":
+		return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+	case "tools/list":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"tools": mcpToolDefsForParticipant(grant.Participant)},
+		}
+	case "tools/call":
+		res, rpcErr := handleMCPToolCall(client, grant, req.Params)
+		if rpcErr != nil {
+			return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}
+		}
+		return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: res}
+	default:
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32601, Message: "Method not found"},
+		}
+	}
+}
+
+func mcpToolDefsForParticipant(participant string) []mcpToolDef {
+	isCoord := participant == domain.Coordinator
+	defs := make([]mcpToolDef, 0, len(mcpToolCatalog))
+	for _, spec := range mcpToolCatalog {
+		if spec.CoordinatorOnly && !isCoord {
+			continue
+		}
+		defs = append(defs, mcpToolDef{
+			Name:        spec.Name,
+			Description: spec.Description,
+			InputSchema: spec.Schema,
+		})
+	}
+	return defs
+}
+
+func lookupMCPTool(name, participant string) (mcpToolSpec, bool) {
+	isCoord := participant == domain.Coordinator
+	for _, spec := range mcpToolCatalog {
+		if spec.Name != name {
+			continue
+		}
+		if spec.CoordinatorOnly && !isCoord {
+			return mcpToolSpec{}, false
+		}
+		return spec, true
+	}
+	return mcpToolSpec{}, false
+}
+
+func handleMCPToolCall(client resultOwnerClient, grant app.RequestCredential, rawParams json.RawMessage) (mcpToolCallResult, *mcpRPCError) {
+	var params mcpToolCallParams
+	if len(rawParams) == 0 || json.Unmarshal(rawParams, &params) != nil || strings.TrimSpace(params.Name) == "" {
+		return mcpToolCallResult{}, &mcpRPCError{Code: -32602, Message: "Invalid params"}
+	}
+	spec, ok := lookupMCPTool(params.Name, grant.Participant)
+	if !ok {
+		return mcpToolErrorResult("forbidden", "tool is unavailable for this assignment"), nil
+	}
+	args, err := decodeMCPArguments(params.Arguments, spec.AllowedArgs)
+	if err != nil {
+		return mcpToolErrorResult("invalid_request", err.Error()), nil
+	}
+	path, key, body, err := buildMCPToolHTTP(spec, grant.RequestID, args)
+	if err != nil {
+		return mcpToolErrorResult("invalid_request", err.Error()), nil
+	}
+	return executeMCPToolHTTP(client, spec, path, key, body), nil
+}
+
+func decodeMCPArguments(raw json.RawMessage, allowed map[string]struct{}) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]json.RawMessage{}, nil
+	}
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &out); err != nil || out == nil {
+		return nil, errors.New("tool arguments must be a JSON object")
+	}
+	for k := range out {
+		if _, ok := allowed[k]; !ok {
+			return nil, fmt.Errorf("unknown argument %q", k)
+		}
+	}
+	return out, nil
+}
+
+func mcpArgString(args map[string]json.RawMessage, name string, required bool) (string, bool, error) {
+	raw, ok := args[name]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if required {
+			return "", false, fmt.Errorf("%s is required", name)
+		}
+		return "", false, nil
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "", false, fmt.Errorf("%s must be a string", name)
+	}
+	if required && v == "" {
+		return "", false, fmt.Errorf("%s must be non-empty", name)
+	}
+	return v, true, nil
+}
+
+func mcpArgInt64(args map[string]json.RawMessage, name string, required bool) (int64, bool, error) {
+	raw, ok := args[name]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if required {
+			return 0, false, fmt.Errorf("%s is required", name)
+		}
+		return 0, false, nil
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, false, fmt.Errorf("%s must be an integer", name)
+	}
+	return v, true, nil
+}
+
+func mcpArgBool(args map[string]json.RawMessage, name string) (bool, bool, error) {
+	raw, ok := args[name]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return false, false, nil
+	}
+	var v bool
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false, false, fmt.Errorf("%s must be a boolean", name)
+	}
+	return v, true, nil
+}
+
+func mcpArgStringSlice(args map[string]json.RawMessage, name string, required bool) ([]string, bool, error) {
+	raw, ok := args[name]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if required {
+			return nil, false, fmt.Errorf("%s is required", name)
+		}
+		return nil, false, nil
+	}
+	var v []string
+	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
+		return nil, false, fmt.Errorf("%s must be an array of strings", name)
+	}
+	return v, true, nil
+}
+
+func buildMCPToolHTTP(spec mcpToolSpec, requestID string, args map[string]json.RawMessage) (string, string, any, error) {
+	path := "/acp/v1/requests/" + requestID + spec.PathSuffix
+	if strings.Contains(path, "{card}") {
+		card, _, err := mcpArgString(args, "card", true)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if !validCanonicalID(card) {
+			return "", "", nil, errors.New("invalid card identifier")
+		}
+		path = strings.ReplaceAll(path, "{card}", card)
+	}
+	if strings.Contains(path, "{review}") {
+		review, _, err := mcpArgString(args, "review", true)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if !validCanonicalID(review) {
+			return "", "", nil, errors.New("invalid review identifier")
+		}
+		path = strings.ReplaceAll(path, "{review}", review)
+	}
+	if spec.Method == http.MethodGet {
+		q, err := buildMCPQuery(spec.Name, args)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if encoded := q.Encode(); encoded != "" {
+			path += "?" + encoded
+		}
+		return path, "", nil, nil
+	}
+	rawKey, _, err := mcpArgString(args, "idempotency_key", false)
+	if err != nil {
+		return "", "", nil, err
+	}
+	key, err := resultKey(rawKey)
+	if err != nil {
+		return "", "", nil, err
+	}
+	body, err := buildMCPPostBody(spec.Name, args)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return path, key, body, nil
+}
+
+func mcpArgCursor(args map[string]json.RawMessage, name string) (string, bool, error) {
+	raw, ok := args[name]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", false, nil
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		if n < 0 {
+			return "", false, fmt.Errorf("%s must be non-negative", name)
+		}
+		return strconv.FormatInt(n, 10), true, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return "", false, nil
+		}
+		parsed, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || parsed < 0 {
+			return "", false, fmt.Errorf("%s must be a non-negative integer cursor", name)
+		}
+		return strconv.FormatInt(parsed, 10), true, nil
+	}
+	return "", false, fmt.Errorf("%s must be a non-negative integer cursor", name)
+}
+
+func buildMCPQuery(toolName string, args map[string]json.RawMessage) (url.Values, error) {
+	q := url.Values{}
+	if toolName == "artel_plan" {
+		if v, ok, err := mcpArgInt64(args, "version", false); err != nil {
+			return nil, err
+		} else if ok {
+			if v < 1 {
+				return nil, errors.New("version must be positive")
+			}
+			q.Set("version", strconv.FormatInt(v, 10))
+		}
+		return q, nil
+	}
+	if after, ok, err := mcpArgCursor(args, "after"); err != nil {
+		return nil, err
+	} else if ok && after != "" {
+		q.Set("after", after)
+	}
+	if limit, ok, err := mcpArgInt64(args, "limit", false); err != nil {
+		return nil, err
+	} else if ok {
+		if limit < 1 {
+			return nil, errors.New("limit must be positive")
+		}
+		q.Set("limit", strconv.FormatInt(limit, 10))
+	}
+	return q, nil
+}
+
+func buildMCPPostBody(toolName string, args map[string]json.RawMessage) (map[string]any, error) {
+	switch toolName {
+	case "artel_start":
+		return map[string]any{}, nil
+	case "artel_move":
+		return buildMCPMoveBody(args)
+	case "artel_message":
+		return buildMCPMessageBody(args)
+	case "artel_add_card":
+		return buildMCPAddCardBody(args)
+	case "artel_approve_card":
+		return buildMCPApproveCardBody(args)
+	case "artel_save_plan":
+		return buildMCPSavePlanBody(args)
+	case "artel_ask":
+		return buildMCPAskBody(args)
+	case "artel_request_review":
+		return buildMCPRequestReviewBody(args)
+	case "artel_close":
+		return buildMCPCloseBody(args)
+	default:
+		return nil, errors.New("unsupported mutation tool")
+	}
+}
+
+func buildMCPMoveBody(args map[string]json.RawMessage) (map[string]any, error) {
+	state, _, err := mcpArgString(args, "state", true)
+	if err != nil {
+		return nil, err
+	}
+	ver, _, err := mcpArgInt64(args, "expected_version", true)
+	if err != nil || ver < 1 {
+		return nil, errors.New("positive expected_version required")
+	}
+	body := map[string]any{"state": state, "expected_version": ver}
+	if reason, ok, err := mcpArgString(args, "reason", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["reason"] = reason
+	}
+	if rev, ok, err := mcpArgString(args, "revision", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["revision"] = rev
+	}
+	if ra, ok, err := mcpArgString(args, "review_action", false); err != nil {
+		return nil, err
+	} else if ok {
+		if !domain.CardReviewAction(ra) {
+			return nil, errors.New("invalid review_action (expected accept, rework or resubmit)")
+		}
+		body["review_action"] = ra
+	}
+	return body, nil
+}
+
+func buildMCPMessageBody(args map[string]json.RawMessage) (map[string]any, error) {
+	recipient, _, err := mcpArgString(args, "recipient", true)
+	if err != nil {
+		return nil, err
+	}
+	text, _, err := mcpArgString(args, "text", true)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"recipient": recipient, "text": text}, nil
+}
+
+func buildMCPAddCardBody(args map[string]json.RawMessage) (map[string]any, error) {
+	title, _, err := mcpArgString(args, "title", true)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"title": title}
+	if deps, ok, err := mcpArgStringSlice(args, "depends_on", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["depends_on"] = deps
+	}
+	if cons, ok, err := mcpArgBool(args, "consultation"); err != nil {
+		return nil, err
+	} else if ok {
+		body["consultation"] = cons
+	}
+	return body, nil
+}
+
+func buildMCPApproveCardBody(args map[string]json.RawMessage) (map[string]any, error) {
+	ver, _, err := mcpArgInt64(args, "expected_version", true)
+	if err != nil || ver < 1 {
+		return nil, errors.New("positive expected_version required")
+	}
+	reason, _, err := mcpArgString(args, "reason", true)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"expected_version": ver, "reason": reason}
+	if title, ok, err := mcpArgString(args, "title", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["title"] = title
+	}
+	deps, hasDeps, err := mcpArgStringSlice(args, "depends_on", false)
+	if err != nil {
+		return nil, err
+	}
+	clearDeps, hasClear, err := mcpArgBool(args, "clear_depends_on")
+	if err != nil {
+		return nil, err
+	}
+	if hasClear && hasDeps {
+		return nil, errors.New("cannot combine clear_depends_on with depends_on")
+	}
+	if hasDeps {
+		body["depends_on"] = deps
+	} else if clearDeps {
+		body["depends_on"] = []string{}
+	}
+	return body, nil
+}
+
+func buildMCPSavePlanBody(args map[string]json.RawMessage) (map[string]any, error) {
+	ver, _, err := mcpArgInt64(args, "expected_version", true)
+	if err != nil || ver < 0 {
+		return nil, errors.New("non-negative expected_version required")
+	}
+	text, _, err := mcpArgString(args, "text", true)
+	if err != nil {
+		return nil, err
+	}
+	cardIDs, _, err := mcpArgStringSlice(args, "card_ids", true)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"expected_version": ver, "text": text, "card_ids": cardIDs}, nil
+}
+
+func buildMCPAskBody(args map[string]json.RawMessage) (map[string]any, error) {
+	question, _, err := mcpArgString(args, "question", true)
+	if err != nil {
+		return nil, err
+	}
+	scope, _, err := mcpArgString(args, "scope", true)
+	if err != nil {
+		return nil, err
+	}
+	options, _, err := mcpArgStringSlice(args, "options", true)
+	if err != nil {
+		return nil, err
+	}
+	rec, _, err := mcpArgString(args, "recommendation", true)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"question":       question,
+		"scope":          scope,
+		"options":        options,
+		"recommendation": rec,
+	}, nil
+}
+
+func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any, error) {
+	rev, _, err := mcpArgString(args, "revision", true)
+	if err != nil {
+		return nil, err
+	}
+	verif, _, err := mcpArgString(args, "verification", true)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"revision": rev, "verification": verif}
+	if cv, ok, err := mcpArgStringSlice(args, "card_versions", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["card_versions"] = cv
+	}
+	if retryOf, ok, err := mcpArgString(args, "retry_of", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["retry_of"] = retryOf
+	}
+	return body, nil
+}
+
+func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) {
+	rev, _, err := mcpArgString(args, "revision", true)
+	if err != nil {
+		return nil, err
+	}
+	verif, _, err := mcpArgString(args, "verification", true)
+	if err != nil {
+		return nil, err
+	}
+	summary, _, err := mcpArgString(args, "summary", true)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"revision": rev, "verification": verif, "summary": summary}
+	if cv, ok, err := mcpArgStringSlice(args, "card_versions", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["card_versions"] = cv
+	}
+	return body, nil
+}
+
+func executeMCPToolHTTP(client resultOwnerClient, spec mcpToolSpec, path, key string, body any) mcpToolCallResult {
+	reqClient := client
+	if spec.LongTimeout && client.client != nil {
+		cloned := *client.client
+		cloned.Timeout = app.WorkspaceTimeout + 10*time.Second
+		reqClient.client = &cloned
+	}
+	resp, err := reqClient.do(spec.Method, path, key, body)
+	if err != nil {
+		return mcpAmbiguousOrTransportError(spec.Method, key, "arteld request failed or timed out before confirmation", "arteld request failed")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, api.MaxSnapshot+1))
+	if readErr != nil || len(data) > api.MaxSnapshot {
+		return mcpAmbiguousOrTransportError(spec.Method, key, "arteld response was interrupted or exceeded size limit", "failed to read arteld response")
+	}
+	return decodeMCPHTTPResult(spec, key, resp.StatusCode, data)
+}
+
+func mcpAmbiguousOrTransportError(method, key, postDetail, getMsg string) mcpToolCallResult {
+	if method == http.MethodPost && key != "" {
+		return mcpOutcomeUnknownResult(key, postDetail)
+	}
+	return mcpToolErrorResult("transport_error", getMsg)
+}
+
+func decodeMCPHTTPResult(spec mcpToolSpec, key string, statusCode int, data []byte) mcpToolCallResult {
+	if statusCode >= 500 && statusCode <= 599 && spec.Method == http.MethodPost && key != "" {
+		return mcpOutcomeUnknownResult(key, fmt.Sprintf("arteld returned HTTP %d", statusCode))
+	}
+	validSuccess := statusCode == http.StatusOK || (spec.Method == http.MethodPost && statusCode == http.StatusCreated)
+	if validSuccess {
+		if !validMCPSuccessReceipt(spec, data) {
+			if spec.Method == http.MethodPost && key != "" {
+				return mcpOutcomeUnknownResult(key, "arteld returned an unreadable mutation receipt")
+			}
+			return mcpToolErrorResult("invalid_response", "arteld returned invalid JSON response")
+		}
+		return mcpToolCallResult{Content: []mcpContentBlock{{Type: "text", Text: string(data)}}}
+	}
+	var apiErr struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(data, &apiErr) == nil && apiErr.Code != "" && apiErr.Message != "" {
+		return mcpToolErrorResult(apiErr.Code, apiErr.Message)
+	}
+	return mcpToolErrorResult("api_error", fmt.Sprintf("API rejected operation (HTTP %d)", statusCode))
+}
+
+func validMCPSuccessReceipt(spec mcpToolSpec, data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return false
+	}
+	if spec.Method != http.MethodPost {
+		return true
+	}
+	if spec.Name == "artel_save_plan" {
+		var receipt struct {
+			RequestID string `json:"request_id"`
+			Version   int64  `json:"version"`
+		}
+		return json.Unmarshal(trimmed, &receipt) == nil && validCanonicalID(receipt.RequestID) && receipt.Version >= 1
+	}
+	var receipt struct {
+		ID string `json:"id"`
+	}
+	return json.Unmarshal(trimmed, &receipt) == nil && strings.TrimSpace(receipt.ID) != ""
+}
+
+func mcpOutcomeUnknownResult(key, detail string) mcpToolCallResult {
+	payload, _ := json.Marshal(struct {
+		Code           string `json:"code"`
+		Message        string `json:"message"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}{
+		Code:           "outcome_unknown",
+		Message:        fmt.Sprintf("%s; mutation outcome unknown; inspect recorded state or retry the exact same payload with idempotency_key=%s", detail, key),
+		IdempotencyKey: key,
+	})
+	return mcpToolCallResult{
+		Content: []mcpContentBlock{{Type: "text", Text: string(payload)}},
+		IsError: true,
+	}
+}
+
+func mcpToolErrorResult(code, message string) mcpToolCallResult {
+	payload, _ := json.Marshal(struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}{Code: code, Message: message})
+	return mcpToolCallResult{
+		Content: []mcpContentBlock{{Type: "text", Text: string(payload)}},
+		IsError: true,
+	}
+}
+
+func mcpSchema(props map[string]any, required ...string) map[string]any {
+	if props == nil {
+		props = map[string]any{}
+	}
+	s := map[string]any{
+		"type":                 "object",
+		"properties":           props,
+		"additionalProperties": false,
+	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func mcpAllowed(keys ...string) map[string]struct{} {
+	m := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		m[k] = struct{}{}
+	}
+	return m
+}
+
+func mcpStrProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+
+func mcpIntProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+
+func mcpBoolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+
+func mcpStrArrayProp(desc string) map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
+}
+
+var mcpToolCatalog = []mcpToolSpec{
+	{
+		Name:        "artel_show",
+		Description: "Read the current Artel request summary, state, protocol version, and review_required flag.",
+		Method:      http.MethodGet,
+		PathSuffix:  "",
+		Schema:      mcpSchema(nil),
+		AllowedArgs: mcpAllowed(),
+	},
+	{
+		Name:        "artel_cards",
+		Description: "List cards on the current Artel request (paginated via after/limit).",
+		Method:      http.MethodGet,
+		PathSuffix:  "/cards",
+		Schema: mcpSchema(map[string]any{
+			"after": mcpIntProp("Integer pagination cursor from next_after"),
+			"limit": mcpIntProp("Maximum items to return"),
+		}),
+		AllowedArgs: mcpAllowed("after", "limit"),
+	},
+	{
+		Name:        "artel_card",
+		Description: "Read one card by UUID (state, version, review_status, dependencies_ready, unsatisfied_dependencies).",
+		Method:      http.MethodGet,
+		PathSuffix:  "/cards/{card}",
+		Schema:      mcpSchema(map[string]any{"card": mcpStrProp("Canonical card UUID")}, "card"),
+		AllowedArgs: mcpAllowed("card"),
+	},
+	{
+		Name:        "artel_transitions",
+		Description: "List transition history for one card (paginated via after/limit).",
+		Method:      http.MethodGet,
+		PathSuffix:  "/cards/{card}/transitions",
+		Schema: mcpSchema(map[string]any{
+			"card":  mcpStrProp("Canonical card UUID"),
+			"after": mcpIntProp("Integer pagination cursor from next_after"),
+			"limit": mcpIntProp("Maximum items to return"),
+		}, "card"),
+		AllowedArgs: mcpAllowed("card", "after", "limit"),
+	},
+	{
+		Name:        "artel_move",
+		Description: "Transition a card stage or review status (e.g. planned->development, development->review with revision, or review_action accept/rework/resubmit).",
+		Method:      http.MethodPost,
+		PathSuffix:  "/cards/{card}/transition",
+		LongTimeout: true,
+		Schema: mcpSchema(map[string]any{
+			"card":             mcpStrProp("Canonical card UUID"),
+			"state":            mcpStrProp("Target card stage (planned, development, review, testing, pull_request, release, done)"),
+			"expected_version": mcpIntProp("Current card version for optimistic concurrency"),
+			"reason":           mcpStrProp("Optional transition or review reason"),
+			"revision":         mcpStrProp("Full local git commit SHA when submitting or resubmitting to review"),
+			"review_action":    mcpStrProp("Optional review_flow_v1 action: accept, rework, or resubmit"),
+			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
+		}, "card", "state", "expected_version"),
+		AllowedArgs: mcpAllowed("card", "state", "expected_version", "reason", "revision", "review_action", "idempotency_key"),
+	},
+	{
+		Name:        "artel_channel",
+		Description: "Read request channel messages (paginated via after/limit).",
+		Method:      http.MethodGet,
+		PathSuffix:  "/channel",
+		Schema: mcpSchema(map[string]any{
+			"after": mcpIntProp("Integer pagination cursor from next_after"),
+			"limit": mcpIntProp("Maximum items to return"),
+		}),
+		AllowedArgs: mcpAllowed("after", "limit"),
+	},
+	{
+		Name:        "artel_message",
+		Description: "Send an addressed message in the request channel to coordinator, owner, or a card UUID.",
+		Method:      http.MethodPost,
+		PathSuffix:  "/channel",
+		Schema: mcpSchema(map[string]any{
+			"recipient":       mcpStrProp("Recipient address: coordinator, owner, or canonical card UUID"),
+			"text":            mcpStrProp("Message body"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
+		}, "recipient", "text"),
+		AllowedArgs: mcpAllowed("recipient", "text", "idempotency_key"),
+	},
+	{
+		Name:        "artel_decisions",
+		Description: "List recorded owner decisions on the current request (paginated via after/limit).",
+		Method:      http.MethodGet,
+		PathSuffix:  "/decisions",
+		Schema: mcpSchema(map[string]any{
+			"after": mcpIntProp("Integer pagination cursor from next_after"),
+			"limit": mcpIntProp("Maximum items to return"),
+		}),
+		AllowedArgs: mcpAllowed("after", "limit"),
+	},
+	{
+		Name:        "artel_plan",
+		Description: "Read the latest shared request plan or a specific plan version.",
+		Method:      http.MethodGet,
+		PathSuffix:  "/plan",
+		Schema:      mcpSchema(map[string]any{"version": mcpIntProp("Optional positive plan version number")}),
+		AllowedArgs: mcpAllowed("version"),
+	},
+	{
+		Name:            "artel_start",
+		Description:     "Coordinator only: start a todo request and initialize its isolated workspace.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/start",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema:          mcpSchema(map[string]any{"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key")}),
+		AllowedArgs:     mcpAllowed("idempotency_key"),
+	},
+	{
+		Name:            "artel_add_card",
+		Description:     "Coordinator only: create a planned card with optional dependencies and consultation hold.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/cards",
+		CoordinatorOnly: true,
+		Schema: mcpSchema(map[string]any{
+			"title":           mcpStrProp("Card title"),
+			"depends_on":      mcpStrArrayProp("Optional list of prerequisite card UUIDs"),
+			"consultation":    mcpBoolProp("Hold card in consultation=pending before development"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "title"),
+		AllowedArgs: mcpAllowed("title", "depends_on", "consultation", "idempotency_key"),
+	},
+	{
+		Name:            "artel_approve_card",
+		Description:     "Coordinator only: approve a consultation=pending planned card for development.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/cards/{card}/approve",
+		CoordinatorOnly: true,
+		Schema: mcpSchema(map[string]any{
+			"card":             mcpStrProp("Canonical card UUID"),
+			"expected_version": mcpIntProp("Current card version"),
+			"reason":           mcpStrProp("Approval rationale"),
+			"title":            mcpStrProp("Optional updated card title"),
+			"depends_on":       mcpStrArrayProp("Optional replacement prerequisite card UUIDs"),
+			"clear_depends_on": mcpBoolProp("Clear card dependencies (mutually exclusive with depends_on)"),
+			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "card", "expected_version", "reason"),
+		AllowedArgs: mcpAllowed("card", "expected_version", "reason", "title", "depends_on", "clear_depends_on", "idempotency_key"),
+	},
+	{
+		Name:            "artel_save_plan",
+		Description:     "Coordinator only: save a new immutable version of the shared request plan.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/plan",
+		CoordinatorOnly: true,
+		Schema: mcpSchema(map[string]any{
+			"expected_version": mcpIntProp("Current plan version (0 for initial plan)"),
+			"text":             mcpStrProp("Plan text"),
+			"card_ids":         mcpStrArrayProp("Canonical card UUIDs covered by this plan"),
+			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "expected_version", "text", "card_ids"),
+		AllowedArgs: mcpAllowed("expected_version", "text", "card_ids", "idempotency_key"),
+	},
+	{
+		Name:            "artel_ask",
+		Description:     "Coordinator only: ask the owner a genuine product/policy decision with options and recommendation.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/decisions",
+		CoordinatorOnly: true,
+		Schema: mcpSchema(map[string]any{
+			"question":        mcpStrProp("Decision question for the owner"),
+			"scope":           mcpStrProp("Decision scope"),
+			"options":         mcpStrArrayProp("Concise option labels"),
+			"recommendation":  mcpStrProp("Recommended option"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "question", "scope", "options", "recommendation"),
+		AllowedArgs: mcpAllowed("question", "scope", "options", "recommendation", "idempotency_key"),
+	},
+	{
+		Name:            "artel_reviews",
+		Description:     "Coordinator only: list external revmux review rounds on the current request.",
+		Method:          http.MethodGet,
+		PathSuffix:      "/reviews",
+		CoordinatorOnly: true,
+		Schema: mcpSchema(map[string]any{
+			"after": mcpIntProp("Integer pagination cursor from next_after"),
+			"limit": mcpIntProp("Maximum items to return"),
+		}),
+		AllowedArgs: mcpAllowed("after", "limit"),
+	},
+	{
+		Name:            "artel_review",
+		Description:     "Coordinator only: inspect one external revmux review round by UUID.",
+		Method:          http.MethodGet,
+		PathSuffix:      "/reviews/{review}",
+		CoordinatorOnly: true,
+		Schema:          mcpSchema(map[string]any{"review": mcpStrProp("Canonical review UUID")}, "review"),
+		AllowedArgs:     mcpAllowed("review"),
+	},
+	{
+		Name:            "artel_request_review",
+		Description:     "Coordinator only: request an external revmux review round for the verified local revision.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/reviews",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema: mcpSchema(map[string]any{
+			"revision":        mcpStrProp("Full verified local commit SHA"),
+			"verification":    mcpStrProp("Verification summary for the revision"),
+			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
+			"retry_of":        mcpStrProp("Optional prior degraded review UUID when retrying"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "revision", "verification"),
+		AllowedArgs: mcpAllowed("revision", "verification", "card_versions", "retry_of", "idempotency_key"),
+	},
+	{
+		Name:            "artel_close",
+		Description:     "Coordinator only: close the request with the verified local revision, verification, summary, and card versions.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/close",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema: mcpSchema(map[string]any{
+			"revision":        mcpStrProp("Full verified local commit SHA"),
+			"verification":    mcpStrProp("Verification summary"),
+			"summary":         mcpStrProp("Concise final summary in the owner's language"),
+			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "revision", "verification", "summary"),
+		AllowedArgs: mcpAllowed("revision", "verification", "summary", "card_versions", "idempotency_key"),
+	},
+}
+
+func runMCP(args []string, out, errOut io.Writer) int {
+	return mcpCmd(args, os.Stdin, out, errOut)
+}

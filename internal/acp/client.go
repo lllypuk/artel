@@ -174,6 +174,7 @@ func (c *rpc) incoming(f frame) error {
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
+		c.obs.PermissionDenials++
 		c.handoff.observeDenied()
 		reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
 	} else {
@@ -477,11 +478,32 @@ func (c *rpc) setConfigOption(sessionID string, want desiredOption) (session, er
 	return updated, nil
 }
 
+// MCPStdioEnv represents one environment variable entry passed to a stdio MCP
+// server launched by an ACP adapter.
+type MCPStdioEnv struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MCPStdioServer describes one standard ACP v1 stdio MCP server passed via
+// session/new and session/load mcpServers. Never attached in research mode.
+type MCPStdioServer struct {
+	Name    string        `json:"name"`
+	Command string        `json:"command"`
+	Args    []string      `json:"args"`
+	Env     []MCPStdioEnv `json:"env"`
+}
+
 type Turn struct {
 	Profile                                         Profile
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
-	BeforePrompt                                    func(sessionID string, info SessionInfo) error
+	// MCPServer attaches a per-turn scoped stdio MCP server in session/new and
+	// session/load for sandboxed adapters (never used in research mode).
+	MCPServer *MCPStdioServer
+	// MCPPrompt overrides Prompt when MCPServer is attached to the session.
+	MCPPrompt    string
+	BeforePrompt func(sessionID string, info SessionInfo) error
 	// OnActivity runs on the ACP reader and must return without waiting on I/O.
 	OnActivity func(domain.ACPActivity)
 	// HandoffSignalComplete declares that a trusted adapter reports every tool
@@ -555,7 +577,11 @@ func (c *rpc) run(t Turn) (obs TurnObservation, err error) {
 		c.activity = &promptActivity{emit: t.OnActivity, calls: make(map[string]domain.ACPActivity)}
 		defer func() { c.activity = nil }()
 	}
-	return c.prompt(t.Prompt, s.ID)
+	promptText := t.Prompt
+	if c.obs.MCPAttached && t.MCPPrompt != "" {
+		promptText = t.MCPPrompt
+	}
+	return c.prompt(promptText, s.ID)
 }
 
 func (c *rpc) beforePrompt(t Turn, sessionID string) error {
@@ -596,7 +622,25 @@ func (c *rpc) prompt(text, sessionID string) (TurnObservation, error) {
 	return c.obs, nil
 }
 func (c *rpc) session(t Turn, load bool) (session, bool, error) {
-	params := object{"cwd": t.Workspace, "mcpServers": []object{}}
+	mcpServers := []object{}
+	attachMCP := c.research == nil && t.MCPServer != nil && t.MCPServer.Name != "" && t.MCPServer.Command != ""
+	if attachMCP {
+		args := t.MCPServer.Args
+		if args == nil {
+			args = []string{}
+		}
+		env := t.MCPServer.Env
+		if env == nil {
+			env = []MCPStdioEnv{}
+		}
+		mcpServers = append(mcpServers, object{
+			"name":    t.MCPServer.Name,
+			"command": t.MCPServer.Command,
+			"args":    args,
+			"env":     env,
+		})
+	}
+	params := object{"cwd": t.Workspace, "mcpServers": mcpServers}
 	var s session
 	if load && t.PreviousSession != "" {
 		params["sessionId"] = t.PreviousSession
@@ -604,6 +648,7 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		err := c.call("session/load", params, &s)
 		if err == nil && len(s.Options) > 0 {
 			s.ID = t.PreviousSession
+			c.obs.MCPAttached = attachMCP
 			return s, true, nil
 		}
 		if errors.Is(err, errTransportClosed) {
@@ -622,6 +667,7 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		return s, false, errors.New("adapter returned invalid session")
 	}
 	c.sessionID = s.ID
+	c.obs.MCPAttached = attachMCP
 	return s, false, nil
 }
 
