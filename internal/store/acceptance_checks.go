@@ -600,7 +600,7 @@ func (t *requestTx) resolveReadyInspectionRevision(
 	if shared := sharedCardRevision(cards); shared != "" {
 		return shared, nil
 	}
-	return t.latestFullWaiverRevision(criteria)
+	return "", nil
 }
 
 func (t *requestTx) latestReviewRevisionForCards(cards []domain.VerifiedCard) (string, error) {
@@ -637,61 +637,6 @@ func sharedCardRevision(cards []domain.VerifiedCard) string {
 		}
 	}
 	return first
-}
-
-// latestFullWaiverRevision infers the candidate revision for a multi-card
-// request whose checks were satisfied exclusively via waivers (no check run or
-// review yet), requiring every waiver to cover criteria.Version and post-date
-// the latest accepted card timestamp so stale waivers before a rework never win.
-func (t *requestTx) latestFullWaiverRevision(criteria *domain.RequestAcceptanceCriteria) (string, error) {
-	if criteria == nil || len(criteria.Checks) == 0 {
-		return "", nil
-	}
-	waivers, err := loadRequestAcceptanceWaiversTx(t.ctx, t.tx, t.RequestID)
-	if err != nil || len(waivers) == 0 {
-		return "", err
-	}
-	cardsMap, err := loadRequestCardsMapTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return "", err
-	}
-	var latestAcceptedAt string
-	for _, c := range cardsMap {
-		if c.Acceptance != nil && c.Acceptance.AcceptedAt > latestAcceptedAt {
-			latestAcceptedAt = c.Acceptance.AcceptedAt
-		}
-	}
-	requiredIDs := make(map[string]struct{}, len(criteria.Checks))
-	for _, spec := range criteria.Checks {
-		requiredIDs[spec.ID] = struct{}{}
-	}
-	// Walk newest waivers first to find the most recent revision where all
-	// required checks have valid waivers for criteria.Version.
-	byRev := make(map[string]map[string]struct{})
-	var revOrder []string
-	for i := len(waivers) - 1; i >= 0; i-- {
-		w := waivers[i]
-		if w.CriteriaVersion != criteria.Version || !validRevision(w.Revision) {
-			continue
-		}
-		if _, ok := requiredIDs[w.CheckID]; !ok {
-			continue
-		}
-		if latestAcceptedAt != "" && w.CreatedAt < latestAcceptedAt {
-			continue
-		}
-		if byRev[w.Revision] == nil {
-			byRev[w.Revision] = make(map[string]struct{})
-			revOrder = append(revOrder, w.Revision)
-		}
-		byRev[w.Revision][w.CheckID] = struct{}{}
-	}
-	for _, r := range revOrder {
-		if len(byRev[r]) == len(requiredIDs) {
-			return r, nil
-		}
-	}
-	return "", nil
 }
 
 func (t *requestTx) enrichRequestAcceptance(req *domain.Request) error {

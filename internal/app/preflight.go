@@ -447,10 +447,20 @@ func (r *ProjectReadiness) buildVerifierPreflight(
 			Message: "project repository boundary roots could not be verified for verifier isolation",
 		})
 	}
-	var headTree *headTreeSnapshotIndex
-	if anyCheckHasRequiredPaths(proj.DeliveryChecks.Checks) {
-		idx := loadHeadTreeSnapshotIndex(ctx, projectRoot, headRev)
-		headTree = &idx
+	// Always validate the committed HEAD tree snapshot whenever a verifier is
+	// configured: runtime export rejects gitlinks, unsafe/dangling symlinks,
+	// and unreadable trees regardless of whether required_paths is declared.
+	idx := loadHeadTreeSnapshotIndex(ctx, projectRoot, headRev)
+	headTree := &idx
+	if !headTree.available {
+		reason := headTree.errReason
+		if reason == "" {
+			reason = "head_snapshot_invalid"
+		}
+		out.Issues = append(out.Issues, ReadinessIssue{
+			Code:    "verifier_head_snapshot_invalid",
+			Message: "committed HEAD snapshot cannot be exported safely for verifier execution (" + reason + ")",
+		})
 	}
 
 	names := collectVerifierProfileNames(proj.DeliveryChecks.Checks, filterProfiles)
@@ -472,15 +482,6 @@ func (r *ProjectReadiness) buildVerifierPreflight(
 		out.Status = CheckFail
 	}
 	return out, reqOutcomes
-}
-
-func anyCheckHasRequiredPaths(checks map[string]acp.DeliveryCheck) bool {
-	for _, c := range checks {
-		if len(c.RequiredPaths) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *ProjectReadiness) preflightProtectedPaths(ctx context.Context, snap *ACPRuntimeSnapshot, projectRoot, repoCommonDir string) ([]string, error) {
@@ -638,6 +639,12 @@ func inspectVerifierProfile(
 		Tools:     []ToolPreflightStatus{},
 		Paths:     []PathPreflightStatus{},
 		Issues:    []ReadinessIssue{},
+	}
+	if headTree == nil || !headTree.available {
+		pf.Issues = append(pf.Issues, ReadinessIssue{
+			Code:    "verifier_head_snapshot_invalid",
+			Message: "committed HEAD snapshot is not safely exportable for verifier execution",
+		})
 	}
 	if !prlimitOK {
 		pf.Issues = append(pf.Issues, ReadinessIssue{

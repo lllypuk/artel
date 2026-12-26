@@ -20,6 +20,7 @@ const (
 	cleanupQuarantineDirName = ".cleanup-quarantine"
 	cleanupStageSuffix       = ".staged"
 	cleanupDeleteSuffix      = ".deleting"
+	cleanupLockTempPrefix    = ".artel-cleanup-lock-"
 )
 
 // CleanupGitInspection reports the read-only Git safety verdict for one
@@ -305,10 +306,11 @@ func (m Manager) RemoveCleanedWorktreeFenced(
 		return verifyErr
 	}
 
-	// Acquire exclusive per-worktree index.lock & HEAD.lock (O_CREAT|O_EXCL)
-	// before crossing the point of no return so no concurrent Git process can
-	// hold or acquire a live worktree lock during deletion.
-	releaseWTLocks, wtLockErr := acquireCleanupWorktreeLocks(binding.Identity.AdminGitDir)
+	// Acquire exclusive per-worktree index.lock & HEAD.lock via atomic hardlink
+	// of a sentinel-stamped file so (a) no concurrent Git process can hold or
+	// acquire a live lock during deletion and (b) crash recovery of a .staged
+	// checkout removes ONLY Artel's own cleanup locks, never another Git process's.
+	releaseWTLocks, wtLockErr := acquireCleanupWorktreeLocks(binding.Identity.AdminGitDir, binding.Identity.AdminMarker)
 	if wtLockErr != nil {
 		_ = os.Rename(stagedPath, binding.WorktreePath)
 		return fmt.Errorf("%w: active worktree lock detected before removal: %w", ErrWorktreeDirty, wtLockErr)
@@ -334,26 +336,57 @@ func (m Manager) RemoveCleanedWorktreeFenced(
 	return nil
 }
 
-func acquireCleanupWorktreeLocks(adminDir string) (func(), error) {
-	indexLock := filepath.Join(adminDir, "index.lock")
-	headLock := filepath.Join(adminDir, "HEAD.lock")
-	// #nosec G304 -- verified private worktree admin directory
-	fIdx, err := os.OpenFile(indexLock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+func cleanupLockSentinel(adminMarker string) []byte {
+	return []byte("artel-cleanup-lock:" + adminMarker + "\n")
+}
+
+func acquireCleanupWorktreeLocks(adminDir, adminMarker string) (func(), error) {
+	sentinel := cleanupLockSentinel(adminMarker)
+	tmpPath := filepath.Join(adminDir, cleanupLockTempPrefix+uuid.NewV4().String())
+	if err := os.WriteFile(tmpPath, sentinel, 0o600); err != nil {
 		return nil, err
 	}
-	_ = fIdx.Close()
-	// #nosec G304 -- verified private worktree admin directory
-	fHead, err := os.OpenFile(headLock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	indexLock := filepath.Join(adminDir, "index.lock")
+	headLock := filepath.Join(adminDir, "HEAD.lock")
+	// Hardlink provides atomic O_EXCL creation with sentinel content present from nanosecond zero.
+	if err := os.Link(tmpPath, indexLock); err != nil {
+		return nil, err
+	}
+	if err := os.Link(tmpPath, headLock); err != nil {
 		_ = os.Remove(indexLock)
 		return nil, err
 	}
-	_ = fHead.Close()
 	return func() {
 		_ = os.Remove(headLock)
 		_ = os.Remove(indexLock)
 	}, nil
+}
+
+// removeOwnedCleanupWorktreeLocks deletes index.lock, HEAD.lock, and temp lock
+// files in adminDir ONLY when their content matches this workspace's cleanup
+// sentinel (never touching another Git process's real lock).
+func removeOwnedCleanupWorktreeLocks(adminDir, adminMarker string) {
+	if adminDir == "" || adminMarker == "" {
+		return
+	}
+	sentinel := cleanupLockSentinel(adminMarker)
+	for _, name := range []string{"HEAD.lock", "index.lock"} {
+		p := filepath.Join(adminDir, name)
+		// #nosec G304 -- verified private worktree admin directory
+		raw, err := os.ReadFile(p)
+		if err == nil && bytes.Equal(raw, sentinel) {
+			_ = os.Remove(p)
+		}
+	}
+	if entries, err := os.ReadDir(adminDir); err == nil {
+		for _, ent := range entries {
+			if strings.HasPrefix(ent.Name(), cleanupLockTempPrefix) {
+				_ = os.Remove(filepath.Join(adminDir, ent.Name()))
+			}
+		}
+	}
 }
 
 func removeAdminDirMarkerLast(adminDir string) error {
@@ -536,8 +569,10 @@ func (m Manager) ReconcileInterruptedCleanup(ctx context.Context, binding store.
 		return false, false
 	}
 
-	// Reversible pre-delete stage: restore intact checkout; NEVER fall through on error.
+	// Reversible pre-delete stage: remove any Artel-owned pre-delete sentinel
+	// locks and restore the intact checkout; NEVER fall through on error.
 	if len(stagedPaths) > 0 {
+		removeOwnedCleanupWorktreeLocks(binding.Identity.AdminGitDir, binding.Identity.AdminMarker)
 		if !wtExists {
 			if err := os.Rename(stagedPaths[0], binding.WorktreePath); err != nil {
 				return false, false
@@ -547,6 +582,7 @@ func (m Manager) ReconcileInterruptedCleanup(ctx context.Context, binding store.
 	}
 
 	if wtExists {
+		removeOwnedCleanupWorktreeLocks(binding.Identity.AdminGitDir, binding.Identity.AdminMarker)
 		if verifyCheckoutFSIdentity(binding) == nil && verifyAdminDirOwnership(binding) == nil {
 			return true, false
 		}

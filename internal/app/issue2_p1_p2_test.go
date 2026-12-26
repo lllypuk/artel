@@ -920,17 +920,16 @@ func TestPreflightConfiguredVerifierAndDanglingSymlink(t *testing.T) {
 		t.Fatalf("broken configured verifier must fail preflight even without baseline checks: %+v", repBroken)
 	}
 
-	// [11]: Committed dangling symlink in required_paths MUST fail preflight.
+	// [11] & revmux 04 [0]: Committed dangling symlink MUST fail preflight even when required_paths is EMPTY!
 	repDangling, err := makeReadiness(acp.DeliveryCheck{
-		Command:       []string{goodVerifier},
-		Isolation:     acp.DeliveryCheckIsolationExternal,
-		RequiredPaths: []string{"dangling.js"},
+		Command:   []string{goodVerifier},
+		Isolation: acp.DeliveryCheckIsolationExternal,
 	}).Preflight(t.Context(), proj.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if repDangling.Ready || repDangling.Verifier.Status != CheckFail {
-		t.Fatalf("dangling committed symlink must fail preflight: %+v", repDangling)
+		t.Fatalf("dangling committed symlink must fail preflight even without required_paths: %+v", repDangling)
 	}
 }
 
@@ -1295,5 +1294,44 @@ func TestRevmux03CleanupIndexLockMovedWorktreeAndEmptyAdminDir(t *testing.T) {
 	wsEmptyAfter, _, _ := s.RequestWorkspace(t.Context(), rEmpty)
 	if wsEmptyAfter.State != store.RequestWorkspaceCleaned {
 		t.Fatalf("expected empty-admin-dir workspace finished to cleaned, got %s", wsEmptyAfter.State)
+	}
+
+	// revmux 04 [2]: Crash after creating Artel cleanup sentinel locks before .deleting rename
+	// must clean up ONLY Artel's locks on recovery and return cleanly to 'ready'.
+	rStagedLock, _ := mkMerged("staged_lock_crash")
+	assertStagedSentinelLocksCleanedOnRecovery(t, s, ws, proj.ID, rStagedLock)
+}
+
+func assertStagedSentinelLocksCleanedOnRecovery(t *testing.T, s *store.Store, ws *RequestWorkspaces, projectID, reqID string) {
+	t.Helper()
+	wsSL, _, _ := s.RequestWorkspace(t.Context(), reqID)
+	if err := s.BeginWorktreeCleanup(t.Context(), projectID, reqID, uuid.NewV4().String(), wsSL); err != nil {
+		t.Fatal(err)
+	}
+	qDir := filepath.Join(filepath.Dir(wsSL.WorktreePath), ".cleanup-quarantine")
+	if err := os.MkdirAll(qDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(wsSL.WorktreePath, filepath.Join(qDir, reqID+"-nonce.staged")); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := []byte("artel-cleanup-lock:" + wsSL.Identity.AdminMarker + "\n")
+	if err := os.WriteFile(filepath.Join(wsSL.Identity.AdminGitDir, "index.lock"), sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsSL.Identity.AdminGitDir, "HEAD.lock"), sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.RecoverInterruptedWorktreeCleanups(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wsSLAfter, _, _ := s.RequestWorkspace(t.Context(), reqID)
+	if wsSLAfter.State != store.RequestWorkspaceReady {
+		t.Fatalf("expected staged-lock crash rolled back to ready, got %s", wsSLAfter.State)
+	}
+	for _, lf := range []string{"index.lock", "HEAD.lock"} {
+		if _, statErr := os.Lstat(filepath.Join(wsSL.Identity.AdminGitDir, lf)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected Artel cleanup lock %s removed on recovery, err=%v", lf, statErr)
+		}
 	}
 }
