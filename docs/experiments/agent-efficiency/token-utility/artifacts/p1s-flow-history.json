@@ -1,0 +1,19 @@
+{
+  "project_id": "proj-synthetic-example",
+  "window": {
+    "as_of": "2026-12-26T10:30:00Z",
+    "from": "2026-11-28T10:30:00Z",
+    "to": "2026-12-26T10:30:00Z"
+  },
+  "unit": {
+    "item": {
+      "unit_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "state": "delivered",
+      "boundary": "local_acceptance",
+      "attempts_count": 1
+    },
+    "attempts": [
+      {"attempt_seq": 1, "request_id": "22222222-2222-4222-8222-222222222222", "state": "done", "created_at": "2026-12-26T10:00:00Z", "review_rounds": 1}
+    ]
+  }
+}

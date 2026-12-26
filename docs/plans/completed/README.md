@@ -4,7 +4,13 @@
 
 ## Artel v3
 
-[v0.3.0 · 2. Метрики потока и ожиданий](20261225-flow-metrics.md) выполнен 25 декабря 2026 года: добавлена схема v37 (`flow_units`, `flow_attempts`, `flow_checks`, `flow_project_calendars`), учёт границ `local_acceptance`/`target_branch`, внешние проверки, `--responder-kind`, единый снимок `artelctl stats flow` (`409 stale_snapshot`) и read-only экран «Поток» в `arteltui` (`f`/`а`).
+[v0.3.0 · 4. Восстановление после `no_handoff` силами Артели](20261225-no-handoff-recovery.md) реализован в `main` (`d7417fd`, схема v38): после штатного `end_turn` без передачи в `review_flow_v1` `arteld` проверяет claim-scoped квитанцию перехода своей карточки в `development` и новый чистый проверенный `HEAD`, в той же транзакции записывает одно серверное факт-сообщение координатору без вызова модели и экспортирует `handoff_fact_messages` и `owner_unblocks_per_100_completed_turns` в `reliability`. Живой пилот остаётся отдельным шагом.
+
+[v0.3.0 · 3. Срок проверки: когда запускать полный `pre-mr`](20261225-check-order.md) реализован в `main`: добавлен офлайн-инструмент `scripts/check_order.py` (`stamp` / `report`), протокол A/B-сравнения и автономная фикстура ([`check-order/README.md`](../../experiments/agent-efficiency/check-order/README.md)). Живой пилот на шести задачах остаётся отдельным шагом.
+
+[v0.3.0 · 2. Метрики потока и ожиданий](20261225-flow-metrics.md) выполнен 25 декабря 2026 года: добавлена схема v37 (`flow_units`, `flow_attempts`, `flow_checks`, `flow_project_calendars`), учёт границ `local_acceptance`/`target_branch`, внешние проверки, `--responder-kind`, единый снимок `artelctl stats flow` (`409 stale_snapshot`) и read-only экран «Поток» в `arteltui` (`f`/`а`). Ручная проверка владельца и живой пилот остаются отдельным шагом.
+
+[v0.3.0 · 1. Исправления внутри «Ревью» и промежуточная приёмка](20261224-review-flow.md) реализован в `main` (схема v36, `review_flow_v1`): разделены этап задачи, действие внутри стадии (`accept`, `rework`, `resubmit`), промежуточная приёмка ревизии и атомарный переход в `done` на `close`. Итоговая ручная приёмка и живой пилот остаются отдельным шагом.
 
 [Исследование эпика через штатную песочницу агента](20261224-native-only.md) выполнено: убраны Landlock/seccomp и обе исследовательские ВМ, оставлена штатная песочница доверенного адаптера `native` с Linux-надзором и полным Linux CI.
 
