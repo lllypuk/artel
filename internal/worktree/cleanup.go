@@ -121,11 +121,15 @@ func (m Manager) InspectWorktreeForCleanup(
 	if hasGitOperationInProgress(binding.Identity.AdminGitDir) {
 		addReason("git_operation_in_progress")
 	}
+	if hasRetainedAdminData(binding.Identity.AdminGitDir) {
+		addReason("retained_submodule_repository")
+	}
 	if nested, nErr := hasNestedGitMetadata(binding.WorktreePath); nErr != nil || nested {
 		addReason("nested_git_repository")
 	}
 	out.Clean = checkCleanupIgnoredClean(ctx, binding.Identity.AdminGitDir, binding.WorktreePath, addReason) &&
-		!slices.Contains(out.Reasons, "nested_git_repository")
+		!slices.Contains(out.Reasons, "nested_git_repository") &&
+		!slices.Contains(out.Reasons, "retained_submodule_repository")
 
 	anc, err := isAncestor(ctx, defaultGitTimeout, binding.ProjectRoot, verified.HeadRevision, targetRev)
 	if err != nil || !anc {
@@ -451,6 +455,9 @@ func verifyQuarantinedWorktreeBeforeDelete(ctx context.Context, binding store.Re
 	if nested, nErr := hasNestedGitMetadata(stagedPath); nErr != nil || nested {
 		return fmt.Errorf("%w: nested git repository detected before removal", ErrWorktreeDirty)
 	}
+	if hasRetainedAdminData(adminDir) {
+		return fmt.Errorf("%w: retained submodule repository detected in worktree admin dir", ErrWorkspaceAmbiguous)
+	}
 	var lateReasons []string
 	if !checkCleanupIgnoredClean(ctx, adminDir, stagedPath, func(r string) {
 		lateReasons = append(lateReasons, r)
@@ -747,26 +754,33 @@ func WorktreePathExists(path string) bool {
 	return err == nil
 }
 
-// VerifyCandidateTipForCards performs a read-only verification of binding's
-// bound branch tip and confirms every accepted card revision in cardRevs is
-// strictly an ancestor of that tip. Returns the verified tip SHA when all cards
-// are integrated into the bound branch, or an error otherwise.
+// hasRetainedAdminData fails closed if the linked worktree's admin directory
+// holds retained submodule repositories ('modules') or local object storage
+// ('objects') whose unpushed commits would be lost if the admin dir is deleted.
+func hasRetainedAdminData(adminGitDir string) bool {
+	if adminGitDir == "" {
+		return true
+	}
+	for _, name := range []string{"modules", "objects"} {
+		_, err := os.Lstat(filepath.Join(adminGitDir, name))
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyCandidateTipForCards delegates directly to ValidateCloseRevisions on
+// binding's live verified HEAD so close-readiness matches the exact Git close,
+// run-checks, and review admission rules (including single-card exact match,
+// HEAD != base, and card revisions strictly in (base, tip]).
 func (m Manager) VerifyCandidateTipForCards(ctx context.Context, binding store.RequestWorkspace, cardRevs []string) (string, error) {
 	verified, err := m.Verify(ctx, binding)
 	if err != nil {
 		return "", err
 	}
-	if verified.HeadRevision == "" || verified.HeadRevision != verified.BranchRevision {
-		return "", ErrBranchMismatch
-	}
-	for _, rev := range cardRevs {
-		if !validAnyCommitSHA(rev) {
-			return "", ErrRevisionMismatch
-		}
-		anc, err := isAncestor(ctx, defaultGitTimeout, binding.ProjectRoot, rev, verified.HeadRevision)
-		if err != nil || !anc {
-			return "", ErrAncestryViolation
-		}
+	if _, err := m.ValidateCloseRevisions(ctx, binding, verified.HeadRevision, cardRevs); err != nil {
+		return "", err
 	}
 	return verified.HeadRevision, nil
 }

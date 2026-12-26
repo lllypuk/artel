@@ -28,10 +28,13 @@ func (w *RequestWorkspaces) InspectRequestChain(
 	}
 	for i := range chain.Nodes {
 		n := &chain.Nodes[i]
-		// If the node is still in_progress with a live ready worktree and no
-		// result yet, inspect live branch tip as HeadRevision and re-enrich
-		// multi-card waiver-only progress if applicable.
-		if n.HeadRevision == "" {
+		// For any open in_progress node with a ready worktree, ALWAYS sync
+		// HeadRevision and LocalDiffRange to the live verified branch tip (or
+		// clear stale head/diff fields if the worktree is detached/invalid) so
+		// head, diffs, acceptance status, and progress never diverge.
+		if n.State == "in_progress" {
+			n.HeadRevision = ""
+			n.LocalDiffRange = ""
 			if ws, ok := data.Workspaces[n.RequestID]; ok && ws.State == "ready" {
 				if verified, vErr := w.currentManager().Verify(ctx, ws); vErr == nil && verified.HeadRevision != "" {
 					n.HeadRevision = verified.HeadRevision
@@ -40,8 +43,6 @@ func (w *RequestWorkspaces) InspectRequestChain(
 					}
 				}
 			}
-		}
-		if n.State == "in_progress" {
 			w.enrichOpenChainNodeProgress(ctx, n)
 		}
 		if n.RequestID == chain.TargetRequestID {

@@ -81,7 +81,7 @@ func buildRequestProgressTxWithHint(
 		}
 	}
 
-	blocked, checkAdmissionBlocked, err := requestProgressBlockersTx(ctx, tx, req)
+	blocked, checkAdmissionBlocked, activeChecks, err := requestProgressBlockersTx(ctx, tx, req)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
 	}
@@ -104,6 +104,7 @@ func buildRequestProgressTxWithHint(
 		ReverifyCards:            reverifyCards,
 		PendingConsultationCards: pendingConsultation,
 		HasCandidateRevision:     candidateRev != "",
+		ActiveChecksRunning:      activeChecks,
 		ChecksTotal:              checksTotal,
 		CheckOutcomes:            outcomes,
 		ReviewRequired:           req.ReviewRequired,
@@ -118,34 +119,38 @@ func resolveProgressReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domai
 	return latestReviewSatisfiedTx(ctx, tx, req, candidateRev)
 }
 
-func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (blocked, checkAdmissionBlocked bool, err error) {
+func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (blocked, checkAdmissionBlocked, activeChecks bool, err error) {
 	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
 	reqBlocked, err := rt.isRequestBlocked()
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	var openDecision bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	activeDev, blockedDev, coordBlockedNonCheck, err := requestACPProgressBlockersTx(ctx, tx, req)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	var activeReview bool
 	if hasReviews, hErr := hasTable(ctx, tx, "request_reviews"); hErr != nil {
-		return false, false, hErr
+		return false, false, false, hErr
 	} else if hasReviews {
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM request_reviews
  WHERE request_id=? AND state IN ('pending','running')
 )`, req.ID).Scan(&activeReview); err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
+	}
+	activeChecks, err = rt.hasActiveAcceptanceChecks()
+	if err != nil {
+		return false, false, false, err
 	}
 	blocked = reqBlocked || openDecision || (req.UsesReviewFlow() && activeDev)
 	checkAdmissionBlocked = openDecision || activeDev || blockedDev || coordBlockedNonCheck || activeReview
-	return blocked, checkAdmissionBlocked, nil
+	return blocked, checkAdmissionBlocked, activeChecks, nil
 }
 
 func requestACPProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Request) (activeDev, blockedDev, coordBlockedNonCheck bool, err error) {

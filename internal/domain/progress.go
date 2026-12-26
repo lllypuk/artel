@@ -86,6 +86,7 @@ type RequestProgressInput struct {
 	ReverifyCards            int
 	PendingConsultationCards int
 	HasCandidateRevision     bool
+	ActiveChecksRunning      bool
 	ChecksTotal              int
 	CheckOutcomes            []AcceptanceCheckOutcome
 	ReviewRequired           bool
@@ -107,7 +108,7 @@ func BuildRequestProgressSummary(in RequestProgressInput) RequestProgressSummary
 		EnvironmentStatus:        EnvironmentAvailable,
 		CardsAcceptance:          classifyCardAcceptance(in.TotalCards, in.AcceptedCards),
 	}
-	running := tallyCheckOutcomes(&out, in.CheckOutcomes)
+	running := tallyCheckOutcomes(&out, in.CheckOutcomes) || in.ActiveChecksRunning
 	out.VerificationReadiness = classifyVerificationReadiness(in, out, running)
 	out.ResultReadiness = classifyResultReadiness(in, out)
 	return out
@@ -189,7 +190,8 @@ func classifyResultReadiness(in RequestProgressInput, out RequestProgressSummary
 		return ResultEnvUnavailable
 	case in.State == "todo" || out.CardsAcceptance != CardAcceptanceAllAccepted || in.Blocked:
 		return ResultNotReady
-	case (in.ChecksTotal > 0 && out.VerificationReadiness != VerificationChecksSatisfied) ||
+	case in.ActiveChecksRunning ||
+		(in.ChecksTotal > 0 && out.VerificationReadiness != VerificationChecksSatisfied) ||
 		(in.ReviewRequired && !in.ReviewSatisfied):
 		return ResultAwaitingVerification
 	default:

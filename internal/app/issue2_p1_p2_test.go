@@ -1488,4 +1488,17 @@ func TestWorktreeCleanupRefusesNestedGitRepoInTrackedSubdir(t *testing.T) {
 	if prev.EligibleCount != 0 || prev.SkippedCount != 1 || !slices.Contains(prev.Skipped[0].SkipReasons, "nested_git_repository") {
 		t.Fatalf("expected nested_git_repository skip, got %+v", prev)
 	}
+	// Remove nested .git and add retained admin 'modules' dir (revmux 07 [1]): MUST skip with retained_submodule_repository!
+	_ = os.RemoveAll(filepath.Join(nestedDir, ".git"))
+	wsRec, _, _ := s.RequestWorkspace(t.Context(), req.ID)
+	if err := os.MkdirAll(filepath.Join(wsRec.Identity.AdminGitDir, "modules", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevMod, err := ws.PreviewWorktreeCleanup(t.Context(), proj.ID, "main", []string{req.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prevMod.EligibleCount != 0 || prevMod.SkippedCount != 1 || !slices.Contains(prevMod.Skipped[0].SkipReasons, "retained_submodule_repository") {
+		t.Fatalf("expected retained_submodule_repository skip, got %+v", prevMod)
+	}
 }
