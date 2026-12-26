@@ -3614,7 +3614,7 @@ components:
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected, daemon_restart, abandoned_attempt]}
         confirmed_by: {type: string, enum: [attempt, explicit_confirm, owner_resolve]}
         resolution: {type: string, enum: [pending, queued, confirmed, dismissed]}
-        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, acceptance_checks_superseded, acceptance_checks_waived, acceptance_checks_resolved, request_closed, binding_revoked, binding_changed, source_inactive]}
         replacement_notification_id: {$ref: '#/components/schemas/UUID'}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
@@ -3802,7 +3802,7 @@ components:
         last_failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, unsupported_client, temporary_error]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_response, transport_disconnected, daemon_restart, abandoned_attempt]}
         resolution: {type: string, enum: [pending, accepted, processing, replied, dismissed]}
-        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, acceptance_checks_superseded, acceptance_checks_waived, acceptance_checks_resolved, request_closed, binding_revoked, binding_changed, source_inactive]}
         replacement_callback_id: {$ref: '#/components/schemas/UUID'}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
@@ -5619,7 +5619,7 @@ components:
         last_failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected, daemon_restart, abandoned_attempt]}
         resolution: {type: string, enum: [received, dismissed]}
-        superseded_reason: {type: string, enum: [block_cleared, review_superseded, request_closed, binding_revoked, source_inactive]}
+        superseded_reason: {type: string, enum: [block_cleared, review_superseded, acceptance_checks_superseded, acceptance_checks_waived, acceptance_checks_resolved, request_closed, binding_revoked, source_inactive]}
         replacement_reaction_id: {$ref: '#/components/schemas/UUID'}
         recommendation:
           type: object

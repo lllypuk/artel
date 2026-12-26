@@ -1377,6 +1377,29 @@ func TestAcceptanceChecksOwnerRetryCountsAsFlowInterventionAndInvalidatesSnapsho
 	if au.AutonomousAccepted != 0 || au.AcceptedWithIntervention != 1 || au.RequestsWithUnknownResponder != 1 || au.RequestsWithHuman != 0 {
 		t.Fatalf("owner-retried close must count as accepted_with_intervention (unknown responder), got %+v", au)
 	}
+
+	// Positive control: coordinator-only run-checks -> pass -> close remains autonomous_accepted!
+	projID2, reqID2, _, sha2 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	now = t0.Add(6 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID2}, uuid.NewV4().String(), RequestInput{Revision: sha2}); err != nil {
+		t.Fatal(err)
+	}
+	finishSingleClaimedCheck(t, s, projID2, AcceptanceCheckFinish{State: domain.AcceptanceCheckPassed, ExitCode: &zero, Summary: "green"}, t0.Add(7*time.Minute), func(ts time.Time) { now = ts })
+	now = t0.Add(8 * time.Minute)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID2}, uuid.NewV4().String(), RequestInput{
+		Summary: "closed autonomously", Verification: "passed", Revision: sha2,
+	}); err != nil {
+		t.Fatalf("autonomous close: %v", err)
+	}
+	rep2, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID2, From: &fromT, To: &toT, AsOf: toT,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Summary.Autonomy.AutonomousAccepted != 1 || rep2.Summary.Autonomy.AcceptedWithIntervention != 0 {
+		t.Fatalf("coordinator-only run-checks close must stay autonomous_accepted, got %+v", rep2.Summary.Autonomy)
+	}
 }
 
 // Observable failure (adversarial-2 / revmux 05): a linked request whose

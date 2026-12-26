@@ -75,11 +75,53 @@ func TestAcceptanceChecksOpenAPIContractAndStrictSpecValidation(t *testing.T) {
 		t.Fatalf("expected 2 pinned criteria checks, got %+v", snap)
 	}
 
-	// 4. Emit an acceptance_check work_blocked event (via unserviced reconcile) and validate GET /acp/v1/events against OpenAPI WorkRequestEvent!
-	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+	// 4. Emit an acceptance_check work_blocked event (via unserviced reconcile) and validate live OpenAPI responses!
+	sha1 := seedAcceptanceContractBlockedRequest(t, s, proj, req.ID)
+
+	// OpenAPI validation of GET /acp/v1/events, /v1/stats/requests/{id}, and /v1/overview while blocked!
+	eventsBody := request(t, h, http.MethodGet, "/acp/v1/events?request_id="+req.ID, "", "", http.StatusOK)
+	if !strings.Contains(string(eventsBody), `"block_source":"acceptance_check"`) {
+		t.Fatalf("expected acceptance_check work_blocked event, got %s", eventsBody)
+	}
+	statsBody := request(t, h, http.MethodGet, "/v1/stats/requests/"+req.ID, "", "", http.StatusOK)
+	if !strings.Contains(string(statsBody), `"kind":"acceptance_check_unavailable"`) {
+		t.Fatalf("expected LiveBlocker.kind=acceptance_check_unavailable in stats request, got %s", statsBody)
+	}
+	ovBody := request(t, h, http.MethodGet, "/v1/overview", "", "", http.StatusOK)
+	if !strings.Contains(string(ovBody), `"block_source":"acceptance_check"`) {
+		t.Fatalf("expected acceptance_check blocker in overview, got %s", ovBody)
+	}
+
+	// 5. POST /acp/v1/requests/{id}/checks/{check}/waive supersedes signals and validates against OpenAPI!
+	request(t, h, http.MethodPost, "/acp/v1/requests/"+req.ID+"/checks/br_form/waive",
+		`{"criteria_version":1,"revision":"`+sha1+`","scope":"pilot","reason":"verified manually"}`,
+		uuid.NewV4().String(), http.StatusOK)
+	request(t, h, http.MethodPost, "/acp/v1/requests/"+req.ID+"/checks/js_bundle/waive",
+		`{"criteria_version":1,"revision":"`+sha1+`","scope":"pilot","reason":"verified manually"}`,
+		uuid.NewV4().String(), http.StatusOK)
+
+	// 6. Validate superseded acceptance-check notifications, callbacks, and block reactions against OpenAPI!
+	for _, ep := range []struct {
+		name string
+		path string
+	}{
+		{"notifications", "/acp/v1/notifications?request_id=" + req.ID},
+		{"callbacks", "/acp/v1/callbacks?request_id=" + req.ID},
+		{"block_reactions", "/acp/v1/block-reactions?request_id=" + req.ID},
+	} {
+		body := request(t, h, http.MethodGet, ep.path, "", "", http.StatusOK)
+		if !strings.Contains(string(body), `"superseded_reason":"acceptance_checks_waived"`) {
+			t.Fatalf("%s history missing acceptance_checks_waived superseded_reason: %s", ep.name, body)
+		}
+	}
+}
+
+func seedAcceptanceContractBlockedRequest(t *testing.T, s *store.Store, proj domain.Project, reqID string) string {
+	t.Helper()
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
 		t.Fatal(err)
 	}
-	cardRes, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), store.RequestInput{Title: "c1"})
+	cardRes, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), store.RequestInput{Title: "c1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,48 +138,47 @@ func TestAcceptanceChecksOpenAPIContractAndStrictSpecValidation(t *testing.T) {
 		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1}},
 		{domain.Coordinator, store.RequestInput{State: "review", ExpectedVersion: 3, ReviewAction: "accept", Reason: "ok"}},
 	} {
-		if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: step.actor, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), step.in); err != nil {
+		if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: step.actor, RequestID: reqID, CardID: card.ID}, uuid.NewV4().String(), step.in); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, _, err := s.PinRequestWorkspace(t.Context(), store.RequestWorkspace{
-		RequestID:     req.ID,
+		RequestID:     reqID,
 		ProjectRoot:   proj.RootPath,
 		RepoCommonDir: filepath.Join(proj.RootPath, ".git"),
 		BaseRevision:  strings.Repeat("0", 40),
-		Branch:        store.RequestWorkspaceBranchPrefix + req.ID,
+		Branch:        store.RequestWorkspaceBranchPrefix + reqID,
 		WorktreePath:  filepath.Join(t.TempDir(), "wt"),
 		State:         store.RequestWorkspaceBinding,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.MarkRequestWorkspaceReady(t.Context(), req.ID, store.RequestWorkspaceIdentity{
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), reqID, store.RequestWorkspaceIdentity{
 		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "3", GitFileIno: "4",
 		AdminGitDir: filepath.Join(t.TempDir(), "admin"), AdminMarker: uuid.NewV4().String(),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), store.RequestInput{Revision: sha1}); err != nil {
+	if _, err := s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: "agterm", SessionID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutCallbackBinding(t.Context(), reqID, uuid.NewV4().String(), store.PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), store.CreateBlockReactionBindingInput{
+		RecipientID: "triage-contract", TokenVerifier: strings.Repeat("a", 64),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), store.RequestInput{Revision: sha1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReconcileUnservicedAcceptanceChecks(t.Context(), map[string]bool{}); err != nil {
 		t.Fatal(err)
 	}
-
-	// OpenAPI validation of GET /acp/v1/events with acceptance_check work_blocked event!
-	eventsBody := request(t, h, http.MethodGet, "/acp/v1/events?request_id="+req.ID, "", "", http.StatusOK)
-	if !strings.Contains(string(eventsBody), `"block_source":"acceptance_check"`) {
-		t.Fatalf("expected acceptance_check work_blocked event, got %s", eventsBody)
-	}
-
-	// OpenAPI validation of GET /v1/stats/requests/{id} while blocked by acceptance_check_unavailable!
-	statsBody := request(t, h, http.MethodGet, "/v1/stats/requests/"+req.ID, "", "", http.StatusOK)
-	if !strings.Contains(string(statsBody), `"kind":"acceptance_check_unavailable"`) {
-		t.Fatalf("expected LiveBlocker.kind=acceptance_check_unavailable in stats request, got %s", statsBody)
-	}
-
-	// 5. POST /acp/v1/requests/{id}/checks/{check}/waive validates against AcceptanceCheckWaiver!
-	request(t, h, http.MethodPost, "/acp/v1/requests/"+req.ID+"/checks/br_form/waive",
-		`{"criteria_version":1,"revision":"`+sha1+`","scope":"pilot","reason":"verified manually"}`,
-		uuid.NewV4().String(), http.StatusOK)
+	return sha1
 }
