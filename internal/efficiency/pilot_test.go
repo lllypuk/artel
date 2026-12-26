@@ -282,6 +282,11 @@ func makeRealStoreExports() (store.ProjectFlowMetricsReport, store.RequestReview
 					State:        "done",
 					CreatedAt:    "2026-12-26T10:00:00Z",
 					ReviewRounds: 1,
+					ReviewTelemetry: store.FlowReviewTelemetryCoverage{
+						TotalRounds:    1,
+						CompleteRounds: 1,
+						KnownTokens:    i64(2400),
+					},
 					Usage: store.UsageMetrics{
 						ACPTurns:          4,
 						InputTokens:       store.UsageCounter{Total: i64(3000), ReportedTurns: 4, TotalTurns: 4},
@@ -2029,5 +2034,154 @@ func TestPilotRound9MaxReviewDurArtelUUIDCycleOrdPhaseAndBadTimestamps(t *testin
 		},
 	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
 		t.Fatalf("malformed flow attempt created_at must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+}
+
+func TestPilotRound10UUIDSuffixOmittedProfileCapTaskGroupFlowBoundsAndTelemetry(t *testing.T) {
+	validWin := map[string]any{"as_of": "2026-12-26T10:30:00Z", "from": "2026-11-28T10:30:00Z", "to": "2026-12-26T10:30:00Z"}
+
+	// 1. Navigator P1: UUID whose last segment starts with -c<digits> must still be parsed as Artel task.
+	mUUIDC := makeBaselineWinning3PairManifest()
+	mUUIDC.Pairs[0].Goals[1].Attempts[0].RequestID = "11111111-1111-4111-8111-c12345678901"
+	mUUIDC.Pairs[0].Goals[1].Attempts[1].ReviewTask = "artel-11111111-1111-4111-8111-c12345678901"
+	mUUIDC.Pairs[0].Goals[1].Attempts[1].ReviewRun = "02-after-fix"
+	if rep, err := writeManifestAndAnalyze(t, mUUIDC, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("Artel UUID with -c<digits> tail segment must still be recognized and reject 02-after-fix as round 1: err=%v rep=%v", err, rep)
+	}
+
+	// 2. Omitted manifest review round in stats reviews must still flag wrong profile & max_review_rounds as protocol_violation.
+	mOmitProf := makeBaselineWinning3PairManifest()
+	mOmitProf.Pairs[0].Goals[1].Attempts[0].SourceFile = "artifacts/sr-omit-prof.json"
+	mOmitProf.Pairs[0].Goals[1].Attempts[1].ReviewRun = "02-after-fix"
+	if rep, err := writeManifestAndAnalyze(t, mOmitProf, map[string]any{
+		"artifacts/sr-omit-prof.json": map[string]any{
+			"request_id": "req-1s", "request_state": "done",
+			"acp":    map[string]any{"totals": map[string]any{}},
+			"revmux": map[string]any{"total_rounds": 2, "active_rounds": 0},
+			"rounds": []map[string]any{
+				{"round": 1, "revmux_task": "t1s", "revmux_run": "01-initial", "profile": "fast", "state": "failed", "gating_count": 1, "sources_expected": 1, "sources_reported": 1, "revmux": map[string]any{"status": "complete", "tokens": 1000, "duration_ms": 1000}},
+				{"round": 2, "revmux_task": "t1s", "revmux_run": "02-after-fix", "profile": "hybrid-final", "state": "passed", "gating_count": 0, "sources_expected": 1, "sources_reported": 1, "revmux": map[string]any{"status": "complete", "tokens": 2400, "duration_ms": 2000}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionProtocolViolation {
+		t.Fatalf("omitted manifest round with wrong profile in stats reviews must yield protocol_violation: err=%v decision=%v violations=%v", err, rep.Decision, rep.ProtocolViolations)
+	}
+
+	mFlowCap := makeBaselineWinning3PairManifest()
+	mFlowCap.Invariants.MaxReviewRounds = 2
+	mFlowCap.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-cap.json"
+	if rep, err := writeManifestAndAnalyze(t, mFlowCap, map[string]any{
+		"artifacts/fh-cap.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item":     map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 3}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionProtocolViolation {
+		t.Fatalf("flow_history review_rounds exceeding max_review_rounds must yield protocol_violation: err=%v decision=%v", err, rep.Decision)
+	}
+
+	// 3. Task-grouped Artel review on multi-ACP goal referencing foreign UUID must fail.
+	mTaskGrp := makeBaselineWinning3PairManifest()
+	gTG := &mTaskGrp.Pairs[0].Goals[0]
+	gTG.Attempts[0].RequestID = "11111111-1111-4111-8111-111111111111"
+	acp2 := gTG.Attempts[0]
+	acp2.AttemptID = "p1-base-acp-2"
+	acp2.RequestID = "22222222-2222-4222-8222-222222222222"
+	rev1 := gTG.Attempts[1]
+	rev1.RequestID = ""
+	rev1.ReviewTask = "artel-33333333-3333-4333-8333-333333333333"
+	rev1.ReviewRun = "01-initial"
+	rev2 := gTG.Attempts[2]
+	rev2.RequestID = acp2.RequestID
+	rev2.Round = iPtr(1)
+	rev2.ReviewTask = "artel-22222222-2222-4222-8222-222222222222"
+	rev2.ReviewRun = "01-initial"
+	gTG.Attempts = []efficiency.PilotAttempt{gTG.Attempts[0], acp2, rev1, rev2}
+	if rep, err := writeManifestAndAnalyze(t, mTaskGrp, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("task-grouped Artel review referencing foreign UUID must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// 4. Future window.from and missing created_at with usage + nonblank window.from must fail.
+	mFutWin := makeBaselineWinning3PairManifest()
+	mFutWin.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-fut.json"
+	if rep, err := writeManifestAndAnalyze(t, mFutWin, map[string]any{
+		"artifacts/fh-fut.json": map[string]any{
+			"project_id": "proj-1", "window": map[string]any{"as_of": "2026-12-26T10:30:00Z", "from": "2026-12-27T10:30:00Z", "to": "2026-12-26T10:30:00Z"},
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "created_at": "2026-12-26T10:00:00Z", "review_rounds": 1,
+					"usage": map[string]any{"acp_turns": 0, "total_tokens": map[string]any{"total": 0, "reported_turns": 0, "total_turns": 0}},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("window.from after observation end must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+	if rep, err := writeManifestAndAnalyze(t, mFutWin, map[string]any{
+		"artifacts/fh-fut.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1,
+					"usage": map[string]any{"acp_turns": 0, "total_tokens": map[string]any{"total": 0, "reported_turns": 0, "total_turns": 0}},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("usage-bearing attempt without created_at under nonblank window.from must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// 5. Cycle 2 cannot advance after cycle 1 containing only failed rounds.
+	mCycFail := makeBaselineWinning3PairManifest()
+	gCF := &mCycFail.Pairs[0].Goals[0]
+	gCF.Attempts[0].RequestID = "11111111-1111-4111-8111-111111111111"
+	gCF.Attempts[1].ReviewTask = "artel-11111111-1111-4111-8111-111111111111"
+	gCF.Attempts[1].ReviewRun = "01-initial"
+	gCF.Attempts[2].ReviewTask = "artel-11111111-1111-4111-8111-111111111111-c2"
+	gCF.Attempts[2].ReviewRun = "01-after-fix"
+	if rep, err := writeManifestAndAnalyze(t, mCycFail, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("cycle 2 after all-failed cycle 1 must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// 6. human_responder_wait_ms (180k) must enforce acceptance-time lower bound (> 105k).
+	mHumanWait := makeBaselineWinning3PairManifest()
+	mHumanWait.Pairs[0].Goals[1].Outcome = efficiency.PilotOutcomeAcceptedOwnerHelp
+	mHumanWait.Pairs[0].Goals[1].TotalAcceptanceMS = i64(105_000)
+	mHumanWait.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-hw.json"
+	if rep, err := writeManifestAndAnalyze(t, mHumanWait, map[string]any{
+		"artifacts/fh-hw.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1,
+					"waits": map[string]any{"human_responder_wait_ms": 180000},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("human_responder_wait_ms exceeding total_acceptance_ms must yield incomplete_data: err=%v rep=%v", err, rep)
+	}
+
+	// 7. Contradictory review_rounds=1 vs review_telemetry.total_rounds=2 must fail even without known_tokens.
+	mTelCount := makeBaselineWinning3PairManifest()
+	mTelCount.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-tc.json"
+	if rep, err := writeManifestAndAnalyze(t, mTelCount, map[string]any{
+		"artifacts/fh-tc.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1,
+					"review_telemetry": map[string]any{"total_rounds": 2, "complete_rounds": 2},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("contradictory review_telemetry.total_rounds without known_tokens must yield incomplete_data: err=%v rep=%v", err, rep)
 	}
 }
