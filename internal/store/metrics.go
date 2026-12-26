@@ -421,10 +421,15 @@ func indexLiveRequestBlockers(ds metricsDataset, asOf time.Time) (reqBlocked map
 			reqBlocked[a.RequestID] = true
 		}
 	}
-	// A pending or running review excludes the entire request from eligibleACP,
-	// even when a participant has a directed wake.
+	// A pending or running review or acceptance check excludes the entire
+	// request from eligibleACP, even when a participant has a directed wake.
 	for reqID := range ds.reviews {
 		if requestHasActiveReviewAt(reqID, ds, asOf) {
+			reqBlocked[reqID] = true
+		}
+	}
+	for reqID := range ds.acceptanceRuns {
+		if requestHasActiveAcceptanceCheckAt(reqID, ds, asOf) {
 			reqBlocked[reqID] = true
 		}
 	}
@@ -1417,6 +1422,27 @@ func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
 	return false
 }
 
+func collectUnblockFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, []time.Time) {
+	var unblockTimes []time.Time
+	for _, m := range ds.messages[reqID] {
+		if m.ReleasedBlock && !m.CreatedAt.After(asOf) {
+			unblockTimes = append(unblockTimes, m.CreatedAt)
+			if m.CreatedAt.After(eligible) {
+				eligible = m.CreatedAt
+			}
+		}
+	}
+	for _, ev := range ds.blockEvents[reqID] {
+		if ev.ResolvedAt != nil && !ev.ResolvedAt.After(asOf) {
+			unblockTimes = append(unblockTimes, *ev.ResolvedAt)
+			if ev.ResolvedAt.After(eligible) {
+				eligible = *ev.ResolvedAt
+			}
+		}
+	}
+	return eligible, unblockTimes
+}
+
 func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
 	var hasRequestTurn bool
 	var unblockTimes []time.Time
@@ -1438,14 +1464,9 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 			}
 		}
 	}
-	for _, m := range ds.messages[reqID] {
-		if m.ReleasedBlock && !m.CreatedAt.After(asOf) {
-			unblockTimes = append(unblockTimes, m.CreatedAt)
-			if m.CreatedAt.After(eligible) {
-				eligible = m.CreatedAt
-			}
-		}
-	}
+	var extra []time.Time
+	eligible, extra = collectUnblockFloors(eligible, reqID, ds, asOf)
+	unblockTimes = append(unblockTimes, extra...)
 	if !hasRequestTurn {
 		for _, m := range ds.messages[reqID] {
 			if m.Author == "arteld" && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
@@ -1458,6 +1479,20 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 	return eligible, true
 }
 
+func applyReviewAndAcceptanceFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) time.Time {
+	for _, rv := range ds.reviews[reqID] {
+		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
+			eligible = *end
+		}
+	}
+	for _, run := range ds.acceptanceRuns[reqID] {
+		if end := run.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
+			eligible = *end
+		}
+	}
+	return eligible
+}
+
 func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, idleFloor *time.Time, asOf time.Time) (time.Time, bool) {
 	if idleFloor != nil && idleFloor.After(eligible) {
 		eligible = *idleFloor
@@ -1467,11 +1502,7 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 	if !ok {
 		return time.Time{}, false
 	}
-	for _, rv := range ds.reviews[a.RequestID] {
-		if end := rv.FinishedAt; end != nil && !end.After(asOf) && end.After(eligible) {
-			eligible = *end
-		}
-	}
+	eligible = applyReviewAndAcceptanceFloors(eligible, a.RequestID, ds, asOf)
 	if a.Participant == domain.Coordinator {
 		for _, d := range ds.decisions[a.RequestID] {
 			if !d.Answered || d.AnsweredAt == nil {
@@ -1491,6 +1522,18 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 		return time.Time{}, false
 	}
 	return eligible, true
+}
+
+func requestHasActiveAcceptanceCheckAt(reqID string, ds metricsDataset, asOf time.Time) bool {
+	for _, run := range ds.acceptanceRuns[reqID] {
+		if run.SupersededBy != "" {
+			continue
+		}
+		if !run.CreatedAt.After(asOf) && (run.FinishedAt == nil || run.FinishedAt.After(asOf)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isDeveloperWorkStage(state string) bool {

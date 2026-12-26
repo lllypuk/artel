@@ -1344,7 +1344,7 @@ var mcpToolCatalog = []mcpToolSpec{
 		LongTimeout:     true,
 		Schema: mcpSchema(map[string]any{
 			"revision":        mcpStrProp("Full verified local commit SHA"),
-			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
+			"card_versions":   mcpStrArrayProp("Required for multi-card requests (optional for a single card): every card as CARD_UUID@VERSION"),
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "revision"),
 		AllowedArgs: mcpAllowed("revision", "card_versions", "idempotency_key"),

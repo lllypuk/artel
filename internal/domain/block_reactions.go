@@ -44,22 +44,28 @@ const (
 	BlockReactionSupersededBindingRevoked   = "binding_revoked"
 	BlockReactionSupersededSourceInactive   = "source_inactive"
 
-	BlockCauseReviewRoundLimitFailed   = "review_round_limit_failed"
-	BlockCauseReviewRoundLimitDegraded = "review_round_limit_degraded"
-	BlockCauseReviewDegraded           = "review_degraded"
-	BlockCauseReviewError              = "review_error"
-	BlockCauseReviewInterrupted        = "review_interrupted"
-	BlockCauseACPSetupFailed           = "acp_setup_failed"
-	BlockCauseACPTurnStalled           = "acp_turn_stalled"
-	BlockCauseACPTurnTimeout           = "acp_turn_timeout"
-	BlockCauseACPTurnInterrupted       = "acp_turn_interrupted"
-	BlockCauseACPBlockedUnknown        = "acp_blocked_unknown"
+	BlockCauseReviewRoundLimitFailed     = "review_round_limit_failed"
+	BlockCauseReviewRoundLimitDegraded   = "review_round_limit_degraded"
+	BlockCauseReviewDegraded             = "review_degraded"
+	BlockCauseReviewError                = "review_error"
+	BlockCauseReviewInterrupted          = "review_interrupted"
+	BlockCauseACPSetupFailed             = "acp_setup_failed"
+	BlockCauseACPTurnStalled             = "acp_turn_stalled"
+	BlockCauseACPTurnTimeout             = "acp_turn_timeout"
+	BlockCauseACPTurnInterrupted         = "acp_turn_interrupted"
+	BlockCauseACPBlockedUnknown          = "acp_blocked_unknown"
+	BlockCauseAcceptanceCheckFailed      = "acceptance_check_failed"
+	BlockCauseAcceptanceCheckUnavailable = "acceptance_check_unavailable"
+	BlockCauseAcceptanceCheckTimedOut    = "acceptance_check_timed_out"
+	BlockCauseAcceptanceCheckInterrupted = "acceptance_check_interrupted"
+	BlockCauseAcceptanceCheckError       = "acceptance_check_error"
 
 	BlockActionInspectReviewFindings            = "inspect_review_findings"
 	BlockActionIncreaseReviewLimitOrFixManually = "increase_review_limit_or_fix_manually"
 	BlockActionRetryDegradedReview              = "retry_degraded_review"
 	BlockActionInspectReviewError               = "inspect_review_error"
 	BlockActionInspectACPBlock                  = "inspect_acp_block"
+	BlockActionInspectAcceptanceChecks          = "inspect_acceptance_checks"
 	BlockActionInspectWorkspaceAndGit           = "inspect_workspace_and_git"
 	BlockActionManualOwnerDecision              = "manual_owner_decision"
 
@@ -218,24 +224,37 @@ type BlockReactionACPContext struct {
 	ReconciledAt    *string `json:"reconciled_at"`
 }
 
+// BlockReactionAcceptanceCheckContext carries typed, sanitized metadata for an
+// acceptance-check-sourced work_blocked reaction.
+type BlockReactionAcceptanceCheckContext struct {
+	CheckRunID string `json:"check_run_id"`
+	CheckID    string `json:"check_id"`
+	CheckKind  string `json:"check_kind"`
+	CheckState string `json:"check_state"`
+	Profile    string `json:"profile"`
+	Revision   string `json:"revision"`
+	Summary    string `json:"summary,omitempty"`
+}
+
 // BlockReactionContext is the minimal typed, privacy-safe cause payload served
 // to a bound external recipient for one work_blocked occurrence.
 type BlockReactionContext struct {
-	ReactionID     string                      `json:"reaction_id"`
-	BindingID      string                      `json:"binding_id"`
-	RequestID      string                      `json:"request_id"`
-	ProjectID      string                      `json:"project_id"`
-	RecipientID    string                      `json:"recipient_id"`
-	RequestState   string                      `json:"request_state"`
-	ReviewRequired bool                        `json:"review_required"`
-	BlockActive    bool                        `json:"block_active"`
-	BlockSource    string                      `json:"block_source"`
-	CauseCode      string                      `json:"cause_code"`
-	Participant    string                      `json:"participant,omitempty"`
-	EventID        string                      `json:"event_id,omitempty"`
-	OccurredAt     string                      `json:"occurred_at"`
-	Review         *BlockReactionReviewContext `json:"review,omitempty"`
-	ACP            *BlockReactionACPContext    `json:"acp,omitempty"`
+	ReactionID      string                               `json:"reaction_id"`
+	BindingID       string                               `json:"binding_id"`
+	RequestID       string                               `json:"request_id"`
+	ProjectID       string                               `json:"project_id"`
+	RecipientID     string                               `json:"recipient_id"`
+	RequestState    string                               `json:"request_state"`
+	ReviewRequired  bool                                 `json:"review_required"`
+	BlockActive     bool                                 `json:"block_active"`
+	BlockSource     string                               `json:"block_source"`
+	CauseCode       string                               `json:"cause_code"`
+	Participant     string                               `json:"participant,omitempty"`
+	EventID         string                               `json:"event_id,omitempty"`
+	OccurredAt      string                               `json:"occurred_at"`
+	Review          *BlockReactionReviewContext          `json:"review,omitempty"`
+	ACP             *BlockReactionACPContext             `json:"acp,omitempty"`
+	AcceptanceCheck *BlockReactionAcceptanceCheckContext `json:"acceptance_check,omitempty"`
 }
 
 // ValidBlockReactionBindingStatus reports whether status is a supported binding status.
@@ -343,7 +362,12 @@ func ValidBlockCauseCode(code string) bool {
 		BlockCauseACPTurnStalled,
 		BlockCauseACPTurnTimeout,
 		BlockCauseACPTurnInterrupted,
-		BlockCauseACPBlockedUnknown:
+		BlockCauseACPBlockedUnknown,
+		BlockCauseAcceptanceCheckFailed,
+		BlockCauseAcceptanceCheckUnavailable,
+		BlockCauseAcceptanceCheckTimedOut,
+		BlockCauseAcceptanceCheckInterrupted,
+		BlockCauseAcceptanceCheckError:
 		return true
 	default:
 		return false
@@ -358,6 +382,7 @@ func ValidBlockRecommendedAction(action string) bool {
 		BlockActionRetryDegradedReview,
 		BlockActionInspectReviewError,
 		BlockActionInspectACPBlock,
+		BlockActionInspectAcceptanceChecks,
 		BlockActionInspectWorkspaceAndGit,
 		BlockActionManualOwnerDecision:
 		return true

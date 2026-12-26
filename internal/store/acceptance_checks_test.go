@@ -798,6 +798,38 @@ func assertCrossRevWaiverAndPagination(t *testing.T, s *Store, reqID string) {
 	}
 }
 
+func assertScopedAcceptanceBlockContextAndPartialWaiver(t *testing.T, s *Store, reqID, sha1, lateBindingID, verifier2 string, reactions []domain.BlockReaction) string {
+	t.Helper()
+	evPage, err := s.ScopedBlockReactionEvents(t.Context(), lateBindingID, verifier2, ScopedBlockReactionEventQuery{Limit: 10})
+	if err != nil || len(evPage.Events) != 1 || evPage.Events[0].CheckRunID == "" || evPage.Events[0].CheckState != string(domain.AcceptanceCheckUnavailable) {
+		t.Fatalf("ScopedBlockReactionEvents must preserve check_run_id and check_state, got %+v err=%v", evPage.Events, err)
+	}
+	var lateReactionID string
+	for _, r := range reactions {
+		if r.BindingID == lateBindingID {
+			lateReactionID = r.ID
+		}
+	}
+	blockCtx, err := s.GetScopedBlockReactionContext(t.Context(), lateBindingID, verifier2, lateReactionID)
+	if err != nil || blockCtx.BlockSource != domain.RequestBlockSourceAcceptanceCheck || blockCtx.CauseCode != domain.BlockCauseAcceptanceCheckUnavailable || blockCtx.AcceptanceCheck == nil || blockCtx.AcceptanceCheck.CheckRunID == "" {
+		t.Fatalf("GetScopedBlockReactionContext must return typed acceptance_check context, got %+v err=%v", blockCtx, err)
+	}
+	ov, err := s.Overview(t.Context(), OverviewQuery{})
+	if err != nil || len(ov.Blockers) != 1 || ov.Blockers[0].BlockSource != domain.RequestBlockSourceAcceptanceCheck {
+		t.Fatalf("Overview must attribute coordinator block to acceptance_check, got %+v err=%v", ov.Blockers, err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: blockCtx.AcceptanceCheck.CheckID}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "partial", Reason: "waive first unavailable check",
+	}); err != nil {
+		t.Fatalf("partial waive: %v", err)
+	}
+	evPageAfterPartial, err := s.ScopedBlockReactionEvents(t.Context(), lateBindingID, verifier2, ScopedBlockReactionEventQuery{Limit: 10})
+	if err != nil || len(evPageAfterPartial.Events) != 2 || evPageAfterPartial.Events[1].CheckRunID == evPage.Events[0].CheckRunID {
+		t.Fatalf("partial waiver must emit replacement work_blocked event for remaining unwaived run, got %+v err=%v", evPageAfterPartial.Events, err)
+	}
+	return evPageAfterPartial.Events[1].EventID
+}
+
 func TestAcceptanceChecksBlockReactionsExternalClosureAndWaiverCursor(t *testing.T) {
 	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
 	if err != nil {
@@ -841,17 +873,14 @@ func TestAcceptanceChecksBlockReactionsExternalClosureAndWaiverCursor(t *testing
 			t.Fatalf("reaction misclassified (must be acceptance_check/coordinator): %+v", r)
 		}
 	}
-	evPage, err := s.ScopedBlockReactionEvents(t.Context(), lateBinding.ID, verifier2, ScopedBlockReactionEventQuery{Limit: 10})
-	if err != nil || len(evPage.Events) != 1 || evPage.Events[0].CheckRunID == "" || evPage.Events[0].CheckState != string(domain.AcceptanceCheckUnavailable) {
-		t.Fatalf("ScopedBlockReactionEvents must preserve check_run_id and check_state, got %+v err=%v", evPage.Events, err)
-	}
+	replacementEvID := assertScopedAcceptanceBlockContextAndPartialWaiver(t, s, reqID, sha1, lateBinding.ID, verifier2, rPage.Reactions)
 	assertCrossRevWaiverAndPagination(t, s, reqID)
 
 	if _, err := s.RecordExternalCompletion(t.Context(), reqID, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: sha1}); err != nil {
 		t.Fatalf("RecordExternalCompletion: %v", err)
 	}
 	if _, err := s.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), CloseExternalRequestInput{
-		Reason: "landed manually", Revision: sha1, BlockEventID: evPage.Events[0].EventID,
+		Reason: "landed manually", Revision: sha1, BlockEventID: replacementEvID,
 	}); err != nil {
 		t.Fatalf("CloseExternalRequest against current acceptance_check block must succeed: %v", err)
 	}
@@ -930,5 +959,104 @@ func TestAcceptanceChecksFlowMetricsBlockResolutionAsOf(t *testing.T) {
 	}
 	if snapAfter.SnapshotID == snapBefore.SnapshotID {
 		t.Fatalf("snapshot_id must change when acceptance block resolution is recorded")
+	}
+	// Repeating the pre-waiver SnapshotID with the EXACT SAME window must fail with stale_snapshot!
+	if _, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{
+		ProjectID: projID, From: &fromT, To: &toBefore, AsOf: toBefore, SnapshotID: snapBefore.SnapshotID,
+	}); err == nil || !strings.Contains(err.Error(), "snapshot") {
+		t.Fatalf("reusing pre-waiver SnapshotID on same window must fail stale_snapshot, got %v", err)
+	}
+}
+
+// Observable failure (bugs+impl-1 / Navigator #141): upgrading a real v38
+// database whose block_reactions table uses the old CHECK constraint must keep
+// block_reaction_attempts.reaction_id referencing block_reactions (never a
+// dropped _v38 table), preserve existing attempts, and allow new attempts.
+func TestMigrationV38ToV39PreservesBlockReactionAttemptsForeignKey(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v38-upgrade.sqlite")
+	s1, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projID, reqID, _, _ := seedAcceptanceCheckRequest(t, s1, nil, nil)
+	bindingID := uuid.NewV4().String()
+	reactionID := uuid.NewV4().String()
+	attemptID := uuid.NewV4().String()
+	now := "2026-12-26T12:00:00Z"
+
+	// Downgrade block_reactions to exact pre-v39 DDL and user_version=38 with an existing reaction + attempt.
+	oldBlockReactionsDDL := strings.ReplaceAll(blockReactionsSchema, "'acp','review','acceptance_check'", "'acp','review'")
+	if _, err := s1.db.ExecContext(t.Context(), "PRAGMA foreign_keys=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"DROP TABLE IF EXISTS request_acceptance_block_resolutions",
+		"DROP TABLE IF EXISTS request_acceptance_waivers",
+		"DROP TABLE IF EXISTS request_acceptance_runs",
+		"DROP TABLE IF EXISTS request_acceptance_criteria",
+		"DROP TABLE IF EXISTS block_reaction_attempts",
+		"DROP TABLE IF EXISTS block_reactions",
+		"DROP TABLE IF EXISTS block_reaction_bindings",
+		oldBlockReactionsDDL,
+		"PRAGMA user_version=38",
+	} {
+		if _, err := s1.db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatalf("downgrade stmt failed (%s): %v", stmt[:min(40, len(stmt))], err)
+		}
+	}
+	if _, err := s1.db.ExecContext(t.Context(), `INSERT INTO block_reaction_bindings(id,request_id,project_id,recipient_id,verifier,status,version,created_at,updated_at)
+ VALUES(?,?,?,?,?,'active',1,?,?)`, bindingID, reqID, projID, "triage-old", strings.Repeat("9", 64), now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.ExecContext(t.Context(), `INSERT INTO block_reactions(id,request_id,project_id,binding_id,recipient_id,source_id,block_source,participant,state,version,created_at,updated_at)
+ VALUES(?,?,?,?,?,'acp:ev1','acp','coordinator','analyzing',1,?,?)`, reactionID, reqID, projID, bindingID, "triage-old", now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.ExecContext(t.Context(), `INSERT INTO block_reaction_attempts(id,reaction_id,binding_id,attempt_number,handler_id,state,started_at)
+ VALUES(?,?,?,1,'h1','analyzing',?)`, attemptID, reactionID, bindingID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-open with v39 migration!
+	s2, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("Open v38->v39 upgrade failed: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	// Verify FK target of block_reaction_attempts is block_reactions (never a dropped temp table).
+	rows, err := s2.db.QueryContext(t.Context(), "PRAGMA foreign_key_list(block_reaction_attempts)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var sawReactionsFK bool
+	for rows.Next() {
+		var id, seq int
+		var tbl, from, to, onUpd, onDel, match string
+		if err := rows.Scan(&id, &seq, &tbl, &from, &to, &onUpd, &onDel, &match); err != nil {
+			t.Fatal(err)
+		}
+		if from == "reaction_id" {
+			if tbl != "block_reactions" {
+				t.Fatalf("block_reaction_attempts.reaction_id references broken table %q (expected block_reactions)", tbl)
+			}
+			sawReactionsFK = true
+		}
+	}
+	if !sawReactionsFK {
+		t.Fatal("missing reaction_id FK on block_reaction_attempts after v39 upgrade")
+	}
+	// Verify existing attempt preserved AND a brand-new attempt can be inserted under foreign_keys=ON.
+	var count int
+	if err := s2.db.QueryRowContext(t.Context(), "SELECT count(*) FROM block_reaction_attempts WHERE id=?", attemptID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("existing attempt lost after upgrade: count=%d err=%v", count, err)
+	}
+	if _, err := s2.db.ExecContext(t.Context(), `INSERT INTO block_reaction_attempts(id,reaction_id,binding_id,attempt_number,handler_id,state,started_at)
+ VALUES(?,?,?,2,'h2','retryable_failure',?)`, uuid.NewV4().String(), reactionID, bindingID, now); err != nil {
+		t.Fatalf("inserting new block_reaction_attempts row after v38->v39 upgrade failed: %v", err)
 	}
 }

@@ -121,6 +121,12 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 		}
 	}
 	if route.action == "create" {
+		if rawChecks, present := fields["acceptance_checks"]; present {
+			if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+				publicError(w, err)
+				return false
+			}
+		}
 		for _, pair := range []struct {
 			key, val string
 		}{

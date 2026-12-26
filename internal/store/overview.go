@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -1128,14 +1129,16 @@ func enrichOverviewSections(
 	}
 
 	var (
-		cardsByReq     map[string]map[string]ovCardInfo
-		cardTotals     map[string]int
-		cardDone       map[string]int
-		assignsByReq   map[string][]ovAssignment
-		activeRevByReq map[string]*OverviewReview
-		latestRevByReq map[string]*OverviewReview
-		turnsByReq     map[string][]ovTurn
-		err            error
+		cardsByReq           map[string]map[string]ovCardInfo
+		cardTotals           map[string]int
+		cardDone             map[string]int
+		assignsByReq         map[string][]ovAssignment
+		activeRevByReq       map[string]*OverviewReview
+		latestRevByReq       map[string]*OverviewReview
+		activeChecksByReq    map[string]bool
+		coordCheckBlockByReq map[string]*ovAcceptanceBlock
+		turnsByReq           map[string][]ovTurn
+		err                  error
 	)
 	if len(reqIDs) > 0 {
 		cardsByReq, cardTotals, cardDone, err = loadOverviewCards(ctx, tx, reqIDs)
@@ -1150,6 +1153,10 @@ func enrichOverviewSections(
 		if err != nil {
 			return err
 		}
+		activeChecksByReq, coordCheckBlockByReq, err = loadOverviewAcceptanceState(ctx, tx, reqIDs)
+		if err != nil {
+			return err
+		}
 	}
 	if len(turnIDs) > 0 {
 		turnsByReq, err = loadOverviewTurns(ctx, tx, turnIDs)
@@ -1160,12 +1167,12 @@ func enrichOverviewSections(
 
 	for _, req := range openReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], report)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], report)
 		report.OpenRequests = append(report.OpenRequests, or)
 	}
 	for _, req := range queuedReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], nil)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
 	for _, rq := range rawQuestions {
@@ -1403,6 +1410,8 @@ func buildOverviewOpenRequest(
 	assigns []ovAssignment,
 	turns []ovTurn,
 	activeRev, latestRev *OverviewReview,
+	activeChecks bool,
+	accBlock *ovAcceptanceBlock,
 	openDecCount int,
 	report *OverviewReport,
 ) OverviewOpenRequest {
@@ -1446,12 +1455,12 @@ func buildOverviewOpenRequest(
 			hasBlocked = true
 			or.ActiveBlockers++
 			if report != nil {
-				blk := buildOverviewBlocker(req, a, turns, cards, latestRev, asOf)
+				blk := buildOverviewBlocker(req, a, turns, cards, latestRev, accBlock, asOf)
 				report.Blockers = append(report.Blockers, blk)
 			}
 		}
 	}
-	if !hasBlocked && or.Running == nil && activeRev == nil {
+	if !hasBlocked && or.Running == nil && activeRev == nil && !activeChecks {
 		or.Queued = selectOverviewQueued(assigns, req, cards, openDecCount, asOf)
 	}
 	return or
@@ -1678,12 +1687,103 @@ func cardDependenciesReady(req domain.Request, c ovCardInfo, cards map[string]ov
 	return true
 }
 
+type ovAcceptanceBlock struct {
+	checkState string
+	occurredAt string
+	summary    string
+}
+
+func loadOverviewAcceptanceState(ctx context.Context, tx *sql.Tx, ids []string) (map[string]bool, map[string]*ovAcceptanceBlock, error) {
+	active := make(map[string]bool)
+	blocks := make(map[string]*ovAcceptanceBlock)
+	hasRuns, err := hasTable(ctx, tx, "request_acceptance_runs")
+	if err != nil || !hasRuns || len(ids) == 0 {
+		return active, blocks, err
+	}
+	inSQL, args := sqlInClause(ids)
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
+	rows, err := tx.QueryContext(ctx,
+		"SELECT DISTINCT request_id FROM request_acceptance_runs WHERE request_id IN "+inSQL+" AND state IN ('queued','running') AND superseded_by=''",
+		args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		active[rid] = true
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	hasEv, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEv {
+		return active, blocks, err
+	}
+	for _, rid := range ids {
+		var blockSource, checkRunID, checkState, occurredAt string
+		err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.check_run_id'),''), coalesce(json_extract(record,'$.check_state'),''), occurred_at
+ FROM request_events WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=? ORDER BY seq DESC LIMIT 1`,
+			rid, domain.Coordinator).Scan(&blockSource, &checkRunID, &checkState, &occurredAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if blockSource != domain.RequestBlockSourceAcceptanceCheck {
+			continue
+		}
+		var summary string
+		if checkRunID != "" {
+			var raw []byte
+			if rErr := tx.QueryRowContext(ctx, "SELECT record FROM request_acceptance_runs WHERE request_id=? AND id=?", rid, checkRunID).Scan(&raw); rErr == nil {
+				var run domain.AcceptanceCheckRun
+				if json.Unmarshal(raw, &run) == nil {
+					summary = run.Summary
+				}
+			}
+		}
+		blocks[rid] = &ovAcceptanceBlock{checkState: checkState, occurredAt: occurredAt, summary: summary}
+	}
+	return active, blocks, nil
+}
+
+func applyOverviewAcceptanceBlocker(b OverviewBlocker, accBlock *ovAcceptanceBlock, asOf time.Time) OverviewBlocker {
+	b.BlockSource = domain.RequestBlockSourceAcceptanceCheck
+	if accBlock.checkState != "" {
+		b.BlockerKind = "acceptance_check_" + accBlock.checkState
+	} else {
+		b.BlockerKind = "acceptance_check_blocked"
+	}
+	if accBlock.summary != "" {
+		sr := truncateOverviewPreview(accBlock.summary, overviewQuestionPreviewRunes)
+		b.StopReason = &sr
+	}
+	if accBlock.occurredAt != "" {
+		sinceStr := accBlock.occurredAt
+		b.BlockedSince = &sinceStr
+		if ts, err := time.Parse(time.RFC3339Nano, sinceStr); err == nil {
+			el := max(int64(0), asOf.Sub(ts).Milliseconds())
+			b.ElapsedMS = &el
+		}
+	}
+	return b
+}
+
 func buildOverviewBlocker(
 	req domain.Request,
 	a ovAssignment,
 	turns []ovTurn,
 	cards map[string]ovCardInfo,
 	latestRev *OverviewReview,
+	accBlock *ovAcceptanceBlock,
 	asOf time.Time,
 ) OverviewBlocker {
 	role, cardID, cardTitle, _ := overviewRoleCard(a.participant, cards)
@@ -1706,6 +1806,10 @@ func buildOverviewBlocker(
 		CardTitle:   cardTitle,
 		BlockSource: domain.RequestBlockSourceACP,
 		BlockerKind: "assignment_blocked",
+	}
+
+	if a.participant == domain.Coordinator && accBlock != nil {
+		return applyOverviewAcceptanceBlocker(b, accBlock, asOf)
 	}
 
 	if a.participant == domain.Coordinator && isReviewBlockerNewer(latestRev, blkTurn) {

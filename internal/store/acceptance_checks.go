@@ -77,14 +77,16 @@ func upgradeBlockReactionsForAcceptanceChecksV39(ctx context.Context, tx *sql.Tx
 	if strings.Contains(ddl, "'acceptance_check'") {
 		return nil
 	}
+	targetSeq, err := blockReactionsHighWaterSeqTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	// Never rename the existing block_reactions table (modern SQLite rewrites
+	// child FK references on ALTER TABLE RENAME even with foreign_keys=OFF).
+	// Instead, copy into a fresh table, DROP the old table, then RENAME the new
+	// table into place so block_reaction_attempts keeps referencing block_reactions.
 	const rebuildSQL = `
-ALTER TABLE block_reactions RENAME TO block_reactions_v38;
-DROP INDEX IF EXISTS block_reactions_dedupe_live;
-DROP INDEX IF EXISTS block_reactions_binding_seq;
-DROP INDEX IF EXISTS block_reactions_request_seq;
-DROP INDEX IF EXISTS block_reactions_project_seq;
-
-CREATE TABLE block_reactions (
+CREATE TABLE block_reactions_v39_new (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
  id TEXT NOT NULL UNIQUE,
  request_id TEXT NOT NULL REFERENCES work_requests(id),
@@ -119,7 +121,7 @@ CREATE TABLE block_reactions (
  dismissed_at TEXT,
  resolved_at TEXT
 );
-INSERT INTO block_reactions(
+INSERT INTO block_reactions_v39_new(
  seq,id,request_id,project_id,binding_id,recipient_id,source_id,block_source,
  participant,review_id,review_state,event_id,acp_claim_id,state,version,
  attempt_count,active_attempt_id,received_by,last_failure_reason,unknown_reason,
@@ -133,8 +135,9 @@ INSERT INTO block_reactions(
  resolution,superseded_reason,replacement_reaction_id,recommendation_json,
  created_at,updated_at,received_at,analysis_started_at,last_attempt_at,
  recommended_at,superseded_at,dismissed_at,resolved_at
-FROM block_reactions_v38;
-DROP TABLE block_reactions_v38;
+FROM block_reactions;
+DROP TABLE block_reactions;
+ALTER TABLE block_reactions_v39_new RENAME TO block_reactions;
 CREATE UNIQUE INDEX block_reactions_dedupe_live
  ON block_reactions(request_id, recipient_id, source_id)
  WHERE state IN ('pending','received','analyzing','unknown','recommended','dismissed');
@@ -145,7 +148,67 @@ CREATE INDEX block_reactions_project_seq ON block_reactions(project_id, seq);
 	if _, err := tx.ExecContext(ctx, rebuildSQL); err != nil {
 		return fmt.Errorf("upgrade block_reactions table for v39: %w", err)
 	}
-	return nil
+	if err := restoreTableSequenceTx(ctx, tx, "block_reactions", targetSeq); err != nil {
+		return err
+	}
+	return verifyForeignKeyCheckTx(ctx, tx)
+}
+
+func blockReactionsHighWaterSeqTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var targetSeq int64
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(seq),0) FROM block_reactions").Scan(&targetSeq); err != nil {
+		return 0, err
+	}
+	var hasSeqTable int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").Scan(&hasSeqTable); err != nil {
+		return 0, err
+	}
+	if hasSeqTable > 0 {
+		var seqVal int64
+		if err := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='block_reactions'),0)").Scan(&seqVal); err != nil {
+			return 0, err
+		}
+		if seqVal > targetSeq {
+			targetSeq = seqVal
+		}
+	}
+	return targetSeq, nil
+}
+
+func restoreTableSequenceTx(ctx context.Context, tx *sql.Tx, tableName string, targetSeq int64) error {
+	if targetSeq <= 0 {
+		return nil
+	}
+	var hasSeqTable int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").Scan(&hasSeqTable); err != nil || hasSeqTable == 0 {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?", targetSeq, tableName, targetSeq)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n > 0 {
+		return err
+	}
+	var exists int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_sequence WHERE name=?", tableName).Scan(&exists); err != nil || exists > 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO sqlite_sequence(name, seq) VALUES(?, ?)", tableName, targetSeq)
+	return err
+}
+
+func verifyForeignKeyCheckTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("foreign_key_check after v39 migration: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return errors.New("foreign key integrity violation after v39 migration")
+	}
+	return rows.Err()
 }
 
 func loadProjectAcceptanceChecksTx(ctx context.Context, tx *sql.Tx, projectID string) ([]domain.AcceptanceCheckSpec, error) {
@@ -874,7 +937,15 @@ func (t *requestTx) runChecks(in RequestInput, guard *RequestCommitGuard) (any, 
 	if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor, t.now, "owner_run_checks"); err != nil {
 		return nil, err
 	}
-	return created, nil
+	// Omit repeated full card snapshots from the POST receipt so large
+	// multi-card requests stay well within the 4 MiB CLI response budget while
+	// durable run rows retain their complete verified card snapshots.
+	receipt := make([]domain.AcceptanceCheckRun, len(created))
+	for i := range created {
+		receipt[i] = created[i]
+		receipt[i].Cards = nil
+	}
+	return receipt, nil
 }
 
 func (t *requestTx) insertQueuedAcceptanceRuns(criteria *domain.RequestAcceptanceCriteria, cards []domain.VerifiedCard, runGroupID string, nextAttempt int, revision string, policy *AcceptanceCheckPolicy) ([]domain.AcceptanceCheckRun, error) {
@@ -967,25 +1038,32 @@ func supersedePriorAcceptanceRunsTx(ctx context.Context, tx *sql.Tx, requestID, 
 	return nil
 }
 
-func acceptanceCheckSourceID(runGroupID, participant string) string {
+func acceptanceCheckSourceID(runGroupID, checkRunID, participant string) string {
+	mode := "failed"
 	if participant == domain.Coordinator {
-		return "acceptance_check:" + runGroupID + ":blocked"
+		mode = "blocked"
 	}
-	return "acceptance_check:" + runGroupID + ":failed"
+	if checkRunID != "" {
+		return "acceptance_check:" + runGroupID + ":" + checkRunID + ":" + mode
+	}
+	return "acceptance_check:" + runGroupID + ":" + mode
 }
 
-func parseAcceptanceCheckSourceID(sourceID string) (runGroupID string, blockedMode, ok bool) {
+func parseAcceptanceCheckSourceID(sourceID string) (runGroupID, checkRunID string, blockedMode, ok bool) {
 	rest := strings.TrimPrefix(sourceID, "acceptance_check:")
 	if rest == "" || rest == sourceID {
-		return "", false, false
+		return "", "", false, false
 	}
 	if before, found := strings.CutSuffix(rest, ":blocked"); found && before != "" {
-		return before, true, true
+		blockedMode = true
+		rest = before
+	} else if before, found := strings.CutSuffix(rest, ":failed"); found && before != "" {
+		rest = before
 	}
-	if before, found := strings.CutSuffix(rest, ":failed"); found && before != "" {
-		return before, false, true
+	if g, r, hasRun := strings.Cut(rest, ":"); hasRun && g != "" && r != "" {
+		return g, r, blockedMode, true
 	}
-	return rest, false, true
+	return rest, "", blockedMode, true
 }
 
 func supersedeAcceptanceBlockSignalsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
@@ -1071,7 +1149,7 @@ func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil || !exists {
 		return false, err
 	}
-	runGroupID, blockedMode, ok := parseAcceptanceCheckSourceID(n.SourceID)
+	runGroupID, checkRunID, blockedMode, ok := parseAcceptanceCheckSourceID(n.SourceID)
 	if !ok {
 		return false, nil
 	}
@@ -1086,6 +1164,13 @@ func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, 
 	}
 	if active, err := hasActiveAcceptanceChecksTx(ctx, tx, n.RequestID); err != nil || active {
 		return false, err
+	}
+	if checkRunID != "" {
+		if latestCheckRunID, _, _, found, lErr := lookupLatestAcceptanceBlockEventForGroupTx(ctx, tx, n.RequestID, runGroupID); lErr != nil {
+			return false, lErr
+		} else if found && latestCheckRunID != "" && latestCheckRunID != checkRunID {
+			return false, nil
+		}
 	}
 	_, _, _, reasons, err := evaluateAcceptanceChecksTx(ctx, tx, projectID, n.RequestID, revision)
 	if err != nil || len(reasons) == 0 {
@@ -1178,7 +1263,7 @@ func resolveActiveAcceptanceBlockCandidateTx(
 	if err != nil || len(reasons) == 0 {
 		return notificationCandidate{}, false, false, err
 	}
-	evID, participant, found, err := lookupLatestAcceptanceBlockEventForGroupTx(ctx, tx, requestID, groupID)
+	checkRunID, evID, participant, found, err := lookupLatestAcceptanceBlockEventForGroupTx(ctx, tx, requestID, groupID)
 	if err != nil || !found {
 		return notificationCandidate{}, false, false, err
 	}
@@ -1194,19 +1279,19 @@ func resolveActiveAcceptanceBlockCandidateTx(
 	}
 	return notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
-		SourceID:    acceptanceCheckSourceID(groupID, participant),
+		SourceID:    acceptanceCheckSourceID(groupID, checkRunID, participant),
 		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
 		Participant: participant,
 		EventID:     evID,
 	}, true, coversCoord, nil
 }
 
-func lookupLatestAcceptanceBlockEventForGroupTx(ctx context.Context, tx *sql.Tx, requestID, runGroupID string) (eventID, participant string, found bool, err error) {
+func lookupLatestAcceptanceBlockEventForGroupTx(ctx context.Context, tx *sql.Tx, requestID, runGroupID string) (checkRunID, eventID, participant string, found bool, err error) {
 	hasEv, err := hasTable(ctx, tx, "request_events")
 	if err != nil || !hasEv {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	err = tx.QueryRowContext(ctx, `SELECT e.event_id, coalesce(json_extract(e.record,'$.participant'),'')
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(e.record,'$.check_run_id'),''), e.event_id, coalesce(json_extract(e.record,'$.participant'),'')
  FROM request_events e
  WHERE e.request_id=? AND e.kind='work_blocked'
    AND json_extract(e.record,'$.block_source')='acceptance_check'
@@ -1214,14 +1299,14 @@ func lookupLatestAcceptanceBlockEventForGroupTx(ctx context.Context, tx *sql.Tx,
      SELECT 1 FROM request_acceptance_runs r
      WHERE r.request_id=e.request_id AND r.run_group_id=? AND r.id=json_extract(e.record,'$.check_run_id')
    )
- ORDER BY e.seq DESC LIMIT 1`, requestID, runGroupID).Scan(&eventID, &participant)
+ ORDER BY e.seq DESC LIMIT 1`, requestID, runGroupID).Scan(&checkRunID, &eventID, &participant)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	return eventID, participant, true, nil
+	return checkRunID, eventID, participant, true, nil
 }
 
 func (t *requestTx) validateWaiveInput(in RequestInput) (*domain.RequestAcceptanceCriteria, error) {
@@ -1328,10 +1413,10 @@ func (t *requestTx) maybeWakeCoordinatorAfterWaiver(waivedRev string) error {
 	if !hasGroup {
 		return nil
 	}
-	return t.maybeUnblockCoordinatorForRemainingCodeFailures(criteria.Version, groupID, waivedRev)
+	return t.reconcileRemainingFailuresAfterWaiver(criteria.Version, groupID, waivedRev)
 }
 
-func (t *requestTx) maybeUnblockCoordinatorForRemainingCodeFailures(criteriaVersion int64, groupID, waivedRev string) error {
+func (t *requestTx) reconcileRemainingFailuresAfterWaiver(criteriaVersion int64, groupID, waivedRev string) error {
 	if active, err := hasActiveAcceptanceChecksTx(t.ctx, t.tx, t.RequestID); err != nil || active {
 		return err
 	}
@@ -1345,33 +1430,68 @@ func (t *requestTx) maybeUnblockCoordinatorForRemainingCodeFailures(criteriaVers
 	}
 	waiverByCheck := indexWaiversForRevision(t.request.ProjectID, t.RequestID, criteriaVersion, waivedRev, waivers)
 	hardBlock, codeFail, details := classifyEffectiveRunGroupFailures(runs, waiverByCheck)
-	if hardBlock != nil || codeFail == nil {
+	if hardBlock == nil && codeFail == nil {
 		return nil
 	}
+	if hardBlock == nil && codeFail != nil {
+		transitioned, err := t.transitionHardBlockToReworkAfterWaiver(groupID, waivedRev, codeFail, details)
+		if err != nil || transitioned {
+			return err
+		}
+	}
+	return t.replaceWaivedRepresentativeBlockSignal(groupID, runs, waiverByCheck, hardBlock, codeFail)
+}
+
+func (t *requestTx) transitionHardBlockToReworkAfterWaiver(groupID, waivedRev string, codeFail *domain.AcceptanceCheckRun, details []string) (bool, error) {
 	_, isAccCoordBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
 	if err != nil || !isAccCoordBlock {
-		return err
+		return false, err
 	}
 	var blocked bool
 	if err := t.tx.QueryRowContext(t.ctx,
 		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
 		t.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+		return false, err
+	}
+	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
+		return false, err
+	}
+	if err := releaseAcceptanceCheckCoordBlockTx(t.ctx, t.tx, t.RequestID, t.now, t.Actor, "owner_waiver_rework"); err != nil {
+		return false, err
+	}
+	if err := setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false); err != nil {
+		return false, err
+	}
+	notice := fmt.Sprintf("Owner waived blocking infrastructure checks on %s; remaining failures require rework: %s. Coordinator has been woken.", shortRev(waivedRev), strings.Join(details, "; "))
+	if err := postReviewOwnerNotice(t.ctx, t.tx, t.RequestID, t.now, notice); err != nil {
+		return false, err
+	}
+	return true, insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, codeFail.ID, codeFail.State, "")
+}
+
+func (t *requestTx) replaceWaivedRepresentativeBlockSignal(groupID string, runs []domain.AcceptanceCheckRun, waiverByCheck map[string]domain.AcceptanceCheckWaiver, hardBlock, codeFail *domain.AcceptanceCheckRun) error {
+	prevRunID, _, _, found, err := lookupLatestAcceptanceBlockEventForGroupTx(t.ctx, t.tx, t.RequestID, groupID)
+	if err != nil || !found || prevRunID == "" {
 		return err
+	}
+	prevWaived := false
+	for _, r := range runs {
+		if r.ID == prevRunID {
+			_, prevWaived = waiverByCheck[r.CheckID]
+			break
+		}
+	}
+	if !prevWaived {
+		return nil
+	}
+	rep, participant := hardBlock, domain.Coordinator
+	if rep == nil {
+		rep, participant = codeFail, ""
 	}
 	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
 		return err
 	}
-	if err := releaseAcceptanceCheckCoordBlockTx(t.ctx, t.tx, t.RequestID, t.now, t.Actor, "owner_waiver_rework"); err != nil {
-		return err
-	}
-	if err := setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false); err != nil {
-		return err
-	}
-	notice := fmt.Sprintf("Owner waived blocking infrastructure checks on %s; remaining failures require rework: %s. Coordinator has been woken.", shortRev(waivedRev), strings.Join(details, "; "))
-	if err := postReviewOwnerNotice(t.ctx, t.tx, t.RequestID, t.now, notice); err != nil {
-		return err
-	}
-	return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, codeFail.ID, codeFail.State, "")
+	return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, rep.ID, rep.State, participant)
 }
 
 type queuedAcceptanceCheckCandidate struct {
@@ -1705,7 +1825,7 @@ func insertAcceptanceCheckBlockedEventTx(
 	}); err != nil {
 		return err
 	}
-	sourceID := acceptanceCheckSourceID(runGroupID, participant)
+	sourceID := acceptanceCheckSourceID(runGroupID, checkRunID, participant)
 	if err := materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
 		SourceID:    sourceID,

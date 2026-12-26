@@ -281,7 +281,44 @@ type bodyLimitError struct{}
 
 func (*bodyLimitError) Error() string { return "request exceeds limit" }
 
+func validateStrictAcceptanceChecksJSON(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return domain.Invalid("acceptance_checks must be a JSON array")
+	}
+	for dec.More() {
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return domain.Invalid("invalid acceptance_checks item")
+		}
+		fields, err := decodeObject(elem)
+		if err != nil {
+			return err
+		}
+		for k := range fields {
+			switch k {
+			case "id", "kind", "source", "profile":
+			default:
+				return domain.Invalid("unknown acceptance_checks field: " + k)
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return domain.Invalid("invalid acceptance_checks array")
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return domain.Invalid("trailing JSON")
+	}
+	return nil
+}
+
 func validateCommand(c app.Command, fields map[string]json.RawMessage) error {
+	if rawChecks, ok := fields["acceptance_checks"]; ok {
+		if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+			return err
+		}
+	}
 	if (c.Action == app.EditProject || c.Action == app.EditTask || c.Action == app.Transition) && c.ExpectedVersion < 1 {
 		return domain.Invalid("expected_version required")
 	}

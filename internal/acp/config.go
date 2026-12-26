@@ -251,8 +251,11 @@ type DeliveryCheck struct {
 	Isolation string   `json:"isolation,omitempty"`
 }
 
-// DeliveryChecksConfig configures named trusted local checks for assembled
-// delivery units of one project.
+// DeliveryChecksConfig configures named trusted local verifier profiles for
+// one project, shared by both assembled delivery-unit verification
+// (`delivery-groups verify`, external mode only) and per-request pre-close
+// acceptance checks (`requests run-checks`, supporting both external and
+// opt-in `bwrap` isolation).
 type DeliveryChecksConfig struct {
 	Default        string                   `json:"default"`
 	TimeoutSeconds int                      `json:"timeout_seconds,omitempty"`

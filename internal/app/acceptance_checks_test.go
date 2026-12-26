@@ -12,6 +12,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 func runAcceptanceTestGit(t *testing.T, repoDir string, args ...string) string {
@@ -331,6 +332,21 @@ func TestSnapshotExportRejectsSymlinkGraphEscapeAndLoops(t *testing.T) {
 			wantErr:  true,
 		},
 		{
+			name:     "trailing_slash_on_file",
+			symlinks: map[string]string{"bad_slash": "app.js/"},
+			wantErr:  true,
+		},
+		{
+			name:     "trailing_dot_on_file",
+			symlinks: map[string]string{"bad_dot": "app.js/."},
+			wantErr:  true,
+		},
+		{
+			name:     "symlink_to_file_with_trailing_slash",
+			symlinks: map[string]string{"f": "app.js", "bad_link_slash": "f/"},
+			wantErr:  true,
+		},
+		{
 			name:     "symlink_loop",
 			symlinks: map[string]string{"l1": "l2", "l2": "l1"},
 			wantErr:  true,
@@ -408,12 +424,40 @@ func TestDeliveryUnitVerifyRejectsBwrapIsolationProfile(t *testing.T) {
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Fatal("bwrap-designated verifier must never execute on host via delivery-groups verify")
 	}
-	// Static-project config digest changes whenever command, isolation, or timeout changes.
-	d1 := acceptanceCheckConfigDigest(DeliveryUnitCheckSpec{Command: []string{script}, Isolation: acp.DeliveryCheckIsolationExternal}, 10*time.Second)
-	d2 := acceptanceCheckConfigDigest(DeliveryUnitCheckSpec{Command: []string{script}, Isolation: acp.DeliveryCheckIsolationBwrap}, 10*time.Second)
-	d3 := acceptanceCheckConfigDigest(DeliveryUnitCheckSpec{Command: []string{script, "--alt"}, Isolation: acp.DeliveryCheckIsolationExternal}, 10*time.Second)
-	if d1 == d2 || d1 == d3 || d2 == d3 {
-		t.Fatalf("config digest must change on command or isolation drift: d1=%s d2=%s d3=%s", d1, d2, d3)
+	// Static-project config drift dispatch guard: if a static profile changes
+	// command/isolation after queuing, executeClaimedAcceptanceCheck must return
+	// unavailable WITHOUT executing the replacement verifier.
+	replacementMarker := filepath.Join(verifierDir, "replacement-ran")
+	replacementScript := writeExecScript(t, verifierDir, "replacement.sh", "#!/bin/sh\ntouch "+replacementMarker+"\nexit 0\n")
+	origDigest := acceptanceCheckConfigDigest(DeliveryUnitCheckSpec{Command: []string{script}, Isolation: acp.DeliveryCheckIsolationExternal}, 10*time.Second)
+	snap := &ACPRuntimeSnapshot{
+		DeliveryChecks: map[string]ProjectDeliveryChecks{
+			projID: {
+				Default: "art_js",
+				Timeout: 10 * time.Second,
+				Checks: map[string]DeliveryUnitCheckSpec{
+					"art_js": {Command: []string{replacementScript}, Isolation: acp.DeliveryCheckIsolationExternal},
+				},
+			},
+		},
+	}
+	workers := &ACPWorkers{}
+	fin, dispatchErr := workers.executeClaimedAcceptanceCheck(t.Context(), snap, &store.ClaimedAcceptanceCheck{
+		ProjectID: projID,
+		Run: domain.AcceptanceCheckRun{
+			ID:           "33333333-3333-4333-8333-333333333333",
+			CheckID:      "js_bundle",
+			Kind:         domain.AcceptanceCheckKindArtifact,
+			Profile:      "art_js",
+			Revision:     "0123456789abcdef0123456789abcdef01234567",
+			ConfigDigest: origDigest,
+		},
+	}, nil, nil)
+	if dispatchErr != nil || fin.State != domain.AcceptanceCheckUnavailable || !strings.Contains(fin.Summary, "configuration changed") {
+		t.Fatalf("static-project config drift must dispatch unavailable without running replacement, got fin=%+v err=%v", fin, dispatchErr)
+	}
+	if _, statErr := os.Stat(replacementMarker); statErr == nil {
+		t.Fatal("replacement verifier must never execute when ConfigDigest drifted")
 	}
 }
 

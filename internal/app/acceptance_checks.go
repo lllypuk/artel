@@ -46,15 +46,27 @@ func init() {
 	}
 }
 
+func writeLaunchStatus(statusPath, val string) error {
+	// #nosec G304,G703 -- private ephemeral status path passed directly by arteld
+	f, err := os.OpenFile(statusPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.WriteString(val)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
+}
+
 func runAcceptanceLaunchHelper(statusPath string, cmd []string) {
-	// #nosec G703 -- private ephemeral status path passed directly by arteld
-	if err := os.WriteFile(statusPath, []byte(acceptanceLaunchEntered), 0o600); err != nil {
+	if err := writeLaunchStatus(statusPath, acceptanceLaunchEntered); err != nil {
 		os.Exit(126)
 	}
 	// #nosec G204,G702 -- trusted verifier executable verified by arteld before launch
 	_ = syscall.Exec(cmd[0], cmd, os.Environ())
-	// #nosec G703 -- private ephemeral status path passed directly by arteld
-	_ = os.WriteFile(statusPath, []byte(acceptanceLaunchExecFailed), 0o600)
+	_ = writeLaunchStatus(statusPath, acceptanceLaunchExecFailed)
 	os.Exit(126)
 }
 
@@ -369,6 +381,16 @@ func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckI
 		timeout = defaultDeliveryCheckTimeout
 	}
 	statusHostPath := filepath.Join(dirs.launch, "status")
+	// Pre-open the regular status file FD before spawning the child so we read
+	// from the original regular inode via bounded ReadAt afterward and never
+	// reopen a path inside the writable launch dir (immune to FIFO/symlink swap).
+	// #nosec G304 -- private ephemeral 0700 launch directory created by arteld
+	statusFile, err := os.OpenFile(statusHostPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "failed to prepare isolated check status file"}, nil
+	}
+	defer func() { _ = statusFile.Close() }()
+
 	runCmd, runDir, runEnv, err := prepareAcceptanceCheckCommand(bins, stableExec, in, dirs, statusHostPath, timeout)
 	if err != nil {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "failed to prepare isolated check launcher"}, nil
@@ -385,14 +407,33 @@ func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckI
 		MaxStderrBytes: acceptanceCheckMaxOutputBytes,
 		CleanupLock:    in.CleanupLock,
 	})
-	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, statusHostPath, res, runErr)
+	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, statusFile, res, runErr)
+}
+
+func readBoundedLaunchStatus(f *os.File) (string, bool) {
+	if f == nil {
+		return "", false
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 32 {
+		return "", false
+	}
+	var buf [32]byte
+	n, err := f.ReadAt(buf[:info.Size()], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", false
+	}
+	if int64(n) != info.Size() {
+		return "", false
+	}
+	return string(buf[:n]), true
 }
 
 func classifySupervisedAcceptanceOutcome(
 	parentCtx, runCtx context.Context,
 	in isolatedAcceptanceCheckInput,
 	timeout time.Duration,
-	statusHostPath string,
+	statusFile *os.File,
 	res acp.SupervisedResult,
 	runErr error,
 ) (store.AcceptanceCheckFinish, error) {
@@ -411,15 +452,14 @@ func classifySupervisedAcceptanceOutcome(
 			Summary: fmt.Sprintf("check %s (%s) execution error (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, runErr
 	}
-	// #nosec G304 -- private launch status file inside ephemeral 0700 sandbox root
-	statusBytes, statErr := os.ReadFile(statusHostPath)
-	if statErr != nil {
+	statusText, ok := readBoundedLaunchStatus(statusFile)
+	if !ok {
 		return store.AcceptanceCheckFinish{
 			State:   domain.AcceptanceCheckUnavailable,
 			Summary: fmt.Sprintf("check %s (%s) isolation wrapper setup failed before verifier launch (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, nil
 	}
-	if string(statusBytes) != acceptanceLaunchEntered {
+	if statusText != acceptanceLaunchEntered {
 		return store.AcceptanceCheckFinish{
 			State:   domain.AcceptanceCheckUnavailable,
 			Summary: fmt.Sprintf("check %s (%s) verifier executable failed to launch (profile %s)", in.CheckID, in.CheckKind, in.Profile),
@@ -853,7 +893,7 @@ func resolveContainedSymlinkTarget(relPath, target string, symlinks map[string]s
 			pending = append(nextParts, pending...)
 			continue
 		}
-		if hasMoreNonEmptyComponents(pending) {
+		if len(pending) > 0 {
 			if _, isDir := dirs[cur]; !isDir {
 				return errors.New("symlink traverses missing or non-directory intermediate component")
 			}
@@ -870,15 +910,6 @@ func resolveContainedSymlinkTarget(relPath, target string, symlinks map[string]s
 		return nil
 	}
 	return errors.New("dangling symlink target disallowed in snapshot")
-}
-
-func hasMoreNonEmptyComponents(parts []string) bool {
-	for _, p := range parts {
-		if p != "" && p != "." {
-			return true
-		}
-	}
-	return false
 }
 
 func prlimitCommandPrefix(prlimitBin string, timeout time.Duration) []string {

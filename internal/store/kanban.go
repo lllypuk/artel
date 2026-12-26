@@ -148,6 +148,8 @@ type kanbanReqEnrich struct {
 	turns        map[string][]ovTurn
 	activeRev    map[string]*OverviewReview
 	latestRev    map[string]*OverviewReview
+	activeChecks map[string]bool
+	accBlock     map[string]*ovAcceptanceBlock
 	openQuestion map[string]int
 }
 
@@ -506,6 +508,8 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		turns:        make(map[string][]ovTurn),
 		activeRev:    make(map[string]*OverviewReview),
 		latestRev:    make(map[string]*OverviewReview),
+		activeChecks: make(map[string]bool),
+		accBlock:     make(map[string]*ovAcceptanceBlock),
 		openQuestion: make(map[string]int),
 	}
 	if len(reqIDs) == 0 {
@@ -542,6 +546,16 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		}
 		for rid, rv := range latest {
 			e.latestRev[rid] = rv
+		}
+		actChk, accBlk, err := loadOverviewAcceptanceState(ctx, tx, chunk)
+		if err != nil {
+			return err
+		}
+		for rid, ok := range actChk {
+			e.activeChecks[rid] = ok
+		}
+		for rid, blk := range accBlk {
+			e.accBlock[rid] = blk
 		}
 		return loadKanbanOpenQuestionCountsChunk(ctx, tx, chunk, e.openQuestion)
 	})
@@ -703,11 +717,15 @@ func buildKanbanTaskItem(
 	turns := enrich.turns[req.ID]
 	activeRev := enrich.activeRev[req.ID]
 	latestRev := enrich.latestRev[req.ID]
+	activeChecks := enrich.activeChecks[req.ID]
+	accBlock := enrich.accBlock[req.ID]
 	openQ := enrich.openQuestion[req.ID]
 
 	terminal := domain.IsRequestClosed(req.State)
 	if terminal {
 		activeRev = nil
+		activeChecks = false
+		accBlock = nil
 		openQ = 0
 	}
 
@@ -738,7 +756,7 @@ func buildKanbanTaskItem(
 		if !terminal && a.phase == "blocked" {
 			item.RequestBlocked = true
 			if a.participant == domain.Coordinator {
-				item.RequestBlocker = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, a, turns, cards, latestRev, asOf))
+				item.RequestBlocker = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, a, turns, cards, latestRev, accBlock, asOf))
 			}
 		}
 		if a.participant == domain.Coordinator {
@@ -752,9 +770,9 @@ func buildKanbanTaskItem(
 	}
 
 	if p.cardID != "" {
-		populateKanbanCardTask(&item, p.cardID, req, cards, turns, latestRev, openByClaim, targetAssign, coordAssign, asOf)
+		populateKanbanCardTask(&item, p.cardID, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, coordAssign, asOf)
 	} else {
-		populateKanbanCardlessTask(&item, req, cards, turns, latestRev, openByClaim, targetAssign, asOf)
+		populateKanbanCardlessTask(&item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, asOf)
 	}
 	return item
 }
@@ -832,6 +850,8 @@ func applyKanbanTargetAssignment(
 	cards map[string]ovCardInfo,
 	turns []ovTurn,
 	latestRev *OverviewReview,
+	activeChecks bool,
+	accBlock *ovAcceptanceBlock,
 	openByClaim map[string]ovTurn,
 	targetAssign *ovAssignment,
 	asOf time.Time,
@@ -847,10 +867,10 @@ func applyKanbanTargetAssignment(
 		}
 	case "blocked":
 		if !terminal {
-			item.Blocked = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, *targetAssign, turns, cards, latestRev, asOf))
+			item.Blocked = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, *targetAssign, turns, cards, latestRev, accBlock, asOf))
 		}
 	case "idle":
-		if !terminal && !item.RequestBlocked && item.ActiveReview == nil &&
+		if !terminal && !item.RequestBlocked && item.ActiveReview == nil && !activeChecks &&
 			isOverviewQueued(*targetAssign, req, cards, item.OpenQuestions) {
 			item.Queued = buildKanbanQueuedForParticipant(*targetAssign, cards, asOf)
 		}
@@ -864,6 +884,8 @@ func populateKanbanCardTask(
 	cards map[string]ovCardInfo,
 	turns []ovTurn,
 	latestRev *OverviewReview,
+	activeChecks bool,
+	accBlock *ovAcceptanceBlock,
 	openByClaim map[string]ovTurn,
 	targetAssign, coordAssign *ovAssignment,
 	asOf time.Time,
@@ -898,7 +920,7 @@ func populateKanbanCardTask(
 		(!domain.IsRequestClosed(req.State) || req.State == "done") {
 		item.RequestRunning = buildKanbanRunning(*coordAssign, openByClaim, cards, asOf)
 	}
-	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, openByClaim, targetAssign, asOf)
+	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, asOf)
 	if !domain.IsRequestClosed(req.State) && c.state != "done" && item.Running == nil && item.Blocked == nil {
 		item.WaitReason = resolveKanbanCardWaitReason(req, c, item.InConsultation, hasUnsatisfiedCardDep, item.Queued)
 	}
@@ -936,6 +958,8 @@ func populateKanbanCardlessTask(
 	cards map[string]ovCardInfo,
 	turns []ovTurn,
 	latestRev *OverviewReview,
+	activeChecks bool,
+	accBlock *ovAcceptanceBlock,
 	openByClaim map[string]ovTurn,
 	coordAssign *ovAssignment,
 	asOf time.Time,
@@ -946,7 +970,7 @@ func populateKanbanCardlessTask(
 	item.ResponsibleRole, item.ResponsibleActor = resolveKanbanResponsible(req, nil)
 	item.BoardStage, item.StageDetail, item.ClosedExternal, item.UnknownStage = mapKanbanRequestStage(req.State, item.ActiveReview)
 
-	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, openByClaim, coordAssign, asOf)
+	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, coordAssign, asOf)
 	if !domain.IsRequestClosed(req.State) && item.Running == nil && item.Blocked == nil && item.ActiveReview == nil {
 		switch {
 		case !req.HasSupportedProtocol():

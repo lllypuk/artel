@@ -359,10 +359,76 @@ func (s *Store) GetScopedBlockReactionContext(ctx context.Context, bindingID, ve
 		}
 		out.ACP = acpCtx
 		out.CauseCode = cause
+	case domain.RequestBlockSourceAcceptanceCheck:
+		acCtx, cause, err := buildAcceptanceCheckBlockContextTx(ctx, tx, r)
+		if err != nil {
+			return domain.BlockReactionContext{}, err
+		}
+		out.AcceptanceCheck = acCtx
+		out.CauseCode = cause
 	default:
 		out.CauseCode = domain.BlockCauseACPBlockedUnknown
 	}
 	return out, nil
+}
+
+func classifyAcceptanceCheckBlockCause(state domain.AcceptanceCheckRunState) string {
+	switch state {
+	case domain.AcceptanceCheckFailed:
+		return domain.BlockCauseAcceptanceCheckFailed
+	case domain.AcceptanceCheckUnavailable:
+		return domain.BlockCauseAcceptanceCheckUnavailable
+	case domain.AcceptanceCheckTimedOut:
+		return domain.BlockCauseAcceptanceCheckTimedOut
+	case domain.AcceptanceCheckInterrupted:
+		return domain.BlockCauseAcceptanceCheckInterrupted
+	default:
+		return domain.BlockCauseAcceptanceCheckError
+	}
+}
+
+func buildAcceptanceCheckBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (*domain.BlockReactionAcceptanceCheckContext, string, error) {
+	var checkRunID, checkState string
+	if r.EventID != "" {
+		hasEv, err := hasTable(ctx, tx, "request_events")
+		if err != nil {
+			return nil, "", err
+		}
+		if hasEv {
+			err = tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(record,'$.check_run_id'),''), coalesce(json_extract(record,'$.check_state'),'')
+ FROM request_events WHERE event_id=? AND request_id=?`, r.EventID, r.RequestID).Scan(&checkRunID, &checkState)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, "", err
+			}
+		}
+	}
+	hasRuns, err := hasTable(ctx, tx, "request_acceptance_runs")
+	if err != nil {
+		return nil, "", err
+	}
+	if hasRuns && checkRunID != "" {
+		var raw []byte
+		err = tx.QueryRowContext(ctx, `SELECT record FROM request_acceptance_runs WHERE request_id=? AND id=?`, r.RequestID, checkRunID).Scan(&raw)
+		if err == nil {
+			var run domain.AcceptanceCheckRun
+			if uErr := json.Unmarshal(raw, &run); uErr != nil {
+				return nil, "", uErr
+			}
+			return &domain.BlockReactionAcceptanceCheckContext{
+				CheckRunID: run.ID,
+				CheckID:    run.CheckID,
+				CheckKind:  string(run.Kind),
+				CheckState: string(run.State),
+				Profile:    run.Profile,
+				Revision:   run.Revision,
+				Summary:    run.Summary,
+			}, classifyAcceptanceCheckBlockCause(run.State), nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, "", err
+		}
+	}
+	return nil, classifyAcceptanceCheckBlockCause(domain.AcceptanceCheckRunState(checkState)), nil
 }
 
 // ScopedBlockReactionEventQuery filters work_blocked events for one active binding.

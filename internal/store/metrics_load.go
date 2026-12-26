@@ -227,6 +227,14 @@ type loadedExternalCompletion struct {
 	RecordedAt       time.Time
 }
 
+type loadedAcceptanceRun struct {
+	RequestID    string
+	State        domain.AcceptanceCheckRunState
+	SupersededBy string
+	CreatedAt    time.Time
+	FinishedAt   *time.Time
+}
+
 type metricsDataset struct {
 	projects            map[string]loadedProject
 	requests            []loadedRequest
@@ -239,6 +247,7 @@ type metricsDataset struct {
 	decisions           map[string][]loadedDecision             // keyed by requestID
 	decisionNotifs      map[string][]loadedDecisionNotification // keyed by decisionID
 	reviews             map[string][]loadedReview               // keyed by requestID
+	acceptanceRuns      map[string][]loadedAcceptanceRun        // keyed by requestID
 	blockEvents         map[string][]loadedBlockEvent           // keyed by requestID
 	externalCompletions map[string]loadedExternalCompletion     // keyed by requestID
 	assignments         []loadedAssignment
@@ -256,6 +265,7 @@ func newMetricsDataset() metricsDataset {
 		decisions:           make(map[string][]loadedDecision),
 		decisionNotifs:      make(map[string][]loadedDecisionNotification),
 		reviews:             make(map[string][]loadedReview),
+		acceptanceRuns:      make(map[string][]loadedAcceptanceRun),
 		blockEvents:         make(map[string][]loadedBlockEvent),
 		externalCompletions: make(map[string]loadedExternalCompletion),
 	}
@@ -878,20 +888,29 @@ func loadMetricsDataset(ctx context.Context, tx *sql.Tx, projectID, requestID st
 	if ds.decisionNotifs, err = loadDecisionNotificationsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
-	if ds.reviews, err = loadReviewsForScope(ctx, tx, projectID, requestID); err != nil {
-		return ds, err
-	}
-	if ds.blockEvents, err = loadBlockEventsForScope(ctx, tx, projectID, requestID); err != nil {
-		return ds, err
-	}
-	if ds.externalCompletions, err = loadExternalCompletionsForScope(ctx, tx, projectID, requestID); err != nil {
-		return ds, err
-	}
-	if ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID); err != nil {
+	if err := loadMetricsAuxScopes(ctx, tx, projectID, requestID, &ds); err != nil {
 		return ds, err
 	}
 	ds.turns, err = loadTurnsForScope(ctx, tx, projectID, requestID)
 	return ds, err
+}
+
+func loadMetricsAuxScopes(ctx context.Context, tx *sql.Tx, projectID, requestID string, ds *metricsDataset) error {
+	var err error
+	if ds.reviews, err = loadReviewsForScope(ctx, tx, projectID, requestID); err != nil {
+		return err
+	}
+	if ds.acceptanceRuns, err = loadAcceptanceRunsForScope(ctx, tx, projectID, requestID); err != nil {
+		return err
+	}
+	if ds.blockEvents, err = loadBlockEventsForScope(ctx, tx, projectID, requestID); err != nil {
+		return err
+	}
+	if ds.externalCompletions, err = loadExternalCompletionsForScope(ctx, tx, projectID, requestID); err != nil {
+		return err
+	}
+	ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID)
+	return err
 }
 
 func loadReviewsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedReview, error) {
@@ -1049,6 +1068,59 @@ func loadBlockEventsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 		return out, err
 	}
 	return out, nil
+}
+
+func loadAcceptanceRunsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedAcceptanceRun, error) {
+	out := make(map[string][]loadedAcceptanceRun)
+	exists, err := hasTable(ctx, tx, "request_acceptance_runs")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT request_id, state, superseded_by, record FROM request_acceptance_runs`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE request_id=? ORDER BY attempt ASC, rowid ASC", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE project_id=? ORDER BY attempt ASC, rowid ASC", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY attempt ASC, rowid ASC")
+	}
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, state, supersededBy string
+		var raw []byte
+		if err := rows.Scan(&reqID, &state, &supersededBy, &raw); err != nil {
+			return out, err
+		}
+		var run domain.AcceptanceCheckRun
+		if err := json.Unmarshal(raw, &run); err != nil {
+			return out, err
+		}
+		createdAt, err := parseRequiredRFC3339(run.CreatedAt)
+		if err != nil {
+			return out, err
+		}
+		var finishedAt *time.Time
+		if run.FinishedAt != "" {
+			ft, err := parseRequiredRFC3339(run.FinishedAt)
+			if err != nil {
+				return out, err
+			}
+			finishedAt = &ft
+		}
+		out[reqID] = append(out[reqID], loadedAcceptanceRun{
+			RequestID:    reqID,
+			State:        domain.AcceptanceCheckRunState(state),
+			SupersededBy: supersededBy,
+			CreatedAt:    createdAt,
+			FinishedAt:   finishedAt,
+		})
+	}
+	return out, rows.Err()
 }
 
 func attachAcceptanceBlockResolutionsTx(ctx context.Context, tx *sql.Tx, projectID, requestID string, events map[string][]loadedBlockEvent) error {
