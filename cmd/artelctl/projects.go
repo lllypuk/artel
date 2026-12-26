@@ -25,6 +25,7 @@ import (
 const (
 	projectDefaultClientTimeout   = 10 * time.Second
 	projectReadinessClientTimeout = 25 * time.Second
+	projectCleanupClientTimeout   = app.WorkspaceTimeout + 10*time.Second
 	projectResponseLimit          = 4 * 1024 * 1024
 	projectDescriptionMaxBytes    = 16 * 1024
 	projectNotReadyExitCode       = 3
@@ -178,7 +179,7 @@ func parseProjectsFlags(fs *flag.FlagSet, args []string, opts *projectCLIOptions
 		if f.Name == "review-mode" {
 			opts.hasReviewMode = true
 		}
-		if f.Name == "json" || f.Name == "include-archived" || f.Name == "confirm" {
+		if f.Name == "json" || f.Name == "include-archived" || f.Name == "confirm" || f.Name == "check" || f.Name == "request" {
 			return
 		}
 		if emptyFlag == "" && f.Value.String() == "" {
@@ -1042,7 +1043,7 @@ func runWorktreeCleanupPreview(args []string, out, errOut io.Writer) int {
 		q.Add("request_id", id)
 	}
 	var preview domain.WorktreeCleanupPreview
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+opts.projectID+"/worktrees/cleanup-preview?"+q.Encode(), "", projectReadinessClientTimeout, nil, &preview)
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+opts.projectID+"/worktrees/cleanup-preview?"+q.Encode(), "", projectCleanupClientTimeout, nil, &preview)
 	if err != nil {
 		return projectsFail(errOut, 1, formatProjectError(err, "", true))
 	}
@@ -1093,7 +1094,7 @@ func runWorktreeCleanupExecute(args []string, out, errOut io.Writer) int {
 		RequestIDs:    requestIDs,
 	}
 	var res domain.WorktreeCleanupResult
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/projects/"+opts.projectID+"/worktrees/cleanup", key, projectReadinessClientTimeout, body, &res)
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/projects/"+opts.projectID+"/worktrees/cleanup", key, projectCleanupClientTimeout, body, &res)
 	if err != nil {
 		return projectsFail(errOut, 1, formatProjectError(err, key, true))
 	}

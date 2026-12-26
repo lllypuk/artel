@@ -654,6 +654,15 @@ func TestWorktreeCleanupPreviewConfirmSafetyAndPostCleanupFollowUp(t *testing.T)
 	r3 := createReq("unmerged R3")
 	_, _ = completeSingleCardRequest(t, s, ws, r3, "r3.txt", "r3\n", nil, nil)
 
+	// R3b: done, merged into main, BUT has assume-unchanged tracked edit -> MUST BE SKIPPED (#197)!
+	r3b := createReq("merged assume-unchanged R3b")
+	sha3b, started3b := completeSingleCardRequest(t, s, ws, r3b, "r3b.txt", "r3b\n", nil, nil)
+	runAcceptanceTestGit(t, repoDir, "merge", "--no-ff", "-m", "merge r3b", sha3b)
+	runAcceptanceTestGit(t, started3b.Workspace.Path, "update-index", "--assume-unchanged", "r3b.txt")
+	if err := os.WriteFile(filepath.Join(started3b.Workspace.Path, "r3b.txt"), []byte("hidden unsaved edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// R4: in_progress -> MUST BE SKIPPED!
 	r4 := createReq("open R4")
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: r4}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
@@ -664,7 +673,7 @@ func TestWorktreeCleanupPreviewConfirmSafetyAndPostCleanupFollowUp(t *testing.T)
 	if err != nil {
 		t.Fatalf("PreviewWorktreeCleanup: %v", err)
 	}
-	assertCleanupPreviewSkips(t, preview, r1, r2, r3, r4)
+	assertCleanupPreviewSkips(t, preview, r1, r2, r3, r3b, r4)
 	assertCleanupTOCTOUAndConfirm(t, repoDir, s, ws, proj.ID, r1, sha1, preview, started1, started2)
 }
 
@@ -681,9 +690,9 @@ func writeTestExecScript(t *testing.T, dir, name, body string) string {
 	return p
 }
 
-func assertCleanupPreviewSkips(t *testing.T, preview domain.WorktreeCleanupPreview, r1, r2, r3, r4 string) {
+func assertCleanupPreviewSkips(t *testing.T, preview domain.WorktreeCleanupPreview, r1, r2, r3, r3b, r4 string) {
 	t.Helper()
-	if preview.EligibleCount != 1 || preview.Eligible[0].RequestID != r1 || preview.SkippedCount != 3 {
+	if preview.EligibleCount != 1 || preview.Eligible[0].RequestID != r1 || preview.SkippedCount != 4 {
 		t.Fatalf("unexpected cleanup preview: eligible=%+v skipped=%+v", preview.Eligible, preview.Skipped)
 	}
 	skipByID := make(map[string][]string, len(preview.Skipped))
@@ -695,6 +704,9 @@ func assertCleanupPreviewSkips(t *testing.T, preview domain.WorktreeCleanupPrevi
 	}
 	if !slices.Contains(skipByID[r3], "unmerged_commits") {
 		t.Fatalf("expected R3 skipped for unmerged_commits, got %+v", skipByID[r3])
+	}
+	if !slices.Contains(skipByID[r3b], "dirty_worktree") {
+		t.Fatalf("expected R3b (assume-unchanged) skipped for dirty_worktree, got %+v", skipByID[r3b])
 	}
 	if !slices.Contains(skipByID[r4], "request_not_closed") {
 		t.Fatalf("expected R4 skipped for request_not_closed, got %+v", skipByID[r4])

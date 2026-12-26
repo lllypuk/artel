@@ -101,7 +101,7 @@ func (m Manager) InspectWorktreeForCleanup(
 	if hasGitOperationInProgress(binding.Identity.AdminGitDir) {
 		addReason("git_operation_in_progress")
 	}
-	out.Clean = checkCleanupTreeCleanliness(ctx, binding.WorktreePath, addReason)
+	out.Clean = checkCleanupTreeCleanliness(ctx, m, binding, addReason)
 
 	anc, err := isAncestor(ctx, defaultGitTimeout, binding.ProjectRoot, verified.HeadRevision, targetRev)
 	if err != nil || !anc {
@@ -146,17 +146,28 @@ func checkCleanupWorktreeEntry(ctx context.Context, binding store.RequestWorkspa
 	addReason("workspace_invalid")
 }
 
-func checkCleanupTreeCleanliness(ctx context.Context, worktreePath string, addReason func(string)) bool {
-	// Inspect ALL untracked AND ignored files: even without --force,
+func checkCleanupTreeCleanliness(ctx context.Context, m Manager, binding store.RequestWorkspace, addReason func(string)) bool {
+	clean := true
+	// Run the strict clean-workspace check first so hidden index flags
+	// (assume-unchanged / skip-worktree), gitlinks, unsafe filters, and Git
+	// stderr warnings always fail closed.
+	if _, err := m.VerifyCleanWorkspace(ctx, binding, ActivityOptions{
+		Timeout:  defaultGitTimeout,
+		MaxBytes: DefaultActivityMaxBytes,
+	}); err != nil {
+		addReason("dirty_worktree")
+		clean = false
+	}
+	// Also inspect ALL untracked AND ignored files: even without --force,
 	// `git worktree remove` deletes ignored drafts inside the worktree.
-	statusOut, _, err := gitRun(ctx, defaultGitTimeout, worktreePath, true,
+	statusOut, _, err := gitRun(ctx, defaultGitTimeout, binding.WorktreePath, true,
 		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
 	switch {
 	case err != nil:
 		addReason("workspace_invalid")
 		return false
 	case len(statusOut) == 0:
-		return true
+		return clean
 	default:
 		hasDirty, hasIgnored := classifyPorcelainZ(statusOut)
 		if hasDirty {
