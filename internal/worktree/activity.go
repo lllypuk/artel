@@ -32,6 +32,9 @@ const (
 	DefaultActivityMaxBytes = 512 * 1024
 
 	maxActivityPathBytes = 512
+
+	ignoreGitStderr = false
+	rejectGitStderr = true
 )
 
 // ErrActivityOutputLimit reports that read-only Git path output exceeded the
@@ -92,7 +95,7 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 	defer cancel()
 
 	for attempt := range 2 {
-		verifiedBefore, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes, false)
+		verifiedBefore, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes, ignoreGitStderr)
 		if err != nil {
 			return WorkspaceActivity{}, err
 		}
@@ -103,7 +106,7 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 		if attempt == 0 && opts.AfterReadHook != nil {
 			opts.AfterReadHook()
 		}
-		verifiedAfter, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes, false)
+		verifiedAfter, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes, ignoreGitStderr)
 		if err != nil {
 			return WorkspaceActivity{}, err
 		}
@@ -137,7 +140,7 @@ func (m Manager) VerifyCleanWorkspace(ctx context.Context, binding store.Request
 	opts = normalizeActivityOptions(opts)
 	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	before, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes, true)
+	before, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes, rejectGitStderr)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -147,7 +150,7 @@ func (m Manager) VerifyCleanWorkspace(ctx context.Context, binding store.Request
 	if opts.AfterReadHook != nil {
 		opts.AfterReadHook()
 	}
-	after, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes, true)
+	after, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes, rejectGitStderr)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -197,14 +200,14 @@ func (v VerifiedWorkspace) AncestorOfHead(ctx context.Context, ancestor string, 
 	if len(v.HeadRevision) == 64 {
 		objectFormat = "sha256"
 	}
-	commitOK, err := isCommitObjectActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, objectFormat, opts.MaxBytes, true)
+	commitOK, err := isCommitObjectActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, objectFormat, opts.MaxBytes, rejectGitStderr)
 	if err != nil {
 		return false, err
 	}
 	if !commitOK {
 		return false, fmt.Errorf("%w: ancestor %s is not a commit object", ErrAncestryViolation, ancestor)
 	}
-	return isAncestorActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, v.HeadRevision, opts.MaxBytes, true)
+	return isAncestorActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, v.HeadRevision, opts.MaxBytes, rejectGitStderr)
 }
 
 // verifyCleanTreeRelativeToHead proves a clean recovery tree fail-closed. Every
@@ -213,10 +216,10 @@ func (v VerifiedWorkspace) AncestorOfHead(ctx context.Context, ancestor string, 
 func verifyCleanTreeRelativeToHead(ctx context.Context, verified VerifiedWorkspace, maxBytes int) error {
 	wtPath := verified.Binding.WorktreePath
 	gitDir := verified.Binding.Identity.AdminGitDir
-	if err := rejectUnsafeActivityGitFilters(ctx, wtPath, maxBytes, true); err != nil {
+	if err := rejectUnsafeActivityGitFilters(ctx, wtPath, maxBytes, rejectGitStderr); err != nil {
 		return err
 	}
-	head, _, err := gitRunActivityString(ctx, wtPath, gitDir, wtPath, maxBytes, true,
+	head, _, err := gitRunActivityString(ctx, wtPath, gitDir, wtPath, maxBytes, rejectGitStderr,
 		"rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || head != verified.HeadRevision {
 		return gitFailure(err, fmt.Errorf("%w: worktree HEAD does not match verified revision", ErrBranchMismatch))
@@ -230,7 +233,7 @@ func verifyCleanTreeRelativeToHead(ctx context.Context, verified VerifiedWorkspa
 		{"ls-files", "--others", "--exclude-standard", "-z", "--"},
 	}
 	for _, args := range queries {
-		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, maxBytes, true, args...)
+		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, maxBytes, rejectGitStderr, args...)
 		if err != nil {
 			return err
 		}
@@ -245,7 +248,7 @@ func verifyCleanTreeRelativeToHead(ctx context.Context, verified VerifiedWorkspa
 	if hidden {
 		return fmt.Errorf("%w: assume-unchanged or skip-worktree index entries prevent a clean-tree proof", ErrWorkspaceAmbiguous)
 	}
-	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, verified.Binding, true)
+	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, verified.Binding, rejectGitStderr)
 	if err != nil {
 		return err
 	}
@@ -550,26 +553,31 @@ func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorks
 			}
 		}
 	}
-	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, binding, false)
+	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, binding, ignoreGitStderr)
 	if err != nil {
 		return nil, false, err
 	}
 	return out, hasSubmodules, nil
 }
 
-// worktreeHasHiddenIndexFlags scans `git ls-files -v -z` read-only without
-// buffering the full index and reports assume-unchanged (lowercase tag) or
-// skip-worktree (S) entries. Such entries hide edits from `git diff` and the
-// untracked scan, so a clean-tree proof cannot be established without changing
-// the index. Any stderr output fails closed as uncertainty.
-func worktreeHasHiddenIndexFlags(ctx context.Context, binding store.RequestWorkspace) (bool, error) {
+func scanWorktreeLSFiles(
+	ctx context.Context,
+	binding store.RequestWorkspace,
+	lsFlag string,
+	strict bool,
+	scan func(io.Reader) (bool, error),
+) (bool, error) {
 	wtPath := binding.WorktreePath
 	gitDir := binding.Identity.AdminGitDir
-	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", "-v", "-z", "--")
+	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", lsFlag, "-z", "--")
 	cmd := gitCommand(ctx, wtPath, true, args...)
 	cmd.Env = researchGitEnv(true)
 	var stderr stderrPresence
-	cmd.Stderr = &stderr
+	if strict {
+		cmd.Stderr = &stderr
+	} else {
+		cmd.Stderr = io.Discard
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return false, err
@@ -577,7 +585,7 @@ func worktreeHasHiddenIndexFlags(ctx context.Context, binding store.RequestWorks
 	if err := cmd.Start(); err != nil {
 		return false, err
 	}
-	found, scanErr := scanNULRecordsForHiddenIndexFlag(stdout)
+	found, scanErr := scan(stdout)
 	waitErr := cmd.Wait()
 	if cmd.Process != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
 		_ = cmd.Cancel()
@@ -591,10 +599,19 @@ func worktreeHasHiddenIndexFlags(ctx context.Context, binding store.RequestWorks
 		}
 		return false, waitErr
 	}
-	if stderr.seen {
+	if strict && stderr.seen {
 		return false, fmt.Errorf("%w: git ls-files wrote to stderr during recovery verification", ErrWorkspaceAmbiguous)
 	}
 	return found, nil
+}
+
+// worktreeHasHiddenIndexFlags scans `git ls-files -v -z` read-only without
+// buffering the full index and reports assume-unchanged (lowercase tag) or
+// skip-worktree (S) entries. Such entries hide edits from `git diff` and the
+// untracked scan, so a clean-tree proof cannot be established without changing
+// the index. Any stderr output fails closed as uncertainty.
+func worktreeHasHiddenIndexFlags(ctx context.Context, binding store.RequestWorkspace) (bool, error) {
+	return scanWorktreeLSFiles(ctx, binding, "-v", rejectGitStderr, scanNULRecordsForHiddenIndexFlag)
 }
 
 func scanNULRecordsForHiddenIndexFlag(r io.Reader) (bool, error) {
@@ -630,42 +647,9 @@ func scanNULRecordsForHiddenIndexFlag(r io.Reader) (bool, error) {
 // gitlink entries without entering any submodule or buffering the full index.
 // Strict recovery checks treat any stderr output as uncertainty.
 func worktreeHasGitlinkEntries(ctx context.Context, binding store.RequestWorkspace, strict bool) (bool, error) {
-	wtPath := binding.WorktreePath
-	gitDir := binding.Identity.AdminGitDir
-	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", "--stage", "-z", "--")
-	cmd := gitCommand(ctx, wtPath, true, args...)
-	cmd.Env = researchGitEnv(true)
-	var stderr stderrPresence
-	if strict {
-		cmd.Stderr = &stderr
-	} else {
-		cmd.Stderr = io.Discard
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return false, err
-	}
-	if err := cmd.Start(); err != nil {
-		return false, err
-	}
-	found, scanErr := scanNULRecordsForPrefix(stdout, []byte("160000 "))
-	waitErr := cmd.Wait()
-	if cmd.Process != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
-		_ = cmd.Cancel()
-	}
-	if scanErr != nil {
-		return false, scanErr
-	}
-	if waitErr != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		return false, waitErr
-	}
-	if strict && stderr.seen {
-		return false, fmt.Errorf("%w: git ls-files wrote to stderr during recovery verification", ErrWorkspaceAmbiguous)
-	}
-	return found, nil
+	return scanWorktreeLSFiles(ctx, binding, "--stage", strict, func(r io.Reader) (bool, error) {
+		return scanNULRecordsForPrefix(r, []byte("160000 "))
+	})
 }
 
 func scanNULRecordsForPrefix(r io.Reader, prefix []byte) (bool, error) {

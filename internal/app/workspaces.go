@@ -402,8 +402,14 @@ func (w *RequestWorkspaces) FinishVerifiedHandoffTurn(
 	}
 	attempted := false
 	lockErr := verified.WithLockedTip(ctx, func() error {
-		if err := verified.VerifyCleanTree(ctx, handoffActivityOptions()); err != nil {
+		rechecked, err := w.VerifyCleanTurnWorkspace(ctx, ws)
+		if err != nil {
 			return err
+		}
+		if rechecked.Binding != verified.Binding ||
+			rechecked.HeadRevision != verified.HeadRevision ||
+			rechecked.BranchRevision != verified.BranchRevision {
+			return fmt.Errorf("%w: worktree changed before tip-locked finish", worktree.ErrWorkspaceAmbiguous)
 		}
 		attempted = true
 		return apply(&store.ACPHandoffFinishEvidence{

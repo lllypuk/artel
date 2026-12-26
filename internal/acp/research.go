@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -508,10 +509,12 @@ func researchSupervisorEntrypoint() {
 	lifetime := os.NewFile(3, "research turn lifetime")
 	statusOut := os.NewFile(4, "research turn status")
 	var payload researchSupervisorPayload
-	if json.NewDecoder(lifetime).Decode(&payload) != nil || len(payload.Command) == 0 ||
+	dec := json.NewDecoder(lifetime)
+	if dec.Decode(&payload) != nil || len(payload.Command) == 0 ||
 		!absolute(payload.Command[0]) || !absolute(payload.Executable) {
 		os.Exit(127)
 	}
+	lifetimeTail := io.MultiReader(dec.Buffered(), lifetime)
 	started := startResearchAdapter(payload.Executable, payload.Command)
 	adapter, exitCode := started.proc, started.exitCode
 	if exitCode != 0 {
@@ -519,11 +522,11 @@ func researchSupervisorEntrypoint() {
 	}
 	pid := adapter.Pid
 	kill := func(pidfd int) error {
-		killErr := killAdapterPID(pid, pidfd)
+		killErr := signalAdapterPID(pid, pidfd, unix.SIGKILL)
 		_ = unix.Kill(-pid, unix.SIGKILL)
 		return killErr
 	}
-	baseStatus := superviseAdapterProcess(pid, lifetime, kill)
+	baseStatus := superviseAdapterProcess(pid, lifetimeTail, kill)
 	_ = adapter.Release()
 	reapDescendants()
 	if payload.OmitReapedReceipt {
@@ -610,6 +613,7 @@ func runSupervisedResearch(ctx context.Context, t ResearchTurn, maxOutput int) (
 	defer func() {
 		cancelUnfired := cancel()
 		if result == nil && ctx.Err() == nil && cancelUnfired {
+			_, _ = writer.Write([]byte(supervisorNormalTeardownMark))
 			_ = writer.Close()
 		} else {
 			stop()
