@@ -1,0 +1,8 @@
+{
+  "scope": {"task": "synthetic-p1s", "run": "01-initial"},
+  "sources": {"expected": 4, "reported": 4, "degraded": []},
+  "gate_passed": true,
+  "gating_count": 0,
+  "findings": [],
+  "stats": {"duration_ms": 160000, "tokens": 80000}
+}

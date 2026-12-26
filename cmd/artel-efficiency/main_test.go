@@ -263,3 +263,102 @@ func TestCLISummaryTableFormatsAndANSISanitization(t *testing.T) {
 		t.Fatalf("unexpected parsed totals: %+v", parsed.Totals.Usage)
 	}
 }
+
+func copyPilotExampleWithANSI(t *testing.T, examplePath string) (string, string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	// #nosec G304 -- Test copies its own published fixture file into t.TempDir().
+	rawExample, err := os.ReadFile(examplePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawANSI := strings.Replace(string(rawExample), "Synthetic 3-pair example (fictional data)", `Synthetic \u001b[31mred\u001b[0m example`, 1)
+	tmpManifest := filepath.Join(tmp, "pilot.json")
+	// #nosec G703 -- Destination is directly under t.TempDir().
+	if err := os.WriteFile(tmpManifest, []byte(rawANSI), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	artDir := filepath.Join(tmp, "artifacts")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"p1b-stats-request.json", "p1b-rev-01.json", "p1s-rev-01.json", "p1s-flow-history.json"} {
+		src := filepath.Join(filepath.Dir(examplePath), "artifacts", name)
+		// #nosec G304 -- Test copies known fixture artifacts into t.TempDir().
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G703 -- Destination is a constant filename under t.TempDir()/artifacts.
+		if err := os.WriteFile(filepath.Join(artDir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tmp, tmpManifest, artDir
+}
+
+func TestCLIPilotSubcommandAndOutputOverwriteProtection(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "docs", "experiments", "agent-efficiency", "token-utility", "example-pilot.json")
+
+	// Verify published synthetic 3-pair example works across json, markdown, and text.
+	var out, errOut bytes.Buffer
+	if code := run([]string{"pilot", "--manifest", examplePath, "--format", "json"}, &out, &errOut); code != 0 {
+		t.Fatalf("pilot json failed: code=%d err=%s", code, errOut.String())
+	}
+	var rep efficiency.PilotReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid pilot JSON: %v", err)
+	}
+	if rep.Decision != efficiency.PilotDecisionContinuePilot || !rep.EconomyClaimAllowed || rep.RuleChangeAuthorized {
+		t.Fatalf("unexpected published example verdict: decision=%s economy=%t rule_change=%t gaps=%v",
+			rep.Decision, rep.EconomyClaimAllowed, rep.RuleChangeAuthorized, rep.CompletenessGaps)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"pilot", "--manifest", examplePath, "--format", "markdown"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "## Stage Token Split") {
+		t.Fatalf("pilot markdown failed: code=%d err=%s", code, errOut.String())
+	}
+
+	// Invalid CLI flags return exit code 2.
+	for _, badArgs := range [][]string{{"pilot"}, {"pilot", "--manifest", examplePath, "--format", "xml"}} {
+		out.Reset()
+		errOut.Reset()
+		if code := run(badArgs, &out, &errOut); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", badArgs, code)
+		}
+	}
+
+	tmp, tmpManifest, artDir := copyPilotExampleWithANSI(t, examplePath)
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"pilot", "--manifest", tmpManifest, "--format", "text"}, &out, &errOut); code != 0 {
+		t.Fatalf("pilot text failed: code=%d err=%s", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "\x1b[") || !strings.Contains(out.String(), "Synthetic red example") {
+		t.Fatalf("expected ANSI-sanitized pilot text, got %q", out.String())
+	}
+
+	aliasPath := filepath.Join(tmp, "manifest-alias.json")
+	if err := os.Symlink(tmpManifest, aliasPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{tmpManifest, aliasPath, filepath.Join(artDir, "p1b-rev-01.json")} {
+		out.Reset()
+		errOut.Reset()
+		if code := run([]string{"pilot", "--manifest", tmpManifest, "--output", forbidden}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "refusing to overwrite") {
+			t.Fatalf("expected overwrite refusal for %s, got code=%d err=%q", forbidden, code, errOut.String())
+		}
+	}
+
+	goodOut := filepath.Join(tmp, "pilot-report.json")
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"pilot", "--manifest", tmpManifest, "--format", "json", "--output", goodOut}, &out, &errOut); code != 0 || out.Len() != 0 {
+		t.Fatalf("pilot --output failed: code=%d err=%s stdout=%q", code, errOut.String(), out.String())
+	}
+	if _, err := os.Stat(goodOut); err != nil {
+		t.Fatalf("expected output report file: %v", err)
+	}
+}

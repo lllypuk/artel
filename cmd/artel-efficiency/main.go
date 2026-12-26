@@ -15,12 +15,14 @@ import (
 	"github.com/lllypuk/artel/internal/efficiency"
 )
 
-const cliUsage = `Usage: artel-efficiency [analyze] [flags] [PATH ...]
+const cliUsage = `Usage:
+  artel-efficiency [analyze] [flags] [PATH ...]
+  artel-efficiency pilot --manifest PATH [--format text|markdown|json] [--output PATH]
 
-Offline efficiency analyzer for saved Artel CLI metrics and review histories.
+Offline efficiency analyzer for saved Artel CLI metrics, review histories, and token-utility pilot manifests.
 Reads only local files; never opens SQLite, never connects to arteld, never runs models or revmux.
 
-Flags:
+Analyze flags:
   --input PATH           Saved JSON report, bundle manifest (artel_efficiency_bundle_v1),
                          summary table (.psv/.txt), or directory (repeatable)
   --summary-table PATH   Pipe-delimited compact request summary table (repeatable)
@@ -29,6 +31,11 @@ Flags:
   --output PATH          Optional output file path (defaults to stdout)
   --version              Print version and exit
   --help, -h             Show this help
+
+Pilot flags (artel-efficiency pilot):
+  --manifest PATH        Pre-registered pilot manifest JSON (artel_token_utility_pilot_v1)
+  --format FORMAT        Output format: text (default), markdown, or json
+  --output PATH          Optional output file path (defaults to stdout)
 
 Exit codes:
   0  Success
@@ -58,10 +65,118 @@ func run(args []string, out, errOut io.Writer) int {
 			return writeAll(out, []byte("artel-efficiency 0.1.0-dev\n"))
 		}
 	}
-	if len(args) > 0 && args[0] == "analyze" {
-		args = args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "analyze":
+			return runAnalyze(args[1:], out, errOut)
+		case "pilot":
+			return runPilot(args[1:], out, errOut)
+		}
 	}
 	return runAnalyze(args, out, errOut)
+}
+
+func runPilot(args []string, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("artel-efficiency pilot", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var manifestPath, format, outputPath string
+	fs.StringVar(&manifestPath, "manifest", "", "pilot manifest JSON path (artel_token_utility_pilot_v1)")
+	fs.StringVar(&format, "format", "text", "output format: text, markdown, or json")
+	fs.StringVar(&outputPath, "output", "", "optional output file path")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return writeAll(out, []byte(cliUsage+"\n"))
+		}
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: invalid flags: %v\n", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintln(errOut, "artel-efficiency pilot: unexpected positional arguments (use --manifest PATH)")
+		return 2
+	}
+	if strings.TrimSpace(manifestPath) == "" {
+		_, _ = fmt.Fprintln(errOut, "artel-efficiency pilot: --manifest PATH is required")
+		return 2
+	}
+	switch format {
+	case "text", "markdown", "json":
+	default:
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: invalid --format %q (expected text, markdown, or json)\n", format)
+		return 2
+	}
+
+	loaded, err := efficiency.LoadPilotManifest(manifestPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: load failed: %v\n", err)
+		return 1
+	}
+	report, err := efficiency.AnalyzePilot(loaded)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: analyze failed: %v\n", err)
+		return 1
+	}
+	rendered, err := renderPilotFormat(report, format)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: render failed: %v\n", err)
+		return 1
+	}
+	if outputPath != "" {
+		clean := filepath.Clean(outputPath)
+		if err := ensureOutputNotInput(clean, loaded.InputPaths); err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: %v\n", err)
+			return 1
+		}
+		if err := os.WriteFile(clean, rendered, 0o600); err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel-efficiency pilot: write output failed: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	return writeAll(out, rendered)
+}
+
+func ensureOutputNotInput(outputPath string, inputPaths []string) error {
+	outAbs, err := filepath.Abs(outputPath)
+	if err != nil {
+		return fmt.Errorf("resolve output path: %w", err)
+	}
+	outInfo, outStatErr := os.Stat(outAbs)
+	outResolved, _ := filepath.EvalSymlinks(outAbs)
+	for _, in := range inputPaths {
+		inAbs, err := filepath.Abs(in)
+		if err != nil {
+			continue
+		}
+		if outAbs == inAbs {
+			return fmt.Errorf("refusing to overwrite input file %s", outputPath)
+		}
+		if outResolved != "" {
+			if inResolved, err := filepath.EvalSymlinks(inAbs); err == nil && outResolved == inResolved {
+				return fmt.Errorf("refusing to overwrite input file %s (alias of %s)", outputPath, in)
+			}
+		}
+		if outStatErr == nil {
+			if inInfo, err := os.Stat(inAbs); err == nil && os.SameFile(outInfo, inInfo) {
+				return fmt.Errorf("refusing to overwrite input file %s", outputPath)
+			}
+		}
+	}
+	return nil
+}
+
+func renderPilotFormat(report *efficiency.PilotReport, format string) ([]byte, error) {
+	switch format {
+	case "text":
+		return []byte(efficiency.FormatPilotText(report)), nil
+	case "markdown":
+		return []byte(efficiency.FormatPilotMarkdown(report)), nil
+	case "json":
+		return efficiency.FormatPilotJSON(report)
+	default:
+		return nil, fmt.Errorf("unsupported format %q", format)
+	}
 }
 
 func runAnalyze(args []string, out, errOut io.Writer) int {
