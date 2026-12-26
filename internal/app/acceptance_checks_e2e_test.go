@@ -279,8 +279,8 @@ func assertCloseRejectedAndCheckFailsOnSHA1(t *testing.T, env *acceptanceE2EEnv,
 	runAllQueuedChecks(t, env.workers, env.store, env.projID, 3)
 
 	showAfterFail := httpJSONReq(t, env.handler, "GET", "/acp/v1/requests/"+env.reqID, env.ownerTok, "", "", nil)
-	if showAfterFail.Code != http.StatusOK || !strings.Contains(showAfterFail.Body.String(), `"acceptance_status":"checks_failed"`) || !strings.Contains(showAfterFail.Body.String(), "required JS bundle missing") {
-		t.Fatalf("expected checks_failed with diagnostic, got %d %s", showAfterFail.Code, showAfterFail.Body.String())
+	if showAfterFail.Code != http.StatusOK || !strings.Contains(showAfterFail.Body.String(), `"acceptance_status":"checks_failed"`) || !strings.Contains(showAfterFail.Body.String(), "failed with exit 1") {
+		t.Fatalf("expected checks_failed with structured diagnostic, got %d %s", showAfterFail.Code, showAfterFail.Body.String())
 	}
 	if rec := httpJSONReq(t, env.handler, "POST", "/acp/v1/requests/"+env.reqID+"/close", env.coordCred.Token, domain.Coordinator, uuid.NewV4().String(), map[string]any{
 		"revision": sha1, "verification": "still failing", "summary": "nope",

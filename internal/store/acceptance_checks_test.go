@@ -230,6 +230,14 @@ func reworkCardToNewSHA(t *testing.T, s *Store, reqID, cardID string) string {
 
 func assertStaleSHA1RejectedAndSHA2PassesCloseOnce(t *testing.T, s *Store, projID, reqID, sha2 string) {
 	t.Helper()
+	// Show on sha2 must report awaiting_checks/stale_revision (never checks_passed from sha1!).
+	showStale, err := s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if showStale.(domain.Request).AcceptanceStatus != domain.AcceptanceStatusAwaitingChecks {
+		t.Fatalf("show after rework to sha2 must report awaiting_checks, got %s", showStale.(domain.Request).AcceptanceStatus)
+	}
 	closeSHA2 := RequestInput{Revision: sha2, Verification: "all checks verified", Summary: "Form fixed and verified"}
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), closeSHA2); err == nil || !strings.Contains(err.Error(), "stale revision") {
 		t.Fatalf("close on sha2 must reject stale sha1 check results, got %v", err)
@@ -253,20 +261,25 @@ func assertStaleSHA1RejectedAndSHA2PassesCloseOnce(t *testing.T, s *Store, projI
 	if err != nil {
 		t.Fatalf("close after all verified checks passed failed: %v", err)
 	}
+	assertClosedAcceptanceResult(t, closedRes.Body, sha2)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), closeSHA2); err == nil {
+		t.Fatal("duplicate close must be rejected")
+	}
+}
+
+func assertClosedAcceptanceResult(t *testing.T, body []byte, wantSHA string) {
+	t.Helper()
 	var closedReq domain.Request
-	if err := json.Unmarshal(closedRes.Body, &closedReq); err != nil {
+	if err := json.Unmarshal(body, &closedReq); err != nil {
 		t.Fatal(err)
 	}
 	if closedReq.State != "done" || closedReq.Result == nil || closedReq.Result.CriteriaVersion != 1 || len(closedReq.Result.AcceptanceChecks) != 3 {
 		t.Fatalf("unexpected closed request result: %+v", closedReq)
 	}
 	for _, oc := range closedReq.Result.AcceptanceChecks {
-		if oc.Status != string(domain.AcceptanceCheckPassed) || oc.Revision != sha2 {
-			t.Fatalf("expected passed outcome on sha2, got %+v", oc)
+		if oc.Status != string(domain.AcceptanceCheckPassed) || oc.Revision != wantSHA {
+			t.Fatalf("expected passed outcome on %s, got %+v", wantSHA, oc)
 		}
-	}
-	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), closeSHA2); err == nil {
-		t.Fatal("duplicate close must be rejected")
 	}
 }
 
@@ -394,5 +407,62 @@ func TestAcceptanceChecksUnconfiguredRequestsCloseNormally(t *testing.T) {
 		Revision: sha1, Verification: "local tests passed", Summary: "Unconfigured request closed cleanly",
 	}); err != nil {
 		t.Fatalf("request without criteria should close normally: %v", err)
+	}
+}
+
+// Observable failure: acceptance_check work_blocked notifications must remain
+// active until resolved, queued checks in unserviced projects must reconcile to
+// unavailable on startup, and active checks must block close regardless of waivers.
+func TestAcceptanceChecksNotificationLifecycleAndUnservicedReconcile(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_1", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p1"},
+	}
+	_, reqID, _, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+
+	if _, err := s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: "agterm", SessionID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatalf("bind notifications: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{Revision: sha1}); err != nil {
+		t.Fatal(err)
+	}
+	// Active queued check must block close even if owner records a waiver for the same SHA.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "integ_1"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "tmp", Reason: "waive while queued",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: sha1, Verification: "v", Summary: "s",
+	}); err == nil || !strings.Contains(err.Error(), "still in progress") {
+		t.Fatalf("active queued check must block close even with waiver, got %v", err)
+	}
+
+	// Reconcile unserviced queued check on a second request without waiver -> unavailable + pending notification!
+	_, reqUnserv, _, shaU := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.PutNotificationBinding(t.Context(), reqUnserv, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: "agterm", SessionID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "run-checks", Actor: domain.Coordinator, RequestID: reqUnserv}, uuid.NewV4().String(), RequestInput{Revision: shaU}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileUnservicedAcceptanceChecks(t.Context(), map[string]bool{}); err != nil {
+		t.Fatalf("ReconcileUnservicedAcceptanceChecks: %v", err)
+	}
+	page, err := s.ListNotifications(t.Context(), NotificationQuery{RequestID: reqUnserv, ActiveOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Notifications) != 1 || page.Notifications[0].BlockSource != domain.RequestBlockSourceAcceptanceCheck || page.Notifications[0].State != domain.NotificationStatePending {
+		t.Fatalf("expected active pending acceptance_check work_blocked notification, got %+v", page.Notifications)
 	}
 }

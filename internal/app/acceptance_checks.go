@@ -1,7 +1,7 @@
 package app
 
 import (
-	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
@@ -23,26 +21,26 @@ import (
 )
 
 const (
-	acceptanceArchiveMaxBytes       = 128 << 20 // 128 MiB clean source snapshot cap
-	acceptanceArchiveMaxEntries     = 20000
-	acceptanceCheckMaxFSizeBytes    = 256 << 20 // 256 MiB file size cap inside sandbox
-	acceptanceCheckMaxOpenFiles     = 1024
-	acceptanceCheckMaxOutputBytes   = 4096
-	acceptanceCheckMaxSummaryLength = 240
+	acceptanceSnapshotMaxBytes    = 128 << 20 // 128 MiB clean source snapshot cap
+	acceptanceSnapshotMaxEntries  = 20000
+	acceptanceCheckMaxMemoryBytes = 4 << 30 // 4 GiB RLIMIT_AS cap
+	acceptanceCheckMaxFSizeBytes  = 256 << 20
+	acceptanceCheckMaxOpenFiles   = 1024
+	acceptanceCheckMaxOutputBytes = 4096
 )
 
 var (
-	// lookupAcceptanceBwrapBin can be overridden in unit tests to verify
-	// fail-closed unavailable behavior when bubblewrap is absent.
-	lookupAcceptanceBwrapBin = findTrustedBwrapBinary
+	// Test seams for fail-closed unavailable verification.
+	lookupAcceptanceBwrapBin   = findTrustedBwrapBinary
+	lookupAcceptancePrlimitBin = findTrustedPrlimitBinary
 )
 
-func findTrustedBwrapBinary() (string, error) {
+func findTrustedSystemBinary(name string) (string, error) {
 	for _, dir := range filepath.SplitList(local.TrustedSystemPATH) {
 		if dir == "" {
 			continue
 		}
-		cand := filepath.Join(dir, "bwrap")
+		cand := filepath.Join(dir, name)
 		info, err := os.Stat(cand)
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			continue
@@ -53,24 +51,15 @@ func findTrustedBwrapBinary() (string, error) {
 		}
 		return resolved, nil
 	}
-	return "", errors.New("bwrap executable not found in trusted system PATH")
+	return "", fmt.Errorf("%s executable not found in trusted system PATH", name)
 }
 
-func findTrustedPrlimitBinary() string {
-	for _, dir := range filepath.SplitList(local.TrustedSystemPATH) {
-		if dir == "" {
-			continue
-		}
-		cand := filepath.Join(dir, "prlimit")
-		info, err := os.Stat(cand)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			continue
-		}
-		if resolved, err := filepath.EvalSymlinks(cand); err == nil {
-			return resolved
-		}
-	}
-	return ""
+func findTrustedBwrapBinary() (string, error) {
+	return findTrustedSystemBinary("bwrap")
+}
+
+func findTrustedPrlimitBinary() (string, error) {
+	return findTrustedSystemBinary("prlimit")
 }
 
 func (w *ACPWorkers) runAcceptanceCheck(
@@ -221,12 +210,15 @@ type IsolatedAcceptanceCheckInput struct {
 	CleanupLock   *os.File
 }
 
-// RunIsolatedAcceptanceCheck exports an independent clean source snapshot of
-// in.Revision (without .git), prepares private ephemeral HOME/TMPDIR/TMPDB
-// directories with a token-free environment, enforces time and resource limits,
-// and executes the owner-configured verifier either directly as an external
-// trusted verifier (default / "external") or inside an empty-root bubblewrap
-// sandbox ("bwrap", failing closed as unavailable when bwrap is absent).
+// RunIsolatedAcceptanceCheck exports an exact raw Git tree snapshot of
+// in.Revision via ls-tree + cat-file --batch (bypassing .gitattributes
+// export-ignore/export-subst, smudge filters, and replace refs, without .git),
+// enforces mandatory prlimit resource caps fail-closed, prepares private
+// ephemeral HOME/TMPDIR/TMPDB directories with a token-free environment, and
+// runs the owner-configured verifier in external mode (default) or strict
+// empty-root bwrap mode (failing closed as unavailable when bwrap is absent).
+// Summaries are strictly structured and never copy raw stdout/stderr into
+// channel messages or API outcomes.
 func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckInput) (store.AcceptanceCheckFinish, error) {
 	if len(in.Command) == 0 {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "empty check command"}, nil
@@ -234,17 +226,22 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 	if !acp.ValidDeliveryCheckIsolation(in.Isolation) {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "unsupported check isolation mode"}, nil
 	}
+	prlimitBin, err := lookupAcceptancePrlimitBin()
+	if err != nil {
+		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "mandatory resource limiter (prlimit) unavailable"}, nil
+	}
 	useBwrap := in.Isolation == acp.DeliveryCheckIsolationBwrap
 	var bwrapBin string
 	if useBwrap {
-		var err error
 		bwrapBin, err = lookupAcceptanceBwrapBin()
 		if err != nil {
 			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "isolated check sandbox (bwrap) unavailable"}, nil
 		}
+		if !within("/usr", prlimitBin) {
+			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "mandatory resource limiter (prlimit) unavailable inside bwrap"}, nil
+		}
 	}
 	if in.GitBin == "" {
-		var err error
 		in.GitBin, err = (&TrustedDeliveryUnitCheckRunner{}).resolveTrustedGit()
 		if err != nil {
 			return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "trusted git executable unavailable"}, nil
@@ -260,18 +257,15 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 	}
 	defer func() { _ = os.RemoveAll(sandboxRoot) }()
 
-	if err := exportCleanRevisionSnapshot(ctx, in.GitBin, in.RepoDir, in.Revision, workDir); err != nil {
-		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckError, Summary: "failed to export pinned revision snapshot"}, nil
+	if err := exportExactRevisionTreeSnapshot(ctx, in.GitBin, in.RepoDir, in.Revision, workDir); err != nil {
+		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckError, Summary: fmt.Sprintf("failed to export pinned revision snapshot (%s)", in.CheckID)}, nil
 	}
 
 	timeout := in.Timeout
 	if timeout <= 0 {
 		timeout = defaultDeliveryCheckTimeout
 	}
-	runCmd, runDir, runEnv, err := prepareAcceptanceCheckCommand(useBwrap, bwrapBin, stableExec, in, sandboxRoot, workDir, homeDir, tmpDir, tmpDBDir, timeout)
-	if err != nil {
-		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: err.Error()}, nil
-	}
+	runCmd, runDir, runEnv := prepareAcceptanceCheckCommand(useBwrap, bwrapBin, prlimitBin, stableExec, in, sandboxRoot, workDir, homeDir, tmpDir, tmpDBDir, timeout)
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -284,25 +278,35 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 		MaxStderrBytes: acceptanceCheckMaxOutputBytes,
 		CleanupLock:    in.CleanupLock,
 	})
-	if ctx.Err() != nil {
-		return store.AcceptanceCheckFinish{}, ctx.Err()
+	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, res, runErr)
+}
+
+func classifySupervisedAcceptanceOutcome(
+	parentCtx, runCtx context.Context,
+	in IsolatedAcceptanceCheckInput,
+	timeout time.Duration,
+	res acp.SupervisedResult,
+	runErr error,
+) (store.AcceptanceCheckFinish, error) {
+	if parentCtx.Err() != nil {
+		return store.AcceptanceCheckFinish{}, parentCtx.Err()
 	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return store.AcceptanceCheckFinish{
 			State:   domain.AcceptanceCheckTimedOut,
-			Summary: fmt.Sprintf("check %s timed out after %s", in.CheckID, timeout.Round(time.Second)),
+			Summary: fmt.Sprintf("check %s (%s) timed out after %s (profile %s)", in.CheckID, in.CheckKind, timeout.Round(time.Second), in.Profile),
 		}, runErr
 	}
 	if runErr != nil {
 		return store.AcceptanceCheckFinish{
 			State:   domain.AcceptanceCheckError,
-			Summary: sanitizeAcceptanceDiagnostic(fmt.Sprintf("check %s execution failed", in.CheckID), res.Stderr, res.Stdout, sandboxRoot),
+			Summary: fmt.Sprintf("check %s (%s) execution error (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, runErr
 	}
 	if res.Signaled || res.ExitCode < 0 {
 		return store.AcceptanceCheckFinish{
 			State:   domain.AcceptanceCheckError,
-			Summary: sanitizeAcceptanceDiagnostic(fmt.Sprintf("check %s terminated by signal", in.CheckID), res.Stderr, res.Stdout, sandboxRoot),
+			Summary: fmt.Sprintf("check %s (%s) terminated by signal (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, nil
 	}
 	exitCode := res.ExitCode
@@ -310,13 +314,13 @@ func RunIsolatedAcceptanceCheck(ctx context.Context, in IsolatedAcceptanceCheckI
 		return store.AcceptanceCheckFinish{
 			State:    domain.AcceptanceCheckPassed,
 			ExitCode: &exitCode,
-			Summary:  sanitizeAcceptanceDiagnostic(fmt.Sprintf("check %s passed", in.CheckID), res.Stdout, nil, sandboxRoot),
+			Summary:  fmt.Sprintf("check %s (%s) passed (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, nil
 	}
 	return store.AcceptanceCheckFinish{
 		State:    domain.AcceptanceCheckFailed,
 		ExitCode: &exitCode,
-		Summary:  sanitizeAcceptanceDiagnostic(fmt.Sprintf("check %s failed (exit %d)", in.CheckID, exitCode), res.Stderr, res.Stdout, sandboxRoot),
+		Summary:  fmt.Sprintf("check %s (%s) failed with exit %d (profile %s)", in.CheckID, in.CheckKind, exitCode, in.Profile),
 	}, nil
 }
 
@@ -350,17 +354,92 @@ func createAcceptanceSandboxDirs(protected []string) (root, work, home, tmp, tmp
 	return root, work, home, tmp, tmpDB, nil
 }
 
-func exportCleanRevisionSnapshot(ctx context.Context, gitBin, repoDir, revision, destDir string) error {
-	archiveCtx, cancel := context.WithTimeout(ctx, deliveryCheckGitTimeout)
-	defer cancel()
-	// #nosec G204 -- trusted absolute git binary exporting a verified hex commit SHA
-	cmd := exec.CommandContext(archiveCtx, gitBin, "-C", repoDir, "archive", "--format=tar", revision)
-	cmd.Env = []string{
+type gitTreeEntry struct {
+	mode string
+	kind string
+	oid  string
+	path string
+}
+
+func safeGitEnv() []string {
+	return []string{
 		"PATH=" + local.TrustedSystemPATH,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
 	}
+}
+
+// exportExactRevisionTreeSnapshot materializes the exact raw Git tree of
+// revision using --no-replace-objects ls-tree -r -z and cat-file --batch,
+// immune to .gitattributes export-ignore/export-subst, smudge filters, and
+// replace refs. Gitlinks (submodules) fail closed.
+func exportExactRevisionTreeSnapshot(ctx context.Context, gitBin, repoDir, revision, destDir string) error {
+	exportCtx, cancel := context.WithTimeout(ctx, deliveryCheckGitTimeout)
+	defer cancel()
+
+	entries, err := listRawGitTreeEntries(exportCtx, gitBin, repoDir, revision)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	return materializeRawGitBlobs(exportCtx, gitBin, repoDir, destDir, entries)
+}
+
+func listRawGitTreeEntries(ctx context.Context, gitBin, repoDir, revision string) ([]gitTreeEntry, error) {
+	// #nosec G204 -- trusted absolute git binary inspecting a verified hex SHA
+	cmd := exec.CommandContext(ctx, gitBin, "--no-replace-objects", "-C", repoDir, "ls-tree", "-r", "-z", revision)
+	cmd.Env = safeGitEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	records := bytes.Split(out, []byte{0})
+	entries := make([]gitTreeEntry, 0, len(records))
+	for _, rec := range records {
+		if len(rec) == 0 {
+			continue
+		}
+		if len(entries) >= acceptanceSnapshotMaxEntries {
+			return nil, errors.New("revision snapshot exceeds file entry limit")
+		}
+		meta, relPath, ok := bytes.Cut(rec, []byte{'\t'})
+		if !ok {
+			return nil, errors.New("malformed ls-tree entry")
+		}
+		fields := strings.Fields(string(meta))
+		if len(fields) != 3 {
+			return nil, errors.New("malformed ls-tree metadata")
+		}
+		entry := gitTreeEntry{
+			mode: fields[0],
+			kind: fields[1],
+			oid:  fields[2],
+			path: string(relPath),
+		}
+		if entry.mode == "160000" || entry.kind == "commit" {
+			return nil, errors.New("gitlink/submodule entries are unsupported in acceptance check snapshots")
+		}
+		if entry.kind != "blob" {
+			return nil, errors.New("unexpected non-blob git tree entry")
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+func materializeRawGitBlobs(ctx context.Context, gitBin, repoDir, destDir string, entries []gitTreeEntry) error {
+	var inBuf bytes.Buffer
+	for _, e := range entries {
+		inBuf.WriteString(e.oid)
+		inBuf.WriteByte('\n')
+	}
+	// #nosec G204 -- trusted absolute git binary reading raw blobs by object ID
+	cmd := exec.CommandContext(ctx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch")
+	cmd.Env = safeGitEnv()
+	cmd.Stdin = &inBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -370,93 +449,67 @@ func exportCleanRevisionSnapshot(ctx context.Context, gitBin, repoDir, revision,
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	extractErr := extractSafeTarSnapshot(stdout, destDir)
+	readErr := readBatchBlobsIntoDir(stdout, destDir, entries)
 	waitErr := cmd.Wait()
-	if extractErr != nil {
-		return extractErr
+	if readErr != nil {
+		return readErr
 	}
 	return waitErr
 }
 
-func extractSafeTarSnapshot(r io.Reader, destDir string) error {
-	tr := tar.NewReader(r)
+func readBatchBlobsIntoDir(r io.Reader, destDir string, entries []gitTreeEntry) error {
+	br := bufio.NewReader(r)
 	var totalBytes int64
-	entries := 0
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+	for _, e := range entries {
+		headerLine, err := br.ReadString('\n')
 		if err != nil {
 			return err
 		}
-		entries++
-		if entries > acceptanceArchiveMaxEntries {
-			return errors.New("revision snapshot exceeds file entry limit")
+		parts := strings.Fields(strings.TrimSpace(headerLine))
+		if len(parts) != 3 || parts[0] != e.oid || parts[1] != "blob" {
+			return errors.New("unexpected cat-file batch header")
 		}
-		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
-			continue
+		size, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || size < 0 || totalBytes+size > acceptanceSnapshotMaxBytes {
+			return errors.New("revision snapshot exceeds size limit")
 		}
-		if err := extractSafeTarEntry(tr, hdr, destDir, &totalBytes); err != nil {
+		if err := writeSnapshotBlobEntry(br, destDir, e, size); err != nil {
 			return err
 		}
+		trailing, err := br.ReadByte()
+		if err != nil || trailing != '\n' {
+			return errors.New("malformed cat-file batch delimiter")
+		}
+		totalBytes += size
 	}
+	return nil
 }
 
-func validateTarEntryTarget(destDir, name string) (string, bool, error) {
-	clean := filepath.Clean(name)
-	if clean == "." || clean == "" {
-		return "", true, nil
-	}
-	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return "", false, errors.New("invalid archive entry path")
-	}
-	if clean == ".git" || strings.HasPrefix(clean, ".git"+string(os.PathSeparator)) {
-		return "", false, errors.New("archive must not contain .git metadata")
-	}
-	// #nosec G305 -- clean is verified relative without traversal and checked with within(destDir, target) below
-	target := filepath.Join(destDir, clean)
-	if !within(destDir, target) {
-		return "", false, errors.New("archive entry escapes destination")
-	}
-	return target, false, nil
-}
-
-func extractSafeTarEntry(tr *tar.Reader, hdr *tar.Header, destDir string, totalBytes *int64) error {
-	target, skip, err := validateTarEntryTarget(destDir, hdr.Name)
+func writeSnapshotBlobEntry(r io.Reader, destDir string, e gitTreeEntry, size int64) error {
+	target, skip, err := validateSnapshotPath(destDir, e.path)
 	if err != nil || skip {
 		return err
 	}
-	switch hdr.Typeflag {
-	case tar.TypeDir:
-		return os.MkdirAll(target, 0o700)
-	case tar.TypeReg:
-		return extractTarRegularFile(tr, hdr, target, totalBytes)
-	case tar.TypeSymlink:
-		return extractTarSymlink(destDir, target, hdr.Linkname)
-	default:
-		return errors.New("unsupported tar entry type in revision snapshot")
-	}
-}
-
-func extractTarRegularFile(tr *tar.Reader, hdr *tar.Header, target string, totalBytes *int64) error {
-	if hdr.Size < 0 || *totalBytes+hdr.Size > acceptanceArchiveMaxBytes {
-		return errors.New("revision snapshot exceeds size limit")
+	if e.mode == "120000" {
+		linkBytes, err := io.ReadAll(io.LimitReader(r, size))
+		if err != nil || int64(len(linkBytes)) != size {
+			return errors.New("failed to read symlink blob")
+		}
+		return extractSnapshotSymlink(destDir, target, string(linkBytes))
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	maskedMode := uint32(hdr.Mode & 0o755)
-	mode := os.FileMode(maskedMode)
-	if mode&0o600 == 0 {
-		mode |= 0o600
+	mode := os.FileMode(0o600)
+	if e.mode == "100755" {
+		mode = 0o700
 	}
-	// #nosec G304 -- target verified within ephemeral destDir
+	// #nosec G304 -- target validated within ephemeral destDir by validateSnapshotPath
 	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
-	n, copyErr := io.Copy(f, io.LimitReader(tr, hdr.Size+1))
+	n, copyErr := io.Copy(f, io.LimitReader(r, size))
 	closeErr := f.Close()
 	if copyErr != nil {
 		return copyErr
@@ -464,14 +517,32 @@ func extractTarRegularFile(tr *tar.Reader, hdr *tar.Header, target string, total
 	if closeErr != nil {
 		return closeErr
 	}
-	if n != hdr.Size {
-		return errors.New("unexpected archive entry size")
+	if n != size {
+		return errors.New("truncated blob read")
 	}
-	*totalBytes += n
 	return nil
 }
 
-func extractTarSymlink(destDir, target, linkTarget string) error {
+func validateSnapshotPath(destDir, name string) (string, bool, error) {
+	clean := filepath.Clean(name)
+	if clean == "." || clean == "" {
+		return "", true, nil
+	}
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return "", false, errors.New("invalid snapshot entry path")
+	}
+	if clean == ".git" || strings.HasPrefix(clean, ".git"+string(os.PathSeparator)) {
+		return "", false, errors.New("snapshot must not contain .git metadata")
+	}
+	// #nosec G305 -- clean is verified relative without traversal and checked with within(destDir, target) below
+	target := filepath.Join(destDir, clean)
+	if !within(destDir, target) {
+		return "", false, errors.New("snapshot entry escapes destination")
+	}
+	return target, false, nil
+}
+
+func extractSnapshotSymlink(destDir, target, linkTarget string) error {
 	if filepath.IsAbs(linkTarget) {
 		return errors.New("absolute symlink disallowed in snapshot")
 	}
@@ -486,28 +557,30 @@ func extractTarSymlink(destDir, target, linkTarget string) error {
 	return os.Symlink(linkTarget, target)
 }
 
+func prlimitCommandPrefix(prlimitBin string, timeout time.Duration) []string {
+	cpuSec := max(int(timeout.Seconds()), 1)
+	return []string{
+		prlimitBin,
+		"--cpu=" + strconv.Itoa(cpuSec),
+		"--as=" + strconv.FormatInt(acceptanceCheckMaxMemoryBytes, 10),
+		"--fsize=" + strconv.Itoa(acceptanceCheckMaxFSizeBytes),
+		"--nofile=" + strconv.Itoa(acceptanceCheckMaxOpenFiles),
+		"--",
+	}
+}
+
 func prepareAcceptanceCheckCommand(
 	useBwrap bool,
-	bwrapBin, stableExec string,
+	bwrapBin, prlimitBin, stableExec string,
 	in IsolatedAcceptanceCheckInput,
 	sandboxRoot, workDir, homeDir, tmpDir, tmpDBDir string,
 	timeout time.Duration,
-) (cmd []string, dir string, env []string, err error) {
+) (cmd []string, dir string, env []string) {
 	if useBwrap {
-		cmd, err = buildEmptyRootBwrapCommand(bwrapBin, stableExec, in.Command[1:], in, workDir, homeDir, tmpDir, tmpDBDir, timeout)
-		return cmd, sandboxRoot, []string{"PATH=" + local.TrustedSystemPATH}, err
+		cmd = buildEmptyRootBwrapCommand(bwrapBin, prlimitBin, stableExec, in.Command[1:], in, workDir, homeDir, tmpDir, tmpDBDir, timeout)
+		return cmd, sandboxRoot, []string{"PATH=" + local.TrustedSystemPATH}
 	}
-	if prlimitBin := findTrustedPrlimitBinary(); prlimitBin != "" {
-		cpuSec := max(int(timeout.Seconds()), 1)
-		cmd = append(cmd,
-			prlimitBin,
-			"--cpu="+strconv.Itoa(cpuSec),
-			"--fsize="+strconv.Itoa(acceptanceCheckMaxFSizeBytes),
-			"--nofile="+strconv.Itoa(acceptanceCheckMaxOpenFiles),
-			"--",
-		)
-	}
-	cmd = append(cmd, stableExec)
+	cmd = append(prlimitCommandPrefix(prlimitBin, timeout), stableExec)
 	cmd = append(cmd, in.Command[1:]...)
 	env = []string{
 		"PATH=" + local.TrustedSystemPATH,
@@ -520,16 +593,16 @@ func prepareAcceptanceCheckCommand(
 		"ARTEL_CHECK_KIND=" + string(in.CheckKind),
 		"ARTEL_CHECK_PROFILE=" + in.Profile,
 	}
-	return cmd, workDir, env, nil
+	return cmd, workDir, env
 }
 
 func buildEmptyRootBwrapCommand(
-	bwrapBin, stableExec string,
+	bwrapBin, prlimitBin, stableExec string,
 	rawArgs []string,
 	in IsolatedAcceptanceCheckInput,
 	workDir, homeDir, tmpDir, tmpDBDir string,
 	timeout time.Duration,
-) ([]string, error) {
+) []string {
 	args := []string{
 		bwrapBin,
 		"--unshare-all",
@@ -596,61 +669,8 @@ func buildEmptyRootBwrapCommand(
 		args = append(args, "--ro-bind", stableExec, execInside)
 	}
 	args = append(args, "--")
-	if prlimitBin := findTrustedPrlimitBinary(); prlimitBin != "" && within("/usr", prlimitBin) {
-		cpuSec := max(int(timeout.Seconds()), 1)
-		args = append(args,
-			prlimitBin,
-			"--cpu="+strconv.Itoa(cpuSec),
-			"--fsize="+strconv.Itoa(acceptanceCheckMaxFSizeBytes),
-			"--nofile="+strconv.Itoa(acceptanceCheckMaxOpenFiles),
-			"--",
-		)
-	}
+	args = append(args, prlimitCommandPrefix(prlimitBin, timeout)...)
 	args = append(args, execInside)
 	args = append(args, rawArgs...)
-	return args, nil
-}
-
-func sanitizeAcceptanceDiagnostic(prefix string, primary, secondary []byte, stripRoot string) string {
-	raw := strings.TrimSpace(string(primary))
-	if raw == "" && len(secondary) > 0 {
-		raw = strings.TrimSpace(string(secondary))
-	}
-	if raw == "" {
-		return prefix
-	}
-	if stripRoot != "" {
-		raw = strings.ReplaceAll(raw, stripRoot, "<sandbox>")
-	}
-	lines := strings.Split(raw, "\n")
-	last := ""
-	for i := len(lines) - 1; i >= 0; i-- {
-		cand := strings.TrimSpace(lines[i])
-		if cand != "" {
-			last = cand
-			break
-		}
-	}
-	if last == "" {
-		return prefix
-	}
-	var b strings.Builder
-	for _, r := range last {
-		if r == '\r' || r == '\n' || r == '\t' {
-			b.WriteByte(' ')
-			continue
-		}
-		if unicode.IsPrint(r) && utf8.ValidRune(r) {
-			b.WriteRune(r)
-		}
-	}
-	clean := strings.TrimSpace(b.String())
-	if clean == "" {
-		return prefix
-	}
-	combined := prefix + ": " + clean
-	if len(combined) > acceptanceCheckMaxSummaryLength {
-		combined = combined[:acceptanceCheckMaxSummaryLength]
-	}
-	return combined
+	return args
 }

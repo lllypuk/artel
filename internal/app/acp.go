@@ -189,6 +189,13 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		if err := w.Database.ReconcileUnservicedReviews(ctx, initialSnap.ServicedReviews); err != nil {
 			return err
 		}
+		servicedChecks := make(map[string]bool, len(initialSnap.DeliveryChecks))
+		for pid := range initialSnap.DeliveryChecks {
+			servicedChecks[pid] = true
+		}
+		if err := w.Database.ReconcileUnservicedAcceptanceChecks(ctx, servicedChecks); err != nil {
+			return err
+		}
 	}
 	if w.CheckAdmission != nil {
 		if err := w.CheckAdmission(); err != nil {

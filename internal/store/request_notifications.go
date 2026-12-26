@@ -1155,6 +1155,8 @@ func workBlockNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n doma
 			return blocked, err
 		}
 		return true, nil
+	case domain.RequestBlockSourceAcceptanceCheck:
+		return acceptanceCheckNotificationSourceActiveTx(ctx, tx, n)
 	default:
 		return false, nil
 	}

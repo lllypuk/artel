@@ -349,6 +349,11 @@ func deriveAcceptanceStatus(hasRunning, hasUnavailable, hasFailed, hasMissingOrS
 }
 
 func (t *requestTx) validateCloseAcceptanceChecks(revision string) (*domain.RequestAcceptanceCriteria, []domain.AcceptanceCheckOutcome, error) {
+	if active, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, nil, err
+	} else if active {
+		return nil, nil, domain.Conflict("request acceptance checks are still in progress")
+	}
 	criteria, _, outcomes, reasons, err := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, revision)
 	if err != nil {
 		return nil, nil, err
@@ -370,14 +375,24 @@ func (t *requestTx) effectiveInspectionRevision() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var latestRun *domain.AcceptanceCheckRun
 	for i := len(runs) - 1; i >= 0; i-- {
 		if runs[i].SupersededBy == "" && runs[i].Revision != "" {
-			return runs[i].Revision, nil
+			latestRun = &runs[i]
+			break
 		}
 	}
 	cards, _, ready, err := loadReadyCandidateCardsTx(t.ctx, t.tx, t.RequestID, t.request.ProtocolVersion)
-	if err == nil && ready && len(cards) == 1 && cards[0].Revision != "" {
-		return cards[0].Revision, nil
+	if err == nil && ready && len(cards) > 0 {
+		if latestRun != nil && slices.Equal(cards, latestRun.Cards) {
+			return latestRun.Revision, nil
+		}
+		if len(cards) == 1 && cards[0].Revision != "" {
+			return cards[0].Revision, nil
+		}
+	}
+	if latestRun != nil {
+		return latestRun.Revision, nil
 	}
 	return "", nil
 }
@@ -653,13 +668,66 @@ func supersedePriorAcceptanceRunsTx(ctx context.Context, tx *sql.Tx, requestID, 
 	return nil
 }
 
+func latestBlockSourceIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	exists, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !exists {
+		return false, err
+	}
+	var blockSource string
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(record,'$.block_source'),'')
+ FROM request_events WHERE request_id=? AND kind='work_blocked' ORDER BY seq DESC LIMIT 1`, requestID).Scan(&blockSource)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return blockSource == domain.RequestBlockSourceAcceptanceCheck, nil
+}
+
 func releaseAcceptanceCheckBlockIfOwnerTx(ctx context.Context, tx *sql.Tx, requestID, actor string) error {
 	if actor != domain.RequestOwner {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
+	isCheckBlock, err := latestBlockSourceIsAcceptanceCheckTx(ctx, tx, requestID)
+	if err != nil || !isCheckBlock {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
  WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, domain.Coordinator)
 	return err
+}
+
+func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n domain.RequestNotification) (bool, error) {
+	exists, err := hasTable(ctx, tx, "request_acceptance_runs")
+	if err != nil || !exists {
+		return false, err
+	}
+	runGroupID := strings.TrimPrefix(n.SourceID, "acceptance_check:")
+	if runGroupID == "" || runGroupID == n.SourceID {
+		return false, nil
+	}
+	var revision, projectID string
+	err = tx.QueryRowContext(ctx, `SELECT revision, project_id FROM request_acceptance_runs
+ WHERE request_id=? AND run_group_id=? AND superseded_by='' LIMIT 1`, n.RequestID, runGroupID).Scan(&revision, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, _, _, reasons, err := evaluateAcceptanceChecksTx(ctx, tx, projectID, n.RequestID, revision)
+	if err != nil || len(reasons) == 0 {
+		return false, err
+	}
+	if n.Participant == domain.Coordinator {
+		var blocked bool
+		err = tx.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+			n.RequestID, domain.Coordinator).Scan(&blocked)
+		return blocked, err
+	}
+	return true, nil
 }
 
 func (t *requestTx) validateWaiveInput(in RequestInput) (*domain.RequestAcceptanceCriteria, error) {
@@ -728,16 +796,29 @@ func (t *requestTx) waiveAcceptanceCheck(in RequestInput) (any, error) {
 	); err != nil {
 		return nil, err
 	}
-	_, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, in.Revision)
-	if evalErr == nil && len(remainingReasons) == 0 {
-		if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor); err != nil {
-			return nil, err
-		}
-		if err := setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false); err != nil {
-			return nil, err
-		}
+	if err := t.maybeWakeCoordinatorAfterWaiver(in.Revision); err != nil {
+		return nil, err
 	}
 	return w, nil
+}
+
+func (t *requestTx) maybeWakeCoordinatorAfterWaiver(waivedRev string) error {
+	inspectedRev, err := t.effectiveInspectionRevision()
+	if err != nil || (inspectedRev != "" && inspectedRev != waivedRev) {
+		return err
+	}
+	_, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(t.ctx, t.tx, t.request.ProjectID, t.RequestID, waivedRev)
+	if evalErr != nil || len(remainingReasons) > 0 {
+		return evalErr
+	}
+	isCheckBlock, err := latestBlockSourceIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || !isCheckBlock {
+		return err
+	}
+	if err := releaseAcceptanceCheckBlockIfOwnerTx(t.ctx, t.tx, t.RequestID, t.Actor); err != nil {
+		return err
+	}
+	return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
 }
 
 type queuedAcceptanceCheckCandidate struct {
@@ -988,6 +1069,11 @@ func reconcileAcceptanceRunGroupFinishTx(
 	if hardBlock == nil && codeFail == nil {
 		return setCoordinatorReviewAssignment(ctx, tx, finished.RequestID, false)
 	}
+	// If explicit owner waivers already satisfy every remaining check on this
+	// exact revision, do not re-block the coordinator.
+	if _, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, finished.ProjectID, finished.RequestID, finished.Revision); evalErr == nil && len(remainingReasons) == 0 {
+		return setCoordinatorReviewAssignment(ctx, tx, finished.RequestID, false)
+	}
 	if hardBlock != nil {
 		notice := fmt.Sprintf("Required acceptance checks blocked on %s (attempt %d): %s. Close remains blocked until checks pass on the target revision or the owner records an explicit waiver.", shortRev(finished.Revision), finished.Attempt, strings.Join(details, "; "))
 		if err := setCoordinatorReviewAssignment(ctx, tx, finished.RequestID, true); err != nil {
@@ -1111,6 +1197,68 @@ func (s *Store) RecoverAcceptanceChecks(ctx context.Context) error {
 			if err := reconcileAcceptanceRunGroupFinishTx(ctx, tx, s.CallbackClients(), run, now); err != nil {
 				return err
 			}
+		}
+	}
+	return tx.Commit()
+}
+
+// ReconcileUnservicedAcceptanceChecks runs on daemon startup and fails closed
+// any queued acceptance checks whose project has no active trusted verifier
+// worker/config, preventing requests from remaining stuck queued forever.
+func (s *Store) ReconcileUnservicedAcceptanceChecks(ctx context.Context, servicedProjects map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	exists, err := hasTable(ctx, tx, "request_acceptance_runs")
+	if err != nil || !exists {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT record FROM request_acceptance_runs WHERE state='queued' AND superseded_by='' ORDER BY attempt ASC, rowid ASC`)
+	if err != nil {
+		return err
+	}
+	var unserviced []domain.AcceptanceCheckRun
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		var run domain.AcceptanceCheckRun
+		if err := json.Unmarshal(raw, &run); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !servicedProjects[run.ProjectID] {
+			unserviced = append(unserviced, run)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(unserviced) == 0 {
+		return nil
+	}
+	now := s.acpNow().UTC().Format("2006-01-02T15:04:05.999999999Z")
+	for _, run := range unserviced {
+		run.State = domain.AcceptanceCheckUnavailable
+		run.Summary = "trusted acceptance check verifier is not configured for project on daemon startup"
+		run.FinishedAt = now
+		rec, err := json.Marshal(run)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE request_acceptance_runs SET state='unavailable', claim='', record=? WHERE id=? AND state='queued'`,
+			string(rec), run.ID); err != nil {
+			return err
+		}
+		if err := reconcileAcceptanceRunGroupFinishTx(ctx, tx, s.CallbackClients(), run, now); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
