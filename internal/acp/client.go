@@ -608,6 +608,10 @@ type Turn struct {
 	// allowed only if MCPAllowUnknownAdapter is true.
 	MCPTargetAdapter       string
 	MCPAllowUnknownAdapter bool
+	// MCPRequired fails closed before session creation if MCPServer cannot be
+	// attached (for example, when the owner explicitly selected artel_transport=mcp),
+	// preventing silent fallback to the CLI prompt.
+	MCPRequired bool
 	// MCPAllowedTools is the exact per-role allowlist of artel_* MCP tool names
 	// eligible for scoped allow_once approval during session/prompt when
 	// MCPServer is attached. Empty disables scoped approval (fail-closed).
@@ -748,6 +752,10 @@ func (c *rpc) shouldAttachMCP(t Turn) bool {
 func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 	mcpServers := []object{}
 	attachMCP := c.shouldAttachMCP(t)
+	if t.MCPRequired && !attachMCP {
+		c.obs.FailureKind = FailureConfig
+		return session{}, false, errors.New("required Artel MCP transport could not be attached")
+	}
 	if attachMCP {
 		c.mcpServerName = t.MCPServer.Name
 		if len(t.MCPAllowedTools) > 0 {

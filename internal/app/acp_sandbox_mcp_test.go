@@ -98,6 +98,24 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 			wantSubstr: "category=api_error, stage=prompt",
 		},
 		{
+			name: "non_artel_permission_denial_after_successful_artel_card_is_not_mcp_unavailable",
+			obs: store.ACPTurnFinish{
+				ArtelTransport:           acp.ArtelTransportMCP,
+				ChannelState:             store.ACPChannelReached,
+				MCPAttached:              true,
+				MCPStatusObserved:        true,
+				MCPStarted:               true,
+				MCPInitialized:           true,
+				MCPToolCalls:             1,
+				PermissionApprovals:      1,
+				PermissionDenials:        1,
+				PermissionDeniedNonArtel: 1,
+				APICalls:                 1,
+				APIErrors:                0,
+			},
+			wantSubstr: "category=permission_denied_tool, stage=prompt, scope=unknown_or_non_artel_tool, transport=mcp, approvals=1 denials=1 mcp_calls=1 api_calls=1 api_errors=0",
+		},
+		{
 			name: "channel_reached_ordinary_no_handoff",
 			obs: store.ACPTurnFinish{
 				ChannelState: store.ACPChannelReached,
@@ -108,12 +126,19 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			runStalledDiagnosticCase(t, tc.obs, tc.wantSubstr)
+			got := runStalledDiagnosticCase(t, tc.obs, tc.wantSubstr)
+			if tc.name == "non_artel_permission_denial_after_successful_artel_card_is_not_mcp_unavailable" {
+				for _, bad := range []string{"mcp_not_connected", "no_api_call", "no authenticated Artel API call"} {
+					if strings.Contains(got, bad) {
+						t.Fatalf("counterexample must not misclassify as %q: %s", bad, got)
+					}
+				}
+			}
 		})
 	}
 }
 
-func runStalledDiagnosticCase(t *testing.T, obs store.ACPTurnFinish, wantSubstr string) {
+func runStalledDiagnosticCase(t *testing.T, obs store.ACPTurnFinish, wantSubstr string) string {
 	t.Helper()
 	base := t.TempDir()
 	s, err := store.Open(t.Context(), filepath.Join(base, "artel.sqlite"))
@@ -167,6 +192,7 @@ func runStalledDiagnosticCase(t *testing.T, obs store.ACPTurnFinish, wantSubstr 
 	if !strings.Contains(string(b), wantSubstr) {
 		t.Fatalf("work_blocked channel diagnostic = %s, want substring %q", b, wantSubstr)
 	}
+	return string(b)
 }
 
 type sandboxReadinessFixture struct {

@@ -1632,6 +1632,8 @@ func configureTurnMCPBridge(turn *acp.Turn, p acp.Profile, artelctl, endpoint, g
 	turn.MCPAllowedTools = acp.ArtelMCPToolsForParticipant(a.Participant)
 	if source == "explicit" {
 		// Owner explicitly selected MCP transport (with or without --sandbox).
+		// Fail closed if MCP cannot be attached; never fall back to CLI prompt.
+		turn.MCPRequired = true
 		turn.MCPTargetAdapter = ""
 		turn.MCPAllowUnknownAdapter = true
 	} else {

@@ -212,6 +212,25 @@ func assertAdapterGatedMCPAttachment(t *testing.T, script, home, workspace, arte
 			}
 		})
 	}
+	t.Run("required_mcp_fails_closed_on_veto_without_cli_fallback", func(t *testing.T) {
+		capFile := filepath.Join(home, "captured-required-veto.jsonl")
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		obs, err := Run(ctx, Turn{
+			Profile:                Profile{Command: []string{script, capFile, "codex-acp"}, Home: home, Model: "m1"},
+			Workspace:              workspace,
+			Artelctl:               artelctl,
+			Prompt:                 "CLI_FALLBACK_MUST_NOT_RUN",
+			MCPPrompt:              "MCP_SHOULD_NOT_ATTACH",
+			MCPRequired:            true,
+			MCPTargetAdapter:       "agy",
+			MCPAllowUnknownAdapter: true,
+			MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "required Artel MCP transport") || obs.PromptStarted || obs.FailureKind != FailureConfig {
+			t.Fatalf("expected MCPRequired veto to fail closed before session/prompt, got obs=%+v err=%v", obs, err)
+		}
+	})
 }
 
 func assertSandboxProfileClassifiers(t *testing.T) {
