@@ -913,9 +913,9 @@ func stalledACPReason(obs ACPTurnFinish) string {
 	}
 	if obs.HandoffClearance == HandoffClearanceDenied {
 		if obs.ChannelState == ACPChannelUnreachable {
-			return "turn ended without a recorded handoff after a permission or tool approval was denied and no authenticated Artel API call was observed by arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+			return "turn ended without a recorded handoff after an adapter permission or tool approval denial was observed and no authenticated Artel API call reached arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
 		}
-		return "turn ended without a recorded handoff after a permission or tool approval was denied during the turn; inspect adapter sandbox/permission settings, the card and channel before resuming"
+		return "turn ended without a recorded handoff after an adapter permission or tool approval denial was observed; inspect adapter sandbox/permission settings, the card and channel before resuming"
 	}
 	if obs.ChannelState == ACPChannelUnreachable {
 		switch {

@@ -38,7 +38,7 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 				PermissionDenials: 0,
 				ChannelState:      store.ACPChannelReached,
 			},
-			wantSubstr: "after a permission or tool approval was denied during the turn",
+			wantSubstr: "after an adapter permission or tool approval denial was observed",
 		},
 		{
 			name: "sandboxed_with_mcp_configured_unreachable",
@@ -306,24 +306,38 @@ func assertMCPPromptsUseMCPToolSchemaWithoutCLIFlags(t *testing.T, fx sandboxRea
 		required []string
 	}{
 		{
-			name:     "coordinator_review_flow",
-			assign:   &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow},
-			required: []string{"artel_save_plan", "card_ids", "idempotency_key", "artel_move", "review_action", "artel_request_review", "artel_close", "card_versions"},
+			name:   "coordinator_review_flow",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow},
+			required: []string{
+				"artel_save_plan", "card_ids", "idempotency_key", "artel_move", "review_action",
+				"artel_request_review", "artel_close", "card_versions",
+				"wait for developer turn before close", "reverify_required",
+				"already-failed unchanged revision", "retry_of", "round limits",
+			},
 		},
 		{
-			name:     "developer_review_flow",
-			assign:   &store.ACPAssignment{RequestID: reqID, Participant: cardID, ProtocolVersion: domain.RequestProtocolReviewFlow},
-			required: []string{"artel_card", "artel_move", "expected_version", "review_action", "artel_message", "idempotency_key"},
+			name:   "developer_review_flow",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: cardID, ProtocolVersion: domain.RequestProtocolReviewFlow},
+			required: []string{
+				"artel_card", "artel_move", "expected_version", "review_action",
+				"artel_message", "idempotency_key", "reply via artel_message without redoing it",
+			},
 		},
 		{
-			name:     "coordinator_legacy",
-			assign:   &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator},
-			required: []string{"artel_save_plan", "artel_move", "artel_request_review", "artel_close", "card_versions"},
+			name:   "coordinator_legacy",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator},
+			required: []string{
+				"artel_save_plan", "artel_move", "artel_request_review", "artel_close", "card_versions",
+				"wait for developer turn before close", "already-failed unchanged revision", "retry_of", "round limits",
+			},
 		},
 		{
-			name:     "developer_legacy",
-			assign:   &store.ACPAssignment{RequestID: reqID, Participant: cardID},
-			required: []string{"artel_card", "artel_move", "expected_version", "artel_message"},
+			name:   "developer_legacy",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: cardID},
+			required: []string{
+				"artel_card", "artel_move", "expected_version", "artel_message",
+				"reply via artel_message without redoing it",
+			},
 		},
 	}
 	for _, tc := range cases {
@@ -337,6 +351,51 @@ func assertMCPPromptsUseMCPToolSchemaWithoutCLIFlags(t *testing.T, fx sandboxRea
 		for _, bad := range forbiddenCLIFlags {
 			if strings.Contains(turn.MCPPrompt, bad) {
 				t.Fatalf("%s MCP prompt leaked CLI flag %q:\n%s", tc.name, bad, turn.MCPPrompt)
+			}
+		}
+	}
+	assertMCPPlanningSkillPromptsUseMCPWithoutCLIFlags(t, fx, agyProfile, reqID, cardID)
+}
+
+func assertMCPPlanningSkillPromptsUseMCPWithoutCLIFlags(t *testing.T, fx sandboxReadinessFixture, agyProfile acp.Profile, reqID, cardID string) {
+	t.Helper()
+	forbidden := []string{"approve-card", "message --recipient", "--reason", "--recipient"}
+	skillCases := []struct {
+		name   string
+		assign *store.ACPAssignment
+		skill  *planningSkillTurn
+		wants  []string
+	}{
+		{
+			name:   "coord_trusted_file",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator, ProtocolVersion: domain.RequestProtocolReviewFlow},
+			skill:  &planningSkillTurn{Name: "plan-check", Source: planningSkillSourceTrustedFile, OnMissing: acp.PlanningSkillMissingBlock, Content: "TRUSTED_SKILL_BODY"},
+			wants:  []string{"artel_ask", "artel_approve_card reason", "artel_move", "TRUSTED_SKILL_BODY"},
+		},
+		{
+			name:   "dev_session_block",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: cardID, ProtocolVersion: domain.RequestProtocolReviewFlow},
+			skill:  &planningSkillTurn{Name: "plan-check", Source: planningSkillSourceSessionName, OnMissing: acp.PlanningSkillMissingBlock},
+			wants:  []string{`artel_message (recipient="coordinator", text)`, "artel_ask, artel_approve_card, artel_move"},
+		},
+		{
+			name:   "coord_missing_fallback",
+			assign: &store.ACPAssignment{RequestID: reqID, Participant: domain.Coordinator},
+			skill:  &planningSkillTurn{Name: "plan-check", Source: planningSkillSourceFileMissingFallback, OnMissing: acp.PlanningSkillMissingFallback},
+			wants:  []string{"artel_approve_card reason"},
+		},
+	}
+	for _, tc := range skillCases {
+		var turn acp.Turn
+		configureTurnMCPBridge(&turn, agyProfile, fx.artelctlBin, "https://127.0.0.1:7331", "/tmp/c.grant", tc.assign, tc.skill)
+		for _, want := range tc.wants {
+			if !strings.Contains(turn.MCPPrompt, want) {
+				t.Fatalf("MCP planning-skill %s missing %q:\n%s", tc.name, want, turn.MCPPrompt)
+			}
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(turn.MCPPrompt, bad) {
+				t.Fatalf("MCP planning-skill %s leaked CLI syntax %q:\n%s", tc.name, bad, turn.MCPPrompt)
 			}
 		}
 	}

@@ -161,11 +161,13 @@ func ProfileUsesSandbox(command []string) bool {
 	return false
 }
 
-// SupportsArtelStdioMCP reports whether a profile uses a known sandboxed Agy
-// invocation that launches per-turn stdio mcpServers outside the terminal
-// sandbox (including /usr/bin/env wrappers and versioned/resolved binary names
-// produced by artelctl init). Unrelated sandboxed adapters remain excluded
-// unless they negotiate adapter identity "agy" at runtime.
+// SupportsArtelStdioMCP reports whether a profile's command shape matches a
+// sandboxed Agy invocation eligible for the missing-identity MCP fallback
+// (including /usr/bin/env wrappers and versioned/resolved binary names using
+// the flags produced by SandboxedAgyCommand). The ACP client makes the final
+// attachment decision after initialize: recognized non-Agy adapters always
+// veto MCP attachment regardless of command shape, while unrecognized commands
+// attach only if initialize negotiates canonical adapter identity "agy".
 func SupportsArtelStdioMCP(command []string) bool {
 	target := unwrapLaunchCommand(command)
 	if len(target) < 3 {

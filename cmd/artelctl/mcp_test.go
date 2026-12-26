@@ -521,13 +521,13 @@ func assertMCPStrictArgumentsHelpAndReceiptValidation(t *testing.T, env *mcpTest
 		t.Fatalf("--help unexpected: code=%d out=%q err=%q", code, hOut.String(), hErr.String())
 	}
 	assertMCPRejectsMalformedFramesAndArgs(t, env, grantFile, endpoint)
-	assertMCPBatchFrames(t, grantFile, endpoint)
+	assertMCPBatchFrames(t, env, grantFile, endpoint)
 	assertMCPReceiptValidation(t, env.requestID)
 }
 
 func assertMCPRejectsMalformedFramesAndArgs(t *testing.T, env *mcpTestEnv, grantFile, endpoint string) {
 	t.Helper()
-	// Explicit null/empty args and duplicate/case-folded keys must be rejected BEFORE any HTTP POST.
+	// Explicit null/empty args, lone surrogates, and duplicate keys must be rejected BEFORE any HTTP POST.
 	badToolFrames := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write","idempotency_key":null}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write","idempotency_key":""}}}`,
@@ -535,6 +535,8 @@ func assertMCPRejectsMalformedFramesAndArgs(t *testing.T, env *mcpTestEnv, grant
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"artel_add_card","arguments":{"title":"must-not-write","consultation":null}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"artel_move","arguments":{"card":"` + uuid.NewV4().String() + `","state":"development","expected_version":1,"reason":null}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"artel_transitions","arguments":{"card":"` + uuid.NewV4().String() + `","after":null}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write \ud800"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"artel_ask","arguments":{"question":"q","scope":"s","options":["ok","bad \ud800"],"recommendation":"ok"}}}`,
 	}
 	var in, out, errOut bytes.Buffer
 	for _, f := range badToolFrames {
@@ -567,6 +569,9 @@ func assertMCPRejectsMalformedFramesAndArgs(t *testing.T, env *mcpTestEnv, grant
 		{[]byte(`{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write"}}}`), -32600},
 		{[]byte(`{"jsonrpc":"2.0","id":[1],"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"must-not-write"}}}`), -32600},
 		{[]byte("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\",\"x\":\"\xff\"}"), -32700},
+		{[]byte(`null`), -32600},
+		{[]byte(`42`), -32600},
+		{[]byte(`{bad`), -32700},
 	}
 	for _, pc := range protoCases {
 		protoIn.Write(pc.raw)
@@ -598,28 +603,86 @@ func assertMCPRejectsMalformedFramesAndArgs(t *testing.T, env *mcpTestEnv, grant
 	}
 }
 
-func assertMCPBatchFrames(t *testing.T, grantFile, endpoint string) {
+func assertMCPBatchFrames(t *testing.T, env *mcpTestEnv, grantFile, endpoint string) {
 	t.Helper()
 	var in, out, errOut bytes.Buffer
 	in.WriteString(`[{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}]` + "\n")
 	in.WriteString(`[]` + "\n")
+	in.WriteString(`[42,{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}]` + "\n")
 	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &in, &out, &errOut); code != 0 || errOut.Len() != 0 {
 		t.Fatalf("batch MCP failed: code=%d err=%q", code, errOut.String())
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 batch output lines, got %d: %s", len(lines), out.String())
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 batch output lines, got %d: %s", len(lines), out.String())
 	}
 	var batchResp []mcpRPCResponse
-	if err := json.Unmarshal([]byte(lines[0]), &batchResp); err != nil || len(batchResp) != 2 {
-		t.Fatalf("expected 2-item batch response array (excluding notification), got %q err=%v", lines[0], err)
-	}
-	if batchResp[0].Error != nil || batchResp[1].Error != nil {
-		t.Fatalf("expected successful batch entries, got %+v", batchResp)
+	if err := json.Unmarshal([]byte(lines[0]), &batchResp); err != nil || len(batchResp) != 2 || batchResp[0].Error != nil || batchResp[1].Error != nil {
+		t.Fatalf("expected 2-item successful batch response array, got %q err=%v", lines[0], err)
 	}
 	var emptyResp mcpRPCResponse
 	if err := json.Unmarshal([]byte(lines[1]), &emptyResp); err != nil || emptyResp.Error == nil || emptyResp.Error.Code != -32600 {
 		t.Fatalf("expected -32600 for empty batch [], got %q err=%v", lines[1], err)
+	}
+	var mixedResp []mcpRPCResponse
+	if err := json.Unmarshal([]byte(lines[2]), &mixedResp); err != nil || len(mixedResp) != 2 {
+		t.Fatalf("expected 2-item mixed batch response, got %q err=%v", lines[2], err)
+	}
+	if mixedResp[0].Error == nil || mixedResp[0].Error.Code != -32600 || string(bytes.TrimSpace(mixedResp[0].ID)) != "null" || mixedResp[1].Error != nil {
+		t.Fatalf("mixed batch scalar must return null-ID -32600 while valid ping succeeds: %+v", mixedResp)
+	}
+	assertMCPBatchLimits(t, env, grantFile, endpoint)
+}
+
+func assertMCPBatchLimits(t *testing.T, env *mcpTestEnv, grantFile, endpoint string) {
+	t.Helper()
+	origItems, origBytes := mcpMaxBatchItems, mcpMaxBatchResponseBytes
+	t.Cleanup(func() {
+		mcpMaxBatchItems = origItems
+		mcpMaxBatchResponseBytes = origBytes
+	})
+
+	// Cardinality limit rejects the entire batch before dispatching any mutation.
+	mcpMaxBatchItems = 2
+	var capIn, capOut, capErr bytes.Buffer
+	capIn.WriteString(`[{"jsonrpc":"2.0","id":1,"method":"ping","params":{}},{"jsonrpc":"2.0","id":2,"method":"ping","params":{}},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"batch-cap-must-not-write"}}}]` + "\n")
+	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &capIn, &capOut, &capErr); code != 0 {
+		t.Fatalf("batch cardinality check failed: code=%d err=%q", code, capErr.String())
+	}
+	var capResp mcpRPCResponse
+	if err := json.Unmarshal(bytes.TrimSpace(capOut.Bytes()), &capResp); err != nil || capResp.Error == nil || capResp.Error.Code != -32600 {
+		t.Fatalf("expected -32600 for batch exceeding cardinality cap, got %q", capOut.String())
+	}
+
+	// Aggregate response budget preserves earlier mutation receipts, drops oversized reads,
+	// and refuses to execute mutations after the budget is exhausted.
+	mcpMaxBatchItems = 10
+	mcpMaxBatchResponseBytes = 600
+	var budIn, budOut, budErr bytes.Buffer
+	budIn.WriteString(`[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"batch-before-budget"}}},{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_message","arguments":{"recipient":"owner","text":"batch-after-budget-must-not-write"}}}]` + "\n")
+	if code := mcpCmd([]string{"--endpoint", endpoint, "--agent-file", grantFile}, &budIn, &budOut, &budErr); code != 0 {
+		t.Fatalf("batch budget check failed: code=%d err=%q", code, budErr.String())
+	}
+	var budResp []mcpRPCResponse
+	if err := json.Unmarshal(bytes.TrimSpace(budOut.Bytes()), &budResp); err != nil || len(budResp) != 3 {
+		t.Fatalf("expected 3-item budget batch response, got %q err=%v", budOut.String(), err)
+	}
+	if budResp[0].Error != nil || !strings.Contains(mustJSON(t, budResp[0].Result), "batch-before-budget") {
+		t.Fatalf("earlier mutation receipt must be preserved verbatim: %+v", budResp[0])
+	}
+	if budResp[1].Error == nil || budResp[1].Error.Code != -32000 || budResp[2].Error == nil || budResp[2].Error.Code != -32000 {
+		t.Fatalf("oversized read and subsequent mutation must return -32000: %+v", budResp)
+	}
+	chRaw, err := env.store.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: env.requestID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chJSON := mustJSON(t, chRaw)
+	if strings.Contains(chJSON, "batch-cap-must-not-write") || strings.Contains(chJSON, "batch-after-budget-must-not-write") {
+		t.Fatalf("disallowed post-limit batch mutations must not commit: %s", chJSON)
+	}
+	if !strings.Contains(chJSON, "batch-before-budget") {
+		t.Fatalf("pre-budget mutation should have committed: %s", chJSON)
 	}
 }
 
