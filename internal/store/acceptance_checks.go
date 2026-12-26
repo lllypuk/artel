@@ -1972,6 +1972,12 @@ func insertAcceptanceCheckBlockedEventTx(
 	checkState domain.AcceptanceCheckRunState,
 	participant string,
 ) error {
+	if participant == "" {
+		matches, err := acceptanceRunGroupMatchesCurrentCandidateTx(ctx, tx, requestID, runGroupID)
+		if err != nil || !matches {
+			return err
+		}
+	}
 	if projectID == "" {
 		if err := tx.QueryRowContext(ctx, "SELECT project_id FROM work_requests WHERE id=?", requestID).Scan(&projectID); err != nil {
 			return err

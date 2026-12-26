@@ -1531,6 +1531,53 @@ func TestAcceptanceChecksPartialWaiverDuringReworkDoesNotEmitStaleSignal(t *test
 	if len(evAfter.Events) != len(evBefore.Events) {
 		t.Fatalf("partial waiver during rework must not emit a second work_blocked event: before=%d after=%d", len(evBefore.Events), len(evAfter.Events))
 	}
+	assertMixedReworkWaiverDoesNotEmitStaleSignal(t, s, checks)
+}
+
+func assertMixedReworkWaiverDoesNotEmitStaleSignal(t *testing.T, s *Store, checks []domain.AcceptanceCheckSpec) {
+	t.Helper()
+	one := 1
+	projID2, reqID2, cardID2, sha2 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.PutCallbackBinding(t.Context(), reqID2, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runAndFinishTwoChecks(t, s, projID2, reqID2, domain.Coordinator, sha2, func(checkID string) AcceptanceCheckFinish {
+		if checkID == "integ_a" {
+			return AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, ExitCode: &one, Summary: "down"}
+		}
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "failed"}
+	})
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: reqID2, CardID: cardID2}, uuid.NewV4().String(), RequestInput{
+		State: "review", ExpectedVersion: 4, ReviewAction: domain.CardReviewActionRework, Reason: "manual rework",
+	}); err != nil {
+		t.Fatalf("manual rework: %v", err)
+	}
+	ev2Before, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID2, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID2, CheckID: "integ_a"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha2, Scope: "pilot", Reason: "waive unavailable x during manual rework",
+	}); err != nil {
+		t.Fatalf("waive unavailable x: %v", err)
+	}
+	var phase string
+	if err := s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", reqID2, domain.Coordinator).Scan(&phase); err != nil || phase != "idle" {
+		t.Fatalf("waiving unavailable x must still release coordinator hard block, got phase=%q err=%v", phase, err)
+	}
+	cb2Active, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID2, ActiveOnly: true})
+	if err != nil || len(cb2Active.Callbacks) != 0 {
+		t.Fatalf("mixed rework waiver must keep ActiveOnly empty, got %+v err=%v", cb2Active.Callbacks, err)
+	}
+	ev2After, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID2, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ev2After.Events) != len(ev2Before.Events) {
+		t.Fatalf("mixed rework waiver must not emit stale participant-less event for y: before=%d after=%d", len(ev2Before.Events), len(ev2After.Events))
+	}
 }
 
 // Observable failure (adversarial-2 / revmux 05): a linked request whose
