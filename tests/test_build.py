@@ -137,6 +137,7 @@ class BuildTests(unittest.TestCase):
             stub_template = textwrap.dedent("""\
                 #!/usr/bin/env python3
                 import os, re, subprocess, sys, time
+                from pathlib import Path
                 tests = __TESTS__
                 if "-test.list" in sys.argv:
                     for t in tests:
@@ -149,7 +150,10 @@ class BuildTests(unittest.TestCase):
                 if mode == "hang":
                     time.sleep(30)
                 if mode == "leak-pipe" and "TestStub0" in matched:
-                    subprocess.Popen(["sleep", "30"], stdout=sys.stdout, stderr=sys.stderr)
+                    child = subprocess.Popen(["sleep", "30"], stdout=sys.stdout, stderr=sys.stderr)
+                    pid_file = os.environ.get("STUB_LEAK_PID")
+                    if pid_file:
+                        Path(pid_file).write_text(str(child.pid))
                 omit = os.environ.get("STUB_OMIT", "")
                 fail = os.environ.get("STUB_FAIL", "")
                 for t in matched:
@@ -161,7 +165,11 @@ class BuildTests(unittest.TestCase):
                         print("FAIL")
                         sys.exit(1)
                     print(f"--- PASS: {t} (0.00s)")
-                print("PASS")
+                print("PASS", flush=True)
+                if mode == "eof-then-exit" and "TestStub0" in matched:
+                    os.close(1)
+                    os.close(2)
+                    time.sleep(0.25)
             """)
             fake_go.write_text(textwrap.dedent(f"""\
                 #!/usr/bin/env python3
@@ -176,6 +184,9 @@ class BuildTests(unittest.TestCase):
                     print("github.com/lllypuk/artel/internal/jsonwire\\t{pkg_notest}\\t0\\t0")
                     sys.exit(0)
                 if args and args[0] == "test" and "-c" not in args:
+                    sleep_s = float(os.environ.get("STUB_SERIAL_SLEEP", "0"))
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                     if os.environ.get("STUB_VET_FAIL") == "1":
                         sys.stderr.write("vet: testless package diagnostic\\n")
                         sys.exit(1)
@@ -213,11 +224,13 @@ class BuildTests(unittest.TestCase):
             self.assertTrue(any(line.startswith("test -race -c ") for line in trace_lines), trace_lines)
             self.assertFalse(any(line.startswith("build ") for line in trace_lines), trace_lines)
 
-            # Single-worker fallback enforces sequential `-p=1 -parallel=1`.
+            # Single-worker fallback enforces sequential `-p=1 -parallel=1` and lets
+            # `go test` manage per-package timeouts instead of applying one shard
+            # watchdog across the entire serial run.
             trace.write_text("")
             res_seq = subprocess.run(
-                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "./..."],
-                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1"),
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--timeout", "100ms", "./..."],
+                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1", STUB_SERIAL_SLEEP="0.35"),
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertEqual(res_seq.returncode, 0, res_seq.stdout + res_seq.stderr)
@@ -225,6 +238,14 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(len(seq_lines), 1, seq_lines)
             self.assertIn("-p=1", seq_lines[0])
             self.assertIn("-parallel=1", seq_lines[0])
+
+            # Normal output EOF before process teardown must not kill a healthy shard.
+            res_eof = subprocess.run(
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "./..."],
+                cwd=ROOT, env=dict(base_env, STUB_MODE="eof-then-exit"),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res_eof.returncode, 0, res_eof.stdout + res_eof.stderr)
 
             # Testless package vet failure fails closed.
             res_vet = subprocess.run(
@@ -269,9 +290,32 @@ class BuildTests(unittest.TestCase):
             self.assertNotEqual(res_leak.returncode, 0)
             self.assertIn("WaitDelay", res_leak.stderr)
 
-            # SIGTERM during compilation terminates and reaps the active compiler stub.
+            # Cancelling during WaitDelay pipe drain must still kill the leaked child.
             import signal
             import time
+            leak_pid_file = temp / "leak.pid"
+            with subprocess.Popen(
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "./..."],
+                cwd=ROOT, env=dict(base_env, STUB_MODE="leak-pipe", STUB_LEAK_PID=str(leak_pid_file)),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not leak_pid_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(leak_pid_file.exists(), "leaked pipe child did not start")
+                    leak_pid = int(leak_pid_file.read_text().strip())
+                    time.sleep(0.15)
+                    proc.send_signal(signal.SIGTERM)
+                    proc.wait(timeout=10)
+                    self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+                    self.assertFalse(Path("/proc", str(leak_pid)).exists(), "leaked child survived SIGTERM during WaitDelay")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+            # SIGTERM during compilation terminates and reaps the active compiler stub.
             pid_file = temp / "compile.pid"
             with subprocess.Popen(
                 ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "./..."],
@@ -324,8 +368,14 @@ class BuildTests(unittest.TestCase):
             self.assertIn("intentional parallel e2e failure", res.stderr)
 
             # Test the real scripts/e2e runner in an isolated copy with stubbed
-            # with-test-binaries, preflight, and suite scripts.
+            # node, with-test-binaries, preflight, and suite scripts (so base
+            # toolchain and Node-less GitLab CI containers run this test cleanly).
             fake_root = temp / "repo"
+            fake_bin = temp / "fake-bin"
+            fake_bin.mkdir()
+            fake_node = fake_bin / "node"
+            fake_node.write_text("#!/bin/sh\nexit 0\n")
+            fake_node.chmod(0o755)
             (fake_root / "scripts").mkdir(parents=True)
             (fake_root / "integrations/pi-observer/tests").mkdir(parents=True)
             (fake_root / "tests/e2e").mkdir(parents=True)
@@ -348,11 +398,13 @@ class BuildTests(unittest.TestCase):
             (fake_root / "integrations/pi-observer/tests/result_pty.py").write_text("print('result_pty ok')\n")
             (fake_root / "integrations/pi-observer/tests/questions_pty.py").write_text("print('questions_pty ok')\n")
             (fake_root / "tests/e2e/observer_acceptance.py").write_text(textwrap.dedent("""\
-                import os, sys, time
+                import os, signal, sys, time
                 from pathlib import Path
                 if "--negative-probe" in sys.argv:
                     print("observer_negative ok")
                     sys.exit(0)
+                if os.environ.get("STUB_E2E_IGNORE_TERM") == "1":
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 pid_file = os.environ.get("STUB_E2E_BLOCK_PID")
                 if pid_file:
                     Path(pid_file).write_text(str(os.getpid()))
@@ -363,7 +415,7 @@ class BuildTests(unittest.TestCase):
                 print("observer_acceptance ok")
             """))
 
-            env = dict(os.environ, E2E_JOBS="4")
+            env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin", E2E_JOBS="4")
             env.pop("ARTEL_TEST_BIN_DIR", None)
 
             # Failure in a non-last suite must fail scripts/e2e cleanly.
@@ -376,27 +428,32 @@ class BuildTests(unittest.TestCase):
             self.assertIn("observer_acceptance failed", res_fail.stderr)
             self.assertIn("questions_pty ok", res_fail.stdout)
 
-            # SIGTERM to scripts/e2e must terminate and reap blocking child suites.
-            pid_file = temp / "e2e-child.pid"
-            with subprocess.Popen(
-                [str(e2e_copy)],
-                cwd=fake_root, env=dict(env, STUB_E2E_BLOCK_PID=str(pid_file)),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ) as proc:
-                try:
-                    deadline = time.monotonic() + 10.0
-                    while not pid_file.exists() and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    self.assertTrue(pid_file.exists(), "blocking e2e child did not start")
-                    child_pid = int(pid_file.read_text().strip())
-                    proc.send_signal(signal.SIGTERM)
-                    proc.wait(timeout=10)
-                    self.assertNotEqual(proc.returncode, 0)
-                    self.assertFalse(Path("/proc", str(child_pid)).exists(), "e2e child survived SIGTERM")
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(timeout=5)
+            # SIGTERM to scripts/e2e in parallel and sequential (E2E_JOBS=1,
+            # TERM-resistant suite) modes must escalate and reap child suites.
+            for mode_jobs, ignore_term in (("4", "0"), ("1", "1")):
+                with self.subTest(e2e_jobs=mode_jobs, ignore_term=ignore_term):
+                    pid_file = temp / f"e2e-child-{mode_jobs}.pid"
+                    with subprocess.Popen(
+                        [str(e2e_copy)],
+                        cwd=fake_root,
+                        env=dict(env, E2E_JOBS=mode_jobs, STUB_E2E_BLOCK_PID=str(pid_file),
+                                 STUB_E2E_IGNORE_TERM=ignore_term),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    ) as proc:
+                        try:
+                            deadline = time.monotonic() + 10.0
+                            while not pid_file.exists() and time.monotonic() < deadline:
+                                time.sleep(0.05)
+                            self.assertTrue(pid_file.exists(), "blocking e2e child did not start")
+                            child_pid = int(pid_file.read_text().strip())
+                            proc.send_signal(signal.SIGTERM)
+                            proc.wait(timeout=15)
+                            self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+                            self.assertFalse(Path("/proc", str(child_pid)).exists(), "e2e child survived SIGTERM")
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                                proc.wait(timeout=5)
 
     def test_go_ci_runs_full_package_suite_in_both_modes_without_vm(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

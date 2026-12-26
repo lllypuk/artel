@@ -131,34 +131,78 @@ def build_exact_run_regex(test_names):
     return "^(" + "|".join(re.escape(name) for name in test_names) + ")$"
 
 
-def terminate_process_group(proc, grace_s=KILL_GRACE_S, force_pgkill=False):
-    """Terminate an owned process group (TERM -> bounded wait -> KILL) and reap proc."""
-    if proc.returncode is not None and not force_pgkill:
-        return
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        deadline = time.monotonic() + grace_s
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-    if proc.returncode is None or force_pgkill:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+def group_alive(pgid):
     try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class ManagedProcess:
+    """Single-owner process-group handle so TERM is sent once and descendants are reaped."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.pgid = proc.pid
+        self._lock = threading.Lock()
+        self._terminating = False
+        self._done = threading.Event()
+
+    def terminate(self, grace_s=KILL_GRACE_S):
+        with self._lock:
+            if self._terminating:
+                owner = False
+            else:
+                self._terminating = True
+                owner = True
+        if not owner:
+            self._done.wait()
+            return
+        try:
+            self.proc.poll()
+            if self.proc.returncode is not None and not group_alive(self.pgid):
+                return
+            try:
+                os.killpg(self.pgid, signal.SIGTERM)
+            except OSError:
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                self.proc.poll()
+                if self.proc.returncode is not None and not group_alive(self.pgid):
+                    break
+                time.sleep(0.05)
+            self.proc.poll()
+            if self.proc.returncode is None or group_alive(self.pgid):
+                try:
+                    os.killpg(self.pgid, signal.SIGKILL)
+                except OSError:
+                    if self.proc.poll() is None:
+                        try:
+                            self.proc.kill()
+                        except OSError:
+                            pass
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                kill_deadline = time.monotonic() + 1.0
+                while group_alive(self.pgid) and time.monotonic() < kill_deadline:
+                    time.sleep(0.02)
+            else:
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            self._done.set()
 
 
 class ProcessSupervisor:
@@ -167,8 +211,8 @@ class ProcessSupervisor:
     The signal handler only records the signal number and writes one byte to a
     non-blocking self-pipe. A normal daemon watcher thread reads the pipe,
     marks the supervisor aborted under lock, and terminates all active process
-    groups cleanly. Spawning occurs under the same lock so no subprocess can
-    escape registration between fork and cancellation.
+    groups concurrently. Spawning occurs under the same lock so no subprocess
+    can escape registration between fork and cancellation.
     """
 
     def __init__(self):
@@ -232,19 +276,25 @@ class ProcessSupervisor:
                 kwargs["stdout"] = subprocess.PIPE
                 kwargs["stderr"] = subprocess.STDOUT
             proc = subprocess.Popen(cmd, **kwargs)
-            self._procs.add(proc)
-            return proc
+            mp = ManagedProcess(proc)
+            self._procs.add(mp)
+            return mp
 
-    def unregister(self, proc):
+    def unregister(self, mp):
         with self._lock:
-            self._procs.discard(proc)
+            self._procs.discard(mp)
 
     def abort_all(self):
         with self._lock:
             self._aborted = True
             procs = list(self._procs)
-        for proc in procs:
-            terminate_process_group(proc)
+        if not procs:
+            return
+        threads = [threading.Thread(target=mp.terminate, daemon=True) for mp in procs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
     def close(self):
         signal.signal(signal.SIGINT, self._prev_int)
@@ -265,11 +315,12 @@ class ProcessSupervisor:
 def run_managed(cmd, *, cwd=None, env=None, timeout_s=None, supervisor, wait_delay_s=PIPE_WAIT_DELAY_S, capture_output=True):
     """Run cmd in its own process group with cancellation, deadline, and WaitDelay."""
     start = time.monotonic()
-    proc = supervisor.spawn(cmd, cwd=cwd, env=env, capture_output=capture_output)
-    if proc is None:
+    mp = supervisor.spawn(cmd, cwd=cwd, env=env, capture_output=capture_output)
+    if mp is None:
         signum = supervisor.cancel_signum or signal.SIGTERM
         return 128 + signum, "interrupted\n", time.monotonic() - start
 
+    proc = mp.proc
     chunks = []
     timed_out = False
     pipe_leaked = False
@@ -281,49 +332,56 @@ def run_managed(cmd, *, cwd=None, env=None, timeout_s=None, supervisor, wait_del
             while proc.poll() is None:
                 if supervisor.is_aborted():
                     interrupted = True
-                    terminate_process_group(proc)
+                    mp.terminate()
                     break
                 if hard_deadline is not None and time.monotonic() >= hard_deadline:
                     timed_out = True
-                    terminate_process_group(proc)
+                    mp.terminate()
                     break
                 time.sleep(0.05)
+            if supervisor.is_aborted():
+                interrupted = True
+                mp.terminate()
             rc = proc.wait()
         finally:
-            supervisor.unregister(proc)
-        if interrupted:
+            supervisor.unregister(mp)
+        elapsed = time.monotonic() - start
+        if interrupted or supervisor.is_aborted():
             signum = supervisor.cancel_signum or signal.SIGTERM
-            return 128 + signum, "", time.monotonic() - start
+            return 128 + signum, "", elapsed
         if timed_out:
-            return 124, "", time.monotonic() - start
-        return rc, "", time.monotonic() - start
+            sys.stderr.write(f"run-go-tests: command exceeded external deadline ({timeout_s:.1f}s)\n")
+            return 124, "", elapsed
+        return rc, "", elapsed
 
     stdout = proc.stdout
     fd = stdout.fileno()
     os.set_blocking(fd, False)
     sel = selectors.DefaultSelector()
     sel.register(fd, selectors.EVENT_READ)
+    pipe_open = True
     hard_deadline = (start + timeout_s) if timeout_s is not None else None
     drain_deadline = None
-    eof = False
 
     try:
-        while not eof:
+        while pipe_open or proc.poll() is None:
             now = time.monotonic()
             if supervisor.is_aborted():
                 interrupted = True
-                terminate_process_group(proc)
+                mp.terminate()
                 break
             if hard_deadline is not None and now >= hard_deadline:
                 timed_out = True
-                terminate_process_group(proc)
+                mp.terminate()
                 break
-            if proc.poll() is not None and drain_deadline is None:
-                drain_deadline = now + wait_delay_s
-            if drain_deadline is not None and now >= drain_deadline:
-                pipe_leaked = True
-                terminate_process_group(proc, grace_s=0.2, force_pgkill=True)
-                break
+            exited = proc.poll() is not None
+            if exited and pipe_open:
+                if drain_deadline is None:
+                    drain_deadline = now + wait_delay_s
+                elif now >= drain_deadline:
+                    pipe_leaked = True
+                    mp.terminate(grace_s=0.2)
+                    break
 
             poll_wait = 0.05
             if hard_deadline is not None:
@@ -331,22 +389,28 @@ def run_managed(cmd, *, cwd=None, env=None, timeout_s=None, supervisor, wait_del
             if drain_deadline is not None:
                 poll_wait = min(poll_wait, max(0.0, drain_deadline - now))
 
-            events = sel.select(timeout=poll_wait)
-            if events:
-                try:
-                    data = os.read(fd, 65536)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    eof = True
-                    break
-                if not data:
-                    eof = True
-                else:
-                    chunks.append(data)
+            if pipe_open:
+                events = sel.select(timeout=poll_wait)
+                if events:
+                    try:
+                        data = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        pipe_open = False
+                        sel.unregister(fd)
+                        continue
+                    if not data:
+                        pipe_open = False
+                        sel.unregister(fd)
+                    else:
+                        chunks.append(data)
+            else:
+                time.sleep(poll_wait)
 
-        if proc.poll() is None:
-            terminate_process_group(proc)
+        if supervisor.is_aborted():
+            interrupted = True
+            mp.terminate()
         rc = proc.wait()
     finally:
         sel.close()
@@ -354,11 +418,11 @@ def run_managed(cmd, *, cwd=None, env=None, timeout_s=None, supervisor, wait_del
             stdout.close()
         except OSError:
             pass
-        supervisor.unregister(proc)
+        supervisor.unregister(mp)
 
     elapsed = time.monotonic() - start
     output = b"".join(chunks).decode("utf-8", errors="replace")
-    if interrupted:
+    if interrupted or supervisor.is_aborted():
         signum = supervisor.cancel_signum or signal.SIGTERM
         return 128 + signum, output + "\nERROR: interrupted\n", elapsed
     if timed_out:
@@ -378,7 +442,8 @@ def discover_packages(targets, race, env, supervisor):
     cmd.extend(["-f", fmt, *targets])
     rc, out, _ = run_managed(cmd, env=env, timeout_s=120.0, supervisor=supervisor)
     if rc != 0:
-        sys.stderr.write(out)
+        if not supervisor.is_aborted():
+            sys.stderr.write(out)
         raise RuntimeError(f"go list failed (rc={rc})")
     pkgs = []
     for line in sorted(out.splitlines()):
@@ -468,6 +533,10 @@ def shard_external_timeout(timeout_s):
     return timeout_s + cushion
 
 
+def compile_budget_timeout(timeout_s):
+    return None if timeout_s is None else max(300.0, timeout_s)
+
+
 def run_shard(task, timeout_raw, timeout_s, env, supervisor):
     cmd = [
         task["bin"],
@@ -495,8 +564,7 @@ def compile_test_binary(pkg, idx, temp_dir, race, timeout_s, env, supervisor):
     if race:
         cmd.append("-race")
     cmd.extend(["-c", "-o", bin_path, pkg["import_path"]])
-    compile_timeout = None if timeout_s is None else max(300.0, timeout_s)
-    rc, out, _ = run_managed(cmd, env=env, timeout_s=compile_timeout, supervisor=supervisor)
+    rc, out, _ = run_managed(cmd, env=env, timeout_s=compile_budget_timeout(timeout_s), supervisor=supervisor)
     if rc != 0:
         raise RuntimeError(f"compile {pkg['import_path']} failed (rc={rc}):\n{out}")
     return bin_path
@@ -511,11 +579,12 @@ def run_testless_packages(no_test, race, timeout_raw, timeout_s, env, supervisor
     rc, out, _ = run_managed(
         cmd,
         env=env,
-        timeout_s=shard_external_timeout(timeout_s),
+        timeout_s=compile_budget_timeout(timeout_s),
         supervisor=supervisor,
     )
     if rc != 0:
-        sys.stderr.write(out)
+        if not supervisor.is_aborted():
+            sys.stderr.write(out)
         raise RuntimeError(f"go test on testless packages failed (rc={rc})")
     if out:
         sys.stdout.write(out)
@@ -542,7 +611,8 @@ def main(argv=None):
     temp_dir = None
     overall_start = time.monotonic()
     try:
-        # Sequential single-worker mode uses plain `go test -p=1 -parallel=1`.
+        # Sequential single-worker mode delegates per-package timeouts to `go test`
+        # while enforcing serial execution via `-p=1 -parallel=1`.
         if workers == 1:
             cmd = ["go", "test", "-p=1", "-parallel=1", "-count=1", f"-timeout={args.timeout}"]
             if args.race:
@@ -551,7 +621,7 @@ def main(argv=None):
             rc, _, _ = run_managed(
                 cmd,
                 env=env,
-                timeout_s=shard_external_timeout(timeout_s),
+                timeout_s=None,
                 supervisor=supervisor,
                 capture_output=False,
             )
@@ -572,6 +642,9 @@ def main(argv=None):
             return 0
 
         temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
+        cache_dir = Path(temp_dir) / "c"
+        cache_dir.mkdir()
+        shard_env = dict(env, ARTEL_TEST_CACHE_DIR=str(cache_dir))
 
         # Compile test binaries with bounded concurrency (Go shares its build cache safely).
         compile_workers = min(workers, 8, max(1, len(testable)))
@@ -590,7 +663,7 @@ def main(argv=None):
             if supervisor.is_aborted():
                 return 128 + (supervisor.cancel_signum or signal.SIGTERM)
             bin_path = compiled[pkg["import_path"]]
-            tests = list_runnable_tests(bin_path, pkg["dir"], timeout_s, env, supervisor)
+            tests = list_runnable_tests(bin_path, pkg["dir"], timeout_s, shard_env, supervisor)
             if not tests:
                 raise RuntimeError(f"package {pkg['import_path']} has test files but listed zero runnable tests")
             shards = shard_count_for(pkg["import_path"], len(tests), workers)
@@ -616,7 +689,7 @@ def main(argv=None):
         total_executed = 0
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(run_shard, task, args.timeout, timeout_s, env, supervisor) for task in tasks]
+            futs = [pool.submit(run_shard, task, args.timeout, timeout_s, shard_env, supervisor) for task in tasks]
             for fut in as_completed(futs):
                 res = fut.result()
                 imp = res["import_path"]
@@ -627,7 +700,7 @@ def main(argv=None):
                 if res["rc"] != 0:
                     pkg_failed.add(imp)
                     failures.append(res)
-                if pkg_shards_done[imp] == res["total_shards"]:
+                if pkg_shards_done[imp] == res["total_shards"] and not supervisor.is_aborted():
                     status = "FAIL" if imp in pkg_failed else "ok  "
                     shard_note = f" ({res['total_shards']} shards, {pkg_executed[imp]} tests)" if res["total_shards"] > 1 else ""
                     print(f"{status}\t{imp}\t{pkg_elapsed[imp]:.3f}s{shard_note}", flush=True)

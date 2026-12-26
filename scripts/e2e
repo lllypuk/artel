@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run the Artel Pi-observer and service/CLI end-to-end suites.
 
-Each parallel suite runs inside its own scripts/with-test-binaries invocation
-and process group so every daemon/CLI pair has an isolated ownerLockBase,
-temporary directory, HOME, and ephemeral ports, and SIGINT/SIGTERM cleanly
-cancels and reaps every active suite before log cleanup.
+Each suite runs inside its own scripts/with-test-binaries invocation (unless
+ARTEL_TEST_BIN_DIR is already provided) and its own process group so every
+daemon/CLI pair has an isolated ownerLockBase, temporary directory, HOME, and
+ephemeral ports, while SIGINT/SIGTERM cleanly cancels and reaps every active
+process group before log cleanup.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
@@ -19,6 +20,7 @@ import threading
 import time
 
 KILL_GRACE_S = 5.0
+BUILD_BUDGET_S = 300.0
 
 
 def resolve_jobs():
@@ -34,33 +36,78 @@ def resolve_jobs():
     return n
 
 
-def terminate_group(proc, grace_s=KILL_GRACE_S):
-    if proc.returncode is not None:
-        return
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        deadline = time.monotonic() + grace_s
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-    if proc.returncode is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+def group_alive(pgid):
     try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class ManagedSuite:
+    """Single-owner process-group handle so TERM is sent once and descendants are reaped."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.pgid = proc.pid
+        self._lock = threading.Lock()
+        self._terminating = False
+        self._done = threading.Event()
+
+    def terminate(self, grace_s=KILL_GRACE_S):
+        with self._lock:
+            if self._terminating:
+                owner = False
+            else:
+                self._terminating = True
+                owner = True
+        if not owner:
+            self._done.wait()
+            return
+        try:
+            self.proc.poll()
+            if self.proc.returncode is not None and not group_alive(self.pgid):
+                return
+            try:
+                os.killpg(self.pgid, signal.SIGTERM)
+            except OSError:
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                self.proc.poll()
+                if self.proc.returncode is not None and not group_alive(self.pgid):
+                    break
+                time.sleep(0.05)
+            self.proc.poll()
+            if self.proc.returncode is None or group_alive(self.pgid):
+                try:
+                    os.killpg(self.pgid, signal.SIGKILL)
+                except OSError:
+                    if self.proc.poll() is None:
+                        try:
+                            self.proc.kill()
+                        except OSError:
+                            pass
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                kill_deadline = time.monotonic() + 1.0
+                while group_alive(self.pgid) and time.monotonic() < kill_deadline:
+                    time.sleep(0.02)
+            else:
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            self._done.set()
 
 
 class SuiteSupervisor:
@@ -129,26 +176,29 @@ class SuiteSupervisor:
                     stderr=stderr,
                     start_new_session=True,
                 )
-                self._procs.add(proc)
+                ms = ManagedSuite(proc)
+                self._procs.add(ms)
             timed_out = False
             deadline = start + timeout_s
             try:
                 while proc.poll() is None:
                     if self.is_aborted():
-                        terminate_group(proc)
+                        ms.terminate()
                         break
                     if time.monotonic() >= deadline:
                         timed_out = True
-                        terminate_group(proc)
+                        ms.terminate()
                         break
                     time.sleep(0.05)
+                if self.is_aborted():
+                    ms.terminate()
                 rc = proc.wait()
             finally:
                 with self._lock:
-                    self._procs.discard(proc)
+                    self._procs.discard(ms)
             if self.is_aborted():
                 return 128 + (self._cancel_signum or signal.SIGTERM), False
-            if timed_out:
+            if timed_out or rc == 124:
                 return 124, True
             return rc, False
         finally:
@@ -159,8 +209,13 @@ class SuiteSupervisor:
         with self._lock:
             self._aborted = True
             procs = list(self._procs)
-        for proc in procs:
-            terminate_group(proc)
+        if not procs:
+            return
+        threads = [threading.Thread(target=ms.terminate, daemon=True) for ms in procs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
     def close(self):
         signal.signal(signal.SIGINT, self._prev_int)
@@ -179,26 +234,38 @@ class SuiteSupervisor:
 
 
 def build_suites(root, with_binaries):
-    """Build the four independent Pi-observer and service/CLI E2E suites."""
+    """Build the four independent Pi-observer and service/CLI E2E suites.
+
+    Using `timeout --foreground` inside scripts/with-test-binaries keeps every
+    suite in the same process group as the wrapper (so cancellation reaches all
+    descendants) while starting each suite's exact runtime deadline only after
+    fixture binaries have finished building.
+    """
     result_pty = str(root / "integrations/pi-observer/tests/result_pty.py")
     observer = str(root / "tests/e2e/observer_acceptance.py")
     questions_pty = str(root / "integrations/pi-observer/tests/questions_pty.py")
 
-    result_cmd = [
+    def timed(limit_s, inner_cmd):
+        return ["timeout", "--foreground", "--signal=TERM", "--kill-after=10s", f"{limit_s}s", *inner_cmd]
+
+    result_cmd = timed(180, [
         "sh", "-c",
         'exec env -i PATH="$PATH" LANG=C.UTF-8 TMPDIR=/tmp '
         'ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$1"',
         "_", result_pty,
-    ]
+    ])
     suites = [
-        ("result_pty", result_cmd, 180.0),
-        ("observer_acceptance", ["python3", "-B", observer], 240.0),
-        ("observer_negative", ["python3", "-B", observer, "--negative-probe"], 70.0),
-        ("questions_pty", ["python3", "-B", questions_pty], 240.0),
+        ("result_pty", result_cmd, 180),
+        ("observer_acceptance", timed(240, ["python3", "-B", observer]), 240),
+        ("observer_negative", timed(70, ["python3", "-B", observer, "--negative-probe"]), 70),
+        ("questions_pty", timed(240, ["python3", "-B", questions_pty]), 240),
     ]
     if with_binaries is None:
-        return suites
-    return [(name, [str(with_binaries), *cmd], timeout_s) for name, cmd, timeout_s in suites]
+        return [(name, cmd, float(limit_s + 20)) for name, cmd, limit_s in suites]
+    return [
+        (name, [str(with_binaries), *cmd], float(BUILD_BUDGET_S + limit_s + 20))
+        for name, cmd, limit_s in suites
+    ]
 
 
 def main():
@@ -224,42 +291,39 @@ def main():
                 sys.stderr.write("scripts/e2e: preflight timed out\n")
             return rc
 
-        # When ARTEL_TEST_BIN_DIR is preset or E2E_JOBS=1, run sequentially so
-        # sub-suites never contend on a shared ownerLockBase.
         preset_bin_dir = env.get("ARTEL_TEST_BIN_DIR", "").strip()
-        if preset_bin_dir:
-            for name, cmd, timeout_s in build_suites(root, with_binaries=None):
-                rc, timed_out = supervisor.run_cmd(cmd, cwd=root, env=env, timeout_s=timeout_s)
+        wrapper = None if preset_bin_dir else with_binaries
+        suites = build_suites(root, with_binaries=wrapper)
+
+        # Sequential execution (preset ARTEL_TEST_BIN_DIR or E2E_JOBS=1) runs
+        # directly under the single supervisor without recursive self-invocation.
+        if preset_bin_dir or jobs == 1:
+            for name, cmd, outer_timeout_s in suites:
+                rc, timed_out = supervisor.run_cmd(cmd, cwd=root, env=env, timeout_s=outer_timeout_s)
                 if rc != 0:
+                    if supervisor.is_aborted():
+                        return 128 + (supervisor.cancel_signum or signal.SIGTERM)
                     if timed_out:
                         sys.stderr.write(f"scripts/e2e: {name} timed out\n")
+                    else:
+                        sys.stderr.write(f"scripts/e2e: {name} failed (exit {rc})\n")
                     return rc
             return 0
 
-        if jobs == 1:
-            rc, _ = supervisor.run_cmd(
-                [str(with_binaries), str(Path(__file__).resolve())],
-                cwd=root,
-                env=env,
-                timeout_s=900.0,
-            )
-            return rc
-
-        suites = build_suites(root, with_binaries=with_binaries)
         log_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-logs-"))
         max_workers = min(jobs, len(suites))
         results = {}
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {}
-            for name, cmd, timeout_s in suites:
+            for name, cmd, outer_timeout_s in suites:
                 log_path = log_dir / f"{name}.log"
                 fut = pool.submit(
                     supervisor.run_cmd,
                     cmd,
                     cwd=root,
                     env=env,
-                    timeout_s=timeout_s,
+                    timeout_s=outer_timeout_s,
                     log_path=log_path,
                 )
                 futs[fut] = (name, log_path)
@@ -267,6 +331,9 @@ def main():
                 name, log_path = futs[fut]
                 rc, timed_out = fut.result()
                 results[name] = (rc, timed_out, log_path)
+
+        if supervisor.is_aborted():
+            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
 
         status = 0
         for name, _, _ in suites:
@@ -281,9 +348,6 @@ def main():
                     sys.stderr.write(f"scripts/e2e: {name} failed (exit {rc})\n")
                 if status == 0:
                     status = rc
-
-        if supervisor.is_aborted():
-            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
         return status
     finally:
         supervisor.abort_all()

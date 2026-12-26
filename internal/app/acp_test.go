@@ -59,7 +59,11 @@ func acpEventually(t *testing.T, ready func() bool) {
 func buildFixtureCLI(t *testing.T) string {
 	t.Helper()
 	fixtureCLIOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "artel-app-fixture-cli-*")
+		cacheBase := ""
+		if envDir := os.Getenv("ARTEL_TEST_CACHE_DIR"); envDir != "" && filepath.IsAbs(envDir) {
+			cacheBase = filepath.Clean(envDir)
+		}
+		dir, err := os.MkdirTemp(cacheBase, "artel-app-fixture-cli-*")
 		if err != nil {
 			fixtureCLIErr = err
 			return
@@ -68,7 +72,7 @@ func buildFixtureCLI(t *testing.T) string {
 		ctl := filepath.Join(dir, "artelctl")
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		// #nosec G204 -- Only build this repository's CLI to the private fixture directory.
+		// #nosec G204 G702 -- Only build this repository's CLI to the private fixture directory.
 		if out, err := exec.CommandContext(ctx, "go", "build", "-tags", "artel_e2e", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+dir, "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
 			fixtureCLIErr = fmt.Errorf("%w: %s", err, string(out))
 			return
