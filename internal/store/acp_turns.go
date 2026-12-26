@@ -122,25 +122,39 @@ const (
 
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.
 type ACPTurnFinish struct {
-	Adapter                 *string
-	AdapterVersion          *string
-	ProfileKey              string
-	FailureKind             string
-	SetupRetryable          bool
-	SetupMissingModelOption bool
-	StopReason              *string
-	SessionReused           bool
-	PromptFinished          bool
-	IsRecovery              bool
-	Usage                   ACPTurnUsage
-	PrePromptSessionCost    *ACPTurnCost
-	SessionCost             *ACPTurnCost
-	ExplicitTurnCost        bool
-	HandoffClearance        string
-	PermissionDenials       int
-	MCPAttached             bool
-	ProfileSandboxed        bool
-	ChannelState            string
+	Adapter                  *string
+	AdapterVersion           *string
+	ProfileKey               string
+	FailureKind              string
+	SetupRetryable           bool
+	SetupMissingModelOption  bool
+	StopReason               *string
+	SessionReused            bool
+	PromptFinished           bool
+	IsRecovery               bool
+	Usage                    ACPTurnUsage
+	PrePromptSessionCost     *ACPTurnCost
+	SessionCost              *ACPTurnCost
+	ExplicitTurnCost         bool
+	HandoffClearance         string
+	ArtelTransport           string
+	LoadFallback             bool
+	PermissionApprovals      int
+	PermissionDenials        int
+	PermissionConnectDenials int
+	PermissionPromptDenials  int
+	PermissionDeniedArtelMCP int
+	PermissionDeniedNonArtel int
+	MCPAttached              bool
+	MCPStatusObserved        bool
+	MCPStarted               bool
+	MCPInitialized           bool
+	MCPToolsListed           bool
+	MCPToolCalls             int
+	ProfileSandboxed         bool
+	ChannelState             string
+	APICalls                 int
+	APIErrors                int
 	// HandoffEvidence carries caller-verified finish workspace facts from a
 	// tip-lock protected read. Nil leaves server-side handoff recovery off;
 	// older callers do not set it.

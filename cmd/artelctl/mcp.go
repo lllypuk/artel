@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 )
 
-const mcpUsage = "Usage: artelctl mcp --endpoint URL --agent-file PATH"
+const mcpUsage = "Usage: artelctl mcp --endpoint URL --agent-file PATH [--status-file PATH]"
 
 const (
 	mcpProtocolVersion  = "2025-11-25"
@@ -81,12 +82,62 @@ type mcpToolCallResult struct {
 	IsError bool              `json:"isError,omitempty"`
 }
 
+type mcpBridgeStatus struct {
+	Started     bool `json:"started"`
+	Initialized bool `json:"initialized"`
+	ToolsListed bool `json:"tools_listed"`
+	ToolCalls   int  `json:"tool_calls"`
+}
+
+type mcpStatusWriter struct {
+	path   string
+	status mcpBridgeStatus
+}
+
+func newMCPStatusWriter(path string) *mcpStatusWriter {
+	if path == "" {
+		return nil
+	}
+	w := &mcpStatusWriter{path: path, status: mcpBridgeStatus{Started: true}}
+	w.flush()
+	return w
+}
+
+func (w *mcpStatusWriter) flush() {
+	if w == nil || w.path == "" {
+		return
+	}
+	raw, err := json.Marshal(w.status)
+	if err != nil {
+		return
+	}
+	_ = local.WritePrivateFile(w.path, raw, true)
+}
+
+func (w *mcpStatusWriter) recordMethod(method string) {
+	if w == nil {
+		return
+	}
+	switch method {
+	case "initialize":
+		w.status.Initialized = true
+	case "tools/list":
+		w.status.ToolsListed = true
+	case "tools/call":
+		w.status.ToolCalls++
+	default:
+		return
+	}
+	w.flush()
+}
+
 func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("artelctl mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var endpoint, agentFile string
+	var endpoint, agentFile, statusFile string
 	fs.StringVar(&endpoint, "endpoint", "", "local loopback arteld URL")
 	fs.StringVar(&agentFile, "agent-file", "", "private per-turn assignment claim credential file")
+	fs.StringVar(&statusFile, "status-file", "", "optional private status file for safe MCP lifecycle counters")
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return printOutput(out, mcpUsage)
 	} else if err != nil || fs.NArg() != 0 {
@@ -94,18 +145,23 @@ func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	endpoint = strings.TrimSpace(endpoint)
 	agentFile = strings.TrimSpace(agentFile)
+	statusFile = strings.TrimSpace(statusFile)
 	if endpoint == "" || local.Endpoint(endpoint) != nil {
 		return resultFail(errOut, "mcp", 2, "invalid loopback endpoint")
 	}
 	if agentFile == "" {
 		return resultFail(errOut, "mcp", 2, "private assignment credential required")
 	}
+	if statusFile != "" && !filepath.IsAbs(statusFile) {
+		return resultFail(errOut, "mcp", 2, "status-file must be an absolute path")
+	}
 	client, grant, err := newMCPClaimClient(endpoint, agentFile)
 	if err != nil {
 		return resultFail(errOut, "mcp", 1, err.Error())
 	}
 	defer closeResultClient(client)
-	if err := serveMCPStdio(in, out, client, grant); err != nil {
+	status := newMCPStatusWriter(statusFile)
+	if err := serveMCPStdioWithStatus(in, out, client, grant, status); err != nil {
 		return resultFail(errOut, "mcp", 1, "MCP stdio transport failed")
 	}
 	return 0
@@ -134,6 +190,10 @@ func newMCPClaimClient(endpoint, agentFile string) (resultOwnerClient, app.Reque
 }
 
 func serveMCPStdio(in io.Reader, out io.Writer, client resultOwnerClient, grant app.RequestCredential) error {
+	return serveMCPStdioWithStatus(in, out, client, grant, nil)
+}
+
+func serveMCPStdioWithStatus(in io.Reader, out io.Writer, client resultOwnerClient, grant app.RequestCredential, status *mcpStatusWriter) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), mcpMaxFrameBytes)
 	enc := json.NewEncoder(out)
@@ -154,12 +214,12 @@ func serveMCPStdio(in io.Reader, out io.Writer, client resultOwnerClient, grant 
 			continue
 		}
 		if line[0] == '[' {
-			if err := handleMCPBatchLine(enc, client, grant, line); err != nil {
+			if err := handleMCPBatchLine(enc, client, grant, status, line); err != nil {
 				return err
 			}
 			continue
 		}
-		if resp, send, _ := handleMCPSingleMessage(client, grant, line); send {
+		if resp, send, _ := handleMCPSingleMessage(client, grant, status, line); send {
 			if err := enc.Encode(resp); err != nil {
 				return err
 			}
@@ -168,7 +228,7 @@ func serveMCPStdio(in io.Reader, out io.Writer, client resultOwnerClient, grant 
 	return scanner.Err()
 }
 
-func handleMCPBatchLine(enc *json.Encoder, client resultOwnerClient, grant app.RequestCredential, line []byte) error {
+func handleMCPBatchLine(enc *json.Encoder, client resultOwnerClient, grant app.RequestCredential, status *mcpStatusWriter, line []byte) error {
 	var rawItems []json.RawMessage
 	if err := json.Unmarshal(line, &rawItems); err != nil {
 		return enc.Encode(mcpRPCResponse{
@@ -197,7 +257,7 @@ func handleMCPBatchLine(enc *json.Encoder, client resultOwnerClient, grant app.R
 			}
 			continue
 		}
-		resp, send, isMutation := handleMCPSingleMessage(client, grant, trimmed)
+		resp, send, isMutation := handleMCPSingleMessage(client, grant, status, trimmed)
 		if !send {
 			continue
 		}
@@ -269,7 +329,7 @@ func parseMCPRawRequest(raw []byte) (mcpRPCRequest, bool, *mcpRPCResponse) {
 	return req, hasID, nil
 }
 
-func handleMCPSingleMessage(client resultOwnerClient, grant app.RequestCredential, raw []byte) (mcpRPCResponse, bool, bool) {
+func handleMCPSingleMessage(client resultOwnerClient, grant app.RequestCredential, status *mcpStatusWriter, raw []byte) (mcpRPCResponse, bool, bool) {
 	req, hasID, errResp := parseMCPRawRequest(raw)
 	if errResp != nil {
 		return *errResp, true, false
@@ -277,6 +337,7 @@ func handleMCPSingleMessage(client resultOwnerClient, grant app.RequestCredentia
 	if !hasID {
 		return mcpRPCResponse{}, false, false
 	}
+	status.recordMethod(req.Method)
 	resp, isMutation := dispatchMCPRequest(client, grant, req)
 	return resp, true, isMutation
 }

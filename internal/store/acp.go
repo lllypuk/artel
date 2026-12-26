@@ -917,33 +917,85 @@ const unknownACP = "turn outcome unknown; inspect the workspace, card, channel a
 const stalledACP = "turn ended without a recorded handoff; inspect the card and channel before resuming"
 
 // stalledACPReason returns a privacy-safe diagnostic reason when an ACP turn
-// finishes without a recorded handoff. It distinguishes cancelled interactive
-// permission requests, adapter-reported denials, and turns where no
-// authenticated Artel API call was observed from an ordinary no_handoff stall.
+// finishes without a recorded handoff. It distinguishes permission requests
+// during connect vs tool execution, MCP non-connection, unavailable sandboxed
+// CLI, unobserved API traffic, server-refused API calls, and ordinary stalls
+// using only safe categories, stages, adapter version, and numeric counters.
 func stalledACPReason(obs ACPTurnFinish) string {
+	meta := formatSafeTurnDiagnosticMeta(obs)
+	if obs.PermissionConnectDenials > 0 {
+		return "turn ended without a recorded handoff (category=permission_denied_connect, stage=connect" + meta + "): Artel cancelled interactive permission request(s) during ACP session setup; inspect adapter sandbox/MCP permissions before resuming"
+	}
+	if obs.MCPAttached && obs.MCPStatusObserved && (!obs.MCPStarted || !obs.MCPInitialized) {
+		return "turn ended without a recorded handoff (category=mcp_not_connected, stage=connect" + meta + "): sandboxed/MCP adapter did not start or initialize the Artel stdio MCP bridge; inspect adapter MCP support, binary path, and sandbox rules before resuming"
+	}
 	if obs.PermissionDenials > 0 {
-		if obs.ChannelState == ACPChannelUnreachable {
-			return "turn ended without a recorded handoff after Artel cancelled interactive permission request(s) and no authenticated Artel API call was observed by arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
-		}
-		return "turn ended without a recorded handoff after Artel cancelled interactive permission request(s); inspect adapter sandbox/permission settings, the card and channel before resuming"
+		return stalledPermissionDenialReason(obs, meta)
 	}
 	if obs.HandoffClearance == HandoffClearanceDenied {
-		if obs.ChannelState == ACPChannelUnreachable {
-			return "turn ended without a recorded handoff after an adapter permission or tool approval denial was observed and no authenticated Artel API call reached arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
-		}
-		return "turn ended without a recorded handoff after an adapter permission or tool approval denial was observed; inspect adapter sandbox/permission settings, the card and channel before resuming"
+		return stalledAdapterClearanceDeniedReason(obs, meta)
 	}
 	if obs.ChannelState == ACPChannelUnreachable {
-		switch {
-		case obs.ProfileSandboxed && obs.MCPAttached:
-			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (sandboxed adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
-		case obs.ProfileSandboxed:
-			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (adapter ran with --sandbox without an Artel MCP bridge; in-sandbox CLI or loopback access may be blocked; inspect the card and channel before resuming)"
-		default:
-			return "turn ended without a recorded handoff and no authenticated Artel API call was observed by arteld (artelctl CLI or loopback channel may be unavailable to the adapter; inspect adapter environment, the card and channel before resuming)"
-		}
+		return stalledUnreachableReason(obs, meta)
+	}
+	if obs.APICalls > 0 && obs.APIErrors > 0 {
+		return "turn ended without a recorded handoff (category=api_error, stage=prompt" + meta + "): arteld refused one or more authenticated API calls during this turn; inspect the card, channel, and assignment permissions before resuming"
 	}
 	return stalledACP
+}
+
+func stalledPermissionDenialReason(obs ACPTurnFinish, meta string) string {
+	scope := "unknown_or_non_artel_tool"
+	switch {
+	case obs.PermissionDeniedArtelMCP > 0 && obs.PermissionDeniedNonArtel == 0:
+		scope = "artel_mcp_tool"
+	case obs.PermissionDeniedArtelMCP > 0 && obs.PermissionDeniedNonArtel > 0:
+		scope = "mixed_artel_and_non_artel"
+	}
+	if obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt, scope=" + scope + meta + ") after Artel cancelled interactive permission request(s) and no authenticated Artel API call was observed by arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt, scope=" + scope + meta + ") after Artel cancelled interactive permission request(s); inspect adapter sandbox/permission settings, the card and channel before resuming"
+}
+
+func stalledAdapterClearanceDeniedReason(obs ACPTurnFinish, meta string) string {
+	if obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt" + meta + ") after an adapter permission or tool approval denial was observed and no authenticated Artel API call reached arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt" + meta + ") after an adapter permission or tool approval denial was observed; inspect adapter sandbox/permission settings, the card and channel before resuming"
+}
+
+func stalledUnreachableReason(obs ACPTurnFinish, meta string) string {
+	switch {
+	case obs.ProfileSandboxed && obs.MCPAttached:
+		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (sandboxed adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
+	case obs.ProfileSandboxed:
+		return "turn ended without a recorded handoff (category=cli_unavailable, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (adapter ran with --sandbox without an Artel MCP bridge; in-sandbox CLI or loopback access may be blocked; configure artel_transport=mcp or an externally isolated environment before resuming)"
+	default:
+		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (artelctl CLI or loopback channel may be unavailable to the adapter; inspect adapter environment, the card and channel before resuming)"
+	}
+}
+
+func formatSafeTurnDiagnosticMeta(obs ACPTurnFinish) string {
+	var parts []string
+	if obs.ArtelTransport != "" {
+		parts = append(parts, "transport="+obs.ArtelTransport)
+	}
+	if obs.Adapter != nil && *obs.Adapter != "" {
+		adapter := *obs.Adapter
+		if obs.AdapterVersion != nil && *obs.AdapterVersion != "" {
+			adapter += "@" + *obs.AdapterVersion
+		}
+		parts = append(parts, "adapter="+adapter)
+	}
+	if obs.PermissionApprovals > 0 || obs.PermissionDenials > 0 || obs.MCPToolCalls > 0 || obs.APICalls > 0 || obs.APIErrors > 0 {
+		parts = append(parts, fmt.Sprintf("approvals=%d denials=%d mcp_calls=%d api_calls=%d api_errors=%d",
+			obs.PermissionApprovals, obs.PermissionDenials, obs.MCPToolCalls, obs.APICalls, obs.APIErrors))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(parts, ", ")
 }
 
 func runningTimeoutACPReason(handedOff int) string {

@@ -1105,12 +1105,19 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 			TotalTokens:       obs.Usage.TotalTokens,
 			Cost:              toStoreTurnCost(obs.Usage.Cost),
 		},
-		PrePromptSessionCost: toStoreTurnCost(obs.PrePromptSessionCost),
-		SessionCost:          toStoreTurnCost(obs.SessionCost),
-		ExplicitTurnCost:     obs.ExplicitTurnCost,
-		HandoffClearance:     obs.HandoffClearance.String(),
-		PermissionDenials:    obs.PermissionDenials,
-		MCPAttached:          obs.MCPAttached,
+		PrePromptSessionCost:     toStoreTurnCost(obs.PrePromptSessionCost),
+		SessionCost:              toStoreTurnCost(obs.SessionCost),
+		ExplicitTurnCost:         obs.ExplicitTurnCost,
+		HandoffClearance:         obs.HandoffClearance.String(),
+		ArtelTransport:           obs.ArtelTransport,
+		LoadFallback:             obs.LoadFallback,
+		PermissionApprovals:      obs.PermissionApprovals,
+		PermissionDenials:        obs.PermissionDenials,
+		PermissionConnectDenials: obs.PermissionConnectDenials,
+		PermissionPromptDenials:  obs.PermissionPromptDenials,
+		PermissionDeniedArtelMCP: obs.PermissionDeniedArtelMCP,
+		PermissionDeniedNonArtel: obs.PermissionDeniedNonArtel,
+		MCPAttached:              obs.MCPAttached,
 	}
 }
 
@@ -1559,54 +1566,118 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 				observe(activity)
 			}
 		}}
-	sandboxed := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
+	transportCfg := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
+	defer cleanupTurnMCPStatus(transportCfg.statusFile)
 	if w.ClaimActivity != nil {
 		w.ClaimActivity.Begin(a.Claim)
 		defer w.ClaimActivity.Cancel(a.Claim)
 	}
 	runObs, err := runACP(ctx, turn)
-	obs := finishTurnObservation(runObs, key, sandboxed, w.ClaimActivity, a.Claim)
+	obs := finishTurnObservation(runObs, key, transportCfg, w.ClaimActivity, a.Claim)
 	if err != nil {
-		reason, fErr := acpTurnFailure(err, persistErr, ctx.Err())
-		if persistErr != nil || ctx.Err() != nil {
-			obs.SetupRetryable = false
-			obs.SetupMissingModelOption = false
-		}
-		if persistErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			obs.FailureKind = acp.FailureTimeout
-		}
-		return reason, obs, key, startMeta, fErr
+		return finalizeFailedTurn(err, persistErr, ctx.Err(), obs, key, startMeta)
 	}
 	return "", obs, key, startMeta, nil
 }
 
-func configureTurnMCPBridge(turn *acp.Turn, p acp.Profile, artelctl, endpoint, grantFile string, a *store.ACPAssignment, skill *planningSkillTurn) bool {
-	sandboxed := acp.ProfileUsesSandbox(p.Command)
-	if !sandboxed {
-		return false
+func cleanupTurnMCPStatus(statusFile string) {
+	if statusFile == "" {
+		return
 	}
-	// Known sandboxed Agy invocations allow unknown/missing adapter identity as
-	// fallback, while a recognized non-Agy identity (e.g. codex) always vetoes
-	// MCP attachment. Unrecognized --sandbox commands attach only if initialize
-	// negotiates canonical adapter "agy".
+	_ = os.Remove(statusFile)
+}
+
+func finalizeFailedTurn(err, persistErr, ctxErr error, obs store.ACPTurnFinish, key string, startMeta store.ACPTurnStart) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
+	reason, fErr := acpTurnFailure(err, persistErr, ctxErr)
+	if persistErr != nil || ctxErr != nil {
+		obs.SetupRetryable = false
+		obs.SetupMissingModelOption = false
+	}
+	if persistErr != nil && errors.Is(ctxErr, context.DeadlineExceeded) {
+		obs.FailureKind = acp.FailureTimeout
+	}
+	return reason, obs, key, startMeta, fErr
+}
+
+type turnTransportConfig struct {
+	transport  string
+	sandboxed  bool
+	statusFile string
+}
+
+type turnMCPBridgeStatus struct {
+	Started     bool `json:"started"`
+	Initialized bool `json:"initialized"`
+	ToolsListed bool `json:"tools_listed"`
+	ToolCalls   int  `json:"tool_calls"`
+}
+
+func configureTurnMCPBridge(turn *acp.Turn, p acp.Profile, artelctl, endpoint, grantFile string, a *store.ACPAssignment, skill *planningSkillTurn) turnTransportConfig {
+	sandboxed := acp.ProfileUsesSandbox(p.Command)
+	transport, source := p.EffectiveArtelTransport()
+	cfg := turnTransportConfig{
+		transport: transport,
+		sandboxed: sandboxed,
+	}
+	if transport != acp.ArtelTransportMCP {
+		return cfg
+	}
+	statusFile := grantFile + ".mcp-status.json"
+	cfg.statusFile = statusFile
 	turn.MCPServer = &acp.MCPStdioServer{
 		Name:    "artel",
 		Command: artelctl,
-		Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile},
+		Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile, "--status-file", statusFile},
 	}
-	turn.MCPTargetAdapter = "agy"
-	turn.MCPAllowUnknownAdapter = acp.SupportsArtelStdioMCP(p.Command)
+	turn.MCPAllowedTools = acp.ArtelMCPToolsForParticipant(a.Participant)
+	if source == "explicit" {
+		// Owner explicitly selected MCP transport (with or without --sandbox).
+		turn.MCPTargetAdapter = ""
+		turn.MCPAllowUnknownAdapter = true
+	} else {
+		// Automatic default attaches only to canonical "agy" (or known sandboxed
+		// Agy command shape when adapter identity is omitted).
+		turn.MCPTargetAdapter = acp.AdapterAgy
+		turn.MCPAllowUnknownAdapter = acp.SupportsArtelStdioMCP(p.Command)
+	}
 	turn.MCPPrompt = assignmentMCPPromptWithPlanningSkill(a, skill)
-	return true
+	return cfg
 }
 
-func finishTurnObservation(runObs acp.TurnObservation, key string, sandboxed bool, tracker *ACPClaimActivityTracker, claim string) store.ACPTurnFinish {
+func readTurnMCPBridgeStatus(statusFile string) (turnMCPBridgeStatus, bool) {
+	if statusFile == "" {
+		return turnMCPBridgeStatus{}, false
+	}
+	raw, err := local.ReadPrivateFile(statusFile)
+	if err != nil {
+		return turnMCPBridgeStatus{}, false
+	}
+	var st turnMCPBridgeStatus
+	if json.Unmarshal(raw, &st) != nil {
+		return turnMCPBridgeStatus{}, false
+	}
+	return st, true
+}
+
+func finishTurnObservation(runObs acp.TurnObservation, key string, transportCfg turnTransportConfig, tracker *ACPClaimActivityTracker, claim string) store.ACPTurnFinish {
 	obs := toStoreTurnFinish(runObs)
 	obs.ProfileKey = key
-	obs.ProfileSandboxed = sandboxed
+	obs.ProfileSandboxed = transportCfg.sandboxed
+	obs.ArtelTransport = transportCfg.transport
+	if transportCfg.statusFile != "" && obs.MCPAttached {
+		obs.MCPStatusObserved = true
+		if st, ok := readTurnMCPBridgeStatus(transportCfg.statusFile); ok {
+			obs.MCPStarted = st.Started
+			obs.MCPInitialized = st.Initialized
+			obs.MCPToolsListed = st.ToolsListed
+			obs.MCPToolCalls = st.ToolCalls
+		}
+	}
 	if tracker != nil {
-		if reached, tracked := tracker.Consume(claim); tracked {
-			if reached {
+		if stats, tracked := tracker.ConsumeStats(claim); tracked {
+			obs.APICalls = stats.Calls
+			obs.APIErrors = stats.Errors
+			if stats.Calls > 0 {
 				obs.ChannelState = store.ACPChannelReached
 			} else {
 				obs.ChannelState = store.ACPChannelUnreachable

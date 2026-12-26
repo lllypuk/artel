@@ -836,3 +836,65 @@ func extractMCPToolCard(t *testing.T, res any) domain.RequestCard {
 	}
 	return card
 }
+
+func TestArtelctlMCPStatusFileRecordsSafeCounters(t *testing.T) {
+	env := newMCPTestEnv(t)
+	coordClaim, err := env.store.ClaimACP(t.Context(), env.projectID)
+	if err != nil || coordClaim == nil {
+		t.Fatalf("claim coordinator: %+v err=%v", coordClaim, err)
+	}
+	if _, err := env.workspaces.Prepare(t.Context(), env.requestID, env.repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.StartACPPrompt(t.Context(), coordClaim, "status-sess", "status-key"); err != nil {
+		t.Fatal(err)
+	}
+	cred := app.NewClaimCredential(env.ownerToken, env.instance, env.requestID, domain.Coordinator, coordClaim.Claim)
+	cred.Daemon = &env.record
+	grant := env.writeGrant("status-coord.grant", cred)
+
+	// Relative --status-file must be rejected cleanly with exit code 2.
+	var relOut, relErr bytes.Buffer
+	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", "relative.json"}, strings.NewReader(""), &relOut, &relErr); code != 2 {
+		t.Fatalf("expected exit 2 for relative --status-file, got code=%d err=%q", code, relErr.String())
+	}
+
+	statusFile := filepath.Join(env.grantDir, "mcp-status.json")
+	frames := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_show","arguments":{}}}`,
+	}
+	var in, out, errOut bytes.Buffer
+	for _, f := range frames {
+		in.WriteString(f + "\n")
+	}
+	if code := mcpCmd([]string{"--endpoint", env.endpoint, "--agent-file", grant, "--status-file", statusFile}, &in, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("mcpCmd with --status-file failed: code=%d err=%q", code, errOut.String())
+	}
+	info, err := os.Stat(statusFile)
+	if err != nil {
+		t.Fatalf("stat status file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on status file, got %o", info.Mode().Perm())
+	}
+	raw, err := local.ReadPrivateFile(statusFile)
+	if err != nil {
+		t.Fatalf("read status file: %v", err)
+	}
+	text := string(raw)
+	for _, forbidden := range []string{env.ownerToken, cred.Token, env.requestID, "MCP sandbox test request"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("status file must not leak sensitive data %q: %s", forbidden, text)
+		}
+	}
+	var st mcpBridgeStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("decode status file: %v (%s)", err, text)
+	}
+	if !st.Started || !st.Initialized || !st.ToolsListed || st.ToolCalls != 1 {
+		t.Fatalf("unexpected MCP bridge status counters: %+v", st)
+	}
+}

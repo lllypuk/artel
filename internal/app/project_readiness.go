@@ -115,11 +115,15 @@ type WorkspaceReadinessCheck struct {
 
 // RoleReadinessCheck reports non-executing availability checks for one ACP role.
 type RoleReadinessCheck struct {
-	Status       CheckStatus      `json:"status"`
-	Required     bool             `json:"required"`
-	ExecutableOK *bool            `json:"executable_ok"`
-	HomeOK       *bool            `json:"home_ok"`
-	Issues       []ReadinessIssue `json:"issues"`
+	Status               CheckStatus      `json:"status"`
+	Required             bool             `json:"required"`
+	ExecutableOK         *bool            `json:"executable_ok"`
+	HomeOK               *bool            `json:"home_ok"`
+	Sandboxed            bool             `json:"sandboxed,omitempty"`
+	ArtelTransport       string           `json:"artel_transport,omitempty"`
+	ArtelTransportSource string           `json:"artel_transport_source,omitempty"`
+	ArtelTransportCheck  string           `json:"artel_transport_check,omitempty"`
+	Issues               []ReadinessIssue `json:"issues"`
 }
 
 // ACPReadinessCheck reports non-executing daemon ACP readiness for both roles.
@@ -311,7 +315,12 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		(!reviewCheck.Required || reviewCheck.Status == CheckPass) &&
 		(!verifierCheck.Required || verifierCheck.Status == CheckPass)
 
-	hasSandboxedRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) || acp.ProfileUsesSandbox(acpProj.Developer.Command))
+	coordTransport, _ := acpProj.Coordinator.EffectiveArtelTransport()
+	devTransport, _ := acpProj.Developer.EffectiveArtelTransport()
+	hasSandboxedOrMCPRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) ||
+		acp.ProfileUsesSandbox(acpProj.Developer.Command) ||
+		coordTransport == acp.ArtelTransportMCP ||
+		devTransport == acp.ArtelTransportMCP)
 	return ProjectReadinessReport{
 		Ready:      ready,
 		Project:    summary,
@@ -323,7 +332,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 			Review:    reviewCheck,
 			Verifier:  verifierCheck,
 		},
-		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
+		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedOrMCPRole),
 		DeliveryBoundary: localDeliveryBoundary(),
 	}, nil
 }
@@ -744,6 +753,25 @@ func (r *ProjectReadiness) checkRoleProfileWithRoots(snap *ACPRuntimeSnapshot, p
 	homeOK := verifyRoleHomeAgainstRoots(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot, repoBoundaryRoots, &out.Issues)
 	out.HomeOK = &homeOK
 	skillOK := verifyPlanningSkillPathAgainstRoots(profile.PlanningSkill, r.paths, r.instance, worktreesRoot, repoBoundaryRoots, len(launchBlockedPaths) > 0, &out.Issues)
+
+	transport, transportSource := profile.EffectiveArtelTransport()
+	out.Sandboxed = acp.ProfileUsesSandbox(profile.Command)
+	out.ArtelTransport = transport
+	out.ArtelTransportSource = transportSource
+	artelctlOK := artelctl != "" && checkArtelctlExecutable(artelctl).Status == CheckPass
+	switch {
+	case out.Sandboxed && transport == acp.ArtelTransportCLI:
+		out.ArtelTransportCheck = "unavailable"
+		appendUniqueIssue(&out.Issues, "sandbox_cli_transport_unsupported",
+			"terminal sandbox (--sandbox) blocks host artelctl CLI and loopback TCP; configure artel_transport=mcp or use an externally isolated environment")
+	case !artelctlOK:
+		out.ArtelTransportCheck = "unavailable"
+	case transport == acp.ArtelTransportMCP:
+		// Static host checks never prove live MCP handshake or tool execution.
+		out.ArtelTransportCheck = "not_checked"
+	default:
+		out.ArtelTransportCheck = "ready"
+	}
 
 	if execOK && homeOK && skillOK && len(out.Issues) == 0 {
 		out.Status = CheckPass

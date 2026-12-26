@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **Decoupled `artel_transport` selection, scoped Artel MCP `allow_once` approvals, and privacy-safe `no_handoff` diagnostics (issue #3):**
+  - Added owner-controlled `artel_transport` (`"auto"` | `"mcp"` | `"cli"`, included in `Profile.Key`) on ACP role profiles, decoupling Artel API transport from `--sandbox` terminal isolation without allowing models to alter transport or silently fall back to less-isolated modes.
+  - Surfaced `sandboxed`, `artel_transport`, `artel_transport_source`, and `artel_transport_check` (`ready` | `not_checked` | `unavailable`) in `GET /v1/projects/{id}/readiness` and `GET /v1/projects/{id}/preflight` (`api/openapi.yaml`); `--sandbox` + explicit `artel_transport: "cli"` now fails closed (`sandbox_cli_transport_unsupported`, exit `3` / `HTTP 409`) before work dispatch, while MCP transport explicitly reports `not_checked` rather than claiming host static checks verified live turn access.
+  - Updated ACP `session/request_permission` handling to grant single-use `allow_once` strictly during active `session/prompt` (never during connect, never in research mode, never `allow_always`) ONLY for `call_mcp_tool` targeting Artel's attached `"artel"` stdio MCP server and the participant's exact role-scoped `artel_*` allowlist (verifying matching `rawInput` and `args`), while continuing to cancel all unknown, shell, and non-Artel permission requests fail-closed.
+  - Added `--status-file` on `artelctl mcp` (atomic `0600` private file via `local.WritePrivateFile` recording safe lifecycle counters `started`, `initialized`, `tools_listed`, `tool_calls` without secrets) and API error counting in `ACPClaimActivityTracker`, enabling privacy-safe `no_handoff` channel diagnostics distinguishing `permission_denied_connect`, `mcp_not_connected`, `permission_denied_tool` (with `artel_mcp_tool` / `unknown_or_non_artel_tool` / `mixed_artel_and_non_artel` scope), `cli_unavailable`, `no_api_call`, and `api_error` with stage, transport, `adapter@version`, and numeric counters only.
+  - Documented the verified Agy 1.6.4 matrix (Variants 1, 2, 3A, 3B) and recovery steps in `docs/development.md`.
+
 ## [0.3.0](https://github.com/lllypuk/artel/releases/tag/v0.3.0) - 2026-12-27
 
 ### Added

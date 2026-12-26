@@ -30,20 +30,22 @@ func (transportClosedError) Unwrap() error { return errWire }
 var errTransportClosed error = transportClosedError{}
 
 type rpc struct {
-	in             *json.Encoder
-	out            *bufio.Scanner
-	sequence       int
-	method         string
-	sessionID      string
-	loadFallback   bool
-	obs            TurnObservation
-	captureOutput  bool
-	maxOutputBytes int
-	outputBuf      bytes.Buffer
-	rawFrame       []byte
-	research       *researchExchange
-	activity       *promptActivity
-	handoff        *handoffRecoveryObserver
+	in              *json.Encoder
+	out             *bufio.Scanner
+	sequence        int
+	method          string
+	sessionID       string
+	loadFallback    bool
+	mcpServerName   string
+	mcpAllowedTools map[string]struct{}
+	obs             TurnObservation
+	captureOutput   bool
+	maxOutputBytes  int
+	outputBuf       bytes.Buffer
+	rawFrame        []byte
+	research        *researchExchange
+	activity        *promptActivity
+	handoff         *handoffRecoveryObserver
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -174,9 +176,13 @@ func (c *rpc) incoming(f frame) error {
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
-		c.obs.PermissionDenials++
-		c.handoff.observeDenied()
-		reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
+		if optionID, ok := c.allowScopedArtelMCPPermission(f.Params); ok {
+			c.obs.PermissionApprovals++
+			reply["result"] = object{"outcome": object{"outcome": "selected", "optionId": optionID}}
+		} else {
+			c.recordCancelledPermission(f.Params)
+			reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
+		}
 	} else {
 		reply["error"] = object{"code": -32601, "message": "Unsupported client method"}
 	}
@@ -184,6 +190,101 @@ func (c *rpc) incoming(f frame) error {
 		return errTransportClosed
 	}
 	return nil
+}
+
+type permissionRequestParams struct {
+	SessionID string `json:"sessionId"`
+	ToolCall  struct {
+		Name     string         `json:"name"`
+		RawInput map[string]any `json:"rawInput"`
+		Args     map[string]any `json:"args"`
+	} `json:"toolCall"`
+	Options []struct {
+		OptionID string `json:"optionId"`
+		Kind     string `json:"kind"`
+	} `json:"options"`
+}
+
+func extractMCPPermissionTarget(m map[string]any) (server, tool string, ok bool) {
+	if len(m) == 0 {
+		return "", "", false
+	}
+	readStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, exists := m[k]; exists {
+				if s, isStr := v.(string); isStr && s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	server = readStr("ServerName", "serverName", "server_name", "server")
+	tool = readStr("ToolName", "toolName", "tool_name", "tool")
+	return server, tool, server != "" && tool != ""
+}
+
+// allowScopedArtelMCPPermission returns (optionID, true) ONLY when every strict
+// boundary holds:
+//   - never in research mode;
+//   - only during session/prompt on the active sessionID (never during connect);
+//   - only when Artel explicitly attached its scoped stdio MCP server for this turn;
+//   - only for exact MCP dispatch (toolCall.name == "call_mcp_tool") targeting
+//     this turn's MCP server name AND a tool in this participant's exact allowlist;
+//   - if both rawInput and args are present, their server and tool names must agree;
+//   - only via a single-use "allow_once" option (never "allow_always").
+func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
+	if c.research != nil || c.method != "session/prompt" || !c.obs.MCPAttached ||
+		c.mcpServerName == "" || len(c.mcpAllowedTools) == 0 || c.sessionID == "" {
+		return "", false
+	}
+	var p permissionRequestParams
+	if json.Unmarshal(raw, &p) != nil {
+		return "", false
+	}
+	if p.SessionID != c.sessionID || p.ToolCall.Name != "call_mcp_tool" {
+		return "", false
+	}
+	server, tool, ok := extractMCPPermissionTarget(p.ToolCall.RawInput)
+	if !ok {
+		return "", false
+	}
+	if len(p.ToolCall.Args) > 0 {
+		argServer, argTool, argOK := extractMCPPermissionTarget(p.ToolCall.Args)
+		if !argOK || argServer != server || argTool != tool {
+			return "", false
+		}
+	}
+	if server != c.mcpServerName {
+		return "", false
+	}
+	if _, allowed := c.mcpAllowedTools[tool]; !allowed {
+		return "", false
+	}
+	for _, opt := range p.Options {
+		if opt.Kind == "allow_once" && opt.OptionID != "" {
+			return opt.OptionID, true
+		}
+	}
+	return "", false
+}
+
+func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
+	c.obs.PermissionDenials++
+	c.handoff.observeDenied()
+	if c.method != "session/prompt" {
+		c.obs.PermissionConnectDenials++
+		return
+	}
+	c.obs.PermissionPromptDenials++
+	var p permissionRequestParams
+	if json.Unmarshal(raw, &p) == nil && p.ToolCall.Name == "call_mcp_tool" {
+		if server, _, ok := extractMCPPermissionTarget(p.ToolCall.RawInput); ok && server == c.mcpServerName && c.mcpServerName != "" {
+			c.obs.PermissionDeniedArtelMCP++
+			return
+		}
+	}
+	c.obs.PermissionDeniedNonArtel++
 }
 
 type selectOption struct {
@@ -507,6 +608,10 @@ type Turn struct {
 	// allowed only if MCPAllowUnknownAdapter is true.
 	MCPTargetAdapter       string
 	MCPAllowUnknownAdapter bool
+	// MCPAllowedTools is the exact per-role allowlist of artel_* MCP tool names
+	// eligible for scoped allow_once approval during session/prompt when
+	// MCPServer is attached. Empty disables scoped approval (fail-closed).
+	MCPAllowedTools []string
 	// MCPPrompt overrides Prompt when MCPServer is attached to the session.
 	MCPPrompt    string
 	BeforePrompt func(sessionID string, info SessionInfo) error
@@ -644,6 +749,15 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 	mcpServers := []object{}
 	attachMCP := c.shouldAttachMCP(t)
 	if attachMCP {
+		c.mcpServerName = t.MCPServer.Name
+		if len(t.MCPAllowedTools) > 0 {
+			c.mcpAllowedTools = make(map[string]struct{}, len(t.MCPAllowedTools))
+			for _, name := range t.MCPAllowedTools {
+				if name != "" {
+					c.mcpAllowedTools[name] = struct{}{}
+				}
+			}
+		}
 		args := t.MCPServer.Args
 		if args == nil {
 			args = []string{}
@@ -674,6 +788,7 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 			return s, false, err
 		}
 		c.loadFallback = true
+		c.obs.LoadFallback = true
 		c.sessionID = ""
 		c.obs.PrePromptSessionCost = nil
 		delete(params, "sessionId")

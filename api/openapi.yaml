@@ -4795,6 +4795,10 @@ components:
         required: {type: boolean}
         executable_ok: {type: boolean, nullable: true}
         home_ok: {type: boolean, nullable: true}
+        sandboxed: {type: boolean}
+        artel_transport: {type: string, enum: [cli, mcp]}
+        artel_transport_source: {type: string, enum: [explicit, default]}
+        artel_transport_check: {type: string, enum: [not_checked, ready, unavailable]}
         issues:
           type: array
           items: {$ref: '#/components/schemas/ReadinessIssue'}
@@ -4853,6 +4857,9 @@ components:
         role: {type: string, enum: [coordinator, developer]}
         status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
         sandbox_isolated: {type: boolean}
+        artel_transport: {type: string, enum: [cli, mcp]}
+        artel_transport_source: {type: string, enum: [explicit, default]}
+        artel_transport_check: {type: string, enum: [not_checked, ready, unavailable]}
         tools:
           type: array
           items: {$ref: '#/components/schemas/ToolPreflightStatus'}

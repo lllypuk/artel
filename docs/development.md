@@ -281,34 +281,87 @@ The config must be an owner-owned 0600 regular file under a 0700 parent, with an
 `artelctl init` сохраняет `--sandbox` и опцию ACP `mode=auto`. После выбора модели
 и уровня Artel проверяет, что адаптер подтвердил режим. Если Auto недоступен,
 ход остановится до передачи задания. В Auto сам agy разрешает безопасные команды
-и правки в рабочей копии. Запросы на ручное разрешение по-прежнему отменяются.
+и правки в рабочей копии.
 
-Внутри терминальной песочницы `agy --sandbox` хостовый `artelctl`, файл гранта и
-loopback-порт `arteld` недоступны для shell-команд. Поэтому для профилей
-`agy acp --sandbox` (включая уже существующие привязки без изменения `acp.json`)
-`arteld` автоматически подключает на каждый ход ограниченный stdio MCP-мост
-`artelctl mcp --endpoint <URL> --agent-file <grant>` через стандартное поле ACP
-`mcpServers` в `session/new` и `session/load` (с обновлением гранта на каждом
-ходе и никогда в research-режиме). Хост-процесс `agy` запускает мост вне
-терминальной песочницы, а терминальные команды агента остаются в `--sandbox`.
-Мост принимает только привязанный к pinned TLS и активному `claim` грант (токен
-владельца и claimless-гранты отклоняются), фильтрует инструменты по роли и
-возвращает `outcome_unknown` с тем же `idempotency_key` при неоднозначном исходе
-мутации. Чужие карточки и устаревшие `claim` по-прежнему отклоняются сервером.
+**Выбор транспорта Артели (`artel_transport`) и изоляция терминала.** Способ
+доступа к операциям Артели отделён от изоляции терминала и задаётся владельцем в
+доверенном профиле `--acp-config` полем `artel_transport` (`"auto"` по умолчанию,
+`"mcp"` или `"cli"`). Модель не может менять транспорт или расширять права;
+изменение `artel_transport` меняет `Profile.Key` (версию профиля).
 
-**Проверка песочницы и диагностика.** `artelctl projects readiness` выполняет
-локальные предварительные проверки на хосте (состояние проекта, границы рабочей
-копии и репозитория, исполняемые файлы, настройки ревью), но не запускает
-адаптер и не проверяет доступ к Артели изнутри песочницы; для профилей с
-`--sandbox` в `unverified` явно добавляется пункт
-`sandbox_artel_access_not_checked`. Чтобы проверить профиль целиком, запустите
-отдельную тестовую заявку на временном репозитории и подтвердите по
-`artelctl requests transitions`, `artelctl requests channel` и `git show <SHA>`
-переходы `planned → development → review`, адресное сообщение координатору и
-зафиксированный коммит. Если ход завершился без передачи (`no_handoff`),
-диагностика блокировки в канале различает отмену `session/request_permission`,
-отказ разрешения на стороне адаптера и отсутствие аутентифицированных вызовов к
-`arteld` в ходе.
+- `"auto"` (или поле не задано): для `agy` с `--sandbox` выбирается `"mcp"`, для
+  остальных профилей — `"cli"`.
+- `"mcp"`: `arteld` подключает ограниченный stdio MCP-мост
+  `artelctl mcp --endpoint <URL> --agent-file <grant> --status-file <status>` в
+  `session/new` и `session/load` (обновляя грант на каждом ходе и никогда в
+  research-режиме), независимо от наличия `--sandbox` (в том числе внутри внешней
+  изоляции `bwrap`). Мост принимает только привязанный к pinned TLS и активному
+  `claim` грант (токен владельца и claimless-гранты отклоняются), фильтрует
+  инструменты по роли, записывает безопасные счётчики жизненного цикла в
+  `0600` `--status-file` без секретов и возвращает `outcome_unknown` с тем же
+  `idempotency_key` при неоднозначном исходе мутации. Чужие карточки и устаревшие
+  `claim` отклоняются сервером.
+  - **Точечное `allow_once` для MCP-инструментов Артели:** на этапе
+    `session/prompt` активной сессии (никогда при `session/new`/`session/load`,
+    никогда в research-режиме и никогда для `allow_always`) ACP-клиент разрешает
+    однократный `session/request_permission` (`kind="allow_once"`) **только** для
+    вызова `call_mcp_tool` на подключённом сервере `"artel"` с именем инструмента
+    из ролевого белого списка `artel_*` (проверяя согласованность `rawInput` и
+    `args`). Любые неизвестные, shell- или сторонние запросы разрешений по-прежнему
+    отменяются (fail-closed).
+- `"cli"`: агент обращается к `arteld` напрямую через `artelctl` и файл гранта.
+  Для профилей с `--sandbox` этот режим **неподдерживаем**: `projects attach`,
+  `projects readiness` и `projects preflight` отклоняют профиль до выдачи работы
+  (`sandbox_cli_transport_unsupported`, `artel_transport_check="unavailable"`,
+  код выхода `3`), без молчаливого переключения на MCP или ослабления песочницы.
+
+**Состояние проверки транспорта и диагностика `no_handoff`.**
+`artelctl projects readiness` (`checks.acp.<role>`) и
+`artelctl projects preflight` (`executor[]`) показывают `sandboxed` /
+`sandbox_isolated`, выбранный `artel_transport`, `artel_transport_source`
+(`"default"` | `"explicit"`) и состояние проверки `artel_transport_check`:
+- `"ready"` — статически доступный хостовый `artelctl` для неизолированного CLI
+  (не заменяет живую проверку хода);
+- `"not_checked"` — транспорт `"mcp"` (статическая проверка хоста не запускает
+  адаптер и не подтверждает работу MCP внутри хода; для `--sandbox` в `unverified`
+  явно добавляется `sandbox_artel_access_not_checked`);
+- `"unavailable"` — несовместимая конфигурация (например, `--sandbox` + `"cli"`).
+
+Если ход завершился без передачи (`no_handoff`), сообщение блокировки в канале
+содержит только безопасные категории, этап, транспорт, `adapter@version` и
+числовые счётчики (без аргументов команд, токенов, путей файлов, текста поручений
+или переписки):
+- `category=permission_denied_connect, stage=connect` — запрос разрешения отменён
+  на этапе подключения сессии;
+- `category=mcp_not_connected, stage=connect` — MCP-мост не запустился или не
+  прошёл `initialize` (по `--status-file`);
+- `category=permission_denied_tool, stage=prompt` (`scope=artel_mcp_tool | unknown_or_non_artel_tool | mixed_artel_and_non_artel`) — отменён запрос разрешения на инструмент или адаптер сообщил об отказе;
+- `category=cli_unavailable, stage=prompt` — профиль с `--sandbox` без MCP-моста
+  не сделал ни одного аутентифицированного вызова к `arteld`;
+- `category=no_api_call, stage=prompt` — MCP-мост инициализировался (или профиль без
+  `--sandbox`), но `arteld` не зафиксировал ни одного вызова API;
+- `category=api_error, stage=prompt` — `arteld` отклонил один или несколько
+  аутентифицированных вызовов API в этом ходе.
+
+При блокировке не повторяйте ход с неизменными условиями: сначала проверьте
+категорию в канале, состояние карточки (`artelctl requests transitions`,
+`artelctl requests card`) и рабочее дерево, устраните причину в профиле/правах и
+возобновите исполнителя адресным `artelctl requests message`.
+
+**Матрица проверенных вариантов для `agy` 1.6.4 (`gemini-4-neon`, `thought_level=high`, `mode=auto`):**
+
+| Вариант | Конфигурация | `readiness` / `preflight` | Фактический результат (изолированный стенд) | Минимальные условия и восстановление |
+| --- | --- | --- | --- | --- |
+| **1. Рекомендуемый** | `agy acp --sandbox`, `artel_transport: "mcp"` (или `"auto"`) | `ready=true`, `artel_transport="mcp"`, `artel_transport_check="not_checked"` | **Работает** в `session/new` и `session/load` (после `rework` с новым грантом): `artel_card → development → коммит → artel_message → review / resubmit`, без дубликатов переходов | `agy >= 1.6.4`, `mode=auto`, валидная авторизация в отдельном `HOME`, точечное `allow_once` в `arteld`. После сбоя — исправить профиль/авторизацию и отправить `requests message`. |
+| **2. Неподдерживаемый** | `agy acp --sandbox`, `artel_transport: "cli"` | **Отказ до выдачи работы** (`exit 3` / `HTTP 409`, `sandbox_cli_transport_unsupported`, `artel_transport_check="unavailable"`) | Блокируется на `attach`/`readiness`/`preflight`: встроенный `--sandbox` изолирует shell-команды от хостового `artelctl`, файла гранта и loopback `arteld` | Переключить профиль на `artel_transport: "mcp"` или перенести запуск в внешнюю изоляцию (вариант 3). Не отключать `--sandbox` на рабочем хосте. |
+| **3A. Внешняя изоляция + MCP** | `agy acp` без `--sandbox` внутри `bwrap` (`--ro-bind / /`, `--tmpfs /home`, `--tmpfs /tmp`), `artel_transport: "mcp"` | `ready=true`, `sandboxed=false`, `artel_transport="mcp"`, `artel_transport_check="not_checked"` | **Работает** (`session/new`: `artel_card → development → коммит → artel_message → review → accept`), подтверждая независимость MCP от `--sandbox` | Только во внешней изоляции (не на голом хосте!). Примонтировать отдельный `HOME`, каталог worktrees, `.git` репозитория, каталог грантов `artel-acp-<hash>` и read-only `artelctl`, сохранить доступ к loopback `arteld` и API модели. |
+| **3B. Внешняя изоляция + CLI** | `agy acp` без `--sandbox` внутри `bwrap`, `artel_transport: "cli"` | `ready=true`, `sandboxed=false`, `artel_transport="cli"`, `artel_transport_check="ready"` | **Частично / зависит от политики разрешений адаптера:** вызовы `artelctl` доходят до `arteld` (`api_calls>0`), но при эскалации shell-команды в `mode=auto` Artel отменяет неизвестный permission request (`category=permission_denied_tool, scope=unknown_or_non_artel_tool`) | Требует внешней изоляции + явных неинтерактивных правил разрешений адаптера для нужных команд в рабочей копии; для `agy` предпочтителен вариант 1 или 3A (`mcp`). |
+
+Чтобы проверить профиль целиком, запустите отдельную тестовую заявку на временном
+репозитории и подтвердите по `artelctl requests transitions`,
+`artelctl requests channel` и `git show <SHA>` переходы
+`planned → development → review`, адресное сообщение координатору и
+зафиксированный коммит.
 
 **Уже привязанный профиль.** Не меняйте содержимое закреплённого профиля в
 `acp.json` — это изменит его версию. Для одной заявки со старым профилем

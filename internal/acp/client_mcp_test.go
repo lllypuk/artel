@@ -230,3 +230,104 @@ func assertSandboxProfileClassifiers(t *testing.T) {
 		t.Fatal("SupportsArtelStdioMCP classification mismatch")
 	}
 }
+
+// Observable failure (issue #3): session/request_permission must grant
+// allow_once ONLY for exact call_mcp_tool targeting Artel's attached MCP server
+// and the participant's role allowlist during session/prompt, while cancelling
+// shell commands, foreign MCP servers, wrong-role tools, allow_always-only
+// prompts, args/rawInput mismatches, connect-phase prompts, and research mode.
+func TestScopedArtelMCPPermissionApprovalAndFailClosedDenials(t *testing.T) {
+	devTools := map[string]struct{}{}
+	for _, name := range ArtelMCPToolsForParticipant("card-uuid-1") {
+		devTools[name] = struct{}{}
+	}
+	baseRPC := func() *rpc {
+		return &rpc{
+			method:          "session/prompt",
+			sessionID:       "sess-1",
+			mcpServerName:   "artel",
+			mcpAllowedTools: devTools,
+			obs:             TurnObservation{MCPAttached: true},
+			handoff:         newHandoffRecoveryObserver(false),
+		}
+	}
+
+	// 1. Exact developer MCP tool (artel_card) with allow_once -> APPROVED!
+	validRaw := json.RawMessage(`{
+		"sessionId": "sess-1",
+		"toolCall": {
+			"name": "call_mcp_tool",
+			"rawInput": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}},
+			"args": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}}
+		},
+		"options": [
+			{"optionId": "allow_always_id", "kind": "allow_always"},
+			{"optionId": "allow_once_id", "kind": "allow_once"},
+			{"optionId": "deny_id", "kind": "reject_once"}
+		]
+	}`)
+	c := baseRPC()
+	if optID, ok := c.allowScopedArtelMCPPermission(validRaw); !ok || optID != "allow_once_id" {
+		t.Fatalf("expected allow_once_id approval for artel_card, got ok=%v optID=%q", ok, optID)
+	}
+
+	// 2. Fail-closed rejections:
+	deniedCases := []struct {
+		name  string
+		setup func(*rpc)
+		raw   string
+	}{
+		{
+			name: "coordinator_only_tool_for_developer",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_close"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "foreign_mcp_server",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"evil","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "shell_command_tool",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"run_command","rawInput":{"CommandLine":"id"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "args_rawinput_mismatch",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"},"args":{"ServerName":"evil","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name: "only_allow_always_offered",
+			raw:  `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_always"}]}`,
+		},
+		{
+			name: "wrong_session_id",
+			raw:  `{"sessionId":"sess-other","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name:  "during_session_new_connect",
+			setup: func(r *rpc) { r.method = "session/new" },
+			raw:   `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+		{
+			name:  "research_mode_never_approves",
+			setup: func(r *rpc) { r.research = &researchExchange{} },
+			raw:   `{"sessionId":"sess-1","toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"artel","ToolName":"artel_card"}},"options":[{"optionId":"a","kind":"allow_once"}]}`,
+		},
+	}
+	for _, tc := range deniedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := baseRPC()
+			if tc.setup != nil {
+				tc.setup(rc)
+			}
+			if optID, ok := rc.allowScopedArtelMCPPermission(json.RawMessage(tc.raw)); ok {
+				t.Fatalf("case %s must be denied, got ok=true optID=%q", tc.name, optID)
+			}
+			rc.recordCancelledPermission(json.RawMessage(tc.raw))
+			if rc.obs.PermissionDenials != 1 {
+				t.Fatalf("case %s expected PermissionDenials=1, got %+v", tc.name, rc.obs)
+			}
+			if tc.name == "during_session_new_connect" && rc.obs.PermissionConnectDenials != 1 {
+				t.Fatalf("expected PermissionConnectDenials=1, got %+v", rc.obs)
+			}
+		})
+	}
+}

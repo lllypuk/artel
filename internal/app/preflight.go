@@ -41,11 +41,14 @@ type PathPreflightStatus struct {
 // ExecutorRolePreflight reports read-only environment and tool availability
 // inside one ACP role's effective launch PATH.
 type ExecutorRolePreflight struct {
-	Role            string                `json:"role"`
-	Status          CheckStatus           `json:"status"`
-	SandboxIsolated bool                  `json:"sandbox_isolated"`
-	Tools           []ToolPreflightStatus `json:"tools"`
-	Issues          []ReadinessIssue      `json:"issues"`
+	Role                 string                `json:"role"`
+	Status               CheckStatus           `json:"status"`
+	SandboxIsolated      bool                  `json:"sandbox_isolated"`
+	ArtelTransport       string                `json:"artel_transport,omitempty"`
+	ArtelTransportSource string                `json:"artel_transport_source,omitempty"`
+	ArtelTransportCheck  string                `json:"artel_transport_check,omitempty"`
+	Tools                []ToolPreflightStatus `json:"tools"`
+	Issues               []ReadinessIssue      `json:"issues"`
 }
 
 // VerifierProfilePreflight reports non-executing availability of one named
@@ -197,11 +200,14 @@ func buildExecutorPreflight(
 
 	evalRole := func(name string, prof acp.Profile, base RoleReadinessCheck) ExecutorRolePreflight {
 		out := ExecutorRolePreflight{
-			Role:            name,
-			Status:          base.Status,
-			SandboxIsolated: hasACPProj && acp.ProfileUsesSandbox(prof.Command),
-			Tools:           []ToolPreflightStatus{},
-			Issues:          append([]ReadinessIssue{}, base.Issues...),
+			Role:                 name,
+			Status:               base.Status,
+			SandboxIsolated:      hasACPProj && acp.ProfileUsesSandbox(prof.Command),
+			ArtelTransport:       base.ArtelTransport,
+			ArtelTransportSource: base.ArtelTransportSource,
+			ArtelTransportCheck:  base.ArtelTransportCheck,
+			Tools:                []ToolPreflightStatus{},
+			Issues:               append([]ReadinessIssue{}, base.Issues...),
 		}
 		if !hasACPProj {
 			out.Status = CheckFail

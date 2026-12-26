@@ -140,20 +140,23 @@ func handleWorkRequestRoute(
 		return
 	}
 	if route.method == "GET" {
-		readWorkRequest(w, r, s, workspaces, target, credential)
+		readWorkRequest(w, r, s, workspaces, claimActivity, target, credential)
 		return
 	}
 	if r.URL.RawQuery != "" {
+		claimActivity.RecordError(target.Claim)
 		publicError(w, domain.Invalid("unknown request query"))
 		return
 	}
 	m, ok := resultMutation(r)
 	if !ok {
+		claimActivity.RecordError(target.Claim)
 		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
 		return
 	}
 	var in store.RequestInput
 	if !decodeWorkRequestInput(w, r, route, &in) {
+		claimActivity.RecordError(target.Claim)
 		return
 	}
 	ctx := r.Context()
@@ -170,6 +173,7 @@ func handleWorkRequestRoute(
 	}
 	result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
 	if err != nil {
+		claimActivity.RecordError(target.Claim)
 		publicError(w, err)
 		return
 	}
@@ -295,9 +299,10 @@ func resolveRequestCredential(t store.RequestTarget, secret, instance, actor, be
 	return t, grant, nil
 }
 
-func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces, t store.RequestTarget, grant app.RequestCredential) {
+func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker, t store.RequestTarget, grant app.RequestCredential) {
 	q, err := workQuery(r, t.Action)
 	if err != nil {
+		claimActivity.RecordError(t.Claim)
 		publicError(w, err)
 		return
 	}
@@ -308,6 +313,7 @@ func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, wor
 		value, err = s.ReadRequest(r.Context(), t, q)
 	}
 	if err != nil {
+		claimActivity.RecordError(t.Claim)
 		publicError(w, err)
 		return
 	}

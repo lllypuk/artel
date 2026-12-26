@@ -209,14 +209,79 @@ func AgyAutoOptions() []Option {
 	return []Option{{ID: "mode", Value: "auto"}}
 }
 
+const (
+	ArtelTransportAuto = "auto"
+	ArtelTransportCLI  = "cli"
+	ArtelTransportMCP  = "mcp"
+)
+
+// ValidArtelTransport reports whether transport is empty (defaults to auto) or
+// an explicit owner-configured Artel access channel ("auto", "cli", or "mcp").
+func ValidArtelTransport(transport string) bool {
+	return transport == "" || transport == ArtelTransportAuto ||
+		transport == ArtelTransportCLI || transport == ArtelTransportMCP
+}
+
+// ArtelMCPToolsForParticipant returns the exact per-role allowlist of scoped
+// artel_* MCP tools exposed by `artelctl mcp` for participant.
+func ArtelMCPToolsForParticipant(participant string) []string {
+	dev := []string{
+		"artel_show",
+		"artel_cards",
+		"artel_card",
+		"artel_transitions",
+		"artel_move",
+		"artel_channel",
+		"artel_message",
+		"artel_decisions",
+		"artel_plan",
+		"artel_checks",
+	}
+	if participant != domain.Coordinator {
+		return dev
+	}
+	return append(dev,
+		"artel_start",
+		"artel_add_card",
+		"artel_approve_card",
+		"artel_save_plan",
+		"artel_ask",
+		"artel_reviews",
+		"artel_review",
+		"artel_request_review",
+		"artel_run_checks",
+		"artel_close",
+	)
+}
+
 type Profile struct {
-	Command       []string       `json:"command"`
-	Home          string         `json:"home"`
-	Model         string         `json:"model"`
-	Level         *Level         `json:"level,omitempty"`
-	Options       []Option       `json:"options,omitempty"`
-	PlanningSkill *PlanningSkill `json:"planning_skill,omitempty"`
-	RequiredTools []string       `json:"required_tools,omitempty"`
+	Command        []string       `json:"command"`
+	Home           string         `json:"home"`
+	Model          string         `json:"model"`
+	Level          *Level         `json:"level,omitempty"`
+	Options        []Option       `json:"options,omitempty"`
+	PlanningSkill  *PlanningSkill `json:"planning_skill,omitempty"`
+	RequiredTools  []string       `json:"required_tools,omitempty"`
+	ArtelTransport string         `json:"artel_transport,omitempty"`
+}
+
+// EffectiveArtelTransport resolves the owner-selected Artel access channel
+// independently of terminal isolation (--sandbox):
+//   - explicit "mcp" or "cli" always wins (never silently downgraded);
+//   - empty or "auto" selects "mcp" for known sandboxed Agy invocations and
+//     "cli" otherwise.
+func (p Profile) EffectiveArtelTransport() (transport, source string) {
+	switch p.ArtelTransport {
+	case ArtelTransportMCP:
+		return ArtelTransportMCP, "explicit"
+	case ArtelTransportCLI:
+		return ArtelTransportCLI, "explicit"
+	default:
+		if SupportsArtelStdioMCP(p.Command) {
+			return ArtelTransportMCP, "default"
+		}
+		return ArtelTransportCLI, "default"
+	}
 }
 
 // ReviewConfig configures the trusted local revmux execution environment for a
@@ -544,6 +609,9 @@ func (p Profile) valid() bool {
 		return false
 	}
 	if !validRequiredTools(p.RequiredTools) {
+		return false
+	}
+	if !ValidArtelTransport(p.ArtelTransport) {
 		return false
 	}
 	if len(p.Options) > MaxProfileOptions {
