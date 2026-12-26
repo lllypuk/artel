@@ -62,7 +62,7 @@ func run(args []string, out, errOut io.Writer) int {
 		case "--help", "-h":
 			return writeAll(out, []byte(cliUsage+"\n"))
 		case "--version":
-			return writeAll(out, []byte("artel-efficiency 0.1.0-dev\n"))
+			return writeAll(out, []byte("artel-efficiency 0.3.0\n"))
 		}
 	}
 	if len(args) > 0 {
@@ -239,7 +239,7 @@ func runAnalyze(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	if showVersion {
-		return writeAll(out, []byte("artel-efficiency 0.1.0-dev\n"))
+		return writeAll(out, []byte("artel-efficiency 0.3.0\n"))
 	}
 	for _, pos := range fs.Args() {
 		if strings.TrimSpace(pos) == "" {

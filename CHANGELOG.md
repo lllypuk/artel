@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.3.0](https://github.com/lllypuk/artel/releases/tag/v0.3.0) - 2026-12-27
+
 ### Added
 
 - **Follow-up continuations, separated progress statuses, non-executing preflight, and confirmed merged-worktree cleanup (schema v40, issue #2 P1 + P2.1/P2.3):**
