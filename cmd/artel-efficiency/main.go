@@ -177,27 +177,24 @@ func writePilotOutputAtomic(outputPath string, data []byte, inputPaths []string)
 }
 
 func ensureOutputNotInput(outputPath string, inputPaths []string) error {
-	outAbs, err := filepath.Abs(outputPath)
-	if err != nil {
-		return fmt.Errorf("resolve output path: %w", err)
-	}
-	outInfo, outStatErr := os.Stat(outAbs)
-	outResolved, _ := filepath.EvalSymlinks(outAbs)
+	outInfo, outStatErr := os.Stat(outputPath)
+	outLInfo, outLStatErr := os.Lstat(outputPath)
+	outResolved, outResErr := filepath.EvalSymlinks(outputPath)
 	for _, in := range inputPaths {
-		inAbs, err := filepath.Abs(in)
-		if err != nil {
-			continue
-		}
-		if outAbs == inAbs {
+		if in == outputPath {
 			return fmt.Errorf("refusing to overwrite input file %s", outputPath)
 		}
-		if outResolved != "" {
-			if inResolved, err := filepath.EvalSymlinks(inAbs); err == nil && outResolved == inResolved {
+		if outResErr == nil && outResolved != "" {
+			if inResolved, err := filepath.EvalSymlinks(in); err == nil && outResolved == inResolved {
 				return fmt.Errorf("refusing to overwrite input file %s (alias of %s)", outputPath, in)
 			}
 		}
-		if outStatErr == nil {
-			if inInfo, err := os.Stat(inAbs); err == nil && os.SameFile(outInfo, inInfo) {
+		inInfo, inStatErr := os.Stat(in)
+		if inStatErr == nil {
+			if outStatErr == nil && os.SameFile(outInfo, inInfo) {
+				return fmt.Errorf("refusing to overwrite input file %s", outputPath)
+			}
+			if outLStatErr == nil && os.SameFile(outLInfo, inInfo) {
 				return fmt.Errorf("refusing to overwrite input file %s", outputPath)
 			}
 		}

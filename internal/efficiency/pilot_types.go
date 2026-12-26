@@ -219,11 +219,19 @@ type PilotArtifactRef struct {
 	RevmuxReport  *PilotRevmuxArtifact
 }
 
+// PilotFlowWindowArtifact mirrors store.FlowMetricsWindow.
+type PilotFlowWindowArtifact struct {
+	AsOf string `json:"as_of"`
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 // PilotFlowHistoryArtifact mirrors the relevant fields of store.ProjectFlowMetricsReport
-// emitted by `artelctl stats flow --unit UUID --json`.
+// emitted by `artelctl stats flow --project UUID --unit UUID --json`.
 type PilotFlowHistoryArtifact struct {
-	ProjectID string                 `json:"project_id"`
-	Unit      *PilotFlowUnitArtifact `json:"unit"`
+	ProjectID string                   `json:"project_id"`
+	Window    *PilotFlowWindowArtifact `json:"window"`
+	Unit      *PilotFlowUnitArtifact   `json:"unit"`
 }
 
 // PilotFlowUnitArtifact mirrors store.FlowUnitHistory.
@@ -242,10 +250,11 @@ type PilotFlowUnitArtifact struct {
 // PilotRequestReviewStatsArtifact mirrors store.RequestReviewsMetricsReport
 // emitted by `artelctl stats reviews --request UUID --json`.
 type PilotRequestReviewStatsArtifact struct {
-	ProjectID string        `json:"project_id"`
-	RequestID string        `json:"request_id"`
-	Window    MetricsWindow `json:"window"`
-	Revmux    struct {
+	ProjectID    string        `json:"project_id"`
+	RequestID    string        `json:"request_id"`
+	RequestState string        `json:"request_state"`
+	Window       MetricsWindow `json:"window"`
+	Revmux       struct {
 		TotalRounds  *int `json:"total_rounds"`
 		ActiveRounds *int `json:"active_rounds"`
 	} `json:"revmux"`
@@ -294,6 +303,13 @@ type PilotRevmuxAgent struct {
 	Degraded       *bool  `json:"degraded"`
 }
 
+// PilotRevmuxStage captures stage-level model metadata from a saved revmux JSON report.
+type PilotRevmuxStage struct {
+	Name     string `json:"name"`
+	Executor string `json:"executor"`
+	Model    string `json:"model"`
+}
+
 // PilotRevmuxArtifact captures the verifiable metadata fields of a saved revmux JSON report.
 type PilotRevmuxArtifact struct {
 	Scope struct {
@@ -313,8 +329,9 @@ type PilotRevmuxArtifact struct {
 	Findings    []PilotRevmuxFinding `json:"findings"`
 	HasFindings bool                 `json:"-"`
 	Stats       struct {
-		DurationMS *int64 `json:"duration_ms"`
-		Tokens     *int64 `json:"tokens"`
+		DurationMS *int64             `json:"duration_ms"`
+		Tokens     *int64             `json:"tokens"`
+		Stages     []PilotRevmuxStage `json:"stages"`
 	} `json:"stats"`
 }
 

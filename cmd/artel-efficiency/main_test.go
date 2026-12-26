@@ -376,3 +376,33 @@ func assertWrittenPilotReportJSON(t *testing.T, path, wantDecision string) {
 			decoded.Decision, decoded.EconomyClaimAllowed, decoded.RuleChangeAuthorized)
 	}
 }
+
+func TestCLIPilotOutputOverwriteProtectionWithSymlinkedPWD(t *testing.T) {
+	// Reproduces logical $PWD pointing through a symlink while --output ../pilot.json
+	// resolves against the physical working directory to the manifest itself.
+	examplePath := filepath.Join("..", "..", "docs", "experiments", "agent-efficiency", "token-utility", "example-pilot.json")
+	pilotsDir, manifestPath, _ := copyPilotExampleWithANSI(t, examplePath)
+	runDir := filepath.Join(pilotsDir, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPWD := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(runDir, symlinkPWD); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(runDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Setenv("PWD", symlinkPWD)
+
+	var out, errOut bytes.Buffer
+	code := run([]string{"pilot", "--manifest", manifestPath, "--output", "../pilot.json"}, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "refusing to overwrite") {
+		t.Fatalf("expected overwrite refusal for ../pilot.json under symlinked PWD, got code=%d err=%q", code, errOut.String())
+	}
+}

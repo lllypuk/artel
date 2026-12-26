@@ -209,8 +209,13 @@ func loadPilotFlowHistory(root *os.Root, baseDir string, manifestInfo os.FileInf
 	if err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 	}
-	if err := requireCanonicalArtifactKeys(keys, "project_id", "unit"); err != nil {
+	if err := requireCanonicalArtifactKeys(keys, "project_id", "window", "unit"); err != nil {
 		return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
+	}
+	if winObj := jsonObject(keys, "window"); winObj != nil {
+		if err := requireCanonicalArtifactKeys(winObj, "as_of", "from", "to"); err != nil {
+			return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
+		}
 	}
 	if unitObj := jsonObject(keys, "unit"); unitObj != nil {
 		if err := requireCanonicalArtifactKeys(unitObj, "item", "attempts"); err != nil {
@@ -268,7 +273,7 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 	if err != nil {
 		return err
 	}
-	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
+	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "request_state", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
 		return err
 	}
 	if _, hasCardID := keys["card_id"]; hasCardID {
@@ -327,6 +332,11 @@ func parsePilotRevmuxArtifact(data []byte, ref *PilotArtifactRef) error {
 	}
 	if srcObj := jsonObject(keys, "sources"); srcObj != nil {
 		if err := requireCanonicalArtifactKeys(srcObj, "expected", "reported", "degraded", "agents"); err != nil {
+			return err
+		}
+	}
+	if statsObj := jsonObject(keys, "stats"); statsObj != nil {
+		if err := requireCanonicalArtifactKeys(statsObj, "duration_ms", "tokens", "stages"); err != nil {
 			return err
 		}
 	}
