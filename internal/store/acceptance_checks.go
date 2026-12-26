@@ -1647,8 +1647,15 @@ func (t *requestTx) replaceWaivedRepresentativeBlockSignal(groupID string, runs 
 		}
 		return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, hardBlock.ID, hardBlock.State, domain.Coordinator)
 	}
-	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
+	matches, err := acceptanceRunGroupMatchesCurrentCandidateTx(t.ctx, t.tx, t.RequestID, groupID)
+	if err != nil {
 		return err
+	}
+	if err := supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
+		return err
+	}
+	if !matches {
+		return nil
 	}
 	return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, codeFail.ID, codeFail.State, "")
 }

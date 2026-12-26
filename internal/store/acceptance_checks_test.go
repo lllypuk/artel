@@ -1455,10 +1455,16 @@ func TestAcceptanceChecksReworkAndWaiverOnNewCandidateInvalidatesStaleFailureSig
 	if err != nil || len(cbHistory.Callbacks) != 1 || cbHistory.Callbacks[0].State != domain.CallbackStateSuperseded || cbHistory.Callbacks[0].SupersededReason != "acceptance_checks_superseded" {
 		t.Fatalf("expected preserved superseded callback history for sha1, got %+v err=%v", cbHistory.Callbacks, err)
 	}
-	if _, err := s.ClaimCallback(t.Context(), cbHistory.Callbacks[0].ID, uuid.NewV4().String(), ClaimCallbackInput{
-		ExpectedVersion: cbHistory.Callbacks[0].Version,
-	}); err == nil {
-		t.Fatal("ClaimCallback must reject superseded SHA A failure once replacement SHA B is accepted")
+	cb := cbHistory.Callbacks[0]
+	_, claimErr := s.ClaimCallback(t.Context(), cb.ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cb.Version,
+		BindingID:       cb.BindingID,
+		ConversationID:  cb.ConversationID,
+		ReceiverID:      "dispatcher-1",
+	})
+	var claimDomErr *domain.Error
+	if !errors.As(claimErr, &claimDomErr) || claimDomErr.Code != "conflict" {
+		t.Fatalf("ClaimCallback on superseded SHA A failure must return conflict, got %v", claimErr)
 	}
 
 	// Owner waives on replacement SHA B -> still 0 active callbacks/notifications, history preserved.
@@ -1470,6 +1476,60 @@ func TestAcceptanceChecksReworkAndWaiverOnNewCandidateInvalidatesStaleFailureSig
 	cbAfter, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
 	if err != nil || len(cbAfter.Callbacks) != 0 {
 		t.Fatalf("waiver on sha2 must leave 0 active callbacks for stale sha1, got %+v err=%v", cbAfter.Callbacks, err)
+	}
+}
+
+// Observable failure (Navigator #169): when two ordinary checks fail on SHA A
+// and rework has started (no ready candidate yet, ActiveOnly already empty),
+// partially waiving one check on stale SHA A must NOT emit a second
+// work_blocked event or re-materialize pending signals for the other check.
+func TestAcceptanceChecksPartialWaiverDuringReworkDoesNotEmitStaleSignal(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	checks := []domain.AcceptanceCheckSpec{
+		{ID: "integ_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_int"},
+		{ID: "browser_b", Kind: domain.AcceptanceCheckKindBrowser, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_br"},
+	}
+	projID, reqID, cardID, sha1 := seedAcceptanceCheckRequest(t, s, checks, nil)
+	if _, err := s.PutCallbackBinding(t.Context(), reqID, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	one := 1
+	runAndFinishTwoChecks(t, s, projID, reqID, domain.Coordinator, sha1, func(_ string) AcceptanceCheckFinish {
+		return AcceptanceCheckFinish{State: domain.AcceptanceCheckFailed, ExitCode: &one, Summary: "failed on sha1"}
+	})
+	// Start rework on the card -> no ready candidate, stale participant-less signals superseded.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: reqID, CardID: cardID}, uuid.NewV4().String(), RequestInput{
+		State: "review", ExpectedVersion: 4, ReviewAction: domain.CardReviewActionRework, Reason: "fix failures",
+	}); err != nil {
+		t.Fatalf("move rework: %v", err)
+	}
+	evBefore, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Waive integ_a on stale SHA A while rework is in progress.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "integ_a"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: sha1, Scope: "pilot", Reason: "waive stale integ_a during rework",
+	}); err != nil {
+		t.Fatalf("partial waive during rework: %v", err)
+	}
+	cbActive, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(cbActive.Callbacks) != 0 {
+		t.Fatalf("partial waiver during rework must keep ActiveOnly empty, got %+v err=%v", cbActive.Callbacks, err)
+	}
+	evAfter, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evAfter.Events) != len(evBefore.Events) {
+		t.Fatalf("partial waiver during rework must not emit a second work_blocked event: before=%d after=%d", len(evBefore.Events), len(evAfter.Events))
 	}
 }
 
