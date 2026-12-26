@@ -1,6 +1,8 @@
 package efficiency
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -437,10 +439,14 @@ func (a *pilotArmAccumulator) finalizeCostMap(costs map[string]*pilotCostAccumul
 }
 
 type pilotFlowContext struct {
-	orderedRequestIDs    []string
-	reviewCountsByReq    map[string]int
-	reviewTelemetryByReq map[string]*PilotFlowReviewTelemetry
-	knownRevDurByReq     map[string]int64
+	orderedRequestIDs          []string
+	reviewCountsByReq          map[string]int
+	reviewTelemetryByReq       map[string]*PilotFlowReviewTelemetry
+	knownRevDurByReq           map[string]int64
+	flowCostMismatchByAttempt  map[string]map[string]bool
+	hasExternalCompletion      bool
+	hasHumanExternalAssistance bool
+	hasOwnerHelpEvidence       bool
 }
 
 func isPilotAttemptClaimingFinished(status string) bool {
@@ -464,16 +470,20 @@ func evaluatePilotGoal(
 	goalTurnsKnown := true
 	goalTurnsOverflow := false
 	linkedReviewDurations := make(map[string]int64)
+	linkedACPWallClockMS := make(map[string]int64)
 	statsReviewClean := make(map[string]bool)
 	statsReviewReqByAttempt := make(map[string]string)
 	statsReviewProfileByAttempt := make(map[string]string)
 	flowCtx := &pilotFlowContext{
-		reviewCountsByReq:    make(map[string]int),
-		reviewTelemetryByReq: make(map[string]*PilotFlowReviewTelemetry),
-		knownRevDurByReq:     make(map[string]int64),
+		reviewCountsByReq:         make(map[string]int),
+		reviewTelemetryByReq:      make(map[string]*PilotFlowReviewTelemetry),
+		knownRevDurByReq:          make(map[string]int64),
+		flowCostMismatchByAttempt: make(map[string]map[string]bool),
 	}
 	registryOK := reconcileGoalAttemptRegistry(goal, inv, loaded, linkedReviewDurations, statsReviewClean, statsReviewReqByAttempt, statsReviewProfileByAttempt, flowCtx, armAcc, report)
 	goalComplete := registryOK
+	reviewProfiles := inferReviewProfilesByPhase(goal, inv, statsReviewReqByAttempt, statsReviewProfileByAttempt)
+	goalAccepted := isPilotOutcomeAccepted(goal.Outcome)
 
 	var maxAttemptDurMS int64
 	reviewArtifactsOK := true
@@ -485,12 +495,15 @@ func evaluatePilotGoal(
 		if !addAttemptComparableTurns(goal.GoalID, att, &goalTurns, &goalTurnsKnown, &goalTurnsOverflow, armAcc, report) {
 			goalComplete = false
 		}
-		attComplete, costMismatch := checkAttemptUsageAndArtifact(goal.GoalID, att, inv, loaded.Artifacts, linkedReviewDurations, statsReviewProfileByAttempt, models, armAcc, report)
+		attComplete, costMismatch := checkAttemptUsageAndArtifact(goal.GoalID, goalAccepted, att, inv, loaded.Artifacts, linkedReviewDurations, linkedACPWallClockMS, reviewProfiles, flowCtx, models, armAcc, report)
 		if !attComplete {
 			goalComplete = false
 			if att.Kind == PilotAttemptReviewRound {
 				reviewArtifactsOK = false
 			}
+		}
+		for cur := range flowCtx.flowCostMismatchByAttempt[att.AttemptID] {
+			costMismatch[cur] = true
 		}
 		goalTok.addUsage(att.Usage, attComplete)
 		armAcc.byStage[att.Kind].addUsage(att.Usage, attComplete)
@@ -503,7 +516,7 @@ func evaluatePilotGoal(
 		goalComplete = false
 	}
 
-	minAcceptDurMS, durOK := computeGoalMinAcceptanceDurationMS(goal, linkedReviewDurations, statsReviewReqByAttempt, flowCtx, maxAttemptDurMS, report)
+	minAcceptDurMS, durOK := computeGoalMinAcceptanceDurationMS(goal, linkedReviewDurations, linkedACPWallClockMS, statsReviewReqByAttempt, flowCtx, maxAttemptDurMS, report)
 	if !durOK {
 		goalComplete = false
 	}
@@ -548,9 +561,38 @@ func evaluatePilotGoal(
 	return summary
 }
 
+func inferReviewProfilesByPhase(
+	goal PilotGoal,
+	inv PilotInvariants,
+	statsReviewReqByAttempt map[string]string,
+	statsReviewProfileByAttempt map[string]string,
+) map[string]string {
+	out := make(map[string]string)
+	soleACPReqID := findSoleGoalACPRequestID(goal)
+	hasCompletedByGroup := make(map[string]bool)
+	for _, att := range goal.Attempts {
+		if att.Kind != PilotAttemptReviewRound {
+			continue
+		}
+		grp := resolveReviewAttemptRequestKey(att, statsReviewReqByAttempt, soleACPReqID)
+		if prof := statsReviewProfileByAttempt[att.AttemptID]; prof != "" {
+			out[att.AttemptID] = prof
+		} else if hasCompletedByGroup[grp] {
+			out[att.AttemptID] = effectiveReviewConfirmProfile(inv)
+		} else {
+			out[att.AttemptID] = inv.ReviewProfile
+		}
+		if att.Status == PilotAttemptStatusPassed || att.Status == PilotAttemptStatusFailed {
+			hasCompletedByGroup[grp] = true
+		}
+	}
+	return out
+}
+
 func computeGoalMinAcceptanceDurationMS(
 	goal PilotGoal,
 	linkedReviewDurations map[string]int64,
+	linkedACPWallClockMS map[string]int64,
 	statsReviewReqByAttempt map[string]string,
 	flowCtx *pilotFlowContext,
 	maxAttemptDurMS int64,
@@ -562,9 +604,17 @@ func computeGoalMinAcceptanceDurationMS(
 			minDur = dur
 		}
 	}
+	for _, dur := range linkedACPWallClockMS {
+		if dur > minDur {
+			minDur = dur
+		}
+	}
 	soleACPReqID := findSoleGoalACPRequestID(goal)
 	revSumsByReq := make(map[string]int64)
 	acpDurByReq := make(map[string]int64)
+	for reqID, dur := range linkedACPWallClockMS {
+		acpDurByReq[reqID] = dur
+	}
 	ok := true
 	for _, att := range goal.Attempts {
 		if att.Kind == PilotAttemptACPRequest && att.DurationMS != nil {
@@ -729,11 +779,13 @@ func reconcileGoalAttemptRegistry(
 ) bool {
 	complete := true
 	presentReqIDs := make(map[string]struct{})
+	presentACPByReqID := make(map[string]PilotAttempt)
 	presentReviewRuns := make(map[string]PilotAttempt)
 	recordedReviewRounds := 0
 	for _, att := range goal.Attempts {
 		if att.Kind == PilotAttemptACPRequest {
 			presentReqIDs[att.RequestID] = struct{}{}
+			presentACPByReqID[att.RequestID] = att
 		}
 		if att.Kind == PilotAttemptReviewRound {
 			recordedReviewRounds++
@@ -754,7 +806,7 @@ func reconcileGoalAttemptRegistry(
 		complete = false
 	}
 	if fh, ok := loaded.FlowHistory[goal.GoalID]; ok {
-		if !reconcileFlowHistoryArtifact(goal, inv, fh, presentReqIDs, recordedReviewRounds, statsReviewReqByAttempt, flowCtx, armAcc, report) {
+		if !reconcileFlowHistoryArtifact(goal, inv, fh, presentACPByReqID, recordedReviewRounds, statsReviewReqByAttempt, flowCtx, armAcc, report) {
 			complete = false
 		}
 	}
@@ -765,7 +817,7 @@ func reconcileFlowHistoryArtifact(
 	goal PilotGoal,
 	inv PilotInvariants,
 	fh PilotFlowHistoryArtifact,
-	presentReqIDs map[string]struct{},
+	presentACPByReqID map[string]PilotAttempt,
 	recordedReviewRounds int,
 	statsReviewReqByAttempt map[string]string,
 	flowCtx *pilotFlowContext,
@@ -775,6 +827,7 @@ func reconcileFlowHistoryArtifact(
 	ok := true
 	if fh.ProjectID != inv.Project {
 		ok = false
+		armAcc.registryIncomplete = true
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("goal %s: flow_history_file project_id %q != pilot invariant %q", goal.GoalID, fh.ProjectID, inv.Project))
 	}
@@ -784,6 +837,9 @@ func reconcileFlowHistoryArtifact(
 	if fh.Unit == nil {
 		return ok
 	}
+	if fh.Unit.Item.ExternalAssisted {
+		flowCtx.hasExternalCompletion = true
+	}
 	if fh.Unit.Item.AttemptsCount == nil || *fh.Unit.Item.AttemptsCount != len(fh.Unit.Attempts) {
 		ok = false
 		armAcc.registryIncomplete = true
@@ -791,14 +847,14 @@ func reconcileFlowHistoryArtifact(
 			fmt.Sprintf("goal %s: flow_history_file unit.item.attempts_count missing or disagrees with attempts list (%d)",
 				goal.GoalID, len(fh.Unit.Attempts)))
 	}
-	if len(fh.Unit.Attempts) == 0 && len(presentReqIDs) > 0 {
+	if len(fh.Unit.Attempts) == 0 && len(presentACPByReqID) > 0 {
 		ok = false
 		armAcc.registryIncomplete = true
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("goal %s: flow_history_file lists 0 attempts while manifest has %d acp_request(s)",
-				goal.GoalID, len(presentReqIDs)))
+				goal.GoalID, len(presentACPByReqID)))
 	}
-	if !reconcileFlowHistoryAttempts(goal, fh, presentReqIDs, recordedReviewRounds, statsReviewReqByAttempt, flowCtx, armAcc, report) {
+	if !reconcileFlowHistoryAttempts(goal, fh, presentACPByReqID, recordedReviewRounds, statsReviewReqByAttempt, flowCtx, armAcc, report) {
 		ok = false
 	}
 	return ok
@@ -860,10 +916,143 @@ func recordFlowAttemptReviewTelemetry(
 	return true
 }
 
+func reconcileFlowAttemptStateAndUsage(
+	goal PilotGoal,
+	win *PilotFlowWindowArtifact,
+	manAtt PilotAttempt,
+	state, createdAt string,
+	extComp *PilotExternalCompletion,
+	usage *UsageMetrics,
+	flowCtx *pilotFlowContext,
+	armAcc *pilotArmAccumulator,
+	report *PilotReport,
+) bool {
+	ok := true
+	if extComp != nil {
+		flowCtx.hasExternalCompletion = true
+		if strings.EqualFold(strings.TrimSpace(extComp.Claimed.AssistanceSource), "human") {
+			flowCtx.hasHumanExternalAssistance = true
+		}
+	}
+	if state != "" && (isPilotOutcomeAccepted(goal.Outcome) || isPilotAttemptClaimingFinished(manAtt.Status)) &&
+		state != "done" && state != "closed_external" {
+		ok = false
+		armAcc.registryIncomplete = true
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("goal %s attempt %s: flow_history_file attempt state %q is not closed (stale snapshot)",
+				goal.GoalID, manAtt.AttemptID, state))
+	}
+	if usage == nil {
+		return ok
+	}
+	fullLifetime := isFlowAttemptUsageFullLifetime(win, createdAt)
+	if !reconcileFlowAttemptUsageCounters(goal.GoalID, manAtt, *usage, fullLifetime, armAcc, report) {
+		ok = false
+	}
+	reconcileFlowAttemptUsageCosts(manAtt, usage.Cost, fullLifetime, flowCtx)
+	return ok
+}
+
+func isFlowAttemptUsageFullLifetime(win *PilotFlowWindowArtifact, createdAt string) bool {
+	if win == nil || strings.TrimSpace(win.From) == "" {
+		return true
+	}
+	if strings.TrimSpace(createdAt) == "" {
+		return false
+	}
+	fromT, errF := time.Parse(time.RFC3339Nano, strings.TrimSpace(win.From))
+	createdT, errC := time.Parse(time.RFC3339Nano, strings.TrimSpace(createdAt))
+	return errF == nil && errC == nil && !createdT.Before(fromT)
+}
+
+func reconcileFlowAttemptUsageCounters(
+	goalID string,
+	manAtt PilotAttempt,
+	art UsageMetrics,
+	fullLifetime bool,
+	armAcc *pilotArmAccumulator,
+	report *PilotReport,
+) bool {
+	ok := true
+	prefix := fmt.Sprintf("goal %s attempt %s", goalID, manAtt.AttemptID)
+	if art.ACPTurns > 0 && (manAtt.Usage.TotalTurns < art.ACPTurns || (fullLifetime && manAtt.Usage.TotalTurns != art.ACPTurns)) {
+		ok = false
+		armAcc.registryIncomplete = true
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: manifest total_turns (%d) inconsistent with flow_history_file acp_turns (%d)", prefix, manAtt.Usage.TotalTurns, art.ACPTurns))
+	}
+	checks := []struct {
+		name    string
+		manVal  *int64
+		counter UsageCounter
+	}{
+		{"total", manAtt.Usage.Total, art.TotalTokens},
+		{"output", manAtt.Usage.Output, art.OutputTokens},
+		{"cache_read", manAtt.Usage.CacheRead, art.CachedReadTokens},
+		{"cache_write", manAtt.Usage.CacheWrite, art.CachedWriteTokens},
+	}
+	for _, c := range checks {
+		if c.counter.Total == nil {
+			continue
+		}
+		if c.manVal == nil || *c.manVal < *c.counter.Total {
+			ok = false
+			armAcc.registryIncomplete = true
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("%s: manifest %s below flow_history_file %s (%d)", prefix, c.name, c.name, *c.counter.Total))
+			continue
+		}
+		completeCov := fullLifetime && !c.counter.Overflow && c.counter.MissingTurns == 0 &&
+			!c.counter.CoverageUnknown && c.counter.ReportedTurns == art.ACPTurns && c.counter.TotalTurns == art.ACPTurns && art.ACPTurns > 0
+		if completeCov && *c.manVal != *c.counter.Total {
+			ok = false
+			armAcc.registryIncomplete = true
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("%s: manifest %s (%d) != flow_history_file %s (%d)", prefix, c.name, *c.manVal, c.name, *c.counter.Total))
+		}
+	}
+	return ok
+}
+
+func reconcileFlowAttemptUsageCosts(manAtt PilotAttempt, artCost UsageCostSummary, fullLifetime bool, flowCtx *pilotFlowContext) {
+	if len(artCost.ByCurrency) == 0 && artCost.TotalTurns == 0 {
+		return
+	}
+	cm := flowCtx.flowCostMismatchByAttempt[manAtt.AttemptID]
+	if cm == nil {
+		cm = make(map[string]bool)
+		flowCtx.flowCostMismatchByAttempt[manAtt.AttemptID] = cm
+	}
+	if fullLifetime && artCost.TotalTurns > 0 {
+		reconcileArtifactCosts(manAtt.Usage, artCost, cm)
+		return
+	}
+	manMap := make(map[string]PilotCostRecord, len(manAtt.Usage.CostByCurrency))
+	for _, c := range manAtt.Usage.CostByCurrency {
+		manMap[strings.ToUpper(strings.TrimSpace(c.Currency))] = c
+	}
+	for _, ac := range artCost.ByCurrency {
+		cur := strings.ToUpper(strings.TrimSpace(ac.Currency))
+		if ac.Total == nil {
+			continue
+		}
+		mc, exists := manMap[cur]
+		if !exists || mc.Amount == nil {
+			cm[cur] = true
+			continue
+		}
+		rArt, okA := floatToExactDecimalRat(*ac.Total)
+		rMan, okM := floatToExactDecimalRat(*mc.Amount)
+		if !okA || !okM || rMan.Cmp(rArt) < 0 {
+			cm[cur] = true
+		}
+	}
+}
+
 func reconcileFlowHistoryAttempts(
 	goal PilotGoal,
 	fh PilotFlowHistoryArtifact,
-	presentReqIDs map[string]struct{},
+	presentACPByReqID map[string]PilotAttempt,
 	recordedReviewRounds int,
 	statsReviewReqByAttempt map[string]string,
 	flowCtx *pilotFlowContext,
@@ -904,12 +1093,14 @@ func reconcileFlowHistoryAttempts(
 				fmt.Sprintf("goal %s: flow_history_file duplicate request_id %q", goal.GoalID, a.RequestID))
 		}
 		seenReq[a.RequestID] = struct{}{}
-		if _, present := presentReqIDs[a.RequestID]; !present {
+		if manAtt, present := presentACPByReqID[a.RequestID]; !present {
 			ok = false
 			armAcc.registryIncomplete = true
 			report.CompletenessGaps = append(report.CompletenessGaps,
 				fmt.Sprintf("goal %s: flow_history_file request %q (attempt_seq=%d) missing from manifest attempts",
 					goal.GoalID, a.RequestID, a.AttemptSeq))
+		} else if !reconcileFlowAttemptStateAndUsage(goal, fh.Window, manAtt, a.State, a.CreatedAt, a.ExternalCompletion, a.Usage, flowCtx, armAcc, report) {
+			ok = false
 		}
 		if !recordFlowAttemptReviewTelemetry(goal.GoalID, a.RequestID, a.ReviewTelemetry, flowCtx, armAcc, report) {
 			ok = false
@@ -1111,18 +1302,19 @@ func reconcileStatsReviewsRounds(
 
 func validateStatsReviewsHeader(
 	prefix string,
+	goalAccepted bool,
 	acpAtt PilotAttempt,
 	rs *PilotRequestReviewStatsArtifact,
 	armAcc *pilotArmAccumulator,
 	report *PilotReport,
 ) (canContinue bool, ok bool) {
 	ok = true
-	if rs.RequestState != "" && isPilotAttemptClaimingFinished(acpAtt.Status) &&
+	if rs.RequestState != "" && (isPilotAttemptClaimingFinished(acpAtt.Status) || goalAccepted) &&
 		rs.RequestState != "done" && rs.RequestState != "closed_external" {
 		ok = false
 		armAcc.registryIncomplete = true
 		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: stats reviews request_state %q is not closed on finished attempt (stale snapshot)", prefix, rs.RequestState))
+			fmt.Sprintf("%s: stats reviews request_state %q is not closed (stale snapshot)", prefix, rs.RequestState))
 	}
 	if !rs.HasRounds || rs.Revmux.TotalRounds == nil || rs.Revmux.ActiveRounds == nil {
 		armAcc.registryIncomplete = true
@@ -1189,7 +1381,7 @@ func reconcileSingleStatsReviewsArtifact(
 	report *PilotReport,
 ) bool {
 	prefix := fmt.Sprintf("goal %s attempt %s", goal.GoalID, acpAtt.AttemptID)
-	canContinue, ok := validateStatsReviewsHeader(prefix, acpAtt, rs, armAcc, report)
+	canContinue, ok := validateStatsReviewsHeader(prefix, isPilotOutcomeAccepted(goal.Outcome), acpAtt, rs, armAcc, report)
 	if !canContinue {
 		return false
 	}
@@ -1445,12 +1637,18 @@ func reconcileGoalReviewHistoryAndArtifacts(
 	}
 
 	acpReqIDs := make(map[string]struct{})
+	acpByReqID := make(map[string]PilotAttempt)
+	var lastACP *PilotAttempt
 	manualCount := 0
 	var reviewAttempts []PilotAttempt
-	for _, att := range goal.Attempts {
+	for i := range goal.Attempts {
+		att := goal.Attempts[i]
 		switch att.Kind {
 		case PilotAttemptACPRequest:
 			acpReqIDs[att.RequestID] = struct{}{}
+			acpByReqID[att.RequestID] = att
+			cp := att
+			lastACP = &cp
 		case PilotAttemptReviewRound:
 			reviewAttempts = append(reviewAttempts, att)
 		case PilotAttemptManualFollowup:
@@ -1470,15 +1668,12 @@ func reconcileGoalReviewHistoryAndArtifacts(
 		armAcc.registryIncomplete = true
 	}
 
-	if goal.Outcome == PilotOutcomeAcceptedManualFollowup && manualCount == 0 {
+	if !reconcileGoalManualFollowupAndAutonomy(goal, manualCount, flowCtx, armAcc, report) {
 		complete = false
-		armAcc.registryIncomplete = true
-		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("goal %s: outcome accepted_with_manual_followup requires at least one manual_followup attempt", goal.GoalID))
 	}
 
 	if isPilotOutcomeAccepted(goal.Outcome) {
-		if !reconcileAcceptedGoalHistory(goal, len(acpReqIDs), reviewAttempts, terminalReview, terminalGroup, flowCtx, armAcc, report) {
+		if !reconcileAcceptedGoalHistory(goal, acpByReqID, lastACP, reviewAttempts, terminalReview, terminalGroup, flowCtx, armAcc, report) {
 			complete = false
 		}
 	}
@@ -1498,9 +1693,47 @@ func reconcileGoalReviewHistoryAndArtifacts(
 	return complete
 }
 
+func reconcileGoalManualFollowupAndAutonomy(
+	goal PilotGoal,
+	manualCount int,
+	flowCtx *pilotFlowContext,
+	armAcc *pilotArmAccumulator,
+	report *PilotReport,
+) bool {
+	ok := true
+	if goal.Outcome == PilotOutcomeAcceptedManualFollowup && manualCount == 0 {
+		ok = false
+		armAcc.registryIncomplete = true
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("goal %s: outcome accepted_with_manual_followup requires at least one manual_followup attempt", goal.GoalID))
+	}
+	if goal.Outcome == PilotOutcomeAcceptedAutonomous && manualCount > 0 {
+		ok = false
+		armAcc.registryIncomplete = true
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("goal %s: outcome accepted_autonomous contradicts %d manual_followup attempt(s)", goal.GoalID, manualCount))
+	}
+	if flowCtx != nil {
+		if goal.Outcome == PilotOutcomeAcceptedAutonomous && (flowCtx.hasExternalCompletion || flowCtx.hasHumanExternalAssistance || flowCtx.hasOwnerHelpEvidence) {
+			ok = false
+			armAcc.registryIncomplete = true
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: outcome accepted_autonomous contradicts linked external_completion/owner-help evidence", goal.GoalID))
+		}
+		if flowCtx.hasHumanExternalAssistance && manualCount == 0 {
+			ok = false
+			armAcc.registryIncomplete = true
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: linked human external_completion requires recorded manual_followup attempt", goal.GoalID))
+		}
+	}
+	return ok
+}
+
 func reconcileAcceptedGoalHistory(
 	goal PilotGoal,
-	acpCount int,
+	acpByReqID map[string]PilotAttempt,
+	lastACP *PilotAttempt,
 	reviewAttempts []PilotAttempt,
 	terminalReview *PilotAttempt,
 	terminalGroup string,
@@ -1509,11 +1742,29 @@ func reconcileAcceptedGoalHistory(
 	report *PilotReport,
 ) bool {
 	ok := true
-	if acpCount == 0 {
+	if len(acpByReqID) == 0 {
 		ok = false
 		armAcc.registryIncomplete = true
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("goal %s: accepted goal missing acp_request attempt", goal.GoalID))
+	} else {
+		termACP := lastACP
+		if flowCtx != nil && len(flowCtx.orderedRequestIDs) > 0 {
+			if att, found := acpByReqID[flowCtx.orderedRequestIDs[len(flowCtx.orderedRequestIDs)-1]]; found {
+				cp := att
+				termACP = &cp
+			}
+		}
+		if termACP == nil || !isPilotAttemptClaimingFinished(termACP.Status) {
+			ok = false
+			armAcc.registryIncomplete = true
+			status := ""
+			if termACP != nil {
+				status = termACP.Status
+			}
+			report.CompletenessGaps = append(report.CompletenessGaps,
+				fmt.Sprintf("goal %s: accepted goal terminal acp_request has non-finished status %q", goal.GoalID, status))
+		}
 	}
 	if len(reviewAttempts) == 0 {
 		ok = false
@@ -1866,11 +2117,14 @@ func countGoalReturns(goal PilotGoal, report *PilotReport) (repeats, sameRule, n
 
 func checkAttemptUsageAndArtifact(
 	goalID string,
+	goalAccepted bool,
 	att PilotAttempt,
 	inv PilotInvariants,
 	artifacts map[string]PilotArtifactRef,
 	linkedReviewDurations map[string]int64,
-	statsReviewProfileByAttempt map[string]string,
+	linkedACPWallClockMS map[string]int64,
+	reviewProfiles map[string]string,
+	flowCtx *pilotFlowContext,
 	models *pilotModelTracker,
 	armAcc *pilotArmAccumulator,
 	report *PilotReport,
@@ -1907,7 +2161,7 @@ func checkAttemptUsageAndArtifact(
 		complete = false
 	}
 	if ref, ok := artifacts[att.AttemptID]; ok {
-		if !reconcileAttemptWithArtifact(prefix, goalID, att, inv, ref, linkedReviewDurations, statsReviewProfileByAttempt, models, armAcc, costMismatch, report) {
+		if !reconcileAttemptWithArtifact(prefix, goalID, goalAccepted, att, inv, ref, linkedReviewDurations, linkedACPWallClockMS, reviewProfiles, flowCtx, models, armAcc, costMismatch, report) {
 			complete = false
 		}
 	}
@@ -1957,13 +2211,56 @@ func checkZeroReconciliation(prefix string, att PilotAttempt, report *PilotRepor
 	return false
 }
 
+func recordLinkedACPWallClock(
+	prefix, reqID string,
+	wallClock *int64,
+	linkedACPWallClockMS map[string]int64,
+	report *PilotReport,
+) bool {
+	if wallClock == nil {
+		return true
+	}
+	if *wallClock < 0 {
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: linked ACP artifact has negative effort.total.wall_clock_active_ms (%d)", prefix, *wallClock))
+		return false
+	}
+	if *wallClock > linkedACPWallClockMS[reqID] {
+		linkedACPWallClockMS[reqID] = *wallClock
+	}
+	return true
+}
+
+func recordRequestExternalCompletionEvidence(req *RequestMetricsReport, flowCtx *pilotFlowContext) {
+	if req == nil || flowCtx == nil {
+		return
+	}
+	if req.Autonomy.CompletedWithoutRecordedOwnerHelp != nil && !*req.Autonomy.CompletedWithoutRecordedOwnerHelp {
+		flowCtx.hasOwnerHelpEvidence = true
+	}
+	trimmed := bytes.TrimSpace(req.ExternalCompletion)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return
+	}
+	flowCtx.hasExternalCompletion = true
+	var ec PilotExternalCompletion
+	if err := json.Unmarshal(trimmed, &ec); err == nil {
+		if strings.EqualFold(strings.TrimSpace(ec.Claimed.AssistanceSource), "human") {
+			flowCtx.hasHumanExternalAssistance = true
+		}
+	}
+}
+
 func reconcileAttemptWithArtifact(
 	prefix, goalID string,
+	goalAccepted bool,
 	att PilotAttempt,
 	inv PilotInvariants,
 	ref PilotArtifactRef,
 	linkedReviewDurations map[string]int64,
-	statsReviewProfileByAttempt map[string]string,
+	linkedACPWallClockMS map[string]int64,
+	reviewProfiles map[string]string,
+	flowCtx *pilotFlowContext,
 	models *pilotModelTracker,
 	armAcc *pilotArmAccumulator,
 	costMismatch map[string]bool,
@@ -1972,19 +2269,19 @@ func reconcileAttemptWithArtifact(
 	switch {
 	case ref.RequestReport != nil:
 		reconcileRequestAgents(prefix, goalID, ref.RequestReport.Agents, inv, models, report)
-		return reconcileACPUsageArtifact(prefix, att, inv, ref, ref.RequestReport.ProjectID, ref.RequestReport.RequestID, ref.RequestReport.Flow.State, ref.RequestReport.Window, ref.RequestReport.Usage, armAcc, costMismatch, report)
+		recordRequestExternalCompletionEvidence(ref.RequestReport, flowCtx)
+		durOK := recordLinkedACPWallClock(prefix, att.RequestID, ref.RequestReport.Effort.Total.WallClockActiveMS, linkedACPWallClockMS, report)
+		return reconcileACPUsageArtifact(prefix, goalAccepted, att, inv, ref, ref.RequestReport.ProjectID, ref.RequestReport.RequestID, ref.RequestReport.Flow.State, ref.RequestReport.Window, ref.RequestReport.Usage, armAcc, costMismatch, report) && durOK
 	case ref.ReviewStats != nil:
-		return reconcileACPUsageArtifact(prefix, att, inv, ref, ref.ReviewStats.ProjectID, ref.ReviewStats.RequestID, ref.ReviewStats.RequestState, ref.ReviewStats.Window, ref.ReviewStats.ACP.Totals.Usage, armAcc, costMismatch, report)
+		durOK := recordLinkedACPWallClock(prefix, att.RequestID, ref.ReviewStats.ACP.Totals.Effort.Total.WallClockActiveMS, linkedACPWallClockMS, report)
+		return reconcileACPUsageArtifact(prefix, goalAccepted, att, inv, ref, ref.ReviewStats.ProjectID, ref.ReviewStats.RequestID, ref.ReviewStats.RequestState, ref.ReviewStats.Window, ref.ReviewStats.ACP.Totals.Usage, armAcc, costMismatch, report) && durOK
 	case ref.RevmuxReport != nil:
-		profile := statsReviewProfileByAttempt[att.AttemptID]
+		profile := reviewProfiles[att.AttemptID]
 		if profile == "" {
 			profile = inv.ReviewProfile
-			if att.Round != nil && *att.Round > 1 {
-				profile = effectiveReviewConfirmProfile(inv)
-			}
 		}
 		reconcileRevmuxReviewerModels(prefix, goalID, profile, ref.RevmuxReport, models, report)
-		return reconcileRevmuxArtifact(prefix, att, ref.RevmuxReport, linkedReviewDurations, report)
+		return reconcileRevmuxArtifact(prefix, att, ref.RevmuxReport, linkedReviewDurations, armAcc, costMismatch, report)
 	default:
 		return true
 	}
@@ -2086,8 +2383,51 @@ func markAttemptCurrenciesMismatched(man PilotStageUsage, artCost UsageCostSumma
 	}
 }
 
+func validateACPExportIdentityAndWindow(
+	prefix string,
+	goalAccepted bool,
+	att PilotAttempt,
+	inv PilotInvariants,
+	ref PilotArtifactRef,
+	artProjID, artReqID, artReqState string,
+	win MetricsWindow,
+	armAcc *pilotArmAccumulator,
+	report *PilotReport,
+) bool {
+	valid := true
+	if !ref.HasUsage || !ref.HasWindow {
+		valid = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file missing required usage or window section", prefix))
+	}
+	if artProjID != inv.Project {
+		valid = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file project_id %q != pilot invariant %q", prefix, artProjID, inv.Project))
+	}
+	if artReqID != att.RequestID {
+		valid = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file request_id %q != attempt request_id %q", prefix, artReqID, att.RequestID))
+	}
+	if win.From != nil || win.To != nil {
+		valid = false
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file uses narrowed window (from/to set); full lifetime snapshot required", prefix))
+	}
+	if artReqState != "" && (isPilotAttemptClaimingFinished(att.Status) || goalAccepted) &&
+		artReqState != "done" && artReqState != "closed_external" {
+		valid = false
+		armAcc.registryIncomplete = true
+		report.CompletenessGaps = append(report.CompletenessGaps,
+			fmt.Sprintf("%s: source_file request state %q is not closed (stale snapshot)", prefix, artReqState))
+	}
+	return valid
+}
+
 func reconcileACPUsageArtifact(
 	prefix string,
+	goalAccepted bool,
 	att PilotAttempt,
 	inv PilotInvariants,
 	ref PilotArtifactRef,
@@ -2098,40 +2438,8 @@ func reconcileACPUsageArtifact(
 	costMismatch map[string]bool,
 	report *PilotReport,
 ) bool {
-	ok := true
-	exportValid := true
-	if !ref.HasUsage || !ref.HasWindow {
-		ok = false
-		exportValid = false
-		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: source_file missing required usage or window section", prefix))
-	}
-	if artProjID != inv.Project {
-		ok = false
-		exportValid = false
-		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: source_file project_id %q != pilot invariant %q", prefix, artProjID, inv.Project))
-	}
-	if artReqID != att.RequestID {
-		ok = false
-		exportValid = false
-		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: source_file request_id %q != attempt request_id %q", prefix, artReqID, att.RequestID))
-	}
-	if win.From != nil || win.To != nil {
-		ok = false
-		exportValid = false
-		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: source_file uses narrowed window (from/to set); full lifetime snapshot required", prefix))
-	}
-	if artReqState != "" && isPilotAttemptClaimingFinished(att.Status) &&
-		artReqState != "done" && artReqState != "closed_external" {
-		ok = false
-		exportValid = false
-		armAcc.registryIncomplete = true
-		report.CompletenessGaps = append(report.CompletenessGaps,
-			fmt.Sprintf("%s: source_file request state %q is not closed on finished attempt (stale snapshot)", prefix, artReqState))
-	}
+	exportValid := validateACPExportIdentityAndWindow(prefix, goalAccepted, att, inv, ref, artProjID, artReqID, artReqState, win, armAcc, report)
+	ok := exportValid
 	orderedCounters := []struct {
 		name    string
 		counter UsageCounter
@@ -2255,17 +2563,26 @@ func reconcileRevmuxArtifact(
 	att PilotAttempt,
 	rev *PilotRevmuxArtifact,
 	linkedReviewDurations map[string]int64,
+	armAcc *pilotArmAccumulator,
+	costMismatch map[string]bool,
 	report *PilotReport,
 ) bool {
 	ok := true
 	if rev.Scope.Task != att.ReviewTask || rev.Scope.Run != att.ReviewRun {
 		ok = false
+		markAttemptCurrenciesMismatched(att.Usage, UsageCostSummary{}, costMismatch)
+		if att.Status == PilotAttemptStatusPassed {
+			armAcc.registryIncomplete = true
+		}
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("%s: source_file revmux scope (%s/%s) != attempt (%s/%s)",
 				prefix, rev.Scope.Task, rev.Scope.Run, att.ReviewTask, att.ReviewRun))
 	}
 	if !revmuxSourcesClean(rev) {
 		ok = false
+		if att.Status == PilotAttemptStatusPassed {
+			armAcc.registryIncomplete = true
+		}
 		report.CompletenessGaps = append(report.CompletenessGaps,
 			fmt.Sprintf("%s: source_file revmux run degraded or missing/mismatched sources", prefix))
 	}

@@ -242,17 +242,30 @@ type PilotFlowReviewTelemetry struct {
 	KnownTokens     *int64 `json:"known_tokens"`
 }
 
+// PilotExternalCompletion mirrors the relevant fields of domain.ExternalCompletion.
+type PilotExternalCompletion struct {
+	RequestID string `json:"request_id"`
+	Claimed   struct {
+		AssistanceSource string `json:"assistance_source"`
+	} `json:"claimed"`
+}
+
 // PilotFlowUnitArtifact mirrors store.FlowUnitHistory.
 type PilotFlowUnitArtifact struct {
 	Item struct {
-		UnitID        string `json:"unit_id"`
-		AttemptsCount *int   `json:"attempts_count"`
+		UnitID           string `json:"unit_id"`
+		AttemptsCount    *int   `json:"attempts_count"`
+		ExternalAssisted bool   `json:"external_assisted"`
 	} `json:"item"`
 	Attempts []struct {
-		AttemptSeq      int                       `json:"attempt_seq"`
-		RequestID       string                    `json:"request_id"`
-		ReviewRounds    *int                      `json:"review_rounds"`
-		ReviewTelemetry *PilotFlowReviewTelemetry `json:"review_telemetry"`
+		AttemptSeq         int                       `json:"attempt_seq"`
+		RequestID          string                    `json:"request_id"`
+		State              string                    `json:"state"`
+		CreatedAt          string                    `json:"created_at"`
+		ReviewRounds       *int                      `json:"review_rounds"`
+		ExternalCompletion *PilotExternalCompletion  `json:"external_completion"`
+		Usage              *UsageMetrics             `json:"usage"`
+		ReviewTelemetry    *PilotFlowReviewTelemetry `json:"review_telemetry"`
 	} `json:"attempts"`
 }
 
@@ -269,7 +282,8 @@ type PilotRequestReviewStatsArtifact struct {
 	} `json:"revmux"`
 	ACP struct {
 		Totals struct {
-			Usage UsageMetrics `json:"usage"`
+			Effort RoleEffortSummary `json:"effort"`
+			Usage  UsageMetrics      `json:"usage"`
 		} `json:"totals"`
 	} `json:"acp"`
 	Rounds    []PilotRequestReviewRoundArtifact `json:"rounds"`

@@ -222,7 +222,7 @@ func loadPilotFlowHistory(root *os.Root, baseDir string, manifestInfo os.FileInf
 			return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 		}
 		if itemObj := jsonObject(unitObj, "item"); itemObj != nil {
-			if err := requireCanonicalArtifactKeys(itemObj, "unit_id", "attempts_count"); err != nil {
+			if err := requireCanonicalArtifactKeys(itemObj, "unit_id", "attempts_count", "external_assisted"); err != nil {
 				return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 			}
 		}
@@ -273,7 +273,7 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 	if err != nil {
 		return err
 	}
-	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "request_state", "flow", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
+	if err := requireCanonicalArtifactKeys(keys, "card_id", "project_id", "request_id", "request_state", "flow", "effort", "autonomy", "external_completion", "window", "usage", "acp", "revmux", "rounds", "agents"); err != nil {
 		return err
 	}
 	if flowObj := jsonObject(keys, "flow"); flowObj != nil {
@@ -291,7 +291,7 @@ func parsePilotACPArtifact(data []byte, ref *PilotArtifactRef) error {
 			return err
 		}
 		totalsObj := jsonObject(acpObj, "totals")
-		if err := requireCanonicalArtifactKeys(totalsObj, "usage"); err != nil {
+		if err := requireCanonicalArtifactKeys(totalsObj, "effort", "usage"); err != nil {
 			return err
 		}
 		if revObj := jsonObject(keys, "revmux"); revObj != nil {
@@ -726,30 +726,38 @@ func validatePilotAttemptIdentity(goalID string, att PilotAttempt, uniq *pilotUn
 		}
 		uniq.acpRequestIDs[att.RequestID] = att.AttemptID
 	case PilotAttemptReviewRound:
-		if att.RequestID != "" {
-			if err := validateStrictID(fmt.Sprintf("goal %q attempt %q request_id", goalID, att.AttemptID), att.RequestID); err != nil {
-				return err
-			}
-		}
-		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_task", goalID, att.AttemptID), att.ReviewTask); err != nil {
-			return err
-		}
-		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_run", goalID, att.AttemptID), att.ReviewRun); err != nil {
-			return err
-		}
-		if att.Round != nil && *att.Round < 1 {
-			return fmt.Errorf("goal %q attempt %q: review_round round must be >= 1", goalID, att.AttemptID)
-		}
-		key := att.ReviewTask + "\x00" + att.ReviewRun
-		if prev, dup := uniq.reviewRuns[key]; dup {
-			return fmt.Errorf("duplicate review_round (%q, %q) across attempts %q and %q", att.ReviewTask, att.ReviewRun, prev, att.AttemptID)
-		}
-		uniq.reviewRuns[key] = att.AttemptID
+		return validateReviewRoundIdentity(goalID, att, uniq)
 	case PilotAttemptManualFollowup:
 		if att.RequestID != "" || att.ReviewTask != "" || att.ReviewRun != "" || att.Round != nil {
 			return fmt.Errorf("goal %q attempt %q: manual_followup must not set request_id/review_task/review_run/round", goalID, att.AttemptID)
 		}
 	}
+	return nil
+}
+
+func validateReviewRoundIdentity(goalID string, att PilotAttempt, uniq *pilotUniquenessSet) error {
+	if att.Status == PilotAttemptStatusCompleted {
+		return fmt.Errorf("goal %q attempt %q: review_round status %q is ambiguous (use passed, failed, blocked, or cancelled)", goalID, att.AttemptID, att.Status)
+	}
+	if att.RequestID != "" {
+		if err := validateStrictID(fmt.Sprintf("goal %q attempt %q request_id", goalID, att.AttemptID), att.RequestID); err != nil {
+			return err
+		}
+	}
+	if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_task", goalID, att.AttemptID), att.ReviewTask); err != nil {
+		return err
+	}
+	if err := validateStrictID(fmt.Sprintf("goal %q attempt %q review_run", goalID, att.AttemptID), att.ReviewRun); err != nil {
+		return err
+	}
+	if att.Round != nil && *att.Round < 1 {
+		return fmt.Errorf("goal %q attempt %q: review_round round must be >= 1", goalID, att.AttemptID)
+	}
+	key := att.ReviewTask + "\x00" + att.ReviewRun
+	if prev, dup := uniq.reviewRuns[key]; dup {
+		return fmt.Errorf("duplicate review_round (%q, %q) across attempts %q and %q", att.ReviewTask, att.ReviewRun, prev, att.AttemptID)
+	}
+	uniq.reviewRuns[key] = att.AttemptID
 	return nil
 }
 
