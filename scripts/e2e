@@ -264,7 +264,7 @@ def run_isolated_suite(supervisor, root, with_binaries, env, name, cmd, timeout_
     suite_env = dict(env, ARTEL_TEST_BIN_DIR=str(bin_dir))
     try:
         rc, timed_out = supervisor.run_cmd(
-            [str(with_binaries)],
+            [str(with_binaries), "--build-only", str(bin_dir)],
             cwd=root,
             env=suite_env,
             timeout_s=BUILD_BUDGET_S,
@@ -321,7 +321,8 @@ def main():
                 shared_bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-"))
                 seq_env["ARTEL_TEST_BIN_DIR"] = str(shared_bin_dir)
                 rc, timed_out = supervisor.run_cmd(
-                    [str(with_binaries)], cwd=root, env=seq_env, timeout_s=BUILD_BUDGET_S,
+                    [str(with_binaries), "--build-only", str(shared_bin_dir)],
+                    cwd=root, env=seq_env, timeout_s=BUILD_BUDGET_S,
                 )
                 if rc != 0:
                     if supervisor.is_aborted():

@@ -401,15 +401,15 @@ class BuildTests(unittest.TestCase):
             with_bin.write_text(textwrap.dedent("""\
                 #!/bin/sh
                 set -eu
-                if test -z "${ARTEL_TEST_BIN_DIR:-}"; then
-                    ARTEL_TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-stub.XXXXXXXX")
-                    export ARTEL_TEST_BIN_DIR
-                    trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
+                if test "${1:-}" = "--build-only"; then
+                    touch "$2/arteld"
+                    exit 0
                 fi
+                ARTEL_TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-stub.XXXXXXXX")
+                export ARTEL_TEST_BIN_DIR
+                trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
                 touch "$ARTEL_TEST_BIN_DIR/arteld"
-                if test "$#" -gt 0; then
-                    "$@"
-                fi
+                "$@"
             """))
             with_bin.chmod(0o755)
             (fake_root / "integrations/pi-observer/tests/preflight.mjs").write_text("process.exit(0);\n")
@@ -495,6 +495,56 @@ class BuildTests(unittest.TestCase):
                             if proc.poll() is None:
                                 proc.kill()
                                 proc.wait(timeout=5)
+
+    def test_with_test_binaries_isolates_command_runs_from_inherited_env(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            fake_bin = temp / "bin"
+            fake_bin.mkdir()
+            fake_go = fake_bin / "go"
+            fake_go.write_text(textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+                args = sys.argv[1:]
+                out = args[args.index("-o") + 1]
+                if out.endswith("/"):
+                    Path(out, "artelctl").write_text("stub")
+                else:
+                    Path(out).write_text("stub")
+            """))
+            fake_go.chmod(0o755)
+
+            inherited = temp / "inherited"
+            inherited.mkdir()
+            sentinel = inherited / "arteld"
+            sentinel.write_text("outer-sentinel")
+            env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin",
+                       TMPDIR=str(temp), ARTEL_TEST_BIN_DIR=str(inherited))
+
+            seen = []
+            for _ in range(2):
+                res = subprocess.run(
+                    [str(ROOT / "scripts/with-test-binaries"), "sh", "-c", 'printf "%s" "$ARTEL_TEST_BIN_DIR"'],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                seen.append(res.stdout)
+                self.assertNotEqual(res.stdout, str(inherited))
+                self.assertFalse(Path(res.stdout).exists(), "wrapper leaked temporary bin dir")
+            self.assertNotEqual(seen[0], seen[1])
+            self.assertEqual(sentinel.read_text(), "outer-sentinel")
+
+            build_only = temp / "build-only"
+            build_only.mkdir()
+            res_bo = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--build-only", str(build_only)],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(res_bo.returncode, 0, res_bo.stderr)
+            self.assertTrue((build_only / "arteld").exists())
+            self.assertTrue((build_only / "artelctl").exists())
+            self.assertEqual(sentinel.read_text(), "outer-sentinel")
 
     def test_go_ci_runs_full_package_suite_in_both_modes_without_vm(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

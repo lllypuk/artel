@@ -64,4 +64,4 @@ check:
 	$(MAKE) test-race
 	$(MAKE) build
 	$(MAKE) observer-check
-	$(MAKE) -j$(E2E_JOBS) test-e2e test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e
+	env -u ARTEL_TEST_BIN_DIR $(MAKE) -j$(E2E_JOBS) test-e2e test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e
