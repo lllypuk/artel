@@ -1335,3 +1335,87 @@ func assertStagedSentinelLocksCleanedOnRecovery(t *testing.T, s *store.Store, ws
 		}
 	}
 }
+
+// Observable failures (revmux 05 [1] & revmux 04 [1]):
+//   - Two accepted cards at A and descendant B (bound branch at B) with checks
+//     waived on A (non-tip) MUST NOT report ready_to_close.
+//   - When checks are waived on verified integrated tip B, ReadRequest(show)
+//     and ReadRequest(checks?revision=B) MUST report checks_waived=1,
+//     checks_satisfied, and ready_to_close.
+func TestMultiCardWaiverOnlyProgressUsesGitVerifiedBoundBranchTip(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, []domain.AcceptanceCheckSpec{
+		{ID: "chk_a", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p1"},
+	})
+	ws := NewRequestWorkspaces(s, dataDir)
+
+	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "multi-card waiver tip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created domain.Request
+	_ = json.Unmarshal(res.Body, &created)
+	startRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: created.ID},
+		uuid.NewV4().String(), store.RequestInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started domain.Request
+	_ = json.Unmarshal(startRes.Body, &started)
+
+	acceptCard := func(title, file string) string {
+		cr, _ := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: created.ID},
+			uuid.NewV4().String(), store.RequestInput{Title: title})
+		var c domain.RequestCard
+		_ = json.Unmarshal(cr.Body, &c)
+		_, _ = ws.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: c.ID, RequestID: created.ID, CardID: c.ID},
+			uuid.NewV4().String(), store.RequestInput{State: "development", ExpectedVersion: 1})
+		_ = os.WriteFile(filepath.Join(started.Workspace.Path, file), []byte(file+"\n"), 0o600)
+		runAcceptanceTestGit(t, started.Workspace.Path, "add", file)
+		runAcceptanceTestGit(t, started.Workspace.Path, "commit", "-m", file)
+		sha := runAcceptanceTestGit(t, started.Workspace.Path, "rev-parse", "HEAD")
+		_, _ = ws.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: c.ID, RequestID: created.ID, CardID: c.ID},
+			uuid.NewV4().String(), store.RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+		_, _ = ws.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: created.ID, CardID: c.ID},
+			uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
+		return sha
+	}
+	shaA := acceptCard("card A", "card_a.txt")
+	shaB := acceptCard("card B", "card_b.txt")
+
+	// Waive against older non-tip A: MUST NOT report ready_to_close!
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: created.ID, CheckID: "chk_a"},
+		uuid.NewV4().String(), store.RequestInput{CriteriaVersion: 1, Revision: shaA, Scope: "pilot", Reason: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	rawOld, err := ws.ReadRequest(t.Context(), store.RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: created.ID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawOld.(domain.Request).Progress; p == nil || p.ResultReadiness == domain.ResultReadyToClose || p.ChecksWaived != 0 {
+		t.Fatalf("waiver on non-tip A must not mark tip B ready_to_close, got %+v", p)
+	}
+
+	// Waive against Git-verified integrated tip B: show AND checks?revision=B MUST report ready_to_close!
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: created.ID, CheckID: "chk_a"},
+		uuid.NewV4().String(), store.RequestInput{CriteriaVersion: 1, Revision: shaB, Scope: "pilot", Reason: "tip"}); err != nil {
+		t.Fatal(err)
+	}
+	rawTip, err := ws.ReadRequest(t.Context(), store.RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: created.ID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawTip.(domain.Request).Progress; p == nil || p.ChecksWaived != 1 || p.VerificationReadiness != domain.VerificationChecksSatisfied || p.ResultReadiness != domain.ResultReadyToClose {
+		t.Fatalf("expected show progress ready_to_close for waived verified tip B, got %+v", p)
+	}
+	rawChecks, err := ws.ReadRequest(t.Context(), store.RequestTarget{Action: "checks", Actor: domain.RequestOwner, RequestID: created.ID}, store.RequestQuery{Revision: shaB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := rawChecks.(domain.RequestAcceptanceSnapshot).Progress; p == nil || p.ChecksWaived != 1 || p.ResultReadiness != domain.ResultReadyToClose {
+		t.Fatalf("expected checks?revision=B progress ready_to_close, got %+v", p)
+	}
+}

@@ -274,6 +274,9 @@ func loadHeadTreeSnapshotIndex(ctx context.Context, projectRoot, headRev string)
 	if err := validateSnapshotSymlinkGraph(symlinks, regularFiles, dirs); err != nil {
 		return headTreeSnapshotIndex{headRev: headRev, errReason: "unsafe_symlink_in_head"}
 	}
+	if err := verifyRawGitRegularBlobs(ctx, gitBin, projectRoot, entries); err != nil {
+		return headTreeSnapshotIndex{headRev: headRev, errReason: err.Error()}
+	}
 	return headTreeSnapshotIndex{
 		headRev:      headRev,
 		available:    true,
@@ -387,6 +390,81 @@ func parseGitSymlinkBatchStream(br *bufio.Reader, uniqueOIDs []string) (map[stri
 		targets[oid] = target
 	}
 	return targets, nil
+}
+
+// verifyRawGitRegularBlobs streams `git cat-file --batch-check` metadata (with
+// GIT_NO_LAZY_FETCH=1 and zero blob body reads) to prove every regular file
+// blob in HEAD exists locally and the cumulative exported snapshot size stays
+// within acceptanceSnapshotMaxBytes (128 MiB).
+func verifyRawGitRegularBlobs(ctx context.Context, gitBin, repoDir string, entries []gitTreeEntry) error {
+	oidCounts := make(map[string]int64)
+	uniqueOIDs := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.mode != "100644" && e.mode != "100755" {
+			continue
+		}
+		if oidCounts[e.oid] == 0 {
+			uniqueOIDs = append(uniqueOIDs, e.oid)
+		}
+		oidCounts[e.oid]++
+	}
+	if len(uniqueOIDs) == 0 {
+		return nil
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var inBuf bytes.Buffer
+	for _, oid := range uniqueOIDs {
+		inBuf.WriteString(oid)
+		inBuf.WriteByte('\n')
+	}
+	// #nosec G204 -- trusted absolute git binary checking local blob metadata only
+	cmd := exec.CommandContext(streamCtx, gitBin, "--no-replace-objects", "-C", repoDir, "cat-file", "--batch-check=%(objecttype) %(objectsize)")
+	cmd.Env = safeGitEnv()
+	cmd.Stdin = &inBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return errors.New("snapshot_blob_unavailable")
+	}
+	if err := cmd.Start(); err != nil {
+		return errors.New("snapshot_blob_unavailable")
+	}
+	checkErr := parseGitRegularBlobMetaStream(bufio.NewReader(stdout), uniqueOIDs, oidCounts)
+	if checkErr != nil {
+		cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return checkErr
+	}
+	if err := cmd.Wait(); err != nil {
+		return errors.New("snapshot_blob_unavailable")
+	}
+	return nil
+}
+
+func parseGitRegularBlobMetaStream(br *bufio.Reader, uniqueOIDs []string, oidCounts map[string]int64) error {
+	var totalBytes int64
+	for _, oid := range uniqueOIDs {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return errors.New("snapshot_blob_unavailable")
+		}
+		parts := strings.Fields(strings.TrimSpace(line))
+		if len(parts) != 2 || parts[0] != "blob" {
+			return errors.New("snapshot_blob_unavailable")
+		}
+		size, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || size < 0 {
+			return errors.New("snapshot_blob_unavailable")
+		}
+		count := oidCounts[oid]
+		if size > acceptanceSnapshotMaxBytes || count > 0 && size > (acceptanceSnapshotMaxBytes-totalBytes)/count {
+			return errors.New("snapshot_size_exceeded")
+		}
+		totalBytes += size * count
+	}
+	return nil
 }
 
 func (r *ProjectReadiness) buildVerifierPreflight(

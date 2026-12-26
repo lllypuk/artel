@@ -702,3 +702,27 @@ func WorktreePathExists(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
 }
+
+// VerifyCandidateTipForCards performs a read-only verification of binding's
+// bound branch tip and confirms every accepted card revision in cardRevs is
+// strictly an ancestor of that tip. Returns the verified tip SHA when all cards
+// are integrated into the bound branch, or an error otherwise.
+func (m Manager) VerifyCandidateTipForCards(ctx context.Context, binding store.RequestWorkspace, cardRevs []string) (string, error) {
+	verified, err := m.Verify(ctx, binding)
+	if err != nil {
+		return "", err
+	}
+	if verified.HeadRevision == "" || verified.HeadRevision != verified.BranchRevision {
+		return "", ErrBranchMismatch
+	}
+	for _, rev := range cardRevs {
+		if !validAnyCommitSHA(rev) {
+			return "", ErrRevisionMismatch
+		}
+		anc, err := isAncestor(ctx, defaultGitTimeout, binding.ProjectRoot, rev, verified.HeadRevision)
+		if err != nil || !anc {
+			return "", ErrAncestryViolation
+		}
+	}
+	return verified.HeadRevision, nil
+}

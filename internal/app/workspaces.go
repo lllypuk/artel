@@ -863,6 +863,48 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 	return fn(workdir)
 }
 
+// ReadRequest executes a request read, performing a narrow read-only Git
+// bound-branch tip verification ONLY when an open multi-card request has
+// acceptance waivers without a check run or review yet.
+func (w *RequestWorkspaces) ReadRequest(ctx context.Context, target store.RequestTarget, q store.RequestQuery) (any, error) {
+	switch target.Action {
+	case "show", "result", "checks":
+		if tip := w.ResolveVerifiedCandidateRevision(ctx, target.RequestID); tip != "" {
+			q.ResolvedCandidateRevision = tip
+		}
+	case "list":
+		if probes, err := w.store.ListCandidateRevisionProbeInputs(ctx, q.ProjectID); err == nil && len(probes) > 0 {
+			m := w.currentManager()
+			resolved := make(map[string]string, len(probes))
+			for _, p := range probes {
+				if tip, vErr := m.VerifyCandidateTipForCards(ctx, p.Workspace, p.CardRevs); vErr == nil && tip != "" {
+					resolved[p.RequestID] = tip
+				}
+			}
+			if len(resolved) > 0 {
+				q.ResolvedCandidateRevisions = resolved
+			}
+		}
+	}
+	return w.store.ReadRequest(ctx, target, q)
+}
+
+// ResolveVerifiedCandidateRevision returns the Git-verified bound branch tip
+// containing every accepted card for an open multi-card request with waivers
+// (and empty string whenever SQLite already has an authoritative revision or
+// Git ancestry cannot be proven).
+func (w *RequestWorkspaces) ResolveVerifiedCandidateRevision(ctx context.Context, requestID string) string {
+	probe, needed, err := w.store.CandidateRevisionProbeInput(ctx, requestID)
+	if err != nil || !needed {
+		return ""
+	}
+	tip, err := w.currentManager().VerifyCandidateTipForCards(ctx, probe.Workspace, probe.CardRevs)
+	if err != nil {
+		return ""
+	}
+	return tip
+}
+
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.

@@ -14,6 +14,10 @@ type RequestQuery struct {
 	Limit                            int
 	WaiversAfter                     int64
 	WaiversLimit                     int
+	// Internal Git-verified candidate tip hints populated only by app.RequestWorkspaces
+	// for open multi-card requests with waivers and no check run/review yet.
+	ResolvedCandidateRevision  string            `json:"-"`
+	ResolvedCandidateRevisions map[string]string `json:"-"`
 }
 
 // The CLI reads at most 4 MiB per response. Count encoded bytes, including
@@ -37,7 +41,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	}
 	switch t.Action {
 	case "show":
-		return t.readShowRequest()
+		return t.readShowRequest(q.ResolvedCandidateRevision)
 	case "checks":
 		return t.loadAcceptanceSnapshot(q)
 	case "card":
@@ -52,7 +56,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	case "review":
 		return t.review(t.ReviewID)
 	case "result":
-		return t.readRequestResult()
+		return t.readRequestResult(q.ResolvedCandidateRevision)
 	case "credential":
 		return nil, t.participant(q.Participant)
 	case "transitions":
@@ -63,7 +67,7 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	return t.page(q)
 }
 
-func (t *requestTx) readShowRequest() (domain.Request, error) {
+func (t *requestTx) readShowRequest(hintRevision string) (domain.Request, error) {
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.Request{}, err
@@ -74,7 +78,7 @@ func (t *requestTx) readShowRequest() (domain.Request, error) {
 	}
 	t.request.Workspace = domainRequestWorkspace(ws, found)
 	t.request.ReviewRequired = reviewRequired
-	if err := t.enrichRequestAcceptance(&t.request); err != nil {
+	if err := t.enrichRequestAcceptanceWithHint(&t.request, hintRevision); err != nil {
 		return domain.Request{}, err
 	}
 	cont, _, err := loadRequestContinuationTx(t.ctx, t.tx, t.RequestID)
@@ -82,7 +86,7 @@ func (t *requestTx) readShowRequest() (domain.Request, error) {
 		return domain.Request{}, err
 	}
 	t.request.Continuation = cont
-	candidateRev, err := t.effectiveInspectionRevision("")
+	candidateRev, err := t.effectiveInspectionRevisionWithHint("", hintRevision)
 	if err != nil {
 		return domain.Request{}, err
 	}
@@ -94,7 +98,7 @@ func (t *requestTx) readShowRequest() (domain.Request, error) {
 	return t.request, nil
 }
 
-func (t *requestTx) readRequestResult() (domain.RequestOutcome, error) {
+func (t *requestTx) readRequestResult(hintRevision string) (domain.RequestOutcome, error) {
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.RequestOutcome{}, err
@@ -104,14 +108,14 @@ func (t *requestTx) readRequestResult() (domain.RequestOutcome, error) {
 		return domain.RequestOutcome{}, err
 	}
 	t.request.ReviewRequired = reviewRequired
-	if err := t.enrichRequestAcceptance(&t.request); err != nil {
+	if err := t.enrichRequestAcceptanceWithHint(&t.request, hintRevision); err != nil {
 		return domain.RequestOutcome{}, err
 	}
 	cont, _, err := loadRequestContinuationTx(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.RequestOutcome{}, err
 	}
-	candidateRev, err := t.effectiveInspectionRevision("")
+	candidateRev, err := t.effectiveInspectionRevisionWithHint("", hintRevision)
 	if err != nil {
 		return domain.RequestOutcome{}, err
 	}
@@ -317,7 +321,7 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
 			return out, err
 		}
-		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode)
+		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode, q.ResolvedCandidateRevisions)
 		if err != nil {
 			return out, err
 		}
@@ -340,6 +344,7 @@ func (t *requestTx) hydrateListedRequest(
 	baseRev, branch, wtPath, wsState sql.NullString,
 	hasReviewCols, reqRequired bool,
 	projMode string,
+	hintRevisions map[string]string,
 ) ([]byte, error) {
 	var req domain.Request
 	if err := json.Unmarshal(data, &req); err != nil {
@@ -368,11 +373,12 @@ func (t *requestTx) hydrateListedRequest(
 	} else if cont != nil {
 		req.Continuation = cont
 	}
+	hintRev := hintRevisions[req.ID]
 	itemTx := requestTx{ctx: t.ctx, tx: t.tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
-	if err := itemTx.enrichRequestAcceptance(&req); err != nil {
+	if err := itemTx.enrichRequestAcceptanceWithHint(&req, hintRev); err != nil {
 		return nil, err
 	}
-	candidateRev, err := itemTx.effectiveInspectionRevision("")
+	candidateRev, err := itemTx.effectiveInspectionRevisionWithHint("", hintRev)
 	if err != nil {
 		return nil, err
 	}

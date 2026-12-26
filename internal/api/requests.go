@@ -140,7 +140,7 @@ func handleWorkRequestRoute(
 		return
 	}
 	if route.method == "GET" {
-		readWorkRequest(w, r, s, target, credential)
+		readWorkRequest(w, r, s, workspaces, target, credential)
 		return
 	}
 	if r.URL.RawQuery != "" {
@@ -295,13 +295,18 @@ func resolveRequestCredential(t store.RequestTarget, secret, instance, actor, be
 	return t, grant, nil
 }
 
-func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, t store.RequestTarget, grant app.RequestCredential) {
+func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces, t store.RequestTarget, grant app.RequestCredential) {
 	q, err := workQuery(r, t.Action)
 	if err != nil {
 		publicError(w, err)
 		return
 	}
-	value, err := s.ReadRequest(r.Context(), t, q)
+	var value any
+	if workspaces != nil {
+		value, err = workspaces.ReadRequest(r.Context(), t, q)
+	} else {
+		value, err = s.ReadRequest(r.Context(), t, q)
+	}
 	if err != nil {
 		publicError(w, err)
 		return

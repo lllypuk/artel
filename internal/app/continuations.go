@@ -5,6 +5,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 // InspectRequestChain returns the ordered continuation chain containing
@@ -28,7 +29,8 @@ func (w *RequestWorkspaces) InspectRequestChain(
 	for i := range chain.Nodes {
 		n := &chain.Nodes[i]
 		// If the node is still in_progress with a live ready worktree and no
-		// result yet, inspect live branch tip as HeadRevision.
+		// result yet, inspect live branch tip as HeadRevision and re-enrich
+		// multi-card waiver-only progress if applicable.
 		if n.HeadRevision == "" {
 			if ws, ok := data.Workspaces[n.RequestID]; ok && ws.State == "ready" {
 				if verified, vErr := w.currentManager().Verify(ctx, ws); vErr == nil && verified.HeadRevision != "" {
@@ -38,6 +40,9 @@ func (w *RequestWorkspaces) InspectRequestChain(
 					}
 				}
 			}
+		}
+		if n.State == "in_progress" {
+			w.enrichOpenChainNodeProgress(ctx, n)
 		}
 		if n.RequestID == chain.TargetRequestID {
 			targetBase = n.BaseRevision
@@ -65,6 +70,23 @@ func (w *RequestWorkspaces) InspectRequestChain(
 		chain.TeamSuggestion = &suggestion
 	}
 	return chain, nil
+}
+
+func (w *RequestWorkspaces) enrichOpenChainNodeProgress(ctx context.Context, n *domain.RequestChainNode) {
+	tip := w.ResolveVerifiedCandidateRevision(ctx, n.RequestID)
+	if tip == "" {
+		return
+	}
+	raw, err := w.store.ReadRequest(ctx, store.RequestTarget{
+		Action: "show", Actor: domain.RequestOwner, RequestID: n.RequestID,
+	}, store.RequestQuery{ResolvedCandidateRevision: tip})
+	if err != nil {
+		return
+	}
+	if req, ok := raw.(domain.Request); ok {
+		n.AcceptanceStatus = req.AcceptanceStatus
+		n.Progress = req.Progress
+	}
 }
 
 // EvaluateTeamSuggestion re-checks current project permissions and live daemon

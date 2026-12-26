@@ -639,12 +639,33 @@ func sharedCardRevision(cards []domain.VerifiedCard) string {
 	return first
 }
 
+func (t *requestTx) effectiveInspectionRevisionWithHint(explicitRevision, hintRevision string) (string, error) {
+	if explicitRevision != "" {
+		if !validRevision(explicitRevision) {
+			return "", domain.Invalid("exact revision required")
+		}
+		return explicitRevision, nil
+	}
+	rev, err := t.effectiveInspectionRevision("")
+	if err != nil || rev != "" {
+		return rev, err
+	}
+	if validRevision(hintRevision) {
+		return hintRevision, nil
+	}
+	return "", nil
+}
+
 func (t *requestTx) enrichRequestAcceptance(req *domain.Request) error {
+	return t.enrichRequestAcceptanceWithHint(req, "")
+}
+
+func (t *requestTx) enrichRequestAcceptanceWithHint(req *domain.Request, hintRevision string) error {
 	criteria, err := loadRequestAcceptanceCriteriaTx(t.ctx, t.tx, req.ID, req.ProjectID)
 	if err != nil || criteria == nil || len(criteria.Checks) == 0 {
 		return err
 	}
-	rev, err := t.effectiveInspectionRevision("")
+	rev, err := t.effectiveInspectionRevisionWithHint("", hintRevision)
 	if err != nil {
 		return err
 	}
@@ -659,6 +680,127 @@ func (t *requestTx) enrichRequestAcceptance(req *domain.Request) error {
 	req.AcceptanceStatus = status
 	req.AcceptanceChecks = outcomes
 	return nil
+}
+
+// CandidateRevisionProbe holds the bound workspace and accepted card revisions
+// needed to verify an integrated candidate tip in Git for a multi-card request
+// whose checks were waived without a check run or review.
+type CandidateRevisionProbe struct {
+	RequestID string
+	Workspace RequestWorkspace
+	CardRevs  []string
+}
+
+// CandidateRevisionProbeInput reports whether requestID needs a read-only Git
+// bound-branch tip verification to resolve multi-card waiver-only progress.
+func (s *Store) CandidateRevisionProbeInput(ctx context.Context, requestID string) (CandidateRevisionProbe, bool, error) {
+	if !observerUUID(requestID) {
+		return CandidateRevisionProbe{}, false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CandidateRevisionProbe{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	probe, needed, err := candidateRevisionProbeTx(ctx, tx, requestID)
+	if err != nil {
+		return CandidateRevisionProbe{}, false, err
+	}
+	return probe, needed, tx.Commit()
+}
+
+// ListCandidateRevisionProbeInputs returns only the in-progress multi-card
+// requests in projectID that need Git tip verification for waiver-only progress.
+func (s *Store) ListCandidateRevisionProbeInputs(ctx context.Context, projectID string) ([]CandidateRevisionProbe, error) {
+	if !observerUUID(projectID) {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasWaivers, err := hasTable(ctx, tx, "request_acceptance_waivers")
+	if err != nil || !hasWaivers {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT r.id
+ FROM work_requests r
+ JOIN request_acceptance_waivers w ON w.request_id = r.id
+ WHERE r.project_id=? AND json_extract(r.record,'$.state')='in_progress'`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var out []CandidateRevisionProbe
+	for _, id := range ids {
+		probe, needed, pErr := candidateRevisionProbeTx(ctx, tx, id)
+		if pErr != nil {
+			return nil, pErr
+		}
+		if needed {
+			out = append(out, probe)
+		}
+	}
+	return out, tx.Commit()
+}
+
+func candidateRevisionProbeTx(ctx context.Context, tx *sql.Tx, requestID string) (CandidateRevisionProbe, bool, error) {
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return CandidateRevisionProbe{}, false, nil
+	}
+	if req.State != "in_progress" || req.Result != nil {
+		return CandidateRevisionProbe{}, false, nil
+	}
+	criteria, err := loadRequestAcceptanceCriteriaTx(ctx, tx, requestID, req.ProjectID)
+	if err != nil || criteria == nil || len(criteria.Checks) == 0 {
+		return CandidateRevisionProbe{}, false, err
+	}
+	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req}
+	rev, err := rt.effectiveInspectionRevision("")
+	if err != nil || rev != "" {
+		return CandidateRevisionProbe{}, false, err
+	}
+	cards, _, ready, err := loadReadyCandidateCardsTx(ctx, tx, requestID, req.ProtocolVersion)
+	if err != nil || !ready || len(cards) <= 1 {
+		return CandidateRevisionProbe{}, false, nil
+	}
+	var hasWaiver bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM request_acceptance_waivers WHERE request_id=? AND criteria_version=?
+)`, requestID, criteria.Version).Scan(&hasWaiver); err != nil || !hasWaiver {
+		return CandidateRevisionProbe{}, false, err
+	}
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, requestID)
+	if err != nil || !hasWS || ws.State != RequestWorkspaceReady {
+		return CandidateRevisionProbe{}, false, err
+	}
+	cardRevs := make([]string, 0, len(cards))
+	for _, c := range cards {
+		if c.Revision != "" {
+			cardRevs = append(cardRevs, c.Revision)
+		}
+	}
+	if len(cardRevs) != len(cards) {
+		return CandidateRevisionProbe{}, false, nil
+	}
+	return CandidateRevisionProbe{RequestID: requestID, Workspace: ws, CardRevs: cardRevs}, true, nil
 }
 
 func filterRunCardsForActor(cards []domain.VerifiedCard, actor string) []domain.VerifiedCard {
@@ -693,7 +835,7 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 	}
 	runsLimit := normalizeChecksPageLimit(q.Limit)
 	waiversLimit := normalizeChecksPageLimit(q.WaiversLimit)
-	rev, err := t.effectiveInspectionRevision(q.Revision)
+	rev, err := t.effectiveInspectionRevisionWithHint(q.Revision, q.ResolvedCandidateRevision)
 	if err != nil {
 		return domain.RequestAcceptanceSnapshot{}, err
 	}
@@ -711,11 +853,12 @@ func (t *requestTx) loadAcceptanceSnapshot(q RequestQuery) (domain.RequestAccept
 	reqForProgress := t.request
 	reqForProgress.ReviewRequired = reviewRequired
 	// Request-wide progress always reflects the request's CURRENT candidate/result
-	// revision, never an arbitrary historical ?revision=... query filter.
+	// revision (including a Git-verified bound-branch tip for multi-card waived
+	// requests), never an arbitrary historical ?revision=... query filter.
 	progressRev := rev
 	progressOutcomes := outcomes
 	if q.Revision != "" {
-		currentRev, curErr := t.effectiveInspectionRevision("")
+		currentRev, curErr := t.effectiveInspectionRevisionWithHint("", q.ResolvedCandidateRevision)
 		if curErr != nil {
 			return domain.RequestAcceptanceSnapshot{}, curErr
 		}
