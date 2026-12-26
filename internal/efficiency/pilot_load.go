@@ -222,7 +222,7 @@ func loadPilotFlowHistory(root *os.Root, baseDir string, manifestInfo os.FileInf
 			return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 		}
 		if itemObj := jsonObject(unitObj, "item"); itemObj != nil {
-			if err := requireCanonicalArtifactKeys(itemObj, "unit_id", "attempts_count", "external_assisted"); err != nil {
+			if err := requireCanonicalArtifactKeys(itemObj, "unit_id", "state", "boundary", "attempts_count", "external_assisted"); err != nil {
 				return PilotFlowHistoryArtifact{}, "", fmt.Errorf("flow_history_file %q: %w", rel, err)
 			}
 		}

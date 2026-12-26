@@ -250,10 +250,19 @@ type PilotExternalCompletion struct {
 	} `json:"claimed"`
 }
 
+// PilotFlowWaits mirrors the relevant fields of store.FlowWaitsBreakdown.
+type PilotFlowWaits struct {
+	ActiveACPMS          *int64 `json:"active_acp_ms"`
+	ReviewRunWaitMS      *int64 `json:"review_run_wait_ms"`
+	HumanResponderWaitMS *int64 `json:"human_responder_wait_ms"`
+}
+
 // PilotFlowUnitArtifact mirrors store.FlowUnitHistory.
 type PilotFlowUnitArtifact struct {
 	Item struct {
 		UnitID           string `json:"unit_id"`
+		State            string `json:"state"`
+		Boundary         string `json:"boundary"`
 		AttemptsCount    *int   `json:"attempts_count"`
 		ExternalAssisted bool   `json:"external_assisted"`
 	} `json:"item"`
@@ -264,6 +273,7 @@ type PilotFlowUnitArtifact struct {
 		CreatedAt          string                    `json:"created_at"`
 		ReviewRounds       *int                      `json:"review_rounds"`
 		ExternalCompletion *PilotExternalCompletion  `json:"external_completion"`
+		Waits              *PilotFlowWaits           `json:"waits"`
 		Usage              *UsageMetrics             `json:"usage"`
 		ReviewTelemetry    *PilotFlowReviewTelemetry `json:"review_telemetry"`
 	} `json:"attempts"`

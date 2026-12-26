@@ -269,7 +269,12 @@ func makeRealStoreExports() (store.ProjectFlowMetricsReport, store.RequestReview
 			To:   "2026-12-26T10:30:00Z",
 		},
 		Unit: &store.FlowUnitHistory{
-			Item: store.FlowUnitListItem{UnitID: "unit-real-1", AttemptsCount: 1},
+			Item: store.FlowUnitListItem{
+				UnitID:        "unit-real-1",
+				State:         store.FlowUnitStateDelivered,
+				Boundary:      domain.FlowBoundaryLocalAcceptance,
+				AttemptsCount: 1,
+			},
 			Attempts: []store.FlowAttemptHistory{
 				{
 					AttemptSeq:   1,
@@ -1804,5 +1809,112 @@ func TestPilotRound7TerminalBindingNonOverlapAndAmbiguousStandaloneFail(t *testi
 		},
 	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
 		t.Fatalf("clean standalone failing revmux paired with blocked status without stats reviews must fail: err=%v rep=%v", err, rep)
+	}
+}
+
+func TestPilotRound8ZeroTurnsFlowWaitsBoundaryUnresolvedPhaseAndArtelScope(t *testing.T) {
+	validWin := map[string]any{"as_of": "2026-12-26T10:30:00Z", "from": "2026-11-28T10:30:00Z", "to": "2026-12-26T10:30:00Z"}
+
+	// 1. Full-lifetime flow export with explicit zero Usage (acp_turns=0) against 4-turn manifest must fail & block monetary savings.
+	mZeroFlow := makeBaselineWinning3PairManifest()
+	mZeroFlow.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-zero.json"
+	flowExport, _ := makeRealStoreExports()
+	flowExport.Unit.Attempts[0].Usage = store.UsageMetrics{}
+	if rep, err := writeManifestAndAnalyze(t, mZeroFlow, map[string]any{"artifacts/fh-zero.json": flowExport}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("full-lifetime flow usage with acp_turns=0 vs 4-turn manifest must fail and block monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+
+	// 2. Unresolved standalone clean failing revmux on blocked round 1 must NOT trigger false protocol_violation on round 2 confirmation model.
+	mUnres := makeBaselineWinning3PairManifest()
+	gU := &mUnres.Pairs[0].Goals[0]
+	gU.Attempts[1].Status = efficiency.PilotAttemptStatusBlocked
+	gU.Attempts[1].SourceFile = "artifacts/rev-u1.json"
+	gU.Attempts[2].SourceFile = "artifacts/rev-u2.json"
+	mUnres.Pairs[1].Goals[1].Attempts[1].SourceFile = "artifacts/rev-p2.json"
+	repUnres, err := writeManifestAndAnalyze(t, mUnres, map[string]any{
+		"artifacts/rev-u1.json": map[string]any{
+			"scope": map[string]any{"task": "t1b", "run": "01-initial"}, "sources": map[string]any{"expected": 1, "reported": 1, "degraded": []string{}},
+			"gate_passed": false, "gating_count": 1, "findings": []map[string]any{{"id": "f-1", "severity": "major"}},
+			"stats": map[string]any{"tokens": 2600},
+		},
+		"artifacts/rev-u2.json": map[string]any{
+			"scope": map[string]any{"task": "t1b", "run": "02-after-fix"},
+			"sources": map[string]any{
+				"expected": 1, "reported": 1, "degraded": []string{},
+				"agents": []map[string]any{{"name": "bugs+impl", "actual_model": "confirm-model", "degraded": false}},
+			},
+			"gate_passed": true, "gating_count": 0, "findings": []any{}, "stats": map[string]any{"tokens": 2400},
+		},
+		"artifacts/rev-p2.json": map[string]any{
+			"scope": map[string]any{"task": "t2s", "run": "01-initial"},
+			"sources": map[string]any{
+				"expected": 1, "reported": 1, "degraded": []string{},
+				"agents": []map[string]any{{"name": "bugs+impl", "actual_model": "initial-model", "degraded": false}},
+			},
+			"gate_passed": true, "gating_count": 0, "findings": []any{}, "stats": map[string]any{"tokens": 2400},
+		},
+	})
+	if err != nil || repUnres.Decision != efficiency.PilotDecisionIncompleteData || len(repUnres.ProtocolViolations) != 0 {
+		t.Fatalf("unresolved standalone phase must yield incomplete_data without false protocol_violation: err=%v decision=%v violations=%v", err, repUnres.Decision, repUnres.ProtocolViolations)
+	}
+
+	// 3. Flow unit awaiting_delivery on target_branch boundary, flow waits.active_acp_ms + review non-overlap, and waits.human_responder_wait_ms > 0.
+	mBound := makeBaselineWinning3PairManifest()
+	mBound.Pairs[0].Goals[1].AcceptanceBound = "target_branch"
+	mBound.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-await.json"
+	if rep, err := writeManifestAndAnalyze(t, mBound, map[string]any{
+		"artifacts/fh-await.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item":     map[string]any{"unit_id": "u1", "boundary": "target_branch", "state": "awaiting_delivery", "attempts_count": 1},
+				"attempts": []map[string]any{{"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("awaiting_delivery target_branch unit must fail and block monetary savings: err=%v decision=%v cost=%+v", err, rep.Decision, rep.CostComparison)
+	}
+
+	mWaits := makeBaselineWinning3PairManifest()
+	mWaits.Pairs[0].Goals[1].FlowHistoryFile = "artifacts/fh-waits.json"
+	mWaits.Pairs[0].Goals[1].TotalAcceptanceMS = i64(105_000)
+	if rep, err := writeManifestAndAnalyze(t, mWaits, map[string]any{
+		"artifacts/fh-waits.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1,
+					"waits":            map[string]any{"active_acp_ms": 90000},
+					"review_telemetry": map[string]any{"total_rounds": 1, "complete_rounds": 1, "known_duration_ms": 45000, "known_tokens": 2400},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("flow waits.active_acp_ms (90k) + review (45k) > total_acceptance_ms (105k) must fail: err=%v rep=%v", err, rep)
+	}
+
+	mWaits.Pairs[0].Goals[1].TotalAcceptanceMS = i64(200_000)
+	if rep, err := writeManifestAndAnalyze(t, mWaits, map[string]any{
+		"artifacts/fh-waits.json": map[string]any{
+			"project_id": "proj-1", "window": validWin,
+			"unit": map[string]any{
+				"item": map[string]any{"unit_id": "u1", "boundary": "local_acceptance", "state": "delivered", "attempts_count": 1},
+				"attempts": []map[string]any{{
+					"attempt_seq": 1, "request_id": "req-1s", "state": "done", "review_rounds": 1,
+					"waits": map[string]any{"human_responder_wait_ms": 5000},
+				}},
+			},
+		},
+	}); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData {
+		t.Fatalf("flow waits.human_responder_wait_ms > 0 must contradict accepted_autonomous: err=%v rep=%v", err, rep)
+	}
+
+	// 4. Artel-generated scope artel-<UUID>/02-after-fix labeled round=1 must fail and not get VerifiedFirstPass.
+	mArtelRun := makeBaselineWinning3PairManifest()
+	mArtelRun.Pairs[0].Goals[1].Attempts[0].RequestID = "11111111-1111-4111-8111-111111111111"
+	mArtelRun.Pairs[0].Goals[1].Attempts[1].ReviewTask = "artel-11111111-1111-4111-8111-111111111111"
+	mArtelRun.Pairs[0].Goals[1].Attempts[1].ReviewRun = "02-after-fix"
+	if rep, err := writeManifestAndAnalyze(t, mArtelRun, nil); err != nil || rep.Decision != efficiency.PilotDecisionIncompleteData || rep.SelfCheck.Goals[0].VerifiedFirstPass || rep.CostComparison[0].MonetarySavingsConfirmed != nil {
+		t.Fatalf("Artel 02-after-fix labeled round 1 must fail and clear first pass & monetary savings: err=%v decision=%v firstPass=%v cost=%+v", err, rep.Decision, rep.SelfCheck.Goals[0].VerifiedFirstPass, rep.CostComparison)
 	}
 }
