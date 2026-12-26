@@ -55,6 +55,25 @@ def send(data):
     print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
 
 
+def emit_newline_end_turn_and_signal(call_id, result, sig):
+    """Write a complete newline-terminated end_turn and immediately terminate
+    with sig so the client receives the full frame before EOF."""
+    line = (json.dumps({"jsonrpc": "2.0", "id": call_id, "result": result}) + "\n").encode("utf-8")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    write_fn = os.write
+    if sig == signal.SIGPIPE:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        # Trigger a spontaneous SIGPIPE on an unrelated broken pipe.
+        pr, pw = os.pipe()
+        os.close(pr)
+        write_fn(1, line)
+        write_fn(pw, b"x")
+        os.kill(os.getpid(), signal.SIGPIPE)
+    kill_fn, pid = os.kill, os.getpid()
+    write_fn(1, line)
+    kill_fn(pid, sig)
+
+
 def options():
     result = [{"id": model_option, "type": "select", "currentValue": model_value,
                "options": [{"group": "models", "name": "Models",
@@ -763,6 +782,10 @@ def handoff_e2e_prompt():
     if scenario == "adapter_sigkill":
         handoff_commit("handoff-result.txt", "adapter is killed by SIGKILL\n", "implement adapter sigkill")
         return "exit-sigkill"
+
+    if scenario == "adapter_sigpipe":
+        handoff_commit("handoff-result.txt", "adapter dies from SIGPIPE\n", "implement adapter sigpipe")
+        return "exit-sigpipe"
 
     rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
 
@@ -1484,13 +1507,16 @@ for line in sys.stdin:
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                 os.kill(os.getpid(), signal.SIGABRT)
             if result == "exit-sigkill":
-                # Flush a valid end_turn without a newline, then die to an
-                # independent SIGKILL so the scanner delivers the frame at EOF.
+                # Flush a newline-terminated end_turn and die from an
+                # independent SIGKILL so the client receives the full frame
+                # before stdout closes.
                 result = handoff_prompt_result("clean")
-                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
-                sys.stdout.flush()
-                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-                os.kill(os.getpid(), signal.SIGKILL)
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGKILL)
+            if result == "exit-sigpipe":
+                # Flush a newline-terminated end_turn and die from a
+                # spontaneous SIGPIPE on an unrelated broken pipe.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGPIPE)
             if result == "permission-denied":
                 result = handoff_prompt_result("permission")
             elif result == "permission-casefold":
@@ -1531,16 +1557,20 @@ for line in sys.stdin:
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                 os.kill(os.getpid(), signal.SIGABRT)
             if mode == "handoff-exit-sigkill":
-                # Flush a valid end_turn without a newline, then die to an
-                # independent SIGKILL so the scanner delivers the frame at EOF.
+                # Flush a newline-terminated end_turn and die from an
+                # independent SIGKILL so the client receives the full frame
+                # before stdout closes.
                 result = handoff_prompt_result("clean")
-                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
-                sys.stdout.flush()
-                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-                os.kill(os.getpid(), signal.SIGKILL)
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGKILL)
+            if mode == "handoff-exit-sigpipe":
+                # Flush a newline-terminated end_turn and die from a
+                # spontaneous SIGPIPE on an unrelated broken pipe.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGPIPE)
             scenario = mode.removeprefix("handoff-")
             scenario = {
                 "stay-alive": "clean",
+                "stay-alive-write": "clean",
                 "fallback-bad-config-number": "fallback-failed-clean",
                 "fallback-bad-config-string": "fallback-failed-casefold-rawoutput",
                 "fallback-bad-config-object": "fallback-failed-casefold-status",
@@ -1552,6 +1582,14 @@ for line in sys.stdin:
                 # Stay running after end_turn so cleanup terminates the adapter
                 # through the supervisor instead of a self-chosen exit.
                 signal.pause()
+            if mode == "handoff-stay-alive-write":
+                # Keep writing to stdout after newline-terminated end_turn with
+                # default SIGPIPE disposition; keeping stdout open through
+                # cleanup must prevent cleanup-induced SIGPIPE.
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                while True:
+                    os.write(1, b"\n")
+                    time.sleep(0.001)
             continue
         if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()

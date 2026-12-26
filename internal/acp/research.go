@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -518,18 +517,14 @@ func researchSupervisorEntrypoint() {
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
-	exited := make(chan adapterWaitOutcome, 1)
-	go func() {
-		st, _ := adapter.Wait()
-		exited <- adapterWaitOutcome{state: st}
-	}()
-	stopped := make(chan struct{})
-	go func() { _, _ = io.Copy(io.Discard, lifetime); close(stopped) }()
-	kill := func() error {
-		_ = unix.Kill(-adapter.Pid, unix.SIGKILL)
-		return adapter.Kill()
+	pid := adapter.Pid
+	kill := func(pidfd int) error {
+		killErr := killAdapterPID(pid, pidfd)
+		_ = unix.Kill(-pid, unix.SIGKILL)
+		return killErr
 	}
-	baseStatus := waitSupervisedAdapter(exited, stopped, kill, func() bool { return lifetimeClosed(lifetime) })
+	baseStatus := superviseAdapterProcess(pid, lifetime, kill)
+	_ = adapter.Release()
 	reapDescendants()
 	if payload.OmitReapedReceipt {
 		_ = statusOut.Close()
@@ -613,9 +608,14 @@ func runSupervisedResearch(ctx context.Context, t ResearchTurn, maxOutput int) (
 	}
 	cancel := context.AfterFunc(ctx, stop)
 	defer func() {
-		cancel()
-		stop()
+		cancelUnfired := cancel()
+		if result == nil && ctx.Err() == nil && cancelUnfired {
+			_ = writer.Close()
+		} else {
+			stop()
+		}
 		finalizeResearchSupervisorWait(cmd, statusCh, ctx.Err(), &res, &result)
+		stop()
 	}()
 
 	researchTestMu.RLock()

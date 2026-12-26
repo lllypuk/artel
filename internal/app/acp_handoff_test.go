@@ -608,6 +608,7 @@ func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
 		{name: "adapter_exit_nonzero", scenario: "adapter_exit_nonzero"},
 		{name: "adapter_abort", scenario: "adapter_abort"},
 		{name: "adapter_sigkill", scenario: "adapter_sigkill"},
+		{name: "adapter_sigpipe", scenario: "adapter_sigpipe"},
 		{name: "ambiguous_stop", scenario: "ambiguous_stop"},
 		{name: "no_transition", scenario: "no_transition"},
 		{name: "foreign_card", scenario: "foreign_card"},

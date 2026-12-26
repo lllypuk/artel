@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const handoffRecoveryConfigOptions = `[{"id":"model","type":"select","currentValue":"m","options":[{"value":"m"}]}]`
@@ -683,6 +685,16 @@ func handoffRecoverySignalProcessState(t *testing.T, sig syscall.Signal) *os.Pro
 	return exitErr.ProcessState
 }
 
+func handoffRecoveryWaitStatus(t *testing.T, sig syscall.Signal) unix.WaitStatus {
+	t.Helper()
+	st := handoffRecoverySignalProcessState(t, sig)
+	ws, ok := st.Sys().(syscall.WaitStatus)
+	if !ok {
+		t.Fatalf("unexpected WaitStatus type %T", st.Sys())
+	}
+	return unix.WaitStatus(ws)
+}
+
 func handoffRecoveryAssertSpontaneousVeto(t *testing.T, status supervisedStatus) {
 	t.Helper()
 	if !status.Signaled || status.ExitCode != -1 || status.Teardown {
@@ -696,41 +708,103 @@ func handoffRecoveryAssertSpontaneousVeto(t *testing.T, status supervisedStatus)
 	}
 }
 
-func handoffRecoveryStoppedKillOutcome(t *testing.T, state *os.ProcessState, killErr error) supervisedStatus {
+func waitForZombieState(t *testing.T, pid int) {
 	t.Helper()
-	exited := make(chan adapterWaitOutcome, 1)
-	stopped := make(chan struct{})
-	close(stopped)
-	return waitSupervisedAdapter(exited, stopped, func() error {
-		exited <- adapterWaitOutcome{state: state}
-		return killErr
-	}, func() bool { return true })
+	statPath := fmt.Sprintf("/proc/%d/stat", pid)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		// #nosec G304 -- Reading procfs status for a child spawned by this test.
+		data, err := os.ReadFile(statPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", statPath, err)
+		}
+		if idx := strings.LastIndexByte(string(data), ')'); idx >= 0 && idx+2 < len(data) && data[idx+2] == 'Z' {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("child %d did not enter zombie state before timeout", pid)
 }
 
-// Observable failure: when the supervisor picked the stopped branch while an
-// independent SIGKILL exit had already been reaped (or adapter.Kill returned
-// os.ErrProcessDone), it marked the existing SIGKILL status as teardown and
-// bypassed the recovery veto. The stopped branch must preserve the real crash
-// status and veto recovery.
+// Observable failure: when an adapter dies from an independent SIGKILL after
+// end_turn and remains an unreaped zombie as the lifetime pipe closes, calling
+// Kill before checking kernel exit readiness can succeed on Linux and mark the
+// crash as Teardown. The supervisor must reap the zombie before signaling and
+// keep the recovery veto.
+func TestHandoffRecoverySuperviseUnreapedSIGKILLZombie(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := os.StartProcess(python, []string{python, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"}, &os.ProcAttr{
+		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := proc.Pid
+	defer func() { _ = proc.Release() }()
+	waitForZombieState(t, pid)
+
+	lifeR, lifeW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lifeR.Close() }()
+	if err := lifeW.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	killed := false
+	status := superviseAdapterProcess(pid, lifeR, func(pidfd int) error {
+		killed = true
+		return killAdapterPID(pid, pidfd)
+	})
+	if killed {
+		t.Fatal("supervisor invoked kill on an already-waitable SIGKILL zombie")
+	}
+	handoffRecoveryAssertSpontaneousVeto(t, status)
+}
+
+// Observable failure: when lifetime EOF arrives alongside an already-waitable
+// independent SIGKILL, waitSupervisedAdapter must check tryWait before kill
+// and keep the crash non-teardown; if kill returns an error, SIGKILL also
+// stays non-teardown.
 func TestHandoffRecoveryStoppedBranchSIGKILLVetoes(t *testing.T) {
-	sigkill := handoffRecoverySignalProcessState(t, syscall.SIGKILL)
-	t.Run("already observed exit before cleanup", func(t *testing.T) {
-		exited := make(chan adapterWaitOutcome, 1)
-		exited <- adapterWaitOutcome{state: sigkill}
-		stopped := make(chan struct{})
-		close(stopped)
+	sigkill := handoffRecoveryWaitStatus(t, syscall.SIGKILL)
+	t.Run("already waitable exit on lifetime EOF", func(t *testing.T) {
+		checks := 0
 		killed := false
-		status := waitSupervisedAdapter(exited, stopped, func() error {
-			killed = true
-			return nil
-		}, func() bool { return true })
+		status := waitSupervisedAdapter(adapterSupervision{
+			tryWait: func() (supervisedStatus, bool) {
+				checks++
+				if checks == 1 {
+					return supervisedStatus{}, false
+				}
+				return waitStatusToSupervised(sigkill, false), true
+			},
+			waitEvent: func() bool { return true },
+			kill: func() error {
+				killed = true
+				return nil
+			},
+			waitBlocking: func(error) supervisedStatus {
+				t.Fatal("waitBlocking must not run when tryWait reaped the exit")
+				return supervisedStatus{}
+			},
+		})
 		if killed {
-			t.Fatal("supervisor killed an adapter whose exit was already observed")
+			t.Fatal("supervisor killed an adapter that was already waitable on lifetime EOF")
 		}
 		handoffRecoveryAssertSpontaneousVeto(t, status)
 	})
-	t.Run("Kill reports process already done", func(t *testing.T) {
-		status := handoffRecoveryStoppedKillOutcome(t, sigkill, os.ErrProcessDone)
+	t.Run("kill error keeps SIGKILL spontaneous", func(t *testing.T) {
+		status := waitSupervisedAdapter(adapterSupervision{
+			tryWait:      func() (supervisedStatus, bool) { return supervisedStatus{}, false },
+			waitEvent:    func() bool { return true },
+			kill:         func() error { return os.ErrProcessDone },
+			waitBlocking: func(killErr error) supervisedStatus { return waitStatusToSupervised(sigkill, killErr == nil) },
+		})
 		handoffRecoveryAssertSpontaneousVeto(t, status)
 	})
 }
@@ -738,8 +812,13 @@ func TestHandoffRecoveryStoppedBranchSIGKILLVetoes(t *testing.T) {
 // Observable failure: expected supervisor kill of an adapter still alive after
 // end_turn must stay teardown and must not veto recovery.
 func TestHandoffRecoveryStoppedBranchSuccessfulKillDoesNotVeto(t *testing.T) {
-	sigkill := handoffRecoverySignalProcessState(t, syscall.SIGKILL)
-	status := handoffRecoveryStoppedKillOutcome(t, sigkill, nil)
+	sigkill := handoffRecoveryWaitStatus(t, syscall.SIGKILL)
+	status := waitSupervisedAdapter(adapterSupervision{
+		tryWait:      func() (supervisedStatus, bool) { return supervisedStatus{}, false },
+		waitEvent:    func() bool { return true },
+		kill:         func() error { return nil },
+		waitBlocking: func(killErr error) supervisedStatus { return waitStatusToSupervised(sigkill, killErr == nil) },
+	})
 	if !status.Signaled || status.ExitCode != -1 || !status.Teardown {
 		t.Fatalf("status=%+v want teardown SIGKILL", status)
 	}
@@ -752,45 +831,46 @@ func TestHandoffRecoveryStoppedBranchSuccessfulKillDoesNotVeto(t *testing.T) {
 }
 
 func TestHandoffRecoveryObservedSIGKILLRemainsSpontaneous(t *testing.T) {
-	sigkill := handoffRecoverySignalProcessState(t, syscall.SIGKILL)
-	exited := make(chan adapterWaitOutcome, 1)
-	exited <- adapterWaitOutcome{state: sigkill}
-	stopped := make(chan struct{})
-	status := waitSupervisedAdapter(exited, stopped, func() error {
-		t.Fatal("kill must not run after an observed exit")
-		return nil
-	}, func() bool { return true })
+	sigkill := handoffRecoveryWaitStatus(t, syscall.SIGKILL)
+	status := waitSupervisedAdapter(adapterSupervision{
+		tryWait:   func() (supervisedStatus, bool) { return waitStatusToSupervised(sigkill, false), true },
+		waitEvent: func() bool { t.Fatal("waitEvent must not run after tryWait"); return false },
+		kill: func() error {
+			t.Fatal("kill must not run after an observed exit")
+			return nil
+		},
+		waitBlocking: func(error) supervisedStatus {
+			t.Fatal("waitBlocking must not run after tryWait")
+			return supervisedStatus{}
+		},
+	})
 	handoffRecoveryAssertSpontaneousVeto(t, status)
 }
 
-func TestHandoffRecoveryTeardownInducedSIGPIPE(t *testing.T) {
-	sigpipe := handoffRecoverySignalProcessState(t, syscall.SIGPIPE)
-	t.Run("stopped branch after reaped exit stays teardown", func(t *testing.T) {
-		status := handoffRecoveryStoppedKillOutcome(t, sigpipe, os.ErrProcessDone)
-		if !status.Signaled || status.ExitCode != -1 || !status.Teardown {
-			t.Fatalf("status=%+v want teardown SIGPIPE", status)
-		}
-	})
-	for _, tc := range []struct {
-		name           string
-		lifetimeClosed bool
-		wantTeardown   bool
-	}{
-		{"closed lifetime stays teardown", true, true},
-		{"open lifetime is spontaneous", false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			exited := make(chan adapterWaitOutcome, 1)
-			exited <- adapterWaitOutcome{state: sigpipe}
-			status := waitSupervisedAdapter(exited, make(chan struct{}), func() error {
-				t.Fatal("kill must not run after an observed exit")
-				return nil
-			}, func() bool { return tc.lifetimeClosed })
-			if !status.Signaled || status.ExitCode != -1 || status.Teardown != tc.wantTeardown {
-				t.Fatalf("status=%+v want teardown=%v", status, tc.wantTeardown)
-			}
+// Observable failure: sampling lifetime state at classification misattributed a
+// spontaneous SIGPIPE to teardown whenever the parent closed lifetime before
+// classify ran. With stdout kept open on normal completion, SIGPIPE is never
+// teardown and always vetoes recovery.
+func TestHandoffRecoverySpontaneousSIGPIPEAlwaysVetoes(t *testing.T) {
+	sigpipe := handoffRecoveryWaitStatus(t, syscall.SIGPIPE)
+	t.Run("exited before cleanup", func(t *testing.T) {
+		status := waitSupervisedAdapter(adapterSupervision{
+			tryWait:      func() (supervisedStatus, bool) { return waitStatusToSupervised(sigpipe, false), true },
+			waitEvent:    func() bool { return true },
+			kill:         func() error { t.Fatal("kill must not run"); return nil },
+			waitBlocking: func(error) supervisedStatus { t.Fatal("waitBlocking must not run"); return supervisedStatus{} },
 		})
-	}
+		handoffRecoveryAssertSpontaneousVeto(t, status)
+	})
+	t.Run("observed after kill attempt", func(t *testing.T) {
+		status := waitSupervisedAdapter(adapterSupervision{
+			tryWait:      func() (supervisedStatus, bool) { return supervisedStatus{}, false },
+			waitEvent:    func() bool { return true },
+			kill:         func() error { return nil },
+			waitBlocking: func(killErr error) supervisedStatus { return waitStatusToSupervised(sigpipe, killErr == nil) },
+		})
+		handoffRecoveryAssertSpontaneousVeto(t, status)
+	})
 }
 
 func runHandoffFixtureOutcome(t *testing.T, mode, previous string) (TurnObservation, error) {
@@ -823,8 +903,10 @@ func TestHandoffRecoveryClientFixtureOutcomes(t *testing.T) {
 		{"load history fixture stays clear when prompt has no new calls", "handoff-load-history", "developer-prev", true, HandoffClearanceClear},
 		{"spontaneous nonzero adapter exit after end_turn vetoes without changing RPC success", "handoff-exit-nonzero", "", false, HandoffClearanceVeto},
 		{"spontaneous SIGABRT after flushed end_turn vetoes without changing RPC success", "handoff-exit-signal", "", false, HandoffClearanceVeto},
-		{"independent SIGKILL after flushed end_turn vetoes without changing RPC success", "handoff-exit-sigkill", "", false, HandoffClearanceVeto},
+		{"independent SIGKILL before newline end_turn EOF vetoes without changing RPC success", "handoff-exit-sigkill", "", false, HandoffClearanceVeto},
+		{"spontaneous SIGPIPE before newline end_turn EOF vetoes without changing RPC success", "handoff-exit-sigpipe", "", false, HandoffClearanceVeto},
 		{"supervisor teardown of adapter alive after end_turn does not veto", "handoff-stay-alive", "", false, HandoffClearanceClear},
+		{"supervisor teardown keeps stdout open for adapter writing after end_turn", "handoff-stay-alive-write", "", false, HandoffClearanceClear},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
