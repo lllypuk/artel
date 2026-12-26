@@ -233,10 +233,22 @@ type ReviewConfig struct {
 	CodexSandbox   string   `json:"codex_sandbox,omitempty"`
 }
 
+const (
+	DeliveryCheckIsolationExternal = "external"
+	DeliveryCheckIsolationBwrap    = "bwrap"
+)
+
+// ValidDeliveryCheckIsolation reports whether mode is empty (defaults to
+// external trusted verifier) or an explicit supported isolation mode.
+func ValidDeliveryCheckIsolation(mode string) bool {
+	return mode == "" || mode == DeliveryCheckIsolationExternal || mode == DeliveryCheckIsolationBwrap
+}
+
 // DeliveryCheck configures one named trusted local check command with a fixed
 // argument vector (no shell, no caller-supplied parameters).
 type DeliveryCheck struct {
-	Command []string `json:"command"`
+	Command   []string `json:"command"`
+	Isolation string   `json:"isolation,omitempty"`
 }
 
 // DeliveryChecksConfig configures named trusted local checks for assembled
@@ -248,7 +260,8 @@ type DeliveryChecksConfig struct {
 }
 
 type rawDeliveryCheck struct {
-	Command []json.RawMessage `json:"command"`
+	Command   []json.RawMessage `json:"command"`
+	Isolation string            `json:"isolation,omitempty"`
 }
 
 type rawDeliveryChecksConfig struct {
@@ -415,7 +428,10 @@ func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksCon
 		if err != nil {
 			return nil, err
 		}
-		checks[name] = DeliveryCheck{Command: cmd}
+		if !ValidDeliveryCheckIsolation(chk.Isolation) {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		checks[name] = DeliveryCheck{Command: cmd, Isolation: chk.Isolation}
 	}
 	if _, ok := checks[raw.Default]; !ok {
 		return nil, errors.New("invalid ACP project delivery checks config")

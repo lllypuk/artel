@@ -313,6 +313,9 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 	case domain.RequestReview:
 		handoff = true
 		completed = true
+	case []domain.AcceptanceCheckRun:
+		handoff = true
+		completed = true
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
 		if err := t.wakeRecipient(recipient, messageID); err != nil {
@@ -472,7 +475,8 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state')='in_progress'),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesReviewFlowSQL+`),
  EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.phase='blocked'),
- EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running')),
+ (EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running'))
+  OR EXISTS(SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=?1 AND ac.state IN ('queued','running') AND ac.superseded_by='')),
  EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''),
  EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=?1 AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1),
@@ -769,6 +773,7 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  AND ` + requestSupportedProtocolSQL + `
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
+ AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
  AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator' OR ` + developerWorkRunnable + `)))`
@@ -1337,6 +1342,9 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 		return err
 	}
 	if err := s.RecoverReviews(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverAcceptanceChecks(ctx); err != nil {
 		return err
 	}
 	if err := s.RecoverBackgroundOperations(ctx); err != nil {

@@ -212,6 +212,11 @@ func (t *requestTx) checkRequestPlanWritable() error {
 	if active {
 		return domain.Conflict("request review is in progress")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("request acceptance checks are in progress")
+	}
 	return nil
 }
 

@@ -78,6 +78,8 @@ type RequestInput struct {
 	FlowTimezone        string                       `json:"flow_timezone,omitempty"`
 	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
 	ResponderKind       string                       `json:"responder_kind,omitempty"`
+	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
+	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -88,6 +90,7 @@ type RequestInput struct {
 // receipt hashes remain byte-identical with pre-claim receipts.
 type RequestTarget struct {
 	Action, Actor, RequestID, CardID, DecisionID, ReviewID string
+	CheckID                                                string `json:"CheckID,omitempty"`
 	Claim                                                  string `json:"-"`
 }
 
@@ -186,7 +189,11 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
-	case "answer", "credential":
+	case "run-checks":
+		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
+			return requestDenied()
+		}
+	case "answer", "credential", "waive-check":
 		if t.Actor != domain.RequestOwner {
 			return requestDenied()
 		}
@@ -321,7 +328,7 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 			return RequestMutationPlan{}, err
 		}
 	}
-	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" {
+	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "run-checks" {
 		return RequestMutationPlan{}, nil
 	}
 	if err = t.writableProject(t.request.ProjectID); err != nil {
@@ -365,6 +372,8 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 		return t.planCloseAction(in, projectRoot, ws, hasWS)
 	case "request-review":
 		return t.planRequestReviewAction(in, projectRoot, ws, hasWS, policy)
+	case "run-checks":
+		return t.planRunChecksAction(in, projectRoot, ws, hasWS)
 	default:
 		return RequestMutationPlan{}, nil
 	}
@@ -380,6 +389,11 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	}
 	if active {
 		return RequestMutationPlan{}, domain.Conflict("request review is in progress")
+	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return RequestMutationPlan{}, err
+	} else if activeChk {
+		return RequestMutationPlan{}, domain.Conflict("request acceptance checks are in progress")
 	}
 	c, err := t.card(t.CardID)
 	if err != nil {
@@ -435,6 +449,9 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 		return RequestMutationPlan{}, domain.Conflict("request workspace is not ready")
 	}
 	if err := t.validateCloseReview(ws, hasWS, in.Revision, cards); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if _, _, err := t.validateCloseAcceptanceChecks(in.Revision); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	return RequestMutationPlan{
@@ -599,6 +616,14 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	projectChecks, err := loadProjectAcceptanceChecksTx(t.ctx, t.tx, in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	mergedChecks, err := domain.MergeProjectAndRequestAcceptanceChecks(projectChecks, in.AcceptanceChecks)
+	if err != nil {
+		return nil, err
+	}
 	flowLink, err := t.prepareCreateRequestFlow(in)
 	if err != nil {
 		return nil, err
@@ -617,6 +642,14 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	}
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
 		return nil, err
+	}
+	if len(mergedChecks) > 0 {
+		criteria, err := persistRequestAcceptanceCriteriaTx(t.ctx, t.tx, r.ID, r.ProjectID, mergedChecks, t.now)
+		if err != nil {
+			return nil, err
+		}
+		r.AcceptanceCriteria = criteria
+		r.AcceptanceStatus = domain.AcceptanceStatusAwaitingChecks
 	}
 	if err := t.persistCreateRequestFlow(flowLink, r.ID); err != nil {
 		return nil, err
@@ -663,6 +696,10 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		return t.close(in, guard)
 	case "request-review":
 		return t.requestReview(in, guard)
+	case "run-checks":
+		return t.runChecks(in, guard)
+	case "waive-check":
+		return t.waiveAcceptanceCheck(in)
 	case "add-card":
 		return t.addCard(in)
 	case "approve-card":
@@ -734,32 +771,42 @@ func (t *requestTx) hasUnresolvedDecisions() (bool, error) {
 	return unresolved, err
 }
 
-func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
+func (t *requestTx) validateClosePreconditions(in RequestInput, guard *RequestCommitGuard) ([]domain.VerifiedCard, RequestWorkspace, bool, *domain.RequestAcceptanceCriteria, []domain.AcceptanceCheckOutcome, error) {
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
-		return nil, domain.Invalid("exact revision, verification and summary required")
+		return nil, RequestWorkspace{}, false, nil, nil, domain.Invalid("exact revision, verification and summary required")
 	}
 	if err := t.requireReviewFlowCloseReady(); err != nil {
-		return nil, err
+		return nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
-		return nil, err
+		return nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(cards, guard.ExpectedCloseCards) {
-		return nil, domain.Conflict("request cards changed during revision verification")
+		return nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("request cards changed during revision verification")
 	}
-	unresolved, err := t.hasUnresolvedDecisions()
-	if err != nil {
-		return nil, err
-	}
-	if unresolved {
-		return nil, domain.Conflict("owner decisions must be answered")
+	if unresolved, err := t.hasUnresolvedDecisions(); err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
+	} else if unresolved {
+		return nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("owner decisions must be answered")
 	}
 	storeWS, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
-		return nil, err
+		return nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	if err := t.validateCloseReview(storeWS, hasWS, in.Revision, cards); err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
+	}
+	criteria, checkOutcomes, err := t.validateCloseAcceptanceChecks(in.Revision)
+	if err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
+	}
+	return cards, storeWS, hasWS, criteria, checkOutcomes, nil
+}
+
+func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	cards, storeWS, hasWS, criteria, checkOutcomes, err := t.validateClosePreconditions(in, guard)
+	if err != nil {
 		return nil, err
 	}
 	required, err := t.effectiveReviewRequired()
@@ -770,7 +817,12 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.State = "done"
 	t.request.ReviewRequired = required
 	t.request.Workspace = ws
-	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
+	res := &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
+	if criteria != nil {
+		res.CriteriaVersion = criteria.Version
+		res.AcceptanceChecks = checkOutcomes
+	}
+	t.request.Result = res
 	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
 		return nil, err
 	}
@@ -927,6 +979,11 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 	if active {
 		return nil, domain.Conflict("request review is in progress")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, err
+	} else if activeChk {
+		return nil, domain.Conflict("request acceptance checks are in progress")
+	}
 	if !validResultText(in.Title, 1024, true) {
 		return nil, domain.Invalid("invalid title or dependencies")
 	}
@@ -1029,6 +1086,11 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 	}
 	if active {
 		return nil, domain.Conflict("request review is in progress")
+	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, err
+	} else if activeChk {
+		return nil, domain.Conflict("request acceptance checks are in progress")
 	}
 	c, err := t.card(t.CardID)
 	if err != nil {
@@ -1194,6 +1256,11 @@ func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error
 	}
 	if active {
 		return nil, domain.Conflict("request review is in progress")
+	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, err
+	} else if activeChk {
+		return nil, domain.Conflict("request acceptance checks are in progress")
 	}
 	c, err := t.card(t.CardID)
 	if err != nil {

@@ -997,6 +997,7 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, no
 		lines = append(lines, styledLine{
 			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(state), revReq, req.ID),
 		})
+		lines = appendRequestAcceptanceLines(lines, req, s.Secret)
 		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold, s.Secret)
 	}
 
@@ -1207,4 +1208,55 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		}
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func acceptanceStatusRU(status domain.RequestAcceptanceStatus) (string, string) {
+	switch status {
+	case domain.AcceptanceStatusAwaitingChecks:
+		return "ждёт обязательные проверки", ansiYellow
+	case domain.AcceptanceStatusChecksRunning:
+		return "обязательные проверки выполняются", ansiCyan
+	case domain.AcceptanceStatusChecksFailed:
+		return "обязательные проверки не пройдены", ansiRed
+	case domain.AcceptanceStatusChecksUnavailable:
+		return "обязательные проверки недоступны / заблокированы", ansiRed
+	case domain.AcceptanceStatusChecksWaived:
+		return "закрыто с исключением владельца (waiver)", ansiYellow
+	case domain.AcceptanceStatusChecksPassed:
+		return "обязательные проверки пройдены", ansiGreen
+	default:
+		return "", ""
+	}
+}
+
+func appendRequestAcceptanceLines(lines []styledLine, req *domain.Request, secret string) []styledLine {
+	if req == nil || req.AcceptanceCriteria == nil || len(req.AcceptanceCriteria.Checks) == 0 {
+		return lines
+	}
+	label, style := acceptanceStatusRU(req.AcceptanceStatus)
+	if label != "" {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf(" Приёмка (v%d): %s", req.AcceptanceCriteria.Version, label),
+			style: style,
+		})
+	}
+	for _, oc := range req.AcceptanceChecks {
+		line := fmt.Sprintf("   • [%s] %s: %s", oc.Kind, oc.CheckID, oc.Status)
+		if oc.Summary != "" {
+			line += " — " + SanitizeInline(RedactSecret(oc.Summary, secret))
+		}
+		ocStyle := ansiDim
+		switch oc.Status {
+		case string(domain.AcceptanceCheckPassed):
+			ocStyle = ansiGreen
+		case "waived":
+			ocStyle = ansiYellow
+		case string(domain.AcceptanceCheckFailed), string(domain.AcceptanceCheckUnavailable),
+			string(domain.AcceptanceCheckTimedOut), string(domain.AcceptanceCheckError),
+			string(domain.AcceptanceCheckInterrupted), "missing", "stale_revision":
+			ocStyle = ansiRed
+		}
+		lines = append(lines, styledLine{text: line, style: ocStyle})
+	}
+	return lines
 }

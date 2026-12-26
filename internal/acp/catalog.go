@@ -137,7 +137,7 @@ func cloneDeliveryChecksConfig(d *DeliveryChecksConfig) *DeliveryChecksConfig {
 	if len(d.Checks) > 0 {
 		out.Checks = make(map[string]DeliveryCheck, len(d.Checks))
 		for name, chk := range d.Checks {
-			out.Checks[name] = DeliveryCheck{Command: slices.Clone(chk.Command)}
+			out.Checks[name] = DeliveryCheck{Command: slices.Clone(chk.Command), Isolation: chk.Isolation}
 		}
 	}
 	return out

@@ -722,6 +722,8 @@ func buildMCPPostBody(toolName string, args map[string]json.RawMessage) (map[str
 		return buildMCPAskBody(args)
 	case "artel_request_review":
 		return buildMCPRequestReviewBody(args)
+	case "artel_run_checks":
+		return buildMCPRunChecksBody(args)
 	case "artel_close":
 		return buildMCPCloseBody(args)
 	default:
@@ -889,6 +891,20 @@ func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any,
 	return body, nil
 }
 
+func buildMCPRunChecksBody(args map[string]json.RawMessage) (map[string]any, error) {
+	rev, _, err := mcpArgString(args, "revision", true)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"revision": rev}
+	if cv, ok, err := mcpArgStringSlice(args, "card_versions", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["card_versions"] = cv
+	}
+	return body, nil
+}
+
 func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) {
 	rev, _, err := mcpArgString(args, "revision", true)
 	if err != nil {
@@ -977,6 +993,21 @@ func validMCPSuccessReceipt(spec mcpToolSpec, expectedRequestID string, data []b
 			Version   int64  `json:"version"`
 		}
 		return json.Unmarshal(trimmed, &receipt) == nil && receipt.RequestID == expectedRequestID && receipt.Version >= 1
+	}
+	if spec.Name == "artel_run_checks" {
+		var runs []struct {
+			ID        string `json:"id"`
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(trimmed, &runs) != nil || len(runs) == 0 {
+			return false
+		}
+		for _, r := range runs {
+			if !validCanonicalID(r.ID) || r.RequestID != expectedRequestID {
+				return false
+			}
+		}
+		return true
 	}
 	if spec.Name == "artel_start" || spec.Name == "artel_close" {
 		var receipt struct {
@@ -1262,6 +1293,28 @@ var mcpToolCatalog = []mcpToolSpec{
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "revision", "verification"),
 		AllowedArgs: mcpAllowed("revision", "verification", "card_versions", "retry_of", "idempotency_key"),
+	},
+	{
+		Name:        "artel_checks",
+		Description: "Inspect required pre-close acceptance check criteria, latest run statuses, and waivers for the current request.",
+		Method:      http.MethodGet,
+		PathSuffix:  "/checks",
+		Schema:      mcpSchema(map[string]any{}),
+		AllowedArgs: mcpAllowed(),
+	},
+	{
+		Name:            "artel_run_checks",
+		Description:     "Coordinator only: queue trusted isolated acceptance checks for the verified local revision and card versions.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/checks/run",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema: mcpSchema(map[string]any{
+			"revision":        mcpStrProp("Full verified local commit SHA"),
+			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "revision"),
+		AllowedArgs: mcpAllowed("revision", "card_versions", "idempotency_key"),
 	},
 	{
 		Name:            "artel_close",

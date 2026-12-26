@@ -902,7 +902,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
-	case "close", "request-review":
+	case "close", "request-review", "run-checks":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision

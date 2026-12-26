@@ -108,7 +108,10 @@ var flowSchema string
 //go:embed acp_handoff_schema.sql
 var acpHandoffSchema string
 
-const schemaVersion = 38
+//go:embed acceptance_checks_schema.sql
+var acceptanceChecksSchema string
+
+const schemaVersion = 39
 
 type Store struct {
 	db                  *sql.DB
@@ -481,6 +484,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateReviewFlowV36,
 		migrateFlowV37,
 		migrateACPHandoffV38,
+		migrateAcceptanceChecksV39,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

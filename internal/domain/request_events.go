@@ -15,8 +15,9 @@ const (
 	RequestEventClosedExternal    = "request_closed_external"
 	RequestEventCardDone          = "card_done"
 
-	RequestBlockSourceACP    = "acp"
-	RequestBlockSourceReview = "review"
+	RequestBlockSourceACP             = "acp"
+	RequestBlockSourceReview          = "review"
+	RequestBlockSourceAcceptanceCheck = "acceptance_check"
 )
 
 // RequestEvent represents a durable, replayable, privacy-safe lifecycle event
@@ -37,6 +38,8 @@ type RequestEvent struct {
 	Participant string `json:"participant,omitempty"`
 	ReviewID    string `json:"review_id,omitempty"`
 	ReviewState string `json:"review_state,omitempty"`
+	CheckRunID  string `json:"check_run_id,omitempty"`
+	CheckState  string `json:"check_state,omitempty"`
 }
 
 // ValidRequestEventKind reports whether kind is a supported autonomous request event kind.
@@ -67,6 +70,11 @@ func ValidRequestBlockReviewState(state string) bool {
 	}
 }
 
+// ValidRequestBlockCheckState reports whether state is a valid acceptance check block state.
+func ValidRequestBlockCheckState(state string) bool {
+	return AcceptanceCheckRunState(state).IsBlocking()
+}
+
 func isCanonicalUUID(s string) bool {
 	u, err := uuid.Parse(s)
 	return err == nil && u != uuid.Nil() && u.String() == s
@@ -95,7 +103,8 @@ func (e RequestEvent) Validate() error {
 		return e.validateCompleted()
 	case RequestEventClosedExternal:
 		if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
-			e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" {
+			e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
+			e.CheckRunID != "" || e.CheckState != "" {
 			return Invalid("invalid request_closed_external event metadata")
 		}
 		return nil
@@ -126,7 +135,7 @@ func (e RequestEvent) validateDecision() error {
 	if !isCanonicalUUID(e.DecisionID) || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" {
 		return Invalid("invalid decision event metadata")
 	}
-	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" {
+	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
 		return Invalid("invalid decision event metadata")
 	}
 	return nil
@@ -136,7 +145,7 @@ func (e RequestEvent) validateCardDone() error {
 	if !isCanonicalUUID(e.CardID) || e.CardVersion < 1 || !isCanonicalRevision(e.Revision) {
 		return Invalid("invalid card_done event metadata")
 	}
-	if e.DecisionID != "" || e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" {
+	if e.DecisionID != "" || e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
 		return Invalid("invalid card_done event metadata")
 	}
 	return nil
@@ -146,7 +155,7 @@ func (e RequestEvent) validateCompleted() error {
 	if !isCanonicalRevision(e.Revision) || e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 {
 		return Invalid("invalid request_completed event metadata")
 	}
-	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" {
+	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
 		return Invalid("invalid request_completed event metadata")
 	}
 	return nil
@@ -158,15 +167,33 @@ func (e RequestEvent) validateBlocked() error {
 	}
 	switch e.BlockSource {
 	case RequestBlockSourceACP:
-		if e.ReviewID != "" || e.ReviewState != "" || (e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
-			return Invalid("invalid acp work_blocked event metadata")
-		}
+		return e.validateBlockedACP()
 	case RequestBlockSourceReview:
-		if !isCanonicalUUID(e.ReviewID) || !ValidRequestBlockReviewState(e.ReviewState) || (e.Participant != "" && e.Participant != Coordinator) {
-			return Invalid("invalid review work_blocked event metadata")
-		}
+		return e.validateBlockedReview()
+	case RequestBlockSourceAcceptanceCheck:
+		return e.validateBlockedAcceptanceCheck()
 	default:
 		return Invalid("invalid work_blocked block_source")
+	}
+}
+
+func (e RequestEvent) validateBlockedACP() error {
+	if e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" || (e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
+		return Invalid("invalid acp work_blocked event metadata")
+	}
+	return nil
+}
+
+func (e RequestEvent) validateBlockedReview() error {
+	if e.CheckRunID != "" || e.CheckState != "" || !isCanonicalUUID(e.ReviewID) || !ValidRequestBlockReviewState(e.ReviewState) || (e.Participant != "" && e.Participant != Coordinator) {
+		return Invalid("invalid review work_blocked event metadata")
+	}
+	return nil
+}
+
+func (e RequestEvent) validateBlockedAcceptanceCheck() error {
+	if e.ReviewID != "" || e.ReviewState != "" || !isCanonicalUUID(e.CheckRunID) || !ValidRequestBlockCheckState(e.CheckState) || (e.Participant != "" && e.Participant != Coordinator) {
+		return Invalid("invalid acceptance_check work_blocked event metadata")
 	}
 	return nil
 }

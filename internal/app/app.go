@@ -30,21 +30,22 @@ const (
 // Command is a typed canonical payload; pointers distinguish omission from empty
 // text. The HTTP adapter must reject unknown fields and select the action/IDs.
 type Command struct {
-	Action               string             `json:"action"`
-	ProjectID            string             `json:"project_id,omitempty"`
-	TaskID               string             `json:"task_id,omitempty"`
-	Name                 *string            `json:"name,omitempty"`
-	RootPath             *string            `json:"root_path,omitempty"`
-	Description          *string            `json:"description,omitempty"`
-	ReviewMode           *domain.ReviewMode `json:"review_mode,omitempty"`
-	Title                *string            `json:"title,omitempty"`
-	AcceptanceCriteria   *string            `json:"acceptance_criteria,omitempty"`
-	Archived             *bool              `json:"archived,omitempty"`
-	State                domain.State       `json:"state,omitempty"`
-	TaskIDs              []string           `json:"task_ids,omitempty"`
-	ExpectedVersion      int64              `json:"expected_version,omitempty"`
-	ExpectedQueueVersion int64              `json:"expected_queue_version,omitempty"`
-	ExpectedResultID     *string            `json:"expected_result_id,omitempty"`
+	Action               string                        `json:"action"`
+	ProjectID            string                        `json:"project_id,omitempty"`
+	TaskID               string                        `json:"task_id,omitempty"`
+	Name                 *string                       `json:"name,omitempty"`
+	RootPath             *string                       `json:"root_path,omitempty"`
+	Description          *string                       `json:"description,omitempty"`
+	ReviewMode           *domain.ReviewMode            `json:"review_mode,omitempty"`
+	AcceptanceChecks     *[]domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
+	Title                *string                       `json:"title,omitempty"`
+	AcceptanceCriteria   *string                       `json:"acceptance_criteria,omitempty"`
+	Archived             *bool                         `json:"archived,omitempty"`
+	State                domain.State                  `json:"state,omitempty"`
+	TaskIDs              []string                      `json:"task_ids,omitempty"`
+	ExpectedVersion      int64                         `json:"expected_version,omitempty"`
+	ExpectedQueueVersion int64                         `json:"expected_queue_version,omitempty"`
+	ExpectedResultID     *string                       `json:"expected_result_id,omitempty"`
 }
 
 type Service struct {
@@ -219,6 +220,13 @@ func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) 
 		}
 		p.ReviewMode = *c.ReviewMode
 	}
+	if c.AcceptanceChecks != nil {
+		normalized, err := domain.ValidateAcceptanceCheckSpecs(*c.AcceptanceChecks)
+		if err != nil {
+			return nil, err
+		}
+		p.AcceptanceChecks = normalized
+	}
 	if err := validateProject(p); err != nil {
 		return nil, err
 	}
@@ -271,6 +279,13 @@ func applyProjectFields(p *domain.Project, c Command) error {
 			p.ReviewMode = *c.ReviewMode
 		}
 	}
+	if c.AcceptanceChecks != nil {
+		normalized, err := domain.ValidateAcceptanceCheckSpecs(*c.AcceptanceChecks)
+		if err != nil {
+			return err
+		}
+		p.AcceptanceChecks = normalized
+	}
 	if c.RootPath != nil {
 		p.RootPath, err = canonicalRoot(*c.RootPath)
 		if err != nil {
@@ -293,7 +308,7 @@ func editProject(snap *store.Snapshot, c Command, now string, e *store.Event) (a
 	}
 	before := *p
 	// Only an explicit unarchive may change an archived project.
-	if p.Archived && (c.Archived == nil || *c.Archived || c.Name != nil || c.RootPath != nil || c.Description != nil || c.ReviewMode != nil) {
+	if p.Archived && (c.Archived == nil || *c.Archived || c.Name != nil || c.RootPath != nil || c.Description != nil || c.ReviewMode != nil || c.AcceptanceChecks != nil) {
 		return nil, domain.Conflict("project is archived")
 	}
 	if err := applyProjectFields(p, c); err != nil {
@@ -305,7 +320,7 @@ func editProject(snap *store.Snapshot, c Command, now string, e *store.Event) (a
 	if err := checkArchive(snap, p, before.Archived); err != nil {
 		return nil, err
 	}
-	if *p != before {
+	if !reflect.DeepEqual(*p, before) {
 		p.Version++
 		p.UpdatedAt = now
 		addChange(e, "project", p.ID, before, *p)
