@@ -125,7 +125,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountFlow(mux, s)
 	mountOverview(mux, s)
 	mountKanban(mux, s, cfg.workspaces)
-	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment, cfg.workspaces)
+	mountProjects(ctx, mux, s, cfg.readiness, cfg.projectAttachment, cfg.workspaces)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
 	mux.Handle("GET /healthz", Handler())

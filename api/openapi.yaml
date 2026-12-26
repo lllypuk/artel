@@ -4898,6 +4898,7 @@ components:
         status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
         required: {type: boolean}
         configured: {type: boolean}
+        checked_head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         prlimit_ok: {type: boolean}
         profiles:
           type: array

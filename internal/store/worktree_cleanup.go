@@ -157,7 +157,7 @@ func requestHasActiveExecutionForCleanupTx(ctx context.Context, tx *sql.Tx, requ
 		{"acp_assignments", "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))"},
 		{"request_reviews", "SELECT EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))"},
 		{"request_acceptance_runs", "SELECT EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=? AND state IN ('queued','running'))"},
-		{"request_deliveries", "SELECT EXISTS(SELECT 1 FROM request_deliveries WHERE request_id=? AND state IN ('pending','dispatching','unknown'))"},
+		{"request_deliveries", "SELECT EXISTS(SELECT 1 FROM request_deliveries WHERE request_id=? AND state IN ('in_progress','unknown'))"},
 	}
 	for _, q := range queries {
 		exists, err := hasTable(ctx, tx, q.table)
@@ -184,14 +184,22 @@ func requestReferencedByOpenDeliveryGroupTx(ctx context.Context, tx *sql.Tx, req
 		return false, err
 	}
 	var count int
+	// A delivery unit is settled only when merge_target_branch succeeded AND no
+	// delivery action on that unit remains in_progress or unknown.
 	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_group_members m
  JOIN delivery_groups g ON g.id=m.group_id
  WHERE m.request_id=?
  AND EXISTS(
   SELECT 1 FROM delivery_units u WHERE u.group_id=g.id
-  AND NOT EXISTS(
-   SELECT 1 FROM delivery_unit_deliveries d
-   WHERE d.unit_id=u.id AND d.state='completed'
+  AND (
+   NOT EXISTS(
+    SELECT 1 FROM delivery_unit_deliveries d
+    WHERE d.unit_id=u.id AND d.action='merge_target_branch' AND d.state='succeeded'
+   )
+   OR EXISTS(
+    SELECT 1 FROM delivery_unit_deliveries d
+    WHERE d.unit_id=u.id AND d.state IN ('in_progress','unknown')
+   )
   )
  )`, requestID).Scan(&count)
 	if err != nil {

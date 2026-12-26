@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -67,12 +69,13 @@ type RequiredCheckPreflight struct {
 // VerifierReadinessCheck summarizes trusted verifier availability inside
 // ProjectReadinessReport without leaking host filesystem paths or secrets.
 type VerifierReadinessCheck struct {
-	Status     CheckStatus                `json:"status"`
-	Required   bool                       `json:"required"`
-	Configured bool                       `json:"configured"`
-	PrlimitOK  *bool                      `json:"prlimit_ok,omitempty"`
-	Profiles   []VerifierProfilePreflight `json:"profiles"`
-	Issues     []ReadinessIssue           `json:"issues"`
+	Status              CheckStatus                `json:"status"`
+	Required            bool                       `json:"required"`
+	Configured          bool                       `json:"configured"`
+	CheckedHeadRevision string                     `json:"checked_head_revision,omitempty"`
+	PrlimitOK           *bool                      `json:"prlimit_ok,omitempty"`
+	Profiles            []VerifierProfilePreflight `json:"profiles"`
+	Issues              []ReadinessIssue           `json:"issues"`
 }
 
 // ProjectPreflightReport is the dedicated read-only dependency and tool
@@ -118,9 +121,14 @@ func (r *ProjectReadiness) Preflight(ctx context.Context, projectID string, chec
 		return ProjectPreflightReport{}, err
 	}
 
+	headRev := ""
+	if readinessRep.Checks.Workspace.HeadRevision != nil {
+		headRev = *readinessRep.Checks.Workspace.HeadRevision
+	}
+	wsInspect := r.manager.InspectProject(ctx, p.RootPath)
 	execRoles := buildExecutorPreflight(snap, hasACPProj, acpProj, readinessRep.Checks.ACP)
 	verifierCheck, requiredOutcomes := r.buildVerifierPreflight(
-		snap, p.RootPath, hasACPProj, acpProj, reqChecks, checkProfiles,
+		ctx, snap, p.RootPath, wsInspect.RepoCommonDir, headRev, hasACPProj, acpProj, reqChecks, checkProfiles,
 	)
 
 	execOK := readinessRep.Checks.Project.Status == CheckPass &&
@@ -222,9 +230,54 @@ func buildExecutorPreflight(
 	}
 }
 
+type headTreeSnapshotIndex struct {
+	headRev      string
+	available    bool
+	regularFiles map[string]struct{}
+	dirs         map[string]struct{}
+	symlinks     map[string]string
+	errReason    string
+}
+
+func loadHeadTreeSnapshotIndex(ctx context.Context, projectRoot, headRev string) headTreeSnapshotIndex {
+	if projectRoot == "" || headRev == "" {
+		return headTreeSnapshotIndex{errReason: "head_revision_unavailable"}
+	}
+	gitBin, err := resolveTrustedGitBinary()
+	if err != nil {
+		return headTreeSnapshotIndex{headRev: headRev, errReason: "git_unavailable"}
+	}
+	entries, err := listRawGitTreeEntries(ctx, gitBin, projectRoot, headRev)
+	if err != nil {
+		return headTreeSnapshotIndex{headRev: headRev, errReason: "git_tree_unreadable"}
+	}
+	regularFiles, dirs, err := validateTreeEntryPaths("/snapshot", entries)
+	if err != nil {
+		return headTreeSnapshotIndex{headRev: headRev, errReason: "invalid_git_tree"}
+	}
+	symlinks := make(map[string]string)
+	for _, e := range entries {
+		if e.mode == "120000" {
+			_, cleanRel, skip, vErr := validateSnapshotPath("/snapshot", e.path)
+			if vErr != nil || skip {
+				return headTreeSnapshotIndex{headRev: headRev, errReason: "invalid_git_tree"}
+			}
+			symlinks[filepath.ToSlash(cleanRel)] = e.oid
+		}
+	}
+	return headTreeSnapshotIndex{
+		headRev:      headRev,
+		available:    true,
+		regularFiles: regularFiles,
+		dirs:         dirs,
+		symlinks:     symlinks,
+	}
+}
+
 func (r *ProjectReadiness) buildVerifierPreflight(
+	ctx context.Context,
 	snap *ACPRuntimeSnapshot,
-	projectRoot string,
+	projectRoot, repoCommonDir, headRev string,
 	hasACPProj bool,
 	proj acp.Project,
 	reqChecks []domain.AcceptanceCheckSpec,
@@ -232,10 +285,11 @@ func (r *ProjectReadiness) buildVerifierPreflight(
 ) (VerifierReadinessCheck, []RequiredCheckPreflight) {
 	required := len(reqChecks) > 0 || len(filterProfiles) > 0
 	out := VerifierReadinessCheck{
-		Required:   required,
-		Configured: hasACPProj && proj.DeliveryChecks != nil && len(proj.DeliveryChecks.Checks) > 0,
-		Profiles:   []VerifierProfilePreflight{},
-		Issues:     []ReadinessIssue{},
+		Required:            required,
+		Configured:          hasACPProj && proj.DeliveryChecks != nil && len(proj.DeliveryChecks.Checks) > 0,
+		CheckedHeadRevision: headRev,
+		Profiles:            []VerifierProfilePreflight{},
+		Issues:              []ReadinessIssue{},
 	}
 	reqOutcomes := make([]RequiredCheckPreflight, 0, len(reqChecks))
 
@@ -271,15 +325,27 @@ func (r *ProjectReadiness) buildVerifierPreflight(
 		})
 	}
 
-	protected := r.preflightProtectedPaths(snap)
+	protected, repoRootErr := r.preflightProtectedPaths(ctx, snap, projectRoot, repoCommonDir)
+	if repoRootErr != nil {
+		out.Issues = append(out.Issues, ReadinessIssue{
+			Code:    "verifier_repo_roots_unverified",
+			Message: "project repository boundary roots could not be verified for verifier isolation",
+		})
+	}
+	var headTree *headTreeSnapshotIndex
+	if anyCheckHasRequiredPaths(proj.DeliveryChecks.Checks) {
+		idx := loadHeadTreeSnapshotIndex(ctx, projectRoot, headRev)
+		headTree = &idx
+	}
+
 	names := collectVerifierProfileNames(proj.DeliveryChecks.Checks, filterProfiles)
-	profileReady, profiles, allPass := inspectVerifierProfiles(names, proj.DeliveryChecks.Checks, prlimitBin, prlimitOK, projectRoot, protected)
+	profileReady, profiles, allPass := inspectVerifierProfiles(names, proj.DeliveryChecks.Checks, prlimitBin, prlimitOK, repoCommonDir, protected, headTree)
 	out.Profiles = profiles
-	if !prlimitOK {
+	if !prlimitOK || repoRootErr != nil {
 		allPass = false
 	}
 
-	reqOutcomes, reqOK, reqIssues := evaluateRequiredCheckPreflights(reqChecks, proj.DeliveryChecks.Checks, profileReady, prlimitBin, prlimitOK, projectRoot, protected)
+	reqOutcomes, reqOK, reqIssues := evaluateRequiredCheckPreflights(reqChecks, proj.DeliveryChecks.Checks, profileReady, prlimitBin, prlimitOK, repoCommonDir, protected, headTree)
 	out.Issues = append(out.Issues, reqIssues...)
 	if !reqOK {
 		allPass = false
@@ -293,7 +359,16 @@ func (r *ProjectReadiness) buildVerifierPreflight(
 	return out, reqOutcomes
 }
 
-func (r *ProjectReadiness) preflightProtectedPaths(snap *ACPRuntimeSnapshot) []string {
+func anyCheckHasRequiredPaths(checks map[string]acp.DeliveryCheck) bool {
+	for _, c := range checks {
+		if len(c.RequiredPaths) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ProjectReadiness) preflightProtectedPaths(ctx context.Context, snap *ACPRuntimeSnapshot, projectRoot, repoCommonDir string) ([]string, error) {
 	var protected []string
 	if snap != nil {
 		protected = append(protected, snap.ForbiddenRoots...)
@@ -304,7 +379,15 @@ func (r *ProjectReadiness) preflightProtectedPaths(snap *ACPRuntimeSnapshot) []s
 	if r.paths.TokenFile != "" {
 		protected = append(protected, filepath.Clean(r.paths.TokenFile))
 	}
-	return protected
+	if projectRoot != "" {
+		roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
+		if err != nil {
+			protected = append(protected, repositoryBoundaryRoots(projectRoot, repoCommonDir)...)
+			return protected, err
+		}
+		protected = append(protected, roots...)
+	}
+	return protected, nil
 }
 
 func collectVerifierProfileNames(checks map[string]acp.DeliveryCheck, filterProfiles []string) []string {
@@ -329,8 +412,9 @@ func inspectVerifierProfiles(
 	checks map[string]acp.DeliveryCheck,
 	prlimitBin string,
 	prlimitOK bool,
-	projectRoot string,
+	repoCommonDir string,
 	protected []string,
+	headTree *headTreeSnapshotIndex,
 ) (map[string]VerifierProfilePreflight, []VerifierProfilePreflight, bool) {
 	profileReady := make(map[string]VerifierProfilePreflight, len(names))
 	profiles := make([]VerifierProfilePreflight, 0, len(names))
@@ -353,7 +437,7 @@ func inspectVerifierProfiles(
 			allPass = false
 			continue
 		}
-		pf := inspectVerifierProfile(name, chk, prlimitBin, prlimitOK, projectRoot, protected)
+		pf := inspectVerifierProfile(name, chk, prlimitBin, prlimitOK, repoCommonDir, protected, headTree)
 		profiles = append(profiles, pf)
 		profileReady[name] = pf
 		if pf.Status != CheckPass {
@@ -369,8 +453,9 @@ func evaluateRequiredCheckPreflights(
 	profileReady map[string]VerifierProfilePreflight,
 	prlimitBin string,
 	prlimitOK bool,
-	projectRoot string,
+	repoCommonDir string,
 	protected []string,
+	headTree *headTreeSnapshotIndex,
 ) ([]RequiredCheckPreflight, bool, []ReadinessIssue) {
 	reqOutcomes := make([]RequiredCheckPreflight, 0, len(reqChecks))
 	var issues []ReadinessIssue
@@ -379,7 +464,7 @@ func evaluateRequiredCheckPreflights(
 		pf, ok := profileReady[rc.Profile]
 		if !ok {
 			if chk, exists := checks[rc.Profile]; exists {
-				pf = inspectVerifierProfile(rc.Profile, chk, prlimitBin, prlimitOK, projectRoot, protected)
+				pf = inspectVerifierProfile(rc.Profile, chk, prlimitBin, prlimitOK, repoCommonDir, protected, headTree)
 				profileReady[rc.Profile] = pf
 				ok = true
 			}
@@ -423,8 +508,9 @@ func inspectVerifierProfile(
 	chk acp.DeliveryCheck,
 	prlimitBin string,
 	prlimitOK bool,
-	projectRoot string,
+	repoCommonDir string,
 	protected []string,
+	headTree *headTreeSnapshotIndex,
 ) VerifierProfilePreflight {
 	isolation := chk.Isolation
 	if isolation == "" {
@@ -469,7 +555,7 @@ func inspectVerifierProfile(
 			Code:    "verifier_executable_unavailable",
 			Message: "verifier command is empty",
 		})
-	} else if _, err := resolveVerifiedCheckExecutable(chk.Command[0], protected, ""); err != nil {
+	} else if _, err := resolveVerifiedCheckExecutable(chk.Command[0], protected, repoCommonDir); err != nil {
 		pf.Issues = append(pf.Issues, ReadinessIssue{
 			Code:    "verifier_executable_unavailable",
 			Message: "verifier executable is missing, not executable, or inside a protected root",
@@ -494,12 +580,12 @@ func inspectVerifierProfile(
 	}
 
 	for _, relPath := range chk.RequiredPaths {
-		ps := checkRequiredRepoPath(projectRoot, relPath)
+		ps := checkRequiredCommittedPath(headTree, relPath)
 		pf.Paths = append(pf.Paths, ps)
 		if !ps.Available {
 			pf.Issues = append(pf.Issues, ReadinessIssue{
 				Code:    "verifier_dependency_path_missing",
-				Message: "required project dependency path " + relPath + " is missing or inaccessible",
+				Message: "required committed project dependency path " + relPath + " is missing from pinned HEAD",
 			})
 		}
 	}
@@ -524,6 +610,9 @@ func checkToolInPATH(tool, pathEnv string, requireBwrapMounted bool) ToolPreflig
 		}
 		resolved, err := filepath.EvalSymlinks(cand)
 		if err != nil {
+			continue
+		}
+		if unix.Faccessat(unix.AT_FDCWD, resolved, unix.X_OK, unix.AT_EACCESS) != nil {
 			continue
 		}
 		if requireBwrapMounted && !isBwrapMountedSystemPath(resolved) {
@@ -552,21 +641,27 @@ func isBwrapMountedSystemPath(resolved string) bool {
 	return false
 }
 
-func checkRequiredRepoPath(projectRoot, relPath string) PathPreflightStatus {
+func checkRequiredCommittedPath(headTree *headTreeSnapshotIndex, relPath string) PathPreflightStatus {
 	clean := filepath.Clean(relPath)
-	if projectRoot == "" || filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+	if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return PathPreflightStatus{Path: relPath, Available: false, Reason: "invalid_path"}
 	}
-	full := filepath.Join(projectRoot, clean)
-	if !within(projectRoot, full) {
-		return PathPreflightStatus{Path: relPath, Available: false, Reason: "path_escapes_project"}
+	if headTree == nil || !headTree.available {
+		reason := "head_revision_unavailable"
+		if headTree != nil && headTree.errReason != "" {
+			reason = headTree.errReason
+		}
+		return PathPreflightStatus{Path: relPath, Available: false, Reason: reason}
 	}
-	if _, err := os.Lstat(full); err != nil {
-		return PathPreflightStatus{Path: relPath, Available: false, Reason: "not_found"}
+	slashRel := filepath.ToSlash(clean)
+	if _, ok := headTree.regularFiles[slashRel]; ok {
+		return PathPreflightStatus{Path: relPath, Available: true}
 	}
-	resolved, err := filepath.EvalSymlinks(full)
-	if err != nil || !within(projectRoot, resolved) {
-		return PathPreflightStatus{Path: relPath, Available: false, Reason: "unsafe_symlink"}
+	if _, ok := headTree.dirs[slashRel]; ok {
+		return PathPreflightStatus{Path: relPath, Available: true}
 	}
-	return PathPreflightStatus{Path: relPath, Available: true}
+	if _, isLink := headTree.symlinks[slashRel]; isLink {
+		return PathPreflightStatus{Path: relPath, Available: true}
+	}
+	return PathPreflightStatus{Path: relPath, Available: false, Reason: "not_committed_in_head"}
 }

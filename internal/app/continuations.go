@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -92,43 +93,55 @@ func (r *ProjectReadiness) EvaluateTeamSuggestion(
 		return domain.ContinuationTeamSuggestion{Coordinator: coord, Developer: dev, CanReuseAll: false}
 	}
 
+	snap := r.snapshot()
+	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, projectID)
 	projectPermitted := rep.Checks.Project.Status == CheckPass && rep.Checks.Workspace.Status == CheckPass
-	if coord.SuggestedProfile == nil {
-		coord.SuggestedProfile = cloneConfiguredProfileRef(rep.Configured.CoordinatorProfile)
-	}
-	if dev.SuggestedProfile == nil {
-		dev.SuggestedProfile = cloneConfiguredProfileRef(rep.Configured.DeveloperProfile)
-	}
-
-	coord.PermissionsOK = projectPermitted && rep.Configured.ACPProjectConfigured && rep.Configured.CoordinatorProfileConfigured
-	dev.PermissionsOK = projectPermitted && rep.Configured.ACPProjectConfigured && rep.Configured.DeveloperProfileConfigured
-
-	coord.Available = coord.PermissionsOK && rep.Checks.ACP.Artelctl.Status == CheckPass && rep.Checks.ACP.Coordinator.Status == CheckPass
-	dev.Available = dev.PermissionsOK && rep.Checks.ACP.Artelctl.Status == CheckPass && rep.Checks.ACP.Developer.Status == CheckPass
-
-	collectIssues := func(dst *domain.ContinuationTeamRole, roleCheck RoleReadinessCheck) {
-		for _, iss := range rep.Checks.Project.Issues {
-			dst.Issues = append(dst.Issues, iss.Code)
-		}
-		for _, iss := range rep.Checks.Workspace.Issues {
-			dst.Issues = append(dst.Issues, iss.Code)
-		}
-		for _, iss := range rep.Checks.ACP.Issues {
-			dst.Issues = append(dst.Issues, iss.Code)
-		}
-		for _, iss := range rep.Checks.ACP.Artelctl.Issues {
-			dst.Issues = append(dst.Issues, iss.Code)
-		}
-		for _, iss := range roleCheck.Issues {
-			dst.Issues = append(dst.Issues, iss.Code)
-		}
-	}
-	collectIssues(&coord, rep.Checks.ACP.Coordinator)
-	collectIssues(&dev, rep.Checks.ACP.Developer)
+	evaluateContinuationRole(&coord, rep, projectPermitted, hasACPProj, rep.Configured.CoordinatorProfile, acpProj.Coordinator, rep.Checks.ACP.Coordinator)
+	evaluateContinuationRole(&dev, rep, projectPermitted, hasACPProj, rep.Configured.DeveloperProfile, acpProj.Developer, rep.Checks.ACP.Developer)
 
 	return domain.ContinuationTeamSuggestion{
 		Coordinator: coord,
 		Developer:   dev,
 		CanReuseAll: coord.Available && dev.Available,
+	}
+}
+
+func evaluateContinuationRole(
+	dst *domain.ContinuationTeamRole,
+	rep ProjectReadinessReport,
+	projectPermitted, hasACPProj bool,
+	currentProfileRef *domain.ProfileRef,
+	currentProfile acp.Profile,
+	roleCheck RoleReadinessCheck,
+) {
+	if dst.SuggestedProfile == nil && currentProfileRef != nil {
+		dst.SuggestedProfile = cloneConfiguredProfileRef(currentProfileRef)
+	}
+	dst.PermissionsOK = projectPermitted && rep.Configured.ACPProjectConfigured && hasACPProj
+	dst.Available = dst.PermissionsOK && rep.Checks.ACP.Artelctl.Status == CheckPass && roleCheck.Status == CheckPass
+	for _, iss := range rep.Checks.Project.Issues {
+		dst.Issues = append(dst.Issues, iss.Code)
+	}
+	for _, iss := range rep.Checks.Workspace.Issues {
+		dst.Issues = append(dst.Issues, iss.Code)
+	}
+	for _, iss := range rep.Checks.ACP.Issues {
+		dst.Issues = append(dst.Issues, iss.Code)
+	}
+	for _, iss := range rep.Checks.ACP.Artelctl.Issues {
+		dst.Issues = append(dst.Issues, iss.Code)
+	}
+	for _, iss := range roleCheck.Issues {
+		dst.Issues = append(dst.Issues, iss.Code)
+	}
+	if dst.SuggestedProfile != nil && (currentProfileRef == nil ||
+		currentProfileRef.Name != dst.SuggestedProfile.Name ||
+		(dst.SuggestedProfile.Version != "" && currentProfileRef.Version != dst.SuggestedProfile.Version)) {
+		dst.Available = false
+		dst.Issues = append(dst.Issues, "suggested_profile_changed")
+	}
+	if dst.ObservedModel != "" && (!hasACPProj || currentProfile.Model != dst.ObservedModel) {
+		dst.Available = false
+		dst.Issues = append(dst.Issues, "observed_model_changed")
 	}
 }

@@ -52,17 +52,9 @@ func buildRequestProgressTx(
 		}
 	}
 
-	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
-	blocked, err := rt.isRequestBlocked()
+	blocked, err := requestProgressBlockedTx(ctx, tx, req)
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
-	}
-	if !blocked {
-		var openDecision bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil {
-			return domain.RequestProgressSummary{}, err
-		}
-		blocked = openDecision
 	}
 
 	reviewSatisfied := false
@@ -94,6 +86,31 @@ func buildRequestProgressTx(
 	}), nil
 }
 
+func requestProgressBlockedTx(ctx context.Context, tx *sql.Tx, req domain.Request) (bool, error) {
+	rt := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
+	blocked, err := rt.isRequestBlocked()
+	if err != nil || blocked {
+		return blocked, err
+	}
+	var openDecision bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", req.ID).Scan(&openDecision); err != nil || openDecision {
+		return openDecision, err
+	}
+	if !req.UsesReviewFlow() {
+		return false, nil
+	}
+	hasACP, err := hasTable(ctx, tx, "acp_assignments")
+	if err != nil || !hasACP {
+		return false, err
+	}
+	var activeDev bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments
+ WHERE request_id=? AND participant!='coordinator' AND phase IN ('setup','running')
+)`, req.ID).Scan(&activeDev)
+	return activeDev, err
+}
+
 func loadRequestCardsMapTx(ctx context.Context, tx *sql.Tx, requestID string) (map[string]domain.RequestCard, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT record FROM request_cards WHERE request_id=?", requestID)
 	if err != nil {
@@ -119,9 +136,6 @@ func latestReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domain.Request
 	if req.State == "done" && req.Result != nil {
 		return true, nil
 	}
-	if candidateRev == "" {
-		return false, nil
-	}
 	hasReviews, err := hasTable(ctx, tx, "request_reviews")
 	if err != nil || !hasReviews {
 		return false, err
@@ -131,7 +145,7 @@ func latestReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domain.Request
 		return false, err
 	}
 	cards, _, ready, err := loadReadyCandidateCardsTx(ctx, tx, req.ID, req.ProtocolVersion)
-	if err != nil || !ready {
+	if err != nil || !ready || len(cards) == 0 {
 		return false, err
 	}
 	var raw []byte
@@ -146,8 +160,11 @@ func latestReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domain.Request
 	if err := json.Unmarshal(raw, &rev); err != nil {
 		return false, err
 	}
-	return rev.State == domain.RequestReviewPassed &&
-		rev.BaseRevision == ws.BaseRevision &&
-		rev.HeadRevision == candidateRev &&
-		slices.Equal(rev.Cards, cards), nil
+	if rev.State != domain.RequestReviewPassed || rev.BaseRevision != ws.BaseRevision || !slices.Equal(rev.Cards, cards) {
+		return false, nil
+	}
+	if candidateRev != "" && rev.HeadRevision != candidateRev {
+		return false, nil
+	}
+	return validRevision(rev.HeadRevision), nil
 }

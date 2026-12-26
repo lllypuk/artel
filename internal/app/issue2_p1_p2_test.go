@@ -509,7 +509,41 @@ func TestProjectPreflightChecksExecutorAndVerifierEnvironmentsWithoutExecution(t
 		t.Fatalf("preflight leaked private paths: %s", raw)
 	}
 
-	// 2. Valid tool in TrustedSystemPATH ("sh") + existing repo path ("app.js") -> ready=true!
+	// 2. Untracked file in working tree MUST NOT satisfy required_paths (verifier runs on raw HEAD snapshot!).
+	untrackedPath := filepath.Join(repoDir, "untracked_lib.js")
+	if err := os.WriteFile(untrackedPath, []byte("local only\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readinessUntracked := NewProjectReadiness(s, local.Paths{DataDir: dataDir}, "inst", true, makeCfg(
+		[]string{"sh"},
+		[]string{"untracked_lib.js"},
+	))
+	repUntracked, err := readinessUntracked.Preflight(t.Context(), proj.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repUntracked.Ready || repUntracked.Verifier.Status != CheckFail {
+		t.Fatalf("untracked working-tree file must not pass committed-HEAD preflight, got %+v", repUntracked)
+	}
+	_ = os.Remove(untrackedPath)
+
+	// 3. Verifier binary located inside projectRoot MUST fail preflight matching runtime isolation.
+	inRepoVerifier := writeTestExecScript(t, repoDir, "in_repo_check.sh", "#!/bin/sh\nexit 0\n")
+	cfgInRepo := makeCfg([]string{"sh"}, []string{"app.js"})
+	cfgInRepo.Projects[proj.ID].DeliveryChecks.Checks["p_js"] = acp.DeliveryCheck{
+		Command: []string{inRepoVerifier}, Isolation: acp.DeliveryCheckIsolationExternal,
+	}
+	readinessInRepo := NewProjectReadiness(s, local.Paths{DataDir: dataDir}, "inst", true, cfgInRepo)
+	repInRepo, err := readinessInRepo.Preflight(t.Context(), proj.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repInRepo.Ready || repInRepo.Verifier.Status != CheckFail {
+		t.Fatalf("in-repo verifier executable must fail preflight, got %+v", repInRepo)
+	}
+	_ = os.Remove(inRepoVerifier)
+
+	// 4. Valid tool in TrustedSystemPATH ("sh") + committed repo path ("app.js") -> ready=true!
 	readinessGood := NewProjectReadiness(s, local.Paths{DataDir: dataDir}, "inst", true, makeCfg(
 		[]string{"sh"},
 		[]string{"app.js"},
@@ -518,11 +552,57 @@ func TestProjectPreflightChecksExecutorAndVerifierEnvironmentsWithoutExecution(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !repGood.Ready || repGood.EnvironmentStatus != domain.EnvironmentAvailable || repGood.Verifier.Status != CheckPass {
-		t.Fatalf("expected passing preflight, got %+v", repGood)
+	if !repGood.Ready || repGood.EnvironmentStatus != domain.EnvironmentAvailable || repGood.Verifier.Status != CheckPass || repGood.Verifier.CheckedHeadRevision == "" {
+		t.Fatalf("expected passing preflight with checked_head_revision, got %+v", repGood)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("preflight executed sentinel binary!")
+	}
+}
+
+// Observable failures (Navigator #191, #195):
+// - EvaluateTeamSuggestion must detect changed profile/model and set can_reuse_all=false.
+// - Follow-up notes overflow must fail explicitly instead of silently dropping owner notes.
+func TestNavigatorEdgeCasesTeamChangeAndNotesOverflow(t *testing.T) {
+	repoDir, _ := initAcceptanceCheckGitRepo(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s := openIssue2TestStore(t, dataDir)
+	proj := createTestProjectForChecks(t, s, repoDir, domain.ReviewModeCoordinator, nil)
+	ws := NewRequestWorkspaces(s, dataDir)
+
+	// Create and close parent request.
+	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner},
+		uuid.NewV4().String(), store.RequestInput{ProjectID: proj.ID, Goal: "parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	_, _ = completeSingleCardRequest(t, s, ws, req.ID, "p.txt", "p\n", nil, nil)
+
+	// 24 distinct owner notes + 1 auto parent verification note = 25 > 24 -> MUST reject explicitly!
+	manyNotes := make([]string, domain.MaxFollowUpCarriedNotes)
+	for i := range manyNotes {
+		manyNotes[i] = "owner note #" + uuid.NewV4().String()
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "follow-up", Actor: domain.RequestOwner, RequestID: req.ID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Goal:  "too many notes",
+		Notes: manyNotes,
+	}); err == nil {
+		t.Fatal("expected explicit error when auto parent notes + owner notes exceed cap")
+	}
+
+	// EvaluateTeamSuggestion with a changed observed model MUST set can_reuse_all=false.
+	rt := newTestCheckRuntime(t, dataDir, proj.ID, map[string]acp.DeliveryCheck{"p1": {Command: []string{"/bin/true"}}})
+	readiness := NewProjectReadinessWithRuntime(s, local.Paths{DataDir: dataDir}, "inst", rt)
+	sug := readiness.EvaluateTeamSuggestion(t.Context(), proj.ID, &domain.ContinuationTeamSnapshot{
+		Coordinator: domain.ContinuationTeamRole{Role: "coordinator", ObservedModel: "old-model-v1"},
+		Developer:   domain.ContinuationTeamRole{Role: "developer", ObservedModel: "m1"},
+	})
+	if sug.CanReuseAll || sug.Coordinator.Available || !slices.Contains(sug.Coordinator.Issues, "observed_model_changed") {
+		t.Fatalf("expected changed model to disallow reuse, got %+v", sug)
 	}
 }
 

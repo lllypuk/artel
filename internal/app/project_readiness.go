@@ -303,7 +303,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	if reqErr != nil {
 		return ProjectReadinessReport{}, reqErr
 	}
-	verifierCheck, _ := r.buildVerifierPreflight(snap, p.RootPath, hasACPProj, acpProj, reqChecks, nil)
+	verifierCheck, _ := r.buildVerifierPreflight(ctx, snap, p.RootPath, wsInspect.RepoCommonDir, wsInspect.HeadRevision, hasACPProj, acpProj, reqChecks, nil)
 
 	ready := projectCheck.Status == CheckPass &&
 		wsCheck.Status == CheckPass &&

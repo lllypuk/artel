@@ -21,7 +21,7 @@ type projectListDTO struct {
 	Items []app.ProjectSummary `json:"items"`
 }
 
-func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService, workspaces *app.RequestWorkspaces) {
+func mountProjects(serverCtx context.Context, mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService, workspaces *app.RequestWorkspaces) {
 	mux.HandleFunc("GET /v1/acp/profiles", func(w http.ResponseWriter, r *http.Request) {
 		handleListACPProfiles(w, r, attachment)
 	})
@@ -44,7 +44,7 @@ func mountProjects(mux *http.ServeMux, s *store.Store, readiness *app.ProjectRea
 		handleWorktreeCleanupPreview(w, r, workspaces)
 	})
 	mux.HandleFunc("POST /v1/projects/{id}/worktrees/cleanup", func(w http.ResponseWriter, r *http.Request) {
-		handleWorktreeCleanupExecute(w, r, workspaces)
+		handleWorktreeCleanupExecute(serverCtx, w, r, workspaces)
 	})
 }
 
@@ -384,7 +384,7 @@ func handleWorktreeCleanupPreview(w http.ResponseWriter, r *http.Request, worksp
 	send(w, http.StatusOK, data)
 }
 
-func handleWorktreeCleanupExecute(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {
+func handleWorktreeCleanupExecute(serverCtx context.Context, w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {
 	if r.URL.RawQuery != "" {
 		publicError(w, domain.Invalid("unknown query parameter"))
 		return
@@ -405,7 +405,9 @@ func handleWorktreeCleanupExecute(w http.ResponseWriter, r *http.Request, worksp
 	if _, ok := decodeResultJSONFields(w, r, &in, allowed, required); !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	// Once confirmed, detach cleanup execution from client disconnect so
+	// state='cleaning' finishes cleanly and stores its idempotency receipt.
+	ctx, cancel := context.WithTimeout(serverCtx, app.WorkspaceTimeout)
 	defer cancel()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
 

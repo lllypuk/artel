@@ -161,7 +161,7 @@ func classifyVerificationReadiness(in RequestProgressInput, out RequestProgressS
 		return VerificationNotRequired
 	case in.State == "done" && in.HasResult:
 		return VerificationChecksSatisfied
-	case in.State == "todo" || out.CardsAcceptance != CardAcceptanceAllAccepted || !in.HasCandidateRevision:
+	case in.State == "todo" || out.CardsAcceptance != CardAcceptanceAllAccepted:
 		return VerificationNotReadyForChecks
 	case running:
 		return VerificationChecksRunning
@@ -169,7 +169,7 @@ func classifyVerificationReadiness(in RequestProgressInput, out RequestProgressS
 		return VerificationEnvUnavailable
 	case out.ChecksFailed > 0:
 		return VerificationChecksFailed
-	case out.ChecksPassed+out.ChecksWaived == in.ChecksTotal:
+	case in.HasCandidateRevision && out.ChecksPassed+out.ChecksWaived == in.ChecksTotal:
 		return VerificationChecksSatisfied
 	default:
 		return VerificationReadyForChecks

@@ -470,7 +470,14 @@ func (t *requestTx) buildFollowUpCarriedNotes(parent domain.Request, unmetChecks
 		addNote(reviewNote)
 	}
 	for _, n := range ownerNotes {
-		addNote(n)
+		trimmed := truncateCarryNote(n)
+		if trimmed == "" || slices.Contains(notes, trimmed) {
+			continue
+		}
+		if len(notes) >= domain.MaxFollowUpCarriedNotes {
+			return nil, domain.Invalid(fmt.Sprintf("combined carried parent notes and owner notes exceed limit %d", domain.MaxFollowUpCarriedNotes))
+		}
+		notes = append(notes, trimmed)
 	}
 	return notes, nil
 }
