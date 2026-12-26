@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Run the Artel Pi-observer and service/CLI end-to-end suites.
 
-Each suite runs inside its own scripts/with-test-binaries invocation (unless
-ARTEL_TEST_BIN_DIR is already provided) and its own process group so every
-daemon/CLI pair has an isolated ownerLockBase, temporary directory, HOME, and
-ephemeral ports, while SIGINT/SIGTERM cleanly cancels and reaps every active
-process group before log cleanup.
+Each concurrent suite gets its own supervisor-owned fixture binary directory
+(built via scripts/with-test-binaries with a private ownerLockBase) and its own
+process group. Build budgets are separated from per-suite runtime deadlines,
+signals are delivered by a single supervisor layer, surviving group members are
+terminated before unregistering, and fixture directories are always removed
+after process-group cleanup.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
@@ -47,7 +48,7 @@ def group_alive(pgid):
 
 
 class ManagedSuite:
-    """Single-owner process-group handle so TERM is sent once and descendants are reaped."""
+    """Single-owner process-group handle so TERM is sent once and groups are terminated."""
 
     def __init__(self, proc):
         self.proc = proc
@@ -158,9 +159,10 @@ class SuiteSupervisor:
     def is_aborted(self):
         return self._aborted or self._cancel_signum != 0
 
-    def run_cmd(self, cmd, *, cwd, env, timeout_s, log_path=None):
+    def run_cmd(self, cmd, *, cwd, env, timeout_s, log_path=None, append_log=False):
         start = time.monotonic()
-        log_file = open(log_path, "wb") if log_path is not None else None
+        log_mode = "ab" if append_log else "wb"
+        log_file = open(log_path, log_mode) if log_path is not None else None
         try:
             with self._lock:
                 if self._aborted or self._cancel_signum != 0:
@@ -193,12 +195,15 @@ class SuiteSupervisor:
                 if self.is_aborted():
                     ms.terminate()
                 rc = proc.wait()
+                # Ensure no descendant in the owned group survives after the leader exits.
+                if group_alive(ms.pgid):
+                    ms.terminate(grace_s=0.5)
             finally:
                 with self._lock:
                     self._procs.discard(ms)
             if self.is_aborted():
                 return 128 + (self._cancel_signum or signal.SIGTERM), False
-            if timed_out or rc == 124:
+            if timed_out:
                 return 124, True
             return rc, False
         finally:
@@ -233,39 +238,52 @@ class SuiteSupervisor:
                 pass
 
 
-def build_suites(root, with_binaries):
-    """Build the four independent Pi-observer and service/CLI E2E suites.
-
-    Using `timeout --foreground` inside scripts/with-test-binaries keeps every
-    suite in the same process group as the wrapper (so cancellation reaches all
-    descendants) while starting each suite's exact runtime deadline only after
-    fixture binaries have finished building.
-    """
+def build_suites(root):
+    """Return the four independent Pi-observer and service/CLI E2E suites."""
     result_pty = str(root / "integrations/pi-observer/tests/result_pty.py")
     observer = str(root / "tests/e2e/observer_acceptance.py")
     questions_pty = str(root / "integrations/pi-observer/tests/questions_pty.py")
 
-    def timed(limit_s, inner_cmd):
-        return ["timeout", "--foreground", "--signal=TERM", "--kill-after=10s", f"{limit_s}s", *inner_cmd]
-
-    result_cmd = timed(180, [
+    result_cmd = [
         "sh", "-c",
         'exec env -i PATH="$PATH" LANG=C.UTF-8 TMPDIR=/tmp '
         'ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$1"',
         "_", result_pty,
-    ])
-    suites = [
-        ("result_pty", result_cmd, 180),
-        ("observer_acceptance", timed(240, ["python3", "-B", observer]), 240),
-        ("observer_negative", timed(70, ["python3", "-B", observer, "--negative-probe"]), 70),
-        ("questions_pty", timed(240, ["python3", "-B", questions_pty]), 240),
     ]
-    if with_binaries is None:
-        return [(name, cmd, float(limit_s + 20)) for name, cmd, limit_s in suites]
     return [
-        (name, [str(with_binaries), *cmd], float(BUILD_BUDGET_S + limit_s + 20))
-        for name, cmd, limit_s in suites
+        ("result_pty", result_cmd, 180.0),
+        ("observer_acceptance", ["python3", "-B", observer], 240.0),
+        ("observer_negative", ["python3", "-B", observer, "--negative-probe"], 70.0),
+        ("questions_pty", ["python3", "-B", questions_pty], 240.0),
     ]
+
+
+def run_isolated_suite(supervisor, root, with_binaries, env, name, cmd, timeout_s, log_path):
+    """Build private fixture binaries under BUILD_BUDGET_S, then run suite under timeout_s."""
+    bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-"))
+    suite_env = dict(env, ARTEL_TEST_BIN_DIR=str(bin_dir))
+    try:
+        rc, timed_out = supervisor.run_cmd(
+            [str(with_binaries)],
+            cwd=root,
+            env=suite_env,
+            timeout_s=BUILD_BUDGET_S,
+            log_path=log_path,
+            append_log=False,
+        )
+        if rc != 0:
+            return rc, timed_out, "build"
+        rc, timed_out = supervisor.run_cmd(
+            cmd,
+            cwd=root,
+            env=suite_env,
+            timeout_s=timeout_s,
+            log_path=log_path,
+            append_log=True,
+        )
+        return rc, timed_out, "suite"
+    finally:
+        shutil.rmtree(bin_dir, ignore_errors=True)
 
 
 def main():
@@ -283,6 +301,7 @@ def main():
 
     supervisor = SuiteSupervisor()
     log_dir = None
+    shared_bin_dir = None
     try:
         # Required dependencies are checked explicitly; missing pinned Pi is not a skip.
         rc, timed_out = supervisor.run_cmd(["node", str(preflight)], cwd=root, env=env, timeout_s=60.0)
@@ -291,15 +310,29 @@ def main():
                 sys.stderr.write("scripts/e2e: preflight timed out\n")
             return rc
 
+        suites = build_suites(root)
         preset_bin_dir = env.get("ARTEL_TEST_BIN_DIR", "").strip()
-        wrapper = None if preset_bin_dir else with_binaries
-        suites = build_suites(root, with_binaries=wrapper)
 
-        # Sequential execution (preset ARTEL_TEST_BIN_DIR or E2E_JOBS=1) runs
-        # directly under the single supervisor without recursive self-invocation.
+        # Sequential execution (preset ARTEL_TEST_BIN_DIR or E2E_JOBS=1) builds
+        # binaries once (when not preset) and runs all four suites under one supervisor.
         if preset_bin_dir or jobs == 1:
-            for name, cmd, outer_timeout_s in suites:
-                rc, timed_out = supervisor.run_cmd(cmd, cwd=root, env=env, timeout_s=outer_timeout_s)
+            seq_env = dict(env)
+            if not preset_bin_dir:
+                shared_bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-"))
+                seq_env["ARTEL_TEST_BIN_DIR"] = str(shared_bin_dir)
+                rc, timed_out = supervisor.run_cmd(
+                    [str(with_binaries)], cwd=root, env=seq_env, timeout_s=BUILD_BUDGET_S,
+                )
+                if rc != 0:
+                    if supervisor.is_aborted():
+                        return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+                    if timed_out:
+                        sys.stderr.write("scripts/e2e: fixture build timed out\n")
+                    else:
+                        sys.stderr.write(f"scripts/e2e: fixture build failed (exit {rc})\n")
+                    return rc
+            for name, cmd, timeout_s in suites:
+                rc, timed_out = supervisor.run_cmd(cmd, cwd=root, env=seq_env, timeout_s=timeout_s)
                 if rc != 0:
                     if supervisor.is_aborted():
                         return 128 + (supervisor.cancel_signum or signal.SIGTERM)
@@ -316,42 +349,48 @@ def main():
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {}
-            for name, cmd, outer_timeout_s in suites:
+            for name, cmd, timeout_s in suites:
                 log_path = log_dir / f"{name}.log"
                 fut = pool.submit(
-                    supervisor.run_cmd,
+                    run_isolated_suite,
+                    supervisor,
+                    root,
+                    with_binaries,
+                    env,
+                    name,
                     cmd,
-                    cwd=root,
-                    env=env,
-                    timeout_s=outer_timeout_s,
-                    log_path=log_path,
+                    timeout_s,
+                    log_path,
                 )
                 futs[fut] = (name, log_path)
             for fut in as_completed(futs):
                 name, log_path = futs[fut]
-                rc, timed_out = fut.result()
-                results[name] = (rc, timed_out, log_path)
+                rc, timed_out, phase = fut.result()
+                results[name] = (rc, timed_out, phase, log_path)
 
         if supervisor.is_aborted():
             return 128 + (supervisor.cancel_signum or signal.SIGTERM)
 
         status = 0
         for name, _, _ in suites:
-            rc, timed_out, log_path = results[name]
+            rc, timed_out, phase, log_path = results[name]
             if log_path.exists():
                 sys.stdout.write(log_path.read_text(encoding="utf-8", errors="replace"))
                 sys.stdout.flush()
             if rc != 0:
+                label = f"{name} ({phase})" if phase != "suite" else name
                 if timed_out:
-                    sys.stderr.write(f"scripts/e2e: {name} timed out\n")
+                    sys.stderr.write(f"scripts/e2e: {label} timed out\n")
                 else:
-                    sys.stderr.write(f"scripts/e2e: {name} failed (exit {rc})\n")
+                    sys.stderr.write(f"scripts/e2e: {label} failed (exit {rc})\n")
                 if status == 0:
                     status = rc
         return status
     finally:
         supervisor.abort_all()
         supervisor.close()
+        if shared_bin_dir is not None:
+            shutil.rmtree(shared_bin_dir, ignore_errors=True)
         if log_dir is not None:
             shutil.rmtree(log_dir, ignore_errors=True)
 

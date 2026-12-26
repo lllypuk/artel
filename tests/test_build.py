@@ -10,6 +10,19 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _pid_is_live(pid):
+    """Return True only when pid exists and is not a terminated zombie awaiting PID 1 reap."""
+    try:
+        status = Path("/proc", str(pid), "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith("State:"):
+            state = line.split(":", 1)[1].strip()
+            return not state.startswith(("Z", "X"))
+    return True
+
+
 def run_ci_shell(script, stubs, **variables):
     with tempfile.TemporaryDirectory() as temp_dir:
         temp = Path(temp_dir)
@@ -224,13 +237,13 @@ class BuildTests(unittest.TestCase):
             self.assertTrue(any(line.startswith("test -race -c ") for line in trace_lines), trace_lines)
             self.assertFalse(any(line.startswith("build ") for line in trace_lines), trace_lines)
 
-            # Single-worker fallback enforces sequential `-p=1 -parallel=1` and lets
-            # `go test` manage per-package timeouts instead of applying one shard
-            # watchdog across the entire serial run.
+            # Single-worker fallback enforces sequential `-p=1 -parallel=1`, creates
+            # a runner-owned fixture cache, and lets `go test` manage per-package
+            # timeouts instead of applying one shard watchdog across the serial run.
             trace.write_text("")
             res_seq = subprocess.run(
                 ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--timeout", "100ms", "./..."],
-                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1", STUB_SERIAL_SLEEP="0.35"),
+                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1", STUB_SERIAL_SLEEP="2.3"),
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertEqual(res_seq.returncode, 0, res_seq.stdout + res_seq.stderr)
@@ -309,7 +322,7 @@ class BuildTests(unittest.TestCase):
                     proc.send_signal(signal.SIGTERM)
                     proc.wait(timeout=10)
                     self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
-                    self.assertFalse(Path("/proc", str(leak_pid)).exists(), "leaked child survived SIGTERM during WaitDelay")
+                    self.assertFalse(_pid_is_live(leak_pid), "leaked child survived SIGTERM during WaitDelay")
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -331,7 +344,7 @@ class BuildTests(unittest.TestCase):
                     proc.send_signal(signal.SIGTERM)
                     proc.wait(timeout=10)
                     self.assertNotEqual(proc.returncode, 0)
-                    self.assertFalse(Path("/proc", str(compiler_pid)).exists(), "compiler stub survived SIGTERM")
+                    self.assertFalse(_pid_is_live(compiler_pid), "compiler stub survived SIGTERM")
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -388,23 +401,39 @@ class BuildTests(unittest.TestCase):
             with_bin.write_text(textwrap.dedent("""\
                 #!/bin/sh
                 set -eu
-                ARTEL_TEST_BIN_DIR=$(mktemp -d /tmp/artel-e2e-stub.XXXXXXXX)
-                export ARTEL_TEST_BIN_DIR
-                trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
-                "$@"
+                if test -z "${ARTEL_TEST_BIN_DIR:-}"; then
+                    ARTEL_TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-stub.XXXXXXXX")
+                    export ARTEL_TEST_BIN_DIR
+                    trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
+                fi
+                touch "$ARTEL_TEST_BIN_DIR/arteld"
+                if test "$#" -gt 0; then
+                    "$@"
+                fi
             """))
             with_bin.chmod(0o755)
             (fake_root / "integrations/pi-observer/tests/preflight.mjs").write_text("process.exit(0);\n")
             (fake_root / "integrations/pi-observer/tests/result_pty.py").write_text("print('result_pty ok')\n")
             (fake_root / "integrations/pi-observer/tests/questions_pty.py").write_text("print('questions_pty ok')\n")
             (fake_root / "tests/e2e/observer_acceptance.py").write_text(textwrap.dedent("""\
-                import os, signal, sys, time
+                import os, signal, subprocess, sys, time
                 from pathlib import Path
                 if "--negative-probe" in sys.argv:
                     print("observer_negative ok")
                     sys.exit(0)
                 if os.environ.get("STUB_E2E_IGNORE_TERM") == "1":
                     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                bin_file = os.environ.get("STUB_E2E_BIN_DIR_FILE")
+                if bin_file:
+                    Path(bin_file).write_text(os.environ.get("ARTEL_TEST_BIN_DIR", ""))
+                orphan_file = os.environ.get("STUB_E2E_ORPHAN_PID")
+                if orphan_file:
+                    child = subprocess.Popen(
+                        ["sleep", "30"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    Path(orphan_file).write_text(str(child.pid))
+                    sys.exit(9)
                 pid_file = os.environ.get("STUB_E2E_BLOCK_PID")
                 if pid_file:
                     Path(pid_file).write_text(str(os.getpid()))
@@ -415,29 +444,38 @@ class BuildTests(unittest.TestCase):
                 print("observer_acceptance ok")
             """))
 
-            env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin", E2E_JOBS="4")
+            stub_tmp = temp / "e2e-tmp"
+            stub_tmp.mkdir()
+            env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin", TMPDIR=str(stub_tmp), E2E_JOBS="4")
             env.pop("ARTEL_TEST_BIN_DIR", None)
 
-            # Failure in a non-last suite must fail scripts/e2e cleanly.
+            # Failure in a non-last suite must fail scripts/e2e cleanly and
+            # terminate any surviving descendants in that suite's process group.
+            orphan_pid_file = temp / "e2e-orphan.pid"
             res_fail = subprocess.run(
                 [str(e2e_copy)],
-                cwd=fake_root, env=dict(env, STUB_E2E_FAIL_OBSERVER="1"),
+                cwd=fake_root,
+                env=dict(env, STUB_E2E_FAIL_OBSERVER="1", STUB_E2E_ORPHAN_PID=str(orphan_pid_file)),
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertNotEqual(res_fail.returncode, 0)
             self.assertIn("observer_acceptance failed", res_fail.stderr)
             self.assertIn("questions_pty ok", res_fail.stdout)
+            orphan_pid = int(orphan_pid_file.read_text().strip())
+            self.assertFalse(_pid_is_live(orphan_pid), "surviving suite descendant outlived failed suite")
 
             # SIGTERM to scripts/e2e in parallel and sequential (E2E_JOBS=1,
-            # TERM-resistant suite) modes must escalate and reap child suites.
+            # TERM-resistant suite) modes must escalate, terminate child suites,
+            # and remove supervisor-owned fixture binary directories.
             for mode_jobs, ignore_term in (("4", "0"), ("1", "1")):
                 with self.subTest(e2e_jobs=mode_jobs, ignore_term=ignore_term):
                     pid_file = temp / f"e2e-child-{mode_jobs}.pid"
+                    bin_file = temp / f"e2e-bindir-{mode_jobs}.txt"
                     with subprocess.Popen(
                         [str(e2e_copy)],
                         cwd=fake_root,
                         env=dict(env, E2E_JOBS=mode_jobs, STUB_E2E_BLOCK_PID=str(pid_file),
-                                 STUB_E2E_IGNORE_TERM=ignore_term),
+                                 STUB_E2E_BIN_DIR_FILE=str(bin_file), STUB_E2E_IGNORE_TERM=ignore_term),
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     ) as proc:
                         try:
@@ -446,10 +484,13 @@ class BuildTests(unittest.TestCase):
                                 time.sleep(0.05)
                             self.assertTrue(pid_file.exists(), "blocking e2e child did not start")
                             child_pid = int(pid_file.read_text().strip())
+                            recorded_bin_dir = bin_file.read_text().strip()
+                            self.assertTrue(recorded_bin_dir, "fixture binary dir was not recorded")
                             proc.send_signal(signal.SIGTERM)
                             proc.wait(timeout=15)
                             self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
-                            self.assertFalse(Path("/proc", str(child_pid)).exists(), "e2e child survived SIGTERM")
+                            self.assertFalse(_pid_is_live(child_pid), "e2e child survived SIGTERM")
+                            self.assertFalse(Path(recorded_bin_dir).exists(), "fixture binary dir leaked after SIGTERM")
                         finally:
                             if proc.poll() is None:
                                 proc.kill()

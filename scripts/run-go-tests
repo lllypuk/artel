@@ -142,7 +142,7 @@ def group_alive(pgid):
 
 
 class ManagedProcess:
-    """Single-owner process-group handle so TERM is sent once and descendants are reaped."""
+    """Single-owner process-group handle so TERM is sent once and groups are terminated."""
 
     def __init__(self, proc):
         self.proc = proc
@@ -611,6 +611,11 @@ def main(argv=None):
     temp_dir = None
     overall_start = time.monotonic()
     try:
+        temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
+        cache_dir = Path(temp_dir) / "c"
+        cache_dir.mkdir()
+        run_env = dict(env, ARTEL_TEST_CACHE_DIR=str(cache_dir))
+
         # Sequential single-worker mode delegates per-package timeouts to `go test`
         # while enforcing serial execution via `-p=1 -parallel=1`.
         if workers == 1:
@@ -620,7 +625,7 @@ def main(argv=None):
             cmd.extend(args.targets)
             rc, _, _ = run_managed(
                 cmd,
-                env=env,
+                env=run_env,
                 timeout_s=None,
                 supervisor=supervisor,
                 capture_output=False,
@@ -641,10 +646,7 @@ def main(argv=None):
         if not testable:
             return 0
 
-        temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
-        cache_dir = Path(temp_dir) / "c"
-        cache_dir.mkdir()
-        shard_env = dict(env, ARTEL_TEST_CACHE_DIR=str(cache_dir))
+        shard_env = run_env
 
         # Compile test binaries with bounded concurrency (Go shares its build cache safely).
         compile_workers = min(workers, 8, max(1, len(testable)))
