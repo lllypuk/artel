@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -35,18 +36,59 @@ PACKAGE_MAX_SHARDS = {
 }
 
 NO_TESTS_WARNING = "testing: warning: no tests to run"
-TOP_LEVEL_RESULT_RE = re.compile(r"^--- (PASS|SKIP|FAIL): ([^\s/]+) \(")
+TOP_LEVEL_PASS_SKIP_RE = re.compile(r"^--- (PASS|SKIP): ([^\s/]+) \(")
+TOP_LEVEL_FAIL_RE = re.compile(r"^--- FAIL: ([^\s/]+) \(")
+GO_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)")
+GO_DURATION_UNITS = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+
+PIPE_WAIT_DELAY_S = 2.0
+KILL_GRACE_S = 2.0
 
 
-def default_workers():
-    env_val = os.environ.get("ARTEL_TEST_WORKERS", "").strip()
-    if env_val:
+def parse_go_duration(raw):
+    """Parse a non-negative Go time.ParseDuration string into seconds (0 -> None)."""
+    text = raw.strip()
+    if text == "0":
+        return None
+    if not text or text.startswith("-"):
+        raise ValueError(f"invalid Go duration: {raw!r}")
+    if text.startswith("+"):
+        text = text[1:]
+    pos = 0
+    total = 0.0
+    for match in GO_DURATION_TOKEN_RE.finditer(text):
+        if match.start() != pos:
+            raise ValueError(f"invalid Go duration: {raw!r}")
+        total += float(match.group(1)) * GO_DURATION_UNITS[match.group(2)]
+        pos = match.end()
+    if pos != len(text) or total < 0:
+        raise ValueError(f"invalid Go duration: {raw!r}")
+    return None if total == 0.0 else total
+
+
+def resolve_workers(cli_workers):
+    if cli_workers is not None:
+        if cli_workers < 1:
+            raise ValueError("--workers must be >= 1")
+        return cli_workers
+    env_raw = os.environ.get("ARTEL_TEST_WORKERS")
+    if env_raw is not None and env_raw.strip() != "":
         try:
-            n = int(env_val)
-            if n > 0:
-                return n
-        except ValueError:
-            pass
+            n = int(env_raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"ARTEL_TEST_WORKERS must be a positive integer, got {env_raw!r}") from exc
+        if n < 1:
+            raise ValueError(f"ARTEL_TEST_WORKERS must be >= 1, got {env_raw!r}")
+        return n
     cpus = os.cpu_count() or 1
     return max(1, min(cpus, 24))
 
@@ -89,24 +131,263 @@ def build_exact_run_regex(test_names):
     return "^(" + "|".join(re.escape(name) for name in test_names) + ")$"
 
 
-def discover_packages(targets, race, env):
+def terminate_process_group(proc, grace_s=KILL_GRACE_S, force_pgkill=False):
+    """Terminate an owned process group (TERM -> bounded wait -> KILL) and reap proc."""
+    if proc.returncode is not None and not force_pgkill:
+        return
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + grace_s
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+    if proc.returncode is None or force_pgkill:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+class ProcessSupervisor:
+    """Supervises every spawned subprocess across all phases without signal deadlocks.
+
+    The signal handler only records the signal number and writes one byte to a
+    non-blocking self-pipe. A normal daemon watcher thread reads the pipe,
+    marks the supervisor aborted under lock, and terminates all active process
+    groups cleanly. Spawning occurs under the same lock so no subprocess can
+    escape registration between fork and cancellation.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs = set()
+        self._aborted = False
+        self._cancel_signum = 0
+        self._closed = False
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._watcher = threading.Thread(target=self._watch_cancel, daemon=True)
+        self._watcher.start()
+        self._prev_int = signal.signal(signal.SIGINT, self._on_signal)
+        self._prev_term = signal.signal(signal.SIGTERM, self._on_signal)
+
+    def _on_signal(self, signum, _frame):
+        if self._cancel_signum == 0:
+            self._cancel_signum = signum
+        try:
+            os.write(self._wake_w, b"x")
+        except OSError:
+            pass
+
+    def _watch_cancel(self):
+        sel = selectors.DefaultSelector()
+        sel.register(self._wake_r, selectors.EVENT_READ)
+        try:
+            while not self._closed:
+                events = sel.select(timeout=0.5)
+                if not events:
+                    continue
+                try:
+                    os.read(self._wake_r, 64)
+                except OSError:
+                    pass
+                if self._cancel_signum != 0:
+                    self.abort_all()
+                    return
+        finally:
+            sel.close()
+
+    @property
+    def cancel_signum(self):
+        return self._cancel_signum
+
+    def is_aborted(self):
+        return self._aborted or self._cancel_signum != 0
+
+    def spawn(self, cmd, *, cwd=None, env=None, capture_output=True):
+        with self._lock:
+            if self._aborted or self._cancel_signum != 0:
+                self._aborted = True
+                return None
+            kwargs = {
+                "cwd": cwd,
+                "env": env,
+                "start_new_session": True,
+            }
+            if capture_output:
+                kwargs["stdout"] = subprocess.PIPE
+                kwargs["stderr"] = subprocess.STDOUT
+            proc = subprocess.Popen(cmd, **kwargs)
+            self._procs.add(proc)
+            return proc
+
+    def unregister(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def abort_all(self):
+        with self._lock:
+            self._aborted = True
+            procs = list(self._procs)
+        for proc in procs:
+            terminate_process_group(proc)
+
+    def close(self):
+        signal.signal(signal.SIGINT, self._prev_int)
+        signal.signal(signal.SIGTERM, self._prev_term)
+        self._closed = True
+        try:
+            os.write(self._wake_w, b"c")
+        except OSError:
+            pass
+        self._watcher.join(timeout=2.0)
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def run_managed(cmd, *, cwd=None, env=None, timeout_s=None, supervisor, wait_delay_s=PIPE_WAIT_DELAY_S, capture_output=True):
+    """Run cmd in its own process group with cancellation, deadline, and WaitDelay."""
+    start = time.monotonic()
+    proc = supervisor.spawn(cmd, cwd=cwd, env=env, capture_output=capture_output)
+    if proc is None:
+        signum = supervisor.cancel_signum or signal.SIGTERM
+        return 128 + signum, "interrupted\n", time.monotonic() - start
+
+    chunks = []
+    timed_out = False
+    pipe_leaked = False
+    interrupted = False
+
+    if not capture_output:
+        hard_deadline = (start + timeout_s) if timeout_s is not None else None
+        try:
+            while proc.poll() is None:
+                if supervisor.is_aborted():
+                    interrupted = True
+                    terminate_process_group(proc)
+                    break
+                if hard_deadline is not None and time.monotonic() >= hard_deadline:
+                    timed_out = True
+                    terminate_process_group(proc)
+                    break
+                time.sleep(0.05)
+            rc = proc.wait()
+        finally:
+            supervisor.unregister(proc)
+        if interrupted:
+            signum = supervisor.cancel_signum or signal.SIGTERM
+            return 128 + signum, "", time.monotonic() - start
+        if timed_out:
+            return 124, "", time.monotonic() - start
+        return rc, "", time.monotonic() - start
+
+    stdout = proc.stdout
+    fd = stdout.fileno()
+    os.set_blocking(fd, False)
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    hard_deadline = (start + timeout_s) if timeout_s is not None else None
+    drain_deadline = None
+    eof = False
+
+    try:
+        while not eof:
+            now = time.monotonic()
+            if supervisor.is_aborted():
+                interrupted = True
+                terminate_process_group(proc)
+                break
+            if hard_deadline is not None and now >= hard_deadline:
+                timed_out = True
+                terminate_process_group(proc)
+                break
+            if proc.poll() is not None and drain_deadline is None:
+                drain_deadline = now + wait_delay_s
+            if drain_deadline is not None and now >= drain_deadline:
+                pipe_leaked = True
+                terminate_process_group(proc, grace_s=0.2, force_pgkill=True)
+                break
+
+            poll_wait = 0.05
+            if hard_deadline is not None:
+                poll_wait = min(poll_wait, max(0.0, hard_deadline - now))
+            if drain_deadline is not None:
+                poll_wait = min(poll_wait, max(0.0, drain_deadline - now))
+
+            events = sel.select(timeout=poll_wait)
+            if events:
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    eof = True
+                    break
+                if not data:
+                    eof = True
+                else:
+                    chunks.append(data)
+
+        if proc.poll() is None:
+            terminate_process_group(proc)
+        rc = proc.wait()
+    finally:
+        sel.close()
+        try:
+            stdout.close()
+        except OSError:
+            pass
+        supervisor.unregister(proc)
+
+    elapsed = time.monotonic() - start
+    output = b"".join(chunks).decode("utf-8", errors="replace")
+    if interrupted:
+        signum = supervisor.cancel_signum or signal.SIGTERM
+        return 128 + signum, output + "\nERROR: interrupted\n", elapsed
+    if timed_out:
+        return 124, output + f"\nERROR: command exceeded external deadline ({timeout_s:.1f}s)\n", elapsed
+    if pipe_leaked:
+        if rc == 0:
+            rc = 1
+        output += f"\nERROR: WaitDelay ({wait_delay_s:.1f}s) expired while draining stdout/stderr (leaked child process)\n"
+    return rc, output, elapsed
+
+
+def discover_packages(targets, race, env, supervisor):
     fmt = "{{.ImportPath}}\t{{.Dir}}\t{{len .TestGoFiles}}\t{{len .XTestGoFiles}}"
     cmd = ["go", "list"]
     if race:
         cmd.append("-race")
     cmd.extend(["-f", fmt, *targets])
-    res = subprocess.run(
-        cmd,
-        capture_output=True, text=True, env=env, check=False,
-    )
-    if res.returncode != 0:
-        sys.stderr.write(res.stderr or res.stdout)
-        raise SystemExit(res.returncode)
+    rc, out, _ = run_managed(cmd, env=env, timeout_s=120.0, supervisor=supervisor)
+    if rc != 0:
+        sys.stderr.write(out)
+        raise RuntimeError(f"go list failed (rc={rc})")
     pkgs = []
-    for line in sorted(res.stdout.splitlines()):
+    for line in sorted(out.splitlines()):
         if not line.strip():
             continue
-        imp, pkg_dir, t_count, xt_count = line.split("\t")
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        imp, pkg_dir, t_count, xt_count = parts
         pkgs.append({
             "import_path": imp,
             "dir": pkg_dir,
@@ -115,16 +396,20 @@ def discover_packages(targets, race, env):
     return pkgs
 
 
-def list_runnable_tests(bin_path, pkg_dir, env):
-    res = subprocess.run(
+def list_runnable_tests(bin_path, pkg_dir, timeout_s, env, supervisor):
+    list_timeout = 60.0 if timeout_s is None else min(60.0, max(5.0, timeout_s + 5.0))
+    rc, out, _ = run_managed(
         [bin_path, "-test.list", "^(Test|Example|Fuzz)"],
-        cwd=pkg_dir, capture_output=True, text=True, env=env, check=False,
+        cwd=pkg_dir,
+        env=env,
+        timeout_s=list_timeout,
+        supervisor=supervisor,
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"list tests failed for {bin_path} (rc={res.returncode}): {res.stderr or res.stdout}")
+    if rc != 0:
+        raise RuntimeError(f"list tests failed for {bin_path} (rc={rc}): {out}")
     names = []
     seen = set()
-    for line in res.stdout.splitlines():
+    for line in out.splitlines():
         name = line.strip()
         if not name or not (name.startswith("Test") or name.startswith("Example") or name.startswith("Fuzz")):
             continue
@@ -134,49 +419,18 @@ def list_runnable_tests(bin_path, pkg_dir, env):
     return names
 
 
-class ProcessRegistry:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._procs = set()
-        self._aborted = False
-
-    def register(self, proc):
-        with self._lock:
-            if self._aborted:
-                self._kill_proc(proc)
-                return False
-            self._procs.add(proc)
-            return True
-
-    def unregister(self, proc):
-        with self._lock:
-            self._procs.discard(proc)
-
-    def terminate_all(self):
-        with self._lock:
-            self._aborted = True
-            procs = list(self._procs)
-        for proc in procs:
-            self._kill_proc(proc)
-
-    @staticmethod
-    def _kill_proc(proc):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-
 def parse_completed_top_level_tests(output):
     completed = set()
+    failed = set()
     for line in output.splitlines():
-        m = TOP_LEVEL_RESULT_RE.match(line)
-        if m:
-            completed.add(m.group(2))
-    return completed
+        m_pass = TOP_LEVEL_PASS_SKIP_RE.match(line)
+        if m_pass:
+            completed.add(m_pass.group(2))
+            continue
+        m_fail = TOP_LEVEL_FAIL_RE.match(line)
+        if m_fail:
+            failed.add(m_fail.group(1))
+    return completed, failed
 
 
 def verify_shard_execution(planned_tests, rc, output):
@@ -184,124 +438,147 @@ def verify_shard_execution(planned_tests, rc, output):
         return rc, output, set()
     if NO_TESTS_WARNING in output:
         return 1, output + "\nERROR: shard matched zero tests\n", set()
-    completed = parse_completed_top_level_tests(output)
-    # Every planned Test* and Fuzz* function must actually run and report a
-    # top-level terminal result (PASS or SKIP). (Example* without an Output
-    # comment is listed by -test.list but skipped by Go without emitting a
-    # result line, so only require result lines for Test* and Fuzz*.)
-    required = {name for name in planned_tests if name.startswith(("Test", "Fuzz"))}
+    completed, failed = parse_completed_top_level_tests(output)
+    if failed:
+        detail = ", ".join(sorted(failed)[:10])
+        return 1, output + f"\nERROR: shard reported failed tests despite exit 0: {detail}\n", completed
+    # Go 1.27.5 filters out Examples without an Output comment before assembling
+    # the test binary, so every Test*, Example*, and Fuzz* returned by -test.list
+    # is runnable and must emit a top-level PASS or SKIP line.
+    required = set(planned_tests)
     missing = sorted(required - completed)
     if missing:
         detail = ", ".join(missing[:10])
         if len(missing) > 10:
             detail += f" (+{len(missing) - 10} more)"
         return 1, output + f"\nERROR: shard did not execute planned tests: {detail}\n", completed
+    unexpected = sorted(completed - required)
+    if unexpected:
+        detail = ", ".join(unexpected[:10])
+        return 1, output + f"\nERROR: shard executed unexpected tests: {detail}\n", completed
     return 0, output, completed
 
 
-def run_shard(task, timeout, env, registry):
+def shard_external_timeout(timeout_s):
+    if timeout_s is None:
+        return None
+    # Give Go's internal -test.timeout a brief cushion to print stack traces
+    # before our external watchdog kills a wedged binary or init/TestMain hang.
+    cushion = 2.0 if timeout_s <= 10.0 else 15.0
+    return timeout_s + cushion
+
+
+def run_shard(task, timeout_raw, timeout_s, env, supervisor):
     cmd = [
         task["bin"],
         "-test.v",
         "-test.paniconexit0",
         "-test.count=1",
-        f"-test.timeout={timeout}",
+        f"-test.timeout={timeout_raw}",
         "-test.run",
         build_exact_run_regex(task["tests"]),
     ]
-    start = time.monotonic()
-    proc = subprocess.Popen(
+    rc, out, elapsed = run_managed(
         cmd,
         cwd=task["dir"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
         env=env,
-        start_new_session=True,
+        timeout_s=shard_external_timeout(timeout_s),
+        supervisor=supervisor,
     )
-    if not registry.register(proc):
-        proc.communicate()
-        return {**task, "rc": 130, "elapsed": time.monotonic() - start, "output": "interrupted\n", "executed": 0}
-    try:
-        out, _ = proc.communicate()
-        rc = proc.returncode
-    finally:
-        registry.unregister(proc)
-    elapsed = time.monotonic() - start
     rc, out, completed = verify_shard_execution(task["tests"], rc, out)
     return {**task, "rc": rc, "elapsed": elapsed, "output": out, "executed": len(completed)}
 
 
-def compile_test_binary(pkg, idx, temp_dir, race, env):
+def compile_test_binary(pkg, idx, temp_dir, race, timeout_s, env, supervisor):
     bin_path = str(Path(temp_dir) / f"pkg-{idx:03d}.test")
     cmd = ["go", "test"]
     if race:
         cmd.append("-race")
     cmd.extend(["-c", "-o", bin_path, pkg["import_path"]])
-    res = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"compile {pkg['import_path']} failed (rc={res.returncode}):\n{res.stdout}{res.stderr}")
+    compile_timeout = None if timeout_s is None else max(300.0, timeout_s)
+    rc, out, _ = run_managed(cmd, env=env, timeout_s=compile_timeout, supervisor=supervisor)
+    if rc != 0:
+        raise RuntimeError(f"compile {pkg['import_path']} failed (rc={rc}):\n{out}")
     return bin_path
+
+
+def run_testless_packages(no_test, race, timeout_raw, timeout_s, env, supervisor):
+    """Run `go test` on packages without test files so Go's default vet checks run."""
+    cmd = ["go", "test", "-count=1", f"-timeout={timeout_raw}"]
+    if race:
+        cmd.append("-race")
+    cmd.extend(p["import_path"] for p in no_test)
+    rc, out, _ = run_managed(
+        cmd,
+        env=env,
+        timeout_s=shard_external_timeout(timeout_s),
+        supervisor=supervisor,
+    )
+    if rc != 0:
+        sys.stderr.write(out)
+        raise RuntimeError(f"go test on testless packages failed (rc={rc})")
+    if out:
+        sys.stdout.write(out)
+        sys.stdout.flush()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run Go tests sharded across OS processes.")
     parser.add_argument("--race", action="store_true", help="Enable Go race detector.")
     parser.add_argument("--timeout", default="20m", help="Per-shard Go test timeout.")
-    parser.add_argument("--workers", type=int, default=default_workers(), help="Max concurrent test processes.")
+    parser.add_argument("--workers", type=int, default=None, help="Max concurrent test processes.")
     parser.add_argument("targets", nargs="*", default=["./..."], help="Go package patterns.")
     args = parser.parse_args(argv)
 
-    if args.workers < 1:
-        sys.stderr.write("--workers must be >= 1\n")
+    try:
+        workers = resolve_workers(args.workers)
+        timeout_s = parse_go_duration(args.timeout)
+    except ValueError as exc:
+        sys.stderr.write(f"run-go-tests: {exc}\n")
         return 2
 
     env = dict(os.environ, LC_ALL="C")
-    pkgs = discover_packages(args.targets, args.race, env)
-    if not pkgs:
-        sys.stderr.write("no Go packages matched\n")
-        return 1
-
-    # On single-core hosts run plain go test directly without sharding overhead.
-    if args.workers == 1:
-        cmd = ["go", "test", "-count=1", f"-timeout={args.timeout}"]
-        if args.race:
-            cmd.append("-race")
-        cmd.extend(args.targets)
-        return subprocess.call(cmd, env=env)
-
-    testable = [p for p in pkgs if p["has_tests"]]
-    no_test = [p for p in pkgs if not p["has_tests"]]
-
-    # Verify non-test packages still compile cleanly.
-    if no_test:
-        build_cmd = ["go", "build"]
-        if args.race:
-            build_cmd.append("-race")
-        build_cmd.extend(p["import_path"] for p in no_test)
-        res = subprocess.run(build_cmd, capture_output=True, text=True, env=env, check=False)
-        if res.returncode != 0:
-            sys.stderr.write(res.stdout + res.stderr)
-            return res.returncode
-
-    registry = ProcessRegistry()
-    temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
-
-    def handle_signal(signum, _frame):
-        registry.terminate_all()
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        os._exit(128 + signum)
-
-    prev_int = signal.signal(signal.SIGINT, handle_signal)
-    prev_term = signal.signal(signal.SIGTERM, handle_signal)
+    supervisor = ProcessSupervisor()
+    temp_dir = None
     overall_start = time.monotonic()
     try:
+        # Sequential single-worker mode uses plain `go test -p=1 -parallel=1`.
+        if workers == 1:
+            cmd = ["go", "test", "-p=1", "-parallel=1", "-count=1", f"-timeout={args.timeout}"]
+            if args.race:
+                cmd.append("-race")
+            cmd.extend(args.targets)
+            rc, _, _ = run_managed(
+                cmd,
+                env=env,
+                timeout_s=shard_external_timeout(timeout_s),
+                supervisor=supervisor,
+                capture_output=False,
+            )
+            return rc
+
+        pkgs = discover_packages(args.targets, args.race, env, supervisor)
+        if not pkgs:
+            sys.stderr.write("no Go packages matched\n")
+            return 1
+
+        testable = [p for p in pkgs if p["has_tests"]]
+        no_test = [p for p in pkgs if not p["has_tests"]]
+
+        if no_test:
+            run_testless_packages(no_test, args.race, args.timeout, timeout_s, env, supervisor)
+
+        if not testable:
+            return 0
+
+        temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
+
         # Compile test binaries with bounded concurrency (Go shares its build cache safely).
-        compile_workers = min(args.workers, 8, max(1, len(testable)))
+        compile_workers = min(workers, 8, max(1, len(testable)))
         compiled = {}
         with ThreadPoolExecutor(max_workers=compile_workers) as pool:
             futs = {
-                pool.submit(compile_test_binary, pkg, idx, temp_dir, args.race, env): pkg
+                pool.submit(compile_test_binary, pkg, idx, temp_dir, args.race, timeout_s, env, supervisor): pkg
                 for idx, pkg in enumerate(testable)
             }
             for fut in as_completed(futs):
@@ -310,11 +587,13 @@ def main(argv=None):
 
         tasks = []
         for pkg in testable:
+            if supervisor.is_aborted():
+                return 128 + (supervisor.cancel_signum or signal.SIGTERM)
             bin_path = compiled[pkg["import_path"]]
-            tests = list_runnable_tests(bin_path, pkg["dir"], env)
+            tests = list_runnable_tests(bin_path, pkg["dir"], timeout_s, env, supervisor)
             if not tests:
                 raise RuntimeError(f"package {pkg['import_path']} has test files but listed zero runnable tests")
-            shards = shard_count_for(pkg["import_path"], len(tests), args.workers)
+            shards = shard_count_for(pkg["import_path"], len(tests), workers)
             buckets = partition_tests(tests, shards)
             for shard_idx, bucket in enumerate(buckets):
                 tasks.append({
@@ -336,8 +615,8 @@ def main(argv=None):
         failures = []
         total_executed = 0
 
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futs = [pool.submit(run_shard, task, args.timeout, env, registry) for task in tasks]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(run_shard, task, args.timeout, timeout_s, env, supervisor) for task in tasks]
             for fut in as_completed(futs):
                 res = fut.result()
                 imp = res["import_path"]
@@ -353,8 +632,8 @@ def main(argv=None):
                     shard_note = f" ({res['total_shards']} shards, {pkg_executed[imp]} tests)" if res["total_shards"] > 1 else ""
                     print(f"{status}\t{imp}\t{pkg_elapsed[imp]:.3f}s{shard_note}", flush=True)
 
-        for p in no_test:
-            print(f"?   \t{p['import_path']}\t[no test files]", flush=True)
+        if supervisor.is_aborted():
+            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
 
         if failures:
             for fail in sorted(failures, key=lambda r: (r["import_path"], r["shard"])):
@@ -367,17 +646,20 @@ def main(argv=None):
         total_elapsed = time.monotonic() - overall_start
         mode = "race" if args.race else "standard"
         print(
-            f"go tests ({mode}, {args.workers} workers, {len(tasks)} shards, {total_executed} tests): ok in {total_elapsed:.1f}s",
+            f"go tests ({mode}, {workers} workers, {len(tasks)} shards, {total_executed} tests): ok in {total_elapsed:.1f}s",
             flush=True,
         )
         return 0
     except RuntimeError as exc:
+        if supervisor.is_aborted():
+            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
         sys.stderr.write(f"run-go-tests error: {exc}\n")
         return 1
     finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        supervisor.abort_all()
+        supervisor.close()
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
