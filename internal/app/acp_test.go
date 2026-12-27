@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -24,9 +26,20 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
+var (
+	fixtureCLIOnce sync.Once
+	fixtureCLIPath string
+	fixtureCLIErr  error
+	fixtureCLIDir  string
+)
+
 func TestMain(m *testing.M) {
 	acp.SupervisorEntrypoint()
-	os.Exit(m.Run())
+	code := m.Run()
+	if fixtureCLIDir != "" {
+		_ = os.RemoveAll(fixtureCLIDir)
+	}
+	os.Exit(code)
 }
 
 func acpEventually(t *testing.T, ready func() bool) {
@@ -45,12 +58,31 @@ func acpEventually(t *testing.T, ready func() bool) {
 
 func buildFixtureCLI(t *testing.T) string {
 	t.Helper()
-	ctl := filepath.Join(t.TempDir(), "artelctl")
-	// #nosec G204 -- Only build this repository's CLI to the private fixture directory.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-tags", "artel_e2e", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+filepath.Dir(ctl), "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
-		t.Fatal(err, string(out))
+	fixtureCLIOnce.Do(func() {
+		cacheBase := ""
+		if envDir := os.Getenv("ARTEL_TEST_CACHE_DIR"); envDir != "" && filepath.IsAbs(envDir) {
+			cacheBase = filepath.Clean(envDir)
+		}
+		dir, err := os.MkdirTemp(cacheBase, "artel-app-fixture-cli-*")
+		if err != nil {
+			fixtureCLIErr = err
+			return
+		}
+		fixtureCLIDir = dir
+		ctl := filepath.Join(dir, "artelctl")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		// #nosec G204 G702 -- Only build this repository's CLI to the private fixture directory.
+		if out, err := exec.CommandContext(ctx, "go", "build", "-tags", "artel_e2e", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+dir, "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
+			fixtureCLIErr = fmt.Errorf("%w: %s", err, string(out))
+			return
+		}
+		fixtureCLIPath = ctl
+	})
+	if fixtureCLIErr != nil {
+		t.Fatal(fixtureCLIErr)
 	}
-	return ctl
+	return fixtureCLIPath
 }
 
 func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, handler http.Handler) *local.DaemonRecord {
@@ -60,8 +92,11 @@ func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, ha
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(nil)
-	t.Cleanup(server.Close)
 	address := server.Listener.Addr().String()
+	_, port, _ := strings.Cut(address, ":")
+	dir := filepath.Join(local.OwnerDirectory(filepath.Dir(cli)), "fixtures", port)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(server.Close)
 	record, config, err := local.NewDaemonTLS(address, instance)
 	if err != nil {
 		t.Fatal(err)
@@ -70,8 +105,6 @@ func serveACPFixture(t *testing.T, cli string, db *store.Store, token string, ha
 	server.Config.Handler = api.Protect(token, address, handler, record)
 	server.StartTLS()
 
-	_, port, _ := strings.Cut(address, ":")
-	dir := filepath.Join(local.OwnerDirectory(filepath.Dir(cli)), "fixtures", port)
 	lock, err := local.AcquireOwner(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -943,79 +976,5 @@ func TestACPWorkerEarlyNonTempFailExitBlocksImmediately(t *testing.T) {
 			}
 			assertMainRepoUntouched(t, p.RootPath, baseSHA)
 		})
-	}
-}
-
-// TestACPWorkersStandaloneRunReconcilesUnservicedEpicResearch verifies that
-// standalone ACPWorkers.Run (with CleanupLock == nil) reconciles queued epic
-// research against configured coordinator profiles rather than revmux reviews.
-func TestACPWorkersStandaloneRunReconcilesUnservicedEpicResearch(t *testing.T) {
-	f, pServiced, baseSHA := setupGitACPFixture(t)
-	otherRepo := filepath.Join(t.TempDir(), "other-repo")
-	if err := os.Mkdir(otherRepo, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	otherSHA := initFixtureGitRepo(t, otherRepo)
-	pUnserviced := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("Unserviced"), RootPath: ptr(otherRepo)}))
-
-	enqueue := func(p domain.Project, sha string) string {
-		t.Helper()
-		gRes, err := f.s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
-			ProjectID: p.ID, Brief: "Standalone worker reconcile",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var g domain.EpicGoal
-		if err := json.Unmarshal(gRes.Body, &g); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, g.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
-			ProjectID: p.ID, ExpectedVersion: 0, ProjectRoot: p.RootPath, RepoCommonDir: filepath.Join(p.RootPath, ".git"), BaseSHA: sha,
-			Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return g.ID
-	}
-	gServiced := enqueue(pServiced, baseSHA)
-	gUnserviced := enqueue(pUnserviced, otherSHA)
-
-	// Configure pServiced with coordinator profile ONLY (no revmux block); omit pUnserviced.
-	cfg := acp.Config{
-		Artelctl:           "/usr/bin/true",
-		TurnTimeoutSeconds: 30,
-		Projects: map[string]acp.Project{
-			pServiced.ID: {
-				Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "m"},
-				Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "m"},
-			},
-		},
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	workers := app.ACPWorkers{
-		Config:         cfg,
-		Database:       f.s,
-		Paths:          local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")},
-		Endpoint:       "http://127.0.0.1:1",
-		BackgroundWork: app.NewBackgroundOperations(),
-	}
-	done := make(chan error, 1)
-	go func() { done <- workers.Run(ctx) }()
-	acpEventually(t, func() bool {
-		v, err := f.s.ReadEpicGoal(t.Context(), pUnserviced.ID, gUnserviced)
-		return err == nil && v.Research != nil && v.Research.State == domain.EpicResearchFailed
-	})
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	vUn, err := f.s.ReadEpicGoal(t.Context(), pUnserviced.ID, gUnserviced)
-	if err != nil || vUn.Research == nil || vUn.Research.State != domain.EpicResearchFailed || vUn.Research.ReasonCode != "coordinator_profile_not_configured" {
-		t.Fatalf("unserviced research not reconciled in standalone Run: %+v err=%v", vUn.Research, err)
-	}
-	vSrv, err := f.s.ReadEpicGoal(t.Context(), pServiced.ID, gServiced)
-	if err != nil || vSrv.Research == nil || vSrv.Research.State != domain.EpicResearchQueued {
-		t.Fatalf("serviced coordinator-only research should remain queued until Task 3 handler connects: %+v err=%v", vSrv.Research, err)
 	}
 }

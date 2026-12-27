@@ -175,7 +175,7 @@ func (d *RequestDetail) confirmedUnlistedQueue(s *State) *store.LiveQueuedItem {
 		return nil
 	}
 	row, ok := d.unlistedLiveRow(s.Snapshot, "todo")
-	if !ok || !unlistedQueueAllowed(s.Snapshot, row) {
+	if !ok || !d.Request.HasSupportedProtocol() || !unlistedQueueAllowed(s.Snapshot, row) {
 		return nil
 	}
 	live := d.Metrics.Live
@@ -490,7 +490,12 @@ func currentQuestionText(d *RequestDetail, item AttentionItem) (string, bool) {
 func currentBlockerText(d *RequestDetail, item AttentionItem) (string, bool) {
 	for _, b := range d.Metrics.Live.Blocked {
 		if b.ProjectID != item.ProjectID || b.RequestID != item.RequestID || b.Participant != item.Participant ||
-			derefString(b.CardID) != item.CardID || derefString(b.BlockedSince) != item.Since {
+			derefString(b.CardID) != item.CardID {
+			continue
+		}
+		liveSince := derefString(b.BlockedSince)
+		allowUntimestampedAcc := item.BlockSource == domain.RequestBlockSourceAcceptanceCheck && liveSince == "" && !hasACPBlockerMetadata(&b.Blocker)
+		if liveSince != item.Since && !allowUntimestampedAcc {
 			continue
 		}
 		who := requestSubject(b.Role, b.CardID, item.CardTitle)

@@ -1,22 +1,17 @@
 """Submit work through the owner CLI to a real daemon and deterministic ACP adapters."""
 from contextlib import contextmanager
-from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
 import select
-import shutil
-import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 
-from verified_tls import VerifiedHTTPSConnection, daemon_record, fixture_tls
+from verified_tls import VerifiedHTTPSConnection, daemon_record
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
@@ -180,6 +175,53 @@ if "Review clean 3-card:" in goal:
         "gating_count": 0,
     }}))
     sys.exit(1)
+
+if "Review flow deps 2-round:" in goal:
+    a_content = subprocess.check_output(["git", "-C", workdir, "show", f"{{head_sha}}:a.txt"], text=True)
+    if run_name == "01-initial":
+        assert profile == "hybrid" and a_content == "v1-fail1\\n", (profile, a_content)
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+            "findings": [{{
+                "id": "major-r1", "file": "a.txt", "line": 1, "end_line": 1,
+                "severity": "major", "confidence": 95, "title": "Round 1 failure",
+                "body": "Contains v1-fail1", "fix": "Advance to v2",
+                "verdict": "confirmed", "reason": "verified",
+                "sources": ["reviewer"], "lenses": ["bugs"]
+            }}],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 1,
+        }}))
+        sys.exit(1)
+    if run_name == "02-after-fix":
+        assert profile == "hybrid-final" and a_content == "v2-fail2\\n", (profile, a_content)
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+            "findings": [{{
+                "id": "major-r2", "file": "a.txt", "line": 1, "end_line": 1,
+                "severity": "major", "confidence": 95, "title": "Round 2 failure",
+                "body": "Contains v2-fail2", "fix": "Advance to v3-pass",
+                "verdict": "confirmed", "reason": "verified",
+                "sources": ["reviewer"], "lenses": ["bugs"]
+            }}],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 1,
+        }}))
+        sys.exit(1)
+    assert profile == "hybrid-final" and a_content == "v3-pass\\n", (profile, run_name, a_content)
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
 
 if "Review rework major:" in goal:
     if run_name == "01-initial":
@@ -510,10 +552,14 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             (developer, "coordinator", "What value?"), ("coordinator", developer, label),
             ("coordinator", developer, "Review: add a final newline.")]
         history = self.items("transitions", request, "--card", developer)
-        assert [(t["from"], t["to"], t["author"]) for t in history] == [
-            ("planned", "development", developer), ("development", "review", developer),
-            ("review", "development", "coordinator"), ("development", "review", developer),
-            ("review", "done", "coordinator")]
+        assert [(t["from"], t["to"], t["author"], t.get("action")) for t in history] == [
+            ("planned", "development", developer, "start"),
+            ("development", "review", developer, "submit"),
+            ("review", "review", "coordinator", "rework"),
+            ("review", "review", developer, "resubmit"),
+            ("review", "review", "coordinator", "accept"),
+            ("review", "done", "coordinator", "close_done"),
+        ], history
         assert history[2]["revision"] == "" and history[2]["reason"] == "Review: add a final newline."
         first, fixed = history[1]["revision"], history[3]["revision"]
         filename = f"{request}.txt"
@@ -526,7 +572,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch
         assert self.git("status", "--porcelain") == ""
         assert result["revision"] == card["revision"] == fixed and result["author"] == "coordinator"
-        assert result["cards"] == [{"card_id": developer, "version": card["version"], "revision": fixed}]
+        assert result["cards"] == [{"card_id": developer, "version": card["version"] - 1, "revision": fixed}]
         assert result["verification"] == f"verified {label} plus newline at {fixed}:{filename}"
         # Includes the returned card's second submission, even across a hard stop.
         turns = ["coordinator", developer, "coordinator", developer, "coordinator", developer, "coordinator"]
@@ -585,11 +631,12 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert direct_msgs[0]["author"] == "coordinator" and direct_msgs[0]["recipient"] == direct_card["id"]
         assert "projects readiness exit 3" in direct_msgs[0]["text"] and "mandatory close summary" in direct_msgs[0]["text"]
         direct_hist = self.items("transitions", direct_req, "--card", direct_card["id"])
-        assert [(t["from"], t["to"], t["author"]) for t in direct_hist] == [
-            ("planned", "development", direct_card["id"]),
-            ("development", "review", direct_card["id"]),
-            ("review", "done", "coordinator"),
-        ]
+        assert [(t["from"], t["to"], t["author"], t.get("action")) for t in direct_hist] == [
+            ("planned", "development", direct_card["id"], "start"),
+            ("development", "review", direct_card["id"], "submit"),
+            ("review", "review", "coordinator", "accept"),
+            ("review", "done", "coordinator", "close_done"),
+        ], direct_hist
         direct_rev = direct_res["revision"]
         assert self.git("show", f"{direct_rev}:autonomy-direct.txt") == (
             "readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n"
@@ -654,11 +701,12 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert msgs[1]["author"] == card["id"] and msgs[1]["recipient"] == "coordinator"
         assert "atomic temp-file rename" in msgs[1]["text"]
         hist = self.items("transitions", req, "--card", card["id"])
-        assert [(t["from"], t["to"], t["author"]) for t in hist] == [
-            ("planned", "planned", "coordinator"),
-            ("planned", "development", card["id"]),
-            ("development", "review", card["id"]),
-            ("review", "done", "coordinator"),
+        assert [(t["from"], t["to"], t["author"], t.get("action")) for t in hist] == [
+            ("planned", "planned", "coordinator", "approve_consultation"),
+            ("planned", "development", card["id"], "start"),
+            ("development", "review", card["id"], "submit"),
+            ("review", "review", "coordinator", "accept"),
+            ("review", "done", "coordinator", "close_done"),
         ], hist
         assert "atomic temp-file rename" in hist[0]["reason"], hist[0]
         rev = res["revision"]
@@ -902,9 +950,18 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.cli("review", "--request", rework_req, "--review", r1["id"]) == r1
         assert self.cli("review", "--request", rework_req, "--review", r2["id"]) == r2
         card_a = next(c for c in self.items("cards", rework_req) if c["title"] == "Card A")
-        transitions = self.items("transitions", rework_req, "--card", card_a["id"])
-        assert any(tr["from"] == "done" and tr["to"] == "development" and tr["author"] == "coordinator" for tr in transitions), transitions
-        assert self.stats("task", "--request", rework_req, "--card", card_a["id"])["quality"]["rework_returns"] == 1
+        card_b = next(c for c in self.items("cards", rework_req) if c["title"] == "Card B")
+        transitions_a = self.items("transitions", rework_req, "--card", card_a["id"])
+        assert any(
+            tr["from"] == "review" and tr["to"] == "review" and tr.get("action") == "rework" and tr["author"] == "coordinator"
+            for tr in transitions_a
+        ), transitions_a
+        transitions_b = self.items("transitions", rework_req, "--card", card_b["id"])
+        assert any(tr.get("action") == "dependency_invalidated" for tr in transitions_b), transitions_b
+        stats_a = self.stats("task", "--request", rework_req, "--card", card_a["id"])["quality"]
+        stats_b = self.stats("task", "--request", rework_req, "--card", card_b["id"])["quality"]
+        assert stats_a["rework_returns"] == 1 and stats_a["review_returns"] == 1 and stats_a["review_submissions"] == 2, stats_a
+        assert stats_b["rework_returns"] == 0 and stats_b["review_returns"] == 0 and stats_b["review_submissions"] == 1, stats_b
         assert [c["profile"] for c in self.revmux_calls(rework_req)] == ["hybrid", "hybrid-final"]
 
         # 3) Degraded incomplete report -> owner notice -> explicit retry-of -> pass and close.
@@ -1283,6 +1340,221 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         finally:
             self.config = saved_config
 
+    def verify_handoff_recovery(self):
+        handoff_repo = self.root / "handoff-repo"
+        handoff_repo.mkdir(mode=0o700)
+        self.git_in(handoff_repo, "init", "-q")
+        (handoff_repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git_in(handoff_repo, "add", "README.txt")
+        self.git_in(handoff_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        handoff_base = self.git_in(handoff_repo, "rev-parse", "HEAD").strip()
+
+        with self.daemon(configured=False):
+            handoff_proj = self.projects_cli("register", "--name", "Handoff ACP pilot", "--root", str(handoff_repo))["id"]
+
+        handoff_config = self.root / "private/acp-handoff.json"
+        scenario_path = self.root / "handoff-scenario.json"
+        handoff_cmd = [sys.executable, "-B", str(AGENT), "handoff-e2e", str(self.invocation_log), str(scenario_path)]
+        profiles = {
+            role: {"command": handoff_cmd, "home": str(self.root / role), "model": model}
+            for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
+        }
+        profiles["coordinator"]["level"] = {"id": "reasoning_effort", "value": "high"}
+        handoff_config.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 60,
+            "projects": {handoff_proj: profiles},
+        }), encoding="utf-8")
+        handoff_config.chmod(0o600)
+
+        saved_config = self.config
+        self.config = handoff_config
+        try:
+            def write_scenario(slug, scenario, **extra):
+                directory = self.root / ("handoff-" + slug)
+                directory.mkdir(mode=0o700, exist_ok=True)
+                payload = {"scenario": scenario, "dir": str(directory), **extra}
+                tmp = scenario_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                tmp.replace(scenario_path)
+                return directory
+
+            def events_for(req_id):
+                return self.cli("events", "--request", req_id, "--limit", "100")["events"]
+
+            def work_blocked_events(req_id):
+                return [ev for ev in events_for(req_id) if ev["kind"] == "work_blocked"]
+
+            def fact_messages(req_id):
+                return [m for m in self.items("channel", req_id)
+                        if m["recipient"] == "coordinator" and m["author"] not in ("owner", "coordinator", "arteld")
+                        and m["text"].startswith("Server-side handoff recovery:")]
+
+            def owner_acks(req_id):
+                return [m for m in self.items("channel", req_id)
+                        if m["author"] == "coordinator" and m["recipient"] == "owner"
+                        and m["text"] == "Coordinator inspected server handoff fact."]
+
+            def continue_owner(req_id, participant):
+                self.cli("message", "--request", req_id, "--recipient", participant,
+                         "--text", "Owner manual continuation")
+
+            def assert_saved_grant_rejected(directory, restarted=False):
+                grant_path = directory / "saved-developer.grant"
+                assert grant_path.exists(), grant_path
+                res = subprocess.run(
+                    [BIN / "artelctl", "requests", "show", "--endpoint", self.endpoint, "--agent-file", str(grant_path)],
+                    env=self.env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                assert res.stdout == "", (res.stdout, res.stderr)
+                if restarted:
+                    assert res.returncode == 1 and (
+                        "HTTP 401" in res.stderr
+                        or "endpoint does not match verified daemon discovery" in res.stderr
+                    ), (res.returncode, res.stdout, res.stderr)
+                else:
+                    assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
+
+            def assert_handoff_stats(project_id, expected):
+                report = self.stats("project", "--project", project_id, "--json")
+                serialized = json.dumps(report)
+                rel = report["reliability"]
+                assert rel["handoff_fact_messages"] == expected["fact_messages"], rel
+                assert rel["completed_turns"] == expected["completed_turns"], rel
+                assert rel["confirmed_owner_unblocks"] == expected["confirmed_owner_unblocks"], rel
+                want_rate = 100 * rel["confirmed_owner_unblocks"] / rel["completed_turns"] if rel["completed_turns"] else None
+                if want_rate is None:
+                    assert rel["owner_unblocks_per_100_completed_turns"] is None, rel
+                else:
+                    assert abs(rel["owner_unblocks_per_100_completed_turns"] - want_rate) < 1e-9, rel
+                if expected.get("total_turns") is not None:
+                    assert rel["total_turns"] == expected["total_turns"], rel
+                if expected.get("usage_turns") is not None:
+                    assert report["usage"]["acp_turns"] == expected["usage_turns"], report["usage"]
+                for private in ("Server-side handoff recovery", "saved-developer.grant", "handoff-"):
+                    assert private not in serialized, f"project stats leaked {private}: {serialized}"
+                return report
+
+            with self.daemon() as proc1:
+                # 1) Successful fact in a fresh coordinator session, verified without a repeated external action.
+                success_dir = write_scenario("success", "success", fresh_coordinator_session=True)
+                req_ok = self.cli("create", "--project", handoff_proj, "--goal", "Handoff recovery success")["id"]
+                self.wait(req_ok, lambda: len(owner_acks(req_ok)) == 1, timeout=30)
+                self.wait(req_ok, lambda: self.stats("request", "--request", req_ok)["reliability"]["total_turns"] == 3, timeout=20)
+                self.wait_idle(req_ok)
+                fact, = fact_messages(req_ok)
+                card, = self.items("cards", req_ok)
+                assert fact["author"] == card["id"] and card["state"] == "development", (fact, card)
+                for expected in ("Server-side handoff recovery", "development", "Inspect existing"):
+                    assert expected in fact["text"], fact
+                for forbidden in ("tests passed", "fake-fact", "injected-marker", "touch ", "ready for review", "accepted"):
+                    assert forbidden not in fact["text"].lower(), (forbidden, fact)
+                assert not (success_dir / "injected-marker").exists()
+                assert (success_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
+                logged = [json.loads(line) for line in (success_dir / "turns").read_text(encoding="utf-8").splitlines() if line]
+                assert [role for role, _ in logged] == ["coordinator", card["id"], "coordinator"], logged
+                coord_sessions = [session for role, session in logged if role == "coordinator"]
+                assert len(set(coord_sessions)) == 2, coord_sessions
+                assert work_blocked_events(req_ok) == []
+                assert len(owner_acks(req_ok)) == 1
+                assert len(self.items("channel", req_ok)) == 2
+                success_stats = assert_handoff_stats(handoff_proj, {
+                    "fact_messages": 1, "completed_turns": 3, "confirmed_owner_unblocks": 0,
+                    "total_turns": 3, "usage_turns": 3,
+                })
+                for session in coord_sessions:
+                    assert session not in json.dumps(success_stats)
+                assert_saved_grant_rejected(success_dir)
+                assert self.git_in(handoff_repo, "rev-parse", "HEAD").strip() == handoff_base
+                assert self.git_in(handoff_repo, "status", "--porcelain") == ""
+
+                # 2) Daemon crash with a durable claim before the finish write: no fact and no inferred end_turn.
+                before_dir = write_scenario("before-write", "daemon_stop_before_write")
+                req_before = self.cli("create", "--project", handoff_proj, "--goal", "Handoff recovery crash before write")["id"]
+                self.wait(req_before, lambda: (before_dir / "ready").exists(), timeout=20)
+                proc1.kill()
+                proc1.wait(timeout=5)
+
+            with self.daemon() as proc2:
+                self.wait(req_before, lambda: len(self.stats("request", "--request", req_before)["live"]["blocked"]) == 1, timeout=20)
+                before_card, = self.items("cards", req_before)
+                assert before_card["state"] == "development"
+                assert fact_messages(req_before) == []
+                assert len(work_blocked_events(req_before)) == 1
+                before_channel = self.items("channel", req_before)
+                assert len(before_channel) == 1 and before_channel[0]["author"] == "arteld" and before_channel[0]["recipient"] == "owner", before_channel
+                before_rel = self.stats("request", "--request", req_before)["reliability"]
+                assert before_rel["handoff_fact_messages"] == 0 and before_rel["blocked_turns"] == 1, before_rel
+                before_invocations = self.invocations(req_before)
+                assert len([i for i in before_invocations if i["role"] == before_card["id"] and i["event"] == "prompt"]) == 1
+                continue_owner(req_before, before_card["id"])
+                self.wait(req_before, lambda: any(m["recipient"] == "owner" and m["text"] == "Manual continuation acknowledged."
+                                                   for m in self.items("channel", req_before)), timeout=20)
+                self.wait(req_before, lambda: self.stats("request", "--request", req_before)["reliability"]["total_turns"] == 3, timeout=20)
+                self.wait_idle(req_before)
+                assert fact_messages(req_before) == []
+                assert len(work_blocked_events(req_before)) == 1
+                assert len(self.items("channel", req_before)) == len(before_channel) + 2
+                after_invocations = self.invocations(req_before)
+                assert len([i for i in after_invocations if i["role"] == before_card["id"] and i["event"] == "prompt"]) == 2
+                assert_handoff_stats(handoff_proj, {
+                    "fact_messages": 1, "completed_turns": 5, "confirmed_owner_unblocks": 1,
+                    "total_turns": 6, "usage_turns": 6,
+                })
+
+                # 3) Daemon crash after the committed fact: restart keeps exactly one fact and blocks the interrupted coordinator.
+                after_dir = write_scenario("after-write", "stop_after_write")
+                req_after = self.cli("create", "--project", handoff_proj, "--goal", "Handoff recovery crash after write")["id"]
+                self.wait(req_after, lambda: (after_dir / "coordinator-fact-ready").exists(), timeout=30)
+                assert len(fact_messages(req_after)) == 1
+                proc2.kill()
+                proc2.wait(timeout=5)
+
+            with self.daemon() as proc3:
+                self.wait(req_after, lambda: len(self.stats("request", "--request", req_after)["live"]["blocked"]) == 1, timeout=20)
+                blocked, = self.stats("request", "--request", req_after)["live"]["blocked"]
+                assert blocked["participant"] == "coordinator", blocked
+                assert len(fact_messages(req_after)) == 1
+                assert len(work_blocked_events(req_after)) == 1
+                after_card, = self.items("cards", req_after)
+                assert after_card["state"] == "development"
+                assert (after_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
+                assert not (after_dir / "injected-marker").exists()
+                assert_saved_grant_rejected(after_dir, restarted=True)
+                crash_rel = self.stats("request", "--request", req_after)["reliability"]
+                assert crash_rel["total_turns"] == 3 and crash_rel["handoff_fact_messages"] == 1, crash_rel
+                continue_owner(req_after, "coordinator")
+                self.wait(req_after, lambda: len(owner_acks(req_after)) == 1, timeout=20)
+                self.wait(req_after, lambda: self.stats("request", "--request", req_after)["reliability"]["total_turns"] == 4, timeout=20)
+                self.wait_idle(req_after)
+                assert len(fact_messages(req_after)) == 1
+                assert len(owner_acks(req_after)) == 1
+                assert (after_dir / "side-effects").read_text(encoding="utf-8").splitlines() == ["developer-turn"]
+                after_inv = self.invocations(req_after)
+                assert len([i for i in after_inv if i["role"] == after_card["id"] and i["event"] == "prompt"]) == 1
+                assert_handoff_stats(handoff_proj, {
+                    "fact_messages": 2, "completed_turns": 8, "confirmed_owner_unblocks": 2,
+                    "total_turns": 10, "usage_turns": 10,
+                })
+                # Re-read the event stream as replay: repeated reads and a restart must not duplicate messages, facts or turns.
+                replay_events = events_for(req_after)
+                assert replay_events == events_for(req_after)
+                replay_channel = self.items("channel", req_after)
+                proc3.kill()
+                proc3.wait(timeout=5)
+
+            with self.daemon():
+                assert events_for(req_after) == replay_events
+                assert self.items("channel", req_after) == replay_channel
+                assert len(fact_messages(req_after)) == 1
+                assert len(owner_acks(req_after)) == 1
+                assert self.invocations(req_after) == after_inv
+                assert self.stats("request", "--request", req_after)["reliability"]["total_turns"] == 4
+                assert self.git_in(handoff_repo, "rev-parse", "HEAD").strip() == handoff_base
+                assert self.git_in(handoff_repo, "status", "--porcelain") == ""
+        finally:
+            self.config = saved_config
+
     def verify_parallel_project_requests(self):
         par_repo = self.root / "parallel-repo"
         seq_repo = self.root / "parallel-seq-revmux-repo"
@@ -1496,389 +1768,68 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         finally:
             self.config = saved_config
 
-    def epic_cli_raw(self, command, *args, endpoint=None):
-        ep = endpoint or self.endpoint
-        return subprocess.run(
-            [BIN / "artelctl", "epic-goals", command, "--endpoint", ep, "--token-file", str(self.token), *args],
-            env=self.env, text=True, capture_output=True, timeout=30, check=False,
-        )
+    def start_review_flow_deps_two_rounds_until_restart(self):
+        req_id = self.cli(
+            "create", "--project", self.review_project,
+            "--goal", "Review flow deps 2-round: A->B with two failing rounds, restart, and pass",
+        )["id"]
+        ws = self.wait(req_id, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", req_id)["workspace"]), timeout=30)
+        marker = Path(ws["path"]) / "rf-round2-submitted"
+        self.wait(req_id, marker.exists, timeout=45)
+        submitted_sha = marker.read_text(encoding="utf-8").strip()
+        cards = self.items("cards", req_id)
+        card_a = next(c for c in cards if c["title"] == "Card A")
+        card_b = next(c for c in cards if c["title"] == "Card B")
+        assert card_a["state"] == "review" and card_a.get("review_status") == "pending_review" and card_a.get("review_round") == 2, card_a
+        assert card_a["revision"] == submitted_sha, (card_a, submitted_sha)
+        assert card_b["state"] == "review" and card_b.get("review_status") == "reverify_required", card_b
+        pre_events = self.cli("events", "--request", req_id, "--limit", "100")["events"]
+        assert not any(ev["kind"] == "card_done" for ev in pre_events), pre_events
+        return req_id, submitted_sha
 
-    def epic_cli(self, command, *args, endpoint=None):
-        res = self.epic_cli_raw(command, *args, endpoint=endpoint)
-        assert res.returncode == 0, (command, args, res.returncode, res.stdout, res.stderr)
-        assert res.stderr == "", (command, args, res.stderr)
-        return json.loads(res.stdout)
+    def verify_review_flow_deps_two_rounds_after_restart(self, req_id, round2_sha):
+        res = self.wait(req_id, lambda: self.cli("result", "--request", req_id)["result"], timeout=45)
+        self.wait_idle(req_id)
+        reviews = self.items("reviews", req_id)
+        assert len(reviews) == 3, reviews
+        assert [r["state"] for r in reviews] == ["failed", "failed", "passed"], reviews
+        assert [r["profile"] for r in reviews] == ["hybrid", "hybrid-final", "hybrid-final"], reviews
+        assert reviews[1]["head_revision"] == round2_sha and reviews[2]["head_revision"] == res["revision"], (reviews, res)
 
-    def _run_with_dropped_response(self, command, *args):
-        """Forward one owner CLI POST to arteld, assert 200 committed, then drop the socket."""
-        target_host, target_port_s = self.endpoint.removeprefix("https://").split(":")
-        target_port = int(target_port_s)
-        committed = {}
+        cards = self.items("cards", req_id)
+        card_a = next(c for c in cards if c["title"] == "Card A")
+        card_b = next(c for c in cards if c["title"] == "Card B")
+        assert card_a["state"] == "done" and card_b["state"] == "done", cards
+        assert sorted(res["cards"], key=lambda x: x["card_id"]) == sorted(
+            [
+                {"card_id": card_a["id"], "version": card_a["version"] - 1, "revision": card_a["revision"]},
+                {"card_id": card_b["id"], "version": card_b["version"] - 1, "revision": card_b["revision"]},
+            ],
+            key=lambda x: x["card_id"],
+        ), (res["cards"], cards)
 
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        proxy_port = srv.getsockname()[1]
-        srv.listen(1)
-        tls = fixture_tls(srv, (target_host, target_port))
+        tr_a = self.items("transitions", req_id, "--card", card_a["id"])
+        assert [t.get("action") for t in tr_a] == [
+            "start", "submit", "accept",
+            "rework", "resubmit", "accept",
+            "rework", "resubmit", "accept",
+            "close_done",
+        ], tr_a
+        tr_b = self.items("transitions", req_id, "--card", card_b["id"])
+        assert [t.get("action") for t in tr_b] == [
+            "start", "submit", "accept",
+            "dependency_invalidated", "accept",
+            "dependency_invalidated", "accept",
+            "close_done",
+        ], tr_b
 
-        def forward_and_drop():
-            try:
-                client, _ = srv.accept()
-                client = tls.wrap_socket(client, server_side=True)
-                try:
-                    raw = b""
-                    while b"\r\n\r\n" not in raw:
-                        chunk = client.recv(65536)
-                        if not chunk:
-                            return
-                        raw += chunk
-                    head, rest = raw.split(b"\r\n\r\n", 1)
-                    cl = 0
-                    req_lines = head.decode("iso-8859-1").split("\r\n")
-                    method, req_path, _ = req_lines[0].split(" ", 2)
-                    headers = {}
-                    for hline in req_lines[1:]:
-                        k, v = hline.split(":", 1)
-                        headers[k.strip()] = v.strip()
-                        if k.strip().lower() == "content-length":
-                            cl = int(v.strip())
-                    while len(rest) < cl:
-                        chunk = client.recv(65536)
-                        if not chunk:
-                            break
-                        rest += chunk
-                    headers["Host"] = f"{target_host}:{target_port}"
-                    conn = VerifiedHTTPSConnection(target_host, target_port, timeout=15)
-                    try:
-                        conn.request(method, req_path, rest[:cl], headers)
-                        resp = conn.getresponse()
-                        committed["status"] = resp.status
-                        committed["body"] = resp.read().decode("utf-8")
-                    finally:
-                        conn.close()
-                finally:
-                    # Drop the response without replying so CLI reports unknown outcome with retry key.
-                    client.close()
-            finally:
-                srv.close()
+        qa = self.stats("task", "--request", req_id, "--card", card_a["id"])["quality"]
+        qb = self.stats("task", "--request", req_id, "--card", card_b["id"])["quality"]
+        assert qa["review_submissions"] == 3 and qa["review_returns"] == 2 and qa["rework_returns"] == 2 and qa["first_pass_accepted"] is False, qa
+        assert qb["review_submissions"] == 1 and qb["review_returns"] == 0 and qb["rework_returns"] == 0 and qb["first_pass_accepted"] is True, qb
 
-        t = threading.Thread(target=forward_and_drop, daemon=True)
-        t.start()
-        res = self.epic_cli_raw(command, *args, endpoint=f"https://127.0.0.1:{proxy_port}")
-        t.join(timeout=15)
-        assert not t.is_alive(), "drop proxy thread hung"
-        assert committed.get("status") == 200, committed
-        return res, json.loads(committed["body"])
-
-    def _sqlite_count(self, query, params=()):
-        conn = sqlite3.connect(f"file:{self.root / 'db/artel.sqlite'}?mode=ro", uri=True)
-        try:
-            row = conn.execute(query, params).fetchone()
-            return row[0] if row else 0
-        finally:
-            conn.close()
-
-    def _sqlite_rows(self, query, params=()):
-        conn = sqlite3.connect(f"file:{self.root / 'db/artel.sqlite'}?mode=ro", uri=True)
-        try:
-            return conn.execute(query, params).fetchall()
-        finally:
-            conn.close()
-
-    def _wait_epic(self, predicate, timeout=30):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            val = predicate()
-            if val:
-                return val
-            time.sleep(0.1)
-        raise AssertionError("timed out waiting for epic research condition")
-
-    def verify_epic_research_e2e(self):
-        """End-to-end verification of Epic 16 stage 2C on real arteld/artelctl under Landlock."""
-        epic_repo = self.root / "epic-research-repo"
-        epic_coord_home = self.root / "epic-research-coord"
-        epic_dev_home = self.root / "epic-research-dev"
-        for d in (epic_repo, epic_coord_home, epic_dev_home):
-            d.mkdir(mode=0o700)
-        self.git_in(epic_repo, "init", "-q")
-        (epic_repo / "README.txt").write_text("epic-research-base\n", encoding="utf-8")
-        self.git_in(epic_repo, "add", "README.txt")
-        self.git_in(epic_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
-        epic_base = self.git_in(epic_repo, "rev-parse", "HEAD").strip()
-
-        # Copy agent.py as a standalone executable outside project and protected daemon roots.
-        agent_exec = self.root / "bin/epic-research-agent"
-        shutil.copyfile(AGENT, agent_exec)
-        first_line = agent_exec.read_text(encoding="utf-8").splitlines()[0]
-        assert first_line == "#!/usr/bin/python3", first_line
-        agent_exec.chmod(0o700)
-
-        with self.daemon(configured=False):
-            epic_proj = self.projects_cli("register", "--name", "Epic Research E2E", "--root", str(epic_repo))["id"]
-
-        epic_profiles = {
-            "max_concurrent_requests": 1,
-            "research": {"mode": "landlock"},
-            "coordinator": {
-                "command": [str(agent_exec), "epic-research-e2e"],
-                "home": str(epic_coord_home),
-                "model": "gpt-6.2-astra",
-                "level": {"id": "reasoning_effort", "value": "high"},
-            },
-            "developer": {
-                "command": [str(agent_exec), "epic-research-e2e"],
-                "home": str(epic_dev_home),
-                "model": "gemini-pro-orchestrator-neon",
-            },
-        }
-        epic_cfg = self.root / "private/acp-epic-research.json"
-        epic_cfg.write_text(json.dumps({
-            "artelctl": str(BIN / "artelctl"),
-            "turn_timeout_seconds": 60,
-            "projects": {epic_proj: epic_profiles},
-        }), encoding="utf-8")
-        epic_cfg.chmod(0o600)
-
-        missing_proj_cfg = self.root / "private/acp-epic-missing.json"
-        missing_proj_cfg.write_text(json.dumps({
-            "artelctl": str(BIN / "artelctl"),
-            "turn_timeout_seconds": 60,
-            "projects": {self.project: epic_profiles},
-        }), encoding="utf-8")
-        missing_proj_cfg.chmod(0o600)
-
-        saved_config = self.config
-        self.config = epic_cfg
-        try:
-            # 1) Full owner demo: create -> research v1 -> changes_requested -> research v2 ->
-            #    approve with dropped response & restart -> 2 IDs, B waits for A, epic_work verified.
-            with self.daemon():
-                goal = self.epic_cli(
-                    "create", "--project", epic_proj,
-                    "--brief", "Revoke active user sessions on password reset",
-                    "--epic-key", "session-revoke",
-                )
-                goal_id = goal["id"]
-                initial_view = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
-                assert initial_view.get("research") is None and initial_view["versions"] == [] and initial_view["requests"] == [], initial_view
-
-                key_r1 = str(uuid.uuid4())
-                first_res = self.epic_cli_raw(
-                    "research", "--project", epic_proj, "--goal", goal_id,
-                    "--expected-version", "0", "--request-id", key_r1,
-                )
-                if first_res.returncode == 1 and "research isolation is unavailable" in first_res.stderr:
-                    # Host lacks Landlock/seccomp: verify fail-closed rejection, zero attempt, manual propose, and independent work.
-                    no_att_view = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
-                    assert no_att_view.get("research") is None and no_att_view["versions"] == [] and no_att_view["requests"] == [], no_att_view
-                    assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 0
-                    manual_file = self.root / "manual-no-isolation.json"
-                    manual_file.write_text(json.dumps({
-                        "expected_version": 0,
-                        "goal": "Manual fallback without isolation",
-                        "boundaries": ["Local only"],
-                        "criteria": [{"id": "manual-ok", "description": "Manual criterion", "check": "Verified manually", "required": True}],
-                        "delivery_scope": [{"key": "manual-step", "title": "Manual step", "criteria_ids": ["manual-ok"]}],
-                    }), encoding="utf-8")
-                    manual_v1 = self.epic_cli("propose", "--project", epic_proj, "--goal", goal_id, "--file", str(manual_file))
-                    assert manual_v1["version"] == 1 and manual_v1["created_by"] == "owner", manual_v1
-                    indep = self.cli("create", "--project", epic_proj, "--goal", "Independent request without isolation")["id"]
-                    indep_res = self.wait(indep, lambda: self.cli("result", "--request", indep)["result"], timeout=30)
-                    assert indep_res is not None and indep_res["revision"], indep_res
-                    print("Epic research e2e verified fail-closed isolation_unavailable (no attempt created, manual propose and independent request passed)")
-                    return
-                assert first_res.returncode == 0 and first_res.stderr == "", (first_res.returncode, first_res.stdout, first_res.stderr)
-                att1 = json.loads(first_res.stdout)
-                assert att1["state"] == "queued" and att1["base_sha"] == epic_base and att1["expected_version"] == 0, att1
-
-                v1 = self._wait_epic(
-                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "proposed" and v["goal"]["current_version"] == 1 else None)(
-                        self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
-                    ),
-                    timeout=30,
-                )
-                assert v1["research"]["attempt_id"] == att1["attempt_id"] and v1["research"]["produced_version"] == 1, v1["research"]
-                assert v1["versions"][0]["created_by"] == "coordinator", v1["versions"][0]
-                assert v1["versions"][0]["research_turn_id"] == att1["attempt_id"], v1["versions"][0]
-                assert v1["versions"][0]["research_base_sha"] == epic_base, v1["versions"][0]
-                assert v1["requests"] == [], "requests must not be created before owner approval"
-                assert self.git_in(epic_repo, "branch", "--list", "artel/request/*").strip() == ""
-
-                feedback = "Проверь также уже открытую сессию"
-                self.epic_cli(
-                    "decide", "--project", epic_proj, "--goal", goal_id,
-                    "--expected-version", "1", "--decision", "changes_requested",
-                    "--comment", feedback,
-                )
-                after_return = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
-                assert after_return["research"]["attempt_id"] == att1["attempt_id"], "decision must not auto-start research"
-
-                key_r2 = str(uuid.uuid4())
-                att2 = self.epic_cli(
-                    "research", "--project", epic_proj, "--goal", goal_id,
-                    "--expected-version", "1", "--request-id", key_r2,
-                )
-                assert att2["attempt_id"] != att1["attempt_id"] and att2["expected_version"] == 1, att2
-
-                v2 = self._wait_epic(
-                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "proposed" and v["goal"]["current_version"] == 2 else None)(
-                        self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
-                    ),
-                    timeout=30,
-                )
-                assert v2["research"]["attempt_id"] == att2["attempt_id"] and v2["research"]["produced_version"] == 2, v2["research"]
-                assert len(v2["versions"]) == 2
-                ver2 = v2["versions"][1]
-                assert ver2["created_by"] == "coordinator" and ver2["research_turn_id"] == att2["attempt_id"] and ver2["research_base_sha"] == epic_base, ver2
-                assert any(feedback in c["check"] for c in ver2["criteria"]), ver2["criteria"]
-                assert ver2["diff"]["from_version"] == 1 and len(ver2["diff"]["affected_items"]) == 2, ver2["diff"]
-                assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 2
-
-                # Hold the sole project slot before dropped-response approval so req_a cannot
-                # start and get interrupted by daemon shutdown before restart replay.
-                hold_approve = self.cli("create", "--project", epic_proj, "--goal", "HoldSlot: hold slot during approve")["id"]
-                ws_hold_approve = self.wait(hold_approve, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", hold_approve)["workspace"]), timeout=15)
-                self.wait(hold_approve, (Path(ws_hold_approve["path"]) / "hold-entered").exists, timeout=15)
-
-                # Approve v2 with dropped response, then restart daemon and replay approval key.
-                approve_key = str(uuid.uuid4())
-                approve_args = (
-                    "--project", epic_proj, "--goal", goal_id,
-                    "--expected-version", "2", "--decision", "approved",
-                    "--request-id", approve_key,
-                )
-                dropped_res, committed_approve = self._run_with_dropped_response("decide", *approve_args)
-                assert dropped_res.returncode == 1 and approve_key in dropped_res.stderr, (dropped_res.returncode, dropped_res.stderr)
-                assert len(committed_approve["requests"]) == 2, committed_approve
-
-            with self.daemon():
-                replayed_approve = self.epic_cli("decide", *approve_args)
-                assert replayed_approve == committed_approve, (replayed_approve, committed_approve)
-                by_key = {link["delivery_item_key"]: link["request_id"] for link in replayed_approve["requests"]}
-                assert set(by_key.keys()) == {"revoke-access", "audit-log"}, by_key
-                req_a, req_b = by_key["revoke-access"], by_key["audit-log"]
-
-                # Wait for both A and B to finish; agent.py asserts epic_work v2 on both roles.
-                res_a = self.wait(req_a, lambda: self.cli("result", "--request", req_a)["result"], timeout=30)
-                res_b = self.wait(req_b, lambda: self.cli("result", "--request", req_b)["result"], timeout=30)
-                assert res_a["epic_goal_version"] == 2 and res_b["epic_goal_version"] == 2, (res_a, res_b)
-                core_turns_a = self._sqlite_rows(
-                    "SELECT role, claimed_at, ended_at FROM acp_turns WHERE request_id=? ORDER BY rowid",
-                    (req_a,),
-                )
-                core_turns_b = self._sqlite_rows(
-                    "SELECT role, claimed_at, ended_at FROM acp_turns WHERE request_id=? ORDER BY rowid",
-                    (req_b,),
-                )
-                assert {"coordinator", "developer"}.issubset({r[0] for r in core_turns_a}), core_turns_a
-                assert {"coordinator", "developer"}.issubset({r[0] for r in core_turns_b}), core_turns_b
-                # Core ordering proof: B's first turn was claimed strictly after A recorded its closed result.
-                b_first_claimed = datetime.fromisoformat(core_turns_b[0][1].replace("Z", "+00:00"))
-                a_result_at = datetime.fromisoformat(res_a["created_at"].replace("Z", "+00:00"))
-                assert b_first_claimed >= a_result_at, (core_turns_b[0][1], res_a["created_at"])
-                assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 2
-
-                # 2) Lost response after enqueue + restart without ACP -> visible reason, old key replays,
-                #    then restart without project profile -> visible reason, then restore & retry with new key.
-                hold1 = self.cli("create", "--project", epic_proj, "--goal", "HoldSlot: keep queue busy")["id"]
-                ws_hold1 = self.wait(hold1, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", hold1)["workspace"]), timeout=15)
-                self.wait(hold1, (Path(ws_hold1["path"]) / "hold-entered").exists, timeout=15)
-
-                g_no_acp = self.epic_cli("create", "--project", epic_proj, "--brief", "Restart without ACP")["id"]
-                k_no_acp = str(uuid.uuid4())
-                drop_no_acp, rec_no_acp = self._run_with_dropped_response(
-                    "research", "--project", epic_proj, "--goal", g_no_acp,
-                    "--expected-version", "0", "--request-id", k_no_acp,
-                )
-                assert drop_no_acp.returncode == 1 and k_no_acp in drop_no_acp.stderr, drop_no_acp.stderr
-                assert rec_no_acp["state"] == "queued", rec_no_acp
-
-            # Restart WITHOUT --acp-config: queued attempt reconciles to failed/acp_not_configured; old key still replays.
-            with self.daemon(configured=False):
-                v_no_acp = self.epic_cli("show", "--project", epic_proj, "--goal", g_no_acp)
-                assert v_no_acp["research"]["state"] == "failed" and v_no_acp["research"]["reason_code"] == "acp_not_configured", v_no_acp["research"]
-                replay_no_acp = self.epic_cli(
-                    "research", "--project", epic_proj, "--goal", g_no_acp,
-                    "--expected-version", "0", "--request-id", k_no_acp,
-                )
-                assert replay_no_acp == rec_no_acp, (replay_no_acp, rec_no_acp)
-
-            # Enqueue another queued attempt while slot is held, then restart with ACP config MISSING this project.
-            with self.daemon():
-                hold2 = self.cli("create", "--project", epic_proj, "--goal", "HoldSlot: keep queue busy 2")["id"]
-                ws_hold2 = self.wait(hold2, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", hold2)["workspace"]), timeout=15)
-                self.wait(hold2, (Path(ws_hold2["path"]) / "hold-entered").exists, timeout=15)
-
-                g_missing = self.epic_cli("create", "--project", epic_proj, "--brief", "Restart without project profile")["id"]
-                k_missing = str(uuid.uuid4())
-                rec_missing = self.epic_cli(
-                    "research", "--project", epic_proj, "--goal", g_missing,
-                    "--expected-version", "0", "--request-id", k_missing,
-                )
-                assert rec_missing["state"] == "queued", rec_missing
-
-            self.config = missing_proj_cfg
-            with self.daemon():
-                v_missing = self.epic_cli("show", "--project", epic_proj, "--goal", g_missing)
-                assert v_missing["research"]["state"] == "failed" and v_missing["research"]["reason_code"] == "coordinator_profile_not_configured", v_missing["research"]
-                replay_missing = self.epic_cli(
-                    "research", "--project", epic_proj, "--goal", g_missing,
-                    "--expected-version", "0", "--request-id", k_missing,
-                )
-                assert replay_missing == rec_missing, (replay_missing, rec_missing)
-
-            # Restore project profile: explicit retry with a NEW key succeeds, failure after claim allows manual propose
-            # without leaking raw adapter output, and an independent request finishes cleanly.
-            self.config = epic_cfg
-            with self.daemon():
-                k_retry = str(uuid.uuid4())
-                att_retry = self.epic_cli(
-                    "research", "--project", epic_proj, "--goal", g_no_acp,
-                    "--expected-version", "0", "--request-id", k_retry,
-                )
-                assert att_retry["attempt_id"] != rec_no_acp["attempt_id"], att_retry
-                v_retry = self._wait_epic(
-                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "proposed" and v["goal"]["current_version"] == 1 else None)(
-                        self.epic_cli("show", "--project", epic_proj, "--goal", g_no_acp)
-                    ),
-                    timeout=30,
-                )
-                assert v_retry["research"]["attempt_id"] == att_retry["attempt_id"], v_retry["research"]
-
-                # Failure after claim (malformed adapter JSON under Landlock) -> failed without secret leak,
-                # manual propose succeeds, and an independent ordinary request completes.
-                g_fail = self.epic_cli("create", "--project", epic_proj, "--brief", "FAIL_AFTER_CLAIM_BAD_JSON: bad reply")["id"]
-                self.epic_cli("research", "--project", epic_proj, "--goal", g_fail, "--expected-version", "0")
-                v_fail = self._wait_epic(
-                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "failed" else None)(
-                        self.epic_cli("show", "--project", epic_proj, "--goal", g_fail)
-                    ),
-                    timeout=30,
-                )
-                assert v_fail["research"]["reason_code"] == "research_proposal_invalid", v_fail["research"]
-                assert "RAW_ADAPTER_SECRET_SHOULD_NOT_LEAK" not in json.dumps(v_fail), v_fail
-
-                manual_file = self.root / "manual-after-fail.json"
-                manual_file.write_text(json.dumps({
-                    "expected_version": 0,
-                    "goal": "Manual fallback after failed research",
-                    "boundaries": ["Local only"],
-                    "criteria": [{"id": "manual-ok", "description": "Manual criterion", "check": "Verified manually", "required": True}],
-                    "delivery_scope": [{"key": "manual-step", "title": "Manual step", "criteria_ids": ["manual-ok"]}],
-                }), encoding="utf-8")
-                manual_v1 = self.epic_cli("propose", "--project", epic_proj, "--goal", g_fail, "--file", str(manual_file))
-                assert manual_v1["version"] == 1 and manual_v1["created_by"] == "owner", manual_v1
-
-                indep = self.cli("create", "--project", epic_proj, "--goal", "Independent request after research failure")["id"]
-                indep_res = self.wait(indep, lambda: self.cli("result", "--request", indep)["result"], timeout=30)
-                assert indep_res is not None and indep_res["revision"], indep_res
-                assert self.git_in(epic_repo, "rev-parse", "HEAD").strip() == epic_base
-                assert self.git_in(epic_repo, "status", "--porcelain") == ""
-            print("Epic research e2e passed (live Landlock read-only v1->feedback->v2, 2 dependent requests with B waiting for A, dropped-response replay across restart, unserviced startup reconciliation, post-claim failure + manual propose + independent request)")
-        finally:
-            self.config = saved_config
+        events = self.cli("events", "--request", req_id, "--limit", "100")["events"]
+        assert [ev["kind"] for ev in events] == ["card_done", "card_done", "request_completed"], events
 
     def run(self):
         self.bootstrap()
@@ -1900,15 +1851,20 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             state = self.start_worktree_interleaving()
         with self.daemon():
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
-        with self.daemon():
+        with self.daemon() as process:
             self.verify_after_loss_restart(state, loss)
             clean_req, manual_grant = self.verify_revmux_reviews()
+            rf_req, rf_round2_sha = self.start_review_flow_deps_two_rounds_until_restart()
+            process.kill()
+            process.wait(timeout=5)
+        with self.daemon():
+            self.verify_review_flow_deps_two_rounds_after_restart(rf_req, rf_round2_sha)
         with self.daemon(configured=False):
             self.verify_manual_grants_after_restart(clean_req, manual_grant)
             self.verify_closed_visibility_after_project_upgrade(clean_req)
         self.verify_setup_recovery()
+        self.verify_handoff_recovery()
         self.verify_parallel_project_requests()
-        self.verify_epic_research_e2e()
 
 
 if __name__ == "__main__":

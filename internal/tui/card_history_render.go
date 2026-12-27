@@ -441,10 +441,13 @@ func appendCardHistoryRevisionLines(lines []styledLine, d *CardHistoryDetail, wi
 	for _, vr := range verified {
 		rev := SanitizeInline(RedactSecret(vr.Revision, secret))
 		text := fmt.Sprintf("%s — %s (v%d, %s)", rev, cardStageRU(vr.Stage), vr.Version, formatTransitionClock(vr.CreatedAt))
-		if vr.ReopenedAfter {
+		switch {
+		case vr.ReopenedAfter:
 			text += " [позже переоткрыта]"
-		} else if vr.ReturnedAfter {
+		case vr.ReturnedAfter:
 			text += " [позже возвращена]"
+		case vr.InvalidatedAfter:
+			text += " [приёмка отозвана]"
 		}
 		lines = appendIndentedWrapped(lines, "  • ", text, width, "", secret)
 	}
@@ -628,6 +631,79 @@ func appendCardHistoryTransitionLines(lines []styledLine, d *CardHistoryDetail, 
 	return lines
 }
 
+func legacyCardTransitionTagsAndStyle(tr domain.CardTransition) ([]string, string) {
+	var tags []string
+	style := ""
+	if tr.From == "done" {
+		tags = append(tags, "[повторное открытие]")
+		style = ansiYellow
+	}
+	switch {
+	case tr.From == "review" && tr.To == "development":
+		tags = append(tags, "[возврат с ревью]")
+		style = ansiYellow
+	case tr.To == "development" && tr.From != "done" && isReworkReturnSourceStage(tr.From):
+		tags = append(tags, "[возврат в работу]")
+		style = ansiYellow
+	}
+	return tags, style
+}
+
+func actionCardTransitionTagsAndStyle(tr domain.CardTransition) ([]string, string) {
+	switch tr.Action {
+	case domain.CardTransitionActionSubmit:
+		return []string{"[сдача]"}, ""
+	case domain.CardTransitionActionResubmit:
+		return []string{"[повторная сдача]"}, ""
+	case domain.CardTransitionActionAccept:
+		return []string{"[промежут. приёмка]"}, ansiGreen
+	case domain.CardTransitionActionRework:
+		if tr.From == "review" {
+			return []string{"[возврат с ревью]"}, ansiYellow
+		}
+		return []string{"[возврат на доработку]"}, ansiYellow
+	case domain.CardTransitionActionDependencyInvalidated:
+		return []string{"[отзыв зависимости]"}, ansiYellow
+	case domain.CardTransitionActionStageAdvance:
+		return []string{"[переход стадии]"}, ""
+	case domain.CardTransitionActionApproveConsultation:
+		return []string{"[соглас. плана]"}, ""
+	case domain.CardTransitionActionCloseDone:
+		return []string{"[закрытие запроса]"}, ansiGreen
+	default:
+		return []string{"[" + SanitizeInline(tr.Action) + "]"}, ""
+	}
+}
+
+func cardTransitionTagsAndStyle(tr domain.CardTransition, next *domain.CardTransition, d *CardHistoryDetail, revClean string) ([]string, string) {
+	var tags []string
+	var style string
+	if tr.Action == "" {
+		tags, style = legacyCardTransitionTagsAndStyle(tr)
+	} else {
+		tags, style = actionCardTransitionTagsAndStyle(tr)
+	}
+	if isVerifiedCardTransition(tr) && !strings.Contains(revClean, "[СКРЫТО]") {
+		tags = append(tags, "[подтв. рев.]")
+	}
+	if style == "" {
+		switch {
+		case isConfirmedOngoingTailTransition(tr, next, d):
+			style = ansiCyan
+		case tr.To == "done":
+			style = ansiGreen
+		}
+	}
+	return tags, style
+}
+
+func isCandidateRevisionTransition(tr domain.CardTransition) bool {
+	if tr.Action != "" {
+		return tr.Action == domain.CardTransitionActionSubmit || tr.Action == domain.CardTransitionActionResubmit
+	}
+	return tr.To == "review"
+}
+
 func appendCardHistorySingleTransition(
 	lines []styledLine,
 	num int,
@@ -637,20 +713,8 @@ func appendCardHistorySingleTransition(
 	width int,
 	secret string,
 ) []styledLine {
-	var tags []string
-	if tr.From == "done" {
-		tags = append(tags, "[повторное открытие]")
-	}
-	switch {
-	case tr.From == "review" && tr.To == "development":
-		tags = append(tags, "[возврат с ревью]")
-	case tr.To == "development" && tr.From != "done" && isReworkReturnSourceStage(tr.From):
-		tags = append(tags, "[возврат в работу]")
-	}
 	revClean := SanitizeInline(RedactSecret(strings.TrimSpace(tr.Revision), secret))
-	if isVerifiedCardTransition(tr) && !strings.Contains(revClean, "[СКРЫТО]") {
-		tags = append(tags, "[подтв. рев.]")
-	}
+	tags, style := cardTransitionTagsAndStyle(tr, next, d, revClean)
 
 	head := fmt.Sprintf("%d. %s %s → %s (v%d, %s)",
 		num,
@@ -663,20 +727,11 @@ func appendCardHistorySingleTransition(
 	if len(tags) > 0 {
 		head += " " + strings.Join(tags, " ")
 	}
-	style := ""
-	switch {
-	case tr.From == "done" || (tr.To == "development" && isReworkReturnSourceStage(tr.From)):
-		style = ansiYellow
-	case isConfirmedOngoingTailTransition(tr, next, d):
-		style = ansiCyan
-	case tr.To == "done":
-		style = ansiGreen
-	}
 	lines = appendIndentedWrapped(lines, "  ", head, width, style, secret)
 
 	meta := formatTransitionIntervalDuration(tr, next, d)
 	if revClean != "" {
-		if tr.To == "review" {
+		if isCandidateRevisionTransition(tr) {
 			meta += " · рев. " + ShortID(revClean) + " (кандидат)"
 		} else {
 			meta += " · рев. " + ShortID(revClean)

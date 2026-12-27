@@ -32,14 +32,21 @@ type server struct {
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	runtime                  *app.ACPRuntime
-	workspaces               *app.RequestWorkspaces
-	readiness                *app.ProjectReadiness
-	projectAttachment        *app.ProjectAttachmentService
-	revisionDelivery         *app.RevisionDeliveryService
-	deliveryGroups           *app.DeliveryGroupService
-	researchProbe            func() error
-	researchSupervisionProbe func() error
+	runtime           *app.ACPRuntime
+	workspaces        *app.RequestWorkspaces
+	readiness         *app.ProjectReadiness
+	projectAttachment *app.ProjectAttachmentService
+	revisionDelivery  *app.RevisionDeliveryService
+	deliveryGroups    *app.DeliveryGroupService
+	claimActivity     *app.ACPClaimActivityTracker
+}
+
+// WithClaimActivity attaches an optional in-memory tracker that records when
+// an authenticated active turn claim reaches arteld over HTTP.
+func WithClaimActivity(t *app.ACPClaimActivityTracker) Option {
+	return func(c *serverConfig) {
+		c.claimActivity = t
+	}
 }
 
 // WithACPRuntime configures the shared ACPRuntime refreshed after committed
@@ -47,14 +54,6 @@ type serverConfig struct {
 func WithACPRuntime(rt *app.ACPRuntime) Option {
 	return func(c *serverConfig) {
 		c.runtime = rt
-	}
-}
-
-// WithResearchIsolationProbe overrides the host research isolation probe used
-// before enqueuing isolated coordinator research (defaults to acp.ProbeResearchIsolation).
-func WithResearchIsolationProbe(fn func() error) Option {
-	return func(c *serverConfig) {
-		c.researchProbe = fn
 	}
 }
 
@@ -115,26 +114,20 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.deliveryGroups == nil {
 		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
 	}
-	if cfg.researchSupervisionProbe == nil {
-		cfg.researchSupervisionProbe = acp.ProbeResearchSupervision
-	}
-	if cfg.researchProbe == nil {
-		cfg.researchProbe = acp.ProbeResearchIsolation
-	}
 	a := &server{ctx: ctx, store: s, app: app.NewWithRuntime(s, cfg.runtime)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
-	mountRequests(ctx, mux, s, cfg.workspaces)
+	mountRequests(ctx, mux, s, cfg.workspaces, cfg.readiness, cfg.claimActivity)
 	mountStats(mux, s)
+	mountFlow(mux, s)
 	mountOverview(mux, s)
 	mountKanban(mux, s, cfg.workspaces)
-	mountProjects(mux, s, cfg.readiness, cfg.projectAttachment)
+	mountProjects(ctx, mux, s, cfg.readiness, cfg.projectAttachment, cfg.workspaces)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe, cfg.researchProbe)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)
@@ -171,7 +164,7 @@ func publicError(w http.ResponseWriter, err error) {
 		status = 401
 	case "not_found":
 		status = 404
-	case "conflict", "reset_required":
+	case "conflict", "reset_required", "stale_snapshot":
 		status = 409
 	}
 	data, _ := json.Marshal(e)
@@ -269,9 +262,9 @@ func commandFields(c *app.Command) map[string]any {
 	allowed := map[string]any{}
 	switch c.Action {
 	case app.CreateProject:
-		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode}
+		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "acceptance_checks": &c.AcceptanceChecks}
 	case app.EditProject:
-		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "archived": &c.Archived, "expected_version": &c.ExpectedVersion}
+		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "acceptance_checks": &c.AcceptanceChecks, "archived": &c.Archived, "expected_version": &c.ExpectedVersion}
 	case app.CreateTask:
 		allowed = map[string]any{"title": &c.Title, "description": &c.Description, "acceptance_criteria": &c.AcceptanceCriteria}
 	case app.EditTask:
@@ -288,7 +281,44 @@ type bodyLimitError struct{}
 
 func (*bodyLimitError) Error() string { return "request exceeds limit" }
 
+func validateStrictAcceptanceChecksJSON(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return domain.Invalid("acceptance_checks must be a JSON array")
+	}
+	for dec.More() {
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return domain.Invalid("invalid acceptance_checks item")
+		}
+		fields, err := decodeObject(elem)
+		if err != nil {
+			return err
+		}
+		for k := range fields {
+			switch k {
+			case "id", "kind", "source", "profile":
+			default:
+				return domain.Invalid("unknown acceptance_checks field: " + k)
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return domain.Invalid("invalid acceptance_checks array")
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return domain.Invalid("trailing JSON")
+	}
+	return nil
+}
+
 func validateCommand(c app.Command, fields map[string]json.RawMessage) error {
+	if rawChecks, ok := fields["acceptance_checks"]; ok {
+		if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+			return err
+		}
+	}
 	if (c.Action == app.EditProject || c.Action == app.EditTask || c.Action == app.Transition) && c.ExpectedVersion < 1 {
 		return domain.Invalid("expected_version required")
 	}

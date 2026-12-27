@@ -51,7 +51,6 @@ func migrateRequestTransitionDependsOn(ctx context.Context, tx *sql.Tx, version 
 }
 
 type RequestInput struct {
-	ExpectedEpicVersion *int64                       `json:"expected_epic_version,omitempty"`
 	CardVersions        []string                     `json:"card_versions,omitempty"`
 	ProjectID           string                       `json:"project_id,omitempty"`
 	Goal                string                       `json:"goal,omitempty"`
@@ -59,6 +58,7 @@ type RequestInput struct {
 	DependsOn           []string                     `json:"depends_on,omitempty"`
 	Consultation        bool                         `json:"consultation,omitempty"`
 	State               string                       `json:"state,omitempty"`
+	ReviewAction        string                       `json:"review_action,omitempty"`
 	ExpectedVersion     int64                        `json:"expected_version,omitempty"`
 	Revision            string                       `json:"revision,omitempty"`
 	Verification        string                       `json:"verification,omitempty"`
@@ -73,8 +73,14 @@ type RequestInput struct {
 	Scope               string                       `json:"scope,omitempty"`
 	Choice              string                       `json:"choice,omitempty"`
 	DeliveryGoalID      string                       `json:"delivery_goal_id,omitempty"`
-	EpicKey             string                       `json:"epic_key,omitempty"`
 	DeliveryLimit       *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
+	FlowTargetBranch    string                       `json:"flow_target_branch,omitempty"`
+	FlowTimezone        string                       `json:"flow_timezone,omitempty"`
+	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
+	ResponderKind       string                       `json:"responder_kind,omitempty"`
+	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
+	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
+	Notes               []string                     `json:"notes,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -85,6 +91,7 @@ type RequestInput struct {
 // receipt hashes remain byte-identical with pre-claim receipts.
 type RequestTarget struct {
 	Action, Actor, RequestID, CardID, DecisionID, ReviewID string
+	CheckID                                                string `json:"CheckID,omitempty"`
 	Claim                                                  string `json:"-"`
 }
 
@@ -95,6 +102,7 @@ type requestTx struct {
 	request         domain.Request
 	now             string
 	callbackClients *domain.CallbackClientRegistry
+	skipFlow        bool // test-only hook for pre-v37 migration fixtures
 }
 
 func (s *Store) RequestInstance(ctx context.Context) (string, error) {
@@ -182,7 +190,11 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
-	case "answer", "credential":
+	case "run-checks":
+		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
+			return requestDenied()
+		}
+	case "answer", "credential", "waive-check":
 		if t.Actor != domain.RequestOwner {
 			return requestDenied()
 		}
@@ -225,6 +237,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('delivery_groups') WHERE name=?"
 	case "delivery_group_members":
 		query = "SELECT count(*) FROM pragma_table_info('delivery_group_members') WHERE name=?"
+	case "request_workspaces":
+		query = "SELECT count(*) FROM pragma_table_info('request_workspaces') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}
@@ -254,18 +268,19 @@ type RequestMutationPlan struct {
 	RequireTip        bool
 	EffectiveRevision string
 	CloseCards        []domain.VerifiedCard
-	EpicGoalBinding   *EpicGoalBindingSnapshot
 }
 
-// RequestCommitGuard rechecks the persisted workspace, close-card, and epic
-// goal binding snapshots inside the SQLite write transaction. Live Git
-// validation precedes that transaction.
+// RequestCommitGuard rechecks the persisted workspace and close-card snapshots
+// inside the SQLite write transaction. Live Git validation precedes that
+// transaction.
 type RequestCommitGuard struct {
-	RequireReadyWorkspace   bool
-	ExpectedWorkspace       *RequestWorkspace
-	ExpectedCloseCards      []domain.VerifiedCard
-	ExpectedEpicGoalBinding *EpicGoalBindingSnapshot
-	ReviewPolicy            *ReviewPolicy
+	RequireReadyWorkspace  bool
+	ExpectedWorkspace      *RequestWorkspace
+	ExpectedMoveRevision   string
+	ExpectedCloseCards     []domain.VerifiedCard
+	ReviewPolicy           *ReviewPolicy
+	AcceptancePolicy       *AcceptanceCheckPolicy
+	VerifiedFollowUpParent *VerifiedFollowUpParent
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -293,6 +308,20 @@ func requestMutation(target RequestTarget, key string, in RequestInput) Mutation
 // PrepareRequestMutationWithPolicy validates authorization, idempotency, and
 // state preconditions with an explicit project review policy override.
 func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target RequestTarget, key string, in RequestInput, policy *ReviewPolicy) (RequestMutationPlan, error) {
+	return s.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, nil)
+}
+
+// PrepareRequestMutationWithPolicies validates authorization, idempotency, and
+// state preconditions with explicit project review and acceptance-check
+// runtime policies.
+func (s *Store) PrepareRequestMutationWithPolicies(
+	ctx context.Context,
+	target RequestTarget,
+	key string,
+	in RequestInput,
+	policy *ReviewPolicy,
+	checksPolicy *AcceptanceCheckPolicy,
+) (RequestMutationPlan, error) {
 	if !observerUUID(key) {
 		return RequestMutationPlan{}, domain.Invalid("canonical idempotency UUID required")
 	}
@@ -305,9 +334,6 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err = t.authorize(); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if err = t.checkEpicWriteBinding(in.ExpectedEpicVersion); err != nil {
-		return RequestMutationPlan{}, err
-	}
 	m := requestMutation(target, key, in)
 	result, found, err := resultReplay(ctx, tx, m, false)
 	if err != nil {
@@ -316,18 +342,19 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if found {
 		return RequestMutationPlan{Replay: &result}, nil
 	}
-	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" {
+	if target.Action != "create" {
+		if err = t.requireSupportedProtocol(); err != nil {
+			return RequestMutationPlan{}, err
+		}
+	}
+	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "run-checks" && target.Action != "follow-up" {
 		return RequestMutationPlan{}, nil
 	}
 	if err = t.writableProject(t.request.ProjectID); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if domain.IsRequestClosed(t.request.State) {
+	if target.Action != "follow-up" && domain.IsRequestClosed(t.request.State) {
 		return RequestMutationPlan{}, domain.Conflict("request is closed")
-	}
-	st, err := checkRequestEpicGoalApprovedTx(ctx, tx, t.RequestID)
-	if err != nil {
-		return RequestMutationPlan{}, err
 	}
 	var projectRoot string
 	err = tx.QueryRowContext(ctx, `SELECT coalesce(q.workspace, p.root_path)
@@ -342,20 +369,29 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err != nil {
 		return RequestMutationPlan{}, err
 	}
-	plan, err := t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy)
-	if err != nil {
-		return RequestMutationPlan{}, err
-	}
-	plan.EpicGoalBinding = &EpicGoalBindingSnapshot{
-		Linked:          st.Linked,
-		GoalID:          st.GoalID,
-		ApprovedVersion: st.ApprovedVersion,
-	}
-	return plan, nil
+	return t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy, checksPolicy)
 }
 
-func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
+func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
 	switch t.Action {
+	case "follow-up":
+		if t.Actor != domain.RequestOwner {
+			return RequestMutationPlan{}, requestDenied()
+		}
+		if t.request.State != "done" || t.request.Result == nil || !validRevision(t.request.Result.Revision) {
+			return RequestMutationPlan{}, domain.Conflict("follow-up requires a completed parent request with a verified result revision")
+		}
+		if !hasWS || (ws.State != RequestWorkspaceReady && ws.State != RequestWorkspaceCleaned) {
+			return RequestMutationPlan{}, domain.Conflict("parent request workspace provenance is unavailable")
+		}
+		return RequestMutationPlan{
+			NeedsWorkspaceOp:  true,
+			Action:            "follow-up",
+			ProjectID:         t.request.ProjectID,
+			ProjectRoot:       projectRoot,
+			Workspace:         ws,
+			EffectiveRevision: t.request.Result.Revision,
+		}, nil
 	case "start":
 		if t.request.State != "todo" {
 			return RequestMutationPlan{}, domain.Conflict("request already started")
@@ -373,6 +409,8 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 		return t.planCloseAction(in, projectRoot, ws, hasWS)
 	case "request-review":
 		return t.planRequestReviewAction(in, projectRoot, ws, hasWS, policy)
+	case "run-checks":
+		return t.planRunChecksAction(in, projectRoot, ws, hasWS, checksPolicy)
 	default:
 		return RequestMutationPlan{}, nil
 	}
@@ -389,6 +427,11 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if active {
 		return RequestMutationPlan{}, domain.Conflict("request review is in progress")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return RequestMutationPlan{}, err
+	} else if activeChk {
+		return RequestMutationPlan{}, domain.Conflict("request acceptance checks are in progress")
+	}
 	c, err := t.card(t.CardID)
 	if err != nil {
 		return RequestMutationPlan{}, err
@@ -396,16 +439,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if err := t.validateMove(c, in); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if in.State != "planned" && in.State != "development" && in.State != "review" {
-		st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return RequestMutationPlan{}, err
-		}
-		if err := checkCardSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, c.ID, st); err != nil {
-			return RequestMutationPlan{}, err
-		}
-	}
-	if in.State == "planned" || in.State == "development" {
+	if !moveNeedsWorkspaceVerification(t.request, in) {
 		return RequestMutationPlan{}, nil
 	}
 	if !hasWS || ws.State != RequestWorkspaceReady {
@@ -422,7 +456,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 		ProjectRoot:      projectRoot,
 		Workspace:        ws,
 
-		RequireTip:        t.Actor != domain.Coordinator && in.State == "review",
+		RequireTip:        moveRequiresTip(t.request, t.Actor, c.State, in),
 		EffectiveRevision: effective,
 	}, nil
 }
@@ -434,15 +468,11 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return RequestMutationPlan{}, domain.Invalid("exact revision, verification and summary required")
 	}
+	if err := t.requireReviewFlowCloseReady(); err != nil {
+		return RequestMutationPlan{}, err
+	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
-		return RequestMutationPlan{}, err
-	}
-	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return RequestMutationPlan{}, err
-	}
-	if err := checkAllCardsSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, st); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	unresolved, err := t.hasUnresolvedDecisions()
@@ -456,6 +486,9 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 		return RequestMutationPlan{}, domain.Conflict("request workspace is not ready")
 	}
 	if err := t.validateCloseReview(ws, hasWS, in.Revision, cards); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if _, _, err := t.validateCloseAcceptanceChecks(in.Revision); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	return RequestMutationPlan{
@@ -509,11 +542,8 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 		return Result{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: s.acpNow().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
 	if err = t.authorize(); err != nil {
-		return Result{}, err
-	}
-	if err = t.checkEpicWriteBinding(in.ExpectedEpicVersion); err != nil {
 		return Result{}, err
 	}
 	m := requestMutation(target, key, in)
@@ -528,7 +558,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	if err != nil {
 		return Result{}, err
 	}
-	if err := t.schedule(value); err != nil {
+	if err := t.schedule(value, in); err != nil {
 		return Result{}, err
 	}
 	result.Status = 200
@@ -536,27 +566,14 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	if err != nil {
 		return Result{}, err
 	}
-	if err = resultReceipt(ctx, tx, m, result); err != nil {
+	if err = resultReceiptWithClaim(ctx, tx, m, result, target); err != nil {
 		return Result{}, err
 	}
 	return result, tx.Commit()
 }
 
 func (t *requestTx) checkWorkspaceGuard(guard *RequestCommitGuard) error {
-	if guard == nil {
-		return nil
-	}
-	if guard.ExpectedEpicGoalBinding != nil {
-		st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return err
-		}
-		exp := *guard.ExpectedEpicGoalBinding
-		if st.Linked != exp.Linked || st.GoalID != exp.GoalID || st.ApprovedVersion != exp.ApprovedVersion {
-			return domain.Conflict("epic goal approval version changed during verification")
-		}
-	}
-	if !guard.RequireReadyWorkspace {
+	if guard == nil || !guard.RequireReadyWorkspace {
 		return nil
 	}
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
@@ -606,8 +623,8 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 	return t.mutateWithGuard(in, nil)
 }
 
-// Request creation also materializes approved epic items. Do this check
-// under the same write lock as queue insertion and the owner receipt.
+// Check project root consistency under the same write lock as queue insertion
+// and the owner receipt.
 func (t *requestTx) checkNewRequestRoot(projectID string) error {
 	mismatch, err := bindingRootMismatchTx(t.ctx, t.tx, projectID)
 	if err != nil {
@@ -626,9 +643,6 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	if in.DeliveryGoalID != "" && !domain.ValidDeliveryGoalID(in.DeliveryGoalID) {
 		return nil, domain.Invalid("invalid delivery_goal_id")
 	}
-	if in.EpicKey != "" && !domain.ValidEpicKey(in.EpicKey) {
-		return nil, domain.Invalid("invalid epic_key")
-	}
 	if err := t.writableProject(in.ProjectID); err != nil {
 		return nil, err
 	}
@@ -639,18 +653,42 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	projectChecks, err := loadProjectAcceptanceChecksTx(t.ctx, t.tx, in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	mergedChecks, err := domain.MergeProjectAndRequestAcceptanceChecks(projectChecks, in.AcceptanceChecks)
+	if err != nil {
+		return nil, err
+	}
+	flowLink, err := t.prepareCreateRequestFlow(in)
+	if err != nil {
+		return nil, err
+	}
 	r := domain.Request{
-		ID:             uuid.NewV4().String(),
-		ProjectID:      in.ProjectID,
-		Goal:           in.Goal,
-		DeliveryGoalID: in.DeliveryGoalID,
-		EpicKey:        in.EpicKey,
-		State:          "todo",
-		Coordinator:    domain.Coordinator,
-		ReviewRequired: mode == domain.ReviewModeRevmux,
-		CreatedAt:      t.now,
+		ID:              uuid.NewV4().String(),
+		ProjectID:       in.ProjectID,
+		Goal:            in.Goal,
+		DeliveryGoalID:  in.DeliveryGoalID,
+		FlowUnitID:      flowLink.unitID,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+		State:           "todo",
+		Coordinator:     domain.Coordinator,
+		ReviewRequired:  mode == domain.ReviewModeRevmux,
+		CreatedAt:       t.now,
 	}
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
+		return nil, err
+	}
+	if len(mergedChecks) > 0 {
+		criteria, err := persistRequestAcceptanceCriteriaTx(t.ctx, t.tx, r.ID, r.ProjectID, mergedChecks, t.now)
+		if err != nil {
+			return nil, err
+		}
+		r.AcceptanceCriteria = criteria
+		r.AcceptanceStatus = domain.AcceptanceStatusAwaitingChecks
+	}
+	if err := t.persistCreateRequestFlow(flowLink, r.ID); err != nil {
 		return nil, err
 	}
 	if err := applyCreateRequestDeliveryLimitTx(t.ctx, t.tx, r.ID, r.ProjectID, in.DeliveryLimit, t.now); err != nil {
@@ -659,26 +697,21 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	return r, nil
 }
 
-func (t *requestTx) checkMutationEpicGoalApproval() error {
-	if t.Actor == domain.RequestOwner && (t.Action == "message" || t.Action == "answer") {
-		return nil
-	}
-	_, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	return err
-}
-
 func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if t.Action == "create" {
 		return t.createRequest(in)
 	}
+	if err := t.requireSupportedProtocol(); err != nil {
+		return nil, err
+	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return nil, err
 	}
+	if t.Action == "follow-up" {
+		return t.createFollowUpRequest(in, guard)
+	}
 	if domain.IsRequestClosed(t.request.State) {
 		return nil, domain.Conflict("request is closed")
-	}
-	if err := t.checkMutationEpicGoalApproval(); err != nil {
-		return nil, err
 	}
 	switch t.Action {
 	case "start":
@@ -698,17 +731,25 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	if t.request.State != "in_progress" {
 		return nil, domain.Conflict("request must be in progress")
 	}
+	return t.mutateInProgressRequest(in, guard)
+}
+
+func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	switch t.Action {
 	case "close":
 		return t.close(in, guard)
 	case "request-review":
 		return t.requestReview(in, guard)
+	case "run-checks":
+		return t.runChecks(in, guard)
+	case "waive-check":
+		return t.waiveAcceptanceCheck(in)
 	case "add-card":
 		return t.addCard(in)
 	case "approve-card":
 		return t.approveCard(in)
 	case "move":
-		return t.move(in)
+		return t.move(in, guard)
 	case "ask":
 		return t.ask(in)
 	case "answer":
@@ -742,14 +783,22 @@ func (t *requestTx) persistStartedRequest() (any, error) {
 		}
 	}
 	t.request.ReviewRequired = reviewRequired == 1
+	var writeErr error
 	switch {
 	case hasStartedAt && hasReviewReq:
-		return t.request, t.write("UPDATE work_requests SET record=?, started_at=?, review_required=? WHERE id=?", t.request, t.now, reviewRequired, t.RequestID)
+		writeErr = t.write("UPDATE work_requests SET record=?, started_at=?, review_required=? WHERE id=?", t.request, t.now, reviewRequired, t.RequestID)
 	case hasStartedAt:
-		return t.request, t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
+		writeErr = t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
 	default:
-		return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
+		writeErr = t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
 	}
+	if writeErr != nil {
+		return t.request, writeErr
+	}
+	if err := t.recordFlowCommitment(); err != nil {
+		return t.request, err
+	}
+	return t.request, nil
 }
 
 func validRevision(value string) bool {
@@ -766,40 +815,42 @@ func (t *requestTx) hasUnresolvedDecisions() (bool, error) {
 	return unresolved, err
 }
 
-func (t *requestTx) checkCloseCardsEpicGoal() error {
-	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return err
-	}
-	return checkAllCardsSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, st)
-}
-
-func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
+func (t *requestTx) validateClosePreconditions(in RequestInput, guard *RequestCommitGuard) ([]domain.VerifiedCard, RequestWorkspace, bool, *domain.RequestAcceptanceCriteria, []domain.AcceptanceCheckOutcome, error) {
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
-		return nil, domain.Invalid("exact revision, verification and summary required")
+		return nil, RequestWorkspace{}, false, nil, nil, domain.Invalid("exact revision, verification and summary required")
+	}
+	if err := t.requireReviewFlowCloseReady(); err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
-		return nil, err
-	}
-	if err := t.checkCloseCardsEpicGoal(); err != nil {
-		return nil, err
+		return nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(cards, guard.ExpectedCloseCards) {
-		return nil, domain.Conflict("request cards changed during revision verification")
+		return nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("request cards changed during revision verification")
 	}
-	unresolved, err := t.hasUnresolvedDecisions()
-	if err != nil {
-		return nil, err
-	}
-	if unresolved {
-		return nil, domain.Conflict("owner decisions must be answered")
+	if unresolved, err := t.hasUnresolvedDecisions(); err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
+	} else if unresolved {
+		return nil, RequestWorkspace{}, false, nil, nil, domain.Conflict("owner decisions must be answered")
 	}
 	storeWS, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
-		return nil, err
+		return nil, RequestWorkspace{}, false, nil, nil, err
 	}
 	if err := t.validateCloseReview(storeWS, hasWS, in.Revision, cards); err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
+	}
+	criteria, checkOutcomes, err := t.validateCloseAcceptanceChecks(in.Revision)
+	if err != nil {
+		return nil, RequestWorkspace{}, false, nil, nil, err
+	}
+	return cards, storeWS, hasWS, criteria, checkOutcomes, nil
+}
+
+func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	cards, storeWS, hasWS, criteria, checkOutcomes, err := t.validateClosePreconditions(in, guard)
+	if err != nil {
 		return nil, err
 	}
 	required, err := t.effectiveReviewRequired()
@@ -810,12 +861,19 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.State = "done"
 	t.request.ReviewRequired = required
 	t.request.Workspace = ws
-	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
-	if t.request.EpicWork != nil {
-		t.request.Result.EpicGoalVersion = t.request.EpicWork.Version
+	res := &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
+	if criteria != nil {
+		res.CriteriaVersion = criteria.Version
+		res.AcceptanceChecks = checkOutcomes
 	}
+	t.request.Result = res
 	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
 		return nil, err
+	}
+	if t.request.UsesReviewFlow() {
+		if err := t.closeReviewFlowCards(cards, in.Summary); err != nil {
+			return nil, err
+		}
 	}
 	eventID := uuid.NewV4().String()
 	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
@@ -829,6 +887,9 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 		return nil, err
 	}
 	if err := t.recordCloseSideEffects(eventID, in.Revision); err != nil {
+		return nil, err
+	}
+	if err := t.recordFlowLocalClose(in.Revision); err != nil {
 		return nil, err
 	}
 	return t.request, nil
@@ -868,32 +929,24 @@ func (t *requestTx) supersedeRequestSignals() error {
 // work the coordinator attests to the integrated SHA and explicitly pins all
 // contributing card versions. The receipt includes their exact revisions.
 func (t *requestTx) verifiedCards(in RequestInput) ([]domain.VerifiedCard, error) {
-	rows, err := t.tx.QueryContext(t.ctx, "SELECT id,json_extract(record,'$.version'),json_extract(record,'$.revision'),json_extract(record,'$.state') FROM request_cards WHERE request_id=? ORDER BY id", t.RequestID)
+	cards, _, ready, err := loadReadyCandidateCardsTx(t.ctx, t.tx, t.RequestID, t.request.ProtocolVersion)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var cards []domain.VerifiedCard
-	var actual []string
-	for rows.Next() {
-		var c domain.VerifiedCard
-		var state string
-		if err := rows.Scan(&c.CardID, &c.Version, &c.Revision, &state); err != nil {
-			return nil, err
-		}
-		if state != "done" {
-			return nil, domain.Conflict("unfinished request cards")
-		}
-		cards = append(cards, c)
-		actual = append(actual, c.CardID+"@"+strconv.FormatInt(c.Version, 10))
+	if len(cards) == 0 {
+		return nil, domain.Conflict("finished candidate revision required")
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if !ready {
+		return nil, domain.Conflict("unfinished request cards")
 	}
-	if len(cards) == 0 || len(cards) == 1 && cards[0].Revision != in.Revision {
+	if len(cards) == 1 && cards[0].Revision != in.Revision {
 		return nil, domain.Conflict("finished candidate revision required")
 	}
 	if len(cards) > 1 || len(in.CardVersions) > 0 {
+		actual := make([]string, len(cards))
+		for i, c := range cards {
+			actual[i] = c.CardID + "@" + strconv.FormatInt(c.Version, 10)
+		}
 		expected := slices.Clone(in.CardVersions)
 		slices.Sort(expected)
 		if !slices.Equal(actual, expected) {
@@ -970,6 +1023,11 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 	if active {
 		return nil, domain.Conflict("request review is in progress")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, err
+	} else if activeChk {
+		return nil, domain.Conflict("request acceptance checks are in progress")
+	}
 	if !validResultText(in.Title, 1024, true) {
 		return nil, domain.Invalid("invalid title or dependencies")
 	}
@@ -996,9 +1054,15 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 		return nil, err
 	}
 	if hasCreatedAt {
-		return c, t.write("INSERT INTO request_cards(record,id,request_id,created_at) VALUES(?,?,?,?)", c, id, t.RequestID, t.now)
+		if err := t.write("INSERT INTO request_cards(record,id,request_id,created_at) VALUES(?,?,?,?)", c, id, t.RequestID, t.now); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID); err != nil {
+			return nil, err
+		}
 	}
-	return c, t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID)
+	return c, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
 }
 
 func (t *requestTx) hasCompletedConsultationExchange(cardID string) (bool, error) {
@@ -1073,6 +1137,11 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 	if active {
 		return nil, domain.Conflict("request review is in progress")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, err
+	} else if activeChk {
+		return nil, domain.Conflict("request acceptance checks are in progress")
+	}
 	c, err := t.card(t.CardID)
 	if err != nil {
 		return nil, err
@@ -1123,6 +1192,9 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 		Reason:    in.Reason,
 		CreatedAt: t.now,
 	}
+	if t.request.UsesReviewFlow() {
+		change.Action = domain.CardTransitionActionApproveConsultation
+	}
 	if err = t.recordCardApprovalTransition(change, prevDepsJSON); err != nil {
 		return nil, err
 	}
@@ -1130,6 +1202,16 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 }
 
 func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
+	if t.request.UsesReviewFlow() {
+		_, err := t.validateReviewFlowMove(c, in)
+		return err
+	}
+	if in.ReviewAction != "" {
+		if !domain.CardReviewAction(in.ReviewAction) {
+			return domain.Invalid("invalid review action")
+		}
+		return domain.Conflict("review actions are unavailable for legacy requests")
+	}
 	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
 		return err
 	}
@@ -1217,28 +1299,7 @@ func (t *requestTx) requireDependenciesDone(dependsOn []string) error {
 	return nil
 }
 
-func (t *requestTx) persistMovedCard(c domain.RequestCard, st requestEpicGoalState) error {
-	hasGoalCols, err := hasColumn(t.ctx, t.tx, "request_cards", "submitted_goal_id")
-	if err != nil {
-		return err
-	}
-	if !hasGoalCols {
-		return t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID)
-	}
-	switch c.State {
-	case "planned", "development":
-		return t.write("UPDATE request_cards SET record=?, submitted_goal_id=NULL, submitted_goal_version=NULL WHERE id=?", c, c.ID)
-	case "review":
-		if st.Linked {
-			return t.write("UPDATE request_cards SET record=?, submitted_goal_id=?, submitted_goal_version=? WHERE id=?", c, st.GoalID, st.ApprovedVersion, c.ID)
-		}
-		return t.write("UPDATE request_cards SET record=?, submitted_goal_id=NULL, submitted_goal_version=NULL WHERE id=?", c, c.ID)
-	default:
-		return t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID)
-	}
-}
-
-func (t *requestTx) move(in RequestInput) (any, error) {
+func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
 		return nil, err
@@ -1246,21 +1307,27 @@ func (t *requestTx) move(in RequestInput) (any, error) {
 	if active {
 		return nil, domain.Conflict("request review is in progress")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return nil, err
+	} else if activeChk {
+		return nil, domain.Conflict("request acceptance checks are in progress")
+	}
 	c, err := t.card(t.CardID)
 	if err != nil {
 		return nil, err
 	}
+	if t.request.UsesReviewFlow() {
+		res, err := t.moveReviewFlow(c, in, guard)
+		if err != nil {
+			return nil, err
+		}
+		return res, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
+	}
 	if err = t.validateMove(c, in); err != nil {
 		return nil, err
 	}
-	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
+	if err = checkMoveCommitRevisionGuard(c, in, guard); err != nil {
 		return nil, err
-	}
-	if in.State != "planned" && in.State != "development" && in.State != "review" {
-		if err := checkCardSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, c.ID, st); err != nil {
-			return nil, err
-		}
 	}
 	old := c.State
 	c.State = in.State
@@ -1268,7 +1335,7 @@ func (t *requestTx) move(in RequestInput) (any, error) {
 	if in.Revision != "" || c.State == "development" || c.State == "planned" {
 		c.Revision = in.Revision
 	}
-	if err = t.persistMovedCard(c, st); err != nil {
+	if err = t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID); err != nil {
 		return nil, err
 	}
 	change := domain.CardTransition{RequestID: t.RequestID, CardID: c.ID, From: old, To: c.State, Revision: c.Revision, Version: c.Version, Author: t.Actor, Reason: in.Reason, CreatedAt: t.now}
@@ -1288,18 +1355,50 @@ func (t *requestTx) move(in RequestInput) (any, error) {
 			return nil, err
 		}
 	}
-	return c, nil
+	return c, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
 }
 
 func (t *requestTx) message(in RequestInput) (any, error) {
 	if !validResultText(in.Text, 8192, true) || in.Recipient == t.Actor {
 		return nil, domain.Invalid("message text and distinct recipient required")
 	}
+	var responderKind domain.ExternalAssistanceSource
+	if in.ResponderKind != "" {
+		if t.Actor != domain.RequestOwner {
+			return nil, requestDenied()
+		}
+		responderKind = domain.ExternalAssistanceSource(in.ResponderKind)
+		if !domain.ValidExternalAssistanceSource(responderKind) {
+			return nil, domain.Invalid("responder_kind must be human, initiator_agent, or unknown")
+		}
+	}
 	if err := t.participant(in.Recipient); err != nil {
 		return nil, err
 	}
-	m := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: in.Recipient, Text: in.Text, CreatedAt: t.now}
-	return m, t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", m, m.ID, t.RequestID)
+	m := domain.ChannelMessage{
+		ID:            uuid.NewV4().String(),
+		RequestID:     t.RequestID,
+		Author:        t.Actor,
+		Recipient:     in.Recipient,
+		Text:          in.Text,
+		ResponderKind: responderKind,
+		CreatedAt:     t.now,
+	}
+	return m, t.writeChannelMessageRecordTx(m)
+}
+
+// appendChannelMessageTx writes an addressed message and applies its standard
+// wake/handoff scheduling inside the caller's active transaction. It is shared
+// by request message mutations and server-side handoff fact messages.
+func (t *requestTx) appendChannelMessageTx(message domain.ChannelMessage) error {
+	if err := t.writeChannelMessageRecordTx(message); err != nil {
+		return err
+	}
+	return t.scheduleChannelMessageTx(message)
+}
+
+func (t *requestTx) writeChannelMessageRecordTx(message domain.ChannelMessage) error {
+	return t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", message, message.ID, t.RequestID)
 }
 
 func (t *requestTx) ask(in RequestInput) (any, error) {
@@ -1358,9 +1457,17 @@ func (t *requestTx) answer(in RequestInput) (any, error) {
 	if !slices.Contains(d.Options, in.Choice) {
 		return nil, domain.Invalid("choice must be a proposed option")
 	}
+	var responderKind domain.ExternalAssistanceSource
+	if in.ResponderKind != "" {
+		responderKind = domain.ExternalAssistanceSource(in.ResponderKind)
+		if !domain.ValidExternalAssistanceSource(responderKind) {
+			return nil, domain.Invalid("responder_kind must be human, initiator_agent, or unknown")
+		}
+	}
 	d.Choice = in.Choice
 	d.AnsweredBy = t.Actor
 	d.AnsweredAt = t.now
+	d.ResponderKind = responderKind
 	if err := t.write("UPDATE request_decisions SET record=? WHERE id=?", d, d.ID); err != nil {
 		return nil, err
 	}

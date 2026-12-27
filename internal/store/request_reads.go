@@ -9,9 +9,17 @@ import (
 )
 
 type RequestQuery struct {
-	ProjectID, Participant string
-	After                  int64
-	Limit                  int
+	ProjectID, Participant, Revision string
+	After                            int64
+	Limit                            int
+	WaiversAfter                     int64
+	WaiversLimit                     int
+	// Internal Git-verified candidate tip hints and verifier availability policy
+	// populated only by app.RequestWorkspaces so close/check readiness matches
+	// live Git and run-checks admission.
+	ResolvedCandidate  CandidateRevisionHint            `json:"-"`
+	ResolvedCandidates map[string]CandidateRevisionHint `json:"-"`
+	AcceptancePolicy   *AcceptanceCheckPolicy           `json:"-"`
 }
 
 // The CLI reads at most 4 MiB per response. Count encoded bytes, including
@@ -35,30 +43,22 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	}
 	switch t.Action {
 	case "show":
-		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return nil, err
-		}
-		reviewRequired, err := t.resolvedReviewRequired()
-		if err != nil {
-			return nil, err
-		}
-		t.request.Workspace = domainRequestWorkspace(ws, found)
-		t.request.ReviewRequired = reviewRequired
-		return t.request, nil
+		return t.readShowRequest(q.ResolvedCandidate, q.AcceptancePolicy)
+	case "checks":
+		return t.loadAcceptanceSnapshot(q)
 	case "card":
-		return t.card(t.CardID)
+		c, err := t.card(t.CardID)
+		if err != nil {
+			return nil, err
+		}
+		if err := t.populateSingleCardDependencyReadiness(&c); err != nil {
+			return nil, err
+		}
+		return c, nil
 	case "review":
 		return t.review(t.ReviewID)
 	case "result":
-		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return nil, err
-		}
-		return domain.RequestOutcome{
-			Workspace: domainRequestWorkspace(ws, found),
-			Result:    t.request.Result,
-		}, nil
+		return t.readRequestResult(q.ResolvedCandidate, q.AcceptancePolicy)
 	case "credential":
 		return nil, t.participant(q.Participant)
 	case "transitions":
@@ -67,6 +67,126 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		}
 	}
 	return t.page(q)
+}
+
+func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *AcceptanceCheckPolicy) (domain.Request, error) {
+	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	reviewRequired, err := t.resolvedReviewRequired()
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.Workspace = domainRequestWorkspace(ws, found)
+	t.request.ReviewRequired = reviewRequired
+	if err := t.enrichRequestAcceptanceWithHint(&t.request, hint); err != nil {
+		return domain.Request{}, err
+	}
+	cont, _, err := loadRequestContinuationTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.Continuation = cont
+	candidateRev, err := t.effectiveInspectionRevisionWithHint("", hint)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev, progressReadOpts{
+		CandidateInvalid: hint.Invalid,
+		AcceptancePolicy: policy,
+		CallerClaim:      t.Claim,
+	})
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.Progress = &prog
+	return t.request, nil
+}
+
+func (t *requestTx) readRequestResult(hint CandidateRevisionHint, policy *AcceptanceCheckPolicy) (domain.RequestOutcome, error) {
+	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	reviewRequired, err := t.resolvedReviewRequired()
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	t.request.ReviewRequired = reviewRequired
+	if err := t.enrichRequestAcceptanceWithHint(&t.request, hint); err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	cont, _, err := loadRequestContinuationTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	candidateRev, err := t.effectiveInspectionRevisionWithHint("", hint)
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, t.request, t.request.AcceptanceCriteria, t.request.AcceptanceChecks, candidateRev, progressReadOpts{
+		CandidateInvalid: hint.Invalid,
+		AcceptancePolicy: policy,
+		CallerClaim:      t.Claim,
+	})
+	if err != nil {
+		return domain.RequestOutcome{}, err
+	}
+	return domain.RequestOutcome{
+		Workspace:    domainRequestWorkspace(ws, found),
+		Result:       t.request.Result,
+		Progress:     &prog,
+		Continuation: cont,
+	}, nil
+}
+
+func (t *requestTx) pageQuery() (string, []any, error) {
+	args := []any{t.RequestID}
+	switch t.Action {
+	case "cards":
+		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
+			return "SELECT rowid,record FROM request_cards WHERE request_id=? AND id=? AND rowid>? ORDER BY rowid LIMIT ?",
+				append(args, t.Actor), nil
+		}
+		return "SELECT rowid,record FROM request_cards WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "channel":
+		return "SELECT rowid,record FROM request_channel WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "decisions":
+		return "SELECT rowid,record FROM request_decisions WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	case "transitions":
+		return "SELECT rowid,record FROM request_transitions WHERE request_id=? AND card_id=? AND rowid>? ORDER BY rowid LIMIT ?",
+			append(args, t.CardID), nil
+	case "reviews":
+		return "SELECT rowid,record FROM request_reviews WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?", args, nil
+	default:
+		return "", nil, domain.Invalid("unknown request query")
+	}
+}
+
+func (t *requestTx) enrichCardsPage(items []json.RawMessage) error {
+	if len(items) == 0 {
+		return nil
+	}
+	cardsByID, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	for i, data := range items {
+		var c domain.RequestCard
+		if err := json.Unmarshal(data, &c); err != nil {
+			return err
+		}
+		t.populateCardDependencyReadiness(&c, cardsByID, memo, visiting)
+		encoded, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		items[i] = encoded
+	}
+	return nil
 }
 
 func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
@@ -80,26 +200,9 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 	if t.Action == "list" {
 		return t.listRequestsPage(q)
 	}
-	var query string
-	args := []any{t.RequestID}
-	switch t.Action {
-	case "cards":
-		query = "SELECT rowid,record FROM request_cards WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
-			query = "SELECT rowid,record FROM request_cards WHERE request_id=? AND id=? AND rowid>? ORDER BY rowid LIMIT ?"
-			args = append(args, t.Actor)
-		}
-	case "channel":
-		query = "SELECT rowid,record FROM request_channel WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-	case "decisions":
-		query = "SELECT rowid,record FROM request_decisions WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-	case "transitions":
-		query = "SELECT rowid,record FROM request_transitions WHERE request_id=? AND card_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-		args = append(args, t.CardID)
-	case "reviews":
-		query = "SELECT rowid,record FROM request_reviews WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-	default:
-		return out, domain.Invalid("unknown request query")
+	query, args, err := t.pageQuery()
+	if err != nil {
+		return out, err
 	}
 	rows, err := t.tx.QueryContext(t.ctx, query, append(args, q.After, q.Limit+1)...)
 	if err != nil {
@@ -118,7 +221,69 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 		}
 		out.Items = append(out.Items, data)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if err := rows.Close(); err != nil {
+		return out, err
+	}
+	if t.Action == "cards" {
+		if err := t.enrichCardsPage(out.Items); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+func (t *requestTx) populateSingleCardDependencyReadiness(c *domain.RequestCard) error {
+	if len(c.DependsOn) == 0 {
+		ready := true
+		c.DependenciesReady = &ready
+		c.UnsatisfiedDependencies = nil
+		return nil
+	}
+	cardsByID, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	t.populateCardDependencyReadiness(c, cardsByID, memo, visiting)
+	return nil
+}
+
+func (t *requestTx) populateCardDependencyReadiness(c *domain.RequestCard, cardsByID map[string]domain.RequestCard, memo, visiting map[string]bool) {
+	if len(c.DependsOn) == 0 {
+		ready := true
+		c.DependenciesReady = &ready
+		c.UnsatisfiedDependencies = nil
+		return
+	}
+	var unsatisfied []string
+	for _, depID := range c.DependsOn {
+		dep, ok := cardsByID[depID]
+		var satisfied bool
+		switch {
+		case !t.request.HasSupportedProtocol():
+			satisfied = false
+		case t.request.UsesReviewFlow() && t.request.State == "done":
+			satisfied = ok && dep.State == "done"
+		case t.request.UsesReviewFlow():
+			satisfied = cardAcceptanceValid(depID, cardsByID, memo, visiting)
+		default:
+			satisfied = ok && dep.State == "done"
+		}
+		if !satisfied {
+			unsatisfied = append(unsatisfied, depID)
+		}
+	}
+	ready := len(unsatisfied) == 0
+	c.DependenciesReady = &ready
+	if !ready {
+		c.UnsatisfiedDependencies = unsatisfied
+	} else {
+		c.UnsatisfiedDependencies = nil
+	}
 }
 
 func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
@@ -166,28 +331,7 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
 			return out, err
 		}
-		var req domain.Request
-		if err := json.Unmarshal(data, &req); err != nil {
-			return out, err
-		}
-		if hasReviewCols {
-			if domain.IsRequestClosed(req.State) {
-				req.ReviewRequired = reqRequired
-			} else {
-				req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
-			}
-		}
-		if baseRev.Valid {
-			req.Workspace = &domain.RequestWorkspace{
-				BaseRevision: baseRev.String,
-				Branch:       branch.String,
-				Path:         wtPath.String,
-				State:        wsState.String,
-			}
-		} else {
-			req.Workspace = nil
-		}
-		encoded, err := json.Marshal(req)
+		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode, q.ResolvedCandidates, q.AcceptancePolicy)
 		if err != nil {
 			return out, err
 		}
@@ -203,4 +347,60 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		out.Items = append(out.Items, encoded)
 	}
 	return out, rows.Err()
+}
+
+func (t *requestTx) hydrateListedRequest(
+	data []byte,
+	baseRev, branch, wtPath, wsState sql.NullString,
+	hasReviewCols, reqRequired bool,
+	projMode string,
+	hints map[string]CandidateRevisionHint,
+	policy *AcceptanceCheckPolicy,
+) ([]byte, error) {
+	var req domain.Request
+	if err := json.Unmarshal(data, &req); err != nil {
+		return nil, err
+	}
+	if hasReviewCols {
+		if domain.IsRequestClosed(req.State) {
+			req.ReviewRequired = reqRequired
+		} else {
+			req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
+		}
+	}
+	if baseRev.Valid {
+		req.Workspace = &domain.RequestWorkspace{
+			BaseRevision: baseRev.String,
+			Branch:       branch.String,
+			Path:         wtPath.String,
+			State:        wsState.String,
+		}
+		if wsFull, hasFull, wsErr := loadRequestWorkspace(t.ctx, t.tx, req.ID); wsErr == nil && hasFull {
+			req.Workspace = domainRequestWorkspace(wsFull, true)
+		}
+	}
+	if cont, _, cErr := loadRequestContinuationTx(t.ctx, t.tx, req.ID); cErr != nil {
+		return nil, cErr
+	} else if cont != nil {
+		req.Continuation = cont
+	}
+	hint := hints[req.ID]
+	itemTx := requestTx{ctx: t.ctx, tx: t.tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
+	if err := itemTx.enrichRequestAcceptanceWithHint(&req, hint); err != nil {
+		return nil, err
+	}
+	candidateRev, err := itemTx.effectiveInspectionRevisionWithHint("", hint)
+	if err != nil {
+		return nil, err
+	}
+	prog, err := buildRequestProgressTxWithOpts(t.ctx, t.tx, req, req.AcceptanceCriteria, req.AcceptanceChecks, candidateRev, progressReadOpts{
+		CandidateInvalid: hint.Invalid,
+		AcceptancePolicy: policy,
+		CallerClaim:      t.Claim,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req.Progress = &prog
+	return json.Marshal(req)
 }

@@ -141,28 +141,30 @@ type RequestAutonomyMetrics struct {
 
 // ReliabilityMetrics mirrors store.ReliabilityMetrics.
 type ReliabilityMetrics struct {
-	TotalTurns                 int            `json:"total_turns"`
-	SetupOnlyAttempts          int            `json:"setup_only_attempts"`
-	PromptedTurns              int            `json:"prompted_turns"`
-	OpenTurns                  *int           `json:"open_turns"`
-	OutcomesIncomplete         bool           `json:"outcomes_incomplete,omitempty"`
-	CompletedTurns             int            `json:"completed_turns"`
-	StalledTurns               int            `json:"stalled_turns"`
-	FailedStarts               int            `json:"failed_starts"`
-	Timeouts                   int            `json:"timeouts"`
-	Interruptions              int            `json:"interruptions"`
-	DaemonRestartInterruptions int            `json:"daemon_restart_interruptions"`
-	ReleasedTurns              int            `json:"released_turns"`
-	BlockedTurns               int            `json:"blocked_turns"`
-	ByFailureKind              map[string]int `json:"by_failure_kind"`
-	ByRecoveryMode             map[string]int `json:"by_recovery_mode"`
-	AutomaticSetupRetries      int            `json:"automatic_setup_retries"`
-	AutomaticSetupRequeues     int            `json:"automatic_setup_requeues"`
-	ConfirmedOwnerUnblocks     int            `json:"confirmed_owner_unblocks"`
-	FollowUpTurnsAfterFailure  int            `json:"follow_up_turns_after_failure"`
-	FollowUpAfterSetupRetry    int            `json:"follow_up_after_setup_retry"`
-	FollowUpAfterAutoRequeue   int            `json:"follow_up_after_auto_requeue"`
-	FollowUpAfterOwnerUnblock  int            `json:"follow_up_after_owner_unblock"`
+	TotalTurns                        int            `json:"total_turns"`
+	SetupOnlyAttempts                 int            `json:"setup_only_attempts"`
+	PromptedTurns                     int            `json:"prompted_turns"`
+	OpenTurns                         *int           `json:"open_turns"`
+	OutcomesIncomplete                bool           `json:"outcomes_incomplete,omitempty"`
+	CompletedTurns                    int            `json:"completed_turns"`
+	StalledTurns                      int            `json:"stalled_turns"`
+	FailedStarts                      int            `json:"failed_starts"`
+	Timeouts                          int            `json:"timeouts"`
+	Interruptions                     int            `json:"interruptions"`
+	DaemonRestartInterruptions        int            `json:"daemon_restart_interruptions"`
+	ReleasedTurns                     int            `json:"released_turns"`
+	BlockedTurns                      int            `json:"blocked_turns"`
+	ByFailureKind                     map[string]int `json:"by_failure_kind"`
+	ByRecoveryMode                    map[string]int `json:"by_recovery_mode"`
+	AutomaticSetupRetries             int            `json:"automatic_setup_retries"`
+	AutomaticSetupRequeues            int            `json:"automatic_setup_requeues"`
+	ConfirmedOwnerUnblocks            int            `json:"confirmed_owner_unblocks"`
+	OwnerUnblocksPer100CompletedTurns *float64       `json:"owner_unblocks_per_100_completed_turns"`
+	HandoffFactMessages               int            `json:"handoff_fact_messages"`
+	FollowUpTurnsAfterFailure         int            `json:"follow_up_turns_after_failure"`
+	FollowUpAfterSetupRetry           int            `json:"follow_up_after_setup_retry"`
+	FollowUpAfterAutoRequeue          int            `json:"follow_up_after_auto_requeue"`
+	FollowUpAfterOwnerUnblock         int            `json:"follow_up_after_owner_unblock"`
 }
 
 // UsageCounter mirrors store.UsageCounter, with optional CoverageUnknown when
@@ -448,6 +450,7 @@ type CardTransition struct {
 	CardID    string `json:"card_id"`
 	From      string `json:"from"`
 	To        string `json:"to"`
+	Action    string `json:"action,omitempty"`
 	Revision  string `json:"revision"`
 	Version   int64  `json:"version"`
 	Author    string `json:"author"`

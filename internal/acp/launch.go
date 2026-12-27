@@ -65,7 +65,6 @@ var (
 	errPathInvalid    = newLaunchError("launch_path_invalid", "configured launch PATH must contain only clean non-empty absolute directories without path-list separators")
 	errShebangInvalid = newLaunchError("launch_shebang_invalid", "configured adapter script shebang is unsupported, nested, or exceeds Linux limit; use a direct absolute executable or supported env/node command")
 	errPathBlocked    = newLaunchError("launch_path_blocked", "configured ACP command dependency overlaps repository or protected path")
-	errLandlockDenied = newLaunchError("launch_landlock_denied", "configured ACP command dependency is outside allowed Landlock read paths")
 	errInterpNotFound = newLaunchError("launch_interpreter_not_found", "configured adapter interpreter is not available on launch PATH")
 )
 
@@ -97,19 +96,11 @@ type ResolvedLaunch struct {
 	Dependencies []LaunchDependency
 }
 
-type launchLandlockPolicy struct {
-	allowedDirs  []string
-	allowedFiles []string
-	rawDirs      []string
-	rawFiles     []string
-}
-
 type launchOptions struct {
 	boundProfile bool
 	scope        launchScope
 	path         string
 	blockedPaths []string
-	landlock     *launchLandlockPolicy
 }
 
 // RoleLaunchPATH returns the deterministic PATH used for ordinary coordinator and
@@ -334,7 +325,7 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 		deps = append(deps, codexDeps...)
 	}
 
-	if err := validateLaunchDependencyBoundaries(primaryExec, deps, opts); err != nil {
+	if err := validateLaunchDependencyBoundaries(deps, opts); err != nil {
 		return ResolvedLaunch{}, err
 	}
 	return ResolvedLaunch{
@@ -978,7 +969,7 @@ func resolveShebangProgram(prog, searchPATH string, blocked []string) (configure
 	return "", "", errInterpNotFound
 }
 
-func validateLaunchDependencyBoundaries(primaryExec string, deps []LaunchDependency, opts launchOptions) error {
+func validateLaunchDependencyBoundaries(deps []LaunchDependency, opts launchOptions) error {
 	if len(opts.blockedPaths) > 0 {
 		for _, dep := range deps {
 			if overlapsAnyPath(dep.configured, opts.blockedPaths) || overlapsAnyPath(dep.Resolved, opts.blockedPaths) {
@@ -986,31 +977,5 @@ func validateLaunchDependencyBoundaries(primaryExec string, deps []LaunchDepende
 			}
 		}
 	}
-	if opts.landlock != nil {
-		for i, dep := range deps {
-			if i == 0 {
-				continue
-			}
-			resolvedOK := dep.Resolved == primaryExec || isPathCovered(dep.Resolved, opts.landlock.allowedDirs, opts.landlock.allowedFiles)
-			configuredOK := dep.configured == primaryExec ||
-				isPathCovered(dep.configured, opts.landlock.allowedDirs, opts.landlock.allowedFiles) ||
-				isPathCovered(dep.configured, opts.landlock.rawDirs, opts.landlock.rawFiles)
-			if !resolvedOK || !configuredOK {
-				return errLandlockDenied
-			}
-		}
-	}
 	return nil
-}
-
-func isPathCovered(target string, dirs, files []string) bool {
-	if slices.Contains(files, target) {
-		return true
-	}
-	for _, dir := range dirs {
-		if dir != "" && acpWithin(dir, target) {
-			return true
-		}
-	}
-	return false
 }

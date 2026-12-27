@@ -482,10 +482,10 @@ def handle_prompt():
             return
         # Coordinator accepts reviewed card and closes request.
         for c in cards:
-            if c["state"] == "review":
-                cli("move", "--card", c["id"], "--state", "done", "--expected-version", str(c["version"]), "--reason", "ok")
+            if c["state"] == "review" and c.get("review_status") in ("pending_review", "reverify_required"):
+                cli("move", "--card", c["id"], "--state", "review", "--review-action", "accept", "--expected-version", str(c["version"]), "--reason", "ok")
                 return
-        if all(c["state"] == "done" for c in cards):
+        if all(c["state"] == "review" and c.get("review_status") == "accepted" for c in cards):
             tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
             cv = [f"{{c['id']}}@{{c['version']}}" for c in cards]
             args = []
@@ -502,8 +502,8 @@ def handle_prompt():
             cli("message", "--recipient", c1["id"], "--text", "Context: {self.channel_canary}")
             return
         for c in cards:
-            if c["state"] == "review":
-                cli("move", "--card", c["id"], "--state", "done", "--expected-version", str(c["version"]), "--reason", "Checked")
+            if c["state"] == "review" and c.get("review_status") in ("pending_review", "reverify_required"):
+                cli("move", "--card", c["id"], "--state", "review", "--review-action", "accept", "--expected-version", str(c["version"]), "--reason", "Checked")
                 return
         reviews = cli("reviews")["items"]
         tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -519,11 +519,12 @@ def handle_prompt():
                 cli("request-review", "--revision", tip, "--verification", "verified round 2", *args)
                 return
             c0 = cards[0]
-            cli("move", "--card", c0["id"], "--state", "development", "--expected-version", str(c0["version"]), "--reason", "Fix finding")
+            cli("move", "--card", c0["id"], "--state", "review", "--review-action", "rework", "--expected-version", str(c0["version"]), "--reason", "Fix finding")
             cli("message", "--recipient", c0["id"], "--text", "Retry fix: {self.channel_canary}")
             return
     else:
         card = cli("card", "--card", role)
+        rework_mode = card["state"] == "review" and card.get("review_status") == "rework_requested"
         if card["state"] == "planned":
             card = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
         ver = len(Path("work.txt").read_text(encoding="utf-8").splitlines()) + 1 if Path("work.txt").exists() else 1
@@ -532,7 +533,10 @@ def handle_prompt():
         subprocess.run(["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid",
                         "commit", "-qm", f"dev commit {{ver}}", "--", "work.txt"], check=True)
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        cli("move", "--card", role, "--state", "review", "--expected-version", str(card["version"]), "--revision", sha)
+        if rework_mode:
+            cli("move", "--card", role, "--state", "review", "--review-action", "resubmit", "--expected-version", str(card["version"]), "--revision", sha)
+        else:
+            cli("move", "--card", role, "--state", "review", "--expected-version", str(card["version"]), "--revision", sha)
 
 for raw in sys.stdin:
     msg = json.loads(raw)

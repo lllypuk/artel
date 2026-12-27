@@ -44,280 +44,34 @@ func createKanbanRequest(t *testing.T, b *reviewStoreBoard, goal string) string 
 	return req.ID
 }
 
-func finishManagedRequestDone(t *testing.T, b *reviewStoreBoard, reqID string, epicVer *int64) string {
+func finishKanbanRequestDone(t *testing.T, b *reviewStoreBoard, reqID string) string {
 	t.Helper()
-	b.mutate(reqID, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: epicVer})
+	b.mutate(reqID, domain.Coordinator, "", "start", RequestInput{})
 	rev := strings.Repeat("a", 40)
-	card := b.addDoneCardForVersion(reqID, rev, epicVer)
+	card := b.addDoneCard(reqID, rev)
 	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{
-		ExpectedEpicVersion: epicVer, Revision: rev, Verification: "go test", Summary: "done",
+		Revision: rev, Verification: "go test", Summary: "done",
 	})
 	return card.ID
 }
 
-func seedResearchFailureGoal(t *testing.T, b *reviewStoreBoard) string {
+func findKanbanTask(t *testing.T, tasks []KanbanTaskItem, id string) KanbanTaskItem {
 	t.Helper()
-	ctx := t.Context()
-	goalID, _ := newEpicBrief(t, b)
-	var projRoot string
-	if err := b.s.db.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", b.projectID).Scan(&projRoot); err != nil {
-		t.Fatal(err)
-	}
-	enqRes, err := b.s.EnqueueEpicResearch(ctx, domain.RequestOwner, goalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
-		ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: projRoot, RepoCommonDir: projRoot + "/.git",
-		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("2", 64)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var attempt domain.EpicResearchAttempt
-	if err := json.Unmarshal(enqRes.Body, &attempt); err != nil {
-		t.Fatal(err)
-	}
-	repQueued, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotQueued := findKanbanGoal(t, repQueued.Goals, goalID)
-	if gotQueued.Stage != "research" || gotQueued.Research == nil || gotQueued.Research.State != domain.EpicResearchQueued || !gotQueued.Research.Current {
-		t.Fatalf("expected active queued research stage, got %+v", gotQueued)
-	}
-	if _, err := b.s.db.ExecContext(ctx, "UPDATE background_operations SET state='failed', reason_code='adapter_timeout' WHERE id=?", attempt.AttemptID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.s.db.ExecContext(ctx, "UPDATE epic_research_attempts SET active=0 WHERE operation_id=?", attempt.AttemptID); err != nil {
-		t.Fatal(err)
-	}
-	return goalID
-}
-
-func seedDecidedGoal(t *testing.T, b *reviewStoreBoard, decision *domain.EpicGoalDecisionKind, comment string) (string, ReviseEpicGoalVersionInput, map[string]string) {
-	t.Helper()
-	id, in := newEpicBrief(t, b)
-	mustReviseEpicGoal(t, b.s, domain.RequestOwner, id, in)
-	if decision == nil {
-		return id, in, nil
-	}
-	dec := mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", DecideEpicGoalInput{
-		ProjectID: b.projectID, ExpectedVersion: 1, Decision: *decision, Comment: comment,
-	})
-	workIDs := map[string]string{}
-	for _, l := range dec.Requests {
-		workIDs[l.DeliveryItemKey] = l.RequestID
-	}
-	return id, in, workIDs
-}
-
-func TestKanbanGoalsLifecycleAndCompletionRules(t *testing.T) {
-	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
-	ctx := t.Context()
-
-	ideaRes, err := b.s.RequestEpicGoal(ctx, domain.RequestOwner, uuid.NewV4().String(), RequestEpicGoalInput{
-		ProjectID: b.projectID, Brief: "Idea without proposal",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ideaGoal domain.EpicGoal
-	if err := json.Unmarshal(ideaRes.Body, &ideaGoal); err != nil {
-		t.Fatal(err)
-	}
-	resFailGoal := seedResearchFailureGoal(t, b)
-	awaitID, _, _ := seedDecidedGoal(t, b, nil, "")
-	chgKind := domain.EpicGoalDecisionChangesRequested
-	chgID, _, _ := seedDecidedGoal(t, b, &chgKind, "Split scope")
-	defKind := domain.EpicGoalDecisionDeferred
-	defID, _, _ := seedDecidedGoal(t, b, &defKind, "")
-	rejKind := domain.EpicGoalDecisionRejected
-	rejID, _, _ := seedDecidedGoal(t, b, &rejKind, "")
-	appKind := domain.EpicGoalDecisionApproved
-	activeID, activeIn, workIDs := seedDecidedGoal(t, b, &appKind, "")
-
-	repV1, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertGoalStagesSnapshot(t, repV1.Goals, ideaGoal.ID, resFailGoal, awaitID, chgID, defID, rejID, activeID)
-	gV1 := findKanbanGoal(t, repV1.Goals, activeID)
-	wB1 := findKanbanGoalWork(t, gV1.Works, "feature-b")
-	if wB1.Suspended || wB1.WaitReason != "epic_dependency" || len(wB1.UnfinishedDependencies) != 1 || wB1.UnfinishedDependencies[0] != "feature-a" {
-		t.Fatalf("expected epic_dependency on feature-b before revision, got %+v", wB1)
-	}
-
-	verifyPartialRevisionAndCompletion(t, b, activeID, activeIn, workIDs)
-	verifyIncompleteStaleAndExternalCompletion(t, b, activeID, activeIn, workIDs["feature-b"])
-	verifyArchivedProjectExcludedFromGoals(t, b)
-}
-
-func verifyPartialRevisionAndCompletion(t *testing.T, b *reviewStoreBoard, activeID string, activeIn ReviseEpicGoalVersionInput, workIDs map[string]string) {
-	t.Helper()
-	ctx := t.Context()
-	// Propose v2 changing ONLY feature-b summary (unapproved): feature-a stays on v1, feature-b is version_suspended.
-	v2In := activeIn
-	v2In.ExpectedVersion = 1
-	v2In.DeliveryScope = append([]domain.EpicGoalDeliveryItem(nil), activeIn.DeliveryScope...)
-	v2In.DeliveryScope[1].Summary = "Updated audit summary for v2"
-	mustReviseEpicGoal(t, b.s, domain.RequestOwner, activeID, v2In)
-
-	repV2Pending, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gV2Pending := findKanbanGoal(t, repV2Pending.Goals, activeID)
-	if gV2Pending.Stage != "awaiting_decision" || gV2Pending.CurrentVersion != 2 || gV2Pending.ApprovedVersion != 1 {
-		t.Fatalf("expected awaiting_decision v2 with approved v1, got %+v", gV2Pending)
-	}
-	wA := findKanbanGoalWork(t, gV2Pending.Works, "feature-a")
-	wB := findKanbanGoalWork(t, gV2Pending.Works, "feature-b")
-	if wA.EffectiveVersion != 1 || wA.Suspended {
-		t.Fatalf("unaffected feature-a must continue v1 during v2 review, got %+v", wA)
-	}
-	if !wB.Suspended || wB.EffectiveVersion != 0 || wB.WaitReason != "version_suspended" {
-		t.Fatalf("affected feature-b must be version_suspended (distinct from epic_dependency), got %+v", wB)
-	}
-	if gV2Pending.WorksSummary.Suspended != 1 || gV2Pending.WorksSummary.WaitingDependencies != 0 {
-		t.Fatalf("suspended and waiting_dependencies must be distinct in summary, got %+v", gV2Pending.WorksSummary)
-	}
-
-	// Finish feature-a on v1, approve v2, finish feature-b on v2 -> complete unverified notice.
-	finishManagedRequestDone(t, b, workIDs["feature-a"], int64Ptr(1))
-	mustDecideEpicGoal(t, b.s, domain.RequestOwner, activeID, "", DecideEpicGoalInput{
-		ProjectID: b.projectID, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
-	})
-	finishManagedRequestDone(t, b, workIDs["feature-b"], int64Ptr(2))
-
-	repDone, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gDone := findKanbanGoal(t, repDone.Goals, activeID)
-	if gDone.Stage != "works_completed" || !gDone.WorksSummary.AllWorksCompleted || gDone.WorksSummary.AcceptanceConfirmed ||
-		gDone.CompletionNotice != KanbanWorksCompletedNotice {
-		t.Fatalf("expected unverified works_completed notice for fresh v1+v2 composition, got %+v", gDone)
-	}
-}
-
-func verifyArchivedProjectExcludedFromGoals(t *testing.T, b *reviewStoreBoard) {
-	t.Helper()
-	ctx := t.Context()
-	archProj := createKanbanTestProject(t, b.s, "ArchivedProj", t.TempDir(), false)
-	archRes, err := b.s.RequestEpicGoal(ctx, domain.RequestOwner, uuid.NewV4().String(), RequestEpicGoalInput{ProjectID: archProj, Brief: "Archived brief"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var archGoal domain.EpicGoal
-	_ = json.Unmarshal(archRes.Body, &archGoal)
-	if _, err := b.s.db.ExecContext(ctx, "UPDATE projects SET archived=1 WHERE id=?", archProj); err != nil {
-		t.Fatal(err)
-	}
-	repAll, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, g := range repAll.Goals {
-		if g.ID == archGoal.ID || g.ProjectID == archProj {
-			t.Fatalf("archived project goal leaked: %+v", g)
+	for _, item := range tasks {
+		if item.ID == id {
+			return item
 		}
 	}
+	t.Fatalf("kanban task %s not found in %d items", id, len(tasks))
+	return KanbanTaskItem{}
 }
 
-func assertGoalStagesSnapshot(t *testing.T, goals []KanbanGoalItem, ideaID, failID, awaitID, chgID, defID, rejID, activeID string) {
-	t.Helper()
-	checks := map[string]string{
-		ideaID:   "idea",
-		failID:   "research",
-		awaitID:  "awaiting_decision",
-		chgID:    "changes_requested",
-		defID:    "deferred",
-		rejID:    "rejected",
-		activeID: "in_progress",
-	}
-	for id, want := range checks {
-		g := findKanbanGoal(t, goals, id)
-		if g.Stage != want {
-			t.Fatalf("goal %s stage=%q, want %q (%+v)", id, g.Stage, want, g)
-		}
-		if g.WorksSummary.AllWorksCompleted || g.WorksSummary.AcceptanceConfirmed || g.CompletionNotice != "" {
-			t.Fatalf("goal %s must not be marked completed/accepted: %+v", id, g)
-		}
-	}
-	failG := findKanbanGoal(t, goals, failID)
-	if failG.Research == nil || failG.Research.State != domain.EpicResearchFailed || failG.Research.ReasonCode != "adapter_timeout" {
-		t.Fatalf("expected failed research details, got %+v", failG.Research)
-	}
-}
-
-func verifyIncompleteStaleAndExternalCompletion(t *testing.T, b *reviewStoreBoard, completedGoalID string, baseIn ReviseEpicGoalVersionInput, workBID string) {
-	t.Helper()
-	ctx := t.Context()
-
-	// Stale result: revise completedGoalID to v3 affecting feature-b and approve v3 while feature-b still has v2 result.
-	v3In := baseIn
-	v3In.ExpectedVersion = 2
-	v3In.DeliveryScope = append([]domain.EpicGoalDeliveryItem(nil), baseIn.DeliveryScope...)
-	v3In.DeliveryScope[1].Summary = "Updated audit summary for v3"
-	mustReviseEpicGoal(t, b.s, domain.RequestOwner, completedGoalID, v3In)
-	mustDecideEpicGoal(t, b.s, domain.RequestOwner, completedGoalID, "", DecideEpicGoalInput{
-		ProjectID: b.projectID, ExpectedVersion: 3, Decision: domain.EpicGoalDecisionApproved,
-	})
-	repStale, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gStale := findKanbanGoal(t, repStale.Goals, completedGoalID)
-	if gStale.Stage != "in_progress" || gStale.WorksSummary.AllWorksCompleted || gStale.WorksSummary.StaleDone != 1 || gStale.CompletionNotice != "" {
-		t.Fatalf("stale result on v3 must clear works_completed (workB=%s): %+v", workBID, gStale)
-	}
-
-	// closed_external on one work item must NOT qualify as works_completed.
-	appKind := domain.EpicGoalDecisionApproved
-	extID, _, extMap := seedDecidedGoal(t, b, &appKind, "")
-	finishManagedRequestDone(t, b, extMap["feature-a"], int64Ptr(1))
-	if _, err := b.s.db.ExecContext(ctx,
-		`UPDATE work_requests SET record=json_set(record,'$.state','closed_external') WHERE id=?`, extMap["feature-b"]); err != nil {
-		t.Fatal(err)
-	}
-	repExt, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gExt := findKanbanGoal(t, repExt.Goals, extID)
-	if gExt.Stage == "works_completed" || gExt.WorksSummary.AllWorksCompleted || gExt.WorksSummary.ClosedExternal != 1 || gExt.CompletionNotice != "" {
-		t.Fatalf("closed_external work must never set works_completed: %+v", gExt)
-	}
-
-	// Incomplete composition (legacy goal with 2 scope items, only 1 linked & done).
-	rOnly := createKanbanRequest(t, b, "Only one item")
-	legacyIn := sampleEpicGoalInput(b.projectID)
-	legacyIn.Requests = []EpicGoalRequestBinding{{RequestID: rOnly, DeliveryItemKey: "feature-a"}}
-	legRes, err := b.s.CreateEpicGoal(ctx, domain.RequestOwner, uuid.NewV4().String(), legacyIn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var legView domain.EpicGoalView
-	_ = json.Unmarshal(legRes.Body, &legView)
-	mustDecideEpicGoal(t, b.s, domain.RequestOwner, legView.Goal.ID, "", DecideEpicGoalInput{
-		ProjectID: b.projectID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
-	})
-	finishManagedRequestDone(t, b, rOnly, nil)
-	repInc, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gInc := findKanbanGoal(t, repInc.Goals, legView.Goal.ID)
-	if gInc.Stage == "works_completed" || gInc.WorksSummary.AllWorksCompleted || gInc.WorksSummary.ScopeTotal != 2 || gInc.WorksSummary.LinkedTotal != 1 {
-		t.Fatalf("incomplete scope must not set works_completed: %+v", gInc)
-	}
-}
-
-type kanbanStageSpec struct {
+var kanbanCardStageMatrix = []struct {
 	raw       string
 	wantBoard string
 	wantDet   string
 	unknown   bool
-}
-
-var kanbanCardStageMatrix = []kanbanStageSpec{
+}{
 	{"planned", "waiting", "planned", false},
 	{"development", "development", "development", false},
 	{"review", "review", "review", false},
@@ -452,16 +206,25 @@ func TestKanbanTasksStageMappingDependenciesAndActivityBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Project filter isolates active projects and excludes archived projects.
+	p2 := createKanbanTestProject(t, b.s, "Project Two", t.TempDir(), false)
+	createKanbanTestProject(t, b.s, "Archived Project", t.TempDir(), true)
+	reqP2 := mustCreateWorkRequest(t, b.s, p2, "Other project request")
+
 	rep, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: b.projectID, AsOf: now})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, item := range rep.Tasks {
+		if item.ProjectID != b.projectID || item.RequestID == reqP2.ID {
+			t.Fatalf("project filter leaked cross-project item: %+v", item)
+		}
 	}
 	assertStageMatrixAndActivity(t, rep.Tasks, devClaim, cardIDs, coordCard.ID, coordClaim, extCard.ID)
 	assertSingleCardlessTask(t, rep.Tasks, reqTodo, "waiting", "todo", false, false)
 	assertSingleCardlessTask(t, rep.Tasks, reqCardlessRev, "review", "request_review", false, false)
 	assertSingleCardlessTask(t, rep.Tasks, reqExt, "closed_external", "closed_external", true, false)
 	assertSingleCardlessTask(t, rep.Tasks, reqUnk, "unknown", "mystery_state", false, true)
-	verifyEpicAndCrossProjectIsolation(t, b, now)
 }
 
 func assertStageMatrixAndActivity(t *testing.T, tasks []KanbanTaskItem, devClaim string, cardIDs map[string]string, coordCardID, coordClaim, extCardID string) {
@@ -471,8 +234,8 @@ func assertStageMatrixAndActivity(t *testing.T, tasks []KanbanTaskItem, devClaim
 		if item.BoardStage != cs.wantBoard || item.StageDetail != cs.wantDet || item.UnknownStage != cs.unknown {
 			t.Fatalf("card %s stage=(%q,%q,unk=%v), want (%q,%q,unk=%v)", cs.raw, item.BoardStage, item.StageDetail, item.UnknownStage, cs.wantBoard, cs.wantDet, cs.unknown)
 		}
-		if item.ActiveReview == nil || !item.RequestBlocked || item.GoalID != nil {
-			t.Fatalf("card %s expected request review/blocker without goal link, got %+v", cs.raw, item)
+		if item.ActiveReview == nil || !item.RequestBlocked {
+			t.Fatalf("card %s expected request review/blocker, got %+v", cs.raw, item)
 		}
 	}
 	assertKanbanActivityBinding(t, tasks, devClaim, cardIDs, coordCardID, coordClaim, extCardID)
@@ -511,52 +274,6 @@ func assertCoordAndExternalCards(t *testing.T, tasks []KanbanTaskItem, coordCard
 	}
 }
 
-func verifyEpicAndCrossProjectIsolation(t *testing.T, b *reviewStoreBoard, now time.Time) {
-	t.Helper()
-	ctx := t.Context()
-	appKind := domain.EpicGoalDecisionApproved
-	goalID, _, epicMap := seedDecidedGoal(t, b, &appKind, "")
-	standaloneSameKey := createKanbanRequest(t, b, "Same epic key standalone")
-	if _, err := b.s.db.ExecContext(ctx, `UPDATE work_requests SET record=json_set(record,'$.epic_key',?) WHERE id=?`, "epic-16", standaloneSameKey); err != nil {
-		t.Fatal(err)
-	}
-	p2 := createKanbanTestProject(t, b.s, "Project Two", t.TempDir(), false)
-	p2GoalRes, err := b.s.RequestEpicGoal(ctx, domain.RequestOwner, uuid.NewV4().String(), RequestEpicGoalInput{
-		ProjectID: p2, Brief: "Revoke live access", EpicKey: "epic-16",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var p2Goal domain.EpicGoal
-	_ = json.Unmarshal(p2GoalRes.Body, &p2Goal)
-
-	repAllP1, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: b.projectID, AsOf: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sameKeyTask := findKanbanTask(t, repAllP1.Tasks, "req:"+standaloneSameKey)
-	if sameKeyTask.GoalID != nil {
-		t.Fatalf("standalone request with matching epic_key must NOT link to goal: %+v", sameKeyTask)
-	}
-	repGoal, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{GoalID: goalID, AsOf: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(repGoal.Tasks) != 2 {
-		t.Fatalf("goal_id filter should return only the 2 explicitly linked works, got %d", len(repGoal.Tasks))
-	}
-	epicB := findKanbanTask(t, repGoal.Tasks, "req:"+epicMap["feature-b"])
-	if epicB.GoalID == nil || *epicB.GoalID != goalID || epicB.WaitReason != "epic_dependency" ||
-		len(epicB.EpicDependencies) != 1 || epicB.EpicDependencies[0].DeliveryItemKey != "feature-a" || epicB.EpicDependencies[0].Satisfied ||
-		len(epicB.CardDependencies) != 0 {
-		t.Fatalf("expected cross-work epic_dependency on feature-b, got %+v", epicB)
-	}
-	repP2Goal, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{GoalID: p2Goal.ID, AsOf: now})
-	if err != nil || len(repP2Goal.Tasks) != 0 {
-		t.Fatalf("expected empty tasks for unrelated project goal, got %d err=%v", len(repP2Goal.Tasks), err)
-	}
-}
-
 func assertSingleCardlessTask(t *testing.T, tasks []KanbanTaskItem, reqID, wantBoard, wantDet string, closedExt, unk bool) {
 	t.Helper()
 	count := 0
@@ -572,34 +289,6 @@ func assertSingleCardlessTask(t *testing.T, tasks []KanbanTaskItem, reqID, wantB
 		got.ClosedExternal != closedExt || got.UnknownStage != unk {
 		t.Fatalf("cardless request %s: count=%d got=(kind=%s stage=%s/%s ext=%v unk=%v)",
 			reqID, count, got.Kind, got.BoardStage, got.StageDetail, got.ClosedExternal, got.UnknownStage)
-	}
-}
-
-func walkKanbanGoalPages(t *testing.T, s *Store, q KanbanGoalsQuery) (seen map[string]bool, pages int) {
-	t.Helper()
-	seen = make(map[string]bool)
-	for {
-		rep, err := s.KanbanGoals(t.Context(), q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pages++
-		for _, g := range rep.Goals {
-			if q.ProjectID != "" && g.ProjectID != q.ProjectID {
-				t.Fatalf("wrong project in filtered goals: %s", g.ProjectID)
-			}
-			if seen[g.ID] {
-				t.Fatalf("duplicate goal across pages: %s", g.ID)
-			}
-			seen[g.ID] = true
-		}
-		if !rep.Truncated {
-			if rep.NextAfter != "" {
-				t.Fatalf("unexpected next_after on final page: %q", rep.NextAfter)
-			}
-			return seen, pages
-		}
-		q.After = rep.NextAfter
 	}
 }
 
@@ -627,35 +316,11 @@ func walkKanbanTaskPages(t *testing.T, s *Store, q KanbanTasksQuery) (seen map[s
 
 func TestKanbanPaginationBoundariesFiltersAndByteBudget(t *testing.T) {
 	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
-	ctx := t.Context()
 	p2 := createKanbanTestProject(t, b.s, "Second Project", t.TempDir(), false)
-
-	for i := range 5 {
-		if _, err := b.s.RequestEpicGoal(ctx, domain.RequestOwner, uuid.NewV4().String(), RequestEpicGoalInput{
-			ProjectID: b.projectID, Brief: "Goal P1 " + string(rune('A'+i)),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for range 2 {
-		if _, err := b.s.RequestEpicGoal(ctx, domain.RequestOwner, uuid.NewV4().String(), RequestEpicGoalInput{
-			ProjectID: p2, Brief: "Goal P2",
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	seenGoals, pages := walkKanbanGoalPages(t, b.s, KanbanGoalsQuery{ProjectID: b.projectID, Limit: 2})
-	if pages != 3 || len(seenGoals) != 5 {
-		t.Fatalf("goals pagination mismatch: pages=%d seen=%d want=5", pages, len(seenGoals))
-	}
-	seenBudgetGoals, _ := walkKanbanGoalPages(t, b.s, KanbanGoalsQuery{ProjectID: b.projectID, Limit: 50, maxBytes: 700})
-	if len(seenBudgetGoals) != 5 {
-		t.Fatalf("byte-budget goals pagination lost items: got=%d want=5", len(seenBudgetGoals))
-	}
+	mustCreateWorkRequest(t, b.s, p2, "Other project request")
 
 	reqClosed := createKanbanRequest(t, b, "Closed tier2")
-	finishManagedRequestDone(t, b, reqClosed, nil)
+	finishKanbanRequestDone(t, b, reqClosed)
 	reqCardless := createKanbanRequest(t, b, "Cardless open")
 	reqMulti := createKanbanRequest(t, b, "Multi card open")
 	b.mutate(reqMulti, domain.Coordinator, "", "start", RequestInput{})
@@ -673,13 +338,10 @@ func TestKanbanPaginationBoundariesFiltersAndByteBudget(t *testing.T) {
 	}
 }
 
-func seedBlockedAndAskedExternallyClosedWork(t *testing.T, b *reviewStoreBoard) (goalID, reqA string) {
+func seedBlockedAndAskedExternallyClosedWork(t *testing.T, b *reviewStoreBoard) string {
 	t.Helper()
 	ctx := t.Context()
-	approved := domain.EpicGoalDecisionApproved
-	goalID, _, workIDs := seedDecidedGoal(t, b, &approved, "go")
-	reqA = workIDs["feature-a"]
-	ver1 := int64(1)
+	reqA := createKanbanRequest(t, b, "Externally closed live attention check")
 	claim, err := b.s.ClaimACP(ctx, b.projectID)
 	if err != nil || claim == nil || claim.RequestID != reqA {
 		t.Fatalf("claim reqA: claim=%+v err=%v", claim, err)
@@ -687,16 +349,15 @@ func seedBlockedAndAskedExternallyClosedWork(t *testing.T, b *reviewStoreBoard) 
 	if err := b.s.StartACPPrompt(ctx, claim, uuid.NewV4().String(), "test-profile"); err != nil {
 		t.Fatalf("start prompt reqA: %v", err)
 	}
-	b.mutate(reqA, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: &ver1})
+	b.mutate(reqA, domain.Coordinator, "", "start", RequestInput{})
 	if err := b.s.FinishACP(ctx, claim, "manual follow-up needed"); err != nil {
 		t.Fatalf("block reqA: %v", err)
 	}
 	b.mutate(reqA, domain.Coordinator, "", "ask", RequestInput{
-		ExpectedEpicVersion: &ver1,
-		Question:            "Which option?",
-		Scope:               "scope",
-		Options:             []string{"A", "B"},
-		Recommendation:      "A",
+		Question:       "Which option?",
+		Scope:          "scope",
+		Options:        []string{"A", "B"},
+		Recommendation: "A",
 	})
 	blockEventID := latestWorkBlockedEventID(t, b.s, reqA)
 	rev := strings.Repeat("c", 40)
@@ -708,35 +369,22 @@ func seedBlockedAndAskedExternallyClosedWork(t *testing.T, b *reviewStoreBoard) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return goalID, reqA
+	return reqA
 }
 
 func TestKanbanExternalClosureSuppressesLiveAttention(t *testing.T) {
 	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
 	ctx := t.Context()
-	goalID, reqA := seedBlockedAndAskedExternallyClosedWork(t, b)
+	reqA := seedBlockedAndAskedExternallyClosedWork(t, b)
 
-	gRep, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotGoal := findKanbanGoal(t, gRep.Goals, goalID)
-	if gotGoal.WorksSummary.Blocked != 0 || gotGoal.WorksSummary.OpenQuestions != 0 || gotGoal.WorksSummary.ClosedExternal != 1 {
-		t.Fatalf("closed_external leaked live blocker/question into Upstream summary: %+v", gotGoal.WorksSummary)
-	}
-	gotWork := findKanbanGoalWork(t, gotGoal.Works, "feature-a")
-	if !gotWork.ClosedExternal || gotWork.ActiveBlockers != 0 || gotWork.OpenQuestions != 0 || gotWork.Running != nil {
-		t.Fatalf("closed_external leaked live state into Upstream work: %+v", gotWork)
-	}
-
-	tRep, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: b.projectID, GoalID: goalID})
+	tRep, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: b.projectID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	gotTask := findKanbanTask(t, tRep.Tasks, "req:"+reqA)
 	if !gotTask.ClosedExternal || gotTask.BoardStage != domain.RequestClosedExternal ||
 		gotTask.Blocked != nil || gotTask.RequestBlocked || gotTask.OpenQuestions != 0 || gotTask.Queued != nil {
-		t.Fatalf("closed_external leaked live blocker/question into Downstream task: %+v", gotTask)
+		t.Fatalf("closed_external leaked live blocker/question into Kanban task: %+v", gotTask)
 	}
 }
 
@@ -755,65 +403,284 @@ func latestWorkBlockedEventID(t *testing.T, s *Store, reqID string) string {
 	return ""
 }
 
-func TestKanbanObsoleteActiveResearchDoesNotHideProposal(t *testing.T) {
-	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+func assertOverviewKanbanMetricsQueuedParity(t *testing.T, s *Store, projectID, reqID, cardID string, wantCardQueued bool, label string) {
+	t.Helper()
 	ctx := t.Context()
-
-	obsGoalID, propIn := newEpicBrief(t, b)
-	var projRoot string
-	if err := b.s.db.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", b.projectID).Scan(&projRoot); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.s.EnqueueEpicResearch(ctx, domain.RequestOwner, obsGoalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
-		ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: projRoot, RepoCommonDir: projRoot + "/.git",
-		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("2", 64)},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	mustReviseEpicGoal(t, b.s, domain.RequestOwner, obsGoalID, propIn)
-
-	gRep, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
+	now := time.Now().UTC()
+	ov, err := s.Overview(ctx, OverviewQuery{AsOf: now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	obsGoal := findKanbanGoal(t, gRep.Goals, obsGoalID)
-	if obsGoal.Stage != "awaiting_decision" || obsGoal.CurrentVersion != 1 {
-		t.Fatalf("obsolete active research hid proposal awaiting decision: stage=%q ver=%d", obsGoal.Stage, obsGoal.CurrentVersion)
+	kb, err := s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: projectID, AsOf: now})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if obsGoal.Research == nil || obsGoal.Research.Current {
-		t.Fatalf("obsolete active research must stay in history with Current=false, got %+v", obsGoal.Research)
+	rm, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{AsOf: now}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := findKanbanTask(t, kb.Tasks, "card:"+cardID)
+	gotKB := item.Queued != nil
+	gotMetrics := false
+	for _, q := range rm.Live.Queued {
+		if q.Participant == cardID {
+			gotMetrics = true
+		}
+	}
+	if gotKB != wantCardQueued || gotMetrics != wantCardQueued {
+		t.Fatalf("%s: queued parity mismatch kanban=%v metrics=%v want=%v (kanban=%+v metrics.queued=%+v)",
+			label, gotKB, gotMetrics, wantCardQueued, item.Queued, rm.Live.Queued)
+	}
+	// When card is queued and request has no coordinator queued ahead of it, overview also agrees.
+	for _, open := range ov.OpenRequests {
+		if open.ID == reqID {
+			if wantCardQueued && open.Queued == nil && open.Running == nil && open.ActiveReview == nil && open.ActiveBlockers == 0 {
+				t.Fatalf("%s: overview open request missed queued work: %+v", label, open)
+			}
+			if !wantCardQueued && open.Queued != nil && open.Queued.Participant == cardID {
+				t.Fatalf("%s: overview erroneously queued %s: %+v", label, cardID, open.Queued)
+			}
+		}
 	}
 }
 
-func findKanbanGoal(t *testing.T, goals []KanbanGoalItem, id string) KanbanGoalItem {
+func mustAddCardJSON(t *testing.T, b *reviewStoreBoard, reqID, title string, deps ...string) domain.RequestCard {
 	t.Helper()
-	for _, g := range goals {
-		if g.ID == id {
-			return g
-		}
+	var c domain.RequestCard
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: title, DependsOn: deps}).Body, &c); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("goal %s not found in %+v", id, goals)
-	return KanbanGoalItem{}
+	return c
 }
 
-func findKanbanGoalWork(t *testing.T, works []KanbanGoalWork, key string) KanbanGoalWork {
+func mustConsumeCoordinatorWake(t *testing.T, s *Store, reqID string) {
 	t.Helper()
-	for _, w := range works {
-		if w.DeliveryItemKey == key {
-			return w
-		}
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE acp_assignments SET consumed=wake WHERE request_id=? AND participant='coordinator'`, reqID); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("work %s not found in %+v", key, works)
-	return KanbanGoalWork{}
 }
 
-func findKanbanTask(t *testing.T, tasks []KanbanTaskItem, id string) KanbanTaskItem {
+func mustKanbanTask(t *testing.T, s *Store, projectID, cardID string) KanbanTaskItem {
 	t.Helper()
-	for _, item := range tasks {
-		if item.ID == id {
-			return item
+	kb, err := s.KanbanTasks(t.Context(), KanbanTasksQuery{ProjectID: projectID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return findKanbanTask(t, kb.Tasks, "card:"+cardID)
+}
+
+func assertReviewFlowSteps1To4(t *testing.T, b *reviewStoreBoard, reqID string, cA, cB domain.RequestCard) (shaA2 string) {
+	t.Helper()
+	// Step 1: A planned, B waiting on unaccepted A.
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cA.ID, true, "A planned")
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cB.ID, false, "B waiting on A")
+	taskB1 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskB1.WaitReason != "card_dependency" || len(taskB1.CardDependencies) != 1 || taskB1.CardDependencies[0].Satisfied ||
+		taskB1.ResponsibleRole != "developer" || taskB1.Running != nil {
+		t.Fatalf("unexpected B waiting state: %+v", taskB1)
+	}
+
+	// Step 2: A submits shaA1 -> pending_review r1, coordinator responsible, NOT observed activity.
+	shaA1 := strings.Repeat("a", 40)
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA1})
+	mustConsumeCoordinatorWake(t, b.s, reqID)
+	taskA2 := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	if taskA2.CardReviewStatus != domain.CardReviewStatusPendingReview || taskA2.CardReviewRound != 1 ||
+		taskA2.CardRevision != shaA1 || taskA2.ResponsibleRole != domain.Coordinator || taskA2.Running != nil {
+		t.Fatalf("unexpected A pending_review state: %+v", taskA2)
+	}
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cB.ID, false, "B still blocked before A accept")
+
+	// Step 3: A rework_requested -> developer queued in review stage.
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 3, Reason: "fix edge case",
+	})
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cA.ID, true, "A rework queued")
+	taskA3 := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	if taskA3.CardReviewStatus != domain.CardReviewStatusReworkRequested || taskA3.CardReviewRound != 1 ||
+		taskA3.CardRevision != "" || taskA3.ResponsibleRole != "developer" || taskA3.ResponsibleActor != cA.ID {
+		t.Fatalf("unexpected A rework_requested state: %+v", taskA3)
+	}
+
+	// Step 4: A resubmits shaA2 (round 2) and is accepted -> B dependency satisfied & queued.
+	shaA2 = strings.Repeat("b", 40)
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 4, Revision: shaA2,
+	})
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "accepted r2",
+	})
+	mustConsumeCoordinatorWake(t, b.s, reqID)
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqID, cB.ID, true, "B unlocked after A accept")
+	taskB4 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if len(taskB4.CardDependencies) != 1 || !taskB4.CardDependencies[0].Satisfied ||
+		taskB4.CardDependencies[0].CardReviewStatus != domain.CardReviewStatusAccepted {
+		t.Fatalf("expected satisfied dependency on A: %+v", taskB4.CardDependencies)
+	}
+	return shaA2
+}
+
+func assertReviewFlowSteps5To7(t *testing.T, b *reviewStoreBoard, reqID string, cA, cB domain.RequestCard, shaA2 string) {
+	t.Helper()
+	// Step 5: B completes and is accepted; integrated revmux review runs on distinct integrated SHA.
+	shaB1 := strings.Repeat("c", 40)
+	tipSHA := strings.Repeat("d", 40)
+	b.mutate(reqID, cB.ID, cB.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqID, cB.ID, cB.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: shaB1})
+	b.mutate(reqID, domain.Coordinator, cB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "B accepted",
+	})
+	mustRequestReview(t, b, reqID, tipSHA, "integrated", "", []string{cA.ID + "@6", cB.ID + "@4"})
+	taskA5 := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	taskB5 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskA5.ActiveReview == nil || taskA5.ActiveReview.Revision != tipSHA || taskA5.CardRevision != shaA2 ||
+		taskB5.CardRevision != shaB1 || taskA5.ActiveReview.Revision == taskA5.CardRevision {
+		t.Fatalf("expected distinct card vs integrated review SHA: A=%+v B=%+v", taskA5, taskB5)
+	}
+
+	// Step 6: Integrated review fails -> A reworked -> B invalidated (card_dependency until A re-accepted, then reverify_required).
+	exit1 := 1
+	mustClaimAndFinishReview(t, b, 3, ReviewFinish{State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 1})
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 6, Reason: "revmux finding",
+	})
+	taskB6 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskB6.CardReviewStatus != domain.CardReviewStatusReverifyRequired || taskB6.WaitReason != "card_dependency" ||
+		taskB6.CardDependencies[0].Satisfied || taskB6.CardRevision != shaB1 {
+		t.Fatalf("expected B reverify_required waiting on A: %+v", taskB6)
+	}
+
+	shaA3 := strings.Repeat("e", 40)
+	b.mutate(reqID, cA.ID, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 7, Revision: shaA3,
+	})
+	b.mutate(reqID, domain.Coordinator, cA.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 8, Reason: "A re-accepted",
+	})
+	taskB7 := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskB7.CardReviewStatus != domain.CardReviewStatusReverifyRequired || taskB7.WaitReason != "reverify_required" ||
+		!taskB7.CardDependencies[0].Satisfied || taskB7.ResponsibleRole != domain.Coordinator {
+		t.Fatalf("expected B ready for coordinator reverify: %+v", taskB7)
+	}
+
+	// Step 7: Re-accept B, pass integrated review, close -> single completion.
+	b.mutate(reqID, domain.Coordinator, cB.ID, "move", RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 5, Reason: "B re-accepted",
+	})
+	tipSHA2 := strings.Repeat("f", 40)
+	mustRequestReview(t, b, reqID, tipSHA2, "re-verified", "", []string{cA.ID + "@9", cB.ID + "@6"})
+	exit0 := 0
+	mustClaimAndFinishReview(t, b, 3, ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true, Sources: cleanSources(),
+	})
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{
+		Revision: tipSHA2, Verification: "all green", Summary: "done",
+		CardVersions: []string{cA.ID + "@9", cB.ID + "@6"},
+	})
+	assertReviewFlowClosedKanbanTasks(t, b, cA, cB, tipSHA2)
+}
+
+func assertReviewFlowClosedKanbanTasks(t *testing.T, b *reviewStoreBoard, cA, cB domain.RequestCard, tipSHA2 string) {
+	t.Helper()
+	taskADone := mustKanbanTask(t, b.s, b.projectID, cA.ID)
+	if taskADone.BoardStage != "done" || taskADone.RequestState != "done" || taskADone.CardVersion != 10 ||
+		taskADone.LatestReview == nil || taskADone.LatestReview.Revision != tipSHA2 {
+		t.Fatalf("unexpected closed Kanban task A: %+v", taskADone)
+	}
+	taskBDone := mustKanbanTask(t, b.s, b.projectID, cB.ID)
+	if taskBDone.BoardStage != "done" || taskBDone.RequestState != "done" || taskBDone.CardVersion != 7 ||
+		taskBDone.WaitReason != "" || len(taskBDone.CardDependencies) != 1 || !taskBDone.CardDependencies[0].Satisfied ||
+		taskBDone.CardDependencies[0].CardStage != "done" {
+		t.Fatalf("expected completed dependent B to have satisfied finalized dependency and no wait reason: %+v", taskBDone)
+	}
+}
+
+// TestReviewFlowKanbanOverviewAndCLIAgreement verifies end-to-end agreement
+// across CLI/store state, Overview, Kanban, and RequestMetrics for
+// review_flow_v1 (A->B dependency readiness, rework, reverify_required,
+// integrated revmux revision vs card revision, stale SHA, erroneous open turn
+// after assignment change, closed_external, and unknown protocol fail-closed).
+func TestReviewFlowKanbanOverviewAndCLIAgreement(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startWithReadyWorkspace()
+	cA := mustAddCardJSON(t, b, reqID, "Card A")
+	cB := mustAddCardJSON(t, b, reqID, "Card B", cA.ID)
+	mustConsumeCoordinatorWake(t, b.s, reqID)
+
+	shaA2 := assertReviewFlowSteps1To4(t, b, reqID, cA, cB)
+	assertReviewFlowSteps5To7(t, b, reqID, cA, cB, shaA2)
+	assertStaleSHAFailsClosed(t, b)
+	assertMismatchedTurnActivityFailsClosed(t, b)
+	assertUnknownProtocolFailsClosed(t, b)
+}
+
+func assertStaleSHAFailsClosed(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	reqStale := b.startWithReadyWorkspace()
+	sA := mustAddCardJSON(t, b, reqStale, "Stale A")
+	sB := mustAddCardJSON(t, b, reqStale, "Stale B", sA.ID)
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	b.mutate(reqStale, sA.ID, sA.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.mutate(reqStale, sA.ID, sA.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+	b.mutate(reqStale, domain.Coordinator, sA.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
+	if _, err := b.s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.acceptance.revision',?) WHERE id=?`, sha2, sA.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqStale, sB.ID, false, "stale acceptance SHA blocks B")
+	if tb := mustKanbanTask(t, b.s, b.projectID, sB.ID); tb.CardDependencies[0].Satisfied || tb.WaitReason != "card_dependency" {
+		t.Fatalf("stale SHA must mark dependency unsatisfied: %+v", tb)
+	}
+}
+
+func assertMismatchedTurnActivityFailsClosed(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	ctx := t.Context()
+	reqAct := b.startWithReadyWorkspace()
+	actCard := mustAddCardJSON(t, b, reqAct, "Activity card")
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	liveClaim := uuid.NewV4().String()
+	staleClaim := uuid.NewV4().String()
+	if _, err := b.s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='running', claim=? WHERE request_id=? AND participant=?`, liveClaim, reqAct, actCard.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(ctx, `INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,adapter,activity_kind,activity_status,activity_observed_at)
+ VALUES(?,?,?,?,?,?, 'open','running',?,'codex','execute','in_progress',?)`,
+		staleClaim, b.projectID, reqAct, actCard.ID, "developer", actCard.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(ctx, `INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,adapter,activity_kind,activity_status,activity_observed_at)
+ VALUES(?,?,?,?,?,NULL,'open','running',?,'codex','edit','in_progress',?)`,
+		liveClaim, b.projectID, reqAct, domain.Coordinator, "coordinator", now, now); err != nil {
+		t.Fatal(err)
+	}
+	if ta := mustKanbanTask(t, b.s, b.projectID, actCard.ID); ta.Running == nil || ta.Running.LastActivity != nil || ta.Running.Adapter != nil {
+		t.Fatalf("mismatched open turn leaked into Kanban running: %+v", ta.Running)
+	}
+	ovAct, err := b.s.Overview(ctx, OverviewQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range ovAct.OpenRequests {
+		if r.ID == reqAct && (r.Running == nil || r.Running.LastActivity != nil || r.Running.Adapter != nil) {
+			t.Fatalf("mismatched open turn leaked into Overview running: %+v", r.Running)
 		}
 	}
-	t.Fatalf("task %s not found in %d items", id, len(tasks))
-	return KanbanTaskItem{}
+}
+
+func assertUnknownProtocolFailsClosed(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	reqUnk := b.startWithReadyWorkspace()
+	uA := mustAddCardJSON(t, b, reqUnk, "Unk A")
+	uB := mustAddCardJSON(t, b, reqUnk, "Unk B", uA.ID)
+	setStoreRequestProtocol(t, b.s, reqUnk, "review_flow_v99")
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqUnk, uA.ID, false, "unknown protocol A not queued")
+	assertOverviewKanbanMetricsQueuedParity(t, b.s, b.projectID, reqUnk, uB.ID, false, "unknown protocol B not queued")
+	tuA := mustKanbanTask(t, b.s, b.projectID, uA.ID)
+	tuB := mustKanbanTask(t, b.s, b.projectID, uB.ID)
+	if !tuA.UnknownProtocol || tuA.ProtocolVersion != "review_flow_v99" || tuA.WaitReason != "unsupported_protocol" ||
+		tuA.Queued != nil || tuA.ResponsibleRole != "" || tuB.CardDependencies[0].Satisfied {
+		t.Fatalf("unknown protocol failed to fail closed in Kanban: A=%+v B=%+v", tuA, tuB)
+	}
 }

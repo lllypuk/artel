@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -30,19 +32,22 @@ func (transportClosedError) Unwrap() error { return errWire }
 var errTransportClosed error = transportClosedError{}
 
 type rpc struct {
-	in             *json.Encoder
-	out            *bufio.Scanner
-	sequence       int
-	method         string
-	sessionID      string
-	loadFallback   bool
-	obs            TurnObservation
-	captureOutput  bool
-	maxOutputBytes int
-	outputBuf      bytes.Buffer
-	rawFrame       []byte
-	research       *researchExchange
-	activity       *promptActivity
+	in              *json.Encoder
+	out             *bufio.Scanner
+	sequence        int
+	method          string
+	sessionID       string
+	loadFallback    bool
+	mcpServerName   string
+	mcpAllowedTools map[string]struct{}
+	obs             TurnObservation
+	captureOutput   bool
+	maxOutputBytes  int
+	outputBuf       bytes.Buffer
+	rawFrame        []byte
+	research        *researchExchange
+	activity        *promptActivity
+	handoff         *handoffRecoveryObserver
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -51,45 +56,72 @@ type frame struct {
 	Params  json.RawMessage `json:"params"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
-		Code int `json:"code"`
+		Code    *int            `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	} `json:"error"`
 }
 type object = map[string]any
 
 type rpcError struct {
 	method string
-	code   int
+	code   *int
 }
 
 func (e rpcError) Error() string {
-	return fmt.Sprintf("%s refused (ACP code %d)", e.method, e.code)
+	if e.code == nil {
+		return fmt.Sprintf("%s refused (ACP code unknown)", e.method)
+	}
+	return fmt.Sprintf("%s refused (ACP code %d)", e.method, *e.code)
 }
 
 func (c *rpc) call(method string, params object, result any) error {
 	c.method = method
 	defer func() { c.method = "" }()
+	c.handoff.observeRequest(method, params)
 	c.sequence++
 	if err := c.in.Encode(object{"jsonrpc": "2.0", "id": c.sequence, "method": method, "params": params}); err != nil {
+		c.handoff.fail()
 		return errTransportClosed
 	}
 	for {
 		f, err := c.readFrame()
 		if err != nil {
+			c.handoff.fail()
 			return err
 		}
 		if f.Method != "" {
-			if err := c.incoming(f); err != nil {
+			var approvedOptID string
+			var permissionApproved bool
+			if len(f.ID) > 0 && f.Method == "session/request_permission" {
+				approvedOptID, permissionApproved = c.allowScopedArtelMCPPermissionFrame(c.rawFrame)
+			}
+			c.handoff.observeFrameWithPermission(method, f, c.rawFrame, permissionApproved)
+			if err := c.incoming(f, approvedOptID, permissionApproved); err != nil {
+				c.handoff.fail()
 				return err
 			}
 			continue
 		}
 		if string(f.ID) != strconv.Itoa(c.sequence) {
+			c.handoff.fail()
 			return errWire
 		}
+		c.handoff.observeFrame(method, f, c.rawFrame)
 		if f.Error != nil {
-			return rpcError{method: method, code: f.Error.Code}
+			c.handoff.fail()
+			c.obs.FailureStage = SafeRPCStage(method)
+			if f.Error.Code != nil {
+				code := *f.Error.Code
+				c.obs.RPCCode = &code
+			} else {
+				c.obs.RPCCode = nil
+			}
+			c.obs.RPCErrorCategory = classifyRPCErrorCategory(f.Error.Message, f.Error.Data)
+			return rpcError{method: method, code: c.obs.RPCCode}
 		}
 		if len(f.Result) == 0 || json.Unmarshal(f.Result, result) != nil {
+			c.handoff.fail()
 			return errWire
 		}
 		return nil
@@ -128,7 +160,7 @@ func scannerError(out *bufio.Scanner) error {
 	return errWire
 }
 
-func (c *rpc) incoming(f frame) error {
+func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) error {
 	if c.research != nil {
 		if err := c.research.checkUpdate(f, c.sessionID); err != nil {
 			return err
@@ -164,7 +196,13 @@ func (c *rpc) incoming(f frame) error {
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
-		reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
+		if permissionApproved {
+			c.obs.PermissionApprovals++
+			reply["result"] = object{"outcome": object{"outcome": "selected", "optionId": approvedOptID}}
+		} else {
+			c.recordCancelledPermission(f.Params)
+			reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
+		}
 	} else {
 		reply["error"] = object{"code": -32601, "message": "Unsupported client method"}
 	}
@@ -172,6 +210,274 @@ func (c *rpc) incoming(f frame) error {
 		return errTransportClosed
 	}
 	return nil
+}
+
+// decodeStrictUniqueJSONObject decodes one JSON object in O(n) time, rejecting
+// duplicate or Unicode simple-fold colliding keys via foldKey.
+func decodeStrictUniqueJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	out := make(map[string]json.RawMessage)
+	seen := make(map[string]struct{})
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return nil, false
+		}
+		folded := foldKey(key)
+		if _, dup := seen[folded]; dup {
+			return nil, false
+		}
+		seen[folded] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, false
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return out, true
+}
+
+func decodeExactJSONString(fields map[string]json.RawMessage, exactKey string) (string, bool) {
+	raw, exists := fields[exactKey]
+	if !exists {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil || s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func hasFoldedKeyOtherThan(fields map[string]json.RawMessage, exactKey string) bool {
+	for k := range fields {
+		if k != exactKey && strings.EqualFold(k, exactKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractStrictSingleAliasString(fields map[string]json.RawMessage, accepted ...string) (string, bool) {
+	var found string
+	matched := 0
+	for k, raw := range fields {
+		isCandidate := false
+		isAcceptedExact := false
+		for _, alias := range accepted {
+			if k == alias {
+				isCandidate = true
+				isAcceptedExact = true
+				break
+			}
+			if strings.EqualFold(k, alias) {
+				isCandidate = true
+			}
+		}
+		if !isCandidate {
+			continue
+		}
+		if !isAcceptedExact {
+			return "", false
+		}
+		var s string
+		if json.Unmarshal(raw, &s) != nil || s == "" {
+			return "", false
+		}
+		matched++
+		found = s
+	}
+	if matched != 1 {
+		return "", false
+	}
+	return found, true
+}
+
+func extractStrictMCPPermissionTarget(raw json.RawMessage) (server, tool string, ok bool) {
+	fields, valid := decodeStrictUniqueJSONObject(raw)
+	if !valid {
+		return "", "", false
+	}
+	server, sOK := extractStrictSingleAliasString(fields, "ServerName", "serverName", "server_name", "server")
+	tool, tOK := extractStrictSingleAliasString(fields, "ToolName", "toolName", "tool_name", "tool")
+	return server, tool, sOK && tOK
+}
+
+func selectUnambiguousAllowOnceOption(rawOptions json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(rawOptions)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return "", false
+	}
+	var rawElems []json.RawMessage
+	if json.Unmarshal(trimmed, &rawElems) != nil || len(rawElems) == 0 {
+		return "", false
+	}
+	seenIDs := make(map[string]struct{}, len(rawElems))
+	var chosen string
+	for _, elem := range rawElems {
+		optFields, ok := decodeStrictUniqueJSONObject(elem)
+		if !ok || hasFoldedKeyOtherThan(optFields, "optionId") || hasFoldedKeyOtherThan(optFields, "kind") {
+			return "", false
+		}
+		optID, idOK := decodeExactJSONString(optFields, "optionId")
+		kind, kindOK := decodeExactJSONString(optFields, "kind")
+		if !idOK || !kindOK {
+			return "", false
+		}
+		if _, dup := seenIDs[optID]; dup {
+			return "", false
+		}
+		seenIDs[optID] = struct{}{}
+		if kind == "allow_once" && chosen == "" {
+			chosen = optID
+		}
+	}
+	return chosen, chosen != ""
+}
+
+func isValidJSONRPCScalarID(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		return json.Unmarshal(trimmed, &s) == nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil {
+			return false
+		}
+		_, err := dec.Token()
+		return errors.Is(err, io.EOF)
+	default:
+		return false
+	}
+}
+
+// allowScopedArtelMCPPermissionFrame validates the full raw JSON-RPC envelope
+// (including scalar JSON-RPC id and strict unique keys) before delegating to
+// allowScopedArtelMCPPermission so duplicate/ambiguous envelopes can never
+// approve a request.
+func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool) {
+	fields, ok := handoffStrictFields(rawFrame, frameCanonicalKeys)
+	if !ok || fields["result"] != nil || fields["error"] != nil || fields["params"] == nil || !isValidJSONRPCScalarID(fields["id"]) {
+		return "", false
+	}
+	var ver, method string
+	if json.Unmarshal(fields["jsonrpc"], &ver) != nil || ver != "2.0" {
+		return "", false
+	}
+	if json.Unmarshal(fields["method"], &method) != nil || method != "session/request_permission" {
+		return "", false
+	}
+	return c.allowScopedArtelMCPPermission(fields["params"])
+}
+
+func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool string, ok bool) {
+	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
+	if !valid || hasFoldedKeyOtherThan(tcFields, "name") || hasFoldedKeyOtherThan(tcFields, "rawInput") ||
+		hasFoldedKeyOtherThan(tcFields, "args") {
+		return "", "", false
+	}
+	tcName, nameOK := decodeExactJSONString(tcFields, "name")
+	if !nameOK || tcName != "call_mcp_tool" {
+		return "", "", false
+	}
+	server, tool, ok = extractStrictMCPPermissionTarget(tcFields["rawInput"])
+	if !ok {
+		return "", "", false
+	}
+	if rawArgs, hasArgs := tcFields["args"]; hasArgs {
+		argServer, argTool, argOK := extractStrictMCPPermissionTarget(rawArgs)
+		if !argOK || argServer != server || argTool != tool {
+			return "", "", false
+		}
+	}
+	return server, tool, true
+}
+
+// allowScopedArtelMCPPermission returns (optionID, true) ONLY when every strict
+// boundary holds:
+//   - never in research mode;
+//   - only during session/prompt on the active sessionID (never during connect);
+//   - only when Artel explicitly attached its scoped stdio MCP server for this turn;
+//   - strict Unicode simple-fold key uniqueness across params, toolCall, rawInput,
+//     args, and options, with exact key lookups (no case-insensitive struct folding);
+//   - params must not carry an explicit approved=false or non-boolean approved flag;
+//   - only for exact MCP dispatch (toolCall.name == "call_mcp_tool") targeting
+//     this turn's MCP server name AND a tool in this participant's exact allowlist;
+//   - no competing or case-variant aliases; if any key folds to "args", it must be
+//     exact "args" and decode unambiguously to the same server and tool as rawInput;
+//   - only via an unambiguous single-use "allow_once" option with unique optionId
+//     (never "allow_always" or duplicate optionIds).
+func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
+	if c.research != nil || c.method != "session/prompt" || !c.obs.MCPAttached ||
+		c.mcpServerName == "" || len(c.mcpAllowedTools) == 0 || c.sessionID == "" {
+		return "", false
+	}
+	top, ok := decodeStrictUniqueJSONObject(raw)
+	if !ok || hasFoldedKeyOtherThan(top, "sessionId") || hasFoldedKeyOtherThan(top, "toolCall") ||
+		hasFoldedKeyOtherThan(top, "options") || hasFoldedKeyOtherThan(top, "approved") {
+		return "", false
+	}
+	if rawApproved, hasApproved := top["approved"]; hasApproved {
+		var approved bool
+		if json.Unmarshal(rawApproved, &approved) != nil || !approved {
+			return "", false
+		}
+	}
+	sessID, sessOK := decodeExactJSONString(top, "sessionId")
+	if !sessOK || sessID != c.sessionID {
+		return "", false
+	}
+	server, tool, ok := extractScopedArtelMCPToolCall(top["toolCall"])
+	if !ok || server != c.mcpServerName {
+		return "", false
+	}
+	if _, allowed := c.mcpAllowedTools[tool]; !allowed {
+		return "", false
+	}
+	return selectUnambiguousAllowOnceOption(top["options"])
+}
+
+func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
+	c.obs.PermissionDenials++
+	c.handoff.observeDenied()
+	if c.method != "session/prompt" {
+		c.obs.PermissionConnectDenials++
+		return
+	}
+	c.obs.PermissionPromptDenials++
+	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
+		if server, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
+			c.obs.PermissionDeniedArtelMCP++
+			return
+		}
+	}
+	c.obs.PermissionDeniedNonArtel++
 }
 
 type selectOption struct {
@@ -466,15 +772,53 @@ func (c *rpc) setConfigOption(sessionID string, want desiredOption) (session, er
 	return updated, nil
 }
 
+// MCPStdioEnv represents one environment variable entry passed to a stdio MCP
+// server launched by an ACP adapter.
+type MCPStdioEnv struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MCPStdioServer describes one standard ACP v1 stdio MCP server passed via
+// session/new and session/load mcpServers. Never attached in research mode.
+type MCPStdioServer struct {
+	Name    string        `json:"name"`
+	Command string        `json:"command"`
+	Args    []string      `json:"args"`
+	Env     []MCPStdioEnv `json:"env"`
+}
+
 type Turn struct {
 	Profile                                         Profile
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
-	BeforePrompt                                    func(sessionID string, info SessionInfo) error
+	// MCPServer attaches a per-turn scoped stdio MCP server in session/new and
+	// session/load when MCP transport is selected (never used in research mode).
+	MCPServer *MCPStdioServer
+	// MCPTargetAdapter optionally scopes MCPServer attachment to a canonical
+	// adapter slug (e.g. "agy"). A recognized different adapter always vetoes
+	// attachment; when adapter identity is unrecognized (nil), attachment is
+	// allowed only if MCPAllowUnknownAdapter is true.
+	MCPTargetAdapter       string
+	MCPAllowUnknownAdapter bool
+	// MCPRequired fails closed before session creation if MCPServer cannot be
+	// attached (for example, when the owner explicitly selected artel_transport=mcp),
+	// preventing silent fallback to the CLI prompt.
+	MCPRequired bool
+	// MCPAllowedTools is the exact per-role allowlist of artel_* MCP tool names
+	// eligible for scoped allow_once approval during session/prompt when
+	// MCPServer is attached. Empty disables scoped approval (fail-closed).
+	MCPAllowedTools []string
+	// MCPPrompt overrides Prompt when MCPServer is attached to the session.
+	MCPPrompt    string
+	BeforePrompt func(sessionID string, info SessionInfo) error
 	// OnActivity runs on the ACP reader and must return without waiting on I/O.
-	OnActivity   func(domain.ACPActivity)
-	CleanupLock  *os.File
-	BlockedPaths []string
+	OnActivity func(domain.ACPActivity)
+	// HandoffSignalComplete declares that a trusted adapter reports every tool
+	// operation and every permission denial; only then may a clean stream be clear.
+	HandoffSignalComplete bool
+	CleanupLock           *os.File
+	BlockedPaths          []string
 }
 
 func (t Turn) environment() []string {
@@ -483,7 +827,9 @@ func (t Turn) environment() []string {
 		"ARTEL_ACP_PARTICIPANT=" + t.Participant, "ARTEL_REQUEST_CREDENTIAL_FILE=" + t.CredentialFile}
 }
 
-func (c *rpc) run(t Turn) (TurnObservation, error) {
+func (c *rpc) run(t Turn) (obs TurnObservation, err error) {
+	c.handoff = newHandoffRecoveryObserver(t.HandoffSignalComplete)
+	defer func() { obs.HandoffClearance = c.handoff.clearance() }()
 	var init struct {
 		Version      int `json:"protocolVersion"`
 		Capabilities struct {
@@ -506,7 +852,9 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	c.obs.Adapter, c.obs.AdapterVersion = parseAgentInfo(init.AgentInfo)
 	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
-		c.obs.FailureKind = FailureSession
+		if c.obs.FailureKind == "" {
+			c.obs.FailureKind = FailureSession
+		}
 		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		var refused rpcError
 		if c.research != nil && errors.As(err, &refused) {
@@ -539,7 +887,11 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 		c.activity = &promptActivity{emit: t.OnActivity, calls: make(map[string]domain.ACPActivity)}
 		defer func() { c.activity = nil }()
 	}
-	return c.prompt(t.Prompt, s.ID)
+	promptText := t.Prompt
+	if c.obs.MCPAttached && t.MCPPrompt != "" {
+		promptText = t.MCPPrompt
+	}
+	return c.prompt(promptText, s.ID)
 }
 
 func (c *rpc) beforePrompt(t Turn, sessionID string) error {
@@ -579,8 +931,52 @@ func (c *rpc) prompt(text, sessionID string) (TurnObservation, error) {
 	}
 	return c.obs, nil
 }
+func (c *rpc) shouldAttachMCP(t Turn) bool {
+	if c.research != nil || t.MCPServer == nil || t.MCPServer.Name == "" || t.MCPServer.Command == "" {
+		return false
+	}
+	if t.MCPTargetAdapter == "" {
+		return true
+	}
+	if c.obs.Adapter != nil {
+		return *c.obs.Adapter == t.MCPTargetAdapter
+	}
+	return t.MCPAllowUnknownAdapter
+}
+
 func (c *rpc) session(t Turn, load bool) (session, bool, error) {
-	params := object{"cwd": t.Workspace, "mcpServers": []object{}}
+	mcpServers := []object{}
+	attachMCP := c.shouldAttachMCP(t)
+	if t.MCPRequired && !attachMCP {
+		c.obs.FailureKind = FailureConfig
+		return session{}, false, errors.New("required Artel MCP transport could not be attached")
+	}
+	if attachMCP {
+		c.mcpServerName = t.MCPServer.Name
+		if len(t.MCPAllowedTools) > 0 {
+			c.mcpAllowedTools = make(map[string]struct{}, len(t.MCPAllowedTools))
+			for _, name := range t.MCPAllowedTools {
+				if name != "" {
+					c.mcpAllowedTools[name] = struct{}{}
+				}
+			}
+		}
+		args := t.MCPServer.Args
+		if args == nil {
+			args = []string{}
+		}
+		env := t.MCPServer.Env
+		if env == nil {
+			env = []MCPStdioEnv{}
+		}
+		mcpServers = append(mcpServers, object{
+			"name":    t.MCPServer.Name,
+			"command": t.MCPServer.Command,
+			"args":    args,
+			"env":     env,
+		})
+	}
+	params := object{"cwd": t.Workspace, "mcpServers": mcpServers}
 	var s session
 	if load && t.PreviousSession != "" {
 		params["sessionId"] = t.PreviousSession
@@ -588,14 +984,22 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		err := c.call("session/load", params, &s)
 		if err == nil && len(s.Options) > 0 {
 			s.ID = t.PreviousSession
+			c.obs.MCPAttached = attachMCP
 			return s, true, nil
 		}
 		if errors.Is(err, errTransportClosed) {
 			return s, false, err
 		}
 		c.loadFallback = true
+		c.obs.LoadFallback = true
+		c.obs.FailureStage = ""
+		c.obs.RPCCode = nil
+		c.obs.RPCErrorCategory = ""
 		c.sessionID = ""
 		c.obs.PrePromptSessionCost = nil
+		if attachMCP {
+			clearTurnMCPStatusFile(t.MCPServer)
+		}
 		delete(params, "sessionId")
 		s = session{}
 	}
@@ -606,7 +1010,22 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		return s, false, errors.New("adapter returned invalid session")
 	}
 	c.sessionID = s.ID
+	c.obs.MCPAttached = attachMCP
 	return s, false, nil
+}
+
+// clearTurnMCPStatusFile removes any MCP bridge status written by a failed
+// session/load attempt so finishTurnObservation reflects only the active
+// replacement session/new bridge.
+func clearTurnMCPStatusFile(srv *MCPStdioServer) {
+	if srv == nil {
+		return
+	}
+	for i := 0; i+1 < len(srv.Args); i++ {
+		if srv.Args[i] == "--status-file" && srv.Args[i+1] != "" {
+			_ = os.Remove(srv.Args[i+1])
+		}
+	}
 }
 
 // Run executes one bounded turn. A new process lets waiting assignments
@@ -627,5 +1046,9 @@ func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	if _, err := VerifyRoleLaunchWithBlockedPaths(t.Profile.Command, t.Artelctl, t.BlockedPaths...); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, fmt.Errorf("configured ACP command unavailable: %w", err)
 	}
-	return runSupervised(ctx, t)
+	obs, err := runSupervised(ctx, t)
+	if obs.HandoffClearance == HandoffClearanceClear && (err != nil || ctx.Err() != nil) {
+		obs.HandoffClearance = HandoffClearanceUnknown
+	}
+	return obs, err
 }

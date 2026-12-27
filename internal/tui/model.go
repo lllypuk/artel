@@ -32,8 +32,8 @@ type ViewKind string
 
 const (
 	ViewMain              ViewKind = "main"
-	ViewKanbanGoals       ViewKind = "kanban_goals"
 	ViewKanbanTasks       ViewKind = "kanban_tasks"
+	ViewFlow              ViewKind = "flow"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
 	ViewRequestReport     ViewKind = "request_report"
@@ -83,15 +83,15 @@ const (
 
 // Action describes the requested runner operation resulting from user input.
 type Action struct {
-	Kind      ActionKind
-	View      ViewKind
-	Attention *AttentionItem
-	RequestID string
-	CardID    string
-	ProjectID string
-	GoalID    string
-	After     string
-	Limit     int
+	Kind       ActionKind
+	View       ViewKind
+	Attention  *AttentionItem
+	RequestID  string
+	CardID     string
+	ProjectID  string
+	After      string
+	Limit      int
+	FlowParams *FlowFetchParams
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -259,8 +259,8 @@ type ViewFrame struct {
 	Kind         ViewKind
 	Scroll       int
 	scrollToEnd  bool
-	KanbanGoals  *KanbanGoalsState
 	KanbanTasks  *KanbanTasksState
+	Flow         *FlowViewState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
 	Report       *RequestReportDetail
@@ -289,7 +289,6 @@ type State struct {
 	DoneExpanded     bool
 	SelectedKey      string
 	LastMainIndex    int
-	KanbanGoalsLimit int
 	KanbanTasksLimit int
 	Views            []ViewFrame
 }
@@ -401,9 +400,6 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 			if d := s.Views[i].Request; d != nil {
 				d.metricsOverview = ""
 				clearRequestFiles(d)
-			}
-			if g := s.Views[i].KanbanGoals; g != nil && g.Loaded {
-				g.Stale = true
 			}
 			if t := s.Views[i].KanbanTasks; t != nil && t.Loaded {
 				t.Stale = true
@@ -945,10 +941,10 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 	switch kind {
 	case ViewMain:
 		return s.handleMainKey(k, pageHeight)
-	case ViewKanbanGoals:
-		return s.handleKanbanGoalsKey(k, pageHeight)
 	case ViewKanbanTasks:
 		return s.handleKanbanTasksKey(k, pageHeight)
+	case ViewFlow:
+		return s.handleFlowKey(k, pageHeight)
 	case ViewAttention:
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
@@ -975,11 +971,11 @@ func (s *State) popView() {
 }
 
 func (s *State) handleMainKey(k Key, pageHeight int) Action {
-	if matchRune(k, "bBиИ") {
-		return s.openKanbanGoals()
+	if matchRune(k, "bBиИtTеЕ") {
+		return s.openKanbanTasks("")
 	}
-	if matchRune(k, "tTеЕ") {
-		return s.openKanbanTasks("", "", "", "")
+	if matchRune(k, "fFаА") {
+		return s.openFlowView()
 	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {
@@ -1125,13 +1121,18 @@ func requestIDForViewFrame(cur *ViewFrame) string {
 func (s *State) refreshActionForCurrentView() Action {
 	cur := s.CurrentView()
 	switch cur.Kind {
-	case ViewKanbanGoals:
-		if cur.KanbanGoals != nil {
-			return cur.KanbanGoals.fetchAction(s.KanbanGoalsLimit)
-		}
 	case ViewKanbanTasks:
 		if cur.KanbanTasks != nil {
 			return cur.KanbanTasks.fetchAction(s.KanbanTasksLimit)
+		}
+	case ViewFlow:
+		if cur.Flow != nil && cur.Flow.ProjectID != "" {
+			if cur.Flow.Stale {
+				return Action{Kind: ActionNone}
+			}
+			cur.Flow.Loading = true
+			cur.Flow.ActiveQuery = cur.Flow.queryKey()
+			return cur.Flow.fetchAction()
 		}
 	case ViewAttention:
 		if cur.Attention != nil {
@@ -1262,12 +1263,16 @@ func (s *State) openRequestAcceptanceFromReport(cur *ViewFrame) Action {
 	if row, ok := s.findRequestRow(rep.RequestID); ok && row.State != "" {
 		reqState = row.State
 	}
+	proto, completedAt, reqLoaded := s.seededRequestMetaFromStack(rep.RequestID)
 	acc := &RequestAcceptanceDetail{
-		RequestID:    rep.RequestID,
-		ProjectName:  rep.ProjectName,
-		RequestGoal:  rep.RequestGoal,
-		RequestState: reqState,
-		CardTitles:   s.seededCardTitlesFromStack(rep.RequestID),
+		RequestID:          rep.RequestID,
+		ProjectName:        rep.ProjectName,
+		RequestGoal:        rep.RequestGoal,
+		RequestState:       reqState,
+		ProtocolVersion:    proto,
+		RequestCompletedAt: completedAt,
+		RequestLoaded:      reqLoaded,
+		CardTitles:         s.seededCardTitlesFromStack(rep.RequestID),
 	}
 	if rep.Loaded {
 		if rep.Metrics != nil && rep.MetricsAcceptanceError == "" {
@@ -1342,6 +1347,20 @@ func (s *State) handleAgentCompareKey(k Key, pageHeight int) Action {
 	}
 	applyDetailScrollKey(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
+}
+
+func (s *State) seededRequestMetaFromStack(requestID string) (protocolVersion, completedAt string, loaded bool) {
+	for i := len(s.Views) - 1; i >= 0; i-- {
+		frame := s.Views[i]
+		if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID && frame.Request.Request != nil {
+			req := frame.Request.Request
+			if req.State == "done" && req.Result != nil && req.Result.CreatedAt != "" {
+				completedAt = req.Result.CreatedAt
+			}
+			return req.ProtocolVersion, completedAt, true
+		}
+	}
+	return "", "", false
 }
 
 func (s *State) seededCardTitlesFromStack(requestID string) map[string]string {

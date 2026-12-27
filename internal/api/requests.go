@@ -22,30 +22,85 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id epic_key"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
+	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	{"GET", "/{request}/chain", "chain", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
 	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of"},
 	{"GET", "/{request}/reviews", "reviews", "", ""},
 	{"GET", "/{request}/reviews/{review}", "review", "", ""},
+	{"GET", "/{request}/checks", "checks", "", ""},
+	{"POST", "/{request}/checks/run", "run-checks", "revision", "card_versions"},
+	{"POST", "/{request}/checks/{check}/waive", "waive-check", "criteria_version revision scope reason", ""},
 	{"GET", "/{request}/result", "result", "", ""},
 	{"GET", "/{request}/credentials/{participant}", "credential", "", ""},
 	{"POST", "/{request}/cards", "add-card", "title", "depends_on consultation"},
 	{"GET", "/{request}/cards", "cards", "", ""},
 	{"GET", "/{request}/cards/{card}", "card", "", ""},
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
-	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision"},
+	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
-	{"POST", "/{request}/channel", "message", "recipient text", ""},
+	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
 	{"GET", "/{request}/channel", "channel", "", ""},
 	{"POST", "/{request}/decisions", "ask", "question scope options recommendation", ""},
 	{"GET", "/{request}/decisions", "decisions", "", ""},
-	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", ""},
+	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", "responder_kind"},
 }
 
-func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
+func handleWorkRequestChain(w http.ResponseWriter, r *http.Request, target store.RequestTarget, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness) {
+	if target.Actor != domain.RequestOwner {
+		publicError(w, &domain.Error{Code: "forbidden", Message: "operation outside assignment"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown request query"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	chain, err := workspaces.InspectRequestChain(ctx, target.RequestID, readiness)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(chain)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, 200, data)
+}
+
+func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, result store.Result) store.Result {
+	if result.Status != 200 || readiness == nil {
+		return result
+	}
+	var fu domain.FollowUpCreateResult
+	if err := json.Unmarshal(result.Body, &fu); err != nil {
+		return result
+	}
+	sug := readiness.EvaluateTeamSuggestion(ctx, fu.Request.ProjectID, fu.Continuation.ParentTeam)
+	fu.TeamSuggestion = &sug
+	if enriched, err := json.Marshal(fu); err == nil {
+		result.Body = enriched
+	}
+	return result
+}
+
+func needsWorkspaceTimeout(action string) bool {
+	switch action {
+	case "start", "move", "close", "request-review", "run-checks", "follow-up":
+		return true
+	default:
+		return false
+	}
+}
+
+func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
 	})
@@ -56,89 +111,167 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestCallbacks(mux, s)
 	mountBlockReactions(serverCtx, mux, s)
 	mountRequestExternalCompletion(mux, s)
-	mountEpicChannel(mux, s)
-	mountRequestPlans(mux, s)
+	mountRequestPlans(mux, s, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
-			target, credential, err := requestIdentity(r, s, route.action)
-			if err != nil {
-				publicError(w, err)
-				return
-			}
-			if route.method == "GET" {
-				readWorkRequest(w, r, s, target, credential)
-				return
-			}
-			if r.URL.RawQuery != "" {
-				publicError(w, domain.Invalid("unknown request query"))
-				return
-			}
-			m, ok := resultMutation(r)
-			if !ok {
-				publicError(w, domain.Invalid("canonical Idempotency-Key required"))
-				return
-			}
-			var in store.RequestInput
-			if !decodeWorkRequestInput(w, r, route, &in) {
-				return
-			}
-			ctx := r.Context()
-			if route.action == "start" || route.action == "move" || route.action == "close" || route.action == "request-review" {
-				// Once accepted, start may create a Git branch. Finish that operation
-				// and store its receipt even if the client disconnects mid-checkout.
-				if route.action == "start" {
-					ctx = serverCtx
-				}
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, app.WorkspaceTimeout)
-				defer cancel()
-				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
-			}
-			result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
-			if err != nil {
-				publicError(w, err)
-				return
-			}
-			send(w, result.Status, result.Body)
+			handleWorkRequestRoute(serverCtx, w, r, s, workspaces, readiness, claimActivity, route)
 		})
 	}
+}
+
+type claimActivityResponseWriter struct {
+	http.ResponseWriter
+	tracker       *app.ACPClaimActivityTracker
+	claim         string
+	wroteHeader   bool
+	recordedError bool
+}
+
+func (w *claimActivityResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if code >= 400 && !w.recordedError {
+			w.recordedError = true
+			w.tracker.RecordError(w.claim)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *claimActivityResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *claimActivityResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func trackClaimActivity(w http.ResponseWriter, claimActivity *app.ACPClaimActivityTracker, claim string) http.ResponseWriter {
+	claimActivity.RecordCall(claim)
+	if claimActivity == nil || claim == "" {
+		return w
+	}
+	return &claimActivityResponseWriter{
+		ResponseWriter: w,
+		tracker:        claimActivity,
+		claim:          claim,
+	}
+}
+
+func handleWorkRequestRoute(
+	serverCtx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	s *store.Store,
+	workspaces *app.RequestWorkspaces,
+	readiness *app.ProjectReadiness,
+	claimActivity *app.ACPClaimActivityTracker,
+	route requestRoute,
+) {
+	target, credential, err := requestIdentity(r, s, route.action)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	w = trackClaimActivity(w, claimActivity, target.Claim)
+	if route.action == "chain" {
+		handleWorkRequestChain(w, r, target, workspaces, readiness)
+		return
+	}
+	if route.method == "GET" {
+		readWorkRequest(w, r, s, workspaces, target, credential)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown request query"))
+		return
+	}
+	m, ok := resultMutation(r)
+	if !ok {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+		return
+	}
+	var in store.RequestInput
+	if !decodeWorkRequestInput(w, r, route, &in) {
+		return
+	}
+	ctx := r.Context()
+	if needsWorkspaceTimeout(route.action) {
+		// Once accepted, start may create a Git branch. Finish that operation
+		// and store its receipt even if the client disconnects mid-checkout.
+		if route.action == "start" {
+			ctx = serverCtx
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, app.WorkspaceTimeout)
+		defer cancel()
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	}
+	result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if route.action == "follow-up" {
+		result = enrichFollowUpResult(ctx, readiness, result)
+	}
+	send(w, result.Status, result.Body)
 }
 
 func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
 	required := strings.Fields(route.required)
 	allowed := append(strings.Fields(route.optional), required...)
-	if route.action != "create" {
-		if route.action != "answer" {
-			allowed = append(allowed, "expected_epic_version")
-		}
-		return decodeResultJSON(w, r, in, allowed, required)
-	}
-	var raw struct {
-		ProjectID      string                       `json:"project_id"`
-		Goal           string                       `json:"goal"`
-		DeliveryGoalID string                       `json:"delivery_goal_id,omitempty"`
-		EpicKey        *string                      `json:"epic_key,omitempty"`
-		DeliveryLimit  *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
-	}
-	if !decodeResultJSON(w, r, &raw, allowed, required) {
+	fields, ok := decodeResultJSONFields(w, r, in, allowed, required)
+	if !ok {
 		return false
 	}
-	if raw.EpicKey != nil {
-		if !domain.ValidEpicKey(*raw.EpicKey) {
-			publicError(w, domain.Invalid("invalid epic_key"))
+	if route.action == "move" {
+		if _, present := fields["review_action"]; present && !domain.CardReviewAction(in.ReviewAction) {
+			publicError(w, domain.Invalid("review_action must be accept, rework, or resubmit"))
 			return false
 		}
-		in.EpicKey = *raw.EpicKey
 	}
-	in.ProjectID = raw.ProjectID
-	in.Goal = raw.Goal
-	in.DeliveryGoalID = raw.DeliveryGoalID
-	in.DeliveryLimit = raw.DeliveryLimit
+	if route.action == "create" || route.action == "follow-up" {
+		if rawChecks, present := fields["acceptance_checks"]; present {
+			if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+				publicError(w, err)
+				return false
+			}
+		}
+		for _, pair := range []struct {
+			key, val string
+		}{
+			{"flow_target_branch", in.FlowTargetBranch},
+			{"flow_timezone", in.FlowTimezone},
+			{"flow_previous_request", in.FlowPreviousRequest},
+		} {
+			if _, present := fields[pair.key]; present && pair.val == "" {
+				publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
+				return false
+			}
+		}
+		_, hasPrev := fields["flow_previous_request"]
+		_, hasTarget := fields["flow_target_branch"]
+		_, hasTZ := fields["flow_timezone"]
+		if hasPrev && (hasTarget || hasTZ) {
+			publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
+			return false
+		}
+	}
+	if route.action == "message" || route.action == "answer" {
+		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {
+			publicError(w, domain.Invalid("responder_kind must be human, initiator_agent, or unknown"))
+			return false
+		}
+	}
 	return true
 }
 
 func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {
-	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision"), ReviewID: r.PathValue("review")}
+	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision"), ReviewID: r.PathValue("review"), CheckID: r.PathValue("check")}
 	var grant app.RequestCredential
 	secret, _ := r.Context().Value(requestSecretKey{}).(string)
 	denied := &domain.Error{Code: "unauthorized", Message: "valid request credential required"}
@@ -150,6 +283,9 @@ func requestIdentity(r *http.Request, s *store.Store, action string) (store.Requ
 		if id != "" && !validUUID(id) {
 			return t, grant, domain.Invalid("canonical resource UUID required")
 		}
+	}
+	if t.CheckID != "" && !domain.ValidAcceptanceCheckID(t.CheckID) {
+		return t, grant, domain.Invalid("canonical acceptance check identifier required")
 	}
 	headers := r.Header.Values("X-Artel-Participant")
 	claimHeaders := r.Header.Values("X-Artel-Claim")
@@ -201,13 +337,18 @@ func resolveRequestCredential(t store.RequestTarget, secret, instance, actor, be
 	return t, grant, nil
 }
 
-func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, t store.RequestTarget, grant app.RequestCredential) {
+func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces, t store.RequestTarget, grant app.RequestCredential) {
 	q, err := workQuery(r, t.Action)
 	if err != nil {
 		publicError(w, err)
 		return
 	}
-	value, err := s.ReadRequest(r.Context(), t, q)
+	var value any
+	if workspaces != nil {
+		value, err = workspaces.ReadRequest(r.Context(), t, q)
+	} else {
+		value, err = s.ReadRequest(r.Context(), t, q)
+	}
 	if err != nil {
 		publicError(w, err)
 		return
@@ -232,30 +373,56 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 	if err != nil {
 		return q, domain.Invalid("invalid request query")
 	}
-	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews"
+	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews" || action == "checks"
 	for name, values := range params {
 		if !paged || len(values) != 1 {
 			return q, domain.Invalid("invalid request query")
 		}
-		switch name {
-		case "project_id":
-			if action != "list" {
-				return q, domain.Invalid("project filter unavailable")
-			}
-			q.ProjectID = values[0]
-		case "after":
-			q.After, err = strconv.ParseInt(values[0], 10, 64)
-		case "limit":
-			q.Limit, err = strconv.Atoi(values[0])
-			if q.Limit <= 0 {
-				return q, domain.Invalid("positive page size required")
-			}
-		default:
-			return q, domain.Invalid("unknown request query")
-		}
-		if err != nil {
-			return q, domain.Invalid("invalid request page")
+		if err := applyWorkQueryParam(&q, action, name, values[0]); err != nil {
+			return q, err
 		}
 	}
 	return q, nil
+}
+
+func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) error {
+	var err error
+	switch name {
+	case "project_id":
+		if action != "list" {
+			return domain.Invalid("project filter unavailable")
+		}
+		q.ProjectID = value
+	case "revision":
+		if action != "checks" {
+			return domain.Invalid("revision filter unavailable")
+		}
+		q.Revision = value
+	case "waivers_after":
+		if action != "checks" {
+			return domain.Invalid("waivers pagination unavailable")
+		}
+		q.WaiversAfter, err = strconv.ParseInt(value, 10, 64)
+	case "waivers_limit":
+		if action != "checks" {
+			return domain.Invalid("waivers pagination unavailable")
+		}
+		q.WaiversLimit, err = strconv.Atoi(value)
+		if err == nil && q.WaiversLimit <= 0 {
+			return domain.Invalid("positive page size required")
+		}
+	case "after":
+		q.After, err = strconv.ParseInt(value, 10, 64)
+	case "limit":
+		q.Limit, err = strconv.Atoi(value)
+		if err == nil && q.Limit <= 0 {
+			return domain.Invalid("positive page size required")
+		}
+	default:
+		return domain.Invalid("unknown request query")
+	}
+	if err != nil {
+		return domain.Invalid("invalid request page")
+	}
+	return nil
 }

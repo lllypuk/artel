@@ -178,7 +178,7 @@ func setupClosedAPIRequest(t *testing.T, s *store.Store, h http.Handler, repoDir
 		`{"state":"review","expected_version":2,"revision":`+jsonQuote(t, verifiedRev)+`}`,
 		uuid.NewV4().String(), devCred.Token, card.ID, http.StatusOK)
 	doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
-		`{"state":"done","expected_version":3,"reason":"verified"}`,
+		`{"state":"review","review_action":"accept","expected_version":3,"reason":"verified"}`,
 		uuid.NewV4().String(), coordCred.Token, domain.Coordinator, http.StatusOK)
 	doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+req.ID+"/close",
 		`{"revision":`+jsonQuote(t, verifiedRev)+`,"verification":"tests green","summary":"Verified local commit."}`,

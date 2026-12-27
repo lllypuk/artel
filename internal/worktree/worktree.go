@@ -40,6 +40,13 @@ type BindingStore interface {
 	MarkRequestWorkspaceReady(ctx context.Context, requestID string, id store.RequestWorkspaceIdentity) (store.RequestWorkspace, error)
 }
 
+// PinnedBaseStore is optionally implemented by BindingStore to supply a
+// pre-pinned base commit (such as a follow-up request anchored to a parent's
+// verified result.revision) so worktree creation never falls back to HEAD.
+type PinnedBaseStore interface {
+	RequestPinnedBase(ctx context.Context, requestID string) (baseRev, repoCommonDir string, pinned bool, err error)
+}
+
 // VerifiedWorkspace holds a validated workspace binding alongside its current
 // verified worktree HEAD and branch tip commits.
 type VerifiedWorkspace struct {
@@ -134,9 +141,31 @@ func (m Manager) pinNewWorkspace(ctx context.Context, requestID, projectRoot, br
 	if err := rejectPathOverlaps(worktreesRoot, expectedPath, m.DataDir, projectRoot, repo.commonDir, m.ForbiddenRoots); err != nil {
 		return store.RequestWorkspace{}, false, err
 	}
-	base, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
-	if err != nil {
-		return store.RequestWorkspace{}, false, err
+	var base string
+	if pbs, ok := m.Store.(PinnedBaseStore); ok {
+		pinnedBase, pinnedCommonDir, pinned, pErr := pbs.RequestPinnedBase(ctx, requestID)
+		if pErr != nil {
+			return store.RequestWorkspace{}, false, pErr
+		}
+		if pinned {
+			if pinnedCommonDir != "" && repo.commonDir != pinnedCommonDir {
+				return store.RequestWorkspace{}, false, fmt.Errorf("%w: pinned continuation repo %s != %s", ErrRepositoryMismatch, pinnedCommonDir, repo.commonDir)
+			}
+			okCommit, cErr := isCommitObject(ctx, defaultGitTimeout, projectRoot, pinnedBase, repo.objectFormat)
+			if cErr != nil {
+				return store.RequestWorkspace{}, false, cErr
+			}
+			if !okCommit {
+				return store.RequestWorkspace{}, false, fmt.Errorf("%w: pinned base commit %s unavailable", ErrInvalidRepository, pinnedBase)
+			}
+			base = pinnedBase
+		}
+	}
+	if base == "" {
+		base, err = resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
+		if err != nil {
+			return store.RequestWorkspace{}, false, err
+		}
 	}
 	if err := local.ValidatePrivateDir(worktreesRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return store.RequestWorkspace{}, false, fmt.Errorf("%w: %w", ErrUnsafePath, err)

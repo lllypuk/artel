@@ -31,39 +31,14 @@ func (r *runner) cancelFilesFetch() {
 	r.filesSeq++
 }
 
-func (r *runner) launchKanbanGoalsFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
-	act := next.action
-	params := KanbanGoalsFetchParams{
-		ProjectID: act.ProjectID,
-		Limit:     act.Limit,
-		After:     act.After,
-	}
-	gTmp := KanbanGoalsState{ProjectID: act.ProjectID, After: act.After, Limit: act.Limit}
-	qKey := gTmp.queryKey(r.state.KanbanGoalsLimit)
-	go func() {
-		rep, err := r.client.GetKanbanGoals(detCtx, params)
-		upd := &KanbanGoalsUpdate{
-			QueryKey:  qKey,
-			Report:    rep,
-			FetchedAt: time.Now(),
-			Err:       err,
-		}
-		select {
-		case r.detailCh <- detailResult{seq: seq, kanbanGoals: upd}:
-		case <-detCtx.Done():
-		}
-	}()
-}
-
 func (r *runner) launchKanbanTasksFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
 	act := next.action
 	params := KanbanTasksFetchParams{
 		ProjectID: act.ProjectID,
-		GoalID:    act.GoalID,
 		Limit:     act.Limit,
 		After:     act.After,
 	}
-	tTmp := KanbanTasksState{ProjectID: act.ProjectID, GoalID: act.GoalID, After: act.After, Limit: act.Limit}
+	tTmp := KanbanTasksState{ProjectID: act.ProjectID, After: act.After, Limit: act.Limit}
 	qKey := tTmp.queryKey(r.state.KanbanTasksLimit)
 	go func() {
 		rep, err := r.client.GetKanbanTasks(detCtx, params)
@@ -78,17 +53,6 @@ func (r *runner) launchKanbanTasksFetch(detCtx context.Context, seq uint64, next
 		case <-detCtx.Done():
 		}
 	}()
-}
-
-func (r *runner) refreshOpenKanbanGoals(g *KanbanGoalsState, manual bool) {
-	if g == nil {
-		return
-	}
-	if !manual && r.state.Status != StatusFresh {
-		return
-	}
-	act := g.fetchAction(r.state.KanbanGoalsLimit)
-	r.startDetailFetch(pendingDetailAction{action: act, force: manual})
 }
 
 func (r *runner) refreshOpenKanbanTasks(t *KanbanTasksState, manual bool) {
@@ -169,19 +133,13 @@ func requestFilesBindingSignature(req *domain.Request) string {
 	if req == nil {
 		return ""
 	}
-	var goalID string
-	var epicVer int64
-	if req.EpicWork != nil {
-		goalID = req.EpicWork.GoalID
-		epicVer = req.EpicWork.Version
-	}
 	var wsBranch, wsBase, wsState string
 	if req.Workspace != nil {
 		wsBranch = req.Workspace.Branch
 		wsBase = req.Workspace.BaseRevision
 		wsState = req.Workspace.State
 	}
-	return fmt.Sprintf("%s|%s|%s:%d|%s:%s:%s", req.ID, req.State, goalID, epicVer, wsBranch, wsBase, wsState)
+	return fmt.Sprintf("%s|%s|%s:%s:%s", req.ID, req.State, wsBranch, wsBase, wsState)
 }
 
 func (r *runner) handleFilesResult(res requestFilesResult) error {

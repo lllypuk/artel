@@ -430,6 +430,7 @@ func TestV21ToV22ACPModelOptionRecoveryMigration(t *testing.T) {
 		"UPDATE acp_turns SET recovery_mode_v21 = recovery_mode",
 		"ALTER TABLE acp_turns DROP COLUMN recovery_mode",
 		"ALTER TABLE acp_turns RENAME COLUMN recovery_mode_v21 TO recovery_mode",
+		"DROP TABLE legacy_request_epic_keys",
 		"PRAGMA user_version=21",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {

@@ -214,7 +214,7 @@ func (e *apiDeliveryGroupEnv) createAcceptedRequestWithGoalID(goal, goalID, file
 	doAPIRequestWithAuth(e.t, e.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
 		`{"state":"review","expected_version":2,"revision":"`+rev+`"}`, uuid.NewV4().String(), devCred.Token, devCred.Participant, 200)
 	doAPIRequestWithAuth(e.t, e.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
-		`{"state":"done","expected_version":3,"reason":"accepted"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
+		`{"state":"review","review_action":"accept","expected_version":3,"reason":"accepted"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
 	doAPIRequestWithAuth(e.t, e.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/close",
 		`{"revision":"`+rev+`","verification":"local tests passed","summary":"Completed `+fileName+`"}`,
 		uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
@@ -1013,7 +1013,7 @@ func closeOpenRequestForTest(
 	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
 		`{"state":"review","expected_version":2,"revision":"`+rev+`"}`, uuid.NewV4().String(), devCred.Token, devCred.Participant, 200)
 	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
-		`{"state":"done","expected_version":3,"reason":"accepted"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
+		`{"state":"review","review_action":"accept","expected_version":3,"reason":"accepted"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
 	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/close",
 		`{"revision":"`+rev+`","verification":"ok","summary":"closed"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
 }

@@ -57,8 +57,12 @@ type Option struct {
 type ResearchMode string
 
 const (
-	ResearchNative   ResearchMode = "native"
-	ResearchLandlock ResearchMode = "landlock"
+	ResearchNative ResearchMode = "native"
+)
+
+const (
+	removedInlineResearchLandlockMsg = "ACP research mode landlock was removed; configure a trusted native research profile (trusted_adapter, dedicated profile, sandbox_option, and policy_file) or omit research to continue ordinary work"
+	removedNamedResearchLandlockMsg  = "ACP named research profile mode landlock was removed; remove it from research_profiles, update or remove static research_profile references to use a trusted native profile, and note that existing durable bindings referencing a removed profile cannot be silently rebound in place"
 )
 
 // ResearchConfig is private owner configuration, independent of task inputs.
@@ -82,14 +86,20 @@ func (r *ResearchConfig) valid() bool {
 	if r == nil {
 		return true
 	}
-	switch r.EffectiveMode() {
-	case ResearchLandlock:
-		return !r.TrustedAdapter && r.Profile == nil && r.SandboxOption == nil && r.PolicyFile == ""
-	case ResearchNative:
-		return r.ValidNative()
-	default:
-		return false
+	return r.EffectiveMode() == ResearchNative && r.ValidNative()
+}
+
+func validateResearchConfig(r *ResearchConfig, landlockMsg, invalidMsg string) error {
+	if r == nil {
+		return errors.New(invalidMsg)
 	}
+	if strings.EqualFold(strings.TrimSpace(string(r.Mode)), "landlock") {
+		return errors.New(landlockMsg)
+	}
+	if !r.valid() {
+		return errors.New(invalidMsg)
+	}
+	return nil
 }
 
 func (r *ResearchConfig) ValidNative() bool {
@@ -131,17 +141,148 @@ func SandboxedAgyCommand(binary string) []string {
 	return []string{binary, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
 }
 
+func unwrapLaunchCommand(command []string) []string {
+	if spec, err := parseLaunch(command); err == nil && len(spec.targetCommand) > 0 {
+		return spec.targetCommand
+	}
+	return command
+}
+
+// ProfileUsesSandbox reports whether a configured adapter command explicitly
+// enables a terminal sandbox (--sandbox) where host CLI binaries or loopback
+// TCP may be unreachable from inside shell tools.
+func ProfileUsesSandbox(command []string) bool {
+	target := unwrapLaunchCommand(command)
+	for _, arg := range target {
+		if arg == "--sandbox" {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsArtelStdioMCP reports whether a profile's command shape matches a
+// sandboxed Agy invocation eligible for the missing-identity MCP fallback
+// (including /usr/bin/env wrappers and versioned/resolved binary names using
+// the flags produced by SandboxedAgyCommand). The ACP client makes the final
+// attachment decision after initialize: recognized non-Agy adapters always
+// veto MCP attachment regardless of command shape, while unrecognized commands
+// attach only if initialize negotiates canonical adapter identity "agy".
+func SupportsArtelStdioMCP(command []string) bool {
+	target := unwrapLaunchCommand(command)
+	if len(target) < 3 {
+		return false
+	}
+	hasACP := false
+	hasSandbox := false
+	for _, arg := range target[1:] {
+		switch arg {
+		case "acp":
+			hasACP = true
+		case "--sandbox":
+			hasSandbox = true
+		}
+	}
+	if !hasACP || !hasSandbox {
+		return false
+	}
+	if filepath.Base(target[0]) == "agy" {
+		return true
+	}
+	gen := SandboxedAgyCommand(target[0])
+	return len(target) == len(gen) && equalStrings(target[1:], gen[1:])
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func AgyAutoOptions() []Option {
 	return []Option{{ID: "mode", Value: "auto"}}
 }
 
+const (
+	ArtelTransportAuto = "auto"
+	ArtelTransportCLI  = "cli"
+	ArtelTransportMCP  = "mcp"
+)
+
+// ValidArtelTransport reports whether transport is empty (defaults to auto) or
+// an explicit owner-configured Artel access channel ("auto", "cli", or "mcp").
+func ValidArtelTransport(transport string) bool {
+	return transport == "" || transport == ArtelTransportAuto ||
+		transport == ArtelTransportCLI || transport == ArtelTransportMCP
+}
+
+// ArtelMCPToolsForParticipant returns the exact per-role allowlist of scoped
+// artel_* MCP tools exposed by `artelctl mcp` for participant.
+func ArtelMCPToolsForParticipant(participant string) []string {
+	dev := []string{
+		"artel_show",
+		"artel_cards",
+		"artel_card",
+		"artel_transitions",
+		"artel_move",
+		"artel_channel",
+		"artel_message",
+		"artel_decisions",
+		"artel_plan",
+		"artel_checks",
+	}
+	if participant != domain.Coordinator {
+		return dev
+	}
+	return append(dev,
+		"artel_start",
+		"artel_add_card",
+		"artel_approve_card",
+		"artel_save_plan",
+		"artel_ask",
+		"artel_reviews",
+		"artel_review",
+		"artel_request_review",
+		"artel_run_checks",
+		"artel_close",
+	)
+}
+
 type Profile struct {
-	Command       []string       `json:"command"`
-	Home          string         `json:"home"`
-	Model         string         `json:"model"`
-	Level         *Level         `json:"level,omitempty"`
-	Options       []Option       `json:"options,omitempty"`
-	PlanningSkill *PlanningSkill `json:"planning_skill,omitempty"`
+	Command        []string       `json:"command"`
+	Home           string         `json:"home"`
+	Model          string         `json:"model"`
+	Level          *Level         `json:"level,omitempty"`
+	Options        []Option       `json:"options,omitempty"`
+	PlanningSkill  *PlanningSkill `json:"planning_skill,omitempty"`
+	RequiredTools  []string       `json:"required_tools,omitempty"`
+	ArtelTransport string         `json:"artel_transport,omitempty"`
+}
+
+// EffectiveArtelTransport resolves the owner-selected Artel access channel
+// independently of terminal isolation (--sandbox):
+//   - explicit "mcp" or "cli" always wins (never silently downgraded);
+//   - empty or "auto" selects "mcp" for --sandbox profiles (preserving dynamic
+//     adapter identification in initialize for versioned/wrapped Agy launchers
+//     such as /opt/agy-1.6.4 acp --sandbox) and "cli" otherwise.
+func (p Profile) EffectiveArtelTransport() (transport, source string) {
+	switch p.ArtelTransport {
+	case ArtelTransportMCP:
+		return ArtelTransportMCP, "explicit"
+	case ArtelTransportCLI:
+		return ArtelTransportCLI, "explicit"
+	default:
+		if ProfileUsesSandbox(p.Command) {
+			return ArtelTransportMCP, "default"
+		}
+		return ArtelTransportCLI, "default"
+	}
 }
 
 // ReviewConfig configures the trusted local revmux execution environment for a
@@ -159,14 +300,33 @@ type ReviewConfig struct {
 	CodexSandbox   string   `json:"codex_sandbox,omitempty"`
 }
 
-// DeliveryCheck configures one named trusted local check command with a fixed
-// argument vector (no shell, no caller-supplied parameters).
-type DeliveryCheck struct {
-	Command []string `json:"command"`
+const (
+	DeliveryCheckIsolationExternal = "external"
+	DeliveryCheckIsolationBwrap    = "bwrap"
+)
+
+// ValidDeliveryCheckIsolation reports whether mode is empty (defaults to
+// external trusted verifier) or an explicit supported isolation mode.
+func ValidDeliveryCheckIsolation(mode string) bool {
+	return mode == "" || mode == DeliveryCheckIsolationExternal || mode == DeliveryCheckIsolationBwrap
 }
 
-// DeliveryChecksConfig configures named trusted local checks for assembled
-// delivery units of one project.
+// DeliveryCheck configures one named trusted local check command with a fixed
+// argument vector (no shell, no caller-supplied parameters). Optional
+// RequiredTools and RequiredPaths allow non-executing preflight verification
+// of verifier dependencies inside the verifier's own runtime environment.
+type DeliveryCheck struct {
+	Command       []string `json:"command"`
+	Isolation     string   `json:"isolation,omitempty"`
+	RequiredTools []string `json:"required_tools,omitempty"`
+	RequiredPaths []string `json:"required_paths,omitempty"`
+}
+
+// DeliveryChecksConfig configures named trusted local verifier profiles for
+// one project, shared by both assembled delivery-unit verification
+// (`delivery-groups verify`, external mode only) and per-request pre-close
+// acceptance checks (`requests run-checks`, supporting both external and
+// opt-in `bwrap` isolation).
 type DeliveryChecksConfig struct {
 	Default        string                   `json:"default"`
 	TimeoutSeconds int                      `json:"timeout_seconds,omitempty"`
@@ -174,7 +334,10 @@ type DeliveryChecksConfig struct {
 }
 
 type rawDeliveryCheck struct {
-	Command []json.RawMessage `json:"command"`
+	Command       []json.RawMessage `json:"command"`
+	Isolation     string            `json:"isolation,omitempty"`
+	RequiredTools []string          `json:"required_tools,omitempty"`
+	RequiredPaths []string          `json:"required_paths,omitempty"`
 }
 
 type rawDeliveryChecksConfig struct {
@@ -341,7 +504,18 @@ func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksCon
 		if err != nil {
 			return nil, err
 		}
-		checks[name] = DeliveryCheck{Command: cmd}
+		if !ValidDeliveryCheckIsolation(chk.Isolation) {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		if !validRequiredTools(chk.RequiredTools) || !validRequiredRepoPaths(chk.RequiredPaths) {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		checks[name] = DeliveryCheck{
+			Command:       cmd,
+			Isolation:     chk.Isolation,
+			RequiredTools: append([]string(nil), chk.RequiredTools...),
+			RequiredPaths: append([]string(nil), chk.RequiredPaths...),
+		}
 	}
 	if _, ok := checks[raw.Default]; !ok {
 		return nil, errors.New("invalid ACP project delivery checks config")
@@ -351,6 +525,60 @@ func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksCon
 		TimeoutSeconds: timeout,
 		Checks:         checks,
 	}, nil
+}
+
+func validRequiredTools(tools []string) bool {
+	if len(tools) > 32 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(tools))
+	for _, tool := range tools {
+		if len(tool) == 0 || len(tool) > 64 || !utf8.ValidString(tool) {
+			return false
+		}
+		if strings.ContainsAny(tool, "/\\\x00") || tool == "." || tool == ".." {
+			return false
+		}
+		for i := range len(tool) {
+			if tool[i] <= 0x20 || tool[i] >= 0x7f {
+				return false
+			}
+		}
+		if _, dup := seen[tool]; dup {
+			return false
+		}
+		seen[tool] = struct{}{}
+	}
+	return true
+}
+
+func validRequiredRepoPaths(paths []string) bool {
+	if len(paths) > 32 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if len(p) == 0 || len(p) > 256 || !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
+			return false
+		}
+		if filepath.IsAbs(p) || strings.ContainsRune(p, '\\') {
+			return false
+		}
+		clean := filepath.Clean(p)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || clean == ".git" || strings.HasPrefix(clean, ".git/") {
+			return false
+		}
+		for i := range len(p) {
+			if p[i] < 0x20 || p[i] == 0x7f {
+				return false
+			}
+		}
+		if _, dup := seen[clean]; dup {
+			return false
+		}
+		seen[clean] = struct{}{}
+	}
+	return true
 }
 
 func (s *PlanningSkill) valid() bool {
@@ -379,6 +607,12 @@ func (p Profile) valid() bool {
 		return false
 	}
 	if !p.PlanningSkill.valid() {
+		return false
+	}
+	if !validRequiredTools(p.RequiredTools) {
+		return false
+	}
+	if !ValidArtelTransport(p.ArtelTransport) {
 		return false
 	}
 	if len(p.Options) > MaxProfileOptions {
@@ -592,8 +826,11 @@ func parseNamedResearchProfiles(c *Config, raw map[string]*ResearchConfig) error
 	}
 	c.ResearchProfiles = make(map[string]ResearchConfig, len(raw))
 	for name, r := range raw {
-		if !domain.ValidProfileName(name) || r == nil || !r.valid() {
+		if !domain.ValidProfileName(name) {
 			return errors.New("invalid ACP named research profile")
+		}
+		if err := validateResearchConfig(r, removedNamedResearchLandlockMsg, "invalid ACP named research profile"); err != nil {
+			return err
 		}
 		c.ResearchProfiles[name] = *cloneResearchConfig(r)
 	}
@@ -668,8 +905,8 @@ func resolveRawResearch(inline *ResearchConfig, refName string, catalog map[stri
 	}
 	if inline != nil {
 		researchCfg := cloneResearchConfig(inline)
-		if !researchCfg.valid() {
-			return nil, nil, errors.New("invalid ACP research configuration")
+		if err := validateResearchConfig(researchCfg, removedInlineResearchLandlockMsg, "invalid ACP research configuration"); err != nil {
+			return nil, nil, err
 		}
 		return researchCfg, nil, nil
 	}

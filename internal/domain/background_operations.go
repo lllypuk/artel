@@ -4,15 +4,6 @@ package domain
 // background work tracked in the shared background_operations queue.
 type BackgroundOperationKind string
 
-const (
-	BackgroundOperationEpicResearch BackgroundOperationKind = "epic_research"
-)
-
-// ValidBackgroundOperationKind reports whether kind is explicitly supported.
-func ValidBackgroundOperationKind(kind BackgroundOperationKind) bool {
-	return kind == BackgroundOperationEpicResearch
-}
-
 // BackgroundOperationState is the shared lifecycle state of a queued daemon
 // background operation used for slot accounting and crash recovery.
 type BackgroundOperationState string

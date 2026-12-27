@@ -296,7 +296,7 @@ func assertWorkspaceClosedAndArchivedRejections(t *testing.T, s *Store, b workBo
 	cClosed := b.act(rClosed, "coordinator", "", "add-card", RequestInput{Title: "done"})
 	b.act(rClosed, cClosed, cClosed, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(rClosed, cClosed, cClosed, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: base1})
-	b.act(rClosed, "coordinator", cClosed, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	b.act(rClosed, "coordinator", cClosed, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"})
 	b.act(rClosed, "coordinator", "", "close", RequestInput{Revision: base1, Verification: "ok", Summary: "closed"})
 	inClosed := RequestWorkspace{
 		RequestID: rClosed, ProjectRoot: root, RepoCommonDir: common, BaseRevision: base1,

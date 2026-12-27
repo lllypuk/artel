@@ -20,16 +20,18 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const statsUsage = `Usage: artelctl stats <project|request|reviews|task|agents> [flags]
+const statsUsage = `Usage: artelctl stats <project|flow|request|reviews|task|agents> [flags]
 
 Views:
   project  Live monitoring and historical metrics for one project (--project UUID)
+  flow     Single-snapshot flow throughput, lead times, WIP, waits, lists, and unit history (--project UUID)
   request  Live monitoring and historical metrics for one request (--request UUID)
   reviews  Per-round revmux telemetry and ACP intervals for one request (--request UUID)
   task     Live monitoring and historical metrics for one autonomous work request card (--card UUID)
   agents   Grouped effort, reliability, and reported usage across agent slices
 
 Notes:
+  - stats flow supports --bucket day|week, --list, --unit, --snapshot, --after, --limit (max 100).
   - stats request supports --format json|text (JSON by default) and displays any recorded external completion separately.
   - stats reviews returns a single-snapshot breakdown of revmux rounds and non-overlapping [from, to) ACP intervals.
   - stats task targets an autonomous work request card via --card (not a manual queue task).
@@ -41,20 +43,26 @@ Notes:
 Run "artelctl stats COMMAND --help" for command flags.`
 
 type statsOptions struct {
-	command   string
-	endpoint  string
-	tokenPath string
-	projectID string
-	requestID string
-	cardID    string
-	role      string
-	adapter   string
-	profile   string
-	model     string
-	from      string
-	to        string
-	format    string
-	jsonFlag  bool
+	command    string
+	endpoint   string
+	tokenPath  string
+	projectID  string
+	requestID  string
+	cardID     string
+	role       string
+	adapter    string
+	profile    string
+	model      string
+	from       string
+	to         string
+	bucket     string
+	list       string
+	unitID     string
+	snapshotID string
+	after      string
+	limit      int
+	format     string
+	jsonFlag   bool
 }
 
 func statsFail(errOut io.Writer, code int, message string) int {
@@ -65,16 +73,16 @@ func statsFail(errOut io.Writer, code int, message string) int {
 
 func stats(args []string, out, errOut io.Writer) int {
 	if len(args) < 1 {
-		return statsFail(errOut, 2, "expected project, request, reviews, task or agents")
+		return statsFail(errOut, 2, "expected project, flow, request, reviews, task or agents")
 	}
 	command := args[0]
 	if command == "--help" || command == "-h" {
 		return printOutput(out, statsUsage)
 	}
 	switch command {
-	case "project", "request", "reviews", "task", "agents":
+	case "project", "flow", "request", "reviews", "task", "agents":
 	default:
-		return statsFail(errOut, 2, "expected project, request, reviews, task or agents")
+		return statsFail(errOut, 2, "expected project, flow, request, reviews, task or agents")
 	}
 
 	opts, helpShown, errMsg := parseStatsFlags(command, args[1:], out)
@@ -124,6 +132,14 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 	switch command {
 	case "project":
 		fs.StringVar(&opts.projectID, "project", "", "project UUID (required)")
+	case "flow":
+		fs.StringVar(&opts.projectID, "project", "", "project UUID (required)")
+		fs.StringVar(&opts.bucket, "bucket", "", "calendar bucket size (day|week)")
+		fs.StringVar(&opts.list, "list", "", "optional unit list filter (delivered|wip|incoming|awaiting_delivery|cancelled|unlinked|all)")
+		fs.StringVar(&opts.unitID, "unit", "", "optional flow unit UUID for history drill-down")
+		fs.StringVar(&opts.snapshotID, "snapshot", "", "opaque server snapshot_id for consistent pagination/drill-down")
+		fs.StringVar(&opts.after, "after", "", "opaque pagination cursor returned in list.next_cursor")
+		fs.IntVar(&opts.limit, "limit", 0, "maximum rows per list page (1..100)")
 	case "request":
 		fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 		fs.StringVar(&opts.format, "format", outputFormatJSON, "output format (json|text)")
@@ -145,6 +161,8 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 		w := fs.Output()
 		_, _ = fmt.Fprintf(w, "Usage: artelctl stats %s [flags]\n", command)
 		switch command {
+		case "flow":
+			_, _ = fmt.Fprintln(w, "Reads single-snapshot flow metrics, calendar series, optional list pages, and single-unit history for one project selected by --project UUID.")
 		case "request":
 			_, _ = fmt.Fprintln(w, "Reads live monitoring, historical metrics, and any recorded external completion for one request selected by --request UUID (--format json|text).")
 		case "reviews":
@@ -226,6 +244,8 @@ func validateStatsScopeOptions(opts statsOptions) error {
 		if !validCanonicalID(opts.projectID) {
 			return errors.New("valid --project UUID required")
 		}
+	case "flow":
+		return validateFlowStatsOptions(opts)
 	case "request", "reviews":
 		if !validCanonicalID(opts.requestID) {
 			return errors.New("valid --request UUID required")
@@ -311,6 +331,22 @@ func buildStatsPath(opts statsOptions) string {
 	switch opts.command {
 	case "project":
 		path = "/v1/stats/projects/" + opts.projectID
+	case "flow":
+		path = "/v1/stats/projects/" + opts.projectID + "/flow"
+		for key, val := range map[string]string{
+			"bucket":   opts.bucket,
+			"list":     opts.list,
+			"unit":     opts.unitID,
+			"snapshot": opts.snapshotID,
+			"after":    opts.after,
+		} {
+			if val != "" {
+				q.Set(key, val)
+			}
+		}
+		if opts.limit > 0 {
+			q.Set("limit", fmt.Sprintf("%d", opts.limit))
+		}
 	case "request":
 		path = "/v1/stats/requests/" + opts.requestID
 	case "reviews":
@@ -366,11 +402,24 @@ func fetchStats(opts statsOptions, token string) ([]byte, int, string) {
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusConflict {
+			errBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+			var apiErr struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(errBody, &apiErr) == nil && apiErr.Code == "stale_snapshot" {
+				return nil, 1, "API conflict (HTTP 409 stale_snapshot): reload summary"
+			}
+		}
 		return nil, 1, fmt.Sprintf("API rejected operation (HTTP %d)", response.StatusCode)
 	}
-	const limit = 32 * 1024 * 1024
+	limit := int64(32 * 1024 * 1024)
+	if opts.command == "flow" {
+		limit = 4 * 1024 * 1024
+	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil || len(body) > limit || !validStatsReport(opts.command, body) {
+	if err != nil || int64(len(body)) > limit || !validStatsReport(opts.command, body) {
 		return nil, 1, "invalid API response"
 	}
 	return body, 0, ""
@@ -723,20 +772,72 @@ func formatRequestStatsText(rep store.RequestMetricsReport) string {
 	return strings.Join(lines, "\n") + "\n\n" + strings.Join(extLines, "\n")
 }
 
+func validateFlowStatsOptions(opts statsOptions) error {
+	if !validCanonicalID(opts.projectID) {
+		return errors.New("valid --project UUID required")
+	}
+	if opts.bucket != "" && opts.bucket != store.FlowBucketDay && opts.bucket != store.FlowBucketWeek {
+		return errors.New("invalid --bucket (expected day or week)")
+	}
+	if opts.list != "" && opts.unitID != "" {
+		return errors.New("cannot combine --list and --unit")
+	}
+	if opts.unitID != "" && !validCanonicalID(opts.unitID) {
+		return errors.New("valid --unit UUID required")
+	}
+	if opts.after != "" && opts.list == "" {
+		return errors.New("--after requires --list")
+	}
+	if opts.limit < 0 || opts.limit > store.MaxFlowPageLimit {
+		return errors.New("--limit must be between 1 and 100")
+	}
+	return nil
+}
+
+func validFlowStatsReport(body []byte) bool {
+	var r store.ProjectFlowMetricsReport
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil || dec.Decode(new(any)) != io.EOF {
+		return false
+	}
+	return validCanonicalID(r.ProjectID) &&
+		r.SnapshotID != "" &&
+		validStatsTimestamp(r.Window.AsOf) &&
+		validStatsTimestamp(r.Window.From) &&
+		validStatsTimestamp(r.Window.To) &&
+		domain.ValidFlowTimezone(r.Window.Timezone) &&
+		r.Series != nil
+}
+
+func validProjectStatsReport(body []byte) bool {
+	r, ok := decodeStrictStats[store.ProjectMetricsReport](body)
+	return ok && validCanonicalID(r.ProjectID) && validStatsWindow(r.Window)
+}
+
+func validRequestStatsReport(body []byte) bool {
+	r, ok := decodeStrictStats[store.RequestMetricsReport](body)
+	return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validStatsWindow(r.Window) && validOptExternalCompletion(r.RequestID, r.ExternalCompletion)
+}
+
+func validTaskStatsReport(body []byte) bool {
+	r, ok := decodeStrictStats[store.CardMetricsReport](body)
+	return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validCanonicalID(r.CardID) && validStatsWindow(r.Window)
+}
+
 func validStatsReport(command string, body []byte) bool {
 	switch command {
 	case "project":
-		r, ok := decodeStrictStats[store.ProjectMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && validStatsWindow(r.Window)
+		return validProjectStatsReport(body)
+	case "flow":
+		return validFlowStatsReport(body)
 	case "request":
-		r, ok := decodeStrictStats[store.RequestMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validStatsWindow(r.Window) && validOptExternalCompletion(r.RequestID, r.ExternalCompletion)
+		return validRequestStatsReport(body)
 	case "reviews":
 		r, ok := decodeStrictStats[store.RequestReviewsMetricsReport](body)
 		return ok && validReviewsReport(r)
 	case "task":
-		r, ok := decodeStrictStats[store.CardMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validCanonicalID(r.CardID) && validStatsWindow(r.Window)
+		return validTaskStatsReport(body)
 	case "agents":
 		r, ok := decodeStrictStats[store.AgentMetricsReport](body)
 		return ok && validStatsWindow(r.Window) && r.Groups != nil

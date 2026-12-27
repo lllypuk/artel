@@ -191,7 +191,7 @@ func TestRequestsEventsAndWatchCLI(t *testing.T) {
 	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev1, "--card", card1.ID, "--state", "development", "--expected-version", "1")
 	rev1 := commitCLIFile(t, started1.Workspace.Path, "one.txt", "1\n", "c1")
 	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev1, "--card", card1.ID, "--state", "review", "--expected-version", "2", "--revision", rev1)
-	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord1, "--card", card1.ID, "--state", "done", "--expected-version", "3", "--reason", "SECRET_REASON")
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord1, "--card", card1.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "SECRET_REASON")
 
 	// Emit unrelated req2 event.
 	h.callCLI(0, "ask", "--endpoint", h.srv.URL, "--agent-file", coord2, "--question", "Ignore?", "--scope", "req2", "--option", "yes", "--option", "no", "--recommendation", "yes")
@@ -199,13 +199,13 @@ func TestRequestsEventsAndWatchCLI(t *testing.T) {
 	// Setting ARTEL_REQUEST_CREDENTIAL_FILE must not interfere with owner-only events/watch.
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", coord1)
 
-	// Verify `requests events` replay filters to req1 and hides sensitive text.
+	// Verify `requests events` replay filters to req1 (0 events before decisions/close in review_flow_v1) and hides sensitive text.
 	eventsOut := h.callCLI(0, "events", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1.ID)
 	if strings.Contains(eventsOut, "SECRET_REASON") {
 		t.Fatalf("events leaked reason text: %s", eventsOut)
 	}
 	var page store.RequestEventPage
-	if err := json.Unmarshal([]byte(eventsOut), &page); err != nil || len(page.Events) != 1 || page.Events[0].Kind != domain.RequestEventCardDone {
+	if err := json.Unmarshal([]byte(eventsOut), &page); err != nil || len(page.Events) != 0 {
 		t.Fatalf("unexpected events output: %s (%v)", eventsOut, err)
 	}
 
@@ -231,10 +231,6 @@ func assertCLIWatchResumeAndShutdown(t *testing.T, h *restartableEventHarness, r
 	}()
 
 	reader := bufio.NewScanner(pr)
-	ev1 := readCLIEventLine(t, reader)
-	if ev1.Kind != domain.RequestEventCardDone || ev1.RequestID != req1ID {
-		t.Fatalf("expected card_done for req1, got %+v", ev1)
-	}
 
 	// Ask question while connected -> live NDJSON delivery.
 	var dec domain.RequestDecision
@@ -268,8 +264,12 @@ func assertCLIWatchResumeAndShutdown(t *testing.T, h *restartableEventHarness, r
 		t.Fatalf("expected decision_answered after server restart, got %+v", ev3)
 	}
 
-	// Close req1 while connected -> request_completed.
+	// Close req1 while connected -> card_done then request_completed.
 	h.callCLI(0, "close", "--endpoint", h.srv.URL, "--agent-file", coord1, "--revision", rev1, "--verification", "verified", "--summary", "closed req1")
+	evCardDone := readCLIEventLine(t, reader)
+	if evCardDone.Kind != domain.RequestEventCardDone || evCardDone.RequestID != req1ID {
+		t.Fatalf("expected card_done on close, got %+v", evCardDone)
+	}
 	ev4 := readCLIEventLine(t, reader)
 	if ev4.Kind != domain.RequestEventRequestCompleted || ev4.Revision != rev1 {
 		t.Fatalf("expected request_completed, got %+v", ev4)
@@ -466,7 +466,7 @@ func TestRequestsWatchUntilAttentionCLI(t *testing.T) {
 	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev1, "--card", card1.ID, "--state", "development", "--expected-version", "1")
 	rev1 := commitCLIFile(t, started1.Workspace.Path, "one.txt", "1\n", "c1")
 	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev1, "--card", card1.ID, "--state", "review", "--expected-version", "2", "--revision", rev1)
-	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord1, "--card", card1.ID, "--state", "done", "--expected-version", "3", "--reason", "SECRET_REASON")
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord1, "--card", card1.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "SECRET_REASON")
 
 	// Emit foreign request attention events (decision_requested and request_completed) that must never wake req1.
 	var dec2 domain.RequestDecision
@@ -483,7 +483,7 @@ func TestRequestsWatchUntilAttentionCLI(t *testing.T) {
 	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev2, "--card", card2.ID, "--state", "development", "--expected-version", "1")
 	rev2 := commitCLIFile(t, started2.Workspace.Path, "two.txt", "2\n", "c2")
 	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev2, "--card", card2.ID, "--state", "review", "--expected-version", "2", "--revision", rev2)
-	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord2, "--card", card2.ID, "--state", "done", "--expected-version", "3", "--reason", "accepted")
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord2, "--card", card2.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "accepted")
 	h.callCLI(0, "close", "--endpoint", h.srv.URL, "--agent-file", coord2, "--revision", rev2, "--verification", "verified", "--summary", "SECRET_FOREIGN_SUMMARY")
 
 	cursorPath := filepath.Join(t.TempDir(), "att-priv", "cursor.json")
@@ -528,10 +528,10 @@ func assertWatchUntilAttentionReconnect(t *testing.T, h *restartableEventHarness
 		}, &out, &errOut)
 	}()
 
-	// Wait until watch skips card_done and advances cursor, while ignoring req2's attention events.
-	waitUntilCLI(t, "card_done skipped into cursor", func() bool {
+	// Wait until watch finishes initial replay and persists cursor, while ignoring req2's attention events.
+	waitUntilCLI(t, "initial replay cursor saved", func() bool {
 		saved, exists, err := requestevents.LoadCursor(cursorPath)
-		return err == nil && exists && saved.LastSeq >= 1
+		return err == nil && exists && saved.InstanceID != ""
 	})
 	select {
 	case code := <-done:

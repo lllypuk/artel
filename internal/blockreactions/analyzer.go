@@ -54,6 +54,8 @@ func (DeterministicAnalyzer) Analyze(ctx context.Context, reaction domain.BlockR
 		rec = analyzeReviewBlock(reaction, blockCtx)
 	case domain.RequestBlockSourceACP:
 		rec = analyzeACPBlock(reaction, blockCtx)
+	case domain.RequestBlockSourceAcceptanceCheck:
+		rec = analyzeAcceptanceCheckBlock(reaction, blockCtx)
 	default:
 		rec = analyzeFallbackBlock(reaction, blockCtx)
 	}
@@ -122,7 +124,34 @@ func buildEvidenceRefs(reaction domain.BlockReaction, blockCtx domain.BlockReact
 		add("participant", blockCtx.ACP.Participant)
 		add("card", blockCtx.ACP.CardID)
 	}
+	if blockCtx.AcceptanceCheck != nil {
+		add("check_run", blockCtx.AcceptanceCheck.CheckRunID)
+		add("check", blockCtx.AcceptanceCheck.CheckID)
+		add("revision", shortRevision(blockCtx.AcceptanceCheck.Revision))
+	}
 	return refs
+}
+
+func analyzeAcceptanceCheckBlock(reaction domain.BlockReaction, blockCtx domain.BlockReactionContext) domain.BlockRecommendation {
+	classification := validClassificationOrDefault(blockCtx.CauseCode, domain.BlockCauseAcceptanceCheckError)
+	refs := buildEvidenceRefs(reaction, blockCtx)
+	ac := blockCtx.AcceptanceCheck
+	summary := fmt.Sprintf("Acceptance-check block recorded for request %s (cause=%s).", blockCtx.RequestID, classification)
+	if ac != nil {
+		summary = fmt.Sprintf("Required acceptance check %s (%s) ended in %s on %s (profile %s).", ac.CheckID, ac.CheckKind, ac.CheckState, shortRevision(ac.Revision), ac.Profile)
+	}
+	return domain.BlockRecommendation{
+		AdvisoryOnly:      true,
+		Classification:    classification,
+		CauseSummary:      summary,
+		RecommendedAction: domain.BlockActionInspectAcceptanceChecks,
+		ActionSummary:     "Inspect required acceptance check outcomes via artelctl requests checks, fix code or verifier runtime configuration and re-run checks, or record an explicit owner waiver if appropriate.",
+		Options: []domain.BlockRecommendationOption{
+			{Label: "Fix and re-run checks", Summary: "Resolve the underlying code or verifier issue and queue a fresh run-checks attempt on the verified revision."},
+			{Label: "Record explicit owner waiver", Summary: "Use artelctl requests waive-check for the exact criteria_version, check_id, and revision when manual verification is warranted."},
+		},
+		EvidenceRefs: refs,
+	}
 }
 
 func validClassificationOrDefault(code, fallback string) string {

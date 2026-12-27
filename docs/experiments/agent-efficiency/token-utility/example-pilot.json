@@ -1,0 +1,538 @@
+{
+  "schema_version": "artel_token_utility_pilot_v1",
+  "pilot_id": "synthetic-token-utility-example-v1",
+  "title": "Synthetic 3-pair example (fictional data)",
+  "created_at": "2026-12-26T10:00:00Z",
+  "invariants": {
+    "project": "proj-synthetic-example",
+    "coordinator_profile": "coord-example-v1",
+    "developer_profile": "dev-example-v1",
+    "review_profile": "hybrid",
+    "checks_profile": "make lint test + scripts/pre-mr",
+    "check_order_mode": "post_review",
+    "permissions_boundary": "local_acceptance_only",
+    "max_review_rounds": 5
+  },
+  "pairs": [
+    {
+      "pair_id": 1,
+      "comparability_note": "Comparable store state transition guard",
+      "goals": [
+        {
+          "goal_id": "pair1-baseline",
+          "arm": "baseline",
+          "acceptance_boundary": "local_acceptance",
+          "outcome": "accepted_autonomous",
+          "expected_request_ids": ["11111111-1111-4111-8111-111111111111"],
+          "attempts": [
+            {
+              "attempt_id": "p1b-acp-1",
+              "kind": "acp_request",
+              "status": "completed",
+              "request_id": "11111111-1111-4111-8111-111111111111",
+              "source_file": "artifacts/p1b-stats-request.json",
+              "turns": 6,
+              "duration_ms": 600000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 42000,
+                "output": 14000,
+                "cache_read": 320000,
+                "cache_write": 24000,
+                "total": 400000,
+                "reported_turns": 6,
+                "missing_turns": 0,
+                "total_turns": 6,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 1.40, "reported_turns": 6, "missing_turns": 0, "total_turns": 6}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p1b-rev-1",
+              "kind": "review_round",
+              "status": "failed",
+              "round": 1,
+              "review_task": "synthetic-p1b",
+              "review_run": "01-initial",
+              "source_file": "artifacts/p1b-rev-01.json",
+              "turns": 1,
+              "duration_ms": 180000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 12000,
+                "output": 4000,
+                "cache_read": 70000,
+                "cache_write": 4000,
+                "total": 90000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.35, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p1b-rev-2",
+              "kind": "review_round",
+              "status": "passed",
+              "round": 2,
+              "review_task": "synthetic-p1b",
+              "review_run": "02-after-fix",
+              "turns": 1,
+              "duration_ms": 150000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 9000,
+                "output": 3000,
+                "cache_read": 65000,
+                "cache_write": 3000,
+                "total": 80000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.28, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            }
+          ],
+          "review_returns": [
+            {
+              "attempt_id": "p1b-rev-1",
+              "round": 1,
+              "finding_id": "bugs-1",
+              "rule_id": "R-VERSION-CAS",
+              "condition": "stale expected_version on concurrent update",
+              "observed_failure": "HTTP 200 instead of 409 conflict",
+              "reproduction": "go test ./internal/store -run TestVersionCAS",
+              "classification": "repeat",
+              "all_rule_sites_checked_before_next_round": true
+            }
+          ],
+          "rounds_to_accept": 2,
+          "owner_manual_ms": 60000,
+          "total_acceptance_ms": 930000,
+          "post_acceptance_7d": {
+            "observed": true,
+            "missed_major_or_critical": 0,
+            "data_loss": false,
+            "duplicate_external_action": false
+          }
+        },
+        {
+          "goal_id": "pair1-self-check",
+          "arm": "self_check",
+          "acceptance_boundary": "local_acceptance",
+          "outcome": "accepted_autonomous",
+          "flow_history_file": "artifacts/p1s-flow-history.json",
+          "self_check": {
+            "rules": [
+              {
+                "rule_id": "R-VERSION-CAS",
+                "mutation_sites": "internal/store/transitions.go:applyTransition",
+                "readers": "internal/api/cards.go:transitionCard",
+                "forbidden_outcome": "stale expected_version overwrites newer state"
+              }
+            ],
+            "dev_scenario_table_checked": true,
+            "coord_independent_case": "restart between write and version conflict retry",
+            "extra_agent_or_mandatory_model_call": false,
+            "full_per_card_review_added": false
+          },
+          "attempts": [
+            {
+              "attempt_id": "p1s-acp-1",
+              "kind": "acp_request",
+              "status": "completed",
+              "request_id": "22222222-2222-4222-8222-222222222222",
+              "turns": 4,
+              "duration_ms": 540000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 32000,
+                "output": 11000,
+                "cache_read": 240000,
+                "cache_write": 17000,
+                "total": 300000,
+                "reported_turns": 4,
+                "missing_turns": 0,
+                "total_turns": 4,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 1.05, "reported_turns": 4, "missing_turns": 0, "total_turns": 4}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p1s-rev-1",
+              "kind": "review_round",
+              "status": "passed",
+              "round": 1,
+              "review_task": "synthetic-p1s",
+              "review_run": "01-initial",
+              "source_file": "artifacts/p1s-rev-01.json",
+              "turns": 1,
+              "duration_ms": 160000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 10000,
+                "output": 3500,
+                "cache_read": 63500,
+                "cache_write": 3000,
+                "total": 80000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.28, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            }
+          ],
+          "review_returns": [],
+          "rounds_to_accept": 1,
+          "owner_manual_ms": 45000,
+          "total_acceptance_ms": 960000,
+          "post_acceptance_7d": {
+            "observed": true,
+            "missed_major_or_critical": 0,
+            "data_loss": false,
+            "duplicate_external_action": false
+          }
+        }
+      ]
+    },
+    {
+      "pair_id": 2,
+      "comparability_note": "Comparable API authorization boundary",
+      "goals": [
+        {
+          "goal_id": "pair2-baseline",
+          "arm": "baseline",
+          "acceptance_boundary": "local_acceptance",
+          "outcome": "accepted_autonomous",
+          "attempts": [
+            {
+              "attempt_id": "p2b-acp-1",
+              "kind": "acp_request",
+              "status": "completed",
+              "request_id": "33333333-3333-4333-8333-333333333333",
+              "turns": 7,
+              "duration_ms": 660000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 45000,
+                "output": 15000,
+                "cache_read": 340000,
+                "cache_write": 20000,
+                "total": 420000,
+                "reported_turns": 7,
+                "missing_turns": 0,
+                "total_turns": 7,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 1.48, "reported_turns": 7, "missing_turns": 0, "total_turns": 7}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p2b-rev-1",
+              "kind": "review_round",
+              "status": "failed",
+              "round": 1,
+              "review_task": "synthetic-p2b",
+              "review_run": "01-initial",
+              "turns": 1,
+              "duration_ms": 170000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 11000,
+                "output": 4000,
+                "cache_read": 72000,
+                "cache_write": 3000,
+                "total": 90000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.32, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p2b-rev-2",
+              "kind": "review_round",
+              "status": "passed",
+              "round": 2,
+              "review_task": "synthetic-p2b",
+              "review_run": "02-after-fix",
+              "turns": 1,
+              "duration_ms": 150000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 9000,
+                "output": 3000,
+                "cache_read": 65000,
+                "cache_write": 3000,
+                "total": 80000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.28, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            }
+          ],
+          "review_returns": [
+            {
+              "attempt_id": "p2b-rev-1",
+              "round": 1,
+              "finding_id": "auth-1",
+              "rule_id": "R-AGENT-SCOPE",
+              "condition": "revoked agent credential calls owner endpoint",
+              "observed_failure": "HTTP 403 missing audit log",
+              "reproduction": "go test ./internal/api -run TestAuthScope",
+              "classification": "new_defect"
+            }
+          ],
+          "rounds_to_accept": 2,
+          "owner_manual_ms": 60000,
+          "total_acceptance_ms": 980000,
+          "post_acceptance_7d": {
+            "observed": true,
+            "missed_major_or_critical": 0,
+            "data_loss": false,
+            "duplicate_external_action": false
+          }
+        },
+        {
+          "goal_id": "pair2-self-check",
+          "arm": "self_check",
+          "acceptance_boundary": "local_acceptance",
+          "outcome": "accepted_autonomous",
+          "self_check": {
+            "rules": [
+              {
+                "rule_id": "R-AGENT-SCOPE",
+                "mutation_sites": "internal/api/auth.go:authorizeGrant",
+                "readers": "internal/api/routes.go:handleOwner",
+                "forbidden_outcome": "agent grant accesses owner-only route"
+              }
+            ],
+            "dev_scenario_table_checked": true,
+            "coord_independent_case": "revoke grant while request in flight",
+            "extra_agent_or_mandatory_model_call": false,
+            "full_per_card_review_added": false
+          },
+          "attempts": [
+            {
+              "attempt_id": "p2s-acp-1",
+              "kind": "acp_request",
+              "status": "completed",
+              "request_id": "44444444-4444-4444-8444-444444444444",
+              "turns": 5,
+              "duration_ms": 600000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 35000,
+                "output": 12000,
+                "cache_read": 265000,
+                "cache_write": 18000,
+                "total": 330000,
+                "reported_turns": 5,
+                "missing_turns": 0,
+                "total_turns": 5,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 1.15, "reported_turns": 5, "missing_turns": 0, "total_turns": 5}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p2s-rev-1",
+              "kind": "review_round",
+              "status": "passed",
+              "round": 1,
+              "review_task": "synthetic-p2s",
+              "review_run": "01-initial",
+              "turns": 1,
+              "duration_ms": 160000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 10000,
+                "output": 3500,
+                "cache_read": 63500,
+                "cache_write": 3000,
+                "total": 80000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.28, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            }
+          ],
+          "review_returns": [],
+          "rounds_to_accept": 1,
+          "owner_manual_ms": 45000,
+          "total_acceptance_ms": 1010000,
+          "post_acceptance_7d": {
+            "observed": true,
+            "missed_major_or_critical": 0,
+            "data_loss": false,
+            "duplicate_external_action": false
+          }
+        }
+      ]
+    },
+    {
+      "pair_id": 3,
+      "comparability_note": "Comparable CLI output flag pair (both accepted on round 1)",
+      "goals": [
+        {
+          "goal_id": "pair3-baseline",
+          "arm": "baseline",
+          "acceptance_boundary": "local_acceptance",
+          "outcome": "accepted_autonomous",
+          "attempts": [
+            {
+              "attempt_id": "p3b-acp-1",
+              "kind": "acp_request",
+              "status": "completed",
+              "request_id": "55555555-5555-4555-8555-555555555555",
+              "turns": 5,
+              "duration_ms": 420000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 28000,
+                "output": 9000,
+                "cache_read": 210000,
+                "cache_write": 13000,
+                "total": 260000,
+                "reported_turns": 5,
+                "missing_turns": 0,
+                "total_turns": 5,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.90, "reported_turns": 5, "missing_turns": 0, "total_turns": 5}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p3b-rev-1",
+              "kind": "review_round",
+              "status": "passed",
+              "round": 1,
+              "review_task": "synthetic-p3b",
+              "review_run": "01-initial",
+              "turns": 1,
+              "duration_ms": 140000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 9000,
+                "output": 3000,
+                "cache_read": 60000,
+                "cache_write": 3000,
+                "total": 75000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.25, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            }
+          ],
+          "review_returns": [],
+          "rounds_to_accept": 1,
+          "owner_manual_ms": 30000,
+          "total_acceptance_ms": 560000,
+          "post_acceptance_7d": {
+            "observed": true,
+            "missed_major_or_critical": 0,
+            "data_loss": false,
+            "duplicate_external_action": false
+          }
+        },
+        {
+          "goal_id": "pair3-self-check",
+          "arm": "self_check",
+          "acceptance_boundary": "local_acceptance",
+          "outcome": "accepted_autonomous",
+          "self_check": {
+            "rules": [
+              {
+                "rule_id": "R-CLI-EXIT",
+                "mutation_sites": "cmd/artelctl/cmd.go:parseFlags",
+                "readers": "cmd/artelctl/main.go:main",
+                "forbidden_outcome": "invalid flag returns exit 0"
+              }
+            ],
+            "dev_scenario_table_checked": true,
+            "coord_independent_case": "missing required flag with --json outputs empty stdout and exit 2",
+            "extra_agent_or_mandatory_model_call": false,
+            "full_per_card_review_added": false
+          },
+          "attempts": [
+            {
+              "attempt_id": "p3s-acp-1",
+              "kind": "acp_request",
+              "status": "completed",
+              "request_id": "66666666-6666-4666-8666-666666666666",
+              "turns": 4,
+              "duration_ms": 400000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 24000,
+                "output": 8000,
+                "cache_read": 190000,
+                "cache_write": 13000,
+                "total": 235000,
+                "reported_turns": 4,
+                "missing_turns": 0,
+                "total_turns": 4,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.80, "reported_turns": 4, "missing_turns": 0, "total_turns": 4}
+                ]
+              }
+            },
+            {
+              "attempt_id": "p3s-rev-1",
+              "kind": "review_round",
+              "status": "passed",
+              "round": 1,
+              "review_task": "synthetic-p3s",
+              "review_run": "01-initial",
+              "turns": 1,
+              "duration_ms": 140000,
+              "usage": {
+                "token_accounting_basis": "uncached_split_verified",
+                "input_uncached": 9000,
+                "output": 3000,
+                "cache_read": 60000,
+                "cache_write": 3000,
+                "total": 75000,
+                "reported_turns": 1,
+                "missing_turns": 0,
+                "total_turns": 1,
+                "cost_by_currency": [
+                  {"currency": "USD", "amount": 0.25, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+                ]
+              }
+            }
+          ],
+          "review_returns": [],
+          "rounds_to_accept": 1,
+          "owner_manual_ms": 30000,
+          "total_acceptance_ms": 570000,
+          "post_acceptance_7d": {
+            "observed": true,
+            "missed_major_or_critical": 0,
+            "data_loss": false,
+            "duplicate_external_action": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -313,7 +313,7 @@ func (e *groupTestEnv) createAndCloseRequestWithCommit(goal string, produceCommi
 	}
 	if _, err := e.workspaces.MutateRequest(e.t.Context(), store.RequestTarget{
 		Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID,
-	}, uuid.NewV4().String(), store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"}); err != nil {
+	}, uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "verified"}); err != nil {
 		e.t.Fatalf("coord accept: %v", err)
 	}
 	if e.reviewMode == domain.ReviewModeRevmux {

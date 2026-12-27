@@ -23,13 +23,12 @@ import (
 )
 
 var (
-	probeLandlockIsolation       = acp.ProbeResearchIsolation
 	probeResearchSupervision     = acp.ProbeResearchSupervision
 	collectInitRepoBoundaryRoots = app.CollectRepositoryBoundaryRoots
 )
 
 func probeInitResearchMode(mode acp.ResearchMode) error {
-	return acp.ProbeResearchModeWith(mode, probeResearchSupervision, probeLandlockIsolation)
+	return acp.ProbeResearchModeWith(mode, probeResearchSupervision)
 }
 
 type initEnvironment struct {
@@ -626,12 +625,6 @@ func probeDependencies(opts initCLIOptions, artelctlPath string, blocked []strin
 	_, envOK := resolveAbsoluteOutsideBlocked("/usr/bin/env", blocked)
 
 	supOK := probeInitResearchMode(acp.ResearchNative) == nil
-	landlockErr := probeInitResearchMode(acp.ResearchLandlock)
-	landlockOK := landlockErr == nil
-	landlockDetail := "Linux Landlock ABI >= 9 and seccomp-BPF available (opt-in via --isolation landlock)"
-	if landlockErr != nil {
-		landlockDetail = "unavailable on this host (" + sanitizeSingleLine(landlockErr.Error()) + ")"
-	}
 
 	missing := make([]string, 0, 3)
 	if !gitOK {
@@ -652,8 +645,6 @@ func probeDependencies(opts initCLIOptions, artelctlPath string, blocked []strin
 		RevmuxInstalled:              revmuxOK,
 		RevmuxPath:                   revmuxPath,
 		EnvBinaryOK:                  envOK,
-		LandlockSupported:            landlockOK,
-		LandlockDetail:               landlockDetail,
 		ResearchSupervisionSupported: supOK,
 		Missing:                      missing,
 	}
@@ -948,7 +939,7 @@ func probePiAgent(opts initCLIOptions, artelctlPath string, deps initDependencie
 		AdapterPath:            adapterPath,
 		ACPReady:               adapterOK && !explicitPkgInvalid && launchOK,
 		NativeSandboxSupported: false,
-		NativeSandboxNote:      "no built-in agent sandbox flag; runs in isolated private HOME (opt-in Landlock available for research)",
+		NativeSandboxNote:      "no built-in agent sandbox flag; runs in isolated private HOME",
 		MissingDependencies:    missing,
 		Notes:                  notes,
 	}, pkgDir

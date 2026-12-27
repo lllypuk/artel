@@ -154,10 +154,10 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 	switch cur.Kind {
 	case ViewHelp:
 		return renderHelpBody(cur, width, bodyHeight)
-	case ViewKanbanGoals:
-		return renderKanbanGoalsBody(s, cur, width, bodyHeight, now)
 	case ViewKanbanTasks:
 		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
+	case ViewFlow:
+		return renderFlowBody(s, cur, width, bodyHeight)
 	case ViewAttention:
 		return renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
@@ -292,11 +292,10 @@ func renderFooter(s *State, width int) styledLine {
 	switch cur.Kind {
 	case ViewHelp:
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
-	case ViewKanbanGoals:
-		return styledLine{text: formatKanbanGoalsFooter(width), style: ansiReverse}
 	case ViewKanbanTasks:
-		filtered := cur.KanbanTasks != nil && cur.KanbanTasks.GoalID != ""
-		return styledLine{text: formatKanbanTasksFooter(width, filtered), style: ansiReverse}
+		return styledLine{text: formatKanbanTasksFooter(width), style: ansiReverse}
+	case ViewFlow:
+		return styledLine{text: formatFlowFooter(cur.Flow, width), style: ansiReverse}
 	case ViewAttention:
 		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequest:
@@ -998,6 +997,7 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, no
 		lines = append(lines, styledLine{
 			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(state), revReq, req.ID),
 		})
+		lines = appendRequestAcceptanceLines(lines, req, s.Secret)
 		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold, s.Secret)
 	}
 
@@ -1165,7 +1165,7 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Tab                — переход между блоком внимания и лентой",
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
-		"  b / t              — открыть канбан целей (Upstream) или всех задач (Downstream)",
+		"  b / t              — открыть канбан задач",
 		"",
 		"В деталях, «Время и ревью», «Приёмка и помощь», агентах, сравнении и истории карточки:",
 		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
@@ -1180,12 +1180,11 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",
-		"На досках канбана (цели Upstream и задачи Downstream):",
+		"На доске канбана задач:",
 		"  ← / → или h / l    — переход между колонками (на узком экране — смена колонки)",
 		"  ↑ / ↓ или j / k    — выбор карточки в колонке (PgUp/Dn, Home/g, End/G)",
 		"  Tab                — переход к следующей непустой колонке",
-		"  Enter              — из цели открыть её работы; из задачи открыть детали запроса",
-		"  a                  — открыть или показать все задачи без фильтра цели",
+		"  Enter              — открыть детали запроса выбранной задачи",
 		"  f                  — переключить фильтр проекта",
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",
@@ -1209,4 +1208,94 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		}
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func acceptanceStatusRU(status domain.RequestAcceptanceStatus) (string, string) {
+	switch status {
+	case domain.AcceptanceStatusAwaitingChecks:
+		return "ждёт обязательные проверки", ansiYellow
+	case domain.AcceptanceStatusChecksRunning:
+		return "обязательные проверки выполняются", ansiCyan
+	case domain.AcceptanceStatusChecksFailed:
+		return "обязательные проверки не пройдены", ansiRed
+	case domain.AcceptanceStatusChecksUnavailable:
+		return "обязательные проверки недоступны / заблокированы", ansiRed
+	case domain.AcceptanceStatusChecksWaived:
+		return "проверки: исключение владельца (waiver)", ansiYellow
+	case domain.AcceptanceStatusChecksPassed:
+		return "обязательные проверки пройдены", ansiGreen
+	default:
+		return "", ""
+	}
+}
+
+func appendRequestAcceptanceLines(lines []styledLine, req *domain.Request, secret string) []styledLine {
+	if req == nil {
+		return lines
+	}
+	if req.Continuation != nil {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf(" Продолжение: от %s (база %s, глубина %d)", ShortID(req.Continuation.ParentRequestID), ShortID(req.Continuation.PinnedBaseRevision), req.Continuation.ChainDepth),
+			style: ansiCyan,
+		})
+		if len(req.Continuation.CarriedUnmetChecks) > 0 {
+			lines = append(lines, styledLine{
+				text:  "   Незакрытые проверки родителя: " + SanitizeInline(strings.Join(req.Continuation.CarriedUnmetChecks, ", ")),
+				style: ansiYellow,
+			})
+		}
+	}
+	if req.Progress != nil {
+		p := req.Progress
+		envStyle := ansiGreen
+		if p.EnvironmentStatus == domain.EnvironmentUnavailable {
+			envStyle = ansiRed
+		}
+		lines = append(lines, styledLine{
+			text: fmt.Sprintf(" Статусы: карточки=%s (%d/%d) · проверки=%s · окружение=%s · результат=%s",
+				p.CardsAcceptance, p.AcceptedCards, p.TotalCards, p.VerificationReadiness, p.EnvironmentStatus, p.ResultReadiness),
+			style: envStyle,
+		})
+		for _, r := range p.EnvironmentUnavailableReasons {
+			lines = append(lines, styledLine{
+				text:  "   ! окружение недоступно: " + SanitizeInline(RedactSecret(r, secret)),
+				style: ansiRed,
+			})
+		}
+	}
+	if req.Workspace != nil && req.Workspace.State == "cleaned" {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf(" Worktree очищен (слит в %s), локальная ветка сохранена", SanitizeInline(req.Workspace.CleanedTargetBranch)),
+			style: ansiDim,
+		})
+	}
+	if req.AcceptanceCriteria == nil || len(req.AcceptanceCriteria.Checks) == 0 {
+		return lines
+	}
+	label, style := acceptanceStatusRU(req.AcceptanceStatus)
+	if label != "" {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf(" Приёмка (v%d): %s", req.AcceptanceCriteria.Version, label),
+			style: style,
+		})
+	}
+	for _, oc := range req.AcceptanceChecks {
+		line := fmt.Sprintf("   • [%s] %s: %s", oc.Kind, oc.CheckID, oc.Status)
+		if oc.Summary != "" {
+			line += " — " + SanitizeInline(RedactSecret(oc.Summary, secret))
+		}
+		ocStyle := ansiDim
+		switch oc.Status {
+		case string(domain.AcceptanceCheckPassed):
+			ocStyle = ansiGreen
+		case "waived":
+			ocStyle = ansiYellow
+		case string(domain.AcceptanceCheckFailed), string(domain.AcceptanceCheckUnavailable),
+			string(domain.AcceptanceCheckTimedOut), string(domain.AcceptanceCheckError),
+			string(domain.AcceptanceCheckInterrupted), "missing", "stale_revision":
+			ocStyle = ansiRed
+		}
+		lines = append(lines, styledLine{text: line, style: ocStyle})
+	}
+	return lines
 }

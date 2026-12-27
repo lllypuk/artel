@@ -224,7 +224,7 @@ func (f *deliveryGroupsCLIFixture) createAcceptedRequestWithGoalID(goal, goalID,
 		"requests", "move", "--endpoint", f.endpoint, "--agent-file", devFile, "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", rev,
 	)
 	mustCLIJSON[domain.RequestCard](f.t, 0,
-		"requests", "move", "--endpoint", f.endpoint, "--agent-file", coordFile, "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "accepted",
+		"requests", "move", "--endpoint", f.endpoint, "--agent-file", coordFile, "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "accepted",
 	)
 	mustCLIJSON[domain.Request](f.t, 0,
 		"requests", "close", "--endpoint", f.endpoint, "--agent-file", coordFile, "--request", req.ID,

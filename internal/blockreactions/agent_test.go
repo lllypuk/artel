@@ -194,7 +194,7 @@ func (e *testBlockEnv) createReviewBlockedRequest(goal string) (reqID, reviewID 
 		"state": "review", "expected_version": 2, "revision": headSHA,
 	}, nil)
 	e.callJSON(coord.Token, coord.Participant, http.MethodPost, path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 3, "reason": "verified",
+		"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 3, "reason": "verified",
 	}, nil)
 	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 1}
 	rvRes, err := e.store.MutateRequestVerified(ctx, store.RequestTarget{
@@ -798,5 +798,31 @@ func TestScopedWatchAndAgentExitResetRequiredOnDatabaseAndPortChange(t *testing.
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestDeterministicAnalyzerClassifiesAcceptanceCheckBlock(t *testing.T) {
+	analyzer := DeterministicAnalyzer{}
+	acRes := analyzer.Analyze(t.Context(), domain.BlockReaction{
+		ID:          "33333333-3333-4333-8333-333333333333",
+		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+	}, domain.BlockReactionContext{
+		RequestID:   "11111111-1111-4111-8111-111111111111",
+		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+		CauseCode:   domain.BlockCauseAcceptanceCheckUnavailable,
+		EventID:     "22222222-2222-4222-8222-222222222222",
+		AcceptanceCheck: &domain.BlockReactionAcceptanceCheckContext{
+			CheckRunID: "44444444-4444-4444-8444-444444444444",
+			CheckID:    "browser_form",
+			CheckKind:  "browser",
+			CheckState: "unavailable",
+			Profile:    "br_form",
+			Revision:   strings.Repeat("a", 40),
+		},
+	})
+	if acRes.Outcome != domain.BlockReactionAttemptRecommended || acRes.Recommendation == nil ||
+		acRes.Recommendation.Classification != domain.BlockCauseAcceptanceCheckUnavailable ||
+		acRes.Recommendation.RecommendedAction != domain.BlockActionInspectAcceptanceChecks {
+		t.Fatalf("expected typed acceptance_check recommendation, got %+v", acRes)
 	}
 }

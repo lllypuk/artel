@@ -420,6 +420,11 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	if active {
 		return domain.Conflict("request review is already pending or running")
 	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("request acceptance checks are in progress")
+	}
 	return nil
 }
 
@@ -430,13 +435,6 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
-		return domain.RequestReview{}, err
-	}
-	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return domain.RequestReview{}, err
-	}
-	if err := checkAllCardsSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, st); err != nil {
 		return domain.RequestReview{}, err
 	}
 	unresolved, err := t.hasUnresolvedDecisions()
@@ -509,35 +507,12 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
-	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return domain.RequestReview{}, err
-	}
-	hasGoalCols, err := hasColumn(t.ctx, t.tx, "request_reviews", "approved_goal_id")
-	if err != nil {
-		return domain.RequestReview{}, err
-	}
-	if hasGoalCols {
-		var goalID, goalVersion any
-		if st.Linked {
-			goalID = st.GoalID
-			goalVersion = st.ApprovedVersion
-		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
- id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record,approved_goal_id,approved_goal_version
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
-			rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
-			rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON), goalID, goalVersion); err != nil {
-			return domain.RequestReview{}, err
-		}
-	} else {
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
  id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?)`,
-			rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
-			rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
-			return domain.RequestReview{}, err
-		}
+		rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
+		rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
+		return domain.RequestReview{}, err
 	}
 	if err := supersedeReviewBlockNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededReviewSuperseded); err != nil {
 		return domain.RequestReview{}, err
@@ -606,17 +581,6 @@ func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revisio
 	}
 	if err := reviewMatchesCloseTarget(latest, t.RequestID, ws.BaseRevision, revision, cards); err != nil {
 		return err
-	}
-	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return err
-	}
-	ok, err := checkReviewEpicGoalMatchesTx(t.ctx, t.tx, latest.ID, st)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return domain.Conflict("revmux review confirmation is stale for current approved epic goal version")
 	}
 	return nil
 }
@@ -692,40 +656,12 @@ func setCoordinatorReviewAssignment(ctx context.Context, tx *sql.Tx, requestID s
 	return err
 }
 
-func loadCurrentDoneCardsAndTitles(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.VerifiedCard, []string, bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,
- json_extract(record,'$.version'),
- json_extract(record,'$.revision'),
- json_extract(record,'$.state'),
- json_extract(record,'$.title')
- FROM request_cards WHERE request_id=? ORDER BY id`, requestID)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	defer func() { _ = rows.Close() }()
-	var cards []domain.VerifiedCard
-	var titles []string
-	allDone := true
-	for rows.Next() {
-		var c domain.VerifiedCard
-		var state, title string
-		if err := rows.Scan(&c.CardID, &c.Version, &c.Revision, &state, &title); err != nil {
-			return nil, nil, false, err
-		}
-		if state != "done" {
-			allDone = false
-		}
-		cards = append(cards, c)
-		titles = append(titles, title)
-	}
-	return cards, titles, allDone && len(cards) > 0, rows.Err()
-}
-
 type reviewCandidate struct {
-	review      domain.RequestReview
-	projectID   string
-	projectRoot string
-	requestGoal string
+	review          domain.RequestReview
+	projectID       string
+	projectRoot     string
+	requestGoal     string
+	protocolVersion string
 }
 
 func decodeReviewCandidate(rawRV, rawReq []byte, projID, projRoot string) (*reviewCandidate, error) {
@@ -738,10 +674,11 @@ func decodeReviewCandidate(rawRV, rawReq []byte, projID, projRoot string) (*revi
 		return nil, err
 	}
 	return &reviewCandidate{
-		review:      rv,
-		projectID:   projID,
-		projectRoot: projRoot,
-		requestGoal: req.Goal,
+		review:          rv,
+		projectID:       projID,
+		projectRoot:     projRoot,
+		requestGoal:     req.Goal,
+		protocolVersion: req.ProtocolVersion,
 	}, nil
 }
 
@@ -752,7 +689,8 @@ func loadPendingReviewByIDTx(ctx context.Context, tx *sql.Tx, reviewID string) (
  FROM request_reviews rv
  JOIN work_requests r ON r.id=rv.request_id
  JOIN projects p ON p.id=r.project_id
- WHERE rv.id=? AND rv.state='pending'`, reviewID).Scan(&rawRV, &projID, &projRoot, &rawReq)
+ WHERE rv.id=? AND rv.state='pending'
+   AND `+requestSupportedProtocolSQL, reviewID).Scan(&rawRV, &projID, &projRoot, &rawReq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -775,9 +713,9 @@ func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string)
  JOIN acp_request_queue q ON q.request_id=r.id
  WHERE p.id=? AND p.archived=0
    AND json_extract(r.record,'$.state')='in_progress'
+   AND `+requestSupportedProtocolSQL+`
    AND rv.state='pending'
    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
-   AND `+requestEpicGoalApproved+`
    AND `+requestNoActiveExecutor+`
    AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn, q.served, r.rowid, rv.round
@@ -791,12 +729,15 @@ func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string)
 	return decodeReviewCandidate(rawRV, rawReq, projID, projRoot)
 }
 
-func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, maxRounds int) (RequestWorkspace, []string, string, error) {
+func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, protocolVersion string, maxRounds int) (RequestWorkspace, []string, string, error) {
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return RequestWorkspace{}, nil, "", domain.Conflict("unsupported request protocol version")
+	}
 	ws, hasWS, err := loadRequestWorkspace(ctx, tx, rv.RequestID)
 	if err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
-	cards, titles, allDone, err := loadCurrentDoneCardsAndTitles(ctx, tx, rv.RequestID)
+	cards, titles, ready, err := loadReadyCandidateCardsTx(ctx, tx, rv.RequestID, protocolVersion)
 	if err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
@@ -804,22 +745,12 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
-	st, err := loadRequestEpicGoalStateTx(ctx, tx, rv.RequestID)
-	if err != nil {
-		return RequestWorkspace{}, nil, "", err
-	}
-	goalMatches, err := checkReviewEpicGoalMatchesTx(ctx, tx, rv.ID, st)
-	if err != nil {
-		return RequestWorkspace{}, nil, "", err
-	}
 	switch {
-	case !goalMatches:
-		return ws, nil, "epic goal version changed before review execution", nil
 	case rv.Round > maxRounds:
 		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
 	case !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision:
 		return ws, nil, "request workspace changed before review execution", nil
-	case !allDone || !slices.Equal(cards, rv.Cards):
+	case !ready || !slices.Equal(cards, rv.Cards):
 		return ws, nil, "request cards changed before review execution", nil
 	case unresolved:
 		return ws, nil, "unresolved owner decisions block review execution", nil
@@ -829,7 +760,7 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 
 func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, projectID string, cand *reviewCandidate, maxRounds int) (*ClaimedReview, bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, maxRounds)
+	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, cand.protocolVersion, maxRounds)
 	if err != nil {
 		return nil, false, err
 	}
@@ -925,12 +856,17 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 		len(finish.Sources.Degraded) != 0 || finish.Sources.Expected < 1 || finish.Sources.Reported != finish.Sources.Expected {
 		return false, nil
 	}
-	var reqState string
+	var reqState, protocolVersion string
 	var archived bool
-	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'), p.archived
- FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id=?`, rv.RequestID).Scan(&reqState, &archived)
+	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'),
+ coalesce(json_extract(r.record,'$.protocol_version'),''),
+ p.archived
+ FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id=?`, rv.RequestID).Scan(&reqState, &protocolVersion, &archived)
 	if err != nil {
 		return false, err
+	}
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return false, domain.Conflict("unsupported request protocol version")
 	}
 	if archived || reqState != "in_progress" {
 		return false, nil
@@ -942,11 +878,11 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 	if !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision {
 		return false, nil
 	}
-	cards, _, allDone, err := loadCurrentDoneCardsAndTitles(ctx, tx, rv.RequestID)
+	cards, _, ready, err := loadReadyCandidateCardsTx(ctx, tx, rv.RequestID, protocolVersion)
 	if err != nil {
 		return false, err
 	}
-	if !allDone || !slices.Equal(cards, rv.Cards) {
+	if !ready || !slices.Equal(cards, rv.Cards) {
 		return false, nil
 	}
 	var unresolved bool
@@ -956,11 +892,7 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 	if unresolved {
 		return false, nil
 	}
-	st, err := loadRequestEpicGoalStateTx(ctx, tx, rv.RequestID)
-	if err != nil {
-		return false, err
-	}
-	return checkReviewEpicGoalMatchesTx(ctx, tx, rv.ID, st)
+	return true, nil
 }
 
 func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, maxRounds int, now string) error {
@@ -1068,6 +1000,13 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 	if err := json.Unmarshal(raw, &rv); err != nil {
 		return domain.RequestReview{}, err
 	}
+	var protocolVersion string
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", rv.RequestID).Scan(&protocolVersion); err != nil {
+		return domain.RequestReview{}, err
+	}
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return domain.RequestReview{}, domain.Conflict("unsupported request protocol version")
+	}
 	if finish.State == domain.RequestReviewPassed {
 		valid, err := verifyPassedReviewStillValid(ctx, tx, rv, finish)
 		if err != nil {
@@ -1130,7 +1069,12 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 	if err != nil || !hasReviews {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT record FROM request_reviews WHERE state='running' ORDER BY rowid")
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id = rv.request_id
+ WHERE rv.state='running'
+   AND `+requestSupportedProtocolSQL+`
+ ORDER BY rv.rowid`)
 	if err != nil {
 		return err
 	}
@@ -1182,11 +1126,12 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 }
 
 func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProjects map[string]bool) ([]domain.RequestReview, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT r.record, w.project_id
- FROM request_reviews r
- JOIN work_requests w ON w.id = r.request_id
- WHERE r.state = 'pending'
- ORDER BY r.rowid`)
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id = rv.request_id
+ WHERE rv.state = 'pending'
+   AND `+requestSupportedProtocolSQL+`
+ ORDER BY rv.rowid`)
 	if err != nil {
 		return nil, err
 	}

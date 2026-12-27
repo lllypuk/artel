@@ -19,10 +19,9 @@ const (
 // SaveRequestPlanInput is the coordinator-supplied payload for recording an
 // immutable version of one work request's shared plan.
 type SaveRequestPlanInput struct {
-	ExpectedEpicVersion *int64   `json:"expected_epic_version,omitempty"`
-	ExpectedVersion     int64    `json:"expected_version"`
-	Text                string   `json:"text"`
-	CardIDs             []string `json:"card_ids"`
+	ExpectedVersion int64    `json:"expected_version"`
+	Text            string   `json:"text"`
+	CardIDs         []string `json:"card_ids"`
 }
 
 func migrateRequestPlans(ctx context.Context, tx *sql.Tx, version int) error {
@@ -145,9 +144,6 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 	if err := t.authorizeRequestPlanWrite(); err != nil {
 		return Result{}, err
 	}
-	if err := t.checkEpicWriteBinding(in.ExpectedEpicVersion); err != nil {
-		return Result{}, err
-	}
 	m := requestPlanMutation(t.RequestTarget, key, in)
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
@@ -179,9 +175,6 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 		Author:    t.Actor,
 		CreatedAt: t.now,
 	}
-	if t.request.EpicWork != nil {
-		plan.EpicGoalVersion = t.request.EpicWork.Version
-	}
 	body, err := json.Marshal(plan)
 	if err != nil {
 		return Result{}, err
@@ -193,13 +186,16 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 		return Result{}, err
 	}
 	result := Result{Status: 200, Body: body}
-	if err := resultReceipt(ctx, tx, m, result); err != nil {
+	if err := resultReceiptWithClaim(ctx, tx, m, result, t.RequestTarget); err != nil {
 		return Result{}, err
 	}
 	return result, tx.Commit()
 }
 
 func (t *requestTx) checkRequestPlanWritable() error {
+	if err := t.requireSupportedProtocol(); err != nil {
+		return err
+	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return err
 	}
@@ -216,8 +212,12 @@ func (t *requestTx) checkRequestPlanWritable() error {
 	if active {
 		return domain.Conflict("request review is in progress")
 	}
-	_, err = checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
-	return err
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("request acceptance checks are in progress")
+	}
+	return nil
 }
 
 // ReadRequestPlan returns the latest (version == 0) or specific (version > 0)

@@ -95,7 +95,7 @@ def run_turn():
                 return
             for card in cards:
                 if card["state"] == "review":
-                    cli("move", "--card", card["id"], "--state", "done",
+                    cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                         "--expected-version", str(card["version"]), "--reason", "Проверено")
                     cli("close", "--revision", card["revision"], "--verification", "make test",
                         "--summary", "Готов базовый модуль")
@@ -122,16 +122,16 @@ def run_turn():
                 cli("add-card", "--title", "Модуль отчёта")
                 return
             card = cards[0]
-            if card["state"] == "review":
-                done_card = cli("move", "--card", card["id"], "--state", "done",
+            if card["state"] == "review" and card.get("review_status") == "pending_review":
+                done_card = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                                 "--expected-version", str(card["version"]), "--reason", "Принято на проверку")
                 cli("request-review", "--revision", done_card["revision"], "--verification", "make test",
                     "--card-version", f'{done_card["id"]}@{done_card["version"]}')
                 return
-            if card["state"] == "done" and reviews:
+            if card["state"] == "review" and card.get("review_status") == "accepted" and reviews:
                 latest = reviews[-1]
                 if latest["state"] == "failed":
-                    cli("move", "--card", card["id"], "--state", "development",
+                    cli("move", "--card", card["id"], "--state", "review", "--review-action", "rework",
                         "--expected-version", str(card["version"]), "--reason", "Доработать по ревью")
                     return
                 if latest["state"] == "passed":
@@ -151,13 +151,13 @@ def run_turn():
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
             cli("move", "--card", role, "--state", "review",
                 "--expected-version", str(moved["version"]), "--revision", sha)
-        elif card["state"] == "development":
+        elif card["state"] == "review" and card.get("review_status") == "rework_requested":
             Path("report.txt").write_text("v2-fixed\n", encoding="utf-8")
             subprocess.check_call(["git", "add", "report.txt"])
             subprocess.check_call(["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid",
                                    "commit", "-qm", "v2"])
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-            cli("move", "--card", role, "--state", "review",
+            cli("move", "--card", role, "--state", "review", "--review-action", "resubmit",
                 "--expected-version", str(card["version"]), "--revision", sha)
         return
 
@@ -1150,43 +1150,15 @@ def run_kanban_acceptance(root):
     app.bootstrap_projects()
 
     with app.daemon(configured=True):
-        goal = app.cli(
-            "epic-goals", "create",
+        req_a = app.cli(
+            "requests", "create",
             "--project", app.projects["alpha"],
-            "--brief", "Живой канбан E2E",
-        )
-        goal_id = goal["id"]
-        prop_file = kroot / "proposal.json"
-        prop_file.write_text(json.dumps({
-            "expected_version": 0,
-            "goal": "Сквозная проверка досок и живых файлов",
-            "boundaries": ["Локальная ревизия Git"],
-            "criteria": [
-                {"id": "c1", "description": "Шаг 1", "required": True, "check": "go test"},
-                {"id": "c2", "description": "Шаг 2", "required": True, "check": "go test"},
-            ],
-            "delivery_scope": [
-                {"key": "work-a", "title": "Активная работа А", "criteria_ids": ["c1"]},
-                {"key": "work-b", "title": "Зависимая работа Б", "criteria_ids": ["c2"], "depends_on": ["work-a"]},
-            ],
-        }), encoding="utf-8")
-        app.cli("epic-goals", "propose", "--project", app.projects["alpha"],
-                "--goal", goal_id, "--file", str(prop_file))
-        approved = app.cli(
-            "epic-goals", "decide",
-            "--project", app.projects["alpha"],
-            "--goal", goal_id,
-            "--expected-version", "1",
-            "--decision", "approved",
-            "--request-id", str(uuid.uuid4()),
-        )
-        links = {item["delivery_item_key"]: item["request_id"] for item in approved["requests"]}
-        req_a, req_b = links["work-a"], links["work-b"]
-        assert req_a and req_b and req_a != req_b, links
+            "--goal", "Активная работа А для живого канбана",
+        )["id"]
 
-        # Wait until work-a developer has its verified worktree ready and card in development.
+        # Wait until req_a developer has its verified worktree ready and card in development.
         app.wait_until(
-            "work-a developer running",
+            "req_a developer running",
             lambda: any(
                 item["request_id"] == req_a and item["role"] == "developer"
                 for item in app.cli("stats", "project", "--project", app.projects["alpha"])["live"]["running"]
@@ -1194,7 +1166,7 @@ def run_kanban_acceptance(root):
             timeout=20.0,
         )
         ws_a = app.wait_until(
-            "work-a workspace ready",
+            "req_a workspace ready",
             lambda: (lambda w: w if w and w.get("state") == "ready" else None)(
                 app.cli("requests", "show", "--request", req_a).get("workspace")
             ),
@@ -1202,6 +1174,14 @@ def run_kanban_acceptance(root):
         )
         ws_dir = Path(ws_a["path"])
         assert ws_dir.is_dir(), ws_dir
+
+        # Second ordinary request in the same limit-1 project stays in Ожидание (cardless).
+        req_b = app.cli(
+            "requests", "create",
+            "--project", app.projects["alpha"],
+            "--goal", "Ожидающая работа Б",
+        )["id"]
+        assert req_a and req_b and req_a != req_b
 
         with GetOnlyAuditProxy(app.endpoint) as proxy:
             proxy_thread = threading.Thread(target=proxy.serve_forever)
@@ -1219,31 +1199,24 @@ def run_kanban_acceptance(root):
                         screen = PtyScreen(master_fd)
                         screen.wait_for("main overview loaded", lambda f: "Альфа" in f and "Свежие" in f)
 
-                        # 1. Open Upstream goals via 'b'.
+                        # 1. Open Kanban tasks directly via 'b', showing both req_b (waiting, cardless) and req_a (development card).
                         screen.send("b")
                         screen.wait_for(
-                            "upstream kanban with epic goal",
-                            lambda f: "КАНБАН ЦЕЛЕЙ (Upstream)" in f and "В работе (1)" in f and "Сквозная проверка" in f,
-                        )
-
-                        # 2. Enter opens Downstream filtered to this goal showing both work-a (development) and work-b (waiting, cardless).
-                        screen.send("\r")
-                        screen.wait_for(
-                            "downstream kanban with active card and waiting dependent work",
+                            "kanban tasks with active card and waiting request",
                             lambda f: (
-                                "КАНБАН ЗАДАЧ (Downstream)" in f
+                                "КАНБАН ЗАДАЧ" in f
                                 and "Ожидание (1)" in f
                                 and "Разработка (1)" in f
                                 and "Разработка движка" in f
                             ),
                         )
 
-                        # 3. Move right to Разработка (work-a card) and open Request details via Enter.
+                        # 2. Move right to Разработка (req_a card) and open Request details via Enter.
                         screen.send("\x1b[C")
-                        screen.wait_for("work-a card highlighted", lambda f: "▸ Разработка движка" in f)
+                        screen.wait_for("req_a card highlighted", lambda f: "▸ Разработка движка" in f)
                         screen.send("\r")
                         screen.wait_for(
-                            "work-a request detail with clean files",
+                            "req_a request detail with clean files",
                             lambda f: (
                                 "ДЕТАЛИ ЗАПРОСА" in f
                                 and "Изменённые файлы рабочей копии:" in f
@@ -1251,7 +1224,7 @@ def run_kanban_acceptance(root):
                             ),
                         )
 
-                        # 4. Write an uncommitted file in the verified worktree -> refresh -> visible!
+                        # 3. Write an uncommitted file in the verified worktree -> refresh -> visible!
                         live_file = ws_dir / "kanban_live_probe.txt"
                         live_file.write_text("uncommitted edit\n", encoding="utf-8")
                         screen.send("r")
@@ -1260,7 +1233,7 @@ def run_kanban_acceptance(root):
                             lambda f: "kanban_live_probe.txt" in f,
                         )
 
-                        # 5. Revert (remove) file -> refresh -> disappears!
+                        # 4. Revert (remove) file -> refresh -> disappears!
                         live_file.unlink()
                         screen.send("r")
                         screen.wait_for(
@@ -1268,22 +1241,20 @@ def run_kanban_acceptance(root):
                             lambda f: "Изменений относительно базы нет" in f and "kanban_live_probe.txt" not in f,
                         )
 
-                        # 6. Existing report 't' works from Kanban-opened ViewRequest, and Esc restores everything.
+                        # 5. Existing report 't' works from Kanban-opened ViewRequest, and Esc restores everything.
                         screen.send("t")
                         screen.wait_for("report accessible from kanban detail", lambda f: "ВРЕМЯ И РЕВЬЮ" in f)
                         screen.send("\x1b")
                         screen.wait_for("back to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f)
                         screen.send("\x1b")
                         screen.wait_for(
-                            "back to Downstream preserving Разработка selection",
-                            lambda f: "КАНБАН ЗАДАЧ (Downstream)" in f and "▸ Разработка движка" in f,
+                            "back to Kanban preserving Разработка selection",
+                            lambda f: "КАНБАН ЗАДАЧ" in f and "▸ Разработка движка" in f,
                         )
-                        screen.send("\x1b")
-                        screen.wait_for("back to Upstream preserving goal", lambda f: "КАНБАН ЦЕЛЕЙ (Upstream)" in f)
                         screen.send("\x1b")
                         screen.wait_for("back to overview", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
 
-                        # 7. Narrow terminal (58x24) single-column Downstream mode with neighbor strip.
+                        # 6. Narrow terminal (58x24) single-column Kanban mode with neighbor strip.
                         set_pty_winsize(slave_fd, 24, 58)
                         os.kill(proc.pid, signal.SIGWINCH)
                         screen.send("t")
@@ -1297,6 +1268,28 @@ def run_kanban_acceptance(root):
                         )
                         for line in narrow.splitlines():
                             assert len(line.rstrip()) <= 58, f"narrow kanban exceeded 58 cols: {line!r}"
+
+                        # 7. Flow metrics screen (f -> summary -> Enter list -> Enter unit -> Esc back).
+                        set_pty_winsize(slave_fd, 28, 110)
+                        os.kill(proc.pid, signal.SIGWINCH)
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview before flow", lambda f: "Artel — обзор всех проектов" in f)
+                        cli_flow = app.cli("stats", "flow", "--project", app.projects["alpha"])
+                        screen.send("f")
+                        screen.wait_for(
+                            "flow summary rendered matching CLI WIP",
+                            lambda f: "Поток ·" in f and f"WIP: {cli_flow['summary']['wip']}" in f,
+                        )
+                        screen.send("\r")
+                        screen.wait_for("flow WIP list rendered", lambda f: "Список: wip" in f)
+                        screen.send("\r")
+                        screen.wait_for("flow unit history rendered", lambda f: "Задача " in f and "Попытки" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to flow WIP list", lambda f: "Список: wip" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to flow summary", lambda f: "Поток ·" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview after flow", lambda f: "Artel — обзор всех проектов" in f)
 
                         screen.send("q")
                         assert proc.wait(timeout=5) == 0
@@ -1312,9 +1305,10 @@ def run_kanban_acceptance(root):
                 proxy_thread.join(timeout=5)
 
             assert proxy.methods == {"GET"}, f"non-GET methods observed: {proxy.methods}"
-            assert "/v1/kanban/goals" in proxy.paths, proxy.paths
+            assert "/v1/kanban/goals" not in proxy.paths, proxy.paths
             assert "/v1/kanban/tasks" in proxy.paths, proxy.paths
             assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
+            assert any(p.startswith(f"/v1/stats/projects/{app.projects['alpha']}/flow") for p in proxy.paths), proxy.paths
 
 
 def main():

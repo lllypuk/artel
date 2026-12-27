@@ -38,6 +38,8 @@ type requestEventPayload struct {
 	Participant string `json:"participant,omitempty"`
 	ReviewID    string `json:"review_id,omitempty"`
 	ReviewState string `json:"review_state,omitempty"`
+	CheckRunID  string `json:"check_run_id,omitempty"`
+	CheckState  string `json:"check_state,omitempty"`
 }
 
 func migrateRequestEvents(ctx context.Context, tx *sql.Tx, version int) error {
@@ -88,6 +90,20 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 				Participant: participant,
 				ReviewID:    ev.ReviewID,
 				ReviewState: ev.ReviewState,
+			}, nil
+		case domain.RequestBlockSourceAcceptanceCheck:
+			if !domain.ValidRequestBlockCheckState(ev.CheckState) {
+				return requestEventPayload{}, domain.Invalid("invalid check_state for work_blocked")
+			}
+			participant := ""
+			if ev.Participant == domain.Coordinator {
+				participant = domain.Coordinator
+			}
+			return requestEventPayload{
+				BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+				Participant: participant,
+				CheckRunID:  ev.CheckRunID,
+				CheckState:  ev.CheckState,
 			}, nil
 		default:
 			return requestEventPayload{}, domain.Invalid("invalid block_source for work_blocked")
@@ -218,6 +234,8 @@ func (s *Store) RequestEvents(ctx context.Context, q RequestEventQuery) (Request
 		ev.Participant = payload.Participant
 		ev.ReviewID = payload.ReviewID
 		ev.ReviewState = payload.ReviewState
+		ev.CheckRunID = payload.CheckRunID
+		ev.CheckState = payload.CheckState
 		page.Events = append(page.Events, ev)
 	}
 	if err = rows.Err(); err != nil {

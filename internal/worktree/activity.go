@@ -32,6 +32,9 @@ const (
 	DefaultActivityMaxBytes = 512 * 1024
 
 	maxActivityPathBytes = 512
+
+	ignoreGitStderr = false
+	rejectGitStderr = true
 )
 
 // ErrActivityOutputLimit reports that read-only Git path output exceeded the
@@ -39,15 +42,19 @@ const (
 // treated as a valid snapshot.
 var ErrActivityOutputLimit = errors.New("worktree activity output exceeded stream limit")
 
+// ErrWorktreeDirty reports that a verified request worktree has staged,
+// unstaged, or non-ignored untracked changes relative to its bound HEAD.
+var ErrWorktreeDirty = errors.New("worktree has uncommitted changes")
+
 // ActivityOptions tunes timeouts, bounds, and test hooks for ObserveActivity.
 type ActivityOptions struct {
 	Timeout  time.Duration
 	MaxPaths int
 	MaxBytes int
 
-	// AfterReadHook is an optional test hook invoked after the first Git path
-	// read and before post-read re-verification to test concurrent commits and
-	// binding drift deterministically.
+	// AfterReadHook is an optional test hook invoked after the first read-only
+	// Git read and before post-read re-verification to test concurrent commits
+	// and binding drift deterministically.
 	AfterReadHook func()
 }
 
@@ -88,7 +95,7 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 	defer cancel()
 
 	for attempt := range 2 {
-		verifiedBefore, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes)
+		verifiedBefore, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes, ignoreGitStderr)
 		if err != nil {
 			return WorkspaceActivity{}, err
 		}
@@ -99,7 +106,7 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 		if attempt == 0 && opts.AfterReadHook != nil {
 			opts.AfterReadHook()
 		}
-		verifiedAfter, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes)
+		verifiedAfter, err := m.verifyActivityBinding(actCtx, binding, DefaultActivityMaxBytes, ignoreGitStderr)
 		if err != nil {
 			return WorkspaceActivity{}, err
 		}
@@ -123,7 +130,135 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 	return WorkspaceActivity{}, fmt.Errorf("%w: worktree observation could not stabilize", ErrWorkspaceAmbiguous)
 }
 
-func (m Manager) verifyActivityBinding(ctx context.Context, binding store.RequestWorkspace, maxBytes int) (VerifiedWorkspace, error) {
+// VerifyCleanWorkspace verifies a ready request workspace binding read-only
+// without creating or repairing the checkout. It proves that the worktree is
+// on its bound branch, HEAD matches the branch tip, and the index, working
+// tree, and non-ignored untracked files are clean relative to HEAD. Any Git
+// failure, unsafe filter, submodule uncertainty, or concurrent drift fails
+// closed.
+func (m Manager) VerifyCleanWorkspace(ctx context.Context, binding store.RequestWorkspace, opts ActivityOptions) (VerifiedWorkspace, error) {
+	opts = normalizeActivityOptions(opts)
+	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	before, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes, rejectGitStderr)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	if err := verifyCleanTreeRelativeToHead(checkCtx, before, opts.MaxBytes); err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	if opts.AfterReadHook != nil {
+		opts.AfterReadHook()
+	}
+	after, err := m.verifyActivityBinding(checkCtx, binding, DefaultActivityMaxBytes, rejectGitStderr)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	if after.HeadRevision != before.HeadRevision || after.BranchRevision != before.BranchRevision || after.Binding != before.Binding {
+		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree changed during clean verification", ErrWorkspaceAmbiguous)
+	}
+	// A tree-only change (edited tracked file or new non-ignored file) does not
+	// alter refs or binding, so cleanliness must be re-proved after binding
+	// revalidation before the caller records a clean start snapshot.
+	if err := verifyCleanTreeRelativeToHead(checkCtx, after, opts.MaxBytes); err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	return after, nil
+}
+
+// VerifyCleanTree re-checks that the verified worktree still points at its
+// verified HEAD and stays clean relative to it using only read-only Git
+// primitives. Callers may invoke it under WithLockedTip before committing a
+// verified finish.
+func (v VerifiedWorkspace) VerifyCleanTree(ctx context.Context, opts ActivityOptions) error {
+	opts = normalizeActivityOptions(opts)
+	if v.Binding.State != store.RequestWorkspaceReady {
+		return ErrWorkspaceNotReady
+	}
+	if !validAnyCommitSHA(v.HeadRevision) || v.HeadRevision != v.BranchRevision {
+		return fmt.Errorf("%w: verified worktree head mismatch", ErrRevisionMismatch)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	return verifyCleanTreeRelativeToHead(checkCtx, v, opts.MaxBytes)
+}
+
+// AncestorOfHead reports whether ancestor is a commit object in the bound
+// repository and an ancestor of the verified worktree HEAD. It performs only
+// read-only Git queries and fails closed on uncertainty.
+func (v VerifiedWorkspace) AncestorOfHead(ctx context.Context, ancestor string, opts ActivityOptions) (bool, error) {
+	opts = normalizeActivityOptions(opts)
+	if v.Binding.State != store.RequestWorkspaceReady {
+		return false, ErrWorkspaceNotReady
+	}
+	if !validAnyCommitSHA(v.HeadRevision) || !validAnyCommitSHA(ancestor) || len(v.HeadRevision) != len(ancestor) {
+		return false, fmt.Errorf("%w: canonical commit SHA required", ErrInvalidInput)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	objectFormat := "sha1"
+	if len(v.HeadRevision) == 64 {
+		objectFormat = "sha256"
+	}
+	commitOK, err := isCommitObjectActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, objectFormat, opts.MaxBytes, rejectGitStderr)
+	if err != nil {
+		return false, err
+	}
+	if !commitOK {
+		return false, fmt.Errorf("%w: ancestor %s is not a commit object", ErrAncestryViolation, ancestor)
+	}
+	return isAncestorActivityRO(checkCtx, v.Binding.ProjectRoot, ancestor, v.HeadRevision, opts.MaxBytes, rejectGitStderr)
+}
+
+// verifyCleanTreeRelativeToHead proves a clean recovery tree fail-closed. Every
+// Git query here treats any stderr output as uncertainty because Git can warn
+// about a skipped unreadable directory and still exit successfully.
+func verifyCleanTreeRelativeToHead(ctx context.Context, verified VerifiedWorkspace, maxBytes int) error {
+	wtPath := verified.Binding.WorktreePath
+	gitDir := verified.Binding.Identity.AdminGitDir
+	if err := rejectUnsafeActivityGitFilters(ctx, wtPath, maxBytes, rejectGitStderr); err != nil {
+		return err
+	}
+	head, _, err := gitRunActivityString(ctx, wtPath, gitDir, wtPath, maxBytes, rejectGitStderr,
+		"rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil || head != verified.HeadRevision {
+		return gitFailure(err, fmt.Errorf("%w: worktree HEAD does not match verified revision", ErrBranchMismatch))
+	}
+	queries := [][]string{
+		// Index vs HEAD: staged changes even if reverted or deleted on disk.
+		{"diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-only", "-z", verified.HeadRevision, "--"},
+		// Working tree vs HEAD: unstaged edits and deletions.
+		{"diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-only", "-z", verified.HeadRevision, "--"},
+		// New untracked non-ignored files in the worktree.
+		{"ls-files", "--others", "--exclude-standard", "-z", "--"},
+	}
+	for _, args := range queries {
+		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, maxBytes, rejectGitStderr, args...)
+		if err != nil {
+			return err
+		}
+		if len(raw) != 0 {
+			return ErrWorktreeDirty
+		}
+	}
+	hidden, err := worktreeHasHiddenIndexFlags(ctx, verified.Binding)
+	if err != nil {
+		return err
+	}
+	if hidden {
+		return fmt.Errorf("%w: assume-unchanged or skip-worktree index entries prevent a clean-tree proof", ErrWorkspaceAmbiguous)
+	}
+	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, verified.Binding, rejectGitStderr)
+	if err != nil {
+		return err
+	}
+	if hasSubmodules {
+		return fmt.Errorf("%w: submodule entries prevent a clean-tree proof", ErrWorkspaceAmbiguous)
+	}
+	return nil
+}
+
+func (m Manager) verifyActivityBinding(ctx context.Context, binding store.RequestWorkspace, maxBytes int, strict bool) (VerifiedWorkspace, error) {
 	if binding.State != store.RequestWorkspaceReady {
 		return VerifiedWorkspace{}, ErrWorkspaceNotReady
 	}
@@ -152,11 +287,11 @@ func (m Manager) verifyActivityBinding(ctx context.Context, binding store.Reques
 	if err := validateProjectRootPath(binding.ProjectRoot); err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	return verifyActivityGitBinding(ctx, binding, maxBytes)
+	return verifyActivityGitBinding(ctx, binding, maxBytes, strict)
 }
 
-func verifyActivityGitBinding(ctx context.Context, binding store.RequestWorkspace, maxBytes int) (VerifiedWorkspace, error) {
-	repo, err := inspectRepoIdentityActivityRO(ctx, binding.ProjectRoot, maxBytes)
+func verifyActivityGitBinding(ctx context.Context, binding store.RequestWorkspace, maxBytes int, strict bool) (VerifiedWorkspace, error) {
+	repo, err := inspectRepoIdentityActivityRO(ctx, binding.ProjectRoot, maxBytes, strict)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -166,26 +301,26 @@ func verifyActivityGitBinding(ctx context.Context, binding store.RequestWorkspac
 	if !validSHAForFormat(binding.BaseRevision, repo.objectFormat) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: base revision length does not match repository object format", ErrInvalidInput)
 	}
-	entries, err := listWorktreesActivityRO(ctx, binding.ProjectRoot, maxBytes)
+	entries, err := listWorktreesActivityRO(ctx, binding.ProjectRoot, maxBytes, strict)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	verified, err := verifyWorktreeGitActivityRO(ctx, binding, repo.objectFormat, entries, maxBytes)
+	verified, err := verifyWorktreeGitActivityRO(ctx, binding, repo.objectFormat, entries, maxBytes, strict)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	if err := rejectUnsafeActivityGitFilters(ctx, binding.WorktreePath, maxBytes); err != nil {
+	if err := rejectUnsafeActivityGitFilters(ctx, binding.WorktreePath, maxBytes, strict); err != nil {
 		return VerifiedWorkspace{}, err
 	}
 	return verified, nil
 }
 
-func inspectRepoIdentityActivityRO(ctx context.Context, projectRoot string, maxBytes int) (repoIdentity, error) {
-	isBare, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, "rev-parse", "--is-bare-repository")
+func inspectRepoIdentityActivityRO(ctx context.Context, projectRoot string, maxBytes int, strict bool) (repoIdentity, error) {
+	isBare, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, strict, "rev-parse", "--is-bare-repository")
 	if err != nil || isBare != "false" {
 		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: non-bare Git worktree required", ErrInvalidRepository))
 	}
-	topLevel, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	topLevel, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, strict, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil {
 		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: repository toplevel unavailable", ErrInvalidRepository))
 	}
@@ -195,11 +330,11 @@ func inspectRepoIdentityActivityRO(ctx context.Context, projectRoot string, maxB
 	if resolved, e := filepath.EvalSymlinks(topLevel); e != nil || resolved != projectRoot {
 		return repoIdentity{}, fmt.Errorf("%w: project root must be a Git checkout root", ErrInvalidRepository)
 	}
-	objectFormat, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, "rev-parse", "--show-object-format=storage")
+	objectFormat, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, strict, "rev-parse", "--show-object-format=storage")
 	if err != nil || (objectFormat != "sha1" && objectFormat != "sha256") {
 		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: unsupported repository object format", ErrInvalidRepository))
 	}
-	commonDir, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	commonDir, _, err := gitRunActivityString(ctx, projectRoot, "", "", maxBytes, strict, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: repository common-dir unavailable", ErrInvalidRepository))
 	}
@@ -216,34 +351,34 @@ func inspectRepoIdentityActivityRO(ctx context.Context, projectRoot string, maxB
 	return repoIdentity{commonDir: commonDir, objectFormat: objectFormat}, nil
 }
 
-func listWorktreesActivityRO(ctx context.Context, repoDir string, maxBytes int) ([]worktreeEntry, error) {
-	out, _, err := gitRunActivityStream(ctx, repoDir, "", "", maxBytes, "worktree", "list", "--porcelain", "-z")
+func listWorktreesActivityRO(ctx context.Context, repoDir string, maxBytes int, strict bool) ([]worktreeEntry, error) {
+	out, _, err := gitRunActivityStream(ctx, repoDir, "", "", maxBytes, strict, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, gitFailure(err, fmt.Errorf("%w: cannot list git worktrees", ErrInvalidRepository))
 	}
 	return parseWorktreesPorcelainZ(out)
 }
 
-func verifyWorktreeInternalActivityRO(ctx context.Context, binding store.RequestWorkspace, maxBytes int) (string, error) {
+func verifyWorktreeInternalActivityRO(ctx context.Context, binding store.RequestWorkspace, maxBytes int, strict bool) (string, error) {
 	dotGitInfo, err := os.Lstat(filepath.Join(binding.WorktreePath, ".git"))
 	if err != nil || !dotGitInfo.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: linked worktree .git file missing or invalid", ErrWorkspaceReplaced)
 	}
-	topLevel, _, err := gitRunActivityString(ctx, binding.WorktreePath, "", "", maxBytes, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	topLevel, _, err := gitRunActivityString(ctx, binding.WorktreePath, "", "", maxBytes, strict, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil || local.CheckNoSymlinks(topLevel) != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: worktree toplevel invalid", ErrWorkspaceReplaced))
 	}
 	if resolved, e := filepath.EvalSymlinks(topLevel); e != nil || resolved != binding.WorktreePath {
 		return "", fmt.Errorf("%w: worktree toplevel mismatch", ErrWorkspaceReplaced)
 	}
-	commonDir, _, err := gitRunActivityString(ctx, binding.WorktreePath, "", "", maxBytes, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	commonDir, _, err := gitRunActivityString(ctx, binding.WorktreePath, "", "", maxBytes, strict, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || local.CheckNoSymlinks(commonDir) != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: worktree common-dir invalid", ErrWorkspaceReplaced))
 	}
 	if resolved, e := filepath.EvalSymlinks(commonDir); e != nil || resolved != binding.RepoCommonDir {
 		return "", fmt.Errorf("%w: worktree belongs to different repository", ErrWorkspaceReplaced)
 	}
-	wtGitDir, _, err := gitRunActivityString(ctx, binding.WorktreePath, "", "", maxBytes, "rev-parse", "--path-format=absolute", "--git-dir")
+	wtGitDir, _, err := gitRunActivityString(ctx, binding.WorktreePath, "", "", maxBytes, strict, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil || local.CheckNoSymlinks(wtGitDir) != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: worktree git-dir invalid", ErrWorkspaceReplaced))
 	}
@@ -258,11 +393,11 @@ func verifyWorktreeInternalActivityRO(ctx context.Context, binding store.Request
 	return wtGitDir, nil
 }
 
-func isCommitObjectActivityRO(ctx context.Context, repoDir, sha, objectFormat string, maxBytes int) (bool, error) {
+func isCommitObjectActivityRO(ctx context.Context, repoDir, sha, objectFormat string, maxBytes int, strict bool) (bool, error) {
 	if !validSHAForFormat(sha, objectFormat) {
 		return false, nil
 	}
-	kind, code, err := gitRunActivityString(ctx, repoDir, "", "", maxBytes, "cat-file", "-t", sha)
+	kind, code, err := gitRunActivityString(ctx, repoDir, "", "", maxBytes, strict, "cat-file", "-t", sha)
 	if err != nil {
 		if code > 0 {
 			return false, nil
@@ -272,9 +407,9 @@ func isCommitObjectActivityRO(ctx context.Context, repoDir, sha, objectFormat st
 	return kind == "commit", nil
 }
 
-func lookupBranchRefActivityRO(ctx context.Context, repoDir, branch, objectFormat string, maxBytes int) (string, bool, error) {
+func lookupBranchRefActivityRO(ctx context.Context, repoDir, branch, objectFormat string, maxBytes int, strict bool) (string, bool, error) {
 	ref := "refs/heads/" + branch
-	out, _, err := gitRunActivityString(ctx, repoDir, "", "", maxBytes, "for-each-ref", "--format=%(refname)\t%(objectname)", "--", ref)
+	out, _, err := gitRunActivityString(ctx, repoDir, "", "", maxBytes, strict, "for-each-ref", "--format=%(refname)\t%(objectname)", "--", ref)
 	if err != nil {
 		return "", false, err
 	}
@@ -289,7 +424,7 @@ func lookupBranchRefActivityRO(ctx context.Context, repoDir, branch, objectForma
 		if !validSHAForFormat(sha, objectFormat) {
 			return "", true, fmt.Errorf("%w: invalid branch commit SHA for %s", ErrBranchMismatch, branch)
 		}
-		commitOK, err := isCommitObjectActivityRO(ctx, repoDir, sha, objectFormat, maxBytes)
+		commitOK, err := isCommitObjectActivityRO(ctx, repoDir, sha, objectFormat, maxBytes, strict)
 		if err != nil || !commitOK {
 			return "", true, gitFailure(err, fmt.Errorf("%w: branch %s does not point to a commit", ErrBranchMismatch, branch))
 		}
@@ -298,8 +433,8 @@ func lookupBranchRefActivityRO(ctx context.Context, repoDir, branch, objectForma
 	return "", false, nil
 }
 
-func isAncestorActivityRO(ctx context.Context, repoDir, ancestor, descendant string, maxBytes int) (bool, error) {
-	_, code, err := gitRunActivityStream(ctx, repoDir, "", "", maxBytes, "merge-base", "--is-ancestor", ancestor, descendant)
+func isAncestorActivityRO(ctx context.Context, repoDir, ancestor, descendant string, maxBytes int, strict bool) (bool, error) {
+	_, code, err := gitRunActivityStream(ctx, repoDir, "", "", maxBytes, strict, "merge-base", "--is-ancestor", ancestor, descendant)
 	if err == nil {
 		return true, nil
 	}
@@ -315,12 +450,13 @@ func verifyWorktreeGitActivityRO(
 	objectFormat string,
 	entries []worktreeEntry,
 	maxBytes int,
+	strict bool,
 ) (VerifiedWorkspace, error) {
 	matched, err := matchRegisteredWorktree(entries, binding)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	wtGitDir, err := verifyWorktreeInternalActivityRO(ctx, binding, maxBytes)
+	wtGitDir, err := verifyWorktreeInternalActivityRO(ctx, binding, maxBytes, strict)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -328,28 +464,28 @@ func verifyWorktreeGitActivityRO(
 		return VerifiedWorkspace{}, err
 	}
 	wantRef := "refs/heads/" + binding.Branch
-	symRef, _, err := gitRunActivityString(ctx, binding.WorktreePath, wtGitDir, binding.WorktreePath, maxBytes, "symbolic-ref", "-q", "HEAD")
+	symRef, _, err := gitRunActivityString(ctx, binding.WorktreePath, wtGitDir, binding.WorktreePath, maxBytes, strict, "symbolic-ref", "-q", "HEAD")
 	if err != nil || symRef != wantRef {
 		return VerifiedWorkspace{}, gitFailure(err, fmt.Errorf("%w: worktree HEAD is not on %s", ErrBranchMismatch, wantRef))
 	}
-	headSHA, _, err := gitRunActivityString(ctx, binding.WorktreePath, wtGitDir, binding.WorktreePath, maxBytes, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	headSHA, _, err := gitRunActivityString(ctx, binding.WorktreePath, wtGitDir, binding.WorktreePath, maxBytes, strict, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || !validSHAForFormat(headSHA, objectFormat) {
 		return VerifiedWorkspace{}, gitFailure(err, fmt.Errorf("%w: worktree HEAD commit invalid", ErrBranchMismatch))
 	}
-	if ok, err := isCommitObjectActivityRO(ctx, binding.WorktreePath, headSHA, objectFormat, maxBytes); err != nil || !ok {
+	if ok, err := isCommitObjectActivityRO(ctx, binding.WorktreePath, headSHA, objectFormat, maxBytes, strict); err != nil || !ok {
 		return VerifiedWorkspace{}, gitFailure(err, fmt.Errorf("%w: worktree HEAD is not a commit", ErrBranchMismatch))
 	}
-	branchSHA, exists, err := lookupBranchRefActivityRO(ctx, binding.ProjectRoot, binding.Branch, objectFormat, maxBytes)
+	branchSHA, exists, err := lookupBranchRefActivityRO(ctx, binding.ProjectRoot, binding.Branch, objectFormat, maxBytes, strict)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
 	if !exists || branchSHA != headSHA || (matched.head != "" && matched.head != headSHA) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree HEAD %s diverges from branch ref %s", ErrBranchMismatch, headSHA, branchSHA)
 	}
-	if ok, err := isCommitObjectActivityRO(ctx, binding.ProjectRoot, binding.BaseRevision, objectFormat, maxBytes); err != nil || !ok {
+	if ok, err := isCommitObjectActivityRO(ctx, binding.ProjectRoot, binding.BaseRevision, objectFormat, maxBytes, strict); err != nil || !ok {
 		return VerifiedWorkspace{}, gitFailure(err, fmt.Errorf("%w: pinned base %s is missing from repository", ErrAncestryViolation, binding.BaseRevision))
 	}
-	descends, err := isAncestorActivityRO(ctx, binding.ProjectRoot, binding.BaseRevision, headSHA, maxBytes)
+	descends, err := isAncestorActivityRO(ctx, binding.ProjectRoot, binding.BaseRevision, headSHA, maxBytes, strict)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -359,8 +495,8 @@ func verifyWorktreeGitActivityRO(
 	return VerifiedWorkspace{Binding: binding, HeadRevision: headSHA, BranchRevision: branchSHA}, nil
 }
 
-func rejectUnsafeActivityGitFilters(ctx context.Context, dir string, maxBytes int) error {
-	out, _, err := gitRunActivityStream(ctx, dir, "", "", maxBytes, "config", "--list", "-z")
+func rejectUnsafeActivityGitFilters(ctx context.Context, dir string, maxBytes int, strict bool) error {
+	out, _, err := gitRunActivityStream(ctx, dir, "", "", maxBytes, strict, "config", "--list", "-z")
 	if err != nil {
 		return gitFailure(err, fmt.Errorf("%w: cannot inspect repository Git config", ErrInvalidRepository))
 	}
@@ -401,7 +537,7 @@ func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorks
 		if remaining <= 0 {
 			return nil, false, ErrActivityOutputLimit
 		}
-		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, remaining, args...)
+		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, remaining, false, args...)
 		if err != nil {
 			return nil, false, err
 		}
@@ -417,22 +553,31 @@ func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorks
 			}
 		}
 	}
-	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, binding)
+	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, binding, ignoreGitStderr)
 	if err != nil {
 		return nil, false, err
 	}
 	return out, hasSubmodules, nil
 }
 
-// worktreeHasGitlinkEntries inspects only the superproject index for mode 160000
-// gitlink entries without entering any submodule or buffering the full index.
-func worktreeHasGitlinkEntries(ctx context.Context, binding store.RequestWorkspace) (bool, error) {
+func scanWorktreeLSFiles(
+	ctx context.Context,
+	binding store.RequestWorkspace,
+	lsFlag string,
+	strict bool,
+	scan func(io.Reader) (bool, error),
+) (bool, error) {
 	wtPath := binding.WorktreePath
 	gitDir := binding.Identity.AdminGitDir
-	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", "--stage", "-z", "--")
+	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", lsFlag, "-z", "--")
 	cmd := gitCommand(ctx, wtPath, true, args...)
 	cmd.Env = researchGitEnv(true)
-	cmd.Stderr = io.Discard
+	var stderr stderrPresence
+	if strict {
+		cmd.Stderr = &stderr
+	} else {
+		cmd.Stderr = io.Discard
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return false, err
@@ -440,7 +585,7 @@ func worktreeHasGitlinkEntries(ctx context.Context, binding store.RequestWorkspa
 	if err := cmd.Start(); err != nil {
 		return false, err
 	}
-	found, scanErr := scanNULRecordsForPrefix(stdout, []byte("160000 "))
+	found, scanErr := scan(stdout)
 	waitErr := cmd.Wait()
 	if cmd.Process != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
 		_ = cmd.Cancel()
@@ -454,7 +599,57 @@ func worktreeHasGitlinkEntries(ctx context.Context, binding store.RequestWorkspa
 		}
 		return false, waitErr
 	}
+	if strict && stderr.seen {
+		return false, fmt.Errorf("%w: git ls-files wrote to stderr during recovery verification", ErrWorkspaceAmbiguous)
+	}
 	return found, nil
+}
+
+// worktreeHasHiddenIndexFlags scans `git ls-files -v -z` read-only without
+// buffering the full index and reports assume-unchanged (lowercase tag) or
+// skip-worktree (S) entries. Such entries hide edits from `git diff` and the
+// untracked scan, so a clean-tree proof cannot be established without changing
+// the index. Any stderr output fails closed as uncertainty.
+func worktreeHasHiddenIndexFlags(ctx context.Context, binding store.RequestWorkspace) (bool, error) {
+	return scanWorktreeLSFiles(ctx, binding, "-v", rejectGitStderr, scanNULRecordsForHiddenIndexFlag)
+}
+
+func scanNULRecordsForHiddenIndexFlag(r io.Reader) (bool, error) {
+	buf := make([]byte, 16*1024)
+	atRecordStart := true
+	found := false
+	for {
+		n, err := r.Read(buf)
+		for i := range n {
+			b := buf[i]
+			if b == 0 {
+				atRecordStart = true
+				continue
+			}
+			if found || !atRecordStart {
+				continue
+			}
+			atRecordStart = false
+			if b == 'S' || (b >= 'a' && b <= 'z') {
+				found = true
+			}
+		}
+		if err == io.EOF {
+			return found, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// worktreeHasGitlinkEntries inspects only the superproject index for mode 160000
+// gitlink entries without entering any submodule or buffering the full index.
+// Strict recovery checks treat any stderr output as uncertainty.
+func worktreeHasGitlinkEntries(ctx context.Context, binding store.RequestWorkspace, strict bool) (bool, error) {
+	return scanWorktreeLSFiles(ctx, binding, "--stage", strict, func(r io.Reader) (bool, error) {
+		return scanNULRecordsForPrefix(r, []byte("160000 "))
+	})
 }
 
 func scanNULRecordsForPrefix(r io.Reader, prefix []byte) (bool, error) {
@@ -493,8 +688,23 @@ func scanNULRecordsForPrefix(r io.Reader, prefix []byte) (bool, error) {
 	}
 }
 
-func gitRunActivityString(ctx context.Context, dir, gitDir, workTree string, maxBytes int, args ...string) (string, int, error) {
-	out, code, err := gitRunActivityStream(ctx, dir, gitDir, workTree, maxBytes, args...)
+// stderrPresence discards Git diagnostic output while recording whether any
+// bytes were produced. Recovery cleanliness proofs fail closed on any stderr
+// output because Git can warn about skipped unreadable directories and still
+// exit successfully; diagnostic contents are never retained.
+type stderrPresence struct {
+	seen bool
+}
+
+func (w *stderrPresence) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.seen = true
+	}
+	return len(p), nil
+}
+
+func gitRunActivityString(ctx context.Context, dir, gitDir, workTree string, maxBytes int, strict bool, args ...string) (string, int, error) {
+	out, code, err := gitRunActivityStream(ctx, dir, gitDir, workTree, maxBytes, strict, args...)
 	return strings.TrimSuffix(string(out), "\n"), code, err
 }
 
@@ -522,13 +732,20 @@ func buildActivityGitArgs(gitDir, workTree string, args ...string) []string {
 // gitRunActivityStream runs a read-only Git command with global/system config,
 // hooks, fsmonitor, untracked cache, optional locks, and external diff helpers
 // disabled, capping stdout BEFORE buffering. Any truncation, timeout, signal,
-// or non-zero exit is returned as an error and never treated as success.
-func gitRunActivityStream(ctx context.Context, dir, gitDir, workTree string, maxBytes int, args ...string) ([]byte, int, error) {
+// or non-zero exit is returned as an error and never treated as success. In
+// strict recovery mode any stderr output is also returned as uncertainty
+// without retaining its contents.
+func gitRunActivityStream(ctx context.Context, dir, gitDir, workTree string, maxBytes int, strict bool, args ...string) ([]byte, int, error) {
 	fullArgs := buildActivityGitArgs(gitDir, workTree, args...)
 
 	cmd := gitCommand(ctx, dir, true, fullArgs...)
 	cmd.Env = researchGitEnv(true)
-	cmd.Stderr = io.Discard
+	var stderr stderrPresence
+	if strict {
+		cmd.Stderr = &stderr
+	} else {
+		cmd.Stderr = io.Discard
+	}
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, -1, fmt.Errorf("git %s stdout pipe failed: %w", args[0], err)
@@ -553,6 +770,9 @@ func gitRunActivityStream(ctx context.Context, dir, gitDir, workTree string, max
 		return nil, -1, fmt.Errorf("git %s read failed: %w", args[0], readErr)
 	}
 	if waitErr == nil {
+		if strict && stderr.seen {
+			return nil, 0, fmt.Errorf("%w: git %s wrote to stderr during recovery verification", ErrWorkspaceAmbiguous, args[0])
+		}
 		return data, 0, nil
 	}
 	if errors.Is(waitErr, exec.ErrWaitDelay) {

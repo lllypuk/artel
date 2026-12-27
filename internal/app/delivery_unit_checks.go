@@ -44,7 +44,10 @@ var (
 // DeliveryUnitCheckSpec defines one owner-configured trusted local check with a
 // fixed argument vector (never executed through a shell).
 type DeliveryUnitCheckSpec struct {
-	Command []string
+	Command       []string
+	Isolation     string
+	RequiredTools []string
+	RequiredPaths []string
 }
 
 // ProjectDeliveryChecks binds named trusted local checks and the active default
@@ -74,7 +77,10 @@ func buildProjectDeliveryChecks(cfg acp.Config) map[string]ProjectDeliveryChecks
 		specs := make(map[string]DeliveryUnitCheckSpec, len(proj.DeliveryChecks.Checks))
 		for name, chk := range proj.DeliveryChecks.Checks {
 			specs[name] = DeliveryUnitCheckSpec{
-				Command: append([]string(nil), chk.Command...),
+				Command:       append([]string(nil), chk.Command...),
+				Isolation:     chk.Isolation,
+				RequiredTools: append([]string(nil), chk.RequiredTools...),
+				RequiredPaths: append([]string(nil), chk.RequiredPaths...),
 			}
 		}
 		timeout := time.Duration(proj.DeliveryChecks.TimeoutSeconds) * time.Second
@@ -120,7 +126,10 @@ func NewTrustedDeliveryUnitCheckRunner(projects map[string]ProjectDeliveryChecks
 		specs := make(map[string]DeliveryUnitCheckSpec, len(cfg.Checks))
 		for name, chk := range cfg.Checks {
 			specs[name] = DeliveryUnitCheckSpec{
-				Command: append([]string(nil), chk.Command...),
+				Command:       append([]string(nil), chk.Command...),
+				Isolation:     chk.Isolation,
+				RequiredTools: append([]string(nil), chk.RequiredTools...),
+				RequiredPaths: append([]string(nil), chk.RequiredPaths...),
 			}
 		}
 		copied[projectID] = ProjectDeliveryChecks{
@@ -186,6 +195,9 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	spec, rawCfg, timeout, err := r.resolveProjectCheck(req, checkName)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
+	}
+	if spec.Isolation == acp.DeliveryCheckIsolationBwrap {
+		return DeliveryUnitCheckOutcome{}, domain.Conflict(fmt.Sprintf("delivery check profile %q requires isolation=\"bwrap\", which is not supported by delivery-groups verify", checkName))
 	}
 	gitBin, err := r.resolveTrustedGit()
 	if err != nil {

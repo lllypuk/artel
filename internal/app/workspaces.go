@@ -31,6 +31,7 @@ type RequestWorkspaces struct {
 	reviewPolicies             map[string]store.ReviewPolicy
 	checkoutCleanupLockTimeout time.Duration
 	beforeMutateLockHook       func(store.RequestTarget)
+	beforeHandoffTipLockHook   func()
 }
 
 // NewRequestWorkspaces constructs a RequestWorkspaces backed by s and dataDir.
@@ -242,7 +243,7 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, afterReason), nil
 	}
 	if after.req.ProjectID != before.req.ProjectID || after.proj.RootPath != before.proj.RootPath ||
-		after.ws != before.ws || epicWorkBindingChanged(before.req.EpicWork, after.req.EpicWork) {
+		after.ws != before.ws {
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, "binding_changed"), nil
 	}
 	return RequestWorkspaceFilesSnapshot{
@@ -257,16 +258,6 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 		Hidden:       act.Hidden,
 		Files:        act.Files,
 	}, nil
-}
-
-func epicWorkBindingChanged(a, b *domain.EpicWork) bool {
-	if (a == nil) != (b == nil) {
-		return true
-	}
-	if a == nil {
-		return false
-	}
-	return a.GoalID != b.GoalID || a.Version != b.Version
 }
 
 func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {
@@ -334,6 +325,30 @@ func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	return &copyP
 }
 
+func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
+	w.policiesMu.RLock()
+	rt := w.runtime
+	w.policiesMu.RUnlock()
+	if rt == nil {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	projChecks, ok := snap.DeliveryChecks[projectID]
+	if !ok || len(projChecks.Checks) == 0 {
+		return &store.AcceptanceCheckPolicy{Unavailable: true}
+	}
+	profiles := make(map[string]bool, len(projChecks.Checks))
+	digests := make(map[string]string, len(projChecks.Checks))
+	for name, spec := range projChecks.Checks {
+		profiles[name] = true
+		digests[name] = acceptanceCheckConfigDigest(spec, projChecks.Timeout)
+	}
+	return &store.AcceptanceCheckPolicy{Profiles: profiles, ProfileDigests: digests}
+}
+
 func (w *RequestWorkspaces) reviewPolicyForProject(projectID string) *store.ReviewPolicy {
 	if p := w.reviewPolicy(projectID); p != nil {
 		return p
@@ -367,6 +382,73 @@ func ReviewPoliciesFromACP(cfg acp.Config) map[string]store.ReviewPolicy {
 		}
 	}
 	return out
+}
+
+// VerifyCleanTurnWorkspace verifies a ready request workspace and clean tree
+// read-only without creating or repairing a checkout. Any Git, binding, filter,
+// or cleanliness deviation fails closed.
+func (w *RequestWorkspaces) VerifyCleanTurnWorkspace(ctx context.Context, binding store.RequestWorkspace) (worktree.VerifiedWorkspace, error) {
+	return w.currentManager().VerifyCleanWorkspace(ctx, binding, worktree.ActivityOptions{
+		Timeout:  WorkspaceActivityTimeout,
+		MaxBytes: worktree.DefaultActivityMaxBytes,
+	})
+}
+
+// FinishVerifiedHandoffTurn serializes clean-turn verification, the ancestry
+// check, the optional test hook, and the tip-locked finish callback under the
+// same project workspace lock used by request mutations and delivery paths. It
+// returns finished=false without calling apply when the lock, verification, or
+// ancestry check fails, so the caller can keep the previous finish path.
+func (w *RequestWorkspaces) FinishVerifiedHandoffTurn(
+	ctx context.Context,
+	ws store.RequestWorkspace,
+	branch, startHead string,
+	apply func(ev *store.ACPHandoffFinishEvidence) error,
+) (bool, error) {
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return false, nil
+	}
+	defer unlock()
+	verified, err := w.VerifyCleanTurnWorkspace(ctx, ws)
+	if err != nil {
+		return false, nil
+	}
+	if verified.BranchRevision != verified.HeadRevision || verified.Binding.Branch != branch || verified.HeadRevision == startHead {
+		return false, nil
+	}
+	ancestor, err := verified.AncestorOfHead(ctx, startHead, handoffActivityOptions())
+	if err != nil || !ancestor {
+		return false, nil
+	}
+	if w.beforeHandoffTipLockHook != nil {
+		w.beforeHandoffTipLockHook()
+	}
+	attempted := false
+	lockErr := verified.WithLockedTip(ctx, func() error {
+		rechecked, err := w.VerifyCleanTurnWorkspace(ctx, ws)
+		if err != nil {
+			return err
+		}
+		if rechecked.Binding != verified.Binding ||
+			rechecked.HeadRevision != verified.HeadRevision ||
+			rechecked.BranchRevision != verified.BranchRevision {
+			return fmt.Errorf("%w: worktree changed before tip-locked finish", worktree.ErrWorkspaceAmbiguous)
+		}
+		attempted = true
+		return apply(&store.ACPHandoffFinishEvidence{
+			Branch:               branch,
+			StartHead:            startHead,
+			HeadRevision:         verified.HeadRevision,
+			CleanTree:            true,
+			StartHeadIsAncestor:  true,
+			VerifiedUnderTipLock: true,
+		})
+	})
+	if !attempted {
+		return false, nil
+	}
+	return true, lockErr
 }
 
 // Prepare ensures the request's linked Git worktree and branch are pinned,
@@ -781,11 +863,62 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 	return fn(workdir)
 }
 
+// ReadRequest executes a request read, verifying the live bound branch tip in
+// Git for open all-cards-accepted requests and attaching the project's live
+// verifier policy so close and check readiness match Git ValidateCloseRevisions
+// and run-checks admission.
+func (w *RequestWorkspaces) ReadRequest(ctx context.Context, target store.RequestTarget, q store.RequestQuery) (any, error) {
+	switch target.Action {
+	case "show", "result", "checks":
+		if hint, ok := w.ResolveVerifiedCandidateHint(ctx, target.RequestID); ok {
+			q.ResolvedCandidate = hint
+		}
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil && projectID != "" {
+			q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(projectID)
+		}
+	case "list":
+		if q.ProjectID != "" {
+			q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(q.ProjectID)
+		}
+		if probes, err := w.store.ListCandidateRevisionProbeInputs(ctx, q.ProjectID); err == nil && len(probes) > 0 {
+			m := w.currentManager()
+			resolved := make(map[string]store.CandidateRevisionHint, len(probes))
+			for _, p := range probes {
+				if tip, vErr := m.VerifyCandidateTipForCards(ctx, p.Workspace, p.CardRevs); vErr == nil && tip != "" {
+					resolved[p.RequestID] = store.CandidateRevisionHint{Revision: tip}
+				} else {
+					resolved[p.RequestID] = store.CandidateRevisionHint{Invalid: true}
+				}
+			}
+			if len(resolved) > 0 {
+				q.ResolvedCandidates = resolved
+			}
+		}
+	}
+	return w.store.ReadRequest(ctx, target, q)
+}
+
+// ResolveVerifiedCandidateHint returns the Git-verified bound branch tip (or
+// Invalid=true when the bound branch fails candidate-tip verification) for an
+// open all-cards-accepted request.
+func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, requestID string) (store.CandidateRevisionHint, bool) {
+	probe, needed, err := w.store.CandidateRevisionProbeInput(ctx, requestID)
+	if err != nil || !needed {
+		return store.CandidateRevisionHint{}, false
+	}
+	tip, err := w.currentManager().VerifyCandidateTipForCards(ctx, probe.Workspace, probe.CardRevs)
+	if err != nil || tip == "" {
+		return store.CandidateRevisionHint{Invalid: true}, true
+	}
+	return store.CandidateRevisionHint{Revision: tip}, true
+}
+
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
 	var policy *store.ReviewPolicy
+	var checksPolicy *store.AcceptanceCheckPolicy
 	if target.Action == "request-review" {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
 			policy = w.reviewPolicyForProject(projectID)
@@ -793,7 +926,14 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 			policy = &store.ReviewPolicy{Unavailable: true}
 		}
 	}
-	plan, err := w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
+	if target.Action == "run-checks" {
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
+			checksPolicy = w.acceptanceCheckPolicyForProject(projectID)
+		} else {
+			checksPolicy = &store.AcceptanceCheckPolicy{Unavailable: true}
+		}
+	}
+	plan, err := w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -803,7 +943,6 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequest(ctx, target, key, in)
 	}
-	initialEpicGoalBinding := cloneEpicGoalBinding(plan.EpicGoalBinding)
 	if w.beforeMutateLockHook != nil {
 		w.beforeMutateLockHook(target)
 	}
@@ -815,38 +954,23 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if target.Action == "request-review" {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
-	plan, err = w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
+	if target.Action == "run-checks" {
+		checksPolicy = w.acceptanceCheckPolicyForProject(plan.ProjectID)
+	}
+	plan, err = w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
 	}
 	if plan.Replay != nil {
 		return *plan.Replay, nil
 	}
-	if !epicGoalBindingsEqual(initialEpicGoalBinding, plan.EpicGoalBinding) {
-		return store.Result{}, domain.Conflict("epic goal approval version changed during verification")
-	}
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ExpectedEpicGoalBinding: initialEpicGoalBinding,
-			ReviewPolicy:            policy,
+			ReviewPolicy:     policy,
+			AcceptancePolicy: checksPolicy,
 		})
 	}
-	return w.executeWorkspaceMutation(ctx, target, key, in, plan, initialEpicGoalBinding, policy)
-}
-
-func cloneEpicGoalBinding(binding *store.EpicGoalBindingSnapshot) *store.EpicGoalBindingSnapshot {
-	if binding == nil {
-		return nil
-	}
-	snap := *binding
-	return &snap
-}
-
-func epicGoalBindingsEqual(a, b *store.EpicGoalBindingSnapshot) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy, checksPolicy)
 }
 
 func (w *RequestWorkspaces) executeWorkspaceMutation(
@@ -855,17 +979,34 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	key string,
 	in store.RequestInput,
 	plan store.RequestMutationPlan,
-	expectedEpicGoalBinding *store.EpicGoalBindingSnapshot,
 	policy *store.ReviewPolicy,
+	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
 	var verified worktree.VerifiedWorkspace
 	var err error
 	switch plan.Action {
+	case "follow-up":
+		repoCommonDir, vErr := w.currentManager().VerifyFollowUpParentRevision(
+			ctx, plan.ProjectRoot, plan.Workspace.RepoCommonDir, plan.Workspace.BaseRevision, plan.EffectiveRevision,
+		)
+		if vErr != nil {
+			return store.Result{}, MapWorkspaceAPIError(vErr)
+		}
+		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
+			VerifiedFollowUpParent: &store.VerifiedFollowUpParent{
+				ParentRequestID: target.RequestID,
+				ProjectID:       plan.ProjectID,
+				ResultRevision:  plan.EffectiveRevision,
+				BaseRevision:    plan.Workspace.BaseRevision,
+				RepoCommonDir:   repoCommonDir,
+				ProjectRoot:     plan.ProjectRoot,
+			},
+		})
 	case "start":
 		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
-	case "close", "request-review":
+	case "close", "request-review", "run-checks":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision
@@ -873,19 +1014,20 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
 	default:
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-			ExpectedEpicGoalBinding: expectedEpicGoalBinding,
-			ReviewPolicy:            policy,
+			ReviewPolicy:     policy,
+			AcceptancePolicy: checksPolicy,
 		})
 	}
 	if err != nil {
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	guard := &store.RequestCommitGuard{
-		RequireReadyWorkspace:   true,
-		ExpectedWorkspace:       &verified.Binding,
-		ExpectedCloseCards:      plan.CloseCards,
-		ExpectedEpicGoalBinding: expectedEpicGoalBinding,
-		ReviewPolicy:            policy,
+		RequireReadyWorkspace: true,
+		ExpectedWorkspace:     &verified.Binding,
+		ExpectedMoveRevision:  plan.EffectiveRevision,
+		ExpectedCloseCards:    plan.CloseCards,
+		ReviewPolicy:          policy,
+		AcceptancePolicy:      checksPolicy,
 	}
 	if plan.Action == "start" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)

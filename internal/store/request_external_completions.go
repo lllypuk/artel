@@ -88,12 +88,15 @@ func (s *Store) RecordExternalCompletion(ctx context.Context, requestID, key str
 		return replay, tx.Commit()
 	}
 
-	var exists int
-	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM work_requests WHERE id=?", requestID).Scan(&exists); err != nil {
+	var protocolVersion string
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", requestID).Scan(&protocolVersion); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Result{}, &domain.Error{Code: "not_found", Message: "request resource not found"}
 		}
 		return Result{}, err
+	}
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return Result{}, domain.Conflict("unsupported request protocol version")
 	}
 
 	existing, found, err := loadExternalCompletionRowTx(ctx, tx, requestID)

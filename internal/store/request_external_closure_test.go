@@ -210,6 +210,7 @@ DROP INDEX request_events_project_seq;
 INSERT INTO request_events SELECT * FROM events_fixture;
 DROP TABLE events_fixture;
 UPDATE sqlite_sequence SET seq=? WHERE name='request_events';
+DROP TABLE legacy_request_epic_keys;
 PRAGMA user_version=28;`, high); err != nil {
 		t.Fatal(err)
 	}

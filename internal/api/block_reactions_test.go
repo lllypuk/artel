@@ -37,7 +37,7 @@ func seedBlockedReviewRequest(t *testing.T, f *workAPI, goal string) (reqID stri
 	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
 	rev = commitWorktreeFile(t, started.Workspace.Path, "work-"+reqID[:8]+".txt", "data\n", "commit "+reqID[:8])
 	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": rev}, 200)
-	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "accepted"}, 200)
+	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 3, "reason": "accepted"}, 200)
 
 	// Enable revmux policy via direct store review request + failed final round hitting limit (1/1).
 	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 1}

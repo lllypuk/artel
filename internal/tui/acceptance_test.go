@@ -1938,3 +1938,268 @@ func TestRequestAcceptanceBlockerResolution(t *testing.T) {
 		checkAcceptanceIncompleteAndStaleReviewBlockers(t, now, asOf, revID)
 	})
 }
+
+// Observable failure: in review_flow_v1, accepted cards stay in post-submission
+// stages until atomic close and record close_done transitions / completed_at
+// timestamps matching closure (after the passed revmux round). Without
+// protocol-aware chronology, ViewRequestAcceptance falsely renders "раунд устарел"
+// both before and after close, while genuine post-round rework/re-acceptance must
+// still be flagged as outdated.
+// Coverage gap: existing acceptance_test.go chronology tests cover only legacy
+// requests (protocol_version == "") where cards move to done before revmux.
+type rfChronologyTestFixture struct {
+	now         time.Time
+	tAcceptA    string
+	tAcceptB    string
+	tRound      string
+	tAfterRound string
+	tClose      string
+	cardAID     string
+	cardBID     string
+	shaA        string
+	shaB        string
+	passedRound store.RequestReviewRoundMetrics
+}
+
+func (f rfChronologyTestFixture) cards(stateA, stateB string) map[string]domain.RequestCard {
+	return map[string]domain.RequestCard{
+		f.cardAID: {
+			ID: f.cardAID, RequestID: testLiveReqID, Title: "Карта А", State: stateA,
+			ReviewStatus: domain.CardReviewStatusAccepted, Revision: f.shaA, Version: 6,
+			Acceptance: &domain.CardAcceptance{Version: 6, Revision: f.shaA, Author: domain.Coordinator, AcceptedAt: f.tAcceptA},
+		},
+		f.cardBID: {
+			ID: f.cardBID, RequestID: testLiveReqID, Title: "Карта Б", State: stateB,
+			DependsOn:    []string{f.cardAID},
+			ReviewStatus: domain.CardReviewStatusAccepted, Revision: f.shaB, Version: 4,
+			Acceptance: &domain.CardAcceptance{
+				Version: 4, Revision: f.shaB, Author: domain.Coordinator, AcceptedAt: f.tAcceptB,
+				Dependencies: []domain.CardDependencyAcceptance{{CardID: f.cardAID, Version: 6, Revision: f.shaA}},
+			},
+		},
+	}
+}
+
+func TestRequestAcceptanceReviewFlowPassedRoundChronology(t *testing.T) {
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	shaA := strings.Repeat("a", 40)
+	shaB := strings.Repeat("b", 40)
+	tRound := now.Add(-4 * time.Minute).Format(time.RFC3339Nano)
+	fx := rfChronologyTestFixture{
+		now:         now,
+		tAcceptA:    now.Add(-6 * time.Minute).Format(time.RFC3339Nano),
+		tAcceptB:    now.Add(-5 * time.Minute).Format(time.RFC3339Nano),
+		tRound:      tRound,
+		tAfterRound: now.Add(-2 * time.Minute).Format(time.RFC3339Nano),
+		tClose:      now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
+		cardAID:     "aaaaaaaa-1111-4111-8111-111111111111",
+		cardBID:     "bbbbbbbb-2222-4222-8222-222222222222",
+		shaA:        shaA,
+		shaB:        shaB,
+		passedRound: store.RequestReviewRoundMetrics{
+			ReviewID: "99999999-9999-4999-8999-999999999991", Round: 1, Cycle: 1, Profile: "hybrid-final",
+			State: domain.RequestReviewPassed, GatePassed: ptrBool(true), GatingCount: ptrInt(0),
+			HeadRevision: shaB, CreatedAt: tRound, FinishedAt: strPtr(tRound),
+			Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete},
+		},
+	}
+
+	t.Run("before_close_all_accepted_not_marked_outdated", func(t *testing.T) {
+		verifyReviewFlowBeforeClosePassedRevmux(t, fx)
+	})
+	t.Run("after_atomic_close_excludes_close_done_and_closure_completed_at", func(t *testing.T) {
+		verifyReviewFlowAfterClosePassedRevmux(t, fx)
+	})
+	t.Run("genuine_post_round_rework_reaccept_and_legacy_checks", func(t *testing.T) {
+		verifyReviewFlowPostRoundOutdatedAndLegacy(t, fx)
+	})
+}
+
+func verifyReviewFlowBeforeClosePassedRevmux(t *testing.T, fx rfChronologyTestFixture) {
+	t.Helper()
+	m := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", fx.tAfterRound)
+	m.Flow.CardsCompleted = 0
+	m.Flow.CardsBacklog.Total = 2
+	m.Cards = []store.RequestCardSummary{
+		{CardID: fx.cardAID, State: "testing", DependsOn: []string{}},
+		{CardID: fx.cardBID, State: "review", DependsOn: []string{fx.cardAID}},
+	}
+	rev := makeValidAcceptanceReviews(testLiveReqID, "in_progress", fx.tAfterRound, true, []store.RequestReviewRoundMetrics{fx.passedRound})
+	det := &RequestAcceptanceDetail{
+		RequestID: testLiveReqID, ProjectName: "Альфа", Loaded: true,
+		ProtocolVersion: domain.RequestProtocolReviewFlow, RequestLoaded: true,
+		Metrics: &m, Reviews: &rev,
+		Cards: fx.cards("testing", "review"), CardsLoaded: true,
+		TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	out, style := formatFinalRevmuxOutcome(det, &rev, false, "")
+	if style != ansiYellow || !strings.Contains(out, "не подтверждена до закрытия") {
+		t.Fatalf("pre-close accepted review_flow_v1 must qualify until close without outdated warning: style=%q text=%q", style, out)
+	}
+	assertFlatForbidsAll(t, "rf-pre-close", out, []string{"раунд устарел", "есть незавершённые карточки"})
+}
+
+func verifyReviewFlowAfterClosePassedRevmux(t *testing.T, fx rfChronologyTestFixture) {
+	t.Helper()
+	m := makeValidAcceptanceMetrics(testDoneReqID, "done", fx.now.Format(time.RFC3339Nano))
+	m.Flow.CompletedAt = strPtr(fx.tClose)
+	m.Flow.CardsCompleted = 2
+	m.Quality.ReworkReturns = 1
+	m.Quality.ReviewReturns = 0
+	m.Cards = []store.RequestCardSummary{
+		{
+			CardID: fx.cardAID, State: "done", DependsOn: []string{}, CompletedAt: strPtr(fx.tClose),
+			StageTime: map[string]store.StageTimeMetric{},
+			Quality:   store.CardQualityMetrics{ReworkReturns: 1, LifetimeReworkReturns: 1, ReviewSubmissions: 2},
+		},
+		{
+			CardID: fx.cardBID, State: "done", DependsOn: []string{fx.cardAID}, CompletedAt: strPtr(fx.tClose),
+			StageTime: map[string]store.StageTimeMetric{},
+			Quality:   store.CardQualityMetrics{ReviewSubmissions: 1},
+		},
+	}
+	rev := makeValidAcceptanceReviews(testDoneReqID, "done", fx.now.Format(time.RFC3339Nano), true, []store.RequestReviewRoundMetrics{fx.passedRound})
+	closedCards := fx.cards("done", "done")
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/stats/requests/" + testDoneReqID:
+			_ = json.NewEncoder(w).Encode(m)
+		case "/v1/stats/requests/" + testDoneReqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(rev)
+		case "/acp/v1/requests/" + testDoneReqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: testDoneReqID, ProjectID: testProjID, State: "done",
+				ProtocolVersion: domain.RequestProtocolReviewFlow,
+				Result:          &domain.RequestResult{Revision: fx.shaB, CreatedAt: fx.tClose},
+			})
+		case "/acp/v1/requests/" + testDoneReqID + "/cards":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items":      []domain.RequestCard{closedCards[fx.cardAID], closedCards[fx.cardBID]},
+				"next_after": 0,
+			})
+		case "/acp/v1/requests/" + testDoneReqID + "/cards/" + fx.cardAID + "/transitions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []domain.CardTransition{
+					{RequestID: testDoneReqID, CardID: fx.cardAID, From: "testing", To: "testing", Action: domain.CardTransitionActionRework, Author: domain.Coordinator, CreatedAt: fx.now.Add(-8 * time.Minute).Format(time.RFC3339Nano)},
+					{RequestID: testDoneReqID, CardID: fx.cardAID, From: "testing", To: "testing", Action: domain.CardTransitionActionResubmit, Revision: fx.shaA, Author: fx.cardAID, CreatedAt: fx.now.Add(-7 * time.Minute).Format(time.RFC3339Nano)},
+					{RequestID: testDoneReqID, CardID: fx.cardAID, From: "testing", To: "testing", Action: domain.CardTransitionActionAccept, Revision: fx.shaA, Author: domain.Coordinator, CreatedAt: fx.tAcceptA},
+					{RequestID: testDoneReqID, CardID: fx.cardAID, From: "testing", To: "done", Action: domain.CardTransitionActionCloseDone, Revision: fx.shaA, Author: domain.Coordinator, CreatedAt: fx.tClose},
+				},
+				"next_after": 0,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	det := c.FetchRequestAcceptance(t.Context(), testDoneReqID, "Альфа", "Закрытый review_flow_v1")
+	if det.MetricsError != "" || det.MetricsCardsError != "" || det.RequestError != "" || det.CardsError != "" || det.TransitionsError != "" {
+		t.Fatalf("unexpected fetch errors: %+v", det)
+	}
+	if got := det.CardReopens[fx.cardAID].LatestTransitionAt; got != fx.tAcceptA {
+		t.Fatalf("close_done must be excluded from LatestTransitionAt: got %q want %q", got, fx.tAcceptA)
+	}
+	out, style := formatFinalRevmuxOutcome(&det, det.Reviews, false, "")
+	if style != ansiGreen || !strings.Contains(out, "пройден (раунд 1 из 1, профиль hybrid-final, блок. замечаний: 0)") {
+		t.Fatalf("closed review_flow_v1 must confirm green passed revmux: style=%q text=%q", style, out)
+	}
+	assertFlatForbidsAll(t, "rf-post-close", out, []string{"раунд устарел", "не подтверждена"})
+}
+
+func verifyReviewFlowPostRoundOutdatedAndLegacy(t *testing.T, fx rfChronologyTestFixture) {
+	t.Helper()
+	revInProg := makeValidAcceptanceReviews(testLiveReqID, "in_progress", fx.tAfterRound, true, []store.RequestReviewRoundMetrics{fx.passedRound})
+
+	// 1. Pre-close rework_requested card -> outdated.
+	mRework := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", fx.tAfterRound)
+	mRework.Flow.CardsCompleted = 0
+	mRework.Flow.CardsBacklog.Total = 2
+	mRework.Cards = []store.RequestCardSummary{
+		{CardID: fx.cardAID, State: "review", DependsOn: []string{}},
+		{CardID: fx.cardBID, State: "review", DependsOn: []string{fx.cardAID}},
+	}
+	reworkCards := fx.cards("review", "review")
+	cA := reworkCards[fx.cardAID]
+	cA.ReviewStatus = domain.CardReviewStatusReworkRequested
+	cA.Acceptance = nil
+	reworkCards[fx.cardAID] = cA
+	detRework := &RequestAcceptanceDetail{
+		RequestID: testLiveReqID, Loaded: true, ProtocolVersion: domain.RequestProtocolReviewFlow, RequestLoaded: true,
+		Metrics: &mRework, Reviews: &revInProg, Cards: reworkCards, CardsLoaded: true,
+		TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	outRework, styleRework := formatFinalRevmuxOutcome(detRework, &revInProg, false, "")
+	if styleRework == ansiGreen || !strings.Contains(outRework, "раунд устарел (есть незавершённые карточки: 2)") {
+		t.Fatalf("rework of prerequisite invalidates both cards and must mark round outdated: style=%q text=%q", styleRework, outRework)
+	}
+
+	// 2. Pre-close card re-accepted AFTER round -> outdated via AcceptedAt.
+	reacceptCards := fx.cards("review", "review")
+	cA2 := reacceptCards[fx.cardAID]
+	cA2.Acceptance.AcceptedAt = fx.tAfterRound
+	reacceptCards[fx.cardAID] = cA2
+	detReaccept := *detRework
+	detReaccept.Cards = reacceptCards
+	outReacc, styleReacc := formatFinalRevmuxOutcome(&detReaccept, &revInProg, false, "")
+	if styleReacc == ansiGreen || !strings.Contains(outReacc, "раунд устарел (карточки принимались/обновлялись после запуска раунда)") {
+		t.Fatalf("post-round re-acceptance must mark round outdated: style=%q text=%q", styleReacc, outReacc)
+	}
+
+	// 3. Post-close card whose Acceptance.AcceptedAt is after round -> still outdated even though CompletedAt == closedAt.
+	mDone := makeValidAcceptanceMetrics(testDoneReqID, "done", fx.now.Format(time.RFC3339Nano))
+	mDone.Flow.CompletedAt = strPtr(fx.tClose)
+	mDone.Cards = []store.RequestCardSummary{
+		{CardID: fx.cardAID, State: "done", CompletedAt: strPtr(fx.tClose)},
+		{CardID: fx.cardBID, State: "done", DependsOn: []string{fx.cardAID}, CompletedAt: strPtr(fx.tClose)},
+	}
+	revDone := makeValidAcceptanceReviews(testDoneReqID, "done", fx.now.Format(time.RFC3339Nano), true, []store.RequestReviewRoundMetrics{fx.passedRound})
+	doneReacceptCards := fx.cards("done", "done")
+	cDoneA := doneReacceptCards[fx.cardAID]
+	cDoneA.Acceptance.AcceptedAt = fx.tAfterRound
+	doneReacceptCards[fx.cardAID] = cDoneA
+	detDoneReacc := &RequestAcceptanceDetail{
+		RequestID: testDoneReqID, Loaded: true, ProtocolVersion: domain.RequestProtocolReviewFlow, RequestLoaded: true,
+		Metrics: &mDone, Reviews: &revDone, Cards: doneReacceptCards, CardsLoaded: true,
+		TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	outDoneReacc, styleDoneReacc := formatFinalRevmuxOutcome(detDoneReacc, &revDone, false, "")
+	if styleDoneReacc == ansiGreen || !strings.Contains(outDoneReacc, "раунд устарел (карточки принимались/обновлялись после запуска раунда)") {
+		t.Fatalf("post-close card accepted after round must still be marked outdated: style=%q text=%q", styleDoneReacc, outDoneReacc)
+	}
+
+	// 4. Unknown protocol fails closed.
+	detUnknown := *detRework
+	detUnknown.ProtocolVersion = "review_flow_v99"
+	outUnk, styleUnk := formatFinalRevmuxOutcome(&detUnknown, &revInProg, false, "")
+	if styleUnk == ansiGreen || !strings.Contains(outUnk, "неподдерживаемый протокол запроса") {
+		t.Fatalf("unknown protocol must fail closed: style=%q text=%q", styleUnk, outUnk)
+	}
+
+	// 5. Legacy protocol preserves done-only behavior (cards in review are unfinished; post-round CompletedAt is outdated).
+	detLegacy := &RequestAcceptanceDetail{
+		RequestID: testLiveReqID, Loaded: true, ProtocolVersion: domain.RequestProtocolLegacy, RequestLoaded: true,
+		Metrics: &mRework, Reviews: &revInProg, Cards: fx.cards("review", "review"), CardsLoaded: true,
+		TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	outLeg, styleLeg := formatFinalRevmuxOutcome(detLegacy, &revInProg, false, "")
+	if styleLeg == ansiGreen || !strings.Contains(outLeg, "раунд устарел (есть незавершённые карточки: 2)") {
+		t.Fatalf("legacy protocol must keep done-only check for non-done cards: style=%q text=%q", styleLeg, outLeg)
+	}
+	detLegacyDone := &RequestAcceptanceDetail{
+		RequestID: testDoneReqID, Loaded: true, ProtocolVersion: domain.RequestProtocolLegacy, RequestLoaded: true,
+		Metrics: &mDone, Reviews: &revDone, Cards: fx.cards("done", "done"), CardsLoaded: true,
+		TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	outLegDone, styleLegDone := formatFinalRevmuxOutcome(detLegacyDone, &revDone, false, "")
+	if styleLegDone == ansiGreen || !strings.Contains(outLegDone, "раунд устарел (карточки принимались/обновлялись после запуска раунда)") {
+		t.Fatalf("legacy protocol must still flag post-round CompletedAt as outdated: style=%q text=%q", styleLegDone, outLegDone)
+	}
+}

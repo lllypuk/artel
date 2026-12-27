@@ -30,6 +30,13 @@ func (w *RequestWorkspaces) SetBeforeMutateLockHookForTest(fn func(store.Request
 	w.beforeMutateLockHook = fn
 }
 
+// SetBeforeHandoffTipLockHookForTest installs a deterministic test hook invoked
+// after finish workspace verification and immediately before WithLockedTip, so
+// tests can interleave a HEAD or tree change at that boundary.
+func (w *RequestWorkspaces) SetBeforeHandoffTipLockHookForTest(fn func()) {
+	w.beforeHandoffTipLockHook = fn
+}
+
 // ObserveRequestFilesWithOptionsForTest invokes observeRequestFilesWithOptions
 // with explicit bounds and test hooks from external app_test tests.
 func (w *RequestWorkspaces) ObserveRequestFilesWithOptionsForTest(

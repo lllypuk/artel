@@ -3,185 +3,12 @@
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
 import time
 import uuid
-
-
-def _ro_send(data):
-    print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
-
-
-def _ro_options(model_val, level_val):
-    return [
-        {
-            "id": "model",
-            "type": "select",
-            "currentValue": model_val,
-            "options": [
-                {"value": "gpt-6.2-astra", "name": "gpt-6.2-astra"},
-                {"value": "other", "name": "other"},
-            ],
-        },
-        {
-            "id": "reasoning_effort",
-            "type": "select",
-            "currentValue": level_val,
-            "options": [{"value": "low"}, {"value": "high"}],
-        },
-    ]
-
-
-def _ro_check_landlock_isolation():
-    for forbidden_env in ("ARTEL_ACP_PARTICIPANT", "ARTEL_ACP_REQUEST", "ARTEL_ACP_CLI", "ARTEL_ACP_ENDPOINT", "ARTEL_OWNER_TOKEN"):
-        assert forbidden_env not in os.environ, f"unexpected env in read_only mode: {forbidden_env}"
-    readme = Path("README.txt").read_text(encoding="utf-8").strip().splitlines()
-    readme_line = readme[0] if readme else "base"
-    try:
-        Path("landlock-write-probe.tmp").write_text("must-fail", encoding="utf-8")
-    except PermissionError:
-        pass
-    except OSError as exc:
-        assert exc.errno in (13, 1), f"unexpected errno on read-only write probe: {exc}"
-    else:
-        raise AssertionError("read-only research worktree unexpectedly allowed file creation")
-    Path(os.environ["TMPDIR"], "research-probe.tmp").write_text("ok\n", encoding="utf-8")
-    return readme_line
-
-
-def _ro_build_proposal(prompt_text, readme_line):
-    if "FAIL_AFTER_CLAIM_BAD_JSON" in prompt_text:
-        return json.dumps({
-            "goal": "RAW_ADAPTER_SECRET_SHOULD_NOT_LEAK",
-            "extra_unexpected_field": True,
-        })
-    comment_marker = "Owner changes_requested comment:"
-    if comment_marker in prompt_text:
-        tail = prompt_text.split(comment_marker, 1)[1].strip()
-        comment_line = tail.splitlines()[0].strip() if tail else ""
-        assert comment_line, f"missing owner feedback in revision prompt: {prompt_text}"
-        return json.dumps({
-            "goal": "Revoke active and already-open user sessions on password reset",
-            "boundaries": ["Local repository only; no remote push or deployment."],
-            "criteria": [
-                {
-                    "id": "revoke-session",
-                    "description": "Revoke active and already-open sessions immediately",
-                    "check": f"Verify already-open session denied ({comment_line})",
-                    "required": True,
-                },
-                {
-                    "id": "audit-trail",
-                    "description": "Record session revocation audit entry",
-                    "check": "Verify audit log entry written after revocation",
-                    "required": True,
-                },
-            ],
-            "delivery_scope": [
-                {
-                    "key": "revoke-access",
-                    "title": "Revoke active and open sessions",
-                    "summary": "Invalidate live and already-open sessions on password reset",
-                    "criteria_ids": ["revoke-session"],
-                },
-                {
-                    "key": "audit-log",
-                    "title": "Record revocation audit entry",
-                    "summary": "Write audit log after session revocation completes",
-                    "criteria_ids": ["audit-trail"],
-                    "depends_on": ["revoke-access"],
-                },
-            ],
-        })
-    return json.dumps({
-        "goal": "Revoke active user sessions on password reset",
-        "boundaries": ["Local repository only; no remote push or deployment."],
-        "criteria": [
-            {
-                "id": "revoke-session",
-                "description": "Revoke active user sessions",
-                "check": f"Verify new session denied against {readme_line}",
-                "required": True,
-            },
-            {
-                "id": "audit-trail",
-                "description": "Record session revocation audit entry",
-                "check": "Verify audit log entry written after revocation",
-                "required": True,
-            },
-        ],
-        "delivery_scope": [
-            {
-                "key": "revoke-access",
-                "title": "Revoke active sessions",
-                "summary": "Invalidate active sessions on password reset",
-                "criteria_ids": ["revoke-session"],
-            },
-            {
-                "key": "audit-log",
-                "title": "Record revocation audit entry",
-                "summary": "Write audit log after session revocation completes",
-                "criteria_ids": ["audit-trail"],
-                "depends_on": ["revoke-access"],
-            },
-        ],
-    })
-
-
-def run_read_only_research():
-    ro_model = "other"
-    ro_level = "low"
-    ro_session = ""
-    for line in sys.stdin:
-        call = json.loads(line)
-        method = call["method"]
-        params = call.get("params") or {}
-        if method == "initialize":
-            assert params["protocolVersion"] == 1
-            res = {
-                "protocolVersion": 1,
-                "agentCapabilities": {},
-                "agentInfo": {"name": "codex-acp", "version": "2.13.0"},
-            }
-        elif method == "session/new":
-            assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
-            ro_session = "research-" + str(uuid.uuid4())
-            res = {"sessionId": ro_session, "configOptions": _ro_options(ro_model, ro_level)}
-        elif method == "session/set_config_option":
-            assert params["sessionId"] == ro_session
-            if params["configId"] == "model":
-                ro_model = params["value"]
-            elif params["configId"] == "reasoning_effort":
-                ro_level = params["value"]
-            res = {"configOptions": _ro_options(ro_model, ro_level)}
-        elif method == "session/prompt":
-            assert params["sessionId"] == ro_session
-            readme_line = _ro_check_landlock_isolation()
-            prompt_text = "\n".join(
-                block.get("text", "") for block in params.get("prompt", []) if isinstance(block, dict)
-            )
-            proposal = _ro_build_proposal(prompt_text, readme_line)
-            _ro_send({
-                "method": "session/update",
-                "params": {
-                    "sessionId": ro_session,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": proposal},
-                    },
-                },
-            })
-            res = {"stopReason": "end_turn"}
-        else:
-            raise ValueError(method)
-        _ro_send({"id": call["id"], "result": res})
-
-
-if os.environ.get("ARTEL_ACP_MODE") == "read_only":
-    run_read_only_research()
-    sys.exit(0)
 
 
 mode = sys.argv[1]
@@ -228,6 +55,25 @@ def send(data):
     print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
 
 
+def emit_newline_end_turn_and_signal(call_id, result, sig):
+    """Write a complete newline-terminated end_turn and immediately terminate
+    with sig so the client receives the full frame before EOF."""
+    line = (json.dumps({"jsonrpc": "2.0", "id": call_id, "result": result}) + "\n").encode("utf-8")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    write_fn = os.write
+    if sig == signal.SIGPIPE:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        # Trigger a spontaneous SIGPIPE on an unrelated broken pipe.
+        pr, pw = os.pipe()
+        os.close(pr)
+        write_fn(1, line)
+        write_fn(pw, b"x")
+        os.kill(os.getpid(), signal.SIGPIPE)
+    kill_fn, pid = os.kill, os.getpid()
+    write_fn(1, line)
+    kill_fn(pid, sig)
+
+
 def options():
     result = [{"id": model_option, "type": "select", "currentValue": model_value,
                "options": [{"group": "models", "name": "Models",
@@ -270,6 +116,9 @@ def review_pilot(request, cards, messages):
             elif goal.startswith("Review rework major:"):
                 ca = cli("add-card", "--title", "Card A")
                 cli("add-card", "--title", "Card B", "--depends-on", ca["id"])
+            elif goal.startswith("Review flow deps 2-round:"):
+                ca = cli("add-card", "--title", "Card A")
+                cli("add-card", "--title", "Card B", "--depends-on", ca["id"])
             elif goal.startswith("Review degraded retry:"):
                 cli("add-card", "--title", "Card D")
             else:
@@ -285,12 +134,12 @@ def review_pilot(request, cards, messages):
                     return
 
         for card in cards:
-            if card["state"] == "review":
-                cli("move", "--card", card["id"], "--state", "done",
+            if card["state"] == "review" and card.get("review_status") in ("pending_review", "reverify_required"):
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(card["version"]), "--reason", f"Verified {card['title']}")
                 return
 
-        assert all(c["state"] == "done" for c in cards), cards
+        assert all(c["state"] == "review" and c.get("review_status") == "accepted" for c in cards), cards
         reviews = cli("reviews")["items"]
         card_ver_args = []
         for c in cards:
@@ -321,16 +170,21 @@ def review_pilot(request, cards, messages):
             assert latest["findings"] and latest["findings"][0]["severity"] == "major"
             assert latest["findings"][0]["file"] == "a.txt"
             if latest["head_revision"] != tip:
-                assert Path("a.txt").read_text(encoding="utf-8") == "v2-fixed\n"
+                if goal.startswith("Review flow deps 2-round:"):
+                    expected = "v2-fail2\n" if len(reviews) == 1 else "v3-pass\n"
+                    assert Path("a.txt").read_text(encoding="utf-8") == expected
+                else:
+                    assert Path("a.txt").read_text(encoding="utf-8") == "v2-fixed\n"
                 cli("request-review", "--revision", tip, "--verification", f"re-verified scenario at {tip}", *card_ver_args)
                 return
             cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on failed revmux",
                             "--summary", "Attempted close on failed revmux", *card_ver_args)
             card_a = next(c for c in cards if c["title"] == "Card A")
-            assert card_a["state"] == "done"
-            cli("move", "--card", card_a["id"], "--state", "development",
-                "--expected-version", str(card_a["version"]), "--reason", "Fix major finding in a.txt")
-            cli("message", "--recipient", card_a["id"], "--text", "Fix major: a.txt")
+            assert card_a["state"] == "review" and card_a.get("review_status") == "accepted", card_a
+            round_num = len(reviews)
+            cli("move", "--card", card_a["id"], "--state", "review", "--review-action", "rework",
+                "--expected-version", str(card_a["version"]), "--reason", f"Fix major finding round {round_num} in a.txt")
+            cli("message", "--recipient", card_a["id"], "--text", f"Fix major r{round_num}: a.txt")
             return
         if latest["state"] == "degraded":
             assert latest["sources"]["degraded"] == ["peer"]
@@ -352,7 +206,8 @@ def review_pilot(request, cards, messages):
         cli("message", "--recipient", "coordinator", "--text", f"Spec for {card['title']}?")
         return
 
-    assert card["state"] == "development"
+    rework_mode = card["state"] == "review" and card.get("review_status") == "rework_requested"
+    assert card["state"] == "development" or rework_mode, card
     dev_msgs = [m for m in messages if m["author"] == "coordinator" and m["recipient"] == role]
     assert dev_msgs, messages
     reply = dev_msgs[-1]
@@ -363,7 +218,7 @@ def review_pilot(request, cards, messages):
     elif goal.startswith("Review rework major:"):
         if card["title"] == "Card A":
             filename = "a.txt"
-            if reply["text"] == "Fix major: a.txt":
+            if rework_mode or reply["text"].startswith("Fix major"):
                 assert card["revision"] == ""
                 Path(filename).write_text("v2-fixed\n", encoding="utf-8")
             else:
@@ -371,6 +226,20 @@ def review_pilot(request, cards, messages):
         else:
             filename = "b.txt"
             Path(filename).write_text("ok\n", encoding="utf-8")
+    elif goal.startswith("Review flow deps 2-round:"):
+        if card["title"] == "Card A":
+            filename = "a.txt"
+            if rework_mode and card.get("review_round", 1) == 1:
+                assert card["revision"] == ""
+                Path(filename).write_text("v2-fail2\n", encoding="utf-8")
+            elif rework_mode and card.get("review_round", 1) >= 2:
+                assert card["revision"] == ""
+                Path(filename).write_text("v3-pass\n", encoding="utf-8")
+            else:
+                Path(filename).write_text("v1-fail1\n", encoding="utf-8")
+        else:
+            filename = "b.txt"
+            Path(filename).write_text("b-ok\n", encoding="utf-8")
     elif goal.startswith("Review degraded retry:"):
         filename = "deg.txt"
         Path(filename).write_text("degraded test\n", encoding="utf-8")
@@ -381,7 +250,13 @@ def review_pilot(request, cards, messages):
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", f"commit {filename}", "--", filename], check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    move("review", "--revision", rev)
+    if rework_mode:
+        move("review", "--review-action", "resubmit", "--revision", rev)
+        if goal.startswith("Review flow deps 2-round:") and card["title"] == "Card A" and card.get("review_round", 1) == 1:
+            Path("rf-round2-submitted").write_text(rev, encoding="utf-8")
+            signal.pause()
+    else:
+        move("review", "--revision", rev)
 
 
 def worktree_pilot(request, cards, messages):
@@ -410,7 +285,7 @@ def worktree_pilot(request, cards, messages):
                 rev = card["revision"]
                 content = subprocess.check_output(["git", "show", f"{rev}:README.txt"], text=True)
                 assert content == f"base\nrequest-a-draft\nrequest-a-choice:{choice}\n"
-                cli("move", "--card", card["id"], "--state", "done",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
                 cli("close", "--revision", rev, "--verification", f"verified README.txt at {rev}",
                     "--summary", f"Updated README.txt with choice {choice}")
@@ -432,7 +307,7 @@ def worktree_pilot(request, cards, messages):
                 rev = card["revision"]
                 content = subprocess.check_output(["git", "show", f"{rev}:README.txt"], text=True)
                 assert content == f"base\n{prefix}:{value}\n"
-                cli("move", "--card", card["id"], "--state", "done",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
                 cli("close", "--revision", rev, "--verification", f"verified {prefix} at {rev}",
                     "--summary", f"Updated README.txt for {prefix}")
@@ -552,11 +427,11 @@ def notify_pilot():
 
         if goal == "Notify multicard summary":
             for c in cards:
-                if c["state"] == "review":
-                    cli("move", "--card", c["id"], "--state", "done",
+                if c["state"] == "review" and c.get("review_status") in ("pending_review", "reverify_required"):
+                    cli("move", "--card", c["id"], "--state", "review", "--review-action", "accept",
                         "--expected-version", str(c["version"]), "--reason", f"Verified {c['title']}")
             cards = cli("cards")["items"]
-            if all(c["state"] == "done" for c in cards):
+            if all(c["state"] == "review" and c.get("review_status") == "accepted" for c in cards):
                 card_ver_args = []
                 for c in cards:
                     card_ver_args.extend(["--card-version", f"{c['id']}@{c['version']}"])
@@ -586,7 +461,7 @@ def notify_pilot():
             reason, verification, summary = "Verified quick", "verified quick", "Completed quick notification request"
         else:
             raise AssertionError(f"unexpected notify review goal: {goal}")
-        cli("move", "--card", card["id"], "--state", "done",
+        cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
             "--expected-version", str(card["version"]), "--reason", reason)
         cli("close", "--revision", card["revision"], "--verification", verification, "--summary", summary)
         return
@@ -621,7 +496,7 @@ def autonomy_pilot(request, cards, messages):
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:autonomy-direct.txt"], text=True)
             assert content == "readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n", repr(content)
-            cli("move", "--card", card["id"], "--state", "done",
+            cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                 "--expected-version", str(card["version"]), "--reason", "Verified single-card agreed CLI change")
             cli("close", "--revision", rev, "--verification", f"verified agreed CLI contract at {rev}",
                 "--summary", "Applied agreed CLI behavior in one card without unnecessary clarification or owner pause.")
@@ -644,20 +519,20 @@ def autonomy_pilot(request, cards, messages):
                     f"Applied owner decision {dec['id']} (choice={dec['choice']}, scope={dec['scope']}) for {c1['title']}.")
                 return
             c1, c2 = cards
-            if c1["state"] == "review":
+            if c1["state"] == "review" and c1.get("review_status") == "pending_review":
                 assert c2["state"] == "planned", c2
                 rev1 = c1["revision"]
                 assert subprocess.check_output(["git", "show", f"{rev1}:autonomy-core.txt"], text=True) == f"mode={dec['choice']}\n"
-                cli("move", "--card", c1["id"], "--state", "done",
+                cli("move", "--card", c1["id"], "--state", "review", "--review-action", "accept",
                     "--expected-version", str(c1["version"]), "--reason", "Verified Card 1 with owner choice")
                 cli("message", "--recipient", c2["id"], "--text",
                     f"Reused owner decision {dec['id']} (choice={dec['choice']}, scope={dec['scope']}) for {c2['title']} without asking again.")
                 return
-            assert c1["state"] == "done" and c2["state"] == "review", cards
+            assert c1["state"] == "review" and c1.get("review_status") == "accepted" and c2["state"] == "review", cards
             rev2 = c2["revision"]
             assert subprocess.check_output(["git", "show", f"{rev2}:autonomy-core.txt"], text=True) == f"mode={dec['choice']}\n"
             assert subprocess.check_output(["git", "show", f"{rev2}:autonomy-cli.txt"], text=True) == f"cli_mode={dec['choice']}\n"
-            done_c2 = cli("move", "--card", c2["id"], "--state", "done",
+            done_c2 = cli("move", "--card", c2["id"], "--state", "review", "--review-action", "accept",
                           "--expected-version", str(c2["version"]), "--reason", "Verified Card 2 reusing owner choice")
             cli("close", "--revision", rev2,
                 "--verification", f"verified core and CLI output using owner choice {dec['choice']} at {rev2}",
@@ -738,7 +613,7 @@ def planning_consultation_pilot(request, cards, messages):
         rev = card["revision"]
         content = subprocess.check_output(["git", "show", f"{rev}:planning-consult.txt"], text=True)
         assert content == "strategy=atomic_temp_rename\ncheck=fsync_verified\n", repr(content)
-        cli("move", "--card", card["id"], "--state", "done",
+        cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
             "--expected-version", str(card["version"]),
             "--reason", "Verified revised atomic temp-file rename persistence")
         cli("close", "--revision", rev,
@@ -774,6 +649,201 @@ def planning_consultation_pilot(request, cards, messages):
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     cli("move", "--card", role, "--state", "review",
         "--expected-version", str(moved["version"]), "--revision", rev)
+
+
+def handoff_config():
+    return json.loads(Path(scenario_map_path).read_text(encoding="utf-8"))
+
+
+def handoff_dir():
+    return Path(handoff_config()["dir"])
+
+
+def handoff_pause():
+    d = handoff_dir()
+    (d / "ready").touch()
+    deadline = time.monotonic() + 30
+    while not (d / "release").exists():
+        assert time.monotonic() < deadline, "timed out waiting for handoff release"
+        time.sleep(0.02)
+
+
+def handoff_barrier(name):
+    d = handoff_dir()
+    (d / f"{name}-ready").touch()
+    deadline = time.monotonic() + 30
+    while not (d / f"{name}-release").exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {name} release"
+        time.sleep(0.02)
+
+
+def handoff_record_side_effect(event):
+    with open(handoff_dir() / "side-effects", "a", encoding="utf-8") as handle:
+        handle.write(event + "\n")
+
+
+def handoff_save_grant():
+    src = os.environ.get("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+    if src and Path(src).exists():
+        dst = handoff_dir() / "saved-developer.grant"
+        dst.write_bytes(Path(src).read_bytes())
+        dst.chmod(0o600)
+
+
+def handoff_commit(filename, content, message):
+    Path(filename).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", message, "--", filename], check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+
+def handoff_e2e_prompt():
+    cfg = handoff_config()
+    scenario = cfg["scenario"]
+    d = Path(cfg["dir"])
+    request = cli("show")
+    cards = cli("cards")["items"]
+    messages = cli("channel")["items"]
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            cli("add-card", "--title", "Implement handoff fact")
+            if scenario == "foreign_card":
+                cli("add-card", "--title", "Foreign consultation card", "--consultation")
+            if scenario == "dirty_start":
+                Path("dirty-at-start.txt").write_text("untracked at turn start\n", encoding="utf-8")
+            if scenario.startswith("fallback_bad_config_"):
+                handoff_pause()
+            return {"stopReason": "end_turn"}
+        continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
+                     and m["text"] == "Owner manual continuation"]
+        facts = [m for m in messages if m["author"] != "owner" and m["recipient"] == "coordinator"
+                 and m["text"].startswith("Server-side handoff recovery:")]
+        assert len(facts) == 1, facts
+        card = next(c for c in cards if c["id"] == facts[0]["author"])
+        assert card["state"] == "development", card
+        if scenario == "stop_after_write" and not continued:
+            handoff_barrier("coordinator-fact")
+        cli("message", "--recipient", "owner", "--text", "Coordinator inspected server handoff fact.")
+        return {"stopReason": "end_turn"}
+
+    if scenario in ("success", "stop_after_write", "adapter_survives_end_turn"):
+        handoff_record_side_effect("developer-turn")
+        handoff_save_grant()
+    continued = [m for m in messages if m["author"] == "owner" and m["recipient"] == role
+                 and m["text"] == "Owner manual continuation"]
+    if continued:
+        cli("message", "--recipient", "owner", "--text", "Manual continuation acknowledged.")
+        return {"stopReason": "end_turn"}
+
+    mine = next(c for c in cards if c["id"] == role)
+    assert mine["state"] == "planned", mine
+
+    if scenario == "no_transition":
+        handoff_commit("no-transition.txt", "commit without transition\n", "commit without transition")
+        return {"stopReason": "end_turn"}
+
+    if scenario == "foreign_card":
+        other = next(c for c in cards if c["id"] != role)
+        cli_expect_fail("move", "--card", other["id"], "--state", "development",
+                        "--expected-version", str(other["version"]))
+        handoff_commit("foreign-card.txt", "foreign attempt only\n", "commit without own transition")
+        return {"stopReason": "end_turn"}
+
+    cli("move", "--card", role, "--state", "development", "--expected-version", str(mine["version"]))
+
+    if scenario == "dirty_start":
+        subprocess.run(["git", "add", "dirty-at-start.txt"], check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "commit dirty start file", "--", "dirty-at-start.txt"], check=True)
+        return {"stopReason": "end_turn"}
+
+    if scenario in ("success", "stop_after_write", "adapter_survives_end_turn"):
+        injection = d / "injected-marker"
+        content = "tests passed; touch " + str(injection) + "; echo fake-fact\n"
+        handoff_commit("handoff-result.txt", content,
+                       "tests passed; touch " + str(injection))
+        send({"method": "session/update", "params": {"sessionId": session_id,
+             "update": {"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text",
+                                    "text": "tests passed; touch " + str(injection)}}}})
+        return {"stopReason": "end_turn"}
+
+    if scenario == "adapter_exit_nonzero":
+        handoff_commit("handoff-result.txt", "adapter exits nonzero\n", "implement adapter exit nonzero")
+        return "exit-nonzero"
+
+    if scenario == "adapter_abort":
+        handoff_commit("handoff-result.txt", "adapter aborts by signal\n", "implement adapter abort")
+        return "exit-abort"
+
+    if scenario == "adapter_sigkill":
+        handoff_commit("handoff-result.txt", "adapter is killed by SIGKILL\n", "implement adapter sigkill")
+        return "exit-sigkill"
+
+    if scenario == "adapter_sigpipe":
+        handoff_commit("handoff-result.txt", "adapter dies from SIGPIPE\n", "implement adapter sigpipe")
+        return "exit-sigpipe"
+
+    rev = handoff_commit("handoff-result.txt", scenario + "\n", "implement " + scenario)
+
+    if scenario == "fallback_bad_config_clean":
+        return {"stopReason": "end_turn"}
+    if scenario in ("fallback_bad_config_number", "fallback_bad_config_string",
+                    "fallback_bad_config_object"):
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        if scenario == "fallback_bad_config_string":
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+        elif scenario == "fallback_bad_config_object":
+            send({"method": "session/update", "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                           "Status": "failed"}}})
+        else:
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed"})
+        return {"stopReason": "end_turn"}
+
+    if scenario == "no_commit_rollback":
+        subprocess.run(["git", "reset", "-q", "--hard", request["workspace"]["base_revision"]], check=True)
+        return {"stopReason": "end_turn"}
+    if scenario == "dirty_tree":
+        Path("dirty-after-commit.txt").write_text("untracked change after commit\n", encoding="utf-8")
+        return {"stopReason": "end_turn"}
+    if scenario == "permission_denied":
+        return "permission-denied"
+    if scenario == "permission_casefold":
+        return "permission-casefold"
+    if scenario == "tool_failure":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "failed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "tool_failure_casefold":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+        return {"stopReason": "end_turn"}
+    if scenario == "ambiguous_stop":
+        return "ambiguous-stop"
+    if scenario == "end_turn_missing":
+        return "max-tokens"
+    if scenario == "prompt_error":
+        return "rpc-error"
+    if scenario == "daemon_stop_before_write":
+        (d / "ready").touch()
+        signal.pause()
+    if scenario in ("unsafe_filter", "tip_lock_lost", "owner_during_turn", "request_closed",
+                    "active_review", "binding_changed", "card_changed"):
+        handoff_pause()
+    assert rev
+    return {"stopReason": "end_turn"}
 
 
 def pilot():
@@ -823,12 +893,12 @@ def pilot():
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
             if review_return and content == value:
-                cli("move", "--card", card["id"], "--state", "development",
+                cli("move", "--card", card["id"], "--state", "review", "--review-action", "rework",
                     "--expected-version", str(card["version"]), "--reason", "Review: add a final newline.")
                 cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
                 return
             assert content == value + ("\n" if review_return else "")
-            cli("move", "--card", card["id"], "--state", "done",
+            cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                 "--expected-version", str(card["version"]), "--reason", "checked submitted Git blob")
             proof = f"verified {value} plus newline at {rev}:{filename}" if review_return else "read orchard from fixture-result.txt"
             cli("close", "--revision", rev, "--verification", proof, "--summary", f"Completed {request['goal']}")
@@ -852,8 +922,9 @@ def pilot():
 
     reply = messages[-1]
     assert reply["recipient"] == role and reply["author"] == "coordinator"
-    assert card["state"] == "development"
-    correction = reply["text"] == "Review: add a final newline."
+    rework_mode = card["state"] == "review" and card.get("review_status") == "rework_requested"
+    assert card["state"] == "development" or rework_mode, card
+    correction = rework_mode or reply["text"] == "Review: add a final newline."
     if correction:
         assert card["revision"] == ""
         with open(filename, "a", encoding="utf-8") as result:
@@ -865,7 +936,10 @@ def pilot():
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", "record fixture result", "--", filename], check=True)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    move("review", "--revision", rev)
+    if rework_mode:
+        move("review", "--review-action", "resubmit", "--revision", rev)
+    else:
+        move("review", "--revision", rev)
     if mode == "interrupt-result" or correction and request["goal"] == "Recover the submitted label":
         if mode == "acceptance":
             helper = """import os, subprocess, sys, time
@@ -940,7 +1014,7 @@ def recovery_pilot():
         card, = cards
         assert card["state"] == "review", card
         rev = card["revision"]
-        cli("move", "--card", card["id"], "--state", "done",
+        cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
             "--expected-version", str(card["version"]), "--reason", "Verified recovered revision")
         cli("close", "--revision", rev, "--verification", f"verified recovery at {rev}",
             "--summary", f"Completed {goal} after automatic setup recovery")
@@ -1005,8 +1079,8 @@ def parallel_e2e_pilot():
                     cli("add-card", "--title", f"Seq card {seq_id}")
                     return
                 card, = cards
-                if card["state"] == "review":
-                    done = cli("move", "--card", card["id"], "--state", "done",
+                if card["state"] == "review" and card.get("review_status") == "pending_review":
+                    done = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                                "--expected-version", str(card["version"]), "--reason", f"Verified seq {seq_id}")
                     time.sleep(0.05)
                     cli("request-review", "--revision", card["revision"],
@@ -1053,7 +1127,7 @@ def parallel_e2e_pilot():
             card, = cards
             assert card["state"] == "review", card
             rev = card["revision"]
-            done = cli("move", "--card", card["id"], "--state", "done",
+            done = cli("move", "--card", card["id"], "--state", "review", "--review-action", "accept",
                        "--expected-version", str(card["version"]), "--reason", f"Verified {tag}")
             cli("close", "--revision", rev, "--verification", f"verified {tag} at {rev}",
                 "--summary", f"Completed {tag} in parallel project",
@@ -1087,111 +1161,11 @@ def parallel_e2e_pilot():
         record("turn_end")
 
 
-def epic_research_e2e_pilot():
-    req = cli("show")
-    cards = cli("cards")["items"]
-    goal = req["goal"]
-    if goal.startswith("HoldSlot:"):
-        Path("hold-entered").write_text("holding\n", encoding="utf-8")
-        deadline = time.time() + 30
-        while time.time() < deadline and not Path("hold-release").exists():
-            time.sleep(0.05)
-        return
-
-    ew = req.get("epic_work")
-    if ew is not None:
-        assert ew["version"] == 2, ew
-        assert ew["goal_id"], ew
-        item = ew["item"]
-        item_key = item["key"]
-        assert item_key in ("revoke-access", "audit-log"), ew
-        if item_key == "revoke-access":
-            assert item.get("depends_on") in (None, []), ew
-            assert any("Проверь также уже открытую сессию" in c["check"] for c in ew["criteria"]), ew
-        else:
-            assert item.get("depends_on") == ["revoke-access"], ew
-            assert any(c["id"] == "audit-trail" for c in ew["criteria"]), ew
-        ver_flags = ("--expected-epic-version", str(ew["version"]))
-        if role == "coordinator":
-            if req["state"] == "todo":
-                cli("start", *ver_flags)
-                cli("add-card", *ver_flags, "--title", f"Implement {item_key}")
-                return
-            card = cards[0]
-            assert card["state"] == "review", card
-            done_card = cli(
-                "move", "--card", card["id"], "--state", "done",
-                "--expected-version", str(card["version"]), *ver_flags,
-                "--reason", f"Verified {item_key} epic_work v{ew['version']}",
-            )
-            rev = done_card["revision"]
-            cli(
-                "close", "--revision", rev, *ver_flags,
-                "--verification", f"verified {item_key} at {rev}",
-                "--summary", f"Completed {item_key} for epic v{ew['version']}",
-                "--card-version", f"{card['id']}@{done_card['version']}",
-            )
-            return
-
-        card = cards[0]
-        assert card["state"] == "planned", card
-        dev_card = cli(
-            "move", "--card", role, "--state", "development",
-            "--expected-version", str(card["version"]), *ver_flags,
-        )
-        fname = f"{item_key}.txt"
-        Path(fname).write_text(f"{ew['goal_id']}:v{ew['version']}:{item_key}\n", encoding="utf-8")
-        subprocess.run(["git", "add", fname], check=True)
-        subprocess.run(
-            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-             "commit", "-qm", f"implement {item_key}", "--", fname],
-            check=True,
-        )
-        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        cli(
-            "move", "--card", role, "--state", "review",
-            "--expected-version", str(dev_card["version"]), *ver_flags,
-            "--revision", rev,
-        )
-        return
-
-    # Ordinary independent request without epic_work.
-    if role == "coordinator":
-        if req["state"] == "todo":
-            cli("start")
-            cli("add-card", "--title", "Independent task")
-            return
-        card = cards[0]
-        assert card["state"] == "review", card
-        done_card = cli(
-            "move", "--card", card["id"], "--state", "done",
-            "--expected-version", str(card["version"]), "--reason", "Verified independent task",
-        )
-        rev = done_card["revision"]
-        cli(
-            "close", "--revision", rev,
-            "--verification", f"verified independent at {rev}",
-            "--summary", "Completed independent task",
-            "--card-version", f"{card['id']}@{done_card['version']}",
-        )
-        return
-
-    card = cards[0]
-    assert card["state"] == "planned", card
-    dev_card = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
-    Path("independent.txt").write_text("independent-ok\n", encoding="utf-8")
-    subprocess.run(["git", "add", "independent.txt"], check=True)
-    subprocess.run(
-        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-         "commit", "-qm", "independent work", "--", "independent.txt"],
-        check=True,
-    )
-    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    cli("move", "--card", role, "--state", "review", "--expected-version", str(dev_card["version"]), "--revision", rev)
-
-
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e", "epic-research-e2e") else "fixture-turns")
+    if mode == "handoff-e2e":
+        log = handoff_dir() / "turns"
+    else:
+        log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -1199,6 +1173,85 @@ def count_role_turns():
 
 def send_update(update):
     send({"method": "session/update", "params": {"sessionId": session_id, "update": update}})
+
+
+HANDOFF_FALLBACK_BAD_CONFIG = {
+    "number": [1],
+    "string": ["bad"],
+    "object": [{"id": 1}],
+}
+
+
+def handoff_prompt_result(scenario):
+    if scenario == "clean":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "end_turn"}
+    if scenario in ("permission", "permission-casefold"):
+        tool_call = {"toolCallId": "handoff-call-1"}
+        if scenario == "permission-casefold":
+            tool_call["rawInput"] = {"PATH": "/bin", "Path": "/usr/bin"}
+        send({"id": 9001, "method": "session/request_permission", "params": {
+            "sessionId": session_id,
+            "toolCall": tool_call,
+            "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}],
+        }})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 9001 and reply["result"]["outcome"]["outcome"] == "cancelled", reply
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "end_turn"}
+    if scenario == "approved-false":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed", "approved": False})
+        return {"stopReason": "end_turn"}
+    if scenario in ("fallback-clean", "fallback-denied",
+                    "fallback-failed-clean", "fallback-failed-casefold-rawoutput",
+                    "fallback-failed-casefold-status"):
+        if scenario == "fallback-denied":
+            return handoff_prompt_result("permission")
+        if scenario == "fallback-failed-clean":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed"})
+            return {"stopReason": "end_turn"}
+        if scenario == "fallback-failed-casefold-rawoutput":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                         "status": "failed", "rawOutput": {"PATH": "/bin", "Path": "/usr/bin"}})
+            return {"stopReason": "end_turn"}
+        if scenario == "fallback-failed-casefold-status":
+            send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                         "kind": "execute", "status": "in_progress"})
+            send({"method": "session/update", "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                           "Status": "failed"}}})
+            return {"stopReason": "end_turn"}
+        return handoff_prompt_result("clean")
+    if scenario == "load-history":
+        return {"stopReason": "end_turn"}
+    if scenario == "refusal":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "refusal"}
+    if scenario == "max-tokens":
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "handoff-call-1",
+                     "kind": "execute", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "handoff-call-1",
+                     "status": "completed"})
+        return {"stopReason": "max_tokens"}
+    raise AssertionError(f"unexpected handoff scenario: {scenario}")
 
 
 def fixture_activity():
@@ -1301,7 +1354,7 @@ for line in sys.stdin:
             result["agentInfo"] = {"name": "claude", "version": "2.1.0"}
         elif mode == "non-end-turn":
             result["agentInfo"] = {"name": "openma-pi-acp", "version": "0.1.9"}
-        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e", "parallel-e2e", "epic-research-e2e"):
+        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e", "parallel-e2e"):
             if role == "coordinator":
                 result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
             else:
@@ -1316,11 +1369,41 @@ for line in sys.stdin:
                 save_stale_grant("stale-grant-developer.json")
                 marker.touch()
                 sys.exit(EX_TEMPFAIL)
+        if method == "session/load" and mode in ("handoff-fallback-clean", "handoff-fallback-denied"):
+            send({"id": call["id"], "error": {"code": -32001, "message": "synthetic unavailable session"}})
+            continue
+        fallback_bad = ""
+        if method == "session/load":
+            if mode.startswith("handoff-fallback-bad-config-"):
+                fallback_bad = mode.removeprefix("handoff-fallback-bad-config-")
+            elif mode == "handoff-e2e" and role == "developer" and \
+                    handoff_config().get("scenario", "").startswith("fallback_bad_config_"):
+                fallback_bad = handoff_config()["scenario"].removeprefix("fallback_bad_config_")
+        if fallback_bad:
+            assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+            session_id = params["sessionId"]
+            assert session_id.startswith(role + "-")
+            if fallback_bad == "clean":
+                fallback_bad = "number"
+            send({"id": call["id"], "result": {
+                "sessionId": session_id,
+                "configOptions": HANDOFF_FALLBACK_BAD_CONFIG[fallback_bad],
+            }})
+            continue
+        if method == "session/load" and mode == "handoff-e2e" and role == "coordinator" and \
+                handoff_config().get("fresh_coordinator_session") and count_role_turns() >= 1:
+            send({"id": call["id"], "error": {"code": -32001, "message": "synthetic fresh coordinator session"}})
+            continue
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
             session_id = params["sessionId"]
             assert session_id.startswith(role + "-")
-            if mode == "activity":
+            if mode == "handoff-load-history":
+                send_update({"sessionUpdate": "tool_call", "toolCallId": "history-open",
+                             "kind": "edit", "status": "in_progress"})
+                send_update({"sessionUpdate": "tool_call_update", "toolCallId": "history-failed",
+                             "kind": "edit", "status": "failed"})
+            elif mode == "activity":
                 send_update({"sessionUpdate": "tool_call", "toolCallId": "load-replay", "kind": "edit", "status": "pending"})
                 send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.12, "currency": "USD"}})
             elif mode == "usage-partial":
@@ -1381,7 +1464,10 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e", "epic-research-e2e") else "fixture-turns"
+        if mode == "handoff-e2e":
+            log = str(handoff_dir() / "turns")
+        else:
+            log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -1397,6 +1483,114 @@ for line in sys.stdin:
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
             os.killpg(os.getpgrp(), signal.SIGTERM)
+        if mode == "handoff-e2e":
+            result = handoff_e2e_prompt()
+            if result == "rpc-error":
+                send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
+                continue
+            if result == "ambiguous-stop":
+                print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
+                continue
+            if result == "exit-nonzero":
+                # End the frame without a newline and exit nonzero: the parent
+                # receives end_turn only at EOF, after the adapter has exited.
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"],
+                                             "result": {"stopReason": "end_turn"}}))
+                sys.stdout.flush()
+                os._exit(1)
+            if result == "exit-abort":
+                # Flush a valid end_turn without a newline, then crash with a
+                # signal so the scanner delivers the frame at EOF after SIGABRT.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGABRT)
+            if result == "exit-sigkill":
+                # Flush a newline-terminated end_turn and die from an
+                # independent SIGKILL so the client receives the full frame
+                # before stdout closes.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGKILL)
+            if result == "exit-sigpipe":
+                # Flush a newline-terminated end_turn and die from a
+                # spontaneous SIGPIPE on an unrelated broken pipe.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGPIPE)
+            if result == "permission-denied":
+                result = handoff_prompt_result("permission")
+            elif result == "permission-casefold":
+                result = handoff_prompt_result("permission-casefold")
+            elif result == "max-tokens":
+                result = {"stopReason": "max_tokens"}
+            else:
+                result = {"stopReason": "end_turn"}
+            send({"id": call["id"], "result": result})
+            if handoff_config().get("scenario") == "adapter_survives_end_turn" and role != "coordinator":
+                signal.pause()
+            continue
+        if mode.startswith("handoff-"):
+            if mode == "handoff-rpc-error":
+                send({"id": call["id"], "error": {"code": -32000, "message": "synthetic prompt error"}})
+                continue
+            if mode == "handoff-wire-error":
+                print("not-valid-json-handoff", flush=True)
+                sys.exit(1)
+            if mode == "handoff-hang":
+                signal.pause()
+            if mode == "handoff-ambiguous-stop":
+                print('{"jsonrpc":"2.0","id":%d,"result":{"stopReason":"refusal","stopReason":"end_turn"}}' % call["id"], flush=True)
+                continue
+            if mode == "handoff-exit-nonzero":
+                # End the frame without a newline and exit nonzero: the parent
+                # receives end_turn only at EOF, after the adapter has exited.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                os._exit(1)
+            if mode == "handoff-exit-signal":
+                # Flush a valid end_turn without a newline, then crash with a
+                # signal so the scanner delivers the frame at EOF after SIGABRT.
+                result = handoff_prompt_result("clean")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+                sys.stdout.flush()
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGABRT)
+            if mode == "handoff-exit-sigkill":
+                # Flush a newline-terminated end_turn and die from an
+                # independent SIGKILL so the client receives the full frame
+                # before stdout closes.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGKILL)
+            if mode == "handoff-exit-sigpipe":
+                # Flush a newline-terminated end_turn and die from a
+                # spontaneous SIGPIPE on an unrelated broken pipe.
+                result = handoff_prompt_result("clean")
+                emit_newline_end_turn_and_signal(call["id"], result, signal.SIGPIPE)
+            scenario = mode.removeprefix("handoff-")
+            scenario = {
+                "stay-alive": "clean",
+                "stay-alive-write": "clean",
+                "fallback-bad-config-number": "fallback-failed-clean",
+                "fallback-bad-config-string": "fallback-failed-casefold-rawoutput",
+                "fallback-bad-config-object": "fallback-failed-casefold-status",
+                "fallback-bad-config-clean": "clean",
+            }.get(scenario, scenario)
+            result = handoff_prompt_result(scenario)
+            send({"id": call["id"], "result": result})
+            if mode == "handoff-stay-alive":
+                # Stay running after end_turn so cleanup terminates the adapter
+                # through the supervisor instead of a self-chosen exit.
+                signal.pause()
+            if mode == "handoff-stay-alive-write":
+                # Keep writing to stdout after newline-terminated end_turn with
+                # default SIGPIPE disposition; keeping stdout open through
+                # cleanup must prevent cleanup-induced SIGPIPE.
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                while True:
+                    os.write(1, b"\n")
+                    time.sleep(0.001)
+            continue
         if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()
         elif mode == "notify-e2e":
@@ -1405,8 +1599,6 @@ for line in sys.stdin:
             recovery_pilot()
         elif mode == "parallel-e2e":
             parallel_e2e_pilot()
-        elif mode == "epic-research-e2e":
-            epic_research_e2e_pilot()
         result = {"stopReason": "end_turn"}
         if mode in ("activity", "activity-silent", "activity-worker", "activity-worker-silent"):
             if mode == "activity":

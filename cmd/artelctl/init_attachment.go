@@ -123,7 +123,7 @@ func restoreInitDefaults(opts *initCLIOptions, binding domain.ProjectACPBinding)
 	restore(&opts.coordinator, &opts.coordinatorVersion, &binding.Coordinator)
 	restore(&opts.developer, &opts.developerVersion, &binding.Developer)
 	restore(&opts.review, &opts.reviewVersion, binding.Review)
-	if opts.research != "" || opts.isolation == initIsolationLandloc {
+	if opts.research != "" {
 		restore(&opts.research, &opts.researchVersion, binding.Research)
 	}
 	if opts.deliveryChecks != "" {

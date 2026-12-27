@@ -2,9 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -118,11 +115,15 @@ type WorkspaceReadinessCheck struct {
 
 // RoleReadinessCheck reports non-executing availability checks for one ACP role.
 type RoleReadinessCheck struct {
-	Status       CheckStatus      `json:"status"`
-	Required     bool             `json:"required"`
-	ExecutableOK *bool            `json:"executable_ok"`
-	HomeOK       *bool            `json:"home_ok"`
-	Issues       []ReadinessIssue `json:"issues"`
+	Status               CheckStatus      `json:"status"`
+	Required             bool             `json:"required"`
+	ExecutableOK         *bool            `json:"executable_ok"`
+	HomeOK               *bool            `json:"home_ok"`
+	Sandboxed            *bool            `json:"sandboxed,omitempty"`
+	ArtelTransport       string           `json:"artel_transport,omitempty"`
+	ArtelTransportSource string           `json:"artel_transport_source,omitempty"`
+	ArtelTransportCheck  string           `json:"artel_transport_check,omitempty"`
+	Issues               []ReadinessIssue `json:"issues"`
 }
 
 // ACPReadinessCheck reports non-executing daemon ACP readiness for both roles.
@@ -157,6 +158,7 @@ type ProjectReadinessChecks struct {
 	Workspace WorkspaceReadinessCheck `json:"workspace"`
 	ACP       ACPReadinessCheck       `json:"acp"`
 	Review    ReviewReadinessCheck    `json:"review"`
+	Verifier  VerifierReadinessCheck  `json:"verifier"`
 }
 
 // ProjectReadinessReport is the owner-only diagnostic snapshot for a project.
@@ -301,12 +303,20 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	_, bound := snap.Resolved.BoundProjects[p.ID]
 	acpCheck := r.buildACPCheck(snap, p.ID, bound, hasACPProj, acpProj, p.RootPath, wsInspect, boundaryRoots, rootErr)
 	reviewCheck := r.buildReviewCheckWithRoots(snap, summary.ReviewMode, bound, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, boundaryRoots, wsInspect.GitRepository, rootErr)
+	reqChecks, reqErr := r.store.ProjectAcceptanceChecks(ctx, p.ID)
+	if reqErr != nil {
+		return ProjectReadinessReport{}, reqErr
+	}
+	verifierCheck, _ := r.buildVerifierPreflight(ctx, snap, p.RootPath, wsInspect.RepoCommonDir, wsInspect.HeadRevision, hasACPProj, acpProj, reqChecks, nil)
 
 	ready := projectCheck.Status == CheckPass &&
 		wsCheck.Status == CheckPass &&
 		acpCheck.Status == CheckPass &&
-		(!reviewCheck.Required || reviewCheck.Status == CheckPass)
+		(!reviewCheck.Required || reviewCheck.Status == CheckPass) &&
+		(!verifierCheck.Required || verifierCheck.Status == CheckPass)
 
+	hasSandboxedRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) ||
+		acp.ProfileUsesSandbox(acpProj.Developer.Command))
 	return ProjectReadinessReport{
 		Ready:      ready,
 		Project:    summary,
@@ -316,64 +326,15 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 			Workspace: wsCheck,
 			ACP:       acpCheck,
 			Review:    reviewCheck,
+			Verifier:  verifierCheck,
 		},
-		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured),
+		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
 	}, nil
 }
 
-// HasResearchCoordinator checks that arteld loaded --acp-config and configured
-// a coordinator profile for projectID without inspecting disk or Git.
-func (r *ProjectReadiness) HasResearchCoordinator(projectID string) error {
-	return hasResearchCoordinatorInSnapshot(r.snapshot(), projectID)
-}
-
-func hasResearchCoordinatorInSnapshot(snap *ACPRuntimeSnapshot, projectID string) error {
-	if snap == nil || !snap.ACPLoaded {
-		return domain.Conflict("ACP coordinator is not configured; manual propose remains available")
-	}
-	proj, ok := loadedProjectFromSnapshot(snap, projectID)
-	if !ok {
-		return domain.Conflict("project coordinator profile is not configured; manual propose remains available")
-	}
-	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
-		return domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
-	}
-	return nil
-}
-
-func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, repoRoots, blockedLaunchPaths []string) (acp.ResolvedLaunch, error) {
-	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
-		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
-	}
-	boundaryRoots := repositoryBoundaryRoots(projectRoot, repoCommonDir, repoRoots...)
-	var homeIssues []ReadinessIssue
-	if !verifyRoleHomeAgainstRoots(proj.Coordinator.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot, boundaryRoots, &homeIssues) {
-		if len(homeIssues) > 0 && homeIssues[0].Message != "" {
-			return acp.ResolvedLaunch{}, domain.Conflict(homeIssues[0].Message)
-		}
-		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator HOME is unavailable; manual propose remains available")
-	}
-	denied := snap.ResearchDeniedPaths
-	resolved, err := acp.ValidateResearchLaunch(proj.Coordinator.Command, acp.ResearchLaunchOptions{
-		Mode:                 acp.ResearchLandlock,
-		ProjectRoot:          projectRoot,
-		RepoCommonDir:        repoCommonDir,
-		ManagedWorktreesRoot: worktreesRoot,
-		DeniedPaths:          denied,
-		BlockedLaunchPaths:   blockedLaunchPaths,
-	})
-	if err != nil {
-		if errors.Is(err, acp.ErrIsolationUnavailable) {
-			return acp.ResolvedLaunch{}, domain.Conflict("research isolation is unavailable on this host; manual propose remains available")
-		}
-		return acp.ResolvedLaunch{}, domain.Conflict(err.Error())
-	}
-	return resolved, nil
-}
-
 // CheckResearchProjectPaths protects private state and managed worktrees
-// before enqueue and when revalidating a claim in either mode.
+// before enqueue and when revalidating a claim.
 func (r *ProjectReadiness) CheckResearchProjectPaths(projectRoot, repoCommonDir string) error {
 	return r.checkResearchProjectPathsWithSnapshot(r.snapshot(), projectRoot, repoCommonDir)
 }
@@ -404,37 +365,10 @@ func researchModeInSnapshot(snap *ACPRuntimeSnapshot, projectID string) (acp.Res
 	if !ok {
 		return "", domain.Conflict("project coordinator profile is not configured; manual propose remains available")
 	}
-	switch proj.Research.EffectiveMode() {
-	case acp.ResearchLandlock:
-		return acp.ResearchLandlock, hasResearchCoordinatorInSnapshot(snap, projectID)
-	case acp.ResearchNative:
-		if proj.Research.ValidNative() {
-			return acp.ResearchNative, nil
-		}
+	if proj.Research.ValidNative() {
+		return acp.ResearchNative, nil
 	}
-	return "", domain.Conflict("trusted research profile is not configured; manual propose remains available")
-}
-
-// ResearchBinding pins the private launch settings verified at enqueue or
-// claim. Only the resulting digest is persisted.
-func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot string, insp worktree.ProjectInspection) (store.EpicResearchBinding, error) {
-	snap := r.snapshot()
-	if snap != nil {
-		if binding, bound := snap.Resolved.BoundProjects[projectID]; bound && binding.ObjectFormat != "" && binding.ObjectFormat != insp.ObjectFormat {
-			return store.EpicResearchBinding{}, domain.Conflict("research object format does not match the bound repository")
-		}
-	}
-	launch, err := r.researchLaunchWithSnapshot(context.Background(), snap, projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot)
-	return launch.binding, err
-}
-
-type researchLaunch struct {
-	binding            store.EpicResearchBinding
-	profile            acp.Profile
-	executable         string
-	dependencies       []acp.LaunchDependency
-	sandbox            *acp.Option
-	blockedLaunchPaths []string
+	return "", domain.Conflict("trusted research profile is not configured")
 }
 
 func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) (boundaryRoots, blockedLaunchPaths []string, err error) {
@@ -459,69 +393,6 @@ func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnaps
 		return roots, roots, nil
 	}
 	return roots, nil, nil
-}
-
-func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
-	mode, err := researchModeInSnapshot(snap, projectID)
-	if err != nil {
-		return researchLaunch{}, err
-	}
-	if err := r.checkResearchProjectPathsWithSnapshot(snap, projectRoot, repoCommonDir); err != nil {
-		return researchLaunch{}, err
-	}
-	if worktreesRoot == "" && r.paths.DataDir != "" {
-		worktreesRoot = r.paths.DataDir + ".worktrees"
-	}
-	proj, _ := loadedProjectFromSnapshot(snap, projectID)
-	input := struct {
-		Mode         acp.ResearchMode
-		Profile      acp.Profile
-		Executable   string
-		Dependencies []acp.LaunchDependency
-		Sandbox      *acp.Option
-		PolicyFile   string
-		Policy       [sha256.Size]byte
-	}{Mode: mode}
-	var resolved acp.ResolvedLaunch
-	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(ctx, snap, projectID, projectRoot, repoCommonDir)
-	if err != nil {
-		return researchLaunch{}, err
-	}
-	if mode == acp.ResearchNative {
-		resolved, err = r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
-		if err != nil {
-			return researchLaunch{}, err
-		}
-		input.Profile = *proj.Research.Profile
-		input.Sandbox = proj.Research.SandboxOption
-		input.PolicyFile = proj.Research.PolicyFile
-		policy, err := local.ReadSingleLinkPrivateFile(input.PolicyFile)
-		if err != nil || len(policy) == 0 {
-			return researchLaunch{}, domain.Conflict("trusted research policy file is unavailable; manual propose remains available")
-		}
-		input.Policy = sha256.Sum256(policy)
-	} else {
-		input.Profile = proj.Coordinator
-		resolved, err = r.checkResearchCoordinator(snap, proj, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
-		if err != nil {
-			return researchLaunch{}, err
-		}
-	}
-	input.Executable = resolved.Executable
-	input.Dependencies = resolved.Dependencies
-	data, err := json.Marshal(input)
-	if err != nil {
-		return researchLaunch{}, domain.Conflict("research policy fingerprint unavailable")
-	}
-	sum := sha256.Sum256(data)
-	return researchLaunch{
-		binding:            store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
-		profile:            input.Profile,
-		executable:         resolved.Executable,
-		dependencies:       resolved.Dependencies,
-		sandbox:            input.Sandbox,
-		blockedLaunchPaths: blockedLaunchPaths,
-	}, nil
 }
 
 // CheckNativeResearchPaths verifies the declared HOME and command dependencies
@@ -879,6 +750,26 @@ func (r *ProjectReadiness) checkRoleProfileWithRoots(snap *ACPRuntimeSnapshot, p
 	out.HomeOK = &homeOK
 	skillOK := verifyPlanningSkillPathAgainstRoots(profile.PlanningSkill, r.paths, r.instance, worktreesRoot, repoBoundaryRoots, len(launchBlockedPaths) > 0, &out.Issues)
 
+	transport, transportSource := profile.EffectiveArtelTransport()
+	sandboxed := acp.ProfileUsesSandbox(profile.Command)
+	out.Sandboxed = &sandboxed
+	out.ArtelTransport = transport
+	out.ArtelTransportSource = transportSource
+	artelctlOK := artelctl != "" && checkArtelctlExecutable(artelctl).Status == CheckPass
+	switch {
+	case sandboxed && transport == acp.ArtelTransportCLI:
+		out.ArtelTransportCheck = "unavailable"
+		appendUniqueIssue(&out.Issues, "sandbox_cli_transport_unsupported",
+			"terminal sandbox (--sandbox) blocks host artelctl CLI and loopback TCP; configure artel_transport=mcp or use an externally isolated environment")
+	case !artelctlOK:
+		out.ArtelTransportCheck = "unavailable"
+	case transport == acp.ArtelTransportMCP:
+		// Static host checks never prove live MCP handshake or tool execution.
+		out.ArtelTransportCheck = "not_checked"
+	default:
+		out.ArtelTransportCheck = "ready"
+	}
+
 	if execOK && homeOK && skillOK && len(out.Issues) == 0 {
 		out.Status = CheckPass
 	} else {
@@ -1155,7 +1046,7 @@ func appendUniqueIssue(issues *[]ReadinessIssue, code, message string) {
 	*issues = append(*issues, ReadinessIssue{Code: code, Message: message})
 }
 
-func buildUnverified(mode domain.ReviewMode, revmuxConfigured bool) []UnverifiedItem {
+func buildUnverified(mode domain.ReviewMode, revmuxConfigured, hasSandboxedRole bool) []UnverifiedItem {
 	items := []UnverifiedItem{
 		{
 			Code:    "adapter_execution_not_run",
@@ -1173,6 +1064,12 @@ func buildUnverified(mode domain.ReviewMode, revmuxConfigured bool) []Unverified
 			Code:    "worktree_creation_not_executed",
 			Message: "Git worktree creation was checked read-only without creating a branch, directory, or running checkout hooks",
 		},
+	}
+	if hasSandboxedRole {
+		items = append(items, UnverifiedItem{
+			Code:    "sandbox_artel_access_not_checked",
+			Message: "Host-only readiness checked executables on the host; in-sandbox access to artelctl, loopback arteld, and the ACP stdio MCP bridge was not executed",
+		})
 	}
 	if mode == domain.ReviewModeRevmux || revmuxConfigured {
 		items = append(items, UnverifiedItem{

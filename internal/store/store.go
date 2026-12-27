@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -98,7 +99,22 @@ var epicResearchSchema string
 //go:embed project_acp_bindings_schema.sql
 var projectACPBindingsSchema string
 
-const schemaVersion = 34
+//go:embed legacy_epic_archive_schema.sql
+var legacyEpicArchiveSchema string
+
+//go:embed flow_schema.sql
+var flowSchema string
+
+//go:embed acp_handoff_schema.sql
+var acpHandoffSchema string
+
+//go:embed acceptance_checks_schema.sql
+var acceptanceChecksSchema string
+
+//go:embed v40_schema.sql
+var v40Schema string
+
+const schemaVersion = 40
 
 type Store struct {
 	db                  *sql.DB
@@ -117,6 +133,7 @@ type Store struct {
 	deliveryPolicyLocks map[string]chan struct{}
 	callbackClientsMu   sync.RWMutex
 	callbackClients     *domain.CallbackClientRegistry
+	flowSnapshotKey     []byte
 }
 
 type Snapshot struct {
@@ -188,6 +205,11 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	snapKey := make([]byte, 32)
+	if _, err := rand.Read(snapKey); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init flow snapshot key: %w", err)
+	}
 	s := &Store{
 		db:                  db,
 		dataDir:             filepath.Dir(absolute),
@@ -198,6 +220,7 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
 		deliveryPolicyLocks: make(map[string]chan struct{}),
 		callbackClients:     clients,
+		flowSnapshotKey:     snapKey,
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
@@ -287,7 +310,10 @@ func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error)
 	if err := s.db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&applicationID); err != nil {
 		return false, err
 	}
-	return version == 15 && applicationID == 1095914546, nil
+	if applicationID != 1095914546 {
+		return false, nil
+	}
+	return version == 15 || (version >= 12 && version < 40), nil
 }
 
 func (s *Store) migrateTx(ctx context.Context) error {
@@ -424,6 +450,11 @@ func migrateMetrics(ctx context.Context, tx *sql.Tx, version int) error {
 }
 
 func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error {
+	if version >= 34 {
+		if err := requireLegacyEpicSchemaTx(ctx, tx, version); err != nil {
+			return err
+		}
+	}
 	steps := []func(context.Context, *sql.Tx, int) error{
 		migrateRequests,
 		migrateACP,
@@ -455,6 +486,12 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateACPActivity,
 		migrateProjectACPBindings,
 		migrateReservedV34,
+		migrateLegacyEpicRemoval,
+		migrateReviewFlowV36,
+		migrateFlowV37,
+		migrateACPHandoffV38,
+		migrateAcceptanceChecksV39,
+		migrateContinuationsAndCleanupV40,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {
@@ -486,6 +523,18 @@ func migrateReservedV34(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 34 {
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=34;"); err != nil {
 			return fmt.Errorf("reserve schema version 34: %w", err)
+		}
+	}
+	return nil
+}
+
+// Advance schema version to 36 inside the shared migration transaction after
+// v35 legacy-epic checks, without creating tables or rewriting v35 records, so
+// pre-v36 binaries fail closed before mutating or scheduling review-flow state.
+func migrateReviewFlowV36(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 36 {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=36;"); err != nil {
+			return fmt.Errorf("advance schema to v36: %w", err)
 		}
 	}
 	return nil

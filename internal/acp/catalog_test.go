@@ -264,7 +264,13 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	devA := Profile{Command: []string{"/test/dev-a"}, Home: "/test/dev-a-home", Model: "gemini-neon"}
 	devB := Profile{Command: []string{"/test/dev-b"}, Home: "/test/dev-b-home", Model: "claude-opus"}
 	rev := ReviewConfig{Binary: "/test/revmux", ConfigDir: "/test/rev-cfg", Home: "/test/rev-home"}
-	res := ResearchConfig{Mode: ResearchLandlock}
+	res := ResearchConfig{
+		Mode:           ResearchNative,
+		TrustedAdapter: true,
+		Profile:        &Profile{Command: []string{"/test/res"}, Home: "/test/res-home", Model: "gpt-5.4"},
+		SandboxOption:  &Option{ID: "mode", Value: "read-only"},
+		PolicyFile:     "/test/res-home/policy.toml",
+	}
 	chk := DeliveryChecksConfig{Default: "unit", Checks: map[string]DeliveryCheck{"unit": {Command: []string{"/usr/bin/true"}}}}
 
 	base := Config{
@@ -280,6 +286,7 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	projB := domain.Project{ID: uuid.NewV4().String(), Name: "B", RootPath: "/repos/b"}
 	projC := domain.Project{ID: uuid.NewV4().String(), Name: "C", RootPath: "/repos/c"}
 	projD := domain.Project{ID: uuid.NewV4().String(), Name: "D", RootPath: "/repos/d"}
+	projLegacyRes := domain.Project{ID: uuid.NewV4().String(), Name: "LegacyRes", RootPath: "/repos/legacy-res"}
 	projArchived := domain.Project{ID: uuid.NewV4().String(), Name: "Arch", RootPath: "/repos/arch", Archived: true}
 	projStatic := domain.Project{ID: uuid.NewV4().String(), Name: "Static", RootPath: "/repos/static"}
 	base.Projects = map[string]Project{
@@ -287,12 +294,22 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	}
 
 	projects := map[string]domain.Project{
-		projA.ID:        projA,
-		projB.ID:        projB,
-		projC.ID:        projC,
-		projD.ID:        projD,
-		projArchived.ID: projArchived,
-		projStatic.ID:   projStatic,
+		projA.ID:         projA,
+		projB.ID:         projB,
+		projC.ID:         projC,
+		projD.ID:         projD,
+		projLegacyRes.ID: projLegacyRes,
+		projArchived.ID:  projArchived,
+		projStatic.ID:    projStatic,
+	}
+
+	// Exact v0.2.0 ResearchConfig.Version() digest for the fixed native fixture
+	// below; both explicit mode="native" and omitted mode="" must resolve it.
+	const v020NativeResearchDigest = "765133e4636db4a7d92041b9ab264b1209de088c9400fbb133f7b001bc811ab4"
+	resImplicit := res
+	resImplicit.Mode = ""
+	if res.Version() != v020NativeResearchDigest || resImplicit.Version() != v020NativeResearchDigest {
+		t.Fatalf("native research digest drifted from v0.2.0: explicit=%s implicit=%s want=%s", res.Version(), resImplicit.Version(), v020NativeResearchDigest)
 	}
 
 	bindingA := domain.ProjectACPBinding{
@@ -303,7 +320,7 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 		Coordinator:           domain.ProfileRef{Name: "coord", Version: coord.Version()},
 		Developer:             domain.ProfileRef{Name: "dev-a", Version: devA.Version()},
 		Review:                &domain.ProfileRef{Name: "rev", Version: rev.Version()},
-		Research:              &domain.ProfileRef{Name: "res", Version: res.Version()},
+		Research:              &domain.ProfileRef{Name: "res", Version: v020NativeResearchDigest},
 		DeliveryChecks:        &domain.ProfileRef{Name: "chk", Version: chk.Version()},
 		MaxConcurrentRequests: 2,
 	}
@@ -327,6 +344,13 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	bindingD.CanonicalRoot = "/repos/other"
 	bindingD.RepoCommonDir = "/repos/other/.git"
 
+	// LegacyRes references a removed research profile (e.g. a former landlock catalog entry).
+	bindingLegacyRes := bindingA
+	bindingLegacyRes.ProjectID = projLegacyRes.ID
+	bindingLegacyRes.CanonicalRoot = projLegacyRes.RootPath
+	bindingLegacyRes.RepoCommonDir = projLegacyRes.RootPath + "/.git"
+	bindingLegacyRes.Research = &domain.ProfileRef{Name: "landlock-removed", Version: strings.Repeat("d", 64)}
+
 	// Archived project with stale profile must be ignored cleanly (no active error).
 	bindingArchived := bindingB
 	bindingArchived.ProjectID = projArchived.ID
@@ -340,7 +364,7 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	bindingStatic.RepoCommonDir = projStatic.RootPath + "/.git"
 
 	resolved := ResolveBindings(base, projects, []domain.ProjectACPBinding{
-		bindingA, bindingB, bindingC, bindingD, bindingArchived, bindingStatic,
+		bindingA, bindingB, bindingC, bindingD, bindingLegacyRes, bindingArchived, bindingStatic,
 	})
 
 	// Project A resolved cleanly despite sibling failures.
@@ -351,11 +375,12 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 		t.Fatalf("incomplete resolution for A: %+v", got)
 	}
 
-	// B, C, D, Archived, Static must NOT be active in resolved.Config.Projects.
+	// B, C, D, LegacyRes, Archived, Static must NOT be active in resolved.Config.Projects.
 	for name, id := range map[string]string{
 		"B_version_mismatch": projB.ID,
 		"C_missing_profile":  projC.ID,
 		"D_root_mismatch":    projD.ID,
+		"LegacyRes_missing":  projLegacyRes.ID,
 		"Archived":           projArchived.ID,
 		"Static_conflict":    projStatic.ID,
 	} {
@@ -367,19 +392,29 @@ func TestResolveBindingsFailClosedWithoutSilentSubstitution(t *testing.T) {
 	if issues := resolved.BindingIssues[projB.ID]; len(issues) != 1 || issues[0].Code != BindingIssueProfileVersionMismatch {
 		t.Fatalf("expected version mismatch for B, got %+v", issues)
 	}
-	if issues := resolved.BindingIssues[projC.ID]; len(issues) != 1 || issues[0].Code != BindingIssueProfileMissing {
-		t.Fatalf("expected missing profile for C, got %+v", issues)
-	}
+	assertBindingIssueCode(t, resolved.BindingIssues[projC.ID], BindingIssueProfileMissing, "")
 	if strings.Contains(resolved.BindingIssues[projC.ID][0].Message, "gone-profile-secret") {
 		t.Fatalf("binding issue leaked profile name: %+v", resolved.BindingIssues[projC.ID])
 	}
-	if issues := resolved.BindingIssues[projD.ID]; len(issues) != 1 || issues[0].Code != BindingIssueRootMismatch {
-		t.Fatalf("expected root mismatch for D, got %+v", issues)
-	}
-	if issues := resolved.BindingIssues[projStatic.ID]; len(issues) != 1 || issues[0].Code != BindingIssueStaticConflict {
-		t.Fatalf("expected static conflict for Static, got %+v", issues)
-	}
+	assertBindingIssueCode(t, resolved.BindingIssues[projLegacyRes.ID], BindingIssueProfileMissing, "research")
+	assertBindingIssueCode(t, resolved.BindingIssues[projD.ID], BindingIssueRootMismatch, "")
+	assertBindingIssueCode(t, resolved.BindingIssues[projStatic.ID], BindingIssueStaticConflict, "")
 	if _, hasArchIssue := resolved.BindingIssues[projArchived.ID]; hasArchIssue {
 		t.Fatalf("archived project should not emit active binding issues: %+v", resolved.BindingIssues[projArchived.ID])
+	}
+
+	// Omitted mode="" in catalog still resolves the same v0.2.0 digest binding.
+	baseImplicit := CloneConfig(base)
+	baseImplicit.ResearchProfiles["res"] = resImplicit
+	resolvedImplicit := ResolveBindings(baseImplicit, map[string]domain.Project{projA.ID: projA}, []domain.ProjectACPBinding{bindingA})
+	if _, ok := resolvedImplicit.Config.Projects[projA.ID]; !ok || len(resolvedImplicit.BindingIssues) != 0 {
+		t.Fatalf("omitted mode native catalog entry failed to resolve v0.2.0 binding: issues=%+v", resolvedImplicit.BindingIssues)
+	}
+}
+
+func assertBindingIssueCode(t *testing.T, issues []BindingIssue, code BindingIssueCode, role string) {
+	t.Helper()
+	if len(issues) != 1 || issues[0].Code != code || (role != "" && issues[0].Role != role) {
+		t.Fatalf("expected binding issue code=%s role=%q, got %+v", code, role, issues)
 	}
 }

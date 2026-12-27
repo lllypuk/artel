@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -273,7 +274,10 @@ PRAGMA user_version=9;`); err != nil {
 
 // schedule runs in the same transaction as the authenticated action and receipt.
 // Duplicate deliveries therefore neither double-wake nor release another claim.
-func (t *requestTx) schedule(value any) error {
+func (t *requestTx) schedule(value any, in RequestInput) error {
+	if message, ok := value.(domain.ChannelMessage); ok {
+		return t.scheduleChannelMessageTx(message)
+	}
 	var recipient, messageID string
 	var handoff bool
 	var completed bool
@@ -295,24 +299,32 @@ func (t *requestTx) schedule(value any) error {
 		}
 		handoff = t.Action == "close"
 		completed = handoff
+	case domain.FollowUpCreateResult:
+		t.RequestID = v.Request.ID
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_request_queue(request_id,project_id,workspace,last_turn)
+ SELECT ?,p.id,p.root_path,max(
+  coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0),
+  coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=p.id),0)
+ )
+ FROM projects p WHERE p.id=?`, v.Request.ID, v.Request.ProjectID); err != nil {
+			return err
+		}
+		recipient = domain.Coordinator
 	case domain.RequestCard:
 		var err error
-		recipient, err = t.cardWake(v)
+		recipient, handoff, completed, err = t.cardSchedule(v, in)
 		if err != nil {
 			return err
 		}
-		handoff = recipient != "" || v.State == "done"
-		completed = v.State == "review" || v.State == "done"
-	case domain.ChannelMessage:
-		recipient = v.Recipient
-		messageID = v.ID
-		handoff = true
 	case domain.RequestDecision:
 		if t.Action == "answer" {
 			recipient = v.Author
 		}
 		handoff = true
 	case domain.RequestReview:
+		handoff = true
+		completed = true
+	case []domain.AcceptanceCheckRun:
 		handoff = true
 		completed = true
 	}
@@ -326,6 +338,20 @@ func (t *requestTx) schedule(value any) error {
 		return err
 	}
 	return nil
+}
+
+// scheduleChannelMessageTx applies the standard addressed-message scheduling in
+// the caller's active transaction: only the recipient is woken (owner messages
+// alone release a blocked assignment) and the author's running turn records a
+// handoff.
+func (t *requestTx) scheduleChannelMessageTx(message domain.ChannelMessage) error {
+	if message.Recipient != "" && message.Recipient != domain.RequestOwner {
+		if err := t.wakeRecipient(message.Recipient, message.ID); err != nil {
+			return err
+		}
+	}
+	_, err := t.tx.ExecContext(t.ctx, "UPDATE acp_assignments SET handed_off=max(handed_off,1+?) WHERE request_id=? AND participant=? AND phase='running'", false, t.RequestID, t.Actor)
+	return err
 }
 
 func (t *requestTx) upsertWakeAssignment(recipient string, isOwnerMsg bool) error {
@@ -425,18 +451,25 @@ type handoffState struct {
 	hasReviewStageCard   bool
 	hasUnfinishedPending bool
 	hasDeferredDependent bool
+	reviewFlow           bool
 	hasDirectedDeveloper bool
 	hasRunnableDeveloper bool
 }
 
 func (s handoffState) needsDoneWake() bool {
-	if !s.requestInProgress || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
+	if !s.requestInProgress || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
-	if s.hasReviewStageCard && !s.hasDirectedDeveloper {
+	// Remember ready review work even behind an assignment block. Only
+	// eligibleACP decides when the wake can run; a directed reply is not
+	// a substitute for re-verification. Legacy review stages meant less.
+	if s.reviewFlow && s.hasReviewStageCard {
 		return true
 	}
-	return s.hasCards && !s.hasRunnableDeveloper
+	if s.hasBlocked {
+		return false
+	}
+	return (s.hasReviewStageCard && !s.hasDirectedDeveloper) || (s.hasCards && !s.hasRunnableDeveloper)
 }
 
 func (s handoffState) isStalledHandoff() bool {
@@ -449,47 +482,58 @@ func (s handoffState) isStalledHandoff() bool {
 func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (handoffState, error) {
 	var fs handoffState
 	err := tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
- EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress'),
- EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=? AND blocked.phase='blocked'),
- EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=? AND rv.state IN ('pending','running')),
- EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')=''),
- EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state')='in_progress'),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesReviewFlowSQL+`),
+ EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.phase='blocked'),
+ (EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running'))
+  OR EXISTS(SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=?1 AND ac.state IN ('queued','running') AND ac.superseded_by='')),
+ EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''),
+ EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=?1 AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1),
+ EXISTS(
+  SELECT 1 FROM request_cards c
+  JOIN work_requests r ON r.id=c.request_id
+  WHERE c.request_id=?1 AND `+cardReviewStageSQL+`
+   AND (
+    NOT (`+requestUsesReviewFlowSQL+`)
+    OR (
+     coalesce(json_extract(c.record,'$.review_status'),'') IN ('`+domain.CardReviewStatusPendingReview+`','`+domain.CardReviewStatusReverifyRequired+`')
+     AND `+reviewFlowDependenciesReady+`
+    )
+   )
+ ),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1 AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND a.phase='idle' AND a.wake>a.consumed
-   AND json_extract(c.record,'$.state') IN ('planned','development')
-   AND NOT (`+cardConsultationPending+`)
+  WHERE c.request_id=?1 AND a.phase='idle' AND a.wake>a.consumed
+   AND `+developerWorkStageSQL+`
    AND (json_extract(r.record,'$.state')!='in_progress' OR NOT `+dependenciesReady+`)
  ),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle' AND a.directed=1
+  WHERE c.request_id=?1 AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle' AND a.directed=1
  ),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle'
+  WHERE c.request_id=?1 AND json_extract(r.record,'$.state')='in_progress' AND a.phase IN ('idle','setup','running')
    AND (
     a.directed=1
     OR (
      a.wake>a.consumed
-     AND json_extract(c.record,'$.state') IN ('planned','development')
-     AND NOT (`+cardConsultationPending+`)
-     AND `+dependenciesReady+`
+     AND `+developerWorkRunnable+`
     )
    )
- )`, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID).Scan(
+ )`, requestID).Scan(
 		&fs.requestNotDone,
 		&fs.requestInProgress,
+		&fs.reviewFlow,
 		&fs.hasBlocked,
 		&fs.hasActiveReview,
 		&fs.hasOpenDecision,
@@ -504,66 +548,246 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
 	return fs, err
 }
 
+func (t *requestTx) coordinatorDeferredDoneWake() (string, error) {
+	// Inside an active coordinator turn, defer all-done, review-stage, and
+	// consultation fallback wake evaluation to FinishACPWithObservation so
+	// subsequent actions in the same turn (e.g. adding and addressing a
+	// consultation card after accepting the last card) reflect final state.
+	var coordRunning bool
+	if err := t.tx.QueryRowContext(t.ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant='coordinator' AND phase='running')",
+		t.RequestID).Scan(&coordRunning); err != nil {
+		return "", err
+	}
+	if coordRunning {
+		return "", nil
+	}
+	fs, err := inspectHandoffStateTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return "", err
+	}
+	if fs.needsDoneWake() {
+		return domain.Coordinator, nil
+	}
+	return "", nil
+}
+
+func (t *requestTx) restoreDependentWakesTx(acceptedCardID string) error {
+	cards, err := t.loadRequestCardsMap()
+	if err != nil {
+		return err
+	}
+	var dependentIDs []string
+	for id, card := range cards {
+		if id == acceptedCardID {
+			continue
+		}
+		if slices.Contains(card.DependsOn, acceptedCardID) {
+			dependentIDs = append(dependentIDs, id)
+		}
+	}
+	if len(dependentIDs) == 0 {
+		return nil
+	}
+	slices.Sort(dependentIDs)
+	memo := make(map[string]bool, len(cards))
+	visiting := make(map[string]bool, len(cards))
+	for _, id := range dependentIDs {
+		card := cards[id]
+		startedOrRework := card.State == "development" ||
+			(domain.CardReviewStage(card.State) && card.ReviewStatus == domain.CardReviewStatusReworkRequested)
+		if !startedOrRework {
+			continue
+		}
+		allDepsAccepted := true
+		for _, depID := range card.DependsOn {
+			if !cardAcceptanceValid(depID, cards, memo, visiting) {
+				allDepsAccepted = false
+				break
+			}
+		}
+		if !allDepsAccepted {
+			continue
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,consumed,directed,phase)
+ VALUES(?,?,1,0,0,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET
+  wake=CASE WHEN phase IN ('idle','setup','running') AND wake<=consumed THEN consumed+1 ELSE wake END`,
+			t.RequestID, card.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) cardSchedule(v domain.RequestCard, in RequestInput) (recipient string, handoff bool, completed bool, err error) {
+	switch t.Action {
+	case "add-card":
+		if v.InConsultation() {
+			return "", false, false, nil
+		}
+		return v.ID, true, false, nil
+	case "approve-card":
+		return v.ID, true, false, nil
+	}
+	if t.request.UsesReviewFlow() {
+		return t.reviewFlowCardSchedule(v, in)
+	}
+	recipient, err = t.cardWake(v)
+	if err != nil {
+		return "", false, false, err
+	}
+	handoff = recipient != "" || v.State == "done"
+	completed = v.State == "review" || v.State == "done"
+	return recipient, handoff, completed, nil
+}
+
+func (t *requestTx) reviewFlowCardSchedule(v domain.RequestCard, in RequestInput) (recipient string, handoff bool, completed bool, err error) {
+	switch in.ReviewAction {
+	case domain.CardReviewActionAccept:
+		if err := t.restoreDependentWakesTx(v.ID); err != nil {
+			return "", false, false, err
+		}
+		recipient, err = t.coordinatorDeferredDoneWake()
+		if err != nil {
+			return "", false, false, err
+		}
+		return recipient, true, true, nil
+	case domain.CardReviewActionRework:
+		// Invalidation has already cleared the revoked acceptances (including
+		// dependents). An older turn's acceptance cannot confirm this turn.
+		_, err = t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET handed_off=1
+ WHERE request_id=? AND participant='coordinator' AND phase='running' AND handed_off=2
+ AND NOT EXISTS (
+  SELECT 1 FROM request_cards c JOIN acp_request_queue q ON q.request_id=c.request_id
+  WHERE c.request_id=? AND json_extract(c.record,'$.acceptance._turn')=q.last_turn
+ )`, t.RequestID, t.RequestID)
+		return v.ID, true, false, err
+	case domain.CardReviewActionResubmit:
+		return domain.Coordinator, true, true, nil
+	default:
+		if v.State == "review" {
+			return domain.Coordinator, true, true, nil
+		}
+		return "", false, false, nil
+	}
+}
+
 func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 	switch {
-	case t.Action == "add-card":
-		if v.InConsultation() {
-			return "", nil
-		}
-		return v.ID, nil
-	case t.Action == "approve-card", t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
+	case t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
 		return v.ID, nil
 	case v.State == "review", t.Actor != domain.Coordinator && v.State != "development":
 		return domain.Coordinator, nil
 	case t.Actor == domain.Coordinator && v.State == "done":
-		// Inside an active coordinator turn, defer all-done, review-stage, and
-		// consultation fallback wake evaluation to FinishACPWithObservation so
-		// subsequent actions in the same turn (e.g. adding and addressing a
-		// consultation card after accepting the last card) reflect final state.
-		var coordRunning bool
-		if err := t.tx.QueryRowContext(t.ctx,
-			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant='coordinator' AND phase='running')",
-			t.RequestID).Scan(&coordRunning); err != nil {
-			return "", err
-		}
-		if coordRunning {
-			return "", nil
-		}
-		fs, err := inspectHandoffStateTx(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return "", err
-		}
-		if fs.needsDoneWake() {
-			return domain.Coordinator, nil
-		}
+		return t.coordinatorDeferredDoneWake()
 	}
 	return "", nil
 }
 
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
-	ApprovedGoalID                                                           string
-	ApprovedGoalVersion                                                      int64
+	ProtocolVersion                                                          string
 	SetupMissingModelRetries                                                 int
 	ClaimedAt, PromptStartedAt                                               time.Time
 }
 
-const dependenciesReady = `NOT EXISTS (SELECT 1 FROM json_each(c.record,'$.depends_on') dep JOIN request_cards dc ON dc.id=dep.value
- WHERE json_extract(dc.record,'$.state')!='done')`
+const requestSupportedProtocolSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'') IN ('','` + domain.RequestProtocolReviewFlow + `')`
+
+const requestUsesReviewFlowSQL = `coalesce(json_extract(r.record,'$.protocol_version'),'')='` + domain.RequestProtocolReviewFlow + `'`
+
+const cardReviewStageSQL = `json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')`
+
+const legacyDependenciesReady = `NOT EXISTS (
+ SELECT 1
+ FROM json_each(CASE WHEN json_type(c.record,'$.depends_on')='array' THEN json_extract(c.record,'$.depends_on') ELSE '[]' END) dep
+ LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep.value
+ WHERE dc.id IS NULL OR coalesce(json_extract(dc.record,'$.state'),'')!='done'
+)`
+
+const reviewFlowDependenciesReady = `NOT EXISTS (
+ WITH RECURSIVE dep_nodes(card_id) AS (
+  SELECT dep.value
+  FROM json_each(CASE WHEN json_type(c.record,'$.depends_on')='array' THEN json_extract(c.record,'$.depends_on') ELSE '[]' END) dep
+  UNION
+  SELECT next_dep.value
+  FROM dep_nodes
+  JOIN request_cards cur ON cur.request_id=c.request_id AND cur.id=dep_nodes.card_id
+  JOIN json_each(CASE WHEN json_type(cur.record,'$.depends_on')='array' THEN json_extract(cur.record,'$.depends_on') ELSE '[]' END) next_dep
+ ),
+ dep_edges(src, dst) AS (
+  SELECT dep_nodes.card_id, next_dep.value
+  FROM dep_nodes
+  JOIN request_cards cur ON cur.request_id=c.request_id AND cur.id=dep_nodes.card_id
+  JOIN json_each(CASE WHEN json_type(cur.record,'$.depends_on')='array' THEN json_extract(cur.record,'$.depends_on') ELSE '[]' END) next_dep
+ ),
+ dep_reach(src, dst) AS (
+  SELECT src, dst FROM dep_edges
+  UNION
+  SELECT dep_reach.src, dep_edges.dst
+  FROM dep_reach
+  JOIN dep_edges ON dep_edges.src=dep_reach.dst
+ )
+ SELECT 1
+ FROM dep_nodes
+ LEFT JOIN request_cards dc ON dc.request_id=c.request_id AND dc.id=dep_nodes.card_id
+ WHERE dep_nodes.card_id=c.id
+  OR dc.id IS NULL
+  OR coalesce(json_extract(dc.record,'$.state'),'') NOT IN ('review','testing','pull_request','release')
+  OR coalesce(json_extract(dc.record,'$.review_status'),'')!='` + domain.CardReviewStatusAccepted + `'
+  OR json_type(dc.record,'$.acceptance')!='object'
+  OR json_type(dc.record,'$.acceptance.version')!='integer'
+  OR coalesce(json_extract(dc.record,'$.acceptance.version'),0)<=0
+  OR coalesce(json_extract(dc.record,'$.revision'),'')=''
+  OR coalesce(json_extract(dc.record,'$.acceptance.revision'),'')!=coalesce(json_extract(dc.record,'$.revision'),'')
+  OR length(coalesce(json_extract(dc.record,'$.revision'),'')) NOT IN (40,64)
+  OR lower(coalesce(json_extract(dc.record,'$.revision'),''))!=coalesce(json_extract(dc.record,'$.revision'),'')
+  OR trim(coalesce(json_extract(dc.record,'$.revision'),''),'0123456789abcdef')!=''
+  OR (CASE WHEN json_type(dc.record,'$.acceptance.dependencies')='array' THEN json_array_length(dc.record,'$.acceptance.dependencies') ELSE 0 END)
+     != (CASE WHEN json_type(dc.record,'$.depends_on')='array' THEN json_array_length(dc.record,'$.depends_on') ELSE 0 END)
+  OR EXISTS (
+   SELECT 1
+   FROM json_each(CASE WHEN json_type(dc.record,'$.depends_on')='array' THEN json_extract(dc.record,'$.depends_on') ELSE '[]' END) sub_dep
+   LEFT JOIN request_cards sub_dc ON sub_dc.request_id=c.request_id AND sub_dc.id=sub_dep.value
+   WHERE sub_dc.id IS NULL
+    OR NOT EXISTS (
+     SELECT 1
+     FROM json_each(CASE WHEN json_type(dc.record,'$.acceptance.dependencies')='array' THEN json_extract(dc.record,'$.acceptance.dependencies') ELSE '[]' END) pin
+     WHERE json_extract(pin.value,'$.card_id')=sub_dep.value
+      AND json_extract(pin.value,'$.version')=json_extract(sub_dc.record,'$.acceptance.version')
+      AND json_extract(pin.value,'$.revision')=json_extract(sub_dc.record,'$.acceptance.revision')
+    )
+  )
+ UNION ALL
+ SELECT 1
+ FROM dep_reach
+ WHERE dep_reach.src=dep_reach.dst
+)`
+
+const dependenciesReady = `(CASE WHEN ` + requestUsesReviewFlowSQL + ` THEN ` + reviewFlowDependenciesReady + ` ELSE ` + legacyDependenciesReady + ` END)`
 
 const cardConsultationPending = `coalesce(json_extract(c.record,'$.consultation'),'')='pending'`
+
+const developerWorkStageSQL = `(CASE WHEN ` + requestUsesReviewFlowSQL + ` THEN (
+ (json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `))
+ OR (` + cardReviewStageSQL + ` AND coalesce(json_extract(c.record,'$.review_status'),'')='` + domain.CardReviewStatusReworkRequested + `')
+) ELSE (
+ json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `)
+) END)`
+
+const developerWorkRunnable = `(` + developerWorkStageSQL + ` AND ` + dependenciesReady + `)`
 
 const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id
  JOIN projects p ON p.id=r.project_id JOIN acp_request_queue q ON q.request_id=r.id
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
- AND ` + requestEpicGoalApproved + `
+ AND ` + requestSupportedProtocolSQL + `
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
+ AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
- AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator'
- OR (json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `) AND ` + dependenciesReady + `))))`
+ AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator' OR ` + developerWorkRunnable + `)))`
 
 // ClaimACP rotates requests by least recent turn. Within a request the
 // coordinator goes first, then addressed developers, then ready cards in
@@ -588,14 +812,14 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 	}
 	now := s.acpNow()
 	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String(), ClaimedAt: now}
-	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,a.setup_missing_model_retries
+	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,coalesce(json_extract(r.record,'$.protocol_version'),''),a.setup_missing_model_retries
 `+eligibleACP+`
  AND a.phase='idle'
  AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
  AND `+requestNoActiveExecutor+`
  AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project, now.UnixMilli()).
-		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey, &a.SetupMissingModelRetries)
+		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey, &a.ProtocolVersion, &a.SetupMissingModelRetries)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -617,7 +841,7 @@ func (s *Store) StartACPPrompt(ctx context.Context, a *ACPAssignment, session, p
 // Setup failure, restart recovery and prompt start must agree on
 // eligibility. Registration can change while checkout or negotiation
 // is in flight. Unbound requests retain their pinned queue semantics.
-const setupEligibility = "SELECT 1 " + eligibleACP + " AND " + assignmentEpicGoalMatches + " AND r.id=? AND a.participant=? AND q.workspace=?"
+const setupEligibility = "SELECT 1 " + eligibleACP + " AND r.id=? AND a.participant=? AND q.workspace=?"
 const setupBindingGuard = ` AND NOT EXISTS(SELECT 1 FROM project_acp_bindings b WHERE b.project_id=p.id
  AND (b.canonical_root<>p.root_path OR b.canonical_root<>q.workspace))`
 
@@ -627,6 +851,9 @@ const setupBindingGuard = ` AND NOT EXISTS(SELECT 1 FROM project_acp_bindings b 
 // ErrACPNoLongerReady while leaving the setup claim intact so the caller can
 // confirm adapter and descendant cleanup before calling ReleaseACPSetup.
 func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, session, profileKey string, meta ACPTurnStart) error {
+	if _, _, _, err := validVerifiedTurnStart(meta); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -638,8 +865,10 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	}
 	const start = `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
  setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,
- consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
- AND c.id=acp_assignments.participant AND (` + cardConsultationPending + ` OR NOT ` + dependenciesReady + `)) THEN consumed ELSE wake END
+ consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c
+ JOIN work_requests r ON r.id=c.request_id
+ WHERE c.request_id=acp_assignments.request_id
+ AND c.id=acp_assignments.participant AND NOT (` + developerWorkRunnable + `)) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
  AND EXISTS(` + setupEligibility
 	query := start + ")"
@@ -660,6 +889,9 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	now := s.acpNow()
 	nowStr := now.Format(time.RFC3339Nano)
 	if err = markACPTurnRunning(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
+		return err
+	}
+	if err = insertACPTurnStartTx(ctx, tx, a, meta, nowStr); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -684,12 +916,149 @@ func (s *Store) ReleaseACPSetup(ctx context.Context, a *ACPAssignment, profileKe
 const unknownACP = "turn outcome unknown; inspect the workspace, card, channel and any external outcome before resuming"
 const stalledACP = "turn ended without a recorded handoff; inspect the card and channel before resuming"
 
-func runningTimeoutACPReason(handedOff int) string {
+// stalledACPReason returns a privacy-safe diagnostic reason when an ACP turn
+// finishes without a recorded handoff. It distinguishes permission requests
+// during connect vs tool execution, MCP non-connection, unavailable sandboxed
+// CLI, unobserved API traffic, server-refused API calls, and ordinary stalls
+// using only safe categories, stages, adapter version, and numeric counters.
+func stalledACPReason(obs ACPTurnFinish) string {
+	meta := formatSafeTurnDiagnosticMeta(obs)
+	if obs.PermissionConnectDenials > 0 {
+		return "turn ended without a recorded handoff (category=permission_denied_connect, stage=connect" + meta + "): Artel cancelled interactive permission request(s) during ACP session setup; inspect adapter sandbox/MCP permissions before resuming"
+	}
+	if obs.MCPAttached && obs.APICalls == 0 && obs.MCPStatusObserved && (!obs.MCPStarted || !obs.MCPInitialized) {
+		return "turn ended without a recorded handoff (category=mcp_not_connected, stage=connect" + meta + "): sandboxed/MCP adapter did not start or initialize the Artel stdio MCP bridge; inspect adapter MCP support, binary path, and sandbox rules before resuming"
+	}
+	if obs.PermissionDenials > 0 {
+		return stalledPermissionDenialReason(obs, meta)
+	}
+	if obs.HandoffClearance == HandoffClearanceDenied {
+		return stalledAdapterClearanceDeniedReason(obs, meta)
+	}
+	if obs.MCPAttached && obs.APICalls == 0 && !obs.MCPStatusObserved && obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=mcp_not_connected, stage=connect" + meta + "): sandboxed/MCP adapter did not start or initialize the Artel stdio MCP bridge; inspect adapter MCP support, binary path, and sandbox rules before resuming"
+	}
+	if obs.ChannelState == ACPChannelUnreachable {
+		return stalledUnreachableReason(obs, meta)
+	}
+	if obs.APICalls > 0 && obs.APIErrors > 0 {
+		return "turn ended without a recorded handoff (category=api_error, stage=prompt" + meta + "): arteld refused one or more authenticated API calls during this turn; inspect the card, channel, and assignment permissions before resuming"
+	}
+	return stalledACP
+}
+
+func stalledPermissionDenialReason(obs ACPTurnFinish, meta string) string {
+	scope := "unknown_or_non_artel_tool"
+	switch {
+	case obs.PermissionDeniedArtelMCP > 0 && obs.PermissionDeniedNonArtel == 0:
+		scope = "artel_mcp_tool"
+	case obs.PermissionDeniedArtelMCP > 0 && obs.PermissionDeniedNonArtel > 0:
+		scope = "mixed_artel_and_non_artel"
+	}
+	if obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt, scope=" + scope + meta + ") after Artel cancelled interactive permission request(s) and no authenticated Artel API call was observed by arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt, scope=" + scope + meta + ") after Artel cancelled interactive permission request(s); inspect adapter sandbox/permission settings, the card and channel before resuming"
+}
+
+func stalledAdapterClearanceDeniedReason(obs ACPTurnFinish, meta string) string {
+	if obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt" + meta + ") after an adapter permission or tool approval denial was observed and no authenticated Artel API call reached arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt" + meta + ") after an adapter permission or tool approval denial was observed; inspect adapter sandbox/permission settings, the card and channel before resuming"
+}
+
+func stalledUnreachableReason(obs ACPTurnFinish, meta string) string {
+	switch {
+	case obs.MCPAttached:
+		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
+	case obs.ProfileSandboxed:
+		return "turn ended without a recorded handoff (category=cli_unavailable, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (adapter ran with --sandbox without an Artel MCP bridge; in-sandbox CLI or loopback access may be blocked; configure artel_transport=mcp or an externally isolated environment before resuming)"
+	default:
+		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (artelctl CLI or loopback channel may be unavailable to the adapter; inspect adapter environment, the card and channel before resuming)"
+	}
+}
+
+func formatSafeTurnDiagnosticMeta(obs ACPTurnFinish) string {
+	var parts []string
+	if obs.ArtelTransport != "" {
+		parts = append(parts, "transport="+obs.ArtelTransport)
+	}
+	if obs.Adapter != nil && *obs.Adapter != "" {
+		adapter := *obs.Adapter
+		if obs.AdapterVersion != nil && *obs.AdapterVersion != "" {
+			adapter += "@" + *obs.AdapterVersion
+		}
+		parts = append(parts, "adapter="+adapter)
+	}
+	if obs.LoadFallback {
+		parts = append(parts, "load_fallback=true")
+	}
+	if obs.PermissionApprovals > 0 || obs.PermissionDenials > 0 || obs.MCPToolCalls > 0 || obs.APICalls > 0 || obs.APIErrors > 0 {
+		parts = append(parts, fmt.Sprintf("approvals=%d denials=%d mcp_calls=%d api_calls=%d api_errors=%d",
+			obs.PermissionApprovals, obs.PermissionDenials, obs.MCPToolCalls, obs.APICalls, obs.APIErrors))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(parts, ", ")
+}
+
+func runningTimeoutACPReason(handedOff int, obs ACPTurnFinish) string {
 	handoffStatus := "no handoff recorded"
 	if handedOff == 1 {
 		handoffStatus = "interim handoff recorded without confirmed completion"
 	}
-	return fmt.Sprintf("ACP turn timed out in running phase (prompt delivery and execution unconfirmed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
+	base := fmt.Sprintf("ACP turn timed out in running phase (prompt delivery and execution unconfirmed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
+	if obs.RPCCode != nil || obs.RPCErrorCategory != "" {
+		return base + " (" + formatSafeRPCFailureMeta(obs) + ")"
+	}
+	return base
+}
+
+func safeRPCFailureStage(stage string) string {
+	switch stage {
+	case "initialize", "session_new", "session_load", "session_config", "session_prompt":
+		return stage
+	default:
+		return "unknown"
+	}
+}
+
+func safeRPCFailureCategory(category string) string {
+	switch category {
+	case "unexpected_html_response":
+		return category
+	default:
+		return "unknown"
+	}
+}
+
+func formatSafeRPCFailureMeta(obs ACPTurnFinish) string {
+	stage := safeRPCFailureStage(obs.FailureStage)
+	adapter := "unknown"
+	if obs.Adapter != nil && *obs.Adapter != "" {
+		adapter = *obs.Adapter
+		if obs.AdapterVersion != nil && *obs.AdapterVersion != "" {
+			adapter += "@" + *obs.AdapterVersion
+		}
+	}
+	parts := []string{"stage=" + stage, "adapter=" + adapter}
+	if obs.RPCCode != nil {
+		parts = append(parts, fmt.Sprintf("rpc_code=%d", *obs.RPCCode))
+	} else {
+		parts = append(parts, "rpc_code=unknown")
+	}
+	parts = append(parts, "category="+safeRPCFailureCategory(obs.RPCErrorCategory))
+	return strings.Join(parts, ", ")
+}
+
+func runningRPCErrorACPReason(obs ACPTurnFinish) string {
+	meta := formatSafeRPCFailureMeta(obs)
+	if safeRPCFailureCategory(obs.RPCErrorCategory) == "unexpected_html_response" {
+		return unknownACP + " (" + meta + "; adapter returned HTML instead of a model response; check proxy/network env such as NODE_USE_ENV_PROXY and HTTPS_PROXY/NO_PROXY, adapter SDK compatibility, and auth before resuming)"
+	}
+	return unknownACP + " (" + meta + ")"
 }
 
 // FinishACP uses the same durable evidence for a lost prompt response and for
@@ -700,15 +1069,7 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 }
 
 func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileKey string, meta ACPTurnStart, now time.Time) error {
-	hasGoalCols, err := hasColumn(ctx, tx, "acp_assignments", "approved_goal_id")
-	if err != nil {
-		return err
-	}
-	query := "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'"
-	if hasGoalCols {
-		query = "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,approved_goal_id=NULL,approved_goal_version=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'"
-	}
-	res, err := tx.ExecContext(ctx, query, a.RequestID, a.Participant, a.Claim)
+	res, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim)
 	if err != nil {
 		return err
 	}
@@ -791,11 +1152,8 @@ type acpAssignmentFinishRow struct {
 	profileKey               string
 	setupRetryCount          int
 	setupMissingModelRetries int
-	approvedGoalID           sql.NullString
-	approvedGoalVersion      sql.NullInt64
 	hasRetryCols             bool
 	hasMissingModelCol       bool
-	hasGoalCols              bool
 }
 
 func loadACPAssignmentForFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (acpAssignmentFinishRow, error) {
@@ -809,14 +1167,7 @@ func loadACPAssignmentForFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignm
 	if err != nil {
 		return row, err
 	}
-	row.hasGoalCols, err = hasColumn(ctx, tx, "acp_assignments", "approved_goal_id")
-	if err != nil {
-		return row, err
-	}
 	switch {
-	case row.hasRetryCols && row.hasMissingModelCol && row.hasGoalCols:
-		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key,setup_retry_count,setup_missing_model_retries,approved_goal_id,approved_goal_version FROM acp_assignments
- WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey, &row.setupRetryCount, &row.setupMissingModelRetries, &row.approvedGoalID, &row.approvedGoalVersion)
 	case row.hasRetryCols && row.hasMissingModelCol:
 		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key,setup_retry_count,setup_missing_model_retries FROM acp_assignments
  WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey, &row.setupRetryCount, &row.setupMissingModelRetries)
@@ -836,15 +1187,6 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 		nextSession = ""
 	}
 	switch {
-	case row.hasRetryCols && row.hasMissingModelCol && row.hasGoalCols:
-		if tr.requeueStaleGoal {
-			_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=?,approved_goal_id=NULL,approved_goal_version=NULL,wake=CASE WHEN wake<=consumed THEN consumed+1 ELSE wake END WHERE request_id=? AND participant=? AND claim=?`,
-				tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=?,approved_goal_id=NULL,approved_goal_version=NULL WHERE request_id=? AND participant=? AND claim=?`,
-			tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
-		return err
 	case row.hasRetryCols && row.hasMissingModelCol:
 		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=? WHERE request_id=? AND participant=? AND claim=?`,
 			tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
@@ -866,6 +1208,7 @@ func reconcileACPFinishOutcomeTx(
 	a *ACPAssignment,
 	row acpAssignmentFinishRow,
 	setupReason string,
+	obs ACPTurnFinish,
 	tr *acpFinishTransition,
 ) (wakeCoordinator bool, err error) {
 	if row.phase != "running" || tr.next != "idle" {
@@ -877,14 +1220,25 @@ func reconcileACPFinishOutcomeTx(
 		}
 		// A pending consultation cannot start implementation. A message received
 		// during this turn, however, makes this developer runnable once idle.
-		var needsReply bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM request_cards c
+		var needsReply, accepted bool
+		err := tx.QueryRowContext(ctx, `SELECT `+cardConsultationPending+`,
+ (`+requestUsesReviewFlowSQL+`) AND coalesce(json_extract(c.record,'$.review_status'),'')='accepted'
+ FROM request_cards c
+ JOIN work_requests r ON r.id=c.request_id
  JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
- WHERE c.request_id=? AND c.id=? AND a.directed=0 AND `+cardConsultationPending+`)`,
-			a.RequestID, a.Participant).Scan(&needsReply)
-		if err != nil || !needsReply {
+ WHERE c.request_id=? AND c.id=? AND a.directed=0`,
+			a.RequestID, a.Participant).Scan(&needsReply, &accepted)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil || (!needsReply && !accepted) {
 			return false, err
+		}
+		// A directed question can defer the final coordinator wake even
+		// after all cards are accepted. Recheck it after the developer replies.
+		if accepted {
+			fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
+			return fs.needsDoneWake(), err
 		}
 	}
 	fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
@@ -896,41 +1250,13 @@ func reconcileACPFinishOutcomeTx(
 	}
 	if row.handedOff == 1 && setupReason == "" && fs.isStalledHandoff() {
 		tr.next = "blocked"
-		tr.reason = stalledACP
+		tr.reason = stalledACPReason(obs)
 		return false, nil
 	}
 	return false, nil
 }
 
-func applyStaleGoalFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, setupReason string, obs ACPTurnFinish, tr *acpFinishTransition) error {
-	// Only a confirmed clean running turn termination (no setup/transport error,
-	// no failure kind, not crash recovery) is guaranteed safe to release to idle
-	// when its pinned epic goal version was superseded. Timeouts and unknown
-	// outcomes must preserve their blocked state, reason, and turn accounting.
-	if row.phase != "running" || obs.IsRecovery || setupReason != "" || obs.FailureKind != "" || !row.hasGoalCols {
-		return nil
-	}
-	staleGoal, err := isAssignmentEpicGoalStaleTx(ctx, tx, a.RequestID, row.approvedGoalID, row.approvedGoalVersion)
-	if err != nil || !staleGoal {
-		return err
-	}
-	canRun, err := canParticipantRunOnOrdinaryWakeTx(ctx, tx, a.RequestID, a.Participant)
-	if err != nil {
-		return err
-	}
-	tr.staleGoal = true
-	tr.next = "idle"
-	tr.reason = ""
-	tr.requeueStaleGoal = canRun
-	return nil
-}
-
-func applyACPFinishPostWakeTx(ctx context.Context, tx *sql.Tx, requestID string, staleGoal, wakeCoord bool) error {
-	if staleGoal {
-		if err := ensureLinkedRequestHasRunnableWakeTx(ctx, tx, requestID); err != nil {
-			return err
-		}
-	}
+func applyACPFinishPostWakeTx(ctx context.Context, tx *sql.Tx, requestID string, wakeCoord bool) error {
 	if wakeCoord {
 		_, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", requestID)
 		return err
@@ -963,16 +1289,24 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 			return releaseACPSetup(ctx, tx, a, "", ACPTurnStart{}, now)
 		}
 	}
-	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
-	if err := applyStaleGoalFinishTx(ctx, tx, a, row, setupReason, obs, &tr); err != nil {
+	var protocolVersion string
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", a.RequestID).Scan(&protocolVersion); err != nil {
 		return err
 	}
-	var wakeCoord bool
-	if !tr.staleGoal {
-		wakeCoord, err = reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
-		if err != nil {
-			return err
-		}
+	if !domain.SupportedRequestProtocol(protocolVersion) {
+		return domain.Conflict("unsupported request protocol version")
+	}
+	recovered, err := recordACPServerHandoffFactTx(ctx, tx, a, row, setupReason, obs, nowStr)
+	if err != nil {
+		return err
+	}
+	if recovered {
+		row.handedOff = 1
+	}
+	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
+	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, obs, &tr)
+	if err != nil {
+		return err
 	}
 	if tr.next == "blocked" {
 		if err := recordACPBlockTx(ctx, tx, s.CallbackClients(), a, tr.reason, nowStr); err != nil {
@@ -984,14 +1318,14 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		return err
 	}
 	if hasTurns {
-		if err := finishACPTurn(ctx, tx, a, row.phase, row.handedOff, row.sessionID, setupReason, tr.next, tr.recoveryMode, tr.staleGoal, obs, now, nowStr); err != nil {
+		if err := finishACPTurn(ctx, tx, a, row.phase, row.handedOff, row.sessionID, setupReason, tr.next, tr.recoveryMode, obs, now, nowStr); err != nil {
 			return err
 		}
 	}
 	if err := updateACPAssignmentAfterFinishTx(ctx, tx, a, row, tr); err != nil {
 		return err
 	}
-	if err := applyACPFinishPostWakeTx(ctx, tx, a.RequestID, tr.staleGoal, wakeCoord); err != nil {
+	if err := applyACPFinishPostWakeTx(ctx, tx, a.RequestID, wakeCoord); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1005,8 +1339,6 @@ type acpFinishTransition struct {
 	nextRetryAfterMS        any
 	clearSession            bool
 	recoveryMode            string
-	staleGoal               bool
-	requeueStaleGoal        bool
 }
 
 func formatRetryCount(n int) string {
@@ -1039,10 +1371,13 @@ func resolveACPFinishTransition(
 			tr.reason = ""
 			tr.next = "idle"
 		case setupReason == "":
-			tr.reason = stalledACP
+			tr.reason = stalledACPReason(obs)
 			tr.next = "blocked"
 		case !obs.IsRecovery && obs.FailureKind == "timeout":
-			tr.reason = runningTimeoutACPReason(row.handedOff)
+			tr.reason = runningTimeoutACPReason(row.handedOff, obs)
+			tr.next = "blocked"
+		case !obs.IsRecovery && obs.FailureKind == "rpc_error":
+			tr.reason = runningRPCErrorACPReason(obs)
 			tr.next = "blocked"
 		default:
 			tr.reason = unknownACP
@@ -1081,7 +1416,7 @@ func resolveACPSetupFailureTransition(
 			return tr
 		}
 		tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%d retries after %d attempts): %s", row.setupRetryCount, row.setupRetryCount+1, setupReason)
-		return tr
+		return appendConnectDenialDiagnostic(tr, obs)
 	}
 	sameProfilePriorPrompt := row.profileKey != "" && obs.ProfileKey != "" && obs.ProfileKey == row.profileKey
 	if obs.SetupMissingModelOption && sameProfilePriorPrompt {
@@ -1101,7 +1436,20 @@ func resolveACPSetupFailureTransition(
 		case row.setupRetryCount > 0:
 			tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%s after %d attempts): %s", formatRetryCount(row.setupRetryCount), row.setupRetryCount+1, setupReason)
 		}
+		return appendConnectDenialDiagnostic(tr, obs)
+	}
+	return appendConnectDenialDiagnostic(tr, obs)
+}
+
+func appendConnectDenialDiagnostic(tr acpFinishTransition, obs ACPTurnFinish) acpFinishTransition {
+	if tr.next != "blocked" || tr.reason == "" {
 		return tr
+	}
+	if obs.PermissionConnectDenials > 0 && !strings.Contains(tr.reason, "category=permission_denied_connect") {
+		tr.reason += " (category=permission_denied_connect, stage=connect" + formatSafeTurnDiagnosticMeta(obs) + ")"
+	}
+	if !obs.IsRecovery && (obs.RPCCode != nil || obs.RPCErrorCategory != "") && !strings.Contains(tr.reason, "rpc_code=") {
+		tr.reason += " (" + formatSafeRPCFailureMeta(obs) + ")"
 	}
 	return tr
 }
@@ -1130,12 +1478,20 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 	if err := s.RecoverReviews(ctx); err != nil {
 		return err
 	}
+	if err := s.RecoverAcceptanceChecks(ctx); err != nil {
+		return err
+	}
 	if err := s.RecoverBackgroundOperations(ctx); err != nil {
 		return err
 	}
 	for {
 		var a ACPAssignment
-		err := s.db.QueryRowContext(ctx, "SELECT request_id,participant,claim FROM acp_assignments WHERE phase='running' LIMIT 1").Scan(&a.RequestID, &a.Participant, &a.Claim)
+		err := s.db.QueryRowContext(ctx, `SELECT a.request_id, r.project_id, a.participant, a.claim
+ FROM acp_assignments a
+ JOIN work_requests r ON r.id=a.request_id
+ WHERE a.phase='running'
+   AND `+requestSupportedProtocolSQL+`
+ LIMIT 1`).Scan(&a.RequestID, &a.ProjectID, &a.Participant, &a.Claim)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.closeOrphanACPTurns(ctx)
 		}
@@ -1166,7 +1522,8 @@ func (s *Store) recoverSetupACP(ctx context.Context) error {
  FROM acp_assignments a
  JOIN work_requests r ON r.id=a.request_id
  LEFT JOIN acp_request_queue q ON q.request_id=r.id
- WHERE a.phase='setup'`)
+ WHERE a.phase='setup'
+   AND `+requestSupportedProtocolSQL)
 	if err != nil {
 		return err
 	}
@@ -1233,28 +1590,14 @@ WHERE status='open' AND claim_id=?`, nowStr, blocked, recoveryMode, a.Claim); er
 			return err
 		}
 	}
-	hasGoalCols, err := hasColumn(ctx, tx, "acp_assignments", "approved_goal_id")
-	if err != nil {
-		return err
-	}
-	switch {
-	case resetMissingModel && hasGoalCols:
-		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?, approved_goal_id=NULL, approved_goal_version=NULL
- WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
-		return err
-	case resetMissingModel:
-		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?
- WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
-		return err
-	case hasGoalCols:
-		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?, approved_goal_id=NULL, approved_goal_version=NULL
- WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
-		return err
-	default:
-		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?
+	if resetMissingModel {
+		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?
  WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
 		return err
 	}
+	_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?
+ WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
+	return err
 }
 
 func (s *Store) closeOrphanACPTurns(ctx context.Context) error {
@@ -1272,7 +1615,9 @@ func (s *Store) closeOrphanACPTurns(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE acp_turns SET
  status='closed', reconciled_at=?, ended_at=NULL, duration_ms=NULL, prompt_ms=NULL,
  outcome='interrupted', failure_kind='daemon_restart', blocked=0
-WHERE status='open' AND claim_id NOT IN (SELECT claim FROM acp_assignments WHERE phase IN ('setup','running') AND claim!='')`, nowStr); err != nil {
+WHERE status='open'
+  AND EXISTS (SELECT 1 FROM work_requests r WHERE r.id=acp_turns.request_id AND `+requestSupportedProtocolSQL+`)
+  AND claim_id NOT IN (SELECT claim FROM acp_assignments WHERE phase IN ('setup','running') AND claim!='')`, nowStr); err != nil {
 			return err
 		}
 	}

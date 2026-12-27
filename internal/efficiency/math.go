@@ -497,10 +497,15 @@ func mergeReliability(dst, src ReliabilityMetrics) ReliabilityMetrics {
 		AutomaticSetupRetries:      dst.AutomaticSetupRetries + src.AutomaticSetupRetries,
 		AutomaticSetupRequeues:     dst.AutomaticSetupRequeues + src.AutomaticSetupRequeues,
 		ConfirmedOwnerUnblocks:     dst.ConfirmedOwnerUnblocks + src.ConfirmedOwnerUnblocks,
+		HandoffFactMessages:        dst.HandoffFactMessages + src.HandoffFactMessages,
 		FollowUpTurnsAfterFailure:  dst.FollowUpTurnsAfterFailure + src.FollowUpTurnsAfterFailure,
 		FollowUpAfterSetupRetry:    dst.FollowUpAfterSetupRetry + src.FollowUpAfterSetupRetry,
 		FollowUpAfterAutoRequeue:   dst.FollowUpAfterAutoRequeue + src.FollowUpAfterAutoRequeue,
 		FollowUpAfterOwnerUnblock:  dst.FollowUpAfterOwnerUnblock + src.FollowUpAfterOwnerUnblock,
+	}
+	if out.CompletedTurns > 0 {
+		rate := float64(out.ConfirmedOwnerUnblocks) * 100 / float64(out.CompletedTurns)
+		out.OwnerUnblocksPer100CompletedTurns = &rate
 	}
 	if out.OutcomesIncomplete {
 		out.OpenTurns = nil

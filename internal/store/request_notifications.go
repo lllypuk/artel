@@ -990,8 +990,17 @@ func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, 
 			return err
 		}
 	}
+	acCand, acActive, acceptanceCoversCoord, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	if err != nil {
+		return err
+	}
+	if acActive {
+		if err := insertNotificationIfAbsentTx(ctx, tx, b, acCand, now); err != nil {
+			return err
+		}
+	}
 	for _, participant := range blockedList {
-		if participant == domain.Coordinator && reviewCoversCoord {
+		if participant == domain.Coordinator && (reviewCoversCoord || acceptanceCoversCoord) {
 			continue
 		}
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)
@@ -1081,6 +1090,28 @@ func supersedeReviewBlockNotificationsTx(ctx context.Context, tx *sql.Tx, reques
 	return err
 }
 
+func supersedeAcceptanceBlockNotificationsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string, participantlessOnly bool) error {
+	exists, err := hasTable(ctx, tx, "request_notifications")
+	if err != nil || !exists {
+		return err
+	}
+	partClause := ""
+	if participantlessOnly {
+		partClause = " AND participant=''"
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE request_notifications SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=? AND state='pending'`+partClause,
+		now, reason, now, requestID, domain.NotificationKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE request_notifications SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND kind=? AND block_source=? AND state IN ('delivering','unknown','queued') AND superseded_at IS NULL`+partClause,
+		now, reason, now, requestID, domain.NotificationKindWorkBlocked, domain.RequestBlockSourceAcceptanceCheck)
+	return err
+}
+
 func supersedeRequestOpenNotificationsTx(ctx context.Context, tx *sql.Tx, requestID, now, reason string) error {
 	exists, err := hasTable(ctx, tx, "request_notifications")
 	if err != nil || !exists {
@@ -1155,6 +1186,8 @@ func workBlockNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n doma
 			return blocked, err
 		}
 		return true, nil
+	case domain.RequestBlockSourceAcceptanceCheck:
+		return acceptanceCheckNotificationSourceActiveTx(ctx, tx, n)
 	default:
 		return false, nil
 	}

@@ -280,27 +280,83 @@ func (d durationAccumulator) summary() DurationSummary {
 
 type cardTimeline struct {
 	card                 loadedCard
+	protocolVersion      string
 	transitions          []loadedTransition
 	stages               map[string][]timeInterval
 	unknownStartStage    string
 	unknownStartEnd      time.Time // zero if no upper bound (0 transitions, open until asOf)
 	unknownStartBounded  bool
 	doneIntervals        []timeInterval
+	depReadyIntervals    []timeInterval
+	depReadyUnknownTime  bool
 	completedAt          *time.Time
 	completedUnknownTime bool
 	externalClosedAt     *time.Time
 }
 
-func buildCardTimeline(card loadedCard, transitions []loadedTransition, asOf time.Time) cardTimeline {
+func appendContiguousInterval(dst []timeInterval, iv timeInterval) []timeInterval {
+	if len(dst) > 0 && dst[len(dst)-1].end.Equal(iv.start) {
+		if iv.end.After(dst[len(dst)-1].end) {
+			dst[len(dst)-1].end = iv.end
+		}
+		return dst
+	}
+	return append(dst, iv)
+}
+
+func reviewFlowTransitionAccepted(prevAccepted bool, tr loadedTransition) bool {
+	switch tr.Action {
+	case domain.CardTransitionActionAccept:
+		return true
+	case domain.CardTransitionActionRework,
+		domain.CardTransitionActionDependencyInvalidated,
+		domain.CardTransitionActionSubmit,
+		domain.CardTransitionActionResubmit,
+		domain.CardTransitionActionStart,
+		domain.CardTransitionActionApproveConsultation:
+		return false
+	case domain.CardTransitionActionStageAdvance:
+		return prevAccepted
+	case domain.CardTransitionActionCloseDone:
+		return true
+	default:
+		return tr.To == "done"
+	}
+}
+
+func (tl cardTimeline) dependencyAvailableIntervals() ([]timeInterval, bool) {
+	if tl.protocolVersion == domain.RequestProtocolReviewFlow {
+		return tl.depReadyIntervals, tl.depReadyUnknownTime
+	}
+	return tl.doneIntervals, tl.completedUnknownTime
+}
+
+func (tl cardTimeline) currentDepAvailableSince() *time.Time {
+	if tl.protocolVersion == domain.RequestProtocolReviewFlow {
+		if tl.depReadyUnknownTime || len(tl.depReadyIntervals) == 0 {
+			return nil
+		}
+		t := tl.depReadyIntervals[len(tl.depReadyIntervals)-1].start
+		return &t
+	}
+	return tl.completedAt
+}
+
+func buildCardTimeline(card loadedCard, protocolVersion string, transitions []loadedTransition, asOf time.Time) cardTimeline {
 	tl := cardTimeline{
-		card:        card,
-		transitions: transitions,
-		stages:      make(map[string][]timeInterval),
+		card:            card,
+		protocolVersion: protocolVersion,
+		transitions:     transitions,
+		stages:          make(map[string][]timeInterval),
 	}
 	if len(transitions) == 0 {
 		if card.State == "done" {
 			tl.completedUnknownTime = true
+			tl.depReadyUnknownTime = true
 			return tl
+		}
+		if protocolVersion == domain.RequestProtocolReviewFlow && card.toDomainCard().HasValidAcceptance() {
+			tl.depReadyUnknownTime = true
 		}
 		if card.CreatedAt != nil {
 			if !asOf.Before(*card.CreatedAt) {
@@ -312,7 +368,7 @@ func buildCardTimeline(card loadedCard, transitions []loadedTransition, asOf tim
 		return tl
 	}
 	addInitialStage(&tl, card, transitions[0])
-	addTransitionSegments(&tl, card, transitions, asOf)
+	addTransitionSegments(&tl, card, protocolVersion, transitions, asOf)
 	return tl
 }
 
@@ -328,13 +384,14 @@ func addInitialStage(tl *cardTimeline, card loadedCard, first loadedTransition) 
 		end = *card.CreatedAt
 	}
 	if first.From == "done" {
-		tl.doneIntervals = append(tl.doneIntervals, timeInterval{start: *card.CreatedAt, end: end})
+		tl.doneIntervals = appendContiguousInterval(tl.doneIntervals, timeInterval{start: *card.CreatedAt, end: end})
 		return
 	}
-	tl.stages[first.From] = append(tl.stages[first.From], timeInterval{start: *card.CreatedAt, end: end})
+	tl.stages[first.From] = appendContiguousInterval(tl.stages[first.From], timeInterval{start: *card.CreatedAt, end: end})
 }
 
-func addTransitionSegments(tl *cardTimeline, card loadedCard, transitions []loadedTransition, asOf time.Time) {
+func addTransitionSegments(tl *cardTimeline, card loadedCard, protocolVersion string, transitions []loadedTransition, asOf time.Time) {
+	accepted := false
 	for i, tr := range transitions {
 		segStart := tr.CreatedAt
 		segEnd := asOf
@@ -344,18 +401,27 @@ func addTransitionSegments(tl *cardTimeline, card loadedCard, transitions []load
 		if segEnd.Before(segStart) {
 			segEnd = segStart
 		}
+		if protocolVersion == domain.RequestProtocolReviewFlow {
+			accepted = reviewFlowTransitionAccepted(accepted, tr)
+			if accepted {
+				tl.depReadyIntervals = appendContiguousInterval(tl.depReadyIntervals, timeInterval{start: segStart, end: segEnd})
+			}
+		}
 		if tr.To == "done" {
-			tl.doneIntervals = append(tl.doneIntervals, timeInterval{start: segStart, end: segEnd})
+			tl.doneIntervals = appendContiguousInterval(tl.doneIntervals, timeInterval{start: segStart, end: segEnd})
 			if i == len(transitions)-1 && card.State == "done" {
 				t := segStart
 				tl.completedAt = &t
 			}
 			continue
 		}
-		tl.stages[tr.To] = append(tl.stages[tr.To], timeInterval{start: segStart, end: segEnd})
+		tl.stages[tr.To] = appendContiguousInterval(tl.stages[tr.To], timeInterval{start: segStart, end: segEnd})
 	}
 	if card.State == "done" && tl.completedAt == nil {
 		tl.completedUnknownTime = true
+	}
+	if protocolVersion == domain.RequestProtocolReviewFlow && (card.State == "done" || card.toDomainCard().HasValidAcceptance()) && !accepted {
+		tl.depReadyUnknownTime = true
 	}
 }
 

@@ -14,9 +14,6 @@ import (
 const maxKanbanResponseBytes = 4 * 1024 * 1024
 
 func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
-	mux.HandleFunc("GET /v1/kanban/goals", func(w http.ResponseWriter, r *http.Request) {
-		handleKanbanGoals(w, r, s)
-	})
 	mux.HandleFunc("GET /v1/kanban/tasks", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanTasks(w, r, s)
 	})
@@ -44,38 +41,6 @@ func requireKanbanOwnerQuery(r *http.Request) (url.Values, error) {
 	return params, nil
 }
 
-func parseKanbanGoalsQuery(r *http.Request) (store.KanbanGoalsQuery, error) {
-	q := store.KanbanGoalsQuery{Limit: store.DefaultKanbanGoalsLimit}
-	params, err := requireKanbanOwnerQuery(r)
-	if err != nil {
-		return q, err
-	}
-	for name, values := range params {
-		val := values[0]
-		switch name {
-		case "project_id":
-			if !validUUID(val) {
-				return q, domain.Invalid("canonical project UUID required")
-			}
-			q.ProjectID = val
-		case "limit":
-			v, err := parseOverviewIntParam(val, 1, store.MaxKanbanGoalsLimit, "limit must be between 1 and 200")
-			if err != nil {
-				return q, err
-			}
-			q.Limit = v
-		case "after":
-			if !store.ValidKanbanGoalCursor(val) {
-				return q, domain.Invalid("invalid kanban goals cursor")
-			}
-			q.After = val
-		default:
-			return q, domain.Invalid("unknown kanban goals query parameter")
-		}
-	}
-	return q, nil
-}
-
 func parseKanbanTasksQuery(r *http.Request) (store.KanbanTasksQuery, error) {
 	q := store.KanbanTasksQuery{Limit: store.DefaultKanbanTasksLimit}
 	params, err := requireKanbanOwnerQuery(r)
@@ -90,11 +55,6 @@ func parseKanbanTasksQuery(r *http.Request) (store.KanbanTasksQuery, error) {
 				return q, domain.Invalid("canonical project UUID required")
 			}
 			q.ProjectID = val
-		case "goal_id":
-			if !validUUID(val) {
-				return q, domain.Invalid("canonical goal UUID required")
-			}
-			q.GoalID = val
 		case "limit":
 			v, err := parseOverviewIntParam(val, 1, store.MaxKanbanTasksLimit, "limit must be between 1 and 200")
 			if err != nil {
@@ -111,20 +71,6 @@ func parseKanbanTasksQuery(r *http.Request) (store.KanbanTasksQuery, error) {
 		}
 	}
 	return q, nil
-}
-
-func handleKanbanGoals(w http.ResponseWriter, r *http.Request, s *store.Store) {
-	q, err := parseKanbanGoalsQuery(r)
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	report, err := s.KanbanGoals(r.Context(), q)
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	sendKanbanResponse(w, report)
 }
 
 func handleKanbanTasks(w http.ResponseWriter, r *http.Request, s *store.Store) {

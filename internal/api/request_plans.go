@@ -6,25 +6,27 @@ import (
 	"net/url"
 	"strconv"
 
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
-func mountRequestPlans(mux *http.ServeMux, s *store.Store) {
+func mountRequestPlans(mux *http.ServeMux, s *store.Store, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/requests/{request}/plan", func(w http.ResponseWriter, r *http.Request) {
-		handleReadRequestPlan(w, r, s)
+		handleReadRequestPlan(w, r, s, claimActivity)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/plan", func(w http.ResponseWriter, r *http.Request) {
-		handleSaveRequestPlan(w, r, s)
+		handleSaveRequestPlan(w, r, s, claimActivity)
 	})
 }
 
-func handleReadRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handleReadRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Store, claimActivity *app.ACPClaimActivityTracker) {
 	target, _, err := requestIdentity(r, s, "plan")
 	if err != nil {
 		publicError(w, err)
 		return
 	}
+	w = trackClaimActivity(w, claimActivity, target.Claim)
 	version, err := parseRequestPlanQuery(r)
 	if err != nil {
 		publicError(w, err)
@@ -43,12 +45,13 @@ func handleReadRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Stor
 	send(w, http.StatusOK, data)
 }
 
-func handleSaveRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handleSaveRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Store, claimActivity *app.ACPClaimActivityTracker) {
 	target, _, err := requestIdentity(r, s, "save-plan")
 	if err != nil {
 		publicError(w, err)
 		return
 	}
+	w = trackClaimActivity(w, claimActivity, target.Claim)
 	if r.URL.RawQuery != "" {
 		publicError(w, domain.Invalid("unknown request query"))
 		return
@@ -60,7 +63,7 @@ func handleSaveRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Stor
 	}
 	var in store.SaveRequestPlanInput
 	fields := []string{"expected_version", "text", "card_ids"}
-	if !decodeResultJSON(w, r, &in, append(fields, "expected_epic_version"), fields) {
+	if !decodeResultJSON(w, r, &in, fields, fields) {
 		return
 	}
 	res, err := s.SaveRequestPlan(r.Context(), target, m.Key, in)

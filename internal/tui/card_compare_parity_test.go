@@ -83,6 +83,10 @@ func TestCardCompareRealSQLiteAndCLIParity(t *testing.T) {
 	t.Run("partial_legacy_cards_no_false_zeros", func(t *testing.T) {
 		checkPartialCardComparisonParity(t, srv.URL, client, partialReqID, base)
 	})
+	t.Run("review_flow_two_returns_and_dep_revocation_cli_parity", func(t *testing.T) {
+		rfReqID, rfCardA, rfCardB := seedReviewFlowComparisonRequest(t, db, projID, base)
+		checkReviewFlowComparisonParity(t, srv.URL, client, rfReqID, rfCardA, rfCardB, base)
+	})
 }
 
 func checkMultiCardComparisonParity(t *testing.T, baseURL string, client *tui.Client, multiReqID, card1ID, card2ID string, base time.Time) {
@@ -388,7 +392,7 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 	s.ApplyCardHistory(ch)
 	hPlain := strings.Join(tui.RenderPlainLines(s, 140, 60, base.Add(20*time.Minute)), "\n")
 	hFlat := strings.Join(strings.Fields(hPlain), " ")
-	devStage := cliTask.Flow.StageTime["development"]
+	chDevTotalMS := assertOngoingDevelopmentParity(t, cliTask, ch)
 	for _, want := range []string{
 		"ИСТОРИЯ КАРТОЧКИ — Зависимая с част. покрытием",
 		"Стадия: разработка · Открыта: неизв. (незавершённый интервал)",
@@ -396,7 +400,7 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 		"Ожид. завис.: неизв. · Очередь: неизв. · Акт. разраб.: 30с (неполн., без 1 ход.)",
 		"Токены разраб.: 1200 (неполн.: 1/2 ход.)",
 		"Запланирована: неизв.",
-		fmt.Sprintf("Разработка: %s (идёт сейчас)", tui.FormatReportDurationMS(devStage.TotalMS)),
+		fmt.Sprintf("Разработка: %s (идёт сейчас)", tui.FormatReportDurationMS(chDevTotalMS)),
 		"Подтверждённых ревизий не записано.",
 		"0. Начальная стадия «запланирована» · длит. неизв. (нет даты создания)",
 		"Переходы по стадиям (1):",
@@ -408,6 +412,35 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 	}
 }
 
+func assertOngoingDevelopmentParity(t *testing.T, cliTask store.CardMetricsReport, ch tui.CardHistoryDetail) *int64 {
+	t.Helper()
+	if ch.TaskMetrics == nil {
+		t.Fatalf("expected CardHistory.TaskMetrics to be populated")
+	}
+	cliDevStage := cliTask.Flow.StageTime["development"]
+	chDevStage := ch.TaskMetrics.Flow.StageTime["development"]
+	if cliDevStage.TotalMS == nil || chDevStage.TotalMS == nil {
+		t.Fatalf("expected known ongoing development duration: cli=%+v tui=%+v", cliDevStage, chDevStage)
+	}
+	cliAsOf, err := time.Parse(time.RFC3339Nano, cliTask.Window.AsOf)
+	if err != nil {
+		t.Fatalf("parse cliTask Window.AsOf %q: %v", cliTask.Window.AsOf, err)
+	}
+	chAsOf, err := time.Parse(time.RFC3339Nano, ch.TaskMetrics.Window.AsOf)
+	if err != nil {
+		t.Fatalf("parse ch.TaskMetrics Window.AsOf %q: %v", ch.TaskMetrics.Window.AsOf, err)
+	}
+	expectedDeltaMS := chAsOf.Sub(cliAsOf).Milliseconds()
+	actualDeltaMS := *chDevStage.TotalMS - *cliDevStage.TotalMS
+	// The two live HTTP reads are sequential, so an open interval grows by the
+	// elapsed window.as_of difference (within ±1ms integer millisecond rounding).
+	if expectedDeltaMS < 0 || actualDeltaMS < expectedDeltaMS-1 || actualDeltaMS > expectedDeltaMS+1 {
+		t.Fatalf("ongoing development duration mismatch: cli=%dms (as_of=%s) tui=%dms (as_of=%s) expected_delta=%dms actual_delta=%dms",
+			*cliDevStage.TotalMS, cliTask.Window.AsOf, *chDevStage.TotalMS, ch.TaskMetrics.Window.AsOf, expectedDeltaMS, actualDeltaMS)
+	}
+	return chDevStage.TotalMS
+}
+
 const (
 	parityCard1VerRev  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	parityCard2CandRev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -417,7 +450,7 @@ const (
 )
 
 type seededTransitionStep struct {
-	from, to, createdAt, rev, author, reason string
+	from, to, action, createdAt, rev, author, reason string
 }
 
 func seedCardWithSteps(t *testing.T, db *sql.DB, reqID, title, finalState string, deps []string, created *time.Time, steps []seededTransitionStep) string {
@@ -456,7 +489,7 @@ func seedCardWithSteps(t *testing.T, db *sql.DB, reqID, title, finalState string
 		}
 		trRec, err := json.Marshal(domain.CardTransition{
 			RequestID: reqID, CardID: cardID,
-			From: st.from, To: st.to, Revision: st.rev,
+			From: st.from, To: st.to, Action: st.action, Revision: st.rev,
 			Version: int64(i + 2), Author: author, Reason: st.reason, CreatedAt: st.createdAt,
 		})
 		if err != nil {
@@ -568,4 +601,99 @@ func seedPartialLegacyCardRequest(t *testing.T, db *sql.DB, projID string, base 
 	rec2 := base.Add(3 * time.Minute)
 	seedTurn(t, db, projID, reqID, card2ID, "developer", &card2ID, base.Add(2*time.Minute+40*time.Second), nil, &rec2, nil, 0, nil)
 	return reqID
+}
+
+func seedReviewFlowComparisonRequest(t *testing.T, db *sql.DB, projID string, base time.Time) (reqID, cardA, cardB string) {
+	t.Helper()
+	started := base.Add(5 * time.Second)
+	completed := base.Add(10 * time.Minute)
+	reqID = seedRequestRecord(t, db, projID, "Сравнение review_flow_v1", "done", false, &base, &started, &completed)
+	if _, err := db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.protocol_version',?) WHERE id=?`, domain.RequestProtocolReviewFlow, reqID); err != nil {
+		t.Fatal(err)
+	}
+	shaA1 := strings.Repeat("1", 40)
+	shaA2 := strings.Repeat("2", 40)
+	shaA3 := strings.Repeat("3", 40)
+	shaB1 := strings.Repeat("4", 40)
+	cCreated := base.Add(10 * time.Second)
+	// Card A: 2 returns from review, 2 resubmissions -> 3 submissions, 2 review returns, 2 rework returns, 1 completion.
+	cardA = seedCardWithSteps(t, db, reqID, "RF Карта А", "done", nil, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(20 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(1 * time.Minute).Format(time.RFC3339Nano), rev: shaA1, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionRework, createdAt: base.Add(2 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Правка 1"},
+		{from: "review", to: "review", action: domain.CardTransitionActionResubmit, createdAt: base.Add(3 * time.Minute).Format(time.RFC3339Nano), rev: shaA2, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(4 * time.Minute).Format(time.RFC3339Nano), rev: shaA2, author: domain.Coordinator, reason: "Принята 1"},
+		{from: "review", to: "review", action: domain.CardTransitionActionRework, createdAt: base.Add(5 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Правка 2"},
+		{from: "review", to: "review", action: domain.CardTransitionActionResubmit, createdAt: base.Add(6 * time.Minute).Format(time.RFC3339Nano), rev: shaA3, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(7 * time.Minute).Format(time.RFC3339Nano), rev: shaA3, author: domain.Coordinator, reason: "Принята 2"},
+		{from: "review", to: "done", action: domain.CardTransitionActionCloseDone, createdAt: completed.Format(time.RFC3339Nano), rev: shaA3, author: domain.Coordinator, reason: "Закрыто"},
+	})
+	// Card B: depends on A; planned until T=7m30s (waits [10s,4m] + [5m,7m] = 5m50s, queue [4m,5m] + [7m,7m30s] = 1m30s).
+	cardB = seedCardWithSteps(t, db, reqID, "RF Карта Б", "done", []string{cardA}, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", action: domain.CardTransitionActionStart, createdAt: base.Add(7*time.Minute + 30*time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", action: domain.CardTransitionActionSubmit, createdAt: base.Add(8 * time.Minute).Format(time.RFC3339Nano), rev: shaB1, author: "dev"},
+		{from: "review", to: "review", action: domain.CardTransitionActionAccept, createdAt: base.Add(9 * time.Minute).Format(time.RFC3339Nano), rev: shaB1, author: domain.Coordinator, reason: "Принята Б"},
+		{from: "review", to: "done", action: domain.CardTransitionActionCloseDone, createdAt: completed.Format(time.RFC3339Nano), rev: shaB1, author: domain.Coordinator, reason: "Закрыто"},
+	})
+	return reqID, cardA, cardB
+}
+
+func checkReviewFlowComparisonParity(t *testing.T, baseURL string, client *tui.Client, reqID, cardA, cardB string, base time.Time) {
+	t.Helper()
+	var cliReq store.RequestMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/requests/"+reqID, &cliReq)
+	var cliTaskA store.CardMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/tasks/"+cardA+"?request_id="+reqID, &cliTaskA)
+	var cliTaskB store.CardMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/tasks/"+cardB+"?request_id="+reqID, &cliTaskB)
+
+	if cliTaskA.Quality.ReviewSubmissions != 3 || cliTaskA.Quality.ReviewReturns != 2 || cliTaskA.Quality.ReworkReturns != 2 {
+		t.Fatalf("unexpected CLI Card A quality: %+v", cliTaskA.Quality)
+	}
+	if cliTaskA.Flow.StageTime["review"].TotalMS == nil || *cliTaskA.Flow.StageTime["review"].TotalMS != 540_000 {
+		t.Fatalf("Card A continuous review duration mismatch: %+v", cliTaskA.Flow.StageTime["review"])
+	}
+	if cliTaskB.Flow.DependencyWaitInPeriod.TotalMS == nil || *cliTaskB.Flow.DependencyWaitInPeriod.TotalMS != 350_000 ||
+		cliTaskB.Flow.QueueTimeInPeriod.TotalMS == nil || *cliTaskB.Flow.QueueTimeInPeriod.TotalMS != 90_000 {
+		t.Fatalf("Card B dep/queue before+after revocation mismatch: dep=%+v queue=%+v",
+			cliTaskB.Flow.DependencyWaitInPeriod, cliTaskB.Flow.QueueTimeInPeriod)
+	}
+
+	// Verify CardCompare and CardHistory CLI <-> TUI parity.
+	cc := client.FetchCardCompare(t.Context(), reqID, "Проект сравнения", "Сравнение review_flow_v1")
+	if cc.MetricsError != "" || cc.MetricsCardsError != "" || cc.CardsError != "" {
+		t.Fatalf("unexpected card compare errors: %+v", cc)
+	}
+	s := tui.NewState(baseURL)
+	s.HasSnapshot = true
+	s.Status = tui.StatusFresh
+	s.Snapshot.FetchedAt = base.Add(15 * time.Minute)
+	s.Views = append(s.Views, tui.ViewFrame{Kind: tui.ViewCardCompare, CardCompare: &cc})
+	cmpFlat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(s, 140, 36, base.Add(15*time.Minute)), "\n")), " ")
+	for _, want := range []string{"RF Карта А", "RF Карта Б", "9м 00с", "5м 50с"} {
+		if !strings.Contains(cmpFlat, want) {
+			t.Fatalf("card compare CLI<->TUI parity missing %q in:\n%s", want, cmpFlat)
+		}
+	}
+
+	ch := client.FetchCardHistory(t.Context(), reqID, cardA, "RF Карта А", "Проект сравнения", "Сравнение review_flow_v1", "done")
+	if ch.TaskError != "" || ch.TransitionsError != "" {
+		t.Fatalf("unexpected card history errors: %+v", ch)
+	}
+	s2 := tui.NewState(baseURL)
+	s2.Views = append(s2.Views, tui.ViewFrame{Kind: tui.ViewCardHistory, CardHistory: &ch})
+	histFlat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(s2, 140, 80, base.Add(15*time.Minute)), "\n")), " ")
+	for _, want := range []string{
+		"Отправок на ревью: 3 · Возвраты: всего 2 (с ревью 2) · не с 1-го раза",
+		"Повторные открытия (из «готова»): 0",
+		"Ревью карточки: 9м 00с",
+		"[возврат с ревью]",
+		"[повторная сдача]",
+		"[промежут. приёмка]",
+		"[закрытие запроса]",
+	} {
+		if !strings.Contains(histFlat, want) {
+			t.Fatalf("card history CLI<->TUI parity missing %q in:\n%s", want, histFlat)
+		}
+	}
 }

@@ -346,6 +346,15 @@ func resultReceipt(ctx context.Context, tx *sql.Tx, m Mutation, result Result) e
 	return err
 }
 
+// resultReceiptWithClaim writes the mutation receipt and, for claim-scoped
+// request mutations, its v38 claim link in the same transaction.
+func resultReceiptWithClaim(ctx context.Context, tx *sql.Tx, m Mutation, result Result, target RequestTarget) error {
+	if err := resultReceipt(ctx, tx, m, result); err != nil {
+		return err
+	}
+	return recordACPClaimReceiptTx(ctx, tx, target, m.Key)
+}
+
 func resultChangeFields(value any) map[string]any {
 	if value == nil {
 		return map[string]any{}

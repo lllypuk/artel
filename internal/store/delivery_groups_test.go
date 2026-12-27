@@ -65,8 +65,8 @@ func mustCreateClosedRequestInProject(
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}); err != nil {
 		t.Fatalf("move review: %v", err)
 	}
-	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "done", ExpectedVersion: 3, Reason: "accepted"}); err != nil {
-		t.Fatalf("move done: %v", err)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted"}); err != nil {
+		t.Fatalf("move accept: %v", err)
 	}
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
 		Revision:     headRev,
@@ -1640,6 +1640,7 @@ func downgradeDeliveryGroupsToV19(t *testing.T, path string) {
 		"DROP TABLE delivery_group_members",
 		"DROP TABLE delivery_groups",
 		"DROP TABLE project_delivery_group_policies",
+		"DROP TABLE legacy_request_epic_keys",
 		"PRAGMA user_version=19",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
@@ -1666,5 +1667,63 @@ func assertV19StateAfterRollback(t *testing.T, path string) {
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Observable failure: delivery group member evaluation for a closed
+// review_flow_v1 request must match RequestResult.Cards against the passed
+// revmux review's pre-close card versions, NOT post-close final card versions.
+func TestDeliveryGroupReviewFlowMatchesPreClosePassedReviewCards(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	headRev := strings.Repeat("e", 40)
+	card := b.addAcceptedReviewFlowCard(reqID, "Group member card", headRev)
+	preCloseVersion := card.Version
+
+	zero := 0
+	passedReview := runReviewFlowRevmuxRound(t, b, reqID, headRev, "verified", cardVersionTokens(card), ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources(),
+	})
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{
+		Revision: headRev, Verification: "verified", Summary: "closed for group delivery",
+	})
+	postCloseCard := readStoreCard(t, b.s, reqID, card.ID)
+	if postCloseCard.State != "done" || postCloseCard.Version != preCloseVersion+1 {
+		t.Fatalf("expected post-close done card at version %d, got %+v", preCloseVersion+1, postCloseCard)
+	}
+	if _, err := b.s.SetProjectDeliveryPolicy(t.Context(), b.projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	grp := mustCreateSeparatePRGroup(t, b.s, b.projectID, []domain.DeliveryGroupMemberSpec{{RequestID: reqID}})
+	if len(grp.Members) != 1 || grp.Members[0].Readiness != domain.DeliveryMemberReadinessReady ||
+		!grp.Members[0].ReviewSatisfied || grp.Members[0].BlockedReason != "" {
+		t.Fatalf("expected ready & review_satisfied member for closed review_flow_v1 request, got %+v", grp.Members)
+	}
+	readRes, err := b.s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.Coordinator, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatalf("read closed request: %v", err)
+	}
+	closedReq, ok := readRes.(domain.Request)
+	if !ok {
+		t.Fatalf("unexpected ReadRequest result type: %T", readRes)
+	}
+	if closedReq.Result == nil || !slices.Equal(closedReq.Result.Cards, passedReview.Cards) {
+		t.Fatalf("closed RequestResult.Cards must match passed review pre-close snapshot: got %+v want %+v", closedReq.Result, passedReview.Cards)
+	}
+
+	// Prove negative boundary: if Result.Cards mistakenly carried post-close
+	// final card versions, DeliveryGroupDetail must flag missing_verified_review.
+	if _, err := b.s.db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.result.cards[0].version',?) WHERE id=?`, postCloseCard.Version, reqID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := b.s.DeliveryGroupDetail(t.Context(), grp.Group.ID)
+	if err != nil {
+		t.Fatalf("DeliveryGroupDetail: %v", err)
+	}
+	if len(after.Members) != 1 || after.Members[0].ReviewSatisfied || after.Members[0].BlockedReason != "missing_verified_review" {
+		t.Fatalf("expected missing_verified_review when Result.Cards carries post-close version, got %+v", after.Members)
 	}
 }

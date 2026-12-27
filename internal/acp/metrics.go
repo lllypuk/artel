@@ -28,6 +28,152 @@ const (
 	FailureWireError  = "wire_error"
 )
 
+const (
+	RPCErrorCategoryUnknown                = "unknown"
+	RPCErrorCategoryUnexpectedHTMLResponse = "unexpected_html_response"
+)
+
+const maxRPCErrorInspectBytes = 64 * 1024
+
+// SafeRPCStage maps known ACP JSON-RPC method names to a fixed privacy-safe
+// stage identifier. Unrecognized or empty methods map to "unknown".
+func SafeRPCStage(method string) string {
+	switch method {
+	case "initialize":
+		return "initialize"
+	case "session/new":
+		return "session_new"
+	case "session/load":
+		return "session_load"
+	case "session/set_config_option":
+		return "session_config"
+	case "session/prompt":
+		return "session_prompt"
+	default:
+		return "unknown"
+	}
+}
+
+// classifyRPCErrorCategory inspects untrusted JSON-RPC error message/data
+// strictly in memory and returns only a fixed privacy-safe enum value.
+// It never retains, logs, or returns any fragment of the untrusted payload.
+func classifyRPCErrorCategory(message string, data json.RawMessage) string {
+	if containsHTMLDocumentMarker(message) {
+		return RPCErrorCategoryUnexpectedHTMLResponse
+	}
+	if len(data) > 0 && jsonDataContainsHTMLDocumentMarker(data) {
+		return RPCErrorCategoryUnexpectedHTMLResponse
+	}
+	return RPCErrorCategoryUnknown
+}
+
+func hasHTMLTagWithBoundary(low, tag string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(low[offset:], tag)
+		if idx < 0 {
+			return false
+		}
+		end := offset + idx + len(tag)
+		if end < len(low) {
+			switch low[end] {
+			case '>', ' ', '\t', '\n', '\r', '/':
+				return true
+			}
+		}
+		offset += idx + len(tag)
+		if offset >= len(low) {
+			return false
+		}
+	}
+}
+
+func containsHTMLDocumentMarker(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if len(s) > maxRPCErrorInspectBytes {
+		s = s[:maxRPCErrorInspectBytes]
+	}
+	low := strings.ToLower(s)
+	if hasHTMLTagWithBoundary(low, "<!doctype html") {
+		return true
+	}
+	hasStructuralTag := hasHTMLTagWithBoundary(low, "<head") ||
+		hasHTMLTagWithBoundary(low, "<body") ||
+		hasHTMLTagWithBoundary(low, "<title") ||
+		hasHTMLTagWithBoundary(low, "</html>") ||
+		hasHTMLTagWithBoundary(low, "</body>") ||
+		hasHTMLTagWithBoundary(low, "</head>")
+	if hasHTMLTagWithBoundary(low, "<html") && hasStructuralTag {
+		return true
+	}
+	return (hasHTMLTagWithBoundary(low, "<head") && hasHTMLTagWithBoundary(low, "<body")) ||
+		(hasHTMLTagWithBoundary(low, "<body") && hasHTMLTagWithBoundary(low, "</body>"))
+}
+
+// jsonDataContainsHTMLDocumentMarker inspects only JSON string values (never
+// object keys) inside raw error.data without pre-truncating valid JSON tokens.
+func jsonDataContainsHTMLDocumentMarker(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	const (
+		maxTokens = 256
+		maxBytes  = 256 * 1024
+	)
+	type frameKind int
+	const (
+		frameArray frameKind = iota
+		frameObjectExpectKey
+		frameObjectExpectVal
+	)
+	var stack []frameKind
+	scannedBytes := 0
+	for i := 0; i < maxTokens && scannedBytes < maxBytes; i++ {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if d, isDelim := tok.(json.Delim); isDelim {
+			switch d {
+			case '{':
+				if n := len(stack); n > 0 && stack[n-1] == frameObjectExpectVal {
+					stack[n-1] = frameObjectExpectKey
+				}
+				stack = append(stack, frameObjectExpectKey)
+			case '[':
+				if n := len(stack); n > 0 && stack[n-1] == frameObjectExpectVal {
+					stack[n-1] = frameObjectExpectKey
+				}
+				stack = append(stack, frameArray)
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+			continue
+		}
+		if n := len(stack); n > 0 && stack[n-1] == frameObjectExpectKey {
+			// Object key: skip HTML classification and expect its value next.
+			stack[n-1] = frameObjectExpectVal
+			continue
+		}
+		if n := len(stack); n > 0 && stack[n-1] == frameObjectExpectVal {
+			stack[n-1] = frameObjectExpectKey
+		}
+		if s, ok := tok.(string); ok {
+			inspectLen := len(s)
+			if inspectLen > maxRPCErrorInspectBytes {
+				inspectLen = maxRPCErrorInspectBytes
+			}
+			scannedBytes += inspectLen
+			if containsHTMLDocumentMarker(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ProfileMeta holds privacy-safe profile attributes derived from configuration.
 type ProfileMeta struct {
 	Key        string
@@ -65,17 +211,30 @@ type Usage struct {
 // observed during a single ACP turn execution.
 type TurnObservation struct {
 	SessionInfo
-	StopReason              *string
-	FailureKind             string
-	SetupRetryable          bool
-	SetupMissingModelOption bool
-	PromptStarted           bool
-	PromptFinished          bool
-	Usage                   Usage
-	PrePromptSessionCost    *Cost
-	SessionCost             *Cost
-	ExplicitTurnCost        bool
-	setupTransportClosed    bool
+	StopReason               *string
+	FailureKind              string
+	FailureStage             string
+	RPCCode                  *int
+	RPCErrorCategory         string
+	SetupRetryable           bool
+	SetupMissingModelOption  bool
+	PromptStarted            bool
+	PromptFinished           bool
+	Usage                    Usage
+	PrePromptSessionCost     *Cost
+	SessionCost              *Cost
+	ExplicitTurnCost         bool
+	HandoffClearance         HandoffClearance
+	ArtelTransport           string
+	LoadFallback             bool
+	PermissionApprovals      int
+	PermissionDenials        int
+	PermissionConnectDenials int
+	PermissionPromptDenials  int
+	PermissionDeniedArtelMCP int
+	PermissionDeniedNonArtel int
+	MCPAttached              bool
+	setupTransportClosed     bool
 }
 
 // SafeMeta extracts only privacy-safe profile metadata for persistence.

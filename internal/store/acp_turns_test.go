@@ -233,6 +233,7 @@ func TestV31ToV32ACPActivityMigration(t *testing.T) {
 	a := b.start(r, domain.Coordinator)
 	if _, err := s.db.ExecContext(t.Context(), `
 		DROP TABLE IF EXISTS project_acp_bindings;
+		DROP TABLE IF EXISTS legacy_request_epic_keys;
 		ALTER TABLE acp_turns DROP COLUMN activity_kind;
 		ALTER TABLE acp_turns DROP COLUMN activity_status;
 		ALTER TABLE acp_turns DROP COLUMN activity_observed_at;
@@ -730,6 +731,7 @@ func TestV23ToV24ACPClaudeAdapterMigration(t *testing.T) {
 		"UPDATE acp_turns SET adapter_v23 = adapter",
 		"ALTER TABLE acp_turns DROP COLUMN adapter",
 		"ALTER TABLE acp_turns RENAME COLUMN adapter_v23 TO adapter",
+		"DROP TABLE legacy_request_epic_keys",
 		"PRAGMA user_version=23",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {

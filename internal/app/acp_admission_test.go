@@ -202,7 +202,7 @@ func TestACPWorkersAdmissionLossBlocksReviewBeforeLaunch(t *testing.T) {
 	}
 	if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
 		RequestID: req.ID, Actor: domain.Coordinator, CardID: card.ID, Action: "move",
-	}, uuid.NewV4().String(), store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"}); err != nil {
+	}, uuid.NewV4().String(), store.RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok"}); err != nil {
 		t.Fatal(err)
 	}
 	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2}
@@ -278,80 +278,5 @@ func TestACPWorkersAdmissionLossBlocksReviewBeforeLaunch(t *testing.T) {
 	got := val.(domain.RequestReview)
 	if got.State != domain.RequestReviewRunning {
 		t.Fatalf("expected review to stay running for startup reconciliation, got %s", got.State)
-	}
-}
-
-func TestACPWorkersAdmissionLossBlocksEpicResearchBeforeLaunchAndPrompt(t *testing.T) {
-	errLost := errors.New("daemon lifetime lock lost")
-
-	for _, stage := range []string{"before-launch", "before-prompt"} {
-		t.Run(stage, func(t *testing.T) {
-			rq := newResearchQueueFixture(t, 15)
-			goal := rq.createBrief("Check epic research admission fence")
-			queued := rq.enqueueResearch(goal.ID, 0)
-
-			t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
-			t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
-
-			var allow atomic.Bool
-			allow.Store(true)
-			var checks atomic.Int32
-			var launches atomic.Int32
-			t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
-				launches.Add(1)
-				if stage == "before-prompt" {
-					allow.Store(false)
-					if err := turn.BeforePrompt("res-sess", acp.SessionInfo{Adapter: ptr("stub")}); err != nil {
-						return acp.ResearchTurnResult{}, err
-					}
-				}
-				return acp.ResearchTurnResult{}, nil
-			}))
-
-			w := app.ACPWorkers{
-				Config:     rq.cfg,
-				Database:   rq.f.s,
-				Paths:      local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile},
-				OwnerToken: rq.ownerToken,
-				Endpoint:   "https://127.0.0.1:1",
-				CheckAdmission: func() error {
-					n := checks.Add(1)
-					// Call 1: pre-claim, Call 2: post-claim, Call 3: before bg.Run,
-					// Call 4: handler Run entry, Call 5: before executeAndPersist,
-					// Call 6: executor BeforeLaunch.
-					if stage == "before-launch" && n >= 6 {
-						return errLost
-					}
-					if !allow.Load() {
-						return errLost
-					}
-					return nil
-				},
-			}
-
-			runCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			if runErr := w.Run(runCtx); !errors.Is(runErr, errLost) {
-				t.Fatalf("%s: expected errLost from epic research worker, got %v", stage, runErr)
-			}
-			if stage == "before-launch" && launches.Load() != 0 {
-				t.Fatalf("research adapter launched after admission loss: launches=%d", launches.Load())
-			}
-			if stage == "before-prompt" && launches.Load() != 1 {
-				t.Fatalf("expected 1 research launch reaching BeforePrompt, got %d", launches.Load())
-			}
-
-			view, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if view.Research == nil || view.Research.AttemptID != queued.AttemptID {
-				t.Fatalf("unexpected research view: %+v", view.Research)
-			}
-			if view.Research.State != domain.EpicResearchSetup {
-				t.Fatalf("%s: expected attempt to stay in setup (not failed/running) on admission loss, got state=%s reason=%q",
-					stage, view.Research.State, view.Research.ReasonCode)
-			}
-		})
 	}
 }

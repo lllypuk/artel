@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -131,13 +132,13 @@ func (sf *statsFixture) seedCompletedRequest(t *testing.T) {
 	sf.call(dev, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
 		"state": "review", "expected_version": 2, "revision": sha1,
 	}, 200)
-	// Return to development and resubmit before completing so review_returns == 1.
+	// Request rework and resubmit before accepting so review_returns == 1.
 	sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": 3, "reason": "add missing newline",
+		"state": "review", "review_action": domain.CardReviewActionRework, "expected_version": 3, "reason": "add missing newline",
 	}, 200)
 	sha2 := commitWorktreeFile(t, started.Workspace.Path, "done.txt", "second\n", "second revision")
 	sf.call(dev, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "review", "expected_version": 4, "revision": sha2,
+		"state": "review", "review_action": domain.CardReviewActionResubmit, "expected_version": 4, "revision": sha2,
 	}, 200)
 	devIn := int64(80)
 	devOut := int64(20)
@@ -149,7 +150,7 @@ func (sf *statsFixture) seedCompletedRequest(t *testing.T) {
 	}
 
 	sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 5, "reason": "verified",
+		"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 5, "reason": "verified",
 	}, 200)
 	sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/close", uuid.NewV4().String(), map[string]any{
 		"revision": sha2, "verification": "verified local commit", "summary": "completed stats fixture request",
@@ -479,6 +480,87 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 	sf.call(sf.owner, "GET", "/v1/stats/agents?request_id="+sf.reqDone, "", nil, 500)
 }
 
+func seedStatsHandoffFactMarker(t *testing.T, sf statsFixture) (claimID, receiptKey, messageID, messageText string) {
+	t.Helper()
+	rawDB, err := sql.Open("sqlite", sf.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(t.Context(), `PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	var requestID, participant, claimedAt string
+	if err := rawDB.QueryRowContext(t.Context(), `SELECT claim_id,request_id,participant,claimed_at
+ FROM acp_turns WHERE request_id=? AND role='developer' AND status='closed' ORDER BY rowid LIMIT 1`, sf.reqDone).
+		Scan(&claimID, &requestID, &participant, &claimedAt); err != nil {
+		t.Fatal(err)
+	}
+	messageID = uuid.NewV4().String()
+	receiptKey = uuid.NewV4().String()
+	messageText = "Server-side handoff recovery: PRIVATE_FACT_MESSAGE_TEXT"
+	messageRaw, err := json.Marshal(domain.ChannelMessage{
+		ID: messageID, RequestID: requestID, Author: participant, Recipient: domain.Coordinator,
+		Text: messageText, CreatedAt: claimedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), `INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)`,
+		string(messageRaw), messageID, requestID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), `INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,'ACP','handoff_fact','fixture',200,'{}')`,
+		receiptKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), `INSERT INTO acp_handoff_fact_messages(
+ claim_id,request_id,participant,message_id,receipt_key,start_head,head_revision,created_at
+) VALUES(?,?,?,?,?,?,?,?)`,
+		claimID, requestID, participant, messageID, receiptKey, strings.Repeat("a", 40), strings.Repeat("b", 40), claimedAt); err != nil {
+		t.Fatal(err)
+	}
+	return claimID, receiptKey, messageID, messageText
+}
+
+func assertStatsHandoffReliability(t *testing.T, label string, rel store.ReliabilityMetrics, wantFacts int) {
+	t.Helper()
+	if rel.HandoffFactMessages != wantFacts || rel.CompletedTurns == 0 || rel.OwnerUnblocksPer100CompletedTurns == nil {
+		t.Fatalf("%s: unexpected reliability handoff fields: %+v", label, rel)
+	}
+	wantRate := float64(rel.ConfirmedOwnerUnblocks) * 100 / float64(rel.CompletedTurns)
+	if diff := *rel.OwnerUnblocksPer100CompletedTurns - wantRate; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("%s: owner unblocks rate=%v want=%v (%+v)", label, *rel.OwnerUnblocksPer100CompletedTurns, wantRate, rel)
+	}
+}
+
+func assertStatsHandoffNoPrivateLeak(t *testing.T, label string, raw []byte, private ...string) {
+	t.Helper()
+	for _, value := range private {
+		if strings.Contains(string(raw), value) {
+			t.Fatalf("%s leaked private handoff data %q: %s", label, value, raw)
+		}
+	}
+}
+
+func TestStatsHandoffRecoveryReliabilityFieldsAndPrivacy(t *testing.T) {
+	sf := setupStatsFixture(t)
+	claimID, receiptKey, messageID, messageText := seedStatsHandoffFactMarker(t, sf)
+
+	projectRaw := sf.call(sf.owner, "GET", "/v1/stats/projects/"+sf.project, "", nil, 200)
+	assertStatsHandoffNoPrivateLeak(t, "project stats", projectRaw, claimID, receiptKey, messageID, messageText, "sess-dev-1", "sess-coord-1")
+	projectRep := workDecode[store.ProjectMetricsReport](t, projectRaw)
+	assertStatsHandoffReliability(t, "project", projectRep.Reliability, 1)
+
+	requestRaw := sf.call(sf.owner, "GET", "/v1/stats/requests/"+sf.reqDone, "", nil, 200)
+	assertStatsHandoffNoPrivateLeak(t, "request stats", requestRaw, claimID, receiptKey, messageID, messageText)
+	requestRep := workDecode[store.RequestMetricsReport](t, requestRaw)
+	assertStatsHandoffReliability(t, "request", requestRep.Reliability, 1)
+
+	cardRep := workDecode[store.CardMetricsReport](t, sf.call(sf.owner, "GET", "/v1/stats/tasks/"+sf.cardDone+"?request_id="+sf.reqDone, "", nil, 200))
+	assertStatsHandoffReliability(t, "card", cardRep.Reliability, 1)
+}
+
 func runHTTPStatsBehindClaim(t *testing.T, sf *workAPI, path string) (time.Time, *store.ACPAssignment, []byte) {
 	t.Helper()
 	inTx := make(chan struct{})
@@ -702,7 +784,7 @@ func TestRequestReviewsStatsEndpointMajorReworkPassAndPrivacy(t *testing.T) {
 	})
 
 	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "done", "expected_version": 3, "reason": "verified v1",
+		"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 3, "reason": "verified v1",
 	}, 200)
 	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/reviews", uuid.NewV4().String(), map[string]any{
 		"revision": sha1, "verification": "PRIVATE_VERIFICATION_MUST_NOT_LEAK",
@@ -726,16 +808,16 @@ func TestRequestReviewsStatsEndpointMajorReworkPassAndPrivacy(t *testing.T) {
 
 	time.Sleep(2 * time.Millisecond)
 	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-		"state": "development", "expected_version": 4, "reason": "fix major",
+		"state": "review", "review_action": domain.CardReviewActionRework, "expected_version": 4, "reason": "fix major",
 	}, 200)
 	var sha2 string
 	runRecordedACPTurn(t, sf.store, proj, "sess-c3", "coord-prof", "codex", 300, 60, func() {
 		sha2 = commitWorktreeFile(t, started.Workspace.Path, "f.txt", "v2\n", "v2")
 		sf.call(dev, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-			"state": "review", "expected_version": 5, "revision": sha2,
+			"state": "review", "review_action": domain.CardReviewActionResubmit, "expected_version": 5, "revision": sha2,
 		}, 200)
 		sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
-			"state": "done", "expected_version": 6, "reason": "verified v2",
+			"state": "review", "review_action": domain.CardReviewActionAccept, "expected_version": 6, "reason": "verified v2",
 		}, 200)
 	})
 

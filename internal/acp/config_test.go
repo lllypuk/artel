@@ -49,62 +49,78 @@ func TestConfigRequiresPrivateExplicitProjectProfiles(t *testing.T) {
 func TestConfigResearchModes(t *testing.T) {
 	role := Profile{Command: []string{"/test/adapter"}, Home: "/test/role", Model: "model"}
 	id := uuid.NewV4().String()
-	for _, name := range []string{"absent", "native", "landlock", "unknown", "untrusted", "shared-home", "conflict", "auth-file"} {
-		t.Run(name, func(t *testing.T) {
-			research := &ResearchConfig{
+	cases := []struct {
+		name              string
+		mutate            func(*ResearchConfig) *ResearchConfig
+		wantError         bool
+		wantMigrationHint bool
+	}{
+		{name: "absent", mutate: func(*ResearchConfig) *ResearchConfig { return nil }},
+		{name: "native-implicit", mutate: func(r *ResearchConfig) *ResearchConfig { return r }},
+		{name: "native-explicit", mutate: func(r *ResearchConfig) *ResearchConfig { r.Mode = ResearchNative; return r }},
+		{name: "landlock", mutate: func(*ResearchConfig) *ResearchConfig { return &ResearchConfig{Mode: "landlock"} }, wantError: true, wantMigrationHint: true},
+		{name: "unknown", mutate: func(r *ResearchConfig) *ResearchConfig { r.Mode = "switch"; return r }, wantError: true},
+		{name: "untrusted", mutate: func(r *ResearchConfig) *ResearchConfig { r.TrustedAdapter = false; return r }, wantError: true},
+		{name: "shared-home", mutate: func(r *ResearchConfig) *ResearchConfig {
+			r.Profile.Home = role.Home
+			r.PolicyFile = filepath.Join(role.Home, "policy.toml")
+			return r
+		}, wantError: true},
+		{name: "conflict", mutate: func(r *ResearchConfig) *ResearchConfig { r.Profile.Level = &Level{ID: "mode", Value: "safe"}; return r }, wantError: true},
+		{name: "auth-file", mutate: func(r *ResearchConfig) *ResearchConfig { r.PolicyFile = "/test/research/auth.json"; return r }, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			research := tc.mutate(&ResearchConfig{
 				TrustedAdapter: true,
 				Profile:        &Profile{Command: role.Command, Home: "/test/research", Model: role.Model},
 				SandboxOption:  &Option{ID: "mode", Value: "safe"},
 				PolicyFile:     "/test/research/policy.toml",
-			}
-			wantMode := ResearchNative
-			wantError := false
-			switch name {
-			case "absent":
-				research = nil
-			case "landlock":
-				wantMode = ResearchLandlock
-				research = &ResearchConfig{Mode: wantMode}
-			case "unknown":
-				research.Mode = "switch"
-				wantError = true
-			case "untrusted":
-				research.TrustedAdapter = false
-				wantError = true
-			case "shared-home":
-				research.Profile.Home = role.Home
-				research.PolicyFile = filepath.Join(role.Home, "policy.toml")
-				wantError = true
-			case "conflict":
-				research.Profile.Level = &Level{ID: "mode", Value: "safe"}
-				wantError = true
-			case "auth-file":
-				research.PolicyFile = "/test/research/auth.json"
-				wantError = true
-			}
-			path := filepath.Join(t.TempDir(), "private", "profiles.json")
-			cfg := Config{Artelctl: "/test/artelctl", Projects: map[string]Project{
-				id: {Coordinator: role, Developer: role, Research: research},
-			}}
-			data, err := json.Marshal(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := local.WritePrivateFile(path, data, false); err != nil {
-				t.Fatal(err)
-			}
-			got, err := ReadConfig(path)
-			if wantError {
-				if err == nil || strings.Contains(err.Error(), "/test/") {
-					t.Fatalf("expected sanitized configuration error, got %v", err)
-				}
-				return
-			}
-			p := got.Projects[id]
-			if err != nil || p.Research.EffectiveMode() != wantMode || p.Developer.Home != role.Home {
-				t.Fatalf("unexpected loaded configuration: %+v, %v", p, err)
-			}
+			})
+			assertConfigResearchCase(t, id, role, research, tc.wantError, tc.wantMigrationHint)
 		})
+	}
+
+	// Catalog named research_profiles with removed landlock mode also return an actionable migration error.
+	catPath := filepath.Join(t.TempDir(), "private", "catalog-landlock.json")
+	catRaw := `{"artelctl":"/test/artelctl","profiles":{"coord":{"command":["/test/adapter"],"home":"/test/role","model":"model"}},"research_profiles":{"legacy":{"mode":"landlock"}}}`
+	if err := local.WritePrivateFile(catPath, []byte(catRaw), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadConfig(catPath); err == nil ||
+		!strings.Contains(err.Error(), "landlock") ||
+		!strings.Contains(err.Error(), "research_profiles") ||
+		!strings.Contains(err.Error(), "research_profile") {
+		t.Fatalf("expected catalog-specific migration error for named landlock research profile, got %v", err)
+	}
+}
+
+func assertConfigResearchCase(t *testing.T, id string, role Profile, research *ResearchConfig, wantError, wantMigrationHint bool) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "private", "profiles.json")
+	cfg := Config{Artelctl: "/test/artelctl", Projects: map[string]Project{
+		id: {Coordinator: role, Developer: role, Research: research},
+	}}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(path, data, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadConfig(path)
+	if wantError {
+		if err == nil || strings.Contains(err.Error(), "/test/") {
+			t.Fatalf("expected sanitized configuration error, got %v", err)
+		}
+		if wantMigrationHint && (!strings.Contains(err.Error(), "landlock") || !strings.Contains(err.Error(), "native")) {
+			t.Fatalf("expected actionable landlock migration error, got %v", err)
+		}
+		return
+	}
+	p := got.Projects[id]
+	if err != nil || p.Research.EffectiveMode() != ResearchNative || p.Developer.Home != role.Home {
+		t.Fatalf("unexpected loaded configuration: %+v, %v", p, err)
 	}
 }
 

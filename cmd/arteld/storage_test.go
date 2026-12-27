@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -207,5 +208,178 @@ func TestDaemonUsesSharedCallbackClientRegistryOnStartup(t *testing.T) {
 	})
 	if err != nil || b2.Client != "testchat" || b2.ConversationID != "room:alpha-42" {
 		t.Fatalf("arteld with shared test registry failed bind: %+v err=%v", b2, err)
+	}
+}
+
+func seedV34DaemonCompatibilityFixture(t *testing.T, dbPath, repoDir string) (string, string) {
+	t.Helper()
+	s, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := domain.Project{
+		ID: uuid.NewV4().String(), Name: "LegacyDaemonProj", RootPath: repoDir,
+		Version: 1, CreatedAt: "2026-12-20T00:00:00Z", UpdatedAt: "2026-12-20T00:00:00Z",
+	}
+	if _, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects", Hash: proj.ID}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		snap.Projects = append(snap.Projects, proj)
+		snap.Queues[proj.ID] = []string{}
+		return store.Result{Status: 200, Body: []byte(`{}`)}, &store.Event{Action: "project.create", ProjectID: proj.ID, Timestamp: proj.CreatedAt, Changes: []store.Change{}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reqRes, err := s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "Linked legacy epic request",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return proj.ID, req.ID
+}
+
+func assertV34DaemonDBUnchanged(t *testing.T, dbPath, reqID string) {
+	t.Helper()
+	checkDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = checkDB.Close() }()
+	var version int
+	var phase string
+	if err := checkDB.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 34 {
+		t.Fatalf("user_version mutated on failed startup: version=%d err=%v", version, err)
+	}
+	if err := checkDB.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&phase); err != nil || phase != "setup" {
+		t.Fatalf("RecoverACP ran despite failed compatibility check: phase=%q err=%v", phase, err)
+	}
+}
+
+// Observable failure: starting arteld against a v34 database that still holds
+// legacy epic goal links, epic research records, or a damaged historical epic
+// schema could either silently open/upgrade, run RecoverACP before rejecting
+// the database, or hide the compatibility failure behind a generic database error.
+func TestArteldRefusesIncompatibleV34EpicDBBeforeRecovery(t *testing.T) {
+	cases := []struct {
+		name    string
+		corrupt func(t *testing.T, rawDB *sql.DB, projID, repoDir, reqID string)
+	}{
+		{
+			name: "linked_epic_goal_request",
+			corrupt: func(t *testing.T, rawDB *sql.DB, projID, _, reqID string) {
+				goalID := uuid.NewV4().String()
+				now := "2026-12-20T00:00:00Z"
+				for _, stmt := range []struct {
+					q    string
+					args []any
+				}{
+					{"INSERT INTO epic_goals(id,project_id,epic_key,created_at,record) VALUES(?,?,?,?,?)", []any{goalID, projID, "epic-1", now, `{"id":"` + goalID + `"}`}},
+					{"INSERT INTO epic_goal_versions(goal_id,version,created_by,created_at,record) VALUES(?,1,'owner',?,?)", []any{goalID, now, `{"version":1}`}},
+					{"INSERT INTO epic_goal_requests(request_id,goal_id,project_id,delivery_item_key,linked_at) VALUES(?,?,?,'item-1',?)", []any{reqID, goalID, projID, now}},
+				} {
+					if _, err := rawDB.ExecContext(t.Context(), stmt.q, stmt.args...); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			name: "epic_research_attempt_row",
+			corrupt: func(t *testing.T, rawDB *sql.DB, projID, repoDir, _ string) {
+				goalID := uuid.NewV4().String()
+				opID := uuid.NewV4().String()
+				now := "2026-12-20T00:00:00Z"
+				for _, stmt := range []struct {
+					q    string
+					args []any
+				}{
+					{"INSERT INTO epic_goals(id,project_id,epic_key,created_at,record) VALUES(?,?,?,?,?)", []any{goalID, projID, "epic-1", now, `{"id":"` + goalID + `"}`}},
+					{"INSERT INTO background_operations(id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at) VALUES(?,'epic_research',?,?,'succeeded','','',0,?,?)", []any{opID, projID, repoDir, now, now}},
+					{"INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,produced_version,active,research_mode,profile_fingerprint) VALUES(?,?,?,0,'',?,?,NULL,0,'','')", []any{opID, goalID, projID, filepath.Join(repoDir, ".git"), strings.Repeat("a", 40)}},
+				} {
+					if _, err := rawDB.ExecContext(t.Context(), stmt.q, stmt.args...); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			name: "dropped_epic_goal_requests_table",
+			corrupt: func(t *testing.T, rawDB *sql.DB, _, _, _ string) {
+				if _, err := rawDB.ExecContext(t.Context(), "DROP TABLE epic_goal_requests"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "dropped_request_plan_versions_table",
+			corrupt: func(t *testing.T, rawDB *sql.DB, _, _, _ string) {
+				if _, err := rawDB.ExecContext(t.Context(), "PRAGMA foreign_keys=OFF; DROP TABLE request_plan_versions;"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "missing_request_plan_versions_record",
+			corrupt: func(t *testing.T, rawDB *sql.DB, _, _, _ string) {
+				if _, err := rawDB.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF;
+DROP TABLE request_plan_versions;
+CREATE TABLE request_plan_versions (request_id TEXT NOT NULL, version INTEGER NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (request_id, version));`); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			dataDir := filepath.Join(base, "data")
+			tokenFile := filepath.Join(base, "private", "token")
+			repoDir := filepath.Join(base, "repo")
+			if err := os.MkdirAll(dataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(dataDir, "artel.sqlite")
+			projID, reqID := seedV34DaemonCompatibilityFixture(t, dbPath, repoDir)
+
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.corrupt(t, rawDB, projID, repoDir, reqID)
+			for _, stmt := range []struct {
+				q    string
+				args []any
+			}{
+				{"UPDATE acp_assignments SET phase='setup', claim='claim-pre-crash' WHERE request_id=? AND participant='coordinator'", []any{reqID}},
+				{"DROP TABLE legacy_request_epic_keys", nil},
+				{"PRAGMA user_version=34", nil},
+			} {
+				if _, err := rawDB.ExecContext(t.Context(), stmt.q, stmt.args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rawDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var out, errOut bytes.Buffer
+			code := serveTest(t, t.Context(), []string{"--listen", "127.0.0.1:0", "--data-dir", dataDir, "--token-file", tokenFile}, &out, &errOut)
+			if code != 1 || out.Len() != 0 {
+				t.Fatalf("expected daemon exit 1 with empty stdout, got code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "incompatible legacy epic data") {
+				t.Fatalf("expected clear compatibility error on stderr, got %q", errOut.String())
+			}
+			assertV34DaemonDBUnchanged(t, dbPath, reqID)
+			assertUnlocked(t, dataDir)
+		})
 	}
 }

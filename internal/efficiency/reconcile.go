@@ -154,8 +154,8 @@ func deduplicateTransitions(raw []CardTransition) []CardTransition {
 		return raw
 	}
 	type trKey struct {
-		reqID, cardID, from, to, createdAt string
-		version                            int64
+		reqID, cardID, from, to, action, createdAt string
+		version                                    int64
 	}
 	seen := make(map[trKey]bool, len(raw))
 	out := make([]CardTransition, 0, len(raw))
@@ -165,6 +165,7 @@ func deduplicateTransitions(raw []CardTransition) []CardTransition {
 			cardID:    tr.CardID,
 			from:      tr.From,
 			to:        tr.To,
+			action:    tr.Action,
 			createdAt: tr.CreatedAt,
 			version:   tr.Version,
 		}

@@ -71,10 +71,15 @@ func (s *Store) RecordACPActivity(ctx context.Context, a *ACPAssignment, activit
 }
 
 // ACPTurnStart carries adapter and session attributes confirmed before prompting.
+// VerifiedBranch and VerifiedHead carry the caller-verified workspace branch and
+// HEAD; both are optional together and omitted by older callers, which leaves
+// the start snapshot unwritten and the handoff recovery positive path unavailable.
 type ACPTurnStart struct {
 	Adapter        *string
 	AdapterVersion *string
 	SessionReused  *bool
+	VerifiedBranch *string
+	VerifiedHead   *string
 }
 
 // ACPTurnCost represents a monetary cost reported with an explicit currency code.
@@ -95,22 +100,68 @@ type ACPTurnUsage struct {
 	Cost              *ACPTurnCost
 }
 
+// Handoff clearance values carried in memory by ACPTurnFinish. They are
+// distinct from the durable recovery bookkeeping introduced in schema v38
+// (acp_claim_receipts, acp_turn_starts, acp_handoff_fact_messages). Unknown
+// neither proves clearance nor by itself vetoes recovery; denied and veto
+// block the positive path.
+const (
+	HandoffClearanceUnknown = "unknown"
+	HandoffClearanceDenied  = "denied"
+	HandoffClearanceClear   = "clear"
+	HandoffClearanceVeto    = "veto"
+)
+
+// ACP channel reachability observed in memory for one turn claim.
+// Empty string means unobserved (for example in standalone store tests).
+const (
+	ACPChannelUnknown     = ""
+	ACPChannelReached     = "reached"
+	ACPChannelUnreachable = "unreachable"
+)
+
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.
 type ACPTurnFinish struct {
-	Adapter                 *string
-	AdapterVersion          *string
-	ProfileKey              string
-	FailureKind             string
-	SetupRetryable          bool
-	SetupMissingModelOption bool
-	StopReason              *string
-	SessionReused           bool
-	PromptFinished          bool
-	IsRecovery              bool
-	Usage                   ACPTurnUsage
-	PrePromptSessionCost    *ACPTurnCost
-	SessionCost             *ACPTurnCost
-	ExplicitTurnCost        bool
+	Adapter                  *string
+	AdapterVersion           *string
+	ProfileKey               string
+	FailureKind              string
+	FailureStage             string
+	RPCCode                  *int
+	RPCErrorCategory         string
+	SetupRetryable           bool
+	SetupMissingModelOption  bool
+	StopReason               *string
+	SessionReused            bool
+	PromptFinished           bool
+	IsRecovery               bool
+	Usage                    ACPTurnUsage
+	PrePromptSessionCost     *ACPTurnCost
+	SessionCost              *ACPTurnCost
+	ExplicitTurnCost         bool
+	HandoffClearance         string
+	ArtelTransport           string
+	LoadFallback             bool
+	PermissionApprovals      int
+	PermissionDenials        int
+	PermissionConnectDenials int
+	PermissionPromptDenials  int
+	PermissionDeniedArtelMCP int
+	PermissionDeniedNonArtel int
+	MCPAttached              bool
+	MCPStatusObserved        bool
+	MCPStarted               bool
+	MCPInitialized           bool
+	MCPToolsListed           bool
+	MCPToolCalls             int
+	ProfileSandboxed         bool
+	ChannelState             string
+	APICalls                 int
+	APIErrors                int
+	// HandoffEvidence carries caller-verified finish workspace facts from a
+	// tip-lock protected read. Nil leaves server-side handoff recovery off;
+	// older callers do not set it.
+	HandoffEvidence *ACPHandoffFinishEvidence
 }
 
 // ACPTurn represents one durable ACP turn observation row.
@@ -144,8 +195,6 @@ type ACPTurn struct {
 	ConfiguredModel      *string
 	ConfiguredLevelID    *string
 	ConfiguredLevelValue *string
-	ApprovedGoalID       *string
-	ApprovedGoalVersion  *int64
 	Usage                ACPTurnUsage
 }
 
@@ -237,19 +286,12 @@ func insertOpenACPTurn(ctx context.Context, tx *sql.Tx, a ACPAssignment, profile
 		role = domain.Coordinator
 		cardID = nil
 	}
-	var goalID, goalVersion any
-	if a.ApprovedGoalID != "" && a.ApprovedGoalVersion > 0 {
-		goalID = a.ApprovedGoalID
-		goalVersion = a.ApprovedGoalVersion
-	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO acp_turns(
  claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,
- profile_key,configured_model,configured_level_id,configured_level_value,
- approved_goal_id,approved_goal_version
-) VALUES(?,?,?,?,?,?,'open','setup',?,?,?,?,?,?,?)`,
+ profile_key,configured_model,configured_level_id,configured_level_value
+) VALUES(?,?,?,?,?,?,'open','setup',?,?,?,?,?)`,
 		a.Claim, a.ProjectID, a.RequestID, a.Participant, role, cardID, claimedAt,
-		nullable(profile.Key), nullableStrPtr(profile.Model), nullableStrPtr(profile.LevelID), nullableStrPtr(profile.LevelValue),
-		goalID, goalVersion)
+		nullable(profile.Key), nullableStrPtr(profile.Model), nullableStrPtr(profile.LevelID), nullableStrPtr(profile.LevelValue))
 	return err
 }
 
@@ -300,7 +342,7 @@ WHERE claim_id=? AND status='open'`,
 	return err
 }
 
-func classifyACPTurnOutcome(phase string, handedOff int, setupReason, next string, staleGoal bool, obs ACPTurnFinish) (outcome, failureKind string) {
+func classifyACPTurnOutcome(phase string, handedOff int, setupReason, next string, obs ACPTurnFinish) (outcome, failureKind string) {
 	if obs.IsRecovery {
 		return "interrupted", "daemon_restart"
 	}
@@ -309,22 +351,6 @@ func classifyACPTurnOutcome(phase string, handedOff int, setupReason, next strin
 			return "timeout", "timeout"
 		}
 		return "failed_start", validFailureKind(obs.FailureKind)
-	}
-	if staleGoal {
-		if setupReason == "" {
-			if handedOff >= 1 {
-				return "completed", ""
-			}
-			return "released", "no_longer_ready"
-		}
-		if obs.FailureKind == "timeout" {
-			return "timeout", "timeout"
-		}
-		fk := validFailureKind(obs.FailureKind)
-		if fk == "" {
-			fk = "no_longer_ready"
-		}
-		return "interrupted", fk
 	}
 	if setupReason == "" {
 		if next == "blocked" {
@@ -476,7 +502,7 @@ func finishACPTurnTiming(a *ACPAssignment, phase string, obs ACPTurnFinish, now 
 	return nowStr, nil, durOut, setupOut, promptOut
 }
 
-func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase string, handedOff int, sessionID, setupReason, next, recoveryMode string, staleGoal bool, obs ACPTurnFinish, now time.Time, nowStr string) error {
+func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase string, handedOff int, sessionID, setupReason, next, recoveryMode string, obs ACPTurnFinish, now time.Time, nowStr string) error {
 	var claimedAt string
 	var promptStarted sql.NullString
 	var setupMS, storedReused sql.NullInt64
@@ -491,7 +517,7 @@ func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase stri
 	if err != nil {
 		return err
 	}
-	outcome, failureKind := classifyACPTurnOutcome(phase, handedOff, setupReason, next, staleGoal, obs)
+	outcome, failureKind := classifyACPTurnOutcome(phase, handedOff, setupReason, next, obs)
 	usage, err := resolveACPTurnUsage(ctx, tx, a, phase, sessionID, storedReused, obs)
 	if err != nil {
 		return err
@@ -530,7 +556,7 @@ const acpTurnCoreColumns = `claim_id,project_id,request_id,participant,role,card
  usage_model_calls,usage_input_tokens,usage_output_tokens,usage_cached_read_tokens,
  usage_cached_write_tokens,usage_thought_tokens,usage_total_tokens,usage_cost_amount,usage_cost_currency`
 
-const acpTurnColumns = acpTurnCoreColumns + `,duration_ms,setup_ms,prompt_ms,session_reused,approved_goal_id,approved_goal_version`
+const acpTurnColumns = acpTurnCoreColumns + `,duration_ms,setup_ms,prompt_ms,session_reused`
 
 func nullStrToPtr(v sql.NullString) *string {
 	if !v.Valid {
@@ -616,9 +642,8 @@ func scanACPTurnCore(row rowScanner, prefix, suffix []any) (ACPTurn, error) {
 }
 
 func scanACPTurn(row rowScanner) (ACPTurn, error) {
-	var durMS, setupMS, promptMS, sessionReused, goalVersion sql.NullInt64
-	var goalID sql.NullString
-	t, err := scanACPTurnCore(row, nil, []any{&durMS, &setupMS, &promptMS, &sessionReused, &goalID, &goalVersion})
+	var durMS, setupMS, promptMS, sessionReused sql.NullInt64
+	t, err := scanACPTurnCore(row, nil, []any{&durMS, &setupMS, &promptMS, &sessionReused})
 	if err != nil {
 		return ACPTurn{}, err
 	}
@@ -626,8 +651,6 @@ func scanACPTurn(row rowScanner) (ACPTurn, error) {
 	t.SetupMS = nullIntToPtr(setupMS)
 	t.PromptMS = nullIntToPtr(promptMS)
 	t.SessionReused = nullBoolToPtr(sessionReused)
-	t.ApprovedGoalID = nullStrToPtr(goalID)
-	t.ApprovedGoalVersion = nullIntToPtr(goalVersion)
 	return t, nil
 }
 

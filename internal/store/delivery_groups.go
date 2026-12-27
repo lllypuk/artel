@@ -191,7 +191,7 @@ func backfillDeliveryGroupMigrationsTx(ctx context.Context, tx *sql.Tx) error {
 		if err != nil || len(specs) == 0 {
 			continue
 		}
-		binding, err := resolveMembersRepoBindingTx(ctx, tx, g.projectID, specs)
+		binding, err := resolveMembersRepoBindingTx(ctx, tx, g.projectID, specs, false)
 		if err != nil || binding.ProjectRoot == "" {
 			continue
 		}
@@ -447,7 +447,7 @@ func insertDeliveryGroupTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 	if err := ensureGroupMembersBelongToProjectTx(ctx, tx, in.ProjectID, members); err != nil {
 		return "", err
 	}
-	repoBinding, err := resolveMembersRepoBindingTx(ctx, tx, in.ProjectID, members)
+	repoBinding, err := resolveMembersRepoBindingTx(ctx, tx, in.ProjectID, members, true)
 	if err != nil {
 		return "", err
 	}
@@ -1062,7 +1062,7 @@ func loadLatchedGroupMemberReviewRequiredTx(ctx context.Context, tx *sql.Tx, gro
 	return latched, nil
 }
 
-func resolveMembersRepoBindingTx(ctx context.Context, tx *sql.Tx, projectID string, members []domain.DeliveryGroupMemberSpec) (DeliveryGroupRepoBinding, error) {
+func resolveMembersRepoBindingTx(ctx context.Context, tx *sql.Tx, projectID string, members []domain.DeliveryGroupMemberSpec, requireActiveWorkspaces bool) (DeliveryGroupRepoBinding, error) {
 	if len(members) == 0 {
 		return DeliveryGroupRepoBinding{}, domain.Invalid("delivery group requires at least one explicit request")
 	}
@@ -1076,7 +1076,7 @@ func resolveMembersRepoBindingTx(ctx context.Context, tx *sql.Tx, projectID stri
 
 	var commonRoot, commonDir string
 	for _, m := range members {
-		root, dir, err := resolveSingleMemberRepoBindingTx(ctx, tx, m.RequestID, fallbackProjectRoot)
+		root, dir, err := resolveSingleMemberRepoBindingTx(ctx, tx, m.RequestID, fallbackProjectRoot, requireActiveWorkspaces)
 		if err != nil {
 			return DeliveryGroupRepoBinding{}, err
 		}
@@ -1099,7 +1099,7 @@ func resolveMembersRepoBindingTx(ctx context.Context, tx *sql.Tx, projectID stri
 	}, nil
 }
 
-func resolveSingleMemberRepoBindingTx(ctx context.Context, tx *sql.Tx, requestID, fallbackProjectRoot string) (projectRoot, repoCommonDir string, err error) {
+func resolveSingleMemberRepoBindingTx(ctx context.Context, tx *sql.Tx, requestID, fallbackProjectRoot string, requireActiveWorkspaces bool) (projectRoot, repoCommonDir string, err error) {
 	ws, hasWS, err := loadRequestWorkspace(ctx, tx, requestID)
 	if err != nil {
 		return "", "", err
@@ -1114,6 +1114,9 @@ func resolveSingleMemberRepoBindingTx(ctx context.Context, tx *sql.Tx, requestID
 		}
 	}
 	if hasWS {
+		if requireActiveWorkspaces && (ws.State == RequestWorkspaceCleaning || ws.State == RequestWorkspaceCleaned) {
+			return "", "", domain.Conflict("delivery group member workspace is cleaning or already cleaned")
+		}
 		if ws.ProjectRoot == "" || ws.RepoCommonDir == "" {
 			return "", "", domain.Conflict("delivery group member has incomplete source repository binding")
 		}
@@ -1142,7 +1145,7 @@ func resolveAndVerifyGroupRepoBindingTx(ctx context.Context, tx *sql.Tx, groupID
 	if err != nil {
 		return DeliveryGroupRepoBinding{}, err
 	}
-	memberBinding, err := resolveMembersRepoBindingTx(ctx, tx, projectID, specs)
+	memberBinding, err := resolveMembersRepoBindingTx(ctx, tx, projectID, specs, false)
 	if err != nil {
 		return DeliveryGroupRepoBinding{}, err
 	}
@@ -1330,12 +1333,6 @@ func evaluateDoneMemberTx(
 	ws RequestWorkspace,
 	hasWS bool,
 ) (readiness, blockedReason string, reviewSatisfied bool, reviewID string, err error) {
-	if req.EpicWork != nil {
-		st, e := loadRequestEpicGoalStateTx(ctx, tx, req.ID)
-		if e != nil || !st.Approved {
-			return domain.DeliveryMemberReadinessBlocked, "stale_epic_result", false, "", e
-		}
-	}
 	if req.Result == nil || !validRevision(req.Result.Revision) {
 		return domain.DeliveryMemberReadinessBlocked, "missing_verified_result", false, "", nil
 	}

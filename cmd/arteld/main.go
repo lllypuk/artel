@@ -101,6 +101,10 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 	}
 	database, err := store.OpenWithCallbackClients(ctx, filepath.Join(opts.paths.DataDir, "artel.sqlite"), callbackClients)
 	if err != nil {
+		if errors.Is(err, store.ErrIncompatibleLegacyEpicData) {
+			_, _ = fmt.Fprintln(errOut, "arteld:", err)
+			return 1
+		}
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
 		return 1
 	}
@@ -131,7 +135,7 @@ func runResolvedDaemon(
 ) int {
 	listener := resources.listener
 	initialSnap := runtime.Snapshot()
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedCoordinators)
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -140,6 +144,10 @@ func runResolvedDaemon(
 		defer func() { _ = cleanupLock.Close() }()
 	}
 	workspaces := app.NewRequestWorkspacesWithRuntime(database, opts.paths.DataDir, runtime)
+	if err = workspaces.RecoverInterruptedWorktreeCleanups(ctx); err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteld: cannot reconcile interrupted worktree cleanups")
+		return 1
+	}
 	readiness := app.NewProjectReadinessWithRuntime(database, opts.paths, instance, runtime)
 	projectAttachment := app.NewProjectAttachmentService(database, runtime, readiness, opts.paths, instance, checkLocks)
 	record, tlsConfig, err := local.NewDaemonTLS(listener.Addr().String(), instance)
@@ -154,12 +162,13 @@ func runResolvedDaemon(
 		return local.PublishDaemonRecord(resources.ownerDir, resources.locks[0], record)
 	}
 	var done chan error
+	claimActivity := app.NewACPClaimActivityTracker()
 	startWorkers := func() {
 		if opts.acpPath == "" {
 			return
 		}
 		done = make(chan error, 1)
-		workers := app.ACPWorkers{AgyAutoRequest: opts.agyAutoRequest, Runtime: runtime, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, CheckAdmission: checkLocks}
+		workers := app.ACPWorkers{AgyAutoRequest: opts.agyAutoRequest, Runtime: runtime, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, ClaimActivity: claimActivity, CheckAdmission: checkLocks}
 		go func() { e := workers.Run(ctx); done <- e; cancel(e) }()
 	}
 	var deliveryGroupOpts []app.DeliveryGroupServiceOption
@@ -167,7 +176,7 @@ func runResolvedDaemon(
 		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(app.NewDeliveryUnitCheckRunnerFromRuntime(database, runtime)))
 	}
 	deliveryGroups := app.NewDeliveryGroupService(database, workspaces, deliveryGroupOpts...)
-	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, deliveryGroups, token, opts.observerPath, out, checkLocks, publish, startWorkers)
+	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, deliveryGroups, claimActivity, token, opts.observerPath, out, checkLocks, publish, startWorkers)
 	cancel(nil)
 	var workerErr error
 	if done != nil {
@@ -188,7 +197,7 @@ func runResolvedDaemon(
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedCoordinators map[string]bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedChecks map[string]bool) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
@@ -201,7 +210,7 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		_ = cleanupLock.Close()
 		return nil, err
 	}
-	if err = database.ReconcileUnservicedEpicResearch(ctx, servicedCoordinators); err != nil {
+	if err = database.ReconcileUnservicedAcceptanceChecks(ctx, servicedChecks); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}
@@ -231,7 +240,7 @@ func guardAdmission(check func() error, next http.Handler) http.Handler {
 	})
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, deliveryGroups *app.DeliveryGroupService, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, deliveryGroups *app.DeliveryGroupService, claimActivity *app.ACPClaimActivityTracker, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -247,7 +256,7 @@ func serveListeners(ctx context.Context, listener net.Listener, record local.Dae
 	if deliveryGroups == nil {
 		deliveryGroups = app.NewDeliveryGroupService(database, workspaces)
 	}
-	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithDeliveryGroups(deliveryGroups)), record)
+	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithDeliveryGroups(deliveryGroups), api.WithClaimActivity(claimActivity)), record)
 	server := &http.Server{BaseContext: baseContext, TLSConfig: tlsConfig, Handler: guardAdmission(checkLocks, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	if err = publish(); err != nil {
 		return err

@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Artel · Макет рабочего экрана</title>
+<style>
+*{box-sizing:border-box;scrollbar-color:#48515e transparent;scrollbar-width:thin}
+:root{color-scheme:dark;--base:#1a1d23;--rail:#20232b;--panel:#232730;--line:#343944;--quiet:#a3adbe;--light:#cbd2df;--ink:#eef1f7;--hi:#afbcff;--selected:#30394f;--blue:#8ebafe;--amber:#f6bf72;--red:#f89491;--mint:#76d2af;--violet:#c4a4fd;--pad:clamp(22px,2.1vw,54px);--aside:clamp(200px,14.4vw,300px);--detail:clamp(366px,28vw,590px);font:15px/1.45 'Adwaita Sans','Segoe UI',sans-serif;font-variant-numeric:tabular-nums}
+body,h1,h2,h3,p{margin:0}body{background:var(--base);color:var(--ink);min-width:1060px}
+::selection{background:#47567f;color:white}button,input,select{font:inherit;color:inherit;outline:none;border:none;background:none}button,select{cursor:pointer}button{padding:0;text-align:left;display:inline-flex;align-items:center;justify-content:center;gap:9px;border-radius:7px;transition:background .15s,color .15s}button:hover,select:hover{background:#ffffff0b;color:var(--ink)}button:active{background:#ffffff14}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--hi);outline-offset:1px}button:disabled{opacity:.4;cursor:default}
+svg{width:18px;height:18px;flex:none;vertical-align:middle}b,strong{font-weight:620}small,.sub{font-size:.875rem;color:var(--quiet)}.mono,kbd,time{font-family:'JetBrains Mono',monospace;font-size:.81rem;letter-spacing:-.025em}kbd{border:1px solid #444a59;border-radius:4px;padding:1px 5px;color:var(--quiet);font-size:.74rem}.flex,.spread,.identity,.tag,.navbtn,.search,header,nav,.switch,.segment{display:flex;align-items:center;gap:10px}.spread{justify-content:space-between}.grow{flex:1}.ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+header{height:66px;gap:0;background:var(--panel);border-bottom:1px solid var(--line);padding-right:28px}
+.logo{width:var(--aside);padding-left:27px;font-size:1.55rem;font-weight:720;letter-spacing:-.05em;gap:11px}.logo svg{width:32px;height:32px}
+nav{height:100%;gap:25px;padding-left:var(--pad)}nav button{height:100%;color:var(--quiet);font-weight:550;padding:0 6px;border-radius:0;position:relative}nav button.on{color:var(--ink)}nav button.on:after{content:"";position:absolute;inset:auto 0 0;height:3px;background:var(--hi)}nav button.on svg{color:var(--hi)}
+.demo{color:var(--quiet);font-size:.88rem;gap:18px}.demo .flex{gap:7px}.demo svg{width:16px}.sep{width:1px;height:18px;background:#424854}
+main{display:flex;height:calc(100vh - 66px)}aside{width:var(--aside);background:var(--rail);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:27px 14px 20px;gap:4px;flex:none}
+.navbtn{padding:0 12px;color:var(--light);min-height:42px;width:100%;font-size:.96rem;gap:11px}.navbtn.on{background:var(--selected);color:#e2e8ff;font-weight:580}.navbtn.on svg{color:var(--hi)}.navbtn span:last-child{margin-left:auto;font-size:.88rem;color:var(--quiet)}.navbtn span.hot,.hot{color:var(--amber)!important}.navbtn .hot{background:#f6bf7218;min-width:22px;border-radius:5px;text-align:center;padding:1px 4px}
+aside h3{margin:29px 12px 6px;color:var(--quiet);font-size:.85rem;font-weight:520}aside hr{border:0;border-top:1px solid var(--line);width:100%;margin:12px 0}
+.pmark{width:21px;height:21px;display:inline-grid;place-items:center;flex:none;color:var(--c)}.pmark svg{width:21px;height:21px}.identity{gap:8px;font-size:.92rem;color:var(--light)}
+.workspace{flex:1;overflow:auto;min-width:0;padding:0 var(--pad) 30px}.tools{padding:30px 0 23px;gap:15px;position:sticky;top:0;z-index:2;background:var(--base)}
+h1{font-size:1.75rem;font-weight:660;letter-spacing:-.035em;line-height:1.2}h2{font-size:1.45rem;font-weight:635;letter-spacing:-.028em;line-height:1.27}h3{font-size:1rem;font-weight:610;letter-spacing:-.012em}
+.search{width:clamp(192px,15vw,312px);border:1px solid #3c4350;padding:0 9px 0 11px;background:var(--rail);border-radius:7px;height:36px;color:var(--quiet);gap:7px}.search input{padding:0;width:0;flex:1;font-size:.91rem;color:var(--ink);caret-color:var(--hi)}input::placeholder{color:var(--quiet)}.search input:focus{outline:none}.search:focus-within{border-color:var(--hi)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 16% 17% 13% 10%;align-items:center;column-gap:1.5%;padding:0 16px}.cols{color:var(--quiet);font-size:.82rem;height:33px;padding-bottom:7px}.grid>:last-child{text-align:right}.group{display:flex;align-items:center;gap:8px;width:100%;justify-content:start;padding:0 13px;font-size:.92rem;height:41px;border-radius:0;background:var(--rail);border-block:1px solid var(--line);font-weight:600}.group svg{width:15px;color:var(--quiet)}.group small{font-weight:500}.group + .row{border-top:none}
+.row{scroll-margin-top:106px;width:100%;min-height:74px;border-radius:0;border-top:1px solid #303540;text-align:left;padding-block:12px}.row.selected,.tile.selected{background:var(--selected);box-shadow:inset 0 0 0 1px #515f81}.row:hover{background:#2b303c}.row.selected:hover{background:#34405b}.row b{font-size:1rem;line-height:1.4;display:block;margin-bottom:4px;font-weight:590;letter-spacing:-.012em}.row small{display:block}.row time{color:var(--quiet);white-space:nowrap}.tag{color:var(--c);font-size:.89rem;gap:7px;white-space:nowrap}.tag svg{width:16px;height:16px}.row .agent{color:var(--light);font-size:.9rem}.stats{display:flex;gap:7px;align-items:center;font-size:.86rem;color:var(--light)}.segments{display:flex;gap:3px;width:54px}.segments i{height:6px;flex:1;background:#444c5d;border-radius:2px}.segments i.done{background:var(--mint)}
+.panel{width:var(--detail);flex:none;background:var(--rail);border-left:1px solid var(--line);padding:24px clamp(22px,2vw,40px);overflow:auto}.square{width:30px;height:30px;color:var(--quiet)}.panel h2{margin:21px 0 12px;text-wrap:balance}.meta{display:flex;align-items:center;gap:12px;font-size:.87rem;color:var(--quiet)}.panel section{padding:21px 0;border-top:1px solid var(--line)}.panel section:first-of-type{margin-top:22px}.panel p{font-size:.955rem;line-height:1.53;color:var(--light);margin-top:9px}.question{font-size:1.08rem;line-height:1.38;font-weight:590;margin-top:11px}.panel h3 svg{width:17px}.criterion{display:flex;gap:10px;align-items:baseline;color:var(--light);font-size:.925rem;margin-top:12px}.criterion svg{width:16px;height:16px;align-self:start;margin-top:2px}
+.task{display:flex;align-items:center;gap:11px;margin:15px 0;font-size:.94rem}.task>svg{width:18px}.task small{display:block;margin-top:3px}.primary{width:100%;padding:10px 12px;font-size:.95rem;background:#b1bffc;color:#172040;font-weight:625;margin-top:6px}.primary:hover{color:#121933;background:#c3ceff}.primary:active{background:#a2b3f6}.primary svg{width:17px}
+.textbtn{font-size:.9rem;color:var(--hi);padding:5px 8px;margin-left:-8px}.empty{padding:70px 20px;text-align:center;color:var(--quiet)}.empty h3{margin-bottom:10px;color:var(--ink)}.dim{color:var(--quiet)}.foot{padding:0 12px;line-height:1.8}
+.projectpick{position:relative;display:flex;align-items:center;gap:10px;color:var(--light)}.projectpick select{appearance:none;padding:7px 30px 7px 8px;font-size:1.06rem;font-weight:600;border-radius:6px}.projectpick>svg{pointer-events:none;position:absolute;right:7px}.projectpick option,select option{background:var(--panel);color:var(--ink)}.switch{padding:3px;background:#14171d;border-radius:8px;gap:1px}.switch button{padding:6px 17px;color:var(--quiet);font-size:.93rem;font-weight:550}.switch .on{background:#353d50;color:#e3e9ff;border-radius:6px}.board .tools{padding-bottom:18px;flex-wrap:wrap}.board{display:flex;flex-direction:column}.board .topline{margin-bottom:24px;min-height:38px;gap:15px}.topline select{appearance:auto;max-width:48%;text-overflow:ellipsis;border:1px solid #414858;padding:6px 10px;border-radius:7px;color:var(--light);font-size:.93rem}
+.lanes{display:grid;grid-template-columns:repeat(5,minmax(210px,1fr));gap:15px;flex:1;min-height:min-content}.lane{background:#171a20;border-radius:12px;padding:0 9px 9px}.lanehead{padding:16px 7px 15px;display:flex;align-items:center;gap:9px;font-weight:590}.lanehead small{margin-left:auto;font-weight:500}.lanehead svg{width:17px;color:var(--c)}
+.tile{width:100%;display:block;background:var(--panel);padding:17px;border-radius:12px;margin-bottom:10px;border:1px solid var(--line)}.tile:hover{background:#2c3240;border-color:#485268}.tile h3{margin:10px 0;font-size:1.04rem;line-height:1.34}.tile .tiny{font-size:.86rem;color:var(--quiet);margin-bottom:13px}.tile p{color:var(--light);font-size:.92rem;margin:10px 0 16px}.tile .tag{font-size:.85rem;white-space:normal}.tile .bottom{padding-top:12px;border-top:1px solid #ffffff13;color:var(--quiet);font-size:.87rem;flex-wrap:wrap}.tile .alert{color:var(--amber);font-size:.9rem;margin:10px 0 16px}.tile .alert svg{width:16px}.lane .none{font-size:.9rem;text-align:center;color:var(--quiet);padding:24px 0}.lane .tile:last-child{margin-bottom:0}
+@media(min-width:1650px){:root{font-size:16px}.grid{grid-template-columns:minmax(0,1fr) 14% 16% 14% 9%}.row{min-height:82px}.tools{padding-top:36px}.panel{padding-top:32px}.group{height:46px}.lane{padding-inline:13px}.tile{padding:20px;margin-bottom:13px}.lanes{gap:20px}.navbtn{min-height:46px}.panel section{padding-block:26px}}
+@media(min-width:2100px){:root{font-size:18px}.row{min-height:94px}.group{height:51px}.grid{padding-inline:24px}.panel section{padding-block:31px}.task,.criterion{margin-block:20px}.tools{padding-block:43px 32px}.search{height:43px}aside{padding:35px 20px}.navbtn{min-height:52px}.lanehead{padding:21px 11px}.tile{padding:24px}.lane{padding-inline:16px}.lanes{gap:24px}}
+@media(max-width:1550px){.segments{display:none}.grid{grid-template-columns:minmax(0,1fr) 15% 18% 14% 9%}.panel{padding-inline:22px}}
+@media(max-width:1340px){:root{font-size:14px;--pad:18px;--aside:178px;--detail:333px}aside{padding-inline:9px}.grid{grid-template-columns:minmax(0,1fr) 17% 21% 10%;padding-inline:10px}.grid .agent{display:none}.row{min-height:68px}.tools{padding-top:23px}.lane{padding-inline:6px}.lanes{gap:9px}.tile{padding:13px}}
+@media(max-width:1160px){.grid{grid-template-columns:minmax(0,1fr) 26% 13%}.grid .identity{display:none}.board{--pad:12px}.lanes{grid-template-columns:repeat(5,minmax(190px,1fr))}}
+@media(max-width:1750px){.board+.panel{position:fixed;right:0;top:66px;bottom:0;z-index:4;box-shadow:-14px 8px 34px #0e101872}.board:has(+.panel){padding-right:var(--pad)}}
+@media(prefers-reduced-motion:no-preference){.panel{animation:reveal .16s ease-out}@keyframes reveal{from{transform:translateX(7px);opacity:.84}}}
+.board .topline{flex-wrap:wrap;row-gap:8px}
+.swim-control{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--quiet);font-size:.92rem}
+.swim-control select{max-width:none;color:var(--ink);background:var(--rail)}
+.swims{display:block;flex:1;overflow:auto;min-height:0;scroll-padding-top:72px}
+.swims .lanes{min-height:0;row-gap:0;grid-auto-rows:max-content;min-width:1086px}
+.swims .lanehead{position:sticky;top:0;background:var(--base);z-index:1;padding-inline:14px;border-bottom:1px solid var(--line);margin-bottom:8px}
+.swims .lane{padding-block:12px;min-height:110px}
+.band{display:flex;align-items:center;justify-content:start;grid-column:1/-1;width:100%;padding:11px 14px;gap:10px;font-weight:600;border-radius:7px;background:var(--panel);margin:7px 0 10px}
+.band small{font-weight:500}.band>svg:first-child{width:15px;color:var(--quiet)}
+.band.blocked{color:var(--red);background:#37282e}.band:hover{background:#333946}.band.blocked:hover{background:#49343b}
+.band:focus-visible{outline-offset:-2px}.band[aria-expanded=false] svg:first-child{transform:rotate(-90deg)}
+.band:disabled{opacity:1;color:var(--quiet);background:var(--rail)}
+.swims .blocked-cell{background:#241f25}.blocked-cell .tile{background:#30282e;border-color:#554047}
+.blocked-cell .tile:hover{background:#3a2f36}.blocked-cell .tile.selected{background:var(--selected)}
+.swims .tile p{margin-block:8px 13px}.swims .tile .tiny{margin-bottom:9px}
+.swims .tile{padding-block:15px}.swims .tile h3{margin-block:7px}
+@media(max-width:1160px){.swims .lanes{min-width:986px}}
+.task-open{display:block;width:100%;border-radius:4px}.task-open:hover{background:none}.task-open:hover h3{color:var(--hi)}
+.reply{margin-top:13px;border-top:1px solid #ffffff19;padding-top:13px;overflow-wrap:anywhere;container-type:inline-size}
+.panel .reply{padding-block:19px;border-top:1px solid var(--line);margin:0}
+.reply b{display:block;font-size:.95rem;line-height:1.35;margin-bottom:10px}
+.reply button{font-size:.87rem;line-height:1.35}.reply .choice{padding:9px 11px;text-align:left;width:100%;justify-content:space-between;border:1px solid #5b5562;background:#ffffff05;color:var(--ink);margin-bottom:7px;gap:6px}
+.reply .choice:hover{background:#444356;border-color:var(--hi)}.reply .choice small{color:#aacffb;font-size:.78rem}
+.reply .textbtn{padding-block:4px}.reply textarea{display:block;resize:vertical;min-height:85px;width:100%;padding:10px;background:var(--base);border:1px solid #53596a;border-radius:6px;color:var(--ink);font:inherit;font-size:.91rem;caret-color:var(--hi)}
+.reply textarea:focus{outline:1px solid var(--hi)}.reply textarea::placeholder{color:var(--quiet)}
+.reply .actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:12px}
+.reply .primary{margin:0;padding:9px 14px;width:auto}.reply .cancel{color:var(--light);padding:7px 4px}
+.reply .context{color:var(--quiet);font-size:.82rem;margin-bottom:8px}.reply .effect{font-size:.9rem;color:var(--light);line-height:1.42;margin:6px 0}
+.reply .receipt{color:var(--mint);font-size:.87rem;margin-bottom:7px;gap:6px}.receipt svg{width:16px}
+.reply .message{white-space:pre-wrap;overflow-wrap:anywhere;max-height:12em;overflow:auto}
+.reply .choice:first-of-type{border-color:#686f92}
+@container(max-width:290px){.reply .choice{align-items:flex-start;flex-direction:column;gap:2px}.reply .actions{gap:5px}}
+.tile{position:relative}.tile .expand{position:absolute;right:9px;top:8px;color:var(--light);width:32px;height:32px}
+.tile .expand:hover{background:#ffffff1a}.tile .expand svg{width:16px}.tile[data-task]:not([data-task="0"]) .task-open>.spread:first-child{padding-right:33px;min-height:20px}
+button.task{width:100%;justify-content:flex-start;padding:7px;margin:6px -7px}
+button.task>svg:last-child{margin-left:auto;color:var(--quiet);width:16px}
+.full-link{margin:12px 0 0;padding:7px 10px;color:var(--hi);background:#b1bffc10;font-size:.92rem}
+.full-link svg{width:16px}
+#detail{position:fixed;inset:0;margin:0;padding:0;width:100vw;height:100dvh;max-width:none;max-height:none;overflow:auto;background:var(--base);color:var(--ink);border:0}
+#detail::backdrop{background:var(--base)}
+.detail-head{position:sticky;top:0;z-index:4;padding:0 var(--pad);height:64px;border-bottom:1px solid var(--line);background:var(--panel);gap:17px}
+.detail-head .textbtn{color:var(--ink);font-weight:550;padding:8px 10px}
+.detail-head .square{width:36px;height:36px}
+.detail-head>.sub{font-size:.84rem}
+.sheet{padding:0 calc(var(--pad) * 1.15) 24px;max-width:2240px;margin:auto}
+.task-summary{display:grid;grid-template-columns:1.55fr 1fr;gap:4.5%;align-items:start;padding:32px 0}
+.summary-main{padding:6px 0}
+.summary-main h1{font-size:1.85rem;margin-bottom:15px;line-height:1.22}
+.task-meta{color:var(--light);font-size:.93rem;gap:16px;flex-wrap:wrap}
+.task-meta .tag{font-weight:600;font-size:.96rem}
+.summary-main p{max-width:70ch;color:var(--light);margin:18px 0 0;line-height:1.55}
+.summary-main .criterion{margin-top:7px}.summary-main h3{margin-top:22px;font-size:.93rem}
+.summary-side{border-left:1px solid #414754;padding:5px 0 5px 8%}
+.summary-side .reply{border:none;margin:0;padding:0}.summary-side .reply b{font-size:1.11rem;margin-bottom:14px}
+.summary-side .reply .choice{padding:10px 13px;font-size:.93rem}
+.summary-side h3{margin-bottom:14px;font-size:1.05rem}
+.summary-side .criterion{margin:12px 0}
+.summary-side .reply .textbtn{margin-top:3px}
+.log{border-top:1px solid #424756}
+.log-tools{padding:22px 0;flex-wrap:wrap;gap:12px}
+.log-tools h2{font-size:1.3rem}
+.log-tools select,.order{background:var(--rail);border:1px solid #3c4350;border-radius:7px;font-size:.89rem;padding:0 10px;height:36px;color:var(--light)}
+.order svg{width:16px}
+.log-table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;font-size:.94rem;table-layout:fixed}
+.log-table th{color:var(--quiet);font-size:.87rem;font-weight:500;position:sticky;top:64px;background:#282c36;z-index:1}
+.log-table td,.log-table th{padding:12px 15px;border-bottom:1px solid var(--line);vertical-align:middle}
+.log-table td{overflow-wrap:anywhere;line-height:1.48}
+.log-table td:nth-child(2){color:var(--light)}
+.log-table td:last-child{color:var(--light);font-size:.92rem}
+.log-table time{color:var(--quiet);font-size:.88rem}
+.log-table .tag{font-size:.91rem}
+.log-table tr:hover td{background:#ffffff04}
+.log-table .failure td{background:#f894910a}.log-table .failure td:last-child{color:var(--red)}
+.log-table code{font: .89rem 'JetBrains Mono',monospace;color:#c7d7fa}
+.log-table .no-matches{padding:40px 10px;text-align:center}
+.log-note{margin-top:16px;color:var(--quiet);font-size:.84rem}
+@media(min-width:1900px){.task-summary{padding:42px 0}.detail-head{height:74px}.log-table th{top:74px}.log-table td,.log-table th{padding:16px 21px}.log-tools{padding:27px 0}.log-tools select,.order{height:43px}.summary-side .reply .choice{padding:13px 15px}}
+@media(max-width:1400px){.task-summary{gap:3%;padding:22px 0;grid-template-columns:1.35fr 1fr}.log-table td,.log-table th{padding:11px 9px}.log-tools{gap:8px}.summary-side{padding-left:6%}.detail-head{gap:10px}.detail-head .identity{white-space:nowrap}.log-tools .search{width:178px}}
+</style>
+<header></header><main></main>
+<script>
+const paths={
+ expand:'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6',file:'M5 2h9l5 5v15H5zM14 2v6h5M9 12h6M9 16h6',
+ descending:'M6 4v16m-4-4 4 4 4-4M12 5h10M12 10h7M12 15h4',ascending:'M6 20V4m-4 4 4-4 4 4M12 5h4M12 10h7M12 15h10',
+ bands:'M3 4h18v6H3zM3 14h18v6H3z',
+ logo:'M2 20 11 3h4L6 20zM9 20l5-9 5 9h-4l-1-2-1 2zM16 4l7 16h-2L15 7z',
+ grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',board:'M3 4h18v16H3zM9 4v16M15 4v16',eye:'M2 12Q12 -3 22 12Q12 27 2 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+ layers:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',inbox:'M3 13 6 5h12l3 8v6H3zM3 13h5l2 3h4l2-3h5',
+ search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0M16 16l5 5',down:'M6 9l6 6 6-6',right:'M9 6l6 6-6 6',arrow:'M3 12h17m-6-6 6 6-6 6',close:'M5 5l14 14M19 5 5 19',
+ round:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',ok:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M8 12l3 3 5-6',ask:'M4 3h16v14H9l-5 4zM10 8a2 2 0 1 1 3 1.7L12 11M12 14h.01',
+ block:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M6 18 18 6',work:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 6a6 6 0 0 1 0 12z',review:'M3 5h18v14H3zM9 9l-3 3 3 3m6-6 3 3-3 3',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l4 2',
+ p0:'M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',p1:'M3 19 11 4h2l8 15h-4l-5-9-5 9zM10 19l2-4 2 4z',p2:'M2 17 9 5l6 12zM13 10l3-5 6 12h-4',p3:'M3 12 12 3l9 9-9 9zM8 12l4-4 4 4-4 4z',back:'M21 12H4m6-6-6 6 6 6',check:'M5 12l4 4L19 6',link:'M4 4v10q0 3 3 3h13m-4-4 4 4-4 4'
+}
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="'+(k==='logo'?'var(--hi)':'none')+'" stroke="currentColor" stroke-width="'+(k==='logo'?0:1.75)+'" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[k]+'"/></svg>'
+const projects=['Контур','Artel','Маяк','Вектор'],colors=['#89c2ff','#bbadff','#6ed2b6','#eea38a']
+const mark=p=>'<span class="pmark" style="--c:'+colors[p]+'">'+icon('p'+p)+'</span>'
+const labels=['Ждёт ответа','Блокировка','Разработка','Ревью','Проверка','В очереди','Готово','Исследование','На приёмке']
+const symbols=['ask','block','work','review','clock','round','ok','search','ok'], hues=['amber','red','blue','violet','mint','quiet','mint','blue','mint']
+const status=(n,t=labels[n])=>'<span class="tag" style="--c:var(--'+hues[n]+')">'+icon(symbols[n])+t+'</span>'
+const goals=[]
+function goal(id,p,title,state,age,agent,summary,detail,criteria,tasks,question='',lane=3){
+goals.push({id,p,title,state,age,agent,summary,detail,criteria,tasks,question,lane})}
+goal(42,0,'Смена роли без перезагрузки',0,'8 мин','Координатор','Открытая сессия сохраняет старые права','Координатор предлагает обновлять права при следующем запросе. Пользователю не придётся входить заново.',[[1,'Новая роль сохраняется в профиле'],[0,'В открытой сессии сразу действуют новые права']],[
+[125,'Сохранить новую роль',6,'Codex','Изменения профиля проверены','26 мин'],
+[126,'Обновить кеш прав',0,'Координатор','Ждёт решения по открытым сессиям','8 мин'],
+[127,'Проверить смену роли в двух вкладках',5,'','Ждёт задачу №126','8 мин']
+],'Можно ли завершать активные сессии при смене роли?')
+goal(38,2,'Экспорт отчётов в CSV',0,'21 мин','Координатор','План 2 готов к согласованию','Во второй версии плана экспорт учитывает выбранные фильтры. Выгрузку всей базы предложено вынести в отдельную цель.',[[0,'Состав строк совпадает с фильтром'],[0,'Заголовки столбцов на русском']],[],'Утвердить экспорт только отфильтрованных строк?',2)
+goal(51,1,'Повторный запуск ревью',1,'14 мин','revmux','Источник ревью недоступен','Две попытки завершились без ответа. Итог ревью неизвестен. Работа остановлена до восстановления источника.',[[0,'Повторное ревью проверяет ту же ревизию']],[[151,'Запросить повторное ревью',1,'revmux','Нет ответа от источника','14 мин',2]])
+goal(54,0,'Синхронизация групп',1,'18 мин','Codex','Нет доступа к тестовому каталогу','Тестовый каталог отклоняет подключение. Разработка продолжится после восстановления доступа.',[[0,'Участники получают права своей группы']],[
+[158,'Импортировать группы из LDAP',1,'Codex','Тестовый каталог отклоняет подключение','18 мин',1]])
+goal(56,0,'Вход через SSO',1,'7 мин','agy','Тестовый сервер авторизации недоступен','Проверка прервана до получения ответа от тестового сервера. Результат проверки пока неизвестен.',[[0,'Вход возвращает пользователя в проект']],[
+[161,'Проверить возврат после входа',1,'agy','Нет ответа от сервера авторизации','7 мин',3]])
+goal(47,0,'Журнал действий команды',2,'12 с','Codex','Добавляет фильтр по участнику','В истории проекта можно будет отобрать события по участнику и периоду.',[[1,'События отсортированы по времени'],[0,'Можно выбрать участника']],[
+[130,'Собрать историю изменений',6,'Pi','Проверки пройдены','42 мин'],
+[132,'Фильтровать события по участнику',2,'Codex','Добавляет фильтр в список событий','12 с'],
+[134,'Проверить сочетание фильтров',5,'','Ждёт задачу №132','12 мин']])
+goal(39,1,'История версий плана',3,'43 с','revmux','Проверяет разницу между версиями','Ревью проверяет сохранение зависимостей между карточками после правки плана.',[[1,'Доступны прошлые версии'],[0,'Изменения зависимостей видны отдельно']],[[109,'Сохранить версии',6,'Codex','Проверки пройдены','1 ч'],[112,'Сравнить зависимости',3,'revmux','Второй раунд ревью','43 с']])
+goal(45,0,'Приглашения в проект',4,'1 мин','agy','Проверяет повторный переход по ссылке','Проверки отдельных задач прошли. Сейчас выполняется общий сценарий со второй попыткой принять приглашение.',[[1,'Участник получает доступ'],[0,'Повторное приглашение недействительно']],[
+[122,'Создать одноразовую ссылку',6,'agy','Ссылка действует 24 часа','31 мин'],[123,'Проверить срок действия',6,'Codex','Истёкшая ссылка отклонена','16 мин'],[124,'Проверить повторный вход',4,'agy','Запущена общая проверка','1 мин']])
+goal(49,3,'Поиск по архиву',2,'2 мин','Pi','Обновляет индекс после переноса','Архивные документы должны появляться в поиске сразу после переноса.',[[0,'Результаты содержат перемещённый документ']],[[141,'Обновить поисковый индекс',2,'Pi','Индексирует архивные документы','2 мин']])
+goal(41,0,'Вход по одноразовому коду',3,'4 мин','revmux','Первый раунд ревью','На ревью проверяют поведение после истечения срока действия кода.',[[1,'Код отправляется на почту'],[0,'Просроченный код отклоняется']],[[118,'Отправить код на почту',6,'Pi','Доставка проверена','35 мин'],[119,'Ограничить срок действия кода',3,'revmux','Первый раунд ревью','4 мин']])
+goal(50,0,'Гостевой доступ',7,'6 мин','Координатор','Изучает ограничения ролей','Координатор выясняет, какие разделы проекта должны быть видны гостям.',[[0,'Гость может читать только открытые разделы']],[],'',1)
+goal(53,0,'Группы пользователей',0,'32 мин','Координатор','Предложены два варианта наследования','Координатор предлагает начать с одной группы на пользователя. Это позволит избежать конфликтов между правилами доступа.',[[0,'При смене группы обновляются права']],[],'Разрешить пользователю состоять в нескольких группах?',2)
+goal(55,0,'Уведомления о входе',5,'17 мин','','Ожидает свободного исполнителя','Отправить письмо о первом входе с нового устройства.',[[0,'На известном устройстве письмо не отправляется']],[],'',0)
+goal(52,2,'Сводка за неделю',5,'28 мин','','Зависит от экспорта отчётов','Еженедельная сводка использует тот же отбор строк, что и экспорт в CSV.',[[0,'Период включает семь полных дней']],[[152,'Подготовить сводку',5,'','Ждёт цель №38','28 мин']],'',0)
+goal(37,0,'Восстановление пароля',8,'36 мин','','Готово к приёмке','Общая проверка прошла на локальной ветке. Результат готов к просмотру.',[[1,'Ссылка действует один раз'],[1,'После сброса работает новый пароль']],[[106,'Добавить форму сброса',6,'Codex','Все проверки пройдены','1 ч'],[107,'Ограничить действие ссылки',6,'Pi','Повторный переход отклонён','36 мин']],'',4)
+goal(33,1,'Фильтр завершённых запросов',6,'1 ч','','Результат принят', 'Фильтр сохраняется при возврате из карточки.',[[1,'Выбор сохраняется после возврата']],[[91,'Сохранить фильтр',6,'Codex','Результат принят','1 ч']],'',4)
+const head=document.querySelector('header'),main=document.querySelector('main')
+let board=location.hash.startsWith('#board'),mode=location.hash.startsWith('#board-tasks')?1:0,proj=0,filter=-1,chosen=42,focusGoal=0,detailId=board?0:42,detailTask=0,q='',savedY=0
+let folded=new Set([3]),all=goals,byId=id=>goals.find(g=>g.id===id)
+const identity=p=>'<span class="identity">'+mark(p)+projects[p]+'</span>'
+function progress(g){
+let n=g.tasks.length,k=g.tasks.filter(t=>t[2]===6).length
+return '<span class="stats" title="Выполнено задач">'+(n?'<span class="segments">'+g.tasks.map((t,i)=>'<i class="'+(i<k?'done':'')+'"></i>').join('')+'</span>'+k+' из '+n:'—')+'</span>'}
+function header(){
+head.innerHTML='<div class="logo flex">'+icon('logo')+'Artel</div><nav><button class="'+(!board?'on':'')+'" onclick="overview()">'+icon('grid')+'Обзор</button><button class="'+(board?'on':'')+'" onclick="openBoard(proj)">'+icon('board')+'Доска проекта</button></nav><div class="grow"></div><div class="demo flex"><span class="flex">'+icon('eye')+'Ответы остаются в макете</span><i class="sep"></i>Макет · Демо-данные <time>14:32:08</time></div>'
+}
+function overview(){
+if(!board)return
+board=false;detailId=chosen;detailTask=0;render();main.querySelector('.workspace').scrollTop=savedY
+}
+function openBoard(p,id=0){
+if(!board)savedY=main.querySelector('.workspace').scrollTop
+board=true;proj=p;mode=id?1:0;focusGoal=id;detailId=detailTask=0;render()
+}
+function choose(n){
+filter=n;q='';folded=new Set([3]);chosen=detailId=filtered()[0]?.id||0;detailTask=0;if(n>=0)proj=n;render()
+}
+function filtered(){
+return all.filter(g=>(filter===-1||filter===-2&&g.state===0||g.p===filter)&&[g.title,g.summary,g.agent,g.id,projects[g.p],g.question].join(' ').toLowerCase().includes(q.trim().toLowerCase()))
+}
+function sidebar(){
+function line(n,i,t,total){return '<button class="navbtn '+(filter===n?'on':'')+'" onclick="choose('+n+')">'+i+t+'<span class="'+(n===-2?'hot':'')+'">'+total+'</span></button>'}
+return '<aside>'+line(-1,icon('layers'),'Все проекты',all.length)+line(-2,icon('inbox'),'Ждут меня',all.filter(g=>g.state===0).length)+'<h3>Проекты</h3>'+projects.map((p,i)=>line(i,mark(i),p,all.filter(g=>g.p===i).length)).join('')+'<div class="grow"></div><hr><div class="foot sub"><kbd>↑</kbd> <kbd>↓</kbd> &nbsp;Выбрать цель<br><kbd>Enter</kbd> &nbsp;На доску<br><kbd>Esc</kbd> &nbsp;Назад</div></aside>'
+}
+function row(g){
+return '<button class="grid row '+(g.id===detailId?'selected':'')+'" data-id="'+g.id+'" onclick="inspect('+g.id+')"><span class="ellipsis"><b class="ellipsis">'+g.title+'</b><small class="ellipsis">'+g.summary+'</small></span>'+identity(g.p)+status(g.state)+'<span class="agent ellipsis">'+(g.agent||'—')+'</span><time>'+g.age+'</time></button>'}
+const groups=['Требуют внимания','В работе','В очереди','Завершены']
+function group(g){return [0,1].includes(g.state)?0:g.state===5?2:g.state===6?3:1}
+function list(){
+let data=filtered()
+return data.length?'<div class="grid cols"><span>Цель и последнее действие</span><span class="identity" style="font:inherit;color:inherit">Проект</span><span>Состояние</span><span class="agent">Исполнитель</span><span>Давность</span></div>'+groups.map((name,i)=>{
+let rows=data.filter(g=>group(g)===i),hide=folded.has(i)
+return rows.length?'<button class="group" aria-expanded="'+!hide+'" onclick="toggleGroup('+i+')">'+icon(hide?'right':'down')+name+'<small>'+rows.length+'</small></button>'+(hide?'':rows.map(row).join('')):''}).join(''):'<div class="empty"><h3>Цели не найдены</h3><button class="textbtn" onclick="choose(filter)">Сбросить поиск</button></div>'
+}
+function toggleGroup(i){if(folded.has(i))folded.delete(i);else folded.add(i);main.querySelector('#list').innerHTML=list()}
+function search(v){q=v;folded.clear();chosen=detailId=filtered()[0]?.id||0;main.querySelector('#list').innerHTML=list();panel();main.querySelector('.workspace').scrollTop=0}
+function home(){
+return sidebar()+'<div class="workspace"><div class="tools flex"><h1>'+(filter===-1?'Все проекты':filter===-2?'Ждут меня':projects[filter])+'</h1><div class="grow"></div>'+(filter>=0?'<button class="textbtn" onclick="openBoard(filter)">'+icon('board')+'На доску</button>':'')+'<label class="search">'+icon('search')+'<input type="search" aria-label="Поиск целей" placeholder="Найти цель" oninput="search(this.value)"><kbd>/</kbd></label></div><div id="list">'+list()+'</div></div>'
+}
+function inspect(id,t=0){
+detailId=id;detailTask=t;if(!board){chosen=id;proj=byId(id).p}
+main.querySelectorAll('[data-id]').forEach(x=>x.classList.toggle('selected',+x.dataset.id===id&&+(x.dataset.task||0)===t));panel()
+}
+function closePanel(){detailId=detailTask=0;if(!board)chosen=0;main.querySelectorAll('.selected').forEach(x=>x.classList.remove('selected'));panel()}
+const decisions={
+ 158:{version:2,question:'Как продолжить импорт?',options:[
+  ['Проверить настройки','Codex проверит адрес каталога и параметры подключения без изменения прав доступа.'],
+  ['Дождаться доступа','Импорт останется на паузе. Независимые задачи продолжатся.']
+ ]},
+ 161:{version:1,question:'Когда повторить проверку?',options:[
+  ['Через 10 минут','Агент один раз повторит проверку на той же версии кода.'],
+  ['После восстановления','Проверка останется на паузе до подтверждения доступности сервера.']
+ ]},
+ 151:{version:1,question:'Что делать с ревью?',options:[
+  ['Проверить доступность','Координатор проверит доступность источника. Новый раунд ревью пока не начнётся.'],
+  ['Отложить ревью','Задача останется заблокированной. Обязательное ревью сохранится.']
+ ]}
+}
+const replies=new Map()
+function escapeText(value){
+ const node=document.createElement('span')
+ node.textContent=value
+ return node.innerHTML
+}
+function replyBox(goal,id){
+ if(!decisions[id])return ''
+ return `<div class="reply" data-reply="${id}" data-goal="${goal}" aria-live="polite">${replyView(id,goal)}</div>`
+}
+function replyView(id,goal,step='options',selection){
+ const {version,question,options}=decisions[id]
+ const context=`<div class="context">Цель №${goal} · Задача №${id} · Вопрос v${version}</div>`
+ const cancel='<button class="cancel" onclick="showReply(this)">Назад</button>'
+ if(replies.has(id))return `<div class="flex receipt">${icon('ok')}Ответ сохранён в макете</div><div class="message">${escapeText(replies.get(id))}</div><button class="textbtn" onclick="resetReply(this)">Сбросить ответ</button>`
+ if(step==='custom')return `<b>${question}</b><textarea maxlength="1000" aria-label="Свой ответ" placeholder="Напишите, как продолжить…" oninput="this.nextElementSibling.firstElementChild.disabled=!this.value.trim()"></textarea><div class="actions"><button class="primary" disabled onclick="showReply(this,'confirm',this.closest('.reply').querySelector('textarea').value.trim())">Проверить ответ</button>${cancel}</div>`
+ if(step==='confirm'){
+  const [answer,effect]=typeof selection==='number'?options[selection]:[selection,'Агент получит ваш текст вместе с вопросом по этой задаче.']
+  return `${context}<b>${question}</b><strong class="message">${escapeText(answer)}</strong><div class="effect">${effect}</div><div class="actions"><button class="primary" onclick="saveReply(this)">Подтвердить ответ</button>${typeof selection==='number'?cancel:'<button class="cancel" onclick="editReply(this)">Изменить</button>'}</div>`
+ }
+ return '<b>'+question+'</b>'+options.map(([title],i)=>`<button class="choice" onclick="showReply(this,'confirm',${i})">${title}${i===0?'<small>Рекомендуем</small>':''}</button>`).join('')+`<button class="textbtn" onclick="showReply(this,'custom')">Свой ответ…</button>`
+}
+function showReply(source,step,selection){
+ const box=source.closest('.reply')
+ box.innerHTML=replyView(+box.dataset.reply,+box.dataset.goal,step,selection)
+ const field=box.querySelector('textarea')
+ if(field)field.focus()
+ else if(step==='confirm'){box.tabIndex=-1;box.focus({preventScroll:true});box.scrollIntoView({block:'nearest'})}
+ else box.querySelector('button').focus({preventScroll:true})
+}
+function editReply(source){
+ const box=source.closest('.reply'),answer=box.querySelector('.message').textContent
+ showReply(source,'custom')
+ const field=box.querySelector('textarea')
+ field.value=answer
+ field.dispatchEvent(new Event('input'))
+}
+function syncReply(id){
+ if(sheet.open&&logTask[0]===id)drawLog()
+ document.querySelectorAll('[data-reply="'+id+'"]').forEach(box=>{
+  box.innerHTML=replyView(id,+box.dataset.goal)
+ })
+}
+function saveReply(source){
+ const box=source.closest('.reply'),id=+box.dataset.reply
+ if(replies.has(id))return
+ replies.set(id,box.querySelector('.message').textContent)
+ syncReply(id)
+}
+function resetReply(source){
+ const id=+source.closest('.reply').dataset.reply
+ replies.delete(id)
+ syncReply(id)
+}
+function panel(){
+main.querySelector('.panel')?.remove()
+if(!detailId)return
+let g=byId(detailId),t=g.tasks.find(x=>x[0]===detailTask),s=t?t[2]:g.state
+let top='<div class="spread"><div class="flex">'+identity(g.p)+'<span class="dim">/</span><span class="sub mono">'+(t?'Задача №'+t[0]:'Цель №'+g.id)+'</span></div><button class="square" aria-label="Закрыть детали" onclick="closePanel()">'+icon('close')+'</button></div>'
+let title='<h2>'+(t?t[1]:g.title)+'</h2><div class="meta">'+status(s)+'<span>'+(t?t[5]:g.age)+' назад</span></div>'
+if(t)title+='<button class="full-link" onclick="fullTask('+g.id+','+t[0]+')">'+icon('expand')+'На весь экран</button>'
+let desc='<section>'+(t?'<h3>'+g.title+'</h3><p>'+t[4]+'</p><p>'+(t[3]?'Исполнитель · '+t[3]:'Исполнитель пока не назначен')+'</p>':g.question?'<h3 class="flex hot">'+icon('ask')+'Вопрос к вам</h3><div class="question">'+g.question+'</div>':'<h3>'+g.summary+'</h3>')+(!t||s===0?'<p>'+g.detail+'</p>':'')+'</section>'
+let criteria='<section><div class="spread"><h3>Критерии приёмки</h3><small>'+g.criteria.filter(c=>c[0]).length+' из '+g.criteria.length+'</small></div>'+g.criteria.map(([ok,txt])=>'<div class="criterion"><span style="color:var(--'+(ok?'mint':'quiet')+')">'+icon(ok?'ok':'round')+'</span>'+txt+'</div>').join('')+'</section>'
+let tasks=g.tasks.length?'<section><div class="spread"><h3>Задачи</h3>'+progress(g)+'</div>'+g.tasks.map(([id,n,s,a,b])=>'<button class="task" onclick="fullTask('+g.id+','+id+')" title="Открыть задачу на весь экран"><span style="color:var(--'+hues[s]+')">'+icon(symbols[s])+'</span><div>'+n+'<small>'+(s===5?b:labels[s]+(a?' · '+a:''))+'</small></div>'+icon('expand')+'</button>').join('')+'</section>':''
+let action=t?'<button class="primary" onclick="inspect('+g.id+')">'+icon('back')+'К цели №'+g.id+'</button>':g.tasks.length?'<button class="primary" onclick="openBoard('+g.p+','+g.id+')">Задачи на доске '+icon('arrow')+'</button>':!board?'<button class="primary" onclick="openBoard('+g.p+');inspect('+g.id+')">Цель на доске '+icon('arrow')+'</button>':''
+main.insertAdjacentHTML('beforeend','<div class="panel">'+top+title+desc+(t?replyBox(g.id,t[0]):g.tasks.map(task=>replyBox(g.id,task[0])).join(''))+criteria+(t?'':tasks)+action+'</div>')
+}
+function tile(g,t){
+let [id,title,s,who,what,when]=t||[g.id,g.title,g.state,g.agent,g.summary,g.age]
+const open='onclick="inspect('+g.id+','+(t?id:0)+')"'
+const attrs='class="tile" data-id="'+g.id+'" data-task="'+(t?id:0)+'"'
+const content='<div class="spread"><span class="mono dim">№'+id+'</span><time class="dim">'+when+'</time></div><h3>'+title+'</h3>'+(t?'<div class="tiny">'+g.title+'</div>':'')+(s===0?'<div class="alert">'+icon('ask')+' &nbsp;'+g.question+'</div>':'<p>'+what+'</p>')+'<div class="spread bottom">'+(t?(who||'Не назначена'):status(s))+(t?status(s,s===0?'Ждёт вас':labels[s]):g.tasks.length?progress(g):'')+'</div>'
+if(t)return '<article '+attrs+'><button class="task-open" '+open+'>'+content+'</button><button class="square expand" title="Открыть на весь экран" aria-label="Открыть задачу №'+id+' на весь экран" onclick="fullTask('+g.id+','+id+')">'+icon('expand')+'</button>'+replyBox(g.id,id)+'</article>'
+return '<button '+attrs+' '+open+'>'+content+'</button>'
+}
+let swim='blocked'
+const swimLabels={blocked:'Блокировки сверху',goal:'По целям',none:'Без разделения'}
+const collapsed=new Set()
+function swimControl(){
+ return '<label class="swim-control">'+icon('bands')+'Свимлейны<select aria-label="Свимлейны" onchange="swim=this.value;changeMode(1)">'+
+ Object.entries(swimLabels).map(([v,name])=>'<option value="'+v+'" '+(v===swim?'selected':'')+'>'+name+'</option>').join('')+'</select></label>'
+}
+function foldBand(button,key){
+ const closed=button.getAttribute('aria-expanded')==='true'
+ if(closed)collapsed.add(key);else collapsed.delete(key)
+ button.setAttribute('aria-expanded',!closed)
+ let cell=button.nextElementSibling
+ while(cell?.classList.contains('lane')){cell.hidden=closed;cell=cell.nextElementSibling}
+}
+const taskStage=t=>t[6]??[1,2,1,2,3,0,4][t[2]]
+function taskBoard(active,columns,icons){
+ const cards=active.flatMap(g=>g.tasks.map(t=>({g,t,stage:taskStage(t),blocked:t[2]===1})))
+ const heads=columns.map((name,i)=>'<div class="lanehead" style="--c:var(--'+hues[icons[i]]+')">'+icon(symbols[icons[i]])+name+'<small>'+cards.filter(c=>c.stage===i).length+'</small></div>').join('')
+ const groups=swim==='goal'?active.map(g=>({id:g.id,title:'№'+g.id+' · '+g.title,items:cards.filter(c=>c.g===g)})):
+ [{id:'blocked',title:'Заблокированы',items:cards.filter(c=>c.blocked)},{id:'rest',title:'Остальные задачи',items:cards.filter(c=>!c.blocked)}]
+ const bands=groups.map(({id,title,items})=>{
+  const key=[proj,focusGoal,id].join('-'),blocked=id==='blocked',closed=collapsed.has(key)||!items.length
+  const heading=`<button class="band ${blocked?'blocked':''}" aria-expanded="${!closed}" ${items.length?'':'disabled'} onclick="foldBand(this,'${key}')">${icon('down')}${blocked?icon('block'):''}${title}<small>${items.length}</small></button>`
+  return heading+(items.length?columns.map((_,i)=>'<div class="lane '+(blocked?'blocked-cell':'')+'" '+(closed?'hidden':'')+'>'+items.filter(c=>c.stage===i).map(c=>tile(c.g,c.t)).join('')+'</div>').join(''):'')
+ }).join('')
+ return '<div class="swims"><div class="lanes">'+heads+bands+'</div></div>'
+}
+function kanban(){
+let data=all.filter(g=>g.p===proj&&g.state!==6),has=data.filter(g=>g.tasks.length),active=focusGoal&&mode?has.filter(g=>g.id===focusGoal):has
+let columns=mode?['Ожидает','Разработка','Ревью','Проверка','Готово']:['Идеи','Исследование','Согласование','В работе','Приёмка']
+let icons=mode?[5,2,3,4,6]:[5,7,0,2,6]
+let lanes=mode&&swim!=='none'?taskBoard(active,columns,icons):'<div class="lanes">'+columns.map((name,i)=>{
+let tiles=mode?active.flatMap(g=>g.tasks.filter(t=>taskStage(t)===i).map(t=>tile(g,t))):data.filter(g=>g.lane===i).map(g=>tile(g))
+return '<div class="lane"><div class="lanehead" style="--c:var(--'+hues[icons[i]]+')">'+icon(symbols[icons[i]])+name+'<small>'+tiles.length+'</small></div>'+(tiles.join('')||'<div class="none">Пока пусто</div>')+'</div>'}).join('')+'</div>'
+let chosenGoal=byId(focusGoal)
+return '<div class="workspace board"><div class="tools flex"><button class="square" title="Вернуться в обзор" onclick="overview()">'+icon('back')+'</button><label class="projectpick">'+mark(proj)+'<select aria-label="Проект" onchange="openBoard(+this.value)">'+projects.map((p,i)=>'<option value="'+i+'" '+(i===proj?'selected':'')+'>'+p+'</option>').join('')+'</select>'+icon('down')+'</label><div class="grow"></div><div class="switch"><button class="'+(!mode?'on':'')+'" onclick="changeMode(0)">'+icon('layers')+'Цели</button><button class="'+(mode?'on':'')+'" onclick="changeMode(1)">'+icon('board')+'Задачи</button></div></div><div class="topline flex"><h1>'+(mode?'Задачи':'Цели проекта')+'</h1>'+(mode?'<select aria-label="Фильтр по цели" onchange="focusGoal=+this.value;changeMode(1)"><option value="0">Все цели</option>'+has.map(g=>'<option value="'+g.id+'" '+(focusGoal===g.id?'selected':'')+'>№'+g.id+' · '+g.title+'</option>').join('')+'</select>'+(chosenGoal?'<button class="textbtn" onclick="focusGoal=0;changeMode(1)">Показать все</button><span class="sub">Критерии · '+chosenGoal.criteria.filter(c=>c[0]).length+' из '+chosenGoal.criteria.length+'</span>':''):'<span class="sub">'+data.length+'</span>')+(mode?swimControl():'')+'</div>'+lanes+'</div>'
+}
+function changeMode(n){mode=n;detailId=detailTask=0;if(!n)focusGoal=0;render()}
+function render(){
+header();main.innerHTML=board?kanban():home()
+if(!board)main.querySelector('input').value=q
+panel()
+}
+const sheet=document.createElement('dialog')
+sheet.id='detail'
+sheet.setAttribute('aria-labelledby','detail-name')
+document.body.append(sheet)
+let logTask,newest=true
+const kinds={
+ start:['Запуск','work','blue'],read:['Чтение','search','quiet'],edit:['Изменение','file','blue'],
+ check:['Проверка','clock','violet'],pass:['Успех','ok','mint'],fail:['Ошибка','block','red'],
+ block:['Блокировка','block','red'],ask:['Вопрос','ask','amber'],wait:['Ожидание','clock','quiet'],
+ answer:['Ответ','ok','mint'],review:['Ревью','review','violet']
+}
+const records={
+ 158:[
+ [432,'start','Подготовлена рабочая копия','Ветка task/158','Artel'],
+ [419,'read','Открыт модуль импорта групп','internal/ldap/groups.go'],
+ [397,'read','Проверена схема сопоставления групп','internal/access/mapping.go'],
+ [312,'edit','Добавлена обработка вложенных групп','internal/ldap/groups.go'],
+ [271,'edit','Добавлен тест для повторяющихся участников','internal/ldap/groups_test.go'],
+ [232,'check','Запущены модульные тесты импорта','go test · пакет ldap'],
+ [225,'pass','Модульные тесты завершены','12 из 12 · 7 с'],
+ [162,'check','Подключение к тестовому каталогу','Попытка 1 из 2'],
+ [159,'fail','Каталог отклонил подключение','Доступ запрещён'],
+ [44,'check','Повторное подключение к каталогу','Попытка 2 из 2'],
+ [41,'fail','Каталог снова отказал в доступе','Импорт не начат'],
+ [0,'block','Выполнение приостановлено','Нужен доступ к каталогу','Artel']
+ ],
+ 161:[
+ [361,'read','Открыт сценарий проверки входа','tests/sso/redirect_test.go'],
+ [320,'check','Проверка адреса возврата','go test · пакет sso'],
+ [312,'pass','Локальные проверки завершены','6 из 6 · 8 с'],
+ [126,'check','Запущен сквозной сценарий входа','Попытка 1 из 2'],
+ [96,'fail','Сервер авторизации не ответил','Тайм-аут · 30 с'],
+ [32,'check','Повторно запущен сценарий входа','Попытка 2 из 2'],
+ [2,'fail','Превышено время ожидания ответа','Тайм-аут · 30 с'],
+ [0,'block','Проверка возврата прервана','Результат не получен','Artel']
+ ],
+ 151:[
+ [113,'read','Выбрана ревизия для повторного ревью','Та же версия кода','Координатор'],
+ [93,'review','Запрошено заключение источника','Попытка 1 из 2'],
+ [63,'fail','Истекло время ожидания','Нет ответа · 30 с'],
+ [32,'review','Повторно запрошено заключение','Попытка 2 из 2'],
+ [2,'fail','Источник недоступен','Нет ответа · 30 с'],
+ [0,'block','Ревью остановлено','Заключение не получено','Artel']
+ ],
+ 132:[
+ [574,'read','Изучен обработчик истории','internal/history/list.go'],
+ [483,'read','Проверены доступные поля события','internal/history/event.go'],
+ [372,'edit','Добавлен параметр участника','internal/history/filter.go'],
+ [288,'edit','Добавлены сценарии для пустого фильтра','internal/history/filter_test.go'],
+ [250,'check','Проверена фильтрация событий','go test · пакет history'],
+ [244,'fail','В выборке остались чужие события','1 из 9 тестов не прошёл'],
+ [180,'edit','Уточнено условие выбора участника','internal/history/filter.go'],
+ [113,'check','Повторно запущены тесты истории','go test · пакет history'],
+ [107,'pass','Проверки фильтра завершены','9 из 9 · 6 с'],
+ [0,'edit','Добавляет фильтр в список событий','web/history/list.ts']
+ ],
+ 126:[
+ [280,'read','Проверены изменения профиля','internal/access/roles.go'],
+ [169,'check','Воспроизведена смена роли в открытой вкладке','Старая сессия'],
+ [150,'fail','Запрос выполнен со старыми правами','Доступ не отозван'],
+ [40,'read','Проверено время жизни кеша','internal/access/cache.go'],
+ [0,'ask','Запрошено решение по открытым сессиям','Ожидается ответ владельца']
+ ],
+ 124:[
+ [223,'read','Проверен результат задачи №123','Срок действия ограничен'],
+ [176,'check','Создано одноразовое приглашение','Тестовый проект'],
+ [107,'pass','Первый переход завершён','Доступ предоставлен'],
+ [0,'check','Проверяется повторный переход по ссылке','Выполняется']
+ ],
+ 141:[
+ [241,'read','Проверена обработка переноса','internal/archive/move.go'],
+ [127,'edit','Добавлено событие переноса в архив','internal/archive/events.go'],
+ [84,'check','Тест переноса документа','go test · пакет archive'],
+ [78,'pass','Событие переноса получено','1 из 1 · 6 с'],
+ [0,'edit','Обновляется индекс архивных документов','internal/search/index.go']
+ ]
+}
+const fileMap={125:'access/roles',130:'history/events',109:'plans/versions',122:'invites/link',123:'invites/expiry',118:'auth/email',106:'auth/reset',107:'auth/token',91:'requests/filters',112:'plans/dependencies',119:'auth/expiry'}
+function historyRows(t){
+ const [id,title,state,agent,result,age]=t
+ const seconds=parseInt(age)*(age.endsWith('мин')?60:age.endsWith('ч')?3600:1)
+ const last=14*3600+32*60+8-seconds
+ const path='internal/'+fileMap[id]+'.go'
+ let events=records[id]
+ if(state===5)events=[[20,'wait','Задача поставлена в очередь','Назначение отложено','Artel'],[0,'wait',result,'Агент ещё не запущен','Artel']]
+ if(state===6)events=[[198,'read','Открыт модуль задачи',path],[117,'edit',title,path],[38,'check','Запущены тесты модуля','go test'],[23,'pass',result,'Проверки пройдены'],[0,'pass','Задача завершена','Результат сохранён','Artel']]
+ if(state===3)events=[[205,'review','Начат раунд ревью',id===112?'Раунд 2':'Раунд 1'],[82,'read','Проверены изменения модуля',path],[0,'review',result,'Проверка продолжается']]
+ if(!events)events=[[0,'wait',result,'Других событий нет']]
+ const rows=events.map(([offset,type,action,note,who])=>[last-offset,type,action,note,who||agent||'Artel'])
+ if(state!==5)rows.unshift([rows[0][0]-12,'start','Назначен исполнитель',agent,'Artel'])
+ if(replies.has(id))rows.push([14*3600+32*60+8,'answer','Ответ сохранён в макете','Блокировка пока не снята','Вы'])
+ return rows
+}
+function drawLog(){
+ const search=sheet.querySelector('#log-search').value.toLowerCase().trim()
+ const filter=sheet.querySelector('#log-filter').value
+ const all=historyRows(logTask)
+ const rows=all.filter(([stamp,type,action,note,who])=>(!filter||filter.split(',').includes(type))&&[kinds[type][0],action,note,who,clockText(stamp)].join(' ').toLowerCase().includes(search))
+ sheet.querySelector('#log-count').textContent=rows.length===all.length?rows.length:rows.length+' из '+all.length
+ if(newest)rows.reverse()
+ sheet.querySelector('tbody').innerHTML=rows.map(([stamp,type,action,note,who])=>{
+  const [label,symbol,hue]=kinds[type]
+  return `<tr class="${hue==='red'?'failure':''}"><td><time>${clockText(stamp)}</time></td><td>${who}</td><td><span class="tag" style="--c:var(--${hue})">${icon(symbol)}${label}</span></td><td>${action}</td><td>${note.includes('/')&&!note.includes(' ')?'<code>'+note+'</code>':note}</td></tr>`
+ }).join('')||'<tr><td class="no-matches" colspan="5">Нет подходящих событий. <button class="textbtn" onclick="clearLogFilters()">Сбросить фильтры</button></td></tr>'
+}
+function clockText(seconds){return new Date(seconds*1000).toISOString().slice(11,19)}
+function clearLogFilters(){
+ sheet.querySelector('#log-search').value=''
+ sheet.querySelector('#log-filter').value=''
+ drawLog()
+}
+function reverseLog(button){
+ newest=!newest
+ button.innerHTML=icon(newest?'descending':'ascending')+(newest?'Сначала новые':'Сначала старые')
+ drawLog()
+}
+function fullTask(gid,tid){
+ const g=byId(gid),t=g.tasks.find(task=>task[0]===tid)
+ logTask=t;newest=true
+ const [id,title,state,agent,summary,age]=t
+ const criteria='<h3>Критерии цели</h3>'+g.criteria.map(([ok,txt])=>'<div class="criterion"><span style="color:var(--'+(ok?'mint':'quiet')+')">'+icon(ok?'ok':'round')+'</span>'+txt+'</div>').join('')
+ const reply=replyBox(gid,id)
+ const stage=['Ожидает','Разработка','Ревью','Проверка','Готово'][taskStage(t)]
+ const info=state===1?g.detail:state===5?summary+'. Исполнитель ещё не назначен.':state===0?g.question+' '+g.detail:summary+'. '+g.detail
+ sheet.innerHTML=`<div class="detail-head flex">
+ <button class="textbtn" onclick="sheet.close()" autofocus>${icon('back')}${board?'К доске':'К обзору'}</button>
+ <span class="sep"></span>${identity(g.p)}<span class="dim">/</span><span class="ellipsis">№${g.id} · ${g.title}</span><span class="dim">/</span><span class="sub mono">Задача №${id}</span>
+ <div class="grow"></div><span class="sub">Демо-данные · 14:32:08</span>
+ <button class="square" title="Закрыть задачу (Esc)" aria-label="Закрыть задачу" onclick="sheet.close()">${icon('close')}</button></div>
+ <div class="sheet">
+ <div class="task-summary"><div class="summary-main">
+ <h1 id="detail-name">${title}</h1>
+ <div class="task-meta flex">${status(state)}${stage!==labels[state]?'<span>'+stage+'</span>':''}<span class="sep"></span>${agent||'Нет исполнителя'}<span class="sep"></span><span class="dim">Последнее событие · ${age} назад</span></div>
+ <p>${info}</p>${reply?criteria:''}</div>
+ <div class="summary-side">${reply||criteria}</div></div>
+ <section class="log"><div class="log-tools flex">
+ <h2>Журнал действий агента</h2><span class="sub" id="log-count"></span><div class="grow"></div>
+ <label class="search">${icon('search')}<input type="search" id="log-search" aria-label="Поиск по журналу" placeholder="Поиск по журналу" oninput="drawLog()"></label>
+ <select id="log-filter" aria-label="Тип событий" onchange="drawLog()"><option value="">Все события</option><option value="read,edit">Файлы</option><option value="check,review,pass,fail">Проверки и ревью</option><option value="fail,block">Ошибки и блокировки</option></select>
+ <button class="order" onclick="reverseLog(this)">${icon('descending')}Сначала новые</button></div>
+ <table class="log-table" aria-label="Журнал действий агента"><colgroup><col style="width:10%"><col style="width:13%"><col style="width:15%"><col style="width:35%"><col style="width:27%"></colgroup>
+ <thead><tr><th>Время</th><th>Кто</th><th>Событие</th><th>Действие</th><th>Файл или результат</th></tr></thead><tbody></tbody></table>
+ <div class="log-note">Показаны примеры событий. Макет не подключён к агентам.</div></section></div>`
+ drawLog()
+ sheet.showModal()
+ sheet.scrollTop=0
+}
+
+sheet.addEventListener('close',()=>sheet.replaceChildren())
+document.addEventListener('keydown',e=>{
+if(sheet.open){
+ if(e.key==='Escape'&&e.target.matches('#log-search')&&e.target.value){e.preventDefault();e.target.value='';drawLog()}
+ return
+}
+if(e.altKey||e.ctrlKey||e.metaKey)return
+if(e.target.closest('.reply')){
+ if(e.key==='Escape'){e.preventDefault();showReply(e.target)}
+ return
+}
+if(e.target.matches('select,input')){if(e.key==='Escape')e.target.blur();return}
+if(e.key==='Escape'){if(detailId)closePanel();else if(board)overview();return}
+if(board)return
+if(e.key==='/'){e.preventDefault();main.querySelector('input').focus()}
+if(e.key==='Enter'&&chosen&&!e.target.matches('button')){let g=byId(chosen);openBoard(g.p,g.tasks.length?g.id:0);if(!mode)inspect(g.id)}
+if(['ArrowDown','ArrowUp'].includes(e.key)){
+e.preventDefault();let rows=[...main.querySelectorAll('.row')];if(!rows.length)return
+let i=rows.findIndex(x=>+x.dataset.id===chosen),row=rows[Math.max(0,Math.min(rows.length-1,i+(e.key==='ArrowDown'?1:-1)))]
+if(e.target.matches('button'))e.target.blur();inspect(+row.dataset.id);row.scrollIntoView({block:'nearest'})
+}
+})
+render()
+if(location.hash==='#board-tasks-158')fullTask(54,158)
+</script>
+</html>
