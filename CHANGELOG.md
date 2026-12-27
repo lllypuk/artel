@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.3.1](https://github.com/lllypuk/artel/releases/tag/v0.3.1) - 2026-12-27
+
 ### Added
 
 - **Privacy-safe ACP `rpc_error` diagnostics and verified Pi ACP proxy configuration (issue #4):**
