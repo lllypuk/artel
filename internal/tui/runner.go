@@ -2189,7 +2189,7 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 	case ActionFetchDetail:
 		r.dispatchFetchDetailAction(action)
 	case ActionLoadWriteTarget:
-		r.startWriteLoad(action.WriteOpSeq)
+		r.startWriteLoad(action.WriteOpSeq, action.WriteLoadGen)
 	case ActionSubmitWrite:
 		r.startWriteSubmit(action.WriteOpSeq)
 	case ActionCheckWriteReceipt:

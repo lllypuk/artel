@@ -65,12 +65,14 @@ const (
 	KeyBackspace
 	KeyTab
 	KeyCtrlC
+	KeyPaste
 )
 
-// Key holds one decoded keyboard event.
+// Key holds one decoded keyboard or bracketed-paste event.
 type Key struct {
 	Code KeyCode
 	Rune rune
+	Text string
 }
 
 // ActionKind instructs the runner loop what side effect (if any) to perform after HandleKey.
@@ -88,16 +90,17 @@ const (
 
 // Action describes the requested runner operation resulting from user input.
 type Action struct {
-	Kind       ActionKind
-	View       ViewKind
-	Attention  *AttentionItem
-	RequestID  string
-	CardID     string
-	ProjectID  string
-	After      string
-	Limit      int
-	FlowParams *FlowFetchParams
-	WriteOpSeq uint64
+	Kind         ActionKind
+	View         ViewKind
+	Attention    *AttentionItem
+	RequestID    string
+	CardID       string
+	ProjectID    string
+	After        string
+	Limit        int
+	FlowParams   *FlowFetchParams
+	WriteOpSeq   uint64
+	WriteLoadGen uint64
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -964,8 +967,6 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleFlowKey(k, pageHeight)
 	case ViewInbox:
 		return s.handleInboxKey(k, pageHeight)
-	case ViewConfirmWrite:
-		return s.handleWriteModalKey(k, pageHeight)
 	case ViewAttention:
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:

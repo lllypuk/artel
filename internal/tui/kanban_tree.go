@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -112,7 +111,8 @@ func (t *KanbanTasksState) buildTreeRows() ([]kanbanRequestGroup, []kanbanTreeRo
 func (t *KanbanTasksState) toggleGroupByRequest() {
 	if !t.GroupByRequest {
 		if task, ok := t.selectedTask(); ok {
-			if task.Kind == "card" && task.CardID != nil && *task.CardID != "" {
+			if task.Kind == "card" && task.CardID != nil && *task.CardID != "" &&
+				(t.CollapsedRequests == nil || !t.CollapsedRequests[task.RequestID]) {
 				t.TreeSelectedKey = "card:" + task.ID
 			} else {
 				t.TreeSelectedKey = "req:" + task.RequestID
@@ -289,7 +289,7 @@ func (t *KanbanTasksState) toggleTreeRowCollapse(row kanbanTreeRow) {
 	t.reconcileTreeSelection()
 }
 
-func renderKanbanRequestTreeBody(s *State, t *KanbanTasksState, headerLines []styledLine, width, bodyHeight int, now time.Time) []styledLine {
+func renderKanbanRequestTreeBody(s *State, t *KanbanTasksState, headerLines []styledLine, width, bodyHeight int) []styledLine {
 	out := make([]styledLine, 0, bodyHeight)
 	out = append(out, headerLines...)
 	if len(t.Tasks) == 0 {
@@ -302,7 +302,7 @@ func renderKanbanRequestTreeBody(s *State, t *KanbanTasksState, headerLines []st
 	_, rows := t.buildTreeRows()
 	t.reconcileTreeSelection()
 
-	preview := buildTreeSelectionPreview(t, width, now, s.Secret)
+	preview := buildTreeSelectionPreview(t, width, s.Secret)
 	used := len(out) + len(preview)
 	visRows := max(1, bodyHeight-used)
 	t.TreeLastVisRows = visRows
@@ -315,7 +315,7 @@ func renderKanbanRequestTreeBody(s *State, t *KanbanTasksState, headerLines []st
 		if r.Kind == "request" {
 			out = append(out, formatKanbanTreeRequestLine(r.Group, t.CollapsedRequests[r.RequestID], selected, t.ProjectID == "", width, s.Secret))
 		} else {
-			out = append(out, formatKanbanTreeCardLine(*r.Task, r.IsLast, selected, t.FetchedAt, now, width, s.Secret))
+			out = append(out, formatKanbanTreeCardLine(*r.Task, r.IsLast, selected, width, s.Secret))
 		}
 	}
 	for len(out)+len(preview) < bodyHeight {
@@ -367,7 +367,7 @@ func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, sho
 		style = ansiBoldRed
 	case g.OpenQuestions > 0 || (g.PlanApproval != nil && g.PlanApproval.Status == domain.PlanApprovalAwaitingApproval):
 		style = ansiBoldYel
-	case g.RequestState == "done" || g.RequestState == domain.RequestClosedExternal || g.RequestState == domain.RequestPlanRejected:
+	case domain.IsRequestClosed(g.RequestState):
 		style = ansiDim
 	}
 	if selected {
@@ -410,7 +410,7 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	return tags
 }
 
-func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, fetchedAt, now time.Time, width int, secret string) styledLine {
+func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, width int, secret string) styledLine {
 	branch := "├─ "
 	if isLast {
 		branch = "└─ "
@@ -424,11 +424,7 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s%s[%s] %s", prefix, branch, stage, title))
 	if item.CardReviewStatus != "" {
-		revLabel := item.CardReviewStatus
-		if item.CardReviewRound > 0 {
-			revLabel += fmt.Sprintf(" r%d", item.CardReviewRound)
-		}
-		parts = append(parts, revLabel)
+		parts = append(parts, compactCardReviewStatusRU(item.CardReviewStatus, item.CardReviewRound))
 	}
 	if item.Running != nil {
 		parts = append(parts, "работает "+SanitizeInline(item.Running.Participant))
@@ -441,8 +437,6 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	if item.Blocked != nil {
 		parts = append(parts, "! блок")
 	}
-	_ = fetchedAt
-	_ = now
 	text := Truncate(strings.Join(parts, " · "), width)
 	style := ""
 	switch {
@@ -450,7 +444,7 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 		style = ansiRed
 	case item.Running != nil:
 		style = ansiGreen
-	case item.BoardStage == "done" || item.BoardStage == "closed_external" || item.BoardStage == "rejected":
+	case domain.IsRequestClosed(item.BoardStage):
 		style = ansiDim
 	}
 	if selected {
@@ -460,32 +454,13 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 }
 
 func kanbanStageTitleRU(stage string, closedExternal bool) string {
-	switch stage {
-	case "waiting":
-		return "Ожидание"
-	case "development":
-		return "Разработка"
-	case "review":
-		return "Ревью"
-	case "testing":
-		return "Проверка"
-	case "delivery":
-		return "Поставка"
-	case "done":
-		return "Готово"
-	case "closed_external":
-		if closedExternal {
-			return "Закрыт извне"
-		}
-		return "Готово"
-	case "rejected":
-		return "Отклонён"
-	default:
-		return "Неизв. стадия"
+	if stage == "closed_external" && !closedExternal {
+		return kanbanBoardStageRU("done")
 	}
+	return kanbanBoardStageRU(stage)
 }
 
-func buildTreeSelectionPreview(t *KanbanTasksState, width int, now time.Time, secret string) []styledLine {
+func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []styledLine {
 	row, _, _, ok := t.selectedTreeRow()
 	if !ok || row.Group == nil {
 		return nil
@@ -503,7 +478,7 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 		details = append(details, "Карточка: "+SanitizeInline(RedactSecret(task.Title, secret)))
 		details = append(details, "Стадия: "+kanbanStageTitleRU(task.BoardStage, task.ClosedExternal))
 		if task.WaitReason != "" {
-			details = append(details, "Ожидание: "+task.WaitReason)
+			details = append(details, "Ожидание: "+kanbanWaitReasonRU(task.WaitReason))
 		}
 	} else {
 		details = append(details, fmt.Sprintf("Карточек: %d", len(g.Cards)))
@@ -515,7 +490,6 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	if g.PlanApproval != nil && g.PlanApproval.Required {
 		details = append(details, fmt.Sprintf("План: %s (v%d)", g.PlanApproval.Status, g.PlanApproval.CurrentProposalVersion))
 	}
-	_ = now
 	return []styledLine{
 		sep,
 		{text: Truncate(line1, width), style: ansiBoldCyn},

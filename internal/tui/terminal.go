@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -12,9 +13,16 @@ import (
 )
 
 const (
-	enterAltScreen     = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
-	leaveAltScreen     = "\x1b[0m\x1b[?25h\x1b[?1049l"
-	escDisambigTimeout = 35 * time.Millisecond
+	enterAltScreen      = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H"
+	leaveAltScreen      = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l"
+	escDisambigTimeout  = 35 * time.Millisecond
+	pasteReadTimeout    = 250 * time.Millisecond
+	maxBracketedPasteSz = 16 * 1024
+)
+
+var (
+	bracketedPasteStart = []byte("\x1b[200~")
+	bracketedPasteEnd   = []byte("\x1b[201~")
 )
 
 // Screen abstracts terminal size, frame output, and restoration for testing.
@@ -166,6 +174,18 @@ func decodeKeyStream(rawCh <-chan []byte, keyCh chan<- Key) {
 				continue
 			}
 		}
+		if bytes.HasPrefix(pending, bracketedPasteStart) {
+			var pasted string
+			var closed bool
+			pending, pasted, closed = consumeBracketedPaste(pending[len(bracketedPasteStart):], rawCh)
+			if pasted != "" {
+				keyCh <- Key{Code: KeyPaste, Text: pasted}
+			}
+			if closed {
+				return
+			}
+			continue
+		}
 		k, consumed := parseOneKey(pending)
 		if consumed == 0 {
 			// Incomplete UTF-8 or escape sequence; wait briefly for more bytes.
@@ -293,4 +313,44 @@ func mapCSISequence(seq string) Key {
 	default:
 		return Key{Code: KeyNone}
 	}
+}
+
+func consumeBracketedPaste(pending []byte, rawCh <-chan []byte) (rest []byte, text string, closed bool) {
+	var out []byte
+	for {
+		if idx := bytes.Index(pending, bracketedPasteEnd); idx >= 0 {
+			out = appendPasteCapped(out, pending[:idx])
+			return pending[idx+len(bracketedPasteEnd):], string(out), false
+		}
+		// Keep a small tail in pending in case bracketedPasteEnd straddles read chunks.
+		keep := len(bracketedPasteEnd) - 1
+		if len(pending) > keep {
+			out = appendPasteCapped(out, pending[:len(pending)-keep])
+			pending = pending[len(pending)-keep:]
+		}
+		timer := time.NewTimer(pasteReadTimeout)
+		select {
+		case chunk, ok := <-rawCh:
+			timer.Stop()
+			if !ok {
+				out = appendPasteCapped(out, pending)
+				return nil, string(out), true
+			}
+			pending = append(pending, chunk...)
+		case <-timer.C:
+			out = appendPasteCapped(out, pending)
+			return nil, string(out), false
+		}
+	}
+}
+
+func appendPasteCapped(dst, src []byte) []byte {
+	if len(dst) >= maxBracketedPasteSz {
+		return dst
+	}
+	rem := maxBracketedPasteSz - len(dst)
+	if len(src) > rem {
+		src = src[:rem]
+	}
+	return append(dst, src...)
 }

@@ -183,10 +183,7 @@ func TestHTTPRequestPlanApprovalContractAndAuth(t *testing.T) {
 	if err := f.store.FailRequestResearch(ctx, op2.OperationID, op2.Claim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_profile_missing"); err != nil {
 		t.Fatal(err)
 	}
-	retried := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req.ID+"/research-retry", uuid.NewV4().String(), map[string]any{}, 200))
-	if retried.PlanApproval == nil || retried.PlanApproval.Status != domain.PlanApprovalPendingProposal {
-		t.Fatalf("unexpected research-retry response: %+v", retried)
-	}
+	assertHTTPBlockedResearchRetryFencing(t, &f, req.ID)
 	completeHTTPTestResearch(t, &f, req.ID, rev2, "Proposal v2")
 
 	// Verify bounded single-proposal queries (?latest=true and ?version=1).
@@ -214,6 +211,27 @@ func TestHTTPRequestPlanApprovalContractAndAuth(t *testing.T) {
 	assertHTTPPlanEventsEmitted(t, &f, req.ID)
 }
 
+func assertHTTPBlockedResearchRetryFencing(t *testing.T, f *workAPI, reqID string) {
+	t.Helper()
+	blockedReq := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqID, "", nil, 200))
+	if blockedReq.PlanApproval == nil || blockedReq.PlanApproval.BlockID == "" {
+		t.Fatalf("expected non-empty block_id on research_blocked: %+v", blockedReq.PlanApproval)
+	}
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/research-retry", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "expected_block_id": uuid.NewV4().String(),
+	}, 409)
+	stillBlocked := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqID, "", nil, 200))
+	if stillBlocked.PlanApproval.Status != domain.PlanApprovalResearchBlocked || stillBlocked.PlanApproval.BlockID != blockedReq.PlanApproval.BlockID {
+		t.Fatalf("stale expected_block_id mutated request state: %+v", stillBlocked.PlanApproval)
+	}
+	retried := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/research-retry", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "expected_block_id": blockedReq.PlanApproval.BlockID,
+	}, 200))
+	if retried.PlanApproval == nil || retried.PlanApproval.Status != domain.PlanApprovalPendingProposal {
+		t.Fatalf("unexpected research-retry response: %+v", retried)
+	}
+}
+
 func assertHTTPRejectBlockedAfterV1(t *testing.T, f *workAPI, rev1 string) {
 	t.Helper()
 	ctx := t.Context()
@@ -228,8 +246,16 @@ func assertHTTPRejectBlockedAfterV1(t *testing.T, f *workAPI, rev1 string) {
 	if err := f.store.FailRequestResearch(ctx, opBlocked.OperationID, opBlocked.Claim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_invalid"); err != nil {
 		t.Fatal(err)
 	}
+	blockedV2 := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqBlockedV2.ID, "", nil, 200))
+	if blockedV2.PlanApproval == nil || blockedV2.PlanApproval.BlockID == "" {
+		t.Fatalf("expected non-empty block_id on blocked v2: %+v", blockedV2.PlanApproval)
+	}
+	// Stale expected_block_id on blocked-plan rejection must fail with 409 without rejecting.
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "reject", "note": "Stale reject", "expected_block_id": uuid.NewV4().String(),
+	}, 409)
 	rejBlocked := workDecode[domain.RequestPlanDecisionResult](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
-		"expected_version": 1, "decision": "reject", "note": "Abandon blocked v2",
+		"expected_version": 1, "decision": "reject", "note": "Abandon blocked v2", "expected_block_id": blockedV2.PlanApproval.BlockID,
 	}, 200))
 	if rejBlocked.Request.State != domain.RequestPlanRejected || rejBlocked.Proposal != nil {
 		t.Fatalf("unexpected blocked-after-v1 reject result: %+v", rejBlocked)

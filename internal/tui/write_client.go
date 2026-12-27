@@ -84,6 +84,9 @@ func (c *Client) postJSONWithKey(ctx context.Context, path, idempotencyKey strin
 	if err != nil {
 		return &WriteHTTPStatusError{StatusCode: http.StatusBadRequest, Code: "invalid", Message: "некорректный HTTP-запрос"}
 	}
+	// Disable transparent net/http.Transport retries on reused connections so a
+	// dropped response always enters explicit receipt reconciliation first.
+	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -178,7 +181,8 @@ func (c *Client) AnswerDecision(ctx context.Context, requestID, decisionID, idem
 }
 
 // DecideRequestPlan submits an owner plan approval decision via POST /acp/v1/requests/{id}/plan-decision.
-func (c *Client) DecideRequestPlan(ctx context.Context, requestID, idempotencyKey string, expectedVersion int64, decision, note string) (domain.RequestPlanDecisionResult, error) {
+// When rejecting a research_blocked request, expectedBlockID fences the transaction against ABA block changes.
+func (c *Client) DecideRequestPlan(ctx context.Context, requestID, idempotencyKey string, expectedVersion int64, decision, note, expectedBlockID string) (domain.RequestPlanDecisionResult, error) {
 	if !c.WriteEnabled() {
 		return domain.RequestPlanDecisionResult{}, ErrWriteModeDisabled
 	}
@@ -191,6 +195,9 @@ func (c *Client) DecideRequestPlan(ctx context.Context, requestID, idempotencyKe
 	}
 	if strings.TrimSpace(note) != "" {
 		payload["note"] = strings.TrimSpace(note)
+	}
+	if expectedBlockID != "" {
+		payload["expected_block_id"] = expectedBlockID
 	}
 	var out domain.RequestPlanDecisionResult
 	path := "/acp/v1/requests/" + requestID + "/plan-decision"
@@ -260,9 +267,24 @@ func (c *Client) GetMutationReceipt(ctx context.Context, key string) (store.Muta
 	if !isCanonicalUUID(key) {
 		return store.MutationReceiptStatus{}, fmt.Errorf("%w: invalid receipt key", ErrUnavailable)
 	}
-	var out store.MutationReceiptStatus
-	if err := c.getJSON(ctx, "/acp/v1/receipts/"+key, &out); err != nil {
+	var env struct {
+		Key    string `json:"key"`
+		Found  *bool  `json:"found"`
+		Method string `json:"method,omitempty"`
+		Path   string `json:"path,omitempty"`
+		Status int    `json:"status,omitempty"`
+	}
+	if err := c.getJSON(ctx, "/acp/v1/receipts/"+key, &env); err != nil {
 		return store.MutationReceiptStatus{}, err
 	}
-	return out, nil
+	if env.Found == nil || env.Key != key {
+		return store.MutationReceiptStatus{}, fmt.Errorf("%w: incomplete or mismatched receipt response", ErrUnavailable)
+	}
+	return store.MutationReceiptStatus{
+		Key:    env.Key,
+		Found:  *env.Found,
+		Method: env.Method,
+		Path:   env.Path,
+		Status: env.Status,
+	}, nil
 }

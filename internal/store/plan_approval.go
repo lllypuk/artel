@@ -39,6 +39,7 @@ type PlanDecisionInput struct {
 	ExpectedVersion     int64  `json:"expected_version"`
 	Decision            string `json:"decision"`
 	Note                string `json:"note,omitempty"`
+	ExpectedBlockID     string `json:"expected_block_id,omitempty"`
 	ResearchUnavailable bool   `json:"-"`
 }
 
@@ -662,6 +663,28 @@ func loadRequestProposalVersionTx(ctx context.Context, tx *sql.Tx, requestID str
 	return p, true, nil
 }
 
+func validatePlanDecisionInput(requestID, key string, in PlanDecisionInput) error {
+	if !observerUUID(requestID) || !observerUUID(key) {
+		return domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	if !domain.ValidPlanDecision(in.Decision) || in.ExpectedVersion < 0 || (in.ExpectedVersion == 0 && in.Decision != domain.PlanDecisionReject) {
+		return domain.Invalid("valid decision (approve|revise|reject) and positive expected_version (or 0 to reject research_blocked without proposals) required")
+	}
+	needNote := in.Decision == domain.PlanDecisionRevise || in.Decision == domain.PlanDecisionReject
+	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, needNote) {
+		return domain.Invalid("valid UTF-8 note within 8192 bytes required for revise/reject")
+	}
+	if in.ExpectedBlockID != "" {
+		if in.Decision != domain.PlanDecisionReject {
+			return domain.Invalid("expected_block_id is only valid for reject")
+		}
+		if !observerUUID(in.ExpectedBlockID) {
+			return domain.Invalid("canonical expected_block_id UUID required")
+		}
+	}
+	return nil
+}
+
 // DecideRequestPlan records an owner's version-pinned approve/revise/reject
 // decision on a request's current research proposal in one immediate transaction.
 // Reject with expected_version=0 is also permitted when plan_approval is in
@@ -669,15 +692,8 @@ func loadRequestProposalVersionTx(ctx context.Context, tx *sql.Tx, requestID str
 // wedge project attachment or queues.
 func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in PlanDecisionInput) (Result, error) {
 	in.Note = strings.TrimSpace(in.Note)
-	if !observerUUID(requestID) || !observerUUID(key) {
-		return Result{}, domain.Invalid("canonical request and idempotency UUIDs required")
-	}
-	if !domain.ValidPlanDecision(in.Decision) || in.ExpectedVersion < 0 || (in.ExpectedVersion == 0 && in.Decision != domain.PlanDecisionReject) {
-		return Result{}, domain.Invalid("valid decision (approve|revise|reject) and positive expected_version (or 0 to reject research_blocked without proposals) required")
-	}
-	needNote := in.Decision == domain.PlanDecisionRevise || in.Decision == domain.PlanDecisionReject
-	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, needNote) {
-		return Result{}, domain.Invalid("valid UTF-8 note within 8192 bytes required for revise/reject")
+	if err := validatePlanDecisionInput(requestID, key, in); err != nil {
+		return Result{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -696,7 +712,7 @@ func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in
 	if in.Decision == domain.PlanDecisionRevise && in.ResearchUnavailable {
 		return Result{}, domain.Conflict("trusted native research profile is not configured for project")
 	}
-	req, prop, err := loadAwaitingPlanDecisionTx(ctx, tx, requestID, in.Decision, in.ExpectedVersion)
+	req, prop, err := loadAwaitingPlanDecisionTx(ctx, tx, requestID, in.Decision, in.ExpectedVersion, in.ExpectedBlockID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -717,7 +733,7 @@ func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in
 	return result, tx.Commit()
 }
 
-func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, decision string, expectedVersion int64) (domain.Request, *domain.RequestProposal, error) {
+func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, decision string, expectedVersion int64, expectedBlockID string) (domain.Request, *domain.RequestProposal, error) {
 	req, err := loadWorkRequestTx(ctx, tx, requestID)
 	if err != nil {
 		return domain.Request{}, nil, err
@@ -736,10 +752,16 @@ func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, deci
 	}
 	if decision == domain.PlanDecisionReject && req.PlanApproval.Status == domain.PlanApprovalResearchBlocked &&
 		req.PlanApproval.CurrentProposalVersion == expectedVersion {
+		if expectedBlockID != "" && req.PlanApproval.BlockID != expectedBlockID {
+			return domain.Request{}, nil, domain.Conflict("research block changed; refresh before deciding")
+		}
 		if err := ensureNoActiveExecutionForPlanChangeTx(ctx, tx, requestID); err != nil {
 			return domain.Request{}, nil, err
 		}
 		return req, nil, nil
+	}
+	if expectedBlockID != "" {
+		return domain.Request{}, nil, domain.Conflict("research block changed; refresh before deciding")
 	}
 	if req.PlanApproval.Status != domain.PlanApprovalAwaitingApproval {
 		return domain.Request{}, nil, domain.Conflict("request is not awaiting plan approval")

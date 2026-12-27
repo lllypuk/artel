@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -40,8 +39,10 @@ type InboxState struct {
 	LastVisRows int
 }
 
-// BuildInboxItems collects all open owner questions, pending/blocked plan
-// approvals, and active technical blockers across active projects.
+// BuildInboxItems collects open owner questions, pending/blocked plan
+// approvals, and active technical blockers present in the currently loaded
+// overview snapshot (when the snapshot is truncated, older entries outside the
+// loaded page may be omitted).
 func (s *State) BuildInboxItems() []InboxItem {
 	var items []InboxItem
 	for i := range s.Snapshot.Attention {
@@ -190,38 +191,22 @@ func (s *State) handleInboxKey(k Key, pageHeight int) Action {
 	}
 	switch {
 	case k.Code == KeyUp || matchRune(k, "kKлЛ"):
-		idx = max(0, idx-1)
-		in.LastIdx = idx
-		in.SelectedKey = items[idx].Key
-		in.clampScroll(len(items))
+		in.selectIndex(items, idx-1)
 		return Action{Kind: ActionNone}
 	case k.Code == KeyDown || matchRune(k, "jJоО"):
-		idx = min(len(items)-1, idx+1)
-		in.LastIdx = idx
-		in.SelectedKey = items[idx].Key
-		in.clampScroll(len(items))
+		in.selectIndex(items, idx+1)
 		return Action{Kind: ActionNone}
 	case k.Code == KeyPageUp:
-		idx = max(0, idx-step)
-		in.LastIdx = idx
-		in.SelectedKey = items[idx].Key
-		in.clampScroll(len(items))
+		in.selectIndex(items, idx-step)
 		return Action{Kind: ActionNone}
 	case k.Code == KeyPageDown:
-		idx = min(len(items)-1, idx+step)
-		in.LastIdx = idx
-		in.SelectedKey = items[idx].Key
-		in.clampScroll(len(items))
+		in.selectIndex(items, idx+step)
 		return Action{Kind: ActionNone}
 	case k.Code == KeyHome || matchRune(k, "gп"):
-		in.LastIdx = 0
-		in.SelectedKey = items[0].Key
-		in.clampScroll(len(items))
+		in.selectIndex(items, 0)
 		return Action{Kind: ActionNone}
 	case k.Code == KeyEnd || matchRune(k, "GП"):
-		in.LastIdx = len(items) - 1
-		in.SelectedKey = items[in.LastIdx].Key
-		in.clampScroll(len(items))
+		in.selectIndex(items, len(items)-1)
 		return Action{Kind: ActionNone}
 	case matchRune(k, "aAфФ"):
 		if !s.WriteEnabled {
@@ -232,6 +217,16 @@ func (s *State) handleInboxKey(k Key, pageHeight int) Action {
 		return s.openDetailForInboxItem(sel)
 	}
 	return Action{Kind: ActionNone}
+}
+
+func (in *InboxState) selectIndex(items []InboxItem, idx int) {
+	if len(items) == 0 {
+		return
+	}
+	idx = clampIndex(idx, len(items))
+	in.LastIdx = idx
+	in.SelectedKey = items[idx].Key
+	in.clampScroll(len(items))
 }
 
 func (s *State) openDetailForInboxItem(item InboxItem) Action {
@@ -248,7 +243,7 @@ func (s *State) openDetailForInboxItem(item InboxItem) Action {
 	return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: item.RequestID}
 }
 
-func renderInboxBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
+func renderInboxBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
 	in := cur.Inbox
 	if in == nil {
 		return []styledLine{{text: "  Входящие недоступны.", style: ansiDim}}
@@ -263,10 +258,23 @@ func renderInboxBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.T
 	out := []styledLine{
 		{text: fmt.Sprintf(" ВХОДЯЩИЕ (%d) · %s", len(items), modeHint), style: ansiBoldYel},
 	}
+	partial := s.Snapshot.AttentionTruncated || s.Snapshot.OpenTruncated || s.Snapshot.QueuedTruncated || s.Snapshot.AttentionUncertain
+	if partial {
+		out = append(out, styledLine{
+			text:  " ! Показаны входящие из загруженного окна обзора (часть данных усечена).",
+			style: ansiYellow,
+		})
+	}
 	if len(items) == 0 {
+		msg := "  Открытых вопросов, согласований плана и блокировок сейчас нет."
+		style := ansiGreen
+		if partial {
+			msg = "  В загруженном окне входящих нет, но обзор усечён — часть запросов может ожидать за его пределами."
+			style = ansiYellow
+		}
 		out = append(out, styledLine{}, styledLine{
-			text:  "  Открытых вопросов, согласований плана и блокировок сейчас нет.",
-			style: ansiGreen,
+			text:  msg,
+			style: style,
 		})
 		return padLinesToHeight(out, bodyHeight)
 	}
@@ -280,7 +288,6 @@ func renderInboxBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.T
 		selected := item.Key == in.SelectedKey
 		out = append(out, formatInboxItemLines(item, selected, s.WriteEnabled, width, s.Secret)...)
 	}
-	_ = now
 	return padLinesToHeight(out, bodyHeight)
 }
 

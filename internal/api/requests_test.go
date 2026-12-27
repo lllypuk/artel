@@ -2076,3 +2076,26 @@ func TestReviewFlowDeveloperCardReadinessAndEmptyReviewAction(t *testing.T) {
 		"state": "development", "expected_version": 1,
 	}, http.StatusOK)
 }
+
+func TestHTTPGetMutationReceipt(t *testing.T) {
+	f, _, coord := setupReviewFlowWorkAPI(t)
+
+	receiptKey := uuid.NewV4().String()
+	// Participant credential is strictly rejected on owner-only receipt endpoint.
+	f.call(coord, http.MethodGet, "/acp/v1/receipts/"+receiptKey, "", nil, http.StatusUnauthorized)
+	// Invalid UUID rejected with 400.
+	f.call(f.owner, http.MethodGet, "/acp/v1/receipts/not-a-uuid", "", nil, http.StatusBadRequest)
+	// Uncommitted key returns found=false.
+	miss := workDecode[store.MutationReceiptStatus](t, f.call(f.owner, http.MethodGet, "/acp/v1/receipts/"+receiptKey, "", nil, http.StatusOK))
+	if miss.Found || miss.Key != receiptKey {
+		t.Fatalf("expected missing receipt, got %+v", miss)
+	}
+	// Commit a request with receiptKey, then confirm found=true with exact method/path/status.
+	f.call(f.owner, http.MethodPost, "/acp/v1/requests", receiptKey, map[string]any{
+		"project_id": f.project, "goal": "Receipt target",
+	}, http.StatusOK)
+	hit := workDecode[store.MutationReceiptStatus](t, f.call(f.owner, http.MethodGet, "/acp/v1/receipts/"+receiptKey, "", nil, http.StatusOK))
+	if !hit.Found || hit.Key != receiptKey || hit.Method != "ACP" || hit.Path != "create" || hit.Status != http.StatusOK {
+		t.Fatalf("expected committed receipt, got %+v", hit)
+	}
+}

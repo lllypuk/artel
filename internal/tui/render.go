@@ -159,7 +159,7 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 	case ViewFlow:
 		return renderFlowBody(s, cur, width, bodyHeight)
 	case ViewInbox:
-		return renderInboxBody(s, cur, width, bodyHeight, now)
+		return renderInboxBody(s, cur, width, bodyHeight)
 	case ViewConfirmWrite:
 		return renderWriteModalBody(s, cur, width, bodyHeight)
 	case ViewAttention:

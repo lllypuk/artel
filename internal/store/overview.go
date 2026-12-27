@@ -795,6 +795,16 @@ func loadOverviewTier1RowIDs(ctx context.Context, tx *sql.Tx) (map[int64]bool, e
 			return nil, err
 		}
 	}
+	if err := scanRowIDSet(ctx, tx, `
+		SELECT r.rowid
+		FROM work_requests r
+		JOIN projects p ON p.id=r.project_id
+		WHERE p.archived=0
+		  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+		  AND json_extract(r.record,'$.plan_approval.required') = 1
+		  AND json_extract(r.record,'$.plan_approval.status') IN ('awaiting_approval','research_blocked')`, set); err != nil {
+		return nil, err
+	}
 	return set, nil
 }
 

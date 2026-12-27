@@ -1,4 +1,6 @@
-// arteltui is a standalone read-only Russian terminal overview for Artel.
+// arteltui is a standalone Russian terminal overview for Artel. It runs in
+// strictly read-only observation mode by default; passing --write explicitly
+// enables confirmed owner write actions.
 package main
 
 import (

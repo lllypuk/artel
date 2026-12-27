@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -12,7 +13,7 @@ type writeEvent struct {
 	receipt *WriteReceiptResult
 }
 
-func (r *runner) startWriteLoad(opSeq uint64) {
+func (r *runner) startWriteLoad(opSeq, loadGen uint64) {
 	m := r.state.findWriteModal(opSeq)
 	if m == nil {
 		return
@@ -20,8 +21,12 @@ func (r *runner) startWriteLoad(opSeq uint64) {
 	kind := m.Kind
 	reqID := m.RequestID
 	decID := m.DecisionID
+	existingGoal := m.RequestGoal
+	if loadGen == 0 {
+		loadGen = m.LoadGen
+	}
 	go func() {
-		res := r.loadWriteTarget(r.ctx, opSeq, kind, reqID, decID)
+		res := r.loadWriteTarget(r.ctx, opSeq, loadGen, kind, reqID, decID, existingGoal)
 		select {
 		case r.writeCh <- writeEvent{load: &res}:
 		case <-r.ctx.Done():
@@ -29,34 +34,59 @@ func (r *runner) startWriteLoad(opSeq uint64) {
 	}()
 }
 
-func (r *runner) loadWriteTarget(ctx context.Context, opSeq uint64, kind WriteActionKind, reqID, decID string) WriteLoadResult {
+// loadWriteTarget fetches the authoritative live decision or latest proposal
+// for the modal. Goal enrichment via GetRequest is skipped when the opening
+// view already supplied a goal; auth and cancellation errors always propagate,
+// while transient enrichment errors are nonfatal when the primary target loaded.
+func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, kind WriteActionKind, reqID, decID, existingGoal string) WriteLoadResult {
 	if kind == WriteKindAnswerDecision {
-		found, _, err := r.client.FindDecisionBounded(ctx, reqID, decID)
+		found, clipped, err := r.client.FindDecisionBounded(ctx, reqID, decID)
 		if err != nil {
-			return WriteLoadResult{OpSeq: opSeq, Err: err}
+			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: err}
 		}
-		req, _ := r.client.GetRequest(ctx, reqID)
+		goal := existingGoal
+		if goal == "" {
+			req, reqErr := r.client.GetRequest(ctx, reqID)
+			if errors.Is(reqErr, ErrUnauthorized) || errors.Is(reqErr, context.Canceled) {
+				return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: reqErr}
+			}
+			if reqErr == nil {
+				goal = req.Goal
+			}
+		}
 		return WriteLoadResult{
-			OpSeq:       opSeq,
-			Decision:    found,
-			RequestGoal: req.Goal,
+			OpSeq:          opSeq,
+			LoadGen:        loadGen,
+			Decision:       found,
+			RequestGoal:    goal,
+			HistoryClipped: clipped,
 		}
 	}
 	list, err := r.client.GetRequestProposals(ctx, reqID, true)
 	if err != nil {
-		return WriteLoadResult{OpSeq: opSeq, Err: err}
+		return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: err}
 	}
 	var prop *domain.RequestProposal
 	if len(list.Proposals) > 0 {
 		pCopy := list.Proposals[len(list.Proposals)-1]
 		prop = &pCopy
 	}
-	req, _ := r.client.GetRequest(ctx, reqID)
+	goal := existingGoal
+	if goal == "" {
+		req, reqErr := r.client.GetRequest(ctx, reqID)
+		if errors.Is(reqErr, ErrUnauthorized) || errors.Is(reqErr, context.Canceled) {
+			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: reqErr}
+		}
+		if reqErr == nil {
+			goal = req.Goal
+		}
+	}
 	return WriteLoadResult{
 		OpSeq:        opSeq,
+		LoadGen:      loadGen,
 		PlanApproval: list.PlanApproval,
 		Proposal:     prop,
-		RequestGoal:  req.Goal,
+		RequestGoal:  goal,
 	}
 }
 
@@ -75,7 +105,7 @@ func (r *runner) startWriteSubmit(opSeq uint64) {
 		case snap.Kind == WriteKindResearchRetry && snap.FrozenPath == "/acp/v1/requests/"+snap.RequestID+"/research-retry":
 			_, err = r.client.RetryRequestResearch(r.ctx, snap.RequestID, snap.IdempotencyKey, snap.FrozenVersion, snap.FrozenBlockID, snap.FrozenNote)
 		default:
-			_, err = r.client.DecideRequestPlan(r.ctx, snap.RequestID, snap.IdempotencyKey, snap.FrozenVersion, snap.FrozenPlanDecision, snap.FrozenNote)
+			_, err = r.client.DecideRequestPlan(r.ctx, snap.RequestID, snap.IdempotencyKey, snap.FrozenVersion, snap.FrozenPlanDecision, snap.FrozenNote, snap.FrozenBlockID)
 		}
 		select {
 		case r.writeCh <- writeEvent{submit: &WriteSubmitResult{OpSeq: opSeq, Err: err}}:
@@ -124,6 +154,6 @@ func (r *runner) dispatchWriteFollowup(act Action) {
 			}
 		}
 	case ActionLoadWriteTarget:
-		r.startWriteLoad(act.WriteOpSeq)
+		r.startWriteLoad(act.WriteOpSeq, act.WriteLoadGen)
 	}
 }

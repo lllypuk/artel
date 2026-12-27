@@ -270,14 +270,14 @@ func TestKanbanRequestFilesAPIAuthStatesAndNoSecrets(t *testing.T) {
 	if !dirtySnap.Available || !dirtySnap.Incomplete || !dirtySnap.Hidden || len(dirtySnap.Files) != 1 || dirtySnap.Files[0] != "roles.go" {
 		t.Fatalf("unexpected dirty files snapshot: %+v", dirtySnap)
 	}
-	assertKanbanSharedFilesAndReceipt(t, raw, protected, st, ownerTok, inst, projID, repoRoot, filesPath, coordGrant.Token, ws, dirtySnap, secretContent)
+	assertKanbanSharedFiles(t, raw, protected, st, ownerTok, inst, projID, repoRoot, filesPath, ws, dirtySnap, secretContent)
 }
 
-func assertKanbanSharedFilesAndReceipt(
+func assertKanbanSharedFiles(
 	t *testing.T,
 	raw, protected http.Handler,
 	st *store.Store,
-	ownerTok, inst, projID, repoRoot, filesPath, coordTok string,
+	ownerTok, inst, projID, repoRoot, filesPath string,
 	ws store.RequestWorkspace,
 	dirtySnap app.RequestWorkspaceFilesSnapshot,
 	secretContent string,
@@ -325,27 +325,6 @@ func assertKanbanSharedFilesAndReceipt(
 	}
 	if len(revertedSnap.SharedFiles) != 0 {
 		t.Fatalf("expected shared_files to disappear after sibling revert, got %+v", revertedSnap.SharedFiles)
-	}
-
-	assertMutationReceiptEndpoint(t, protected, ownerTok, coordTok, projID)
-}
-
-func assertMutationReceiptEndpoint(t *testing.T, protected http.Handler, ownerTok, coordTok, projID string) {
-	t.Helper()
-	receiptKey := uuid.NewV4().String()
-	assertKanbanFilesUnauthorized(t, protected, "/acp/v1/receipts/"+receiptKey, ownerTok, coordTok)
-	reqWithAuth(t, protected, ownerTok, http.MethodGet, "/acp/v1/receipts/not-a-uuid", "", "", http.StatusBadRequest)
-	missBody := reqWithAuth(t, protected, ownerTok, http.MethodGet, "/acp/v1/receipts/"+receiptKey, "", "", http.StatusOK)
-	var miss store.MutationReceiptStatus
-	if err := json.Unmarshal(missBody, &miss); err != nil || miss.Found || miss.Key != receiptKey {
-		t.Fatalf("expected missing receipt, got %+v err=%v", miss, err)
-	}
-	reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+projID+`","goal":"Receipt check request"}`, receiptKey, http.StatusOK)
-	hitBody := reqWithAuth(t, protected, ownerTok, http.MethodGet, "/acp/v1/receipts/"+receiptKey, "", "", http.StatusOK)
-	var hit store.MutationReceiptStatus
-	if err := json.Unmarshal(hitBody, &hit); err != nil || !hit.Found || hit.Method != "ACP" || hit.Path != "create" || hit.Status != http.StatusOK {
-		t.Fatalf("expected committed receipt, got %+v err=%v", hit, err)
 	}
 }
 

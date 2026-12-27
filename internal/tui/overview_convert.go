@@ -335,7 +335,9 @@ func (c *Client) overviewOpenRequestToRow(
 	}
 	row.DisplayState, row.Priority = classifyOverviewRowState(r)
 	row.CurrentTask, row.AgentLabel = c.describeOverviewExecutor(r, openQs, blockers)
-	isActive := r.State != "todo" || r.Running != nil || r.ActiveReview != nil || r.ActiveBlockers > 0 || r.OpenQuestions > 0
+	planNeedsAttention := r.PlanApproval != nil && r.PlanApproval.Required &&
+		(r.PlanApproval.Status == domain.PlanApprovalAwaitingApproval || r.PlanApproval.Status == domain.PlanApprovalResearchBlocked)
+	isActive := r.State != "todo" || r.Running != nil || r.ActiveReview != nil || r.ActiveBlockers > 0 || r.OpenQuestions > 0 || planNeedsAttention
 	return row, isActive
 }
 

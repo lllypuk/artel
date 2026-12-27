@@ -23,31 +23,6 @@ func mountRequestPlanApproval(mux *http.ServeMux, s *store.Store, workspaces *ap
 	mux.HandleFunc("POST /acp/v1/requests/{request}/plan-reapproval", func(w http.ResponseWriter, r *http.Request) {
 		handlePostRequestPlanReapproval(w, r, s, workspaces)
 	})
-	mux.HandleFunc("GET /acp/v1/receipts/{key}", func(w http.ResponseWriter, r *http.Request) {
-		handleGetMutationReceipt(w, r, s)
-	})
-}
-
-func handleGetMutationReceipt(w http.ResponseWriter, r *http.Request, s *store.Store) {
-	if !requireOwnerNoQuery(w, r) {
-		return
-	}
-	key := r.PathValue("key")
-	if !validCanonicalNonNilUUID(key) {
-		publicError(w, domain.Invalid("canonical receipt UUID required"))
-		return
-	}
-	status, err := s.LookupMutationReceiptStatus(r.Context(), key)
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	data, err := json.Marshal(status)
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	send(w, http.StatusOK, data)
 }
 
 func parseRequestProposalsQuery(r *http.Request) (store.RequestProposalListOptions, error) {
@@ -121,7 +96,7 @@ func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *st
 		return
 	}
 	var in store.PlanDecisionInput
-	allowed := []string{"expected_version", "decision", "note"}
+	allowed := []string{"expected_version", "decision", "note", "expected_block_id"}
 	required := []string{"expected_version", "decision"}
 	if !decodeResultJSON(w, r, &in, allowed, required) {
 		return

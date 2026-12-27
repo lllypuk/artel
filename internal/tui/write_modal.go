@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
@@ -34,15 +35,19 @@ const (
 	WriteStageError        WriteModalStage = "error"
 )
 
-// WriteModalState holds an immutable snapshot of the targeted write operation.
-// Background snapshot/kanban refreshes NEVER mutate its target identifiers,
-// version, block ID, chosen payload, or IdempotencyKey.
+// WriteModalState holds the isolated target and confirmation state for one
+// owner write operation. Background snapshot/kanban refreshes NEVER mutate it.
+// RequestID and DecisionID are fixed when the modal opens; plan fences
+// (ExpectedVersion, ExpectedBlockID) are seeded on open, refreshed by explicit
+// target loads, and frozen into the submission payload at Confirm.
 type WriteModalState struct {
-	OpSeq uint64
-	Stage WriteModalStage
-	Kind  WriteActionKind
+	OpSeq   uint64
+	LoadGen uint64
+	Stage   WriteModalStage
+	Kind    WriteActionKind
 
-	// Frozen target identity captured when opening the modal.
+	// Target identifiers fixed at open; plan fences populated by target loads
+	// and copied into Frozen* fields when the owner confirms submission.
 	RequestID       string
 	ProjectName     string
 	RequestGoal     string
@@ -51,9 +56,12 @@ type WriteModalState struct {
 	ExpectedBlockID string
 
 	// Loaded target detail for user inspection.
-	Decision     *domain.RequestDecision
-	PlanApproval *domain.RequestPlanApproval
-	Proposal     *domain.RequestProposal
+	Decision                *domain.RequestDecision
+	PlanApproval            *domain.RequestPlanApproval
+	Proposal                *domain.RequestProposal
+	ConflictReloadPending   bool
+	ConflictReloadSucceeded bool
+	HistoryClipped          bool
 
 	// Draft input controlled strictly by user keystrokes.
 	SelectedOptionIdx int
@@ -79,12 +87,14 @@ type WriteModalState struct {
 
 // WriteLoadResult carries the fresh target details loaded for ViewConfirmWrite.
 type WriteLoadResult struct {
-	OpSeq        uint64
-	Decision     *domain.RequestDecision
-	PlanApproval *domain.RequestPlanApproval
-	Proposal     *domain.RequestProposal
-	RequestGoal  string
-	Err          error
+	OpSeq          uint64
+	LoadGen        uint64
+	Decision       *domain.RequestDecision
+	PlanApproval   *domain.RequestPlanApproval
+	Proposal       *domain.RequestProposal
+	RequestGoal    string
+	HistoryClipped bool
+	Err            error
 }
 
 // WriteSubmitResult carries the outcome of one POST owner mutation.
@@ -123,6 +133,7 @@ func (s *State) openWriteModalForDecision(requestID, projectName, requestGoal, d
 	s.writeOpSeq++
 	m := &WriteModalState{
 		OpSeq:       s.writeOpSeq,
+		LoadGen:     1,
 		Stage:       WriteStageLoading,
 		Kind:        WriteKindAnswerDecision,
 		RequestID:   requestID,
@@ -136,6 +147,7 @@ func (s *State) openWriteModalForDecision(requestID, projectName, requestGoal, d
 		m.selectRecommendedOption()
 		if dCopy.Choice != "" {
 			m.Stage = WriteStageConflict
+			m.ConflictReloadSucceeded = true
 			m.ErrorMessage = "На этот вопрос уже записан ответ."
 		} else {
 			m.Stage = WriteStageSelect
@@ -143,7 +155,7 @@ func (s *State) openWriteModalForDecision(requestID, projectName, requestGoal, d
 	}
 	s.Views = append(s.Views, ViewFrame{Kind: ViewConfirmWrite, WriteModal: m})
 	if m.Stage == WriteStageLoading {
-		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq}
+		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 	}
 	return Action{Kind: ActionNone}
 }
@@ -155,6 +167,7 @@ func (s *State) openWriteModalForPlan(requestID, projectName, requestGoal string
 	s.writeOpSeq++
 	m := &WriteModalState{
 		OpSeq:       s.writeOpSeq,
+		LoadGen:     1,
 		Stage:       WriteStageLoading,
 		Kind:        kind,
 		RequestID:   requestID,
@@ -173,14 +186,13 @@ func (s *State) openWriteModalForPlan(requestID, projectName, requestGoal string
 		m.PlanAction = domain.PlanDecisionApprove
 	}
 	s.Views = append(s.Views, ViewFrame{Kind: ViewConfirmWrite, WriteModal: m})
-	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq}
+	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 }
 
 func (s *State) openWriteModalForRequest(requestID, projectName, requestGoal string, pa *domain.RequestPlanApproval) Action {
 	if !s.WriteEnabled || requestID == "" {
 		return Action{Kind: ActionNone}
 	}
-	// Prefer open owner question on this request if one exists in live snapshot.
 	for _, a := range s.Snapshot.Attention {
 		if a.Kind == AttentionQuestion && a.RequestID == requestID && a.DecisionID != "" {
 			return s.openWriteModalForDecision(requestID, projectName, requestGoal, a.DecisionID, a.Decision)
@@ -216,41 +228,83 @@ func (m *WriteModalState) selectRecommendedOption() {
 	m.SelectedOptionIdx = 0
 }
 
-// ApplyWriteLoadResult updates the top WriteModalState if its OpSeq matches.
-// Preserves user's Note draft across conflict reloads without auto-applying.
+func (s *State) resetWriteModalScroll(opSeq uint64) {
+	for i := len(s.Views) - 1; i >= 0; i-- {
+		if s.Views[i].Kind == ViewConfirmWrite && s.Views[i].WriteModal != nil && s.Views[i].WriteModal.OpSeq == opSeq {
+			s.Views[i].Scroll = 0
+			s.Views[i].scrollToEnd = false
+			return
+		}
+	}
+}
+
+// ApplyWriteLoadResult updates the top WriteModalState only if OpSeq, LoadGen,
+// and Stage still match an active load or conflict reload. Preserves user's
+// Note draft across conflict reloads without auto-applying.
 func (s *State) ApplyWriteLoadResult(res WriteLoadResult) {
 	m := s.findWriteModal(res.OpSeq)
 	if m == nil {
 		return
 	}
+	if m.Stage != WriteStageLoading && m.Stage != WriteStageConflict {
+		return
+	}
+	if res.LoadGen != 0 && res.LoadGen != m.LoadGen {
+		return
+	}
+	prevStage := m.Stage
 	if res.RequestGoal != "" && m.RequestGoal == "" {
 		m.RequestGoal = res.RequestGoal
 	}
 	if res.Err != nil {
 		if m.Stage == WriteStageConflict {
-			m.StatusMessage = "Не удалось перечитать актуальное состояние: " + res.Err.Error()
+			m.ConflictReloadPending = false
+			m.ConflictReloadSucceeded = false
+			m.StatusMessage = "Не удалось перечитать актуальное состояние (" + res.Err.Error() + "). Нажмите r/Enter чтобы повторить загрузку."
 			return
 		}
 		m.Stage = WriteStageError
 		m.ErrorMessage = "Не удалось загрузить данные цели: " + res.Err.Error()
+		s.resetWriteModalScroll(m.OpSeq)
 		return
 	}
 	if m.Kind == WriteKindAnswerDecision {
-		m.applyLoadedDecision(res.Decision)
-		return
+		m.applyLoadedDecision(res.Decision, res.HistoryClipped)
+	} else {
+		m.applyLoadedPlan(res.PlanApproval, res.Proposal)
 	}
-	m.applyLoadedPlan(res.PlanApproval, res.Proposal)
+	if m.Stage != prevStage {
+		s.resetWriteModalScroll(m.OpSeq)
+	}
 }
 
-func (m *WriteModalState) applyLoadedDecision(dec *domain.RequestDecision) {
+func (m *WriteModalState) applyLoadedDecision(dec *domain.RequestDecision, clipped bool) {
 	if dec == nil {
+		if clipped {
+			m.HistoryClipped = true
+			if m.Stage == WriteStageConflict {
+				m.ConflictReloadPending = false
+				m.ConflictReloadSucceeded = false
+				m.StatusMessage = "Вопрос находится за пределами загруженного окна истории — нажмите r/Enter для продолжения сканирования."
+				return
+			}
+			m.Stage = WriteStageLoading
+			m.StatusMessage = "Вопрос находится за пределами первого окна истории — нажмите r/Enter для продолжения поиска или Esc."
+			return
+		}
+		m.HistoryClipped = false
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = false
 		m.Stage = WriteStageError
 		m.ErrorMessage = "Вопрос не найден в журнале запроса."
 		return
 	}
+	m.HistoryClipped = false
 	dCopy := *dec
 	m.Decision = &dCopy
 	if dCopy.Choice != "" {
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = true
 		m.Stage = WriteStageConflict
 		if m.ErrorMessage == "" {
 			m.ErrorMessage = "На этот вопрос уже записан ответ."
@@ -259,7 +313,9 @@ func (m *WriteModalState) applyLoadedDecision(dec *domain.RequestDecision) {
 		return
 	}
 	if m.Stage == WriteStageConflict {
-		m.StatusMessage = "Вопрос перечитан. Выберите вариант заново — автоприменение отключено."
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = true
+		m.StatusMessage = "Вопрос перечитан. Нажмите r/Enter чтобы выбрать вариант заново — автоприменение отключено."
 		return
 	}
 	m.selectRecommendedOption()
@@ -268,6 +324,8 @@ func (m *WriteModalState) applyLoadedDecision(dec *domain.RequestDecision) {
 
 func (m *WriteModalState) applyLoadedPlan(pa *domain.RequestPlanApproval, prop *domain.RequestProposal) {
 	if pa == nil || !pa.Required {
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = false
 		m.Stage = WriteStageError
 		m.ErrorMessage = "Для этого запроса согласование плана не активно."
 		return
@@ -277,15 +335,17 @@ func (m *WriteModalState) applyLoadedPlan(pa *domain.RequestPlanApproval, prop *
 	if prop != nil {
 		pCopy := *prop
 		m.Proposal = &pCopy
-	}
-	if m.Stage == WriteStageConflict {
-		m.ExpectedVersion = paCopy.CurrentProposalVersion
-		m.ExpectedBlockID = paCopy.BlockID
-		m.StatusMessage = fmt.Sprintf("Актуальное состояние перечитано: %s (v%d). Черновик комментария сохранён, автоприменение отключено.", paCopy.Status, paCopy.CurrentProposalVersion)
-		return
+	} else {
+		m.Proposal = nil
 	}
 	m.ExpectedVersion = paCopy.CurrentProposalVersion
 	m.ExpectedBlockID = paCopy.BlockID
+	if m.Stage == WriteStageConflict {
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = true
+		m.StatusMessage = fmt.Sprintf("Актуальное состояние перечитано: %s (v%d). Черновик комментария сохранён, автоприменение отключено.", paCopy.Status, paCopy.CurrentProposalVersion)
+		return
+	}
 	switch paCopy.Status {
 	case domain.PlanApprovalAwaitingApproval:
 		m.Kind = WriteKindPlanDecision
@@ -300,6 +360,7 @@ func (m *WriteModalState) applyLoadedPlan(pa *domain.RequestPlanApproval, prop *
 		}
 		m.Stage = WriteStageSelect
 	default:
+		m.ConflictReloadSucceeded = true
 		m.Stage = WriteStageConflict
 		m.ErrorMessage = fmt.Sprintf("Состояние плана изменилось (%s) — действие больше не применимо.", paCopy.Status)
 	}
@@ -311,27 +372,22 @@ func (s *State) ApplyWriteSubmitResult(res WriteSubmitResult) Action {
 	if m == nil {
 		return Action{Kind: ActionNone}
 	}
+	s.resetWriteModalScroll(m.OpSeq)
 	if res.Err == nil {
 		m.Stage = WriteStageDone
 		m.ErrorMessage = ""
 		m.StatusMessage = "Ответ записан и подтверждён сервером."
 		return Action{Kind: ActionRefresh}
 	}
-	if res.Err == ErrUnauthorized {
+	if errors.Is(res.Err, ErrUnauthorized) {
 		m.Stage = WriteStageError
 		m.ErrorMessage = "Ошибка авторизации (HTTP 401): проверьте токен владельца."
 		return Action{Kind: ActionNone}
 	}
 	var wErr *WriteHTTPStatusError
-	if errAsWriteHTTP(res.Err, &wErr) {
+	if errors.As(res.Err, &wErr) {
 		if wErr.IsConflict() {
-			m.Stage = WriteStageConflict
-			m.ErrorMessage = "Конфликт версий (HTTP 409): " + wErr.Message
-			m.StatusMessage = "Перечитываем актуальное состояние… Черновик комментария сохранён."
-			// Clear locked key so a brand-new user confirmation after reviewing
-			// the refreshed state gets its own key (conflict is deterministic).
-			m.IdempotencyKey = ""
-			return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq}
+			return s.enterWriteConflictReload(m, "Конфликт версий (HTTP 409): "+wErr.Message)
 		}
 		if wErr.IsUncertain() {
 			// KEEP exact IdempotencyKey and frozen payload!
@@ -352,6 +408,18 @@ func (s *State) ApplyWriteSubmitResult(res WriteSubmitResult) Action {
 	return Action{Kind: ActionNone}
 }
 
+func (s *State) enterWriteConflictReload(m *WriteModalState, errMsg string) Action {
+	m.Stage = WriteStageConflict
+	m.ConflictReloadPending = true
+	m.ConflictReloadSucceeded = false
+	m.LoadGen++
+	m.ErrorMessage = errMsg
+	m.StatusMessage = "Перечитываем актуальное состояние… Черновик комментария сохранён."
+	m.IdempotencyKey = ""
+	s.resetWriteModalScroll(m.OpSeq)
+	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
+}
+
 // ApplyWriteReceiptResult handles the read-only GET /acp/v1/receipts/{key} response.
 func (s *State) ApplyWriteReceiptResult(res WriteReceiptResult) Action {
 	m := s.findWriteModal(res.OpSeq)
@@ -359,6 +427,9 @@ func (s *State) ApplyWriteReceiptResult(res WriteReceiptResult) Action {
 		return Action{Kind: ActionNone}
 	}
 	m.ReceiptChecking = false
+	if m.Stage != WriteStageUncertain {
+		return Action{Kind: ActionNone}
+	}
 	if res.Err != nil {
 		m.Stage = WriteStageUncertain
 		m.StatusMessage = "Сверка квитанции не удалась (" + res.Err.Error() + "). Повторите сверку (r/Enter) или закройте (Esc)."
@@ -368,11 +439,13 @@ func (s *State) ApplyWriteReceiptResult(res WriteReceiptResult) Action {
 		m.Stage = WriteStageRetryConfirm
 		m.ErrorMessage = ""
 		m.StatusMessage = "Квитанция не найдена — операция ещё не записана на сервере. Повторить отправку с тем же ключом?"
+		s.resetWriteModalScroll(m.OpSeq)
 		return Action{Kind: ActionNone}
 	}
 	if res.Receipt.Method != m.FrozenMethod || res.Receipt.Path != m.FrozenPath {
 		m.Stage = WriteStageError
 		m.ErrorMessage = "Квитанция с этим ключом относится к другой операции — повтор запрещён."
+		s.resetWriteModalScroll(m.OpSeq)
 		return Action{Kind: ActionNone}
 	}
 	if res.Receipt.Status == 0 {
@@ -384,25 +457,10 @@ func (s *State) ApplyWriteReceiptResult(res WriteReceiptResult) Action {
 		m.Stage = WriteStageDone
 		m.ErrorMessage = ""
 		m.StatusMessage = "Подтверждено по квитанции: ответ уже записан на сервере (повтор не требуется)."
+		s.resetWriteModalScroll(m.OpSeq)
 		return Action{Kind: ActionRefresh}
 	}
-	m.Stage = WriteStageConflict
-	m.ErrorMessage = fmt.Sprintf("Квитанция зафиксировала отказ сервера (HTTP %d).", res.Receipt.Status)
-	m.StatusMessage = "Перечитываем актуальное состояние… Черновик комментария сохранён."
-	m.IdempotencyKey = ""
-	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq}
-}
-
-func errAsWriteHTTP(err error, target **WriteHTTPStatusError) bool {
-	if err == nil {
-		return false
-	}
-	w, ok := err.(*WriteHTTPStatusError)
-	if ok {
-		*target = w
-		return true
-	}
-	return false
+	return s.enterWriteConflictReload(m, fmt.Sprintf("Квитанция зафиксировала отказ сервера (HTTP %d).", res.Receipt.Status))
 }
 
 func (s *State) findWriteModal(opSeq uint64) *WriteModalState {
@@ -427,17 +485,28 @@ func (s *State) handleWriteModalKey(k Key, pageHeight int) Action {
 	if m.Stage == WriteStageSelect && m.EditingNote {
 		return m.handleNoteEditKey(k)
 	}
+	if k.Code == KeyPaste {
+		// Bracketed paste is strictly ignored outside the note editor so pasted
+		// newlines or characters can never advance confirmation or submit.
+		return Action{Kind: ActionNone}
+	}
 	switch m.Stage {
 	case WriteStageLoading:
 		if isBackKey(k) {
 			s.popView()
 			return s.refreshActionForCurrentView()
 		}
+		if m.HistoryClipped && (matchRune(k, "rRкК") || k.Code == KeyEnter) {
+			m.LoadGen++
+			m.HistoryClipped = false
+			m.StatusMessage = "Продолжаем поиск вопроса в истории…"
+			return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
+		}
 		return Action{Kind: ActionNone}
 	case WriteStageSelect:
-		return s.handleWriteSelectKey(m, k)
+		return s.handleWriteSelectKey(cur, m, k, pageHeight)
 	case WriteStageConfirm:
-		return s.handleWriteConfirmKey(m, k)
+		return s.handleWriteConfirmKey(cur, m, k, pageHeight)
 	default:
 		return s.handleWriteOutcomeStageKey(cur, m, k, pageHeight)
 	}
@@ -448,13 +517,15 @@ func (s *State) handleWriteOutcomeStageKey(cur *ViewFrame, m *WriteModalState, k
 		s.popView()
 		return s.refreshActionForCurrentView()
 	}
+	if applyDetailScrollKey(cur, k, pageHeight) {
+		return Action{Kind: ActionNone}
+	}
 	switch m.Stage {
 	case WriteStageDone, WriteStageError:
 		if k.Code == KeyEnter {
 			s.popView()
 			return s.refreshActionForCurrentView()
 		}
-		applyDetailScrollKey(cur, k, pageHeight)
 	case WriteStageConflict:
 		if matchRune(k, "rRкК") || k.Code == KeyEnter {
 			return s.resumeAfterWriteConflict(m)
@@ -469,6 +540,7 @@ func (s *State) handleWriteOutcomeStageKey(cur *ViewFrame, m *WriteModalState, k
 		if matchRune(k, "yYнН") || k.Code == KeyEnter {
 			m.Stage = WriteStageSubmitting
 			m.StatusMessage = "Повторная отправка с тем же ключом идемпотентности…"
+			s.resetWriteModalScroll(m.OpSeq)
 			return Action{Kind: ActionSubmitWrite, WriteOpSeq: m.OpSeq}
 		}
 	}
@@ -476,14 +548,27 @@ func (s *State) handleWriteOutcomeStageKey(cur *ViewFrame, m *WriteModalState, k
 }
 
 func (s *State) resumeAfterWriteConflict(m *WriteModalState) Action {
+	if m.ConflictReloadPending {
+		return Action{Kind: ActionNone}
+	}
+	if !m.ConflictReloadSucceeded {
+		m.ConflictReloadPending = true
+		m.LoadGen++
+		m.StatusMessage = "Перечитываем актуальное состояние… Черновик комментария сохранён."
+		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
+	}
 	if m.Kind == WriteKindAnswerDecision {
 		if m.Decision != nil && m.Decision.Choice == "" {
 			m.ErrorMessage = ""
 			m.StatusMessage = ""
 			m.Stage = WriteStageSelect
+			s.resetWriteModalScroll(m.OpSeq)
 			return Action{Kind: ActionNone}
 		}
-		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq}
+		m.ConflictReloadPending = true
+		m.ConflictReloadSucceeded = false
+		m.LoadGen++
+		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 	}
 	if m.PlanApproval != nil {
 		switch m.PlanApproval.Status {
@@ -497,6 +582,7 @@ func (s *State) resumeAfterWriteConflict(m *WriteModalState) Action {
 			m.ErrorMessage = ""
 			m.StatusMessage = ""
 			m.Stage = WriteStageSelect
+			s.resetWriteModalScroll(m.OpSeq)
 			return Action{Kind: ActionNone}
 		case domain.PlanApprovalResearchBlocked:
 			m.Kind = WriteKindResearchRetry
@@ -508,10 +594,14 @@ func (s *State) resumeAfterWriteConflict(m *WriteModalState) Action {
 			m.ErrorMessage = ""
 			m.StatusMessage = ""
 			m.Stage = WriteStageSelect
+			s.resetWriteModalScroll(m.OpSeq)
 			return Action{Kind: ActionNone}
 		}
 	}
-	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq}
+	m.ConflictReloadPending = true
+	m.ConflictReloadSucceeded = false
+	m.LoadGen++
+	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 }
 
 func (m *WriteModalState) handleNoteEditKey(k Key) Action {
@@ -530,22 +620,70 @@ func (m *WriteModalState) handleNoteEditKey(k Key) Action {
 			m.Note += string(k.Rune)
 		}
 		return Action{Kind: ActionNone}
+	case KeyPaste:
+		m.appendPastedNoteText(k.Text)
+		return Action{Kind: ActionNone}
 	}
 	return Action{Kind: ActionNone}
 }
 
-func (s *State) handleWriteSelectKey(m *WriteModalState, k Key) Action {
+func (m *WriteModalState) appendPastedNoteText(raw string) {
+	// Collapse pasted CR/LF into single spaces and append only printable runes
+	// within RequestPlanDecisionMaxNoteBytes without ever triggering Enter/Confirm.
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+			prevSpace = r == ' '
+		}
+	}
+	for _, r := range b.String() {
+		s := string(r)
+		if len(m.Note)+len(s) > domain.RequestPlanDecisionMaxNoteBytes {
+			break
+		}
+		m.Note += s
+	}
+}
+
+func (s *State) handleWriteSelectKey(cur *ViewFrame, m *WriteModalState, k Key, pageHeight int) Action {
 	if isBackKey(k) {
 		s.popView()
 		return s.refreshActionForCurrentView()
 	}
-	if m.Kind == WriteKindAnswerDecision {
-		return m.handleSelectDecisionKey(k)
+	switch k.Code {
+	case KeyPageUp:
+		cur.scrollToEnd = false
+		cur.Scroll = max(0, cur.Scroll-max(1, pageHeight/2))
+		return Action{Kind: ActionNone}
+	case KeyPageDown:
+		if !cur.scrollToEnd {
+			cur.Scroll += max(1, pageHeight/2)
+		}
+		return Action{Kind: ActionNone}
+	case KeyHome:
+		cur.scrollToEnd = false
+		cur.Scroll = 0
+		return Action{Kind: ActionNone}
+	case KeyEnd:
+		cur.scrollToEnd = true
+		return Action{Kind: ActionNone}
 	}
-	return m.handleSelectPlanKey(k)
+	if m.Kind == WriteKindAnswerDecision {
+		return s.handleSelectDecisionKey(cur, m, k)
+	}
+	return s.handleSelectPlanKey(cur, m, k)
 }
 
-func (m *WriteModalState) handleSelectDecisionKey(k Key) Action {
+func (s *State) handleSelectDecisionKey(cur *ViewFrame, m *WriteModalState, k Key) Action {
 	if m.Decision == nil || len(m.Decision.Options) == 0 {
 		return Action{Kind: ActionNone}
 	}
@@ -563,11 +701,13 @@ func (m *WriteModalState) handleSelectDecisionKey(k Key) Action {
 	case k.Code == KeyEnter:
 		m.ErrorMessage = ""
 		m.Stage = WriteStageConfirm
+		cur.Scroll = 0
+		cur.scrollToEnd = false
 	}
 	return Action{Kind: ActionNone}
 }
 
-func (m *WriteModalState) handleSelectPlanKey(k Key) Action {
+func (s *State) handleSelectPlanKey(cur *ViewFrame, m *WriteModalState, k Key) Action {
 	if matchRune(k, "eEуУ") {
 		m.EditingNote = true
 		m.ErrorMessage = ""
@@ -591,12 +731,15 @@ func (m *WriteModalState) handleSelectPlanKey(k Key) Action {
 			m.PlanAction = nextPlanAction(m.PlanAction)
 			m.ErrorMessage = ""
 		case k.Code == KeyEnter:
-			if m.PlanAction == domain.PlanDecisionRevise && strings.TrimSpace(m.Note) == "" {
-				m.ErrorMessage = "Для доработки (revise) нужен комментарий — нажмите e для ввода."
+			if (m.PlanAction == domain.PlanDecisionRevise || m.PlanAction == domain.PlanDecisionReject) && strings.TrimSpace(m.Note) == "" {
+				m.ErrorMessage = "Для доработки (revise) и отклонения (reject) требуется комментарий — нажмите e для ввода."
+				cur.scrollToEnd = true
 				return Action{Kind: ActionNone}
 			}
 			m.ErrorMessage = ""
 			m.Stage = WriteStageConfirm
+			cur.Scroll = 0
+			cur.scrollToEnd = false
 		}
 		return Action{Kind: ActionNone}
 	}
@@ -609,8 +752,15 @@ func (m *WriteModalState) handleSelectPlanKey(k Key) Action {
 		m.PlanAction = domain.PlanDecisionReject
 		m.ErrorMessage = ""
 	case k.Code == KeyEnter:
+		if m.PlanAction == domain.PlanDecisionReject && strings.TrimSpace(m.Note) == "" {
+			m.ErrorMessage = "Для отклонения (reject) требуется комментарий — нажмите e для ввода."
+			cur.scrollToEnd = true
+			return Action{Kind: ActionNone}
+		}
 		m.ErrorMessage = ""
 		m.Stage = WriteStageConfirm
+		cur.Scroll = 0
+		cur.scrollToEnd = false
 	}
 	return Action{Kind: ActionNone}
 }
@@ -637,15 +787,22 @@ func prevPlanAction(cur string) string {
 	}
 }
 
-func (s *State) handleWriteConfirmKey(m *WriteModalState, k Key) Action {
+func (s *State) handleWriteConfirmKey(cur *ViewFrame, m *WriteModalState, k Key, pageHeight int) Action {
 	if isBackKey(k) {
 		m.Stage = WriteStageSelect
+		cur.Scroll = 0
+		cur.scrollToEnd = false
+		return Action{Kind: ActionNone}
+	}
+	if applyDetailScrollKey(cur, k, pageHeight) {
 		return Action{Kind: ActionNone}
 	}
 	if matchRune(k, "yYнН") || k.Code == KeyEnter {
 		m.lockSubmissionPayload()
 		m.Stage = WriteStageSubmitting
 		m.StatusMessage = "Отправка подтверждённого ответа в arteld…"
+		cur.Scroll = 0
+		cur.scrollToEnd = false
 		return Action{Kind: ActionSubmitWrite, WriteOpSeq: m.OpSeq}
 	}
 	return Action{Kind: ActionNone}
@@ -677,6 +834,11 @@ func (m *WriteModalState) lockSubmissionPayload() {
 		m.FrozenPlanDecision = m.PlanAction
 		m.FrozenVersion = m.ExpectedVersion
 		m.FrozenNote = strings.TrimSpace(m.Note)
+		if m.Kind == WriteKindResearchRetry && m.PlanAction == domain.PlanDecisionReject {
+			m.FrozenBlockID = m.ExpectedBlockID
+		} else {
+			m.FrozenBlockID = ""
+		}
 	}
 }
 
@@ -696,7 +858,11 @@ func renderWriteModalBody(s *State, cur *ViewFrame, width, bodyHeight int) []sty
 	}
 	switch m.Stage {
 	case WriteStageLoading:
-		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка актуальных данных цели…", style: ansiYellow})
+		msg := "  Загрузка актуальных данных цели…"
+		if m.StatusMessage != "" {
+			msg = "  " + m.StatusMessage
+		}
+		lines = append(lines, styledLine{}, styledLine{text: msg, style: ansiYellow})
 	case WriteStageSelect:
 		lines = appendWriteSelectLines(lines, m, width, sec)
 	case WriteStageConfirm:
@@ -733,7 +899,7 @@ func writeModalTitleRU(m *WriteModalState) string {
 func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
 	if m.Kind == WriteKindAnswerDecision && m.Decision != nil {
 		lines = appendWrappedSection(lines, "Вопрос:", m.Decision.Question, width, ansiBold, sec)
-		lines = append(lines, styledLine{}, styledLine{text: " Выберите вариант (↑/↓ или 1..9, затем Enter для подтверждения):", style: ansiBoldCyn})
+		lines = append(lines, styledLine{}, styledLine{text: " Выберите вариант (↑/↓ или 1..9, PgUp/PgDn прокрутка, Enter — подтверждение):", style: ansiBoldCyn})
 		for i, opt := range m.Decision.Options {
 			prefix := fmt.Sprintf("  %d. ", i+1)
 			style := ""
@@ -745,25 +911,40 @@ func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, s
 			if opt == m.Decision.Recommendation {
 				label += " [рекомендовано]"
 			}
-			lines = append(lines, styledLine{text: Truncate(prefix+label, width), style: style})
+			indent := strings.Repeat(" ", DisplayWidth(prefix))
+			wrapped := WrapPreservingSpaces(label, max(10, width-DisplayWidth(prefix)))
+			for j, wl := range wrapped {
+				if j == 0 {
+					lines = append(lines, styledLine{text: prefix + wl, style: style})
+				} else {
+					lines = append(lines, styledLine{text: indent + wl, style: style})
+				}
+			}
 		}
 		return lines
 	}
+	// Place action controls, note editor, and validation error BEFORE the full
+	// proposal text so they stay immediately visible even on long proposals.
+	lines = appendPlanControlsLines(lines, m, width, sec)
 	if m.Proposal != nil && m.Proposal.ProposalText != "" {
 		lines = appendWrappedSection(lines, fmt.Sprintf("Предложение плана v%d (база %s):", m.Proposal.Version, ShortID(m.Proposal.BaseRevision)), m.Proposal.ProposalText, width, "", sec)
 	}
+	return lines
+}
+
+func appendPlanControlsLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
 	if m.PlanApproval != nil && m.PlanApproval.BlockReasonCode != "" {
 		lines = append(lines, styledLine{}, styledLine{
 			text:  " Причина блокировки: " + SanitizeInline(m.PlanApproval.BlockReasonCode) + " · блок " + ShortID(m.ExpectedBlockID),
 			style: ansiRed,
 		})
 	}
-	lines = append(lines, styledLine{}, styledLine{text: " Выберите действие (↑/↓ или 1..3, e — комментарий, Enter — к подтверждению):", style: ansiBoldCyn})
+	lines = append(lines, styledLine{}, styledLine{text: " Выберите действие (↑/↓ или 1..3, e — комментарий, PgUp/Dn — прокрутка, Enter — подтверждение):", style: ansiBoldCyn})
 	if m.Kind == WriteKindPlanDecision {
 		opts := []struct{ key, act, label string }{
 			{"1", domain.PlanDecisionApprove, "Одобрить план (approve) — разблокировать запуск координатора"},
 			{"2", domain.PlanDecisionRevise, "Отправить на доработку (revise) — требуется комментарий"},
-			{"3", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request"},
+			{"3", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request (требуется комментарий)"},
 		}
 		for _, o := range opts {
 			p := "  " + o.key + ". "
@@ -772,12 +953,18 @@ func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, s
 				p = "> " + o.key + ". "
 				st = ansiReverse
 			}
-			lines = append(lines, styledLine{text: Truncate(p+o.label, width), style: st})
+			for j, wl := range WrapText(o.label, max(10, width-DisplayWidth(p))) {
+				if j == 0 {
+					lines = append(lines, styledLine{text: p + wl, style: st})
+				} else {
+					lines = append(lines, styledLine{text: "     " + wl, style: st})
+				}
+			}
 		}
 	} else {
 		opts := []struct{ key, act, label string }{
 			{"1", "retry", "Повторить исследование плана (research-retry)"},
-			{"2", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request"},
+			{"2", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request (требуется комментарий)"},
 		}
 		for _, o := range opts {
 			p := "  " + o.key + ". "
@@ -786,7 +973,13 @@ func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, s
 				p = "> " + o.key + ". "
 				st = ansiReverse
 			}
-			lines = append(lines, styledLine{text: Truncate(p+o.label, width), style: st})
+			for j, wl := range WrapText(o.label, max(10, width-DisplayWidth(p))) {
+				if j == 0 {
+					lines = append(lines, styledLine{text: p + wl, style: st})
+				} else {
+					lines = append(lines, styledLine{text: "     " + wl, style: st})
+				}
+			}
 		}
 	}
 	noteLabel := " Комментарий (нажмите e для ввода):"
@@ -800,42 +993,45 @@ func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, s
 	} else if noteVal == "" {
 		noteVal = "(пусто)"
 	}
-	lines = append(lines, styledLine{text: "  " + Truncate(noteVal, max(10, width-2))})
+	for _, wl := range WrapPreservingSpaces(noteVal, max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl})
+	}
 	if m.ErrorMessage != "" {
-		lines = append(lines, styledLine{}, styledLine{text: " ! " + SanitizeInline(m.ErrorMessage), style: ansiBoldRed})
+		lines = append(lines, styledLine{})
+		for _, wl := range WrapText("! "+SanitizeInline(m.ErrorMessage), max(10, width-2)) {
+			lines = append(lines, styledLine{text: " " + wl, style: ansiBoldRed})
+		}
 	}
 	return lines
 }
 
 func appendWriteConfirmLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
-	lines = append(lines, styledLine{}, styledLine{
-		text:  " ПОДТВЕРЖДЕНИЕ ОТПРАВКИ — проверьте точные параметры:",
-		style: ansiBoldYel,
-	})
-	lines = append(lines, styledLine{text: fmt.Sprintf("  Запрос: %s", m.RequestID)})
+	lines = append(lines, styledLine{},
+		styledLine{text: " ПОДТВЕРЖДЕНИЕ ОТПРАВКИ — проверьте точные параметры:", style: ansiBoldYel},
+		styledLine{text: "  [y / Enter] Подтвердить и отправить   ·   [Esc] Назад без отправки", style: ansiBoldCyn},
+		styledLine{text: fmt.Sprintf("  Запрос: %s", m.RequestID)},
+	)
 	if m.Kind == WriteKindAnswerDecision && m.Decision != nil {
 		choice := ""
 		if m.SelectedOptionIdx >= 0 && m.SelectedOptionIdx < len(m.Decision.Options) {
 			choice = FormatExactRepr(m.Decision.Options[m.SelectedOptionIdx], sec)
 		}
-		lines = append(lines,
-			styledLine{text: fmt.Sprintf("  Вопрос: %s", m.DecisionID)},
-			styledLine{text: Truncate("  Выбранный вариант: "+choice, width), style: ansiBoldGrn},
-		)
-	} else {
-		lines = append(lines,
-			styledLine{text: fmt.Sprintf("  Действие: %s · ожидаемая версия: v%d", m.PlanAction, m.ExpectedVersion), style: ansiBoldGrn},
-		)
-		if m.Kind == WriteKindResearchRetry && m.PlanAction == "retry" && m.ExpectedBlockID != "" {
-			lines = append(lines, styledLine{text: fmt.Sprintf("  Идентификатор блокировки: %s", m.ExpectedBlockID)})
+		lines = append(lines, styledLine{text: fmt.Sprintf("  Вопрос: %s", m.DecisionID)})
+		lines = append(lines, styledLine{text: "  Выбранный вариант:", style: ansiBoldGrn})
+		for _, wl := range WrapPreservingSpaces(choice, max(10, width-4)) {
+			lines = append(lines, styledLine{text: "    " + wl, style: ansiBoldGrn})
 		}
-		if strings.TrimSpace(m.Note) != "" {
-			lines = appendWrappedSection(lines, "Комментарий:", strings.TrimSpace(m.Note), width, "", sec)
-		}
+		return lines
 	}
-	lines = append(lines, styledLine{},
-		styledLine{text: "  [y / Enter] Подтвердить и отправить   ·   [Esc] Назад без отправки", style: ansiBoldCyn},
+	lines = append(lines,
+		styledLine{text: fmt.Sprintf("  Действие: %s · ожидаемая версия: v%d", m.PlanAction, m.ExpectedVersion), style: ansiBoldGrn},
 	)
+	if m.Kind == WriteKindResearchRetry && m.ExpectedBlockID != "" {
+		lines = append(lines, styledLine{text: fmt.Sprintf("  Идентификатор блокировки: %s", m.ExpectedBlockID)})
+	}
+	if strings.TrimSpace(m.Note) != "" {
+		lines = appendWrappedSection(lines, "Комментарий:", strings.TrimSpace(m.Note), width, "", sec)
+	}
 	return lines
 }
 
@@ -852,9 +1048,13 @@ func appendWriteConflictLines(lines []styledLine, m *WriteModalState, width int,
 	if strings.TrimSpace(m.Note) != "" {
 		lines = appendWrappedSection(lines, "Сохранённый черновик комментария:", strings.TrimSpace(m.Note), width, ansiCyan, sec)
 	}
-	lines = append(lines, styledLine{},
-		styledLine{text: "  [r / Enter] Продолжить с актуальной версией (без автоприменения)   ·   [Esc] Закрыть", style: ansiBoldCyn},
-	)
+	actionLine := "  [r / Enter] Продолжить с актуальной версией (без автоприменения)   ·   [Esc] Закрыть"
+	if m.ConflictReloadPending {
+		actionLine = "  Ожидание перечитывания актуального состояния…   ·   [Esc] Закрыть"
+	} else if !m.ConflictReloadSucceeded {
+		actionLine = "  [r / Enter] Повторить загрузку актуального состояния   ·   [Esc] Закрыть"
+	}
+	lines = append(lines, styledLine{}, styledLine{text: actionLine, style: ansiBoldCyn})
 	return lines
 }
 
@@ -898,12 +1098,12 @@ func formatWriteModalFooter(m *WriteModalState, width int) string {
 			case m.EditingNote:
 				text = " Ввод комментария · Enter/Esc завершить ввод · Backspace удалить"
 			case m.Kind == WriteKindAnswerDecision:
-				text = " ↑/↓ или 1..9 вариант · Enter к подтверждению · Esc отмена"
+				text = " ↑/↓ или 1..9 вариант · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
 			default:
-				text = " ↑/↓ или 1..3 действие · e комментарий · Enter к подтверждению · Esc отмена"
+				text = " ↑/↓ или 1..3 действие · e комментарий · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
 			}
 		case WriteStageConfirm:
-			text = " y/Enter подтвердить отправку · Esc назад без отправки"
+			text = " y/Enter подтвердить отправку · ↑/↓ прокрутка · Esc назад без отправки"
 		case WriteStageUncertain:
 			text = " r/Enter сверить по квитанции · Esc закрыть без повтора"
 		case WriteStageRetryConfirm:

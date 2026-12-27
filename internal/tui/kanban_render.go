@@ -49,7 +49,7 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 		)
 	}
 	if t.GroupByRequest {
-		return renderKanbanRequestTreeBody(s, t, headerLines, width, bodyHeight, now)
+		return renderKanbanRequestTreeBody(s, t, headerLines, width, bodyHeight)
 	}
 	cols := buildTaskColumns(t.Tasks)
 	t.reconcileSelection()
@@ -1065,11 +1065,13 @@ func appendRequestSharedFilesLines(lines []styledLine, s *State, d *RequestDetai
 	for _, peer := range snap.SharedFiles {
 		obsTime, ageText := formatFilesSnapshotAge(peer.ObservedAt, d.FilesFetchedAt, now)
 		header := fmt.Sprintf("Запрос %s", ShortID(peer.RequestID))
-		if peer.ProjectID != snap.ProjectID && peer.ProjectName != "" {
-			header += " [" + SanitizeInline(peer.ProjectName) + "]"
+		safeProj := SanitizeInline(RedactSecret(peer.ProjectName, s.Secret))
+		safeGoal := SanitizeInline(RedactSecret(peer.RequestGoal, s.Secret))
+		if peer.ProjectID != snap.ProjectID && safeProj != "" {
+			header += " [" + safeProj + "]"
 		}
-		if peer.RequestGoal != "" {
-			header += ": " + SanitizeInline(peer.RequestGoal)
+		if safeGoal != "" {
+			header += ": " + safeGoal
 		}
 		header += fmt.Sprintf(" (набл. %s, %s)", obsTime, ageText)
 		if peer.Incomplete {

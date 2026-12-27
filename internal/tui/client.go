@@ -50,8 +50,9 @@ type channelTailState struct {
 	caughtUp bool
 }
 
-// Client is a strictly read-only HTTP observer for arteld.
-// It only issues GET requests and never mutates daemon state.
+// Client is a loopback HTTP client for arteld. It is strictly read-only by
+// default (refusing all POST mutations) and permits owner write mutations only
+// when explicitly constructed with write mode enabled (--write).
 type Client struct {
 	endpoint     string
 	token        string

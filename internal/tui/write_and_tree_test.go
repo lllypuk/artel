@@ -45,7 +45,7 @@ func TestTUIReadOnlyModeZeroPOSTs(t *testing.T) {
 	if _, err := c.AnswerDecision(t.Context(), reqID, decID, key, "opt-1"); !errors.Is(err, ErrWriteModeDisabled) {
 		t.Fatalf("AnswerDecision in read-only mode: got %v, want ErrWriteModeDisabled", err)
 	}
-	if _, err := c.DecideRequestPlan(t.Context(), reqID, key, 1, domain.PlanDecisionApprove, ""); !errors.Is(err, ErrWriteModeDisabled) {
+	if _, err := c.DecideRequestPlan(t.Context(), reqID, key, 1, domain.PlanDecisionApprove, "", ""); !errors.Is(err, ErrWriteModeDisabled) {
 		t.Fatalf("DecideRequestPlan in read-only mode: got %v, want ErrWriteModeDisabled", err)
 	}
 	if _, err := c.RetryRequestResearch(t.Context(), reqID, key, 0, uuid.NewV4().String(), ""); !errors.Is(err, ErrWriteModeDisabled) {
@@ -337,17 +337,183 @@ func TestWriteModalConflictReloadsAndPreservesDraftWithoutAutoApply(t *testing.T
 		OpSeq: m.OpSeq,
 		Err:   &WriteHTTPStatusError{StatusCode: http.StatusConflict, Code: "conflict", Message: "proposal version mismatch"},
 	})
-	if followup.Kind != ActionLoadWriteTarget || m.Stage != WriteStageConflict {
-		t.Fatalf("expected conflict reload, got followup=%+v stage=%s", followup, m.Stage)
+	if followup.Kind != ActionLoadWriteTarget || m.Stage != WriteStageConflict || !m.ConflictReloadPending {
+		t.Fatalf("expected pending conflict reload, got followup=%+v stage=%s pending=%v", followup, m.Stage, m.ConflictReloadPending)
 	}
+	// Pressing Enter/r while conflict reload is pending MUST NOT resume stale v1 target.
+	if actPending := s.HandleKey(Key{Code: KeyEnter}, 30); actPending.Kind != ActionNone || m.Stage != WriteStageConflict {
+		t.Fatalf("Enter while reload pending must stay blocked in conflict, got act=%+v stage=%s", actPending, m.Stage)
+	}
+	// Failed conflict reload: Enter/r retries reload instead of resuming stale v1.
+	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: m.OpSeq, LoadGen: followup.WriteLoadGen, Err: ErrUnavailable})
+	retryLoad := s.HandleKey(Key{Code: KeyEnter}, 30)
+	if retryLoad.Kind != ActionLoadWriteTarget || m.Stage != WriteStageConflict || retryLoad.WriteLoadGen <= followup.WriteLoadGen {
+		t.Fatalf("failed reload resume must re-trigger load, got %+v stage=%s", retryLoad, m.Stage)
+	}
+	// Stale LoadGen result is ignored.
 	paV2 := &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalAwaitingApproval, CurrentProposalVersion: 2}
+	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: m.OpSeq, LoadGen: followup.WriteLoadGen, PlanApproval: paV2})
+	if m.ConflictReloadSucceeded || m.ExpectedVersion != 1 {
+		t.Fatalf("stale LoadGen result must be ignored: succeeded=%v ver=%d", m.ConflictReloadSucceeded, m.ExpectedVersion)
+	}
+	// Fresh LoadGen succeeds: stays in WriteStageConflict, updates version=2, preserves Note draft.
 	s.ApplyWriteLoadResult(WriteLoadResult{
 		OpSeq:        m.OpSeq,
+		LoadGen:      retryLoad.WriteLoadGen,
 		PlanApproval: paV2,
 		Proposal:     &domain.RequestProposal{RequestID: reqID, Version: 2, BaseRevision: strings.Repeat("b", 40), ProposalText: "Plan v2"},
 	})
-	if m.Stage != WriteStageConflict || m.Note != "Keep q and r?" || m.ExpectedVersion != 2 {
-		t.Fatalf("conflict reload must stay in WriteStageConflict, update version=2, and preserve Note draft: stage=%s ver=%d note=%q", m.Stage, m.ExpectedVersion, m.Note)
+	if m.Stage != WriteStageConflict || !m.ConflictReloadSucceeded || m.Note != "Keep q and r?" || m.ExpectedVersion != 2 {
+		t.Fatalf("conflict reload must stay in WriteStageConflict, update version=2, and preserve Note draft: stage=%s ok=%v ver=%d note=%q", m.Stage, m.ConflictReloadSucceeded, m.ExpectedVersion, m.Note)
+	}
+}
+
+func TestWriteModalRevmux01Hardening(t *testing.T) {
+	t.Run("reject_requires_nonblank_note_in_both_branches", testWriteModalRejectNoteAndPaste)
+	t.Run("collapsed_card_toggle_and_secret_redaction_and_long_options", testWriteModalCollapsedToggleAndRedaction)
+	t.Run("incomplete_receipt_and_bracketed_paste_reader_and_no_transport_replay", testWriteModalReceiptAndPasteTransport)
+}
+
+func testWriteModalRejectNoteAndPaste(t *testing.T) {
+	reqID := uuid.NewV4().String()
+	s := NewState("http://127.0.0.1:7331")
+	s.WriteEnabled = true
+	pa := &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalResearchBlocked, CurrentProposalVersion: 0, BlockID: uuid.NewV4().String()}
+	act := s.openWriteModalForPlan(reqID, "Alpha", "Blocked", WriteKindResearchRetry, pa)
+	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: act.WriteOpSeq, LoadGen: act.WriteLoadGen, PlanApproval: pa})
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: '2'}, 30)
+	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
+	m := s.CurrentView().WriteModal
+	if m.Stage != WriteStageSelect || m.ErrorMessage == "" {
+		t.Fatalf("blank reject note must stay in WriteStageSelect with error, got stage=%s err=%q", m.Stage, m.ErrorMessage)
+	}
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'e'}, 30)
+	_ = s.HandleKey(Key{Code: KeyPaste, Text: "Reason line 1\n\n\nline 2"}, 30)
+	if !m.EditingNote || m.Stage != WriteStageSelect || m.Note != "Reason line 1 line 2" {
+		t.Fatalf("bracketed paste must stay in editor and flatten newlines, got editing=%v stage=%s note=%q", m.EditingNote, m.Stage, m.Note)
+	}
+	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
+	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 30)
+	if m.FrozenBlockID != pa.BlockID {
+		t.Fatalf("blocked plan reject must lock FrozenBlockID=%q, got %q", pa.BlockID, m.FrozenBlockID)
+	}
+}
+
+func testWriteModalCollapsedToggleAndRedaction(t *testing.T) {
+	req1 := uuid.NewV4().String()
+	req2 := uuid.NewV4().String()
+	c1 := uuid.NewV4().String()
+	c2 := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+	s := NewState("http://127.0.0.1:7331")
+	s.Secret = "SUPER_SECRET_OWNER_TOKEN_XYZ_999"
+	s.Status = StatusFresh
+	s.HasSnapshot = true
+	_ = s.openKanbanTasks("")
+	now := time.Now().UTC()
+	kt := s.CurrentView().KanbanTasks
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey: kt.queryKey(s.KanbanTasksLimit), FetchedAt: now,
+		Report: store.KanbanTasksReport{
+			AsOf:     now.Format(time.RFC3339Nano),
+			Projects: []store.KanbanProject{{ID: projID, Name: "Alpha"}},
+			Tasks: []store.KanbanTaskItem{
+				{ID: "card:" + c1, Kind: "card", ProjectID: projID, ProjectName: "Alpha", RequestID: req1, RequestGoal: "R1", CardID: &c1, Title: "C1", BoardStage: "development"},
+				{ID: "card:" + c2, Kind: "card", ProjectID: projID, ProjectName: "Alpha", RequestID: req2, RequestGoal: "R2", CardID: &c2, Title: "C2", BoardStage: "review"},
+			},
+		},
+	})
+	kt.CollapsedRequests = map[string]bool{req2: true}
+	kt.TreeLastIdx = 0
+	kt.SelectedID = "card:" + c2
+	kt.toggleGroupByRequest()
+	if kt.TreeSelectedKey != "req:"+req2 {
+		t.Fatalf("toggling to tree with collapsed card must select req:%s, got %q", req2, kt.TreeSelectedKey)
+	}
+
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewRequest,
+		Request: &RequestDetail{
+			RequestID: req1, ProjectName: "Alpha", Loaded: true,
+			Request:        &domain.Request{ID: req1, ProjectID: projID, Goal: "R1", State: "in_progress"},
+			FilesFetchedAt: now,
+			Files: &RequestFilesSnapshot{
+				ObservedAt: now.Format(time.RFC3339Nano), ProjectID: projID, RequestID: req1, Available: true,
+				Files: []string{"a.go"},
+				SharedFiles: []RequestSharedFilesPeer{{
+					RequestID: req2, ProjectID: projID, ProjectName: "Alpha",
+					RequestGoal: "Goal with " + s.Secret + " inside",
+					ObservedAt:  now.Format(time.RFC3339Nano), Files: []string{"a.go"},
+				}},
+			},
+		},
+	})
+	rendered := strings.Join(RenderPlainLines(s, 36, 40, now), "\n")
+	if strings.Contains(rendered, "SUPER_SECRET") || strings.Contains(rendered, "TOKEN_XYZ_999") {
+		t.Fatalf("owner secret leaked across wrapped shared-file peer lines:\n%s", rendered)
+	}
+
+	s.WriteEnabled = true
+	prefix := strings.Repeat("option-prefix-", 7)
+	opt1, opt2 := prefix+"TAIL-ALPHA", prefix+"TAIL-BETA"
+	dec := &domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: req1, Question: "Pick?", Options: []string{opt1, opt2}, Recommendation: opt1}
+	_ = s.openWriteModalForDecision(req1, "Alpha", "R1", dec.ID, dec)
+	selOut := strings.Join(RenderPlainLines(s, 60, 30, now), "\n")
+	if !strings.Contains(selOut, "TAIL-ALPHA") || !strings.Contains(selOut, "TAIL-BETA") {
+		t.Fatalf("long options truncated in Select:\n%s", selOut)
+	}
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: '2'}, 30)
+	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
+	confOut := strings.Join(RenderPlainLines(s, 60, 30, now), "\n")
+	if !strings.Contains(confOut, "TAIL-BETA") {
+		t.Fatalf("long selected option truncated in Confirm:\n%s", confOut)
+	}
+}
+
+func testWriteModalReceiptAndPasteTransport(t *testing.T) {
+	keys := StartKeyReader(strings.NewReader("\x1b[200~hello\r\n\nworld\x1b[201~"))
+	var got []Key
+	for k := range keys {
+		got = append(got, k)
+	}
+	if len(got) != 1 || got[0].Code != KeyPaste || !strings.Contains(got[0].Text, "hello") {
+		t.Fatalf("expected single KeyPaste from bracketed paste, got %+v", got)
+	}
+
+	var postCount atomic.Int64
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/acp/v1/receipts/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		if r.Method == http.MethodPost {
+			postCount.Add(1)
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, "drop", http.StatusBadGateway)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	c := newTestTUIClient(t, srv.URL, true)
+	if _, err := c.GetMutationReceipt(t.Context(), uuid.NewV4().String()); err == nil {
+		t.Fatal("expected error for incomplete {} receipt response")
+	}
+	_, _ = c.GetMutationReceipt(t.Context(), uuid.NewV4().String())
+	_, err := c.AnswerDecision(t.Context(), uuid.NewV4().String(), uuid.NewV4().String(), uuid.NewV4().String(), "yes")
+	var wErr *WriteHTTPStatusError
+	if !errors.As(err, &wErr) || !wErr.IsUncertain() {
+		t.Fatalf("expected uncertain error on dropped connection, got %v", err)
+	}
+	if postCount.Load() != 1 {
+		t.Fatalf("HTTP transport replayed dropped POST: got %d calls, want 1", postCount.Load())
 	}
 }
 
