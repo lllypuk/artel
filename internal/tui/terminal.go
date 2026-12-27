@@ -16,7 +16,6 @@ const (
 	enterAltScreen      = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H"
 	leaveAltScreen      = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l"
 	escDisambigTimeout  = 35 * time.Millisecond
-	pastePrefixTTL      = 2 * time.Second
 	maxBracketedPasteSz = 16 * 1024
 )
 
@@ -147,12 +146,11 @@ func StartKeyReader(r io.Reader) <-chan Key {
 }
 
 type keyStreamDecoder struct {
-	rawCh           <-chan []byte
-	keyCh           chan<- Key
-	pending         []byte
-	pastePrefix     int
-	pasteFromCSI    bool
-	pastePrefixTime time.Time
+	rawCh        <-chan []byte
+	keyCh        chan<- Key
+	pending      []byte
+	pastePrefix  int
+	pasteFromCSI bool
 }
 
 func decodeKeyStream(rawCh <-chan []byte, keyCh chan<- Key) {
@@ -168,9 +166,6 @@ func (d *keyStreamDecoder) run() {
 				return
 			}
 			d.pending = append(d.pending, chunk...)
-		}
-		if d.pastePrefix > 0 && time.Since(d.pastePrefixTime) > pastePrefixTTL {
-			d.resetPastePrefix()
 		}
 		if handled, done := d.stepPaste(); handled {
 			if done {
@@ -245,19 +240,16 @@ func (d *keyStreamDecoder) flushTimedOutFreshPrefix() {
 		d.keyCh <- Key{Code: KeyEsc}
 		d.pastePrefix = 1
 		d.pasteFromCSI = false
-		d.pastePrefixTime = time.Now()
 	case 2:
 		d.keyCh <- Key{Code: KeyEsc}
 		d.keyCh <- Key{Code: KeyRune, Rune: '['}
 		d.pastePrefix = 2
 		d.pasteFromCSI = false
-		d.pastePrefixTime = time.Now()
 	default:
 		// Incomplete CSI paste opener (\x1b[2, \x1b[20, \x1b[200): remember
 		// prefix without leaking parameter digits as ordinary keys.
 		d.pastePrefix = n
 		d.pasteFromCSI = true
-		d.pastePrefixTime = time.Now()
 	}
 }
 
@@ -271,7 +263,6 @@ func (d *keyStreamDecoder) flushContinuedPrefix(eof bool) {
 		d.resetPastePrefix()
 	} else {
 		d.pastePrefix += len(d.pending)
-		d.pastePrefixTime = time.Now()
 	}
 	d.pending = nil
 }
@@ -309,7 +300,6 @@ func (d *keyStreamDecoder) stepKey() (done bool) {
 			d.keyCh <- Key{Code: KeyEsc}
 			d.pastePrefix = 1
 			d.pasteFromCSI = false
-			d.pastePrefixTime = time.Now()
 		}
 		d.pending = d.pending[1:]
 		return false

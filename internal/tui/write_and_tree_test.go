@@ -566,6 +566,12 @@ func testPasteTransportFraming(t *testing.T) {
 			chunks: []string{"\x1bO", "\x1b[200~2\r\r\x1b[201~"},
 			want:   []Key{{Code: KeyPaste, Text: "2\r\r"}},
 		},
+		{
+			name:   "long_paused_csi_paste_opener_over_2s",
+			delay:  2100 * time.Millisecond,
+			chunks: []string{"\x1b[20", "0~2\r\r\x1b[201~"},
+			want:   []Key{{Code: KeyPaste, Text: "2\r\r"}},
+		},
 	}
 	for _, tc := range cases {
 		got := readKeysWithDelay(tc.delay, tc.chunks...)
