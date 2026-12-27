@@ -525,6 +525,23 @@ func testWriteModalReceiptAndPasteTransport(t *testing.T) {
 		t.Fatalf("expected single KeyPaste from fragmented/paused bracketed paste, got %+v", got)
 	}
 
+	// Opener split immediately after Esc across > 35ms timeout must still consume
+	// the delayed [200~... payload as KeyPaste with zero rune/Enter keys.
+	pr2, pw2 := io.Pipe()
+	go func() {
+		_, _ = pw2.Write([]byte("\x1b"))
+		time.Sleep(80 * time.Millisecond)
+		_, _ = pw2.Write([]byte("[200~2\r\n\n\n\x1b[201~"))
+		_ = pw2.Close()
+	}()
+	var got2 []Key
+	for k := range StartKeyReader(pr2) {
+		got2 = append(got2, k)
+	}
+	if len(got2) != 2 || got2[0].Code != KeyEsc || got2[1].Code != KeyPaste || !strings.HasPrefix(got2[1].Text, "2") {
+		t.Fatalf("delayed paste after Esc must emit only KeyEsc + KeyPaste (no rune/Enter), got %+v", got2)
+	}
+
 	var postCount atomic.Int64
 	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/acp/v1/receipts/") {
