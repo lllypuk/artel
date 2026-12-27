@@ -105,18 +105,44 @@ class DocumentationTests(unittest.TestCase):
                     with self.subTest(document=name, target=target):
                         self.assertFalse((ROOT / target).resolve().is_relative_to(archive))
 
-    def test_active_instruction_plan_paths_resolve(self):
+    def test_v3_archive_inbound_links_to_active_docs_resolve(self):
+        active_targets = {
+            (ROOT / path).resolve()
+            for path in (
+                "docs/roadmap.md",
+                "docs/plans/README.md",
+                "docs/plans/completed/README.md",
+                "docs/metrics.md",
+                "docs/architecture/README.md",
+                "docs/tui.md",
+            )
+        }
         checked = 0
-        for name in (*INSTRUCTIONS, "docs/roadmap.md", "docs/plans/README.md", "docs/plans/completed/README.md", "docs/architecture/README.md"):
-            paths = [
-                target
-                for target in re.findall(r"`(docs/[^`]+\.md)`", (ROOT / name).read_text())
-                if "<" not in target and ">" not in target
-            ]
-            for target in paths:
+        for name in (
+            "docs/experiments/agent-efficiency/20261223/README.md",
+            "docs/plans/completed/20261220-epic-research-queue.md",
+            "docs/plans/completed/20261224-request-first.md",
+            "docs/plans/completed/20261224-review-flow.md",
+            "docs/plans/completed/20261225-check-order.md",
+            "docs/plans/completed/20261225-flow-metrics.md",
+            "docs/plans/completed/20261225-no-handoff-recovery.md",
+            "docs/plans/completed/20261226-token-utility-pilot.md",
+        ):
+            doc_path = ROOT / name
+            for target in re.findall(r"\]\(([^)]+)\)", doc_path.read_text()):
+                if "://" in target:
+                    continue
+                file_part, _, anchor = target.partition("#")
+                if not file_part:
+                    continue
+                resolved = (doc_path.parent / file_part).resolve()
+                if resolved not in active_targets:
+                    continue
                 checked += 1
                 with self.subTest(document=name, target=target):
-                    self.assertTrue((ROOT / target).is_file())
+                    self.assertTrue(resolved.is_file())
+                    if anchor:
+                        self.assertIn(anchor, self._github_anchors(resolved))
         self.assertGreater(checked, 0)
 
     def test_operator_skill_stays_within_available_cli_contract(self):
