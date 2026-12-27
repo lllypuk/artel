@@ -316,7 +316,10 @@ func mapCSISequence(seq string) Key {
 
 func tryBracketedPasteStream(afterTimedOutEsc *bool, pending []byte, rawCh <-chan []byte, keyCh chan<- Key) (next []byte, handled, done bool) {
 	if *afterTimedOutEsc {
-		return tryDelayedPasteAfterEsc(afterTimedOutEsc, pending, rawCh, keyCh)
+		next, handled, done = tryDelayedPasteAfterEsc(afterTimedOutEsc, pending, rawCh, keyCh)
+		if handled {
+			return next, true, done
+		}
 	}
 	if bytes.HasPrefix(pending, bracketedPasteStart) {
 		rest, pasted, closed := consumeBracketedPaste(pending[len(bracketedPasteStart):], rawCh)
@@ -340,7 +343,8 @@ func tryBracketedPasteStream(afterTimedOutEsc *bool, pending []byte, rawCh <-cha
 
 // tryDelayedPasteAfterEsc recognizes the remainder of a bracketed-paste opener
 // ([200~) arriving after a standalone Esc timed out at escDisambigTimeout,
-// consuming the entire payload as KeyPaste instead of reparsing it as keys.
+// keeping partial prefixes buffered across pauses until completion, mismatch,
+// or EOF so the payload is always consumed as KeyPaste rather than keys.
 func tryDelayedPasteAfterEsc(afterTimedOutEsc *bool, pending []byte, rawCh <-chan []byte, keyCh chan<- Key) (next []byte, handled, done bool) {
 	if bytes.HasPrefix(pending, bracketedPasteTail) {
 		*afterTimedOutEsc = false
@@ -351,21 +355,6 @@ func tryDelayedPasteAfterEsc(afterTimedOutEsc *bool, pending []byte, rawCh <-cha
 		return rest, true, closed
 	}
 	if len(pending) > 0 && len(pending) < len(bracketedPasteTail) && bytes.HasPrefix(bracketedPasteTail, pending) {
-		if len(pending) == 1 {
-			timer := time.NewTimer(escDisambigTimeout)
-			select {
-			case chunk, ok := <-rawCh:
-				timer.Stop()
-				if !ok {
-					*afterTimedOutEsc = false
-					return pending, false, false
-				}
-				return append(pending, chunk...), true, false
-			case <-timer.C:
-				*afterTimedOutEsc = false
-				return pending, false, false
-			}
-		}
 		chunk, ok := <-rawCh
 		if !ok {
 			*afterTimedOutEsc = false

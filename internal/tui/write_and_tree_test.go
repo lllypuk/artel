@@ -504,43 +504,49 @@ func testWriteModalCollapsedToggleAndRedaction(t *testing.T) {
 	}
 }
 
-func testWriteModalReceiptAndPasteTransport(t *testing.T) {
-	// Fragmented bracketed-paste opener split across > 35ms timeout AND paused tail
-	// must emit a single KeyPaste with zero Esc/Enter keys.
+func readKeysWithDelay(delay time.Duration, chunks ...string) []Key {
 	pr, pw := io.Pipe()
 	go func() {
-		_, _ = pw.Write([]byte("\x1b[20"))
-		time.Sleep(80 * time.Millisecond)
-		_, _ = pw.Write([]byte("0~hello"))
-		time.Sleep(80 * time.Millisecond)
-		_, _ = pw.Write([]byte("\r\n\n\nworld\x1b[201~"))
+		for i, ch := range chunks {
+			if i > 0 {
+				time.Sleep(delay)
+			}
+			_, _ = pw.Write([]byte(ch))
+		}
 		_ = pw.Close()
 	}()
-	keys := StartKeyReader(pr)
 	var got []Key
-	for k := range keys {
+	for k := range StartKeyReader(pr) {
 		got = append(got, k)
 	}
+	return got
+}
+
+func testPasteTransportFraming(t *testing.T) {
+	// Fragmented bracketed-paste opener split across > 35ms timeout AND paused tail
+	// must emit a single KeyPaste with zero Esc/Enter keys.
+	got := readKeysWithDelay(80*time.Millisecond, "\x1b[20", "0~hello", "\r\n\n\nworld\x1b[201~")
 	if len(got) != 1 || got[0].Code != KeyPaste || !strings.Contains(got[0].Text, "hello") || !strings.Contains(got[0].Text, "world") {
 		t.Fatalf("expected single KeyPaste from fragmented/paused bracketed paste, got %+v", got)
 	}
 
-	// Opener split immediately after Esc across > 35ms timeout must still consume
-	// the delayed [200~... payload as KeyPaste with zero rune/Enter keys.
-	pr2, pw2 := io.Pipe()
-	go func() {
-		_, _ = pw2.Write([]byte("\x1b"))
-		time.Sleep(80 * time.Millisecond)
-		_, _ = pw2.Write([]byte("[200~2\r\n\n\n\x1b[201~"))
-		_ = pw2.Close()
-	}()
-	var got2 []Key
-	for k := range StartKeyReader(pr2) {
-		got2 = append(got2, k)
-	}
+	// Opener split immediately after Esc AND after '[' across > 35ms timeouts
+	// must still consume the delayed payload as KeyPaste with zero rune/Enter keys.
+	got2 := readKeysWithDelay(80*time.Millisecond, "\x1b", "[", "200~2\r\n\n\n\x1b[201~")
 	if len(got2) != 2 || got2[0].Code != KeyEsc || got2[1].Code != KeyPaste || !strings.HasPrefix(got2[1].Text, "2") {
-		t.Fatalf("delayed paste after Esc must emit only KeyEsc + KeyPaste (no rune/Enter), got %+v", got2)
+		t.Fatalf("double-paused paste after Esc+'[' must emit only KeyEsc + KeyPaste, got %+v", got2)
 	}
+
+	// Fresh full bracketed paste arriving after a standalone timed-out Esc must
+	// still be recognized as KeyPaste (never falling through to ordinary keys).
+	got3 := readKeysWithDelay(80*time.Millisecond, "\x1b", "\x1b[200~2\r\r\x1b[201~")
+	if len(got3) != 2 || got3[0].Code != KeyEsc || got3[1].Code != KeyPaste || got3[1].Text != "2\r\r" {
+		t.Fatalf("fresh bracketed paste after timed-out Esc must emit KeyEsc + KeyPaste, got %+v", got3)
+	}
+}
+
+func testWriteModalReceiptAndPasteTransport(t *testing.T) {
+	testPasteTransportFraming(t)
 
 	var postCount atomic.Int64
 	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
