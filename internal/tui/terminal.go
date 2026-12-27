@@ -16,12 +16,12 @@ const (
 	enterAltScreen      = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H"
 	leaveAltScreen      = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l"
 	escDisambigTimeout  = 35 * time.Millisecond
+	pastePrefixTTL      = 2 * time.Second
 	maxBracketedPasteSz = 16 * 1024
 )
 
 var (
 	bracketedPasteStart = []byte("\x1b[200~")
-	bracketedPasteTail  = []byte("[200~")
 	bracketedPasteEnd   = []byte("\x1b[201~")
 )
 
@@ -146,71 +146,189 @@ func StartKeyReader(r io.Reader) <-chan Key {
 	return keyCh
 }
 
+type keyStreamDecoder struct {
+	rawCh           <-chan []byte
+	keyCh           chan<- Key
+	pending         []byte
+	pastePrefix     int
+	pasteFromCSI    bool
+	pastePrefixTime time.Time
+}
+
 func decodeKeyStream(rawCh <-chan []byte, keyCh chan<- Key) {
-	defer close(keyCh)
-	var pending []byte
-	afterTimedOutEsc := false
+	(&keyStreamDecoder{rawCh: rawCh, keyCh: keyCh}).run()
+}
+
+func (d *keyStreamDecoder) run() {
+	defer close(d.keyCh)
 	for {
-		if len(pending) == 0 {
-			chunk, ok := <-rawCh
+		if len(d.pending) == 0 {
+			chunk, ok := <-d.rawCh
 			if !ok {
 				return
 			}
-			pending = append(pending, chunk...)
+			d.pending = append(d.pending, chunk...)
 		}
-		if next, handled, done := tryBracketedPasteStream(&afterTimedOutEsc, pending, rawCh, keyCh); handled {
-			pending = next
+		if d.pastePrefix > 0 && time.Since(d.pastePrefixTime) > pastePrefixTTL {
+			d.resetPastePrefix()
+		}
+		if handled, done := d.stepPaste(); handled {
 			if done {
 				return
 			}
 			continue
 		}
-		if pending[0] == 0x1b && len(pending) == 1 {
-			timer := time.NewTimer(escDisambigTimeout)
-			select {
-			case chunk, ok := <-rawCh:
-				timer.Stop()
-				if ok {
-					pending = append(pending, chunk...)
-				} else {
-					keyCh <- Key{Code: KeyEsc}
-					return
-				}
-			case <-timer.C:
-				pending = pending[1:]
-				afterTimedOutEsc = true
-				keyCh <- Key{Code: KeyEsc}
-				continue
+		if d.stepKey() {
+			return
+		}
+	}
+}
+
+func (d *keyStreamDecoder) resetPastePrefix() {
+	d.pastePrefix = 0
+	d.pasteFromCSI = false
+}
+
+func (d *keyStreamDecoder) stepPaste() (handled, done bool) {
+	if d.pastePrefix > 0 {
+		if handled, done := d.stepContinuedPaste(); handled {
+			return true, done
+		}
+	}
+	if bytes.HasPrefix(d.pending, bracketedPasteStart) {
+		return true, d.consumePaste(d.pending[len(bracketedPasteStart):])
+	}
+	if len(d.pending) < len(bracketedPasteStart) && bytes.HasPrefix(bracketedPasteStart, d.pending) {
+		chunk, ok, timedOut := readChunkWithTimeout(d.rawCh, escDisambigTimeout)
+		if !timedOut {
+			if ok {
+				d.pending = append(d.pending, chunk...)
+				return true, false
 			}
-			continue
+			d.flushTimedOutFreshPrefix()
+			return true, true
 		}
-		k, consumed := parseOneKey(pending)
-		if consumed == 0 {
-			// Incomplete UTF-8 or escape sequence; wait briefly for more bytes.
-			timer := time.NewTimer(escDisambigTimeout)
-			select {
-			case chunk, ok := <-rawCh:
-				timer.Stop()
-				if !ok {
-					if pending[0] == 0x1b {
-						keyCh <- Key{Code: KeyEsc}
-					}
-					return
-				}
-				pending = append(pending, chunk...)
-			case <-timer.C:
-				if pending[0] == 0x1b {
-					afterTimedOutEsc = true
-					keyCh <- Key{Code: KeyEsc}
-				}
-				pending = pending[1:]
+		d.flushTimedOutFreshPrefix()
+		return true, false
+	}
+	return false, false
+}
+
+func (d *keyStreamDecoder) stepContinuedPaste() (handled, done bool) {
+	tail := bracketedPasteStart[d.pastePrefix:]
+	if bytes.HasPrefix(d.pending, tail) {
+		d.resetPastePrefix()
+		return true, d.consumePaste(d.pending[len(tail):])
+	}
+	if len(d.pending) < len(tail) && bytes.HasPrefix(tail, d.pending) {
+		chunk, ok, timedOut := readChunkWithTimeout(d.rawCh, escDisambigTimeout)
+		if !timedOut {
+			if ok {
+				d.pending = append(d.pending, chunk...)
+				return true, false
 			}
-			continue
+			d.flushContinuedPrefix(true)
+			return true, true
 		}
-		pending = pending[consumed:]
-		if k.Code != KeyNone {
-			keyCh <- k
+		d.flushContinuedPrefix(false)
+		return true, false
+	}
+	d.resetPastePrefix()
+	return false, false
+}
+
+func (d *keyStreamDecoder) flushTimedOutFreshPrefix() {
+	n := len(d.pending)
+	d.pending = nil
+	switch n {
+	case 1:
+		d.keyCh <- Key{Code: KeyEsc}
+		d.pastePrefix = 1
+		d.pasteFromCSI = false
+		d.pastePrefixTime = time.Now()
+	case 2:
+		d.keyCh <- Key{Code: KeyEsc}
+		d.keyCh <- Key{Code: KeyRune, Rune: '['}
+		d.pastePrefix = 2
+		d.pasteFromCSI = false
+		d.pastePrefixTime = time.Now()
+	default:
+		// Incomplete CSI paste opener (\x1b[2, \x1b[20, \x1b[200): remember
+		// prefix without leaking parameter digits as ordinary keys.
+		d.pastePrefix = n
+		d.pasteFromCSI = true
+		d.pastePrefixTime = time.Now()
+	}
+}
+
+func (d *keyStreamDecoder) flushContinuedPrefix(eof bool) {
+	if !d.pasteFromCSI {
+		for _, c := range d.pending {
+			d.keyCh <- Key{Code: KeyRune, Rune: rune(c)}
 		}
+	}
+	if eof {
+		d.resetPastePrefix()
+	} else {
+		d.pastePrefix += len(d.pending)
+		d.pastePrefixTime = time.Now()
+	}
+	d.pending = nil
+}
+
+func (d *keyStreamDecoder) consumePaste(afterStart []byte) (done bool) {
+	rest, pasted, closed := consumeBracketedPaste(afterStart, d.rawCh)
+	if pasted != "" {
+		d.keyCh <- Key{Code: KeyPaste, Text: pasted}
+	}
+	d.pending = rest
+	return closed
+}
+
+func (d *keyStreamDecoder) stepKey() (done bool) {
+	k, consumed := parseOneKey(d.pending)
+	if consumed == 0 {
+		chunk, ok, timedOut := readChunkWithTimeout(d.rawCh, escDisambigTimeout)
+		if !timedOut {
+			if !ok {
+				if len(d.pending) == 1 && d.pending[0] == 0x1b {
+					d.keyCh <- Key{Code: KeyEsc}
+				}
+				return true
+			}
+			d.pending = append(d.pending, chunk...)
+			return false
+		}
+		if d.pending[0] == 0x1b {
+			if len(d.pending) >= 2 && (d.pending[1] == '[' || d.pending[1] == 'O') {
+				// Timed-out incomplete non-paste CSI/SS3 sequence (e.g. "\x1b[5" or "\x1bO"):
+				// drop it rather than leaking its parameter digits as ordinary keys.
+				d.pending = nil
+				return false
+			}
+			d.keyCh <- Key{Code: KeyEsc}
+			d.pastePrefix = 1
+			d.pasteFromCSI = false
+			d.pastePrefixTime = time.Now()
+		}
+		d.pending = d.pending[1:]
+		return false
+	}
+	d.pending = d.pending[consumed:]
+	if k.Code != KeyNone {
+		d.keyCh <- k
+	}
+	return false
+}
+
+func readChunkWithTimeout(rawCh <-chan []byte, wait time.Duration) (chunk []byte, ok, timedOut bool) {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case chunk, ok = <-rawCh:
+		return chunk, ok, false
+	case <-timer.C:
+		return nil, false, true
 	}
 }
 
@@ -255,6 +373,9 @@ func parseEscapeKey(b []byte) (Key, int) {
 		if len(b) < 3 {
 			return Key{}, 0
 		}
+		if b[2] < 0x20 || b[2] > 0x7e {
+			return Key{Code: KeyNone}, 2
+		}
 		switch b[2] {
 		case 'A':
 			return Key{Code: KeyUp}, 3
@@ -277,16 +398,21 @@ func parseEscapeKey(b []byte) (Key, int) {
 }
 
 func parseCSIKey(b []byte) (Key, int) {
-	// Wait until final byte in 0x40..0x7e or bounded length.
-	for i := 2; i < len(b) && i < 16; i++ {
+	// ECMA-48 CSI: parameter/intermediate bytes are 0x20..0x3f, final byte is 0x40..0x7e.
+	// Any control/non-CSI byte (notably a fresh 0x1b ESC) aborts the incomplete sequence
+	// before that byte so a following escape or bracketed-paste opener is never consumed.
+	limit := min(len(b), 64)
+	for i := 2; i < limit; i++ {
 		c := b[i]
 		if c >= 0x40 && c <= 0x7e {
-			seq := string(b[2 : i+1])
-			return mapCSISequence(seq), i + 1
+			return mapCSISequence(string(b[2 : i+1])), i + 1
+		}
+		if c < 0x20 || c > 0x7e {
+			return Key{Code: KeyNone}, i
 		}
 	}
-	if len(b) >= 16 {
-		return Key{Code: KeyNone}, len(b)
+	if len(b) >= 64 {
+		return Key{Code: KeyNone}, 64
 	}
 	return Key{}, 0
 }
@@ -312,58 +438,6 @@ func mapCSISequence(seq string) Key {
 	default:
 		return Key{Code: KeyNone}
 	}
-}
-
-func tryBracketedPasteStream(afterTimedOutEsc *bool, pending []byte, rawCh <-chan []byte, keyCh chan<- Key) (next []byte, handled, done bool) {
-	if *afterTimedOutEsc {
-		next, handled, done = tryDelayedPasteAfterEsc(afterTimedOutEsc, pending, rawCh, keyCh)
-		if handled {
-			return next, true, done
-		}
-	}
-	if bytes.HasPrefix(pending, bracketedPasteStart) {
-		rest, pasted, closed := consumeBracketedPaste(pending[len(bracketedPasteStart):], rawCh)
-		if pasted != "" {
-			keyCh <- Key{Code: KeyPaste, Text: pasted}
-		}
-		return rest, true, closed
-	}
-	// Keep an incomplete bracketed-paste opener (\x1b[, \x1b[2, \x1b[20, \x1b[200)
-	// buffered until completion, definitive mismatch, or EOF so a pause longer
-	// than escDisambigTimeout never splits it into Esc + ordinary keys.
-	if len(pending) >= 2 && len(pending) < len(bracketedPasteStart) && bytes.HasPrefix(bracketedPasteStart, pending) {
-		chunk, ok := <-rawCh
-		if !ok {
-			return nil, true, true
-		}
-		return append(pending, chunk...), true, false
-	}
-	return pending, false, false
-}
-
-// tryDelayedPasteAfterEsc recognizes the remainder of a bracketed-paste opener
-// ([200~) arriving after a standalone Esc timed out at escDisambigTimeout,
-// keeping partial prefixes buffered across pauses until completion, mismatch,
-// or EOF so the payload is always consumed as KeyPaste rather than keys.
-func tryDelayedPasteAfterEsc(afterTimedOutEsc *bool, pending []byte, rawCh <-chan []byte, keyCh chan<- Key) (next []byte, handled, done bool) {
-	if bytes.HasPrefix(pending, bracketedPasteTail) {
-		*afterTimedOutEsc = false
-		rest, pasted, closed := consumeBracketedPaste(pending[len(bracketedPasteTail):], rawCh)
-		if pasted != "" {
-			keyCh <- Key{Code: KeyPaste, Text: pasted}
-		}
-		return rest, true, closed
-	}
-	if len(pending) > 0 && len(pending) < len(bracketedPasteTail) && bytes.HasPrefix(bracketedPasteTail, pending) {
-		chunk, ok := <-rawCh
-		if !ok {
-			*afterTimedOutEsc = false
-			return pending, false, false
-		}
-		return append(pending, chunk...), true, false
-	}
-	*afterTimedOutEsc = false
-	return pending, false, false
 }
 
 // consumeBracketedPaste keeps paste framing active until the closing marker

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -523,25 +524,101 @@ func readKeysWithDelay(delay time.Duration, chunks ...string) []Key {
 }
 
 func testPasteTransportFraming(t *testing.T) {
-	// Fragmented bracketed-paste opener split across > 35ms timeout AND paused tail
-	// must emit a single KeyPaste with zero Esc/Enter keys.
-	got := readKeysWithDelay(80*time.Millisecond, "\x1b[20", "0~hello", "\r\n\n\nworld\x1b[201~")
-	if len(got) != 1 || got[0].Code != KeyPaste || !strings.Contains(got[0].Text, "hello") || !strings.Contains(got[0].Text, "world") {
-		t.Fatalf("expected single KeyPaste from fragmented/paused bracketed paste, got %+v", got)
+	cases := []struct {
+		name   string
+		delay  time.Duration
+		chunks []string
+		want   []Key
+	}{
+		{
+			name:   "fragmented_paused_csi_paste",
+			delay:  80 * time.Millisecond,
+			chunks: []string{"\x1b[20", "0~hello", "\r\n\n\nworld\x1b[201~"},
+			want:   []Key{{Code: KeyPaste, Text: "hello\r\n\n\nworld"}},
+		},
+		{
+			name:   "double_paused_esc_bracket_paste",
+			delay:  80 * time.Millisecond,
+			chunks: []string{"\x1b", "[", "200~2\r\n\n\n\x1b[201~"},
+			want:   []Key{{Code: KeyEsc}, {Code: KeyRune, Rune: '['}, {Code: KeyPaste, Text: "2\r\n\n\n"}},
+		},
+		{
+			name:   "fresh_paste_after_timed_out_esc",
+			delay:  80 * time.Millisecond,
+			chunks: []string{"\x1b", "\x1b[200~2\r\r\x1b[201~"},
+			want:   []Key{{Code: KeyEsc}, {Code: KeyPaste, Text: "2\r\r"}},
+		},
+		{
+			name:   "fresh_paste_immediately_after_csi_prefix",
+			delay:  10 * time.Millisecond,
+			chunks: []string{"\x1b[", "\x1b[200~2\r\r\x1b[201~"},
+			want:   []Key{{Code: KeyPaste, Text: "2\r\r"}},
+		},
+		{
+			name:   "fresh_paste_after_paused_csi_prefix",
+			delay:  80 * time.Millisecond,
+			chunks: []string{"\x1b[", "\x1b[200~2\r\r\x1b[201~"},
+			want:   []Key{{Code: KeyEsc}, {Code: KeyRune, Rune: '['}, {Code: KeyPaste, Text: "2\r\r"}},
+		},
+		{
+			name:   "fresh_paste_after_ss3_prefix",
+			delay:  10 * time.Millisecond,
+			chunks: []string{"\x1bO", "\x1b[200~2\r\r\x1b[201~"},
+			want:   []Key{{Code: KeyPaste, Text: "2\r\r"}},
+		},
+	}
+	for _, tc := range cases {
+		got := readKeysWithDelay(tc.delay, tc.chunks...)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%s: got %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+	testStandaloneBracketPrefixTimeout(t)
+}
+
+func testStandaloneBracketPrefixTimeout(t *testing.T) {
+	readNext := func(ch <-chan Key, label string) Key {
+		select {
+		case k, ok := <-ch:
+			if !ok {
+				t.Fatalf("%s: channel closed unexpectedly", label)
+			}
+			return k
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("%s: timed out waiting for key (decoder blocked)", label)
+			return Key{}
+		}
 	}
 
-	// Opener split immediately after Esc AND after '[' across > 35ms timeouts
-	// must still consume the delayed payload as KeyPaste with zero rune/Enter keys.
-	got2 := readKeysWithDelay(80*time.Millisecond, "\x1b", "[", "200~2\r\n\n\n\x1b[201~")
-	if len(got2) != 2 || got2[0].Code != KeyEsc || got2[1].Code != KeyPaste || !strings.HasPrefix(got2[1].Text, "2") {
-		t.Fatalf("double-paused paste after Esc+'[' must emit only KeyEsc + KeyPaste, got %+v", got2)
+	// Standalone '[' after timed-out Esc with NO follow-up byte must release '['
+	// promptly while the pipe remains open.
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	ch := StartKeyReader(pr)
+	_, _ = pw.Write([]byte("\x1b"))
+	if k := readNext(ch, "standalone Esc"); k.Code != KeyEsc {
+		t.Fatalf("expected KeyEsc, got %+v", k)
+	}
+	_, _ = pw.Write([]byte("["))
+	if k := readNext(ch, "standalone '[' after Esc"); k != (Key{Code: KeyRune, Rune: '['}) {
+		t.Fatalf("expected literal '[' without follow-up byte, got %+v", k)
 	}
 
-	// Fresh full bracketed paste arriving after a standalone timed-out Esc must
-	// still be recognized as KeyPaste (never falling through to ordinary keys).
-	got3 := readKeysWithDelay(80*time.Millisecond, "\x1b", "\x1b[200~2\r\r\x1b[201~")
-	if len(got3) != 2 || got3[0].Code != KeyEsc || got3[1].Code != KeyPaste || got3[1].Text != "2\r\r" {
-		t.Fatalf("fresh bracketed paste after timed-out Esc must emit KeyEsc + KeyPaste, got %+v", got3)
+	// Alt+[ (\x1b[) with no immediate follow-up must release Esc + '[' on timeout
+	// so a later letter ('j') is NOT swallowed as an unknown CSI sequence.
+	pr2, pw2 := io.Pipe()
+	defer func() { _ = pw2.Close() }()
+	ch2 := StartKeyReader(pr2)
+	_, _ = pw2.Write([]byte("\x1b["))
+	if k := readNext(ch2, "Alt+[ Esc"); k.Code != KeyEsc {
+		t.Fatalf("expected KeyEsc from timed-out \\x1b[, got %+v", k)
+	}
+	if k := readNext(ch2, "Alt+[ bracket"); k != (Key{Code: KeyRune, Rune: '['}) {
+		t.Fatalf("expected literal '[' from timed-out \\x1b[, got %+v", k)
+	}
+	_, _ = pw2.Write([]byte("j"))
+	if k := readNext(ch2, "letter after Alt+["); k != (Key{Code: KeyRune, Rune: 'j'}) {
+		t.Fatalf("expected 'j' after timed-out \\x1b[, got %+v", k)
 	}
 }
 
