@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.4.0](https://github.com/lllypuk/artel/releases/tag/v0.4.0) - 2026-12-27
+
 ### Added
 
 - **Two-level `Request → RequestCard` Kanban, shared files overlap, and explicit `--write` Inbox/answers in `arteltui` (Epic 18):**

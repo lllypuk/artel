@@ -71,10 +71,10 @@ artelctl status --json
   live `projects attach`. If `v0.1.0` is already installed on the host, explain this limitation
   explicitly and do not try to run `artelctl init` or `artelctl projects attach` (or promise
   live multi-project attachment) against `v0.1.0`.
-- The v0.3.1 release reports **`0.3.1`** (`artelctl --version` →
-  `artelctl 0.3.1`) and includes `init`, `projects profiles|attach|register|list|readiness|preflight|worktrees`,
-  ordinary `requests` across one or more attached projects on a single daemon, opt-in
-  `callbacks`/`notifications`, and shared read-only `arteltui`.
+- The v0.4.0 release reports **`0.4.0`** (`artelctl --version` →
+  `artelctl 0.4.0`) and includes `init`, `projects profiles|attach|register|list|readiness|preflight|worktrees`,
+  ordinary `requests` (with optional `--require-plan-approval` via trusted native research) across one or more attached projects on a single daemon, opt-in
+  `callbacks`/`notifications`, and shared `arteltui` (read-only by default, explicit `--write` for owner Inbox/answers).
 - Check the actual published releases on `https://github.com/lllypuk/artel/releases` (and their
   `SHA256SUMS` asset) before recommending any download. Never guess a release tag or archive name.
 
