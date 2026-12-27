@@ -175,6 +175,87 @@ func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (Re
 	return ws, true, nil
 }
 
+// ActiveSiblingWorkspace summarizes another active in_progress request sharing
+// the same Git repository common directory in a non-archived project.
+type ActiveSiblingWorkspace struct {
+	RequestID   string
+	ProjectID   string
+	ProjectName string
+	RequestGoal string
+	ProjectRoot string
+	Workspace   RequestWorkspace
+}
+
+// ListActiveSiblingWorkspaces returns up to limit active in_progress requests
+// with ready workspaces in the same Git repository (excluding excludeRequestID),
+// ordered deterministically by request creation rowid and request_id.
+func (s *Store) ListActiveSiblingWorkspaces(ctx context.Context, repoCommonDir, excludeRequestID string, limit int) ([]ActiveSiblingWorkspace, bool, error) {
+	if !validWorkspacePath(repoCommonDir) || !observerUUID(excludeRequestID) {
+		return nil, false, domain.Invalid("canonical repository path and request UUID required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT rw.request_id, wr.project_id, coalesce(json_extract(p.record,'$.name'),''), p.root_path, coalesce(json_extract(wr.record,'$.goal'),''),
+ rw.project_root, rw.repo_common_dir, rw.base_revision, rw.branch, rw.worktree_path, rw.state, rw.created_at, rw.ready_at,
+ rw.worktree_dev, rw.worktree_ino, rw.git_file_dev, rw.git_file_ino, rw.admin_git_dir, rw.admin_marker
+ FROM request_workspaces rw
+ JOIN work_requests wr ON wr.id = rw.request_id
+ JOIN projects p ON p.id = wr.project_id
+ WHERE rw.repo_common_dir = ? AND rw.state = ? AND rw.request_id != ?
+   AND json_extract(wr.record,'$.state') = 'in_progress' AND p.archived = 0
+ ORDER BY wr.rowid ASC, rw.request_id ASC
+ LIMIT ?`, repoCommonDir, RequestWorkspaceReady, excludeRequestID, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	var peers []ActiveSiblingWorkspace
+	truncated := false
+	for rows.Next() {
+		if len(peers) >= limit {
+			truncated = true
+			break
+		}
+		var peer ActiveSiblingWorkspace
+		var readyAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString
+		if err := rows.Scan(
+			&peer.RequestID, &peer.ProjectID, &peer.ProjectName, &peer.ProjectRoot, &peer.RequestGoal,
+			&peer.Workspace.ProjectRoot, &peer.Workspace.RepoCommonDir, &peer.Workspace.BaseRevision,
+			&peer.Workspace.Branch, &peer.Workspace.WorktreePath, &peer.Workspace.State,
+			&peer.Workspace.CreatedAt, &readyAt,
+			&wtDev, &wtIno, &gfDev, &gfIno, &adminDir, &adminMarker,
+		); err != nil {
+			return nil, false, err
+		}
+		peer.Workspace.RequestID = peer.RequestID
+		if readyAt.Valid {
+			peer.Workspace.ReadyAt = readyAt.String
+		}
+		peer.Workspace.Identity = RequestWorkspaceIdentity{
+			WorktreeDev: wtDev.String,
+			WorktreeIno: wtIno.String,
+			GitFileDev:  gfDev.String,
+			GitFileIno:  gfIno.String,
+			AdminGitDir: adminDir.String,
+			AdminMarker: adminMarker.String,
+		}
+		peers = append(peers, peer)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return peers, truncated, nil
+}
+
 // RequestWorkspace reads the durable workspace binding for requestID if one exists.
 func (s *Store) RequestWorkspace(ctx context.Context, requestID string) (RequestWorkspace, bool, error) {
 	if !observerUUID(requestID) {
@@ -246,13 +327,14 @@ func (s *Store) PinRequestWorkspace(ctx context.Context, in RequestWorkspace) (R
 }
 
 func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspace) error {
-	var reqState, pinnedRoot string
-	var archived bool
-	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'), p.archived, coalesce(q.workspace, p.root_path)
+	var reqState, pinnedRoot, planStatus string
+	var archived, planRequired bool
+	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'), p.archived, coalesce(q.workspace, p.root_path),
+ coalesce(json_extract(r.record,'$.plan_approval.required'),0), coalesce(json_extract(r.record,'$.plan_approval.status'),'')
  FROM work_requests r
  JOIN projects p ON p.id=r.project_id
  LEFT JOIN acp_request_queue q ON q.request_id=r.id
- WHERE r.id=?`, in.RequestID).Scan(&reqState, &archived, &pinnedRoot)
+ WHERE r.id=?`, in.RequestID).Scan(&reqState, &archived, &pinnedRoot, &planRequired, &planStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &domain.Error{Code: "not_found", Message: "request not found"}
 	}
@@ -264,6 +346,9 @@ func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspa
 	}
 	if domain.IsRequestClosed(reqState) {
 		return domain.Conflict("request is closed")
+	}
+	if planRequired && planStatus != domain.PlanApprovalApproved {
+		return domain.Conflict("request plan approval is required before implementation")
 	}
 	if pinnedRoot != in.ProjectRoot {
 		return domain.Conflict("project root does not match registered request workspace")

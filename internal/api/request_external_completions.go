@@ -17,8 +17,9 @@ func mountRequestExternalCompletion(mux *http.ServeMux, s *store.Store) {
 			return
 		}
 		var in store.CloseExternalRequestInput
-		fields := []string{"reason", "revision", "block_event_id"}
-		if !decodeResultJSON(w, r, &in, fields, fields) {
+		allowed := []string{"reason", "revision", "block_event_id", "cancel_flow"}
+		required := []string{"reason", "revision", "block_event_id"}
+		if !decodeResultJSON(w, r, &in, allowed, required) {
 			return
 		}
 		res, err := s.CloseExternalRequest(r.Context(), r.PathValue("request"), m.Key, in)

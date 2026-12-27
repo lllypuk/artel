@@ -1307,6 +1307,9 @@ func evaluateLiveGroupMemberTx(ctx context.Context, tx *sql.Tx, projectID string
 	case domain.RequestClosedExternal:
 		status.Readiness = domain.DeliveryMemberReadinessBlocked
 		status.BlockedReason = "request_closed_external"
+	case domain.RequestPlanRejected:
+		status.Readiness = domain.DeliveryMemberReadinessBlocked
+		status.BlockedReason = "request_rejected"
 	default:
 		readiness, blockedReason, err := evaluateOpenMemberTx(ctx, tx, req.ID)
 		if err != nil {

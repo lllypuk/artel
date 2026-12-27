@@ -50,13 +50,15 @@ type channelTailState struct {
 	caughtUp bool
 }
 
-// Client is a strictly read-only HTTP observer for arteld.
-// It only issues GET requests and never mutates daemon state.
+// Client is a loopback HTTP client for arteld. It is strictly read-only by
+// default (refusing all POST mutations) and permits owner write mutations only
+// when explicitly constructed with write mode enabled (--write).
 type Client struct {
-	endpoint string
-	token    string
-	http     *http.Client
-	events   *requestevents.Client
+	endpoint     string
+	token        string
+	writeEnabled bool
+	http         *http.Client
+	events       *requestevents.Client
 
 	mu                    sync.Mutex
 	decisionPageAfter     map[string]int64
@@ -362,7 +364,7 @@ func (c *Client) RequestReviewsMetrics(ctx context.Context, requestID string) (s
 		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews identity", ErrUnavailable)
 	}
 	switch rep.RequestState {
-	case "todo", "in_progress", "done", domain.RequestClosedExternal:
+	case "todo", "in_progress", "done", domain.RequestClosedExternal, domain.RequestPlanRejected:
 	default:
 		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews request state", ErrUnavailable)
 	}
@@ -837,19 +839,32 @@ type KanbanTasksFetchParams struct {
 	After     string
 }
 
+// RequestSharedFilesPeer mirrors one sibling active request's overlapping paths.
+type RequestSharedFilesPeer struct {
+	RequestID   string   `json:"request_id"`
+	ProjectID   string   `json:"project_id"`
+	ProjectName string   `json:"project_name"`
+	RequestGoal string   `json:"request_goal"`
+	ObservedAt  string   `json:"observed_at"`
+	Files       []string `json:"files"`
+	Incomplete  bool     `json:"incomplete,omitempty"`
+}
+
 // RequestFilesSnapshot mirrors the read-only GET /v1/kanban/requests/{id}/files payload.
 type RequestFilesSnapshot struct {
-	ObservedAt        string   `json:"observed_at"`
-	ProjectID         string   `json:"project_id"`
-	RequestID         string   `json:"request_id"`
-	BaseRevision      string   `json:"base_revision,omitempty"`
-	HeadRevision      string   `json:"head_revision,omitempty"`
-	Available         bool     `json:"available"`
-	UnavailableReason string   `json:"unavailable_reason,omitempty"`
-	Incomplete        bool     `json:"incomplete"`
-	Truncated         bool     `json:"truncated"`
-	Hidden            bool     `json:"hidden"`
-	Files             []string `json:"files"`
+	ObservedAt            string                   `json:"observed_at"`
+	ProjectID             string                   `json:"project_id"`
+	RequestID             string                   `json:"request_id"`
+	BaseRevision          string                   `json:"base_revision,omitempty"`
+	HeadRevision          string                   `json:"head_revision,omitempty"`
+	Available             bool                     `json:"available"`
+	UnavailableReason     string                   `json:"unavailable_reason,omitempty"`
+	Incomplete            bool                     `json:"incomplete"`
+	Truncated             bool                     `json:"truncated"`
+	Hidden                bool                     `json:"hidden"`
+	Files                 []string                 `json:"files"`
+	SharedFiles           []RequestSharedFilesPeer `json:"shared_files,omitempty"`
+	SharedFilesIncomplete bool                     `json:"shared_files_incomplete,omitempty"`
 }
 
 type kanbanTasksPage struct {
@@ -890,6 +905,14 @@ func (p requestFilesPage) snapshot(expectedReqID string) (RequestFilesSnapshot, 
 	s.Incomplete = *p.Incomplete
 	s.Truncated = *p.Truncated
 	s.Hidden = *p.Hidden
+	for _, peer := range s.SharedFiles {
+		if !isCanonicalUUID(peer.RequestID) || !isCanonicalUUID(peer.ProjectID) || len(peer.Files) == 0 {
+			return RequestFilesSnapshot{}, fmt.Errorf("%w: incomplete shared files peer", ErrUnavailable)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, peer.ObservedAt); err != nil {
+			return RequestFilesSnapshot{}, fmt.Errorf("%w: invalid shared files timestamp", ErrUnavailable)
+		}
+	}
 	return s, nil
 }
 

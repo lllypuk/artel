@@ -43,6 +43,9 @@ paths:
                   type: array
                   maxItems: 16
                   items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
+                require_plan_approval:
+                  type: boolean
+                  description: Optional per-request gate. When true, the daemon runs read-only research via the trusted native research profile and waits for explicit owner plan approval before implementation starts.
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -390,12 +393,17 @@ paths:
       description: >-
         Owner-only closure of an in-progress request with a recorded external completion and a
         current blocked assignment. Confirm the recorded revision and the UUID of its current
-        work_blocked event. An archived project, conflicting state, active ACP, or pending or running
-        review returns 409 for a new closure.
+        work_blocked event. An archived project, conflicting state, active ACP, pending or running
+        review, active acceptance checks, or active plan research (including queued attempts)
+        returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
-        Surrounding whitespace is trimmed from the reason. A same-key retry with an identical
-        normalized payload returns the saved receipt even after project archival.
-        A different normalized payload with that key returns 409.
+        Surrounding whitespace is trimmed from the reason. When cancel_flow is true, the linked
+        open flow unit on the latest attempt is atomically cancelled in the same transaction using
+        the trimmed reason (failing closed with 409 if no flow unit is linked, the request is not
+        the latest attempt, or the unit is already delivered or cancelled); when omitted or false,
+        any linked flow unit keeps its current state without auto-delivery. A same-key retry with
+        an identical normalized payload returns the saved receipt even after project archival.
+        A different normalized payload with that key (including changing cancel_flow) returns 409.
         Closure preserves review and delivery outcomes and emits request_closed_external.
       security: [{owner: []}]
       parameters:
@@ -412,6 +420,7 @@ paths:
                 reason: {type: string, minLength: 1, description: The trimmed reason must be nonempty and contain at most 8192 UTF-8 bytes}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 block_event_id: {$ref: '#/components/schemas/UUID'}
+                cancel_flow: {type: boolean, description: Optional atomic cancellation of the linked open flow unit accounting using the trimmed reason}
       responses:
         '200':
           description: Saved closure receipt
@@ -777,6 +786,147 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RequestPlanVersion'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/proposals:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: listRequestProposals
+      description: Read the plan approval status and immutable read-only research proposal versions prepared for owner plan approval. Use version or latest=true for bounded single-proposal reads.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: version, in: query, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: latest, in: query, schema: {type: boolean, enum: [true]}}
+      responses:
+        '200':
+          description: Plan approval status and immutable proposal history in ascending version order (or the requested single version)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestProposalList'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/plan-decision:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: decideRequestPlan
+      description: >-
+        Owner-only explicit decision (approve, revise, or reject) pinned to expected_version of
+        the request's current research proposal. Approving unlocks implementation and wakes the
+        coordinator with the approved proposal. Revising records the note and queues a fresh
+        read-only research proposal. Rejecting records the note, terminates the request cleanly
+        (state=rejected), and atomically cancels any linked open flow unit on this latest attempt.
+        Reject with expected_version matching current_proposal_version (including 0 when no
+        proposal exists yet) is also accepted when plan_approval is research_blocked without
+        modifying prior proposals. Note limits are enforced by the daemon in trimmed UTF-8 bytes (<= 8192).
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [expected_version, decision]
+                  properties:
+                    expected_version: {type: integer, format: int64, minimum: 1}
+                    decision: {type: string, enum: [approve]}
+                    note: {type: string, maxLength: 8192, description: Optional trimmed UTF-8 note up to 8192 bytes.}
+                    expected_status: {type: string, enum: [awaiting_approval]}
+                - type: object
+                  additionalProperties: false
+                  required: [expected_version, decision, note]
+                  properties:
+                    expected_version: {type: integer, format: int64, minimum: 1}
+                    decision: {type: string, enum: [revise]}
+                    note: {type: string, minLength: 1, maxLength: 8192, description: Required non-blank trimmed UTF-8 note up to 8192 bytes.}
+                    expected_status: {type: string, enum: [awaiting_approval]}
+                - type: object
+                  additionalProperties: false
+                  required: [expected_version, decision, note]
+                  properties:
+                    expected_version: {type: integer, format: int64, minimum: 0}
+                    decision: {type: string, enum: [reject]}
+                    note: {type: string, minLength: 1, maxLength: 8192, description: Required non-blank trimmed UTF-8 note up to 8192 bytes.}
+                    expected_status: {type: string, enum: [awaiting_approval, research_blocked]}
+                    expected_block_id: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Updated request and decided proposal version or original idempotent receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestPlanDecisionResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/research-retry:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: retryRequestResearch
+      description: Owner-only retry of read-only plan research when plan_approval is in research_blocked state.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                note: {type: string, maxLength: 8192}
+                expected_version: {type: integer, format: int64, minimum: 0}
+                expected_block_id: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Updated request with queued research attempt or original idempotent receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/receipts/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/UUID'}
+    get:
+      operationId: getMutationReceipt
+      description: Owner-only read-only lookup of a durable idempotency receipt status for safe post-network-error reconciliation without side effects.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Receipt presence and committed status metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MutationReceiptStatus'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/plan-reapproval:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: reopenRequestPlanApproval
+      description: >-
+        Owner-only reopening of plan approval on an approved open request when the agreed outcome
+        changes. Fails closed with HTTP 409 while any ACP turn, review, acceptance check, or
+        research run is active.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [note]
+              properties:
+                note: {type: string, minLength: 1, maxLength: 8192}
+      responses:
+        '200':
+          description: Updated request awaiting a fresh proposal or original idempotent receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequest'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/decisions:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -3252,7 +3402,7 @@ components:
         environment_unavailable_reasons:
           type: array
           items: {type: string}
-        result_readiness: {type: string, enum: [not_ready, awaiting_verification, environment_unavailable, ready_to_close, ready, closed_external]}
+        result_readiness: {type: string, enum: [not_ready, awaiting_verification, environment_unavailable, ready_to_close, ready, closed_external, rejected]}
     ContinuationTeamRole:
       type: object
       additionalProperties: false
@@ -3316,7 +3466,7 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         parent_request_id: {$ref: '#/components/schemas/UUID'}
         chain_depth: {type: integer, minimum: 0}
-        state: {type: string, enum: [todo, in_progress, done, closed_external]}
+        state: {type: string, enum: [todo, in_progress, done, closed_external, rejected]}
         goal: {type: string}
         base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
@@ -3394,9 +3544,10 @@ components:
           maxLength: 128
           pattern: '^[a-z0-9][a-z0-9._-]{0,127}$'
           description: Legacy channel key that may appear only in byte-exact replays of receipts recorded before schema v35.
-        state: {type: string, enum: [todo, in_progress, done, closed_external]}
+        state: {type: string, enum: [todo, in_progress, done, closed_external, rejected]}
         coordinator: {type: string, enum: [coordinator]}
         review_required: {type: boolean}
+        plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
         acceptance_criteria: {$ref: '#/components/schemas/RequestAcceptanceCriteria'}
         acceptance_status: {type: string, enum: [not_required, awaiting_checks, checks_running, checks_failed, checks_unavailable, checks_passed, checks_waived]}
         acceptance_checks:
@@ -3418,6 +3569,91 @@ components:
         closed_at: {type: string, format: date-time}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         block_event_id: {$ref: '#/components/schemas/UUID'}
+        flow_unit_id: {$ref: '#/components/schemas/UUID'}
+        flow_cancelled: {type: boolean}
+        flow_outcome_at_close: {type: string, enum: [open, cancelled, delivered]}
+    RequestPlanApproval:
+      type: object
+      additionalProperties: false
+      required: [required, status, current_proposal_version]
+      properties:
+        required: {type: boolean}
+        status: {type: string, enum: [pending_proposal, awaiting_approval, research_blocked, approved, rejected]}
+        current_proposal_version: {type: integer, format: int64, minimum: 0}
+        approved_version: {type: integer, format: int64, minimum: 1}
+        approved_base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        approved_at: {type: string, format: date-time}
+        rejected_version: {type: integer, format: int64, minimum: 1}
+        rejected_at: {type: string, format: date-time}
+        rejected_reason: {type: string, maxLength: 8192}
+        last_revision_note: {type: string, maxLength: 8192}
+        block_reason_code: {type: string, maxLength: 128}
+        block_id: {$ref: '#/components/schemas/UUID'}
+        active_operation_id: {$ref: '#/components/schemas/UUID'}
+    MutationReceiptStatus:
+      type: object
+      additionalProperties: false
+      required: [key, found]
+      description: >-
+        Read-only metadata for a stored mutation receipt. `method` and `path` hold the daemon's
+        stored logical operation identifiers (for example `method: "ACP", path: "answer"` for
+        request decision answers, or `method: "POST", path: "/acp/v1/requests/{id}/plan-decision"`
+        for plan-approval mutations), not necessarily raw HTTP verb/URL pairs for all routes.
+      properties:
+        key: {$ref: '#/components/schemas/UUID'}
+        found: {type: boolean}
+        method:
+          type: string
+          description: Stored logical mutation method (e.g. "ACP" for request mutations or "POST" for plan endpoints).
+          example: ACP
+        path:
+          type: string
+          description: Stored logical mutation path/action (e.g. "answer" or "/acp/v1/requests/{id}/plan-decision").
+          example: answer
+        status: {type: integer}
+    RequestProposal:
+      type: object
+      additionalProperties: false
+      required: [request_id, version, base_revision, proposal_text, created_at]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        version: {type: integer, format: int64, minimum: 1}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        proposal_text: {type: string, minLength: 1, maxLength: 65536}
+        operation_id: {$ref: '#/components/schemas/UUID'}
+        decision: {type: string, enum: [approve, revise, reject]}
+        decision_note: {type: string, maxLength: 8192}
+        decided_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+    RequestProposalList:
+      type: object
+      additionalProperties: false
+      required: [request_id, plan_approval, proposals]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        plan_approval:
+          oneOf:
+            - {$ref: '#/components/schemas/RequestPlanApproval'}
+            - type: object
+              nullable: true
+              enum: [null]
+              description: Null for requests that do not require plan approval.
+        proposals:
+          type: array
+          items: {$ref: '#/components/schemas/RequestProposal'}
+    RequestPlanDecisionResult:
+      type: object
+      additionalProperties: false
+      required: [request, proposal]
+      properties:
+        request: {$ref: '#/components/schemas/WorkRequest'}
+        proposal:
+          oneOf:
+            - {$ref: '#/components/schemas/RequestProposal'}
+            - type: object
+              nullable: true
+              enum: [null]
+              description: Null when rejecting a research_blocked request without modifying a prior proposal.
     WorkCardDependencyAcceptance:
       type: object
       additionalProperties: false
@@ -3829,6 +4065,45 @@ components:
         participant: {type: string, enum: [coordinator]}
         check_run_id: {$ref: '#/components/schemas/UUID'}
         check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
+    WorkRequestPlanProposalEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, proposal_version]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [plan_proposal_ready, plan_approved, plan_revision_requested]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        proposal_version: {type: integer, format: int64, minimum: 1}
+    WorkRequestPlanRejectedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [plan_rejected]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        proposal_version: {type: integer, format: int64, minimum: 1}
+    WorkRequestPlanResearchBlockedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, reason_code]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [plan_research_blocked]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        reason_code: {type: string, minLength: 1, maxLength: 128}
     WorkRequestEvent:
       oneOf:
         - {$ref: '#/components/schemas/WorkRequestDecisionRequestedEvent'}
@@ -3836,6 +4111,9 @@ components:
         - {$ref: '#/components/schemas/WorkRequestCardDoneEvent'}
         - {$ref: '#/components/schemas/WorkRequestCompletedEvent'}
         - {$ref: '#/components/schemas/WorkRequestClosedExternalEvent'}
+        - {$ref: '#/components/schemas/WorkRequestPlanProposalEvent'}
+        - {$ref: '#/components/schemas/WorkRequestPlanRejectedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestPlanResearchBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestACPBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestAcceptanceCheckBlockedEvent'}
@@ -5366,11 +5644,12 @@ components:
       additionalProperties: false
       required: [state, created_at, started_at, completed_at, external_closed_at, lead_time_ms, open_elapsed_ms, queue_time_total_ms, queue_time_in_period_ms, cards_incoming, cards_incoming_unknown_created, cards_completed, cards_completed_unknown_time, cards_backlog, completed_card_lead_time, open_card_elapsed, card_queue_time_in_period, card_dependency_wait_in_period, card_stage_time]
       properties:
-        state: {type: string, enum: [not_created, todo, in_progress, done, closed_external, unknown]}
+        state: {type: string, enum: [not_created, todo, in_progress, done, closed_external, rejected, unknown]}
         created_at: {type: string, format: date-time}
         started_at: {$ref: '#/components/schemas/NullableDateTime'}
         completed_at: {$ref: '#/components/schemas/NullableDateTime'}
         external_closed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        rejected_at: {$ref: '#/components/schemas/NullableDateTime'}
         lead_time_ms: {$ref: '#/components/schemas/NullableInt64'}
         open_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
         queue_time_total_ms: {$ref: '#/components/schemas/NullableInt64'}
@@ -5900,7 +6179,7 @@ components:
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
-        request_state: {type: string, enum: [todo, in_progress, done, closed_external]}
+        request_state: {type: string, enum: [todo, in_progress, done, closed_external, rejected]}
         review_required: {type: boolean}
         window: {$ref: '#/components/schemas/MetricsWindow'}
         revmux: {$ref: '#/components/schemas/RequestReviewRevmuxSummary'}
@@ -6254,7 +6533,7 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
-        request_state: {type: string, enum: [todo, in_progress, done, closed_external]}
+        request_state: {type: string, enum: [todo, in_progress, done, closed_external, rejected]}
         review_required: {type: boolean}
         block_active: {type: boolean}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
@@ -7068,6 +7347,7 @@ components:
         usage: {$ref: '#/components/schemas/OverviewUsage'}
         open_questions: {type: integer, minimum: 0}
         active_blockers: {type: integer, minimum: 0}
+        plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
     OverviewDoneRequest:
       type: object
       additionalProperties: false
@@ -7076,7 +7356,7 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
-        state: {type: string, enum: [done, closed_external]}
+        state: {type: string, enum: [done, closed_external, rejected]}
         has_summary: {type: boolean}
         created_at: {type: string, format: date-time}
     OverviewQuestion:
@@ -7226,7 +7506,7 @@ components:
         responsible_role: {type: string, enum: [coordinator, developer]}
         responsible_actor: {type: string}
         title: {type: string}
-        board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, unknown]}
+        board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, rejected, unknown]}
         stage_detail: {type: string, minLength: 1}
         closed_external: {type: boolean}
         unknown_stage: {type: boolean}
@@ -7244,6 +7524,7 @@ components:
         active_review: {$ref: '#/components/schemas/OverviewReview'}
         latest_review: {$ref: '#/components/schemas/OverviewReview'}
         open_questions: {type: integer, minimum: 0}
+        plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
         created_at: {type: string, format: date-time}
     KanbanTasksReport:
       type: object
@@ -7279,6 +7560,24 @@ components:
         files:
           type: array
           items: {type: string, minLength: 1}
+        shared_files:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanSharedFilesPeer'}
+        shared_files_incomplete: {type: boolean}
+    KanbanSharedFilesPeer:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, project_name, request_goal, observed_at, files]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        project_name: {type: string}
+        request_goal: {type: string}
+        observed_at: {type: string, format: date-time}
+        files:
+          type: array
+          items: {type: string, minLength: 1}
+        incomplete: {type: boolean}
     FlowUnit:
       type: object
       additionalProperties: false

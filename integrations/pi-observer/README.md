@@ -112,5 +112,4 @@ to v4; failed migration rolls back, while a successful v4 database is rejected
 by old v3 binaries and has no in-place downgrade. False/absent opt-in preserves
 stage-4a wire/receipt compatibility. The base extension handles ordinary 4a
 commissions only; an old daemon rejects opted-in enable without creating a grant
-or confirmed config. See docs/development.md and the owner-questions evidence
-for the complete contract and acceptance boundary.
+or confirmed config. See `docs/development.md` for the complete contract and acceptance boundary.

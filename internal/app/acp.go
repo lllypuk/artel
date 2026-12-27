@@ -192,6 +192,9 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		if err := w.Database.ReconcileUnservicedAcceptanceChecks(ctx, initialSnap.ServicedAcceptanceChecks); err != nil {
 			return err
 		}
+		if err := w.Database.ReconcileUnservicedRequestResearch(ctx, initialSnap.ServicedResearch); err != nil {
+			return err
+		}
 	}
 	if w.CheckAdmission != nil {
 		if err := w.CheckAdmission(); err != nil {
@@ -818,6 +821,8 @@ func claimedWorkWorkspace(work *store.ClaimedProjectWork) string {
 		return work.Review.Workspace.ProjectRoot
 	case work.AcceptanceCheck != nil:
 		return work.AcceptanceCheck.Workspace.ProjectRoot
+	case work.RequestResearch != nil:
+		return work.RequestResearch.Workspace
 	default:
 		return ""
 	}
@@ -965,6 +970,9 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	if work.AcceptanceCheck != nil {
 		return p.w.runAcceptanceCheck(ctx, snap, work.AcceptanceCheck, proj.DeliveryChecks, p.lock)
+	}
+	if work.RequestResearch != nil {
+		return p.w.runRequestResearch(ctx, p.instance, snap, proj, work.RequestResearch, claimedRepoDir, p.lock, p.workspaces)
 	}
 	a := work.Assignment
 	profile := proj.Developer
@@ -1576,6 +1584,21 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 		}}
 	transportCfg := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
 	defer cleanupTurnMCPStatus(transportCfg.statusFile)
+	if a.Participant == domain.Coordinator {
+		prop, ok, propErr := w.Database.ApprovedRequestProposal(ctx, a.RequestID)
+		if propErr != nil {
+			return "approved plan proposal unavailable for coordinator turn", store.ACPTurnFinish{
+				ProfileKey:  key,
+				FailureKind: acp.FailurePreflight,
+			}, key, store.ACPTurnStart{}, nil
+		}
+		if ok {
+			turn.Prompt = appendApprovedPlanProposal(turn.Prompt, prop)
+			if turn.MCPPrompt != "" {
+				turn.MCPPrompt = appendApprovedPlanProposal(turn.MCPPrompt, prop)
+			}
+		}
+	}
 	if w.ClaimActivity != nil {
 		w.ClaimActivity.Begin(a.Claim)
 		defer w.ClaimActivity.Cancel(a.Claim)

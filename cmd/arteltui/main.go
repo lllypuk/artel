@@ -1,4 +1,6 @@
-// arteltui is a standalone read-only Russian terminal overview for Artel.
+// arteltui is a standalone Russian terminal overview for Artel. It runs in
+// strictly read-only observation mode by default; passing --write explicitly
+// enables confirmed owner write actions.
 package main
 
 import (
@@ -22,21 +24,27 @@ const (
 	defaultRefresh    = 2 * time.Second
 	minRefresh        = 100 * time.Millisecond
 	maxRefresh        = 60 * time.Second
-	arteltuiVersion   = "arteltui 0.3.1"
-	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] | --help | --version
+	arteltuiVersion   = "arteltui 0.4.0"
+	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] [--write] | --help | --version
 
-Общий TUI-обзор всех проектов одного локального arteld (только наблюдение по HTTPS).
-Управление запросами, ответы владельца и разблокировка остаются в artelctl.
+Общий TUI-обзор всех проектов одного локального arteld.
+По умолчанию работает строго в режиме наблюдения (только GET-запросы).
+Флаг --write явно включает режим записи владельца (подтверждённые ответы на вопросы, согласование плана и повтор исследования).
 
 Флаги:
   --endpoint URL       Адрес локального arteld (по умолчанию ARTEL_ENDPOINT или локальная запись arteld)
   --token-file PATH    Файл токена владельца (по умолчанию ARTEL_TOKEN_FILE или XDG owner token)
   --refresh DURATION   Период автообновления от 100ms до 60s (по умолчанию 2s)
+  --write              Явно включить режим записи владельца с подтверждением (по умолчанию выключен)
   --help, -h           Показать эту справку
   --version            Показать версию
 
 Клавиши:
   ↑ / ↓, j / k         Выбор элемента или прокрутка деталей
+  b / t                Открыть доску канбана задач (v — переключить Карточки / Запросы → Карточки)
+  i                    Открыть «Входящие» (вопросы владельцу, согласование плана, блокировки)
+  f                    Открыть экран «Поток задач»
+  a                    В режиме --write: ответить на вопрос или принять решение по плану с подтверждением
   Tab                  Переход между блоком внимания и лентой запросов
   Enter                Открыть вопрос/блокировку/запрос; из вопроса или блокировки перейти к запросу; из запроса открыть отчёт «Время и ревью»
   t                    Из деталей запроса открыть подробный отчёт «Время и ревью» (только чтение)
@@ -44,15 +52,16 @@ const (
   c                    Раскрыть/свернуть завершённые запросы; из «Время и ревью» открыть сравнение карточек
   o                    Из деталей запроса открыть его открытый вопрос или блокировку
   Esc / Backspace      Вернуться назад с сохранением контекста
-  r                    Принудительно обновить данные
-  ?                    Справка по клавишам
-  q / Ctrl+C           Выход с восстановлением терминала (очередь и агенты продолжают работу)`
+  r                    Принудительно обновить данные (в окне записи — сверка квитанции / повтор загрузки)
+  ?                    Справка по клавишам (вне окна записи)
+  q / Ctrl+C           Выход с восстановлением терминала (в окне записи q перехватывается; Ctrl+C выходит вне незавершённой вставки)`
 )
 
 type cliOptions struct {
 	endpoint  string
 	tokenFile string
 	refresh   time.Duration
+	write     bool
 }
 
 func parseArgs(args []string, out io.Writer) (opts cliOptions, handled bool, code int, errMsg string) {
@@ -76,6 +85,7 @@ func parseArgs(args []string, out io.Writer) (opts cliOptions, handled bool, cod
 	fs.StringVar(&opts.endpoint, "endpoint", defaultEndpoint, "local daemon URL")
 	fs.StringVar(&opts.tokenFile, "token-file", "", "private owner credential file")
 	fs.DurationVar(&opts.refresh, "refresh", defaultRefresh, "refresh interval")
+	fs.BoolVar(&opts.write, "write", false, "enable explicit owner write mode with confirmation")
 
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprintln(out, arteltuiUsageText)
@@ -165,7 +175,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	if err != nil {
 		return failAfterOpen(err.Error())
 	}
-	client, err := tui.NewClient(connection, token)
+	client, err := tui.NewClientWithOptions(connection, token, opts.write)
 	if err != nil {
 		return failAfterOpen("не удалось создать HTTP-клиент")
 	}
@@ -181,6 +191,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	keys := tui.StartKeyReader(in)
 	if err := tui.Run(ctx, client, term, keys, resizeCh, tui.RunConfig{
 		RefreshInterval: opts.refresh,
+		WriteEnabled:    opts.write,
 	}); err != nil {
 		return failAfterOpen(err.Error())
 	}

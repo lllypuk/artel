@@ -19,6 +19,9 @@ func (row RequestRow) appendOperationalKey(b *strings.Builder) {
 	if rv := row.activeReview; rv != nil {
 		fmt.Fprintf(b, "|review:%q:%q", rv.ID, rv.State)
 	}
+	if pa := row.PlanApproval; pa != nil && pa.Required {
+		fmt.Fprintf(b, "|plan:%q:%d:%q", pa.Status, pa.CurrentProposalVersion, pa.BlockID)
+	}
 }
 
 func requestOperationalKey(snap OverviewSnapshot, requestID string) string {
@@ -217,7 +220,7 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		}
 		return lines
 	}
-	if state == domain.RequestClosedExternal {
+	if state == domain.RequestClosedExternal || state == domain.RequestPlanRejected {
 		return lines
 	}
 	if !visible || s.Status != StatusFresh {

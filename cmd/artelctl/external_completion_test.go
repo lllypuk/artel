@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -345,7 +346,11 @@ func TestExternalCompletionCLIAndStatsRequestJSONAndText(t *testing.T) {
 func TestCloseExternalCLIRejectsInvalidUTF8BeforePUT(t *testing.T) {
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "owner.token")
+	priv := filepath.Join(dir, "private")
+	if err := os.MkdirAll(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
 	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("2", 64)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -441,5 +446,134 @@ func TestExternalCompletionCLIReceiptMismatchRejected(t *testing.T) {
 				t.Fatalf("got exit=%d out=%q err=%q, want exit 1 with retry key %s", code, outBuf.String(), errBuf.String(), key)
 			}
 		})
+	}
+}
+
+func TestCloseExternalCLICancelFlowAndStderrHint(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	dir := t.TempDir()
+	priv := filepath.Join(dir, "private")
+	if err := os.MkdirAll(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("2", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reqID := uuid.NewV4().String()
+	unitID := uuid.NewV4().String()
+	blockID := uuid.NewV4().String()
+	sha := strings.Repeat("a", 40)
+	closedAt := time.Now().UTC().Format(time.RFC3339Nano)
+
+	var mu sync.Mutex
+	var seenBody map[string]any
+	var reply domain.ExternalRequestClosure
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		mu.Lock()
+		seenBody = body
+		resp := reply
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	baseArgs := []string{
+		"--endpoint", srv.URL,
+		"--token-file", tokenPath,
+		"--request", reqID,
+		"--revision", sha,
+		"--block-event-id", blockID,
+		"--reason", "closed outside artel",
+	}
+
+	setReply := func(next domain.ExternalRequestClosure) {
+		mu.Lock()
+		reply = next
+		seenBody = nil
+		mu.Unlock()
+	}
+	getSeenBody := func() map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return seenBody
+	}
+
+	setReply(domain.ExternalRequestClosure{
+		RequestID: reqID, Reason: "closed outside artel", ClosedAt: closedAt, Revision: sha, BlockEventID: blockID,
+		FlowUnitID: unitID, FlowOutcomeAtClose: "open",
+	})
+	assertCloseExternalDefaultCLI(t, baseArgs, getSeenBody, unitID, reqID)
+
+	setReply(domain.ExternalRequestClosure{
+		RequestID: reqID, Reason: "closed outside artel", ClosedAt: closedAt, Revision: sha, BlockEventID: blockID,
+		FlowUnitID: unitID, FlowCancelled: true, FlowOutcomeAtClose: "cancelled",
+	})
+	assertCloseExternalCancelFlowCLI(t, baseArgs, getSeenBody)
+
+	setReply(domain.ExternalRequestClosure{
+		RequestID: reqID, Reason: "closed outside artel", ClosedAt: closedAt, Revision: sha, BlockEventID: blockID,
+		FlowUnitID: unitID, FlowCancelled: false, FlowOutcomeAtClose: "open",
+	})
+	assertCloseExternalRejectsUnconfirmedCancelCLI(t, baseArgs)
+}
+
+func assertCloseExternalDefaultCLI(t *testing.T, baseArgs []string, getSeenBody func() map[string]any, unitID, reqID string) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	if code := runRequestCloseExternal(baseArgs, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("got exit=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+	seen := getSeenBody()
+	if _, hasCancel := seen["cancel_flow"]; hasCancel {
+		t.Fatalf("default close must omit cancel_flow, got %+v", seen)
+	}
+	var got domain.ExternalRequestClosure
+	if err := json.Unmarshal(outBuf.Bytes(), &got); err != nil {
+		t.Fatalf("stdout must stay pure JSON: %v (%q)", err, outBuf.String())
+	}
+	if got.FlowUnitID != unitID || got.FlowOutcomeAtClose != "open" || got.FlowCancelled {
+		t.Fatalf("unexpected stdout receipt: %+v", got)
+	}
+	hint := errBuf.String()
+	if !strings.Contains(hint, "was open at closure") || !strings.Contains(hint, unitID) || !strings.Contains(hint, reqID) ||
+		!strings.Contains(hint, "artelctl flow confirm --help") || !strings.Contains(hint, "artelctl flow cancel --help") {
+		t.Fatalf("missing expected closure-time stderr hint: %q", hint)
+	}
+}
+
+func assertCloseExternalCancelFlowCLI(t *testing.T, baseArgs []string, getSeenBody func() map[string]any) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	args := append(append([]string{}, baseArgs...), "--cancel-flow")
+	if code := runRequestCloseExternal(args, &outBuf, &errBuf); code != 0 || errBuf.Len() != 0 {
+		t.Fatalf("got exit=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+	seen := getSeenBody()
+	if seen["cancel_flow"] != true {
+		t.Fatalf("expected cancel_flow=true in request body, got %+v", seen)
+	}
+	var got domain.ExternalRequestClosure
+	if err := json.Unmarshal(outBuf.Bytes(), &got); err != nil {
+		t.Fatalf("stdout must stay pure JSON: %v (%q)", err, outBuf.String())
+	}
+	if !got.FlowCancelled || got.FlowOutcomeAtClose != "cancelled" {
+		t.Fatalf("unexpected cancel-flow receipt: %+v", got)
+	}
+}
+
+func assertCloseExternalRejectsUnconfirmedCancelCLI(t *testing.T, baseArgs []string) {
+	t.Helper()
+	key := uuid.NewV4().String()
+	var outBuf, errBuf bytes.Buffer
+	args := append(append([]string{}, baseArgs...), "--cancel-flow", "--request-id", key)
+	if code := runRequestCloseExternal(args, &outBuf, &errBuf); code != 1 || outBuf.Len() != 0 || !strings.Contains(errBuf.String(), "invalid mutation receipt; retry with --request-id "+key) {
+		t.Fatalf("expected receipt rejection: exit=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
 	}
 }

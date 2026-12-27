@@ -219,11 +219,23 @@ func assertCloseExternalAPIOwnerScope(t *testing.T, s *store.Store, h http.Handl
 		doExternalCompletionAPI(t, h, http.MethodPut, path, body, uuid.NewV4().String(), caller.token, caller.participant, caller.claim, http.StatusUnauthorized)
 	}
 	key := uuid.NewV4().String()
-	created := doExternalCompletionAPI(t, h, http.MethodPut, path, body, key, owner, "", "", http.StatusOK)
-	replay := doExternalCompletionAPI(t, h, http.MethodPut, path, body, key, owner, "", "", http.StatusOK)
+	nullCancelBody := `{"reason":"finished externally","revision":"` + revision + `","block_event_id":"` + page.Events[0].EventID + `","cancel_flow":null}`
+	doExternalCompletionAPI(t, h, http.MethodPut, path, nullCancelBody, uuid.NewV4().String(), owner, "", "", http.StatusBadRequest)
+
+	cancelBody := `{"reason":"finished externally","revision":"` + revision + `","block_event_id":"` + page.Events[0].EventID + `","cancel_flow":true}`
+	created := doExternalCompletionAPI(t, h, http.MethodPut, path, cancelBody, key, owner, "", "", http.StatusOK)
+	var closure domain.ExternalRequestClosure
+	if err := json.Unmarshal(created, &closure); err != nil {
+		t.Fatal(err)
+	}
+	if closure.FlowUnitID == "" || !closure.FlowCancelled || closure.FlowOutcomeAtClose != "cancelled" {
+		t.Fatalf("expected atomic flow cancellation receipt, got %+v", closure)
+	}
+	replay := doExternalCompletionAPI(t, h, http.MethodPut, path, cancelBody, key, owner, "", "", http.StatusOK)
 	if !bytes.Equal(created, replay) {
 		t.Fatalf("replayed receipt changed: %s, %s", created, replay)
 	}
+	doExternalCompletionAPI(t, h, http.MethodPut, path, body, key, owner, "", "", http.StatusConflict)
 	doExternalCompletionAPI(t, h, http.MethodGet, "/acp/v1/requests/"+reqID, "", "", owner, "", "", http.StatusOK)
 	doExternalCompletionAPI(t, h, http.MethodGet, "/acp/v1/events?request_id="+reqID, "", "", owner, "", "", http.StatusOK)
 }

@@ -60,18 +60,21 @@ type ProjectWorkClaimOptions struct {
 }
 
 // ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
-// revmux review, or a queued acceptance check) for a single project slot.
+// revmux review, a queued acceptance check, or a read-only request research turn)
+// for a single project slot.
 type ClaimedProjectWork struct {
 	Assignment      *ACPAssignment
 	Review          *ClaimedReview
 	AcceptanceCheck *ClaimedAcceptanceCheck
+	RequestResearch *ClaimedRequestResearch
 	RepoDir         string
 }
 
 const (
 	requestNoActiveExecutor = `NOT EXISTS (SELECT 1 FROM acp_assignments req_busy WHERE req_busy.request_id=r.id AND req_busy.phase IN ('setup','running'))
  AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
- AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs req_ac WHERE req_ac.request_id=r.id AND req_ac.state='running')`
+ AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs req_ac WHERE req_ac.request_id=r.id AND req_ac.state='running')
+ AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))`
 
 	// projectActiveSlotsCount is used by the legacy single-slot ClaimACPWithProfile
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
@@ -109,7 +112,7 @@ func normalizeConcurrencyLimit(limit int) int {
 
 // ListProjectOpenWorkspaces returns the registered root_path for projectID (if
 // active) and the distinct candidate workspaces of ready pending revmux reviews,
-// queued acceptance checks, and eligible ACP assignments, plus active root_path
+// queued acceptance checks, queued request research, and eligible ACP assignments, plus active root_path
 // entries for any extraProjectIDs/stricter neighbors and distinct unpinned
 // open/active queue and active background-operation workspaces of other
 // projects so callers can refresh missing live Git repository identities before
@@ -315,8 +318,9 @@ GROUP BY project_id, workspace`,
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (a pending revmux review, a queued acceptance check, or an eligible ACP
-// assignment) for projectID while enforcing both the project concurrency limit,
+// work (a pending revmux review, a queued acceptance check, a queued request
+// research attempt, or an eligible ACP assignment) for projectID while enforcing
+// both the project concurrency limit,
 // the strictest active limit per pinned repository root, and strict
 // single-executor exclusivity per request.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {
@@ -692,12 +696,25 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
  UNION
+ SELECT bo.workspace AS workspace
+ FROM background_operations bo
+ JOIN request_research_attempts ra ON ra.operation_id=bo.id
+ JOIN work_requests r ON r.id=ra.request_id
+ JOIN projects p ON p.id=r.project_id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+  AND `+requestSupportedProtocolSQL+`
+  AND bo.kind='request_research' AND bo.state='queued' AND ra.active=1
+  AND coalesce(json_extract(r.record,'$.plan_approval.required'),0)=1
+  AND coalesce(json_extract(r.record,'$.plan_approval.status'),'')='pending_proposal'
+  AND `+requestNoActiveExecutor+`
+ UNION
  SELECT q.workspace AS workspace
  `+eligibleACP+`
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
-)`, projectID, projectID, projectID, nowMS)
+)`, projectID, projectID, projectID, projectID, nowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -899,6 +916,35 @@ func listProjectCandidatesTx(
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
  UNION ALL
+ SELECT 'request_research' AS kind,
+  r.id AS request_id,
+  bo.id AS review_id,
+  '' AS participant,
+  bo.workspace AS workspace,
+  COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  '' AS session,
+  '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
+  0 AS setup_missing_model_retries,
+  coalesce(q.last_turn, bo.queue_turn) AS last_turn,
+  coalesce(q.served, 0) AS served,
+  r.rowid AS req_rowid,
+  1 AS is_coord,
+  1 AS directed,
+  bo.rowid AS tie_order
+ FROM background_operations bo
+ JOIN request_research_attempts ra ON ra.operation_id=bo.id
+ JOIN work_requests r ON r.id=ra.request_id
+ JOIN projects p ON p.id=r.project_id
+ LEFT JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+  AND `+requestSupportedProtocolSQL+`
+  AND bo.kind='request_research' AND bo.state='queued' AND ra.active=1
+  AND coalesce(json_extract(r.record,'$.plan_approval.required'),0)=1
+  AND coalesce(json_extract(r.record,'$.plan_approval.status'),'')='pending_proposal'
+  AND `+requestNoActiveExecutor+`
+ UNION ALL
  SELECT 'acp' AS kind,
   r.id AS request_id,
   '' AS review_id,
@@ -923,6 +969,7 @@ func listProjectCandidatesTx(
 SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, protocol_version, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
+		projectID,
 		projectID,
 		projectID,
 		projectID, nowMS)
@@ -1144,14 +1191,51 @@ func (s *Store) claimProjectWorkOnce(
 	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
 		return nil, false, ErrClaimRepoStateStale
 	}
-	if cand.kind == "review" {
+	return s.commitSelectedCandidateTx(ctx, tx, projectID, cand, candRepoDir, now, maxRounds, opts.Profile)
+}
+
+func (s *Store) commitSelectedCandidateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	now time.Time,
+	maxRounds int,
+	profile func(participant, workspace string) ACPTurnProfile,
+) (*ClaimedProjectWork, bool, error) {
+	switch cand.kind {
+	case "review":
 		return s.commitReviewClaimTx(ctx, tx, projectID, cand, candRepoDir, maxRounds)
-	}
-	if cand.kind == "acceptance_check" {
+	case "acceptance_check":
 		return s.commitAcceptanceCheckClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
+	case "request_research":
+		return s.commitRequestResearchClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
+	default:
+		work, err := s.commitACPAssignmentClaimTx(ctx, tx, projectID, cand, candRepoDir, now, profile)
+		return work, false, err
 	}
-	work, err := s.commitACPAssignmentClaimTx(ctx, tx, projectID, cand, candRepoDir, now, opts.Profile)
-	return work, false, err
+}
+
+func (s *Store) commitRequestResearchClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	now time.Time,
+) (*ClaimedProjectWork, bool, error) {
+	claimed, err := claimRequestResearchCandidateTx(ctx, tx, projectID, cand.reviewID, cand.reqID, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if claimed == nil {
+		return nil, false, nil
+	}
+	if err := s.commitClaimWithRepo(tx, claimed.Claim, candRepoDir); err != nil {
+		return nil, false, err
+	}
+	return &ClaimedProjectWork{RequestResearch: claimed, RepoDir: candRepoDir}, false, nil
 }
 
 func claimSelectedACPTx(

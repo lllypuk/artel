@@ -30,16 +30,18 @@ type RequestEventPage struct {
 }
 
 type requestEventPayload struct {
-	DecisionID  string `json:"decision_id,omitempty"`
-	CardID      string `json:"card_id,omitempty"`
-	CardVersion int64  `json:"card_version,omitempty"`
-	Revision    string `json:"revision,omitempty"`
-	BlockSource string `json:"block_source,omitempty"`
-	Participant string `json:"participant,omitempty"`
-	ReviewID    string `json:"review_id,omitempty"`
-	ReviewState string `json:"review_state,omitempty"`
-	CheckRunID  string `json:"check_run_id,omitempty"`
-	CheckState  string `json:"check_state,omitempty"`
+	DecisionID      string `json:"decision_id,omitempty"`
+	CardID          string `json:"card_id,omitempty"`
+	CardVersion     int64  `json:"card_version,omitempty"`
+	Revision        string `json:"revision,omitempty"`
+	BlockSource     string `json:"block_source,omitempty"`
+	Participant     string `json:"participant,omitempty"`
+	ReviewID        string `json:"review_id,omitempty"`
+	ReviewState     string `json:"review_state,omitempty"`
+	CheckRunID      string `json:"check_run_id,omitempty"`
+	CheckState      string `json:"check_state,omitempty"`
+	ProposalVersion int64  `json:"proposal_version,omitempty"`
+	ReasonCode      string `json:"reason_code,omitempty"`
 }
 
 func migrateRequestEvents(ctx context.Context, tx *sql.Tx, version int) error {
@@ -70,6 +72,12 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 		return requestEventPayload{Revision: ev.Revision}, nil
 	case domain.RequestEventClosedExternal:
 		return requestEventPayload{}, nil
+	case domain.RequestEventPlanProposalReady,
+		domain.RequestEventPlanApproved,
+		domain.RequestEventPlanRevisionRequested,
+		domain.RequestEventPlanRejected,
+		domain.RequestEventPlanResearchBlocked:
+		return sanitizePlanEventPayload(ev)
 	case domain.RequestEventWorkBlocked:
 		switch ev.BlockSource {
 		case domain.RequestBlockSourceACP:
@@ -111,6 +119,23 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 	default:
 		return requestEventPayload{}, domain.Invalid("unsupported request event kind")
 	}
+}
+
+func sanitizePlanEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
+	if ev.Kind == domain.RequestEventPlanResearchBlocked {
+		if ev.ReasonCode == "" {
+			return requestEventPayload{}, domain.Invalid("nonempty reason_code required")
+		}
+		return requestEventPayload{ReasonCode: ev.ReasonCode}, nil
+	}
+	minVer := int64(1)
+	if ev.Kind == domain.RequestEventPlanRejected {
+		minVer = 0
+	}
+	if ev.ProposalVersion < minVer {
+		return requestEventPayload{}, domain.Invalid("valid proposal_version required")
+	}
+	return requestEventPayload{ProposalVersion: ev.ProposalVersion}, nil
 }
 
 func insertRequestEventTx(ctx context.Context, tx *sql.Tx, ev domain.RequestEvent) error {
@@ -236,6 +261,8 @@ func (s *Store) RequestEvents(ctx context.Context, q RequestEventQuery) (Request
 		ev.ReviewState = payload.ReviewState
 		ev.CheckRunID = payload.CheckRunID
 		ev.CheckState = payload.CheckState
+		ev.ProposalVersion = payload.ProposalVersion
+		ev.ReasonCode = payload.ReasonCode
 		page.Events = append(page.Events, ev)
 	}
 	if err = rows.Err(); err != nil {

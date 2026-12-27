@@ -722,7 +722,7 @@ func materializeLateCallbackBindingTx(ctx context.Context, tx *sql.Tx, clients *
 		return nil
 	}
 	switch req.State {
-	case domain.RequestClosedExternal:
+	case domain.RequestClosedExternal, domain.RequestPlanRejected:
 		return nil
 	case "done":
 		return materializeLateCallbackCompletedTx(ctx, tx, req, b, now)

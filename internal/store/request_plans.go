@@ -202,6 +202,9 @@ func (t *requestTx) checkRequestPlanWritable() error {
 	if domain.IsRequestClosed(t.request.State) {
 		return domain.Conflict("request is closed")
 	}
+	if t.request.PlanApprovalPending() {
+		return domain.Conflict("request plan approval is required before implementation")
+	}
 	if t.request.State != "in_progress" {
 		return domain.Conflict("request must be in progress")
 	}

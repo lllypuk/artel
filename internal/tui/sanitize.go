@@ -1,4 +1,5 @@
-// Package tui implements the read-only Russian terminal overview for Artel.
+// Package tui implements the Russian terminal overview for Artel (strictly
+// read-only by default, with explicit opt-in --write owner actions).
 package tui
 
 import (

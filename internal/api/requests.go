@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -107,11 +107,15 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mux.HandleFunc("GET /acp/v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestStream(serverCtx, w, r, s)
 	})
+	mux.HandleFunc("GET /acp/v1/receipts/{key}", func(w http.ResponseWriter, r *http.Request) {
+		handleGetMutationReceipt(w, r, s)
+	})
 	mountRequestNotifications(mux, s)
 	mountRequestCallbacks(mux, s)
 	mountBlockReactions(serverCtx, mux, s)
 	mountRequestExternalCompletion(mux, s)
 	mountRequestPlans(mux, s, claimActivity)
+	mountRequestPlanApproval(mux, s, workspaces, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			handleWorkRequestRoute(serverCtx, w, r, s, workspaces, readiness, claimActivity, route)
@@ -425,4 +429,26 @@ func applyWorkQueryParam(q *store.RequestQuery, action, name, value string) erro
 		return domain.Invalid("invalid request page")
 	}
 	return nil
+}
+
+func handleGetMutationReceipt(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	if !requireOwnerNoQuery(w, r) {
+		return
+	}
+	key := r.PathValue("key")
+	if !validCanonicalNonNilUUID(key) {
+		publicError(w, domain.Invalid("canonical receipt UUID required"))
+		return
+	}
+	status, err := s.LookupMutationReceiptStatus(r.Context(), key)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
 }

@@ -351,7 +351,7 @@ func buildTimelines(ds metricsDataset, asOf time.Time) map[string]cardTimeline {
 	for _, c := range ds.cards {
 		req := ds.requestByID[c.RequestID]
 		timeline := buildCardTimeline(c, req.ProtocolVersion, ds.transitions[c.ID], req.externalClosureHorizon(asOf))
-		timeline.externalClosedAt = req.ExternalClosedAt
+		timeline.externalClosedAt = req.terminalNonDoneAt()
 		out[c.ID] = timeline
 	}
 	return out
@@ -373,7 +373,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 			continue
 		}
 		req, ok := ds.requestByID[a.RequestID]
-		if !ok || req.State == domain.RequestClosedExternal {
+		if !ok || req.State == domain.RequestClosedExternal || req.State == domain.RequestPlanRejected {
 			continue
 		}
 		switch a.Phase {
@@ -730,7 +730,7 @@ func isAssignmentQueued(
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] {
+	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || req.PlanApprovalPending() || reqBlocked[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {
@@ -1390,7 +1390,11 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 			found = true
 		}
 	}
-	if consumedAt == nil {
+	if req.PlanApprovalRequired {
+		if req.PlanApprovedAt != nil {
+			consider(*req.PlanApprovedAt)
+		}
+	} else if consumedAt == nil {
 		consider(req.CreatedAt)
 	}
 	for _, c := range ds.cardsByReq[req.ID] {
@@ -1672,11 +1676,28 @@ func applyReviewAndAcceptanceFloors(eligible time.Time, reqID string, ds metrics
 	return eligible
 }
 
+func applyPlanApprovalFloor(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+	req, ok := ds.requestByID[reqID]
+	if !ok || !req.PlanApprovalRequired {
+		return eligible, true
+	}
+	if req.PlanApprovalPending() || req.PlanApprovedAt == nil || req.PlanApprovedAt.After(asOf) {
+		return time.Time{}, false
+	}
+	if req.PlanApprovedAt.After(eligible) {
+		eligible = *req.PlanApprovedAt
+	}
+	return eligible, true
+}
+
 func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, idleFloor *time.Time, asOf time.Time) (time.Time, bool) {
 	if idleFloor != nil && idleFloor.After(eligible) {
 		eligible = *idleFloor
 	}
-	var ok bool
+	eligible, ok := applyPlanApprovalFloor(eligible, a.RequestID, ds, asOf)
+	if !ok {
+		return time.Time{}, false
+	}
 	eligible, ok = applyBlockSuppressionFloors(eligible, a.RequestID, ds, asOf)
 	if !ok {
 		return time.Time{}, false
@@ -2365,7 +2386,7 @@ func computeRequestBacklog(requests []loadedRequest, w resolvedWindow) (RequestB
 	var backlog RequestBacklog
 	var elapsed durationAccumulator
 	for _, r := range requests {
-		if (r.ExternalClosedAt != nil && w.beforeEnd(*r.ExternalClosedAt)) || !w.requestInBacklog(r.CreatedAt, r.CompletedAt) {
+		if (r.terminalNonDoneAt() != nil && w.beforeEnd(*r.terminalNonDoneAt())) || !w.requestInBacklog(r.CreatedAt, r.CompletedAt) {
 			continue
 		}
 		backlog.Total++
@@ -2428,6 +2449,14 @@ func requestQueueInterval(r loadedRequest, w resolvedWindow) (iv timeInterval, k
 	}
 	if r.StartedAt != nil {
 		end := *r.StartedAt
+		if end.Before(r.CreatedAt) {
+			end = r.CreatedAt
+		}
+		iv = timeInterval{start: r.CreatedAt, end: end}
+		return iv, true, intervalOverlapsWindow(iv, w)
+	}
+	if r.RejectedAt != nil {
+		end := *r.RejectedAt
 		if end.Before(r.CreatedAt) {
 			end = r.CreatedAt
 		}
@@ -2685,6 +2714,9 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
 		return domain.RequestClosedExternal
 	}
+	if req.RejectedAt != nil && w.beforeEnd(*req.RejectedAt) {
+		return domain.RequestPlanRejected
+	}
 	if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
 		return "done"
 	}
@@ -2694,7 +2726,7 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 		}
 		return "todo"
 	}
-	if req.State == "todo" {
+	if req.State == "todo" || (req.RejectedAt != nil && !w.beforeEnd(*req.RejectedAt)) {
 		return "todo"
 	}
 	if !w.strictEnd && req.CompletedAt == nil && req.State == "in_progress" {
@@ -2722,7 +2754,7 @@ func requestQueuePeriodMS(req loadedRequest, w resolvedWindow) *int64 {
 
 func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, w resolvedWindow) RequestFlow {
 	state := requestStateAtEnd(req, w)
-	var startedStr, completedStr, closedStr *string
+	var startedStr, completedStr, closedStr, rejectedStr *string
 	var leadMS, openMS, queueTotalMS, queuePeriodMS *int64
 	if state != "not_created" {
 		if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
@@ -2738,15 +2770,24 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 		case state == domain.RequestClosedExternal:
 			s := req.ExternalClosedAt.Format(time.RFC3339Nano)
 			closedStr = &s
+		case state == domain.RequestPlanRejected:
+			if req.RejectedAt != nil {
+				s := req.RejectedAt.Format(time.RFC3339Nano)
+				rejectedStr = &s
+			}
 		default:
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			openMS = &ms
 		}
-		if state == "todo" {
+		switch {
+		case state == "todo":
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			queueTotalMS = &ms
-		} else if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
+		case req.StartedAt != nil && w.beforeEnd(*req.StartedAt):
 			ms := max(int64(0), req.StartedAt.Sub(req.CreatedAt).Milliseconds())
+			queueTotalMS = &ms
+		case state == domain.RequestPlanRejected && req.RejectedAt != nil && w.beforeEnd(*req.RejectedAt):
+			ms := max(int64(0), req.RejectedAt.Sub(req.CreatedAt).Milliseconds())
 			queueTotalMS = &ms
 		}
 		queuePeriodMS = requestQueuePeriodMS(req, w)
@@ -2764,6 +2805,7 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 		StartedAt:                   startedStr,
 		CompletedAt:                 completedStr,
 		ExternalClosedAt:            closedStr,
+		RejectedAt:                  rejectedStr,
 		LeadTimeMS:                  leadMS,
 		OpenElapsedMS:               openMS,
 		QueueTimeTotalMS:            queueTotalMS,
@@ -3041,7 +3083,7 @@ func buildRoleEffort(turns []loadedTurn, w resolvedWindow) RoleEffortSummary {
 }
 
 func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolvedWindow) (decIVs, blockIVs []timeInterval, unknownBlocks int) {
-	if w.startsAtOrAfter(req.ExternalClosedAt) {
+	if w.startsAtOrAfter(req.terminalNonDoneAt()) {
 		return nil, nil, 0
 	}
 	w.asOf = req.externalClosureHorizon(w.asOf)
@@ -3308,7 +3350,7 @@ func buildProjectWaits(ds metricsDataset, w resolvedWindow) ProjectWaits {
 
 func buildParticipantBlockedMS(reqID, participant string, ds metricsDataset, w resolvedWindow) (int64, int) {
 	req := ds.requestByID[reqID]
-	if w.startsAtOrAfter(req.ExternalClosedAt) {
+	if w.startsAtOrAfter(req.terminalNonDoneAt()) {
 		return 0, 0
 	}
 	w.asOf = req.externalClosureHorizon(w.asOf)
@@ -3524,7 +3566,7 @@ func buildProjectAutonomy(ds metricsDataset, w resolvedWindow) AutonomyMetrics {
 	var a AutonomyMetrics
 	for _, r := range ds.requests {
 		asked, answered, openAtEnd := countDecisionAutonomy(ds.decisions[r.ID], w)
-		if r.ExternalClosedAt != nil && w.beforeEnd(*r.ExternalClosedAt) {
+		if r.terminalNonDoneAt() != nil && w.beforeEnd(*r.terminalNonDoneAt()) {
 			openAtEnd = 0
 		}
 		a.OwnerDecisionsAsked += asked
@@ -3564,7 +3606,7 @@ func buildProjectAutonomy(ds metricsDataset, w resolvedWindow) AutonomyMetrics {
 
 func buildRequestAutonomy(req loadedRequest, ds metricsDataset, w resolvedWindow) RequestAutonomyMetrics {
 	asked, answered, openAtEnd := countDecisionAutonomy(ds.decisions[req.ID], w)
-	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
+	if req.terminalNonDoneAt() != nil && w.beforeEnd(*req.terminalNonDoneAt()) {
 		openAtEnd = 0
 	}
 	msgs, recov, other := countOwnerMessages(ds.messages[req.ID], w, "")

@@ -121,23 +121,24 @@ type OverviewUsage struct {
 
 // OverviewOpenRequest describes one unfinished request across active projects.
 type OverviewOpenRequest struct {
-	ID             string           `json:"id"`
-	ProjectID      string           `json:"project_id"`
-	Goal           string           `json:"goal"`
-	State          string           `json:"state"`
-	ReviewRequired bool             `json:"review_required"`
-	CreatedAt      string           `json:"created_at"`
-	ElapsedMS      *int64           `json:"elapsed_ms"`
-	CardsTotal     int              `json:"cards_total"`
-	CardsDone      int              `json:"cards_done"`
-	CardVersionSum int64            `json:"card_version_sum"`
-	Running        *OverviewRunning `json:"running"`
-	Queued         *OverviewQueued  `json:"queued"`
-	ActiveReview   *OverviewReview  `json:"active_review"`
-	LatestReview   *OverviewReview  `json:"latest_review"`
-	Usage          OverviewUsage    `json:"usage"`
-	OpenQuestions  int              `json:"open_questions"`
-	ActiveBlockers int              `json:"active_blockers"`
+	ID             string                      `json:"id"`
+	ProjectID      string                      `json:"project_id"`
+	Goal           string                      `json:"goal"`
+	State          string                      `json:"state"`
+	ReviewRequired bool                        `json:"review_required"`
+	CreatedAt      string                      `json:"created_at"`
+	ElapsedMS      *int64                      `json:"elapsed_ms"`
+	CardsTotal     int                         `json:"cards_total"`
+	CardsDone      int                         `json:"cards_done"`
+	CardVersionSum int64                       `json:"card_version_sum"`
+	Running        *OverviewRunning            `json:"running"`
+	Queued         *OverviewQueued             `json:"queued"`
+	ActiveReview   *OverviewReview             `json:"active_review"`
+	LatestReview   *OverviewReview             `json:"latest_review"`
+	Usage          OverviewUsage               `json:"usage"`
+	OpenQuestions  int                         `json:"open_questions"`
+	ActiveBlockers int                         `json:"active_blockers"`
+	PlanApproval   *domain.RequestPlanApproval `json:"plan_approval,omitempty"`
 }
 
 // OverviewDoneRequest describes one recent completed request.
@@ -794,6 +795,16 @@ func loadOverviewTier1RowIDs(ctx context.Context, tx *sql.Tx) (map[int64]bool, e
 			return nil, err
 		}
 	}
+	if err := scanRowIDSet(ctx, tx, `
+		SELECT r.rowid
+		FROM work_requests r
+		JOIN projects p ON p.id=r.project_id
+		WHERE p.archived=0
+		  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+		  AND json_extract(r.record,'$.plan_approval.required') = 1
+		  AND json_extract(r.record,'$.plan_approval.status') IN ('awaiting_approval','research_blocked')`, set); err != nil {
+		return nil, err
+	}
 	return set, nil
 }
 
@@ -1049,8 +1060,8 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		SELECT r.record
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id
-		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external'))=1
-		  AND json_extract(r.record,'$.state') IN ('done','closed_external')
+		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1
+		  AND json_extract(r.record,'$.state') IN ('done','closed_external','rejected')
 		  AND p.archived=0
 		ORDER BY r.rowid DESC
 		LIMIT ?`, limit+1)
@@ -1429,6 +1440,10 @@ func buildOverviewOpenRequest(
 		Usage:          computeOverviewUsage(turns, asOf),
 		OpenQuestions:  openDecCount,
 	}
+	if req.PlanApproval != nil && req.PlanApproval.Required {
+		pa := *req.PlanApproval
+		or.PlanApproval = &pa
+	}
 	if createdAt, err := time.Parse(time.RFC3339Nano, req.CreatedAt); err == nil {
 		el := max(int64(0), asOf.Sub(createdAt).Milliseconds())
 		or.ElapsedMS = &el
@@ -1622,7 +1637,7 @@ func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.
 // protocol fail-closed gating, review-flow intermediate acceptance / rework
 // eligibility, and the directed-message exception.
 func isOverviewQueued(a ovAssignment, req domain.Request, cards map[string]ovCardInfo, openDecCount int) bool {
-	if !req.HasSupportedProtocol() {
+	if !req.HasSupportedProtocol() || req.PlanApprovalPending() {
 		return false
 	}
 	if req.State != "todo" && req.State != "in_progress" {

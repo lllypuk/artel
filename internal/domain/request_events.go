@@ -8,12 +8,17 @@ import (
 )
 
 const (
-	RequestEventDecisionRequested = "decision_requested"
-	RequestEventDecisionAnswered  = "decision_answered"
-	RequestEventWorkBlocked       = "work_blocked"
-	RequestEventRequestCompleted  = "request_completed"
-	RequestEventClosedExternal    = "request_closed_external"
-	RequestEventCardDone          = "card_done"
+	RequestEventDecisionRequested     = "decision_requested"
+	RequestEventDecisionAnswered      = "decision_answered"
+	RequestEventWorkBlocked           = "work_blocked"
+	RequestEventRequestCompleted      = "request_completed"
+	RequestEventClosedExternal        = "request_closed_external"
+	RequestEventCardDone              = "card_done"
+	RequestEventPlanProposalReady     = "plan_proposal_ready"
+	RequestEventPlanApproved          = "plan_approved"
+	RequestEventPlanRevisionRequested = "plan_revision_requested"
+	RequestEventPlanRejected          = "plan_rejected"
+	RequestEventPlanResearchBlocked   = "plan_research_blocked"
 
 	RequestBlockSourceACP             = "acp"
 	RequestBlockSourceReview          = "review"
@@ -23,23 +28,25 @@ const (
 // RequestEvent represents a durable, replayable, privacy-safe lifecycle event
 // emitted atomically with autonomous work request mutations.
 type RequestEvent struct {
-	EventID     string `json:"event_id"`
-	Seq         int64  `json:"seq"`
-	InstanceID  string `json:"instance_id"`
-	Kind        string `json:"kind"`
-	RequestID   string `json:"request_id"`
-	ProjectID   string `json:"project_id"`
-	OccurredAt  string `json:"occurred_at"`
-	DecisionID  string `json:"decision_id,omitempty"`
-	CardID      string `json:"card_id,omitempty"`
-	CardVersion int64  `json:"card_version,omitempty"`
-	Revision    string `json:"revision,omitempty"`
-	BlockSource string `json:"block_source,omitempty"`
-	Participant string `json:"participant,omitempty"`
-	ReviewID    string `json:"review_id,omitempty"`
-	ReviewState string `json:"review_state,omitempty"`
-	CheckRunID  string `json:"check_run_id,omitempty"`
-	CheckState  string `json:"check_state,omitempty"`
+	EventID         string `json:"event_id"`
+	Seq             int64  `json:"seq"`
+	InstanceID      string `json:"instance_id"`
+	Kind            string `json:"kind"`
+	RequestID       string `json:"request_id"`
+	ProjectID       string `json:"project_id"`
+	OccurredAt      string `json:"occurred_at"`
+	DecisionID      string `json:"decision_id,omitempty"`
+	CardID          string `json:"card_id,omitempty"`
+	CardVersion     int64  `json:"card_version,omitempty"`
+	Revision        string `json:"revision,omitempty"`
+	BlockSource     string `json:"block_source,omitempty"`
+	Participant     string `json:"participant,omitempty"`
+	ReviewID        string `json:"review_id,omitempty"`
+	ReviewState     string `json:"review_state,omitempty"`
+	CheckRunID      string `json:"check_run_id,omitempty"`
+	CheckState      string `json:"check_state,omitempty"`
+	ProposalVersion int64  `json:"proposal_version,omitempty"`
+	ReasonCode      string `json:"reason_code,omitempty"`
 }
 
 // ValidRequestEventKind reports whether kind is a supported autonomous request event kind.
@@ -50,7 +57,12 @@ func ValidRequestEventKind(kind string) bool {
 		RequestEventWorkBlocked,
 		RequestEventRequestCompleted,
 		RequestEventClosedExternal,
-		RequestEventCardDone:
+		RequestEventCardDone,
+		RequestEventPlanProposalReady,
+		RequestEventPlanApproved,
+		RequestEventPlanRevisionRequested,
+		RequestEventPlanRejected,
+		RequestEventPlanResearchBlocked:
 		return true
 	default:
 		return false
@@ -102,17 +114,25 @@ func (e RequestEvent) Validate() error {
 	case RequestEventRequestCompleted:
 		return e.validateCompleted()
 	case RequestEventClosedExternal:
-		if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
-			e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
-			e.CheckRunID != "" || e.CheckState != "" {
-			return Invalid("invalid request_closed_external event metadata")
-		}
-		return nil
+		return e.validateClosedExternal()
+	case RequestEventPlanProposalReady, RequestEventPlanApproved, RequestEventPlanRevisionRequested, RequestEventPlanRejected:
+		return e.validatePlanProposalEvent()
+	case RequestEventPlanResearchBlocked:
+		return e.validatePlanResearchBlockedEvent()
 	case RequestEventWorkBlocked:
 		return e.validateBlocked()
 	default:
 		return Invalid("unsupported request event kind")
 	}
+}
+
+func (e RequestEvent) validateClosedExternal() error {
+	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
+		e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
+		e.CheckRunID != "" || e.CheckState != "" || e.ProposalVersion != 0 || e.ReasonCode != "" {
+		return Invalid("invalid request_closed_external event metadata")
+	}
+	return nil
 }
 
 func (e RequestEvent) validateEnvelope() error {
@@ -132,7 +152,7 @@ func (e RequestEvent) validateEnvelope() error {
 }
 
 func (e RequestEvent) validateDecision() error {
-	if !isCanonicalUUID(e.DecisionID) || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" {
+	if !isCanonicalUUID(e.DecisionID) || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.ReasonCode != "" {
 		return Invalid("invalid decision event metadata")
 	}
 	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
@@ -142,7 +162,7 @@ func (e RequestEvent) validateDecision() error {
 }
 
 func (e RequestEvent) validateCardDone() error {
-	if !isCanonicalUUID(e.CardID) || e.CardVersion < 1 || !isCanonicalRevision(e.Revision) {
+	if !isCanonicalUUID(e.CardID) || e.CardVersion < 1 || !isCanonicalRevision(e.Revision) || e.ProposalVersion != 0 || e.ReasonCode != "" {
 		return Invalid("invalid card_done event metadata")
 	}
 	if e.DecisionID != "" || e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
@@ -152,7 +172,7 @@ func (e RequestEvent) validateCardDone() error {
 }
 
 func (e RequestEvent) validateCompleted() error {
-	if !isCanonicalRevision(e.Revision) || e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 {
+	if !isCanonicalRevision(e.Revision) || e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.ProposalVersion != 0 || e.ReasonCode != "" {
 		return Invalid("invalid request_completed event metadata")
 	}
 	if e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" {
@@ -162,7 +182,7 @@ func (e RequestEvent) validateCompleted() error {
 }
 
 func (e RequestEvent) validateBlocked() error {
-	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" {
+	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.ReasonCode != "" {
 		return Invalid("invalid work_blocked event metadata")
 	}
 	switch e.BlockSource {
@@ -194,6 +214,30 @@ func (e RequestEvent) validateBlockedReview() error {
 func (e RequestEvent) validateBlockedAcceptanceCheck() error {
 	if e.ReviewID != "" || e.ReviewState != "" || !isCanonicalUUID(e.CheckRunID) || !ValidRequestBlockCheckState(e.CheckState) || (e.Participant != "" && e.Participant != Coordinator) {
 		return Invalid("invalid acceptance_check work_blocked event metadata")
+	}
+	return nil
+}
+
+func (e RequestEvent) hasNonPlanMetadata() bool {
+	return e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
+		e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" ||
+		e.CheckRunID != "" || e.CheckState != ""
+}
+
+func (e RequestEvent) validatePlanProposalEvent() error {
+	minVersion := int64(1)
+	if e.Kind == RequestEventPlanRejected {
+		minVersion = 0
+	}
+	if e.hasNonPlanMetadata() || e.ProposalVersion < minVersion || e.ReasonCode != "" {
+		return Invalid("invalid plan approval event metadata")
+	}
+	return nil
+}
+
+func (e RequestEvent) validatePlanResearchBlockedEvent() error {
+	if e.hasNonPlanMetadata() || e.ProposalVersion != 0 || strings.TrimSpace(e.ReasonCode) == "" {
+		return Invalid("invalid plan_research_blocked event metadata")
 	}
 	return nil
 }

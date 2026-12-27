@@ -71,6 +71,13 @@ type loadedFlowCheck struct {
 	FinishedAtTime *time.Time
 }
 
+type loadedPlanEvent struct {
+	Kind     string
+	At       time.Time
+	SubOrder int
+	Active   bool
+}
+
 type flowProjectDataset struct {
 	project     loadedProject
 	timezone    string
@@ -80,6 +87,7 @@ type flowProjectDataset struct {
 	attempts    map[string][]loadedFlowAttempt // keyed by unitID
 	attemptByRQ map[string]loadedFlowAttempt   // keyed by requestID
 	checksByReq map[string][]loadedFlowCheck   // keyed by requestID
+	planEvents  map[string][]loadedPlanEvent   // keyed by requestID
 	metrics     metricsDataset
 	fingerprint string
 }
@@ -487,6 +495,10 @@ func loadFlowProjectDatasetTx(ctx context.Context, tx *sql.Tx, projectID string)
 	if err != nil {
 		return flowProjectDataset{}, err
 	}
+	planEvents, err := loadFlowPlanEventsTx(ctx, tx, projectID)
+	if err != nil {
+		return flowProjectDataset{}, err
+	}
 
 	ds := flowProjectDataset{
 		project:     proj,
@@ -497,6 +509,7 @@ func loadFlowProjectDatasetTx(ctx context.Context, tx *sql.Tx, projectID string)
 		attempts:    attempts,
 		attemptByRQ: attemptByRQ,
 		checksByReq: checksByReq,
+		planEvents:  planEvents,
 		metrics:     mds,
 	}
 	ds.fingerprint = computeFlowFingerprint(ds)
@@ -595,6 +608,89 @@ func loadFlowAttemptsForProjectTx(ctx context.Context, tx *sql.Tx, projectID str
 	return byUnit, byReq, rows.Err()
 }
 
+func loadFlowPlanEventsTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]loadedPlanEvent, error) {
+	out := make(map[string][]loadedPlanEvent)
+	if err := appendFlowPlanLifecycleEventsTx(ctx, tx, projectID, out); err != nil {
+		return nil, err
+	}
+	if err := appendFlowResearchAttemptEventsTx(ctx, tx, projectID, out); err != nil {
+		return nil, err
+	}
+	for reqID := range out {
+		slices.SortStableFunc(out[reqID], func(a, b loadedPlanEvent) int {
+			if c := a.At.Compare(b.At); c != 0 {
+				return c
+			}
+			return a.SubOrder - b.SubOrder
+		})
+	}
+	return out, nil
+}
+
+func appendFlowPlanLifecycleEventsTx(ctx context.Context, tx *sql.Tx, projectID string, out map[string][]loadedPlanEvent) error {
+	hasEvents, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEvents {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT request_id, kind, occurred_at
+		FROM request_events
+		WHERE project_id=? AND kind IN ('plan_proposal_ready','plan_approved','plan_revision_requested','plan_rejected','plan_research_blocked')
+		ORDER BY seq ASC`, projectID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, kind, rawTS string
+		if err := rows.Scan(&reqID, &kind, &rawTS); err != nil {
+			return err
+		}
+		ts, err := parseRequiredRFC3339(rawTS)
+		if err != nil {
+			return err
+		}
+		out[reqID] = append(out[reqID], loadedPlanEvent{Kind: kind, At: ts, SubOrder: 1})
+	}
+	return rows.Err()
+}
+
+func appendFlowResearchAttemptEventsTx(ctx context.Context, tx *sql.Tx, projectID string, out map[string][]loadedPlanEvent) error {
+	hasAtt, err := hasTable(ctx, tx, "request_research_attempts")
+	if err != nil || !hasAtt {
+		return err
+	}
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil || !hasBG {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT ra.request_id, bo.created_at, ra.active
+		FROM request_research_attempts ra
+		JOIN background_operations bo ON bo.id=ra.operation_id
+		WHERE ra.project_id=? AND bo.kind=?
+		ORDER BY bo.rowid ASC`, projectID, string(domain.BackgroundOperationRequestResearch))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, rawTS string
+		var active int
+		if err := rows.Scan(&reqID, &rawTS, &active); err != nil {
+			return err
+		}
+		ts, err := parseRequiredRFC3339(rawTS)
+		if err != nil {
+			return err
+		}
+		sub := 0
+		if active != 0 {
+			sub = 2
+		}
+		out[reqID] = append(out[reqID], loadedPlanEvent{Kind: "plan_research_queued", At: ts, SubOrder: sub, Active: active != 0})
+	}
+	return rows.Err()
+}
+
 func loadFlowChecksForProjectTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]loadedFlowCheck, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,project_id,unit_id,request_id,kind,attempt,base_revision,head_revision,started_at,finished_at,outcome
 		FROM flow_checks WHERE project_id=? ORDER BY request_id ASC, started_at ASC, id ASC`, projectID)
@@ -658,7 +754,7 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 }
 
 func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProjectDataset, r loadedRequest) {
-	writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt))
+	writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt), formatFlowOptTime(r.RejectedAt))
 	for _, card := range ds.metrics.cardsByReq[r.ID] {
 		writeLine("card", card.ID, card.State, card.ReviewStatus, strconv.FormatInt(card.Version, 10), formatFlowOptTime(card.CreatedAt))
 		for _, tr := range ds.metrics.transitions[card.ID] {
@@ -673,6 +769,9 @@ func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProject
 	}
 	for _, d := range ds.metrics.decisions[r.ID] {
 		writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
+	}
+	for _, ev := range ds.planEvents[r.ID] {
+		writeLine("plan_ev", ev.Kind, ev.At.Format(time.RFC3339Nano), strconv.FormatBool(ev.Active))
 	}
 	for _, m := range ds.metrics.messages[r.ID] {
 		writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
@@ -971,6 +1070,9 @@ func projectAttempt(ds flowProjectDataset, a loadedFlowAttempt, obsEnd time.Time
 	if req.ExternalClosedAt != nil {
 		mark(*req.ExternalClosedAt)
 	}
+	if req.RejectedAt != nil {
+		mark(*req.RejectedAt)
+	}
 
 	bundle, unblockCount := computeAttemptWaits(ds, req, obsStart, obsEnd, w, mark)
 	stageTime, reworkReturns := computeAttemptCardsSummary(ds, req.ID, timelines, w, mark)
@@ -1034,6 +1136,9 @@ func requestStateAtCutoff(req loadedRequest, w resolvedWindow) string {
 	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
 		return domain.RequestClosedExternal
 	}
+	if req.RejectedAt != nil && w.beforeEnd(*req.RejectedAt) {
+		return domain.RequestPlanRejected
+	}
 	if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
 		return "in_progress"
 	}
@@ -1048,6 +1153,9 @@ func computeAttemptWaits(ds flowProjectDataset, req loadedRequest, obsStart, obs
 	}
 	if req.ExternalClosedAt != nil && req.ExternalClosedAt.Before(execEnd) {
 		execEnd = *req.ExternalClosedAt
+	}
+	if req.RejectedAt != nil && req.RejectedAt.Before(execEnd) {
+		execEnd = *req.RejectedAt
 	}
 	collectAttemptDecisionWaits(ds.metrics.decisions[req.ID], obsStart, obsEnd, execEnd, w, &b, mark)
 	unblockCount := collectAttemptBlockWaits(ds, req, obsStart, obsEnd, execEnd, w, &b, mark)
@@ -1514,6 +1622,47 @@ func activeCardStagesForRequest(ds flowProjectDataset, reqID string, timelines m
 	return stages
 }
 
+func planApprovalStatusAtCutoff(ds flowProjectDataset, reqID string, w resolvedWindow) string {
+	req, ok := ds.metrics.requestByID[reqID]
+	if !ok || !req.PlanApprovalRequired || !w.beforeEnd(req.CreatedAt) {
+		return ""
+	}
+	status := domain.PlanApprovalPendingProposal
+	for _, ev := range ds.planEvents[reqID] {
+		if !w.beforeEnd(ev.At) {
+			break
+		}
+		switch ev.Kind {
+		case "plan_research_queued":
+			status = domain.PlanApprovalPendingProposal
+		case domain.RequestEventPlanProposalReady:
+			status = domain.PlanApprovalAwaitingApproval
+		case domain.RequestEventPlanResearchBlocked:
+			status = domain.PlanApprovalResearchBlocked
+		case domain.RequestEventPlanApproved:
+			status = domain.PlanApprovalApproved
+		case domain.RequestEventPlanRevisionRequested:
+			status = domain.PlanApprovalPendingProposal
+		case domain.RequestEventPlanRejected:
+			status = domain.PlanApprovalRejected
+		}
+	}
+	return status
+}
+
+func planApprovalWaitReasonAndAction(planStatus string) (string, string) {
+	switch planStatus {
+	case domain.PlanApprovalAwaitingApproval:
+		return "plan_approval", "decide_plan"
+	case domain.PlanApprovalResearchBlocked:
+		return "plan_research_blocked", "retry_or_reject_plan"
+	case domain.PlanApprovalPendingProposal:
+		return "plan_research_pending", ""
+	default:
+		return "", ""
+	}
+}
+
 func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolvedWindow) ([]string, string) {
 	if state == FlowUnitStateDelivered || state == FlowUnitStateCancelled {
 		return []string{}, ""
@@ -1523,6 +1672,15 @@ func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolv
 	if state == FlowUnitStateAwaitingDelivery {
 		reasons = append(reasons, "awaiting_delivery")
 		action = "confirm_delivery"
+	}
+	if planStatus := planApprovalStatusAtCutoff(ds, reqID, w); planStatus != "" && planStatus != domain.PlanApprovalApproved {
+		if r, act := planApprovalWaitReasonAndAction(planStatus); r != "" {
+			reasons = append(reasons, r)
+			if action == "" {
+				action = act
+			}
+		}
+		return reasons, action
 	}
 	if hasOpenDecisionAt(ds, reqID, w) {
 		reasons = append(reasons, "owner_decision")
@@ -1863,6 +2021,26 @@ func buildFlowAutonomySummary(ds flowProjectDataset, deliveredUnitsAtCutoff map[
 	return out
 }
 
+func hasRequestOwnerPolicyInterventionAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool {
+	for _, ar := range ds.metrics.acceptanceRuns[reqID] {
+		if ar.RequestedBy == domain.RequestOwner && w.beforeEnd(ar.CreatedAt) {
+			return true
+		}
+	}
+	for _, aw := range ds.metrics.acceptanceWaivers[reqID] {
+		if w.beforeEnd(aw.CreatedAt) {
+			return true
+		}
+	}
+	for _, ev := range ds.planEvents[reqID] {
+		if (ev.Kind == domain.RequestEventPlanApproved || ev.Kind == domain.RequestEventPlanRevisionRequested || ev.Kind == domain.RequestEventPlanRejected) &&
+			w.beforeEnd(ev.At) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unitDeliveredAtCutoff bool, w resolvedWindow) (hasInterv, hasHuman, hasInit, hasUnk bool) {
 	markSource := func(src domain.ExternalAssistanceSource) {
 		switch src {
@@ -1894,17 +2072,9 @@ func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unit
 	if requestHadBlockAt(ds, req.ID, w) {
 		hasInterv = true
 	}
-	for _, ar := range ds.metrics.acceptanceRuns[req.ID] {
-		if ar.RequestedBy == domain.RequestOwner && w.beforeEnd(ar.CreatedAt) {
-			hasInterv = true
-			hasUnk = true
-		}
-	}
-	for _, aw := range ds.metrics.acceptanceWaivers[req.ID] {
-		if w.beforeEnd(aw.CreatedAt) {
-			hasInterv = true
-			hasUnk = true
-		}
+	if hasRequestOwnerPolicyInterventionAt(ds, req.ID, w) {
+		hasInterv = true
+		hasUnk = true
 	}
 	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && externalCompletionVisibleAt(ec, unitDeliveredAtCutoff, w) {
 		hasInterv = true

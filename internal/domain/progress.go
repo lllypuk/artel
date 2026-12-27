@@ -48,6 +48,7 @@ const (
 	ResultReadyToClose         ResultReadiness = "ready_to_close"
 	ResultReady                ResultReadiness = "ready"
 	ResultClosedExternal       ResultReadiness = "closed_external"
+	ResultPlanRejected         ResultReadiness = "rejected"
 )
 
 // RequestProgressSummary is the unified read-only projection separating card
@@ -196,6 +197,8 @@ func classifyResultReadiness(in RequestProgressInput, out RequestProgressSummary
 		return ResultReady
 	case in.State == RequestClosedExternal:
 		return ResultClosedExternal
+	case in.State == RequestPlanRejected:
+		return ResultPlanRejected
 	case out.VerificationReadiness == VerificationEnvUnavailable:
 		return ResultEnvUnavailable
 	case in.State == "todo" || out.CardsAcceptance != CardAcceptanceAllAccepted || in.Blocked:

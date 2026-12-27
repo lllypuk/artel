@@ -42,8 +42,12 @@ func TestCLIValidationAndEnvDefaults(t *testing.T) {
 	if handled || code != 0 || errMsg != "" {
 		t.Fatalf("env defaults failed: handled=%v code=%d err=%q", handled, code, errMsg)
 	}
-	if opts.endpoint != "http://127.0.0.1:19999" || opts.tokenFile != "/tmp/custom-owner.token" {
-		t.Fatalf("env defaults not applied: %+v", opts)
+	if opts.endpoint != "http://127.0.0.1:19999" || opts.tokenFile != "/tmp/custom-owner.token" || opts.write {
+		t.Fatalf("env defaults not applied (write must default false): %+v", opts)
+	}
+	optsWrite, handled, code, errMsg := parseArgs([]string{"--write"}, &out)
+	if handled || code != 0 || errMsg != "" || !optsWrite.write {
+		t.Fatalf("--write flag not parsed: opts=%+v handled=%v code=%d err=%q", optsWrite, handled, code, errMsg)
 	}
 }
 

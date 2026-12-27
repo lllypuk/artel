@@ -788,6 +788,29 @@ func seedPendingReviewRequest(t *testing.T, db *store.Store, root string) (proje
 	return proj.ID, req.ID
 }
 
+func seedQueuedPlanResearch(t *testing.T, db *store.Store, projID, goal string) string {
+	t.Helper()
+	res, err := db.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projID, Goal: goal, RequirePlanApproval: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r domain.Request
+	if err := json.Unmarshal(res.Body, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r.ID
+}
+
+func assertStartupResearchPlanStatus(t *testing.T, db *store.Store, reqID, wantStatus, wantReason string) {
+	t.Helper()
+	props, err := db.ListRequestProposals(t.Context(), store.RequestTarget{RequestID: reqID, Actor: domain.RequestOwner})
+	if err != nil || props.PlanApproval == nil || props.PlanApproval.Status != wantStatus || props.PlanApproval.BlockReasonCode != wantReason {
+		t.Fatalf("unexpected research status for %s: got %+v err=%v (want status=%q reason=%q)", reqID, props.PlanApproval, err, wantStatus, wantReason)
+	}
+}
+
 func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
@@ -803,11 +826,17 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	unservicedProj, unservicedReq := seedPendingReviewRequest(t, db, filepath.Join(base, "repo-unserviced"))
 	servicedProj, servicedReq := seedPendingReviewRequest(t, db, filepath.Join(base, "repo-serviced"))
 
-	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{servicedProj: true}, nil)
+	unservicedResReq := seedQueuedPlanResearch(t, db, unservicedProj, "Queued research unserviced")
+	servicedResReq := seedQueuedPlanResearch(t, db, servicedProj, "Queued research serviced")
+
+	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{servicedProj: true}, nil, map[string]bool{servicedProj: true})
 	if err != nil || lock == nil {
 		t.Fatalf("reconcileStartupACP partial failed: lock=%v err=%v", lock, err)
 	}
 	_ = lock.Close()
+
+	assertStartupResearchPlanStatus(t, db, unservicedResReq, domain.PlanApprovalResearchBlocked, "research_profile_missing")
+	assertStartupResearchPlanStatus(t, db, servicedResReq, domain.PlanApprovalPendingProposal, "")
 
 	histU, err := db.ListRequestReviews(t.Context(), unservicedReq)
 	if err != nil || len(histU) != 1 || histU[0].State != domain.RequestReviewError {
@@ -824,7 +853,7 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	}
 
 	// Restarting without --acp-config (nil serviced map) reconciles remaining pending review too.
-	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil, nil)
+	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil, nil, nil)
 	if err != nil || lock != nil {
 		t.Fatalf("reconcileStartupACP nil failed: lock=%v err=%v", lock, err)
 	}

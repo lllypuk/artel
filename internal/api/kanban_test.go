@@ -270,6 +270,62 @@ func TestKanbanRequestFilesAPIAuthStatesAndNoSecrets(t *testing.T) {
 	if !dirtySnap.Available || !dirtySnap.Incomplete || !dirtySnap.Hidden || len(dirtySnap.Files) != 1 || dirtySnap.Files[0] != "roles.go" {
 		t.Fatalf("unexpected dirty files snapshot: %+v", dirtySnap)
 	}
+	assertKanbanSharedFiles(t, raw, protected, st, ownerTok, inst, projID, repoRoot, filesPath, ws, dirtySnap, secretContent)
+}
+
+func assertKanbanSharedFiles(
+	t *testing.T,
+	raw, protected http.Handler,
+	st *store.Store,
+	ownerTok, inst, projID, repoRoot, filesPath string,
+	ws store.RequestWorkspace,
+	dirtySnap app.RequestWorkspaceFilesSnapshot,
+	secretContent string,
+) {
+	t.Helper()
+	if len(dirtySnap.SharedFiles) != 0 || dirtySnap.SharedFilesIncomplete {
+		t.Fatalf("single active request must not report shared_files, got %+v", dirtySnap)
+	}
+	// Second active request in the same repository edits roles.go + .env.local + own.go ->
+	// shared_files lists only safe overlapping path "roles.go" (never .env.local or secrets),
+	// and disappears once the sibling reverts roles.go.
+	req2ID := overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+projID+`","goal":"Sibling editing shared file"}`, uuid.NewV4().String(), http.StatusOK))
+	coord2Grant := app.NewRequestCredential(ownerTok, inst, req2ID, domain.Coordinator)
+	reqWithParticipant(t, protected, coord2Grant.Token, domain.Coordinator, http.MethodPost, "/acp/v1/requests/"+req2ID+"/start",
+		`{}`, uuid.NewV4().String(), http.StatusOK)
+	ws2, found2, err := st.RequestWorkspace(t.Context(), req2ID)
+	if err != nil || !found2 {
+		t.Fatalf("expected sibling ready workspace, found=%v err=%v", found2, err)
+	}
+	writeKanbanTestFile(t, ws2.WorktreePath, "roles.go", "package auth\n// sibling edit\n")
+	writeKanbanTestFile(t, ws2.WorktreePath, "own.go", "package auth\n")
+	writeKanbanTestFile(t, ws2.WorktreePath, ".env.local", "OTHER_SECRET=123\n")
+
+	sharedBody := request(t, raw, http.MethodGet, filesPath, "", "", http.StatusOK)
+	assertNoKanbanSecrets(t, sharedBody, ownerTok, repoRoot, ws.WorktreePath, ws.RepoCommonDir, ws2.WorktreePath, ".env.local", secretContent, "OTHER_SECRET")
+	var sharedSnap app.RequestWorkspaceFilesSnapshot
+	if err := json.Unmarshal(sharedBody, &sharedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(sharedSnap.SharedFiles) != 1 || sharedSnap.SharedFiles[0].RequestID != req2ID ||
+		sharedSnap.SharedFiles[0].ProjectName != "FilesProj" ||
+		len(sharedSnap.SharedFiles[0].Files) != 1 || sharedSnap.SharedFiles[0].Files[0] != "roles.go" ||
+		!sharedSnap.SharedFiles[0].Incomplete {
+		t.Fatalf("unexpected shared_files snapshot: %+v", sharedSnap)
+	}
+
+	if err := os.Remove(filepath.Join(ws2.WorktreePath, "roles.go")); err != nil {
+		t.Fatal(err)
+	}
+	revertedBody := request(t, raw, http.MethodGet, filesPath, "", "", http.StatusOK)
+	var revertedSnap app.RequestWorkspaceFilesSnapshot
+	if err := json.Unmarshal(revertedBody, &revertedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(revertedSnap.SharedFiles) != 0 {
+		t.Fatalf("expected shared_files to disappear after sibling revert, got %+v", revertedSnap.SharedFiles)
+	}
 }
 
 func assertKanbanFilesUnauthorized(t *testing.T, protected http.Handler, path, ownerTok, foreignTok string) {

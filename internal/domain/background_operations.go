@@ -9,6 +9,8 @@ type BackgroundOperationKind string
 type BackgroundOperationState string
 
 const (
+	BackgroundOperationRequestResearch BackgroundOperationKind = "request_research"
+
 	BackgroundOperationQueued     BackgroundOperationState = "queued"
 	BackgroundOperationSetup      BackgroundOperationState = "setup"
 	BackgroundOperationRunning    BackgroundOperationState = "running"

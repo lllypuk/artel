@@ -166,8 +166,9 @@ func requestProgressBlockersTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 	if err != nil {
 		return false, false, false, err
 	}
-	blocked = reqBlocked || openDecision || (req.UsesReviewFlow() && activeDev)
-	checkAdmissionBlocked = openDecision || activeDev || blockedDev || coordBlockedNonCheck || activeReview
+	planBlocked := req.PlanApprovalPending()
+	blocked = reqBlocked || openDecision || planBlocked || (req.UsesReviewFlow() && activeDev)
+	checkAdmissionBlocked = openDecision || planBlocked || activeDev || blockedDev || coordBlockedNonCheck || activeReview
 	return blocked, checkAdmissionBlocked, activeChecks, nil
 }
 

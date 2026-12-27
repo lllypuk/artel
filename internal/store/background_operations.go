@@ -113,14 +113,23 @@ func (s *Store) RecoverBackgroundOperations(ctx context.Context) error {
 }
 
 func recoverBackgroundOpTx(ctx context.Context, tx *sql.Tx, op activeBackgroundOpRow, now string) error {
+	var err error
 	if op.state == domain.BackgroundOperationSetup {
-		return finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
+		err = finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
 			domain.BackgroundOperationSetup,
 			domain.BackgroundOperationFailed, "daemon_restart_before_prompt", now)
+	} else {
+		err = finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
+			domain.BackgroundOperationRunning,
+			domain.BackgroundOperationUnknown, "daemon_restart_outcome_unknown", now)
 	}
-	return finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
-		domain.BackgroundOperationRunning,
-		domain.BackgroundOperationUnknown, "daemon_restart_outcome_unknown", now)
+	if err != nil {
+		return err
+	}
+	if op.kind == domain.BackgroundOperationRequestResearch {
+		return recoverRequestResearchOpTx(ctx, tx, op.id, "daemon_restart", now)
+	}
+	return nil
 }
 
 // A project archive can remove the last worker that would check queued work.
@@ -168,6 +177,11 @@ func failStaleQueuedBackgroundOperationsTx(ctx context.Context, tx *sql.Tx, now 
 			domain.BackgroundOperationQueued,
 			domain.BackgroundOperationFailed, "project_archived", now); err != nil {
 			return err
+		}
+		if op.kind == domain.BackgroundOperationRequestResearch {
+			if err := recoverRequestResearchOpTx(ctx, tx, op.id, "project_archived", now); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

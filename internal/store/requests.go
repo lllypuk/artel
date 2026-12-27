@@ -78,6 +78,8 @@ type RequestInput struct {
 	FlowTimezone        string                       `json:"flow_timezone,omitempty"`
 	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
 	ResponderKind       string                       `json:"responder_kind,omitempty"`
+	RequirePlanApproval bool                         `json:"require_plan_approval,omitempty"`
+	ResearchUnavailable bool                         `json:"-"`
 	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
 	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
 	Notes               []string                     `json:"notes,omitempty"`
@@ -392,6 +394,18 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 			Workspace:         ws,
 			EffectiveRevision: t.request.Result.Revision,
 		}, nil
+	case "start", "move", "close", "request-review", "run-checks":
+		if t.request.PlanApprovalPending() {
+			return RequestMutationPlan{}, domain.Conflict("request plan approval is required before implementation")
+		}
+		return t.planImplementationWorkspaceAction(in, projectRoot, ws, hasWS, policy, checksPolicy)
+	default:
+		return RequestMutationPlan{}, nil
+	}
+}
+
+func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
+	switch t.Action {
 	case "start":
 		if t.request.State != "todo" {
 			return RequestMutationPlan{}, domain.Conflict("request already started")
@@ -677,7 +691,11 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
 		CreatedAt:       t.now,
 	}
+	researchOpID := initCreateRequestPlanApproval(&r, in)
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
+		return nil, err
+	}
+	if err := t.persistCreateRequestPlanApproval(r, researchOpID); err != nil {
 		return nil, err
 	}
 	if len(mergedChecks) > 0 {
@@ -697,6 +715,48 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	return r, nil
 }
 
+func initCreateRequestPlanApproval(r *domain.Request, in RequestInput) string {
+	if !in.RequirePlanApproval {
+		return ""
+	}
+	if in.ResearchUnavailable {
+		r.PlanApproval = &domain.RequestPlanApproval{
+			Required:        true,
+			Status:          domain.PlanApprovalResearchBlocked,
+			BlockReasonCode: "research_profile_missing",
+			BlockID:         uuid.NewV4().String(),
+		}
+		return ""
+	}
+	opID := uuid.NewV4().String()
+	r.PlanApproval = &domain.RequestPlanApproval{
+		Required:          true,
+		Status:            domain.PlanApprovalPendingProposal,
+		ActiveOperationID: opID,
+	}
+	return opID
+}
+
+func (t *requestTx) persistCreateRequestPlanApproval(r domain.Request, researchOpID string) error {
+	if researchOpID != "" {
+		workspace, err := queueWorkspaceForRequestTx(t.ctx, t.tx, r.ID, r.ProjectID)
+		if err != nil {
+			return err
+		}
+		return enqueueRequestResearchWithIDTx(t.ctx, t.tx, researchOpID, r.ProjectID, r.ID, workspace, 0, "", t.now)
+	}
+	if r.PlanApproval != nil && r.PlanApproval.Status == domain.PlanApprovalResearchBlocked {
+		return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+			Kind:       domain.RequestEventPlanResearchBlocked,
+			RequestID:  r.ID,
+			ProjectID:  r.ProjectID,
+			OccurredAt: t.now,
+			ReasonCode: r.PlanApproval.BlockReasonCode,
+		})
+	}
+	return nil
+}
+
 func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if t.Action == "create" {
 		return t.createRequest(in)
@@ -712,6 +772,9 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	}
 	if domain.IsRequestClosed(t.request.State) {
 		return nil, domain.Conflict("request is closed")
+	}
+	if t.request.PlanApprovalPending() {
+		return nil, domain.Conflict("request plan approval is required before implementation")
 	}
 	switch t.Action {
 	case "start":

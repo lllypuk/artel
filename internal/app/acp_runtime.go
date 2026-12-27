@@ -49,6 +49,7 @@ type ACPRuntimeSnapshot struct {
 	DeliveryChecks           map[string]ProjectDeliveryChecks
 	ServicedReviews          map[string]bool
 	ServicedAcceptanceChecks map[string]bool
+	ServicedResearch         map[string]bool
 }
 
 // ACPRuntime manages atomic publication of immutable ACPRuntimeSnapshot values
@@ -398,17 +399,22 @@ func buildACPRuntimeSnapshot(
 
 	var servicedReviews map[string]bool
 	var servicedAcceptanceChecks map[string]bool
+	var servicedResearch map[string]bool
 	if acpLoaded {
 		servicedReviews = ServicedReviewProjectsFromACP(cfg)
 		maps.Copy(servicedReviews, resolved.CatalogReviews)
 		servicedAcceptanceChecks = make(map[string]bool, len(cfg.Projects)+len(resolved.CatalogDeliveryChecks)+len(resolved.PendingIdentity))
+		servicedResearch = make(map[string]bool, len(cfg.Projects)+len(resolved.PendingIdentity))
 		for id, proj := range cfg.Projects {
 			if proj.DeliveryChecks != nil {
 				servicedAcceptanceChecks[id] = true
 			}
+			if proj.Research != nil && proj.Research.ValidNative() {
+				servicedResearch[id] = true
+			}
 		}
 		maps.Copy(servicedAcceptanceChecks, resolved.CatalogDeliveryChecks)
-		// ServicedReviews and ServicedAcceptanceChecks are only for startup
+		// ServicedReviews, ServicedAcceptanceChecks, and ServicedResearch are only for startup
 		// reconciliation, in both arteld and standalone workers. Claims use
 		// the verified cfg above.
 		for id, binding := range resolved.PendingIdentity {
@@ -417,6 +423,9 @@ func buildACPRuntimeSnapshot(
 			}
 			if binding.DeliveryChecks != nil {
 				servicedAcceptanceChecks[id] = true
+			}
+			if binding.Research != nil {
+				servicedResearch[id] = true
 			}
 		}
 	}
@@ -444,5 +453,6 @@ func buildACPRuntimeSnapshot(
 		DeliveryChecks:           buildProjectDeliveryChecks(cfg),
 		ServicedReviews:          servicedReviews,
 		ServicedAcceptanceChecks: servicedAcceptanceChecks,
+		ServicedResearch:         servicedResearch,
 	}
 }

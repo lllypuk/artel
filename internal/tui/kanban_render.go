@@ -48,6 +48,9 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 			styledLine{text: "  Загрузка задач…", style: ansiYellow},
 		)
 	}
+	if t.GroupByRequest {
+		return renderKanbanRequestTreeBody(s, t, headerLines, width, bodyHeight)
+	}
 	cols := buildTaskColumns(t.Tasks)
 	t.reconcileSelection()
 	rCols := make([]kanbanRenderedCol, len(cols))
@@ -78,8 +81,16 @@ func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width int) []styledLi
 	}
 	title := fmt.Sprintf(" КАНБАН ЗАДАЧ · Проект: %s · Стр. %d · Загружено: %s",
 		SanitizeInline(projName), t.pageNumber(), countSuffix)
+	if t.GroupByRequest {
+		title = fmt.Sprintf(" КАНБАН ЗАДАЧ (Запросы → Карточки) · Проект: %s · Стр. %d · Загружено: %s",
+			SanitizeInline(projName), t.pageNumber(), countSuffix)
+	}
 	if width < kanbanMultiColMinWidth {
-		title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+		if t.GroupByRequest {
+			title = fmt.Sprintf(" ЗАПР.→КАРТ. · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+		} else {
+			title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+		}
 	}
 	lines := []styledLine{{text: title, style: ansiBoldCyn}}
 	lines = appendKanbanBanners(lines, t.Stale, t.RefreshError, t.Truncated || t.pageNumber() > 1, t.FetchedAt, width)
@@ -454,6 +465,9 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	}
 	if item.ClosedExternal {
 		return "Закрыт извне", ansiDim
+	}
+	if item.RequestState == domain.RequestPlanRejected {
+		return "Отклонён", ansiDim
 	}
 	if domain.IsRequestClosed(item.RequestState) {
 		if item.Running != nil {
@@ -849,6 +863,8 @@ func kanbanBoardStageRU(stage string) string {
 		return "Готово"
 	case "closed_external":
 		return "Закрыт извне"
+	case "rejected":
+		return "Отклонён"
 	case "unknown":
 		return "Неизв. стадия"
 	default:
@@ -915,11 +931,19 @@ func countUnsatisfiedCardDeps(deps []store.KanbanCardDependency) int {
 	return n
 }
 
-func formatKanbanTasksFooter(width int) string {
-	candidates := []string{
-		" ←/→ колонки · ↑/↓ выбор · Enter детали · f проект · [/] стр. · Esc назад · r обновить · ? · q",
-		" ←/→ кол. · ↑/↓ · Enter детали · f проект · [/] стр. · Esc назад · r · ? · q",
-		" ←/→ · ↑/↓ · Enter · f пр. · [/] · Esc · q",
+func formatKanbanTasksFooter(t *KanbanTasksState, width int) string {
+	var candidates []string
+	if t != nil && t.GroupByRequest {
+		candidates = []string{
+			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали · f проект · [/] стр. · Esc назад · r · ? · q",
+			" ↑/↓ · ←/→ сверн. · v кол. · Enter · f пр. · [/] · Esc · q",
+		}
+	} else {
+		candidates = []string{
+			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали · f проект · [/] стр. · Esc · r · ? · q",
+			" ←/→ кол. · ↑/↓ · v запр. · Enter детали · f проект · [/] стр. · Esc назад · r · ? · q",
+			" ←/→ · ↑/↓ · v · Enter · f пр. · [/] · Esc · q",
+		}
 	}
 	for _, c := range candidates {
 		if DisplayWidth(c) <= width {
@@ -1020,6 +1044,52 @@ func appendRequestFilesLines(lines []styledLine, s *State, d *RequestDetail, wid
 		for _, wl := range WrapPreservingSpaces("• "+safePath, max(10, width-2)) {
 			lines = append(lines, styledLine{text: "  " + wl})
 		}
+	}
+	lines = appendRequestSharedFilesLines(lines, s, d, snap, width, now)
+	return lines
+}
+
+func appendRequestSharedFilesLines(lines []styledLine, s *State, d *RequestDetail, snap *RequestFilesSnapshot, width int, now time.Time) []styledLine {
+	if snap == nil || (len(snap.SharedFiles) == 0 && !snap.SharedFilesIncomplete) {
+		return lines
+	}
+	lines = append(lines, styledLine{}, styledLine{
+		text:  " Общие файлы с другими активными запросами в том же репозитории:",
+		style: ansiBoldYel,
+	})
+	if snap.SharedFilesIncomplete {
+		for _, wl := range WrapText("! Список пересечений может быть неполным (часть соседних запросов недоступна, усечена или скрыта).", max(10, width-2)) {
+			lines = append(lines, styledLine{text: "  " + wl, style: ansiYellow})
+		}
+	}
+	for _, peer := range snap.SharedFiles {
+		obsTime, ageText := formatFilesSnapshotAge(peer.ObservedAt, d.FilesFetchedAt, now)
+		header := fmt.Sprintf("Запрос %s", ShortID(peer.RequestID))
+		safeProj := SanitizeInline(RedactSecret(peer.ProjectName, s.Secret))
+		safeGoal := SanitizeInline(RedactSecret(peer.RequestGoal, s.Secret))
+		if peer.ProjectID != snap.ProjectID && safeProj != "" {
+			header += " [" + safeProj + "]"
+		}
+		if safeGoal != "" {
+			header += ": " + safeGoal
+		}
+		header += fmt.Sprintf(" (набл. %s, %s)", obsTime, ageText)
+		if peer.Incomplete {
+			header += " [неполн.]"
+		}
+		for _, wl := range WrapText("• "+header, max(10, width-2)) {
+			lines = append(lines, styledLine{text: "  " + wl, style: ansiYellow})
+		}
+		pathList := make([]string, 0, len(peer.Files))
+		for _, p := range peer.Files {
+			pathList = append(pathList, formatActivityFilePath(p, s.Secret))
+		}
+		for _, wl := range WrapPreservingSpaces("Пути: "+strings.Join(pathList, ", "), max(10, width-4)) {
+			lines = append(lines, styledLine{text: "    " + wl, style: ansiDim})
+		}
+	}
+	for _, wl := range WrapText("Совпадение путей носит справочный характер, не означает конфликт слияния и не создаёт сообщений или блокировок.", max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl, style: ansiDim})
 	}
 	return lines
 }

@@ -25,6 +25,7 @@ type RunConfig struct {
 	ReportLiveInterval   time.Duration // optional override for tests; defaults to baseReportLiveInterval
 	FilesRefreshInterval time.Duration // optional override for tests; defaults to baseFilesRefreshInterval
 	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
+	WriteEnabled         bool          // explicit opt-in owner write mode (--write); default false (strictly read-only)
 }
 
 type overviewResult struct {
@@ -130,6 +131,7 @@ type runner struct {
 	overviewCh           chan overviewResult
 	detailCh             chan detailResult
 	filesCh              chan requestFilesResult
+	writeCh              chan writeEvent
 	wakeCh               chan struct{}
 	authErrCh            chan struct{}
 	fetchInFlight        bool
@@ -216,6 +218,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	st := NewState(client.Endpoint())
 	st.Secret = client.secret()
 	st.KanbanTasksLimit = cfg.KanbanTasksLimit
+	st.WriteEnabled = cfg.WriteEnabled && client.WriteEnabled()
 	r := &runner{
 		ctx:                         runCtx,
 		client:                      client,
@@ -224,6 +227,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		overviewCh:                  make(chan overviewResult, 2),
 		detailCh:                    make(chan detailResult, 4),
 		filesCh:                     make(chan requestFilesResult, 2),
+		writeCh:                     make(chan writeEvent, 4),
 		wakeCh:                      make(chan struct{}, 1),
 		authErrCh:                   make(chan struct{}, 1),
 		metricsRetryDelay:           retryDelay,
@@ -306,6 +310,8 @@ func (r *runner) eventLoop(keys <-chan Key, resize <-chan os.Signal, refreshInte
 			err = r.handleDetailResult(det)
 		case fRes := <-r.filesCh:
 			err = r.handleFilesResult(fRes)
+		case wEv := <-r.writeCh:
+			err = r.handleWriteEvent(wEv)
 		case k, ok := <-keys:
 			if !ok {
 				return nil
@@ -727,7 +733,7 @@ func (r *runner) launchAgentCompareFetch(detCtx context.Context, seq uint64, nex
 func (r *runner) launchAttentionFetch(ctx context.Context, seq uint64, next pendingDetailAction) {
 	item := *next.action.Attention
 	row, parentVisible := r.state.findRequestRow(item.RequestID)
-	closedExternal := row.State == domain.RequestClosedExternal
+	closedExternal := row.State == domain.RequestClosedExternal || row.State == domain.RequestPlanRejected
 	if att := r.state.CurrentView().Attention; att != nil && att.Item.Key == item.Key {
 		closedExternal = closedExternal || att.requestClosedExternal
 	}
@@ -812,7 +818,7 @@ func (r *runner) cardHistoryContext(requestID, cardID string) cardHistoryContext
 	}
 	row, ok := r.state.findRequestRow(requestID)
 	info.requestRowMissing = !ok
-	if row.State != "" && info.reqState != domain.RequestClosedExternal {
+	if row.State != "" && info.reqState != domain.RequestClosedExternal && info.reqState != domain.RequestPlanRejected {
 		info.reqState = row.State
 	}
 	return info
@@ -846,12 +852,23 @@ func (info *cardHistoryContextInfo) mergeFrame(frame ViewFrame, requestID, cardI
 		}
 	}
 	if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID {
-		if req := frame.Request.Request; req != nil && req.ExternalClosure != nil {
-			info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.ExternalClosure.ClosedAt)
-		}
+		info.mergeRequestClosure(frame.Request.Request)
 	}
-	if info.externalClosedAt != "" {
+	if info.externalClosedAt != "" && info.reqState != domain.RequestPlanRejected {
 		info.reqState = domain.RequestClosedExternal
+	}
+}
+
+func (info *cardHistoryContextInfo) mergeRequestClosure(req *domain.Request) {
+	if req == nil {
+		return
+	}
+	if req.ExternalClosure != nil {
+		info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.ExternalClosure.ClosedAt)
+	}
+	if req.State == domain.RequestPlanRejected && req.PlanApproval != nil && req.PlanApproval.RejectedAt != "" {
+		info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.PlanApproval.RejectedAt)
+		info.reqState = domain.RequestPlanRejected
 	}
 }
 
@@ -1663,6 +1680,9 @@ func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string 
 				row.OpenQuestions, row.ActiveBlockers, row.ReviewActive,
 				row.LatestReviewID, row.LatestReviewState, row.HasSummary,
 			)
+			if pa := row.PlanApproval; pa != nil && pa.Required {
+				fmt.Fprintf(&b, "|plan:%q:%d:%q", pa.Status, pa.CurrentProposalVersion, pa.BlockID)
+			}
 			fmt.Fprintf(&b, "|%t|%d", row.ReviewRequired, row.CardVersionSum)
 			row.appendOperationalKey(&b)
 			break
@@ -2171,6 +2191,12 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
 		r.dispatchFetchDetailAction(action)
+	case ActionLoadWriteTarget:
+		r.startWriteLoad(action.WriteOpSeq, action.WriteLoadGen)
+	case ActionSubmitWrite:
+		r.startWriteSubmit(action.WriteOpSeq)
+	case ActionCheckWriteReceipt:
+		r.startWriteReceiptCheck(action.WriteOpSeq)
 	default:
 		cur := r.state.CurrentView()
 		if cur.Kind != ViewRequest {

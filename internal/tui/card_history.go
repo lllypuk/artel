@@ -291,18 +291,22 @@ func decodeCardTransitionPage(raw json.RawMessage, requestID, cardID string) ([]
 	return page.Items, page.NextAfter, nil
 }
 
+func (d *CardHistoryDetail) requestTerminatedNonDone() bool {
+	return d != nil && (d.RequestState == domain.RequestClosedExternal || d.RequestState == domain.RequestPlanRejected)
+}
+
 func (d *CardHistoryDetail) finalMetricsPending() bool {
 	if d == nil || d.TaskMetrics == nil {
 		return false
 	}
-	if d.RequestState == domain.RequestClosedExternal {
+	if d.requestTerminatedNonDone() {
 		closedAt, closedOK := parseRFC3339Maybe(d.ExternalClosedAt)
 		asOf, asOfOK := parseRFC3339Maybe(d.TaskMetrics.Window.AsOf)
 		if !closedOK || !asOfOK || asOf.Before(closedAt) {
 			return true
 		}
 	}
-	return (d.TaskMetrics.Flow.State == "done" || d.RequestState == domain.RequestClosedExternal) &&
+	return (d.TaskMetrics.Flow.State == "done" || d.requestTerminatedNonDone()) &&
 		(len(d.TaskMetrics.Live.Running) != 0 ||
 			d.TaskMetrics.DeveloperEffort.OpenTurns > 0 ||
 			d.TaskMetrics.Reliability.OpenTurns > 0)
@@ -434,16 +438,19 @@ func (c *Client) FetchCardHistoryWithOptions(
 	}
 
 	if detail.ExternalClosedAt == "" && (opts.RequestRowMissing && !domain.IsRequestClosed(detail.RequestState) ||
-		detail.RequestState == domain.RequestClosedExternal) {
+		detail.requestTerminatedNonDone()) {
 		req, err := c.GetRequest(ctx, requestID)
 		if err != nil {
 			detail.RequestError = formatLoadErrorRU(err)
 		} else if req.ID == requestID {
-			if detail.RequestState != domain.RequestClosedExternal {
+			if !detail.requestTerminatedNonDone() {
 				detail.RequestState = req.State
 			}
 			if req.ExternalClosure != nil && req.State == domain.RequestClosedExternal {
 				detail.ExternalClosedAt = req.ExternalClosure.ClosedAt
+			}
+			if req.PlanApproval != nil && req.State == domain.RequestPlanRejected && req.PlanApproval.RejectedAt != "" {
+				detail.ExternalClosedAt = req.PlanApproval.RejectedAt
 			}
 		}
 	}
@@ -490,7 +497,7 @@ func mergeCardHistoryFrame(prev *CardHistoryDetail, detail CardHistoryDetail) *C
 	if detail.RequestGoal == "" {
 		detail.RequestGoal = prev.RequestGoal
 	}
-	if detail.RequestState == "" || prev.RequestState == domain.RequestClosedExternal {
+	if detail.RequestState == "" || prev.requestTerminatedNonDone() {
 		detail.RequestState = prev.RequestState
 	}
 	detail.ExternalClosedAt = firstNonEmpty(prev.ExternalClosedAt, detail.ExternalClosedAt)

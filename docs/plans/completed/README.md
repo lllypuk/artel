@@ -4,6 +4,12 @@
 
 ## Artel v3
 
+**`v0.4.0` (27 декабря 2026 года, схема SQLite v41, см. [CHANGELOG](../../../CHANGELOG.md)):** необязательное предварительное согласование плана запроса (`--require-plan-approval`, `requests proposals|plan-decision|research-retry|plan-reapproval`, доверенный `native` research-исполнитель), двухуровневый обзор `Request → RequestCard` в `arteltui`, наблюдательные общие файлы активных запросов (`GET /v1/kanban/requests/{id}/files`), явный режим записи `arteltui --write` с «Входящими», подтверждением, транзакционным fencing (`expected_status`, `expected_version`, `expected_block_id`) и сверкой квитанций (`GET /acp/v1/receipts/{key}`), опциональный `--cancel-flow` на `requests close-external` и обновлённый аудит обратных вызовов Claude Code `2.1.358` / `agy 1.6.4`.
+
+**`v0.3.1` (27 декабря 2026 года, см. [CHANGELOG](../../../CHANGELOG.md)):** разделение `artel_transport` и `--sandbox`, ограниченные `allow_once`-разрешения для MCP-инструментов Artel (`artelctl mcp --status-file`), privacy-safe диагностика `no_handoff` и `rpc_error`, а также живая проверка Agy 1.6.4 и прокси-настройки Pi 1.12.0 + `@openma/pi-acp@0.1.9`.
+
+**`v0.3.0` · предзакрыточные приёмочные проверки, продолжения и эксплуатация (схемы v39–v40, см. [CHANGELOG](../../../CHANGELOG.md)):** обязательные предзакрыточные проверки приёмки и изолированные верификаторы (`requests checks|run-checks|waive-check`, схема v39), ограниченный stdio MCP-мост (`artelctl mcp`), продолжения от проверенного `result.revision` (`requests follow-up|chain`, схема v40), разделённый статус `progress`, неисполняемый `projects preflight` и двухшаговая очистка подтверждённо влитых рабочих копий (`projects worktrees`).
+
 [v0.3.0 · 5. Польза на токен: самопроверка перед первым ревью](20261226-token-utility-pilot.md) реализован в `main` (`99d56d7`): добавлен офлайн-анализатор `artel-efficiency pilot` (`artel_token_utility_pilot_v1`), протокол пилота и воспроизводимая синтетическая фикстура ([`token-utility/README.md`](../../experiments/agent-efficiency/token-utility/README.md)). Живой пилот на трёх парах целей остаётся отдельным шагом.
 
 [v0.3.0 · 4. Восстановление после `no_handoff` силами Артели](20261225-no-handoff-recovery.md) реализован в `main` (`d7417fd`, схема v38): после штатного `end_turn` без передачи в `review_flow_v1` `arteld` проверяет claim-scoped квитанцию перехода своей карточки в `development` и новый чистый проверенный `HEAD`, в той же транзакции записывает одно серверное факт-сообщение координатору без вызова модели и экспортирует `handoff_fact_messages` и `owner_unblocks_per_100_completed_turns` в `reliability`. Живой пилот остаётся отдельным шагом.
@@ -313,4 +319,4 @@
 
 ## Предыдущие версии
 
-Более ранние планы описывают локальный сервис v2, Qt-клиент, ручную интеграцию Pi и предшествующий бот. Их команды, версии и границы реализации относятся к моменту выполнения каждого плана.
+Устаревшие планы и документы прежних поколений (v1-бот и v2 Qt-клиент) удалены из рабочего дерева и сохранены в истории Git.

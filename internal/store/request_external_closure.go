@@ -17,6 +17,7 @@ type CloseExternalRequestInput struct {
 	Reason       string `json:"reason"`
 	Revision     string `json:"revision"`
 	BlockEventID string `json:"block_event_id"`
+	CancelFlow   bool   `json:"cancel_flow,omitempty"`
 }
 
 func migrateExternalRequestClosure(ctx context.Context, tx *sql.Tx, version int) error {
@@ -94,6 +95,9 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 	closure := domain.ExternalRequestClosure{
 		RequestID: requestID, Reason: in.Reason, ClosedAt: t.now, Revision: in.Revision, BlockEventID: in.BlockEventID,
 	}
+	if err := applyExternalClosureFlowTx(ctx, tx, requestID, in, t.now, &closure); err != nil {
+		return Result{}, err
+	}
 	if err := t.persistExternalClosure(closure, required); err != nil {
 		return Result{}, err
 	}
@@ -160,6 +164,17 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 	} else if activeChecks {
 		return domain.Conflict("request has active acceptance checks")
 	}
+	if hasResearchTbl, err := hasTable(ctx, tx, "request_research_attempts"); err != nil {
+		return err
+	} else if hasResearchTbl {
+		var activeResearch bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_research_attempts WHERE request_id=? AND active=1)", requestID).Scan(&activeResearch); err != nil {
+			return err
+		}
+		if activeResearch {
+			return domain.Conflict("request has active plan research")
+		}
+	}
 	block := domain.BlockReaction{RequestID: requestID, EventID: eventID}
 	err := tx.QueryRowContext(ctx, `SELECT
  coalesce(json_extract(record,'$.block_source'),''),
@@ -181,4 +196,68 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 		return domain.Conflict("confirmed block is no longer current")
 	}
 	return nil
+}
+
+func loadFlowUnitByRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (domain.FlowUnit, bool, error) {
+	var unitID string
+	err := tx.QueryRowContext(ctx, "SELECT unit_id FROM flow_attempts WHERE request_id=?", requestID).Scan(&unitID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.FlowUnit{}, false, nil
+	}
+	if err != nil {
+		return domain.FlowUnit{}, false, err
+	}
+	return loadFlowUnitTx(ctx, tx, unitID)
+}
+
+func applyExternalClosureFlowTx(ctx context.Context, tx *sql.Tx, requestID string, in CloseExternalRequestInput, nowStr string, closure *domain.ExternalRequestClosure) error {
+	flowUnit, hasFlowUnit, err := loadFlowUnitByRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return err
+	}
+	if !hasFlowUnit {
+		if in.CancelFlow {
+			return domain.Conflict("request is not linked to a flow unit")
+		}
+		return nil
+	}
+	closure.FlowUnitID = flowUnit.ID
+	if !in.CancelFlow {
+		closure.FlowOutcomeAtClose = externalClosureFlowOutcome(flowUnit.Outcome)
+		return nil
+	}
+	if err := validateExternalClosureFlowCancel(flowUnit, requestID); err != nil {
+		return err
+	}
+	if _, err := persistFlowCancelTx(ctx, tx, flowUnit.ID, requestID, in.Reason, nowStr); err != nil {
+		return err
+	}
+	closure.FlowCancelled = true
+	closure.FlowOutcomeAtClose = string(domain.FlowOutcomeCancelled)
+	return nil
+}
+
+func validateExternalClosureFlowCancel(unit domain.FlowUnit, requestID string) error {
+	if unit.CurrentRequestID != requestID {
+		return domain.Conflict("cancel must reference the latest attempt request of the flow unit")
+	}
+	switch unit.Outcome {
+	case domain.FlowOutcomeDelivered:
+		return domain.Conflict("flow unit already delivered")
+	case domain.FlowOutcomeCancelled:
+		return domain.Conflict("flow unit already cancelled")
+	default:
+		return nil
+	}
+}
+
+func externalClosureFlowOutcome(outcome domain.FlowOutcome) string {
+	switch outcome {
+	case domain.FlowOutcomeDelivered:
+		return string(domain.FlowOutcomeDelivered)
+	case domain.FlowOutcomeCancelled:
+		return string(domain.FlowOutcomeCancelled)
+	default:
+		return "open"
+	}
 }

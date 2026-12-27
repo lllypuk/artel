@@ -466,18 +466,20 @@ func requiredStatsMapKeys(fieldName string) []string {
 	}
 }
 
-func jsonFieldName(f reflect.StructField) (string, bool) {
+func jsonFieldName(f reflect.StructField) (string, bool, bool) {
 	if !f.IsExported() {
-		return "", false
+		return "", false, false
 	}
 	tag := f.Tag.Get("json")
 	if tag == "-" {
-		return "", false
+		return "", false, false
 	}
-	if name, _, _ := strings.Cut(tag, ","); name != "" {
-		return name, true
+	name, opts, _ := strings.Cut(tag, ",")
+	optional := strings.Contains(opts, "omitempty")
+	if name != "" {
+		return name, optional, true
 	}
-	return f.Name, true
+	return f.Name, optional, true
 }
 
 func isJSONNull(raw json.RawMessage) bool {
@@ -516,13 +518,19 @@ func hasRequiredStructShape(raw json.RawMessage, typ reflect.Type, depth int) bo
 	expected := 0
 	for i := range typ.NumField() {
 		f := typ.Field(i)
-		name, ok := jsonFieldName(f)
+		name, optional, ok := jsonFieldName(f)
 		if !ok {
 			continue
 		}
-		expected++
 		val, exists := fields[name]
-		if !exists || !hasRequiredStatsShape(val, f.Type, name, depth+1) {
+		if !exists {
+			if optional {
+				continue
+			}
+			return false
+		}
+		expected++
+		if !hasRequiredStatsShape(val, f.Type, name, depth+1) {
 			return false
 		}
 	}
@@ -642,7 +650,7 @@ func validReviewsReport(r store.RequestReviewsMetricsReport) bool {
 		return false
 	}
 	switch r.RequestState {
-	case "todo", "in_progress", "done", domain.RequestClosedExternal:
+	case "todo", "in_progress", "done", domain.RequestClosedExternal, domain.RequestPlanRejected:
 	default:
 		return false
 	}
@@ -731,6 +739,9 @@ func formatRequestStatsText(rep store.RequestMetricsReport) string {
 	}
 	if rep.Flow.ExternalClosedAt != nil {
 		flowLine += " external_closed_at=" + sanitizeOutcomeInline(*rep.Flow.ExternalClosedAt)
+	}
+	if rep.Flow.RejectedAt != nil {
+		flowLine += " rejected_at=" + sanitizeOutcomeInline(*rep.Flow.RejectedAt)
 	}
 	lines = append(lines, flowLine)
 	lines = append(lines, fmt.Sprintf("Waits: owner_decision_ms=%d blocked_ms=%d combined_human_wait_ms=%d",

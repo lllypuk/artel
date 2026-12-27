@@ -14,6 +14,6 @@ PYTHONPATH=tests python3 -B -m unittest test_build \
     test_documentation.DocumentationTests.test_active_document_links_resolve \
     test_documentation.DocumentationTests.test_instruction_document_paths_resolve \
     test_documentation.DocumentationTests.test_plan_runner_examples_use_active_plans \
-    test_documentation.DocumentationTests.test_active_instruction_plan_paths_resolve
+    test_documentation.DocumentationTests.test_v3_archive_inbound_links_to_active_docs_resolve
 
 go test ./internal/domain ./internal/local

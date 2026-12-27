@@ -287,7 +287,7 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
 	}{
 		{
 			table:   "work_requests",
-			query:   "SELECT count(*) FROM work_requests WHERE project_id=? AND coalesce(json_extract(record,'$.state'),'') NOT IN ('done','closed_external')",
+			query:   "SELECT count(*) FROM work_requests WHERE project_id=? AND coalesce(json_extract(record,'$.state'),'') NOT IN ('done','closed_external','rejected')",
 			message: "project has open work requests; finish or close existing autonomous queue before attaching ACP profiles",
 		},
 		{
@@ -298,7 +298,7 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
   AND (
    a.phase IN ('setup','running')
    OR (
-    coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external')
+    coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected')
     AND (a.wake > a.consumed OR a.directed != 0)
    )
   )`,

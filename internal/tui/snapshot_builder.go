@@ -338,7 +338,7 @@ func (c *Client) fetchQuestionDetail(ctx context.Context, item AttentionItem, cl
 			detail.LoadError = "Получено состояние другого запроса"
 			return detail
 		}
-		detail.requestClosedExternal = req.State == domain.RequestClosedExternal
+		detail.requestClosedExternal = req.State == domain.RequestClosedExternal || req.State == domain.RequestPlanRejected
 	}
 
 	dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)
@@ -1019,6 +1019,8 @@ func requestStateRU(state string) string {
 		return "завершён"
 	case domain.RequestClosedExternal:
 		return "закрыт владельцем после внешнего завершения"
+	case domain.RequestPlanRejected:
+		return "отклонён владельцем на согласовании плана"
 	case "unknown":
 		return "неизвестно"
 	case "not_created":
