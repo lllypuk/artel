@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -250,11 +251,12 @@ func TestWriteModalFreezesTargetAcrossLiveRefreshAndDisappearingNeighbor(t *test
 		},
 	})
 
-	// Press 'a' on R1 -> opens ViewConfirmWrite frozen to R1/dec1.
-	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'a'}, 30)
-	if s.CurrentView().Kind != ViewConfirmWrite {
-		t.Fatalf("expected ViewConfirmWrite, got %s", s.CurrentView().Kind)
+	// Press 'a' on R1 -> opens ViewConfirmWrite frozen to R1/dec1 and loads authoritative options.
+	loadAct := s.HandleKey(Key{Code: KeyRune, Rune: 'a'}, 30)
+	if loadAct.Kind != ActionLoadWriteTarget || s.CurrentView().Kind != ViewConfirmWrite {
+		t.Fatalf("expected ActionLoadWriteTarget + ViewConfirmWrite, got act=%+v view=%s", loadAct, s.CurrentView().Kind)
 	}
+	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: loadAct.WriteOpSeq, LoadGen: loadAct.WriteLoadGen, Decision: &d1})
 	// Select option 2 ("opt-B") and move to confirmation step.
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: '2'}, 30)
 	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
@@ -375,19 +377,25 @@ func TestWriteModalRevmux01Hardening(t *testing.T) {
 }
 
 func testWriteModalRejectNoteAndPaste(t *testing.T) {
+	// 1. research_blocked reject requires nonblank note and locks FrozenBlockID.
 	reqID := uuid.NewV4().String()
 	s := NewState("http://127.0.0.1:7331")
 	s.WriteEnabled = true
 	pa := &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalResearchBlocked, CurrentProposalVersion: 0, BlockID: uuid.NewV4().String()}
 	act := s.openWriteModalForPlan(reqID, "Alpha", "Blocked", WriteKindResearchRetry, pa)
 	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: act.WriteOpSeq, LoadGen: act.WriteLoadGen, PlanApproval: pa})
+	s.CurrentView().Scroll = 15
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: '2'}, 30)
 	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
 	m := s.CurrentView().WriteModal
-	if m.Stage != WriteStageSelect || m.ErrorMessage == "" {
-		t.Fatalf("blank reject note must stay in WriteStageSelect with error, got stage=%s err=%q", m.Stage, m.ErrorMessage)
+	if m.Stage != WriteStageSelect || m.ErrorMessage == "" || s.CurrentView().Scroll != 0 {
+		t.Fatalf("blank blocked-reject note must reset scroll and stay in Select, got stage=%s err=%q scroll=%d", m.Stage, m.ErrorMessage, s.CurrentView().Scroll)
 	}
+	s.CurrentView().Scroll = 12
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'e'}, 30)
+	if s.CurrentView().Scroll != 0 {
+		t.Fatalf("entering note edit must reset scroll to 0, got %d", s.CurrentView().Scroll)
+	}
 	_ = s.HandleKey(Key{Code: KeyPaste, Text: "Reason line 1\n\n\nline 2"}, 30)
 	if !m.EditingNote || m.Stage != WriteStageSelect || m.Note != "Reason line 1 line 2" {
 		t.Fatalf("bracketed paste must stay in editor and flatten newlines, got editing=%v stage=%s note=%q", m.EditingNote, m.Stage, m.Note)
@@ -397,6 +405,30 @@ func testWriteModalRejectNoteAndPaste(t *testing.T) {
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 30)
 	if m.FrozenBlockID != pa.BlockID {
 		t.Fatalf("blocked plan reject must lock FrozenBlockID=%q, got %q", pa.BlockID, m.FrozenBlockID)
+	}
+
+	// 2. awaiting_approval reject also requires nonblank note and resets scroll.
+	s2 := NewState("http://127.0.0.1:7331")
+	s2.WriteEnabled = true
+	paAwait := &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalAwaitingApproval, CurrentProposalVersion: 1}
+	act2 := s2.openWriteModalForPlan(reqID, "Alpha", "Awaiting", WriteKindPlanDecision, paAwait)
+	s2.ApplyWriteLoadResult(WriteLoadResult{OpSeq: act2.WriteOpSeq, LoadGen: act2.WriteLoadGen, PlanApproval: paAwait})
+	s2.CurrentView().Scroll = 10
+	_ = s2.HandleKey(Key{Code: KeyRune, Rune: '3'}, 30)
+	_ = s2.HandleKey(Key{Code: KeyEnter}, 30)
+	m2 := s2.CurrentView().WriteModal
+	if m2.Stage != WriteStageSelect || m2.ErrorMessage == "" || s2.CurrentView().Scroll != 0 {
+		t.Fatalf("blank awaiting_approval reject must reset scroll and stay in Select, got stage=%s err=%q scroll=%d", m2.Stage, m2.ErrorMessage, s2.CurrentView().Scroll)
+	}
+
+	// 3. Plan approval gate takes precedence over an open question on the same request.
+	decID := uuid.NewV4().String()
+	s2.Snapshot = OverviewSnapshot{
+		Attention: []AttentionItem{{Key: "q:" + reqID + ":" + decID, Kind: AttentionQuestion, RequestID: reqID, DecisionID: decID}},
+	}
+	gateAct := s2.openWriteModalForRequest(reqID, "Alpha", "Awaiting", paAwait)
+	if gateAct.Kind != ActionLoadWriteTarget || s2.CurrentView().WriteModal.Kind != WriteKindPlanDecision {
+		t.Fatalf("plan approval gate must take precedence over open question, got act=%+v kind=%s", gateAct, s2.CurrentView().WriteModal.Kind)
 	}
 }
 
@@ -457,28 +489,37 @@ func testWriteModalCollapsedToggleAndRedaction(t *testing.T) {
 	s.WriteEnabled = true
 	prefix := strings.Repeat("option-prefix-", 7)
 	opt1, opt2 := prefix+"TAIL-ALPHA", prefix+"TAIL-BETA"
-	dec := &domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: req1, Question: "Pick?", Options: []string{opt1, opt2}, Recommendation: opt1}
-	_ = s.openWriteModalForDecision(req1, "Alpha", "R1", dec.ID, dec)
+	dec := &domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: req1, Scope: "production-deploy", Question: "Pick?", Options: []string{opt1, opt2}, Recommendation: opt1}
+	loadDec := s.openWriteModalForDecision(req1, "Alpha", "R1", dec.ID)
+	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: loadDec.WriteOpSeq, LoadGen: loadDec.WriteLoadGen, Decision: dec})
 	selOut := strings.Join(RenderPlainLines(s, 60, 30, now), "\n")
-	if !strings.Contains(selOut, "TAIL-ALPHA") || !strings.Contains(selOut, "TAIL-BETA") {
-		t.Fatalf("long options truncated in Select:\n%s", selOut)
+	if !strings.Contains(selOut, "TAIL-ALPHA") || !strings.Contains(selOut, "TAIL-BETA") || !strings.Contains(selOut, "production-deploy") {
+		t.Fatalf("long options or scope missing in Select:\n%s", selOut)
 	}
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: '2'}, 30)
 	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
 	confOut := strings.Join(RenderPlainLines(s, 60, 30, now), "\n")
-	if !strings.Contains(confOut, "TAIL-BETA") {
-		t.Fatalf("long selected option truncated in Confirm:\n%s", confOut)
+	if !strings.Contains(confOut, "TAIL-BETA") || !strings.Contains(confOut, "production-deploy") {
+		t.Fatalf("long selected option or scope missing in Confirm:\n%s", confOut)
 	}
 }
 
 func testWriteModalReceiptAndPasteTransport(t *testing.T) {
-	keys := StartKeyReader(strings.NewReader("\x1b[200~hello\r\n\nworld\x1b[201~"))
+	// Paused bracketed paste across a 300ms gap must still emit one KeyPaste and zero KeyEnter.
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("\x1b[200~hello"))
+		time.Sleep(300 * time.Millisecond)
+		_, _ = pw.Write([]byte("\r\n\n\nworld\x1b[201~"))
+		_ = pw.Close()
+	}()
+	keys := StartKeyReader(pr)
 	var got []Key
 	for k := range keys {
 		got = append(got, k)
 	}
-	if len(got) != 1 || got[0].Code != KeyPaste || !strings.Contains(got[0].Text, "hello") {
-		t.Fatalf("expected single KeyPaste from bracketed paste, got %+v", got)
+	if len(got) != 1 || got[0].Code != KeyPaste || !strings.Contains(got[0].Text, "hello") || !strings.Contains(got[0].Text, "world") {
+		t.Fatalf("expected single KeyPaste from paused bracketed paste, got %+v", got)
 	}
 
 	var postCount atomic.Int64
@@ -549,7 +590,8 @@ func testWriteModalLostResponseCommitted(t *testing.T) {
 	s := NewState(srv.URL)
 	s.WriteEnabled = true
 	dec := &domain.RequestDecision{ID: decID, RequestID: reqID, Question: "Ship?", Options: []string{"yes", "no"}, Recommendation: "yes"}
-	_ = s.openWriteModalForDecision(reqID, "Alpha", "Goal", decID, dec)
+	loadDec := s.openWriteModalForDecision(reqID, "Alpha", "Goal", decID)
+	s.ApplyWriteLoadResult(WriteLoadResult{OpSeq: loadDec.WriteOpSeq, LoadGen: loadDec.WriteLoadGen, Decision: dec})
 	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 30)
 	m := s.CurrentView().WriteModal

@@ -16,7 +16,6 @@ const (
 	enterAltScreen      = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J\x1b[H"
 	leaveAltScreen      = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l"
 	escDisambigTimeout  = 35 * time.Millisecond
-	pasteReadTimeout    = 250 * time.Millisecond
 	maxBracketedPasteSz = 16 * 1024
 )
 
@@ -315,6 +314,9 @@ func mapCSISequence(seq string) Key {
 	}
 }
 
+// consumeBracketedPaste keeps paste framing active until the closing marker
+// \x1b[201~ arrives or rawCh closes (EOF), bounding retained text at
+// maxBracketedPasteSz so a paused paste can never leak newlines as KeyEnter.
 func consumeBracketedPaste(pending []byte, rawCh <-chan []byte) (rest []byte, text string, closed bool) {
 	var out []byte
 	for {
@@ -328,19 +330,12 @@ func consumeBracketedPaste(pending []byte, rawCh <-chan []byte) (rest []byte, te
 			out = appendPasteCapped(out, pending[:len(pending)-keep])
 			pending = pending[len(pending)-keep:]
 		}
-		timer := time.NewTimer(pasteReadTimeout)
-		select {
-		case chunk, ok := <-rawCh:
-			timer.Stop()
-			if !ok {
-				out = appendPasteCapped(out, pending)
-				return nil, string(out), true
-			}
-			pending = append(pending, chunk...)
-		case <-timer.C:
+		chunk, ok := <-rawCh
+		if !ok {
 			out = appendPasteCapped(out, pending)
-			return nil, string(out), false
+			return nil, string(out), true
 		}
+		pending = append(pending, chunk...)
 	}
 }
 

@@ -9,19 +9,20 @@ import (
 )
 
 type kanbanRequestGroup struct {
-	RequestID      string
-	ProjectID      string
-	ProjectName    string
-	RequestGoal    string
-	RequestState   string
-	PlanApproval   *domain.RequestPlanApproval
-	OpenQuestions  int
-	RequestBlocked bool
-	RequestBlocker *store.KanbanBlocker
-	ActiveReview   *store.OverviewReview
-	LatestReview   *store.OverviewReview
-	Cards          []store.KanbanTaskItem
-	PrimaryTask    store.KanbanTaskItem
+	RequestID       string
+	ProjectID       string
+	ProjectName     string
+	RequestGoal     string
+	RequestState    string
+	UnknownProtocol bool
+	PlanApproval    *domain.RequestPlanApproval
+	OpenQuestions   int
+	RequestBlocked  bool
+	RequestBlocker  *store.KanbanBlocker
+	ActiveReview    *store.OverviewReview
+	LatestReview    *store.OverviewReview
+	Cards           []store.KanbanTaskItem
+	PrimaryTask     store.KanbanTaskItem
 }
 
 type kanbanTreeRow struct {
@@ -42,21 +43,25 @@ func buildKanbanRequestGroups(tasks []store.KanbanTaskItem) []kanbanRequestGroup
 			idx = len(groups)
 			byID[task.RequestID] = idx
 			groups = append(groups, kanbanRequestGroup{
-				RequestID:      task.RequestID,
-				ProjectID:      task.ProjectID,
-				ProjectName:    task.ProjectName,
-				RequestGoal:    task.RequestGoal,
-				RequestState:   task.RequestState,
-				PlanApproval:   task.PlanApproval,
-				OpenQuestions:  task.OpenQuestions,
-				RequestBlocked: task.RequestBlocked,
-				RequestBlocker: task.RequestBlocker,
-				ActiveReview:   task.ActiveReview,
-				LatestReview:   task.LatestReview,
-				PrimaryTask:    task,
+				RequestID:       task.RequestID,
+				ProjectID:       task.ProjectID,
+				ProjectName:     task.ProjectName,
+				RequestGoal:     task.RequestGoal,
+				RequestState:    task.RequestState,
+				UnknownProtocol: task.UnknownProtocol,
+				PlanApproval:    task.PlanApproval,
+				OpenQuestions:   task.OpenQuestions,
+				RequestBlocked:  task.RequestBlocked,
+				RequestBlocker:  task.RequestBlocker,
+				ActiveReview:    task.ActiveReview,
+				LatestReview:    task.LatestReview,
+				PrimaryTask:     task,
 			})
 		}
 		g := &groups[idx]
+		if task.UnknownProtocol {
+			g.UnknownProtocol = true
+		}
 		if task.OpenQuestions > g.OpenQuestions {
 			g.OpenQuestions = task.OpenQuestions
 		}
@@ -363,6 +368,8 @@ func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, sho
 	text := Truncate(head.String(), avail) + right
 	style := ansiBoldCyn
 	switch {
+	case g.UnknownProtocol:
+		style = ansiBoldYel
 	case g.RequestBlocked || (g.PlanApproval != nil && g.PlanApproval.Status == domain.PlanApprovalResearchBlocked):
 		style = ansiBoldRed
 	case g.OpenQuestions > 0 || (g.PlanApproval != nil && g.PlanApproval.Status == domain.PlanApprovalAwaitingApproval):
@@ -378,6 +385,9 @@ func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, sho
 
 func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	var tags []string
+	if g.UnknownProtocol {
+		tags = append(tags, "! Неизв. прот.")
+	}
 	if g.PlanApproval != nil && g.PlanApproval.Required {
 		switch g.PlanApproval.Status {
 		case domain.PlanApprovalPendingProposal:
@@ -399,13 +409,13 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	if len(g.Cards) > 0 {
 		done := 0
 		for _, c := range g.Cards {
-			if c.BoardStage == "done" || c.BoardStage == "closed_external" || c.BoardStage == "rejected" {
+			if !c.UnknownProtocol && domain.IsRequestClosed(c.BoardStage) {
 				done++
 			}
 		}
 		tags = append(tags, fmt.Sprintf("карт:%d/%d", done, len(g.Cards)))
 	} else {
-		tags = append(tags, kanbanStageTitleRU(g.PrimaryTask.BoardStage, g.PrimaryTask.ClosedExternal))
+		tags = append(tags, kanbanBoardStageRU(g.PrimaryTask.BoardStage))
 	}
 	return tags
 }
@@ -419,7 +429,10 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	if selected {
 		prefix = "  > "
 	}
-	stage := kanbanStageTitleRU(item.BoardStage, item.ClosedExternal)
+	stage := kanbanBoardStageRU(item.BoardStage)
+	if item.UnknownProtocol {
+		stage = "Неизв. прот."
+	}
 	title := SanitizeInline(RedactSecret(item.Title, secret))
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s%s[%s] %s", prefix, branch, stage, title))
@@ -427,9 +440,9 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 		parts = append(parts, compactCardReviewStatusRU(item.CardReviewStatus, item.CardReviewRound))
 	}
 	if item.Running != nil {
-		parts = append(parts, "работает "+SanitizeInline(item.Running.Participant))
+		parts = append(parts, "работает "+formatKanbanTreeActor(item.Running.Role, item.Running.Participant, secret))
 	} else if item.ResponsibleActor != "" {
-		parts = append(parts, "отв:"+SanitizeInline(item.ResponsibleActor))
+		parts = append(parts, "отв: "+formatKanbanTreeActor(item.ResponsibleRole, item.ResponsibleActor, secret))
 	}
 	if item.CardRevision != "" {
 		parts = append(parts, "карт."+ShortID(item.CardRevision))
@@ -440,6 +453,8 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	text := Truncate(strings.Join(parts, " · "), width)
 	style := ""
 	switch {
+	case item.UnknownProtocol:
+		style = ansiYellow
 	case item.Blocked != nil:
 		style = ansiRed
 	case item.Running != nil:
@@ -453,11 +468,64 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 	return styledLine{text: text, style: style}
 }
 
-func kanbanStageTitleRU(stage string, closedExternal bool) string {
-	if stage == "closed_external" && !closedExternal {
-		return kanbanBoardStageRU("done")
+func formatKanbanTreeActor(role, actor, secret string) string {
+	safeActor := SanitizeInline(RedactSecret(actor, secret))
+	if isCanonicalUUID(actor) {
+		safeActor = ShortID(actor)
 	}
-	return kanbanBoardStageRU(stage)
+	roleRU := kanbanActorRoleRU(role)
+	if roleRU == "" {
+		return safeActor
+	}
+	if safeActor == "" || strings.EqualFold(actor, role) || actor == domain.Coordinator {
+		return roleRU
+	}
+	return roleRU + " " + safeActor
+}
+
+func kanbanActorRoleRU(role string) string {
+	switch role {
+	case domain.Coordinator:
+		return "координатор"
+	case "developer":
+		return "разработчик"
+	default:
+		return SanitizeInline(role)
+	}
+}
+
+func requestStateLabelRU(state string) string {
+	switch state {
+	case "todo":
+		return "в очереди"
+	case "in_progress":
+		return "в работе"
+	case "done":
+		return "завершён"
+	case domain.RequestClosedExternal:
+		return "закрыт владельцем"
+	case domain.RequestPlanRejected:
+		return "отклонён владельцем"
+	default:
+		return SanitizeInline(state)
+	}
+}
+
+func planApprovalStatusRU(status string) string {
+	switch status {
+	case domain.PlanApprovalPendingProposal:
+		return "исследование плана"
+	case domain.PlanApprovalAwaitingApproval:
+		return "ожидает согласования"
+	case domain.PlanApprovalResearchBlocked:
+		return "исследование заблокировано"
+	case domain.PlanApprovalApproved:
+		return "план одобрен"
+	case domain.PlanApprovalRejected:
+		return "план отклонён"
+	default:
+		return SanitizeInline(status)
+	}
 }
 
 func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []styledLine {
@@ -473,22 +541,25 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 		SanitizeInline(RedactSecret(g.RequestGoal, secret)),
 	)
 	var details []string
+	if g.UnknownProtocol || (row.Task != nil && row.Task.UnknownProtocol) {
+		details = append(details, "Неподдерживаемый протокол")
+	}
 	if row.Kind == "card" && row.Task != nil {
 		task := *row.Task
 		details = append(details, "Карточка: "+SanitizeInline(RedactSecret(task.Title, secret)))
-		details = append(details, "Стадия: "+kanbanStageTitleRU(task.BoardStage, task.ClosedExternal))
+		details = append(details, "Стадия: "+kanbanBoardStageRU(task.BoardStage))
 		if task.WaitReason != "" {
 			details = append(details, "Ожидание: "+kanbanWaitReasonRU(task.WaitReason))
 		}
 	} else {
 		details = append(details, fmt.Sprintf("Карточек: %d", len(g.Cards)))
-		details = append(details, "Состояние: "+SanitizeInline(g.RequestState))
+		details = append(details, "Состояние: "+requestStateLabelRU(g.RequestState))
 	}
 	if g.OpenQuestions > 0 {
 		details = append(details, fmt.Sprintf("Вопросов владельцу: %d", g.OpenQuestions))
 	}
 	if g.PlanApproval != nil && g.PlanApproval.Required {
-		details = append(details, fmt.Sprintf("План: %s (v%d)", g.PlanApproval.Status, g.PlanApproval.CurrentProposalVersion))
+		details = append(details, fmt.Sprintf("План: %s (v%d)", planApprovalStatusRU(g.PlanApproval.Status), g.PlanApproval.CurrentProposalVersion))
 	}
 	return []styledLine{
 		sep,

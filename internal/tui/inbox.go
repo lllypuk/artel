@@ -248,13 +248,31 @@ func renderInboxBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLi
 	if in == nil {
 		return []styledLine{{text: "  Входящие недоступны.", style: ansiDim}}
 	}
-	items := s.BuildInboxItems()
-	in.reconcileSelection(items)
-
 	modeHint := "режим наблюдения (только чтение)"
 	if s.WriteEnabled {
 		modeHint = "режим записи (--write): a — ответить/решить с подтверждением"
 	}
+	if !s.HasSnapshot {
+		out := []styledLine{
+			{text: " ВХОДЯЩИЕ · " + modeHint, style: ansiBoldYel},
+			{},
+		}
+		if s.Status == StatusDisconnected || s.Status == StatusAuthError {
+			out = append(out, styledLine{
+				text:  "  Данные обзора недоступны — невозможно определить открытые входящие.",
+				style: ansiBoldRed,
+			})
+		} else {
+			out = append(out, styledLine{
+				text:  "  Загрузка данных обзора с arteld…",
+				style: ansiYellow,
+			})
+		}
+		return padLinesToHeight(out, bodyHeight)
+	}
+	items := s.BuildInboxItems()
+	in.reconcileSelection(items)
+
 	out := []styledLine{
 		{text: fmt.Sprintf(" ВХОДЯЩИЕ (%d) · %s", len(items), modeHint), style: ansiBoldYel},
 	}

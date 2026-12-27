@@ -116,7 +116,7 @@ func (s *State) openWriteModalForInboxItem(item InboxItem) Action {
 	}
 	switch item.Kind {
 	case InboxQuestion:
-		return s.openWriteModalForDecision(item.RequestID, item.ProjectName, item.RequestGoal, item.DecisionID, nil)
+		return s.openWriteModalForDecision(item.RequestID, item.ProjectName, item.RequestGoal, item.DecisionID)
 	case InboxPlanApproval:
 		return s.openWriteModalForPlan(item.RequestID, item.ProjectName, item.RequestGoal, WriteKindPlanDecision, item.PlanApproval)
 	case InboxPlanBlocked:
@@ -126,7 +126,7 @@ func (s *State) openWriteModalForInboxItem(item InboxItem) Action {
 	}
 }
 
-func (s *State) openWriteModalForDecision(requestID, projectName, requestGoal, decisionID string, preloaded *domain.RequestDecision) Action {
+func (s *State) openWriteModalForDecision(requestID, projectName, requestGoal, decisionID string) Action {
 	if !s.WriteEnabled || requestID == "" || decisionID == "" {
 		return Action{Kind: ActionNone}
 	}
@@ -141,23 +141,8 @@ func (s *State) openWriteModalForDecision(requestID, projectName, requestGoal, d
 		RequestGoal: requestGoal,
 		DecisionID:  decisionID,
 	}
-	if preloaded != nil {
-		dCopy := *preloaded
-		m.Decision = &dCopy
-		m.selectRecommendedOption()
-		if dCopy.Choice != "" {
-			m.Stage = WriteStageConflict
-			m.ConflictReloadSucceeded = true
-			m.ErrorMessage = "На этот вопрос уже записан ответ."
-		} else {
-			m.Stage = WriteStageSelect
-		}
-	}
 	s.Views = append(s.Views, ViewFrame{Kind: ViewConfirmWrite, WriteModal: m})
-	if m.Stage == WriteStageLoading {
-		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
-	}
-	return Action{Kind: ActionNone}
+	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 }
 
 func (s *State) openWriteModalForPlan(requestID, projectName, requestGoal string, kind WriteActionKind, pa *domain.RequestPlanApproval) Action {
@@ -189,26 +174,76 @@ func (s *State) openWriteModalForPlan(requestID, projectName, requestGoal string
 	return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 }
 
+func (s *State) resolveRequestPlanApproval(requestID string, pa *domain.RequestPlanApproval) *domain.RequestPlanApproval {
+	if pa != nil {
+		return pa
+	}
+	if row, ok := s.findRequestRow(requestID); ok && row.PlanApproval != nil {
+		return row.PlanApproval
+	}
+	return nil
+}
+
+func (s *State) canWriteAttention(d *AttentionDetail) bool {
+	if !s.WriteEnabled || d == nil || d.Item.Kind != AttentionQuestion ||
+		d.Resolved || d.requestClosedExternal || d.Item.DecisionID == "" || d.Item.RequestID == "" {
+		return false
+	}
+	if row, ok := s.findRequestRow(d.Item.RequestID); ok {
+		if domain.IsRequestClosed(row.State) {
+			return false
+		}
+		if row.PlanApproval != nil && row.PlanApproval.Required && row.PlanApproval.Status != domain.PlanApprovalApproved {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *State) canWriteRequest(d *RequestDetail) bool {
+	if !s.WriteEnabled || d == nil || d.RequestID == "" {
+		return false
+	}
+	if d.Request != nil && domain.IsRequestClosed(d.Request.State) {
+		return false
+	}
+	var pa *domain.RequestPlanApproval
+	if d.Request != nil {
+		pa = d.Request.PlanApproval
+	}
+	pa = s.resolveRequestPlanApproval(d.RequestID, pa)
+	if pa != nil && pa.Required && pa.Status != domain.PlanApprovalApproved {
+		return pa.Status == domain.PlanApprovalAwaitingApproval || pa.Status == domain.PlanApprovalResearchBlocked
+	}
+	for _, a := range s.Snapshot.Attention {
+		if a.Kind == AttentionQuestion && a.RequestID == d.RequestID && a.DecisionID != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *State) openWriteModalForRequest(requestID, projectName, requestGoal string, pa *domain.RequestPlanApproval) Action {
 	if !s.WriteEnabled || requestID == "" {
 		return Action{Kind: ActionNone}
 	}
-	for _, a := range s.Snapshot.Attention {
-		if a.Kind == AttentionQuestion && a.RequestID == requestID && a.DecisionID != "" {
-			return s.openWriteModalForDecision(requestID, projectName, requestGoal, a.DecisionID, a.Decision)
-		}
-	}
-	if pa == nil {
-		if row, ok := s.findRequestRow(requestID); ok && row.PlanApproval != nil {
-			pa = row.PlanApproval
-		}
-	}
-	if pa != nil && pa.Required {
+	// Resolve the plan approval gate BEFORE selecting an open question: when
+	// plan approval is pending/awaiting/blocked, the server forbids answering
+	// questions until the plan gate is cleared.
+	pa = s.resolveRequestPlanApproval(requestID, pa)
+	if pa != nil && pa.Required && pa.Status != domain.PlanApprovalApproved {
 		switch pa.Status {
 		case domain.PlanApprovalAwaitingApproval:
 			return s.openWriteModalForPlan(requestID, projectName, requestGoal, WriteKindPlanDecision, pa)
 		case domain.PlanApprovalResearchBlocked:
 			return s.openWriteModalForPlan(requestID, projectName, requestGoal, WriteKindResearchRetry, pa)
+		default:
+			return Action{Kind: ActionNone}
+		}
+	}
+	for _, a := range s.Snapshot.Attention {
+		if a.Kind == AttentionQuestion && a.RequestID == requestID && a.DecisionID != "" {
+			return s.openWriteModalForDecision(requestID, projectName, requestGoal, a.DecisionID)
 		}
 	}
 	return Action{Kind: ActionNone}
@@ -343,7 +378,7 @@ func (m *WriteModalState) applyLoadedPlan(pa *domain.RequestPlanApproval, prop *
 	if m.Stage == WriteStageConflict {
 		m.ConflictReloadPending = false
 		m.ConflictReloadSucceeded = true
-		m.StatusMessage = fmt.Sprintf("Актуальное состояние перечитано: %s (v%d). Черновик комментария сохранён, автоприменение отключено.", paCopy.Status, paCopy.CurrentProposalVersion)
+		m.StatusMessage = fmt.Sprintf("Актуальное состояние перечитано: %s (v%d). Черновик комментария сохранён, автоприменение отключено.", planApprovalStatusRU(paCopy.Status), paCopy.CurrentProposalVersion)
 		return
 	}
 	switch paCopy.Status {
@@ -362,7 +397,7 @@ func (m *WriteModalState) applyLoadedPlan(pa *domain.RequestPlanApproval, prop *
 	default:
 		m.ConflictReloadSucceeded = true
 		m.Stage = WriteStageConflict
-		m.ErrorMessage = fmt.Sprintf("Состояние плана изменилось (%s) — действие больше не применимо.", paCopy.Status)
+		m.ErrorMessage = fmt.Sprintf("Состояние плана изменилось (%s) — действие больше не применимо.", planApprovalStatusRU(paCopy.Status))
 	}
 }
 
@@ -711,6 +746,8 @@ func (s *State) handleSelectPlanKey(cur *ViewFrame, m *WriteModalState, k Key) A
 	if matchRune(k, "eEуУ") {
 		m.EditingNote = true
 		m.ErrorMessage = ""
+		cur.Scroll = 0
+		cur.scrollToEnd = false
 		return Action{Kind: ActionNone}
 	}
 	if m.Kind == WriteKindPlanDecision {
@@ -733,7 +770,8 @@ func (s *State) handleSelectPlanKey(cur *ViewFrame, m *WriteModalState, k Key) A
 		case k.Code == KeyEnter:
 			if (m.PlanAction == domain.PlanDecisionRevise || m.PlanAction == domain.PlanDecisionReject) && strings.TrimSpace(m.Note) == "" {
 				m.ErrorMessage = "Для доработки (revise) и отклонения (reject) требуется комментарий — нажмите e для ввода."
-				cur.scrollToEnd = true
+				cur.Scroll = 0
+				cur.scrollToEnd = false
 				return Action{Kind: ActionNone}
 			}
 			m.ErrorMessage = ""
@@ -754,7 +792,8 @@ func (s *State) handleSelectPlanKey(cur *ViewFrame, m *WriteModalState, k Key) A
 	case k.Code == KeyEnter:
 		if m.PlanAction == domain.PlanDecisionReject && strings.TrimSpace(m.Note) == "" {
 			m.ErrorMessage = "Для отклонения (reject) требуется комментарий — нажмите e для ввода."
-			cur.scrollToEnd = true
+			cur.Scroll = 0
+			cur.scrollToEnd = false
 			return Action{Kind: ActionNone}
 		}
 		m.ErrorMessage = ""
@@ -898,6 +937,9 @@ func writeModalTitleRU(m *WriteModalState) string {
 
 func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
 	if m.Kind == WriteKindAnswerDecision && m.Decision != nil {
+		if m.Decision.Scope != "" {
+			lines = appendWrappedSection(lines, "Область решения:", m.Decision.Scope, width, "", sec)
+		}
 		lines = appendWrappedSection(lines, "Вопрос:", m.Decision.Question, width, ansiBold, sec)
 		lines = append(lines, styledLine{}, styledLine{text: " Выберите вариант (↑/↓ или 1..9, PgUp/PgDn прокрутка, Enter — подтверждение):", style: ansiBoldCyn})
 		for i, opt := range m.Decision.Options {
@@ -1017,6 +1059,9 @@ func appendWriteConfirmLines(lines []styledLine, m *WriteModalState, width int, 
 			choice = FormatExactRepr(m.Decision.Options[m.SelectedOptionIdx], sec)
 		}
 		lines = append(lines, styledLine{text: fmt.Sprintf("  Вопрос: %s", m.DecisionID)})
+		if m.Decision.Scope != "" {
+			lines = appendWrappedSection(lines, "Область решения:", m.Decision.Scope, width, "", sec)
+		}
 		lines = append(lines, styledLine{text: "  Выбранный вариант:", style: ansiBoldGrn})
 		for _, wl := range WrapPreservingSpaces(choice, max(10, width-4)) {
 			lines = append(lines, styledLine{text: "    " + wl, style: ansiBoldGrn})
@@ -1037,11 +1082,12 @@ func appendWriteConfirmLines(lines []styledLine, m *WriteModalState, width int, 
 
 func appendWriteConflictLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
 	lines = append(lines, styledLine{}, styledLine{
-		text:  " ! " + SanitizeInline(m.ErrorMessage),
+		text:  " ! " + SanitizeInline(RedactSecret(m.ErrorMessage, sec)),
 		style: ansiBoldRed,
 	})
 	if m.StatusMessage != "" {
-		for _, wl := range WrapText(m.StatusMessage, max(10, width-2)) {
+		safeStatus := SanitizeInline(RedactSecret(m.StatusMessage, sec))
+		for _, wl := range WrapText(safeStatus, max(10, width-2)) {
 			lines = append(lines, styledLine{text: "  " + wl, style: ansiYellow})
 		}
 	}

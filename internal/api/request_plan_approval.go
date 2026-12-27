@@ -98,7 +98,12 @@ func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *st
 	var in store.PlanDecisionInput
 	allowed := []string{"expected_version", "decision", "note", "expected_block_id"}
 	required := []string{"expected_version", "decision"}
-	if !decodeResultJSON(w, r, &in, allowed, required) {
+	fields, ok := decodeResultJSONFields(w, r, &in, allowed, required)
+	if !ok {
+		return
+	}
+	if _, hasBlockID := fields["expected_block_id"]; hasBlockID && !validCanonicalNonNilUUID(in.ExpectedBlockID) {
+		publicError(w, domain.Invalid("canonical expected_block_id UUID required"))
 		return
 	}
 	if in.Decision == domain.PlanDecisionRevise {
@@ -121,7 +126,12 @@ func handlePostRequestResearchRetry(w http.ResponseWriter, r *http.Request, s *s
 		return
 	}
 	var in store.RetryRequestResearchInput
-	if !decodeResultJSON(w, r, &in, []string{"note", "expected_version", "expected_block_id"}, nil) {
+	fields, ok := decodeResultJSONFields(w, r, &in, []string{"note", "expected_version", "expected_block_id"}, nil)
+	if !ok {
+		return
+	}
+	if _, hasBlockID := fields["expected_block_id"]; hasBlockID && !validCanonicalNonNilUUID(in.ExpectedBlockID) {
+		publicError(w, domain.Invalid("canonical expected_block_id UUID required"))
 		return
 	}
 	if projectID, err := s.RequestProjectID(r.Context(), reqID); err == nil {

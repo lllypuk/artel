@@ -1193,15 +1193,12 @@ func (s *State) handleAttentionKey(k Key, pageHeight int) Action {
 	if k.Code == KeyEnter || matchRune(k, "dDвВ") {
 		return s.openLinkedRequestFromAttention(cur)
 	}
-	if s.WriteEnabled && matchRune(k, "aAфФ") && cur.Attention != nil &&
-		cur.Attention.Item.Kind == AttentionQuestion && !cur.Attention.Resolved &&
-		!cur.Attention.requestClosedExternal && cur.Attention.Item.DecisionID != "" {
+	if matchRune(k, "aAфФ") && s.canWriteAttention(cur.Attention) {
 		return s.openWriteModalForDecision(
 			cur.Attention.Item.RequestID,
 			cur.Attention.Item.ProjectName,
 			cur.Attention.Item.RequestGoal,
 			cur.Attention.Item.DecisionID,
-			cur.Attention.Decision,
 		)
 	}
 	return Action{Kind: ActionNone}
@@ -1244,7 +1241,7 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	if matchRune(k, "oOщЩ") {
 		return s.openAttentionFromRequest(cur)
 	}
-	if s.WriteEnabled && matchRune(k, "aAфФ") && cur.Request != nil && cur.Request.RequestID != "" {
+	if matchRune(k, "aAфФ") && s.canWriteRequest(cur.Request) {
 		goal := ""
 		var pa *domain.RequestPlanApproval
 		if cur.Request.Request != nil {

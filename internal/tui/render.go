@@ -328,7 +328,7 @@ func renderFooter(s *State, width int) styledLine {
 }
 
 func formatAttentionFooter(s *State, cur *ViewFrame, width int) styledLine {
-	if s.WriteEnabled && cur.Attention != nil && cur.Attention.Item.Kind == AttentionQuestion && !cur.Attention.Resolved {
+	if s.canWriteAttention(cur.Attention) {
 		return styledLine{text: Truncate(" ↑/↓ прокрутка · a ответить · Enter детали запроса · Esc назад · r обновить · q выход", width), style: ansiReverse}
 	}
 	return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
@@ -340,7 +340,7 @@ func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
 		if _, ok := s.findAttentionForRequest(cur.Request.RequestID); ok {
 			extra = " · o вопрос/блок"
 		}
-		if s.WriteEnabled {
+		if s.canWriteRequest(cur.Request) {
 			extra += " · a ответить"
 		}
 	}
@@ -1225,10 +1225,10 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",
 		"",
-		"Глобально и в справке:",
-		"  r                  — принудительное обновление и сброс кэша/лимита повторов",
-		"  ?                  — открыть/закрыть справку (в справке также Esc, Backspace, Enter, h; прокрутка ↑/↓, PgUp/Dn, Home/g, End/G)",
-		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
+		"Глобально (вне окна подтверждения записи) и в справке:",
+		"  r                  — принудительное обновление (в окне записи: сверка квитанции / повтор загрузки)",
+		"  ?                  — открыть/закрыть справку (вне окна записи; в справке также Esc, Backspace, Enter, h)",
+		"  q или Ctrl+C       — безопасный выход (в окне записи q/r/? перехватываются модалкой, Ctrl+C всегда выходит)",
 		"",
 		footerNote,
 		"Ответы на вопросы и управление выполняются через artelctl.",

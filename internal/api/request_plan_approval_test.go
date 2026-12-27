@@ -218,6 +218,9 @@ func assertHTTPBlockedResearchRetryFencing(t *testing.T, f *workAPI, reqID strin
 		t.Fatalf("expected non-empty block_id on research_blocked: %+v", blockedReq.PlanApproval)
 	}
 	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/research-retry", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "expected_block_id": "",
+	}, 400)
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/research-retry", uuid.NewV4().String(), map[string]any{
 		"expected_version": 1, "expected_block_id": uuid.NewV4().String(),
 	}, 409)
 	stillBlocked := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqID, "", nil, 200))
