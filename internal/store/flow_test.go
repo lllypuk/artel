@@ -530,6 +530,153 @@ func TestFlowExternalClosureLateMidnightConfirmAndCancel(t *testing.T) {
 	}
 }
 
+func TestFlowExternalClosureCancelFlowAndReplay(t *testing.T) {
+	base := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	now := base
+	s, p := openFlowTestStore(t, &now)
+	extSHA := strings.Repeat("c", 40)
+
+	assertDefaultCloseExternalFlowReplay(t, s, p.ID, &now, extSHA)
+	assertAtomicCloseExternalCancelFlow(t, s, p.ID, &now, extSHA)
+	assertCloseExternalCancelFlowRejectsInvalidStates(t, s, p.ID, &now, extSHA)
+}
+
+func prepareBlockedFlowRequestForExternalClose(t *testing.T, s *Store, projectID string, clock *time.Time, goal, extSHA string) (domain.Request, string) {
+	t.Helper()
+	b := workBoard{t, s, projectID}
+	r, _, _ := mustCreateFlowRequest(t, s, RequestInput{ProjectID: projectID, Goal: goal})
+	*clock = clock.Add(time.Minute)
+	claim := b.start(r.ID, domain.Coordinator)
+	b.act(r.ID, domain.Coordinator, "", "start", RequestInput{})
+	b.act(r.ID, domain.Coordinator, "", "add-card", RequestInput{Title: "blocked card"})
+	*clock = clock.Add(time.Minute)
+	if err := b.FinishACP(t.Context(), claim, "blocked for test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordExternalCompletion(t.Context(), r.ID, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: extSHA}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: r.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(events.Events) - 1; i >= 0; i-- {
+		if events.Events[i].Kind == domain.RequestEventWorkBlocked {
+			return r, events.Events[i].EventID
+		}
+	}
+	t.Fatalf("missing work_blocked event in %+v", events.Events)
+	return r, ""
+}
+
+func assertDefaultCloseExternalFlowReplay(t *testing.T, s *Store, projectID string, clock *time.Time, extSHA string) {
+	t.Helper()
+	rOpen, evOpen := prepareBlockedFlowRequestForExternalClose(t, s, projectID, clock, "default close external", extSHA)
+	openKey := uuid.NewV4().String()
+	openIn := CloseExternalRequestInput{Reason: "done externally", Revision: extSHA, BlockEventID: evOpen}
+	openRes, err := s.CloseExternalRequest(t.Context(), rOpen.ID, openKey, openIn)
+	if err != nil {
+		t.Fatalf("default close-external failed: %v", err)
+	}
+	var openClosure domain.ExternalRequestClosure
+	if err := json.Unmarshal(openRes.Body, &openClosure); err != nil {
+		t.Fatal(err)
+	}
+	if openClosure.FlowUnitID != rOpen.FlowUnitID || openClosure.FlowCancelled || openClosure.FlowOutcomeAtClose != "open" {
+		t.Fatalf("unexpected default closure flow fields: %+v", openClosure)
+	}
+	if u := mustLoadFlowUnit(t, s, rOpen.FlowUnitID); u.Outcome != domain.FlowOutcomeOpen {
+		t.Fatalf("default close-external must keep flow unit open: %+v", u)
+	}
+	*clock = clock.Add(time.Minute)
+	if _, err := s.ConfirmFlowDelivery(t.Context(), rOpen.FlowUnitID, uuid.NewV4().String(), ConfirmFlowDeliveryInput{
+		RequestID:   rOpen.ID,
+		Revision:    extSHA,
+		DeliveredAt: clock.Format(time.RFC3339Nano),
+	}); err != nil {
+		t.Fatalf("confirm after default close-external failed: %v", err)
+	}
+	replayOpen, err := s.CloseExternalRequest(t.Context(), rOpen.ID, openKey, openIn)
+	if err != nil || string(replayOpen.Body) != string(openRes.Body) {
+		t.Fatalf("replay after confirm drifted: got %q want %q err=%v", replayOpen.Body, openRes.Body, err)
+	}
+	flipToCancel := openIn
+	flipToCancel.CancelFlow = true
+	_, err = s.CloseExternalRequest(t.Context(), rOpen.ID, openKey, flipToCancel)
+	assertDomainErrorCode(t, err, "conflict")
+}
+
+func assertAtomicCloseExternalCancelFlow(t *testing.T, s *Store, projectID string, clock *time.Time, extSHA string) {
+	t.Helper()
+	rCancel, evCancel := prepareBlockedFlowRequestForExternalClose(t, s, projectID, clock, "atomic cancel flow", extSHA)
+	cancelKey := uuid.NewV4().String()
+	cancelIn := CloseExternalRequestInput{Reason: "  abandoned blocked work  ", Revision: extSHA, BlockEventID: evCancel, CancelFlow: true}
+	cancelRes, err := s.CloseExternalRequest(t.Context(), rCancel.ID, cancelKey, cancelIn)
+	if err != nil {
+		t.Fatalf("close-external --cancel-flow failed: %v", err)
+	}
+	var cancelClosure domain.ExternalRequestClosure
+	if err := json.Unmarshal(cancelRes.Body, &cancelClosure); err != nil {
+		t.Fatal(err)
+	}
+	if cancelClosure.FlowUnitID != rCancel.FlowUnitID || !cancelClosure.FlowCancelled || cancelClosure.FlowOutcomeAtClose != "cancelled" {
+		t.Fatalf("unexpected cancel-flow closure: %+v", cancelClosure)
+	}
+	uCancelled := mustLoadFlowUnit(t, s, rCancel.FlowUnitID)
+	if uCancelled.Outcome != domain.FlowOutcomeCancelled || uCancelled.CancelledReason != "abandoned blocked work" ||
+		uCancelled.CancelledRequestID == nil || *uCancelled.CancelledRequestID != rCancel.ID {
+		t.Fatalf("expected cancelled flow unit with trimmed reason: %+v", uCancelled)
+	}
+	replayCancel, err := s.CloseExternalRequest(t.Context(), rCancel.ID, cancelKey, cancelIn)
+	if err != nil || string(replayCancel.Body) != string(cancelRes.Body) {
+		t.Fatalf("cancel-flow replay mismatch: got %q want %q err=%v", replayCancel.Body, cancelRes.Body, err)
+	}
+	flipToDefault := cancelIn
+	flipToDefault.CancelFlow = false
+	_, err = s.CloseExternalRequest(t.Context(), rCancel.ID, cancelKey, flipToDefault)
+	assertDomainErrorCode(t, err, "conflict")
+
+	flowRep, err := s.ProjectFlowMetrics(t.Context(), ProjectFlowMetricsQuery{ProjectID: projectID, Bucket: "day"})
+	if err != nil {
+		t.Fatalf("flow report failed: %v", err)
+	}
+	if flowRep.Summary.WIP != 0 || flowRep.Summary.StateCounts.Cancelled != 1 || flowRep.Summary.StateCounts.Delivered != 1 {
+		t.Fatalf("unexpected flow summary after confirm + atomic cancel: wip=%d counts=%+v", flowRep.Summary.WIP, flowRep.Summary.StateCounts)
+	}
+}
+
+func assertCloseExternalCancelFlowRejectsInvalidStates(t *testing.T, s *Store, projectID string, clock *time.Time, extSHA string) {
+	t.Helper()
+	rPreCancelled, evPre := prepareBlockedFlowRequestForExternalClose(t, s, projectID, clock, "already cancelled unit", extSHA)
+	if _, err := s.CancelFlowUnit(t.Context(), rPreCancelled.FlowUnitID, uuid.NewV4().String(), CancelFlowUnitInput{
+		RequestID: rPreCancelled.ID, Reason: "cancelled earlier",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CloseExternalRequest(t.Context(), rPreCancelled.ID, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "try double cancel", Revision: extSHA, BlockEventID: evPre, CancelFlow: true,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+	shownPre, err := s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: rPreCancelled.ID}, RequestQuery{})
+	if err != nil || shownPre.(domain.Request).State != "in_progress" {
+		t.Fatalf("rejected cancel-flow mutated request: %+v err=%v", shownPre, err)
+	}
+	if u := mustLoadFlowUnit(t, s, rPreCancelled.FlowUnitID); u.CancelledReason != "cancelled earlier" {
+		t.Fatalf("rejected cancel-flow overwrote cancel reason: %+v", u)
+	}
+
+	rUnlinked, evUnlinked := prepareBlockedFlowRequestForExternalClose(t, s, projectID, clock, "unlinked request", extSHA)
+	mustExecStore(t, s, "DELETE FROM flow_attempts WHERE request_id=?", rUnlinked.ID)
+	_, err = s.CloseExternalRequest(t.Context(), rUnlinked.ID, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "no flow unit", Revision: extSHA, BlockEventID: evUnlinked, CancelFlow: true,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+	shownUnlinked, err := s.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: rUnlinked.ID}, RequestQuery{})
+	if err != nil || shownUnlinked.(domain.Request).State != "in_progress" {
+		t.Fatalf("rejected unlinked cancel-flow mutated request: %+v err=%v", shownUnlinked, err)
+	}
+}
+
 func TestFlowNegativeValidationsAndConcurrentOutcomeRace(t *testing.T) {
 	base := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
 	now := base

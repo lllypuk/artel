@@ -27,6 +27,7 @@ type externalCompletionCLIOptions struct {
 	requestKey       string
 	reason           string
 	blockEventID     string
+	cancelFlow       bool
 }
 
 func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
@@ -90,6 +91,7 @@ func parseExternalCompletionFlags(command string, args []string, out io.Writer) 
 	if command == "close-external" {
 		fs.StringVar(&opts.reason, "reason", "", "owner's reason for closure (required)")
 		fs.StringVar(&opts.blockEventID, "block-event-id", "", "UUID of the current work_blocked event (required)")
+		fs.BoolVar(&opts.cancelFlow, "cancel-flow", false, "atomically cancel the linked open flow unit accounting using --reason")
 	} else {
 		fs.StringVar(&opts.assistanceSource, "assistance-source", "", "claimed assistance source (human|initiator_agent|unknown; defaults to unknown)")
 	}
@@ -128,7 +130,7 @@ func parseExternalCompletionFlags(command string, args []string, out io.Writer) 
 			tokenSet = true
 		case "assistance-source":
 			opts.hasSource = true
-		case "json":
+		case "json", "cancel-flow":
 			return
 		}
 		if emptyFlag == "" && f.Value.String() == "" {

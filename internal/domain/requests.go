@@ -55,11 +55,14 @@ func IsRequestClosed(state string) bool {
 }
 
 type ExternalRequestClosure struct {
-	RequestID    string `json:"request_id"`
-	Reason       string `json:"reason"`
-	ClosedAt     string `json:"closed_at"`
-	Revision     string `json:"revision"`
-	BlockEventID string `json:"block_event_id"`
+	RequestID          string `json:"request_id"`
+	Reason             string `json:"reason"`
+	ClosedAt           string `json:"closed_at"`
+	Revision           string `json:"revision"`
+	BlockEventID       string `json:"block_event_id"`
+	FlowUnitID         string `json:"flow_unit_id,omitempty"`
+	FlowCancelled      bool   `json:"flow_cancelled,omitempty"`
+	FlowOutcomeAtClose string `json:"flow_outcome_at_close,omitempty"`
 }
 
 type RequestWorkspace struct {

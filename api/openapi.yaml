@@ -393,9 +393,13 @@ paths:
         work_blocked event. An archived project, conflicting state, active ACP, or pending or running
         review returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
-        Surrounding whitespace is trimmed from the reason. A same-key retry with an identical
-        normalized payload returns the saved receipt even after project archival.
-        A different normalized payload with that key returns 409.
+        Surrounding whitespace is trimmed from the reason. When cancel_flow is true, the linked
+        open flow unit on the latest attempt is atomically cancelled in the same transaction using
+        the trimmed reason (failing closed with 409 if no flow unit is linked, the request is not
+        the latest attempt, or the unit is already delivered or cancelled); when omitted or false,
+        any linked flow unit keeps its current state without auto-delivery. A same-key retry with
+        an identical normalized payload returns the saved receipt even after project archival.
+        A different normalized payload with that key (including changing cancel_flow) returns 409.
         Closure preserves review and delivery outcomes and emits request_closed_external.
       security: [{owner: []}]
       parameters:
@@ -412,6 +416,7 @@ paths:
                 reason: {type: string, minLength: 1, description: The trimmed reason must be nonempty and contain at most 8192 UTF-8 bytes}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 block_event_id: {$ref: '#/components/schemas/UUID'}
+                cancel_flow: {type: boolean, description: Optional atomic cancellation of the linked open flow unit accounting using the trimmed reason}
       responses:
         '200':
           description: Saved closure receipt
@@ -3418,6 +3423,9 @@ components:
         closed_at: {type: string, format: date-time}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         block_event_id: {$ref: '#/components/schemas/UUID'}
+        flow_unit_id: {$ref: '#/components/schemas/UUID'}
+        flow_cancelled: {type: boolean}
+        flow_outcome_at_close: {type: string, enum: [open, cancelled, delivered]}
     WorkCardDependencyAcceptance:
       type: object
       additionalProperties: false
