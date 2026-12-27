@@ -318,8 +318,9 @@ GROUP BY project_id, workspace`,
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (a pending revmux review, a queued acceptance check, or an eligible ACP
-// assignment) for projectID while enforcing both the project concurrency limit,
+// work (a pending revmux review, a queued acceptance check, a queued request
+// research attempt, or an eligible ACP assignment) for projectID while enforcing
+// both the project concurrency limit,
 // the strictest active limit per pinned repository root, and strict
 // single-executor exclusivity per request.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {

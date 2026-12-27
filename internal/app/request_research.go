@@ -79,6 +79,13 @@ func (w *ACPWorkers) runRequestResearch(
 		Prompt:                buildRequestResearchPrompt(work, prep.headSHA),
 		Timeout:               timeout,
 		MaxOutputBytes:        domain.RequestProposalMaxTextBytes,
+		BeforeLaunch: func() error {
+			if admErr := w.checkAdmission(); admErr != nil {
+				admissionErr = admErr
+				return admErr
+			}
+			return nil
+		},
 		BeforePrompt: func(beforeCtx context.Context, _ string, _ acp.SessionInfo) error {
 			if admErr := w.checkAdmission(); admErr != nil {
 				admissionErr = admErr

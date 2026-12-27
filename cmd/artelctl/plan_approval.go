@@ -239,12 +239,17 @@ func runRequestPlanDecision(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return resultFail(errOut, "requests", 1, formatOwnerRequestPUTError(err, key))
 	}
-	if receipt.Request.ID != opts.requestID ||
-		(opts.expectedVersion == 0 && receipt.Proposal != nil) ||
-		(opts.expectedVersion > 0 && (receipt.Proposal == nil || receipt.Proposal.Version != opts.expectedVersion || receipt.Proposal.Decision != opts.decision)) {
+	if receipt.Request.ID != opts.requestID || !validPlanDecisionReceiptProposal(opts, receipt.Proposal) {
 		return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 	}
 	return printCommittedResult(out, errOut, "requests", strings.TrimSpace(string(raw)), receipt.Request.ID, key)
+}
+
+func validPlanDecisionReceiptProposal(opts ownerPlanCLIOptions, prop *domain.RequestProposal) bool {
+	if prop == nil {
+		return opts.decision == domain.PlanDecisionReject
+	}
+	return opts.expectedVersion > 0 && prop.Version == opts.expectedVersion && prop.Decision == opts.decision
 }
 
 func runRequestResearchRetry(args []string, out, errOut io.Writer) int {
@@ -323,8 +328,12 @@ func formatRequestProposalsText(list domain.RequestProposalList) string {
 		if pa.ApprovedVersion > 0 {
 			lines = append(lines, fmt.Sprintf("Approved: v%d rev=%s at=%s", pa.ApprovedVersion, sanitizeOutcomeInline(pa.ApprovedBaseRevision), sanitizeOutcomeInline(pa.ApprovedAt)))
 		}
-		if pa.RejectedVersion > 0 {
-			lines = append(lines, fmt.Sprintf("Rejected: v%d at=%s reason=%s", pa.RejectedVersion, sanitizeOutcomeInline(pa.RejectedAt), sanitizeOutcomeInline(pa.RejectedReason)))
+		if pa.Status == domain.PlanApprovalRejected {
+			if pa.RejectedVersion > 0 {
+				lines = append(lines, fmt.Sprintf("Rejected: v%d at=%s reason=%s", pa.RejectedVersion, sanitizeOutcomeInline(pa.RejectedAt), sanitizeOutcomeInline(pa.RejectedReason)))
+			} else {
+				lines = append(lines, fmt.Sprintf("Rejected: at=%s reason=%s", sanitizeOutcomeInline(pa.RejectedAt), sanitizeOutcomeInline(pa.RejectedReason)))
+			}
 		}
 		if pa.BlockReasonCode != "" {
 			lines = append(lines, "Block reason: "+sanitizeOutcomeInline(pa.BlockReasonCode))

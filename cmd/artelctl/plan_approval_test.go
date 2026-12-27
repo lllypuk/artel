@@ -66,6 +66,11 @@ func TestCLIRequestPlanApprovalEndToEnd(t *testing.T) {
 	if v0Rej := mustUnmarshalJSON[domain.RequestPlanDecisionResult](t, v0RejectOut); v0Rej.Request.State != domain.RequestPlanRejected || v0Rej.Proposal != nil {
 		t.Fatalf("unexpected version-0 CLI reject output: %+v", v0Rej)
 	}
+	// proposals --format text must still render rejection details when RejectedVersion == 0.
+	v0Text, _ := env.runOwner(0, "proposals", "--request", req.ID, "--format", "text")
+	if !strings.Contains(v0Text, "Rejected: at=") || !strings.Contains(v0Text, "No research profile yet") {
+		t.Fatalf("expected rejection timestamp and reason for version-0 reject, got %q", v0Text)
+	}
 
 	storeCreateRes, err := env.store.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
 		ProjectID: proj.ID, Goal: "CLI plan approval full cycle", RequirePlanApproval: true,
@@ -98,9 +103,13 @@ func TestCLIRequestPlanApprovalEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected plan-decision approve output: %+v", approved)
 	}
 
-	reopenOut, _ := env.runOwner(0, "plan-reapproval", "--request", req.ID, "--note", "Scope expanded")
-	if reopened := mustUnmarshalJSON[domain.Request](t, reopenOut); reopened.PlanApproval == nil || reopened.PlanApproval.Status != domain.PlanApprovalPendingProposal {
-		t.Fatalf("unexpected plan-reapproval output: %+v", reopened)
+	// Without a configured native research runtime, plan-reapproval fails closed with HTTP 409.
+	if _, errText := env.runOwner(1, "plan-reapproval", "--request", req.ID, "--note", "Scope expanded"); !strings.Contains(errText, "HTTP 409") {
+		t.Fatalf("expected HTTP 409 on plan-reapproval without research runtime, got %s", errText)
+	}
+	// Reopen via store, complete v2, and reject via CLI.
+	if _, err := env.store.ReopenRequestPlanApproval(ctx, req.ID, uuid.NewV4().String(), store.ReopenPlanApprovalInput{Note: "Scope expanded"}); err != nil {
+		t.Fatal(err)
 	}
 	completeCLITestResearch(t, env, proj.ID, rev1, "Proposal v2")
 	rejectOut, _ := env.runOwner(0, "plan-decision", "--request", req.ID, "--expected-version", "2", "--decision", "reject", "--note", "Drop task", "--request-id", uuid.NewV4().String())

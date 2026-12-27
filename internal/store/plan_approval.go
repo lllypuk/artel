@@ -36,9 +36,10 @@ CREATE INDEX IF NOT EXISTS work_requests_done_row
 
 // PlanDecisionInput is the owner payload for POST /acp/v1/requests/{request}/plan-decision.
 type PlanDecisionInput struct {
-	ExpectedVersion int64  `json:"expected_version"`
-	Decision        string `json:"decision"`
-	Note            string `json:"note,omitempty"`
+	ExpectedVersion     int64  `json:"expected_version"`
+	Decision            string `json:"decision"`
+	Note                string `json:"note,omitempty"`
+	ResearchUnavailable bool   `json:"-"`
 }
 
 // RetryRequestResearchInput is the owner payload for POST /acp/v1/requests/{request}/research-retry.
@@ -49,7 +50,8 @@ type RetryRequestResearchInput struct {
 
 // ReopenPlanApprovalInput is the owner payload for POST /acp/v1/requests/{request}/plan-reapproval.
 type ReopenPlanApprovalInput struct {
-	Note string `json:"note"`
+	Note                string `json:"note"`
+	ResearchUnavailable bool   `json:"-"`
 }
 
 // ClaimedRequestResearch holds one claimed read-only research turn for a request
@@ -677,6 +679,9 @@ func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in
 	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return replay, err
 	}
+	if in.Decision == domain.PlanDecisionRevise && in.ResearchUnavailable {
+		return Result{}, domain.Conflict("trusted native research profile is not configured for project")
+	}
 	req, prop, err := loadAwaitingPlanDecisionTx(ctx, tx, requestID, in.Decision, in.ExpectedVersion)
 	if err != nil {
 		return Result{}, err
@@ -716,7 +721,7 @@ func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, deci
 		return domain.Request{}, nil, domain.Conflict("request does not require plan approval")
 	}
 	if decision == domain.PlanDecisionReject && req.PlanApproval.Status == domain.PlanApprovalResearchBlocked &&
-		req.PlanApproval.CurrentProposalVersion == 0 && expectedVersion == 0 {
+		req.PlanApproval.CurrentProposalVersion == expectedVersion {
 		if err := ensureNoActiveExecutionForPlanChangeTx(ctx, tx, requestID); err != nil {
 			return domain.Request{}, nil, err
 		}
@@ -974,6 +979,9 @@ func (s *Store) ReopenRequestPlanApproval(ctx context.Context, requestID, key st
 	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return replay, err
 	}
+	if in.ResearchUnavailable {
+		return Result{}, domain.Conflict("trusted native research profile is not configured for project")
+	}
 	req, workspace, err := loadPlanTransitionRequestTx(ctx, tx, requestID, domain.PlanApprovalApproved, "request is not in approved plan state")
 	if err != nil {
 		return Result{}, err
@@ -1039,4 +1047,67 @@ func queueWorkspaceForRequestTx(ctx context.Context, tx *sql.Tx, requestID, proj
 		return "", domain.Conflict("request workspace root unavailable")
 	}
 	return ws, nil
+}
+
+// ReconcileUnservicedRequestResearch transitions any queued request_research
+// operations whose project has no configured native research worker at daemon
+// startup into research_blocked(research_profile_missing) so they do not stay
+// stranded across restarts or block project attachment.
+func (s *Store) ReconcileUnservicedRequestResearch(ctx context.Context, serviced map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil || !hasBG {
+		return err
+	}
+	hasAtt, err := hasTable(ctx, tx, "request_research_attempts")
+	if err != nil || !hasAtt {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT bo.id, bo.project_id, ra.request_id
+ FROM background_operations bo
+ JOIN request_research_attempts ra ON ra.operation_id=bo.id
+ WHERE bo.kind=? AND bo.state='queued' AND ra.active=1
+ ORDER BY bo.rowid`, string(domain.BackgroundOperationRequestResearch))
+	if err != nil {
+		return err
+	}
+	type unservicedOp struct {
+		opID, projectID, reqID string
+	}
+	var ops []unservicedOp
+	for rows.Next() {
+		var o unservicedOp
+		if err := rows.Scan(&o.opID, &o.projectID, &o.reqID); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !serviced[o.projectID] {
+			ops = append(ops, o)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	for _, o := range ops {
+		if err := finishBackgroundOperationTx(ctx, tx, o.opID, domain.BackgroundOperationRequestResearch,
+			domain.BackgroundOperationQueued, domain.BackgroundOperationFailed, "research_profile_missing", now); err != nil {
+			return err
+		}
+		if err := markRequestResearchBlockedTx(ctx, tx, o.opID, o.reqID, o.projectID, "research_profile_missing", now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

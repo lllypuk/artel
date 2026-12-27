@@ -1676,11 +1676,28 @@ func applyReviewAndAcceptanceFloors(eligible time.Time, reqID string, ds metrics
 	return eligible
 }
 
+func applyPlanApprovalFloor(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+	req, ok := ds.requestByID[reqID]
+	if !ok || !req.PlanApprovalRequired {
+		return eligible, true
+	}
+	if req.PlanApprovalPending() || req.PlanApprovedAt == nil || req.PlanApprovedAt.After(asOf) {
+		return time.Time{}, false
+	}
+	if req.PlanApprovedAt.After(eligible) {
+		eligible = *req.PlanApprovedAt
+	}
+	return eligible, true
+}
+
 func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, idleFloor *time.Time, asOf time.Time) (time.Time, bool) {
 	if idleFloor != nil && idleFloor.After(eligible) {
 		eligible = *idleFloor
 	}
-	var ok bool
+	eligible, ok := applyPlanApprovalFloor(eligible, a.RequestID, ds, asOf)
+	if !ok {
+		return time.Time{}, false
+	}
 	eligible, ok = applyBlockSuppressionFloors(eligible, a.RequestID, ds, asOf)
 	if !ok {
 		return time.Time{}, false
@@ -2758,11 +2775,15 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			openMS = &ms
 		}
-		if state == "todo" {
+		switch {
+		case state == "todo":
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			queueTotalMS = &ms
-		} else if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
+		case req.StartedAt != nil && w.beforeEnd(*req.StartedAt):
 			ms := max(int64(0), req.StartedAt.Sub(req.CreatedAt).Milliseconds())
+			queueTotalMS = &ms
+		case state == domain.RequestPlanRejected && req.RejectedAt != nil && w.beforeEnd(*req.RejectedAt):
+			ms := max(int64(0), req.RejectedAt.Sub(req.CreatedAt).Milliseconds())
 			queueTotalMS = &ms
 		}
 		queuePeriodMS = requestQueuePeriodMS(req, w)

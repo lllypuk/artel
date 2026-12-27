@@ -1591,6 +1591,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 		}
 		if ok {
 			turn.Prompt = appendApprovedPlanProposal(turn.Prompt, prop)
+			if turn.MCPPrompt != "" {
+				turn.MCPPrompt = appendApprovedPlanProposal(turn.MCPPrompt, prop)
+			}
 		}
 	}
 	if w.ClaimActivity != nil {

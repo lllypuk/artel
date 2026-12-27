@@ -72,16 +72,17 @@ type loadedFlowCheck struct {
 }
 
 type flowProjectDataset struct {
-	project     loadedProject
-	timezone    string
-	loc         *time.Location
-	units       []loadedFlowUnit
-	unitByID    map[string]loadedFlowUnit
-	attempts    map[string][]loadedFlowAttempt // keyed by unitID
-	attemptByRQ map[string]loadedFlowAttempt   // keyed by requestID
-	checksByReq map[string][]loadedFlowCheck   // keyed by requestID
-	metrics     metricsDataset
-	fingerprint string
+	project           loadedProject
+	timezone          string
+	loc               *time.Location
+	units             []loadedFlowUnit
+	unitByID          map[string]loadedFlowUnit
+	attempts          map[string][]loadedFlowAttempt // keyed by unitID
+	attemptByRQ       map[string]loadedFlowAttempt   // keyed by requestID
+	checksByReq       map[string][]loadedFlowCheck   // keyed by requestID
+	planInterventions map[string][]time.Time         // keyed by requestID
+	metrics           metricsDataset
+	fingerprint       string
 }
 
 type waitIntervalBundle struct {
@@ -487,17 +488,22 @@ func loadFlowProjectDatasetTx(ctx context.Context, tx *sql.Tx, projectID string)
 	if err != nil {
 		return flowProjectDataset{}, err
 	}
+	planInterventions, err := loadFlowPlanInterventionsTx(ctx, tx, projectID)
+	if err != nil {
+		return flowProjectDataset{}, err
+	}
 
 	ds := flowProjectDataset{
-		project:     proj,
-		timezone:    tz,
-		loc:         loc,
-		units:       units,
-		unitByID:    unitByID,
-		attempts:    attempts,
-		attemptByRQ: attemptByRQ,
-		checksByReq: checksByReq,
-		metrics:     mds,
+		project:           proj,
+		timezone:          tz,
+		loc:               loc,
+		units:             units,
+		unitByID:          unitByID,
+		attempts:          attempts,
+		attemptByRQ:       attemptByRQ,
+		checksByReq:       checksByReq,
+		planInterventions: planInterventions,
+		metrics:           mds,
 	}
 	ds.fingerprint = computeFlowFingerprint(ds)
 	return ds, nil
@@ -595,6 +601,34 @@ func loadFlowAttemptsForProjectTx(ctx context.Context, tx *sql.Tx, projectID str
 	return byUnit, byReq, rows.Err()
 }
 
+func loadFlowPlanInterventionsTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]time.Time, error) {
+	out := make(map[string][]time.Time)
+	hasEvents, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEvents {
+		return out, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT request_id, occurred_at
+		FROM request_events
+		WHERE project_id=? AND kind IN ('plan_approved','plan_revision_requested','plan_rejected')
+		ORDER BY seq ASC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, rawTS string
+		if err := rows.Scan(&reqID, &rawTS); err != nil {
+			return nil, err
+		}
+		ts, err := parseRequiredRFC3339(rawTS)
+		if err != nil {
+			return nil, err
+		}
+		out[reqID] = append(out[reqID], ts)
+	}
+	return out, rows.Err()
+}
+
 func loadFlowChecksForProjectTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]loadedFlowCheck, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,project_id,unit_id,request_id,kind,attempt,base_revision,head_revision,started_at,finished_at,outcome
 		FROM flow_checks WHERE project_id=? ORDER BY request_id ASC, started_at ASC, id ASC`, projectID)
@@ -673,6 +707,9 @@ func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProject
 	}
 	for _, d := range ds.metrics.decisions[r.ID] {
 		writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
+	}
+	for _, ts := range ds.planInterventions[r.ID] {
+		writeLine("plan_iv", ts.Format(time.RFC3339Nano))
 	}
 	for _, m := range ds.metrics.messages[r.ID] {
 		writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
@@ -1872,6 +1909,25 @@ func buildFlowAutonomySummary(ds flowProjectDataset, deliveredUnitsAtCutoff map[
 	return out
 }
 
+func hasRequestOwnerPolicyInterventionAt(ds flowProjectDataset, reqID string, w resolvedWindow) bool {
+	for _, ar := range ds.metrics.acceptanceRuns[reqID] {
+		if ar.RequestedBy == domain.RequestOwner && w.beforeEnd(ar.CreatedAt) {
+			return true
+		}
+	}
+	for _, aw := range ds.metrics.acceptanceWaivers[reqID] {
+		if w.beforeEnd(aw.CreatedAt) {
+			return true
+		}
+	}
+	for _, ts := range ds.planInterventions[reqID] {
+		if w.beforeEnd(ts) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unitDeliveredAtCutoff bool, w resolvedWindow) (hasInterv, hasHuman, hasInit, hasUnk bool) {
 	markSource := func(src domain.ExternalAssistanceSource) {
 		switch src {
@@ -1903,17 +1959,9 @@ func classifyRequestInterventions(ds flowProjectDataset, req loadedRequest, unit
 	if requestHadBlockAt(ds, req.ID, w) {
 		hasInterv = true
 	}
-	for _, ar := range ds.metrics.acceptanceRuns[req.ID] {
-		if ar.RequestedBy == domain.RequestOwner && w.beforeEnd(ar.CreatedAt) {
-			hasInterv = true
-			hasUnk = true
-		}
-	}
-	for _, aw := range ds.metrics.acceptanceWaivers[req.ID] {
-		if w.beforeEnd(aw.CreatedAt) {
-			hasInterv = true
-			hasUnk = true
-		}
+	if hasRequestOwnerPolicyInterventionAt(ds, req.ID, w) {
+		hasInterv = true
+		hasUnk = true
 	}
 	if ec, ok := ds.metrics.externalCompletions[req.ID]; ok && externalCompletionVisibleAt(ec, unitDeliveredAtCutoff, w) {
 		hasInterv = true

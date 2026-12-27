@@ -393,8 +393,9 @@ paths:
       description: >-
         Owner-only closure of an in-progress request with a recorded external completion and a
         current blocked assignment. Confirm the recorded revision and the UUID of its current
-        work_blocked event. An archived project, conflicting state, active ACP, or pending or running
-        review returns 409 for a new closure.
+        work_blocked event. An archived project, conflicting state, active ACP, pending or running
+        review, active acceptance checks, or active plan research (including queued attempts)
+        returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
         Surrounding whitespace is trimmed from the reason. When cancel_flow is true, the linked
         open flow unit on the latest attempt is atomically cancelled in the same transaction using
@@ -812,8 +813,9 @@ paths:
         coordinator with the approved proposal. Revising records the note and queues a fresh
         read-only research proposal. Rejecting records the note, terminates the request cleanly
         (state=rejected), and atomically cancels any linked open flow unit on this latest attempt.
-        Reject with expected_version=0 is also accepted when plan_approval is research_blocked
-        with no proposals yet. Note limits are enforced by the daemon in trimmed UTF-8 bytes (<= 8192).
+        Reject with expected_version matching current_proposal_version (including 0 when no
+        proposal exists yet) is also accepted when plan_approval is research_blocked without
+        modifying prior proposals. Note limits are enforced by the daemon in trimmed UTF-8 bytes (<= 8192).
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -3606,7 +3608,7 @@ components:
             - type: object
               nullable: true
               enum: [null]
-              description: Null when rejecting a research_blocked request before any proposal version exists.
+              description: Null when rejecting a research_blocked request without modifying a prior proposal.
     WorkCardDependencyAcceptance:
       type: object
       additionalProperties: false

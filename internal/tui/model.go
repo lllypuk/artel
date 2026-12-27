@@ -490,7 +490,7 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			s.syncRequestContextFromSnapshot(frame.CardCompare.RequestID, &frame.CardCompare.ProjectName, &frame.CardCompare.RequestGoal)
 		case frame.Kind == ViewCardHistory && frame.CardHistory != nil:
 			s.syncRequestContextFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.ProjectName, &frame.CardHistory.RequestGoal)
-			if frame.CardHistory.RequestState != domain.RequestClosedExternal {
+			if frame.CardHistory.RequestState != domain.RequestClosedExternal && frame.CardHistory.RequestState != domain.RequestPlanRejected {
 				s.syncRequestStateFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.RequestState)
 			}
 		case frame.Kind == ViewAgentCompare && frame.AgentCompare != nil:

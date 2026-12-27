@@ -933,9 +933,6 @@ func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, re
 	return store.CandidateRevisionHint{Revision: tip}, true
 }
 
-// MutateRequest executes a request API mutation, preserving authorization and
-// receipt replay before Git side effects and enforcing worktree preparation and
-// revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, target store.RequestTarget, in *store.RequestInput) (*store.ReviewPolicy, *store.AcceptanceCheckPolicy) {
 	if target.Action == "create" && in.RequirePlanApproval && !w.HasActiveNativeResearch(in.ProjectID) {
 		in.ResearchUnavailable = true
@@ -959,6 +956,9 @@ func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, ta
 	return policy, checksPolicy
 }
 
+// MutateRequest executes a request API mutation, preserving authorization and
+// receipt replay before Git side effects and enforcing worktree preparation and
+// revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
 	policy, checksPolicy := w.resolveInitialMutatePolicies(ctx, target, &in)
 	plan, err := w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)

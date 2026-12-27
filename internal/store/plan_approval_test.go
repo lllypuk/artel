@@ -65,8 +65,9 @@ func TestMigrateV40ToV41PlanApproval(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	// Advance sqlite_sequence above max surviving event (7 -> 42) to prove
-	// high-water sequence preservation across v40->v41 table rebuild.
+	// Simulate a real v40 database: restore the v40 request_events CHECK constraint
+	// (which does NOT allow plan_* kinds), preserve sqlite_sequence=42, drop v41 tables,
+	// and rewind user_version=40.
 	if _, err := s.db.ExecContext(ctx, "UPDATE sqlite_sequence SET seq=42 WHERE name='request_events'"); err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +76,21 @@ func TestMigrateV40ToV41PlanApproval(t *testing.T) {
 		"DROP TABLE request_plan_proposals",
 		"DROP INDEX IF EXISTS work_requests_done_row",
 		`CREATE INDEX work_requests_done_row ON work_requests((json_extract(record,'$.state') IN ('done','closed_external'))) WHERE json_extract(record,'$.state') IN ('done','closed_external')`,
+		"ALTER TABLE request_events RENAME TO request_events_tmp_v41",
+		`CREATE TABLE request_events (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ event_id TEXT NOT NULL UNIQUE,
+ request_id TEXT NOT NULL REFERENCES work_requests(id) ON DELETE CASCADE,
+ project_id TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('decision_requested','decision_answered','work_blocked','request_completed','request_closed_external','card_done')),
+ occurred_at TEXT NOT NULL,
+ record TEXT NOT NULL CHECK(json_valid(record))
+)`,
+		`INSERT INTO request_events(seq,event_id,request_id,project_id,kind,occurred_at,record)
+ SELECT seq,event_id,request_id,project_id,kind,occurred_at,record FROM request_events_tmp_v41`,
+		"DELETE FROM sqlite_sequence WHERE name='request_events'",
+		"INSERT INTO sqlite_sequence(name,seq) VALUES('request_events',42)",
+		"DROP TABLE request_events_tmp_v41",
 		"PRAGMA user_version=40",
 	} {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -90,7 +106,7 @@ func TestMigrateV40ToV41PlanApproval(t *testing.T) {
 		t.Fatalf("Open v40->v41 failed: %v", err)
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
-	assertV41UpgradedSchema(t, reopened, req.ID)
+	assertV41UpgradedSchema(t, reopened, proj.ID, req.ID)
 
 	if _, err := reopened.db.ExecContext(ctx, "PRAGMA user_version=42"); err != nil {
 		t.Fatal(err)
@@ -103,7 +119,7 @@ func TestMigrateV40ToV41PlanApproval(t *testing.T) {
 	}
 }
 
-func assertV41UpgradedSchema(t *testing.T, s *Store, reqID string) {
+func assertV41UpgradedSchema(t *testing.T, s *Store, projID, reqID string) {
 	t.Helper()
 	ctx := t.Context()
 	var version int
@@ -121,6 +137,17 @@ func assertV41UpgradedSchema(t *testing.T, s *Store, reqID string) {
 	var idxSQL string
 	if err := s.db.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='index' AND name='work_requests_done_row'").Scan(&idxSQL); err != nil || !strings.Contains(idxSQL, "'rejected'") {
 		t.Fatalf("work_requests_done_row missing 'rejected': %q err=%v", idxSQL, err)
+	}
+	// Verify migrated request_events accepts plan_* events and continues at seq=43.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_events(event_id,request_id,project_id,kind,occurred_at,record)
+ VALUES(?,?,?,'plan_proposal_ready',?,?)`,
+		uuid.NewV4().String(), reqID, projID, time.Now().UTC().Format(time.RFC3339Nano), `{"proposal_version":1}`,
+	); err != nil {
+		t.Fatalf("migrated request_events rejected plan_proposal_ready: %v", err)
+	}
+	var newSeq int64
+	if err := s.db.QueryRowContext(ctx, "SELECT seq FROM request_events WHERE kind='plan_proposal_ready'").Scan(&newSeq); err != nil || newSeq != 43 {
+		t.Fatalf("new plan event seq=%d err=%v, want 43", newSeq, err)
 	}
 }
 
@@ -327,6 +354,11 @@ func TestPlanApprovalRejectCancelsOpenFlowAndPreservesPreCancelledFlow(t *testin
 		return req
 	}
 
+	// Case 1: reject on a revmux project latches review_required=true in SQL and fresh read,
+	// cancels linked open flow_unit, and updates read projections cleanly.
+	if _, err := s.db.ExecContext(ctx, "UPDATE projects SET review_mode='revmux' WHERE id=?", proj.ID); err != nil {
+		t.Fatal(err)
+	}
 	req1 := createReadyProposal("Reject cancels open flow")
 	res1, err := s.DecideRequestPlan(ctx, req1.ID, uuid.NewV4().String(), PlanDecisionInput{
 		ExpectedVersion: 1, Decision: domain.PlanDecisionReject, Note: "Out of scope",
@@ -384,13 +416,22 @@ func assertRejectedReadProjections(t *testing.T, s *Store, projID, reqID string)
 		t.Fatalf("unexpected kanban for rejected request: kb=%+v err=%v", kb, err)
 	}
 	met, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID})
-	if err != nil || met.Flow.State != domain.RequestPlanRejected || met.Flow.CompletedAt != nil || met.Flow.OpenElapsedMS != nil || met.Flow.QueueTimeInPeriodMS == nil {
+	if err != nil || met.Flow.State != domain.RequestPlanRejected || met.Flow.CompletedAt != nil || met.Flow.OpenElapsedMS != nil ||
+		met.Flow.QueueTimeInPeriodMS == nil || met.Flow.QueueTimeTotalMS == nil {
 		t.Fatalf("unexpected metrics for rejected request: flow=%+v err=%v", met.Flow, err)
 	}
-	// Also verify SQL review_required column is latched consistently on reject.
+	// Verify SQL review_required column and fresh request read both report review_required=true.
 	var colReviewReq bool
-	if err := s.db.QueryRowContext(ctx, "SELECT review_required FROM work_requests WHERE id=?", reqID).Scan(&colReviewReq); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT review_required FROM work_requests WHERE id=?", reqID).Scan(&colReviewReq); err != nil || !colReviewReq {
+		t.Fatalf("expected latched review_required=true in SQL column, got %v err=%v", colReviewReq, err)
+	}
+	showRaw, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
+	if err != nil {
 		t.Fatal(err)
+	}
+	freshReq, ok := showRaw.(domain.Request)
+	if !ok || !freshReq.ReviewRequired {
+		t.Fatalf("expected fresh request read review_required=true, got %#v", showRaw)
 	}
 	if err := s.verifyNoOpenAutonomousWorkForTest(ctx, projID); err != nil {
 		t.Fatalf("rejected request must not block attach/open-work check: %v", err)

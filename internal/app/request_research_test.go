@@ -252,3 +252,129 @@ func assertCleanResearchResidue(t *testing.T, dataDir, repoDir, baseSHA string) 
 	}
 	assertMainRepoUntouched(t, repoDir, baseSHA)
 }
+
+func TestACPWorkersPlanApprovalMissingPolicyFileBlocksBeforeLaunch(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, baseSHA, coord, dev, _, w := setupACPWorker(t, "ok", cli)
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Marker script that would create a file if launched despite deleted policy file.
+	launchMarker := filepath.Join(t.TempDir(), "should-not-launch")
+	resScript := filepath.Join(t.TempDir(), "res_marker.py")
+	if err := os.WriteFile(resScript, []byte("from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('launched')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resHome := filepath.Join(t.TempDir(), "research-home")
+	if err := os.Mkdir(resHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Policy file is declared inside private resHome, but missing on disk at dispatch time.
+	resPolicy := filepath.Join(resHome, "deleted-policy.toml")
+	w.Config.Projects[p.ID] = acp.Project{
+		Coordinator: coord,
+		Developer:   dev,
+		Research: &acp.ResearchConfig{
+			Mode:           acp.ResearchNative,
+			TrustedAdapter: true,
+			Profile: &acp.Profile{
+				Command: []string{python, resScript, launchMarker},
+				Home:    resHome,
+				Model:   "gpt-6.2-astra",
+			},
+			SandboxOption: &acp.Option{ID: "mode", Value: "native-safe"},
+			PolicyFile:    resPolicy,
+		},
+	}
+
+	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: p.ID, Goal: "Missing policy file must fail preflight", RequirePlanApproval: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID := decode[domain.Request](t, created).ID
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+
+	acpEventually(t, func() bool {
+		list, err := f.s.ListRequestProposals(t.Context(), store.RequestTarget{RequestID: reqID, Actor: domain.RequestOwner})
+		return err == nil && list.PlanApproval != nil && list.PlanApproval.Status == domain.PlanApprovalResearchBlocked
+	})
+	list, err := f.s.ListRequestProposals(t.Context(), store.RequestTarget{RequestID: reqID, Actor: domain.RequestOwner})
+	if err != nil || list.PlanApproval.BlockReasonCode != "research_policy_invalid" || len(list.Proposals) != 0 {
+		t.Fatalf("expected research_policy_invalid with 0 proposals, got %+v err=%v", list, err)
+	}
+	if _, err := os.Stat(launchMarker); err == nil {
+		t.Fatal("research adapter launched despite missing policy file")
+	}
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func TestACPWorkersPlanApprovalMCPTransportReceivesApprovedProposal(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, baseSHA, coord, dev, _, w := setupACPWorker(t, "ok", cli)
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordScript, coordPromptFile := writeCoordPromptCaptureFixture(t)
+	coord.Command = []string{python, coordScript, coordPromptFile}
+	coord.ArtelTransport = acp.ArtelTransportMCP
+	w.Config.Projects[p.ID] = acp.Project{Coordinator: coord, Developer: dev}
+
+	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: p.ID, Goal: "MCP coordinator receives approved proposal", RequirePlanApproval: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID := decode[domain.Request](t, created).ID
+	work, err := f.s.ClaimProjectWork(t.Context(), p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 4})
+	if err != nil || work == nil || work.RequestResearch == nil {
+		t.Fatalf("expected research claim, got %+v err=%v", work, err)
+	}
+	if err := f.s.StartRequestResearchPrompt(t.Context(), work.RequestResearch.OperationID, work.RequestResearch.Claim, baseSHA, p.RootPath+"/.git", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.CompleteRequestResearch(t.Context(), work.RequestResearch.OperationID, work.RequestResearch.Claim, baseSHA, p.RootPath+"/.git", "MCP-PROPOSAL-BODY-V1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.DecideRequestPlan(t.Context(), reqID, uuid.NewV4().String(), store.PlanDecisionInput{
+		ExpectedVersion: 1, Decision: domain.PlanDecisionApprove,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+
+	acpEventually(t, func() bool {
+		_, statErr := os.Stat(coordPromptFile)
+		return statErr == nil
+	})
+	// #nosec G304 -- coordPromptFile is created inside t.TempDir() by this test.
+	promptBytes, err := os.ReadFile(coordPromptFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(promptBytes), "MCP-PROPOSAL-BODY-V1") || !strings.Contains(string(promptBytes), "artel_") {
+		t.Fatalf("MCP coordinator prompt missing approved proposal or MCP instructions:\n%s", string(promptBytes))
+	}
+}

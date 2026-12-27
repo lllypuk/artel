@@ -129,14 +129,18 @@ func assertHTTPPlanEventsEmitted(t *testing.T, f *workAPI, reqID string) {
 		Events []domain.RequestEvent `json:"events"`
 	}](t, f.call(f.owner, "GET", "/acp/v1/events?request_id="+reqID, "", nil, 200))
 	seen := map[string]int{}
+	var readyVersions []int64
 	for _, ev := range page.Events {
 		seen[ev.Kind]++
+		if ev.Kind == domain.RequestEventPlanProposalReady {
+			readyVersions = append(readyVersions, ev.ProposalVersion)
+		}
 	}
-	if seen[domain.RequestEventPlanProposalReady] < 2 ||
+	if len(readyVersions) != 2 || readyVersions[0] != 1 || readyVersions[1] != 2 ||
 		seen[domain.RequestEventPlanRevisionRequested] < 2 ||
 		seen[domain.RequestEventPlanResearchBlocked] < 1 ||
 		seen[domain.RequestEventPlanApproved] < 1 {
-		t.Fatalf("missing expected plan lifecycle events: %+v", seen)
+		t.Fatalf("missing expected plan lifecycle events: seen=%+v readyVersions=%v", seen, readyVersions)
 	}
 }
 
@@ -206,7 +210,30 @@ func TestHTTPRequestPlanApprovalContractAndAuth(t *testing.T) {
 	if reopened.PlanApproval == nil || reopened.PlanApproval.Status != domain.PlanApprovalPendingProposal {
 		t.Fatalf("unexpected plan-reapproval response: %+v", reopened)
 	}
+	assertHTTPRejectBlockedAfterV1(t, &f, rev1)
 	assertHTTPPlanEventsEmitted(t, &f, req.ID)
+}
+
+func assertHTTPRejectBlockedAfterV1(t *testing.T, f *workAPI, rev1 string) {
+	t.Helper()
+	ctx := t.Context()
+	reqBlockedV2 := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
+		"project_id": f.project, "goal": "Reject blocked v2", "require_plan_approval": true,
+	}, 200))
+	completeHTTPTestResearch(t, f, reqBlockedV2.ID, rev1, "V1 before blocked v2")
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "revise", "note": "Revise to v2",
+	}, 200)
+	opBlocked := claimHTTPTestResearch(t, f, reqBlockedV2.ID)
+	if err := f.store.FailRequestResearch(ctx, opBlocked.OperationID, opBlocked.Claim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_invalid"); err != nil {
+		t.Fatal(err)
+	}
+	rejBlocked := workDecode[domain.RequestPlanDecisionResult](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "reject", "note": "Abandon blocked v2",
+	}, 200))
+	if rejBlocked.Request.State != domain.RequestPlanRejected || rejBlocked.Proposal != nil {
+		t.Fatalf("unexpected blocked-after-v1 reject result: %+v", rejBlocked)
+	}
 }
 
 func TestHTTPRequestPlanApprovalWithoutResearchWorkerFailsClosedAndRejectsAtVersionZero(t *testing.T) {

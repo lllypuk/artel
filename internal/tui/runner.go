@@ -812,7 +812,7 @@ func (r *runner) cardHistoryContext(requestID, cardID string) cardHistoryContext
 	}
 	row, ok := r.state.findRequestRow(requestID)
 	info.requestRowMissing = !ok
-	if row.State != "" && info.reqState != domain.RequestClosedExternal {
+	if row.State != "" && info.reqState != domain.RequestClosedExternal && info.reqState != domain.RequestPlanRejected {
 		info.reqState = row.State
 	}
 	return info

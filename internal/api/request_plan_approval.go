@@ -15,13 +15,13 @@ func mountRequestPlanApproval(mux *http.ServeMux, s *store.Store, workspaces *ap
 		handleListRequestProposals(w, r, s, claimActivity)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/plan-decision", func(w http.ResponseWriter, r *http.Request) {
-		handlePostRequestPlanDecision(w, r, s)
+		handlePostRequestPlanDecision(w, r, s, workspaces)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/research-retry", func(w http.ResponseWriter, r *http.Request) {
 		handlePostRequestResearchRetry(w, r, s, workspaces)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/plan-reapproval", func(w http.ResponseWriter, r *http.Request) {
-		handlePostRequestPlanReapproval(w, r, s)
+		handlePostRequestPlanReapproval(w, r, s, workspaces)
 	})
 }
 
@@ -85,7 +85,7 @@ func handleListRequestProposals(w http.ResponseWriter, r *http.Request, s *store
 	send(w, http.StatusOK, data)
 }
 
-func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces) {
 	m, ok := requireOwnerNoQueryMutation(w, r)
 	if !ok {
 		return
@@ -100,6 +100,11 @@ func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *st
 	required := []string{"expected_version", "decision"}
 	if !decodeResultJSON(w, r, &in, allowed, required) {
 		return
+	}
+	if in.Decision == domain.PlanDecisionRevise {
+		if projectID, err := s.RequestProjectID(r.Context(), reqID); err == nil && !workspaces.HasActiveNativeResearch(projectID) {
+			in.ResearchUnavailable = true
+		}
 	}
 	res, err := s.DecideRequestPlan(r.Context(), reqID, m.Key, in)
 	sendStoreResult(w, res, err)
@@ -128,7 +133,7 @@ func handlePostRequestResearchRetry(w http.ResponseWriter, r *http.Request, s *s
 	sendStoreResult(w, res, err)
 }
 
-func handlePostRequestPlanReapproval(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handlePostRequestPlanReapproval(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces) {
 	m, ok := requireOwnerNoQueryMutation(w, r)
 	if !ok {
 		return
@@ -141,6 +146,9 @@ func handlePostRequestPlanReapproval(w http.ResponseWriter, r *http.Request, s *
 	var in store.ReopenPlanApprovalInput
 	if !decodeResultJSON(w, r, &in, []string{"note"}, []string{"note"}) {
 		return
+	}
+	if projectID, err := s.RequestProjectID(r.Context(), reqID); err == nil && !workspaces.HasActiveNativeResearch(projectID) {
+		in.ResearchUnavailable = true
 	}
 	res, err := s.ReopenRequestPlanApproval(r.Context(), reqID, m.Key, in)
 	sendStoreResult(w, res, err)

@@ -135,7 +135,7 @@ func runResolvedDaemon(
 ) int {
 	listener := resources.listener
 	initialSnap := runtime.Snapshot()
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks)
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks, initialSnap.ServicedResearch)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -197,7 +197,7 @@ func runResolvedDaemon(
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedChecks map[string]bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedChecks, servicedResearch map[string]bool) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
@@ -211,6 +211,10 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		return nil, err
 	}
 	if err = database.ReconcileUnservicedAcceptanceChecks(ctx, servicedChecks); err != nil {
+		_ = cleanupLock.Close()
+		return nil, err
+	}
+	if err = database.ReconcileUnservicedRequestResearch(ctx, servicedResearch); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}
