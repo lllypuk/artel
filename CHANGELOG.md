@@ -6,7 +6,7 @@
 
 - **Optional atomic flow-unit cancellation and closure-time visibility on `requests close-external`:**
   - Added optional `--cancel-flow` (`cancel_flow: true`) on owner-only `PUT /acp/v1/requests/{request}/close-external` and `artelctl requests close-external` to atomically cancel the linked open `flow_unit` accounting in the same SQLite transaction using the trimmed `--reason` (failing closed with HTTP `409` if no flow unit is linked, the request is not the latest attempt, or the unit is already delivered or cancelled; no schema migration required).
-  - Preserved default behavior without `--cancel-flow` (never auto-delivering the unit and keeping existing receipt hashes compatible), added immutable closure-time fields (`flow_unit_id`, `flow_cancelled`, `flow_outcome_at_close`) on `ExternalRequestClosure`, and emitted a one-line `stderr` reminder in `artelctl requests close-external` (leaving `stdout` pure JSON) when a linked flow unit was `open` at closure so externally closed requests are not unintentionally left in `awaiting_delivery` WIP.
+  - Preserved default behavior without `--cancel-flow` (never auto-delivering the unit and keeping existing receipt hashes compatible), added immutable closure-time fields (`flow_unit_id`, `flow_cancelled`, `flow_outcome_at_close`) on `ExternalRequestClosure`, and emitted a one-line `stderr` reminder in `artelctl requests close-external` (leaving `stdout` pure JSON) when a linked flow unit was `open` at closure so externally closed requests are not unintentionally left in `awaiting_delivery` WIP. Upgrade `arteld` and `artelctl` together so strict JSON receipt decoding accepts the new closure fields.
 
 ## [0.3.1](https://github.com/lllypuk/artel/releases/tag/v0.3.1) - 2026-12-27
 

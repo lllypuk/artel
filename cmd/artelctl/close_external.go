@@ -50,10 +50,7 @@ func runRequestCloseExternal(args []string, out, errOut io.Writer) int {
 	if code == 0 && !opts.cancelFlow && closure.FlowUnitID != "" && closure.FlowOutcomeAtClose == "open" {
 		_, _ = fmt.Fprintf(
 			errOut,
-			"note: flow unit %s was open at closure (awaiting_delivery); check current flow state or run 'artelctl flow confirm --unit %s --request %s ...' or 'artelctl flow cancel --unit %s --request %s --reason ...'\n",
-			closure.FlowUnitID,
-			closure.FlowUnitID,
-			closure.RequestID,
+			"note: flow unit %s was open at closure (awaiting_delivery) for request %s; check current flow state, then run 'artelctl flow confirm --help' or 'artelctl flow cancel --help'\n",
 			closure.FlowUnitID,
 			closure.RequestID,
 		)

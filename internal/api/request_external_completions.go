@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"net/http"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -20,12 +19,7 @@ func mountRequestExternalCompletion(mux *http.ServeMux, s *store.Store) {
 		var in store.CloseExternalRequestInput
 		allowed := []string{"reason", "revision", "block_event_id", "cancel_flow"}
 		required := []string{"reason", "revision", "block_event_id"}
-		fields, ok := decodeResultJSONFields(w, r, &in, allowed, required)
-		if !ok {
-			return
-		}
-		if raw, present := fields["cancel_flow"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			publicError(w, domain.Invalid("cancel_flow must be a boolean"))
+		if !decodeResultJSON(w, r, &in, allowed, required) {
 			return
 		}
 		res, err := s.CloseExternalRequest(r.Context(), r.PathValue("request"), m.Key, in)
