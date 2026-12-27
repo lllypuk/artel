@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -345,6 +346,7 @@ func (s *State) openRequestFromKanbanTask(task store.KanbanTaskItem) Action {
 		Request: &RequestDetail{
 			RequestID:   task.RequestID,
 			ProjectName: task.ProjectName,
+			KnownState:  task.RequestState,
 		},
 	})
 	return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: task.RequestID}
@@ -371,7 +373,7 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 		return s.openInboxView()
 	}
 	if s.WriteEnabled && matchRune(k, "aAфФ") && t.queryMatchesLoaded(s.KanbanTasksLimit) {
-		if task, ok := t.selectedTaskForAction(); ok {
+		if task, ok := t.selectedTaskForAction(); ok && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
 			return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval)
 		}
 		return Action{Kind: ActionNone}

@@ -505,11 +505,14 @@ func testWriteModalCollapsedToggleAndRedaction(t *testing.T) {
 }
 
 func testWriteModalReceiptAndPasteTransport(t *testing.T) {
-	// Paused bracketed paste across a 300ms gap must still emit one KeyPaste and zero KeyEnter.
+	// Fragmented bracketed-paste opener split across > 35ms timeout AND paused tail
+	// must emit a single KeyPaste with zero Esc/Enter keys.
 	pr, pw := io.Pipe()
 	go func() {
-		_, _ = pw.Write([]byte("\x1b[200~hello"))
-		time.Sleep(300 * time.Millisecond)
+		_, _ = pw.Write([]byte("\x1b[20"))
+		time.Sleep(80 * time.Millisecond)
+		_, _ = pw.Write([]byte("0~hello"))
+		time.Sleep(80 * time.Millisecond)
 		_, _ = pw.Write([]byte("\r\n\n\nworld\x1b[201~"))
 		_ = pw.Close()
 	}()
@@ -519,7 +522,7 @@ func testWriteModalReceiptAndPasteTransport(t *testing.T) {
 		got = append(got, k)
 	}
 	if len(got) != 1 || got[0].Code != KeyPaste || !strings.Contains(got[0].Text, "hello") || !strings.Contains(got[0].Text, "world") {
-		t.Fatalf("expected single KeyPaste from paused bracketed paste, got %+v", got)
+		t.Fatalf("expected single KeyPaste from fragmented/paused bracketed paste, got %+v", got)
 	}
 
 	var postCount atomic.Int64
@@ -854,5 +857,144 @@ func TestTUIRunnerWriteFlowEndToEnd(t *testing.T) {
 	keys <- Key{Code: KeyCtrlC}
 	if err := <-errCh; err != nil {
 		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+func TestTUIRunnerAttentionSubmitsRawOptionNotRedactedDisplay(t *testing.T) {
+	projID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	decID := uuid.NewV4().String()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	rawOpt := "use test-owner-token"
+	redactedOpt := "use [СКРЫТО]"
+
+	var mu sync.Mutex
+	var submittedChoice string
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/overview"):
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf: now,
+				Projects: []store.OverviewProject{{
+					ID: projID, Name: "AuthProj", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 1,
+				}},
+				OpenQuestions: []store.OverviewQuestion{{
+					DecisionID: decID, RequestID: reqID, ProjectID: projID,
+					RequestGoal: "Secret option check", Author: "coordinator",
+					Question: "Which credential?", CreatedAt: now,
+				}},
+				TotalOpenQuestions: 1,
+				OpenRequests:       []store.OverviewOpenRequest{},
+				QueuedRequests:     []store.OverviewOpenRequest{},
+				DoneRequests:       []store.OverviewDoneRequest{},
+				Blockers:           []store.OverviewBlocker{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/acp/v1/requests/"+reqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: reqID, ProjectID: projID, Goal: "Secret option check", State: "in_progress", CreatedAt: now,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/acp/v1/requests/"+reqID+"/decisions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []domain.RequestDecision{{
+					ID: decID, RequestID: reqID, Scope: "auth", Question: "Which credential?",
+					Options: []string{rawOpt, redactedOpt}, Recommendation: rawOpt,
+				}},
+				"next_after": 0,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/acp/v1/requests/"+reqID+"/decisions/"+decID+"/answer":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if c, ok := body["choice"].(string); ok {
+				submittedChoice = c
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(domain.RequestDecision{
+				ID: decID, RequestID: reqID, Scope: "auth", Question: "Which credential?",
+				Options: []string{rawOpt, redactedOpt}, Choice: rawOpt,
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/acp/v1/stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	client := newTestTUIClient(t, srv.URL, true)
+	screen := &writeTestScreen{notify: make(chan struct{}, 64)}
+	keys := make(chan Key, 16)
+	resize := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, client, screen, keys, resize, RunConfig{
+			RefreshInterval: 5 * time.Second,
+			WriteEnabled:    true,
+		})
+	}()
+
+	screen.waitForText(t, "AuthProj")
+	// Open ViewAttention directly from ViewMain (first selectable row is the open question).
+	keys <- Key{Code: KeyEnter}
+	screen.waitForText(t, "ВОПРОС ВЛАДЕЛЬЦУ")
+	// Press 'a' from ViewAttention -> must reload authoritative raw options, never leak token, submit exact rawOpt.
+	keys <- Key{Code: KeyRune, Rune: 'a'}
+	screen.waitForText(t, "Выберите вариант")
+	keys <- Key{Code: KeyEnter}
+	screen.waitForText(t, "ПОДТВЕРЖДЕНИЕ ОТПРАВКИ")
+	keys <- Key{Code: KeyRune, Rune: 'y'}
+	screen.waitForText(t, "Ответ записан и подтверждён")
+
+	keys <- Key{Code: KeyCtrlC}
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	mu.Lock()
+	gotChoice := submittedChoice
+	mu.Unlock()
+	if gotChoice != rawOpt {
+		t.Fatalf("Attention answer submitted %q, want exact raw option %q", gotChoice, rawOpt)
+	}
+	screen.mu.Lock()
+	for _, frame := range screen.frames {
+		if strings.Contains(frame, "test-owner-token") {
+			screen.mu.Unlock()
+			t.Fatal("owner token leaked in rendered TUI frame")
+		}
+	}
+	screen.mu.Unlock()
+}
+
+func TestWriteModalPendingEndScrollAndNoteCursorVisibility(t *testing.T) {
+	reqID := uuid.NewV4().String()
+	s := NewState("http://127.0.0.1:7331")
+	s.WriteEnabled = true
+	longProposal := strings.Repeat("Detailed step line.\n", 40)
+	pa := &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalAwaitingApproval, CurrentProposalVersion: 1}
+	act := s.openWriteModalForPlan(reqID, "Alpha", "Long plan", WriteKindPlanDecision, pa)
+	s.ApplyWriteLoadResult(WriteLoadResult{
+		OpSeq: act.WriteOpSeq, LoadGen: act.WriteLoadGen, PlanApproval: pa, RequestState: "todo",
+		Proposal: &domain.RequestProposal{RequestID: reqID, Version: 1, BaseRevision: strings.Repeat("a", 40), ProposalText: longProposal},
+	})
+	// Pending End before rendering body -> blank reject must clear scrollToEnd and keep error visible.
+	_ = s.HandleKey(Key{Code: KeyEnd}, 12)
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: '3'}, 12)
+	_ = s.HandleKey(Key{Code: KeyEnter}, 12)
+	errOut := strings.Join(RenderPlainLines(s, 80, 14, time.Now()), "\n")
+	if !strings.Contains(errOut, "требуется комментарий") {
+		t.Fatalf("blank reject error hidden after pending End:\n%s", errOut)
+	}
+	// Enter note edit at tight 80x12 height -> cursor line must stay scrolled into view!
+	_ = s.HandleKey(Key{Code: KeyEnd}, 12)
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'e'}, 12)
+	_ = s.HandleKey(Key{Code: KeyPaste, Text: strings.Repeat("word ", 40) + "ENDMARKER"}, 12)
+	editOut := strings.Join(RenderPlainLines(s, 80, 12, time.Now()), "\n")
+	if !strings.Contains(editOut, "ENDMARKER▌") {
+		t.Fatalf("note insertion cursor must remain visible on 80x12 terminal:\n%s", editOut)
 	}
 }

@@ -209,7 +209,7 @@ func (s *State) handleInboxKey(k Key, pageHeight int) Action {
 		in.selectIndex(items, len(items)-1)
 		return Action{Kind: ActionNone}
 	case matchRune(k, "aAфФ"):
-		if !s.WriteEnabled {
+		if !s.canWriteInboxItem(sel) {
 			return Action{Kind: ActionNone}
 		}
 		return s.openWriteModalForInboxItem(sel)
@@ -304,23 +304,24 @@ func renderInboxBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLi
 	for i := in.Scroll; i < end; i++ {
 		item := items[i]
 		selected := item.Key == in.SelectedKey
-		out = append(out, formatInboxItemLines(item, selected, s.WriteEnabled, width, s.Secret)...)
+		out = append(out, formatInboxItemLines(item, selected, s.canWriteInboxItem(item), width, s.Secret)...)
 	}
 	return padLinesToHeight(out, bodyHeight)
 }
 
-func formatInboxItemLines(item InboxItem, selected, writeEnabled bool, width int, secret string) []styledLine {
+func formatInboxItemLines(item InboxItem, selected, canWrite bool, width int, secret string) []styledLine {
 	prefix := "  "
 	if selected {
 		prefix = "> "
 	}
 	var badge, line2, style string
+	timePrefix := "ждёт "
 	switch item.Kind {
 	case InboxQuestion:
 		badge = "◆ ВОПРОС"
 		style = ansiBoldYel
 		line2 = "    " + SanitizeInline(RedactSecret(item.QuestionPreview, secret))
-		if writeEnabled {
+		if canWrite {
 			line2 += " · [a: ответить]"
 		}
 	case InboxPlanApproval:
@@ -330,8 +331,9 @@ func formatInboxItemLines(item InboxItem, selected, writeEnabled bool, width int
 		}
 		badge = fmt.Sprintf("◆ ПЛАН v%d", ver)
 		style = ansiBoldCyn
+		timePrefix = "возраст "
 		line2 = "    Ожидает согласования плана (approve / revise / reject)"
-		if writeEnabled {
+		if canWrite {
 			line2 += " · [a: решить]"
 		}
 	case InboxPlanBlocked:
@@ -341,8 +343,9 @@ func formatInboxItemLines(item InboxItem, selected, writeEnabled bool, width int
 		}
 		badge = "! ПЛАН ЗАБЛОК."
 		style = ansiBoldRed
+		timePrefix = "возраст "
 		line2 = "    Исследование плана заблокировано" + reason
-		if writeEnabled {
+		if canWrite {
 			line2 += " · [a: повторить/отклонить]"
 		}
 	default:
@@ -353,12 +356,12 @@ func formatInboxItemLines(item InboxItem, selected, writeEnabled bool, width int
 		}
 	}
 	wait := FormatDurationMS(item.ElapsedMS)
-	line1 := fmt.Sprintf("%s%s · [%s] %s · %s · ждёт %s",
+	line1 := fmt.Sprintf("%s%s · [%s] %s · %s · %s%s",
 		prefix, badge,
 		SanitizeInline(RedactSecret(item.ProjectName, secret)),
 		ShortID(item.RequestID),
 		SanitizeInline(RedactSecret(item.RequestGoal, secret)),
-		wait,
+		timePrefix, wait,
 	)
 	if selected {
 		style = ansiReverse

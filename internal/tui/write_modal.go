@@ -59,6 +59,8 @@ type WriteModalState struct {
 	Decision                *domain.RequestDecision
 	PlanApproval            *domain.RequestPlanApproval
 	Proposal                *domain.RequestProposal
+	RequestClosed           bool
+	PlanGateActive          bool
 	ConflictReloadPending   bool
 	ConflictReloadSucceeded bool
 	HistoryClipped          bool
@@ -92,6 +94,7 @@ type WriteLoadResult struct {
 	Decision       *domain.RequestDecision
 	PlanApproval   *domain.RequestPlanApproval
 	Proposal       *domain.RequestProposal
+	RequestState   string
 	RequestGoal    string
 	HistoryClipped bool
 	Err            error
@@ -110,8 +113,31 @@ type WriteReceiptResult struct {
 	Err     error
 }
 
+func (s *State) canWriteInboxItem(item InboxItem) bool {
+	if !s.WriteEnabled || item.RequestID == "" {
+		return false
+	}
+	if row, ok := s.findRequestRow(item.RequestID); ok && domain.IsRequestClosed(row.State) {
+		return false
+	}
+	switch item.Kind {
+	case InboxQuestion:
+		if item.DecisionID == "" {
+			return false
+		}
+		if pa := s.resolveRequestPlanApproval(item.RequestID, nil); pa != nil && pa.Required && pa.Status != domain.PlanApprovalApproved {
+			return false
+		}
+		return true
+	case InboxPlanApproval, InboxPlanBlocked:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *State) openWriteModalForInboxItem(item InboxItem) Action {
-	if !s.WriteEnabled {
+	if !s.canWriteInboxItem(item) {
 		return Action{Kind: ActionNone}
 	}
 	switch item.Kind {
@@ -175,13 +201,19 @@ func (s *State) openWriteModalForPlan(requestID, projectName, requestGoal string
 }
 
 func (s *State) resolveRequestPlanApproval(requestID string, pa *domain.RequestPlanApproval) *domain.RequestPlanApproval {
-	if pa != nil {
-		return pa
+	// Prefer the fresher Overview snapshot row when present so idle Request
+	// views reflect plan-approval transitions immediately after Overview ticks.
+	if s.HasSnapshot {
+		if row, ok := s.findRequestRow(requestID); ok {
+			if row.PlanApproval != nil {
+				return row.PlanApproval
+			}
+			if !domain.IsRequestClosed(row.State) {
+				return nil
+			}
+		}
 	}
-	if row, ok := s.findRequestRow(requestID); ok && row.PlanApproval != nil {
-		return row.PlanApproval
-	}
-	return nil
+	return pa
 }
 
 func (s *State) canWriteAttention(d *AttentionDetail) bool {
@@ -204,8 +236,16 @@ func (s *State) canWriteRequest(d *RequestDetail) bool {
 	if !s.WriteEnabled || d == nil || d.RequestID == "" {
 		return false
 	}
+	if domain.IsRequestClosed(d.KnownState) {
+		return false
+	}
 	if d.Request != nil && domain.IsRequestClosed(d.Request.State) {
 		return false
+	}
+	if s.HasSnapshot {
+		if row, ok := s.findRequestRow(d.RequestID); ok && domain.IsRequestClosed(row.State) {
+			return false
+		}
 	}
 	var pa *domain.RequestPlanApproval
 	if d.Request != nil {
@@ -292,19 +332,35 @@ func (s *State) ApplyWriteLoadResult(res WriteLoadResult) {
 		m.RequestGoal = res.RequestGoal
 	}
 	if res.Err != nil {
+		errRU := formatLoadErrorRU(res.Err)
 		if m.Stage == WriteStageConflict {
 			m.ConflictReloadPending = false
 			m.ConflictReloadSucceeded = false
-			m.StatusMessage = "Не удалось перечитать актуальное состояние (" + res.Err.Error() + "). Нажмите r/Enter чтобы повторить загрузку."
+			m.StatusMessage = "Не удалось перечитать актуальное состояние (" + errRU + "). Нажмите r/Enter чтобы повторить загрузку."
 			return
 		}
 		m.Stage = WriteStageError
-		m.ErrorMessage = "Не удалось загрузить данные цели: " + res.Err.Error()
+		m.ErrorMessage = "Не удалось загрузить данные цели: " + errRU
 		s.resetWriteModalScroll(m.OpSeq)
 		return
 	}
+	m.RequestClosed = domain.IsRequestClosed(res.RequestState)
+	m.PlanGateActive = false
+	if m.RequestClosed {
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = true
+		m.Stage = WriteStageConflict
+		if m.ErrorMessage == "" {
+			m.ErrorMessage = "Запрос уже закрыт (" + requestStateRU(res.RequestState) + ")."
+		}
+		m.StatusMessage = "Запрос перешёл в состояние «" + requestStateRU(res.RequestState) + "» — действие больше не применимо."
+		if m.Stage != prevStage {
+			s.resetWriteModalScroll(m.OpSeq)
+		}
+		return
+	}
 	if m.Kind == WriteKindAnswerDecision {
-		m.applyLoadedDecision(res.Decision, res.HistoryClipped)
+		m.applyLoadedDecision(res.Decision, res.PlanApproval, res.HistoryClipped)
 	} else {
 		m.applyLoadedPlan(res.PlanApproval, res.Proposal)
 	}
@@ -313,7 +369,18 @@ func (s *State) ApplyWriteLoadResult(res WriteLoadResult) {
 	}
 }
 
-func (m *WriteModalState) applyLoadedDecision(dec *domain.RequestDecision, clipped bool) {
+func (m *WriteModalState) applyLoadedDecision(dec *domain.RequestDecision, pa *domain.RequestPlanApproval, clipped bool) {
+	if pa != nil && pa.Required && pa.Status != domain.PlanApprovalApproved {
+		m.PlanGateActive = true
+		m.ConflictReloadPending = false
+		m.ConflictReloadSucceeded = true
+		m.Stage = WriteStageConflict
+		if m.ErrorMessage == "" {
+			m.ErrorMessage = "Ответ на вопрос заблокирован до согласования плана."
+		}
+		m.StatusMessage = "Согласование плана активно (" + planApprovalStatusRU(pa.Status) + ") — сначала завершите согласование плана."
+		return
+	}
 	if dec == nil {
 		if clipped {
 			m.HistoryClipped = true
@@ -467,7 +534,7 @@ func (s *State) ApplyWriteReceiptResult(res WriteReceiptResult) Action {
 	}
 	if res.Err != nil {
 		m.Stage = WriteStageUncertain
-		m.StatusMessage = "Сверка квитанции не удалась (" + res.Err.Error() + "). Повторите сверку (r/Enter) или закройте (Esc)."
+		m.StatusMessage = "Сверка квитанции не удалась (" + formatLoadErrorRU(res.Err) + "). Повторите сверку (r/Enter) или закройте (Esc)."
 		return Action{Kind: ActionNone}
 	}
 	if !res.Receipt.Found {
@@ -586,8 +653,9 @@ func (s *State) resumeAfterWriteConflict(m *WriteModalState) Action {
 	if m.ConflictReloadPending {
 		return Action{Kind: ActionNone}
 	}
-	if !m.ConflictReloadSucceeded {
+	if !m.ConflictReloadSucceeded || m.RequestClosed || m.PlanGateActive {
 		m.ConflictReloadPending = true
+		m.ConflictReloadSucceeded = false
 		m.LoadGen++
 		m.StatusMessage = "Перечитываем актуальное состояние… Черновик комментария сохранён."
 		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
@@ -921,7 +989,33 @@ func renderWriteModalBody(s *State, cur *ViewFrame, width, bodyHeight int) []sty
 		lines = append(lines, styledLine{}, styledLine{text: "  Ошибка: " + SanitizeInline(m.ErrorMessage), style: ansiBoldRed},
 			styledLine{text: "  Нажмите Esc чтобы вернуться.", style: ansiDim})
 	}
+	if m.Stage == WriteStageSelect && m.EditingNote {
+		keepNoteCursorVisible(lines, cur, bodyHeight)
+	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func keepNoteCursorVisible(lines []styledLine, cur *ViewFrame, bodyHeight int) {
+	if bodyHeight <= 0 {
+		return
+	}
+	cursorLine := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.ContainsRune(lines[i].text, '▌') {
+			cursorLine = i
+			break
+		}
+	}
+	if cursorLine < 0 {
+		return
+	}
+	cur.scrollToEnd = false
+	if cursorLine < cur.Scroll {
+		cur.Scroll = cursorLine
+	}
+	if cursorLine >= cur.Scroll+bodyHeight {
+		cur.Scroll = cursorLine - bodyHeight + 1
+	}
 }
 
 func writeModalTitleRU(m *WriteModalState) string {
@@ -974,6 +1068,24 @@ func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, s
 	return lines
 }
 
+type planModalOption struct {
+	key, act, label string
+}
+
+func planModalOptions(kind WriteActionKind) ([]planModalOption, string) {
+	if kind == WriteKindPlanDecision {
+		return []planModalOption{
+			{"1", domain.PlanDecisionApprove, "Одобрить план (approve) — разблокировать запуск координатора"},
+			{"2", domain.PlanDecisionRevise, "Отправить на доработку (revise) — требуется комментарий"},
+			{"3", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request (требуется комментарий)"},
+		}, "1..3"
+	}
+	return []planModalOption{
+		{"1", "retry", "Повторить исследование плана (research-retry)"},
+		{"2", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request (требуется комментарий)"},
+	}, "1..2"
+}
+
 func appendPlanControlsLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
 	if m.PlanApproval != nil && m.PlanApproval.BlockReasonCode != "" {
 		lines = append(lines, styledLine{}, styledLine{
@@ -981,46 +1093,23 @@ func appendPlanControlsLines(lines []styledLine, m *WriteModalState, width int, 
 			style: ansiRed,
 		})
 	}
-	lines = append(lines, styledLine{}, styledLine{text: " Выберите действие (↑/↓ или 1..3, e — комментарий, PgUp/Dn — прокрутка, Enter — подтверждение):", style: ansiBoldCyn})
-	if m.Kind == WriteKindPlanDecision {
-		opts := []struct{ key, act, label string }{
-			{"1", domain.PlanDecisionApprove, "Одобрить план (approve) — разблокировать запуск координатора"},
-			{"2", domain.PlanDecisionRevise, "Отправить на доработку (revise) — требуется комментарий"},
-			{"3", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request (требуется комментарий)"},
+	opts, keyRange := planModalOptions(m.Kind)
+	lines = append(lines, styledLine{}, styledLine{
+		text:  fmt.Sprintf(" Выберите действие (↑/↓ или %s, e — комментарий, PgUp/Dn — прокрутка, Enter — подтверждение):", keyRange),
+		style: ansiBoldCyn,
+	})
+	for _, o := range opts {
+		p := "  " + o.key + ". "
+		st := ""
+		if m.PlanAction == o.act {
+			p = "> " + o.key + ". "
+			st = ansiReverse
 		}
-		for _, o := range opts {
-			p := "  " + o.key + ". "
-			st := ""
-			if m.PlanAction == o.act {
-				p = "> " + o.key + ". "
-				st = ansiReverse
-			}
-			for j, wl := range WrapText(o.label, max(10, width-DisplayWidth(p))) {
-				if j == 0 {
-					lines = append(lines, styledLine{text: p + wl, style: st})
-				} else {
-					lines = append(lines, styledLine{text: "     " + wl, style: st})
-				}
-			}
-		}
-	} else {
-		opts := []struct{ key, act, label string }{
-			{"1", "retry", "Повторить исследование плана (research-retry)"},
-			{"2", domain.PlanDecisionReject, "Отклонить запрос (reject) — терминально закрыть Request (требуется комментарий)"},
-		}
-		for _, o := range opts {
-			p := "  " + o.key + ". "
-			st := ""
-			if m.PlanAction == o.act {
-				p = "> " + o.key + ". "
-				st = ansiReverse
-			}
-			for j, wl := range WrapText(o.label, max(10, width-DisplayWidth(p))) {
-				if j == 0 {
-					lines = append(lines, styledLine{text: p + wl, style: st})
-				} else {
-					lines = append(lines, styledLine{text: "     " + wl, style: st})
-				}
+		for j, wl := range WrapText(o.label, max(10, width-DisplayWidth(p))) {
+			if j == 0 {
+				lines = append(lines, styledLine{text: p + wl, style: st})
+			} else {
+				lines = append(lines, styledLine{text: "     " + wl, style: st})
 			}
 		}
 	}
@@ -1075,7 +1164,7 @@ func appendWriteConfirmLines(lines []styledLine, m *WriteModalState, width int, 
 		lines = append(lines, styledLine{text: fmt.Sprintf("  Идентификатор блокировки: %s", m.ExpectedBlockID)})
 	}
 	if strings.TrimSpace(m.Note) != "" {
-		lines = appendWrappedSection(lines, "Комментарий:", strings.TrimSpace(m.Note), width, "", sec)
+		lines = appendExactSection(lines, "Комментарий:", strings.TrimSpace(m.Note), width, "", sec)
 	}
 	return lines
 }
@@ -1092,7 +1181,7 @@ func appendWriteConflictLines(lines []styledLine, m *WriteModalState, width int,
 		}
 	}
 	if strings.TrimSpace(m.Note) != "" {
-		lines = appendWrappedSection(lines, "Сохранённый черновик комментария:", strings.TrimSpace(m.Note), width, ansiCyan, sec)
+		lines = appendExactSection(lines, "Сохранённый черновик комментария:", strings.TrimSpace(m.Note), width, ansiCyan, sec)
 	}
 	actionLine := "  [r / Enter] Продолжить с актуальной версией (без автоприменения)   ·   [Esc] Закрыть"
 	if m.ConflictReloadPending {
@@ -1146,7 +1235,8 @@ func formatWriteModalFooter(m *WriteModalState, width int) string {
 			case m.Kind == WriteKindAnswerDecision:
 				text = " ↑/↓ или 1..9 вариант · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
 			default:
-				text = " ↑/↓ или 1..3 действие · e комментарий · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
+				_, keyRange := planModalOptions(m.Kind)
+				text = fmt.Sprintf(" ↑/↓ или %s действие · e комментарий · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена", keyRange)
 			}
 		case WriteStageConfirm:
 			text = " y/Enter подтвердить отправку · ↑/↓ прокрутка · Esc назад без отправки"

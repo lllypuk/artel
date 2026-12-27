@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"errors"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -21,12 +20,11 @@ func (r *runner) startWriteLoad(opSeq, loadGen uint64) {
 	kind := m.Kind
 	reqID := m.RequestID
 	decID := m.DecisionID
-	existingGoal := m.RequestGoal
 	if loadGen == 0 {
 		loadGen = m.LoadGen
 	}
 	go func() {
-		res := r.loadWriteTarget(r.ctx, opSeq, loadGen, kind, reqID, decID, existingGoal)
+		res := r.loadWriteTarget(r.ctx, opSeq, loadGen, kind, reqID, decID)
 		select {
 		case r.writeCh <- writeEvent{load: &res}:
 		case <-r.ctx.Done():
@@ -34,31 +32,26 @@ func (r *runner) startWriteLoad(opSeq, loadGen uint64) {
 	}()
 }
 
-// loadWriteTarget fetches the authoritative live decision or latest proposal
-// for the modal. Goal enrichment via GetRequest is skipped when the opening
-// view already supplied a goal; auth and cancellation errors always propagate,
-// while transient enrichment errors are nonfatal when the primary target loaded.
-func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, kind WriteActionKind, reqID, decID, existingGoal string) WriteLoadResult {
+// loadWriteTarget fetches the authoritative live request state alongside the
+// targeted decision or latest proposal so closed requests and active plan gates
+// are detected on both initial open and 409 conflict reloads.
+func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, kind WriteActionKind, reqID, decID string) WriteLoadResult {
+	req, reqErr := r.client.GetRequest(ctx, reqID)
+	if reqErr != nil {
+		return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: reqErr}
+	}
 	if kind == WriteKindAnswerDecision {
 		found, clipped, err := r.client.FindDecisionBounded(ctx, reqID, decID)
 		if err != nil {
 			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: err}
 		}
-		goal := existingGoal
-		if goal == "" {
-			req, reqErr := r.client.GetRequest(ctx, reqID)
-			if errors.Is(reqErr, ErrUnauthorized) || errors.Is(reqErr, context.Canceled) {
-				return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: reqErr}
-			}
-			if reqErr == nil {
-				goal = req.Goal
-			}
-		}
 		return WriteLoadResult{
 			OpSeq:          opSeq,
 			LoadGen:        loadGen,
 			Decision:       found,
-			RequestGoal:    goal,
+			PlanApproval:   req.PlanApproval,
+			RequestState:   req.State,
+			RequestGoal:    req.Goal,
 			HistoryClipped: clipped,
 		}
 	}
@@ -71,22 +64,17 @@ func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, kin
 		pCopy := list.Proposals[len(list.Proposals)-1]
 		prop = &pCopy
 	}
-	goal := existingGoal
-	if goal == "" {
-		req, reqErr := r.client.GetRequest(ctx, reqID)
-		if errors.Is(reqErr, ErrUnauthorized) || errors.Is(reqErr, context.Canceled) {
-			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: reqErr}
-		}
-		if reqErr == nil {
-			goal = req.Goal
-		}
+	pa := list.PlanApproval
+	if pa == nil {
+		pa = req.PlanApproval
 	}
 	return WriteLoadResult{
 		OpSeq:        opSeq,
 		LoadGen:      loadGen,
-		PlanApproval: list.PlanApproval,
+		PlanApproval: pa,
 		Proposal:     prop,
-		RequestGoal:  goal,
+		RequestState: req.State,
+		RequestGoal:  req.Goal,
 	}
 }
 

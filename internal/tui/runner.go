@@ -1680,6 +1680,9 @@ func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string 
 				row.OpenQuestions, row.ActiveBlockers, row.ReviewActive,
 				row.LatestReviewID, row.LatestReviewState, row.HasSummary,
 			)
+			if pa := row.PlanApproval; pa != nil && pa.Required {
+				fmt.Fprintf(&b, "|plan:%q:%d:%q", pa.Status, pa.CurrentProposalVersion, pa.BlockID)
+			}
 			fmt.Fprintf(&b, "|%t|%d", row.ReviewRequired, row.CardVersionSum)
 			row.appendOperationalKey(&b)
 			break

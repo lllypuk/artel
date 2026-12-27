@@ -3591,11 +3591,22 @@ components:
       type: object
       additionalProperties: false
       required: [key, found]
+      description: >-
+        Read-only metadata for a stored mutation receipt. `method` and `path` hold the daemon's
+        stored logical operation identifiers (for example `method: "ACP", path: "answer"` for
+        request decision answers, or `method: "POST", path: "/acp/v1/requests/{id}/plan-decision"`
+        for plan-approval mutations), not necessarily raw HTTP verb/URL pairs for all routes.
       properties:
         key: {$ref: '#/components/schemas/UUID'}
         found: {type: boolean}
-        method: {type: string}
-        path: {type: string}
+        method:
+          type: string
+          description: Stored logical mutation method (e.g. "ACP" for request mutations or "POST" for plan endpoints).
+          example: ACP
+        path:
+          type: string
+          description: Stored logical mutation path/action (e.g. "answer" or "/acp/v1/requests/{id}/plan-decision").
+          example: answer
         status: {type: integer}
     RequestProposal:
       type: object

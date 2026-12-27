@@ -388,28 +388,35 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	if g.UnknownProtocol {
 		tags = append(tags, "! Неизв. прот.")
 	}
+	closed := domain.IsRequestClosed(g.RequestState)
 	if g.PlanApproval != nil && g.PlanApproval.Required {
-		switch g.PlanApproval.Status {
-		case domain.PlanApprovalPendingProposal:
-			tags = append(tags, "исследование плана")
-		case domain.PlanApprovalAwaitingApproval:
-			tags = append(tags, fmt.Sprintf("◆ план v%d", g.PlanApproval.CurrentProposalVersion))
-		case domain.PlanApprovalResearchBlocked:
-			tags = append(tags, "! план заблок.")
-		case domain.PlanApprovalRejected:
-			tags = append(tags, "план отклонён")
+		if closed {
+			if g.PlanApproval.Status == domain.PlanApprovalRejected {
+				tags = append(tags, "план отклонён")
+			}
+		} else {
+			switch g.PlanApproval.Status {
+			case domain.PlanApprovalPendingProposal:
+				tags = append(tags, "исследование плана")
+			case domain.PlanApprovalAwaitingApproval:
+				tags = append(tags, fmt.Sprintf("◆ план v%d", g.PlanApproval.CurrentProposalVersion))
+			case domain.PlanApprovalResearchBlocked:
+				tags = append(tags, "! план заблок.")
+			case domain.PlanApprovalRejected:
+				tags = append(tags, "план отклонён")
+			}
 		}
 	}
-	if g.OpenQuestions > 0 {
+	if !closed && g.OpenQuestions > 0 {
 		tags = append(tags, fmt.Sprintf("◆ вопр:%d", g.OpenQuestions))
 	}
-	if g.RequestBlocked {
+	if !closed && g.RequestBlocked {
 		tags = append(tags, "! блок")
 	}
 	if len(g.Cards) > 0 {
 		done := 0
 		for _, c := range g.Cards {
-			if !c.UnknownProtocol && domain.IsRequestClosed(c.BoardStage) {
+			if !c.UnknownProtocol && c.CardStage != nil && *c.CardStage == "done" {
 				done++
 			}
 		}
@@ -494,23 +501,6 @@ func kanbanActorRoleRU(role string) string {
 	}
 }
 
-func requestStateLabelRU(state string) string {
-	switch state {
-	case "todo":
-		return "в очереди"
-	case "in_progress":
-		return "в работе"
-	case "done":
-		return "завершён"
-	case domain.RequestClosedExternal:
-		return "закрыт владельцем"
-	case domain.RequestPlanRejected:
-		return "отклонён владельцем"
-	default:
-		return SanitizeInline(state)
-	}
-}
-
 func planApprovalStatusRU(status string) string {
 	switch status {
 	case domain.PlanApprovalPendingProposal:
@@ -553,7 +543,7 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 		}
 	} else {
 		details = append(details, fmt.Sprintf("Карточек: %d", len(g.Cards)))
-		details = append(details, "Состояние: "+requestStateLabelRU(g.RequestState))
+		details = append(details, "Состояние: "+requestStateRU(g.RequestState))
 	}
 	if g.OpenQuestions > 0 {
 		details = append(details, fmt.Sprintf("Вопросов владельцу: %d", g.OpenQuestions))

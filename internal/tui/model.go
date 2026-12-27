@@ -240,6 +240,7 @@ type RequestBlockerNotice struct {
 type RequestDetail struct {
 	RequestID        string
 	ProjectName      string
+	KnownState       string
 	Loaded           bool
 	LoadError        string
 	RefreshError     string

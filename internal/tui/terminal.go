@@ -173,14 +173,9 @@ func decodeKeyStream(rawCh <-chan []byte, keyCh chan<- Key) {
 				continue
 			}
 		}
-		if bytes.HasPrefix(pending, bracketedPasteStart) {
-			var pasted string
-			var closed bool
-			pending, pasted, closed = consumeBracketedPaste(pending[len(bracketedPasteStart):], rawCh)
-			if pasted != "" {
-				keyCh <- Key{Code: KeyPaste, Text: pasted}
-			}
-			if closed {
+		if next, handled, done := tryBracketedPasteStream(pending, rawCh, keyCh); handled {
+			pending = next
+			if done {
 				return
 			}
 			continue
@@ -312,6 +307,27 @@ func mapCSISequence(seq string) Key {
 	default:
 		return Key{Code: KeyNone}
 	}
+}
+
+func tryBracketedPasteStream(pending []byte, rawCh <-chan []byte, keyCh chan<- Key) (next []byte, handled, done bool) {
+	if bytes.HasPrefix(pending, bracketedPasteStart) {
+		rest, pasted, closed := consumeBracketedPaste(pending[len(bracketedPasteStart):], rawCh)
+		if pasted != "" {
+			keyCh <- Key{Code: KeyPaste, Text: pasted}
+		}
+		return rest, true, closed
+	}
+	// Keep an incomplete bracketed-paste opener (\x1b[, \x1b[2, \x1b[20, \x1b[200)
+	// buffered until completion, definitive mismatch, or EOF so a pause longer
+	// than escDisambigTimeout never splits it into Esc + ordinary keys.
+	if len(pending) >= 2 && len(pending) < len(bracketedPasteStart) && bytes.HasPrefix(bracketedPasteStart, pending) {
+		chunk, ok := <-rawCh
+		if !ok {
+			return nil, true, true
+		}
+		return append(pending, chunk...), true, false
+	}
+	return pending, false, false
 }
 
 // consumeBracketedPaste keeps paste framing active until the closing marker
