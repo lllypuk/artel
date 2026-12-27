@@ -47,7 +47,7 @@ func TestTUIReadOnlyModeZeroPOSTs(t *testing.T) {
 	if _, err := c.AnswerDecision(t.Context(), reqID, decID, key, "opt-1"); !errors.Is(err, ErrWriteModeDisabled) {
 		t.Fatalf("AnswerDecision in read-only mode: got %v, want ErrWriteModeDisabled", err)
 	}
-	if _, err := c.DecideRequestPlan(t.Context(), reqID, key, 1, domain.PlanDecisionApprove, "", ""); !errors.Is(err, ErrWriteModeDisabled) {
+	if _, err := c.DecideRequestPlan(t.Context(), reqID, key, 1, domain.PlanDecisionApprove, "", domain.PlanApprovalAwaitingApproval, ""); !errors.Is(err, ErrWriteModeDisabled) {
 		t.Fatalf("DecideRequestPlan in read-only mode: got %v, want ErrWriteModeDisabled", err)
 	}
 	if _, err := c.RetryRequestResearch(t.Context(), reqID, key, 0, uuid.NewV4().String(), ""); !errors.Is(err, ErrWriteModeDisabled) {
@@ -404,11 +404,17 @@ func testWriteModalRejectNoteAndPaste(t *testing.T) {
 	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
 	_ = s.HandleKey(Key{Code: KeyEnter}, 30)
 	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 30)
-	if m.FrozenBlockID != pa.BlockID {
-		t.Fatalf("blocked plan reject must lock FrozenBlockID=%q, got %q", pa.BlockID, m.FrozenBlockID)
+	if m.FrozenBlockID != pa.BlockID || m.FrozenStatus != domain.PlanApprovalResearchBlocked {
+		t.Fatalf("blocked plan reject must lock FrozenStatus=research_blocked and FrozenBlockID=%q, got status=%q block=%q", pa.BlockID, m.FrozenStatus, m.FrozenBlockID)
 	}
 
-	// 2. awaiting_approval reject also requires nonblank note and resets scroll.
+	testWriteModalAwaitingRejectStatusFence(t, reqID)
+}
+
+func testWriteModalAwaitingRejectStatusFence(t *testing.T, reqID string) {
+	// 2. awaiting_approval reject also requires nonblank note, resets scroll,
+	// locks FrozenStatus=awaiting_approval, and sends expected_status so a
+	// concurrent transition to research_blocked v1 returns HTTP 409 and preserves draft.
 	s2 := NewState("http://127.0.0.1:7331")
 	s2.WriteEnabled = true
 	paAwait := &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalAwaitingApproval, CurrentProposalVersion: 1}
@@ -420,6 +426,32 @@ func testWriteModalRejectNoteAndPaste(t *testing.T) {
 	m2 := s2.CurrentView().WriteModal
 	if m2.Stage != WriteStageSelect || m2.ErrorMessage == "" || s2.CurrentView().Scroll != 0 {
 		t.Fatalf("blank awaiting_approval reject must reset scroll and stay in Select, got stage=%s err=%q scroll=%d", m2.Stage, m2.ErrorMessage, s2.CurrentView().Scroll)
+	}
+	_ = s2.HandleKey(Key{Code: KeyRune, Rune: 'e'}, 30)
+	_ = s2.HandleKey(Key{Code: KeyPaste, Text: "Do not proceed with v1"}, 30)
+	_ = s2.HandleKey(Key{Code: KeyEnter}, 30)
+	_ = s2.HandleKey(Key{Code: KeyEnter}, 30)
+	_ = s2.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 30)
+	if m2.FrozenStatus != domain.PlanApprovalAwaitingApproval || m2.FrozenBlockID != "" {
+		t.Fatalf("awaiting_approval reject must freeze expected_status=awaiting_approval without block_id, got status=%q block=%q", m2.FrozenStatus, m2.FrozenBlockID)
+	}
+	var gotBody map[string]any
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"conflict","message":"plan approval status changed; refresh before deciding"}`))
+	}))
+	c := newTestTUIClient(t, srv.URL, true)
+	_, err := c.DecideRequestPlan(t.Context(), m2.RequestID, m2.IdempotencyKey, m2.FrozenVersion, m2.FrozenPlanDecision, m2.FrozenNote, m2.FrozenStatus, m2.FrozenBlockID)
+	if gotBody["expected_status"] != domain.PlanApprovalAwaitingApproval {
+		t.Fatalf("expected wire expected_status=awaiting_approval, got %+v", gotBody)
+	}
+	if _, hasBlock := gotBody["expected_block_id"]; hasBlock {
+		t.Fatalf("awaiting_approval reject must omit expected_block_id, got %+v", gotBody)
+	}
+	reloadAct := s2.ApplyWriteSubmitResult(WriteSubmitResult{OpSeq: m2.OpSeq, Err: err})
+	if reloadAct.Kind != ActionLoadWriteTarget || m2.Stage != WriteStageConflict || m2.Note != "Do not proceed with v1" {
+		t.Fatalf("409 on awaiting->research_blocked transition must enter Conflict, trigger reload, and preserve draft; got act=%+v stage=%s note=%q", reloadAct, m2.Stage, m2.Note)
 	}
 
 	// 3. Plan approval gate takes precedence over an open question on the same request.

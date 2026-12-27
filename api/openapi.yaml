@@ -832,6 +832,7 @@ paths:
                     expected_version: {type: integer, format: int64, minimum: 1}
                     decision: {type: string, enum: [approve]}
                     note: {type: string, maxLength: 8192, description: Optional trimmed UTF-8 note up to 8192 bytes.}
+                    expected_status: {type: string, enum: [awaiting_approval]}
                 - type: object
                   additionalProperties: false
                   required: [expected_version, decision, note]
@@ -839,6 +840,7 @@ paths:
                     expected_version: {type: integer, format: int64, minimum: 1}
                     decision: {type: string, enum: [revise]}
                     note: {type: string, minLength: 1, maxLength: 8192, description: Required non-blank trimmed UTF-8 note up to 8192 bytes.}
+                    expected_status: {type: string, enum: [awaiting_approval]}
                 - type: object
                   additionalProperties: false
                   required: [expected_version, decision, note]
@@ -846,6 +848,7 @@ paths:
                     expected_version: {type: integer, format: int64, minimum: 0}
                     decision: {type: string, enum: [reject]}
                     note: {type: string, minLength: 1, maxLength: 8192, description: Required non-blank trimmed UTF-8 note up to 8192 bytes.}
+                    expected_status: {type: string, enum: [awaiting_approval, research_blocked]}
                     expected_block_id: {$ref: '#/components/schemas/UUID'}
       responses:
         '200':

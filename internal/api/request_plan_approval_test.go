@@ -253,15 +253,42 @@ func assertHTTPRejectBlockedAfterV1(t *testing.T, f *workAPI, rev1 string) {
 	if blockedV2.PlanApproval == nil || blockedV2.PlanApproval.BlockID == "" {
 		t.Fatalf("expected non-empty block_id on blocked v2: %+v", blockedV2.PlanApproval)
 	}
+	// Validation: empty/invalid expected_status or conflicting combinations return 400.
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "reject", "note": "Empty status", "expected_status": "",
+	}, 400)
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "reject", "note": "Block on awaiting", "expected_status": domain.PlanApprovalAwaitingApproval, "expected_block_id": blockedV2.PlanApproval.BlockID,
+	}, 400)
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "approve", "expected_status": domain.PlanApprovalResearchBlocked,
+	}, 400)
+	// Stale reject prepared while v1 was awaiting_approval must fail with 409
+	// once v1 was revised and follow-up research entered research_blocked (still v1).
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "decision": "reject", "note": "Stale awaiting reject", "expected_status": domain.PlanApprovalAwaitingApproval,
+	}, 409)
+	stillBlockedV2 := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqBlockedV2.ID, "", nil, 200))
+	if stillBlockedV2.State != "todo" || stillBlockedV2.PlanApproval == nil || stillBlockedV2.PlanApproval.Status != domain.PlanApprovalResearchBlocked {
+		t.Fatalf("stale awaiting_approval reject mutated blocked request: %+v", stillBlockedV2)
+	}
 	// Stale expected_block_id on blocked-plan rejection must fail with 409 without rejecting.
 	f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
-		"expected_version": 1, "decision": "reject", "note": "Stale reject", "expected_block_id": uuid.NewV4().String(),
+		"expected_version": 1, "decision": "reject", "note": "Stale reject", "expected_status": domain.PlanApprovalResearchBlocked, "expected_block_id": uuid.NewV4().String(),
 	}, 409)
-	rejBlocked := workDecode[domain.RequestPlanDecisionResult](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", uuid.NewV4().String(), map[string]any{
-		"expected_version": 1, "decision": "reject", "note": "Abandon blocked v2", "expected_block_id": blockedV2.PlanApproval.BlockID,
-	}, 200))
+	rejKey := uuid.NewV4().String()
+	rejPayload := map[string]any{
+		"expected_version": 1, "decision": "reject", "note": "Abandon blocked v2",
+		"expected_status": domain.PlanApprovalResearchBlocked, "expected_block_id": blockedV2.PlanApproval.BlockID,
+	}
+	rejBlocked := workDecode[domain.RequestPlanDecisionResult](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", rejKey, rejPayload, 200))
 	if rejBlocked.Request.State != domain.RequestPlanRejected || rejBlocked.Proposal != nil {
 		t.Fatalf("unexpected blocked-after-v1 reject result: %+v", rejBlocked)
+	}
+	// Idempotent replay with the same key and expected_status still returns 200 after transition.
+	rejReplay := workDecode[domain.RequestPlanDecisionResult](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqBlockedV2.ID+"/plan-decision", rejKey, rejPayload, 200))
+	if rejReplay.Request.State != domain.RequestPlanRejected {
+		t.Fatalf("unexpected replay result: %+v", rejReplay)
 	}
 	// Verify v1's prior revise decision and note remain intact after rejecting blocked v2.
 	v1After := workDecode[domain.RequestProposalList](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqBlockedV2.ID+"/proposals?version=1", "", nil, 200))

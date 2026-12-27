@@ -181,8 +181,9 @@ func (c *Client) AnswerDecision(ctx context.Context, requestID, decisionID, idem
 }
 
 // DecideRequestPlan submits an owner plan approval decision via POST /acp/v1/requests/{id}/plan-decision.
-// When rejecting a research_blocked request, expectedBlockID fences the transaction against ABA block changes.
-func (c *Client) DecideRequestPlan(ctx context.Context, requestID, idempotencyKey string, expectedVersion int64, decision, note, expectedBlockID string) (domain.RequestPlanDecisionResult, error) {
+// expectedStatus fences awaiting_approval vs research_blocked transitions; when rejecting a
+// research_blocked request, expectedBlockID also fences the transaction against ABA block changes.
+func (c *Client) DecideRequestPlan(ctx context.Context, requestID, idempotencyKey string, expectedVersion int64, decision, note, expectedStatus, expectedBlockID string) (domain.RequestPlanDecisionResult, error) {
 	if !c.WriteEnabled() {
 		return domain.RequestPlanDecisionResult{}, ErrWriteModeDisabled
 	}
@@ -195,6 +196,9 @@ func (c *Client) DecideRequestPlan(ctx context.Context, requestID, idempotencyKe
 	}
 	if strings.TrimSpace(note) != "" {
 		payload["note"] = strings.TrimSpace(note)
+	}
+	if expectedStatus != "" {
+		payload["expected_status"] = expectedStatus
 	}
 	if expectedBlockID != "" {
 		payload["expected_block_id"] = expectedBlockID

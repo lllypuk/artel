@@ -96,10 +96,14 @@ func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *st
 		return
 	}
 	var in store.PlanDecisionInput
-	allowed := []string{"expected_version", "decision", "note", "expected_block_id"}
+	allowed := []string{"expected_version", "decision", "note", "expected_status", "expected_block_id"}
 	required := []string{"expected_version", "decision"}
 	fields, ok := decodeResultJSONFields(w, r, &in, allowed, required)
 	if !ok {
+		return
+	}
+	if _, hasStatus := fields["expected_status"]; hasStatus && in.ExpectedStatus != domain.PlanApprovalAwaitingApproval && in.ExpectedStatus != domain.PlanApprovalResearchBlocked {
+		publicError(w, domain.Invalid("expected_status must be awaiting_approval or research_blocked"))
 		return
 	}
 	if _, hasBlockID := fields["expected_block_id"]; hasBlockID && !validCanonicalNonNilUUID(in.ExpectedBlockID) {

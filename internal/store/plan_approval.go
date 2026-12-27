@@ -39,6 +39,7 @@ type PlanDecisionInput struct {
 	ExpectedVersion     int64  `json:"expected_version"`
 	Decision            string `json:"decision"`
 	Note                string `json:"note,omitempty"`
+	ExpectedStatus      string `json:"expected_status,omitempty"`
 	ExpectedBlockID     string `json:"expected_block_id,omitempty"`
 	ResearchUnavailable bool   `json:"-"`
 }
@@ -674,6 +675,24 @@ func validatePlanDecisionInput(requestID, key string, in PlanDecisionInput) erro
 	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, needNote) {
 		return domain.Invalid("valid UTF-8 note within 8192 bytes required for revise/reject")
 	}
+	return validatePlanDecisionFences(in)
+}
+
+func validatePlanDecisionFences(in PlanDecisionInput) error {
+	if in.ExpectedStatus != "" {
+		if in.ExpectedStatus != domain.PlanApprovalAwaitingApproval && in.ExpectedStatus != domain.PlanApprovalResearchBlocked {
+			return domain.Invalid("expected_status must be awaiting_approval or research_blocked")
+		}
+		if in.ExpectedStatus == domain.PlanApprovalResearchBlocked && in.Decision != domain.PlanDecisionReject {
+			return domain.Invalid("expected_status=research_blocked is only valid for reject")
+		}
+		if in.ExpectedStatus == domain.PlanApprovalAwaitingApproval && in.ExpectedVersion == 0 {
+			return domain.Invalid("positive expected_version required for awaiting_approval")
+		}
+		if in.ExpectedStatus == domain.PlanApprovalAwaitingApproval && in.ExpectedBlockID != "" {
+			return domain.Invalid("expected_block_id is only valid for research_blocked reject")
+		}
+	}
 	if in.ExpectedBlockID != "" {
 		if in.Decision != domain.PlanDecisionReject {
 			return domain.Invalid("expected_block_id is only valid for reject")
@@ -712,7 +731,7 @@ func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in
 	if in.Decision == domain.PlanDecisionRevise && in.ResearchUnavailable {
 		return Result{}, domain.Conflict("trusted native research profile is not configured for project")
 	}
-	req, prop, err := loadAwaitingPlanDecisionTx(ctx, tx, requestID, in.Decision, in.ExpectedVersion, in.ExpectedBlockID)
+	req, prop, err := loadAwaitingPlanDecisionTx(ctx, tx, requestID, in.Decision, in.ExpectedVersion, in.ExpectedBlockID, in.ExpectedStatus)
 	if err != nil {
 		return Result{}, err
 	}
@@ -733,7 +752,7 @@ func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in
 	return result, tx.Commit()
 }
 
-func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, decision string, expectedVersion int64, expectedBlockID string) (domain.Request, *domain.RequestProposal, error) {
+func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, decision string, expectedVersion int64, expectedBlockID, expectedStatus string) (domain.Request, *domain.RequestProposal, error) {
 	req, err := loadWorkRequestTx(ctx, tx, requestID)
 	if err != nil {
 		return domain.Request{}, nil, err
@@ -750,12 +769,12 @@ func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, deci
 	if req.PlanApproval == nil || !req.PlanApproval.Required {
 		return domain.Request{}, nil, domain.Conflict("request does not require plan approval")
 	}
+	if expectedStatus != "" && req.PlanApproval.Status != expectedStatus {
+		return domain.Request{}, nil, domain.Conflict("plan approval status changed; refresh before deciding")
+	}
 	if decision == domain.PlanDecisionReject && req.PlanApproval.Status == domain.PlanApprovalResearchBlocked &&
 		req.PlanApproval.CurrentProposalVersion == expectedVersion {
-		if expectedBlockID != "" && req.PlanApproval.BlockID != expectedBlockID {
-			return domain.Request{}, nil, domain.Conflict("research block changed; refresh before deciding")
-		}
-		if err := ensureNoActiveExecutionForPlanChangeTx(ctx, tx, requestID); err != nil {
+		if err := verifyBlockedPlanRejectTx(ctx, tx, req, expectedBlockID); err != nil {
 			return domain.Request{}, nil, err
 		}
 		return req, nil, nil
@@ -777,6 +796,13 @@ func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID, deci
 		return domain.Request{}, nil, domain.Conflict("proposal version already decided")
 	}
 	return req, &prop, nil
+}
+
+func verifyBlockedPlanRejectTx(ctx context.Context, tx *sql.Tx, req domain.Request, expectedBlockID string) error {
+	if expectedBlockID != "" && req.PlanApproval.BlockID != expectedBlockID {
+		return domain.Conflict("research block changed; refresh before deciding")
+	}
+	return ensureNoActiveExecutionForPlanChangeTx(ctx, tx, req.ID)
 }
 
 func (t *requestTx) applyPlanDecisionTx(prop *domain.RequestProposal, in PlanDecisionInput) (domain.RequestPlanDecisionResult, error) {

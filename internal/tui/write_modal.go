@@ -53,6 +53,7 @@ type WriteModalState struct {
 	RequestGoal     string
 	DecisionID      string
 	ExpectedVersion int64
+	ExpectedStatus  string
 	ExpectedBlockID string
 
 	// Loaded target detail for user inspection.
@@ -80,6 +81,7 @@ type WriteModalState struct {
 	FrozenPlanDecision string
 	FrozenNote         string
 	FrozenVersion      int64
+	FrozenStatus       string
 	FrozenBlockID      string
 
 	StatusMessage   string
@@ -189,6 +191,7 @@ func (s *State) openWriteModalForPlan(requestID, projectName, requestGoal string
 		paCopy := *pa
 		m.PlanApproval = &paCopy
 		m.ExpectedVersion = paCopy.CurrentProposalVersion
+		m.ExpectedStatus = paCopy.Status
 		m.ExpectedBlockID = paCopy.BlockID
 	}
 	if kind == WriteKindResearchRetry {
@@ -441,6 +444,7 @@ func (m *WriteModalState) applyLoadedPlan(pa *domain.RequestPlanApproval, prop *
 		m.Proposal = nil
 	}
 	m.ExpectedVersion = paCopy.CurrentProposalVersion
+	m.ExpectedStatus = paCopy.Status
 	m.ExpectedBlockID = paCopy.BlockID
 	if m.Stage == WriteStageConflict {
 		m.ConflictReloadPending = false
@@ -942,8 +946,10 @@ func (m *WriteModalState) lockSubmissionPayload() {
 		m.FrozenVersion = m.ExpectedVersion
 		m.FrozenNote = strings.TrimSpace(m.Note)
 		if m.Kind == WriteKindResearchRetry && m.PlanAction == domain.PlanDecisionReject {
+			m.FrozenStatus = domain.PlanApprovalResearchBlocked
 			m.FrozenBlockID = m.ExpectedBlockID
 		} else {
+			m.FrozenStatus = domain.PlanApprovalAwaitingApproval
 			m.FrozenBlockID = ""
 		}
 	}
