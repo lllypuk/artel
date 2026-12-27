@@ -18,7 +18,8 @@ import (
 
 const requestProposalsHelp = `Usage: artelctl requests proposals [flags]
 Read the plan approval status and immutable read-only research proposal history
-for a request.`
+for a request. Pass --latest or --version N to fetch a single proposal cleanly
+within bounded response limits.`
 
 const requestPlanDecisionHelp = `Usage: artelctl requests plan-decision [flags]
 Owner-only: record an explicit decision (approve|revise|reject) pinned to
@@ -44,6 +45,14 @@ func runRequestProposals(args []string, out, errOut io.Writer) int {
 	fs, c := newRequestPlanCLI("proposals", http.MethodGet, errOut)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&c.format, "format", outputFormatJSON, "output format (json|text)")
+	var versionStr string
+	var versionSet, latest bool
+	fs.Func("version", "specific proposal version to read (>= 1; cannot combine with --latest)", func(value string) error {
+		versionSet = true
+		versionStr = value
+		return nil
+	})
+	fs.BoolVar(&latest, "latest", false, "return only the latest proposal version (cannot combine with --version)")
 	fs.Usage = func() {
 		_, _ = fmt.Fprintln(fs.Output(), requestProposalsHelp)
 		_, _ = fmt.Fprintln(fs.Output())
@@ -62,6 +71,18 @@ func runRequestProposals(args []string, out, errOut io.Writer) int {
 	if !validOutputFormat(c.format) {
 		return resultFail(errOut, "requests", 2, "invalid --format (expected json or text)")
 	}
+	if versionSet && latest {
+		return resultFail(errOut, "requests", 2, "cannot combine --version and --latest")
+	}
+	if versionSet {
+		v, err := strconv.ParseInt(versionStr, 10, 64)
+		if err != nil || v < 1 {
+			return resultFail(errOut, "requests", 2, "positive --version required")
+		}
+		c.query.Set("version", strconv.FormatInt(v, 10))
+	} else if latest {
+		c.query.Set("latest", "true")
+	}
 	client, err := c.client()
 	if err != nil {
 		return resultFail(errOut, "requests", 1, err.Error())
@@ -71,8 +92,12 @@ func runRequestProposals(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(reqID) {
 		return resultFail(errOut, "requests", 2, "invalid request identifier")
 	}
+	path := "/acp/v1/requests/" + reqID + "/proposals"
+	if len(c.query) > 0 {
+		path += "?" + c.query.Encode()
+	}
 	var data json.RawMessage
-	if err := client.requestPlan(http.MethodGet, "/acp/v1/requests/"+reqID+"/proposals", "", nil, &data); err != nil {
+	if err := client.requestPlan(http.MethodGet, path, "", nil, &data); err != nil {
 		return resultFail(errOut, "requests", 1, err.Error())
 	}
 	if c.format == outputFormatText {
@@ -104,10 +129,10 @@ func parseOwnerPlanFlags(command, help string, args []string, out io.Writer) (ow
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	if command == "plan-decision" {
-		fs.Func("expected-version", "required proposal version being decided (>= 1)", func(value string) error {
+		fs.Func("expected-version", "required proposal version being decided (>= 1; or 0 to reject research_blocked without proposals)", func(value string) error {
 			v, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || v < 1 {
-				return errors.New("positive --expected-version required")
+			if err != nil || v < 0 {
+				return errors.New("non-negative --expected-version required")
 			}
 			opts.expectedVersion = v
 			opts.versionSet = true
@@ -188,8 +213,8 @@ func runRequestPlanDecision(args []string, out, errOut io.Writer) int {
 	if errMsg != "" {
 		return resultFail(errOut, "requests", 2, errMsg)
 	}
-	if !opts.versionSet || !domain.ValidPlanDecision(opts.decision) {
-		return resultFail(errOut, "requests", 2, "positive --expected-version and --decision (approve|revise|reject) required")
+	if !opts.versionSet || !domain.ValidPlanDecision(opts.decision) || (opts.expectedVersion == 0 && opts.decision != domain.PlanDecisionReject) {
+		return resultFail(errOut, "requests", 2, "valid --decision (approve|revise|reject) and positive --expected-version (or 0 to reject research_blocked without proposals) required")
 	}
 	note := strings.TrimSpace(opts.note)
 	needNote := opts.decision == domain.PlanDecisionRevise || opts.decision == domain.PlanDecisionReject
@@ -214,7 +239,9 @@ func runRequestPlanDecision(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return resultFail(errOut, "requests", 1, formatOwnerRequestPUTError(err, key))
 	}
-	if receipt.Request.ID != opts.requestID || receipt.Proposal.Version != opts.expectedVersion || receipt.Proposal.Decision != opts.decision {
+	if receipt.Request.ID != opts.requestID ||
+		(opts.expectedVersion == 0 && receipt.Proposal != nil) ||
+		(opts.expectedVersion > 0 && (receipt.Proposal == nil || receipt.Proposal.Version != opts.expectedVersion || receipt.Proposal.Decision != opts.decision)) {
 		return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 	}
 	return printCommittedResult(out, errOut, "requests", strings.TrimSpace(string(raw)), receipt.Request.ID, key)

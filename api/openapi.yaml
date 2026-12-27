@@ -115,9 +115,6 @@ paths:
                   type: array
                   maxItems: 16
                   items: {$ref: '#/components/schemas/AcceptanceCheckSpec'}
-                require_plan_approval:
-                  type: boolean
-                  description: Optional per-request gate. When true, the daemon runs read-only research via the trusted native research profile and waits for explicit owner plan approval before implementation starts.
       responses:
         '200':
           description: Follow-up request created with pinned base revision and live team suggestion
@@ -793,11 +790,14 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     get:
       operationId: listRequestProposals
-      description: Read the plan approval status and immutable read-only research proposal versions prepared for owner plan approval.
+      description: Read the plan approval status and immutable read-only research proposal versions prepared for owner plan approval. Use version or latest=true for bounded single-proposal reads.
       security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: version, in: query, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: latest, in: query, schema: {type: boolean, enum: [true]}}
       responses:
         '200':
-          description: Plan approval status and immutable proposal history in ascending version order
+          description: Plan approval status and immutable proposal history in ascending version order (or the requested single version)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RequestProposalList'}
@@ -812,6 +812,8 @@ paths:
         coordinator with the approved proposal. Revising records the note and queues a fresh
         read-only research proposal. Rejecting records the note, terminates the request cleanly
         (state=rejected), and atomically cancels any linked open flow unit on this latest attempt.
+        Reject with expected_version=0 is also accepted when plan_approval is research_blocked
+        with no proposals yet. Note limits are enforced by the daemon in trimmed UTF-8 bytes (<= 8192).
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -820,13 +822,28 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [expected_version, decision]
-              properties:
-                expected_version: {type: integer, format: int64, minimum: 1}
-                decision: {type: string, enum: [approve, revise, reject]}
-                note: {type: string, maxLength: 8192}
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [expected_version, decision]
+                  properties:
+                    expected_version: {type: integer, format: int64, minimum: 1}
+                    decision: {type: string, enum: [approve]}
+                    note: {type: string, maxLength: 8192, description: Optional trimmed UTF-8 note up to 8192 bytes.}
+                - type: object
+                  additionalProperties: false
+                  required: [expected_version, decision, note]
+                  properties:
+                    expected_version: {type: integer, format: int64, minimum: 1}
+                    decision: {type: string, enum: [revise]}
+                    note: {type: string, minLength: 1, maxLength: 8192, description: Required non-blank trimmed UTF-8 note up to 8192 bytes.}
+                - type: object
+                  additionalProperties: false
+                  required: [expected_version, decision, note]
+                  properties:
+                    expected_version: {type: integer, format: int64, minimum: 0}
+                    decision: {type: string, enum: [reject]}
+                    note: {type: string, minLength: 1, maxLength: 8192, description: Required non-blank trimmed UTF-8 note up to 8192 bytes.}
       responses:
         '200':
           description: Updated request and decided proposal version or original idempotent receipt
@@ -3568,9 +3585,12 @@ components:
       properties:
         request_id: {$ref: '#/components/schemas/UUID'}
         plan_approval:
-          nullable: true
-          allOf:
+          oneOf:
             - {$ref: '#/components/schemas/RequestPlanApproval'}
+            - type: object
+              nullable: true
+              enum: [null]
+              description: Null for requests that do not require plan approval.
         proposals:
           type: array
           items: {$ref: '#/components/schemas/RequestProposal'}
@@ -3580,7 +3600,13 @@ components:
       required: [request, proposal]
       properties:
         request: {$ref: '#/components/schemas/WorkRequest'}
-        proposal: {$ref: '#/components/schemas/RequestProposal'}
+        proposal:
+          oneOf:
+            - {$ref: '#/components/schemas/RequestProposal'}
+            - type: object
+              nullable: true
+              enum: [null]
+              description: Null when rejecting a research_blocked request before any proposal version exists.
     WorkCardDependencyAcceptance:
       type: object
       additionalProperties: false
@@ -4000,7 +4026,20 @@ components:
         event_id: {$ref: '#/components/schemas/UUID'}
         seq: {type: integer, format: int64, minimum: 1}
         instance_id: {$ref: '#/components/schemas/UUID'}
-        kind: {type: string, enum: [plan_proposal_ready, plan_approved, plan_revision_requested, plan_rejected]}
+        kind: {type: string, enum: [plan_proposal_ready, plan_approved, plan_revision_requested]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        proposal_version: {type: integer, format: int64, minimum: 1}
+    WorkRequestPlanRejectedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [plan_rejected]}
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
@@ -4026,6 +4065,7 @@ components:
         - {$ref: '#/components/schemas/WorkRequestCompletedEvent'}
         - {$ref: '#/components/schemas/WorkRequestClosedExternalEvent'}
         - {$ref: '#/components/schemas/WorkRequestPlanProposalEvent'}
+        - {$ref: '#/components/schemas/WorkRequestPlanRejectedEvent'}
         - {$ref: '#/components/schemas/WorkRequestPlanResearchBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestACPBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}

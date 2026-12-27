@@ -325,6 +325,26 @@ func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	return &copyP
 }
 
+// HasActiveNativeResearch reports whether projectID currently has an active
+// loaded ACP runtime entry with a valid native research profile.
+func (w *RequestWorkspaces) HasActiveNativeResearch(projectID string) bool {
+	if w == nil {
+		return false
+	}
+	w.policiesMu.RLock()
+	rt := w.runtime
+	w.policiesMu.RUnlock()
+	if rt == nil {
+		return false
+	}
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return false
+	}
+	proj, ok := loadedProjectFromSnapshot(snap, projectID)
+	return ok && proj.Research != nil && proj.Research.ValidNative()
+}
+
 func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
 	w.policiesMu.RLock()
 	rt := w.runtime
@@ -916,7 +936,10 @@ func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, re
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.
-func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
+func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, target store.RequestTarget, in *store.RequestInput) (*store.ReviewPolicy, *store.AcceptanceCheckPolicy) {
+	if target.Action == "create" && in.RequirePlanApproval && !w.HasActiveNativeResearch(in.ProjectID) {
+		in.ResearchUnavailable = true
+	}
 	var policy *store.ReviewPolicy
 	var checksPolicy *store.AcceptanceCheckPolicy
 	if target.Action == "request-review" {
@@ -933,6 +956,11 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 			checksPolicy = &store.AcceptanceCheckPolicy{Unavailable: true}
 		}
 	}
+	return policy, checksPolicy
+}
+
+func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
+	policy, checksPolicy := w.resolveInitialMutatePolicies(ctx, target, &in)
 	plan, err := w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
 		return store.Result{}, err
@@ -951,6 +979,9 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
+	if target.Action == "create" && in.RequirePlanApproval && !w.HasActiveNativeResearch(in.ProjectID) {
+		in.ResearchUnavailable = true
+	}
 	if target.Action == "request-review" {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}

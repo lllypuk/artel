@@ -112,7 +112,7 @@ func normalizeConcurrencyLimit(limit int) int {
 
 // ListProjectOpenWorkspaces returns the registered root_path for projectID (if
 // active) and the distinct candidate workspaces of ready pending revmux reviews,
-// queued acceptance checks, and eligible ACP assignments, plus active root_path
+// queued acceptance checks, queued request research, and eligible ACP assignments, plus active root_path
 // entries for any extraProjectIDs/stricter neighbors and distinct unpinned
 // open/active queue and active background-operation workspaces of other
 // projects so callers can refresh missing live Git repository identities before

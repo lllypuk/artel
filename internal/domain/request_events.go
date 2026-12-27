@@ -225,7 +225,11 @@ func (e RequestEvent) hasNonPlanMetadata() bool {
 }
 
 func (e RequestEvent) validatePlanProposalEvent() error {
-	if e.hasNonPlanMetadata() || e.ProposalVersion < 1 || e.ReasonCode != "" {
+	minVersion := int64(1)
+	if e.Kind == RequestEventPlanRejected {
+		minVersion = 0
+	}
+	if e.hasNonPlanMetadata() || e.ProposalVersion < minVersion || e.ReasonCode != "" {
 		return Invalid("invalid plan approval event metadata")
 	}
 	return nil

@@ -79,6 +79,7 @@ type RequestInput struct {
 	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
 	ResponderKind       string                       `json:"responder_kind,omitempty"`
 	RequirePlanApproval bool                         `json:"require_plan_approval,omitempty"`
+	ResearchUnavailable bool                         `json:"-"`
 	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
 	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
 	Notes               []string                     `json:"notes,omitempty"`
@@ -690,26 +691,12 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
 		CreatedAt:       t.now,
 	}
-	var researchOpID string
-	if in.RequirePlanApproval {
-		researchOpID = uuid.NewV4().String()
-		r.PlanApproval = &domain.RequestPlanApproval{
-			Required:          true,
-			Status:            domain.PlanApprovalPendingProposal,
-			ActiveOperationID: researchOpID,
-		}
-	}
+	researchOpID := initCreateRequestPlanApproval(&r, in)
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
 		return nil, err
 	}
-	if researchOpID != "" {
-		workspace, err := queueWorkspaceForRequestTx(t.ctx, t.tx, r.ID, r.ProjectID)
-		if err != nil {
-			return nil, err
-		}
-		if err := enqueueRequestResearchWithIDTx(t.ctx, t.tx, researchOpID, r.ProjectID, r.ID, workspace, 0, "", t.now); err != nil {
-			return nil, err
-		}
+	if err := t.persistCreateRequestPlanApproval(r, researchOpID); err != nil {
+		return nil, err
 	}
 	if len(mergedChecks) > 0 {
 		criteria, err := persistRequestAcceptanceCriteriaTx(t.ctx, t.tx, r.ID, r.ProjectID, mergedChecks, t.now)
@@ -726,6 +713,47 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+func initCreateRequestPlanApproval(r *domain.Request, in RequestInput) string {
+	if !in.RequirePlanApproval {
+		return ""
+	}
+	if in.ResearchUnavailable {
+		r.PlanApproval = &domain.RequestPlanApproval{
+			Required:        true,
+			Status:          domain.PlanApprovalResearchBlocked,
+			BlockReasonCode: "research_profile_missing",
+		}
+		return ""
+	}
+	opID := uuid.NewV4().String()
+	r.PlanApproval = &domain.RequestPlanApproval{
+		Required:          true,
+		Status:            domain.PlanApprovalPendingProposal,
+		ActiveOperationID: opID,
+	}
+	return opID
+}
+
+func (t *requestTx) persistCreateRequestPlanApproval(r domain.Request, researchOpID string) error {
+	if researchOpID != "" {
+		workspace, err := queueWorkspaceForRequestTx(t.ctx, t.tx, r.ID, r.ProjectID)
+		if err != nil {
+			return err
+		}
+		return enqueueRequestResearchWithIDTx(t.ctx, t.tx, researchOpID, r.ProjectID, r.ID, workspace, 0, "", t.now)
+	}
+	if r.PlanApproval != nil && r.PlanApproval.Status == domain.PlanApprovalResearchBlocked {
+		return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+			Kind:       domain.RequestEventPlanResearchBlocked,
+			RequestID:  r.ID,
+			ProjectID:  r.ProjectID,
+			OccurredAt: t.now,
+			ReasonCode: r.PlanApproval.BlockReasonCode,
+		})
+	}
+	return nil
 }
 
 func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {

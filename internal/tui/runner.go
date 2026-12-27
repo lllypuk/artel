@@ -846,12 +846,23 @@ func (info *cardHistoryContextInfo) mergeFrame(frame ViewFrame, requestID, cardI
 		}
 	}
 	if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID {
-		if req := frame.Request.Request; req != nil && req.ExternalClosure != nil {
-			info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.ExternalClosure.ClosedAt)
-		}
+		info.mergeRequestClosure(frame.Request.Request)
 	}
-	if info.externalClosedAt != "" {
+	if info.externalClosedAt != "" && info.reqState != domain.RequestPlanRejected {
 		info.reqState = domain.RequestClosedExternal
+	}
+}
+
+func (info *cardHistoryContextInfo) mergeRequestClosure(req *domain.Request) {
+	if req == nil {
+		return
+	}
+	if req.ExternalClosure != nil {
+		info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.ExternalClosure.ClosedAt)
+	}
+	if req.State == domain.RequestPlanRejected && req.PlanApproval != nil && req.PlanApproval.RejectedAt != "" {
+		info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.PlanApproval.RejectedAt)
+		info.reqState = domain.RequestPlanRejected
 	}
 }
 

@@ -68,7 +68,7 @@ func writeCoordPromptCaptureFixture(t *testing.T) (scriptPath, promptFile string
 	promptFile = filepath.Join(t.TempDir(), "coord-prompt.txt")
 	scriptPath = filepath.Join(t.TempDir(), "coord_prompt_capture.py")
 	coordPy := `#!/usr/bin/python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 prompt_out = Path(sys.argv[1])
@@ -105,7 +105,9 @@ for raw in sys.stdin:
         send({"id": call["id"], "result": {"configOptions": opts()}})
     elif m == "session/prompt":
         parts = [p.get("text", "") for p in call["params"].get("prompt", []) if isinstance(p, dict)]
-        prompt_out.write_text("\n".join(parts), encoding="utf-8")
+        tmp = prompt_out.with_suffix(".tmp")
+        tmp.write_text("\n".join(parts), encoding="utf-8")
+        os.replace(tmp, prompt_out)
         send({"id": call["id"], "result": {"stopReason": "end_turn"}})
 `
 	if err := os.WriteFile(scriptPath, []byte(coordPy), 0o600); err != nil {

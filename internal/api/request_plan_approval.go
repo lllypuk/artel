@@ -3,13 +3,14 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
-func mountRequestPlanApproval(mux *http.ServeMux, s *store.Store, claimActivity *app.ACPClaimActivityTracker) {
+func mountRequestPlanApproval(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/requests/{request}/proposals", func(w http.ResponseWriter, r *http.Request) {
 		handleListRequestProposals(w, r, s, claimActivity)
 	})
@@ -17,11 +18,46 @@ func mountRequestPlanApproval(mux *http.ServeMux, s *store.Store, claimActivity 
 		handlePostRequestPlanDecision(w, r, s)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/research-retry", func(w http.ResponseWriter, r *http.Request) {
-		handlePostRequestResearchRetry(w, r, s)
+		handlePostRequestResearchRetry(w, r, s, workspaces)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/plan-reapproval", func(w http.ResponseWriter, r *http.Request) {
 		handlePostRequestPlanReapproval(w, r, s)
 	})
+}
+
+func parseRequestProposalsQuery(r *http.Request) (store.RequestProposalListOptions, error) {
+	if r.URL.RawQuery == "" {
+		return store.RequestProposalListOptions{}, nil
+	}
+	params, err := parseStrictQueryParams(r)
+	if err != nil {
+		return store.RequestProposalListOptions{}, err
+	}
+	var opts store.RequestProposalListOptions
+	for name, values := range params {
+		if len(values) != 1 {
+			return store.RequestProposalListOptions{}, domain.Invalid("invalid request query")
+		}
+		switch name {
+		case "version":
+			v, parseErr := strconv.ParseInt(values[0], 10, 64)
+			if parseErr != nil || v < 1 {
+				return store.RequestProposalListOptions{}, domain.Invalid("positive proposal version required")
+			}
+			opts.Version = v
+		case "latest":
+			if values[0] != "true" {
+				return store.RequestProposalListOptions{}, domain.Invalid("latest query parameter must be true")
+			}
+			opts.Latest = true
+		default:
+			return store.RequestProposalListOptions{}, domain.Invalid("unknown request query")
+		}
+	}
+	if opts.Version > 0 && opts.Latest {
+		return store.RequestProposalListOptions{}, domain.Invalid("cannot combine version and latest query parameters")
+	}
+	return opts, nil
 }
 
 func handleListRequestProposals(w http.ResponseWriter, r *http.Request, s *store.Store, claimActivity *app.ACPClaimActivityTracker) {
@@ -31,11 +67,12 @@ func handleListRequestProposals(w http.ResponseWriter, r *http.Request, s *store
 		return
 	}
 	w = trackClaimActivity(w, claimActivity, target.Claim)
-	if r.URL.RawQuery != "" {
-		publicError(w, domain.Invalid("unknown request query"))
+	opts, err := parseRequestProposalsQuery(r)
+	if err != nil {
+		publicError(w, err)
 		return
 	}
-	list, err := s.ListRequestProposals(r.Context(), target)
+	list, err := s.ListRequestProposals(r.Context(), target, opts)
 	if err != nil {
 		publicError(w, err)
 		return
@@ -68,7 +105,7 @@ func handlePostRequestPlanDecision(w http.ResponseWriter, r *http.Request, s *st
 	sendStoreResult(w, res, err)
 }
 
-func handlePostRequestResearchRetry(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handlePostRequestResearchRetry(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces) {
 	m, ok := requireOwnerNoQueryMutation(w, r)
 	if !ok {
 		return
@@ -81,6 +118,11 @@ func handlePostRequestResearchRetry(w http.ResponseWriter, r *http.Request, s *s
 	var in store.RetryRequestResearchInput
 	if !decodeResultJSON(w, r, &in, []string{"note"}, nil) {
 		return
+	}
+	if projectID, err := s.RequestProjectID(r.Context(), reqID); err == nil {
+		if !workspaces.HasActiveNativeResearch(projectID) {
+			in.ResearchUnavailable = true
+		}
 	}
 	res, err := s.RetryRequestResearch(r.Context(), reqID, m.Key, in)
 	sendStoreResult(w, res, err)

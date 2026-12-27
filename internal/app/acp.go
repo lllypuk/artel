@@ -969,7 +969,7 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 		return p.w.runAcceptanceCheck(ctx, snap, work.AcceptanceCheck, proj.DeliveryChecks, p.lock)
 	}
 	if work.RequestResearch != nil {
-		return p.w.runRequestResearch(ctx, p.instance, snap, work.RequestResearch, proj.Research, p.lock, p.workspaces)
+		return p.w.runRequestResearch(ctx, p.instance, snap, proj, work.RequestResearch, claimedRepoDir, p.lock, p.workspaces)
 	}
 	a := work.Assignment
 	profile := proj.Developer
@@ -1582,7 +1582,14 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 	transportCfg := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
 	defer cleanupTurnMCPStatus(transportCfg.statusFile)
 	if a.Participant == domain.Coordinator {
-		if prop, ok, propErr := w.Database.ApprovedRequestProposal(ctx, a.RequestID); propErr == nil && ok {
+		prop, ok, propErr := w.Database.ApprovedRequestProposal(ctx, a.RequestID)
+		if propErr != nil {
+			return "approved plan proposal unavailable for coordinator turn", store.ACPTurnFinish{
+				ProfileKey:  key,
+				FailureKind: acp.FailurePreflight,
+			}, key, store.ACPTurnStart{}, nil
+		}
+		if ok {
 			turn.Prompt = appendApprovedPlanProposal(turn.Prompt, prop)
 		}
 	}

@@ -730,7 +730,7 @@ func isAssignmentQueued(
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] {
+	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || req.PlanApprovalPending() || reqBlocked[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {
@@ -1390,7 +1390,11 @@ func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedA
 			found = true
 		}
 	}
-	if consumedAt == nil {
+	if req.PlanApprovalRequired {
+		if req.PlanApprovedAt != nil {
+			consider(*req.PlanApprovedAt)
+		}
+	} else if consumedAt == nil {
 		consider(req.CreatedAt)
 	}
 	for _, c := range ds.cardsByReq[req.ID] {
@@ -2434,6 +2438,14 @@ func requestQueueInterval(r loadedRequest, w resolvedWindow) (iv timeInterval, k
 		iv = timeInterval{start: r.CreatedAt, end: end}
 		return iv, true, intervalOverlapsWindow(iv, w)
 	}
+	if r.RejectedAt != nil {
+		end := *r.RejectedAt
+		if end.Before(r.CreatedAt) {
+			end = r.CreatedAt
+		}
+		iv = timeInterval{start: r.CreatedAt, end: end}
+		return iv, true, intervalOverlapsWindow(iv, w)
+	}
 	if w.from != nil && r.CompletedAt != nil && !r.CompletedAt.After(*w.from) {
 		return timeInterval{}, true, false
 	}
@@ -2697,7 +2709,7 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 		}
 		return "todo"
 	}
-	if req.State == "todo" {
+	if req.State == "todo" || (req.RejectedAt != nil && !w.beforeEnd(*req.RejectedAt)) {
 		return "todo"
 	}
 	if !w.strictEnd && req.CompletedAt == nil && req.State == "in_progress" {

@@ -19,15 +19,22 @@ type loadedProject struct {
 }
 
 type loadedRequest struct {
-	ID               string
-	ProjectID        string
-	ProtocolVersion  string
-	State            string
-	CreatedAt        time.Time
-	StartedAt        *time.Time
-	CompletedAt      *time.Time
-	ExternalClosedAt *time.Time
-	RejectedAt       *time.Time
+	ID                   string
+	ProjectID            string
+	ProtocolVersion      string
+	State                string
+	CreatedAt            time.Time
+	StartedAt            *time.Time
+	CompletedAt          *time.Time
+	ExternalClosedAt     *time.Time
+	RejectedAt           *time.Time
+	PlanApprovalRequired bool
+	PlanApprovalStatus   string
+	PlanApprovedAt       *time.Time
+}
+
+func (r loadedRequest) PlanApprovalPending() bool {
+	return r.PlanApprovalRequired && r.PlanApprovalStatus != domain.PlanApprovalApproved
 }
 
 func (r loadedRequest) UsesReviewFlow() bool {
@@ -448,24 +455,40 @@ func scanLoadedRequest(row rowScanner) (loadedRequest, error) {
 		}
 		externalClosedAt = &t
 	}
-	var rejectedAt *time.Time
-	if r.State == domain.RequestPlanRejected && r.PlanApproval != nil && r.PlanApproval.RejectedAt != "" {
-		t, err := parseRequiredRFC3339(r.PlanApproval.RejectedAt)
-		if err != nil {
-			return loadedRequest{}, err
+	var rejectedAt, planApprovedAt *time.Time
+	var planRequired bool
+	var planStatus string
+	if r.PlanApproval != nil {
+		planRequired = r.PlanApproval.Required
+		planStatus = r.PlanApproval.Status
+		if r.State == domain.RequestPlanRejected && r.PlanApproval.RejectedAt != "" {
+			t, err := parseRequiredRFC3339(r.PlanApproval.RejectedAt)
+			if err != nil {
+				return loadedRequest{}, err
+			}
+			rejectedAt = &t
 		}
-		rejectedAt = &t
+		if r.PlanApproval.ApprovedAt != "" {
+			t, err := parseRequiredRFC3339(r.PlanApproval.ApprovedAt)
+			if err != nil {
+				return loadedRequest{}, err
+			}
+			planApprovedAt = &t
+		}
 	}
 	return loadedRequest{
-		ID:               r.ID,
-		ProjectID:        r.ProjectID,
-		ProtocolVersion:  r.ProtocolVersion,
-		State:            r.State,
-		CreatedAt:        createdAt,
-		StartedAt:        startedAt,
-		CompletedAt:      completedAt,
-		ExternalClosedAt: externalClosedAt,
-		RejectedAt:       rejectedAt,
+		ID:                   r.ID,
+		ProjectID:            r.ProjectID,
+		ProtocolVersion:      r.ProtocolVersion,
+		State:                r.State,
+		CreatedAt:            createdAt,
+		StartedAt:            startedAt,
+		CompletedAt:          completedAt,
+		ExternalClosedAt:     externalClosedAt,
+		RejectedAt:           rejectedAt,
+		PlanApprovalRequired: planRequired,
+		PlanApprovalStatus:   planStatus,
+		PlanApprovedAt:       planApprovedAt,
 	}, nil
 }
 

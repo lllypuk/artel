@@ -19,7 +19,7 @@ func completeCLITestResearch(t *testing.T, env *requestCLIEnv, projID, rev, text
 	if err != nil || w == nil || w.RequestResearch == nil {
 		t.Fatalf("expected research claim, got %+v err=%v", w, err)
 	}
-	if err := env.store.StartRequestResearchPrompt(ctx, w.RequestResearch.OperationID, w.RequestResearch.Claim, rev, "/tmp/repo.git"); err != nil {
+	if err := env.store.StartRequestResearchPrompt(ctx, w.RequestResearch.OperationID, w.RequestResearch.Claim, rev, "/tmp/repo.git", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.store.CompleteRequestResearch(ctx, w.RequestResearch.OperationID, w.RequestResearch.Claim, rev, "/tmp/repo.git", text); err != nil {
@@ -57,9 +57,23 @@ func TestCLIRequestPlanApprovalEndToEnd(t *testing.T) {
 
 	createOut, _ := env.runOwner(0, "create", "--project", proj.ID, "--goal", "CLI plan approval test", "--require-plan-approval")
 	req := mustUnmarshalJSON[domain.Request](t, createOut)
-	if req.PlanApproval == nil || !req.PlanApproval.Required || req.PlanApproval.Status != domain.PlanApprovalPendingProposal {
-		t.Fatalf("unexpected created request plan_approval: %+v", req.PlanApproval)
+	// Without an ACP runtime attached to requestCLIEnv, create enters research_blocked immediately
+	// and can be rejected cleanly at expected_version=0; test full research flow on a store-queued request too.
+	if req.PlanApproval == nil || !req.PlanApproval.Required || req.PlanApproval.Status != domain.PlanApprovalResearchBlocked {
+		t.Fatalf("unexpected unconfigured request plan_approval: %+v", req.PlanApproval)
 	}
+	v0RejectOut, _ := env.runOwner(0, "plan-decision", "--request", req.ID, "--expected-version", "0", "--decision", "reject", "--note", "No research profile yet")
+	if v0Rej := mustUnmarshalJSON[domain.RequestPlanDecisionResult](t, v0RejectOut); v0Rej.Request.State != domain.RequestPlanRejected || v0Rej.Proposal != nil {
+		t.Fatalf("unexpected version-0 CLI reject output: %+v", v0Rej)
+	}
+
+	storeCreateRes, err := env.store.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "CLI plan approval full cycle", RequirePlanApproval: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = mustUnmarshalJSON[domain.Request](t, string(storeCreateRes.Body))
 	grantDir := filepath.Join(t.TempDir(), "grants")
 	if err := os.Mkdir(grantDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -70,11 +84,11 @@ func TestCLIRequestPlanApprovalEndToEnd(t *testing.T) {
 	assertCLIPlanApprovalGuards(t, env, req.ID, grantCoord)
 	completeCLITestResearch(t, env, proj.ID, rev1, "Plan \x1b[31mred\x1b[0m\nLine 2")
 
-	textOut, _ := env.runOwner(0, "proposals", "--request", req.ID, "--format", "text")
+	textOut, _ := env.runOwner(0, "proposals", "--request", req.ID, "--latest", "--format", "text")
 	if strings.Contains(textOut, "\x1b") || !strings.Contains(textOut, "Plan red") || !strings.Contains(textOut, "awaiting_approval") {
 		t.Fatalf("unexpected proposals text output: %q", textOut)
 	}
-	agentJSON, _ := env.runAgent(grantCoord, 0, "proposals", "--format", "json")
+	agentJSON, _ := env.runAgent(grantCoord, 0, "proposals", "--version", "1", "--format", "json")
 	if propList := mustUnmarshalJSON[domain.RequestProposalList](t, agentJSON); propList.RequestID != req.ID || len(propList.Proposals) != 1 {
 		t.Fatalf("unexpected participant proposals json: %+v", propList)
 	}
@@ -88,18 +102,6 @@ func TestCLIRequestPlanApprovalEndToEnd(t *testing.T) {
 	if reopened := mustUnmarshalJSON[domain.Request](t, reopenOut); reopened.PlanApproval == nil || reopened.PlanApproval.Status != domain.PlanApprovalPendingProposal {
 		t.Fatalf("unexpected plan-reapproval output: %+v", reopened)
 	}
-	w2, err := env.store.ClaimProjectWork(ctx, proj.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 4})
-	if err != nil || w2 == nil || w2.RequestResearch == nil {
-		t.Fatalf("expected research claim after reopen, got %+v err=%v", w2, err)
-	}
-	if err := env.store.FailRequestResearch(ctx, w2.RequestResearch.OperationID, w2.RequestResearch.Claim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_profile_missing"); err != nil {
-		t.Fatal(err)
-	}
-	retryOut, _ := env.runOwner(0, "research-retry", "--request", req.ID, "--note", "Configured research profile")
-	if retried := mustUnmarshalJSON[domain.Request](t, retryOut); retried.PlanApproval == nil || retried.PlanApproval.Status != domain.PlanApprovalPendingProposal {
-		t.Fatalf("unexpected research-retry output: %+v", retried)
-	}
-
 	completeCLITestResearch(t, env, proj.ID, rev1, "Proposal v2")
 	rejectOut, _ := env.runOwner(0, "plan-decision", "--request", req.ID, "--expected-version", "2", "--decision", "reject", "--note", "Drop task", "--request-id", uuid.NewV4().String())
 	if rejected := mustUnmarshalJSON[domain.RequestPlanDecisionResult](t, rejectOut); rejected.Request.State != domain.RequestPlanRejected {

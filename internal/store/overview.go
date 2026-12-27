@@ -1622,7 +1622,7 @@ func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.
 // protocol fail-closed gating, review-flow intermediate acceptance / rework
 // eligibility, and the directed-message exception.
 func isOverviewQueued(a ovAssignment, req domain.Request, cards map[string]ovCardInfo, openDecCount int) bool {
-	if !req.HasSupportedProtocol() {
+	if !req.HasSupportedProtocol() || req.PlanApprovalPending() {
 		return false
 	}
 	if req.State != "todo" && req.State != "in_progress" {

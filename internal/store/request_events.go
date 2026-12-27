@@ -75,16 +75,9 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 	case domain.RequestEventPlanProposalReady,
 		domain.RequestEventPlanApproved,
 		domain.RequestEventPlanRevisionRequested,
-		domain.RequestEventPlanRejected:
-		if ev.ProposalVersion < 1 {
-			return requestEventPayload{}, domain.Invalid("positive proposal_version required")
-		}
-		return requestEventPayload{ProposalVersion: ev.ProposalVersion}, nil
-	case domain.RequestEventPlanResearchBlocked:
-		if ev.ReasonCode == "" {
-			return requestEventPayload{}, domain.Invalid("nonempty reason_code required")
-		}
-		return requestEventPayload{ReasonCode: ev.ReasonCode}, nil
+		domain.RequestEventPlanRejected,
+		domain.RequestEventPlanResearchBlocked:
+		return sanitizePlanEventPayload(ev)
 	case domain.RequestEventWorkBlocked:
 		switch ev.BlockSource {
 		case domain.RequestBlockSourceACP:
@@ -126,6 +119,23 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 	default:
 		return requestEventPayload{}, domain.Invalid("unsupported request event kind")
 	}
+}
+
+func sanitizePlanEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
+	if ev.Kind == domain.RequestEventPlanResearchBlocked {
+		if ev.ReasonCode == "" {
+			return requestEventPayload{}, domain.Invalid("nonempty reason_code required")
+		}
+		return requestEventPayload{ReasonCode: ev.ReasonCode}, nil
+	}
+	minVer := int64(1)
+	if ev.Kind == domain.RequestEventPlanRejected {
+		minVer = 0
+	}
+	if ev.ProposalVersion < minVer {
+		return requestEventPayload{}, domain.Invalid("valid proposal_version required")
+	}
+	return requestEventPayload{ProposalVersion: ev.ProposalVersion}, nil
 }
 
 func insertRequestEventTx(ctx context.Context, tx *sql.Tx, ev domain.RequestEvent) error {

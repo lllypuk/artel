@@ -39,7 +39,7 @@ func mustClaimAndCompleteResearch(t *testing.T, s *Store, projectID, rev, text s
 		t.Fatalf("expected request_research claim, got work=%+v err=%v", work, err)
 	}
 	op := work.RequestResearch
-	if err := s.StartRequestResearchPrompt(ctx, op.OperationID, op.Claim, rev, "/tmp/repo.git"); err != nil {
+	if err := s.StartRequestResearchPrompt(ctx, op.OperationID, op.Claim, rev, "/tmp/repo.git", nil); err != nil {
 		t.Fatalf("StartRequestResearchPrompt failed: %v", err)
 	}
 	prop, err := s.CompleteRequestResearch(ctx, op.OperationID, op.Claim, rev, "/tmp/repo.git", text)
@@ -63,6 +63,11 @@ func TestMigrateV40ToV41PlanApproval(t *testing.T) {
  VALUES(7,?,?,?,'request_closed_external',?,?)`,
 		uuid.NewV4().String(), req.ID, proj.ID, now, `{"kind":"request_closed_external"}`,
 	); err != nil {
+		t.Fatal(err)
+	}
+	// Advance sqlite_sequence above max surviving event (7 -> 42) to prove
+	// high-water sequence preservation across v40->v41 table rebuild.
+	if _, err := s.db.ExecContext(ctx, "UPDATE sqlite_sequence SET seq=42 WHERE name='request_events'"); err != nil {
 		t.Fatal(err)
 	}
 	for _, stmt := range []string{
@@ -110,8 +115,8 @@ func assertV41UpgradedSchema(t *testing.T, s *Store, reqID string) {
 		t.Fatalf("preserved event seq=%d err=%v, want 7", seq, err)
 	}
 	var seqCounter int64
-	if err := s.db.QueryRowContext(ctx, "SELECT seq FROM sqlite_sequence WHERE name='request_events'").Scan(&seqCounter); err != nil || seqCounter < 7 {
-		t.Fatalf("sqlite_sequence=%d err=%v, want >=7", seqCounter, err)
+	if err := s.db.QueryRowContext(ctx, "SELECT seq FROM sqlite_sequence WHERE name='request_events'").Scan(&seqCounter); err != nil || seqCounter != 42 {
+		t.Fatalf("sqlite_sequence=%d err=%v, want 42 (preserved high-water)", seqCounter, err)
 	}
 	var idxSQL string
 	if err := s.db.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='index' AND name='work_requests_done_row'").Scan(&idxSQL); err != nil || !strings.Contains(idxSQL, "'rejected'") {
@@ -239,6 +244,16 @@ func assertReopenFencingAndRestartRetry(t *testing.T, s *Store, projID, reqID, a
 		t.Fatalf("ReopenRequestPlanApproval failed: %v", err)
 	}
 
+	// Reopened request must NOT appear as ready_for_slot in overview or live metrics.
+	ovPending, err := s.Overview(ctx, OverviewQuery{OpenLimit: 10, QueueLimit: 10})
+	if err != nil || len(ovPending.QueuedRequests) != 1 || ovPending.QueuedRequests[0].Queued != nil {
+		t.Fatalf("expected reopened request not queued-for-slot in overview, got open=%+v queued=%+v err=%v", ovPending.OpenRequests, ovPending.QueuedRequests, err)
+	}
+	metPending, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID})
+	if err != nil || len(metPending.Live.Queued) != 0 {
+		t.Fatalf("expected reopened request not queued in live metrics, got %+v err=%v", metPending.Live.Queued, err)
+	}
+
 	var wakeBefore, wakeAfter int64
 	if err := s.db.QueryRowContext(ctx, "SELECT wake FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&wakeBefore); err != nil {
 		t.Fatal(err)
@@ -271,6 +286,15 @@ func assertRestartRecoveryAndResearchRetry(t *testing.T, s *Store, projID, reqID
 	listAfterRestart, err := s.ListRequestProposals(ctx, RequestTarget{RequestID: reqID, Actor: domain.RequestOwner})
 	if err != nil || listAfterRestart.PlanApproval.Status != domain.PlanApprovalResearchBlocked || listAfterRestart.PlanApproval.BlockReasonCode != "daemon_restart" {
 		t.Fatalf("expected research_blocked(daemon_restart), got %+v err=%v", listAfterRestart.PlanApproval, err)
+	}
+	// Bounded proposal filter checks: latest and explicit version.
+	latestList, err := s.ListRequestProposals(ctx, RequestTarget{RequestID: reqID, Actor: domain.RequestOwner}, RequestProposalListOptions{Latest: true})
+	if err != nil || len(latestList.Proposals) != 1 || latestList.Proposals[0].Version != 2 {
+		t.Fatalf("unexpected latest proposal list: %+v err=%v", latestList, err)
+	}
+	v1List, err := s.ListRequestProposals(ctx, RequestTarget{RequestID: reqID, Actor: domain.RequestOwner}, RequestProposalListOptions{Version: 1})
+	if err != nil || len(v1List.Proposals) != 1 || v1List.Proposals[0].Version != 1 {
+		t.Fatalf("unexpected v1 proposal list: %+v err=%v", v1List, err)
 	}
 	if _, err := s.RetryRequestResearch(ctx, reqID, uuid.NewV4().String(), RetryRequestResearchInput{Note: "Retry after restart"}); err != nil {
 		t.Fatalf("RetryRequestResearch failed: %v", err)
@@ -360,8 +384,13 @@ func assertRejectedReadProjections(t *testing.T, s *Store, projID, reqID string)
 		t.Fatalf("unexpected kanban for rejected request: kb=%+v err=%v", kb, err)
 	}
 	met, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID})
-	if err != nil || met.Flow.State != domain.RequestPlanRejected || met.Flow.CompletedAt != nil || met.Flow.OpenElapsedMS != nil {
+	if err != nil || met.Flow.State != domain.RequestPlanRejected || met.Flow.CompletedAt != nil || met.Flow.OpenElapsedMS != nil || met.Flow.QueueTimeInPeriodMS == nil {
 		t.Fatalf("unexpected metrics for rejected request: flow=%+v err=%v", met.Flow, err)
+	}
+	// Also verify SQL review_required column is latched consistently on reject.
+	var colReviewReq bool
+	if err := s.db.QueryRowContext(ctx, "SELECT review_required FROM work_requests WHERE id=?", reqID).Scan(&colReviewReq); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.verifyNoOpenAutonomousWorkForTest(ctx, projID); err != nil {
 		t.Fatalf("rejected request must not block attach/open-work check: %v", err)

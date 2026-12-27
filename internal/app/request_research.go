@@ -14,27 +14,39 @@ import (
 	"github.com/lllypuk/artel/internal/worktree"
 )
 
+type preparedRequestResearch struct {
+	headSHA            string
+	repoCommonDir      string
+	resolvedLaunch     acp.ResolvedLaunch
+	blockedLaunchPaths []string
+	expectedBinding    *domain.ProjectACPBinding
+}
+
 func (w *ACPWorkers) runRequestResearch(
 	ctx context.Context,
 	instance string,
 	snap *ACPRuntimeSnapshot,
+	proj acp.Project,
 	work *store.ClaimedRequestResearch,
-	cfg *acp.ResearchConfig,
+	claimedRepoDir string,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
 ) error {
-	if cfg == nil || cfg.EffectiveMode() != acp.ResearchNative || !cfg.ValidNative() {
-		return w.failRequestResearchDetached(work, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_profile_missing")
+	if err := w.checkAdmission(); err != nil {
+		return err
 	}
-	if w.CheckAdmission != nil {
-		if err := w.CheckAdmission(); err != nil {
-			_ = w.failRequestResearchDetached(work, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "daemon_admission_lost")
+	prep, reasonCode, fatalErr := w.preflightRequestResearch(ctx, instance, snap, proj, work, claimedRepoDir, workspaces)
+	if fatalErr != nil {
+		return fatalErr
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if reasonCode != "" {
+		if err := w.checkAdmission(); err != nil {
 			return err
 		}
-	}
-	insp := workspaces.currentManager().InspectProjectWithTrustedGit(ctx, work.Workspace)
-	if !insp.GitRepository || !insp.HeadCommitPresent || !domain.ValidGitRevision(insp.HeadRevision) || strings.TrimSpace(insp.RepoCommonDir) == "" {
-		return w.failRequestResearchDetached(work, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_repo_unready")
+		return w.failRequestResearchDetached(work, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, reasonCode)
 	}
 
 	timeout := DefaultResearchTimeout
@@ -53,41 +65,181 @@ func (w *ACPWorkers) runRequestResearch(
 	}
 
 	promptStarted := false
+	var admissionErr error
 	outcome, err := exec.Run(ctx, ResearchRequest{
 		ProjectRoot:           work.Workspace,
-		ExpectedRepoCommonDir: insp.RepoCommonDir,
-		PinnedSHA:             insp.HeadRevision,
-		Profile:               *cfg.Profile,
+		ExpectedRepoCommonDir: prep.repoCommonDir,
+		PinnedSHA:             prep.headSHA,
+		Profile:               *proj.Research.Profile,
+		Executable:            prep.resolvedLaunch.Executable,
+		Dependencies:          prep.resolvedLaunch.Dependencies,
 		Mode:                  acp.ResearchNative,
-		SandboxOption:         cfg.SandboxOption,
-		Prompt:                buildRequestResearchPrompt(work, insp.HeadRevision),
+		SandboxOption:         proj.Research.SandboxOption,
+		BlockedLaunchPaths:    prep.blockedLaunchPaths,
+		Prompt:                buildRequestResearchPrompt(work, prep.headSHA),
 		Timeout:               timeout,
 		MaxOutputBytes:        domain.RequestProposalMaxTextBytes,
 		BeforePrompt: func(beforeCtx context.Context, _ string, _ acp.SessionInfo) error {
-			if w.CheckAdmission != nil {
-				if admErr := w.CheckAdmission(); admErr != nil {
-					return admErr
-				}
+			if admErr := w.checkAdmission(); admErr != nil {
+				admissionErr = admErr
+				return admErr
 			}
-			if startErr := w.Database.StartRequestResearchPrompt(beforeCtx, work.OperationID, work.Claim, insp.HeadRevision, insp.RepoCommonDir); startErr != nil {
+			if startErr := w.Database.StartRequestResearchPrompt(beforeCtx, work.OperationID, work.Claim, prep.headSHA, prep.repoCommonDir, prep.expectedBinding); startErr != nil {
 				return startErr
 			}
 			promptStarted = true
 			return nil
 		},
 	})
-	if err != nil {
+	return w.finalizeRequestResearchRun(ctx, work, outcome, err, admissionErr, promptStarted)
+}
+
+func (w *ACPWorkers) finalizeRequestResearchRun(
+	ctx context.Context,
+	work *store.ClaimedRequestResearch,
+	outcome ResearchOutcome,
+	runErr, admissionErr error,
+	promptStarted bool,
+) error {
+	if admissionErr != nil {
+		return admissionErr
+	}
+	if err := w.checkAdmission(); err != nil {
+		return err
+	}
+	if runErr != nil {
+		// Retain the active claim while descendant cleanup is still pending.
+		if errors.Is(runErr, acp.ErrCleanupPending) {
+			return runErr
+		}
+		// On daemon shutdown leave the durable setup/running state for startup recovery.
+		if ctx.Err() != nil {
+			return nil
+		}
 		fromState := domain.BackgroundOperationSetup
 		if promptStarted {
 			fromState = domain.BackgroundOperationRunning
 		}
-		toState, reasonCode := classifyRequestResearchFailure(err, outcome, promptStarted)
+		toState, reasonCode := classifyRequestResearchFailure(runErr, outcome, promptStarted)
 		return w.failRequestResearchDetached(work, fromState, toState, reasonCode)
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	if _, err := w.Database.CompleteRequestResearch(ctx, work.OperationID, work.Claim, outcome.BaseRevision, outcome.RepoCommonDir, outcome.Output); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if admErr := w.checkAdmission(); admErr != nil {
+			return admErr
+		}
 		return w.failRequestResearchDetached(work, domain.BackgroundOperationRunning, domain.BackgroundOperationFailed, "research_proposal_commit_failed")
 	}
 	return nil
+}
+
+func (w *ACPWorkers) preflightRequestResearch(
+	ctx context.Context,
+	instance string,
+	snap *ACPRuntimeSnapshot,
+	proj acp.Project,
+	work *store.ClaimedRequestResearch,
+	claimedRepoDir string,
+	workspaces *RequestWorkspaces,
+) (preparedRequestResearch, string, error) {
+	cfg := proj.Research
+	if cfg == nil || cfg.EffectiveMode() != acp.ResearchNative || !cfg.ValidNative() {
+		return preparedRequestResearch{}, "research_profile_missing", nil
+	}
+	if strings.TrimSpace(claimedRepoDir) == "" {
+		return preparedRequestResearch{}, "research_repo_unready", nil
+	}
+	expectedBinding, bindReason, err := w.verifyResearchDispatchBinding(ctx, snap, proj, work, claimedRepoDir)
+	if err != nil || bindReason != "" {
+		return preparedRequestResearch{}, bindReason, err
+	}
+	insp := workspaces.currentManager().InspectProjectWithTrustedGit(ctx, work.Workspace)
+	if ctx.Err() != nil {
+		return preparedRequestResearch{}, "", nil
+	}
+	if !insp.GitRepository || !insp.HeadCommitPresent || !domain.ValidGitRevision(insp.HeadRevision) ||
+		strings.TrimSpace(insp.RepoCommonDir) == "" || insp.RepoCommonDir != claimedRepoDir {
+		return preparedRequestResearch{}, "research_repo_unready", nil
+	}
+	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(ctx, snap, work.ProjectID, work.Workspace, claimedRepoDir)
+	if err != nil {
+		if ctx.Err() != nil {
+			return preparedRequestResearch{}, "", nil
+		}
+		return preparedRequestResearch{}, "research_boundary_invalid", nil
+	}
+	readiness := NewProjectReadinessWithRuntime(w.Database, w.Paths, instance, w.Runtime)
+	resolvedLaunch, err := readiness.checkNativeResearchProfileWithSnapshot(
+		snap, work.ProjectID, proj, work.Workspace, claimedRepoDir, w.Paths.DataDir+".worktrees", boundaryRoots, blockedLaunchPaths,
+	)
+	if err != nil {
+		return preparedRequestResearch{}, "research_profile_invalid", nil
+	}
+	mainCheckout, ok := CanonicalMainCheckoutPath(work.Workspace, claimedRepoDir, insp.MainWorktreeRoot)
+	if !ok {
+		mainCheckout = ""
+	}
+	if err := ValidateNativeResearchPolicyFile(*cfg, mainCheckout); err != nil {
+		return preparedRequestResearch{}, "research_policy_invalid", nil
+	}
+	return preparedRequestResearch{
+		headSHA:            insp.HeadRevision,
+		repoCommonDir:      claimedRepoDir,
+		resolvedLaunch:     resolvedLaunch,
+		blockedLaunchPaths: blockedLaunchPaths,
+		expectedBinding:    expectedBinding,
+	}, "", nil
+}
+
+func (w *ACPWorkers) verifyResearchDispatchBinding(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	proj acp.Project,
+	work *store.ClaimedRequestResearch,
+	claimedRepoDir string,
+) (*domain.ProjectACPBinding, string, error) {
+	if w.Database == nil {
+		return nil, "", nil
+	}
+	binding, bound, err := w.Database.DispatchProjectACPBinding(ctx, work.ProjectID, work.Workspace)
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		return nil, "research_project_unready", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if snap != nil {
+		if expected, expectedBound := snap.Resolved.BoundProjects[work.ProjectID]; expectedBound {
+			if !bound || !sameProjectACPBinding(binding, expected) {
+				return nil, "research_binding_changed", nil
+			}
+		}
+	}
+	if !bound {
+		return nil, "", nil
+	}
+	if binding.CanonicalRoot != work.Workspace ||
+		binding.RepoCommonDir != claimedRepoDir ||
+		acp.VerifyResearchProfileBinding(proj, binding) != nil {
+		return nil, "research_binding_changed", nil
+	}
+	_, matched, repoErr := verifyLiveBoundRepo(ctx, work.Workspace, binding)
+	if repoErr != nil {
+		if ctx.Err() != nil {
+			return nil, "", nil
+		}
+		return nil, "research_repo_unready", nil
+	}
+	if !matched {
+		return nil, "research_repo_unready", nil
+	}
+	out := binding
+	return &out, "", nil
 }
 
 func (w *ACPWorkers) failRequestResearchDetached(
@@ -104,17 +256,17 @@ func classifyRequestResearchFailure(err error, outcome ResearchOutcome, promptSt
 	toState := domain.BackgroundOperationFailed
 	if promptStarted {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-			errors.Is(err, acp.ErrCleanupPending) || outcome.Observation.FailureKind == acp.FailureTimeout {
+			outcome.Observation.FailureKind == acp.FailureTimeout {
 			toState = domain.BackgroundOperationUnknown
 		}
 	}
 	switch {
+	case errors.Is(err, store.ErrACPNoLongerReady):
+		return toState, "research_no_longer_ready"
 	case errors.Is(err, acp.ErrResearchSupervisionUnavailable):
 		return toState, "research_supervision_unavailable"
 	case errors.Is(err, acp.ErrResearchPolicyUnconfirmed), errors.Is(err, acp.ErrResearchPolicyLost), errors.Is(err, acp.ErrResearchSessionRefused):
 		return toState, "research_policy_unconfirmed"
-	case errors.Is(err, acp.ErrCleanupPending):
-		return toState, "research_cleanup_pending"
 	case errors.Is(err, worktree.ErrUnsafeGitFilter):
 		return toState, "research_unsafe_git_filter"
 	case errors.Is(err, ErrResearchVerifyFailed):

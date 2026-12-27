@@ -164,6 +164,17 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 	} else if activeChecks {
 		return domain.Conflict("request has active acceptance checks")
 	}
+	if hasResearchTbl, err := hasTable(ctx, tx, "request_research_attempts"); err != nil {
+		return err
+	} else if hasResearchTbl {
+		var activeResearch bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_research_attempts WHERE request_id=? AND active=1)", requestID).Scan(&activeResearch); err != nil {
+			return err
+		}
+		if activeResearch {
+			return domain.Conflict("request has active plan research")
+		}
+	}
 	block := domain.BlockReaction{RequestID: requestID, EventID: eventID}
 	err := tx.QueryRowContext(ctx, `SELECT
  coalesce(json_extract(record,'$.block_source'),''),

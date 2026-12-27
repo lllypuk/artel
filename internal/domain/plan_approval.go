@@ -70,6 +70,6 @@ func (r Request) PlanApprovalPending() bool {
 
 // RequestPlanDecisionResult is returned by POST /acp/v1/requests/{request}/plan-decision.
 type RequestPlanDecisionResult struct {
-	Request  Request         `json:"request"`
-	Proposal RequestProposal `json:"proposal"`
+	Request  Request          `json:"request"`
+	Proposal *RequestProposal `json:"proposal"`
 }
