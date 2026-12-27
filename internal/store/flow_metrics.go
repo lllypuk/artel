@@ -658,7 +658,7 @@ func computeFlowFingerprint(ds flowProjectDataset) string {
 }
 
 func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProjectDataset, r loadedRequest) {
-	writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt))
+	writeLine("r", r.ID, r.State, r.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(r.StartedAt), formatFlowOptTime(r.CompletedAt), formatFlowOptTime(r.ExternalClosedAt), formatFlowOptTime(r.RejectedAt))
 	for _, card := range ds.metrics.cardsByReq[r.ID] {
 		writeLine("card", card.ID, card.State, card.ReviewStatus, strconv.FormatInt(card.Version, 10), formatFlowOptTime(card.CreatedAt))
 		for _, tr := range ds.metrics.transitions[card.ID] {
@@ -971,6 +971,9 @@ func projectAttempt(ds flowProjectDataset, a loadedFlowAttempt, obsEnd time.Time
 	if req.ExternalClosedAt != nil {
 		mark(*req.ExternalClosedAt)
 	}
+	if req.RejectedAt != nil {
+		mark(*req.RejectedAt)
+	}
 
 	bundle, unblockCount := computeAttemptWaits(ds, req, obsStart, obsEnd, w, mark)
 	stageTime, reworkReturns := computeAttemptCardsSummary(ds, req.ID, timelines, w, mark)
@@ -1034,6 +1037,9 @@ func requestStateAtCutoff(req loadedRequest, w resolvedWindow) string {
 	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
 		return domain.RequestClosedExternal
 	}
+	if req.RejectedAt != nil && w.beforeEnd(*req.RejectedAt) {
+		return domain.RequestPlanRejected
+	}
 	if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
 		return "in_progress"
 	}
@@ -1048,6 +1054,9 @@ func computeAttemptWaits(ds flowProjectDataset, req loadedRequest, obsStart, obs
 	}
 	if req.ExternalClosedAt != nil && req.ExternalClosedAt.Before(execEnd) {
 		execEnd = *req.ExternalClosedAt
+	}
+	if req.RejectedAt != nil && req.RejectedAt.Before(execEnd) {
+		execEnd = *req.RejectedAt
 	}
 	collectAttemptDecisionWaits(ds.metrics.decisions[req.ID], obsStart, obsEnd, execEnd, w, &b, mark)
 	unblockCount := collectAttemptBlockWaits(ds, req, obsStart, obsEnd, execEnd, w, &b, mark)

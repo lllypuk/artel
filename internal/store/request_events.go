@@ -30,16 +30,18 @@ type RequestEventPage struct {
 }
 
 type requestEventPayload struct {
-	DecisionID  string `json:"decision_id,omitempty"`
-	CardID      string `json:"card_id,omitempty"`
-	CardVersion int64  `json:"card_version,omitempty"`
-	Revision    string `json:"revision,omitempty"`
-	BlockSource string `json:"block_source,omitempty"`
-	Participant string `json:"participant,omitempty"`
-	ReviewID    string `json:"review_id,omitempty"`
-	ReviewState string `json:"review_state,omitempty"`
-	CheckRunID  string `json:"check_run_id,omitempty"`
-	CheckState  string `json:"check_state,omitempty"`
+	DecisionID      string `json:"decision_id,omitempty"`
+	CardID          string `json:"card_id,omitempty"`
+	CardVersion     int64  `json:"card_version,omitempty"`
+	Revision        string `json:"revision,omitempty"`
+	BlockSource     string `json:"block_source,omitempty"`
+	Participant     string `json:"participant,omitempty"`
+	ReviewID        string `json:"review_id,omitempty"`
+	ReviewState     string `json:"review_state,omitempty"`
+	CheckRunID      string `json:"check_run_id,omitempty"`
+	CheckState      string `json:"check_state,omitempty"`
+	ProposalVersion int64  `json:"proposal_version,omitempty"`
+	ReasonCode      string `json:"reason_code,omitempty"`
 }
 
 func migrateRequestEvents(ctx context.Context, tx *sql.Tx, version int) error {
@@ -70,6 +72,19 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 		return requestEventPayload{Revision: ev.Revision}, nil
 	case domain.RequestEventClosedExternal:
 		return requestEventPayload{}, nil
+	case domain.RequestEventPlanProposalReady,
+		domain.RequestEventPlanApproved,
+		domain.RequestEventPlanRevisionRequested,
+		domain.RequestEventPlanRejected:
+		if ev.ProposalVersion < 1 {
+			return requestEventPayload{}, domain.Invalid("positive proposal_version required")
+		}
+		return requestEventPayload{ProposalVersion: ev.ProposalVersion}, nil
+	case domain.RequestEventPlanResearchBlocked:
+		if ev.ReasonCode == "" {
+			return requestEventPayload{}, domain.Invalid("nonempty reason_code required")
+		}
+		return requestEventPayload{ReasonCode: ev.ReasonCode}, nil
 	case domain.RequestEventWorkBlocked:
 		switch ev.BlockSource {
 		case domain.RequestBlockSourceACP:
@@ -236,6 +251,8 @@ func (s *Store) RequestEvents(ctx context.Context, q RequestEventQuery) (Request
 		ev.ReviewState = payload.ReviewState
 		ev.CheckRunID = payload.CheckRunID
 		ev.CheckState = payload.CheckState
+		ev.ProposalVersion = payload.ProposalVersion
+		ev.ReasonCode = payload.ReasonCode
 		page.Events = append(page.Events, ev)
 	}
 	if err = rows.Err(); err != nil {

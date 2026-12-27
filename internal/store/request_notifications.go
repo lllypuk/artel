@@ -1025,7 +1025,7 @@ func materializeLateBindingTx(ctx context.Context, tx *sql.Tx, req domain.Reques
 		return nil
 	}
 	if domain.IsRequestClosed(req.State) {
-		if req.State == domain.RequestClosedExternal {
+		if req.State == domain.RequestClosedExternal || req.State == domain.RequestPlanRejected {
 			return nil
 		}
 		return materializeLateCompletedTx(ctx, tx, req, b, now)

@@ -23,7 +23,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"follow-up":      {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -51,7 +51,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -84,7 +84,7 @@ func requestFieldFlagName(field string) string {
 
 func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 	name := requestFieldFlagName(field)
-	if field == "consultation" {
+	if field == "consultation" || field == "require_plan_approval" {
 		fs.BoolFunc(name, field, func(value string) error {
 			b, err := strconv.ParseBool(value)
 			if err != nil {
@@ -352,6 +352,18 @@ func requests(args []string, out, errOut io.Writer) int {
 	}
 	if command == "save-plan" {
 		return runRequestSavePlan(args[1:], out, errOut)
+	}
+	if command == "proposals" {
+		return runRequestProposals(args[1:], out, errOut)
+	}
+	if command == "plan-decision" {
+		return runRequestPlanDecision(args[1:], out, errOut)
+	}
+	if command == "research-retry" {
+		return runRequestResearchRetry(args[1:], out, errOut)
+	}
+	if command == "plan-reapproval" {
+		return runRequestPlanReapproval(args[1:], out, errOut)
 	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }

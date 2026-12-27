@@ -390,9 +390,9 @@ func queryKanbanTaskTier(
 	var args []any
 	conds = append(conds, "p.archived=0")
 	if tier == 1 {
-		conds = append(conds, "coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external')")
+		conds = append(conds, "coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected')")
 	} else {
-		conds = append(conds, "coalesce(json_extract(r.record,'$.state'),'') IN ('done','closed_external')")
+		conds = append(conds, "coalesce(json_extract(r.record,'$.state'),'') IN ('done','closed_external','rejected')")
 	}
 	if projectID != "" {
 		conds = append(conds, "r.project_id=?")
@@ -659,6 +659,13 @@ func mapKanbanCardStage(reqState, cardState string) (boardStage, stageDetail str
 		}
 		return domain.RequestClosedExternal, detail, true, false
 	}
+	if reqState == domain.RequestPlanRejected {
+		detail := cardState
+		if detail == "" {
+			detail = domain.RequestPlanRejected
+		}
+		return domain.RequestPlanRejected, detail, false, false
+	}
 	switch cardState {
 	case "planned":
 		return "waiting", "planned", false, false
@@ -687,6 +694,8 @@ func mapKanbanRequestStage(reqState string, activeReview *OverviewReview) (board
 	switch reqState {
 	case domain.RequestClosedExternal:
 		return domain.RequestClosedExternal, domain.RequestClosedExternal, true, false
+	case domain.RequestPlanRejected:
+		return domain.RequestPlanRejected, domain.RequestPlanRejected, false, false
 	case "done":
 		return "done", "done", false, false
 	case "todo":

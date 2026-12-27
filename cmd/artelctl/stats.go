@@ -642,7 +642,7 @@ func validReviewsReport(r store.RequestReviewsMetricsReport) bool {
 		return false
 	}
 	switch r.RequestState {
-	case "todo", "in_progress", "done", domain.RequestClosedExternal:
+	case "todo", "in_progress", "done", domain.RequestClosedExternal, domain.RequestPlanRejected:
 	default:
 		return false
 	}

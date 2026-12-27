@@ -295,7 +295,16 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
  FROM projects p WHERE p.id=?`, v.ID, v.ProjectID); err != nil {
 				return err
 			}
-			recipient = domain.Coordinator
+			if v.PlanApproval != nil && v.PlanApproval.Required {
+				if _, err := t.tx.ExecContext(t.ctx,
+					"INSERT OR IGNORE INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,0,0)",
+					v.ID, domain.Coordinator,
+				); err != nil {
+					return err
+				}
+			} else {
+				recipient = domain.Coordinator
+			}
 		}
 		handoff = t.Action == "close"
 		completed = handoff
@@ -782,6 +791,7 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
  AND ` + requestSupportedProtocolSQL + `
+ AND (coalesce(json_extract(r.record,'$.plan_approval.required'),0)=0 OR coalesce(json_extract(r.record,'$.plan_approval.status'),'')='approved')
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')

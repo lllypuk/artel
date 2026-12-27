@@ -818,6 +818,8 @@ func claimedWorkWorkspace(work *store.ClaimedProjectWork) string {
 		return work.Review.Workspace.ProjectRoot
 	case work.AcceptanceCheck != nil:
 		return work.AcceptanceCheck.Workspace.ProjectRoot
+	case work.RequestResearch != nil:
+		return work.RequestResearch.Workspace
 	default:
 		return ""
 	}
@@ -965,6 +967,9 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	if work.AcceptanceCheck != nil {
 		return p.w.runAcceptanceCheck(ctx, snap, work.AcceptanceCheck, proj.DeliveryChecks, p.lock)
+	}
+	if work.RequestResearch != nil {
+		return p.w.runRequestResearch(ctx, p.instance, snap, work.RequestResearch, proj.Research, p.lock, p.workspaces)
 	}
 	a := work.Assignment
 	profile := proj.Developer
@@ -1576,6 +1581,11 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 		}}
 	transportCfg := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
 	defer cleanupTurnMCPStatus(transportCfg.statusFile)
+	if a.Participant == domain.Coordinator {
+		if prop, ok, propErr := w.Database.ApprovedRequestProposal(ctx, a.RequestID); propErr == nil && ok {
+			turn.Prompt = appendApprovedPlanProposal(turn.Prompt, prop)
+		}
+	}
 	if w.ClaimActivity != nil {
 		w.ClaimActivity.Begin(a.Claim)
 		defer w.ClaimActivity.Cancel(a.Claim)

@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -112,6 +112,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountBlockReactions(serverCtx, mux, s)
 	mountRequestExternalCompletion(mux, s)
 	mountRequestPlans(mux, s, claimActivity)
+	mountRequestPlanApproval(mux, s, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			handleWorkRequestRoute(serverCtx, w, r, s, workspaces, readiness, claimActivity, route)

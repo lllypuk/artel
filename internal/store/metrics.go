@@ -351,7 +351,7 @@ func buildTimelines(ds metricsDataset, asOf time.Time) map[string]cardTimeline {
 	for _, c := range ds.cards {
 		req := ds.requestByID[c.RequestID]
 		timeline := buildCardTimeline(c, req.ProtocolVersion, ds.transitions[c.ID], req.externalClosureHorizon(asOf))
-		timeline.externalClosedAt = req.ExternalClosedAt
+		timeline.externalClosedAt = req.terminalNonDoneAt()
 		out[c.ID] = timeline
 	}
 	return out
@@ -373,7 +373,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 			continue
 		}
 		req, ok := ds.requestByID[a.RequestID]
-		if !ok || req.State == domain.RequestClosedExternal {
+		if !ok || req.State == domain.RequestClosedExternal || req.State == domain.RequestPlanRejected {
 			continue
 		}
 		switch a.Phase {
@@ -2365,7 +2365,7 @@ func computeRequestBacklog(requests []loadedRequest, w resolvedWindow) (RequestB
 	var backlog RequestBacklog
 	var elapsed durationAccumulator
 	for _, r := range requests {
-		if (r.ExternalClosedAt != nil && w.beforeEnd(*r.ExternalClosedAt)) || !w.requestInBacklog(r.CreatedAt, r.CompletedAt) {
+		if (r.terminalNonDoneAt() != nil && w.beforeEnd(*r.terminalNonDoneAt())) || !w.requestInBacklog(r.CreatedAt, r.CompletedAt) {
 			continue
 		}
 		backlog.Total++
@@ -2685,6 +2685,9 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
 		return domain.RequestClosedExternal
 	}
+	if req.RejectedAt != nil && w.beforeEnd(*req.RejectedAt) {
+		return domain.RequestPlanRejected
+	}
 	if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
 		return "done"
 	}
@@ -2738,6 +2741,7 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 		case state == domain.RequestClosedExternal:
 			s := req.ExternalClosedAt.Format(time.RFC3339Nano)
 			closedStr = &s
+		case state == domain.RequestPlanRejected:
 		default:
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			openMS = &ms
@@ -3041,7 +3045,7 @@ func buildRoleEffort(turns []loadedTurn, w resolvedWindow) RoleEffortSummary {
 }
 
 func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolvedWindow) (decIVs, blockIVs []timeInterval, unknownBlocks int) {
-	if w.startsAtOrAfter(req.ExternalClosedAt) {
+	if w.startsAtOrAfter(req.terminalNonDoneAt()) {
 		return nil, nil, 0
 	}
 	w.asOf = req.externalClosureHorizon(w.asOf)
@@ -3308,7 +3312,7 @@ func buildProjectWaits(ds metricsDataset, w resolvedWindow) ProjectWaits {
 
 func buildParticipantBlockedMS(reqID, participant string, ds metricsDataset, w resolvedWindow) (int64, int) {
 	req := ds.requestByID[reqID]
-	if w.startsAtOrAfter(req.ExternalClosedAt) {
+	if w.startsAtOrAfter(req.terminalNonDoneAt()) {
 		return 0, 0
 	}
 	w.asOf = req.externalClosureHorizon(w.asOf)
@@ -3524,7 +3528,7 @@ func buildProjectAutonomy(ds metricsDataset, w resolvedWindow) AutonomyMetrics {
 	var a AutonomyMetrics
 	for _, r := range ds.requests {
 		asked, answered, openAtEnd := countDecisionAutonomy(ds.decisions[r.ID], w)
-		if r.ExternalClosedAt != nil && w.beforeEnd(*r.ExternalClosedAt) {
+		if r.terminalNonDoneAt() != nil && w.beforeEnd(*r.terminalNonDoneAt()) {
 			openAtEnd = 0
 		}
 		a.OwnerDecisionsAsked += asked
@@ -3564,7 +3568,7 @@ func buildProjectAutonomy(ds metricsDataset, w resolvedWindow) AutonomyMetrics {
 
 func buildRequestAutonomy(req loadedRequest, ds metricsDataset, w resolvedWindow) RequestAutonomyMetrics {
 	asked, answered, openAtEnd := countDecisionAutonomy(ds.decisions[req.ID], w)
-	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
+	if req.terminalNonDoneAt() != nil && w.beforeEnd(*req.terminalNonDoneAt()) {
 		openAtEnd = 0
 	}
 	msgs, recov, other := countOwnerMessages(ds.messages[req.ID], w, "")

@@ -170,6 +170,10 @@ func validateExternalCompletionOptions(opts externalCompletionCLIOptions) error 
 }
 
 func doOwnerRequestPUT(endpoint, token, path, key string, body, out any) ([]byte, error) {
+	return doOwnerRequestMutation(http.MethodPut, endpoint, token, path, key, body, out)
+}
+
+func doOwnerRequestMutation(method, endpoint, token, path, key string, body, out any) ([]byte, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, errors.New("unable to encode request")
@@ -184,7 +188,7 @@ func doOwnerRequestPUT(endpoint, token, path, key string, body, out any) ([]byte
 	client := connection.HTTPClient(projectDefaultClientTimeout)
 	defer client.CloseIdleConnections()
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, connection.Endpoint()+path, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, connection.Endpoint()+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, errors.New("local API unavailable")
 	}

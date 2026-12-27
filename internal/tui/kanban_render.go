@@ -849,6 +849,8 @@ func kanbanBoardStageRU(stage string) string {
 		return "Готово"
 	case "closed_external":
 		return "Закрыт извне"
+	case "rejected":
+		return "Отклонён"
 	case "unknown":
 		return "Неизв. стадия"
 	default:

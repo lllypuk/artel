@@ -27,6 +27,7 @@ type loadedRequest struct {
 	StartedAt        *time.Time
 	CompletedAt      *time.Time
 	ExternalClosedAt *time.Time
+	RejectedAt       *time.Time
 }
 
 func (r loadedRequest) UsesReviewFlow() bool {
@@ -37,9 +38,16 @@ func (r loadedRequest) HasSupportedProtocol() bool {
 	return domain.SupportedRequestProtocol(r.ProtocolVersion)
 }
 
+func (r loadedRequest) terminalNonDoneAt() *time.Time {
+	if r.ExternalClosedAt != nil {
+		return r.ExternalClosedAt
+	}
+	return r.RejectedAt
+}
+
 func (r loadedRequest) externalClosureHorizon(asOf time.Time) time.Time {
-	if r.ExternalClosedAt != nil && r.ExternalClosedAt.Before(asOf) {
-		return *r.ExternalClosedAt
+	if t := r.terminalNonDoneAt(); t != nil && t.Before(asOf) {
+		return *t
 	}
 	return asOf
 }
@@ -440,6 +448,14 @@ func scanLoadedRequest(row rowScanner) (loadedRequest, error) {
 		}
 		externalClosedAt = &t
 	}
+	var rejectedAt *time.Time
+	if r.State == domain.RequestPlanRejected && r.PlanApproval != nil && r.PlanApproval.RejectedAt != "" {
+		t, err := parseRequiredRFC3339(r.PlanApproval.RejectedAt)
+		if err != nil {
+			return loadedRequest{}, err
+		}
+		rejectedAt = &t
+	}
 	return loadedRequest{
 		ID:               r.ID,
 		ProjectID:        r.ProjectID,
@@ -449,6 +465,7 @@ func scanLoadedRequest(row rowScanner) (loadedRequest, error) {
 		StartedAt:        startedAt,
 		CompletedAt:      completedAt,
 		ExternalClosedAt: externalClosedAt,
+		RejectedAt:       rejectedAt,
 	}, nil
 }
 

@@ -1049,8 +1049,8 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		SELECT r.record
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id
-		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external'))=1
-		  AND json_extract(r.record,'$.state') IN ('done','closed_external')
+		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1
+		  AND json_extract(r.record,'$.state') IN ('done','closed_external','rejected')
 		  AND p.archived=0
 		ORDER BY r.rowid DESC
 		LIMIT ?`, limit+1)

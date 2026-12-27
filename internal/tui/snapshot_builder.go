@@ -1019,6 +1019,8 @@ func requestStateRU(state string) string {
 		return "завершён"
 	case domain.RequestClosedExternal:
 		return "закрыт владельцем после внешнего завершения"
+	case domain.RequestPlanRejected:
+		return "отклонён владельцем на согласовании плана"
 	case "unknown":
 		return "неизвестно"
 	case "not_created":

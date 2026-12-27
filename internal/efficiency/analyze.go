@@ -1355,8 +1355,8 @@ func (s *analysisState) snapshotOutcome(primary *RequestMetricsReport, arts []Lo
 }
 
 func deriveRequestOutcome(rep *RequestMetricsReport, hint string) string {
-	if rep.Flow.State == domain.RequestClosedExternal {
-		return domain.RequestClosedExternal
+	if rep.Flow.State == domain.RequestClosedExternal || rep.Flow.State == domain.RequestPlanRejected {
+		return rep.Flow.State
 	}
 	if hint != "" {
 		return normalizeOutcome(hint)

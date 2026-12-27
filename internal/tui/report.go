@@ -152,7 +152,7 @@ func validateRequestMetricsForReport(requestID string, rep store.RequestMetricsR
 		return fmt.Errorf("%w: incomplete metrics identity", ErrUnavailable)
 	}
 	switch rep.Flow.State {
-	case "todo", "in_progress", "done", domain.RequestClosedExternal, "not_created", "unknown":
+	case "todo", "in_progress", "done", domain.RequestClosedExternal, domain.RequestPlanRejected, "not_created", "unknown":
 		return nil
 	default:
 		return fmt.Errorf("%w: invalid metrics request state", ErrUnavailable)

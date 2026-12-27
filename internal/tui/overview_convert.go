@@ -98,12 +98,15 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		if pName == "" {
 			pName = ShortID(d.ProjectID)
 		}
-		if idx, ok := projIdx[d.ProjectID]; ok && d.State != domain.RequestClosedExternal {
+		if idx, ok := projIdx[d.ProjectID]; ok && d.State != domain.RequestClosedExternal && d.State != domain.RequestPlanRejected {
 			snap.Projects[idx].DoneCount++
 		}
 		displayState := "Завершён"
-		if d.State == domain.RequestClosedExternal {
+		switch d.State {
+		case domain.RequestClosedExternal:
 			displayState = "Закрыт владельцем"
+		case domain.RequestPlanRejected:
+			displayState = "Отклонён владельцем"
 		}
 		snap.DoneRequests = append(snap.DoneRequests, RequestRow{
 			Key:          "req:" + d.ID,

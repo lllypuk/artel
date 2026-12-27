@@ -217,7 +217,7 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		}
 		return lines
 	}
-	if state == domain.RequestClosedExternal {
+	if state == domain.RequestClosedExternal || state == domain.RequestPlanRejected {
 		return lines
 	}
 	if !visible || s.Status != StatusFresh {

@@ -246,13 +246,14 @@ func (s *Store) PinRequestWorkspace(ctx context.Context, in RequestWorkspace) (R
 }
 
 func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspace) error {
-	var reqState, pinnedRoot string
-	var archived bool
-	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'), p.archived, coalesce(q.workspace, p.root_path)
+	var reqState, pinnedRoot, planStatus string
+	var archived, planRequired bool
+	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'), p.archived, coalesce(q.workspace, p.root_path),
+ coalesce(json_extract(r.record,'$.plan_approval.required'),0), coalesce(json_extract(r.record,'$.plan_approval.status'),'')
  FROM work_requests r
  JOIN projects p ON p.id=r.project_id
  LEFT JOIN acp_request_queue q ON q.request_id=r.id
- WHERE r.id=?`, in.RequestID).Scan(&reqState, &archived, &pinnedRoot)
+ WHERE r.id=?`, in.RequestID).Scan(&reqState, &archived, &pinnedRoot, &planRequired, &planStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &domain.Error{Code: "not_found", Message: "request not found"}
 	}
@@ -264,6 +265,9 @@ func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspa
 	}
 	if domain.IsRequestClosed(reqState) {
 		return domain.Conflict("request is closed")
+	}
+	if planRequired && planStatus != domain.PlanApprovalApproved {
+		return domain.Conflict("request plan approval is required before implementation")
 	}
 	if pinnedRoot != in.ProjectRoot {
 		return domain.Conflict("project root does not match registered request workspace")

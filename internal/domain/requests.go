@@ -10,6 +10,7 @@ const (
 	CardConsultationResolved = "resolved"
 
 	RequestClosedExternal = "closed_external"
+	RequestPlanRejected   = "rejected"
 
 	// RequestProtocolLegacy identifies pre-v0.3.0 requests with stage-only card
 	// transitions and manual done before close.
@@ -51,7 +52,7 @@ func SupportedRequestProtocol(version string) bool {
 
 // IsRequestClosed reports whether the request has reached a terminal state.
 func IsRequestClosed(state string) bool {
-	return state == "done" || state == RequestClosedExternal
+	return state == "done" || state == RequestClosedExternal || state == RequestPlanRejected
 }
 
 type ExternalRequestClosure struct {
@@ -92,6 +93,7 @@ type Request struct {
 	State              string                     `json:"state"`
 	Coordinator        string                     `json:"coordinator"`
 	ReviewRequired     bool                       `json:"review_required"`
+	PlanApproval       *RequestPlanApproval       `json:"plan_approval,omitempty"`
 	AcceptanceCriteria *RequestAcceptanceCriteria `json:"acceptance_criteria,omitempty"`
 	AcceptanceStatus   RequestAcceptanceStatus    `json:"acceptance_status,omitempty"`
 	AcceptanceChecks   []AcceptanceCheckOutcome   `json:"acceptance_checks,omitempty"`

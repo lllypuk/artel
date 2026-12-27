@@ -119,7 +119,7 @@ func buildTaskColumns(tasks []store.KanbanTaskItem) []kanbanTaskColumn {
 			cols[3].items = append(cols[3].items, task)
 		case "delivery":
 			cols[4].items = append(cols[4].items, task)
-		case "done", "closed_external":
+		case "done", "closed_external", "rejected":
 			cols[5].items = append(cols[5].items, task)
 		default:
 			unknown = append(unknown, task)

@@ -697,7 +697,7 @@ func formatDoneRequestLine(r RequestRow, selected bool, width int) styledLine {
 		summaryTag = "итог"
 	}
 	right := fmt.Sprintf(" [Завершён · %s]", summaryTag)
-	if r.State == domain.RequestClosedExternal {
+	if r.State == domain.RequestClosedExternal || r.State == domain.RequestPlanRejected {
 		right = " [" + r.DisplayState + "]"
 	}
 	left := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)

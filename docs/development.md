@@ -106,9 +106,9 @@ with those paths once the old process has exited. Upgrade `arteld`,
 original binaries and a backup of the stopped daemon's data and credential
 paths until you have checked `artelctl status --json`, `snapshot --json`
 and your bindings on the updated pair. When upgrading across schema **v36** (`review_flow_v1`),
-**v37** (flow tables), **v38** (ACP handoff recovery tables), **v39** (acceptance checks, including an FK-safe `block_reactions` rebuild), and **v40** (follow-up continuations and worktree cleanup, including an FK-safe `request_workspaces` rebuild), existing clean databases
+**v37** (flow tables), **v38** (ACP handoff recovery tables), **v39** (acceptance checks, including an FK-safe `block_reactions` rebuild), **v40** (follow-up continuations and worktree cleanup, including an FK-safe `request_workspaces` rebuild), and **v41** (optional `Request` plan approval proposals/research attempts and `plan_*` events), existing clean databases
 upgrade in place without rewriting historical request outcomes or backfilling prior
-rows; older binaries fail closed against newer schemas (v36–v40), and
+rows; older binaries fail closed against newer schemas (v36–v41), and
 rolling back requires restoring the pre-upgrade backup together with the
 matching older binaries. The operating system
 releases the locks when the process exits. Leave the lock files in place.
@@ -990,6 +990,20 @@ To continue work after a completed (`done`) request without losing history or dr
 
 - `artelctl requests follow-up --request PARENT_UUID --goal TEXT [--note TEXT]... [--check ID:KIND:PROFILE]...` (`POST /acp/v1/requests/{request}/follow-up`, owner-only, `Idempotency-Key` required): verifies in Git under the per-project lock that `parent.result.revision` exists and descends from the parent base (even if the parent's worktree directory was already cleaned), pins `pinned_base_revision = parent.result.revision` durably in `request_continuations` so `start`/ACP always branches strictly from `parent.result.revision` (never falling back to `HEAD`), preserves parent history untouched, carries `project baseline ∪ parent acceptance_criteria` with all waivers cleared (`carried_unmet_checks` lists previously waived check IDs; `carried_notes` collects waiver reasons, parent verification, review remarks, and owner notes), explicitly pins all 4 remote delivery permissions (`publish_branch`, `create_pull_request`, `merge_target_branch`, `release`) to `false`, and returns a live permission/availability `team_suggestion`.
 - `artelctl requests chain --request UUID` (`GET /acp/v1/requests/{request}/chain`, owner-only): returns the ordered continuation lineage, per-request `local_diff` (`base..head`), combined delivery `combined_diff` (`root.base..head`), and live `team_suggestion`.
+
+### Optional Request plan approval (`--require-plan-approval`, schema v41)
+
+By default `artelctl requests create` keeps full autonomy without stopping for pre-implementation approval. To require an explicit owner plan approval on a specific request before any implementation starts:
+
+- Pass `--require-plan-approval` on `artelctl requests create` (`require_plan_approval: true` on `POST /acp/v1/requests`). Until the owner approves a proposal version, `arteld` enforces a fail-closed write barrier (`HTTP 409`) on `start`, `add-card`, `move`, `close`, `save-plan`, `approve-card`, workspace pinning, and coordinator ACP scheduling.
+- `arteld` schedules a read-only research turn (`background_operations` `kind: "request_research"`) strictly through the project's trusted `native` `research` profile (`internal/app/research.go`, detached worktree + Linux process supervision + post-turn Git verification). If no valid `native` `research` profile is configured, the request fails closed into `plan_approval.status: "research_blocked"` (`block_reason_code: "research_profile_missing"`) and never falls back to an unisolated coordinator worktree.
+- Read proposals with `artelctl requests proposals --request UUID [--format json|text]` (`GET /acp/v1/requests/{request}/proposals`, owner or request participant).
+- Record an explicit owner decision with `artelctl requests plan-decision --request UUID --expected-version N --decision approve|revise|reject [--note TEXT] [--request-id UUID]` (`POST /acp/v1/requests/{request}/plan-decision`, strictly owner-only; `save-plan`, `approve-card`, and `answer` never approve a request plan):
+  - `approve`: unlocks implementation and wakes the coordinator with the approved proposal text and base revision appended to its prompt. Technical card reordering (`save-plan`/`add-card`) within the agreed outcome requires no new owner approval.
+  - `revise`: requires `--note`, queues a fresh read-only research proposal (`v+1`) carrying the previous proposal and owner note.
+  - `reject`: requires `--note`, terminates the request cleanly (`state: "rejected"`), removes it from open queues/WIP/backlog without counting it as completed, and atomically cancels any linked open `flow_unit` on that latest attempt (including one shared via `--flow-previous-request`, while preserving already-cancelled or delivered flow units).
+- Recover a blocked research attempt after fixing the `research` profile or after a daemon restart with `artelctl requests research-retry --request UUID [--note TEXT]` (`POST /acp/v1/requests/{request}/research-retry`, owner-only).
+- Reopen plan approval when the agreed outcome changes after initial approval with `artelctl requests plan-reapproval --request UUID --note TEXT` (`POST /acp/v1/requests/{request}/plan-reapproval`, owner-only; fails closed `HTTP 409` while any ACP turn, review, acceptance check, or research run is active).
 
 ### Non-executing preflight and confirmed merged-worktree cleanup (`projects preflight`, `projects worktrees`)
 

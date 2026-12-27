@@ -1,0 +1,875 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+const requestEventsV41Schema = `CREATE TABLE IF NOT EXISTS request_events (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ event_id TEXT NOT NULL UNIQUE,
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ project_id TEXT NOT NULL REFERENCES projects(id),
+ kind TEXT NOT NULL CHECK(kind IN (
+  'decision_requested','decision_answered','work_blocked','request_completed','card_done','request_closed_external',
+  'plan_proposal_ready','plan_approved','plan_revision_requested','plan_rejected','plan_research_blocked'
+ )),
+ occurred_at TEXT NOT NULL,
+ record TEXT NOT NULL CHECK(json_valid(record))
+);
+CREATE INDEX IF NOT EXISTS request_events_request_seq ON request_events(request_id, seq);
+CREATE INDEX IF NOT EXISTS request_events_project_seq ON request_events(project_id, seq);`
+
+const doneRequestsIndexV41SQL = `DROP INDEX IF EXISTS work_requests_done_row;
+CREATE INDEX IF NOT EXISTS work_requests_done_row
+ ON work_requests((json_extract(record,'$.state') IN ('done','closed_external','rejected')))
+ WHERE json_extract(record,'$.state') IN ('done','closed_external','rejected');`
+
+// PlanDecisionInput is the owner payload for POST /acp/v1/requests/{request}/plan-decision.
+type PlanDecisionInput struct {
+	ExpectedVersion int64  `json:"expected_version"`
+	Decision        string `json:"decision"`
+	Note            string `json:"note,omitempty"`
+}
+
+// RetryRequestResearchInput is the owner payload for POST /acp/v1/requests/{request}/research-retry.
+type RetryRequestResearchInput struct {
+	Note string `json:"note,omitempty"`
+}
+
+// ReopenPlanApprovalInput is the owner payload for POST /acp/v1/requests/{request}/plan-reapproval.
+type ReopenPlanApprovalInput struct {
+	Note string `json:"note"`
+}
+
+// ClaimedRequestResearch holds one claimed read-only research turn for a request
+// awaiting owner plan approval.
+type ClaimedRequestResearch struct {
+	OperationID      string
+	Claim            string
+	RequestID        string
+	ProjectID        string
+	Workspace        string
+	Goal             string
+	ExpectedVersion  int64
+	RevisionNote     string
+	PreviousProposal string
+	CreatedAt        string
+}
+
+func migrateRequestPlanApprovalV41(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 41 {
+		if _, err := tx.ExecContext(ctx, v41Schema); err != nil {
+			return fmt.Errorf("upgrade v41 plan approval tables: %w", err)
+		}
+		if err := upgradeRequestEventsForPlanApprovalV41(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, doneRequestsIndexV41SQL); err != nil {
+			return fmt.Errorf("upgrade v41 done request index: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=41;"); err != nil {
+			return fmt.Errorf("set schema version 41: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT request_id,project_id,version,base_revision,proposal_text,operation_id,decision,decision_note,decided_at,created_at FROM request_plan_proposals LIMIT 0",
+		"SELECT operation_id,request_id,project_id,expected_version,revision_note,repo_common_dir,base_sha,produced_version,active FROM request_research_attempts LIMIT 0",
+	}, "invalid v41 plan approval schema")
+}
+
+func upgradeRequestEventsForPlanApprovalV41(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE request_events RENAME TO request_events_v40;
+DROP INDEX IF EXISTS request_events_request_seq;
+DROP INDEX IF EXISTS request_events_project_seq;
+`+requestEventsV41Schema+`
+INSERT INTO request_events(seq,event_id,request_id,project_id,kind,occurred_at,record)
+ SELECT seq,event_id,request_id,project_id,kind,occurred_at,record FROM request_events_v40 ORDER BY seq;
+DELETE FROM sqlite_sequence WHERE name='request_events';
+INSERT INTO sqlite_sequence(name,seq)
+ SELECT 'request_events',seq FROM sqlite_sequence WHERE name='request_events_v40';
+DROP TABLE request_events_v40;`)
+	if err != nil {
+		return fmt.Errorf("upgrade v41 request_events schema: %w", err)
+	}
+	return nil
+}
+
+func enqueueRequestResearchWithIDTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	opID, projectID, requestID, workspace string,
+	expectedVersion int64,
+	revisionNote, now string,
+) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO background_operations(
+ id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at
+) VALUES(?,?,?,?,'queued','','',`+nextProjectQueueTurnSQL+`,?,?)`,
+		opID, string(domain.BackgroundOperationRequestResearch), projectID, workspace,
+		projectID, projectID, now, now,
+	); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO request_research_attempts(
+ operation_id,request_id,project_id,expected_version,revision_note,repo_common_dir,base_sha,produced_version,active
+) VALUES(?,?,?,?,?,'','',NULL,1)`,
+		opID, requestID, projectID, expectedVersion, revisionNote,
+	)
+	return err
+}
+
+func claimRequestResearchCandidateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID, opID, requestID string,
+	now time.Time,
+) (*ClaimedRequestResearch, error) {
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	claim := uuid.NewV4().String()
+	res, err := tx.ExecContext(ctx, `UPDATE background_operations
+ SET state='setup', claim=?, updated_at=?, queue_turn=`+nextProjectQueueTurnSQL+`
+ WHERE id=? AND kind=? AND project_id=? AND state='queued'`,
+		claim, nowStr, projectID, projectID, opID, string(domain.BackgroundOperationRequestResearch), projectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue
+ SET last_turn=1+coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?),0), served=served+1
+ WHERE request_id=?`, projectID, requestID); err != nil {
+		return nil, err
+	}
+	var out ClaimedRequestResearch
+	out.OperationID = opID
+	out.Claim = claim
+	out.RequestID = requestID
+	out.ProjectID = projectID
+	if err := tx.QueryRowContext(ctx, `SELECT bo.workspace, bo.created_at, ra.expected_version, ra.revision_note
+ FROM background_operations bo
+ JOIN request_research_attempts ra ON ra.operation_id=bo.id
+ WHERE bo.id=? AND ra.request_id=? AND ra.active=1`,
+		opID, requestID,
+	).Scan(&out.Workspace, &out.CreatedAt, &out.ExpectedVersion, &out.RevisionNote); err != nil {
+		return nil, err
+	}
+	req, err := loadWorkRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	out.Goal = req.Goal
+	if out.ExpectedVersion > 0 {
+		var prev string
+		err := tx.QueryRowContext(ctx,
+			"SELECT proposal_text FROM request_plan_proposals WHERE request_id=? AND version=?",
+			requestID, out.ExpectedVersion,
+		).Scan(&prev)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		out.PreviousProposal = prev
+	}
+	return &out, nil
+}
+
+// StartRequestResearchPrompt transitions a claimed request_research operation
+// from setup to running and pins the verified Git base revision and common dir.
+func (s *Store) StartRequestResearchPrompt(ctx context.Context, opID, claim, baseSHA, repoCommonDir string) error {
+	if !observerUUID(opID) || !observerUUID(claim) || !domain.ValidGitRevision(baseSHA) || strings.TrimSpace(repoCommonDir) == "" {
+		return domain.Invalid("canonical operation, claim, base_sha, and repo_common_dir required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx, `UPDATE background_operations
+ SET state='running', started_at=?, updated_at=?
+ WHERE id=? AND kind=? AND state='setup' AND claim=?`,
+		now, now, opID, string(domain.BackgroundOperationRequestResearch), claim,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrACPNoLongerReady
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE request_research_attempts
+ SET base_sha=?, repo_common_dir=?
+ WHERE operation_id=? AND active=1`,
+		baseSHA, repoCommonDir, opID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func loadActiveResearchCommitTargetTx(ctx context.Context, tx *sql.Tx, opID, claim string) (domain.Request, string, int64, error) {
+	var reqID, projectID string
+	var expectedVersion int64
+	err := tx.QueryRowContext(ctx, `SELECT ra.request_id, ra.project_id, ra.expected_version
+ FROM request_research_attempts ra
+ JOIN background_operations bo ON bo.id=ra.operation_id
+ WHERE ra.operation_id=? AND ra.active=1 AND bo.kind=? AND bo.state='running' AND bo.claim=?`,
+		opID, string(domain.BackgroundOperationRequestResearch), claim,
+	).Scan(&reqID, &projectID, &expectedVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Request{}, "", 0, domain.Conflict("research operation is no longer active")
+	}
+	if err != nil {
+		return domain.Request{}, "", 0, err
+	}
+	if err := writableProjectTx(ctx, tx, projectID); err != nil {
+		return domain.Request{}, "", 0, err
+	}
+	req, err := loadWorkRequestTx(ctx, tx, reqID)
+	if err != nil {
+		return domain.Request{}, "", 0, err
+	}
+	if domain.IsRequestClosed(req.State) || req.PlanApproval == nil || !req.PlanApproval.Required ||
+		req.PlanApproval.Status != domain.PlanApprovalPendingProposal ||
+		req.PlanApproval.CurrentProposalVersion != expectedVersion ||
+		req.PlanApproval.ActiveOperationID != opID {
+		return domain.Request{}, "", 0, domain.Conflict("request plan approval state changed concurrently")
+	}
+	return req, projectID, expectedVersion, nil
+}
+
+// CompleteRequestResearch commits a verified read-only research proposal version
+// and transitions the request to awaiting_approval in one immediate transaction.
+func (s *Store) CompleteRequestResearch(ctx context.Context, opID, claim, baseSHA, repoCommonDir, proposalText string) (domain.RequestProposal, error) {
+	proposalText = strings.TrimSpace(proposalText)
+	if !observerUUID(opID) || !observerUUID(claim) || !domain.ValidGitRevision(baseSHA) || strings.TrimSpace(repoCommonDir) == "" {
+		return domain.RequestProposal{}, domain.Invalid("canonical operation, claim, base_sha, and repo_common_dir required")
+	}
+	if !validResultText(proposalText, domain.RequestProposalMaxTextBytes, true) {
+		return domain.RequestProposal{}, domain.Invalid("nonempty UTF-8 proposal_text within 64 KiB required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RequestProposal{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	req, projectID, expectedVersion, err := loadActiveResearchCommitTargetTx(ctx, tx, opID, claim)
+	if err != nil {
+		return domain.RequestProposal{}, err
+	}
+	reqID := req.ID
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	nextVersion := expectedVersion + 1
+	prop := domain.RequestProposal{
+		RequestID:    reqID,
+		Version:      nextVersion,
+		BaseRevision: baseSHA,
+		ProposalText: proposalText,
+		OperationID:  opID,
+		CreatedAt:    now,
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO request_plan_proposals(
+ request_id,project_id,version,base_revision,proposal_text,operation_id,decision,decision_note,decided_at,created_at
+) VALUES(?,?,?,?,?,?,'','',NULL,?)`,
+		reqID, projectID, nextVersion, baseSHA, proposalText, opID, now,
+	); err != nil {
+		return domain.RequestProposal{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE request_research_attempts
+ SET active=0, base_sha=?, repo_common_dir=?, produced_version=?
+ WHERE operation_id=? AND active=1`,
+		baseSHA, repoCommonDir, nextVersion, opID,
+	); err != nil {
+		return domain.RequestProposal{}, err
+	}
+	if err := finishBackgroundOperationTx(ctx, tx, opID, domain.BackgroundOperationRequestResearch,
+		domain.BackgroundOperationRunning, domain.BackgroundOperationSucceeded, "", now); err != nil {
+		return domain.RequestProposal{}, err
+	}
+	req.PlanApproval.Status = domain.PlanApprovalAwaitingApproval
+	req.PlanApproval.CurrentProposalVersion = nextVersion
+	req.PlanApproval.BlockReasonCode = ""
+	req.PlanApproval.ActiveOperationID = ""
+	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
+		return domain.RequestProposal{}, err
+	}
+	if err := insertRequestEventTx(ctx, tx, domain.RequestEvent{
+		Kind:            domain.RequestEventPlanProposalReady,
+		RequestID:       reqID,
+		ProjectID:       projectID,
+		OccurredAt:      now,
+		ProposalVersion: nextVersion,
+	}); err != nil {
+		return domain.RequestProposal{}, err
+	}
+	s.deleteClaimRepo(claim)
+	return prop, tx.Commit()
+}
+
+// FailRequestResearch finishes a claimed request_research operation with a
+// privacy-safe reason code and moves plan approval to research_blocked without
+// automatic blind retries.
+func (s *Store) FailRequestResearch(
+	ctx context.Context,
+	opID, claim string,
+	fromState, toState domain.BackgroundOperationState,
+	reasonCode string,
+) error {
+	reasonCode = strings.TrimSpace(reasonCode)
+	if !observerUUID(opID) || !observerUUID(claim) || reasonCode == "" {
+		return domain.Invalid("canonical operation, claim, and reason_code required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var reqID, projectID string
+	err = tx.QueryRowContext(ctx, `SELECT ra.request_id, ra.project_id
+ FROM request_research_attempts ra
+ JOIN background_operations bo ON bo.id=ra.operation_id
+ WHERE ra.operation_id=? AND ra.active=1 AND bo.kind=? AND bo.state=? AND bo.claim=?`,
+		opID, string(domain.BackgroundOperationRequestResearch), string(fromState), claim,
+	).Scan(&reqID, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	if err := finishBackgroundOperationTx(ctx, tx, opID, domain.BackgroundOperationRequestResearch,
+		fromState, toState, reasonCode, now); err != nil {
+		return err
+	}
+	if err := markRequestResearchBlockedTx(ctx, tx, opID, reqID, projectID, reasonCode, now); err != nil {
+		return err
+	}
+	s.deleteClaimRepo(claim)
+	return tx.Commit()
+}
+
+func markRequestResearchBlockedTx(ctx context.Context, tx *sql.Tx, opID, reqID, projectID, reasonCode, now string) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE request_research_attempts SET active=0 WHERE operation_id=?", opID); err != nil {
+		return err
+	}
+	req, err := loadWorkRequestTx(ctx, tx, reqID)
+	if err != nil {
+		return err
+	}
+	if domain.IsRequestClosed(req.State) || req.PlanApproval == nil || !req.PlanApproval.Required ||
+		req.PlanApproval.Status != domain.PlanApprovalPendingProposal ||
+		req.PlanApproval.ActiveOperationID != opID {
+		return nil
+	}
+	req.PlanApproval.Status = domain.PlanApprovalResearchBlocked
+	req.PlanApproval.BlockReasonCode = reasonCode
+	req.PlanApproval.ActiveOperationID = ""
+	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
+		return err
+	}
+	return insertRequestEventTx(ctx, tx, domain.RequestEvent{
+		Kind:       domain.RequestEventPlanResearchBlocked,
+		RequestID:  reqID,
+		ProjectID:  projectID,
+		OccurredAt: now,
+		ReasonCode: reasonCode,
+	})
+}
+
+func recoverRequestResearchOpTx(ctx context.Context, tx *sql.Tx, opID, reasonCode, now string) error {
+	hasTableOK, err := hasTable(ctx, tx, "request_research_attempts")
+	if err != nil || !hasTableOK {
+		return err
+	}
+	var reqID, projectID string
+	err = tx.QueryRowContext(ctx, "SELECT request_id, project_id FROM request_research_attempts WHERE operation_id=?", opID).Scan(&reqID, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return markRequestResearchBlockedTx(ctx, tx, opID, reqID, projectID, reasonCode, now)
+}
+
+func writeWorkRequestRecordTx(ctx context.Context, tx *sql.Tx, req domain.Request) error {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE work_requests SET record=? WHERE id=?", string(raw), req.ID)
+	return err
+}
+
+// ListRequestProposals returns the request's plan approval status and all
+// immutable proposal versions in ascending version order.
+func (s *Store) ListRequestProposals(ctx context.Context, target RequestTarget) (domain.RequestProposalList, error) {
+	if !observerUUID(target.RequestID) {
+		return domain.RequestProposalList{}, domain.Invalid("canonical request UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.RequestProposalList{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target}
+	if err := t.authorizeClaim(); err != nil {
+		return domain.RequestProposalList{}, err
+	}
+	if err := t.participant(t.Actor); err != nil {
+		return domain.RequestProposalList{}, err
+	}
+	req, err := loadWorkRequestTx(ctx, tx, target.RequestID)
+	if err != nil {
+		return domain.RequestProposalList{}, err
+	}
+	proposals, err := loadRequestProposalsTx(ctx, tx, target.RequestID)
+	if err != nil {
+		return domain.RequestProposalList{}, err
+	}
+	if err := tx.Commit(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return domain.RequestProposalList{}, err
+	}
+	return domain.RequestProposalList{
+		RequestID:    req.ID,
+		PlanApproval: req.PlanApproval,
+		Proposals:    proposals,
+	}, nil
+}
+
+// ApprovedRequestProposal returns the owner-approved proposal for a request,
+// if plan approval was required and approved.
+func (s *Store) ApprovedRequestProposal(ctx context.Context, requestID string) (domain.RequestProposal, bool, error) {
+	if !observerUUID(requestID) {
+		return domain.RequestProposal{}, false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.RequestProposal{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := loadWorkRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return domain.RequestProposal{}, false, err
+	}
+	if req.PlanApproval == nil || !req.PlanApproval.Required || req.PlanApproval.Status != domain.PlanApprovalApproved || req.PlanApproval.ApprovedVersion < 1 {
+		return domain.RequestProposal{}, false, nil
+	}
+	prop, found, err := loadRequestProposalVersionTx(ctx, tx, requestID, req.PlanApproval.ApprovedVersion)
+	if err != nil || !found {
+		return domain.RequestProposal{}, false, err
+	}
+	return prop, true, nil
+}
+
+func loadRequestProposalsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.RequestProposal, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT request_id,version,base_revision,proposal_text,operation_id,decision,decision_note,coalesce(decided_at,''),created_at
+ FROM request_plan_proposals WHERE request_id=? ORDER BY version ASC`, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]domain.RequestProposal, 0)
+	for rows.Next() {
+		var p domain.RequestProposal
+		if err := rows.Scan(&p.RequestID, &p.Version, &p.BaseRevision, &p.ProposalText, &p.OperationID, &p.Decision, &p.DecisionNote, &p.DecidedAt, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func loadRequestProposalVersionTx(ctx context.Context, tx *sql.Tx, requestID string, version int64) (domain.RequestProposal, bool, error) {
+	var p domain.RequestProposal
+	err := tx.QueryRowContext(ctx, `SELECT request_id,version,base_revision,proposal_text,operation_id,decision,decision_note,coalesce(decided_at,''),created_at
+ FROM request_plan_proposals WHERE request_id=? AND version=?`, requestID, version).
+		Scan(&p.RequestID, &p.Version, &p.BaseRevision, &p.ProposalText, &p.OperationID, &p.Decision, &p.DecisionNote, &p.DecidedAt, &p.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.RequestProposal{}, false, nil
+	}
+	if err != nil {
+		return domain.RequestProposal{}, false, err
+	}
+	return p, true, nil
+}
+
+// DecideRequestPlan records an owner's version-pinned approve/revise/reject
+// decision on a request's current research proposal in one immediate transaction.
+func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in PlanDecisionInput) (Result, error) {
+	in.Note = strings.TrimSpace(in.Note)
+	if !observerUUID(requestID) || !observerUUID(key) {
+		return Result{}, domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	if in.ExpectedVersion < 1 || !domain.ValidPlanDecision(in.Decision) {
+		return Result{}, domain.Invalid("positive expected_version and valid decision (approve|revise|reject) required")
+	}
+	needNote := in.Decision == domain.PlanDecisionRevise || in.Decision == domain.PlanDecisionReject
+	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, needNote) {
+		return Result{}, domain.Invalid("valid UTF-8 note within 8192 bytes required for revise/reject")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	m := Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + requestID + "/plan-decision",
+		Hash:   observerHash(in),
+	}
+	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
+		return replay, err
+	}
+	req, prop, err := loadAwaitingPlanDecisionTx(ctx, tx, requestID, in.ExpectedVersion)
+	if err != nil {
+		return Result{}, err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req, now: now, callbackClients: s.CallbackClients()}
+	out, err := t.applyPlanDecisionTx(prop, in)
+	if err != nil {
+		return Result{}, err
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Status: http.StatusOK, Body: body}
+	if err := resultReceipt(ctx, tx, m, result); err != nil {
+		return Result{}, err
+	}
+	return result, tx.Commit()
+}
+
+func loadAwaitingPlanDecisionTx(ctx context.Context, tx *sql.Tx, requestID string, expectedVersion int64) (domain.Request, domain.RequestProposal, error) {
+	req, err := loadWorkRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return domain.Request{}, domain.RequestProposal{}, err
+	}
+	if !req.HasSupportedProtocol() {
+		return domain.Request{}, domain.RequestProposal{}, domain.Conflict("unsupported request protocol version")
+	}
+	if err := writableProjectTx(ctx, tx, req.ProjectID); err != nil {
+		return domain.Request{}, domain.RequestProposal{}, err
+	}
+	if domain.IsRequestClosed(req.State) {
+		return domain.Request{}, domain.RequestProposal{}, domain.Conflict("request is closed")
+	}
+	if req.PlanApproval == nil || !req.PlanApproval.Required {
+		return domain.Request{}, domain.RequestProposal{}, domain.Conflict("request does not require plan approval")
+	}
+	if req.PlanApproval.Status != domain.PlanApprovalAwaitingApproval {
+		return domain.Request{}, domain.RequestProposal{}, domain.Conflict("request is not awaiting plan approval")
+	}
+	if req.PlanApproval.CurrentProposalVersion != expectedVersion {
+		return domain.Request{}, domain.RequestProposal{}, domain.Conflict("expected_version does not match current proposal version")
+	}
+	prop, found, err := loadRequestProposalVersionTx(ctx, tx, requestID, expectedVersion)
+	if err != nil {
+		return domain.Request{}, domain.RequestProposal{}, err
+	}
+	if !found || prop.Decision != "" {
+		return domain.Request{}, domain.RequestProposal{}, domain.Conflict("proposal version already decided")
+	}
+	return req, prop, nil
+}
+
+func (t *requestTx) applyPlanDecisionTx(prop domain.RequestProposal, in PlanDecisionInput) (domain.RequestPlanDecisionResult, error) {
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE request_plan_proposals
+ SET decision=?, decision_note=?, decided_at=?
+ WHERE request_id=? AND version=? AND decision=''`,
+		in.Decision, in.Note, t.now, t.RequestID, prop.Version,
+	); err != nil {
+		return domain.RequestPlanDecisionResult{}, err
+	}
+	prop.Decision = in.Decision
+	prop.DecisionNote = in.Note
+	prop.DecidedAt = t.now
+
+	switch in.Decision {
+	case domain.PlanDecisionApprove:
+		if err := t.applyPlanApproveTx(prop); err != nil {
+			return domain.RequestPlanDecisionResult{}, err
+		}
+	case domain.PlanDecisionRevise:
+		if err := t.applyPlanReviseTx(prop, in.Note); err != nil {
+			return domain.RequestPlanDecisionResult{}, err
+		}
+	case domain.PlanDecisionReject:
+		if err := t.applyPlanRejectTx(prop, in.Note); err != nil {
+			return domain.RequestPlanDecisionResult{}, err
+		}
+	}
+	if err := writeWorkRequestRecordTx(t.ctx, t.tx, t.request); err != nil {
+		return domain.RequestPlanDecisionResult{}, err
+	}
+	return domain.RequestPlanDecisionResult{Request: t.request, Proposal: prop}, nil
+}
+
+func (t *requestTx) applyPlanApproveTx(prop domain.RequestProposal) error {
+	t.request.PlanApproval.Status = domain.PlanApprovalApproved
+	t.request.PlanApproval.ApprovedVersion = prop.Version
+	t.request.PlanApproval.ApprovedBaseRevision = prop.BaseRevision
+	t.request.PlanApproval.ApprovedAt = t.now
+	t.request.PlanApproval.BlockReasonCode = ""
+	t.request.PlanApproval.ActiveOperationID = ""
+	if _, err := t.tx.ExecContext(t.ctx,
+		`INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,1,0)
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`,
+		t.RequestID, domain.Coordinator,
+	); err != nil {
+		return err
+	}
+	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind:            domain.RequestEventPlanApproved,
+		RequestID:       t.RequestID,
+		ProjectID:       t.request.ProjectID,
+		OccurredAt:      t.now,
+		ProposalVersion: prop.Version,
+	})
+}
+
+func (t *requestTx) applyPlanReviseTx(prop domain.RequestProposal, note string) error {
+	workspace, err := queueWorkspaceForRequestTx(t.ctx, t.tx, t.RequestID, t.request.ProjectID)
+	if err != nil {
+		return err
+	}
+	opID := uuid.NewV4().String()
+	if err := enqueueRequestResearchWithIDTx(t.ctx, t.tx, opID, t.request.ProjectID, t.RequestID, workspace, prop.Version, note, t.now); err != nil {
+		return err
+	}
+	t.request.PlanApproval.Status = domain.PlanApprovalPendingProposal
+	t.request.PlanApproval.LastRevisionNote = note
+	t.request.PlanApproval.BlockReasonCode = ""
+	t.request.PlanApproval.ActiveOperationID = opID
+	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind:            domain.RequestEventPlanRevisionRequested,
+		RequestID:       t.RequestID,
+		ProjectID:       t.request.ProjectID,
+		OccurredAt:      t.now,
+		ProposalVersion: prop.Version,
+	})
+}
+
+func (t *requestTx) applyPlanRejectTx(prop domain.RequestProposal, note string) error {
+	t.request.State = domain.RequestPlanRejected
+	t.request.PlanApproval.Status = domain.PlanApprovalRejected
+	t.request.PlanApproval.RejectedVersion = prop.Version
+	t.request.PlanApproval.RejectedAt = t.now
+	t.request.PlanApproval.RejectedReason = note
+	t.request.PlanApproval.BlockReasonCode = ""
+	t.request.PlanApproval.ActiveOperationID = ""
+	if err := t.supersedeRequestSignals(); err != nil {
+		return err
+	}
+	// Cancel linked open flow unit on the latest attempt, preserving any prior
+	// cancellation or delivery without blocking rejection.
+	flowUnit, hasFlowUnit, err := loadFlowUnitByRequestTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if hasFlowUnit && flowUnit.Outcome == domain.FlowOutcomeOpen && flowUnit.CurrentRequestID == t.RequestID {
+		if _, err := persistFlowCancelTx(t.ctx, t.tx, flowUnit.ID, t.RequestID, note, t.now); err != nil {
+			return err
+		}
+	}
+	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind:            domain.RequestEventPlanRejected,
+		RequestID:       t.RequestID,
+		ProjectID:       t.request.ProjectID,
+		OccurredAt:      t.now,
+		ProposalVersion: prop.Version,
+	})
+}
+
+func loadPlanTransitionRequestTx(ctx context.Context, tx *sql.Tx, requestID, wantStatus, statusConflictMsg string) (domain.Request, string, error) {
+	req, err := loadWorkRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return domain.Request{}, "", err
+	}
+	if !req.HasSupportedProtocol() {
+		return domain.Request{}, "", domain.Conflict("unsupported request protocol version")
+	}
+	if err := writableProjectTx(ctx, tx, req.ProjectID); err != nil {
+		return domain.Request{}, "", err
+	}
+	if domain.IsRequestClosed(req.State) || req.PlanApproval == nil || !req.PlanApproval.Required || req.PlanApproval.Status != wantStatus {
+		return domain.Request{}, "", domain.Conflict(statusConflictMsg)
+	}
+	if err := ensureNoActiveExecutionForPlanChangeTx(ctx, tx, requestID); err != nil {
+		return domain.Request{}, "", err
+	}
+	workspace, err := queueWorkspaceForRequestTx(ctx, tx, requestID, req.ProjectID)
+	if err != nil {
+		return domain.Request{}, "", err
+	}
+	return req, workspace, nil
+}
+
+// RetryRequestResearch queues a fresh read-only research attempt after
+// plan_approval entered research_blocked (for example after configuring a
+// native research profile or after a daemon restart).
+func (s *Store) RetryRequestResearch(ctx context.Context, requestID, key string, in RetryRequestResearchInput) (Result, error) {
+	in.Note = strings.TrimSpace(in.Note)
+	if !observerUUID(requestID) || !observerUUID(key) {
+		return Result{}, domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, false) {
+		return Result{}, domain.Invalid("valid UTF-8 note within 8192 bytes required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	m := Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + requestID + "/research-retry",
+		Hash:   observerHash(in),
+	}
+	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
+		return replay, err
+	}
+	req, workspace, err := loadPlanTransitionRequestTx(ctx, tx, requestID, domain.PlanApprovalResearchBlocked, "request is not in research_blocked state")
+	if err != nil {
+		return Result{}, err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	note := req.PlanApproval.LastRevisionNote
+	if in.Note != "" {
+		note = in.Note
+	}
+	opID := uuid.NewV4().String()
+	if err := enqueueRequestResearchWithIDTx(ctx, tx, opID, req.ProjectID, requestID, workspace, req.PlanApproval.CurrentProposalVersion, note, now); err != nil {
+		return Result{}, err
+	}
+	req.PlanApproval.Status = domain.PlanApprovalPendingProposal
+	req.PlanApproval.LastRevisionNote = note
+	req.PlanApproval.BlockReasonCode = ""
+	req.PlanApproval.ActiveOperationID = opID
+	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
+		return Result{}, err
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Status: http.StatusOK, Body: body}
+	if err := resultReceipt(ctx, tx, m, result); err != nil {
+		return Result{}, err
+	}
+	return result, tx.Commit()
+}
+
+// ReopenRequestPlanApproval re-enters owner plan approval when the agreed
+// outcome changes after initial approval, failing closed while any ACP,
+// review, acceptance check, or research execution is active.
+func (s *Store) ReopenRequestPlanApproval(ctx context.Context, requestID, key string, in ReopenPlanApprovalInput) (Result, error) {
+	in.Note = strings.TrimSpace(in.Note)
+	if !observerUUID(requestID) || !observerUUID(key) {
+		return Result{}, domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, true) {
+		return Result{}, domain.Invalid("nonempty UTF-8 note within 8192 bytes required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	m := Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + requestID + "/plan-reapproval",
+		Hash:   observerHash(in),
+	}
+	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
+		return replay, err
+	}
+	req, workspace, err := loadPlanTransitionRequestTx(ctx, tx, requestID, domain.PlanApprovalApproved, "request is not in approved plan state")
+	if err != nil {
+		return Result{}, err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	opID := uuid.NewV4().String()
+	if err := enqueueRequestResearchWithIDTx(ctx, tx, opID, req.ProjectID, requestID, workspace, req.PlanApproval.CurrentProposalVersion, in.Note, now); err != nil {
+		return Result{}, err
+	}
+	req.PlanApproval.Status = domain.PlanApprovalPendingProposal
+	req.PlanApproval.LastRevisionNote = in.Note
+	req.PlanApproval.BlockReasonCode = ""
+	req.PlanApproval.ActiveOperationID = opID
+	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
+		return Result{}, err
+	}
+	if err := insertRequestEventTx(ctx, tx, domain.RequestEvent{
+		Kind:            domain.RequestEventPlanRevisionRequested,
+		RequestID:       requestID,
+		ProjectID:       req.ProjectID,
+		OccurredAt:      now,
+		ProposalVersion: req.PlanApproval.CurrentProposalVersion,
+	}); err != nil {
+		return Result{}, err
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Status: http.StatusOK, Body: body}
+	if err := resultReceipt(ctx, tx, m, result); err != nil {
+		return Result{}, err
+	}
+	return result, tx.Commit()
+}
+
+func ensureNoActiveExecutionForPlanChangeTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))
+ OR EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))
+ OR EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=? AND state IN ('queued','running') AND superseded_by='')
+ OR EXISTS(SELECT 1 FROM request_research_attempts WHERE request_id=? AND active=1)`,
+		requestID, requestID, requestID, requestID,
+	).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return domain.Conflict("request has active ACP, review, acceptance check, or research execution")
+	}
+	return nil
+}
+
+func queueWorkspaceForRequestTx(ctx context.Context, tx *sql.Tx, requestID, projectID string) (string, error) {
+	var ws string
+	err := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT workspace FROM acp_request_queue WHERE request_id=?), (SELECT root_path FROM projects WHERE id=?))",
+		requestID, projectID,
+	).Scan(&ws)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(ws) == "" {
+		return "", domain.Conflict("request workspace root unavailable")
+	}
+	return ws, nil
+}
