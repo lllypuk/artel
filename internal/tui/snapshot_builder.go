@@ -338,7 +338,7 @@ func (c *Client) fetchQuestionDetail(ctx context.Context, item AttentionItem, cl
 			detail.LoadError = "Получено состояние другого запроса"
 			return detail
 		}
-		detail.requestClosedExternal = req.State == domain.RequestClosedExternal
+		detail.requestClosedExternal = req.State == domain.RequestClosedExternal || req.State == domain.RequestPlanRejected
 	}
 
 	dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)

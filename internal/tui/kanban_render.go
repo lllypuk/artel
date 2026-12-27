@@ -455,6 +455,9 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	if item.ClosedExternal {
 		return "Закрыт извне", ansiDim
 	}
+	if item.RequestState == domain.RequestPlanRejected {
+		return "Отклонён", ansiDim
+	}
 	if domain.IsRequestClosed(item.RequestState) {
 		if item.Running != nil {
 			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen

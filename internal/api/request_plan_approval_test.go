@@ -234,6 +234,11 @@ func assertHTTPRejectBlockedAfterV1(t *testing.T, f *workAPI, rev1 string) {
 	if rejBlocked.Request.State != domain.RequestPlanRejected || rejBlocked.Proposal != nil {
 		t.Fatalf("unexpected blocked-after-v1 reject result: %+v", rejBlocked)
 	}
+	// Verify v1's prior revise decision and note remain intact after rejecting blocked v2.
+	v1After := workDecode[domain.RequestProposalList](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqBlockedV2.ID+"/proposals?version=1", "", nil, 200))
+	if len(v1After.Proposals) != 1 || v1After.Proposals[0].Decision != domain.PlanDecisionRevise || v1After.Proposals[0].DecisionNote != "Revise to v2" {
+		t.Fatalf("blocked-v2 reject overwrote v1 proposal: %+v", v1After)
+	}
 }
 
 func TestHTTPRequestPlanApprovalWithoutResearchWorkerFailsClosedAndRejectsAtVersionZero(t *testing.T) {

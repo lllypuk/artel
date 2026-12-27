@@ -575,7 +575,7 @@ func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnaps
 	}
 	if d.Item.Kind == AttentionQuestion {
 		row, _ := snap.findRequestRow(d.Item.RequestID)
-		d.requestClosedExternal = d.requestClosedExternal || row.State == domain.RequestClosedExternal
+		d.requestClosedExternal = d.requestClosedExternal || row.State == domain.RequestClosedExternal || row.State == domain.RequestPlanRejected
 		if d.requestClosedExternal {
 			d.Item.ElapsedMS = nil
 			d.Stale = d.RefreshError != ""

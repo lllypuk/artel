@@ -495,6 +495,16 @@ func recoverRequestResearchOpTx(ctx context.Context, tx *sql.Tx, opID, reasonCod
 	return markRequestResearchBlockedTx(ctx, tx, opID, reqID, projectID, reasonCode, now)
 }
 
+func resolveOpenRequestReviewFlagTx(ctx context.Context, tx *sql.Tx, req *domain.Request) error {
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: *req}
+	resolved, err := t.resolvedReviewRequired()
+	if err != nil {
+		return err
+	}
+	req.ReviewRequired = resolved
+	return nil
+}
+
 func writeWorkRequestRecordTx(ctx context.Context, tx *sql.Tx, req domain.Request) error {
 	raw, err := json.Marshal(req)
 	if err != nil {
@@ -775,6 +785,9 @@ func (t *requestTx) applyPlanDecisionTx(prop *domain.RequestProposal, in PlanDec
 	if err := writeWorkRequestRecordTx(t.ctx, t.tx, t.request); err != nil {
 		return domain.RequestPlanDecisionResult{}, err
 	}
+	if err := resolveOpenRequestReviewFlagTx(t.ctx, t.tx, &t.request); err != nil {
+		return domain.RequestPlanDecisionResult{}, err
+	}
 	return domain.RequestPlanDecisionResult{Request: t.request, Proposal: prop}, nil
 }
 
@@ -943,6 +956,9 @@ func (s *Store) RetryRequestResearch(ctx context.Context, requestID, key string,
 	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
 		return Result{}, err
 	}
+	if err := resolveOpenRequestReviewFlagTx(ctx, tx, &req); err != nil {
+		return Result{}, err
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return Result{}, err
@@ -1005,6 +1021,9 @@ func (s *Store) ReopenRequestPlanApproval(ctx context.Context, requestID, key st
 		OccurredAt:      now,
 		ProposalVersion: req.PlanApproval.CurrentProposalVersion,
 	}); err != nil {
+		return Result{}, err
+	}
+	if err := resolveOpenRequestReviewFlagTx(ctx, tx, &req); err != nil {
 		return Result{}, err
 	}
 	body, err := json.Marshal(req)

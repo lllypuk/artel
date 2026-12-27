@@ -727,7 +727,7 @@ func (r *runner) launchAgentCompareFetch(detCtx context.Context, seq uint64, nex
 func (r *runner) launchAttentionFetch(ctx context.Context, seq uint64, next pendingDetailAction) {
 	item := *next.action.Attention
 	row, parentVisible := r.state.findRequestRow(item.RequestID)
-	closedExternal := row.State == domain.RequestClosedExternal
+	closedExternal := row.State == domain.RequestClosedExternal || row.State == domain.RequestPlanRejected
 	if att := r.state.CurrentView().Attention; att != nil && att.Item.Key == item.Key {
 		closedExternal = closedExternal || att.requestClosedExternal
 	}

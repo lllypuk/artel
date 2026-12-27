@@ -5604,6 +5604,7 @@ components:
         started_at: {$ref: '#/components/schemas/NullableDateTime'}
         completed_at: {$ref: '#/components/schemas/NullableDateTime'}
         external_closed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        rejected_at: {$ref: '#/components/schemas/NullableDateTime'}
         lead_time_ms: {$ref: '#/components/schemas/NullableInt64'}
         open_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
         queue_time_total_ms: {$ref: '#/components/schemas/NullableInt64'}

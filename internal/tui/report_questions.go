@@ -192,7 +192,11 @@ func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions
 	if qs.metrics != nil {
 		qs.metricsAsOf, _ = parseRFC3339Time(qs.metrics.Window.AsOf)
 		qs.order = snapshotOrderOf(qs.hasAsOf, qs.asOf, qs.metricsAsOf)
-		closedAt, ok := parseRFC3339Time(derefString(qs.metrics.Flow.ExternalClosedAt))
+		closedStr := derefString(qs.metrics.Flow.ExternalClosedAt)
+		if closedStr == "" {
+			closedStr = derefString(qs.metrics.Flow.RejectedAt)
+		}
+		closedAt, ok := parseRFC3339Time(closedStr)
 		if qs.hasAsOf && ok && !closedAt.After(qs.asOf) {
 			qs.closedAt = closedAt
 		}

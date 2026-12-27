@@ -865,6 +865,10 @@ func formatPassedRevmuxOutcome(
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s) · запрос закрыт владельцем после внешнего завершения%s",
 			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
 	}
+	if rev.RequestState == domain.RequestPlanRejected {
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s) · запрос отклонён владельцем на согласовании плана%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
+	}
 	outdated, uncertain := classifyPassedRevmuxChronology(d, latest)
 	if outdated != "" {
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено, но раунд устарел (%s) — применимость к текущим версиям карточек и ревизии не подтверждена%s",
@@ -1019,6 +1023,9 @@ func formatAcceptanceAutonomySummary(d *RequestAcceptanceDetail) (string, string
 	m := d.Metrics
 	if m.Flow.State == domain.RequestClosedExternal {
 		return "Автономная приёмка: н/д (закрыт владельцем после внешнего завершения)", ansiDim
+	}
+	if m.Flow.State == domain.RequestPlanRejected {
+		return "Автономная приёмка: н/д (отклонён владельцем на согласовании плана)", ansiDim
 	}
 	a := m.Autonomy
 	var caveats []string

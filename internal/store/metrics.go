@@ -2754,7 +2754,7 @@ func requestQueuePeriodMS(req loadedRequest, w resolvedWindow) *int64 {
 
 func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, w resolvedWindow) RequestFlow {
 	state := requestStateAtEnd(req, w)
-	var startedStr, completedStr, closedStr *string
+	var startedStr, completedStr, closedStr, rejectedStr *string
 	var leadMS, openMS, queueTotalMS, queuePeriodMS *int64
 	if state != "not_created" {
 		if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
@@ -2771,6 +2771,10 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 			s := req.ExternalClosedAt.Format(time.RFC3339Nano)
 			closedStr = &s
 		case state == domain.RequestPlanRejected:
+			if req.RejectedAt != nil {
+				s := req.RejectedAt.Format(time.RFC3339Nano)
+				rejectedStr = &s
+			}
 		default:
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			openMS = &ms
@@ -2801,6 +2805,7 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 		StartedAt:                   startedStr,
 		CompletedAt:                 completedStr,
 		ExternalClosedAt:            closedStr,
+		RejectedAt:                  rejectedStr,
 		LeadTimeMS:                  leadMS,
 		OpenElapsedMS:               openMS,
 		QueueTimeTotalMS:            queueTotalMS,

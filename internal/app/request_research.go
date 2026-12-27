@@ -58,7 +58,7 @@ func (w *ACPWorkers) runRequestResearch(
 	}
 	exec := &ResearchExecutor{
 		DataDir:                w.Paths.DataDir,
-		ForbiddenRoots:         WorkspaceForbiddenRoots(w.Paths, instance, snap.Resolved.Config),
+		ForbiddenRoots:         snap.ForbiddenRoots,
 		PrivateReadDeniedPaths: ResearchPrivateDeniedPaths(w.Paths, instance, snap.Resolved.Config),
 		CleanupLock:            lock,
 		LockProject:            workspaces.lockPath,

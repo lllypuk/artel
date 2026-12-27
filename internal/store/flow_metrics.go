@@ -71,18 +71,23 @@ type loadedFlowCheck struct {
 	FinishedAtTime *time.Time
 }
 
+type loadedPlanEvent struct {
+	Kind string
+	At   time.Time
+}
+
 type flowProjectDataset struct {
-	project           loadedProject
-	timezone          string
-	loc               *time.Location
-	units             []loadedFlowUnit
-	unitByID          map[string]loadedFlowUnit
-	attempts          map[string][]loadedFlowAttempt // keyed by unitID
-	attemptByRQ       map[string]loadedFlowAttempt   // keyed by requestID
-	checksByReq       map[string][]loadedFlowCheck   // keyed by requestID
-	planInterventions map[string][]time.Time         // keyed by requestID
-	metrics           metricsDataset
-	fingerprint       string
+	project     loadedProject
+	timezone    string
+	loc         *time.Location
+	units       []loadedFlowUnit
+	unitByID    map[string]loadedFlowUnit
+	attempts    map[string][]loadedFlowAttempt // keyed by unitID
+	attemptByRQ map[string]loadedFlowAttempt   // keyed by requestID
+	checksByReq map[string][]loadedFlowCheck   // keyed by requestID
+	planEvents  map[string][]loadedPlanEvent   // keyed by requestID
+	metrics     metricsDataset
+	fingerprint string
 }
 
 type waitIntervalBundle struct {
@@ -488,22 +493,22 @@ func loadFlowProjectDatasetTx(ctx context.Context, tx *sql.Tx, projectID string)
 	if err != nil {
 		return flowProjectDataset{}, err
 	}
-	planInterventions, err := loadFlowPlanInterventionsTx(ctx, tx, projectID)
+	planEvents, err := loadFlowPlanEventsTx(ctx, tx, projectID)
 	if err != nil {
 		return flowProjectDataset{}, err
 	}
 
 	ds := flowProjectDataset{
-		project:           proj,
-		timezone:          tz,
-		loc:               loc,
-		units:             units,
-		unitByID:          unitByID,
-		attempts:          attempts,
-		attemptByRQ:       attemptByRQ,
-		checksByReq:       checksByReq,
-		planInterventions: planInterventions,
-		metrics:           mds,
+		project:     proj,
+		timezone:    tz,
+		loc:         loc,
+		units:       units,
+		unitByID:    unitByID,
+		attempts:    attempts,
+		attemptByRQ: attemptByRQ,
+		checksByReq: checksByReq,
+		planEvents:  planEvents,
+		metrics:     mds,
 	}
 	ds.fingerprint = computeFlowFingerprint(ds)
 	return ds, nil
@@ -601,30 +606,30 @@ func loadFlowAttemptsForProjectTx(ctx context.Context, tx *sql.Tx, projectID str
 	return byUnit, byReq, rows.Err()
 }
 
-func loadFlowPlanInterventionsTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]time.Time, error) {
-	out := make(map[string][]time.Time)
+func loadFlowPlanEventsTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]loadedPlanEvent, error) {
+	out := make(map[string][]loadedPlanEvent)
 	hasEvents, err := hasTable(ctx, tx, "request_events")
 	if err != nil || !hasEvents {
 		return out, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT request_id, occurred_at
+	rows, err := tx.QueryContext(ctx, `SELECT request_id, kind, occurred_at
 		FROM request_events
-		WHERE project_id=? AND kind IN ('plan_approved','plan_revision_requested','plan_rejected')
+		WHERE project_id=? AND kind IN ('plan_proposal_ready','plan_approved','plan_revision_requested','plan_rejected','plan_research_blocked')
 		ORDER BY seq ASC`, projectID)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var reqID, rawTS string
-		if err := rows.Scan(&reqID, &rawTS); err != nil {
+		var reqID, kind, rawTS string
+		if err := rows.Scan(&reqID, &kind, &rawTS); err != nil {
 			return nil, err
 		}
 		ts, err := parseRequiredRFC3339(rawTS)
 		if err != nil {
 			return nil, err
 		}
-		out[reqID] = append(out[reqID], ts)
+		out[reqID] = append(out[reqID], loadedPlanEvent{Kind: kind, At: ts})
 	}
 	return out, rows.Err()
 }
@@ -708,8 +713,8 @@ func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProject
 	for _, d := range ds.metrics.decisions[r.ID] {
 		writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
 	}
-	for _, ts := range ds.planInterventions[r.ID] {
-		writeLine("plan_iv", ts.Format(time.RFC3339Nano))
+	for _, ev := range ds.planEvents[r.ID] {
+		writeLine("plan_ev", ev.Kind, ev.At.Format(time.RFC3339Nano))
 	}
 	for _, m := range ds.metrics.messages[r.ID] {
 		writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
@@ -1560,6 +1565,45 @@ func activeCardStagesForRequest(ds flowProjectDataset, reqID string, timelines m
 	return stages
 }
 
+func planApprovalStatusAtCutoff(ds flowProjectDataset, reqID string, w resolvedWindow) string {
+	req, ok := ds.metrics.requestByID[reqID]
+	if !ok || !req.PlanApprovalRequired || !w.beforeEnd(req.CreatedAt) {
+		return ""
+	}
+	status := domain.PlanApprovalPendingProposal
+	for _, ev := range ds.planEvents[reqID] {
+		if !w.beforeEnd(ev.At) {
+			break
+		}
+		switch ev.Kind {
+		case domain.RequestEventPlanProposalReady:
+			status = domain.PlanApprovalAwaitingApproval
+		case domain.RequestEventPlanResearchBlocked:
+			status = domain.PlanApprovalResearchBlocked
+		case domain.RequestEventPlanApproved:
+			status = domain.PlanApprovalApproved
+		case domain.RequestEventPlanRevisionRequested:
+			status = domain.PlanApprovalPendingProposal
+		case domain.RequestEventPlanRejected:
+			status = domain.PlanApprovalRejected
+		}
+	}
+	return status
+}
+
+func planApprovalWaitReasonAndAction(planStatus string) (string, string) {
+	switch planStatus {
+	case domain.PlanApprovalAwaitingApproval:
+		return "plan_approval", "decide_plan"
+	case domain.PlanApprovalResearchBlocked:
+		return "plan_research_blocked", "retry_or_reject_plan"
+	case domain.PlanApprovalPendingProposal:
+		return "plan_research_pending", ""
+	default:
+		return "", ""
+	}
+}
+
 func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolvedWindow) ([]string, string) {
 	if state == FlowUnitStateDelivered || state == FlowUnitStateCancelled {
 		return []string{}, ""
@@ -1569,6 +1613,15 @@ func liveWaitReasonsForUnit(ds flowProjectDataset, state, reqID string, w resolv
 	if state == FlowUnitStateAwaitingDelivery {
 		reasons = append(reasons, "awaiting_delivery")
 		action = "confirm_delivery"
+	}
+	if planStatus := planApprovalStatusAtCutoff(ds, reqID, w); planStatus != "" && planStatus != domain.PlanApprovalApproved {
+		if r, act := planApprovalWaitReasonAndAction(planStatus); r != "" {
+			reasons = append(reasons, r)
+			if action == "" {
+				action = act
+			}
+		}
+		return reasons, action
 	}
 	if hasOpenDecisionAt(ds, reqID, w) {
 		reasons = append(reasons, "owner_decision")
@@ -1920,8 +1973,9 @@ func hasRequestOwnerPolicyInterventionAt(ds flowProjectDataset, reqID string, w 
 			return true
 		}
 	}
-	for _, ts := range ds.planInterventions[reqID] {
-		if w.beforeEnd(ts) {
+	for _, ev := range ds.planEvents[reqID] {
+		if (ev.Kind == domain.RequestEventPlanApproved || ev.Kind == domain.RequestEventPlanRevisionRequested || ev.Kind == domain.RequestEventPlanRejected) &&
+			w.beforeEnd(ev.At) {
 			return true
 		}
 	}

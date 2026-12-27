@@ -451,3 +451,67 @@ func isConflict(err error) bool {
 	var de *domain.Error
 	return errors.As(err, &de) && de.Code == "conflict"
 }
+
+func TestPlanApprovalFlowRequiredActionAndAutonomyIntervention(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "flow-plan.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	proj := mustCreateProject(t, s, "flow-plan-proj")
+	rev := strings.Repeat("e", 40)
+	req := mustCreatePlanApprovalRequest(t, s, proj.ID, "Gated flow autonomy test")
+
+	// While awaiting_approval, flow required_action must recommend decide_plan (not start_request).
+	mustClaimAndCompleteResearch(t, s, proj.ID, rev, "Proposal v1")
+	flowBefore, err := s.ProjectFlowMetrics(ctx, ProjectFlowMetricsQuery{ProjectID: proj.ID, List: FlowListAll, Limit: 10})
+	if err != nil || flowBefore.List == nil || len(flowBefore.List.Items) != 1 || flowBefore.List.Items[0].RequiredAction != "decide_plan" {
+		t.Fatalf("expected required_action=decide_plan while awaiting_approval, got %+v err=%v", flowBefore.List, err)
+	}
+
+	// Approve, start, complete via close -> must count as accepted_with_intervention (not autonomous_accepted).
+	if _, err := s.DecideRequestPlan(ctx, req.ID, uuid.NewV4().String(), PlanDecisionInput{
+		ExpectedVersion: 1, Decision: domain.PlanDecisionApprove,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	cardRes, err := s.MutateRequest(ctx, RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{Title: "Implement approved plan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		actor, state, reviewAction, rev, reason string
+		ver                                     int64
+	}{
+		{card.ID, "development", "", "", "", 1},
+		{card.ID, "review", "", rev, "", 2},
+		{domain.Coordinator, "review", domain.CardReviewActionAccept, "", "Matches approved plan", 3},
+	} {
+		if _, err := s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: step.actor, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{
+			State: step.state, ExpectedVersion: step.ver, Revision: step.rev, ReviewAction: step.reviewAction, Reason: step.reason,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: rev, Verification: "ok", Summary: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	flowAfter, err := s.ProjectFlowMetrics(ctx, ProjectFlowMetricsQuery{ProjectID: proj.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flowAfter.Summary.Autonomy.AcceptedWithIntervention != 1 || flowAfter.Summary.Autonomy.AutonomousAccepted != 0 {
+		t.Fatalf("plan-approved completion must count as accepted_with_intervention, got %+v", flowAfter.Summary.Autonomy)
+	}
+}

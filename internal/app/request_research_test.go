@@ -378,3 +378,23 @@ func TestACPWorkersPlanApprovalMCPTransportReceivesApprovedProposal(t *testing.T
 		t.Fatalf("MCP coordinator prompt missing approved proposal or MCP instructions:\n%s", string(promptBytes))
 	}
 }
+
+func TestResearchExecutorBeforeLaunchAdmissionLossPreventsLaunchAndCleansWorktree(t *testing.T) {
+	f := newResearchFixture(t)
+	launchMarker := filepath.Join(t.TempDir(), "should-not-launch")
+	resScript := filepath.Join(t.TempDir(), "launch_marker.py")
+	if err := os.WriteFile(resScript, []byte("from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('launched')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := f.request("ok")
+	req.Profile.Command = []string{f.pythonBin, resScript, launchMarker}
+	wantErr := context.Canceled
+	req.BeforeLaunch = func() error { return wantErr }
+	if _, err := f.executor.Run(t.Context(), req); err == nil {
+		t.Fatal("expected BeforeLaunch admission error")
+	}
+	if _, err := os.Stat(launchMarker); err == nil {
+		t.Fatal("adapter launched despite BeforeLaunch admission rejection")
+	}
+	f.assertCleanResidualAndPreservedState()
+}

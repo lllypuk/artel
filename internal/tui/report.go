@@ -341,6 +341,7 @@ func cloneMetricsReport(m *store.RequestMetricsReport) *store.RequestMetricsRepo
 	cp.Flow.StartedAt = cloneStringPtr(m.Flow.StartedAt)
 	cp.Flow.CompletedAt = cloneStringPtr(m.Flow.CompletedAt)
 	cp.Flow.ExternalClosedAt = cloneStringPtr(m.Flow.ExternalClosedAt)
+	cp.Flow.RejectedAt = cloneStringPtr(m.Flow.RejectedAt)
 	cp.Flow.LeadTimeMS = cloneInt64Ptr(m.Flow.LeadTimeMS)
 	cp.Flow.OpenElapsedMS = cloneInt64Ptr(m.Flow.OpenElapsedMS)
 	cp.Flow.QueueTimeTotalMS = cloneInt64Ptr(m.Flow.QueueTimeTotalMS)
