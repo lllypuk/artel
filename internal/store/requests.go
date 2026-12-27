@@ -724,6 +724,7 @@ func initCreateRequestPlanApproval(r *domain.Request, in RequestInput) string {
 			Required:        true,
 			Status:          domain.PlanApprovalResearchBlocked,
 			BlockReasonCode: "research_profile_missing",
+			BlockID:         uuid.NewV4().String(),
 		}
 		return ""
 	}

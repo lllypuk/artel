@@ -1714,6 +1714,8 @@ Build with `make build`, which produces `build/bin/arteltui` alongside `arteld` 
 
 ```sh
 ./build/bin/arteltui --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+# Explicit owner write mode (opt-in; default remains strictly read-only):
+./build/bin/arteltui --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --write
 ```
 
 Options and defaults:
@@ -1753,7 +1755,7 @@ Keyboard shortcuts:
 
 ### Live tasks Kanban board and active workspace files (read-only)
 
-`arteltui` provides strictly read-only downstream tasks Kanban observation and on-demand workspace path snapshots without write commands, board approval, shared-file overlap matching, or WebUI (the former upstream epic goals board and `goal_id` filter were removed in schema v35).
+`arteltui` defaults to strictly read-only downstream tasks Kanban observation (`v` toggles flat 6-column cards vs two-level `Request → RequestCard` tree view), Inbox inspection (`i`), and on-demand changed + shared worktree path snapshots (`GET /v1/kanban/requests/{id}/files` including observational `shared_files` overlap across active sibling requests in the same repository). Passing `--write` explicitly enables confirmed owner answers (`answer`), plan approval decisions (`plan-decision`), and fenced research retries (`research-retry` with `expected_version` + `expected_block_id`) with `409` draft preservation and read-only receipt reconciliation via `GET /acp/v1/receipts/{key}`. Without `--write`, `tui.Client` physically refuses all `POST` mutations. Separate Agents/Machines views and WebUI remain deferred.
 
 - **Downstream tasks (`GET /v1/kanban/tasks`)** returns one bounded page of cards and cardless requests across active non-archived projects (`project_id` filter applied before limit, `limit` 1..200 with default 100, `after` cursor, 4 MiB cap). Columns map `planned` to `Ожидание`, `development` to `Разработка`, `review` to `Ревью`, `testing` to `Проверка`, `pull_request`/`release` to `Поставка` (with stage detail), `done`/`closed_external` (with explicit external-closure marker) to `Готово`, and unknown stages to a dedicated `Неизв. стадия` column. Cards prioritize title, role, confirmed 3A action and age from matching `acp_turns` (`activity_kind`, `activity_status`, `activity_observed_at`), and wait/question/blocker/review state. For `review_flow_v1` cards, items also surface `card_review_status` (`pending_review`, `rework_requested`, `accepted`, `reverify_required`), `card_review_round`, `responsible_role`/`responsible_actor` (kept distinct from observed ACP activity), `card_revision` separately from integrated `revmux` review SHA (`active_review.revision` / `latest_review.revision`), intermediate-acceptance dependency satisfaction (`card_dependencies`), and fail-closed `unknown_protocol` warnings.
 - **Narrow layout, pagination, and fault isolation** switch below 84 columns to one active column with neighbor hints and counters. Truncated pages and pages beyond page 1 state that counts apply to loaded data only. Live refreshes follow the selected ID across stage transitions and mark prior data stale on disconnect. A board error keeps `Esc` return to the overview working.

@@ -25,6 +25,7 @@ type RunConfig struct {
 	ReportLiveInterval   time.Duration // optional override for tests; defaults to baseReportLiveInterval
 	FilesRefreshInterval time.Duration // optional override for tests; defaults to baseFilesRefreshInterval
 	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
+	WriteEnabled         bool          // explicit opt-in owner write mode (--write); default false (strictly read-only)
 }
 
 type overviewResult struct {
@@ -130,6 +131,7 @@ type runner struct {
 	overviewCh           chan overviewResult
 	detailCh             chan detailResult
 	filesCh              chan requestFilesResult
+	writeCh              chan writeEvent
 	wakeCh               chan struct{}
 	authErrCh            chan struct{}
 	fetchInFlight        bool
@@ -216,6 +218,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	st := NewState(client.Endpoint())
 	st.Secret = client.secret()
 	st.KanbanTasksLimit = cfg.KanbanTasksLimit
+	st.WriteEnabled = cfg.WriteEnabled && client.WriteEnabled()
 	r := &runner{
 		ctx:                         runCtx,
 		client:                      client,
@@ -224,6 +227,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		overviewCh:                  make(chan overviewResult, 2),
 		detailCh:                    make(chan detailResult, 4),
 		filesCh:                     make(chan requestFilesResult, 2),
+		writeCh:                     make(chan writeEvent, 4),
 		wakeCh:                      make(chan struct{}, 1),
 		authErrCh:                   make(chan struct{}, 1),
 		metricsRetryDelay:           retryDelay,
@@ -306,6 +310,8 @@ func (r *runner) eventLoop(keys <-chan Key, resize <-chan os.Signal, refreshInte
 			err = r.handleDetailResult(det)
 		case fRes := <-r.filesCh:
 			err = r.handleFilesResult(fRes)
+		case wEv := <-r.writeCh:
+			err = r.handleWriteEvent(wEv)
 		case k, ok := <-keys:
 			if !ok {
 				return nil
@@ -2182,6 +2188,12 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
 		r.dispatchFetchDetailAction(action)
+	case ActionLoadWriteTarget:
+		r.startWriteLoad(action.WriteOpSeq)
+	case ActionSubmitWrite:
+		r.startWriteSubmit(action.WriteOpSeq)
+	case ActionCheckWriteReceipt:
+		r.startWriteReceiptCheck(action.WriteOpSeq)
 	default:
 		cur := r.state.CurrentView()
 		if cur.Kind != ViewRequest {

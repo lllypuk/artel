@@ -121,23 +121,24 @@ type OverviewUsage struct {
 
 // OverviewOpenRequest describes one unfinished request across active projects.
 type OverviewOpenRequest struct {
-	ID             string           `json:"id"`
-	ProjectID      string           `json:"project_id"`
-	Goal           string           `json:"goal"`
-	State          string           `json:"state"`
-	ReviewRequired bool             `json:"review_required"`
-	CreatedAt      string           `json:"created_at"`
-	ElapsedMS      *int64           `json:"elapsed_ms"`
-	CardsTotal     int              `json:"cards_total"`
-	CardsDone      int              `json:"cards_done"`
-	CardVersionSum int64            `json:"card_version_sum"`
-	Running        *OverviewRunning `json:"running"`
-	Queued         *OverviewQueued  `json:"queued"`
-	ActiveReview   *OverviewReview  `json:"active_review"`
-	LatestReview   *OverviewReview  `json:"latest_review"`
-	Usage          OverviewUsage    `json:"usage"`
-	OpenQuestions  int              `json:"open_questions"`
-	ActiveBlockers int              `json:"active_blockers"`
+	ID             string                      `json:"id"`
+	ProjectID      string                      `json:"project_id"`
+	Goal           string                      `json:"goal"`
+	State          string                      `json:"state"`
+	ReviewRequired bool                        `json:"review_required"`
+	CreatedAt      string                      `json:"created_at"`
+	ElapsedMS      *int64                      `json:"elapsed_ms"`
+	CardsTotal     int                         `json:"cards_total"`
+	CardsDone      int                         `json:"cards_done"`
+	CardVersionSum int64                       `json:"card_version_sum"`
+	Running        *OverviewRunning            `json:"running"`
+	Queued         *OverviewQueued             `json:"queued"`
+	ActiveReview   *OverviewReview             `json:"active_review"`
+	LatestReview   *OverviewReview             `json:"latest_review"`
+	Usage          OverviewUsage               `json:"usage"`
+	OpenQuestions  int                         `json:"open_questions"`
+	ActiveBlockers int                         `json:"active_blockers"`
+	PlanApproval   *domain.RequestPlanApproval `json:"plan_approval,omitempty"`
 }
 
 // OverviewDoneRequest describes one recent completed request.
@@ -1428,6 +1429,10 @@ func buildOverviewOpenRequest(
 		LatestReview:   latestRev,
 		Usage:          computeOverviewUsage(turns, asOf),
 		OpenQuestions:  openDecCount,
+	}
+	if req.PlanApproval != nil && req.PlanApproval.Required {
+		pa := *req.PlanApproval
+		or.PlanApproval = &pa
 	}
 	if createdAt, err := time.Parse(time.RFC3339Nano, req.CreatedAt); err == nil {
 		el := max(int64(0), asOf.Sub(createdAt).Milliseconds())

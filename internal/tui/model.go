@@ -34,6 +34,8 @@ const (
 	ViewMain              ViewKind = "main"
 	ViewKanbanTasks       ViewKind = "kanban_tasks"
 	ViewFlow              ViewKind = "flow"
+	ViewInbox             ViewKind = "inbox"
+	ViewConfirmWrite      ViewKind = "confirm_write"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
 	ViewRequestReport     ViewKind = "request_report"
@@ -79,6 +81,9 @@ const (
 	ActionQuit
 	ActionRefresh
 	ActionFetchDetail
+	ActionLoadWriteTarget
+	ActionSubmitWrite
+	ActionCheckWriteReceipt
 )
 
 // Action describes the requested runner operation resulting from user input.
@@ -92,6 +97,7 @@ type Action struct {
 	After      string
 	Limit      int
 	FlowParams *FlowFetchParams
+	WriteOpSeq uint64
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -169,6 +175,7 @@ type RequestRow struct {
 	HasSummary         bool
 	SummaryPreview     string
 	CreatedAt          string
+	PlanApproval       *domain.RequestPlanApproval
 }
 
 // OverviewSnapshot holds the merged read-only overview across all active projects.
@@ -261,6 +268,8 @@ type ViewFrame struct {
 	scrollToEnd  bool
 	KanbanTasks  *KanbanTasksState
 	Flow         *FlowViewState
+	Inbox        *InboxState
+	WriteModal   *WriteModalState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
 	Report       *RequestReportDetail
@@ -290,6 +299,8 @@ type State struct {
 	SelectedKey      string
 	LastMainIndex    int
 	KanbanTasksLimit int
+	WriteEnabled     bool
+	writeOpSeq       uint64
 	Views            []ViewFrame
 }
 
@@ -915,13 +926,19 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 	if pageHeight < 4 {
 		pageHeight = 4
 	}
-	if k.Code == KeyCtrlC || matchRune(k, "qQйЙ") {
+	if k.Code == KeyCtrlC {
+		return Action{Kind: ActionQuit}
+	}
+	cur := s.CurrentView()
+	if cur.Kind == ViewConfirmWrite {
+		return s.handleWriteModalKey(k, pageHeight)
+	}
+	if matchRune(k, "qQйЙ") {
 		return Action{Kind: ActionQuit}
 	}
 	if matchRune(k, "rRкК") {
 		return Action{Kind: ActionRefresh}
 	}
-	cur := s.CurrentView()
 	if cur.Kind == ViewHelp {
 		if isBackKey(k) || k.Code == KeyEnter || matchRune(k, "?h") {
 			s.popView()
@@ -945,6 +962,10 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleKanbanTasksKey(k, pageHeight)
 	case ViewFlow:
 		return s.handleFlowKey(k, pageHeight)
+	case ViewInbox:
+		return s.handleInboxKey(k, pageHeight)
+	case ViewConfirmWrite:
+		return s.handleWriteModalKey(k, pageHeight)
 	case ViewAttention:
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
@@ -976,6 +997,9 @@ func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	}
 	if matchRune(k, "fFаА") {
 		return s.openFlowView()
+	}
+	if matchRune(k, "iIшШ") {
+		return s.openInboxView()
 	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {
@@ -1168,6 +1192,17 @@ func (s *State) handleAttentionKey(k Key, pageHeight int) Action {
 	if k.Code == KeyEnter || matchRune(k, "dDвВ") {
 		return s.openLinkedRequestFromAttention(cur)
 	}
+	if s.WriteEnabled && matchRune(k, "aAфФ") && cur.Attention != nil &&
+		cur.Attention.Item.Kind == AttentionQuestion && !cur.Attention.Resolved &&
+		!cur.Attention.requestClosedExternal && cur.Attention.Item.DecisionID != "" {
+		return s.openWriteModalForDecision(
+			cur.Attention.Item.RequestID,
+			cur.Attention.Item.ProjectName,
+			cur.Attention.Item.RequestGoal,
+			cur.Attention.Item.DecisionID,
+			cur.Attention.Decision,
+		)
+	}
 	return Action{Kind: ActionNone}
 }
 
@@ -1207,6 +1242,15 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	}
 	if matchRune(k, "oOщЩ") {
 		return s.openAttentionFromRequest(cur)
+	}
+	if s.WriteEnabled && matchRune(k, "aAфФ") && cur.Request != nil && cur.Request.RequestID != "" {
+		goal := ""
+		var pa *domain.RequestPlanApproval
+		if cur.Request.Request != nil {
+			goal = cur.Request.Request.Goal
+			pa = cur.Request.Request.PlanApproval
+		}
+		return s.openWriteModalForRequest(cur.Request.RequestID, cur.Request.ProjectName, goal, pa)
 	}
 	return Action{Kind: ActionNone}
 }

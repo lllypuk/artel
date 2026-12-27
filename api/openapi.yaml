@@ -870,12 +870,31 @@ paths:
               additionalProperties: false
               properties:
                 note: {type: string, maxLength: 8192}
+                expected_version: {type: integer, format: int64, minimum: 0}
+                expected_block_id: {$ref: '#/components/schemas/UUID'}
       responses:
         '200':
           description: Updated request with queued research attempt or original idempotent receipt
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/receipts/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/UUID'}
+    get:
+      operationId: getMutationReceipt
+      description: Owner-only read-only lookup of a durable idempotency receipt status for safe post-network-error reconciliation without side effects.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Receipt presence and committed status metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MutationReceiptStatus'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/plan-reapproval:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -3565,7 +3584,18 @@ components:
         rejected_reason: {type: string, maxLength: 8192}
         last_revision_note: {type: string, maxLength: 8192}
         block_reason_code: {type: string, maxLength: 128}
+        block_id: {$ref: '#/components/schemas/UUID'}
         active_operation_id: {$ref: '#/components/schemas/UUID'}
+    MutationReceiptStatus:
+      type: object
+      additionalProperties: false
+      required: [key, found]
+      properties:
+        key: {$ref: '#/components/schemas/UUID'}
+        found: {type: boolean}
+        method: {type: string}
+        path: {type: string}
+        status: {type: integer}
     RequestProposal:
       type: object
       additionalProperties: false
@@ -7302,6 +7332,7 @@ components:
         usage: {$ref: '#/components/schemas/OverviewUsage'}
         open_questions: {type: integer, minimum: 0}
         active_blockers: {type: integer, minimum: 0}
+        plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
     OverviewDoneRequest:
       type: object
       additionalProperties: false
@@ -7478,6 +7509,7 @@ components:
         active_review: {$ref: '#/components/schemas/OverviewReview'}
         latest_review: {$ref: '#/components/schemas/OverviewReview'}
         open_questions: {type: integer, minimum: 0}
+        plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
         created_at: {type: string, format: date-time}
     KanbanTasksReport:
       type: object
@@ -7513,6 +7545,24 @@ components:
         files:
           type: array
           items: {type: string, minLength: 1}
+        shared_files:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanSharedFilesPeer'}
+        shared_files_incomplete: {type: boolean}
+    KanbanSharedFilesPeer:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, project_name, request_goal, observed_at, files]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        project_name: {type: string}
+        request_goal: {type: string}
+        observed_at: {type: string, format: date-time}
+        files:
+          type: array
+          items: {type: string, minLength: 1}
+        incomplete: {type: boolean}
     FlowUnit:
       type: object
       additionalProperties: false

@@ -153,11 +153,15 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
 	switch cur.Kind {
 	case ViewHelp:
-		return renderHelpBody(cur, width, bodyHeight)
+		return renderHelpBody(s, cur, width, bodyHeight)
 	case ViewKanbanTasks:
 		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
 	case ViewFlow:
 		return renderFlowBody(s, cur, width, bodyHeight)
+	case ViewInbox:
+		return renderInboxBody(s, cur, width, bodyHeight, now)
+	case ViewConfirmWrite:
+		return renderWriteModalBody(s, cur, width, bodyHeight)
 	case ViewAttention:
 		return renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
@@ -200,8 +204,12 @@ func renderHeader(s *State, width int, now time.Time) []styledLine {
 		line1 = title + strings.Repeat(" ", gap) + badge
 	}
 
+	modeText := "только наблюдение"
+	if s.WriteEnabled {
+		modeText = "режим записи (--write)"
+	}
 	metaParts := []string{
-		"только наблюдение",
+		modeText,
 		"HTTP: " + SanitizeInline(s.Endpoint),
 	}
 	if s.HasSnapshot {
@@ -293,19 +301,17 @@ func renderFooter(s *State, width int) styledLine {
 	case ViewHelp:
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
 	case ViewKanbanTasks:
-		return styledLine{text: formatKanbanTasksFooter(width), style: ansiReverse}
+		return styledLine{text: formatKanbanTasksFooter(cur.KanbanTasks, width), style: ansiReverse}
 	case ViewFlow:
 		return styledLine{text: formatFlowFooter(cur.Flow, width), style: ansiReverse}
+	case ViewInbox:
+		return styledLine{text: formatInboxFooter(s.WriteEnabled, width), style: ansiReverse}
+	case ViewConfirmWrite:
+		return styledLine{text: formatWriteModalFooter(cur.WriteModal, width), style: ansiReverse}
 	case ViewAttention:
-		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
+		return formatAttentionFooter(s, cur, width)
 	case ViewRequest:
-		extra := ""
-		if cur.Request != nil {
-			if _, ok := s.findAttentionForRequest(cur.Request.RequestID); ok {
-				extra = " · o вопрос/блок"
-			}
-		}
-		return styledLine{text: " ↑/↓ прокрутка · t/Enter время и ревью" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
+		return formatRequestFooter(s, cur, width)
 	case ViewRequestReport:
 		return styledLine{text: formatReportFooter(width), style: ansiReverse}
 	case ViewCardCompare:
@@ -319,6 +325,26 @@ func renderFooter(s *State, width int) styledLine {
 	default:
 		return styledLine{text: formatMainFooter(width), style: ansiReverse}
 	}
+}
+
+func formatAttentionFooter(s *State, cur *ViewFrame, width int) styledLine {
+	if s.WriteEnabled && cur.Attention != nil && cur.Attention.Item.Kind == AttentionQuestion && !cur.Attention.Resolved {
+		return styledLine{text: Truncate(" ↑/↓ прокрутка · a ответить · Enter детали запроса · Esc назад · r обновить · q выход", width), style: ansiReverse}
+	}
+	return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
+}
+
+func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
+	extra := ""
+	if cur.Request != nil {
+		if _, ok := s.findAttentionForRequest(cur.Request.RequestID); ok {
+			extra = " · o вопрос/блок"
+		}
+		if s.WriteEnabled {
+			extra += " · a ответить"
+		}
+	}
+	return styledLine{text: Truncate(" ↑/↓ прокрутка · t/Enter время и ревью"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
 }
 
 func renderMainBody(s *State, width, bodyHeight int) []styledLine {
@@ -1154,9 +1180,15 @@ func sliceScrolledLines(lines []styledLine, cur *ViewFrame, bodyHeight int) []st
 	return lines[cur.Scroll:end]
 }
 
-func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
+func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
+	title := "СПРАВКА ПО УПРАВЛЕНИЮ (ARTELTUI — ТОЛЬКО НАБЛЮДЕНИЕ)"
+	footerNote := "Важно: без флага --write arteltui только читает состояние по авторизованному HTTP (ноль POST-запросов)."
+	if s != nil && s.WriteEnabled {
+		title = "СПРАВКА ПО УПРАВЛЕНИЮ (ARTELTUI — РЕЖИМ ЗАПИСИ --write)"
+		footerNote = "Внимание: активен явный режим записи (--write). Отправка требует отдельного подтверждения; при потере ответа состояние сверяется по квитанции."
+	}
 	entries := []string{
-		"СПРАВКА ПО УПРАВЛЕНИЮ (ARTELTUI — ТОЛЬКО НАБЛЮДЕНИЕ)",
+		title,
 		"",
 		"На главном экране:",
 		"  ↑ / ↓ или j / k    — выбор вопроса, блокировки или запроса",
@@ -1166,6 +1198,8 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
 		"  b / t              — открыть канбан задач",
+		"  i                  — открыть «Входящие» (вопросы, планы, блокировки)",
+		"  f                  — открыть экран «Поток задач»",
 		"",
 		"В деталях, «Время и ревью», «Приёмка и помощь», агентах, сравнении и истории карточки:",
 		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
@@ -1174,18 +1208,20 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Enter или d        — из вопроса/блокировки открыть детали запроса",
 		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
 		"  p                  — из «Время и ревью» открыть экран «Приёмка и помощь»",
-		"  a                  — из «Время и ревью» открыть сравнение агентов (время и токены)",
+		"  a                  — из «Время и ревью» сравнение агентов; в режиме --write (из Входящих/вопроса/запроса/канбана) — ответить/решить с подтверждением",
 		"  c или Enter        — из «Время и ревью» открыть сравнение карточек",
 		"  Enter              — из сравнения карточек открыть историю выбранной карточки",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",
 		"На доске канбана задач:",
-		"  ← / → или h / l    — переход между колонками (на узком экране — смена колонки)",
-		"  ↑ / ↓ или j / k    — выбор карточки в колонке (PgUp/Dn, Home/g, End/G)",
+		"  v                  — переключить режим «Карточки» ↔ «Запросы → Карточки»",
+		"  ← / → или h / l    — колонки (или свернуть/развернуть запрос в режиме дерева)",
+		"  ↑ / ↓ или j / k    — выбор карточки/запроса (PgUp/Dn, Home/g, End/G)",
 		"  Tab                — переход к следующей непустой колонке",
 		"  Enter              — открыть детали запроса выбранной задачи",
 		"  f                  — переключить фильтр проекта",
+		"  i                  — открыть «Входящие»",
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",
 		"",
@@ -1194,7 +1230,7 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  ?                  — открыть/закрыть справку (в справке также Esc, Backspace, Enter, h; прокрутка ↑/↓, PgUp/Dn, Home/g, End/G)",
 		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
 		"",
-		"Важно: arteltui только читает состояние по авторизованному HTTP.",
+		footerNote,
 		"Ответы на вопросы и управление выполняются через artelctl.",
 	}
 	var lines []styledLine

@@ -539,3 +539,82 @@ func TestPlanApprovalFlowRequiredActionAndAutonomyIntervention(t *testing.T) {
 		t.Fatalf("plan-approved completion must count as accepted_with_intervention, got %+v", flowAfter.Summary.Autonomy)
 	}
 }
+
+func mustFailResearchAndReadBlockID(t *testing.T, s *Store, projID, reqID, reasonCode string) string {
+	t.Helper()
+	ctx := t.Context()
+	claim, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 4})
+	if err != nil || claim == nil || claim.RequestResearch == nil {
+		t.Fatalf("claim (%s): %+v err=%v", reasonCode, claim, err)
+	}
+	if err := s.FailRequestResearch(ctx, claim.RequestResearch.OperationID, claim.RequestResearch.Claim,
+		domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, reasonCode); err != nil {
+		t.Fatal(err)
+	}
+	val, err := s.ReadRequest(ctx, RequestTarget{Actor: domain.RequestOwner, Action: "show", RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockID := val.(domain.Request).PlanApproval.BlockID
+	if blockID == "" {
+		t.Fatalf("expected non-empty BlockID after %s", reasonCode)
+	}
+	return blockID
+}
+
+func TestRetryRequestResearchFencesConcurrentBlockIdentityAndReceiptLookup(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "retry-fence.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	proj := mustCreateProject(t, s, "retry-fence-proj")
+	req := mustCreatePlanApprovalRequest(t, s, proj.ID, "Retry ABA fence")
+
+	// First research failure -> research_blocked with BlockID B1 at version 0.
+	b1 := mustFailResearchAndReadBlockID(t, s, proj.ID, req.ID, "first_failure")
+
+	// Another client retries B1 and that attempt fails too -> new BlockID B2 at the same version 0.
+	retry1Key := uuid.NewV4().String()
+	statusBefore, err := s.LookupMutationReceiptStatus(ctx, retry1Key)
+	if err != nil || statusBefore.Found {
+		t.Fatalf("expected receipt not found before commit, got %+v err=%v", statusBefore, err)
+	}
+	zero := int64(0)
+	if _, err := s.RetryRequestResearch(ctx, req.ID, retry1Key, RetryRequestResearchInput{
+		ExpectedVersion: &zero,
+		ExpectedBlockID: b1,
+	}); err != nil {
+		t.Fatalf("retry B1 failed: %v", err)
+	}
+	statusAfter, err := s.LookupMutationReceiptStatus(ctx, retry1Key)
+	if err != nil || !statusAfter.Found || statusAfter.Method != "POST" || statusAfter.Status != 200 || statusAfter.Path != "/acp/v1/requests/"+req.ID+"/research-retry" {
+		t.Fatalf("expected committed receipt metadata, got %+v err=%v", statusAfter, err)
+	}
+	b2 := mustFailResearchAndReadBlockID(t, s, proj.ID, req.ID, "second_failure")
+	if b2 == b1 {
+		t.Fatalf("expected distinct BlockID after second block, b1=%q b2=%q", b1, b2)
+	}
+
+	// Stale TUI confirmation referencing B1 must fail with 409 Conflict and NOT enqueue a new attempt.
+	if _, err := s.RetryRequestResearch(ctx, req.ID, uuid.NewV4().String(), RetryRequestResearchInput{
+		ExpectedVersion: &zero,
+		ExpectedBlockID: b1,
+	}); !isConflict(err) {
+		t.Fatalf("expected 409 conflict for stale ExpectedBlockID, got %v", err)
+	}
+	claimNone, err := s.ClaimProjectWork(ctx, proj.ID, ProjectWorkClaimOptions{MaxConcurrent: 4})
+	if err != nil || claimNone != nil {
+		t.Fatalf("stale retry must not enqueue research, got %+v err=%v", claimNone, err)
+	}
+
+	// Fresh confirmation referencing B2 succeeds.
+	if _, err := s.RetryRequestResearch(ctx, req.ID, uuid.NewV4().String(), RetryRequestResearchInput{
+		ExpectedVersion: &zero,
+		ExpectedBlockID: b2,
+	}); err != nil {
+		t.Fatalf("retry with fresh B2 failed: %v", err)
+	}
+}

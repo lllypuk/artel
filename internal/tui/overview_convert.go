@@ -313,6 +313,10 @@ func (c *Client) overviewOpenRequestToRow(
 		ReviewActive:       r.ActiveReview != nil,
 		CreatedAt:          r.CreatedAt,
 	}
+	if r.PlanApproval != nil && r.PlanApproval.Required {
+		pa := *r.PlanApproval
+		row.PlanApproval = &pa
+	}
 	if r.LatestReview != nil {
 		row.LatestReviewID = r.LatestReview.ID
 		row.LatestReviewState = string(r.LatestReview.State)

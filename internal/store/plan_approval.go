@@ -45,6 +45,8 @@ type PlanDecisionInput struct {
 // RetryRequestResearchInput is the owner payload for POST /acp/v1/requests/{request}/research-retry.
 type RetryRequestResearchInput struct {
 	Note                string `json:"note,omitempty"`
+	ExpectedVersion     *int64 `json:"expected_version,omitempty"`
+	ExpectedBlockID     string `json:"expected_block_id,omitempty"`
 	ResearchUnavailable bool   `json:"-"`
 }
 
@@ -384,6 +386,7 @@ func (s *Store) CompleteRequestResearch(ctx context.Context, opID, claim, baseSH
 	req.PlanApproval.Status = domain.PlanApprovalAwaitingApproval
 	req.PlanApproval.CurrentProposalVersion = nextVersion
 	req.PlanApproval.BlockReasonCode = ""
+	req.PlanApproval.BlockID = ""
 	req.PlanApproval.ActiveOperationID = ""
 	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
 		return domain.RequestProposal{}, err
@@ -466,6 +469,7 @@ func markRequestResearchBlockedTx(ctx context.Context, tx *sql.Tx, opID, reqID, 
 	}
 	req.PlanApproval.Status = domain.PlanApprovalResearchBlocked
 	req.PlanApproval.BlockReasonCode = reasonCode
+	req.PlanApproval.BlockID = uuid.NewV4().String()
 	req.PlanApproval.ActiveOperationID = ""
 	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
 		return err
@@ -797,6 +801,7 @@ func (t *requestTx) applyPlanApproveTx(prop domain.RequestProposal) error {
 	t.request.PlanApproval.ApprovedBaseRevision = prop.BaseRevision
 	t.request.PlanApproval.ApprovedAt = t.now
 	t.request.PlanApproval.BlockReasonCode = ""
+	t.request.PlanApproval.BlockID = ""
 	t.request.PlanApproval.ActiveOperationID = ""
 	if _, err := t.tx.ExecContext(t.ctx,
 		`INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,1,0)
@@ -826,6 +831,7 @@ func (t *requestTx) applyPlanReviseTx(prop domain.RequestProposal, note string) 
 	t.request.PlanApproval.Status = domain.PlanApprovalPendingProposal
 	t.request.PlanApproval.LastRevisionNote = note
 	t.request.PlanApproval.BlockReasonCode = ""
+	t.request.PlanApproval.BlockID = ""
 	t.request.PlanApproval.ActiveOperationID = opID
 	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
 		Kind:            domain.RequestEventPlanRevisionRequested,
@@ -857,6 +863,7 @@ func (t *requestTx) applyPlanRejectTx(prop *domain.RequestProposal, note string)
 	t.request.PlanApproval.RejectedAt = t.now
 	t.request.PlanApproval.RejectedReason = note
 	t.request.PlanApproval.BlockReasonCode = ""
+	t.request.PlanApproval.BlockID = ""
 	t.request.PlanApproval.ActiveOperationID = ""
 	if err := t.write("UPDATE work_requests SET record=?, review_required=? WHERE id=?", t.request, effectiveReviewRequired, t.RequestID); err != nil {
 		return err
@@ -908,16 +915,29 @@ func loadPlanTransitionRequestTx(ctx context.Context, tx *sql.Tx, requestID, wan
 	return req, workspace, nil
 }
 
+func validateRetryRequestResearchInput(requestID, key string, in RetryRequestResearchInput) error {
+	if !observerUUID(requestID) || !observerUUID(key) {
+		return domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, false) {
+		return domain.Invalid("valid UTF-8 note within 8192 bytes required")
+	}
+	if in.ExpectedVersion != nil && *in.ExpectedVersion < 0 {
+		return domain.Invalid("non-negative expected_version required")
+	}
+	if in.ExpectedBlockID != "" && !observerUUID(in.ExpectedBlockID) {
+		return domain.Invalid("canonical expected_block_id UUID required")
+	}
+	return nil
+}
+
 // RetryRequestResearch queues a fresh read-only research attempt after
 // plan_approval entered research_blocked (for example after configuring a
 // native research profile or after a daemon restart).
 func (s *Store) RetryRequestResearch(ctx context.Context, requestID, key string, in RetryRequestResearchInput) (Result, error) {
 	in.Note = strings.TrimSpace(in.Note)
-	if !observerUUID(requestID) || !observerUUID(key) {
-		return Result{}, domain.Invalid("canonical request and idempotency UUIDs required")
-	}
-	if !validResultText(in.Note, domain.RequestPlanDecisionMaxNoteBytes, false) {
-		return Result{}, domain.Invalid("valid UTF-8 note within 8192 bytes required")
+	if err := validateRetryRequestResearchInput(requestID, key, in); err != nil {
+		return Result{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -940,6 +960,12 @@ func (s *Store) RetryRequestResearch(ctx context.Context, requestID, key string,
 	if err != nil {
 		return Result{}, err
 	}
+	if in.ExpectedVersion != nil && req.PlanApproval.CurrentProposalVersion != *in.ExpectedVersion {
+		return Result{}, domain.Conflict("proposal version mismatch")
+	}
+	if in.ExpectedBlockID != "" && req.PlanApproval.BlockID != in.ExpectedBlockID {
+		return Result{}, domain.Conflict("research block changed; refresh before retrying")
+	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
 	note := req.PlanApproval.LastRevisionNote
 	if in.Note != "" {
@@ -952,6 +978,7 @@ func (s *Store) RetryRequestResearch(ctx context.Context, requestID, key string,
 	req.PlanApproval.Status = domain.PlanApprovalPendingProposal
 	req.PlanApproval.LastRevisionNote = note
 	req.PlanApproval.BlockReasonCode = ""
+	req.PlanApproval.BlockID = ""
 	req.PlanApproval.ActiveOperationID = opID
 	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
 		return Result{}, err
@@ -1010,6 +1037,7 @@ func (s *Store) ReopenRequestPlanApproval(ctx context.Context, requestID, key st
 	req.PlanApproval.Status = domain.PlanApprovalPendingProposal
 	req.PlanApproval.LastRevisionNote = in.Note
 	req.PlanApproval.BlockReasonCode = ""
+	req.PlanApproval.BlockID = ""
 	req.PlanApproval.ActiveOperationID = opID
 	if err := writeWorkRequestRecordTx(ctx, tx, req); err != nil {
 		return Result{}, err

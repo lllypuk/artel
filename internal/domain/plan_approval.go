@@ -38,6 +38,7 @@ type RequestPlanApproval struct {
 	RejectedReason         string `json:"rejected_reason,omitempty"`
 	LastRevisionNote       string `json:"last_revision_note,omitempty"`
 	BlockReasonCode        string `json:"block_reason_code,omitempty"`
+	BlockID                string `json:"block_id,omitempty"`
 	ActiveOperationID      string `json:"active_operation_id,omitempty"`
 }
 

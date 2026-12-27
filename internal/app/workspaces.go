@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -112,20 +113,41 @@ const WorkspaceTimeout = 90 * time.Second
 // so slow or wedged Git state never stalls the owner API or TUI.
 const WorkspaceActivityTimeout = worktree.DefaultActivityTimeout
 
+const (
+	maxSharedFilesSiblings  = 20
+	maxSharedGoalPreviewLen = 160
+)
+
+// RequestSharedFilesPeer reports sanitized changed paths shared between the
+// inspected request and one active sibling request in the same Git repository.
+// Path overlap is strictly observational: it makes no claim about merge
+// compatibility and creates no messages, inbox items, or blockers.
+type RequestSharedFilesPeer struct {
+	RequestID   string   `json:"request_id"`
+	ProjectID   string   `json:"project_id"`
+	ProjectName string   `json:"project_name"`
+	RequestGoal string   `json:"request_goal"`
+	ObservedAt  string   `json:"observed_at"`
+	Files       []string `json:"files"`
+	Incomplete  bool     `json:"incomplete,omitempty"`
+}
+
 // RequestWorkspaceFilesSnapshot is the owner-safe read-only snapshot of changed
 // repository-relative paths in one active request's verified worktree.
 type RequestWorkspaceFilesSnapshot struct {
-	ObservedAt        string   `json:"observed_at"`
-	ProjectID         string   `json:"project_id"`
-	RequestID         string   `json:"request_id"`
-	BaseRevision      string   `json:"base_revision,omitempty"`
-	HeadRevision      string   `json:"head_revision,omitempty"`
-	Available         bool     `json:"available"`
-	UnavailableReason string   `json:"unavailable_reason,omitempty"`
-	Incomplete        bool     `json:"incomplete"`
-	Truncated         bool     `json:"truncated"`
-	Hidden            bool     `json:"hidden"`
-	Files             []string `json:"files"`
+	ObservedAt            string                   `json:"observed_at"`
+	ProjectID             string                   `json:"project_id"`
+	RequestID             string                   `json:"request_id"`
+	BaseRevision          string                   `json:"base_revision,omitempty"`
+	HeadRevision          string                   `json:"head_revision,omitempty"`
+	Available             bool                     `json:"available"`
+	UnavailableReason     string                   `json:"unavailable_reason,omitempty"`
+	Incomplete            bool                     `json:"incomplete"`
+	Truncated             bool                     `json:"truncated"`
+	Hidden                bool                     `json:"hidden"`
+	Files                 []string                 `json:"files"`
+	SharedFiles           []RequestSharedFilesPeer `json:"shared_files,omitempty"`
+	SharedFilesIncomplete bool                     `json:"shared_files_incomplete,omitempty"`
 }
 
 type activeWorkspaceBinding struct {
@@ -235,6 +257,7 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 	if err != nil {
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, mapActivityUnavailableReason(err)), nil
 	}
+	shared, sharedIncomplete := w.observeSharedFilesForRequest(ctx, before, act, opts)
 	after, afterReason, err := w.loadActiveWorkspaceBinding(ctx, requestID)
 	if err != nil {
 		return RequestWorkspaceFilesSnapshot{}, err
@@ -247,17 +270,111 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, "binding_changed"), nil
 	}
 	return RequestWorkspaceFilesSnapshot{
-		ObservedAt:   act.ObservedAt,
-		ProjectID:    before.req.ProjectID,
-		RequestID:    before.req.ID,
-		BaseRevision: act.BaseRevision,
-		HeadRevision: act.HeadRevision,
-		Available:    true,
-		Incomplete:   act.Incomplete,
-		Truncated:    act.Truncated,
-		Hidden:       act.Hidden,
-		Files:        act.Files,
+		ObservedAt:            act.ObservedAt,
+		ProjectID:             before.req.ProjectID,
+		RequestID:             before.req.ID,
+		BaseRevision:          act.BaseRevision,
+		HeadRevision:          act.HeadRevision,
+		Available:             true,
+		Incomplete:            act.Incomplete,
+		Truncated:             act.Truncated,
+		Hidden:                act.Hidden,
+		Files:                 act.Files,
+		SharedFiles:           shared,
+		SharedFilesIncomplete: sharedIncomplete,
 	}, nil
+}
+
+func (w *RequestWorkspaces) observeSharedFilesForRequest(
+	ctx context.Context,
+	primary activeWorkspaceBinding,
+	primaryAct worktree.WorkspaceActivity,
+	opts worktree.ActivityOptions,
+) ([]RequestSharedFilesPeer, bool) {
+	if len(primaryAct.Files) == 0 || primary.ws.RepoCommonDir == "" {
+		return nil, false
+	}
+	peers, truncated, err := w.store.ListActiveSiblingWorkspaces(ctx, primary.ws.RepoCommonDir, primary.req.ID, maxSharedFilesSiblings)
+	if err != nil {
+		return nil, true
+	}
+	if len(peers) == 0 {
+		return nil, truncated
+	}
+	primarySet := make(map[string]struct{}, len(primaryAct.Files))
+	for _, f := range primaryAct.Files {
+		primarySet[f] = struct{}{}
+	}
+	budget := opts.Timeout
+	if budget <= 0 {
+		budget = WorkspaceActivityTimeout
+	}
+	sibCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	incomplete := truncated
+	var shared []RequestSharedFilesPeer
+	for _, peer := range peers {
+		if sibCtx.Err() != nil {
+			incomplete = true
+			break
+		}
+		if peer.Workspace.ProjectRoot != peer.ProjectRoot {
+			incomplete = true
+			continue
+		}
+		sibAct, sibErr := w.currentManager().ObserveActivity(sibCtx, peer.Workspace, opts)
+		if sibErr != nil {
+			incomplete = true
+			continue
+		}
+		after, afterReason, err := w.loadActiveWorkspaceBinding(sibCtx, peer.RequestID)
+		if err != nil || afterReason != "" || after.ws != peer.Workspace || after.proj.RootPath != peer.ProjectRoot {
+			incomplete = true
+			continue
+		}
+		overlap := intersectSortedPaths(primarySet, sibAct.Files)
+		if len(overlap) == 0 {
+			if primaryAct.Incomplete || sibAct.Incomplete {
+				incomplete = true
+			}
+			continue
+		}
+		shared = append(shared, RequestSharedFilesPeer{
+			RequestID:   peer.RequestID,
+			ProjectID:   peer.ProjectID,
+			ProjectName: peer.ProjectName,
+			RequestGoal: truncateSharedGoal(peer.RequestGoal, maxSharedGoalPreviewLen),
+			ObservedAt:  sibAct.ObservedAt,
+			Files:       overlap,
+			Incomplete:  primaryAct.Incomplete || sibAct.Incomplete,
+		})
+	}
+	return shared, incomplete
+}
+
+func intersectSortedPaths(primarySet map[string]struct{}, siblingFiles []string) []string {
+	var out []string
+	for _, f := range siblingFiles {
+		if _, ok := primarySet[f]; ok {
+			out = append(out, f)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func truncateSharedGoal(goal string, maxRunes int) string {
+	fields := strings.Fields(goal)
+	clean := strings.Join(fields, " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {

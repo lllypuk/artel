@@ -11,27 +11,33 @@ import (
 
 // KanbanTasksState holds the read-only Kanban tasks screen state.
 type KanbanTasksState struct {
-	ProjectID      string
-	Limit          int
-	After          string
-	PageCursors    []string
-	Loaded         bool
-	LoadedQueryKey string
-	ColInitialized bool
-	Stale          bool
-	LoadError      string
-	RefreshError   string
-	FetchedAt      time.Time
-	AsOf           string
-	Projects       []store.KanbanProject
-	Tasks          []store.KanbanTaskItem
-	Truncated      bool
-	NextAfter      string
-	ActiveCol      int
-	SelectedID     string
-	ColScroll      []int
-	ColLastIdx     []int
-	LastVisCards   int
+	ProjectID         string
+	Limit             int
+	After             string
+	PageCursors       []string
+	Loaded            bool
+	LoadedQueryKey    string
+	ColInitialized    bool
+	Stale             bool
+	LoadError         string
+	RefreshError      string
+	FetchedAt         time.Time
+	AsOf              string
+	Projects          []store.KanbanProject
+	Tasks             []store.KanbanTaskItem
+	Truncated         bool
+	NextAfter         string
+	ActiveCol         int
+	SelectedID        string
+	ColScroll         []int
+	ColLastIdx        []int
+	LastVisCards      int
+	GroupByRequest    bool
+	CollapsedRequests map[string]bool
+	TreeSelectedKey   string
+	TreeScroll        int
+	TreeLastIdx       int
+	TreeLastVisRows   int
 }
 
 // KanbanTasksUpdate carries one completed GET /v1/kanban/tasks response.
@@ -76,6 +82,9 @@ func (t *KanbanTasksState) beginQueryTransition() {
 	t.ColScroll = nil
 	t.ColLastIdx = nil
 	t.ColInitialized = false
+	t.TreeSelectedKey = ""
+	t.TreeScroll = 0
+	t.TreeLastIdx = 0
 	t.Truncated = false
 	t.NextAfter = ""
 	t.LoadError = ""
@@ -298,6 +307,7 @@ func (s *State) ApplyKanbanTasks(upd KanbanTasksUpdate) {
 		t.Truncated = upd.Report.Truncated
 		t.NextAfter = upd.Report.NextAfter
 		t.reconcileSelection()
+		t.reconcileTreeSelection()
 	}
 }
 
@@ -353,15 +363,32 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	if act, handled := s.handleKanbanTasksQueryKey(t, k); handled {
 		return act
 	}
+	if matchRune(k, "vVмМ") {
+		t.toggleGroupByRequest()
+		return Action{Kind: ActionNone}
+	}
+	if matchRune(k, "iIшШ") {
+		return s.openInboxView()
+	}
+	if s.WriteEnabled && matchRune(k, "aAфФ") && t.queryMatchesLoaded(s.KanbanTasksLimit) {
+		if task, ok := t.selectedTaskForAction(); ok {
+			return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval)
+		}
+		return Action{Kind: ActionNone}
+	}
 	if k.Code == KeyEnter {
 		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
-			if task, ok := t.selectedTask(); ok {
+			if task, ok := t.selectedTaskForAction(); ok {
 				return s.openRequestFromKanbanTask(task)
 			}
 		}
 		return Action{Kind: ActionNone}
 	}
 	if !t.queryMatchesLoaded(s.KanbanTasksLimit) {
+		return Action{Kind: ActionNone}
+	}
+	if t.GroupByRequest {
+		t.applyKanbanTreeNavKey(k, pageHeight)
 		return Action{Kind: ActionNone}
 	}
 	cols := buildTaskColumns(t.Tasks)
