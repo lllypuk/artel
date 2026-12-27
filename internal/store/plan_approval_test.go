@@ -452,6 +452,29 @@ func isConflict(err error) bool {
 	return errors.As(err, &de) && de.Code == "conflict"
 }
 
+func assertFlowPlanBlockedAndRetryAction(t *testing.T, s *Store, projID, reqID string) {
+	t.Helper()
+	ctx := t.Context()
+	wFail, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 4})
+	if err != nil || wFail == nil || wFail.RequestResearch == nil {
+		t.Fatalf("expected research claim, got %+v err=%v", wFail, err)
+	}
+	if err := s.FailRequestResearch(ctx, wFail.RequestResearch.OperationID, wFail.RequestResearch.Claim, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_invalid"); err != nil {
+		t.Fatal(err)
+	}
+	flowBlocked, err := s.ProjectFlowMetrics(ctx, ProjectFlowMetricsQuery{ProjectID: projID, List: FlowListAll, Limit: 10})
+	if err != nil || flowBlocked.List == nil || len(flowBlocked.List.Items) != 1 || flowBlocked.List.Items[0].RequiredAction != "retry_or_reject_plan" {
+		t.Fatalf("expected required_action=retry_or_reject_plan while blocked, got %+v err=%v", flowBlocked.List, err)
+	}
+	if _, err := s.RetryRequestResearch(ctx, reqID, uuid.NewV4().String(), RetryRequestResearchInput{Note: "Fixed policy"}); err != nil {
+		t.Fatal(err)
+	}
+	flowRetrying, err := s.ProjectFlowMetrics(ctx, ProjectFlowMetricsQuery{ProjectID: projID, List: FlowListAll, Limit: 10})
+	if err != nil || flowRetrying.List == nil || len(flowRetrying.List.Items) != 1 || flowRetrying.List.Items[0].RequiredAction != "" || flowRetrying.SnapshotID == flowBlocked.SnapshotID {
+		t.Fatalf("expected pending research (empty action) and refreshed snapshot after retry, got %+v snap=%q prev=%q err=%v", flowRetrying.List, flowRetrying.SnapshotID, flowBlocked.SnapshotID, err)
+	}
+}
+
 func TestPlanApprovalFlowRequiredActionAndAutonomyIntervention(t *testing.T) {
 	ctx := t.Context()
 	s, err := Open(ctx, filepath.Join(t.TempDir(), "flow-plan.sqlite"))
@@ -463,6 +486,7 @@ func TestPlanApprovalFlowRequiredActionAndAutonomyIntervention(t *testing.T) {
 	proj := mustCreateProject(t, s, "flow-plan-proj")
 	rev := strings.Repeat("e", 40)
 	req := mustCreatePlanApprovalRequest(t, s, proj.ID, "Gated flow autonomy test")
+	assertFlowPlanBlockedAndRetryAction(t, s, proj.ID, req.ID)
 
 	// While awaiting_approval, flow required_action must recommend decide_plan (not start_request).
 	mustClaimAndCompleteResearch(t, s, proj.ID, rev, "Proposal v1")

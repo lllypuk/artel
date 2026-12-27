@@ -72,8 +72,10 @@ type loadedFlowCheck struct {
 }
 
 type loadedPlanEvent struct {
-	Kind string
-	At   time.Time
+	Kind     string
+	At       time.Time
+	SubOrder int
+	Active   bool
 }
 
 type flowProjectDataset struct {
@@ -608,30 +610,85 @@ func loadFlowAttemptsForProjectTx(ctx context.Context, tx *sql.Tx, projectID str
 
 func loadFlowPlanEventsTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]loadedPlanEvent, error) {
 	out := make(map[string][]loadedPlanEvent)
+	if err := appendFlowPlanLifecycleEventsTx(ctx, tx, projectID, out); err != nil {
+		return nil, err
+	}
+	if err := appendFlowResearchAttemptEventsTx(ctx, tx, projectID, out); err != nil {
+		return nil, err
+	}
+	for reqID := range out {
+		slices.SortStableFunc(out[reqID], func(a, b loadedPlanEvent) int {
+			if c := a.At.Compare(b.At); c != 0 {
+				return c
+			}
+			return a.SubOrder - b.SubOrder
+		})
+	}
+	return out, nil
+}
+
+func appendFlowPlanLifecycleEventsTx(ctx context.Context, tx *sql.Tx, projectID string, out map[string][]loadedPlanEvent) error {
 	hasEvents, err := hasTable(ctx, tx, "request_events")
 	if err != nil || !hasEvents {
-		return out, err
+		return err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT request_id, kind, occurred_at
 		FROM request_events
 		WHERE project_id=? AND kind IN ('plan_proposal_ready','plan_approved','plan_revision_requested','plan_rejected','plan_research_blocked')
 		ORDER BY seq ASC`, projectID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var reqID, kind, rawTS string
 		if err := rows.Scan(&reqID, &kind, &rawTS); err != nil {
-			return nil, err
+			return err
 		}
 		ts, err := parseRequiredRFC3339(rawTS)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out[reqID] = append(out[reqID], loadedPlanEvent{Kind: kind, At: ts})
+		out[reqID] = append(out[reqID], loadedPlanEvent{Kind: kind, At: ts, SubOrder: 1})
 	}
-	return out, rows.Err()
+	return rows.Err()
+}
+
+func appendFlowResearchAttemptEventsTx(ctx context.Context, tx *sql.Tx, projectID string, out map[string][]loadedPlanEvent) error {
+	hasAtt, err := hasTable(ctx, tx, "request_research_attempts")
+	if err != nil || !hasAtt {
+		return err
+	}
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil || !hasBG {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT ra.request_id, bo.created_at, ra.active
+		FROM request_research_attempts ra
+		JOIN background_operations bo ON bo.id=ra.operation_id
+		WHERE ra.project_id=? AND bo.kind=?
+		ORDER BY bo.rowid ASC`, projectID, string(domain.BackgroundOperationRequestResearch))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, rawTS string
+		var active int
+		if err := rows.Scan(&reqID, &rawTS, &active); err != nil {
+			return err
+		}
+		ts, err := parseRequiredRFC3339(rawTS)
+		if err != nil {
+			return err
+		}
+		sub := 0
+		if active != 0 {
+			sub = 2
+		}
+		out[reqID] = append(out[reqID], loadedPlanEvent{Kind: "plan_research_queued", At: ts, SubOrder: sub, Active: active != 0})
+	}
+	return rows.Err()
 }
 
 func loadFlowChecksForProjectTx(ctx context.Context, tx *sql.Tx, projectID string) (map[string][]loadedFlowCheck, error) {
@@ -714,7 +771,7 @@ func writeFlowRequestFingerprint(writeLine func(parts ...string), ds flowProject
 		writeLine("d", d.ID, d.CreatedAt.Format(time.RFC3339Nano), formatFlowOptTime(d.AnsweredAt), string(d.ResponderKind))
 	}
 	for _, ev := range ds.planEvents[r.ID] {
-		writeLine("plan_ev", ev.Kind, ev.At.Format(time.RFC3339Nano))
+		writeLine("plan_ev", ev.Kind, ev.At.Format(time.RFC3339Nano), strconv.FormatBool(ev.Active))
 	}
 	for _, m := range ds.metrics.messages[r.ID] {
 		writeLine("m", m.ID, m.Author, m.Recipient, m.CreatedAt.Format(time.RFC3339Nano), strconv.FormatBool(m.ReleasedBlock), string(m.ResponderKind))
@@ -1576,6 +1633,8 @@ func planApprovalStatusAtCutoff(ds flowProjectDataset, reqID string, w resolvedW
 			break
 		}
 		switch ev.Kind {
+		case "plan_research_queued":
+			status = domain.PlanApprovalPendingProposal
 		case domain.RequestEventPlanProposalReady:
 			status = domain.PlanApprovalAwaitingApproval
 		case domain.RequestEventPlanResearchBlocked:
