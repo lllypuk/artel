@@ -186,7 +186,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - Each interval reports `effort` (`RoleEffortSummary`: `total`, `coordinator`, `developer`), `reliability`, and `usage` using the exact same `[from, to)` rules as `RequestMetrics`: active durations clip to each overlapping interval, while `claimed_turns`, `reliability`, and `usage` attribute strictly once by `claimed_at`. Because `after_last_review` is labeled factually and split by role, post-pass close overhead is never misattributed to developer rework.
   - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, raw degraded source strings, prompts, secrets, `scope_path`, or worktree paths.
 
-## Schema v11–v38 and Known Limitations
+## Schema v11–v40 and Known Limitations
 
 - Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
   - `work_requests.started_at` (set on `start`)
@@ -203,6 +203,8 @@ Attributed strictly once per turn by `claimed_at` in the window:
 - Schema v36 (`migrateReviewFlowV36` in `internal/store/store.go`) advances `PRAGMA user_version` to 36 inside the same migration transaction immediately after `migrateLegacyEpicRemoval`, without adding tables, resetting clean v35 databases, or rewriting v35 records. Pre-v36 binaries fail closed against a v36 database before recovery or scheduling (rollback requires restoring a pre-upgrade backup with the matching older binaries), while legacy requests (`protocol_version` omitted) keep their pre-v0.3.0 semantics and metrics calculation intact.
 - Schema v37 (`migrateFlowV37`) adds the additive flow tables described under [Flow Units, Delivery Boundaries, and Wait Tracking](#flow-units-delivery-boundaries-and-wait-tracking-stats-flow-schema-v37) without historical backfill.
 - Schema v38 (`migrateACPHandoffV38` in `internal/store/acp_handoff.go`, additive after `migrateFlowV37`) adds `acp_claim_receipts`, `acp_turn_starts`, and `acp_handoff_fact_messages` for claim-scoped mutation receipt links, verified turn start snapshots, and server-side handoff fact markers. Historical rows are not reconstructed or marked (no backfill). Pre-v38 binaries fail closed on v38 databases before recovery or scheduling; rollback requires restoring a pre-upgrade backup of `--data-dir` (and `--token-file`) together with matching pre-v38 binaries. `reliability.handoff_fact_messages` reads this additive table through the turn claim and does not add any new route or CLI command.
+- Schema v39 (`migrateAcceptanceChecksV39`) adds pre-close required acceptance checks (`request_acceptance_checks`, `request_acceptance_check_runs`, `request_acceptance_waivers`, `request_acceptance_block_resolutions`), surfaced in `live.blocked` (`acceptance_check_*`) and `stats flow` intervention/block accounting without historical backfill.
+- Schema v40 (`migrateContinuationsAndCleanupV40`) adds `request_continuations`, `worktree_cleanup_receipts`, and cleaned `request_workspaces` states without altering existing metric projections.
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
 

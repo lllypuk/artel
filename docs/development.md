@@ -106,9 +106,9 @@ with those paths once the old process has exited. Upgrade `arteld`,
 original binaries and a backup of the stopped daemon's data and credential
 paths until you have checked `artelctl status --json`, `snapshot --json`
 and your bindings on the updated pair. When upgrading across schema **v36** (`review_flow_v1`) and the additive
-**v37** flow and **v38** ACP handoff recovery tables, existing clean databases
+**v37** flow, **v38** ACP handoff recovery, **v39** acceptance checks, and **v40** follow-up continuations/worktree-cleanup tables, existing clean databases
 upgrade in place without rewriting existing records or backfilling historical
-rows; older binaries fail closed against newer schemas (v36, v37, v38), and
+rows; older binaries fail closed against newer schemas (v36–v40), and
 rolling back requires restoring the pre-upgrade backup together with the
 matching older binaries. The operating system
 releases the locks when the process exits. Leave the lock files in place.
@@ -1471,9 +1471,7 @@ key returns the original record. Closing the task or archiving the project
 permanently blocks undelivered commissions; reopening does not resume them.
 
 Isolated end-to-end proof: `python3 -B integrations/pi-observer/tests/delivery_pty.py`
-with a real temporary daemon and pinned Pi; see
-`docs/experiments/pi-bridge-delivery/product-slice-evidence.md` for scope and
-recovery limits.
+with a real temporary daemon and pinned Pi.
 Reusing a legacy prune key with an exact-set body returns an idempotency conflict.
 If a legacy prune outcome is uncertain, inspect the current registry and any
 available prior result rather than blindly submitting another prune.
@@ -1661,10 +1659,7 @@ confirmed writer config.
 
 Contract: [owner and delivery API](../api/openapi.yaml). The isolated real-Pi /
 daemon / owner HTTP oracle is
-`./scripts/with-test-binaries python3 -B integrations/pi-observer/tests/questions_pty.py`. Both local final
-gates passed on the previously recorded candidate; those results do not cover
-review fixes, re-review, manual acceptance or a pilot. See
-[owner-questions evidence](experiments/pi-bridge-delivery/owner-questions-evidence.md#task-6-повтор-после-двух-исправлений-в-тестах).
+`./scripts/with-test-binaries python3 -B integrations/pi-observer/tests/questions_pty.py`.
 
 Identity separates database UUID, credential-scoped observer UUID, Pi session UUID,
 fresh runtime UUID and server generation. New/reload/resume/fork requires a new
@@ -1692,10 +1687,8 @@ the old one; no binding transfer or automatic GC. At 256 observers stop for owne
 decision. Revocation immediately blocks all observer requests.
 
 Contracts: [owner API](../api/openapi.yaml), [observer API](../api/observer-openapi.yaml).
-Implementation evidence lives in [observer experiments](experiments/pi-observer/README.md)
-and its storage/http/extension/desktop/navigation/recovery records. Completed plans
-are historical evidence, not active runtime instructions; this stable page remains
-the entry point when ralphex archives a plan.
+Completed v3 plans in `docs/plans/completed/` are historical evidence, not active
+runtime instructions; this stable page remains the entry point.
 
 ## Read-only multi-project TUI (`arteltui`)
 
@@ -1813,7 +1806,7 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/callbacks`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v38, adding `acp_claim_receipts`, `acp_turn_starts`, and `acp_handoff_fact_messages` in `migrateACPHandoffV38` without historical backfill so pre-v38 binaries fail closed and old requests are not rewritten, after schema v37 `migrateFlowV37` adding empty `flow_project_calendars` / `flow_units` / `flow_attempts` / `flow_checks` without backfill, schema v36 `migrateReviewFlowV36` for `review_flow_v1` in-stage review actions and intermediate card acceptance, and the strict fail-closed v34 → v35 legacy epic compatibility gate `ErrIncompatibleLegacyEpicData` in `internal/store/legacy_epic_migrations.go` and archiving eligible unlinked `(request_id, project_id, epic_key)` values once into `legacy_request_epic_keys` over v33 `project_acp_bindings` and v32 `acp_turns` activity columns `activity_kind`/`activity_status`/`activity_observed_at`, with overview, flow metrics, and downstream tasks kanban read projections in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`, overview indexes, per-round review metrics, delivery groups, shared `background_operations`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual `domain.Task` store state). Immediate transactions commit mutation, event and receipt
+  SQLite ownership (schema v40, adding `request_continuations`, `worktree_cleanup_receipts`, and FK-safe `request_workspaces` cleanup states in `migrateContinuationsAndCleanupV40` after schema v39 `migrateAcceptanceChecksV39` for pre-close required acceptance checks/runs/waivers/block-resolutions, schema v38 `migrateACPHandoffV38` adding `acp_claim_receipts`/`acp_turn_starts`/`acp_handoff_fact_messages`, schema v37 `migrateFlowV37` adding empty `flow_project_calendars`/`flow_units`/`flow_attempts`/`flow_checks` without historical backfill, schema v36 `migrateReviewFlowV36` for `review_flow_v1` in-stage review actions and intermediate card acceptance, and the strict fail-closed v34 → v35 legacy epic compatibility gate `ErrIncompatibleLegacyEpicData` in `internal/store/legacy_epic_migrations.go` archiving eligible unlinked `(request_id, project_id, epic_key)` values once into `legacy_request_epic_keys` over v33 `project_acp_bindings` and v32 `acp_turns` activity columns `activity_kind`/`activity_status`/`activity_observed_at`, with overview, flow metrics, and downstream tasks kanban read projections in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`, overview indexes, per-round review metrics, delivery groups, shared `background_operations`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual `domain.Task` store state). Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
@@ -1857,4 +1850,4 @@ The ACP pilot schedules local request assignments. External passive notification
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and
 mutations currently load/persist the full store snapshot: this is not a large-scale
 or hardware-failure durability guarantee. External legacy installations/volumes
-remain untouched; see [cleanup inventory](legacy-cleanup.md).
+remain untouched.

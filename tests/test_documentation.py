@@ -51,11 +51,34 @@ class DocumentationTests(unittest.TestCase):
         return anchors
 
     def test_active_document_links_resolve(self):
-        for name in (*INSTRUCTIONS, "CHANGELOG.md", "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
-                     "docs/metrics.md", "docs/plans/README.md", "docs/plans/completed/README.md",
-                     "docs/screenshots/README.md", "docs/legacy-cleanup.md",
-                     "docs/architecture/README.md", "tests/e2e/README.md",
-                     "skills/artel/SKILL.md"):
+        for name in (
+            *INSTRUCTIONS,
+            "CHANGELOG.md",
+            "PRODUCT.md",
+            "docs/README.md",
+            "docs/roadmap.md",
+            "docs/tui.md",
+            "docs/metrics.md",
+            "docs/plans/README.md",
+            "docs/plans/completed/README.md",
+            "docs/architecture/README.md",
+            "docs/architecture/target.md",
+            "docs/architecture/20261215-callback-client-adapters.md",
+            "docs/architecture/20261215-initiator-callback-receiver.md",
+            "docs/architecture/delivery-boundaries.md",
+            "docs/architecture/delivery-groups.md",
+            "docs/architecture/epic-research.md",
+            "docs/architecture/project-onboarding.md",
+            "docs/architecture/task-merge-train.md",
+            "docs/webui/README.md",
+            "docs/experiments/acp-first-request/README.md",
+            "docs/experiments/agent-efficiency/README.md",
+            "docs/experiments/agent-efficiency/check-order/README.md",
+            "docs/experiments/agent-efficiency/token-utility/README.md",
+            "integrations/pi-observer/README.md",
+            "tests/e2e/README.md",
+            "skills/artel/SKILL.md",
+        ):
             doc_path = ROOT / name
             text = doc_path.read_text()
             for target in re.findall(r"\]\(([^)]+)\)", text):
@@ -83,12 +106,18 @@ class DocumentationTests(unittest.TestCase):
                         self.assertFalse((ROOT / target).resolve().is_relative_to(archive))
 
     def test_active_instruction_plan_paths_resolve(self):
-        for name in ("docs/architecture/20261117-artel-v2-direction.md",):
-            paths = re.findall(r"`(docs/plans/[^`]+\.md)`", (ROOT / name).read_text())
-            self.assertTrue(paths, name)
+        checked = 0
+        for name in (*INSTRUCTIONS, "docs/roadmap.md", "docs/plans/README.md", "docs/plans/completed/README.md", "docs/architecture/README.md"):
+            paths = [
+                target
+                for target in re.findall(r"`(docs/[^`]+\.md)`", (ROOT / name).read_text())
+                if "<" not in target and ">" not in target
+            ]
             for target in paths:
+                checked += 1
                 with self.subTest(document=name, target=target):
                     self.assertTrue((ROOT / target).is_file())
+        self.assertGreater(checked, 0)
 
     def test_operator_skill_stays_within_available_cli_contract(self):
         skill_path = ROOT / "skills/artel/SKILL.md"
