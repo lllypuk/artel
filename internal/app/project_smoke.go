@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -74,13 +75,15 @@ type resolvedSmokeTarget struct {
 	profileName    string
 	profileVersion string
 	transport      string
-	blockedPaths   []string
+	repoRoots      []string
+	forbiddenRoots []string
 }
 
 // Run performs an opt-in live adapter smoke check for (projectID, role),
-// atomically reserving the owner idempotency key in SQLite BEFORE spawning any
-// adapter process so concurrent POSTs, lost responses, and daemon restarts
-// never launch duplicate paid turns.
+// checking completed replays before live config lookup and atomically
+// reserving the owner idempotency key in SQLite BEFORE spawning any adapter
+// process so concurrent POSTs, lost responses, and daemon restarts never launch
+// duplicate paid turns.
 func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role string) (store.Result, error) {
 	if role == "" {
 		role = "developer"
@@ -88,12 +91,19 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	if role != "developer" && role != "coordinator" {
 		return store.Result{}, domain.Invalid("role must be developer or coordinator")
 	}
-	target, err := s.resolveTarget(projectID, role)
+	// Early read-only replay lookup so completed reports still replay cleanly
+	// even if ACP configuration is later disabled or modified.
+	if existing, found, err := s.store.LookupProjectSmokeRun(ctx, key, projectID, role); err != nil {
+		return store.Result{}, err
+	} else if found && existing.Replay != nil {
+		return *existing.Replay, nil
+	}
+	target, err := s.resolveTarget(ctx, projectID, role)
 	if err != nil {
 		return store.Result{}, err
 	}
 
-	// Atomically check idempotent replay and reserve single active slot BEFORE spawn.
+	// Atomically re-check replay and reserve single active slot BEFORE spawn.
 	reservation, err := s.store.ReserveProjectSmokeRun(ctx, key, projectID, role)
 	if err != nil {
 		return store.Result{}, err
@@ -115,7 +125,7 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	return store.Result{Status: http.StatusOK, Body: body}, nil
 }
 
-func (s *ProjectSmokeService) resolveTarget(projectID, role string) (resolvedSmokeTarget, error) {
+func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role string) (resolvedSmokeTarget, error) {
 	if s == nil || s.runtime == nil {
 		return resolvedSmokeTarget{}, domain.Conflict("ACP runtime is not enabled on this daemon")
 	}
@@ -143,17 +153,43 @@ func (s *ProjectSmokeService) resolveTarget(projectID, role string) (resolvedSmo
 	if acp.ProfileUsesSandbox(prof.Command) && transport == acp.ArtelTransportCLI {
 		return resolvedSmokeTarget{}, domain.Conflict("sandboxed profile cannot use artel_transport=cli")
 	}
+	repoRoots := s.collectSmokeRepoRoots(ctx, snap, projectID)
 	out := resolvedSmokeTarget{
-		artelctl:     snap.Resolved.Config.Artelctl,
-		profile:      prof,
-		transport:    transport,
-		blockedPaths: snap.ForbiddenRoots,
+		artelctl:       snap.Resolved.Config.Artelctl,
+		profile:        prof,
+		transport:      transport,
+		repoRoots:      repoRoots,
+		forbiddenRoots: snap.ForbiddenRoots,
 	}
 	if ref != nil {
 		out.profileName = ref.Name
 		out.profileVersion = ref.Version
 	}
 	return out, nil
+}
+
+func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string) []string {
+	var projectRoot, repoCommonDir string
+	if projRow, found, err := s.store.Project(ctx, projectID); err == nil && found {
+		projectRoot = projRow.RootPath
+	}
+	if snap != nil {
+		if b, bound := snap.Resolved.BoundProjects[projectID]; bound {
+			if b.CanonicalRoot != "" {
+				projectRoot = b.CanonicalRoot
+			}
+			repoCommonDir = b.RepoCommonDir
+		} else if rd := snap.ProjectRepoDirs[projectID]; rd != "" {
+			repoCommonDir = rd
+		}
+	}
+	if projectRoot == "" && repoCommonDir == "" {
+		return nil
+	}
+	if roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir); err == nil && len(roots) > 0 {
+		return roots
+	}
+	return repositoryBoundaryRoots(projectRoot, repoCommonDir, "")
 }
 
 func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, role string, target resolvedSmokeTarget) domain.ProjectSmokeReport {
@@ -166,11 +202,11 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		Transport:      target.transport,
 	}
 
-	smokeDir, err := createPrivateSmokeTempDir()
+	smokeDir, err := createPrivateSmokeTempDir(target.repoRoots, target.forbiddenRoots)
 	if err != nil {
 		report.Diagnosis = domain.SmokeDiagnosisConfigError
-		report.Message = "cannot prepare disposable private smoke workspace"
-		report.NextAction = "Check local temp directory permissions and retry with a new idempotency key."
+		report.Message = "cannot prepare disposable private smoke workspace outside project repositories"
+		report.NextAction = "Check TMPDIR and local temp directory permissions (must be outside project repositories) and retry with a new idempotency key."
 		report.DurationMS = time.Since(start).Milliseconds()
 		return report
 	}
@@ -214,14 +250,25 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 	return report
 }
 
-func createPrivateSmokeTempDir() (string, error) {
-	dir, err := os.MkdirTemp("", "artel-smoke-*")
+func createPrivateSmokeTempDir(repoRoots, forbiddenRoots []string) (string, error) {
+	base := filepath.Clean(os.TempDir())
+	if resolved, err := filepath.EvalSymlinks(base); err == nil && resolved != "" {
+		base = filepath.Clean(resolved)
+	}
+	if pathWithinAnyRoot(repoRoots, base) || pathWithinAnyRoot(forbiddenRoots, base) {
+		return "", errors.New("temporary directory is inside project repository or protected daemon path")
+	}
+	dir, err := os.MkdirTemp(base, "artel-smoke-*")
 	if err != nil {
 		return "", err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- private 0700 directory for disposable smoke run
 		_ = os.RemoveAll(dir)
 		return "", err
+	}
+	if pathOverlapsAnyRoot(dir, repoRoots) || pathOverlapsAnyRoot(dir, forbiddenRoots) {
+		_ = os.RemoveAll(dir)
+		return "", errors.New("smoke directory overlaps project repository or protected daemon path")
 	}
 	return dir, nil
 }
@@ -245,7 +292,7 @@ func buildSmokeTurn(smokeDir string, target resolvedSmokeTarget, cleanupLock *os
 		Artelctl:     target.artelctl,
 		Prompt:       "Artel live smoke check. Do not modify files or run shell commands. Reply with OK and finish.",
 		CleanupLock:  cleanupLock,
-		BlockedPaths: target.blockedPaths,
+		BlockedPaths: target.repoRoots,
 	}
 	if target.transport != acp.ArtelTransportMCP {
 		return turn, "", "", nil
@@ -293,7 +340,7 @@ func decodeStrictSmokeJSON(raw []byte, dst any) error {
 		return err
 	}
 	var extra any
-	if err := dec.Decode(&extra); err == nil {
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return errors.New("trailing JSON data")
 	}
 	return nil

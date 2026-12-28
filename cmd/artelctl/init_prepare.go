@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2465,7 +2466,7 @@ func buildAgentCommandAndHint(env *initEnvironment, agent initAgentInfo, piPacka
 	case "pi":
 		agentDir := filepath.Join(homeDir, ".pi", "agent")
 		sessionDir := filepath.Join(homeDir, ".pi", "sessions")
-		cmd := buildPiACPCommand(env, agent.AdapterPath, piPackageDir, agentDir, sessionDir)
+		cmd := buildPiACPCommand(env, agent.AdapterPath, piPackageDir, agentDir, sessionDir, "")
 		hint := "Configure provider credentials manually under dedicated private HOME=" + shellQuote(homeDir) + " (agent dir " + shellQuote(agentDir) + ") for Pi ACP"
 		return cmd, nil, hint
 	default:
@@ -2473,33 +2474,38 @@ func buildAgentCommandAndHint(env *initEnvironment, agent initAgentInfo, piPacka
 	}
 }
 
-func safeExplicitProxyValue(keys ...string) string {
-	for _, k := range keys {
-		v := strings.TrimSpace(os.Getenv(k))
-		if v == "" || strings.ContainsAny(v, "\r\n\x00") {
-			continue
-		}
-		lower := strings.ToLower(v)
-		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "socks5://") {
-			return v
-		}
+func validateExplicitPiProxyURL(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
 	}
-	return ""
+	if strings.ContainsAny(v, "\r\n\x00 \t") {
+		return "", errors.New("proxy URL must not contain whitespace or control characters")
+	}
+	u, err := url.Parse(v)
+	if err != nil || u == nil {
+		return "", errors.New("invalid proxy URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("proxy URL must use http or https scheme")
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return "", errors.New("proxy URL must include host and must not contain credentials, query, or fragment")
+	}
+	return u.String(), nil
 }
 
-func buildPiACPCommand(env *initEnvironment, adapterPath, piPackageDir, agentDir, sessionDir string) []string {
+func buildPiACPCommand(env *initEnvironment, adapterPath, piPackageDir, agentDir, sessionDir, explicitProxy string) []string {
 	var cmd []string
-	httpProxy := safeExplicitProxyValue("HTTP_PROXY", "http_proxy")
-	httpsProxy := safeExplicitProxyValue("HTTPS_PROXY", "https_proxy")
-	if env != nil && env.dependencies.EnvBinaryOK && (httpProxy != "" || httpsProxy != "") {
-		cmd = append(cmd, "/usr/bin/env", "NODE_USE_ENV_PROXY=1")
-		if httpProxy != "" {
-			cmd = append(cmd, "HTTP_PROXY="+httpProxy)
-		}
-		if httpsProxy != "" {
-			cmd = append(cmd, "HTTPS_PROXY="+httpsProxy)
-		}
-		cmd = append(cmd, "NO_PROXY=localhost,127.0.0.1,::1")
+	if cleanProxy, err := validateExplicitPiProxyURL(explicitProxy); err == nil && cleanProxy != "" && env != nil && env.dependencies.EnvBinaryOK {
+		cmd = append(cmd,
+			"/usr/bin/env",
+			"NODE_USE_ENV_PROXY=1",
+			"HTTP_PROXY="+cleanProxy,
+			"HTTPS_PROXY="+cleanProxy,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+		)
 	}
 	cmd = append(cmd, adapterPath, "--agent-dir", agentDir, "--session-dir", sessionDir)
 	if piPackageDir != "" {

@@ -26,6 +26,35 @@ func smokeRequestHash(projectID, role string) string {
 	})
 }
 
+// LookupProjectSmokeRun checks for an existing smoke reservation or completed
+// report without modifying SQLite so completed replays remain available even
+// if ACP configuration is later changed or disabled.
+func (s *Store) LookupProjectSmokeRun(ctx context.Context, key, projectID, role string) (SmokeReservation, bool, error) {
+	if !observerUUID(key) {
+		return SmokeReservation{}, false, domain.Invalid("canonical idempotency UUID required")
+	}
+	if !observerUUID(projectID) {
+		return SmokeReservation{}, false, domain.Invalid("canonical project UUID required")
+	}
+	if role != "developer" && role != "coordinator" {
+		return SmokeReservation{}, false, domain.Invalid("role must be developer or coordinator")
+	}
+	reqHash := smokeRequestHash(projectID, role)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return SmokeReservation{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, found, err := lookupExistingSmokeRunTx(ctx, tx, key, reqHash)
+	if err != nil {
+		return SmokeReservation{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SmokeReservation{}, false, err
+	}
+	return res, found, nil
+}
+
 // ReserveProjectSmokeRun atomically checks idempotent replay and reserves a
 // single active smoke slot for (projectID, role) before any adapter subprocess
 // is spawned. The SQLite write transaction commits immediately so no database

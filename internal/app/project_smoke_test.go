@@ -228,3 +228,78 @@ func TestProjectSmokeDiagnosesProxyTimeoutAndAuthErrors(t *testing.T) {
 		})
 	}
 }
+
+func writeFakeSmokeACPAdapter(t *testing.T, path string) {
+	t.Helper()
+	script := `#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":False},"agentInfo":{"name":"pi-acp","version":"0.1.9"}}}
+    elif m == "session/new":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"sessionId":"smoke-sess-1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"openai-codex/test-model","options":[{"value":"openai-codex/test-model"}]}]}}
+    elif m == "session/set_config_option":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"openai-codex/test-model","options":[{"value":"openai-codex/test-model"}]}]}}
+    elif m == "session/prompt":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil { // #nosec G306 -- test fixture executable
+		t.Fatal(err)
+	}
+}
+
+func TestProjectSmokeRealACPRunWithArtelctlTMPDIRGuardAndDisabledReplay(t *testing.T) {
+	ctx := t.Context()
+	db, rt, projID, repoDir := setupSmokeTestEnv(t, acp.ArtelTransportCLI)
+
+	// Overwrite the fixture adapter with a real JSON-RPC ACP responder and use REAL acp.Run.
+	snap := rt.Snapshot()
+	adapterPath := snap.Resolved.Config.Projects[projID].Developer.Command[0]
+	writeFakeSmokeACPAdapter(t, adapterPath)
+
+	// 1. Real acp.Run with non-empty Artelctl and normal snapshot MUST succeed (regression for #353).
+	svc := NewProjectSmokeService(db, rt, nil).WithTimeout(15 * time.Second)
+	key1 := uuid.NewV4().String()
+	res1, err := svc.Run(ctx, key1, projID, "developer")
+	if err != nil {
+		t.Fatalf("real acp.Run smoke failed: %v", err)
+	}
+	var rep1 domain.ProjectSmokeReport
+	if err := json.Unmarshal(res1.Body, &rep1); err != nil {
+		t.Fatal(err)
+	}
+	if !rep1.OK || rep1.Diagnosis != domain.SmokeDiagnosisOK || rep1.AdapterName != "pi" {
+		t.Fatalf("expected real acp.Run smoke ok, got %+v", rep1)
+	}
+
+	// 2. Replay of completed key1 MUST still succeed even when ACP runtime is disabled/nil (#354).
+	disabledSvc := NewProjectSmokeService(db, nil, nil)
+	replayRes, err := disabledSvc.Run(ctx, key1, projID, "developer")
+	if err != nil || string(replayRes.Body) != string(res1.Body) {
+		t.Fatalf("expected completed replay even with nil runtime, got err=%v body=%s", err, replayRes.Body)
+	}
+
+	// 3. TMPDIR pointing inside project repo MUST fail closed with config_error (#354).
+	t.Setenv("TMPDIR", repoDir)
+	resTmp, err := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	if err != nil {
+		t.Fatalf("TMPDIR=repo smoke error: %v", err)
+	}
+	var repTmp domain.ProjectSmokeReport
+	if err := json.Unmarshal(resTmp.Body, &repTmp); err != nil {
+		t.Fatal(err)
+	}
+	if repTmp.OK || repTmp.Diagnosis != domain.SmokeDiagnosisConfigError {
+		t.Fatalf("expected config_error when TMPDIR=repo, got %+v", repTmp)
+	}
+}

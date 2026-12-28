@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
-	"strings"
 
 	"github.com/lllypuk/artel/internal/local"
 )
@@ -19,7 +18,7 @@ func decodeStrictProbeJSON(raw []byte, dst any) error {
 		return err
 	}
 	var extra any
-	if err := dec.Decode(&extra); err == nil {
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return errors.New("trailing JSON data")
 	}
 	return nil
@@ -202,15 +201,15 @@ func handleMCPProbeToolCall(id json.RawMessage, rawParams json.RawMessage, cfg m
 		return mcpProbeToolError(id, "artel_smoke_ping requires exactly one string argument: nonce")
 	}
 	nonceVal, ok := args["nonce"].(string)
-	if !ok || strings.TrimSpace(nonceVal) != cfg.Nonce {
+	if !ok || nonceVal != cfg.Nonce {
 		return mcpProbeToolError(id, "smoke probe nonce mismatch")
 	}
 	ackBytes, err := json.Marshal(mcpSmokeAckRecord{Marker: mcpSmokeAckMarker, Nonce: cfg.Nonce})
 	if err != nil {
 		return mcpProbeToolError(id, "cannot encode smoke ack")
 	}
-	if err := local.WritePrivateFile(cfg.AckFile, ackBytes, true); err != nil {
-		return mcpProbeToolError(id, "cannot record smoke probe ack")
+	if err := local.WritePrivateFile(cfg.AckFile, ackBytes, false); err != nil {
+		return mcpProbeToolError(id, "smoke probe ack already recorded or unavailable")
 	}
 	respText, _ := json.Marshal(map[string]any{"ok": true, "nonce": cfg.Nonce})
 	return mcpRPCResponse{
