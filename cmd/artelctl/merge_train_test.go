@@ -61,7 +61,7 @@ func TestMergeTrainCLIEndToEndAndAgentRejection(t *testing.T) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tokenFile := filepath.Join(tmp, "owner.token")
+	tokenFile := filepath.Join(dataDir, "owner.token")
 	token, err := local.InitToken(tokenFile)
 	if err != nil {
 		t.Fatal(err)
