@@ -1076,10 +1076,10 @@ func TestLockCandidateHeadSymrefBlocksCheckoutDuringBranchCAS(t *testing.T) {
 	}
 	// Create an equal-SHA sibling branch in the main repo.
 	f.git(f.repo, "branch", "other-same-sha", verified.BranchRevision)
-	// Hold verify-only HEAD lock on the linked worktree: external checkout MUST fail!
-	release, err := lockCandidateHeadSymrefVerifyOnly(t.Context(), verified.Binding.WorktreePath, wantRef)
+	// Hold Git 2.43-compatible verify-only HEAD lock on the linked worktree: external checkout MUST fail!
+	release, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, verified.BranchRevision)
 	if err != nil {
-		t.Fatalf("lockCandidateHeadSymrefVerifyOnly: %v", err)
+		t.Fatalf("lockCandidateHeadVerifyOnly: %v", err)
 	}
 	// #nosec G204 -- fixed local git executable in test t.TempDir().
 	extCmd := exec.CommandContext(t.Context(), "git", "-C", verified.Binding.WorktreePath, "checkout", "-q", "other-same-sha")
@@ -1088,9 +1088,16 @@ func TestLockCandidateHeadSymrefBlocksCheckoutDuringBranchCAS(t *testing.T) {
 		t.Fatalf("expected external checkout to fail while HEAD verify-only lock is held; out=%s", out)
 	}
 	release()
+	// Mismatched expectedTip MUST return ErrRevisionMismatch!
+	if relBadTip, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, strings.Repeat("1", len(verified.BranchRevision))); !errors.Is(err, ErrRevisionMismatch) {
+		if relBadTip != nil {
+			relBadTip()
+		}
+		t.Fatalf("expected ErrRevisionMismatch on stale tip, got %v", err)
+	}
 	// Switching HEAD to other-same-sha BEFORE locking MUST return ErrBranchMismatch!
 	f.git(verified.Binding.WorktreePath, "checkout", "-q", "other-same-sha")
-	if rel2, err := lockCandidateHeadSymrefVerifyOnly(t.Context(), verified.Binding.WorktreePath, wantRef); !errors.Is(err, ErrBranchMismatch) {
+	if rel2, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, verified.BranchRevision); !errors.Is(err, ErrBranchMismatch) {
 		if rel2 != nil {
 			rel2()
 		}
@@ -1098,10 +1105,40 @@ func TestLockCandidateHeadSymrefBlocksCheckoutDuringBranchCAS(t *testing.T) {
 	}
 	// Detaching HEAD BEFORE locking MUST ALSO return ErrBranchMismatch!
 	f.git(verified.Binding.WorktreePath, "checkout", "-q", "--detach", verified.BranchRevision)
-	if rel3, err := lockCandidateHeadSymrefVerifyOnly(t.Context(), verified.Binding.WorktreePath, wantRef); !errors.Is(err, ErrBranchMismatch) {
+	if rel3, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, verified.BranchRevision); !errors.Is(err, ErrBranchMismatch) {
 		if rel3 != nil {
 			rel3()
 		}
 		t.Fatalf("expected ErrBranchMismatch on detached HEAD, got %v", err)
+	}
+}
+
+func TestVerifyTreeChangedPathsSafeRejectsLateForbiddenPath(t *testing.T) {
+	f := newGitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", "base.txt")
+	f.git(f.repo, "commit", "-m", "base")
+	baseTree := strings.TrimSpace(f.git(f.repo, "rev-parse", "HEAD^{tree}"))
+
+	// Add a normal file -> safe.
+	if err := os.WriteFile(filepath.Join(f.repo, "ok.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", "ok.txt")
+	okTree := strings.TrimSpace(f.git(f.repo, "write-tree"))
+	if err := verifyTreeChangedPathsSafe(t.Context(), f.repo, baseTree, okTree); err != nil {
+		t.Fatalf("expected safe tree to pass, got %v", err)
+	}
+
+	// Stage a late-arriving forbidden .env directly into tree -> MUST fail with ErrUnsafePath!
+	if err := os.WriteFile(filepath.Join(f.repo, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", ".env")
+	badTree := strings.TrimSpace(f.git(f.repo, "write-tree"))
+	if err := verifyTreeChangedPathsSafe(t.Context(), f.repo, baseTree, badTree); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("expected ErrUnsafePath for late .env in candidate tree, got %v", err)
 	}
 }

@@ -74,6 +74,9 @@ func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.Reque
 	if treeOID == baseTree {
 		return PreparedCandidateCommit{}, ErrNoSubmittedWork
 	}
+	if err := verifyTreeChangedPathsSafe(ctx, binding.WorktreePath, baseTree, treeOID); err != nil {
+		return PreparedCandidateCommit{}, err
+	}
 	targetSHA, err := createCandidateCommitObject(ctx, binding.WorktreePath, treeOID, verified.BranchRevision, summary)
 	if err != nil {
 		return PreparedCandidateCommit{}, err
@@ -120,7 +123,11 @@ func (m Manager) VerifyPreparedCandidateForRecovery(
 	if commitTree != expectedTreeOID || parentSHA != expectedTip {
 		return fmt.Errorf("%w: prepared commit object does not match expected tree/parent", ErrWorkspaceAmbiguous)
 	}
-	return nil
+	baseTree, err := resolveCommitTreeOID(ctx, binding.WorktreePath, expectedTip)
+	if err != nil {
+		return err
+	}
+	return verifyTreeChangedPathsSafe(ctx, binding.WorktreePath, baseTree, expectedTreeOID)
 }
 
 // ApplyPreparedCandidateCommitCAS validates the real worktree index BEFORE
@@ -162,10 +169,11 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 		if verified.BranchRevision != expectedTip {
 			return CandidateCommitApplyResult{}, fmt.Errorf("%w: branch tip %s drifted from expected %s", ErrRevisionMismatch, verified.BranchRevision, expectedTip)
 		}
-		// Atomically lock and verify the worktree's direct HEAD symref target
-		// (blocking concurrent git checkout/switch in the worktree) while
+		// Atomically lock and verify the worktree's HEAD (Git 2.43+ compatible
+		// --no-deref verify HEAD + direct symbolic-ref check under the lock,
+		// blocking concurrent git checkout/switch in the worktree) while
 		// executing the standalone branch CAS from binding.ProjectRoot.
-		releaseHeadLock, headErr := lockCandidateHeadSymrefVerifyOnly(ctx, binding.WorktreePath, wantRef)
+		releaseHeadLock, headErr := lockCandidateHeadVerifyOnly(ctx, binding.WorktreePath, binding.RepoCommonDir, wantRef, expectedTip)
 		if headErr != nil {
 			return CandidateCommitApplyResult{}, headErr
 		}
@@ -417,6 +425,30 @@ func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) er
 	return nil
 }
 
+// verifyTreeChangedPathsSafe checks every path added, modified, or deleted
+// between baseTreeOID and treeOID (with rename detection disabled) against the
+// forbidden/sensitive path policy, closing any TOCTOU window between the
+// initial porcelain status scan and git add -A.
+func verifyTreeChangedPathsSafe(ctx context.Context, wtDir, baseTreeOID, treeOID string) error {
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil, true,
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.fsmonitor=false",
+		"diff-tree", "-r", "--no-renames", "--name-only", "-z", baseTreeOID, treeOID,
+	)
+	if err != nil {
+		return err
+	}
+	for _, rec := range bytes.Split(out, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		if !isSafeActivityPath(string(rec)) {
+			return fmt.Errorf("%w: forbidden or sensitive path in prepared candidate tree", ErrUnsafePath)
+		}
+	}
+	return nil
+}
+
 func makePrivateAbsAdminTempDir(adminDir, pattern string) (string, error) {
 	absBase, err := filepath.Abs(adminDir)
 	if err != nil {
@@ -586,22 +618,65 @@ func readCurrentWorktreeIndexTreeOID(ctx context.Context, wtDir string) (string,
 	return readIndexTreeOIDForSnapshot(ctx, wtDir, indexPath)
 }
 
-func isSymrefVerifyHeadMismatchStderr(stderr string) bool {
-	return strings.Contains(stderr, "verifying symref target: 'HEAD'") ||
-		strings.Contains(stderr, "expected symref with target")
+func isHeadVerifyTipMismatchStderr(stderr string) bool {
+	return strings.Contains(stderr, "is at ") || strings.Contains(stderr, "but expected")
 }
 
-// lockCandidateHeadSymrefVerifyOnly opens a verify-only --no-deref ref
-// transaction in wtDir that locks and verifies HEAD points directly to wantRef.
-// While held, external git checkout/switch/symbolic-ref operations in wtDir are
-// rejected by Git's HEAD lock, while applyCandidateRefCAS runs from ProjectRoot
-// against the common refs/heads/<branch> namespace (compatible with both files
-// and reftable ref backends).
-func lockCandidateHeadSymrefVerifyOnly(ctx context.Context, wtDir, wantRef string) (func(), error) {
+// lockCandidateHeadVerifyOnly opens a Git 2.43+-compatible HEAD-only
+// verify-only --no-deref ref transaction on the linked worktree (using verified
+// dir FDs just like lockHeadVerifyOnly in ref.go, without acquiring the branch
+// verification lock) and re-checks the direct symbolic HEAD target while
+// holding HEAD.lock. External git checkout/switch/symbolic-ref operations in
+// wtDir are blocked while applyCandidateRefCAS advances refs/heads/<branch>
+// from ProjectRoot (compatible with both files and reftable ref backends).
+func lockCandidateHeadVerifyOnly(ctx context.Context, wtDir, expectedCommonDir, wantRef, expectedTip string) (func(), error) {
+	if !validAnyCommitSHA(expectedTip) {
+		return nil, ErrRevisionMismatch
+	}
+	gitDirPath, commonDirPath, err := resolveGitDirsForLock(wtDir)
+	if err != nil {
+		return nil, err
+	}
+	if commonDirPath == "" || (expectedCommonDir != "" && filepath.Clean(expectedCommonDir) != commonDirPath) {
+		return nil, ErrInvalidRepository
+	}
+	gitDirFile, err := openVerifiedDirFD(gitDirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = gitDirFile.Close() }()
+	commonDirFile, err := openVerifiedDirFD(commonDirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = commonDirFile.Close() }()
+
+	release, err := startCandidateHeadVerifyLock(ctx, gitDirFile, commonDirFile, expectedTip)
+	if err != nil {
+		return nil, err
+	}
+	ref, symErr := readLockedHeadSymref(ctx, gitDirFile, commonDirFile)
+	if symErr != nil {
+		release()
+		var exitErr *exec.ExitError
+		if errors.As(symErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, ErrBranchMismatch
+		}
+		return nil, symErr
+	}
+	if ref != wantRef {
+		release()
+		return nil, ErrBranchMismatch
+	}
+	return release, nil
+}
+
+func startCandidateHeadVerifyLock(ctx context.Context, gitDirFile, commonDirFile *os.File, expectedTip string) (func(), error) {
 	lockCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	// #nosec G204 -- Fixed local Git executable and argument vector, no shell.
-	cmd := exec.CommandContext(lockCtx, "git", "-C", wtDir, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", "--stdin")
-	cmd.Env = append(researchGitEnv(false), "LC_ALL=C")
+	cmd := exec.CommandContext(lockCtx, "git", "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", "--stdin")
+	cmd.Env = append(researchGitEnv(false), "LC_ALL=C", "GIT_DIR=/proc/self/fd/3", "GIT_COMMON_DIR=/proc/self/fd/4")
+	cmd.ExtraFiles = []*os.File{gitDirFile, commonDirFile}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second
@@ -637,7 +712,7 @@ func lockCandidateHeadSymrefVerifyOnly(ctx context.Context, wtDir, wantRef strin
 	prepareCtx, done := context.WithTimeout(ctx, defaultGitTimeout)
 	defer done()
 	stop := context.AfterFunc(prepareCtx, cancel)
-	if _, err := fmt.Fprintf(in, "start\nsymref-verify HEAD %s\nprepare\n", wantRef); err != nil {
+	if _, err := fmt.Fprintf(in, "start\nverify HEAD %s\nprepare\n", expectedTip); err != nil {
 		stop()
 		release()
 		if prepareCtx.Err() != nil {
@@ -652,8 +727,8 @@ func lockCandidateHeadSymrefVerifyOnly(ctx context.Context, wtDir, wantRef strin
 		if prepareCtx.Err() != nil {
 			return nil, prepareCtx.Err()
 		}
-		if isSymrefVerifyHeadMismatchStderr(stderr.String()) {
-			return nil, ErrBranchMismatch
+		if isHeadVerifyTipMismatchStderr(stderr.String()) {
+			return nil, ErrRevisionMismatch
 		}
 		return nil, errors.New("candidate HEAD verify-only lock failed")
 	}
