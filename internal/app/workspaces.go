@@ -1230,6 +1230,8 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	var verified worktree.VerifiedWorkspace
 	var err error
 	switch plan.Action {
+	case "create":
+		return w.executeCreateWithBasePin(ctx, target, key, in, plan, policy, checksPolicy)
 	case "follow-up":
 		repoCommonDir, vErr := w.currentManager().VerifyFollowUpParentRevision(
 			ctx, plan.ProjectRoot, plan.Workspace.RepoCommonDir, plan.Workspace.BaseRevision, plan.EffectiveRevision,
@@ -1284,6 +1286,42 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		return writeErr
 	})
 	return result, MapWorkspaceAPIError(err)
+}
+
+func (w *RequestWorkspaces) executeCreateWithBasePin(
+	ctx context.Context,
+	target store.RequestTarget,
+	key string,
+	in store.RequestInput,
+	plan store.RequestMutationPlan,
+	policy *store.ReviewPolicy,
+	checksPolicy *store.AcceptanceCheckPolicy,
+) (store.Result, error) {
+	baseRev, repoCommonDir, _, vErr := w.currentManager().InspectCreateBase(ctx, plan.ProjectRoot)
+	var verifiedBase *store.VerifiedCreateBase
+	if vErr != nil {
+		if in.ExpectedHead != "" || plan.HasACPBinding {
+			return store.Result{}, MapWorkspaceAPIError(vErr)
+		}
+	} else {
+		if plan.HasACPBinding && plan.BoundRepoCommonDir != "" && repoCommonDir != plan.BoundRepoCommonDir {
+			return store.Result{}, domain.Conflict("project repository identity changed")
+		}
+		if in.ExpectedHead != "" && baseRev != in.ExpectedHead {
+			return store.Result{}, domain.Conflict("repository HEAD does not match expected_head")
+		}
+		verifiedBase = &store.VerifiedCreateBase{
+			ProjectID:     plan.ProjectID,
+			ProjectRoot:   plan.ProjectRoot,
+			BaseRevision:  baseRev,
+			RepoCommonDir: repoCommonDir,
+		}
+	}
+	return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
+		ReviewPolicy:       policy,
+		AcceptancePolicy:   checksPolicy,
+		VerifiedCreateBase: verifiedBase,
+	})
 }
 
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {

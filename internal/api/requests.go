@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -93,7 +93,7 @@ func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, 
 
 func needsWorkspaceTimeout(action string) bool {
 	switch action {
-	case "start", "move", "close", "request-review", "run-checks", "follow-up":
+	case "create", "start", "move", "close", "request-review", "run-checks", "follow-up":
 		return true
 	default:
 		return false
@@ -225,6 +225,41 @@ func handleWorkRequestRoute(
 	send(w, result.Status, result.Body)
 }
 
+func validateCreateOrFollowUpFields(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if action == "create" {
+		if _, present := fields["expected_head"]; present && in.ExpectedHead == "" {
+			publicError(w, domain.Invalid("expected_head must be non-empty when provided"))
+			return false
+		}
+	}
+	if rawChecks, present := fields["acceptance_checks"]; present {
+		if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+			publicError(w, err)
+			return false
+		}
+	}
+	for _, pair := range []struct {
+		key, val string
+	}{
+		{"flow_target_branch", in.FlowTargetBranch},
+		{"flow_timezone", in.FlowTimezone},
+		{"flow_previous_request", in.FlowPreviousRequest},
+	} {
+		if _, present := fields[pair.key]; present && pair.val == "" {
+			publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
+			return false
+		}
+	}
+	_, hasPrev := fields["flow_previous_request"]
+	_, hasTarget := fields["flow_target_branch"]
+	_, hasTZ := fields["flow_timezone"]
+	if hasPrev && (hasTarget || hasTZ) {
+		publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
+		return false
+	}
+	return true
+}
+
 func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
 	required := strings.Fields(route.required)
 	allowed := append(strings.Fields(route.optional), required...)
@@ -238,32 +273,8 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 			return false
 		}
 	}
-	if route.action == "create" || route.action == "follow-up" {
-		if rawChecks, present := fields["acceptance_checks"]; present {
-			if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
-				publicError(w, err)
-				return false
-			}
-		}
-		for _, pair := range []struct {
-			key, val string
-		}{
-			{"flow_target_branch", in.FlowTargetBranch},
-			{"flow_timezone", in.FlowTimezone},
-			{"flow_previous_request", in.FlowPreviousRequest},
-		} {
-			if _, present := fields[pair.key]; present && pair.val == "" {
-				publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
-				return false
-			}
-		}
-		_, hasPrev := fields["flow_previous_request"]
-		_, hasTarget := fields["flow_target_branch"]
-		_, hasTZ := fields["flow_timezone"]
-		if hasPrev && (hasTarget || hasTZ) {
-			publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
-			return false
-		}
+	if (route.action == "create" || route.action == "follow-up") && !validateCreateOrFollowUpFields(w, route.action, fields, in) {
+		return false
 	}
 	if route.action == "message" || route.action == "answer" {
 		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {

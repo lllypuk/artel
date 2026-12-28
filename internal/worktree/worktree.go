@@ -219,6 +219,21 @@ func (m Manager) resolveWorkspaceBase(ctx context.Context, requestID, projectRoo
 	return base, nil, err
 }
 
+// InspectCreateBase reads the live Git HEAD commit and canonical repository
+// common directory for a project root at request-creation time without mutating
+// any Git state or creating worktrees.
+func (m Manager) InspectCreateBase(ctx context.Context, projectRoot string) (baseRev, repoCommonDir, objectFormat string, err error) {
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return "", "", "", err
+	}
+	base, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
+	if err != nil {
+		return "", "", "", err
+	}
+	return base, repo.commonDir, repo.objectFormat, nil
+}
+
 func checkPrePinCollisions(ctx context.Context, projectRoot, branch, expectedPath string) error {
 	pathExists, err := inspectTargetWorktreePath(expectedPath)
 	if err != nil {

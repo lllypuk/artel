@@ -46,6 +46,10 @@ paths:
                 require_plan_approval:
                   type: boolean
                   description: Optional per-request gate. When true, the daemon runs read-only research via the trusted native research profile and waits for explicit owner plan approval before implementation starts.
+                expected_head:
+                  type: string
+                  pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'
+                  description: Optional full Git commit SHA expected at the project root HEAD when creating the request. Returns 409 if HEAD moved before creation; idempotent replay returns the original pinned request without re-checking live HEAD.
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -3766,6 +3770,10 @@ components:
           minLength: 1
           maxLength: 64
           description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported non-empty value is review_flow_v1).
+        pinned_base_revision:
+          type: string
+          pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'
+          description: Full Git commit SHA pinned at request creation time when the project root is a verified Git repository.
         epic_key:
           type: string
           minLength: 1

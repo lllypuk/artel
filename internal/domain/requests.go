@@ -90,6 +90,7 @@ type Request struct {
 	DeliveryGoalID     string                     `json:"delivery_goal_id,omitempty"`
 	FlowUnitID         string                     `json:"flow_unit_id,omitempty"`
 	ProtocolVersion    string                     `json:"protocol_version,omitempty"`
+	PinnedBaseRevision string                     `json:"pinned_base_revision,omitempty"`
 	State              string                     `json:"state"`
 	Coordinator        string                     `json:"coordinator"`
 	ReviewRequired     bool                       `json:"review_required"`

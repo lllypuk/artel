@@ -120,7 +120,10 @@ var v41Schema string
 //go:embed v42_schema.sql
 var v42Schema string
 
-const schemaVersion = 42
+//go:embed v43_schema.sql
+var v43Schema string
+
+const schemaVersion = 43
 
 type Store struct {
 	db                  *sql.DB
@@ -500,6 +503,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateContinuationsAndCleanupV40,
 		migrateRequestPlanApprovalV41,
 		migrateMergeTrainV42,
+		migrateV43,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

@@ -23,7 +23,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
+	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"follow-up":      {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -135,7 +135,7 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 			return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 		}
 		c.body[field] = value
-	case "flow_target_branch", "flow_timezone", "flow_previous_request":
+	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head":
 		if value == "" {
 			return errors.New("non-empty value required")
 		}
