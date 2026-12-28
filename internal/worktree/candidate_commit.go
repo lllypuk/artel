@@ -1,14 +1,17 @@
 package worktree
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"uuid"
@@ -159,8 +162,17 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 		if verified.BranchRevision != expectedTip {
 			return CandidateCommitApplyResult{}, fmt.Errorf("%w: branch tip %s drifted from expected %s", ErrRevisionMismatch, verified.BranchRevision, expectedTip)
 		}
-		if err := applyCandidateRefCAS(ctx, binding.WorktreePath, wantRef, expectedTip, targetSHA); err != nil {
-			return CandidateCommitApplyResult{}, err
+		// Atomically lock and verify the worktree's direct HEAD symref target
+		// (blocking concurrent git checkout/switch in the worktree) while
+		// executing the standalone branch CAS from binding.ProjectRoot.
+		releaseHeadLock, headErr := lockCandidateHeadSymrefVerifyOnly(ctx, binding.WorktreePath, wantRef)
+		if headErr != nil {
+			return CandidateCommitApplyResult{}, headErr
+		}
+		casErr := applyCandidateRefCAS(ctx, binding.ProjectRoot, wantRef, expectedTip, targetSHA)
+		releaseHeadLock()
+		if casErr != nil {
+			return CandidateCommitApplyResult{}, casErr
 		}
 		if afterCASBeforeSync != nil {
 			if hookErr := afterCASBeforeSync(); hookErr != nil {
@@ -405,8 +417,8 @@ func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) er
 	return nil
 }
 
-func makePrivateAbsTempDir(pattern string) (string, error) {
-	absBase, err := filepath.Abs(os.TempDir())
+func makePrivateAbsAdminTempDir(adminDir, pattern string) (string, error) {
+	absBase, err := filepath.Abs(adminDir)
 	if err != nil {
 		return "", err
 	}
@@ -421,6 +433,55 @@ func makePrivateAbsTempDir(pattern string) (string, error) {
 	return tmpDir, nil
 }
 
+func isDeterministicGitAddConversionError(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	for _, pattern := range []string{
+		"crlf would be replaced by lf",
+		"lf would be replaced by crlf",
+		"bom is required in",
+		"failed to encode",
+		"working-tree-encoding",
+		"and back is not the same",
+		"cannot encode",
+	} {
+		if strings.Contains(lower, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func runGitAddAllCandidateIndex(ctx context.Context, wtDir, idxPath string) error {
+	runCtx, cancel := context.WithTimeout(ctx, defaultGitTimeout)
+	defer cancel()
+	cmd := gitCommand(runCtx, wtDir, false, "-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "add", "-A")
+	cmd.Env = append(researchGitEnv(false), "LC_ALL=C", "GIT_INDEX_FILE="+idxPath)
+	var stderr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && !isOperationalOSError(err) && isDeterministicGitAddConversionError(stderr.String()) {
+			return fmt.Errorf("%w: git staging content conversion failed", ErrCandidateStagingRejected)
+		}
+		return fmt.Errorf("git add failed: %w", err)
+	}
+	if stderr.Len() > 0 {
+		return fmt.Errorf("%w: git add reported warnings", ErrWorkspaceAmbiguous)
+	}
+	return nil
+}
+
 func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (string, error) {
 	realIdxPath, err := resolveWorktreeIndexPath(ctx, wtDir)
 	if err != nil {
@@ -433,7 +494,10 @@ func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (stri
 	if err != nil {
 		return "", err
 	}
-	tmpDir, err := makePrivateAbsTempDir("artel-cand-idx-*")
+	// Create the private temp index inside verified <adminGitDir> (strictly
+	// outside wtDir and always absolute) so TMPDIR=. or TMPDIR=<wtDir> can
+	// never place staging files inside the worktree being committed.
+	tmpDir, err := makePrivateAbsAdminTempDir(filepath.Dir(realIdxPath), ".artel-cand-idx-*")
 	if err != nil {
 		return "", err
 	}
@@ -445,12 +509,10 @@ func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (stri
 	if err := os.WriteFile(idxPath, realIdxBytes, 0o600); err != nil {
 		return "", err
 	}
-	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil, true,
-		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "add", "-A",
-	); err != nil {
+	if err := runGitAddAllCandidateIndex(ctx, wtDir, idxPath); err != nil {
 		return "", err
 	}
+	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
 	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil, false,
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "write-tree",
 	)
@@ -524,13 +586,87 @@ func readCurrentWorktreeIndexTreeOID(ctx context.Context, wtDir string) (string,
 	return readIndexTreeOIDForSnapshot(ctx, wtDir, indexPath)
 }
 
-func applyCandidateRefCAS(ctx context.Context, wtDir, branchRef, expectedTip, targetSHA string) error {
+func isSymrefVerifyHeadMismatchStderr(stderr string) bool {
+	return strings.Contains(stderr, "verifying symref target: 'HEAD'") ||
+		strings.Contains(stderr, "expected symref with target")
+}
+
+// lockCandidateHeadSymrefVerifyOnly opens a verify-only --no-deref ref
+// transaction in wtDir that locks and verifies HEAD points directly to wantRef.
+// While held, external git checkout/switch/symbolic-ref operations in wtDir are
+// rejected by Git's HEAD lock, while applyCandidateRefCAS runs from ProjectRoot
+// against the common refs/heads/<branch> namespace (compatible with both files
+// and reftable ref backends).
+func lockCandidateHeadSymrefVerifyOnly(ctx context.Context, wtDir, wantRef string) (func(), error) {
+	lockCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	// #nosec G204 -- Fixed local Git executable and argument vector, no shell.
+	cmd := exec.CommandContext(lockCtx, "git", "-C", wtDir, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", "--stdin")
+	cmd.Env = append(researchGitEnv(false), "LC_ALL=C")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = in.Close()
+		cancel()
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		_ = in.Close()
+		cancel()
+		return nil, err
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			timer := time.AfterFunc(time.Second, cancel)
+			defer timer.Stop()
+			_, _ = io.WriteString(in, "abort\n")
+			_ = in.Close()
+			_ = cmd.Wait()
+			cancel()
+		})
+	}
+	prepareCtx, done := context.WithTimeout(ctx, defaultGitTimeout)
+	defer done()
+	stop := context.AfterFunc(prepareCtx, cancel)
+	if _, err := fmt.Fprintf(in, "start\nsymref-verify HEAD %s\nprepare\n", wantRef); err != nil {
+		stop()
+		release()
+		if prepareCtx.Err() != nil {
+			return nil, prepareCtx.Err()
+		}
+		return nil, err
+	}
+	scanner := bufio.NewScanner(out)
+	if !scanner.Scan() || scanner.Text() != "start: ok" || !scanner.Scan() || scanner.Text() != "prepare: ok" || !stop() {
+		stop()
+		release()
+		if prepareCtx.Err() != nil {
+			return nil, prepareCtx.Err()
+		}
+		if isSymrefVerifyHeadMismatchStderr(stderr.String()) {
+			return nil, ErrBranchMismatch
+		}
+		return nil, errors.New("candidate HEAD verify-only lock failed")
+	}
+	return release, nil
+}
+
+func applyCandidateRefCAS(ctx context.Context, repoDir, branchRef, expectedTip, targetSHA string) error {
 	// Standalone atomic ref-transaction verifying old OID (expectedTip) and
 	// updating ONLY the request's own branchRef via --no-deref CAS.
 	// Preserve operational update-ref errors (such as a transient ref lock) so
 	// callers only abort when branch drift is positively verified.
 	txScript := fmt.Sprintf("start\nupdate %s %s %s\nprepare\ncommit\n", branchRef, targetSHA, expectedTip)
-	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, nil, strings.NewReader(txScript), false,
+	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, repoDir, false, nil, strings.NewReader(txScript), false,
 		"-c", "core.hooksPath="+os.DevNull,
 		"update-ref", "--no-deref", "--stdin",
 	)
@@ -586,7 +722,7 @@ func readIndexTreeOIDForFile(ctx context.Context, wtDir, indexPath string) (stri
 // contends with index.lock. Raw OS/IO errors are preserved without converting
 // transient ENOSPC/EMFILE failures into deterministic candidate conflicts.
 func readIndexTreeOIDForSnapshot(ctx context.Context, wtDir, indexPath string) (string, error) {
-	tmpDir, err := makePrivateAbsTempDir("artel-snap-idx-*")
+	tmpDir, err := makePrivateAbsAdminTempDir(filepath.Dir(indexPath), ".artel-snap-idx-*")
 	if err != nil {
 		return "", err
 	}
@@ -716,9 +852,9 @@ func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := gitCommand(runCtx, dir, readOnly, args...)
-	// Use researchGitEnv to disable global/system Git configuration (such as
-	// global core.excludesFile or filters) identically to VerifyCleanWorkspace.
-	cmd.Env = researchGitEnv(readOnly)
+	// Use researchGitEnv with LC_ALL=C to disable global/system Git
+	// configuration and ensure locale-independent Git behavior.
+	cmd.Env = append(researchGitEnv(readOnly), "LC_ALL=C")
 	if len(extraEnv) > 0 {
 		cmd.Env = append(cmd.Env, extraEnv...)
 	}

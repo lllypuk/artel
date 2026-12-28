@@ -1404,6 +1404,7 @@ var workspaceErrorMappings = []struct {
 	{worktree.ErrWorkspaceAmbiguous, false, "request worktree state is ambiguous"},
 	{worktree.ErrActivityOutputLimit, false, "candidate worktree has too many untracked files to inspect safely; clean your build artifacts or reduce untracked files before submit-candidate"},
 	{worktree.ErrIgnoredCandidateFiles, false, "candidate worktree contains ignored or excluded files; remove ignored artifacts or stage them explicitly before submit-candidate"},
+	{worktree.ErrCandidateStagingRejected, false, "candidate worktree contains files that failed git line-ending or encoding conversion; fix line endings or encoding before submit-candidate"},
 	{worktree.ErrUnsafePath, false, "request workspace path is unsafe or overlaps private state"},
 	{worktree.ErrInvalidRepository, false, "project root is not a valid git repository with a committed base"},
 	{worktree.ErrRepositoryMismatch, false, "project repository identity changed"},

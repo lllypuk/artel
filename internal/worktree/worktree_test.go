@@ -1057,3 +1057,51 @@ func TestOperationalErrorsPreservedOverDeterministicWorktreeSentinels(t *testing
 		t.Fatalf("non-unmerged porcelain state misclassified as unmerged")
 	}
 }
+
+func TestLockCandidateHeadSymrefBlocksCheckoutDuringBranchCAS(t *testing.T) {
+	f := newGitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", "base.txt")
+	f.git(f.repo, "commit", "-m", "base")
+	reqID := f.createRequest(f.project, "head lock test")
+	verified, err := f.manager.Prepare(t.Context(), reqID, f.repo)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	wantRef, ok := expectedBranchRef(verified.Binding.Branch)
+	if !ok {
+		t.Fatalf("invalid branch ref %q", verified.Binding.Branch)
+	}
+	// Create an equal-SHA sibling branch in the main repo.
+	f.git(f.repo, "branch", "other-same-sha", verified.BranchRevision)
+	// Hold verify-only HEAD lock on the linked worktree: external checkout MUST fail!
+	release, err := lockCandidateHeadSymrefVerifyOnly(t.Context(), verified.Binding.WorktreePath, wantRef)
+	if err != nil {
+		t.Fatalf("lockCandidateHeadSymrefVerifyOnly: %v", err)
+	}
+	// #nosec G204 -- fixed local git executable in test t.TempDir().
+	extCmd := exec.CommandContext(t.Context(), "git", "-C", verified.Binding.WorktreePath, "checkout", "-q", "other-same-sha")
+	if out, extErr := extCmd.CombinedOutput(); extErr == nil {
+		release()
+		t.Fatalf("expected external checkout to fail while HEAD verify-only lock is held; out=%s", out)
+	}
+	release()
+	// Switching HEAD to other-same-sha BEFORE locking MUST return ErrBranchMismatch!
+	f.git(verified.Binding.WorktreePath, "checkout", "-q", "other-same-sha")
+	if rel2, err := lockCandidateHeadSymrefVerifyOnly(t.Context(), verified.Binding.WorktreePath, wantRef); !errors.Is(err, ErrBranchMismatch) {
+		if rel2 != nil {
+			rel2()
+		}
+		t.Fatalf("expected ErrBranchMismatch after external switch, got %v", err)
+	}
+	// Detaching HEAD BEFORE locking MUST ALSO return ErrBranchMismatch!
+	f.git(verified.Binding.WorktreePath, "checkout", "-q", "--detach", verified.BranchRevision)
+	if rel3, err := lockCandidateHeadSymrefVerifyOnly(t.Context(), verified.Binding.WorktreePath, wantRef); !errors.Is(err, ErrBranchMismatch) {
+		if rel3 != nil {
+			rel3()
+		}
+		t.Fatalf("expected ErrBranchMismatch on detached HEAD, got %v", err)
+	}
+}

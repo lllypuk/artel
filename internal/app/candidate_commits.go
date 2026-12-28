@@ -47,6 +47,7 @@ func isDeterministicCandidateWorktreeFailure(err error) bool {
 		worktree.ErrBranchCollision,
 		worktree.ErrActivityOutputLimit,
 		worktree.ErrIgnoredCandidateFiles,
+		worktree.ErrCandidateStagingRejected,
 	} {
 		if errors.Is(err, target) {
 			return true
@@ -291,5 +292,6 @@ func IsCandidateCommitConflict(err error) bool {
 		errors.Is(err, worktree.ErrUnsafePath) ||
 		errors.Is(err, worktree.ErrWorkspaceAmbiguous) ||
 		errors.Is(err, worktree.ErrActivityOutputLimit) ||
-		errors.Is(err, worktree.ErrIgnoredCandidateFiles)
+		errors.Is(err, worktree.ErrIgnoredCandidateFiles) ||
+		errors.Is(err, worktree.ErrCandidateStagingRejected)
 }

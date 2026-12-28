@@ -1021,3 +1021,48 @@ func TestCandidateCommitSpecialFilesAndPermissions(t *testing.T) {
 		}
 	})
 }
+
+func TestCandidateCommitTMPDIRInsideWorktreeAndSafeCRLFConversion(t *testing.T) {
+	t.Run("tmpdir_equal_to_worktree_never_leaks_temp_index_into_commit", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		t.Chdir(f.wtPath)
+		t.Setenv("TMPDIR", f.wtPath)
+		if err := os.WriteFile(filepath.Join(f.wtPath, "clean.txt"), []byte("clean\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: TMPDIR equals worktree")
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil || res.Status != domain.CandidateCommitApplied {
+			t.Fatalf("expected clean commit when TMPDIR==wtPath, got status=%s err=%v", res.Status, err)
+		}
+		treeFiles := runGitForPinTest(t, f.wtPath, "ls-tree", "-r", "--name-only", res.TargetSHA)
+		if strings.Contains(treeFiles, "artel-cand-idx") || strings.Contains(treeFiles, "artel-snap-idx") {
+			t.Fatalf("temp index leaked into commit tree:\n%s", treeFiles)
+		}
+		if st := runGitForPinTest(t, f.wtPath, "status", "--porcelain"); st != "" {
+			t.Fatalf("expected clean tree after commit with TMPDIR==wtPath, got %q", st)
+		}
+	})
+
+	t.Run("safecrlf_irreversible_eol_aborts_deterministically", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		runGitForPinTest(t, f.wtPath, "config", "core.safecrlf", "true")
+		if err := os.WriteFile(filepath.Join(f.wtPath, ".gitattributes"), []byte("*.crlf text\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.wtPath, "mixed.crlf"), []byte("line1\nline2\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = submitFixtureCandidate(t, f, "feat: irreversible crlf")
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+			t.Fatalf("expected deterministic abort on core.safecrlf=true conversion error, got %v", err)
+		}
+		open, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+		if err != nil || open != nil {
+			t.Fatalf("expected submitted intent aborted after safecrlf failure, got %+v err=%v", open, err)
+		}
+		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
+			t.Fatalf("branch tip moved despite safecrlf failure: %s != %s", gotTip, f.baseSHA)
+		}
+	})
+}
