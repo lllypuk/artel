@@ -492,6 +492,160 @@ func countUsedReviewRoundsTx(ctx context.Context, tx *sql.Tx, requestID string) 
 	return finalCount + candCount, nil
 }
 
+// TechOpPreflight carries the result of an authorization + idempotent replay
+// check before performing live Git tip verification for candidate_review.
+type TechOpPreflight struct {
+	Replay         *Result
+	NeedsTipVerify bool
+	Revision       string
+}
+
+// PreflightCreateRequestTechOp validates caller authorization, claim, and
+// idempotent replay BEFORE live Git tip inspection so lost-response replays
+// always return their original 202 receipt without touching Git, and
+// unauthorized callers fail closed with 401/403 before workspace locking.
+func (s *Store) PreflightCreateRequestTechOp(
+	ctx context.Context,
+	target RequestTarget,
+	key string,
+	in domain.CreateTechOpInput,
+	policy TechOpPolicy,
+) (TechOpPreflight, error) {
+	if target.Actor != domain.RequestOwner && target.Actor != domain.Coordinator {
+		return TechOpPreflight{}, requestDenied()
+	}
+	if !observerUUID(key) || !observerUUID(target.RequestID) {
+		return TechOpPreflight{}, domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return TechOpPreflight{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, callbackClients: s.CallbackClients()}
+	t.Action = "tech-op-create"
+	if err := t.authorizeClaim(); err != nil {
+		return TechOpPreflight{}, err
+	}
+	if err := t.participant(t.Actor); err != nil {
+		return TechOpPreflight{}, err
+	}
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", target.RequestID))
+	if err != nil {
+		return TechOpPreflight{}, err
+	}
+	t.request = req
+	m := techOpCreateMutation(target, key, in)
+	if replay, found, rErr := resultReplay(ctx, tx, m, false); rErr != nil {
+		return TechOpPreflight{}, rErr
+	} else if found {
+		return TechOpPreflight{Replay: &replay}, nil
+	}
+	if req.IsDirectMode() && target.Actor == domain.Coordinator {
+		return TechOpPreflight{}, requestDenied()
+	}
+	if _, err := validateTechOpCreationPreconditionsTx(&t, in.CardID, in.ExpectedVersion, in.Revision, in.Kind, policy, ""); err != nil {
+		return TechOpPreflight{}, err
+	}
+	return TechOpPreflight{
+		NeedsTipVerify: in.Kind == domain.TechOpKindCandidateReview,
+		Revision:       in.Revision,
+	}, nil
+}
+
+// PreflightRetryRequestTechOp validates caller authorization, claim, and
+// idempotent replay BEFORE live Git tip inspection for candidate_review retry.
+func (s *Store) PreflightRetryRequestTechOp(
+	ctx context.Context,
+	target RequestTarget,
+	key, opID string,
+	policy TechOpPolicy,
+) (TechOpPreflight, error) {
+	if target.Actor != domain.RequestOwner && target.Actor != domain.Coordinator {
+		return TechOpPreflight{}, requestDenied()
+	}
+	if !observerUUID(key) || !observerUUID(target.RequestID) || !observerUUID(opID) {
+		return TechOpPreflight{}, domain.Invalid("canonical request, op, and idempotency UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return TechOpPreflight{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, callbackClients: s.CallbackClients()}
+	t.Action = "tech-op-retry"
+	if err := t.authorizeClaim(); err != nil {
+		return TechOpPreflight{}, err
+	}
+	if err := t.participant(t.Actor); err != nil {
+		return TechOpPreflight{}, err
+	}
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", target.RequestID))
+	if err != nil {
+		return TechOpPreflight{}, err
+	}
+	t.request = req
+	m := techOpRetryMutation(target, key, opID)
+	if replay, found, rErr := resultReplay(ctx, tx, m, false); rErr != nil {
+		return TechOpPreflight{}, rErr
+	} else if found {
+		return TechOpPreflight{Replay: &replay}, nil
+	}
+	prev, err := loadRetryableTechOpForPreflightTx(&t, opID, policy)
+	if err != nil {
+		return TechOpPreflight{}, err
+	}
+	return TechOpPreflight{
+		NeedsTipVerify: prev.Kind == domain.TechOpKindCandidateReview,
+		Revision:       prev.Revision,
+	}, nil
+}
+
+func loadRetryableTechOpForPreflightTx(t *requestTx, opID string, policy TechOpPolicy) (domain.RequestTechOp, error) {
+	if t.request.IsDirectMode() && t.Actor == domain.Coordinator {
+		return domain.RequestTechOp{}, requestDenied()
+	}
+	prev, found, err := loadTechOpByIDTx(t.ctx, t.tx, t.RequestID, opID)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if !found {
+		return domain.RequestTechOp{}, &domain.Error{Code: "not_found", Message: "technical operation not found"}
+	}
+	if prev.Status != domain.TechOpStatusFailed && prev.Status != domain.TechOpStatusUnavailable && prev.Status != domain.TechOpStatusInterrupted {
+		return domain.RequestTechOp{}, domain.Conflict("only failed, unavailable, or interrupted technical operations may be retried")
+	}
+	ownedBlockParticipant, err := techOpOwnsCurrentParticipantBlockTx(t.ctx, t.tx, prev)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if _, err := validateTechOpCreationPreconditionsTx(t, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, policy, ownedBlockParticipant); err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	return prev, nil
+}
+
+func techOpCreateMutation(target RequestTarget, key string, in domain.CreateTechOpInput) Mutation {
+	return Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + target.RequestID + "/tech-ops",
+		Hash: observerHash(struct {
+			Actor string
+			Input domain.CreateTechOpInput
+		}{target.Actor, in}),
+	}
+}
+
+func techOpRetryMutation(target RequestTarget, key, opID string) Mutation {
+	return Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + target.RequestID + "/tech-ops/" + opID + "/retry",
+		Hash:   observerHash(struct{ Actor string }{target.Actor}),
+	}
+}
+
 // CreateRequestTechOp queues one typed candidate_check or candidate_review
 // operation bound to an exact (card_id, expected_version, revision).
 // Allowed for owner or coordinator (never expands developer privileges).
@@ -527,15 +681,7 @@ func (s *Store) CreateRequestTechOp(
 		return Result{}, err
 	}
 	t.request = req
-	m := Mutation{
-		Key:    key,
-		Method: http.MethodPost,
-		Path:   "/acp/v1/requests/" + target.RequestID + "/tech-ops",
-		Hash: observerHash(struct {
-			Actor string
-			Input domain.CreateTechOpInput
-		}{target.Actor, in}),
-	}
+	m := techOpCreateMutation(target, key, in)
 	if replay, found, rErr := resultReplay(ctx, tx, m, false); rErr != nil {
 		return Result{}, rErr
 	} else if found {
@@ -656,12 +802,7 @@ func (s *Store) RetryRequestTechOp(
 		return Result{}, err
 	}
 	t.request = req
-	m := Mutation{
-		Key:    key,
-		Method: http.MethodPost,
-		Path:   "/acp/v1/requests/" + target.RequestID + "/tech-ops/" + opID + "/retry",
-		Hash:   observerHash(struct{ Actor string }{target.Actor}),
-	}
+	m := techOpRetryMutation(target, key, opID)
 	if replay, found, rErr := resultReplay(ctx, tx, m, false); rErr != nil {
 		return Result{}, rErr
 	} else if found {
@@ -1198,31 +1339,31 @@ func canAutoReworkAfterTechOpTx(
 func formatTechOpFeedback(op domain.RequestTechOp) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated %s (attempt %d on %s) failed", op.Kind, op.AttemptNo, shortRev(op.Revision))
-	if strings.TrimSpace(op.Summary) != "" {
+	summary := strings.TrimSpace(strings.ReplaceAll(op.Summary, "\x00", ""))
+	if summary != "" {
 		b.WriteString(": ")
-		b.WriteString(strings.TrimSpace(op.Summary))
+		b.WriteString(summary)
 	}
 	for i, f := range op.Findings {
 		if i >= 8 {
 			fmt.Fprintf(&b, "\n... and %d more finding(s)", len(op.Findings)-i)
 			break
 		}
-		loc := ""
-		if f.File != "" {
-			loc = f.File
+		loc := strings.ReplaceAll(f.File, "\x00", "")
+		if loc != "" {
 			if f.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+				loc = fmt.Sprintf("%s:%d", loc, f.Line)
 			}
 			loc += " "
 		}
-		sev := ""
-		if f.Severity != "" {
-			sev = "[" + f.Severity + "] "
+		sev := strings.ReplaceAll(f.Severity, "\x00", "")
+		if sev != "" {
+			sev = "[" + sev + "] "
 		}
-		b.WriteString("\n- " + sev + loc + strings.TrimSpace(f.Message))
+		msg := strings.TrimSpace(strings.ReplaceAll(f.Message, "\x00", ""))
+		b.WriteString("\n- " + sev + loc + msg)
 	}
-	out := truncateUTF8Bytes(b.String(), 4000)
-	return out
+	return truncateUTF8Bytes(strings.ReplaceAll(b.String(), "\x00", ""), 4000)
 }
 
 // techOpOwnsCurrentParticipantBlockTx returns prev.BlockedParticipant iff prev

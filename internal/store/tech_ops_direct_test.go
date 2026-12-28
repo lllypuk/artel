@@ -788,4 +788,36 @@ func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, ca
 	}); err == nil {
 		t.Fatal("switch-executor MUST NOT unblock a technical-operation block")
 	}
+
+	// Verify real persisted rework transition count ($.action/$.from/$.to) and NUL sanitization.
+	reworkMsg := FormatReviewFindingsForRework(domain.RequestReview{
+		Round: 1, GatingCount: 1,
+		Findings: []domain.RequestReviewFinding{{Severity: "major", File: "a\x00.go", Line: 7, Title: "bad\x00nul", Body: "fix\x00it"}},
+	})
+	if strings.ContainsRune(reworkMsg, 0) {
+		t.Fatalf("FormatReviewFindingsForRework must strip NUL bytes, got %q", reworkMsg)
+	}
+	proj3 := mustCreateProject(t, s, "direct-rework-count")
+	r3Res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj3.ID, Goal: "rework counter check", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r3 domain.Request
+	_ = json.Unmarshal(r3Res.Body, &r3)
+	mustInsertReadyWorkspace(t, s, r3.ID, proj3.RootPath, strings.Repeat("1", 40))
+	c3, _, err := s.StartDirectRequest(ctx, r3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: c3.ID, RequestID: r3.ID, CardID: c3.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: c3.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: c3.ID, RequestID: r3.ID, CardID: c3.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: c3.Version + 1, Revision: rev1})
+	if ok, err := s.DirectReworkCard(ctx, r3.ID, c3.ID, c3.Version+2, reworkMsg); err != nil || !ok {
+		t.Fatalf("DirectReworkCard failed: ok=%v err=%v", ok, err)
+	}
+	states, err := s.ListDirectRequests(ctx, proj3.ID)
+	if err != nil || len(states) != 1 || states[0].ReworkCount != 1 {
+		t.Fatalf("expected durable ReworkCount=1 after persisted DirectReworkCard, got %+v err=%v", states, err)
+	}
 }

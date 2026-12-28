@@ -348,7 +348,7 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		completed = true
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
-		if err := t.wakeRecipient(recipient, messageID); err != nil {
+		if err := t.wakeScheduledRecipient(recipient, messageID); err != nil {
 			return err
 		}
 	}
@@ -366,6 +366,50 @@ func (t *requestTx) decisionSchedule(v domain.RequestDecision) (recipient string
 	return recipient, true, t.Action == "ask" && t.request.IsDirectMode()
 }
 
+func (t *requestTx) wakeScheduledRecipient(recipient, messageID string) error {
+	if t.Action == "answer" && t.request.IsDirectMode() {
+		return t.wakeDirectDecisionRecipient(recipient)
+	}
+	return t.wakeRecipient(recipient, messageID)
+}
+
+func (t *requestTx) directCardInNonRunnableStage(cardID string) (bool, error) {
+	if !observerUUID(cardID) {
+		return false, nil
+	}
+	card, err := t.card(cardID)
+	if err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "not_found" {
+			return false, nil
+		}
+		return false, err
+	}
+	if card.State == "planned" || card.State == "development" {
+		return false, nil
+	}
+	if card.ReviewStatus == domain.CardReviewStatusReworkRequested {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (t *requestTx) wakeDirectDecisionRecipient(recipient string) error {
+	nonRunnable, err := t.directCardInNonRunnableStage(recipient)
+	if err != nil {
+		return err
+	}
+	if nonRunnable {
+		// On a submitted/accepted card eligibleACP skips normal wakes, so mark
+		// directed=1 so the developer receives the owner's answer and direct
+		// orchestration stays paused until that turn completes.
+		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed,phase) VALUES(?,?,1,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1, directed=1`, t.RequestID, recipient)
+		return err
+	}
+	return t.wakeRecipient(recipient, "")
+}
+
 // scheduleChannelMessageTx applies the standard addressed-message scheduling in
 // the caller's active transaction: only the recipient is woken (owner messages
 // alone release a blocked assignment) and the author's running turn records a
@@ -377,9 +421,17 @@ func (t *requestTx) scheduleChannelMessageTx(message domain.ChannelMessage) erro
 		}
 	}
 	if t.request.IsDirectMode() && message.Recipient == domain.RequestOwner {
-		// Informational messages to owner never satisfy handoff in direct mode;
-		// the developer must still submit a candidate or ask a structured decision.
-		return nil
+		// On a submitted/accepted card the developer cannot submit/resubmit, so
+		// an owner-directed reply completes the message-only turn cleanly.
+		// During implementation/rework, informational owner messages never
+		// satisfy handoff.
+		nonRunnable, err := t.directCardInNonRunnableStage(t.Actor)
+		if err != nil {
+			return err
+		}
+		if !nonRunnable {
+			return nil
+		}
 	}
 	_, err := t.tx.ExecContext(t.ctx, "UPDATE acp_assignments SET handed_off=max(handed_off,1+?) WHERE request_id=? AND participant=? AND phase='running'", false, t.RequestID, t.Actor)
 	return err

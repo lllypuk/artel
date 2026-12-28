@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -17,8 +19,14 @@ func mountRequestTechOps(mux *http.ServeMux, s *store.Store, runtime *app.ACPRun
 		handleCreateRequestTechOp(w, r, s, runtime, workspaces, claimActivity)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/tech-ops/{op}/retry", func(w http.ResponseWriter, r *http.Request) {
-		handleRetryRequestTechOp(w, r, s, runtime, claimActivity)
+		handleRetryRequestTechOp(w, r, s, runtime, workspaces, claimActivity)
 	})
+}
+
+func techOpWorkspaceContext(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	return context.WithTimeout(r.Context(), app.WorkspaceTimeout)
 }
 
 func techOpPolicyForRequest(r *http.Request, s *store.Store, runtime *app.ACPRuntime, requestID string) store.TechOpPolicy {
@@ -105,14 +113,25 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 		publicError(w, domain.Invalid("kind must be candidate_check or candidate_review"))
 		return
 	}
-	if in.Kind == domain.TechOpKindCandidateReview && workspaces != nil {
-		if err := workspaces.VerifyCandidateReviewTip(r.Context(), target.RequestID, in.Revision); err != nil {
+	policy := techOpPolicyForRequest(r, s, runtime, target.RequestID)
+	opCtx, cancel := techOpWorkspaceContext(w, r)
+	defer cancel()
+	pre, err := s.PreflightCreateRequestTechOp(opCtx, target, m.Key, in, policy)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if pre.Replay != nil {
+		send(w, pre.Replay.Status, pre.Replay.Body)
+		return
+	}
+	if pre.NeedsTipVerify && workspaces != nil {
+		if err := workspaces.VerifyCandidateReviewTip(opCtx, target.RequestID, pre.Revision); err != nil {
 			publicError(w, err)
 			return
 		}
 	}
-	policy := techOpPolicyForRequest(r, s, runtime, target.RequestID)
-	res, err := s.CreateRequestTechOp(r.Context(), target, m.Key, in, policy)
+	res, err := s.CreateRequestTechOp(opCtx, target, m.Key, in, policy)
 	if err != nil {
 		publicError(w, err)
 		return
@@ -120,7 +139,7 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 	send(w, res.Status, res.Body)
 }
 
-func handleRetryRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.Store, runtime *app.ACPRuntime, claimActivity *app.ACPClaimActivityTracker) {
+func handleRetryRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker) {
 	target, _, err := requestIdentity(r, s, "tech-op-retry")
 	if err != nil {
 		publicError(w, err)
@@ -146,7 +165,24 @@ func handleRetryRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.S
 		return
 	}
 	policy := techOpPolicyForRequest(r, s, runtime, target.RequestID)
-	res, err := s.RetryRequestTechOp(r.Context(), target, m.Key, opID, policy)
+	opCtx, cancel := techOpWorkspaceContext(w, r)
+	defer cancel()
+	pre, err := s.PreflightRetryRequestTechOp(opCtx, target, m.Key, opID, policy)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if pre.Replay != nil {
+		send(w, pre.Replay.Status, pre.Replay.Body)
+		return
+	}
+	if pre.NeedsTipVerify && workspaces != nil {
+		if err := workspaces.VerifyCandidateReviewTip(opCtx, target.RequestID, pre.Revision); err != nil {
+			publicError(w, err)
+			return
+		}
+	}
+	res, err := s.RetryRequestTechOp(opCtx, target, m.Key, opID, policy)
 	if err != nil {
 		publicError(w, err)
 		return

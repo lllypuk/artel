@@ -887,7 +887,12 @@ func (t *requestTx) handleDirectPlanApproveTx(prop domain.RequestProposal) error
 	if err := postTechOpChannelNoticeTx(t.ctx, t.tx, t.RequestID, card.ID, notice, t.now); err != nil {
 		return err
 	}
-	if card.State != "planned" && card.State != "development" && card.State != "done" {
+	// If the direct card was blocked by a stale tech-op on the invalidated
+	// previous plan, release that block and supersede its signals cleanly.
+	if err := clearStaleTechOpBlockForDirectPlanTx(t.ctx, t.tx, t.RequestID, card.ID, t.now); err != nil {
+		return err
+	}
+	if card.State != "planned" && card.State != "development" && card.State != "done" && card.ReviewStatus != domain.CardReviewStatusReworkRequested {
 		reworkTx := requestTx{
 			ctx:             t.ctx,
 			tx:              t.tx,
@@ -911,6 +916,35 @@ func (t *requestTx) handleDirectPlanApproveTx(prop domain.RequestProposal) error
 		t.RequestID, card.ID,
 	)
 	return err
+}
+
+func clearStaleTechOpBlockForDirectPlanTx(ctx context.Context, tx *sql.Tx, requestID, cardID, now string) error {
+	var phase string
+	err := tx.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, requestID, cardID).Scan(&phase)
+	if errors.Is(err, sql.ErrNoRows) || phase != "blocked" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	origin, err := lookupLatestParticipantBlockOriginTx(ctx, tx, requestID, cardID)
+	if err != nil || !origin.Known {
+		return err
+	}
+	ownedByTechOp, err := eventOwnedByTechOpTx(ctx, tx, requestID, origin.EventID)
+	if err != nil || !ownedByTechOp {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, cardID); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockNotificationsTx(ctx, tx, requestID, cardID, now, domain.NotificationSupersededBlockCleared); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockCallbacksTx(ctx, tx, requestID, cardID, now, domain.CallbackSupersededBlockCleared); err != nil {
+		return err
+	}
+	return supersedeParticipantBlockReactionsTx(ctx, tx, requestID, cardID, now, domain.BlockReactionSupersededBlockCleared)
 }
 
 func (t *requestTx) applyPlanReviseTx(prop domain.RequestProposal, note string) error {

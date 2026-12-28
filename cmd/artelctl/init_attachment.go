@@ -121,7 +121,9 @@ func restoreInitDefaults(opts *initCLIOptions, binding domain.ProjectACPBinding)
 		}
 	}
 	if binding.Coordinator.Name == "" {
-		opts.directOnly = true
+		if opts.coordinator == "" && opts.coordinatorVersion == "" {
+			opts.directOnly = true
+		}
 	} else {
 		restore(&opts.coordinator, &opts.coordinatorVersion, &binding.Coordinator)
 	}

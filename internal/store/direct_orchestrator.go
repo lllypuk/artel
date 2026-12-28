@@ -35,6 +35,7 @@ type DirectRequestState struct {
 	UsedReviewRounds         int
 	FailedAcceptanceAttempts int
 	ReworkCount              int
+	ReworksSinceLatestReview int
 	FailedReviewRevisions    map[string]bool
 }
 
@@ -161,22 +162,38 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 	}
 	st.FailedAcceptanceAttempts = failedAccAttempts
 	if len(cards) == 1 {
-		reworks, err := countCardReworkTransitionsTx(ctx, tx, r.ID, cards[0].ID)
+		reworks, err := countCardReworkTransitionsTx(ctx, tx, r.ID, cards[0].ID, "")
 		if err != nil {
 			return DirectRequestState{}, err
 		}
 		st.ReworkCount = reworks
+		if st.LatestReview != nil {
+			since := st.LatestReview.FinishedAt
+			if since == "" {
+				since = st.LatestReview.CreatedAt
+			}
+			sinceCount, err := countCardReworkTransitionsTx(ctx, tx, r.ID, cards[0].ID, since)
+			if err != nil {
+				return DirectRequestState{}, err
+			}
+			st.ReworksSinceLatestReview = sinceCount
+		}
 	}
 	return st, nil
 }
 
-func countCardReworkTransitionsTx(ctx context.Context, tx *sql.Tx, requestID, cardID string) (int, error) {
+func countCardReworkTransitionsTx(ctx context.Context, tx *sql.Tx, requestID, cardID, afterTime string) (int, error) {
 	var n int
-	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM request_transitions
+	query := `SELECT count(*) FROM request_transitions
  WHERE request_id=? AND card_id=?
-   AND (coalesce(json_extract(record,'$.review_action'),'')='rework'
-        OR (coalesce(json_extract(record,'$.from_state'),'')!='planned' AND coalesce(json_extract(record,'$.to_state'),'')='development'))`,
-		requestID, cardID).Scan(&n)
+   AND (coalesce(json_extract(record,'$.action'),'')='rework'
+        OR (coalesce(json_extract(record,'$.from'),'')!='planned' AND coalesce(json_extract(record,'$.to'),'')='development'))`
+	args := []any{requestID, cardID}
+	if afterTime != "" {
+		query += ` AND coalesce(json_extract(record,'$.created_at'),'') >= ?`
+		args = append(args, afterTime)
+	}
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&n)
 	return n, err
 }
 
@@ -738,7 +755,7 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string
 		return err
 	}
 	if ev.BlockSource == domain.RequestBlockSourceAcceptanceCheck {
-		if err := supersedeParticipantlessAcceptanceBlockSignalsTx(ctx, tx, req.ID, now, "acceptance_check_blocked"); err != nil {
+		if err := supersedeParticipantlessAcceptanceBlockSignalsTx(ctx, tx, req.ID, now, "acceptance_checks_superseded"); err != nil {
 			return err
 		}
 	}
@@ -752,8 +769,12 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string
 }
 
 func directBlockPreconditionsOKTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID string, expectedCardVersion int64, expectedRevision string) (bool, error) {
-	if !req.IsDirectMode() || req.State != "in_progress" {
-		return false, nil
+	paused, err := directOrchestrationPausedTx(ctx, tx, req)
+	if err != nil || paused {
+		return false, err
+	}
+	if hasActiveGate, err := directHasActiveWorkflowWorkTx(ctx, tx, req.ID); err != nil || hasActiveGate {
+		return false, err
 	}
 	if expectedCardVersion > 0 || expectedRevision != "" {
 		t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
@@ -776,6 +797,22 @@ func directBlockPreconditionsOKTx(ctx context.Context, tx *sql.Tx, req domain.Re
 	return true, nil
 }
 
+func directHasActiveWorkflowWorkTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	if open, err := hasOpenCandidateCommitIntentTx(ctx, tx, requestID); err != nil || open {
+		return open, err
+	}
+	if activeOp, err := hasActiveTechOpTx(ctx, tx, requestID); err != nil || activeOp {
+		return activeOp, err
+	}
+	var active bool
+	err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM request_decisions WHERE request_id=?1 AND json_extract(record,'$.choice')='')
+ OR EXISTS(SELECT 1 FROM request_reviews WHERE request_id=?1 AND state IN ('pending','running'))
+ OR EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=?1 AND state IN ('queued','running') AND superseded_by='')`,
+		requestID).Scan(&active)
+	return active, err
+}
+
 func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID, expectedRevision, blockSource, now string) (domain.RequestEvent, string, error) {
 	ev := domain.RequestEvent{
 		EventID:     uuid.NewV4().String(),
@@ -786,7 +823,7 @@ func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request
 		BlockSource: domain.RequestBlockSourceACP,
 		Participant: cardID,
 	}
-	sourceID := "direct:" + ev.EventID
+	sourceID := "acp:" + ev.EventID
 	switch blockSource {
 	case domain.RequestBlockSourceReview:
 		var revID, revState, headRev string
@@ -932,7 +969,11 @@ func FormatReviewFindingsForRework(rv domain.RequestReview) string {
 		if loc != "" {
 			loc += " "
 		}
-		fmt.Fprintf(&b, "\n- [%s] %s%s: %s", f.Severity, loc, strings.TrimSpace(f.Title), strings.TrimSpace(f.Body))
+		loc = strings.ReplaceAll(loc, "\x00", "")
+		sev := strings.ReplaceAll(f.Severity, "\x00", "")
+		title := strings.TrimSpace(strings.ReplaceAll(f.Title, "\x00", ""))
+		body := strings.TrimSpace(strings.ReplaceAll(f.Body, "\x00", ""))
+		fmt.Fprintf(&b, "\n- [%s] %s%s: %s", sev, loc, title, body)
 	}
-	return truncateUTF8Bytes(b.String(), 4000)
+	return truncateUTF8Bytes(strings.ReplaceAll(b.String(), "\x00", ""), 4000)
 }

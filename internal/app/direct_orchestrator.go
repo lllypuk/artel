@@ -442,21 +442,12 @@ func (w *ACPWorkers) stepDirectReviewGate(
 	}
 
 	if st.FailedReviewRevisions[card.Revision] {
-		shortRev := card.Revision
-		if len(shortRev) > 12 {
-			shortRev = shortRev[:12]
-		}
-		// Allow at most one automatic warning rework when the developer
-		// resubmits an unchanged SHA that already failed final review; repeated
-		// unchanged submissions (or reaching the global rework bound) fail closed.
-		if st.UsedReviewRounds < maxRounds && st.ReworkCount <= st.UsedReviewRounds && st.ReworkCount < store.DefaultTechOpMaxAutoReworks {
-			didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version,
-				fmt.Sprintf("Resubmitted unchanged revision %s which already failed final review; please commit a new fix revision before resubmitting.", shortRev))
-			return false, didRework, rErr
-		}
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
-			fmt.Sprintf("direct-mode resubmitted previously failed revision %s without a new commit; owner intervention required", shortRev))
-		return false, bErr == nil, bErr
+		return w.handleDirectUnchangedPriorReviewRevision(ctx, st, card, maxRounds,
+			"already failed final review; please commit a new fix revision before resubmitting")
+	}
+	if hasTerminalPriorReviewForRevision(rv, card.Revision) {
+		return w.handleDirectUnchangedPriorReviewRevision(ctx, st, card, maxRounds,
+			fmt.Sprintf("already had a terminal %s review on an older card version; please commit a new revision before resubmitting", rv.State))
 	}
 
 	policy := workspaces.reviewPolicyForProject(projectID)
@@ -484,12 +475,44 @@ func (w *ACPWorkers) stepDirectReviewGate(
 	return false, started, lockErr
 }
 
+func hasTerminalPriorReviewForRevision(rv *domain.RequestReview, revision string) bool {
+	return rv != nil && rv.HeadRevision == revision &&
+		rv.State != domain.RequestReviewPassed &&
+		rv.State != domain.RequestReviewPending &&
+		rv.State != domain.RequestReviewRunning
+}
+
+func (w *ACPWorkers) handleDirectUnchangedPriorReviewRevision(
+	ctx context.Context,
+	st store.DirectRequestState,
+	card domain.RequestCard,
+	maxRounds int,
+	detail string,
+) (gateSatisfied, progressed bool, err error) {
+	shortRev := card.Revision
+	if len(shortRev) > 12 {
+		shortRev = shortRev[:12]
+	}
+	// Allow at most one automatic warning rework since the latest review
+	// (bounded by both per-review rework count and global rework cap).
+	if st.UsedReviewRounds < maxRounds && st.ReworksSinceLatestReview <= 1 && st.ReworkCount < store.DefaultTechOpMaxAutoReworks {
+		didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version,
+			fmt.Sprintf("Resubmitted unchanged revision %s which %s.", shortRev, detail))
+		return false, didRework, rErr
+	}
+	bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+		fmt.Sprintf("direct-mode resubmitted unchanged revision %s (%s); owner intervention required", shortRev, detail))
+	return false, bErr == nil, bErr
+}
+
 func missingRequiredAcceptanceProfile(outcomes []domain.AcceptanceCheckOutcome, policy *store.AcceptanceCheckPolicy) string {
 	if policy == nil {
 		return ""
 	}
+	// Match store validateRunChecksPolicy: every declared check profile in the
+	// request criteria must exist in the project's policy before a run can start.
 	for _, o := range outcomes {
-		if o.Status == "passed" || o.Status == "waived" || o.Profile == "" {
+		if o.Profile == "" {
 			continue
 		}
 		if !policy.Profiles[o.Profile] {
