@@ -1288,6 +1288,33 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	return result, MapWorkspaceAPIError(err)
 }
 
+func (w *RequestWorkspaces) hasConfiguredACPProject(projectID string) bool {
+	rt := w.currentRuntime()
+	if rt == nil {
+		return false
+	}
+	snap := rt.Snapshot()
+	if snap == nil {
+		return false
+	}
+	if _, ok := snap.Resolved.Config.Projects[projectID]; ok {
+		return true
+	}
+	_, ok := snap.BaseConfig.Projects[projectID]
+	return ok
+}
+
+func (w *RequestWorkspaces) allowUnpinnedManualNonGitCreate(in store.RequestInput, plan store.RequestMutationPlan, vErr error) bool {
+	if in.ExpectedHead != "" || plan.HasACPBinding || w.hasConfiguredACPProject(plan.ProjectID) {
+		return false
+	}
+	if !errors.Is(vErr, worktree.ErrInvalidRepository) {
+		return false
+	}
+	st, statErr := os.Stat(plan.ProjectRoot)
+	return statErr == nil && st.IsDir()
+}
+
 func (w *RequestWorkspaces) executeCreateWithBasePin(
 	ctx context.Context,
 	target store.RequestTarget,
@@ -1298,11 +1325,15 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
 	baseRev, repoCommonDir, _, vErr := w.currentManager().InspectCreateBase(ctx, plan.ProjectRoot)
-	var verifiedBase *store.VerifiedCreateBase
+	guard := &store.RequestCommitGuard{
+		ReviewPolicy:     policy,
+		AcceptancePolicy: checksPolicy,
+	}
 	if vErr != nil {
-		if in.ExpectedHead != "" || plan.HasACPBinding {
+		if !w.allowUnpinnedManualNonGitCreate(in, plan, vErr) {
 			return store.Result{}, MapWorkspaceAPIError(vErr)
 		}
+		guard.ExpectedUnpinnedRoot = plan.ProjectRoot
 	} else {
 		if plan.HasACPBinding && plan.BoundRepoCommonDir != "" && repoCommonDir != plan.BoundRepoCommonDir {
 			return store.Result{}, domain.Conflict("project repository identity changed")
@@ -1310,18 +1341,14 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 		if in.ExpectedHead != "" && baseRev != in.ExpectedHead {
 			return store.Result{}, domain.Conflict("repository HEAD does not match expected_head")
 		}
-		verifiedBase = &store.VerifiedCreateBase{
+		guard.VerifiedCreateBase = &store.VerifiedCreateBase{
 			ProjectID:     plan.ProjectID,
 			ProjectRoot:   plan.ProjectRoot,
 			BaseRevision:  baseRev,
 			RepoCommonDir: repoCommonDir,
 		}
 	}
-	return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
-		ReviewPolicy:       policy,
-		AcceptancePolicy:   checksPolicy,
-		VerifiedCreateBase: verifiedBase,
-	})
+	return w.store.MutateRequestVerified(ctx, target, key, in, guard)
 }
 
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {

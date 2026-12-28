@@ -287,6 +287,7 @@ type RequestCommitGuard struct {
 	AcceptancePolicy       *AcceptanceCheckPolicy
 	VerifiedFollowUpParent *VerifiedFollowUpParent
 	VerifiedCreateBase     *VerifiedCreateBase
+	ExpectedUnpinnedRoot   string
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -710,6 +711,20 @@ func (t *requestTx) validateCreateBaseGuard(in RequestInput, guard *RequestCommi
 			return nil, domain.Conflict("project root changed during request creation")
 		}
 		if err := t.verifyCreateBaseBindingRepo(in.ProjectID, verifiedBase.RepoCommonDir); err != nil {
+			return nil, err
+		}
+	} else if guard != nil && guard.ExpectedUnpinnedRoot != "" {
+		var currentRoot string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT root_path FROM projects WHERE id=?", in.ProjectID).Scan(&currentRoot); err != nil {
+			return nil, err
+		}
+		if currentRoot != guard.ExpectedUnpinnedRoot {
+			return nil, domain.Conflict("project root changed during request creation")
+		}
+		var boundCommonDir string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT repo_common_dir FROM project_acp_bindings WHERE project_id=?", in.ProjectID).Scan(&boundCommonDir); err == nil {
+			return nil, domain.Conflict("ACP project binding changed during request creation")
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 	}

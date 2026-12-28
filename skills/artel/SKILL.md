@@ -352,11 +352,11 @@ bindings. Never attempt to weaken `review_mode` (`revmux` → `coordinator`).
 
 Confirm `instance_id` from `artelctl snapshot --json` (saving only `instance_id`, never printing
 the full snapshot) matches the intended database and verify readiness first
-(`artelctl projects readiness --project <PROJECT_UUID>` exits `0`). Remember that `projects attach`
-and `requests create` do **not** pin a request's `base_revision` — Artel latches `base_revision`
-from `HEAD` at first worktree preparation, so if the owner approved a specific commit SHA, do not
-enqueue unless checkout immutability until preparation is guaranteed or the owner explicitly
-consents to `HEAD` at launch time. Save a distinct lowercase idempotency key `<CREATE_UUID>`
+(`artelctl projects readiness --project <PROJECT_UUID>` exits `0`). On a verified Git project,
+`requests create` durably pins `pinned_base_revision` from `HEAD` at creation time (and supports
+optional `--expected-head <FULL_SHA>` to fail closed with `HTTP 409` if `HEAD` moved before
+submission; idempotent replay returns the original pinned request without re-checking live `HEAD`).
+Save a distinct lowercase idempotency key `<CREATE_UUID>`
 before submitting, then use the actual `<REQUEST_UUID>` from `.id` in the response (or its
 idempotent replay) for `--request` commands and owner reports:
 
@@ -364,6 +364,7 @@ idempotent replay) for `--request` commands and owner reports:
 artelctl requests create \
   --project <PROJECT_UUID> \
   --goal "<CLEAR_SCOPED_GOAL>" \
+  [--expected-head <FULL_SHA>] \
   --request-id <CREATE_UUID>
 ```
 
@@ -457,11 +458,10 @@ restarting the daemon or interrupting active work in other projects:
        `coordinator` and `developer` sandbox guarantees separately from their profiles/readiness
        metadata; if any required sandbox or research condition is unconfirmed, stop the
        affected project;
-     - `projects attach` and `requests create` do **not** pin a request's `base_revision` (Artel
-       latches `base_revision` from `HEAD` at first worktree preparation): if owner consent pins a
-       specific commit SHA, do **not** enqueue that project unless checkout immutability until
-       worktree preparation is guaranteed or the owner explicitly consents to `HEAD` at launch
-       time;
+     - when owner consent pins a specific commit SHA, pass `--expected-head <FULL_SHA>` to
+       `requests create` so the daemon verifies `HEAD` under the project lock and durably pins
+       `pinned_base_revision` at creation time (failing closed `409` if `HEAD` moved before
+       submission);
      - any missing input, unlisted project, or setting outside the owner's explicit consent is
        treated as unapproved.
    - **On any divergence or blocker, stop only the affected project**: if one project fails

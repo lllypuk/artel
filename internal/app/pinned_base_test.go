@@ -129,6 +129,13 @@ func TestCreatePinsBaseRevisionExpectedHeadAndReplayBeforeGit(t *testing.T) {
 		t.Fatalf("replay mismatch: got (%s,%s) want (%s,%s)", reqReplay.ID, reqReplay.PinnedBaseRevision, req1.ID, revA)
 	}
 
+	// 3b. New key WITHOUT expected_head while repo is temporarily unavailable -> fails closed,
+	// never silently creating an unpinned request.
+	_, err = ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "must fail closed while repo moved",
+	})
+	assertConflictError(t, err, "new key without expected_head while repo moved")
+
 	// 4. Same key with modified expected_head -> idempotency conflict.
 	_, err = ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, createKey, store.RequestInput{
 		ProjectID: proj.ID, Goal: "pin A survive checkout B", ExpectedHead: revB,
@@ -151,5 +158,35 @@ func TestCreatePinsBaseRevisionExpectedHeadAndReplayBeforeGit(t *testing.T) {
 	}
 	if wtHead := runGitForPinTest(t, started.Workspace.Path, "rev-parse", "HEAD"); wtHead != revA {
 		t.Fatalf("worktree HEAD=%q want pinned base %q (not %q)", wtHead, revA, revB)
+	}
+
+	// 6. Successful no-flag (no expected_head) pin on A -> checkout B -> start branches from A.
+	verifyNoFlagPinOnA(t, ws, proj.ID, repoDir, revA)
+}
+
+func verifyNoFlagPinOnA(t *testing.T, ws *RequestWorkspaces, projectID, repoDir, revA string) {
+	t.Helper()
+	ctx := t.Context()
+	runGitForPinTest(t, repoDir, "checkout", "-q", revA)
+	resNoFlag, err := ws.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projectID, Goal: "no-flag pin on A",
+	})
+	if err != nil {
+		t.Fatalf("create without expected_head on A: %v", err)
+	}
+	reqNoFlag := decodeRequestResult(t, resNoFlag)
+	if reqNoFlag.PinnedBaseRevision != revA {
+		t.Fatalf("no-flag pinned_base_revision=%q want %q", reqNoFlag.PinnedBaseRevision, revA)
+	}
+	runGitForPinTest(t, repoDir, "checkout", "-q", "main")
+	startNoFlag, err := ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "start", Actor: domain.Coordinator, RequestID: reqNoFlag.ID,
+	}, uuid.NewV4().String(), store.RequestInput{})
+	if err != nil {
+		t.Fatalf("start no-flag request: %v", err)
+	}
+	startedNF := decodeRequestResult(t, startNoFlag)
+	if startedNF.Workspace == nil || startedNF.Workspace.BaseRevision != revA {
+		t.Fatalf("no-flag workspace base=%+v want %q", startedNF.Workspace, revA)
 	}
 }
