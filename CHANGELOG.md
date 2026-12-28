@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.5.0](https://github.com/lllypuk/artel/releases/tag/v0.5.0) - 2026-12-28
+
 ### Added
 
 - **Task Merge Train — autonomous sequential per-task MR queue with base-drift re-verification (Epic 23, schema v42):**
