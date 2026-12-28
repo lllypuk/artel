@@ -204,9 +204,38 @@ func validAnyCommitSHA(sha string) bool {
 	return err == nil
 }
 
+func isOperationalOSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range []error{
+		syscall.EMFILE,
+		syscall.ENFILE,
+		syscall.ENOMEM,
+		syscall.EAGAIN,
+		syscall.EINTR,
+		syscall.EIO,
+		syscall.ENOSPC,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func gitFailure(err, fallback error) error {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return err
+	}
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || isOperationalOSError(err) {
+			// Preserve operational launch/pipe/resource failures (e.g. EMFILE,
+			// EAGAIN, ENOMEM) instead of converting them into deterministic
+			// repository/workspace conflicts.
+			return err
+		}
 	}
 	return fallback
 }
@@ -444,32 +473,49 @@ func matchRegisteredWorktree(entries []worktreeEntry, binding store.RequestWorks
 	return matched, nil
 }
 
+func evalWorktreePathMatches(path, want, mismatchMsg string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return wrapWorkspaceReplacedOrOperational(err, mismatchMsg)
+	}
+	if resolved != want {
+		return fmt.Errorf("%w: %s", ErrWorkspaceReplaced, mismatchMsg)
+	}
+	return nil
+}
+
 func verifyWorktreeInternalGit(ctx context.Context, timeout time.Duration, binding store.RequestWorkspace) (string, error) {
 	dotGitInfo, err := os.Lstat(filepath.Join(binding.WorktreePath, ".git"))
-	if err != nil || !dotGitInfo.Mode().IsRegular() {
+	if err != nil {
+		return "", wrapWorkspaceReplacedOrOperational(err, "linked worktree .git file missing or invalid")
+	}
+	if !dotGitInfo.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: linked worktree .git file missing or invalid", ErrWorkspaceReplaced)
 	}
 	topLevel, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil || local.CheckNoSymlinks(topLevel) != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: worktree toplevel invalid", ErrWorkspaceReplaced))
 	}
-	if resolved, e := filepath.EvalSymlinks(topLevel); e != nil || resolved != binding.WorktreePath {
-		return "", fmt.Errorf("%w: worktree toplevel mismatch", ErrWorkspaceReplaced)
+	if err := evalWorktreePathMatches(topLevel, binding.WorktreePath, "worktree toplevel mismatch"); err != nil {
+		return "", err
 	}
 	commonDir, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || local.CheckNoSymlinks(commonDir) != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: worktree common-dir invalid", ErrWorkspaceReplaced))
 	}
-	if resolved, e := filepath.EvalSymlinks(commonDir); e != nil || resolved != binding.RepoCommonDir {
-		return "", fmt.Errorf("%w: worktree belongs to different repository", ErrWorkspaceReplaced)
+	if err := evalWorktreePathMatches(commonDir, binding.RepoCommonDir, "worktree belongs to different repository"); err != nil {
+		return "", err
 	}
 	wtGitDir, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil || local.CheckNoSymlinks(wtGitDir) != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: worktree git-dir invalid", ErrWorkspaceReplaced))
 	}
 	resolvedGitDir, err := filepath.EvalSymlinks(wtGitDir)
+	if err != nil {
+		return "", wrapWorkspaceReplacedOrOperational(err, "worktree git-dir outside repository worktrees admin")
+	}
 	worktreesAdmin := filepath.Join(binding.RepoCommonDir, "worktrees")
-	if err != nil || resolvedGitDir != wtGitDir || wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
+	if resolvedGitDir != wtGitDir || wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
 		return "", fmt.Errorf("%w: worktree git-dir outside repository worktrees admin", ErrWorkspaceReplaced)
 	}
 	if err := verifyGitDirBackpointer(wtGitDir, binding.WorktreePath); err != nil {

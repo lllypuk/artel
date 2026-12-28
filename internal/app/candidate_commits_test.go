@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -299,6 +300,9 @@ func TestCandidateCommitGuardsForbiddenPathsTipDriftAndNoImplicitCommit(t *testi
 		}
 		if res.Status != domain.CandidateCommitAborted {
 			t.Fatalf("status=%s want aborted for untracked ignored file", res.Status)
+		}
+		if !strings.Contains(res.FailureReason, "ignored or excluded") {
+			t.Fatalf("expected clear ignored-files abort reason, got %q", res.FailureReason)
 		}
 		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
 			t.Fatalf("branch tip moved despite untracked ignored file: %s != %s", gotTip, f.baseSHA)
@@ -728,4 +732,95 @@ func TestCandidateCommitMissingStartHeadAndWorkerAbortTelemetry(t *testing.T) {
 		Action: "submit-candidate", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: w2.Assignment.Claim,
 	}, uuid.NewV4().String(), f.cardVer, "missing start head")
 	assertConflictError(t, noHeadErr, "submit-candidate without verified turn start_head")
+}
+
+func TestCandidateCommitMarkerlessUnmergedIndexAborts(t *testing.T) {
+	f := setupCandidateCommitFixture(t)
+	// Create a markerless unmerged UU index record (stages 1, 2, 3) with NO
+	// MERGE_HEAD / CHERRY_PICK_HEAD / REBASE_HEAD operation marker.
+	b2Path := filepath.Join(f.wtPath, "conflict.txt")
+	if err := os.WriteFile(b2Path, []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b1 := runGitForPinTest(t, f.wtPath, "hash-object", "-w", b2Path)
+	if err := os.WriteFile(b2Path, []byte("ours\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b2 := runGitForPinTest(t, f.wtPath, "hash-object", "-w", b2Path)
+	if err := os.WriteFile(b2Path, []byte("theirs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b3 := runGitForPinTest(t, f.wtPath, "hash-object", "-w", b2Path)
+	indexInfo := "100644 " + b1 + " 1\tconflict.txt\n" +
+		"100644 " + b2 + " 2\tconflict.txt\n" +
+		"100644 " + b3 + " 3\tconflict.txt\n"
+	// #nosec G204 -- fixed local git executable in test t.TempDir().
+	cmd := exec.CommandContext(t.Context(), "git", "-C", f.wtPath, "update-index", "--index-info")
+	cmd.Stdin = strings.NewReader(indexInfo)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git update-index --index-info: %v\n%s", err, out)
+	}
+	_ = submitFixtureCandidate(t, f, "feat: markerless unmerged conflict")
+	// RecoverCandidateCommits MUST deterministically abort the submitted intent
+	// rather than letting git write-tree fail as an operational error forever.
+	if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+		t.Fatalf("expected deterministic abort on markerless UU index, got err=%v", err)
+	}
+	open, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+	if err != nil || open != nil {
+		t.Fatalf("expected submitted intent aborted after UU index, got %+v err=%v", open, err)
+	}
+	if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
+		t.Fatalf("branch tip moved despite UU index: %s != %s", gotTip, f.baseSHA)
+	}
+}
+
+func TestCandidateCommitPostCASIgnoredFilePreservesPrepared(t *testing.T) {
+	f := setupCandidateCommitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.wtPath, ".gitignore"), []byte("*.generated.tmp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.wtPath, "feature.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	intent := submitFixtureCandidate(t, f, "feat: post-cas ignored file guard")
+	var casSHA string
+	crashErr := errors.New("crash after CAS before SQLite")
+	_, _ = f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, &CandidateCommitHooks{
+		AfterCASBeforeSQLite: func(_, targetSHA string) error {
+			casSHA = targetSHA
+			return crashErr
+		},
+	})
+	// Create an untracked ignored file AFTER CAS before restart recovery.
+	ignoredPath := filepath.Join(f.wtPath, "postcas.generated.tmp")
+	if err := os.WriteFile(ignoredPath, []byte("secret-or-artifact\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Recovery MUST NOT reconcile while the ignored file exists and MUST
+	// preserve 'prepared' (never abort a post-CAS intent!).
+	if err := f.ws.RecoverCandidateCommits(t.Context()); !errors.Is(err, worktree.ErrIgnoredCandidateFiles) {
+		t.Fatalf("expected ErrIgnoredCandidateFiles on post-CAS recovery with ignored file, got %v", err)
+	}
+	stillOpen, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+	if err != nil || stillOpen == nil || stillOpen.Status != domain.CandidateCommitPrepared {
+		t.Fatalf("expected prepared preserved on post-CAS ignored file, got %+v err=%v", stillOpen, err)
+	}
+	// Once the ignored file is removed, recovery reconciles cleanly to review @ casSHA.
+	if err := os.Remove(ignoredPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+		t.Fatalf("RecoverCandidateCommits after removing ignored file: %v", err)
+	}
+	cardRaw, err := f.db.ReadRequest(t.Context(), store.RequestTarget{
+		Action: "card", Actor: domain.RequestOwner, RequestID: f.reqID, CardID: f.cardID,
+	}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := cardRaw.(domain.RequestCard)
+	if card.State != "review" || card.Revision != casSHA {
+		t.Fatalf("card state=%s rev=%s want review @ %s", card.State, card.Revision, casSHA)
+	}
 }

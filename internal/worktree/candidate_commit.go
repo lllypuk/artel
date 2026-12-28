@@ -141,9 +141,8 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 	if !ok {
 		return CandidateCommitApplyResult{}, ErrInvalidInput
 	}
-	symRef, _, err := gitRunString(ctx, defaultGitTimeout, binding.WorktreePath, true, "symbolic-ref", "--no-recurse", "-q", "HEAD")
-	if err != nil || symRef != wantRef {
-		return CandidateCommitApplyResult{}, gitFailure(err, ErrBranchMismatch)
+	if err := verifyCandidateHeadSymbolicRef(ctx, binding.WorktreePath, wantRef); err != nil {
+		return CandidateCommitApplyResult{}, err
 	}
 
 	alreadyApplied := verified.BranchRevision == targetSHA
@@ -170,8 +169,8 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 		}
 	}
 
-	if symAfter, _, sErr := gitRunString(ctx, defaultGitTimeout, binding.WorktreePath, true, "symbolic-ref", "--no-recurse", "-q", "HEAD"); sErr != nil || symAfter != wantRef {
-		return CandidateCommitApplyResult{TargetSHA: targetSHA}, gitFailure(sErr, ErrBranchMismatch)
+	if err := verifyCandidateHeadSymbolicRef(ctx, binding.WorktreePath, wantRef); err != nil {
+		return CandidateCommitApplyResult{TargetSHA: targetSHA}, err
 	}
 	if err := syncWorktreeIndexSafelyAfterCAS(ctx, binding.WorktreePath, intentID, expectedIndexTreeOID, expectedTreeOID, targetSHA); err != nil {
 		return CandidateCommitApplyResult{TargetSHA: targetSHA}, err
@@ -186,11 +185,49 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 	if clean.HeadRevision != targetSHA || clean.BranchRevision != targetSHA {
 		return CandidateCommitApplyResult{TargetSHA: targetSHA}, ErrRevisionMismatch
 	}
+	if err := verifyNoCandidateDirtyOrIgnoredPaths(ctx, binding.WorktreePath); err != nil {
+		return CandidateCommitApplyResult{TargetSHA: targetSHA}, err
+	}
 	return CandidateCommitApplyResult{
 		TargetSHA:      targetSHA,
 		AlreadyApplied: alreadyApplied,
 		Verified:       clean,
 	}, nil
+}
+
+func verifyCandidateHeadSymbolicRef(ctx context.Context, wtDir, wantRef string) error {
+	symRef, code, err := gitRunString(ctx, defaultGitTimeout, wtDir, true, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+	if err != nil {
+		if code == 1 {
+			return ErrBranchMismatch
+		}
+		return err
+	}
+	if symRef != wantRef {
+		return ErrBranchMismatch
+	}
+	return nil
+}
+
+// VerifyNoCandidateDirtyOrIgnoredPaths verifies fail-closed that no tracked,
+// untracked, unmerged, or ignored/excluded (!!) paths remain in the candidate
+// worktree after CAS and index synchronization.
+func (v VerifiedWorkspace) VerifyNoCandidateDirtyOrIgnoredPaths(ctx context.Context) error {
+	if v.Binding.State != store.RequestWorkspaceReady {
+		return ErrWorkspaceNotReady
+	}
+	return verifyNoCandidateDirtyOrIgnoredPaths(ctx, v.Binding.WorktreePath)
+}
+
+func verifyNoCandidateDirtyOrIgnoredPaths(ctx context.Context, wtDir string) error {
+	dirtyPaths, err := listPorcelainDirtyPaths(ctx, wtDir)
+	if err != nil {
+		return err
+	}
+	if len(dirtyPaths) > 0 {
+		return ErrWorktreeDirty
+	}
+	return nil
 }
 
 func verifyWorktreeCommitEligibility(ctx context.Context, binding store.RequestWorkspace) error {
@@ -215,13 +252,14 @@ func verifyWorktreeCommitEligibility(ctx context.Context, binding store.RequestW
 		return fmt.Errorf("%w: hidden index flags present", ErrWorkspaceAmbiguous)
 	}
 	// Require a warning-free untracked-file scan using the strict activity runner
-	// (rejects unreadable directories / Git warnings BEFORE advancing any branch).
+	// (rejects unreadable directories / Git warnings as ErrWorkspaceAmbiguous
+	// while preserving operational pipe/start/Git failures for retry).
 	if _, _, err := gitRunActivityStream(
 		ctx, binding.WorktreePath, binding.Identity.AdminGitDir, binding.WorktreePath,
 		DefaultActivityMaxBytes, rejectGitStderr,
 		"ls-files", "--others", "--exclude-standard", "-z", "--",
 	); err != nil {
-		return gitFailure(err, ErrWorkspaceAmbiguous)
+		return err
 	}
 	dirtyPaths, err := listPorcelainDirtyPaths(ctx, binding.WorktreePath)
 	if err != nil {
@@ -245,6 +283,9 @@ func checkNoEscapingSymlink(wtRoot, rel string) error {
 		return nil // deleted file
 	}
 	if err != nil {
+		if isOperationalOSError(err) {
+			return err
+		}
 		return fmt.Errorf("%w: cannot inspect candidate path", ErrWorkspaceAmbiguous)
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
@@ -252,6 +293,9 @@ func checkNoEscapingSymlink(wtRoot, rel string) error {
 	}
 	target, err := filepath.EvalSymlinks(full)
 	if err != nil {
+		if isOperationalOSError(err) {
+			return err
+		}
 		return fmt.Errorf("%w: dangling or unreadable symlink in candidate worktree", ErrUnsafePath)
 	}
 	cleanRoot := filepath.Clean(wtRoot)
@@ -286,8 +330,11 @@ func listPorcelainDirtyPaths(ctx context.Context, wtDir string) ([]string, error
 		}
 		xy := string(rec[:2])
 		p := string(rec[3:])
+		if isPorcelainUnmergedState(xy) {
+			return nil, fmt.Errorf("%w: unmerged index entries present in candidate worktree", ErrWorkspaceAmbiguous)
+		}
 		if xy == "!!" {
-			return nil, fmt.Errorf("%w: excluded/ignored dirty path in candidate worktree", ErrUnsafePath)
+			return nil, fmt.Errorf("%w: excluded/ignored dirty path in candidate worktree", ErrIgnoredCandidateFiles)
 		}
 		paths = append(paths, p)
 		// Rename/copy records in -z porcelain are followed by an extra NUL-terminated source path.
@@ -299,6 +346,13 @@ func listPorcelainDirtyPaths(ctx context.Context, wtDir string) ([]string, error
 		}
 	}
 	return paths, nil
+}
+
+func isPorcelainUnmergedState(xy string) bool {
+	if len(xy) != 2 {
+		return false
+	}
+	return xy[0] == 'U' || xy[1] == 'U' || xy == "AA" || xy == "DD"
 }
 
 func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) error {
@@ -376,9 +430,17 @@ func resolveCommitTreeOID(ctx context.Context, wtDir, commitSHA string) (string,
 }
 
 func inspectCommitTreeAndParent(ctx context.Context, wtDir, commitSHA string) (treeOID, parentSHA string, err error) {
+	// rev-parse --verify --quiet exits 1 specifically when the commit object is
+	// missing/invalid, while operational launch/resource failures propagate raw.
+	if _, code, vErr := gitRunString(ctx, defaultGitTimeout, wtDir, true, "rev-parse", "--verify", "--quiet", "--end-of-options", commitSHA+"^{commit}"); vErr != nil {
+		if code == 1 {
+			return "", "", fmt.Errorf("%w: prepared commit object is missing", ErrWorkspaceAmbiguous)
+		}
+		return "", "", vErr
+	}
 	out, _, err := gitRunString(ctx, defaultGitTimeout, wtDir, true, "show", "-s", "--format=%T %P", commitSHA)
 	if err != nil {
-		return "", "", gitFailure(err, ErrWorkspaceAmbiguous)
+		return "", "", err
 	}
 	fields := strings.Fields(strings.TrimSpace(out))
 	if len(fields) != 2 || !validAnyCommitSHA(fields[0]) || !validAnyCommitSHA(fields[1]) {
@@ -545,7 +607,10 @@ func acquireCandidateIndexSentinelLock(adminDir, indexPath, intentID string) (fu
 	lockPath := indexPath + ".lock"
 	// Hardlink provides atomic O_EXCL creation with sentinel content present from nanosecond zero.
 	if err := os.Link(tmpSentinel, lockPath); err != nil {
-		return nil, fmt.Errorf("%w: worktree index is locked", ErrWorkspaceAmbiguous)
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("%w: worktree index is locked", ErrWorkspaceAmbiguous)
+		}
+		return nil, err
 	}
 	return func() { _ = os.Remove(lockPath) }, nil
 }
@@ -599,7 +664,7 @@ func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, intentID, expec
 		return fmt.Errorf("%w: worktree index modified externally before lock; refusing overwrite", ErrWorkspaceAmbiguous)
 	}
 	if err := os.Rename(newIdxPath, indexPath); err != nil {
-		return fmt.Errorf("%w: cannot publish locked target index", ErrWorkspaceAmbiguous)
+		return err
 	}
 	return nil
 }

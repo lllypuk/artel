@@ -43,6 +43,7 @@ func isDeterministicCandidateWorktreeFailure(err error) bool {
 		worktree.ErrWorkspaceNotReady,
 		worktree.ErrWorkspaceReplaced,
 		worktree.ErrWorkspaceAmbiguous,
+		worktree.ErrIgnoredCandidateFiles,
 	} {
 		if errors.Is(err, target) {
 			return true
@@ -239,6 +240,9 @@ func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
 		}); cleanErr != nil {
 			return cleanErr
 		}
+		if candErr := applied.Verified.VerifyNoCandidateDirtyOrIgnoredPaths(ctx); candErr != nil {
+			return candErr
+		}
 		var cErr error
 		completed, cErr = w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
 		return cErr
@@ -280,5 +284,8 @@ func (w *RequestWorkspaces) RecoverCandidateCommits(ctx context.Context) error {
 // IsCandidateCommitConflict reports whether err is a worktree revision/path
 // mismatch during candidate commit finalization.
 func IsCandidateCommitConflict(err error) bool {
-	return errors.Is(err, worktree.ErrRevisionMismatch) || errors.Is(err, worktree.ErrUnsafePath) || errors.Is(err, worktree.ErrWorkspaceAmbiguous)
+	return errors.Is(err, worktree.ErrRevisionMismatch) ||
+		errors.Is(err, worktree.ErrUnsafePath) ||
+		errors.Is(err, worktree.ErrWorkspaceAmbiguous) ||
+		errors.Is(err, worktree.ErrIgnoredCandidateFiles)
 }

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -1030,5 +1031,29 @@ func assertCardAndCloseRevisions(t *testing.T, m Manager, b store.RequestWorkspa
 	}
 	if err := m.ValidateCardRevision(t.Context(), b, c2, "bad"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for malformed card SHA, got %v", err)
+	}
+}
+
+func TestOperationalErrorsPreservedOverDeterministicWorktreeSentinels(t *testing.T) {
+	emfileErr := &os.PathError{Op: "open", Path: "/tmp/x", Err: syscall.EMFILE}
+	if got := wrapWorkspaceReplacedOrOperational(emfileErr, "tampered"); errors.Is(got, ErrWorkspaceReplaced) || !errors.Is(got, syscall.EMFILE) {
+		t.Fatalf("expected raw EMFILE preserved, got %v", got)
+	}
+	if got := wrapWorkspaceReplacedOrOperational(os.ErrNotExist, "missing"); !errors.Is(got, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced on ENOENT, got %v", got)
+	}
+	pipeErr := errors.New("git ls-files stdout pipe failed: " + syscall.EMFILE.Error())
+	if got := gitFailure(pipeErr, ErrWorkspaceAmbiguous); errors.Is(got, ErrWorkspaceAmbiguous) || got != pipeErr {
+		t.Fatalf("expected non-ExitError operational git failure preserved, got %v", got)
+	}
+	if got := gitFailure(nil, ErrWorkspaceReplaced); !errors.Is(got, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced on nil err mismatch, got %v", got)
+	}
+	if !isPorcelainUnmergedState("UU") || !isPorcelainUnmergedState("DD") || !isPorcelainUnmergedState("AA") ||
+		!isPorcelainUnmergedState("AU") || !isPorcelainUnmergedState("UD") || !isPorcelainUnmergedState("UA") || !isPorcelainUnmergedState("DU") {
+		t.Fatalf("expected all 7 porcelain unmerged states recognized")
+	}
+	if isPorcelainUnmergedState("M ") || isPorcelainUnmergedState("??") || isPorcelainUnmergedState("!!") {
+		t.Fatalf("non-unmerged porcelain state misclassified as unmerged")
 	}
 }
