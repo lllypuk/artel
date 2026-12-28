@@ -41,6 +41,7 @@ func isDeterministicCandidateWorktreeFailure(err error) bool {
 		worktree.ErrAncestryViolation,
 		worktree.ErrRepositoryMismatch,
 		worktree.ErrWorkspaceNotReady,
+		worktree.ErrWorkspaceReplaced,
 		worktree.ErrWorkspaceAmbiguous,
 	} {
 		if errors.Is(err, target) {
@@ -203,10 +204,18 @@ func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
 	}
 	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ID, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA, obs.IsRecovery, afterCASBeforeSync)
 	if aErr != nil {
-		if !isDeterministicCandidateWorktreeFailure(aErr) {
+		verified, vErr := mgr.Verify(ctx, ws)
+		if vErr != nil || verified.BranchRevision == intent.TargetSHA {
 			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
 		}
-		if verified, vErr := mgr.Verify(ctx, ws); vErr != nil || verified.BranchRevision == intent.TargetSHA {
+		// If the branch positively drifted to a foreign SHA (neither ExpectedTip
+		// nor TargetSHA), abort fail-closed. If the branch is still at ExpectedTip
+		// and aErr is an operational error (e.g. transient ref lock or ENOSPC),
+		// preserve 'prepared' for retry instead of aborting.
+		if verified.BranchRevision != intent.ExpectedTip {
+			return w.store.AbortCandidateCommitIntent(ctx, intent.ID, "request branch tip drifted from prepared candidate commit", obs)
+		}
+		if !isDeterministicCandidateWorktreeFailure(aErr) {
 			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
 		}
 		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(aErr), obs)

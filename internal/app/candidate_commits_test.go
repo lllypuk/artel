@@ -274,18 +274,18 @@ func TestCandidateCommitGuardsForbiddenPathsTipDriftAndNoImplicitCommit(t *testi
 		}
 	})
 
-	t.Run("gitignored_sensitive_env_file_fails_closed_and_archive_blocked_while_intent_open", func(t *testing.T) {
+	t.Run("gitignored_untracked_file_fails_closed_and_archive_blocked_while_intent_open", func(t *testing.T) {
 		f := setupCandidateCommitFixture(t)
-		if err := os.WriteFile(filepath.Join(f.wtPath, ".gitignore"), []byte(".env\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(f.wtPath, ".gitignore"), []byte("*.generated.go\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(f.wtPath, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(f.wtPath, "schema.generated.go"), []byte("package gen\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(f.wtPath, "ok.txt"), []byte("ok\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		intent := submitFixtureCandidate(t, f, "feat: hidden ignored .env")
+		intent := submitFixtureCandidate(t, f, "feat: untracked ignored generated file")
 		// Archiving the project while an open candidate commit intent exists MUST fail with 409 (#375).
 		archivedTrue := true
 		_, archErr := New(f.db).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+f.projID, Command{
@@ -298,10 +298,10 @@ func TestCandidateCommitGuardsForbiddenPathsTipDriftAndNoImplicitCommit(t *testi
 			t.Fatalf("expected clean fail-closed abort, got err=%v", err)
 		}
 		if res.Status != domain.CandidateCommitAborted {
-			t.Fatalf("status=%s want aborted for gitignored .env", res.Status)
+			t.Fatalf("status=%s want aborted for untracked ignored file", res.Status)
 		}
 		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
-			t.Fatalf("branch tip moved despite gitignored .env: %s != %s", gotTip, f.baseSHA)
+			t.Fatalf("branch tip moved despite untracked ignored file: %s != %s", gotTip, f.baseSHA)
 		}
 	})
 
@@ -418,6 +418,37 @@ func TestCandidateCommitStagedUnstagedAndValidationGuards(t *testing.T) {
 			t.Fatalf("expected clean tree after force-added commit, got %q", st)
 		}
 	})
+}
+
+func TestCandidateCommitWorktreeIdentityReplacementAbortsSubmitted(t *testing.T) {
+	f := setupCandidateCommitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.wtPath, "rep.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = submitFixtureCandidate(t, f, "feat: replaced .git file")
+	// Replace linked worktree's .git file with identical content on a new inode -> ErrWorkspaceReplaced.
+	gitFile := filepath.Join(f.wtPath, ".git")
+	// #nosec G304 -- test worktree .git file inside t.TempDir().
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpGit := filepath.Join(f.wtPath, ".git.new")
+	// #nosec G703 -- fixed filename inside test worktree t.TempDir().
+	if err := os.WriteFile(tmpGit, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpGit, gitFile); err != nil {
+		t.Fatal(err)
+	}
+	// RecoverCandidateCommits MUST deterministically abort the submitted intent (not loop forever).
+	if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+		t.Fatalf("expected clean deterministic abort on ErrWorkspaceReplaced, got err=%v", err)
+	}
+	open, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+	if err != nil || open != nil {
+		t.Fatalf("expected submitted intent aborted after ErrWorkspaceReplaced, got %+v err=%v", open, err)
+	}
 }
 
 func TestCandidateCommitPrePrepareDriftReviewGuardAndAbort(t *testing.T) {
