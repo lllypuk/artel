@@ -47,6 +47,7 @@ type detailResult struct {
 	requestMetricsOnly   bool
 	requestMetaOnly      bool
 	fetchedRequestMeta   bool
+	requestMetaErr       bool
 	requestMeta          *domain.Request
 	requestID            string
 	requestMetrics       *store.RequestMetricsReport
@@ -342,10 +343,25 @@ func (r *runner) eventLoop(keys <-chan Key, resize <-chan os.Signal, refreshInte
 
 func (r *runner) handleClockTick() error {
 	r.maybeStartRequestFilesFetch(false)
-	if cur := r.state.CurrentView(); cur.Kind == ViewRequest && cur.Request != nil && r.state.Status == StatusFresh {
-		r.refreshOpenRequestDetail(cur.Request, false)
-	}
+	r.maybeStartRequestMetaPoll()
 	return r.renderNow()
+}
+
+func (r *runner) maybeStartRequestMetaPoll() {
+	cur := r.state.CurrentView()
+	if cur.Kind != ViewRequest || cur.Request == nil || r.state.Status != StatusFresh {
+		return
+	}
+	req := cur.Request
+	act := Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: req.RequestID}
+	target := actionTargetKey(act)
+	if !r.isRequestMetaPollDue(target, req, time.Now()) {
+		return
+	}
+	if r.detailInFlight && r.detailTarget == target {
+		return
+	}
+	r.startDetailFetch(pendingDetailAction{action: act, requestMetaOnly: true, includeRequestMeta: true})
 }
 
 func (r *runner) handleAuthErr() error {
@@ -569,6 +585,7 @@ func (r *runner) launchRequestDetailFetch(detCtx context.Context, seq uint64, ne
 				seq:                seq,
 				requestMetaOnly:    true,
 				fetchedRequestMeta: true,
+				requestMetaErr:     err != nil,
 				requestID:          reqID,
 				requestMeta:        reqPtr,
 			}:
@@ -587,9 +604,12 @@ func (r *runner) launchRequestDetailFetch(detCtx context.Context, seq uint64, ne
 				repPtr = &rep
 			}
 			var reqPtr *domain.Request
+			var metaErr bool
 			if includeMeta {
 				if reqObj, rErr := r.client.GetRequest(detCtx, reqID); rErr == nil {
 					reqPtr = &reqObj
+				} else {
+					metaErr = true
 				}
 			}
 			select {
@@ -598,6 +618,7 @@ func (r *runner) launchRequestDetailFetch(detCtx context.Context, seq uint64, ne
 				fetchedMetrics:       true,
 				requestMetricsOnly:   true,
 				fetchedRequestMeta:   includeMeta,
+				requestMetaErr:       metaErr,
 				requestMeta:          reqPtr,
 				requestID:            reqID,
 				requestMetrics:       repPtr,
@@ -1157,6 +1178,9 @@ func (r *runner) clearRequestSchedule(target string) {
 
 func (r *runner) requestMetaNeedsPoll(req *RequestDetail) bool {
 	if req == nil || !req.Loaded || req.LoadError != "" || req.Request == nil {
+		return false
+	}
+	if domain.IsRequestClosed(req.Request.State) {
 		return false
 	}
 	state := req.Request.State
@@ -1862,7 +1886,7 @@ func (r *runner) handleOverviewResult(res overviewResult) error {
 
 func (r *runner) applyOverviewFailure(err error) {
 	r.cancelFilesFetch()
-	if r.detailInFlight && (strings.HasPrefix(r.detailTarget, "req:") || strings.HasPrefix(r.detailTarget, "kanban:")) {
+	if r.detailInFlight && (strings.HasPrefix(r.detailTarget, "req:") || (err == ErrUnauthorized && strings.HasPrefix(r.detailTarget, "kanban:"))) {
 		r.cancelDetailFetch()
 	}
 	r.state.ApplySnapshot(OverviewSnapshot{}, err)
@@ -2257,15 +2281,42 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 	}
 }
 
-func (r *runner) scheduleNextRequestMeta(target string, req *domain.Request) {
+func (r *runner) scheduleNextRequestMeta(target string) {
 	if r.requestMetaAfter == nil {
 		r.requestMetaAfter = make(map[string]time.Time)
 	}
-	if req != nil && domain.IsRequestClosed(req.State) {
-		delete(r.requestMetaAfter, target)
-		return
-	}
 	r.requestMetaAfter[target] = time.Now().Add(r.reportLiveInterval)
+}
+
+func (r *runner) requestMetaRequiresFullRefresh(requestID string, fresh *domain.Request) bool {
+	if fresh == nil {
+		return false
+	}
+	if domain.IsRequestClosed(fresh.State) {
+		return true
+	}
+	for i := range r.state.Views {
+		frame := &r.state.Views[i]
+		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != requestID || frame.Request.Request == nil {
+			continue
+		}
+		if frame.Request.Request.State != fresh.State {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *runner) enqueueFullRequestRefresh(requestID string) {
+	next := pendingDetailAction{
+		action:         Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: requestID},
+		force:          true,
+		includeMetrics: true,
+	}
+	if r.detailPending != nil {
+		next = mergePendingDetailAction(*r.detailPending, next)
+	}
+	r.detailPending = &next
 }
 
 func (r *runner) applyRequestDetailResult(det detailResult) {
@@ -2274,7 +2325,7 @@ func (r *runner) applyRequestDetailResult(det detailResult) {
 	}
 	if det.request.LoadError == "" {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		r.scheduleNextRequestMeta(r.detailTarget, det.request.Request)
+		r.scheduleNextRequestMeta(r.detailTarget)
 	} else if det.fetchedMetrics {
 		// A child-only failure must keep the existing metrics retry schedule.
 		delete(r.detailFingerprints, r.detailTarget)
@@ -2284,8 +2335,15 @@ func (r *runner) applyRequestDetailResult(det detailResult) {
 }
 
 func (r *runner) applyRequestMetaOnlyResult(det detailResult) {
-	r.scheduleNextRequestMeta(r.detailTarget, det.requestMeta)
-	if det.requestMeta == nil {
+	r.scheduleNextRequestMeta(r.detailTarget)
+	if det.requestMetaErr || det.requestMeta == nil {
+		r.state.MarkRequestMetaRefreshError(det.requestID)
+		return
+	}
+	if r.requestMetaRequiresFullRefresh(det.requestID, det.requestMeta) {
+		// State transition (especially closure) must reload cards/reviews/decisions
+		// together instead of mixing a closed Request with pre-closure child lists.
+		r.enqueueFullRequestRefresh(det.requestID)
 		return
 	}
 	if r.state.ApplyRequestDetailMeta(det.requestID, det.requestMeta) {
@@ -2300,8 +2358,13 @@ func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
 		overview = r.loadingRequestLive
 	}
 	if det.fetchedRequestMeta {
-		r.scheduleNextRequestMeta(r.detailTarget, det.requestMeta)
-		if det.requestMeta != nil && r.state.ApplyRequestDetailMeta(det.requestID, det.requestMeta) {
+		r.scheduleNextRequestMeta(r.detailTarget)
+		if !det.requestMetaErr && det.requestMeta != nil && r.requestMetaRequiresFullRefresh(det.requestID, det.requestMeta) {
+			// Do not promote or cache a mixed done snapshot; reload Request + children atomically.
+			r.enqueueFullRequestRefresh(det.requestID)
+			return
+		}
+		if !det.requestMetaErr && det.requestMeta != nil && r.state.ApplyRequestDetailMeta(det.requestID, det.requestMeta) {
 			delete(r.filesNextAt, det.requestID)
 		}
 	}
@@ -2311,6 +2374,9 @@ func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
 		dCopy.Metrics = cloneMetricsReport(updated.Metrics)
 		r.client.storeDoneRequestDetail(dCopy)
 		r.recordMetricsRetryResult(updated, true)
+	}
+	if det.fetchedRequestMeta && det.requestMetaErr {
+		r.state.MarkRequestMetaRefreshError(det.requestID)
 	}
 }
 

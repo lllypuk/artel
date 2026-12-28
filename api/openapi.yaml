@@ -5540,7 +5540,7 @@ components:
         updated_at: {type: string, format: date-time}
     RequestCandidateCommitSummary:
       type: object
-      description: Read-only owner-only summary of an open or most recently aborted candidate commit intent on an open request (omitted for non-owner callers and never persisted in work_requests).
+      description: Read-only owner-only projection of the latest candidate commit intent on an open request when its status is submitted, prepared, or aborted (omitted when the latest intent already succeeded, when the request is closed, or for non-owner callers, and never persisted in work_requests).
       additionalProperties: false
       required: [id, card_id, card_version, attempt_no, status, updated_at]
       properties:

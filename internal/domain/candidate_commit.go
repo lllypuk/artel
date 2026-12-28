@@ -33,9 +33,11 @@ type CandidateCommitIntent struct {
 }
 
 // RequestCandidateCommitSummary is a read-only owner-only projection attached
-// to GET /acp/v1/requests/{id} when a candidate commit intent is open or most
-// recently aborted on an active request. It omits internal turn claim IDs,
-// idempotency keys, and raw developer summaries.
+// to GET /acp/v1/requests/{id} for the latest candidate commit intent on an
+// open request when its status is submitted, prepared, or aborted (omitted
+// when the latest intent already succeeded, when the request is closed, or for
+// non-owner callers). It omits internal turn claim IDs, idempotency keys, and
+// raw developer summaries.
 type RequestCandidateCommitSummary struct {
 	ID            string                `json:"id"`
 	CardID        string                `json:"card_id"`

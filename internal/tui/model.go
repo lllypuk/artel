@@ -747,10 +747,12 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 	}
 }
 
-// ApplyRequestDetailMeta updates only the core Request object of any matching
-// open ViewRequest frame (e.g. profile_overrides, active_candidate_commit,
-// workspace binding, or state) without wiping loaded cards/decisions/metrics.
-// It reports whether the workspace binding signature changed.
+// ApplyRequestDetailMeta updates the core Request object of any matching open
+// ViewRequest frame (e.g. profile_overrides, active_candidate_commit, or
+// workspace binding) without wiping loaded cards, decisions, reviews, or
+// metrics. When the workspace binding signature or active files context
+// changes, it also clears the cached changed-files snapshot and observation
+// timestamp. It reports whether the workspace binding signature changed.
 func (s *State) ApplyRequestDetailMeta(requestID string, fresh *domain.Request) (bindingChanged bool) {
 	if fresh == nil {
 		return false
@@ -768,9 +770,28 @@ func (s *State) ApplyRequestDetailMeta(requestID string, fresh *domain.Request) 
 		reqCopy := *fresh
 		d.Request = &reqCopy
 		d.KnownState = reqCopy.State
+		if !d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
+			d.RefreshError = ""
+		}
 		syncRequestFilesContext(s, d)
 	}
 	return bindingChanged
+}
+
+// MarkRequestMetaRefreshError marks any matching open ViewRequest frame with a
+// non-destructive refresh warning when periodic GET /acp/v1/requests/{id}
+// metadata polling fails, keeping previously loaded data visible.
+func (s *State) MarkRequestMetaRefreshError(requestID string) {
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != requestID {
+			continue
+		}
+		d := frame.Request
+		if d.Request != nil {
+			d.RefreshError = "не удалось обновить: метаданные запроса (показаны прежние данные)"
+		}
+	}
 }
 
 // ApplyRequestDetailMetrics updates only the stats request metrics of any matching
