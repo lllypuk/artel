@@ -1227,6 +1227,20 @@ func clearDeliveryGroupUnitsTx(ctx context.Context, tx *sql.Tx, groupID string) 
 	if err := ensureNoPendingGroupRefIntentsTx(ctx, tx, groupID); err != nil {
 		return err
 	}
+	if hasMT, err := hasTable(ctx, tx, "merge_train_items"); err != nil {
+		return err
+	} else if hasMT {
+		var activeMT int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT count(*) FROM merge_train_items WHERE delivery_group_id=? AND state!='cancelled'",
+			groupID,
+		).Scan(&activeMT); err != nil {
+			return err
+		}
+		if activeMT > 0 {
+			return domain.Conflict("cannot replace grouping decision while non-cancelled merge train items reference this delivery group")
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_unit_verifications WHERE unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)", groupID); err != nil {
 		return err
 	}

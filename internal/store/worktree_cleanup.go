@@ -145,6 +145,13 @@ func evaluateWorkspaceStoreCleanupBlockersTx(
 	if inDeliveryGroup {
 		reasons = append(reasons, "referenced_by_delivery_group")
 	}
+	inMergeTrain, err := requestReferencedByActiveMergeTrainTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if inMergeTrain {
+		reasons = append(reasons, "referenced_by_merge_train")
+	}
 	slices.Sort(reasons)
 	return slices.Compact(reasons), nil
 }
@@ -176,6 +183,24 @@ func requestHasActiveExecutionForCleanupTx(ctx context.Context, tx *sql.Tx, requ
 		}
 	}
 	return false, nil
+}
+
+func requestReferencedByActiveMergeTrainTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	exists, err := hasTable(ctx, tx, "merge_train_items")
+	if err != nil || !exists {
+		return false, err
+	}
+	var busy bool
+	err = tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+			SELECT 1 FROM merge_train_items m
+			WHERE m.state NOT IN ('merged','cancelled')
+			  AND (m.current_request_id=?
+			       OR EXISTS(SELECT 1 FROM merge_train_revisions r WHERE r.item_id=m.id AND r.request_id=?))
+		)`,
+		requestID, requestID,
+	).Scan(&busy)
+	return busy, err
 }
 
 func requestReferencedByOpenDeliveryGroupTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {

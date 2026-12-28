@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -48,6 +50,19 @@ type RequestWorkspace struct {
 	CleanedTargetRevision string                   `json:"cleaned_target_revision,omitempty"`
 	CleanupKey            string                   `json:"-"`
 	Identity              RequestWorkspaceIdentity `json:"-"`
+	VerifiedPredecessors  string                   `json:"-"`
+}
+
+// CanonicalPredecessorSet encodes verified predecessor commit SHAs into a
+// deterministic, comparable comma-separated set for RequestWorkspace.
+func CanonicalPredecessorSet(revs []string) string {
+	if len(revs) == 0 {
+		return ""
+	}
+	cp := append([]string(nil), revs...)
+	slices.Sort(cp)
+	cp = slices.Compact(cp)
+	return strings.Join(cp, ",")
 }
 
 func migrateRequestWorkspaces(ctx context.Context, tx *sql.Tx, version int) error {
@@ -302,6 +317,22 @@ func (s *Store) PinRequestWorkspace(ctx context.Context, in RequestWorkspace) (R
 	if err := verifyPinRequestEligible(ctx, tx, in); err != nil {
 		return RequestWorkspace{}, false, err
 	}
+	if blockedByMT, mtErr := hasUnmergedMergeTrainDependenciesTx(ctx, tx, in.RequestID); mtErr != nil {
+		return RequestWorkspace{}, false, mtErr
+	} else if blockedByMT {
+		return RequestWorkspace{}, false, domain.Conflict("cannot pin request workspace while merge train predecessor tasks are not merged")
+	}
+	cont, _, cErr := loadRequestContinuationTx(ctx, tx, in.RequestID)
+	if cErr != nil {
+		return RequestWorkspace{}, false, cErr
+	}
+	if cont == nil {
+		if preds, _, pErr := mergeTrainPredecessorRevisionsTx(ctx, tx, in.RequestID); pErr != nil {
+			return RequestWorkspace{}, false, pErr
+		} else if len(preds) > 0 && !validateMergeTrainPredecessorPin(in.BaseRevision, preds, in.VerifiedPredecessors) {
+			return RequestWorkspace{}, false, domain.Conflict("request workspace base_revision does not contain all merged merge train predecessors")
+		}
+	}
 	pinned := RequestWorkspace{
 		RequestID:     in.RequestID,
 		ProjectRoot:   in.ProjectRoot,
@@ -324,6 +355,25 @@ func (s *Store) PinRequestWorkspace(ctx context.Context, in RequestWorkspace) (R
 		return RequestWorkspace{}, false, err
 	}
 	return pinned, true, nil
+}
+
+func validateMergeTrainPredecessorPin(baseRev string, required []string, verifiedCSV string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	if len(required) == 1 && baseRev == required[0] {
+		return true
+	}
+	if verifiedCSV == "" {
+		return false
+	}
+	verified := strings.Split(verifiedCSV, ",")
+	for _, reqRev := range required {
+		if !slices.Contains(verified, reqRev) {
+			return false
+		}
+	}
+	return true
 }
 
 func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspace) error {

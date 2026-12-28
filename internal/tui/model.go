@@ -34,6 +34,7 @@ const (
 	ViewMain              ViewKind = "main"
 	ViewKanbanTasks       ViewKind = "kanban_tasks"
 	ViewFlow              ViewKind = "flow"
+	ViewMergeTrain        ViewKind = "merge_train"
 	ViewInbox             ViewKind = "inbox"
 	ViewConfirmWrite      ViewKind = "confirm_write"
 	ViewAttention         ViewKind = "attention"
@@ -90,17 +91,18 @@ const (
 
 // Action describes the requested runner operation resulting from user input.
 type Action struct {
-	Kind         ActionKind
-	View         ViewKind
-	Attention    *AttentionItem
-	RequestID    string
-	CardID       string
-	ProjectID    string
-	After        string
-	Limit        int
-	FlowParams   *FlowFetchParams
-	WriteOpSeq   uint64
-	WriteLoadGen uint64
+	Kind             ActionKind
+	View             ViewKind
+	Attention        *AttentionItem
+	RequestID        string
+	CardID           string
+	ProjectID        string
+	After            string
+	Limit            int
+	FlowParams       *FlowFetchParams
+	MergeTrainParams *MergeTrainFetchParams
+	WriteOpSeq       uint64
+	WriteLoadGen     uint64
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -272,6 +274,7 @@ type ViewFrame struct {
 	scrollToEnd  bool
 	KanbanTasks  *KanbanTasksState
 	Flow         *FlowViewState
+	MergeTrain   *MergeTrainViewState
 	Inbox        *InboxState
 	WriteModal   *WriteModalState
 	Attention    *AttentionDetail
@@ -418,6 +421,9 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 			}
 			if t := s.Views[i].KanbanTasks; t != nil && t.Loaded {
 				t.Stale = true
+			}
+			if mt := s.Views[i].MergeTrain; mt != nil && (mt.Queue != nil || mt.Detail != nil) {
+				mt.Stale = true
 			}
 		}
 		if err == ErrUnauthorized || strings.Contains(err.Error(), ErrUnauthorized.Error()) {
@@ -966,6 +972,8 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleKanbanTasksKey(k, pageHeight)
 	case ViewFlow:
 		return s.handleFlowKey(k, pageHeight)
+	case ViewMergeTrain:
+		return s.handleMergeTrainKey(k, pageHeight)
 	case ViewInbox:
 		return s.handleInboxKey(k, pageHeight)
 	case ViewAttention:
@@ -999,6 +1007,9 @@ func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	}
 	if matchRune(k, "fFаА") {
 		return s.openFlowView()
+	}
+	if matchRune(k, "mMьЬ") {
+		return s.openMergeTrainView("")
 	}
 	if matchRune(k, "iIшШ") {
 		return s.openInboxView()
@@ -1159,6 +1170,12 @@ func (s *State) refreshActionForCurrentView() Action {
 			cur.Flow.Loading = true
 			cur.Flow.ActiveQuery = cur.Flow.queryKey()
 			return cur.Flow.fetchAction()
+		}
+	case ViewMergeTrain:
+		if cur.MergeTrain != nil {
+			cur.MergeTrain.Loading = true
+			cur.MergeTrain.ActiveQuery = cur.MergeTrain.queryKey()
+			return cur.MergeTrain.fetchAction()
 		}
 	case ViewAttention:
 		if cur.Attention != nil {

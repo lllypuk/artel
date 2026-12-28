@@ -3111,6 +3111,234 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/AgentMetricsReport'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/merge-train:
+    get:
+      operationId: listAllMergeTrain
+      description: Read-only owner overview of sequential task MR merge train queues across projects.
+      security: [{owner: []}]
+      parameters:
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: target_branch, in: query, schema: {type: string, minLength: 1, maxLength: 255}}
+      responses:
+        '200':
+          description: Current merge train queue view
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainQueueView'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/projects/{project}/merge-train:
+    get:
+      operationId: listProjectMergeTrain
+      description: Read-only owner inspection of one project's task MR merge train queue.
+      security: [{owner: []}]
+      parameters:
+        - {name: project, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: target_branch, in: query, schema: {type: string, minLength: 1, maxLength: 255}}
+      responses:
+        '200':
+          description: Current project merge train queue view
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainQueueView'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/projects/{project}/merge-train/items:
+    post:
+      operationId: enqueueMergeTrain
+      description: Owner-only enqueue of one Request or one separate_prs DeliveryGroup onto the sequential task MR merge train.
+      security: [{owner: []}]
+      parameters:
+        - {name: project, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EnqueueMergeTrainRequest'}
+      responses:
+        '201':
+          description: Enqueued merge train item detail or group enqueue payload
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/MergeTrainItemDetail'}
+                  - {$ref: '#/components/schemas/EnqueueMergeTrainGroupResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}:
+    get:
+      operationId: getMergeTrainItem
+      description: Read-only owner detail of one merge train item including attempts, intents, revisions, plan progress, and recovery guide.
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+      responses:
+        '200':
+          description: Merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}/attach-fix:
+    post:
+      operationId: attachMergeTrainFix
+      description: Owner-only attachment of a closed replacement Request to the same merge train item and MR, invalidating prior verdicts.
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, request_id]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                request_id: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Updated merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}/decide:
+    post:
+      operationId: decideMergeTrainItem
+      description: Owner-only decision for a merge train item requiring owner action (reopen_mr or cancel).
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, action, reason]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                action: {type: string, enum: [reopen_mr, cancel]}
+                reason: {type: string, minLength: 1, maxLength: 1024}
+      responses:
+        '200':
+          description: Updated merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}/approval:
+    post:
+      operationId: bumpMergeTrainApproval
+      description: Owner-only update of approval_version on a merge train item, invalidating prior check/review/CI verdicts.
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, approval_version]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                approval_version: {type: integer, minimum: 1}
+                reason: {type: string, maxLength: 1024}
+      responses:
+        '200':
+          description: Updated merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}/reconcile:
+    post:
+      operationId: reconcileMergeTrainItem
+      description: Owner-only read-only reconciliation of an unknown external merge train intent via the configured recipient.
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: Reconciled merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}/intents/{intent}/resolve:
+    post:
+      operationId: resolveMergeTrainIntent
+      description: Owner-only explicit manual reconciliation of an unknown merge train intent (confirm_succeeded or confirm_not_applied).
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: intent, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, resolution, reason]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+                reason: {type: string, minLength: 1, maxLength: 1024}
+                mr_id: {type: string}
+                mr_iid: {type: string}
+                mr_url: {type: string}
+                external_ref: {type: string}
+                merged_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+      responses:
+        '200':
+          description: Updated merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/merge-train/items/{item}/cancel:
+    post:
+      operationId: cancelMergeTrainItem
+      description: Owner-only cancellation of a non-terminal merge train item.
+      security: [{owner: []}]
+      parameters:
+        - {name: item, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, reason]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                reason: {type: string, minLength: 1, maxLength: 1024}
+      responses:
+        '200':
+          description: Cancelled merge train item detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeTrainItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     RequestBearer:
@@ -7525,6 +7753,7 @@ components:
         latest_review: {$ref: '#/components/schemas/OverviewReview'}
         open_questions: {type: integer, minimum: 0}
         plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
+        merge_train: {$ref: '#/components/schemas/KanbanMergeTrainSummary'}
         created_at: {type: string, format: date-time}
     KanbanTasksReport:
       type: object
@@ -7651,3 +7880,246 @@ components:
         series: {type: array, items: {type: object}}
         list: {type: object}
         unit: {type: object}
+    KanbanMergeTrainSummary:
+      type: object
+      additionalProperties: false
+      required: [item_id, state, target_branch, queue_position, label]
+      properties:
+        item_id: {$ref: '#/components/schemas/UUID'}
+        state: {type: string}
+        target_branch: {type: string}
+        queue_position: {type: integer, minimum: 0}
+        mr_iid: {type: string}
+        mr_url: {type: string}
+        mr_state: {type: string}
+        wait_reason: {type: string}
+        block_reason: {type: string}
+        blocked_by_mr_iid: {type: string}
+        base_revision: {type: string}
+        ci_status: {type: string}
+        merged_revision: {type: string}
+        label: {type: string}
+    EnqueueMergeTrainRequest:
+      oneOf:
+        - $ref: '#/components/schemas/EnqueueMergeTrainItemRequest'
+        - $ref: '#/components/schemas/EnqueueMergeTrainGroupRequest'
+    EnqueueMergeTrainItemRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        target_branch: {type: string, minLength: 1, maxLength: 255}
+        depends_on:
+          type: array
+          items: {$ref: '#/components/schemas/UUID'}
+        plan_final_check_profile: {type: string, maxLength: 64}
+        approval_version: {type: integer, minimum: 1}
+    EnqueueMergeTrainGroupRequest:
+      type: object
+      additionalProperties: false
+      required: [delivery_group_id]
+      properties:
+        delivery_group_id: {$ref: '#/components/schemas/UUID'}
+        plan_final_check_profile: {type: string, maxLength: 64}
+        approval_version: {type: integer, minimum: 1}
+    MergeTrainTimings:
+      type: object
+      additionalProperties: false
+      required: [dev_ms, local_checks_ms, review_ms, ci_ms, queue_wait_ms]
+      properties:
+        dev_ms: {type: integer, minimum: 0}
+        local_checks_ms: {type: integer, minimum: 0}
+        review_ms: {type: integer, minimum: 0}
+        ci_ms: {type: integer, minimum: 0}
+        queue_wait_ms: {type: integer, minimum: 0}
+    MergeTrainItem:
+      type: object
+      additionalProperties: false
+      required: [seq, id, project_id, repo_queue_key, target_branch, initial_request_id, current_request_id, revision_seq, approval_version, depends_on, review_required, state, delivery_branch, candidate_gen, checks_passed, review_passed, epic_check_required, epic_check_passed, epic_review_passed, timings, queue_position, effective_permissions, runtime_external_delivery_enabled, runtime_delivery_scope, version, enqueued_at, created_at, updated_at]
+      properties:
+        seq: {type: integer, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        repo_queue_key: {type: string, minLength: 1}
+        target_branch: {type: string, minLength: 1}
+        delivery_group_id: {$ref: '#/components/schemas/UUID'}
+        delivery_unit_id: {$ref: '#/components/schemas/UUID'}
+        initial_request_id: {$ref: '#/components/schemas/UUID'}
+        current_request_id: {$ref: '#/components/schemas/UUID'}
+        revision_seq: {type: integer, minimum: 1}
+        approval_version: {type: integer, minimum: 1}
+        depends_on: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        plan_final_check_profile: {type: string}
+        review_required: {type: boolean}
+        state: {type: string}
+        wait_reason: {type: string}
+        block_reason: {type: string}
+        stale_reason: {type: string}
+        delivery_branch: {type: string}
+        candidate_gen: {type: integer, minimum: 0}
+        base_revision: {type: string}
+        source_request_revision: {type: string}
+        assembled_revision: {type: string}
+        checks_passed: {type: boolean}
+        checks_summary: {type: string}
+        review_passed: {type: boolean}
+        review_ref: {type: string}
+        epic_check_required: {type: boolean}
+        epic_check_passed: {type: boolean}
+        epic_check_summary: {type: string}
+        epic_review_passed: {type: boolean}
+        epic_review_ref: {type: string}
+        mr_id: {type: string}
+        mr_iid: {type: string}
+        mr_url: {type: string}
+        mr_state: {type: string}
+        mr_base_revision: {type: string}
+        mr_head_revision: {type: string}
+        ci_status: {type: string}
+        ci_base_revision: {type: string}
+        ci_head_revision: {type: string}
+        ci_summary: {type: string}
+        merged_revision: {type: string}
+        merged_at: {type: string}
+        timings: {$ref: '#/components/schemas/MergeTrainTimings'}
+        queue_position: {type: integer, minimum: 0}
+        blocked_by_item_id: {$ref: '#/components/schemas/UUID'}
+        blocked_by_mr_iid: {type: string}
+        queue_frozen_by_item_id: {$ref: '#/components/schemas/UUID'}
+        effective_permissions: {$ref: '#/components/schemas/DeliveryPermissions'}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string}
+        version: {type: integer, minimum: 1}
+        enqueued_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    MergeTrainAttempt:
+      type: object
+      additionalProperties: false
+      required: [id, item_id, attempt_number, candidate_gen, request_id, approval_version, base_revision, source_request_revision, outcome, checks_passed, review_passed, epic_check_ran, epic_check_passed, epic_review_passed, local_checks_ms, review_ms, ci_ms, started_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        item_id: {$ref: '#/components/schemas/UUID'}
+        attempt_number: {type: integer, minimum: 1}
+        candidate_gen: {type: integer, minimum: 1}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        approval_version: {type: integer, minimum: 1}
+        base_revision: {type: string}
+        source_request_revision: {type: string}
+        assembled_revision: {type: string}
+        outcome: {type: string}
+        checks_passed: {type: boolean}
+        checks_summary: {type: string}
+        review_passed: {type: boolean}
+        review_ref: {type: string}
+        epic_check_ran: {type: boolean}
+        epic_check_passed: {type: boolean}
+        epic_check_summary: {type: string}
+        epic_review_passed: {type: boolean}
+        epic_review_ref: {type: string}
+        ci_status: {type: string}
+        ci_summary: {type: string}
+        invalidated_reason: {type: string}
+        local_checks_ms: {type: integer, minimum: 0}
+        review_ms: {type: integer, minimum: 0}
+        ci_ms: {type: integer, minimum: 0}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string}
+    MergeTrainIntent:
+      type: object
+      additionalProperties: false
+      required: [seq, id, item_id, project_id, action, intent_key, candidate_gen, state, expected_base_revision, expected_head_revision, version, started_at]
+      properties:
+        seq: {type: integer, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        item_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        action: {type: string, enum: [publish_branch, upsert_mr, merge_mr]}
+        intent_key: {$ref: '#/components/schemas/UUID'}
+        candidate_gen: {type: integer, minimum: 1}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        expected_base_revision: {type: string}
+        expected_head_revision: {type: string}
+        mr_id: {type: string}
+        mr_iid: {type: string}
+        mr_url: {type: string}
+        external_ref: {type: string}
+        merged_revision: {type: string}
+        outcome_summary: {type: string}
+        unknown_reason: {type: string}
+        failure_reason: {type: string}
+        resolution: {type: string}
+        resolution_reason: {type: string}
+        version: {type: integer, minimum: 1}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string}
+        resolved_at: {type: string}
+    MergeTrainRevisionLink:
+      type: object
+      additionalProperties: false
+      required: [item_id, request_id, revision_seq, attached_at]
+      properties:
+        item_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        revision_seq: {type: integer, minimum: 1}
+        attached_at: {type: string, format: date-time}
+    MergeTrainPlanProgress:
+      type: object
+      additionalProperties: false
+      required: [group_id, total_tasks, merged_tasks, remaining_tasks, final_check_passed, plan_accepted]
+      properties:
+        group_id: {$ref: '#/components/schemas/UUID'}
+        target_branch: {type: string}
+        total_tasks: {type: integer, minimum: 0}
+        merged_tasks: {type: integer, minimum: 0}
+        remaining_tasks: {type: integer, minimum: 0}
+        final_check_passed: {type: boolean}
+        plan_accepted: {type: boolean}
+    MergeTrainRecoveryGuide:
+      type: object
+      additionalProperties: false
+      required: [intent_id, action, unknown_reason, verify_branch, verify_base_revision, verify_head_revision, freezes_queue, resolution_hint]
+      properties:
+        intent_id: {$ref: '#/components/schemas/UUID'}
+        action: {type: string}
+        unknown_reason: {type: string}
+        verify_branch: {type: string}
+        verify_base_revision: {type: string}
+        verify_head_revision: {type: string}
+        verify_mr_id: {type: string}
+        freezes_queue: {type: boolean}
+        resolution_hint: {type: string}
+    MergeTrainItemDetail:
+      type: object
+      additionalProperties: false
+      required: [item, attempts, intents, revisions]
+      properties:
+        item: {$ref: '#/components/schemas/MergeTrainItem'}
+        attempts: {type: array, items: {$ref: '#/components/schemas/MergeTrainAttempt'}}
+        intents: {type: array, items: {$ref: '#/components/schemas/MergeTrainIntent'}}
+        revisions: {type: array, items: {$ref: '#/components/schemas/MergeTrainRevisionLink'}}
+        plan_progress: {$ref: '#/components/schemas/MergeTrainPlanProgress'}
+        recovery: {$ref: '#/components/schemas/MergeTrainRecoveryGuide'}
+    EnqueueMergeTrainGroupResponse:
+      type: object
+      additionalProperties: false
+      required: [delivery_group_id, items, plan_progress]
+      properties:
+        delivery_group_id: {$ref: '#/components/schemas/UUID'}
+        items: {type: array, items: {$ref: '#/components/schemas/MergeTrainItem'}}
+        plan_progress: {$ref: '#/components/schemas/MergeTrainPlanProgress'}
+    MergeTrainQueueView:
+      type: object
+      additionalProperties: false
+      required: [as_of, runtime_external_delivery_enabled, runtime_delivery_scope, items, plans]
+      properties:
+        as_of: {type: string, format: date-time}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        repo_queue_key: {type: string}
+        target_branch: {type: string}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string}
+        frozen_by_item_id: {$ref: '#/components/schemas/UUID'}
+        items: {type: array, items: {$ref: '#/components/schemas/MergeTrainItem'}}
+        plans: {type: array, items: {$ref: '#/components/schemas/MergeTrainPlanProgress'}}

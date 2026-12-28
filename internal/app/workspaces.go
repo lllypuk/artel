@@ -983,21 +983,118 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
-	defer func() {
-		timeout := w.checkoutCleanupLockTimeout
-		if timeout <= 0 {
-			timeout = 15 * time.Second
-		}
-		cleanCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		relock, lockErr := w.lockPath(cleanCtx, verified.ProjectRoot)
-		if lockErr != nil {
-			return
-		}
-		defer relock()
+	fnErr := fn(workdir)
+	if errors.Is(fnErr, acp.ErrCleanupPending) {
+		return fnErr
+	}
+	timeout := w.checkoutCleanupLockTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	relock, lockErr := w.lockPath(cleanCtx, verified.ProjectRoot)
+	if lockErr == nil {
 		cleanup()
-	}()
-	return fn(workdir)
+		relock()
+	}
+	return fnErr
+}
+
+// WithProjectWorkspaceLock acquires the per-project workspace lock around fn
+// so callers that also acquire the per-project delivery policy lock follow the
+// canonical lock order: workspace lock -> delivery policy lock.
+func (w *RequestWorkspaces) WithProjectWorkspaceLock(ctx context.Context, projectRoot string, fn func() error) error {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+// InspectMergeTrainRepoIdentityUnlocked inspects projectRoot when the caller
+// already holds WithProjectWorkspaceLock(projectRoot).
+func (w *RequestWorkspaces) InspectMergeTrainRepoIdentityUnlocked(ctx context.Context, projectRoot string) (worktree.MergeTrainRepoIdentity, error) {
+	return worktree.InspectMergeTrainRepoIdentity(ctx, projectRoot)
+}
+
+// InspectMergeTrainRepoIdentity resolves canonical repo_common_dir and
+// privacy-safe QueueKey for projectRoot under the per-project workspace lock.
+// Returns underlying worktree errors intact so worker-side callers can classify
+// permanent repository errors; API callers map them via MapWorkspaceAPIError.
+func (w *RequestWorkspaces) InspectMergeTrainRepoIdentity(ctx context.Context, projectRoot string) (worktree.MergeTrainRepoIdentity, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.MergeTrainRepoIdentity{}, err
+	}
+	defer unlock()
+	return worktree.InspectMergeTrainRepoIdentity(ctx, projectRoot)
+}
+
+// ReadMergeTrainTargetHead returns the live refs/heads/<targetBranch> SHA under
+// the per-project workspace lock. Returns underlying worktree errors intact so
+// MergeTrainService can classify permanent preparation failures vs transient errors.
+func (w *RequestWorkspaces) ReadMergeTrainTargetHead(ctx context.Context, projectRoot, expectedCommonDir, targetBranch string) (string, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return w.currentManager().ReadMergeTrainTargetHead(ctx, projectRoot, expectedCommonDir, targetBranch)
+}
+
+// ReadMergeTrainTargetHeadUnlocked reads targetBranch head when the caller
+// already holds WithProjectWorkspaceLock(projectRoot).
+func (w *RequestWorkspaces) ReadMergeTrainTargetHeadUnlocked(ctx context.Context, projectRoot, expectedCommonDir, targetBranch string) (string, error) {
+	return w.currentManager().ReadMergeTrainTargetHead(ctx, projectRoot, expectedCommonDir, targetBranch)
+}
+
+// FetchMergeTrainRemoteBranch fetches remote targetBranch into projectRoot's
+// object store without mutating any local branch or working tree, preserving
+// underlying worktree errors for permanent-vs-transient classification.
+func (w *RequestWorkspaces) FetchMergeTrainRemoteBranch(ctx context.Context, projectRoot, expectedCommonDir, remote, targetBranch string) (string, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return w.currentManager().FetchRemoteBranchIntoObjectDB(ctx, projectRoot, expectedCommonDir, remote, targetBranch)
+}
+
+// AssembleMergeTrainCandidate serializes isolated candidate assembly under the
+// per-project workspace lock, preserving worktree sentinel errors for internal
+// permanent-vs-transient error classification in MergeTrainService.
+func (w *RequestWorkspaces) AssembleMergeTrainCandidate(
+	ctx context.Context,
+	in worktree.AssembleMergeTrainCandidateInput,
+	commit func(worktree.AssembleDeliveryUnitResult) error,
+) (worktree.AssembleDeliveryUnitResult, error) {
+	unlock, err := w.lockPath(ctx, in.ProjectRoot)
+	if err != nil {
+		return worktree.AssembleDeliveryUnitResult{}, err
+	}
+	defer unlock()
+	return w.currentManager().AssembleMergeTrainCandidate(ctx, in, commit)
+}
+
+// VerifyMergeTrainCandidate validates live candidate branch and member
+// provenance under the per-project workspace lock.
+func (w *RequestWorkspaces) VerifyMergeTrainCandidate(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	member worktree.DeliverySourceMember,
+	checkLocalTargetBranch bool,
+) (worktree.VerifiedDeliveryUnitGit, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.VerifiedDeliveryUnitGit{}, MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	verified, err := w.currentManager().VerifyMergeTrainCandidate(
+		ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead, member, checkLocalTargetBranch,
+	)
+	return verified, MapWorkspaceAPIError(err)
 }
 
 // ReadRequest executes a request read, verifying the live bound branch tip in

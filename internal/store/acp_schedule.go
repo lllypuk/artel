@@ -411,8 +411,151 @@ func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (in
     AND `+requestSupportedProtocolSQL+`)
   +
   (SELECT count(*) FROM background_operations obusy
-   WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))`, projectID, projectID, projectID, projectID).Scan(&active)
+   WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))
+  +
+  (SELECT count(*) FROM merge_train_items mtbusy
+   WHERE mtbusy.project_id=? AND mtbusy.state IN ('assembling','verifying'))`, projectID, projectID, projectID, projectID, projectID).Scan(&active)
 	return active, err
+}
+
+func hasMergeTrainExecutionCapacityTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	s *Store,
+	projectID, projectRoot, repoCommonDir string,
+	opts ProjectWorkClaimOptions,
+) (bool, error) {
+	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
+		return false, ErrClaimRepoStateStale
+	}
+	idx, err := loadRepoGroupIndexTx(ctx, tx, opts)
+	if err != nil {
+		return false, err
+	}
+	projLimit := effectiveProjectLimit(projectID, opts.ProjectLimits, idx.bindingLimit)
+	projActive, err := countProjectActiveTx(ctx, tx, projectID)
+	if err != nil {
+		return false, err
+	}
+	if projActive >= projLimit {
+		return false, nil
+	}
+	activeSlots, err := listActiveRepoWorkTx(ctx, tx, s, idx)
+	if err != nil {
+		return false, err
+	}
+	openOther, err := listOpenOtherProjectWorkTx(ctx, tx, projectID, idx)
+	if err != nil {
+		return false, err
+	}
+	cand := workCandidate{workspace: projectRoot, pinnedRepoDir: repoCommonDir}
+	if isRepoSnapshotStaleForClaim(projectID, projLimit, []workCandidate{cand}, idx, activeSlots, openOther, opts) {
+		return false, ErrClaimRepoStateStale
+	}
+	candRepoDir := repoCommonDir
+	if candRepoDir == "" {
+		candRepoDir = idx.resolvedRepoForWorkspace(projectID, projectRoot)
+	}
+	repoActive, repoLimit := candidateRepoCapacity(projectID, projLimit, candRepoDir, projectRoot, idx, activeSlots, openOther, opts.ProjectLimits)
+	return repoActive < repoLimit, nil
+}
+
+// ListMergeTrainLiveInspectRoots collects queued merge train candidate roots,
+// all non-archived project roots, and active executor workspace paths so the
+// worker can run live Git repository discovery before claiming capacity.
+func (s *Store) ListMergeTrainLiveInspectRoots(
+	ctx context.Context,
+	repoQueueKey, targetBranch string,
+) (queuedRoots []string, allProjectRoots map[string]string, activeWorkspaces []string, err error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	qRows, err := tx.QueryContext(ctx, `SELECT DISTINCT coalesce(m.source_project_root,'')
+		FROM merge_train_items m
+		JOIN projects p ON p.id=m.project_id
+		WHERE m.repo_queue_key=? AND m.target_branch=? AND p.archived=0
+		  AND m.state IN ('queued','waiting_request','waiting_dependency')`,
+		repoQueueKey, targetBranch,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for qRows.Next() {
+		var root string
+		if err := qRows.Scan(&root); err != nil {
+			_ = qRows.Close()
+			return nil, nil, nil, err
+		}
+		if root != "" {
+			queuedRoots = append(queuedRoots, root)
+		}
+	}
+	if err := qRows.Err(); err != nil {
+		_ = qRows.Close()
+		return nil, nil, nil, err
+	}
+	_ = qRows.Close()
+	if len(queuedRoots) == 0 {
+		return nil, nil, nil, tx.Commit()
+	}
+
+	allProjectRoots = make(map[string]string)
+	pRows, err := tx.QueryContext(ctx, "SELECT id, root_path FROM projects WHERE archived=0")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for pRows.Next() {
+		var id, root string
+		if err := pRows.Scan(&id, &root); err != nil {
+			_ = pRows.Close()
+			return nil, nil, nil, err
+		}
+		if id != "" && root != "" {
+			allProjectRoots[id] = root
+		}
+	}
+	if err := pRows.Err(); err != nil {
+		_ = pRows.Close()
+		return nil, nil, nil, err
+	}
+	_ = pRows.Close()
+
+	aRows, err := tx.QueryContext(ctx, `SELECT DISTINCT workspace FROM (
+		SELECT bq.workspace AS workspace FROM acp_assignments busy
+		JOIN acp_request_queue bq ON bq.request_id=busy.request_id WHERE busy.phase IN ('setup','running')
+		UNION
+		SELECT bq.workspace AS workspace FROM request_reviews rbusy
+		JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id WHERE rbusy.state='running'
+		UNION
+		SELECT bq.workspace AS workspace FROM request_acceptance_runs acbusy
+		JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id WHERE acbusy.state='running'
+		UNION
+		SELECT obusy.workspace AS workspace FROM background_operations obusy WHERE obusy.state IN ('setup','running')
+		UNION
+		SELECT coalesce(mtbusy.source_project_root,'') AS workspace FROM merge_train_items mtbusy WHERE mtbusy.state IN ('assembling','verifying')
+		UNION
+		SELECT oq.workspace AS workspace`+openPeerRequestsSQL+` AND rw.repo_common_dir IS NULL
+	) WHERE workspace != ''`, "")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for aRows.Next() {
+		var ws string
+		if err := aRows.Scan(&ws); err != nil {
+			_ = aRows.Close()
+			return nil, nil, nil, err
+		}
+		activeWorkspaces = append(activeWorkspaces, ws)
+	}
+	if err := aRows.Err(); err != nil {
+		_ = aRows.Close()
+		return nil, nil, nil, err
+	}
+	_ = aRows.Close()
+	return queuedRoots, allProjectRoots, activeWorkspaces, tx.Commit()
 }
 
 type projectRepoRow struct {
@@ -602,7 +745,11 @@ SELECT acbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '
 UNION ALL
 SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
- WHERE obusy.state IN ('setup','running')`)
+ WHERE obusy.state IN ('setup','running')
+UNION ALL
+SELECT 'mt:' || mtbusy.id, mtbusy.project_id, coalesce(mtbusy.source_project_root, ''), coalesce(mtbusy.source_repo_common_dir, '')
+ FROM merge_train_items mtbusy
+ WHERE mtbusy.state IN ('assembling','verifying')`)
 	if err != nil {
 		return nil, err
 	}

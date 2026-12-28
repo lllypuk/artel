@@ -372,6 +372,9 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	if matchRune(k, "iIшШ") {
 		return s.openInboxView()
 	}
+	if matchRune(k, "mMьЬ") {
+		return s.openMergeTrainView(t.ProjectID)
+	}
 	if s.WriteEnabled && matchRune(k, "aAфФ") && t.queryMatchesLoaded(s.KanbanTasksLimit) {
 		if task, ok := t.selectedTaskForAction(); ok && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
 			return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval)

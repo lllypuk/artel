@@ -57,6 +57,7 @@ type detailResult struct {
 	acceptance           *RequestAcceptanceDetail
 	kanbanTasks          *KanbanTasksUpdate
 	flow                 *FlowUpdate
+	mergeTrain           *MergeTrainUpdate
 }
 
 type pendingDetailAction struct {
@@ -378,34 +379,40 @@ func actionTargetKey(action Action) string {
 			return flowParamsKey(*action.FlowParams)
 		}
 		return "flow:" + action.ProjectID
+	case ViewMergeTrain:
+		if action.MergeTrainParams != nil {
+			return mergeTrainParamsKey(*action.MergeTrainParams)
+		}
+		return "mt:" + action.ProjectID
 	case ViewAttention:
 		if action.Attention != nil {
 			return "attn:" + action.Attention.Key
 		}
+	default:
+		return requestViewTargetKey(action)
+	}
+	return ""
+}
+
+func requestViewTargetKey(action Action) string {
+	if action.RequestID == "" {
+		return ""
+	}
+	switch action.View {
 	case ViewRequest:
-		if action.RequestID != "" {
-			return "req:" + action.RequestID
-		}
+		return "req:" + action.RequestID
 	case ViewRequestReport:
-		if action.RequestID != "" {
-			return "report:" + action.RequestID
-		}
+		return "report:" + action.RequestID
 	case ViewCardCompare:
-		if action.RequestID != "" {
-			return "cardcmp:" + action.RequestID
-		}
+		return "cardcmp:" + action.RequestID
 	case ViewCardHistory:
-		if action.RequestID != "" && action.CardID != "" {
+		if action.CardID != "" {
 			return "cardhist:" + action.RequestID + ":" + action.CardID
 		}
 	case ViewAgentCompare:
-		if action.RequestID != "" {
-			return "agentcmp:" + action.RequestID
-		}
+		return "agentcmp:" + action.RequestID
 	case ViewRequestAcceptance:
-		if action.RequestID != "" {
-			return "acceptance:" + action.RequestID
-		}
+		return "acceptance:" + action.RequestID
 	}
 	return ""
 }
@@ -428,7 +435,7 @@ func (r *runner) currentFingerprintForAction(action Action) string {
 			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
 		}
 		return r.state.Snapshot.ServerAsOf
-	case ViewFlow:
+	case ViewFlow, ViewMergeTrain:
 		if !r.state.Snapshot.FetchedAt.IsZero() {
 			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
 		}
@@ -504,6 +511,8 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 		r.launchKanbanTasksFetch(detCtx, seq, next)
 	case ViewFlow:
 		r.launchFlowFetch(detCtx, seq, next)
+	case ViewMergeTrain:
+		r.launchMergeTrainFetch(detCtx, seq, next)
 	case ViewAttention:
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
@@ -911,6 +920,9 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewFlow:
 		r.cancelFilesFetch()
 		r.refreshOpenFlow(cur, manual)
+	case ViewMergeTrain:
+		r.cancelFilesFetch()
+		r.refreshOpenMergeTrain(cur, manual)
 	case ViewAttention:
 		r.cancelFilesFetch()
 		r.refreshOpenAttentionDetail(cur.Attention, manual)
@@ -934,18 +946,26 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		r.refreshOpenRequestAcceptance(cur.Acceptance, manual)
 	case ViewHelp:
 		r.cancelFilesFetch()
-		if f := r.state.underlyingFlowState(); f != nil && r.detailInFlight && r.detailTarget == f.ActiveQuery {
-			return
-		}
-		if r.detailInFlight {
-			r.cancelDetailFetch()
-		}
+		r.refreshHelpOverlayDetail()
 	default:
 		r.cancelFilesFetch()
 		if r.detailInFlight {
 			r.cancelDetailFetch()
 		}
 	}
+}
+
+func (r *runner) refreshHelpOverlayDetail() {
+	if !r.detailInFlight {
+		return
+	}
+	if f := r.state.underlyingFlowState(); f != nil && r.detailTarget == f.ActiveQuery {
+		return
+	}
+	if mt := r.state.underlyingMergeTrainState(); mt != nil && r.detailTarget == mt.ActiveQuery {
+		return
+	}
+	r.cancelDetailFetch()
 }
 
 func (r *runner) refreshOpenFlow(cur *ViewFrame, manual bool) {
@@ -2145,6 +2165,12 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 		}
 		r.state.ApplyFlow(*det.flow)
 	}
+	if det.mergeTrain != nil {
+		if det.mergeTrain.Err == nil {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		}
+		r.state.ApplyMergeTrain(*det.mergeTrain)
+	}
 	if det.request != nil || det.requestMetricsOnly {
 		r.maybeStartRequestFilesFetch(false)
 	}
@@ -2231,8 +2257,8 @@ func (r *runner) dispatchFetchDetailAction(action Action) {
 	}
 	r.startDetailFetch(pendingDetailAction{
 		action:             action,
-		force:              action.View == ViewAttention || action.View == ViewKanbanTasks,
-		includeMetrics:     action.View != ViewCardHistory && action.View != ViewKanbanTasks,
+		force:              action.View == ViewAttention || action.View == ViewKanbanTasks || action.View == ViewMergeTrain,
+		includeMetrics:     action.View != ViewCardHistory && action.View != ViewKanbanTasks && action.View != ViewMergeTrain,
 		includeReviews:     action.View == ViewRequestReport || action.View == ViewAgentCompare || action.View == ViewRequestAcceptance,
 		includeQuestions:   action.View == ViewRequestReport,
 		includeCards:       action.View == ViewCardCompare,

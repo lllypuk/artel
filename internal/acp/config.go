@@ -414,10 +414,7 @@ func validPlanningSkillName(name string) bool {
 // ValidDeliveryCheckName reports whether name is a safe identifier for a
 // project-scoped named delivery check.
 func ValidDeliveryCheckName(name string) bool {
-	if len(name) == 0 || len(name) > MaxDeliveryCheckNameBytes || strings.Contains(name, "..") {
-		return false
-	}
-	return safeIdentifierSegment(name)
+	return domain.ValidDeliveryCheckName(name)
 }
 
 // ValidDeliveryCheckCommand reports whether command is a non-empty fixed
