@@ -1257,6 +1257,13 @@ func appendRequestRuntimeMetadataLines(lines []styledLine, req *domain.Request, 
 	if req == nil {
 		return lines
 	}
+	lines = appendRequestBaseRevisionLine(lines, req, secret)
+	lines = appendRequestProfileOverridesLine(lines, req.ProfileOverrides, cards, width, secret)
+	lines = appendRequestCandidateCommitLine(lines, req.ActiveCandidateCommit, width, secret)
+	return lines
+}
+
+func appendRequestBaseRevisionLine(lines []styledLine, req *domain.Request, secret string) []styledLine {
 	pinnedBase := strings.TrimSpace(req.PinnedBaseRevision)
 	wsBase := ""
 	if req.Workspace != nil {
@@ -1264,69 +1271,81 @@ func appendRequestRuntimeMetadataLines(lines []styledLine, req *domain.Request, 
 	}
 	switch {
 	case wsBase != "" && pinnedBase != "" && wsBase == pinnedBase:
-		lines = append(lines, styledLine{
+		return append(lines, styledLine{
 			text:  " База: " + ShortID(SanitizeInline(RedactSecret(wsBase, secret))) + " (закреплена при create)",
 			style: ansiDim,
 		})
 	case wsBase != "" && pinnedBase != "":
-		lines = append(lines, styledLine{
+		return append(lines, styledLine{
 			text: fmt.Sprintf(" База worktree: %s · база при create: %s",
 				ShortID(SanitizeInline(RedactSecret(wsBase, secret))),
 				ShortID(SanitizeInline(RedactSecret(pinnedBase, secret)))),
 			style: ansiDim,
 		})
 	case pinnedBase != "":
-		lines = append(lines, styledLine{
+		return append(lines, styledLine{
 			text:  " Закреплённая база (create): " + ShortID(SanitizeInline(RedactSecret(pinnedBase, secret))),
 			style: ansiDim,
 		})
 	case wsBase != "":
-		lines = append(lines, styledLine{
+		return append(lines, styledLine{
 			text:  " База worktree: " + ShortID(SanitizeInline(RedactSecret(wsBase, secret))),
 			style: ansiDim,
 		})
+	default:
+		return lines
 	}
+}
 
-	if len(req.ProfileOverrides) > 0 {
-		cardTitles := make(map[string]string, len(cards))
-		for _, c := range cards {
-			cardTitles[c.ID] = c.Title
-		}
-		parts := make([]string, 0, len(req.ProfileOverrides))
-		for _, ov := range req.ProfileOverrides {
-			scope := profileOverrideScopeRU(ov, cardTitles, secret)
-			prof := SanitizeInline(RedactSecret(ov.ProfileName, secret))
-			if ov.ProfileVersion != "" {
-				prof += " (v" + ShortID(SanitizeInline(RedactSecret(ov.ProfileVersion, secret)))
-				if ov.AttemptNo > 0 {
-					prof += fmt.Sprintf(", попытка %d", ov.AttemptNo)
-				}
-				prof += ")"
-			} else if ov.AttemptNo > 0 {
-				prof += fmt.Sprintf(" (попытка %d)", ov.AttemptNo)
+func appendRequestProfileOverridesLine(lines []styledLine, overrides []domain.RequestProfileOverride, cards []domain.RequestCard, width int, secret string) []styledLine {
+	if len(overrides) == 0 {
+		return lines
+	}
+	cardTitles := make(map[string]string, len(cards))
+	for _, c := range cards {
+		cardTitles[c.ID] = c.Title
+	}
+	parts := make([]string, 0, len(overrides))
+	for _, ov := range overrides {
+		scope := profileOverrideScopeRU(ov, cardTitles, secret)
+		prof := SanitizeInline(RedactSecret(ov.ProfileName, secret))
+		if ov.ProfileVersion != "" {
+			prof += " (v" + ShortID(SanitizeInline(RedactSecret(ov.ProfileVersion, secret)))
+			if ov.AttemptNo > 0 {
+				prof += fmt.Sprintf(", попытка %d", ov.AttemptNo)
 			}
-			parts = append(parts, scope+" → "+prof)
+			prof += ")"
+		} else if ov.AttemptNo > 0 {
+			prof += fmt.Sprintf(" (попытка %d)", ov.AttemptNo)
 		}
-		lines = appendWrappedSection(lines, "Профиль (override):", strings.Join(parts, "; "), width, ansiCyan, secret)
+		parts = append(parts, scope+" → "+prof)
 	}
+	return appendWrappedSection(lines, "Профиль (override):", strings.Join(parts, "; "), width, ansiCyan, secret)
+}
 
-	if cc := req.ActiveCandidateCommit; cc != nil {
-		statusText, statusStyle := candidateCommitStatusRU(cc.Status)
-		details := fmt.Sprintf("%s · карт.%s v%d · попытка %d",
-			statusText,
-			ShortID(SanitizeInline(RedactSecret(cc.CardID, secret))),
-			cc.CardVersion,
-			cc.AttemptNo,
-		)
-		if cc.TargetSHA != "" {
-			details += " · SHA " + ShortID(SanitizeInline(RedactSecret(cc.TargetSHA, secret)))
-		}
-		if cc.FailureReason != "" {
-			details += " · " + SanitizeInline(RedactSecret(cc.FailureReason, secret))
-		}
-		lines = appendWrappedSection(lines, "Фиксация кандидата:", details, width, statusStyle, secret)
+func appendRequestCandidateCommitLine(lines []styledLine, cc *domain.RequestCandidateCommitSummary, width int, secret string) []styledLine {
+	if cc == nil {
+		return lines
 	}
-	return lines
+	statusText, statusStyle := candidateCommitStatusRU(cc.Status)
+	details := fmt.Sprintf("%s · карт.%s v%d · попытка %d",
+		statusText,
+		ShortID(SanitizeInline(RedactSecret(cc.CardID, secret))),
+		cc.CardVersion,
+		cc.AttemptNo,
+	)
+	if cc.TargetSHA != "" {
+		details += " · SHA " + ShortID(SanitizeInline(RedactSecret(cc.TargetSHA, secret)))
+	}
+	if cc.Status == domain.CandidateCommitAborted && cc.UpdatedAt != "" {
+		if ts, ok := parseRFC3339Time(cc.UpdatedAt); ok {
+			details += " · " + ts.UTC().Format("2006-01-02 15:04:05 UTC")
+		}
+	}
+	if cc.FailureReason != "" {
+		details += " · " + SanitizeInline(RedactSecret(cc.FailureReason, secret))
+	}
+	return appendWrappedSection(lines, "Фиксация кандидата:", details, width, statusStyle, secret)
 }
 
 func profileOverrideScopeRU(ov domain.RequestProfileOverride, cardTitles map[string]string, secret string) string {
@@ -1358,7 +1377,7 @@ func candidateCommitStatusRU(status domain.CandidateCommitStatus) (string, strin
 	case domain.CandidateCommitPrepared:
 		return "подготовлен к фиксации ветки", ansiCyan
 	case domain.CandidateCommitAborted:
-		return "сбой фиксации", ansiBoldRed
+		return "последняя неудачная фиксация", ansiBoldRed
 	default:
 		return string(status), ansiDim
 	}

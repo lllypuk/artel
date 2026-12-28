@@ -747,6 +747,32 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 	}
 }
 
+// ApplyRequestDetailMeta updates only the core Request object of any matching
+// open ViewRequest frame (e.g. profile_overrides, active_candidate_commit,
+// workspace binding, or state) without wiping loaded cards/decisions/metrics.
+// It reports whether the workspace binding signature changed.
+func (s *State) ApplyRequestDetailMeta(requestID string, fresh *domain.Request) (bindingChanged bool) {
+	if fresh == nil {
+		return false
+	}
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != requestID {
+			continue
+		}
+		d := frame.Request
+		if requestFilesBindingSignature(d.Request) != requestFilesBindingSignature(fresh) {
+			bindingChanged = true
+			clearRequestFiles(d)
+		}
+		reqCopy := *fresh
+		d.Request = &reqCopy
+		d.KnownState = reqCopy.State
+		syncRequestFilesContext(s, d)
+	}
+	return bindingChanged
+}
+
 // ApplyRequestDetailMetrics updates only the stats request metrics of any matching
 // open ViewRequest frame, preserving previous metrics on transient refresh failure.
 func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.RequestMetricsReport, failed bool, startedAt time.Time, overview string) *RequestDetail {

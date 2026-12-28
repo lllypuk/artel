@@ -262,4 +262,20 @@ func TestReadShowRequestOwnerOnlyV060Projections(t *testing.T) {
 	if ccAbort == nil || ccAbort.ID != abortID || ccAbort.Status != domain.CandidateCommitAborted || ccAbort.FailureReason != "ignored untracked file: build.log" {
 		t.Fatalf("expected aborted candidate commit summary, got %+v", ccAbort)
 	}
+
+	// Once the request is closed, an older aborted intent must no longer surface as ActiveCandidateCommit.
+	closedReq := readShowRequestOrFatal(t, s, domain.RequestOwner, req.ID)
+	closedReq.State = domain.RequestClosedExternal
+	closedReq.ProfileOverrides = nil
+	closedReq.ActiveCandidateCommit = nil
+	rawClosed, err := json.Marshal(closedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE work_requests SET record=? WHERE id=?`, string(rawClosed), req.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ccClosed := readShowRequestOrFatal(t, s, domain.RequestOwner, req.ID).ActiveCandidateCommit; ccClosed != nil {
+		t.Fatalf("closed request must hide prior aborted candidate commit, got %+v", ccClosed)
+	}
 }

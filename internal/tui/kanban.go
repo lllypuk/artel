@@ -84,6 +84,7 @@ func (t *KanbanTasksState) queryMatchesLoaded(defaultLimit int) bool {
 func (t *KanbanTasksState) beginQueryTransition() {
 	t.LoadedQueryKey = ""
 	t.SelectedID = ""
+	t.ActiveCol = 0
 	t.ActiveColID = ""
 	t.ColIDs = nil
 	t.ColScroll = nil

@@ -1268,6 +1268,19 @@ func TestKanbanDynamicDeliveryColumnPreservesSelectionAndScroll(t *testing.T) {
 	assertKanbanColState(t, "empty Готово", kt, 4, "done", "")
 	applyTasks(now.Add(4*time.Second), deliv1)
 	assertKanbanColState(t, "empty Готово after delivery arrived", kt, 5, "done", "")
+
+	// Query transitions reset ActiveCol so moving to a page with delivery never lands on Поставка by stale index.
+	kt.beginQueryTransition()
+	if kt.ActiveCol != 0 || kt.ActiveColID != "" {
+		t.Fatalf("beginQueryTransition must reset ActiveCol/ActiveColID, got col=%d id=%q", kt.ActiveCol, kt.ActiveColID)
+	}
+
+	// Short terminal (80x8) keeps the selected card title & cursor visible instead of replacing row 0 with "▼ ещё".
+	applyTasks(now.Add(5*time.Second), done1, done2, done3)
+	shortFrame := strings.Join(RenderPlainLines(s, 80, 8, now.Add(5*time.Second)), "\n")
+	if !strings.Contains(shortFrame, "▸ Готовая 1") {
+		t.Fatalf("short 80x8 terminal hid selected card:\n%s", shortFrame)
+	}
 }
 
 func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *testing.T) {
@@ -1279,11 +1292,17 @@ func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *te
 	qKey := kt.queryKey(0)
 
 	// One open request with 3 cards all sharing OpenQuestions=1 must count as 1 attention and 1 active, not 3.
+	// Closed requests with lingering PlanApproval or UnknownProtocol must NOT count toward attention.
 	tasks := []store.KanbanTaskItem{
 		{ID: "card:a", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "in_progress", Title: "Карта A", BoardStage: "development", OpenQuestions: 1},
 		{ID: "card:b", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "in_progress", Title: "Карта B", BoardStage: "review", OpenQuestions: 1},
 		{ID: "card:c", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "in_progress", Title: "Карта C", BoardStage: "done", OpenQuestions: 1},
-		{ID: "card:d", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq2, RequestState: "done", Title: "Закрытая", BoardStage: "done"},
+		{
+			ID: "card:d", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq2,
+			RequestState: domain.RequestClosedExternal, ClosedExternal: true, UnknownProtocol: true,
+			PlanApproval: &domain.RequestPlanApproval{Required: true, Status: domain.PlanApprovalAwaitingApproval},
+			Title:        "Закрытая", BoardStage: "done",
+		},
 	}
 	s.ApplyKanbanTasks(KanbanTasksUpdate{
 		QueryKey:  qKey,
@@ -1292,7 +1311,7 @@ func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *te
 	})
 	frame := strings.Join(RenderPlainLines(s, 120, 24, now), "\n")
 	if !strings.Contains(frame, "Внимание: 1 · В работе: 1 · Готово: 1") {
-		t.Fatalf("expected deduplicated summary line, got:\n%s", frame)
+		t.Fatalf("expected deduplicated summary line excluding closed attention, got:\n%s", frame)
 	}
 	if strings.Contains(frame, "На стр.:") {
 		t.Fatalf("non-paginated board must not show page-scoped prefix:\n%s", frame)
@@ -1310,17 +1329,20 @@ func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *te
 	}
 }
 
-func newKanbanFirstTestHandler(overviewHits *atomic.Int64, pinnedSHA, wsBaseSHA, targetSHA, profVer, bearerVal string) http.HandlerFunc {
+func newKanbanFirstTestHandler(overviewPhase *atomic.Int64, pinnedSHA, wsBaseSHA, targetSHA, profVer, bearerVal string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/overview":
-			overviewHits.Add(1)
+			goal := "Стартовый канбан"
+			if overviewPhase.Load() > 0 {
+				goal = "Обновлённый обзор"
+			}
 			_ = json.NewEncoder(w).Encode(store.OverviewReport{
 				AsOf:     time.Now().UTC().Format(time.RFC3339Nano),
 				Projects: []store.OverviewProject{{ID: kanbanProjA, Name: "Alpha", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 1}},
 				OpenRequests: []store.OverviewOpenRequest{{
 					ID: kanbanReq1, ProjectID: kanbanProjA,
-					Goal: "Стартовый канбан", State: "in_progress", CardVersionSum: 2, CardsTotal: 1,
+					Goal: goal, State: "in_progress", CardVersionSum: 2, CardsTotal: 1,
 					CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 				}},
 				QueuedRequests: []store.OverviewOpenRequest{},
@@ -1370,6 +1392,8 @@ func newKanbanFirstTestHandler(overviewHits *atomic.Int64, pinnedSHA, wsBaseSHA,
 			})
 		case "/v1/kanban/requests/" + kanbanReq1 + "/files":
 			_ = json.NewEncoder(w).Encode(RequestFilesSnapshot{Available: true, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		case "/acp/v1/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"instance_id": "inst-1", "events": []any{}, "has_more": false, "next_after": 0})
 		case "/acp/v1/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
@@ -1387,8 +1411,8 @@ func TestKanbanFirstStartupEscToOverviewAndV060RequestDetails(t *testing.T) {
 	profVer := strings.Repeat("e", 64)
 	redactedMarker := "artel-kanban-first-test-value"
 
-	var overviewHits atomic.Int64
-	srv := localtest.NewServer(t, newKanbanFirstTestHandler(&overviewHits, pinnedSHA, wsBaseSHA, targetSHA, profVer, redactedMarker))
+	var overviewPhase atomic.Int64
+	srv := localtest.NewServer(t, newKanbanFirstTestHandler(&overviewPhase, pinnedSHA, wsBaseSHA, targetSHA, profVer, redactedMarker))
 	defer srv.Close()
 
 	client, err := NewClient(localtest.Daemon(t, srv.URL), redactedMarker)
@@ -1432,19 +1456,15 @@ func TestKanbanFirstStartupEscToOverviewAndV060RequestDetails(t *testing.T) {
 		t.Fatalf("redacted marker leaked in request detail:\n%s", reqFrame)
 	}
 
-	// 3. Esc returns to Kanban with the same card selected, then Esc moves to ViewMain and stays there across refreshes.
+	// 3. Esc returns to Kanban, then Esc moves to ViewMain and stays there after a real overview update applies.
 	keys <- Key{Code: KeyEsc}
 	waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
 	keys <- Key{Code: KeyEsc}
 	waitForScreenText(t, scr, "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ")
-	ovBefore := overviewHits.Load()
-	deadline := time.Now().Add(2 * time.Second)
-	for overviewHits.Load() <= ovBefore && time.Now().Before(deadline) {
-		time.Sleep(15 * time.Millisecond)
-	}
-	time.Sleep(40 * time.Millisecond)
-	if overviewHits.Load() <= ovBefore || strings.Contains(scr.LastFrame(), "КАНБАН ЗАДАЧ") {
-		t.Fatalf("overview refresh did not stay on ViewMain (hits %d->%d):\n%s", ovBefore, overviewHits.Load(), scr.LastFrame())
+	overviewPhase.Store(1)
+	waitForScreenText(t, scr, "Обновлённый обзор")
+	if strings.Contains(scr.LastFrame(), "КАНБАН ЗАДАЧ") {
+		t.Fatalf("applied overview refresh jumped back to Kanban:\n%s", scr.LastFrame())
 	}
 
 	// 4. Pressing b re-opens Kanban cleanly and q exits.
@@ -1458,5 +1478,161 @@ func TestKanbanFirstStartupEscToOverviewAndV060RequestDetails(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run did not exit on q")
+	}
+}
+
+func TestStartupKanbanLoadsIndependentlyOfOverview(t *testing.T) {
+	srvErrOv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/overview":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/v1/kanban/tasks":
+			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
+				AsOf:     time.Now().UTC().Format(time.RFC3339Nano),
+				Projects: []store.KanbanProject{{ID: kanbanProjA, Name: "Alpha"}},
+				Tasks: []store.KanbanTaskItem{{
+					ID: "req:" + kanbanReq1, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
+					RequestID: kanbanReq1, RequestGoal: "Видна без overview", RequestState: "todo",
+					Title: "Видна без overview", BoardStage: "waiting",
+				}},
+			})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvErrOv.Close()
+
+	c1, err := NewClient(localtest.Daemon(t, srvErrOv.URL), "tok-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	scr1 := &recordingScreen{w: 110, h: 24}
+	keys1 := make(chan Key, 4)
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- Run(t.Context(), c1, scr1, keys1, nil, RunConfig{RefreshInterval: 100 * time.Millisecond, StartOnKanban: true})
+	}()
+	waitForScreenText(t, scr1, "Видна без overview")
+	keys1 <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-done1; err != nil {
+		t.Fatalf("Run with failing overview: %v", err)
+	}
+}
+
+func TestViewRequestRuntimeMetaRefreshesWithStaticOverview(t *testing.T) {
+	profVer := strings.Repeat("f", 64)
+	targetSHA := strings.Repeat("9", 40)
+
+	// With a static /v1/overview on an idle todo request (no file-poll),
+	// GET /acp/v1/requests/{id} changes (switch-executor & candidate commit lifecycle)
+	// update ViewRequest automatically without pressing r.
+	var metaStage atomic.Int64
+	srvMeta := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/overview":
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:     "2026-12-28T19:00:00Z",
+				Projects: []store.OverviewProject{{ID: kanbanProjA, Name: "Alpha", HasRequests: true, OpenCount: 1}},
+				QueuedRequests: []store.OverviewOpenRequest{{
+					ID: kanbanReq1, ProjectID: kanbanProjA, Goal: "Статичный overview", State: "todo", CreatedAt: "2026-12-28T19:00:00Z",
+				}},
+				OpenRequests:  []store.OverviewOpenRequest{},
+				DoneRequests:  []store.OverviewDoneRequest{},
+				OpenQuestions: []store.OverviewQuestion{},
+				Blockers:      []store.OverviewBlocker{},
+			})
+		case "/v1/kanban/tasks":
+			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
+				AsOf:     "2026-12-28T19:00:00Z",
+				Projects: []store.KanbanProject{{ID: kanbanProjA, Name: "Alpha"}},
+				Tasks: []store.KanbanTaskItem{{
+					ID: "req:" + kanbanReq1, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
+					RequestID: kanbanReq1, RequestGoal: "Статичный overview", RequestState: "todo",
+					Title: "Статичный overview", BoardStage: "waiting",
+				}},
+			})
+		case "/acp/v1/requests/" + kanbanReq1:
+			req := domain.Request{
+				ID: kanbanReq1, ProjectID: kanbanProjA, Goal: "Статичный overview",
+				State: "todo", Coordinator: domain.Coordinator,
+			}
+			switch metaStage.Load() {
+			case 0:
+				req.ActiveCandidateCommit = &domain.RequestCandidateCommitSummary{
+					ID: "cc-1", CardID: kanbanCard1, CardVersion: 1, AttemptNo: 1,
+					Status: domain.CandidateCommitSubmitted, UpdatedAt: "2026-12-28T19:00:00Z",
+				}
+			case 1:
+				req.ProfileOverrides = []domain.RequestProfileOverride{{
+					RequestID: kanbanReq1, ScopeKind: domain.ProfileOverrideScopeRole, ScopeValue: domain.ExecutorRoleDeveloper,
+					ProfileName: "codex-alt", ProfileVersion: profVer, AttemptNo: 2, UpdatedAt: "2026-12-28T19:01:00Z",
+				}}
+				req.ActiveCandidateCommit = &domain.RequestCandidateCommitSummary{
+					ID: "cc-1", CardID: kanbanCard1, CardVersion: 1, AttemptNo: 2,
+					Status: domain.CandidateCommitPrepared, TargetSHA: targetSHA, UpdatedAt: "2026-12-28T19:01:00Z",
+				}
+			case 2:
+				req.ProfileOverrides = []domain.RequestProfileOverride{{
+					RequestID: kanbanReq1, ScopeKind: domain.ProfileOverrideScopeRole, ScopeValue: domain.ExecutorRoleDeveloper,
+					ProfileName: "codex-alt", ProfileVersion: profVer, AttemptNo: 2, UpdatedAt: "2026-12-28T19:01:00Z",
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(req)
+		case "/v1/stats/requests/" + kanbanReq1:
+			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+				ProjectID: kanbanProjA, RequestID: kanbanReq1,
+				Window: store.MetricsWindow{AsOf: "2026-12-28T19:00:00Z"},
+				Flow:   store.RequestFlow{State: "todo"},
+			})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "next_after": 0})
+		}
+	}))
+	defer srvMeta.Close()
+
+	c2, err := NewClient(localtest.Daemon(t, srvMeta.URL), "tok-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	scr2 := &recordingScreen{w: 120, h: 30}
+	keys2 := make(chan Key, 8)
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- Run(t.Context(), c2, scr2, keys2, nil, RunConfig{
+			RefreshInterval:    50 * time.Millisecond,
+			ReportLiveInterval: 60 * time.Millisecond,
+			StartOnKanban:      true,
+		})
+	}()
+	waitForScreenText(t, scr2, "Статичный overview")
+	keys2 <- Key{Code: KeyEnter}
+	waitForScreenText(t, scr2, "ожидает фиксации демоном")
+
+	metaStage.Store(1)
+	waitForScreenText(t, scr2, "разработчик → codex-alt")
+	waitForScreenText(t, scr2, "подготовлен к фиксации ветки")
+
+	metaStage.Store(2)
+	deadline := time.Now().Add(3 * time.Second)
+	for strings.Contains(scr2.LastFrame(), "Фиксация кандидата:") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if strings.Contains(scr2.LastFrame(), "Фиксация кандидата:") {
+		t.Fatalf("cleared ActiveCandidateCommit remained stale on ViewRequest:\n%s", scr2.LastFrame())
+	}
+
+	keys2 <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-done2; err != nil {
+		t.Fatalf("Run meta refresh: %v", err)
 	}
 }

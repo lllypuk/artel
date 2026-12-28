@@ -34,7 +34,7 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 	if t == nil {
 		return []styledLine{{text: "  Нет данных канбана задач.", style: ansiDim}}
 	}
-	headerLines := buildKanbanTasksHeader(s, t, width)
+	headerLines := buildKanbanTasksHeader(s, t, width, bodyHeight)
 	if !t.queryMatchesLoaded(s.KanbanTasksLimit) {
 		if t.LoadError != "" {
 			return append(headerLines,
@@ -86,29 +86,31 @@ func kanbanSummaryCounts(tasks []store.KanbanTaskItem) (attention, active, done 
 			key = item.ID
 		}
 		cur := byReq[key]
-		if item.OpenQuestions > 0 || item.Blocked != nil || item.RequestBlocked || item.RequestBlocker != nil || item.UnknownProtocol ||
-			(item.PlanApproval != nil && item.PlanApproval.Required && (item.PlanApproval.Status == domain.PlanApprovalAwaitingApproval || item.PlanApproval.Status == domain.PlanApprovalResearchBlocked)) {
-			cur.attention = true
-		}
 		if domain.IsRequestClosed(item.RequestState) {
 			cur.closed = true
+			cur.attention = false
+		} else if !cur.closed {
+			if item.OpenQuestions > 0 || item.Blocked != nil || item.RequestBlocked || item.RequestBlocker != nil || item.UnknownProtocol ||
+				(item.PlanApproval != nil && item.PlanApproval.Required && (item.PlanApproval.Status == domain.PlanApprovalAwaitingApproval || item.PlanApproval.Status == domain.PlanApprovalResearchBlocked)) {
+				cur.attention = true
+			}
 		}
 		byReq[key] = cur
 	}
 	for _, r := range byReq {
+		if r.closed {
+			done++
+			continue
+		}
 		if r.attention {
 			attention++
 		}
-		if r.closed {
-			done++
-		} else {
-			active++
-		}
+		active++
 	}
 	return attention, active, done
 }
 
-func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width int) []styledLine {
+func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width, bodyHeight int) []styledLine {
 	projName := kanbanProjectName(s, t.Projects, t.ProjectID)
 	countSuffix := fmt.Sprintf("%d", len(t.Tasks))
 	if t.Truncated {
@@ -128,7 +130,7 @@ func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width int) []styledLi
 		}
 	}
 	lines := []styledLine{{text: title, style: ansiBoldCyn}}
-	if t.queryMatchesLoaded(s.KanbanTasksLimit) && len(t.Tasks) > 0 {
+	if bodyHeight >= 9 && t.queryMatchesLoaded(s.KanbanTasksLimit) && len(t.Tasks) > 0 {
 		attn, active, done := kanbanSummaryCounts(t.Tasks)
 		prefix := " "
 		if t.Truncated || t.pageNumber() > 1 {
@@ -438,7 +440,7 @@ func buildColumnCells(col kanbanRenderedCol, colWidth, availRows, visCards int) 
 		moreText := fmt.Sprintf("  ▼ ещё %d", len(col.cards)-endIdx)
 		if len(cells) < availRows {
 			cells = append(cells, styledSpan{text: PadRight(moreText, colWidth), style: ansiDim})
-		} else if len(cells) > 0 {
+		} else if len(cells) > 1 {
 			cells[len(cells)-1] = styledSpan{text: PadRight(moreText, colWidth), style: ansiDim}
 		}
 	}

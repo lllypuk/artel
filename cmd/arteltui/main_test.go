@@ -182,6 +182,15 @@ func (s *captureScreen) WriteFrame(frame string) error {
 
 func (s *captureScreen) Restore() error { return nil }
 
+func (s *captureScreen) firstFrame() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.frames) == 0 {
+		return "", false
+	}
+	return s.frames[0], true
+}
+
 func (s *captureScreen) hasSubstr(want string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -255,21 +264,33 @@ func TestCLIStartsOnKanbanBoard(t *testing.T) {
 		rcCh <- run([]string{"--token-file", tokFile, "--refresh", "200ms"}, pr, os.Stdout, &errOut)
 	}()
 
+	stopAndJoin := func() int {
+		_, _ = pw.Write([]byte("q"))
+		_ = pw.Close()
+		select {
+		case rc := <-rcCh:
+			return rc
+		case <-time.After(3 * time.Second):
+			t.Fatal("arteltui did not exit after 'q'")
+			return -1
+		}
+	}
+
 	deadline := time.After(3 * time.Second)
 	for !scr.hasSubstr("КАНБАН ЗАДАЧ") {
 		select {
 		case <-scr.notify:
 		case <-deadline:
+			_ = stopAndJoin()
 			t.Fatalf("arteltui did not start on Kanban board (stderr=%q)", errOut.String())
 		}
 	}
-	_, _ = pw.Write([]byte("q"))
-	select {
-	case rc := <-rcCh:
-		if rc != 0 {
-			t.Fatalf("expected clean exit 0, got %d (stderr=%q)", rc, errOut.String())
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("arteltui did not exit after 'q'")
+	first, ok := scr.firstFrame()
+	if !ok || !strings.Contains(first, "КАНБАН ЗАДАЧ") || strings.Contains(first, "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ") {
+		_ = stopAndJoin()
+		t.Fatalf("first rendered frame must be Kanban directly, not overview:\n%s", first)
+	}
+	if rc := stopAndJoin(); rc != 0 {
+		t.Fatalf("expected clean exit 0, got %d (stderr=%q)", rc, errOut.String())
 	}
 }
