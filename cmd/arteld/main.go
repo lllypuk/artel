@@ -172,15 +172,48 @@ func runResolvedDaemon(
 		go func() { e := workers.Run(ctx); done <- e; cancel(e) }()
 	}
 	var deliveryGroupOpts []app.DeliveryGroupServiceOption
+	var mergeTrainOpts []app.MergeTrainServiceOption
+	mergeTrainOpts = append(mergeTrainOpts, app.WithMergeTrainCheckAdmission(checkLocks))
 	if opts.acpPath != "" {
-		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(app.NewDeliveryUnitCheckRunnerFromRuntime(database, runtime)))
+		checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(database, runtime).WithCleanupLock(cleanupLock)
+		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(checkRunner))
+		mergeTrainOpts = append(mergeTrainOpts,
+			app.WithMergeTrainRuntime(runtime),
+			app.WithMergeTrainCheckRunner(checkRunner),
+			app.WithMergeTrainReviewRunner(app.NewTrustedMergeTrainReviewRunner(database, runtime, opts.paths, cleanupLock, checkLocks)),
+		)
 	}
 	deliveryGroups := app.NewDeliveryGroupService(database, workspaces, deliveryGroupOpts...)
-	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, deliveryGroups, claimActivity, token, opts.observerPath, out, checkLocks, publish, startWorkers)
+	mergeTrain := app.NewMergeTrainService(database, workspaces, mergeTrainOpts...)
+	var mtDone chan error
+	startAllWorkers := func() {
+		startWorkers()
+		if opts.acpPath == "" {
+			return
+		}
+		mtDone = make(chan error, 1)
+		go func() {
+			e := mergeTrain.Run(ctx)
+			mtDone <- e
+			if e != nil {
+				cancel(e)
+			}
+		}()
+	}
+	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, deliveryGroups, mergeTrain, claimActivity, token, opts.observerPath, out, checkLocks, publish, startAllWorkers)
 	cancel(nil)
 	var workerErr error
 	if done != nil {
 		workerErr = <-done
+	}
+	if mtDone != nil {
+		if mtErr := <-mtDone; mtErr != nil {
+			if errors.Is(mtErr, acp.ErrCleanupPending) {
+				workerErr = mtErr
+			} else if !errors.Is(mtErr, context.Canceled) && workerErr == nil {
+				workerErr = mtErr
+			}
+		}
 	}
 	if errors.Is(context.Cause(ctx), errDaemonLockLost) {
 		_, _ = fmt.Fprintln(errOut, "arteld:", errDaemonLockLost)
@@ -244,7 +277,7 @@ func guardAdmission(check func() error, next http.Handler) http.Handler {
 	})
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, deliveryGroups *app.DeliveryGroupService, claimActivity *app.ACPClaimActivityTracker, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, deliveryGroups *app.DeliveryGroupService, mergeTrain *app.MergeTrainService, claimActivity *app.ACPClaimActivityTracker, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -260,7 +293,10 @@ func serveListeners(ctx context.Context, listener net.Listener, record local.Dae
 	if deliveryGroups == nil {
 		deliveryGroups = app.NewDeliveryGroupService(database, workspaces)
 	}
-	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithDeliveryGroups(deliveryGroups), api.WithClaimActivity(claimActivity)), record)
+	if mergeTrain == nil {
+		mergeTrain = app.NewMergeTrainService(database, workspaces)
+	}
+	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithDeliveryGroups(deliveryGroups), api.WithMergeTrain(mergeTrain), api.WithClaimActivity(claimActivity)), record)
 	server := &http.Server{BaseContext: baseContext, TLSConfig: tlsConfig, Handler: guardAdmission(checkLocks, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	if err = publish(); err != nil {
 		return err

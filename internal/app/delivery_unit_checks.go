@@ -62,10 +62,21 @@ type ProjectDeliveryChecks struct {
 // command directly inside an isolated detached checkout after verifying
 // detached HEAD and AssembledRevision both before and after execution.
 type TrustedDeliveryUnitCheckRunner struct {
-	projects map[string]ProjectDeliveryChecks
-	runtime  *ACPRuntime
-	store    *store.Store
-	gitBin   string
+	projects    map[string]ProjectDeliveryChecks
+	runtime     *ACPRuntime
+	store       *store.Store
+	gitBin      string
+	cleanupLock *os.File
+}
+
+// WithCleanupLock attaches the daemon cleanup lock inherited by supervised
+// delivery check processes so startup recovery waits while descendants drain.
+func (r *TrustedDeliveryUnitCheckRunner) WithCleanupLock(lock *os.File) *TrustedDeliveryUnitCheckRunner {
+	if r == nil {
+		return nil
+	}
+	r.cleanupLock = lock
+	return r
 }
 
 func buildProjectDeliveryChecks(cfg acp.Config) map[string]ProjectDeliveryChecks {
@@ -223,7 +234,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 		return DeliveryUnitCheckOutcome{}, err
 	}
 	runCommand := append([]string{stableExec}, spec.Command[1:]...)
-	exitCode, err := executeIsolatedDeliveryCheck(ctx, req.Workdir, runCommand, effectiveTimeout, protected)
+	exitCode, err := executeIsolatedDeliveryCheck(ctx, req.Workdir, runCommand, effectiveTimeout, protected, r.cleanupLock)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
@@ -246,7 +257,10 @@ func (r *TrustedDeliveryUnitCheckRunner) verifyDeliveryBinding(ctx context.Conte
 	if r.store == nil {
 		return nil
 	}
-	binding, bound, err := r.store.ProjectACPBinding(ctx, req.ProjectID)
+	binding, bound, err := r.store.DispatchProjectACPBinding(ctx, req.ProjectID, req.ProjectRoot)
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		return domain.Conflict("project registration is archived or root changed before check dispatch")
+	}
 	if err != nil || !bound {
 		return err
 	}
@@ -652,7 +666,7 @@ func runTrustedCheckGit(ctx context.Context, gitBin, workdir string, args ...str
 	return "", -1, err
 }
 
-func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command []string, timeout time.Duration, protected []string) (int, error) {
+func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command []string, timeout time.Duration, protected []string, cleanupLock *os.File) (int, error) {
 	ephemeralRoot, privateHome, privateTmp, err := createEphemeralCheckDirs(protected)
 	if err != nil {
 		return -1, fmt.Errorf("%w: could not prepare private check environment", ErrDeliveryCheckLaunch)
@@ -668,6 +682,7 @@ func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command [
 		Env:            buildDeliveryCheckEnv(privateHome, privateTmp),
 		MaxStdoutBytes: 1,
 		MaxStderrBytes: 1,
+		CleanupLock:    cleanupLock,
 	})
 	if runCtx.Err() != nil {
 		ctxMapped := mapCheckContextError(runCtx.Err())

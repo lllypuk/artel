@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -108,14 +109,15 @@ func TestMigrateV40ToV41PlanApproval(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 	assertV41UpgradedSchema(t, reopened, proj.ID, req.ID)
 
-	if _, err := reopened.db.ExecContext(ctx, "PRAGMA user_version=42"); err != nil {
+	futureVersion := schemaVersion + 1
+	if _, err := reopened.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", futureVersion)); err != nil {
 		t.Fatal(err)
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(ctx, dbPath); err == nil {
-		t.Fatal("expected Open to fail closed on future schema version 42")
+		t.Fatalf("expected Open to fail closed on future schema version %d", futureVersion)
 	}
 }
 
@@ -123,8 +125,8 @@ func assertV41UpgradedSchema(t *testing.T, s *Store, projID, reqID string) {
 	t.Helper()
 	ctx := t.Context()
 	var version int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 41 {
-		t.Fatalf("user_version=%d err=%v, want 41", version, err)
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("user_version=%d err=%v, want %d", version, err, schemaVersion)
 	}
 	var seq int64
 	if err := s.db.QueryRowContext(ctx, "SELECT seq FROM request_events WHERE request_id=?", reqID).Scan(&seq); err != nil || seq != 7 {

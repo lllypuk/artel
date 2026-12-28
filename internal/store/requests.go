@@ -410,6 +410,11 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 		if t.request.State != "todo" {
 			return RequestMutationPlan{}, domain.Conflict("request already started")
 		}
+		if waitingDep, err := hasUnmergedMergeTrainDependenciesTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return RequestMutationPlan{}, err
+		} else if waitingDep {
+			return RequestMutationPlan{}, domain.Conflict("request waits for predecessor merge train item to merge into target branch")
+		}
 		return RequestMutationPlan{
 			NeedsWorkspaceOp: true,
 			Action:           "start",
@@ -781,6 +786,11 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		if t.request.State != "todo" {
 			return nil, domain.Conflict("request already started")
 		}
+		if waitingDep, err := hasUnmergedMergeTrainDependenciesTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return nil, err
+		} else if waitingDep {
+			return nil, domain.Conflict("request waits for predecessor merge train item to merge into target branch")
+		}
 		ws, err := t.loadOptionalWorkspace()
 		if err != nil {
 			return nil, err
@@ -953,6 +963,9 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 		return nil, err
 	}
 	if err := t.recordFlowLocalClose(in.Revision); err != nil {
+		return nil, err
+	}
+	if err := syncMergeTrainOnRequestClosedTx(t.ctx, t.tx, t.RequestID, in.Revision, t.now); err != nil {
 		return nil, err
 	}
 	return t.request, nil

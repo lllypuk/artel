@@ -38,6 +38,7 @@ type serverConfig struct {
 	projectAttachment *app.ProjectAttachmentService
 	revisionDelivery  *app.RevisionDeliveryService
 	deliveryGroups    *app.DeliveryGroupService
+	mergeTrain        *app.MergeTrainService
 	claimActivity     *app.ACPClaimActivityTracker
 }
 
@@ -114,6 +115,9 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.deliveryGroups == nil {
 		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
 	}
+	if cfg.mergeTrain == nil {
+		cfg.mergeTrain = app.NewMergeTrainService(s, cfg.workspaces)
+	}
 	a := &server{ctx: ctx, store: s, app: app.NewWithRuntime(s, cfg.runtime)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -128,6 +132,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountProjects(ctx, mux, s, cfg.readiness, cfg.projectAttachment, cfg.workspaces)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
+	mountMergeTrain(mux, cfg.mergeTrain)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

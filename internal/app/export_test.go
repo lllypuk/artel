@@ -86,3 +86,16 @@ func SetRunACPForTest(fn func(context.Context, acp.Turn) (acp.TurnObservation, e
 		runACP = prev
 	}
 }
+
+// SetAfterChecksHookForTest installs a deterministic test hook invoked right
+// after candidate verification completes and before the post-check drift check.
+func (s *MergeTrainService) SetAfterChecksHookForTest(fn func(itemID string, candidateGen int64)) {
+	s.afterChecksHook = fn
+}
+
+// SetPollIntervalForTest overrides the MergeTrainService background poll cadence.
+func (s *MergeTrainService) SetPollIntervalForTest(d time.Duration) {
+	if d > 0 {
+		s.pollInterval = d
+	}
+}

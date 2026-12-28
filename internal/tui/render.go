@@ -158,6 +158,8 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
 	case ViewFlow:
 		return renderFlowBody(s, cur, width, bodyHeight)
+	case ViewMergeTrain:
+		return renderMergeTrainBody(s, cur, width, bodyHeight)
 	case ViewInbox:
 		return renderInboxBody(s, cur, width, bodyHeight)
 	case ViewConfirmWrite:
@@ -304,6 +306,8 @@ func renderFooter(s *State, width int) styledLine {
 		return styledLine{text: formatKanbanTasksFooter(cur.KanbanTasks, width), style: ansiReverse}
 	case ViewFlow:
 		return styledLine{text: formatFlowFooter(cur.Flow, width), style: ansiReverse}
+	case ViewMergeTrain:
+		return styledLine{text: formatMergeTrainFooter(cur.MergeTrain, width), style: ansiReverse}
 	case ViewInbox:
 		return styledLine{text: formatInboxFooter(s.WriteEnabled, width), style: ansiReverse}
 	case ViewConfirmWrite:
@@ -1200,6 +1204,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  b / t              — открыть канбан задач",
 		"  i                  — открыть «Входящие» (вопросы, планы, блокировки)",
 		"  f                  — открыть экран «Поток задач»",
+		"  m                  — открыть экран «Очередь MR» (только наблюдение)",
 		"",
 		"В деталях, «Время и ревью», «Приёмка и помощь», агентах, сравнении и истории карточки:",
 		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
@@ -1222,6 +1227,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  Enter              — открыть детали запроса выбранной задачи",
 		"  f                  — переключить фильтр проекта",
 		"  i                  — открыть «Входящие»",
+		"  m                  — открыть экран «Очередь MR»",
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",
 		"",

@@ -792,6 +792,15 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
  AND ` + requestSupportedProtocolSQL + `
  AND (coalesce(json_extract(r.record,'$.plan_approval.required'),0)=0 OR coalesce(json_extract(r.record,'$.plan_approval.status'),'')='approved')
+ AND NOT EXISTS (
+  SELECT 1 FROM merge_train_items mti
+  JOIN json_each(mti.depends_on_json) dep
+  JOIN merge_train_items dep_item ON dep_item.id=dep.value
+  WHERE mti.current_request_id=r.id
+   AND mti.state!='cancelled'
+   AND json_extract(r.record,'$.state')='todo'
+   AND dep_item.state!='merged'
+ )
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
@@ -1480,6 +1489,9 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 		return err
 	}
 	if err := s.RecoverDeliveryUnitDeliveries(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverMergeTrain(ctx); err != nil {
 		return err
 	}
 	if err := s.recoverSetupACP(ctx); err != nil {

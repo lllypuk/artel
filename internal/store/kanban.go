@@ -80,43 +80,44 @@ type KanbanBlocker struct {
 
 // KanbanTaskItem is one Kanban task row on GET /v1/kanban/tasks (either a card or a cardless request).
 type KanbanTaskItem struct {
-	ID               string                      `json:"id"`
-	Kind             string                      `json:"kind"`
-	ProjectID        string                      `json:"project_id"`
-	ProjectName      string                      `json:"project_name"`
-	RequestID        string                      `json:"request_id"`
-	RequestGoal      string                      `json:"request_goal"`
-	RequestState     string                      `json:"request_state"`
-	ProtocolVersion  string                      `json:"protocol_version,omitempty"`
-	UnknownProtocol  bool                        `json:"unknown_protocol,omitempty"`
-	CardID           *string                     `json:"card_id"`
-	CardTitle        *string                     `json:"card_title"`
-	CardStage        *string                     `json:"card_stage"`
-	CardVersion      int64                       `json:"card_version"`
-	CardReviewStatus string                      `json:"card_review_status,omitempty"`
-	CardReviewRound  int                         `json:"card_review_round,omitempty"`
-	CardRevision     string                      `json:"card_revision,omitempty"`
-	ResponsibleRole  string                      `json:"responsible_role,omitempty"`
-	ResponsibleActor string                      `json:"responsible_actor,omitempty"`
-	Title            string                      `json:"title"`
-	BoardStage       string                      `json:"board_stage"`
-	StageDetail      string                      `json:"stage_detail"`
-	ClosedExternal   bool                        `json:"closed_external"`
-	UnknownStage     bool                        `json:"unknown_stage"`
-	InConsultation   bool                        `json:"in_consultation"`
-	WaitReason       string                      `json:"wait_reason,omitempty"`
-	CardDependencies []KanbanCardDependency      `json:"card_dependencies"`
-	Running          *OverviewRunning            `json:"running"`
-	RequestRunning   *OverviewRunning            `json:"request_running,omitempty"`
-	Queued           *KanbanQueued               `json:"queued"`
-	Blocked          *KanbanBlocker              `json:"blocked"`
-	RequestBlocked   bool                        `json:"request_blocked"`
-	RequestBlocker   *KanbanBlocker              `json:"request_blocker,omitempty"`
-	ActiveReview     *OverviewReview             `json:"active_review"`
-	LatestReview     *OverviewReview             `json:"latest_review"`
-	OpenQuestions    int                         `json:"open_questions"`
-	PlanApproval     *domain.RequestPlanApproval `json:"plan_approval,omitempty"`
-	CreatedAt        string                      `json:"created_at"`
+	ID               string                          `json:"id"`
+	Kind             string                          `json:"kind"`
+	ProjectID        string                          `json:"project_id"`
+	ProjectName      string                          `json:"project_name"`
+	RequestID        string                          `json:"request_id"`
+	RequestGoal      string                          `json:"request_goal"`
+	RequestState     string                          `json:"request_state"`
+	ProtocolVersion  string                          `json:"protocol_version,omitempty"`
+	UnknownProtocol  bool                            `json:"unknown_protocol,omitempty"`
+	CardID           *string                         `json:"card_id"`
+	CardTitle        *string                         `json:"card_title"`
+	CardStage        *string                         `json:"card_stage"`
+	CardVersion      int64                           `json:"card_version"`
+	CardReviewStatus string                          `json:"card_review_status,omitempty"`
+	CardReviewRound  int                             `json:"card_review_round,omitempty"`
+	CardRevision     string                          `json:"card_revision,omitempty"`
+	ResponsibleRole  string                          `json:"responsible_role,omitempty"`
+	ResponsibleActor string                          `json:"responsible_actor,omitempty"`
+	Title            string                          `json:"title"`
+	BoardStage       string                          `json:"board_stage"`
+	StageDetail      string                          `json:"stage_detail"`
+	ClosedExternal   bool                            `json:"closed_external"`
+	UnknownStage     bool                            `json:"unknown_stage"`
+	InConsultation   bool                            `json:"in_consultation"`
+	WaitReason       string                          `json:"wait_reason,omitempty"`
+	CardDependencies []KanbanCardDependency          `json:"card_dependencies"`
+	Running          *OverviewRunning                `json:"running"`
+	RequestRunning   *OverviewRunning                `json:"request_running,omitempty"`
+	Queued           *KanbanQueued                   `json:"queued"`
+	Blocked          *KanbanBlocker                  `json:"blocked"`
+	RequestBlocked   bool                            `json:"request_blocked"`
+	RequestBlocker   *KanbanBlocker                  `json:"request_blocker,omitempty"`
+	ActiveReview     *OverviewReview                 `json:"active_review"`
+	LatestReview     *OverviewReview                 `json:"latest_review"`
+	OpenQuestions    int                             `json:"open_questions"`
+	PlanApproval     *domain.RequestPlanApproval     `json:"plan_approval,omitempty"`
+	MergeTrain       *domain.KanbanMergeTrainSummary `json:"merge_train,omitempty"`
+	CreatedAt        string                          `json:"created_at"`
 }
 
 // KanbanTasksReport is the bounded response for GET /v1/kanban/tasks.
@@ -152,6 +153,7 @@ type kanbanReqEnrich struct {
 	activeChecks map[string]bool
 	accBlock     map[string]*ovAcceptanceBlock
 	openQuestion map[string]int
+	mergeTrain   map[string]*domain.KanbanMergeTrainSummary
 }
 
 // ValidKanbanTaskCursor reports whether raw is a canonical "<tier>:<req_rowid>:<card_rowid>" cursor.
@@ -512,6 +514,7 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		activeChecks: make(map[string]bool),
 		accBlock:     make(map[string]*ovAcceptanceBlock),
 		openQuestion: make(map[string]int),
+		mergeTrain:   make(map[string]*domain.KanbanMergeTrainSummary),
 	}
 	if len(reqIDs) == 0 {
 		return e, nil
@@ -558,7 +561,17 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		for rid, blk := range accBlk {
 			e.accBlock[rid] = blk
 		}
-		return loadKanbanOpenQuestionCountsChunk(ctx, tx, chunk, e.openQuestion)
+		if err := loadKanbanOpenQuestionCountsChunk(ctx, tx, chunk, e.openQuestion); err != nil {
+			return err
+		}
+		mt, err := loadMergeTrainKanbanSummariesTx(ctx, tx, chunk)
+		if err != nil {
+			return err
+		}
+		for rid, summary := range mt {
+			e.mergeTrain[rid] = summary
+		}
+		return nil
 	})
 	return e, err
 }
@@ -751,6 +764,7 @@ func buildKanbanTaskItem(
 		ActiveReview:     activeRev,
 		LatestReview:     latestRev,
 		OpenQuestions:    openQ,
+		MergeTrain:       enrich.mergeTrain[req.ID],
 		CreatedAt:        req.CreatedAt,
 	}
 

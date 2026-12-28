@@ -18,50 +18,42 @@ import (
 
 var discoverDaemon = local.DiscoverDaemon
 
+var subcommands = map[string]func([]string, io.Writer, io.Writer) int{
+	"init":            initCmd,
+	"projects":        projectsCmd,
+	"requests":        requests,
+	"mcp":             runMCP,
+	"flow":            flowCmd,
+	"delivery-groups": deliveryGroupsCmd,
+	"merge-train":     mergeTrainCmd,
+	"notifications":   notificationsCmd,
+	"callbacks":       callbacksCmd,
+	"block-reactions": blockReactionsCmd,
+	"stats":           stats,
+	"observer":        observer,
+	"delivery":        delivery,
+	"results":         results,
+	"reviews":         reviews,
+}
+
 func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | mcp --help | flow --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|flow|request|reviews|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | mcp --help | flow --help | delivery-groups --help | merge-train --help | notifications --help | callbacks --help | block-reactions --help | stats project|flow|request|reviews|task|agents [flags]")
 		case "--version":
-			return printOutput(out, "artelctl 0.4.0")
+			return printOutput(out, "artelctl 0.5.0")
 		}
 	}
 	if len(args) > 0 {
-		switch args[0] {
-		case "init":
-			return initCmd(args[1:], out, errOut)
-		case "projects":
-			return projectsCmd(args[1:], out, errOut)
-		case "requests":
-			return requests(args[1:], out, errOut)
-		case "mcp":
-			return runMCP(args[1:], out, errOut)
-		case "flow":
-			return flowCmd(args[1:], out, errOut)
-		case "delivery-groups":
-			return deliveryGroupsCmd(args[1:], out, errOut)
-		case "notifications":
-			return notificationsCmd(args[1:], out, errOut)
-		case "callbacks":
-			return callbacksCmd(args[1:], out, errOut)
-		case "block-reactions":
-			return blockReactionsCmd(args[1:], out, errOut)
-		case "stats":
-			return stats(args[1:], out, errOut)
-		case "observer":
-			return observer(args[1:], out, errOut)
-		case "delivery":
-			return delivery(args[1:], out, errOut)
-		case "results":
-			return results(args[1:], out, errOut)
-		case "reviews":
-			return reviews(args[1:], out, errOut)
-		case "status", "snapshot":
+		if fn, ok := subcommands[args[0]]; ok {
+			return fn(args[1:], out, errOut)
+		}
+		if args[0] == "status" || args[0] == "snapshot" {
 			return diagnostic(args, out, errOut)
 		}
 	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, init, status, snapshot, observer, delivery, results, reviews, projects, requests, mcp, flow, delivery-groups, notifications, callbacks, block-reactions or stats")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, init, status, snapshot, observer, delivery, results, reviews, projects, requests, mcp, flow, delivery-groups, merge-train, notifications, callbacks, block-reactions or stats")
 	return 2
 }
 

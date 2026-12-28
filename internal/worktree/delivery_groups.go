@@ -364,6 +364,11 @@ func (m Manager) ReconcileDeliveryUnitRefIntent(ctx context.Context, projectRoot
 	return m.ReconcileDeliveryUnitRefIntentVerified(ctx, projectRoot, "", nil, intent)
 }
 
+func isManagedDeliveryBranch(branch string) bool {
+	return strings.HasPrefix(branch, DeliveryUnitBranchPrefix) ||
+		strings.HasPrefix(branch, domain.MergeTrainBranchPrefix)
+}
+
 // ReconcileDeliveryUnitRefIntentVerified verifies the pinned source repository
 // identity and ready member bindings before reading or reconciling a persisted
 // crash-recovery ref transition intent, refusing any ref mutation if the
@@ -374,7 +379,7 @@ func (m Manager) ReconcileDeliveryUnitRefIntentVerified(
 	members []DeliverySourceMember,
 	intent store.DeliveryUnitRefIntent,
 ) error {
-	if !strings.HasPrefix(intent.DeliveryBranch, DeliveryUnitBranchPrefix) || !domain.ValidDeliveryBranchName(intent.DeliveryBranch) {
+	if !isManagedDeliveryBranch(intent.DeliveryBranch) || !domain.ValidDeliveryBranchName(intent.DeliveryBranch) {
 		return fmt.Errorf("%w: invalid delivery branch in ref intent", ErrInvalidInput)
 	}
 	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, members)
@@ -806,8 +811,8 @@ func validateDeliveryBranchPair(targetBranch, deliveryBranch string) error {
 	if !domain.ValidDeliveryBranchName(targetBranch) || !domain.ValidDeliveryBranchName(deliveryBranch) {
 		return fmt.Errorf("%w: valid target and delivery branch names required", ErrInvalidInput)
 	}
-	if !strings.HasPrefix(deliveryBranch, DeliveryUnitBranchPrefix) || deliveryBranch == targetBranch {
-		return fmt.Errorf("%w: delivery branch must be isolated under %s and distinct from target branch", ErrInvalidInput, DeliveryUnitBranchPrefix)
+	if !isManagedDeliveryBranch(deliveryBranch) || deliveryBranch == targetBranch {
+		return fmt.Errorf("%w: delivery branch must be isolated under %s or %s and distinct from target branch", ErrInvalidInput, DeliveryUnitBranchPrefix, domain.MergeTrainBranchPrefix)
 	}
 	return nil
 }
@@ -853,7 +858,16 @@ func verifyDeliveryBranchOwnership(branch, expectedPrev, actualPrev string, exis
 	if !validSHAForFormat(expectedPrev, objectFormat) {
 		return fmt.Errorf("%w: invalid expected previous delivery branch SHA", ErrInvalidInput)
 	}
-	if !exists || actualPrev != expectedPrev {
+	if !exists {
+		// Allow atomic recreation of a deleted local merge-train staging branch
+		// (artel/mr/<id>) during fresh re-assembly while still rejecting any
+		// existing ref whose tip disagrees with expectedPrev.
+		if strings.HasPrefix(branch, domain.MergeTrainBranchPrefix) {
+			return nil
+		}
+		return fmt.Errorf("%w: delivery branch %s tip %q does not match recorded owner revision %s", ErrBranchMismatch, branch, actualPrev, expectedPrev)
+	}
+	if actualPrev != expectedPrev {
 		return fmt.Errorf("%w: delivery branch %s tip %q does not match recorded owner revision %s", ErrBranchMismatch, branch, actualPrev, expectedPrev)
 	}
 	return nil
@@ -1278,7 +1292,7 @@ func zeroSHAForFormat(objectFormat string) string {
 }
 
 func publishBranchRefAtomic(ctx context.Context, projectRoot, objectFormat, branch, newRev, prevRev string, prevExists bool) error {
-	if !strings.HasPrefix(branch, DeliveryUnitBranchPrefix) {
+	if !isManagedDeliveryBranch(branch) {
 		return fmt.Errorf("%w: refusing to update non-delivery branch %s", ErrInvalidInput, branch)
 	}
 	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
@@ -1300,7 +1314,7 @@ func publishBranchRefAtomic(ctx context.Context, projectRoot, objectFormat, bran
 }
 
 func deleteBranchRefIfMatch(ctx context.Context, projectRoot, branch, expectRev string) error {
-	if !strings.HasPrefix(branch, DeliveryUnitBranchPrefix) {
+	if !isManagedDeliveryBranch(branch) {
 		return fmt.Errorf("%w: refusing to delete non-delivery branch %s", ErrInvalidInput, branch)
 	}
 	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
@@ -1321,7 +1335,7 @@ func rollbackBranchRef(projectRoot, branch, createdRev, prevRev string, prevExis
 }
 
 func rollbackBranchRefErr(ctx context.Context, projectRoot, branch, createdRev, prevRev string, prevExists bool) error {
-	if !strings.HasPrefix(branch, DeliveryUnitBranchPrefix) {
+	if !isManagedDeliveryBranch(branch) {
 		return fmt.Errorf("%w: refusing to rollback non-delivery branch %s", ErrInvalidInput, branch)
 	}
 	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {

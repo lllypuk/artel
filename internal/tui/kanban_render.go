@@ -617,6 +617,7 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 		parts = append(parts, fmt.Sprintf("ждёт карт.:%d", cardDeps))
 		setWarn(ansiYellow)
 	}
+	parts = appendTaskSecondaryMergeTrain(item, parts, setWarn)
 	if item.CardRevision != "" && !item.UnknownProtocol {
 		parts = append(parts, "карт."+ShortID(item.CardRevision))
 	}
@@ -630,6 +631,14 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 		return "Запрос " + ShortID(item.RequestID), ansiDim
 	}
 	return strings.Join(parts, " · "), style
+}
+
+func appendTaskSecondaryMergeTrain(item store.KanbanTaskItem, parts []string, setWarn func(string)) []string {
+	if item.MergeTrain == nil || item.MergeTrain.Label == "" {
+		return parts
+	}
+	setWarn(mergeTrainStateStyle(item.MergeTrain.State))
+	return append(parts, SanitizeInline(item.MergeTrain.Label))
 }
 
 func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, secret string) []styledLine {
@@ -764,6 +773,7 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 	if cd := countUnsatisfiedCardDeps(item.CardDependencies); cd > 0 {
 		details = append(details, fmt.Sprintf("завис. карточек: %d", cd))
 	}
+	details = appendTaskPreviewMergeTrainDetails(details, item.MergeTrain, secret)
 	if item.Kind == "card" && item.RequestGoal != "" {
 		details = append(details, "запрос: "+SanitizeInline(RedactSecret(item.RequestGoal, secret)))
 	}
@@ -935,11 +945,13 @@ func formatKanbanTasksFooter(t *KanbanTasksState, width int) string {
 	var candidates []string
 	if t != nil && t.GroupByRequest {
 		candidates = []string{
+			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали · m очередь MR · f проект · [/] стр. · Esc назад · r · ? · q",
 			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали · f проект · [/] стр. · Esc назад · r · ? · q",
 			" ↑/↓ · ←/→ сверн. · v кол. · Enter · f пр. · [/] · Esc · q",
 		}
 	} else {
 		candidates = []string{
+			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали · m очередь MR · f проект · [/] стр. · Esc · r · ? · q",
 			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали · f проект · [/] стр. · Esc · r · ? · q",
 			" ←/→ кол. · ↑/↓ · v запр. · Enter детали · f проект · [/] стр. · Esc назад · r · ? · q",
 			" ←/→ · ↑/↓ · v · Enter · f пр. · [/] · Esc · q",
@@ -953,8 +965,35 @@ func formatKanbanTasksFooter(t *KanbanTasksState, width int) string {
 	return candidates[len(candidates)-1]
 }
 
+func appendTaskPreviewMergeTrainDetails(details []string, mt *domain.KanbanMergeTrainSummary, secret string) []string {
+	if mt == nil {
+		return details
+	}
+	label := SanitizeInline(RedactSecret(mt.Label, secret))
+	if label != "" {
+		details = append(details, "MR: "+label)
+	}
+	if mt.QueuePosition > 0 && mt.State != domain.MergeTrainStateMerged {
+		details = append(details, fmt.Sprintf("поз. #%d", mt.QueuePosition))
+	}
+	if mt.BaseRevision != "" {
+		details = append(details, "база: "+ShortID(SanitizeInline(RedactSecret(mt.BaseRevision, secret))))
+	}
+	if mt.CIStatus != "" && mt.CIStatus != domain.MergeTrainCINone {
+		details = append(details, "CI: "+mergeTrainCIStatusRU(mt.CIStatus))
+	}
+	if mt.MergedRevision != "" {
+		details = append(details, "merge: "+ShortID(SanitizeInline(RedactSecret(mt.MergedRevision, secret))))
+	}
+	if mt.MRURL != "" {
+		details = append(details, SanitizeInline(RedactSecret(mt.MRURL, secret)))
+	}
+	return details
+}
+
 func formatMainFooter(width int) string {
 	candidates := []string{
+		" ↑/↓ выбор · b/t канбан · m очередь MR · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход",
 		" ↑/↓ выбор · b/t канбан · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход",
 		" ↑/↓ выбор · b/t канбан · Tab · Enter · c завершённые · r обновить · ? справка · q выход",
 		" ↑/↓ · b/t канбан · Enter · c заверш. · r · ? · q",

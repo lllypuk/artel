@@ -145,13 +145,97 @@ func (s *Store) RequestPinnedBase(ctx context.Context, requestID string) (baseRe
 	}
 	err = tx.QueryRowContext(ctx, `SELECT pinned_base_revision, pinned_repo_common_dir
  FROM request_continuations WHERE request_id=?`, requestID).Scan(&baseRev, &repoCommonDir)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, tx.Commit()
+	if err == nil {
+		return baseRev, repoCommonDir, true, tx.Commit()
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, err
+	}
+	// Fallback: if this request is queued on a task merge train with a single
+	// confirmed merged predecessor, pin that revision directly. When multiple
+	// distinct predecessors exist, callers resolve the containing base commit by
+	// Git ancestry via RequestMergeTrainPredecessorRevisions.
+	revs, _, err := mergeTrainPredecessorRevisionsTx(ctx, tx, requestID)
 	if err != nil {
 		return "", "", false, err
 	}
-	return baseRev, repoCommonDir, true, tx.Commit()
+	if len(revs) != 1 {
+		return "", "", false, tx.Commit()
+	}
+	return revs[0], "", true, tx.Commit()
+}
+
+// RequestMergeTrainPredecessorRevisions returns every distinct confirmed merged
+// predecessor revision for a merge-train dependent request (empty when the
+// request has a continuation parent or no merged merge-train dependencies).
+func (s *Store) RequestMergeTrainPredecessorRevisions(ctx context.Context, requestID string) ([]string, error) {
+	revs, _, err := s.RequestMergeTrainPredecessors(ctx, requestID)
+	return revs, err
+}
+
+// RequestMergeTrainPredecessors returns every distinct confirmed merged
+// predecessor revision and the queued merge-train target branch for a
+// merge-train dependent request.
+func (s *Store) RequestMergeTrainPredecessors(ctx context.Context, requestID string) ([]string, string, error) {
+	if !observerUUID(requestID) {
+		return nil, "", domain.Invalid("canonical request UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	cont, _, err := loadRequestContinuationTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, "", err
+	}
+	if cont != nil {
+		return nil, "", tx.Commit()
+	}
+	revs, targetBranch, err := mergeTrainPredecessorRevisionsTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, "", err
+	}
+	return revs, targetBranch, tx.Commit()
+}
+
+func mergeTrainPredecessorRevisionsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]string, string, error) {
+	hasMT, err := hasTable(ctx, tx, "merge_train_items")
+	if err != nil || !hasMT {
+		return nil, "", err
+	}
+	var targetBranch, depsJSON string
+	err = tx.QueryRowContext(ctx,
+		"SELECT target_branch, depends_on_json FROM merge_train_items WHERE current_request_id=? AND state!='cancelled' ORDER BY seq DESC LIMIT 1",
+		requestID,
+	).Scan(&targetBranch, &depsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var deps []string
+	if err := json.Unmarshal([]byte(depsJSON), &deps); err != nil || len(deps) == 0 {
+		return nil, "", nil
+	}
+	revs := make([]string, 0, len(deps))
+	for _, depID := range deps {
+		var depState, mergedRev string
+		if qErr := tx.QueryRowContext(ctx,
+			"SELECT state, merged_revision FROM merge_train_items WHERE id=?",
+			depID,
+		).Scan(&depState, &mergedRev); qErr != nil {
+			return nil, "", qErr
+		}
+		if depState != string(domain.MergeTrainStateMerged) || !validRevision(mergedRev) {
+			return nil, "", nil
+		}
+		if !slices.Contains(revs, mergedRev) {
+			revs = append(revs, mergedRev)
+		}
+	}
+	return revs, targetBranch, nil
 }
 
 // LoadFollowUpParent reads the durable parent request and its workspace binding

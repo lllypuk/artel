@@ -47,6 +47,14 @@ type PinnedBaseStore interface {
 	RequestPinnedBase(ctx context.Context, requestID string) (baseRev, repoCommonDir string, pinned bool, err error)
 }
 
+// MergeTrainPredecessorStore is optionally implemented by BindingStore to supply
+// all confirmed merged predecessor revisions and target branch for a merge-train
+// dependent request so Manager can fetch missing commits and choose a base
+// containing every predecessor by Git ancestry.
+type MergeTrainPredecessorStore interface {
+	RequestMergeTrainPredecessors(ctx context.Context, requestID string) ([]string, string, error)
+}
+
 // VerifiedWorkspace holds a validated workspace binding alongside its current
 // verified worktree HEAD and branch tip commits.
 type VerifiedWorkspace struct {
@@ -141,31 +149,9 @@ func (m Manager) pinNewWorkspace(ctx context.Context, requestID, projectRoot, br
 	if err := rejectPathOverlaps(worktreesRoot, expectedPath, m.DataDir, projectRoot, repo.commonDir, m.ForbiddenRoots); err != nil {
 		return store.RequestWorkspace{}, false, err
 	}
-	var base string
-	if pbs, ok := m.Store.(PinnedBaseStore); ok {
-		pinnedBase, pinnedCommonDir, pinned, pErr := pbs.RequestPinnedBase(ctx, requestID)
-		if pErr != nil {
-			return store.RequestWorkspace{}, false, pErr
-		}
-		if pinned {
-			if pinnedCommonDir != "" && repo.commonDir != pinnedCommonDir {
-				return store.RequestWorkspace{}, false, fmt.Errorf("%w: pinned continuation repo %s != %s", ErrRepositoryMismatch, pinnedCommonDir, repo.commonDir)
-			}
-			okCommit, cErr := isCommitObject(ctx, defaultGitTimeout, projectRoot, pinnedBase, repo.objectFormat)
-			if cErr != nil {
-				return store.RequestWorkspace{}, false, cErr
-			}
-			if !okCommit {
-				return store.RequestWorkspace{}, false, fmt.Errorf("%w: pinned base commit %s unavailable", ErrInvalidRepository, pinnedBase)
-			}
-			base = pinnedBase
-		}
-	}
-	if base == "" {
-		base, err = resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
-		if err != nil {
-			return store.RequestWorkspace{}, false, err
-		}
+	base, verifiedPreds, err := m.resolveWorkspaceBase(ctx, requestID, projectRoot, repo)
+	if err != nil {
+		return store.RequestWorkspace{}, false, err
 	}
 	if err := local.ValidatePrivateDir(worktreesRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return store.RequestWorkspace{}, false, fmt.Errorf("%w: %w", ErrUnsafePath, err)
@@ -174,14 +160,63 @@ func (m Manager) pinNewWorkspace(ctx context.Context, requestID, projectRoot, br
 		return store.RequestWorkspace{}, false, err
 	}
 	return m.Store.PinRequestWorkspace(ctx, store.RequestWorkspace{
-		RequestID:     requestID,
-		ProjectRoot:   projectRoot,
-		RepoCommonDir: repo.commonDir,
-		BaseRevision:  base,
-		Branch:        branch,
-		WorktreePath:  expectedPath,
-		State:         store.RequestWorkspaceBinding,
+		RequestID:            requestID,
+		ProjectRoot:          projectRoot,
+		RepoCommonDir:        repo.commonDir,
+		BaseRevision:         base,
+		Branch:               branch,
+		WorktreePath:         expectedPath,
+		State:                store.RequestWorkspaceBinding,
+		VerifiedPredecessors: store.CanonicalPredecessorSet(verifiedPreds),
 	})
+}
+
+func (m Manager) resolveWorkspaceBase(ctx context.Context, requestID, projectRoot string, repo repoIdentity) (string, []string, error) {
+	var singlePinned string
+	if pbs, ok := m.Store.(PinnedBaseStore); ok {
+		pinnedBase, pinnedCommonDir, pinned, pErr := pbs.RequestPinnedBase(ctx, requestID)
+		if pErr != nil {
+			return "", nil, pErr
+		}
+		if pinned && pinnedCommonDir != "" {
+			if repo.commonDir != pinnedCommonDir {
+				return "", nil, fmt.Errorf("%w: pinned continuation repo %s != %s", ErrRepositoryMismatch, pinnedCommonDir, repo.commonDir)
+			}
+			okCommit, cErr := isCommitObject(ctx, defaultGitTimeout, projectRoot, pinnedBase, repo.objectFormat)
+			if cErr != nil {
+				return "", nil, cErr
+			}
+			if !okCommit {
+				return "", nil, fmt.Errorf("%w: pinned base commit %s unavailable", ErrInvalidRepository, pinnedBase)
+			}
+			return pinnedBase, nil, nil
+		}
+		if pinned {
+			singlePinned = pinnedBase
+		}
+	}
+	if mps, ok := m.Store.(MergeTrainPredecessorStore); ok {
+		preds, targetBranch, predErr := mps.RequestMergeTrainPredecessors(ctx, requestID)
+		if predErr != nil {
+			return "", nil, predErr
+		}
+		if len(preds) > 0 {
+			base, err := resolveMergeTrainPredecessorBase(ctx, projectRoot, repo.objectFormat, targetBranch, preds)
+			if err != nil {
+				return "", nil, err
+			}
+			return base, preds, nil
+		}
+	}
+	if singlePinned != "" {
+		base, err := resolveMergeTrainPredecessorBase(ctx, projectRoot, repo.objectFormat, "", []string{singlePinned})
+		if err != nil {
+			return "", nil, err
+		}
+		return base, []string{singlePinned}, nil
+	}
+	base, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
+	return base, nil, err
 }
 
 func checkPrePinCollisions(ctx context.Context, projectRoot, branch, expectedPath string) error {
