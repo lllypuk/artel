@@ -1069,7 +1069,7 @@ func (t *requestTx) requireRunChecksReady() error {
 	return nil
 }
 
-func validateRunChecksPolicy(criteria *domain.RequestAcceptanceCriteria, policy *AcceptanceCheckPolicy) error {
+func validateRunChecksPolicy(criteria *domain.RequestAcceptanceCriteria, policy *AcceptanceCheckPolicy, waived map[string]domain.AcceptanceCheckWaiver) error {
 	if policy == nil {
 		return nil
 	}
@@ -1077,6 +1077,9 @@ func validateRunChecksPolicy(criteria *domain.RequestAcceptanceCriteria, policy 
 		return domain.Conflict("trusted acceptance check worker is not configured for project")
 	}
 	for _, spec := range criteria.Checks {
+		if _, isWaived := waived[spec.ID]; isWaived {
+			continue
+		}
 		if !policy.Profiles[spec.Profile] {
 			return domain.Conflict(fmt.Sprintf("trusted acceptance check profile %q is not configured for project", spec.Profile))
 		}
@@ -1116,7 +1119,12 @@ func (t *requestTx) validateRunChecksPreconditions(in RequestInput, guard *Reque
 	if criteria == nil || len(criteria.Checks) == 0 {
 		return nil, nil, domain.Conflict("request has no required acceptance checks")
 	}
-	if err := validateRunChecksPolicy(criteria, policy); err != nil {
+	waivers, err := loadRequestAcceptanceWaiversTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return nil, nil, err
+	}
+	waiverByCheck := indexWaiversForRevision(t.request.ProjectID, t.RequestID, criteria.Version, in.Revision, waivers)
+	if err := validateRunChecksPolicy(criteria, policy, waiverByCheck); err != nil {
 		return nil, nil, err
 	}
 	if err := t.requireRunChecksReady(); err != nil {
@@ -1192,7 +1200,15 @@ func (t *requestTx) insertQueuedAcceptanceRuns(criteria *domain.RequestAcceptanc
 		return nil, err
 	}
 	created := make([]domain.AcceptanceCheckRun, 0, len(criteria.Checks))
+	waivers, err := loadRequestAcceptanceWaiversTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	waiverByCheck := indexWaiversForRevision(t.request.ProjectID, t.RequestID, criteria.Version, revision, waivers)
 	for _, spec := range criteria.Checks {
+		if _, isWaived := waiverByCheck[spec.ID]; isWaived && policy != nil && !policy.Profiles[spec.Profile] {
+			continue
+		}
 		var digest string
 		if policy != nil && policy.ProfileDigests != nil {
 			digest = policy.ProfileDigests[spec.Profile]
@@ -1871,7 +1887,7 @@ func (t *requestTx) reconcileRemainingFailuresAfterWaiver(criteriaVersion int64,
 	waiverByCheck := indexWaiversForRevision(t.request.ProjectID, t.RequestID, criteriaVersion, waivedRev, waivers)
 	hardBlock, codeFail, details := classifyEffectiveRunGroupFailures(runs, waiverByCheck)
 	if hardBlock == nil && codeFail == nil {
-		return nil
+		return t.releaseResolvedGroupBlockAfterWaiver(groupID, runs, waiverByCheck)
 	}
 	if hardBlock == nil && codeFail != nil {
 		transitioned, err := t.transitionHardBlockToReworkAfterWaiver(groupID, waivedRev, codeFail, details)
@@ -1880,6 +1896,33 @@ func (t *requestTx) reconcileRemainingFailuresAfterWaiver(criteriaVersion int64,
 		}
 	}
 	return t.replaceWaivedRepresentativeBlockSignal(groupID, runs, waiverByCheck, hardBlock, codeFail)
+}
+
+func (t *requestTx) releaseResolvedGroupBlockAfterWaiver(groupID string, runs []domain.AcceptanceCheckRun, waiverByCheck map[string]domain.AcceptanceCheckWaiver) error {
+	prevRunID, prevEventID, _, found, err := lookupLatestAcceptanceBlockEventForGroupTx(t.ctx, t.tx, t.RequestID, groupID)
+	if err != nil || !found || prevRunID == "" || prevEventID == "" {
+		return err
+	}
+	prevWaived := false
+	for _, r := range runs {
+		if r.ID == prevRunID {
+			_, prevWaived = waiverByCheck[r.CheckID]
+			break
+		}
+	}
+	if !prevWaived {
+		return nil
+	}
+	if _, owned, err := coordinatorBlockedByAcceptanceEventTx(t.ctx, t.tx, t.RequestID, prevEventID); err != nil || !owned {
+		return err
+	}
+	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
+		return err
+	}
+	if err := releaseAcceptanceCheckCoordBlockForEventTx(t.ctx, t.tx, t.RequestID, prevEventID, t.now, t.Actor, "owner_waiver"); err != nil {
+		return err
+	}
+	return setCoordinatorReviewAssignment(t.ctx, t.tx, t.RequestID, false)
 }
 
 func (t *requestTx) transitionHardBlockToReworkAfterWaiver(groupID, waivedRev string, codeFail *domain.AcceptanceCheckRun, details []string) (bool, error) {

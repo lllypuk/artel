@@ -522,11 +522,14 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 	}, revmuxrun.RunInput{
 		BeforeCommand: w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		BeforeReviewLaunch: func(launchCtx context.Context) error {
+			if launchCtx.Err() != nil {
+				return launchCtx.Err()
+			}
 			if err := w.Database.MarkTechOpBudgetConsumed(launchCtx, claimed.Op.ID, claimed.Op.Claim); err != nil {
 				var dErr *domain.Error
 				if errors.As(err, &dErr) && dErr.Code == "conflict" {
 					budgetClaimLost.Store(true)
-				} else {
+				} else if launchCtx.Err() == nil && ctx.Err() == nil {
 					budgetPersistErr = err
 				}
 				return err

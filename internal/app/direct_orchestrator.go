@@ -398,7 +398,7 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 			return false, snap.Status, bErr == nil, bErr
 		}
 		feedback := formatAcceptanceFailureForRework(snap.Checks)
-		didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version, feedback)
+		didRework, rErr := w.Database.DirectReworkCardForGate(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck, feedback)
 		return false, snap.Status, didRework, rErr
 	default: // AcceptanceStatusChecksUnavailable
 		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
@@ -427,7 +427,7 @@ func (w *ACPWorkers) stepDirectReviewGate(
 			return false, false, nil
 		case domain.RequestReviewFailed:
 			if st.UsedReviewRounds < maxRounds {
-				didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version, store.FormatReviewFindingsForRework(*rv))
+				didRework, rErr := w.Database.DirectReworkCardForGate(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview, store.FormatReviewFindingsForRework(*rv))
 				return false, didRework, rErr
 			}
 			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
@@ -512,10 +512,11 @@ func missingRequiredAcceptanceProfile(outcomes []domain.AcceptanceCheckOutcome, 
 	if policy == nil {
 		return ""
 	}
-	// Match store validateRunChecksPolicy: every declared check profile in the
-	// request criteria must exist in the project's policy before a run can start.
+	// Match store validateRunChecksPolicy: check all unwaived required criteria
+	// on the target revision so waiving a missing-profile check allows remaining
+	// configured checks to run cleanly.
 	for _, o := range outcomes {
-		if o.Profile == "" {
+		if o.Status == "waived" || o.Profile == "" {
 			continue
 		}
 		if !policy.Profiles[o.Profile] {

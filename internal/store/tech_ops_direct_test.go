@@ -865,4 +865,60 @@ func TestDirectPreRunAcceptanceUnavailableWaiverAndStaleBlockNoOp(t *testing.T) 
 	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, r4.ID, c4.ID).Scan(&c4Phase); err != nil || c4Phase != "idle" {
 		t.Fatalf("expected direct card idle after waiver + stale block no-op, got phase=%q err=%v", c4Phase, err)
 	}
+	// Stale DirectReworkCardForGate after waiver MUST also be a no-op!
+	if reworked, err := s.DirectReworkCardForGate(ctx, r4.ID, c4.ID, c4.Version+3, rev1, domain.RequestBlockSourceAcceptanceCheck, "stale rework"); err != nil || reworked {
+		t.Fatalf("expected stale acceptance rework after waiver to be no-op, reworked=%v err=%v", reworked, err)
+	}
+}
+
+func TestDirectMixedAcceptanceMissingProfileWaivedAllowsRemainingCheck(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("a", 40)
+	proj := mustCreateProject(t, s, "direct-mixed-acc")
+	res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj.ID, Goal: "mixed acceptance", ExecutionMode: domain.ExecutionModeDirect,
+		AcceptanceChecks: []domain.AcceptanceCheckSpec{
+			{ID: "check_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "missing_a"},
+			{ID: "check_b", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "valid_b"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))
+	card, _, err := s.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: card.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: card.Version + 1, Revision: rev1})
+	if ok, err := s.DirectAcceptCard(ctx, req.ID, card.ID, card.Version+2, rev1, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard: ok=%v err=%v", ok, err)
+	}
+	// 1. Pre-run unavailable for missing_a blocks card; waiving check_a releases card even while check_b is still missing!
+	if rec, err := s.DirectRecordPreRunAcceptanceUnavailable(ctx, req.ID, card.ID, card.Version+3, rev1, "missing_a", "missing_a absent"); err != nil || !rec {
+		t.Fatalf("DirectRecordPreRunAcceptanceUnavailable: rec=%v err=%v", rec, err)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: req.ID, CheckID: "check_a"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: rev1, Scope: "pilot", Reason: "waived missing_a",
+	}); err != nil {
+		t.Fatalf("waive check_a failed: %v", err)
+	}
+	var phase string
+	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, req.ID, card.ID).Scan(&phase); err != nil || phase != "idle" {
+		t.Fatalf("waiving check_a must release direct card block so check_b can run, got phase=%q err=%v", phase, err)
+	}
+	// 2. Repeated DirectRecordPreRunAcceptanceUnavailable for waived missing_a must be a no-op (no infinite loop!).
+	if rec, err := s.DirectRecordPreRunAcceptanceUnavailable(ctx, req.ID, card.ID, card.Version+3, rev1, "missing_a", "missing_a absent"); err != nil || rec {
+		t.Fatalf("DirectRecordPreRunAcceptanceUnavailable for already-waived missing_a must be no-op, rec=%v err=%v", rec, err)
+	}
+	// 3. DirectStartAcceptanceChecks with only valid_b configured queues ONLY check_b cleanly!
+	policy := &AcceptanceCheckPolicy{Profiles: map[string]bool{"valid_b": true}, ProfileDigests: map[string]string{"valid_b": strings.Repeat("b", 64)}}
+	runs, started, err := s.DirectStartAcceptanceChecks(ctx, req.ID, rev1, policy, nil)
+	if err != nil || !started || len(runs) != 1 || runs[0].CheckID != "check_b" {
+		t.Fatalf("expected DirectStartAcceptanceChecks to queue only check_b, started=%v runs=%+v err=%v", started, runs, err)
+	}
 }

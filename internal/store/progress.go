@@ -95,7 +95,7 @@ func buildRequestProgressTxWithOpts(
 	if err != nil {
 		return domain.RequestProgressSummary{}, err
 	}
-	checksTotal, verifierUnavailReason := progressCriteriaPolicySummary(criteria, opts.AcceptancePolicy)
+	checksTotal, verifierUnavailReason := progressCriteriaPolicySummary(criteria, opts.AcceptancePolicy, outcomes)
 	return domain.BuildRequestProgressSummary(domain.RequestProgressInput{
 		State:                     req.State,
 		HasResult:                 req.Result != nil && validRevision(req.Result.Revision),
@@ -116,7 +116,7 @@ func buildRequestProgressTxWithOpts(
 	}), nil
 }
 
-func progressCriteriaPolicySummary(criteria *domain.RequestAcceptanceCriteria, policy *AcceptanceCheckPolicy) (int, string) {
+func progressCriteriaPolicySummary(criteria *domain.RequestAcceptanceCriteria, policy *AcceptanceCheckPolicy, outcomes []domain.AcceptanceCheckOutcome) (int, string) {
 	if criteria == nil {
 		return 0, ""
 	}
@@ -124,7 +124,16 @@ func progressCriteriaPolicySummary(criteria *domain.RequestAcceptanceCriteria, p
 	if n == 0 || policy == nil {
 		return n, ""
 	}
-	if err := validateRunChecksPolicy(criteria, policy); err != nil {
+	var waived map[string]domain.AcceptanceCheckWaiver
+	for _, o := range outcomes {
+		if o.Status == "waived" {
+			if waived == nil {
+				waived = make(map[string]domain.AcceptanceCheckWaiver)
+			}
+			waived[o.CheckID] = domain.AcceptanceCheckWaiver{CheckID: o.CheckID}
+		}
+	}
+	if err := validateRunChecksPolicy(criteria, policy, waived); err != nil {
 		return n, err.Error()
 	}
 	return n, ""

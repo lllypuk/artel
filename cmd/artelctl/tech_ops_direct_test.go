@@ -124,4 +124,16 @@ func TestInitDirectOnlyOfflineApplyAndFlagConflict(t *testing.T) {
 	if len(loaded.Profiles) != 1 {
 		t.Fatalf("expected single developer profile in direct-only ACP config, got %d (%v)", len(loaded.Profiles), loaded.Profiles)
 	}
+
+	// Verify --direct-only conflicts with an already-configured static inline coordinator (ref=nil, Configured=true).
+	var blockers []initIssue
+	checkLiveRepeatConflicts(initCLIOptions{directOnly: true}, &initEnvironment{}, &initCurrentProjectInfo{
+		Configured: &app.ProjectConfiguredSummary{
+			CoordinatorProfileConfigured: true,
+			CoordinatorProfile:           nil,
+		},
+	}, &blockers)
+	if len(blockers) == 0 || blockers[0].Code != "existing_binding_immutable" {
+		t.Fatalf("expected existing_binding_immutable conflict for --direct-only on inline coordinator project, got %+v", blockers)
+	}
 }

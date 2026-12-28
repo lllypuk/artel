@@ -446,6 +446,14 @@ func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, 
 // with structured feedback and wakes the developer participant (never resets
 // review round budgets).
 func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, expectedVersion int64, reason string) (bool, error) {
+	return s.DirectReworkCardForGate(ctx, requestID, cardID, expectedVersion, "", "", reason)
+}
+
+// DirectReworkCardForGate sends a direct request's internal card back to the
+// developer after re-verifying inside the transaction that any escalated
+// review or acceptance-check failure is still effective (not waived or
+// superseded since the orchestrator read its snapshot).
+func (s *Store) DirectReworkCardForGate(ctx context.Context, requestID, cardID string, expectedVersion int64, expectedRevision, gateSource, reason string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -458,6 +466,11 @@ func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, 
 	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
 		return false, pErr
 	} else if paused {
+		return false, tx.Commit()
+	}
+	if stillEffective, gErr := directReworkGateStillEffectiveTx(ctx, tx, req, expectedRevision, gateSource); gErr != nil {
+		return false, gErr
+	} else if !stillEffective {
 		return false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -508,6 +521,33 @@ func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, 
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+func directReworkGateStillEffectiveTx(ctx context.Context, tx *sql.Tx, req domain.Request, expectedRevision, gateSource string) (bool, error) {
+	switch gateSource {
+	case domain.RequestBlockSourceAcceptanceCheck:
+		criteria, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, req.ProjectID, req.ID, expectedRevision)
+		if evalErr != nil {
+			return false, evalErr
+		}
+		if criteria == nil || len(remainingReasons) == 0 {
+			return false, nil
+		}
+		_, _, found, err := lookupEffectiveDirectAcceptanceFailureTx(ctx, tx, req, expectedRevision)
+		return found, err
+	case domain.RequestBlockSourceReview:
+		var revState, headRev string
+		err := tx.QueryRowContext(ctx, `SELECT state, head_revision FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revState, &headRev)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return revState == string(domain.RequestReviewFailed) && (expectedRevision == "" || headRev == expectedRevision), nil
+	default:
+		return true, nil
+	}
 }
 
 // DirectStartFinalReview triggers the standard mandatory pre-close revmux
@@ -846,6 +886,15 @@ func (s *Store) DirectRecordPreRunAcceptanceUnavailable(
 	if criteria == nil || len(remainingReasons) == 0 {
 		return false, tx.Commit()
 	}
+	waivers, err := loadRequestAcceptanceWaiversTx(ctx, tx, req.ID)
+	if err != nil {
+		return false, err
+	}
+	waiverByCheck := indexWaiversForRevision(req.ProjectID, req.ID, criteria.Version, expectedRevision, waivers)
+	targetSpecs := filterUnwaivedMissingAcceptanceSpecs(criteria.Checks, waiverByCheck, missingProfile)
+	if len(targetSpecs) == 0 {
+		return false, tx.Commit()
+	}
 	var maxAttempt int
 	if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(attempt), 0) FROM request_acceptance_runs WHERE request_id=?", req.ID).Scan(&maxAttempt); err != nil {
 		return false, err
@@ -862,11 +911,7 @@ func (s *Store) DirectRecordPreRunAcceptanceUnavailable(
 		return false, err
 	}
 	var lastRun domain.AcceptanceCheckRun
-	inserted := false
-	for _, spec := range criteria.Checks {
-		if missingProfile != "" && spec.Profile != missingProfile {
-			continue
-		}
+	for _, spec := range targetSpecs {
 		run := domain.AcceptanceCheckRun{
 			ID:              uuid.NewV4().String(),
 			RequestID:       req.ID,
@@ -899,15 +944,25 @@ func (s *Store) DirectRecordPreRunAcceptanceUnavailable(
 			return false, err
 		}
 		lastRun = run
-		inserted = true
-	}
-	if !inserted {
-		return false, tx.Commit()
 	}
 	if err := reconcileAcceptanceRunGroupFinishTx(ctx, tx, s.CallbackClients(), lastRun, now); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+func filterUnwaivedMissingAcceptanceSpecs(checks []domain.AcceptanceCheckSpec, waived map[string]domain.AcceptanceCheckWaiver, missingProfile string) []domain.AcceptanceCheckSpec {
+	var out []domain.AcceptanceCheckSpec
+	for _, spec := range checks {
+		if _, isWaived := waived[spec.ID]; isWaived {
+			continue
+		}
+		if missingProfile != "" && spec.Profile != missingProfile {
+			continue
+		}
+		out = append(out, spec)
+	}
+	return out
 }
 
 func directBlockPreconditionsOKTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID string, expectedCardVersion int64, expectedRevision string) (bool, error) {
