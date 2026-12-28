@@ -26,15 +26,16 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 ) (domain.CandidateCommitIntent, bool, error) {
 	switch intent.Status {
 	case domain.CandidateCommitSubmitted:
-		prepared, pErr := mgr.PrepareCandidateCommit(ctx, ws, intent.Summary)
+		prepared, pErr := mgr.PrepareCandidateCommit(ctx, ws, intent.ExpectedTip, intent.Summary)
 		if pErr != nil {
 			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(pErr), obs)
 			return aborted, true, aErr
 		}
-		if err := w.store.MarkCandidateCommitIntentPrepared(ctx, intent.ID, prepared.ExpectedTip, prepared.TreeOID, prepared.TargetSHA); err != nil {
+		if err := w.store.MarkCandidateCommitIntentPrepared(ctx, intent.ID, prepared.ExpectedTip, prepared.IndexTreeOID, prepared.TreeOID, prepared.TargetSHA); err != nil {
 			return domain.CandidateCommitIntent{}, true, err
 		}
 		intent.ExpectedTip = prepared.ExpectedTip
+		intent.IndexTreeOID = prepared.IndexTreeOID
 		intent.TreeOID = prepared.TreeOID
 		intent.TargetSHA = prepared.TargetSHA
 		intent.Status = domain.CandidateCommitPrepared
@@ -90,13 +91,19 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 	}
 	defer unlock()
 
+	activeIntent, vErr := w.store.VerifyCandidateCommitIntentActiveForGit(ctx, intent.ID)
+	if vErr != nil {
+		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, vErr.Error(), obs)
+	}
+	intent = activeIntent
+
 	mgr := w.currentManager()
 	intent, done, err := w.prepareOrVerifyCandidateIntent(ctx, mgr, ws, intent, obs, hooks)
 	if done || err != nil {
 		return intent, err
 	}
 
-	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ExpectedTip, intent.TreeOID, intent.TargetSHA)
+	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA)
 	if aErr != nil {
 		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(aErr), obs)
 	}

@@ -652,7 +652,7 @@ paths:
               required: [expected_version, summary]
               properties:
                 expected_version: {type: integer, minimum: 1}
-                summary: {type: string, minLength: 1, maxLength: 8192}
+                summary: {type: string, minLength: 1, maxLength: 4096}
       responses:
         '202':
           description: Candidate commit intent durably recorded (status submitted) or idempotent replay
@@ -5487,7 +5487,7 @@ components:
         card_id: {$ref: '#/components/schemas/UUID'}
         card_version: {type: integer, minimum: 1}
         attempt_no: {type: integer, minimum: 1}
-        summary: {type: string, minLength: 1, maxLength: 8192}
+        summary: {type: string, minLength: 1, maxLength: 4096}
         expected_tip: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
         tree_oid: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
         target_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}

@@ -52,7 +52,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -388,8 +388,11 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 1, err.Error())
 	}
 	defer closeResultClient(client)
+	if command == "submit-candidate" {
+		client.allowAccepted = true
+	}
 	switch command {
-	case "start", "move", "close", "request-review", "run-checks", "follow-up", "chain":
+	case "create", "start", "move", "close", "request-review", "run-checks", "follow-up", "chain":
 		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
 	}
 	if err = c.prepare(); err != nil {

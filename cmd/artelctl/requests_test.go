@@ -1155,3 +1155,161 @@ func TestRequestsCLIDeveloperCardTextReportsDependencyReadiness(t *testing.T) {
 		t.Fatalf("unexpected cards --format text after A accepted:\n%s", cardsTextAfter)
 	}
 }
+
+func setupCLISubmitCandidateGrant(t *testing.T) (endpoint, devPath, cardID string) {
+	t.Helper()
+	root := t.TempDir()
+	priv := filepath.Join(root, "private")
+	repoDir := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	for _, dir := range []string{priv, repoDir, dataDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownerToken, err := local.InitToken(filepath.Join(priv, "owner.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initCLIGitRepo(t, repoDir)
+	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	instance, err := s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := app.NewRequestWorkspaces(s, dataDir)
+	record := startPinnedMCPServer(t, instance, ownerToken, api.New(t.Context(), s, api.WithRequestWorkspaces(ws)))
+
+	projName := "CLI Submit Candidate"
+	projRes, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	mustDecodeJSONBytes(t, projRes.Body, &proj)
+
+	reqRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "CLI submit candidate",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	mustDecodeJSONBytes(t, reqRes.Body, &req)
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	cardRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), store.RequestInput{Title: "Dev card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	mustDecodeJSONBytes(t, cardRes.Body, &card)
+
+	claim := claimDevCardForCLITest(t, s, ws, proj.ID, req.ID, card)
+	devGrant := app.NewClaimCredential(ownerToken, instance, req.ID, card.ID, claim)
+	devGrant.Daemon = &record
+	grantBytes, err := json.Marshal(devGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devPath = filepath.Join(priv, "dev-claim.grant")
+	if err := local.WritePrivateFile(devPath, grantBytes, false); err != nil {
+		t.Fatal(err)
+	}
+	return record.Endpoint, devPath, card.ID
+}
+
+func mustDecodeJSONBytes(t *testing.T, data []byte, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(data, dst); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func claimDevCardForCLITest(t *testing.T, s *store.Store, ws *app.RequestWorkspaces, projID, reqID string, card domain.RequestCard) string {
+	t.Helper()
+	cw, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{})
+	if err != nil || cw == nil || cw.Assignment == nil {
+		t.Fatalf("claim coord: %+v %v", cw, err)
+	}
+	if err := s.StartACPPrompt(t.Context(), cw.Assignment, "s-c", "pk"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "message", Actor: domain.Coordinator, RequestID: reqID, Claim: cw.Assignment.Claim,
+	}, uuid.NewV4().String(), store.RequestInput{Recipient: card.ID, Text: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishACP(t.Context(), cw.Assignment, ""); err != nil {
+		t.Fatal(err)
+	}
+	dw, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{})
+	if err != nil || dw == nil || dw.Assignment == nil || dw.Assignment.Participant != card.ID {
+		t.Fatalf("claim dev: %+v %v", dw, err)
+	}
+	if err := s.StartACPPrompt(t.Context(), dw.Assignment, "s-d", "pk"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "move", Actor: card.ID, RequestID: reqID, CardID: card.ID, Claim: dw.Assignment.Claim,
+	}, uuid.NewV4().String(), store.RequestInput{State: "development", ExpectedVersion: card.Version}); err != nil {
+		t.Fatal(err)
+	}
+	return dw.Assignment.Claim
+}
+
+func TestRequestsCLISubmitCandidateAccepts202AndReplays(t *testing.T) {
+	endpoint, devPath, cardID := setupCLISubmitCandidateGrant(t)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+	callCLI := func(want int, args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := run(append([]string{"requests"}, args...), &out, &errOut); code != want {
+			t.Fatalf("requests %v exit=%d want=%d stdout=%q stderr=%q", args, code, want, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	reqKey := uuid.NewV4().String()
+	out1 := callCLI(0, "submit-candidate",
+		"--request-id", reqKey,
+		"--card", cardID,
+		"--expected-version", "2",
+		"--summary", "feat: submitted via CLI",
+		"--endpoint", endpoint,
+		"--agent-file", devPath,
+	)
+	var intent domain.CandidateCommitIntent
+	if err := json.Unmarshal([]byte(out1), &intent); err != nil || intent.Status != domain.CandidateCommitSubmitted || intent.CardID != cardID {
+		t.Fatalf("unexpected submit-candidate output: %s (err=%v)", out1, err)
+	}
+	out2 := callCLI(0, "submit-candidate",
+		"--request-id", reqKey,
+		"--card", cardID,
+		"--expected-version", "2",
+		"--summary", "feat: submitted via CLI",
+		"--endpoint", endpoint,
+		"--agent-file", devPath,
+	)
+	if out2 != out1 {
+		t.Fatalf("replay mismatch:\nout1=%s\nout2=%s", out1, out2)
+	}
+	// Second submit on same claim with a different request-id must fail (HTTP 409).
+	callCLI(1, "submit-candidate",
+		"--request-id", uuid.NewV4().String(),
+		"--card", cardID,
+		"--expected-version", "2",
+		"--summary", "feat: duplicate submit",
+		"--endpoint", endpoint,
+		"--agent-file", devPath,
+	)
+}

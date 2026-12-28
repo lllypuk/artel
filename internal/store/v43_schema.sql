@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS candidate_commit_intents (
  idempotency_key TEXT NOT NULL UNIQUE,
  summary TEXT NOT NULL CHECK(length(summary) > 0),
  expected_tip TEXT NOT NULL DEFAULT '',
+ index_tree_oid TEXT NOT NULL DEFAULT '',
  tree_oid TEXT NOT NULL DEFAULT '',
  target_sha TEXT NOT NULL DEFAULT '',
  status TEXT NOT NULL CHECK(status IN ('submitted','prepared','applied','reconciled','aborted')),

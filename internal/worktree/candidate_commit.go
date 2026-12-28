@@ -18,9 +18,10 @@ import (
 // PreparedCandidateCommit captures the deterministic Git objects created from
 // a submitted developer worktree BEFORE any branch reference is updated.
 type PreparedCandidateCommit struct {
-	ExpectedTip string
-	TreeOID     string
-	TargetSHA   string
+	ExpectedTip  string
+	IndexTreeOID string
+	TreeOID      string
+	TargetSHA    string
 }
 
 // CandidateCommitApplyResult reports whether the atomic CAS updated the branch
@@ -30,11 +31,13 @@ type CandidateCommitApplyResult struct {
 	AlreadyApplied bool
 }
 
-// PrepareCandidateCommit validates the request worktree, rejects any forbidden
-// or sensitive dirty paths fail-closed, stages the working tree into an
-// isolated temporary GIT_INDEX_FILE (never touching the real index before CAS),
-// and creates a detached commit object on top of the verified branch tip.
-func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.RequestWorkspace, summary string) (PreparedCandidateCommit, error) {
+// PrepareCandidateCommit validates the request worktree, enforces any pinned
+// turn-start requiredExpectedTip against drift before prepare, rejects any
+// forbidden or sensitive dirty paths fail-closed, snapshots the real index
+// tree OID before CAS, stages the working tree into an isolated temporary
+// GIT_INDEX_FILE (never touching the real index before CAS), and creates a
+// detached commit object on top of the verified branch tip.
+func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.RequestWorkspace, requiredExpectedTip, summary string) (PreparedCandidateCommit, error) {
 	if strings.TrimSpace(summary) == "" {
 		return PreparedCandidateCommit{}, ErrInvalidInput
 	}
@@ -45,7 +48,14 @@ func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.Reque
 	if verified.HeadRevision != verified.BranchRevision || !validAnyCommitSHA(verified.BranchRevision) {
 		return PreparedCandidateCommit{}, ErrRevisionMismatch
 	}
+	if requiredExpectedTip != "" && verified.BranchRevision != requiredExpectedTip {
+		return PreparedCandidateCommit{}, fmt.Errorf("%w: branch tip drifted before candidate prepare", ErrRevisionMismatch)
+	}
 	if err := verifyWorktreeCommitEligibility(ctx, binding); err != nil {
+		return PreparedCandidateCommit{}, err
+	}
+	indexTreeOID, err := readCurrentWorktreeIndexTreeOID(ctx, binding.WorktreePath)
+	if err != nil {
 		return PreparedCandidateCommit{}, err
 	}
 	treeOID, err := buildCandidateTreeFromTempIndex(ctx, binding.WorktreePath, verified.BranchRevision)
@@ -64,9 +74,10 @@ func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.Reque
 		return PreparedCandidateCommit{}, err
 	}
 	return PreparedCandidateCommit{
-		ExpectedTip: verified.BranchRevision,
-		TreeOID:     treeOID,
-		TargetSHA:   targetSHA,
+		ExpectedTip:  verified.BranchRevision,
+		IndexTreeOID: indexTreeOID,
+		TreeOID:      treeOID,
+		TargetSHA:    targetSHA,
 	}, nil
 }
 
@@ -106,15 +117,16 @@ func (m Manager) VerifyPreparedCandidateForRecovery(
 	return nil
 }
 
-// ApplyPreparedCandidateCommitCAS atomically updates ONLY the request's own
-// branch ref via a standalone --no-deref CAS ref transaction (NEVER nested
-// inside verify-only WithLockedTip), safely synchronizes the worktree index
-// only when the existing index has not been externally tampered with, and
-// confirms the resulting worktree is clean at targetSHA.
+// ApplyPreparedCandidateCommitCAS validates the real worktree index BEFORE
+// moving the branch, atomically updates ONLY the request's own branch ref via
+// a standalone --no-deref CAS ref transaction (NEVER nested inside verify-only
+// WithLockedTip), safely synchronizes the worktree index only when unchanged
+// from the expected pre-CAS index, and confirms the worktree is clean at
+// targetSHA.
 func (m Manager) ApplyPreparedCandidateCommitCAS(
 	ctx context.Context,
 	binding store.RequestWorkspace,
-	expectedTip, expectedTreeOID, targetSHA string,
+	expectedTip, expectedIndexTreeOID, expectedTreeOID, targetSHA string,
 ) (CandidateCommitApplyResult, error) {
 	verified, err := m.Verify(ctx, binding)
 	if err != nil {
@@ -129,6 +141,16 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 	if err != nil || symRef != wantRef {
 		return CandidateCommitApplyResult{}, gitFailure(err, ErrBranchMismatch)
 	}
+	baseTree, err := resolveCommitTreeOID(ctx, binding.WorktreePath, expectedTip)
+	if err != nil {
+		return CandidateCommitApplyResult{}, err
+	}
+	// Verify real worktree index BEFORE executing Git CAS so staged+unstaged
+	// submissions succeed while externally tampered indexes fail closed before
+	// advancing the branch ref.
+	if err := verifyWorktreeIndexMatchesExpected(ctx, binding.WorktreePath, baseTree, expectedIndexTreeOID, expectedTreeOID); err != nil {
+		return CandidateCommitApplyResult{}, err
+	}
 
 	alreadyApplied := false
 	switch verified.BranchRevision {
@@ -142,7 +164,7 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 		return CandidateCommitApplyResult{}, fmt.Errorf("%w: branch tip %s drifted from expected %s", ErrRevisionMismatch, verified.BranchRevision, expectedTip)
 	}
 
-	if err := syncWorktreeIndexSafelyAfterCAS(ctx, binding.WorktreePath, expectedTip, expectedTreeOID, targetSHA); err != nil {
+	if err := syncWorktreeIndexSafelyAfterCAS(ctx, binding.WorktreePath, baseTree, expectedIndexTreeOID, expectedTreeOID, targetSHA); err != nil {
 		return CandidateCommitApplyResult{}, err
 	}
 	clean, err := m.VerifyCleanWorkspace(ctx, binding, ActivityOptions{
@@ -311,11 +333,25 @@ func createCandidateCommitObject(ctx context.Context, wtDir, treeOID, parentSHA,
 	return sha, nil
 }
 
+func readCurrentWorktreeIndexTreeOID(ctx context.Context, wtDir string) (string, error) {
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), nil, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot inspect worktree index", ErrWorkspaceAmbiguous)
+	}
+	oid := strings.TrimSpace(string(out))
+	if !validAnyCommitSHA(oid) {
+		return "", ErrWorkspaceAmbiguous
+	}
+	return oid, nil
+}
+
 func applyCandidateRefCAS(ctx context.Context, wtDir, branchRef, expectedTip, targetSHA string) error {
-	// Standalone atomic CAS update of ONLY the request branch (never inside WithLockedTip).
-	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), nil,
+	// Standalone atomic ref-transaction verifying old OID (expectedTip) and
+	// updating ONLY the request branch via --no-deref CAS.
+	txScript := fmt.Sprintf("start\nupdate %s %s %s\nprepare\ncommit\n", branchRef, targetSHA, expectedTip)
+	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), strings.NewReader(txScript),
 		"-c", "core.hooksPath="+os.DevNull,
-		"update-ref", "--no-deref", branchRef, targetSHA, expectedTip,
+		"update-ref", "--no-deref", "--stdin",
 	)
 	if err != nil {
 		return fmt.Errorf("%w: atomic branch CAS failed", ErrRevisionMismatch)
@@ -323,17 +359,23 @@ func applyCandidateRefCAS(ctx context.Context, wtDir, branchRef, expectedTip, ta
 	return nil
 }
 
-func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, expectedTip, expectedTreeOID, targetSHA string) error {
-	baseTree, err := resolveCommitTreeOID(ctx, wtDir, expectedTip)
+func verifyWorktreeIndexMatchesExpected(ctx context.Context, wtDir, baseTree, expectedIndexTreeOID, expectedTreeOID string) error {
+	curIndexTree, err := readCurrentWorktreeIndexTreeOID(ctx, wtDir)
 	if err != nil {
 		return err
 	}
-	curIndexOut, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), nil, "write-tree")
-	if err != nil {
-		return fmt.Errorf("%w: cannot inspect worktree index after CAS", ErrWorkspaceAmbiguous)
+	if curIndexTree != baseTree && curIndexTree != expectedIndexTreeOID && curIndexTree != expectedTreeOID {
+		return fmt.Errorf("%w: worktree index modified externally; refusing read-tree overwrite", ErrWorkspaceAmbiguous)
 	}
-	curIndexTree := strings.TrimSpace(string(curIndexOut))
-	if curIndexTree != baseTree && curIndexTree != expectedTreeOID {
+	return nil
+}
+
+func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, baseTree, expectedIndexTreeOID, expectedTreeOID, targetSHA string) error {
+	curIndexTree, err := readCurrentWorktreeIndexTreeOID(ctx, wtDir)
+	if err != nil {
+		return err
+	}
+	if curIndexTree != baseTree && curIndexTree != expectedIndexTreeOID && curIndexTree != expectedTreeOID {
 		return fmt.Errorf("%w: worktree index modified externally; refusing read-tree overwrite", ErrWorkspaceAmbiguous)
 	}
 	if curIndexTree == expectedTreeOID {

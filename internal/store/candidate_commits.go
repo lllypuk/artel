@@ -30,11 +30,8 @@ func validateSubmitCandidatePreconditions(t *requestTx, target RequestTarget, ex
 	if err != nil {
 		return domain.RequestCard{}, err
 	}
-	if card.Version != expectedVersion {
-		return domain.RequestCard{}, domain.Conflict("card version mismatch")
-	}
-	if card.State != "development" && card.State != "review" {
-		return domain.RequestCard{}, domain.Conflict("card must be in development or review to submit a candidate")
+	if err := validateSubmitCandidateCardState(t, card, expectedVersion); err != nil {
+		return domain.RequestCard{}, err
 	}
 	if active, err := t.hasActiveReview(); err != nil {
 		return domain.RequestCard{}, err
@@ -54,6 +51,23 @@ func validateSubmitCandidatePreconditions(t *requestTx, target RequestTarget, ex
 		return domain.RequestCard{}, domain.Conflict("request workspace is not ready")
 	}
 	return card, nil
+}
+
+func validateSubmitCandidateCardState(t *requestTx, card domain.RequestCard, expectedVersion int64) error {
+	if card.Version != expectedVersion {
+		return domain.Conflict("card version mismatch")
+	}
+	if card.State != "development" && card.State != "review" {
+		return domain.Conflict("card must be in development or review to submit a candidate")
+	}
+	if t.request.UsesReviewFlow() && card.State == "review" && card.ReviewStatus != domain.CardReviewStatusReworkRequested {
+		return domain.Conflict("card in review must have review_status=rework_requested to submit a candidate")
+	}
+	if t.request.UsesReviewFlow() {
+		_, err := t.requireDependenciesAccepted(card.DependsOn)
+		return err
+	}
+	return t.requireDependenciesDone(card.DependsOn)
 }
 
 // SubmitCandidateCommitIntent records a durable 'submitted' candidate commit
@@ -93,6 +107,13 @@ func (s *Store) SubmitCandidateCommitIntent(
 		return Result{}, err
 	}
 
+	var expectedTip string
+	if tipErr := tx.QueryRowContext(ctx, `SELECT coalesce(start_head,'') FROM acp_turn_starts WHERE claim_id=?`, target.Claim).Scan(&expectedTip); tipErr != nil && !errors.Is(tipErr, sql.ErrNoRows) {
+		return Result{}, tipErr
+	}
+	if !validRevision(expectedTip) {
+		expectedTip = ""
+	}
 	intent := domain.CandidateCommitIntent{
 		ID:          uuid.NewV4().String(),
 		RequestID:   target.RequestID,
@@ -101,15 +122,16 @@ func (s *Store) SubmitCandidateCommitIntent(
 		Claim:       target.Claim,
 		AttemptNo:   1,
 		Summary:     summary,
+		ExpectedTip: expectedTip,
 		Status:      domain.CandidateCommitSubmitted,
 		CreatedAt:   t.now,
 		UpdatedAt:   t.now,
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO candidate_commit_intents(
- id,request_id,card_id,card_version,claim,attempt_no,idempotency_key,summary,status,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+ id,request_id,card_id,card_version,claim,attempt_no,idempotency_key,summary,expected_tip,status,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		intent.ID, intent.RequestID, intent.CardID, intent.CardVersion, intent.Claim,
-		intent.AttemptNo, key, intent.Summary, string(intent.Status), intent.CreatedAt, intent.UpdatedAt,
+		intent.AttemptNo, key, intent.Summary, intent.ExpectedTip, string(intent.Status), intent.CreatedAt, intent.UpdatedAt,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -135,8 +157,8 @@ func validateSubmitCandidateArgs(target RequestTarget, key string, expectedVersi
 	if !observerUUID(target.RequestID) || !observerUUID(target.CardID) {
 		return domain.Invalid("canonical request and card UUID required")
 	}
-	if expectedVersion < 1 || !validResultText(summary, 8192, true) {
-		return domain.Invalid("expected_version and non-empty summary required")
+	if expectedVersion < 1 || !validResultText(summary, 4096, true) {
+		return domain.Invalid("expected_version and non-empty summary (<= 4096 bytes) required")
 	}
 	if target.Actor != target.CardID || !observerUUID(target.Claim) {
 		return requestDenied()
@@ -144,12 +166,47 @@ func validateSubmitCandidateArgs(target RequestTarget, key string, expectedVersi
 	return nil
 }
 
+// VerifyCandidateCommitIntentActiveForGit re-verifies inside SQLite that the
+// intent's claim is still the active running assignment and that the card
+// state, version, and dependencies still match before any Git mutation runs.
+func (s *Store) VerifyCandidateCommitIntentActiveForGit(ctx context.Context, intentID string) (domain.CandidateCommitIntent, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.CandidateCommitIntent{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	row := tx.QueryRowContext(ctx, selectCandidateCommitIntentCols+` WHERE id=?`, intentID)
+	intent, err := scanCandidateCommitIntent(row.Scan)
+	if err != nil {
+		return domain.CandidateCommitIntent{}, err
+	}
+	if intent.Status != domain.CandidateCommitSubmitted && intent.Status != domain.CandidateCommitPrepared {
+		return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit intent is no longer open")
+	}
+	var phase, claim string
+	if err := tx.QueryRowContext(ctx, `SELECT phase, claim FROM acp_assignments WHERE request_id=? AND participant=?`, intent.RequestID, intent.CardID).Scan(&phase, &claim); err != nil {
+		return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit assignment no longer exists")
+	}
+	if phase != "running" || claim != intent.Claim {
+		return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit claim is no longer active")
+	}
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", intent.RequestID))
+	if err != nil {
+		return domain.CandidateCommitIntent{}, err
+	}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{Action: "submit-candidate", Actor: intent.CardID, RequestID: intent.RequestID, CardID: intent.CardID, Claim: intent.Claim}, request: req}
+	if _, err := validateSubmitCandidatePreconditions(&t, t.RequestTarget, intent.CardVersion); err != nil {
+		return domain.CandidateCommitIntent{}, err
+	}
+	return intent, tx.Commit()
+}
+
 func scanCandidateCommitIntent(scan func(dest ...any) error) (domain.CandidateCommitIntent, error) {
 	var out domain.CandidateCommitIntent
 	var status string
 	err := scan(
 		&out.ID, &out.RequestID, &out.CardID, &out.CardVersion, &out.Claim,
-		&out.AttemptNo, &out.Summary, &out.ExpectedTip, &out.TreeOID, &out.TargetSHA,
+		&out.AttemptNo, &out.Summary, &out.ExpectedTip, &out.IndexTreeOID, &out.TreeOID, &out.TargetSHA,
 		&status, &out.FailureReason, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -159,7 +216,7 @@ func scanCandidateCommitIntent(scan func(dest ...any) error) (domain.CandidateCo
 	return out, nil
 }
 
-const selectCandidateCommitIntentCols = `SELECT id,request_id,card_id,card_version,claim,attempt_no,summary,expected_tip,tree_oid,target_sha,status,failure_reason,created_at,updated_at FROM candidate_commit_intents`
+const selectCandidateCommitIntentCols = `SELECT id,request_id,card_id,card_version,claim,attempt_no,summary,expected_tip,index_tree_oid,tree_oid,target_sha,status,failure_reason,created_at,updated_at FROM candidate_commit_intents`
 
 // OpenCandidateCommitIntentForClaim loads the open ('submitted' or 'prepared')
 // candidate commit intent for claim, if any.
@@ -197,16 +254,17 @@ func (s *Store) ListOpenCandidateCommitIntents(ctx context.Context) ([]domain.Ca
 	return out, rows.Err()
 }
 
-// MarkCandidateCommitIntentPrepared durably persists expected_tip, tree_oid,
-// and target_sha BEFORE the daemon executes the atomic Git branch CAS.
-func (s *Store) MarkCandidateCommitIntentPrepared(ctx context.Context, id, expectedTip, treeOID, targetSHA string) error {
-	if !observerUUID(id) || !validRevision(expectedTip) || !validRevision(treeOID) || !validRevision(targetSHA) {
-		return domain.Invalid("valid intent id, expected_tip, tree_oid, and target_sha required")
+// MarkCandidateCommitIntentPrepared durably persists expected_tip,
+// index_tree_oid, tree_oid, and target_sha BEFORE the daemon executes the
+// atomic Git branch CAS.
+func (s *Store) MarkCandidateCommitIntentPrepared(ctx context.Context, id, expectedTip, indexTreeOID, treeOID, targetSHA string) error {
+	if !observerUUID(id) || !validRevision(expectedTip) || !validRevision(indexTreeOID) || !validRevision(treeOID) || !validRevision(targetSHA) {
+		return domain.Invalid("valid intent id, expected_tip, index_tree_oid, tree_oid, and target_sha required")
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `UPDATE candidate_commit_intents
- SET expected_tip=?, tree_oid=?, target_sha=?, status='prepared', updated_at=?
- WHERE id=? AND status='submitted'`, expectedTip, treeOID, targetSHA, now, id)
+ SET expected_tip=?, index_tree_oid=?, tree_oid=?, target_sha=?, status='prepared', updated_at=?
+ WHERE id=? AND status='submitted'`, expectedTip, indexTreeOID, treeOID, targetSHA, now, id)
 	if err != nil {
 		return err
 	}
@@ -264,7 +322,7 @@ func (s *Store) CompleteCandidateCommitIntent(
 	if err := finalizeCardSubmissionForIntentTx(ctx, tx, s.CallbackClients(), intent, now); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
-	if err := closeClaimedAssignmentForIntentTx(ctx, tx, intent, obs, "", now); err != nil {
+	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, "", now); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
 	return intent, tx.Commit()
@@ -308,7 +366,7 @@ func (s *Store) AbortCandidateCommitIntent(
 	intent.FailureReason = reason
 	intent.UpdatedAt = now
 
-	if err := closeClaimedAssignmentForIntentTx(ctx, tx, intent, obs, reason, now); err != nil {
+	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, reason, now); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
 	return intent, tx.Commit()
@@ -366,6 +424,7 @@ func finalizeCardSubmissionForIntentTx(
 func closeClaimedAssignmentForIntentTx(
 	ctx context.Context,
 	tx *sql.Tx,
+	clients *domain.CallbackClientRegistry,
 	intent domain.CandidateCommitIntent,
 	obs ACPTurnFinish,
 	blockReason string,
@@ -378,18 +437,28 @@ func closeClaimedAssignmentForIntentTx(
 	var currentClaim, currentPhase string
 	err := tx.QueryRowContext(ctx, `SELECT claim, phase FROM acp_assignments WHERE request_id=? AND participant=?`, intent.RequestID, intent.CardID).Scan(&currentClaim, &currentPhase)
 	if errors.Is(err, sql.ErrNoRows) {
+		if blockReason == "" {
+			return domain.Conflict("candidate commit assignment no longer exists")
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if currentClaim != intent.Claim {
+	if currentClaim != intent.Claim || currentPhase != "running" {
+		if blockReason == "" {
+			return domain.Conflict("candidate commit assignment claim is no longer active")
+		}
 		return nil
 	}
 	nextPhase := "idle"
 	handedOff := 1
 	outcome := "completed"
 	blocked := 0
+	var failureKind any
+	if obs.FailureKind != "" {
+		failureKind = obs.FailureKind
+	}
 	if blockReason != "" {
 		nextPhase = "blocked"
 		handedOff = 0
@@ -402,28 +471,18 @@ func closeClaimedAssignmentForIntentTx(
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_turns
- SET status='closed', outcome=?, handed_off=?, blocked=?, ended_at=?
- WHERE claim_id=? AND status='open'`, outcome, handedOff, blocked, now, intent.Claim); err != nil {
+ SET status='closed', outcome=?, failure_kind=coalesce(?, failure_kind), stop_reason=coalesce(?, stop_reason), handed_off=?, blocked=?, ended_at=?
+ WHERE claim_id=? AND status='open'`, outcome, failureKind, obs.StopReason, handedOff, blocked, now, intent.Claim); err != nil {
 		return err
 	}
 	if blockReason != "" {
-		msg := domain.ChannelMessage{
-			ID:        uuid.NewV4().String(),
-			RequestID: intent.RequestID,
-			Author:    domain.Coordinator,
-			Recipient: domain.RequestOwner,
-			Text:      "Candidate commit aborted: " + blockReason,
-			CreatedAt: now,
-		}
-		raw, mErr := json.Marshal(msg)
-		if mErr != nil {
-			return mErr
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO request_channel(request_id,id,record) VALUES(?,?,?)`, intent.RequestID, msg.ID, string(raw)); err != nil {
+		if err := recordACPBlockTx(ctx, tx, clients, &ACPAssignment{
+			ProjectID:   projectID,
+			RequestID:   intent.RequestID,
+			Participant: intent.CardID,
+		}, "candidate commit aborted: "+blockReason, now); err != nil {
 			return err
 		}
 	}
-	_ = obs
-	_ = projectID
 	return nil
 }

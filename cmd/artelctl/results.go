@@ -28,6 +28,7 @@ type resultOwnerClient struct {
 	endpoint, token string
 	participant     string
 	claim           string
+	allowAccepted   bool
 	client          *http.Client
 }
 
@@ -43,7 +44,7 @@ func (c resultOwnerClient) request(method, path, key string, body, result any, r
 		return err
 	}
 	defer func() { _ = response.Body.Close() }()
-	return decodeResultResponse(response, method, key, result, raw)
+	return decodeResultResponse(response, method, key, c.allowAccepted, result, raw)
 }
 
 func (c resultOwnerClient) do(method, path, key string, body any) (*http.Response, error) {
@@ -82,11 +83,11 @@ func (c resultOwnerClient) do(method, path, key string, body any) (*http.Respons
 	return response, nil
 }
 
-func decodeResultResponse(response *http.Response, method, key string, result any, raw []*[]byte) error {
+func decodeResultResponse(response *http.Response, method, key string, allowAccepted bool, result any, raw []*[]byte) error {
 	if method == http.MethodPost && key != "" && response.StatusCode >= 500 && response.StatusCode <= 599 {
 		return fmt.Errorf("API server error; outcome unknown; retry with --request-id %s", key)
 	}
-	validStatus := response.StatusCode == http.StatusOK || method == http.MethodPost && response.StatusCode == http.StatusCreated
+	validStatus := response.StatusCode == http.StatusOK || method == http.MethodPost && (response.StatusCode == http.StatusCreated || allowAccepted && response.StatusCode == http.StatusAccepted)
 	invalidResponse := func() error {
 		if key != "" && validStatus {
 			return fmt.Errorf("invalid API response; outcome unknown; retry with --request-id %s", key)

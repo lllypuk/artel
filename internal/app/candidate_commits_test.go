@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"uuid"
 
@@ -77,7 +78,7 @@ func setupCandidateCommitFixture(t *testing.T) candidateCommitFixture {
 	if err := json.Unmarshal(resCard.Body, &card); err != nil {
 		t.Fatal(err)
 	}
-	work := handoffCoordToDevCard(t, db, ws, proj.ID, req.ID, card.ID)
+	work := handoffCoordToDevCard(t, db, ws, proj.ID, req.ID, card.ID, started.Workspace.Branch, revA)
 	resDevMove, err := ws.MutateRequest(ctx, store.RequestTarget{
 		Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID, Claim: work.Assignment.Claim,
 	}, uuid.NewV4().String(), store.RequestInput{
@@ -103,7 +104,7 @@ func setupCandidateCommitFixture(t *testing.T) candidateCommitFixture {
 	}
 }
 
-func handoffCoordToDevCard(t *testing.T, db *store.Store, ws *RequestWorkspaces, projID, reqID, cardID string) *store.ClaimedProjectWork {
+func handoffCoordToDevCard(t *testing.T, db *store.Store, ws *RequestWorkspaces, projID, reqID, cardID, branch, verifiedHead string) *store.ClaimedProjectWork {
 	t.Helper()
 	ctx := t.Context()
 	coordWork, err := db.ClaimProjectWork(ctx, projID, store.ProjectWorkClaimOptions{})
@@ -127,7 +128,12 @@ func handoffCoordToDevCard(t *testing.T, db *store.Store, ws *RequestWorkspaces,
 	if err != nil || work == nil || work.Assignment == nil || work.Assignment.Participant != cardID {
 		t.Fatalf("claim dev card: work=%+v err=%v", work, err)
 	}
-	if err := db.StartACPPrompt(ctx, work.Assignment, "sess-dev-1", "prof-key"); err != nil {
+	meta := store.ACPTurnStart{}
+	if branch != "" && verifiedHead != "" {
+		meta.VerifiedBranch = &branch
+		meta.VerifiedHead = &verifiedHead
+	}
+	if err := db.StartACPPromptWithMeta(ctx, work.Assignment, "sess-dev-1", "prof-key", meta); err != nil {
 		t.Fatalf("start dev prompt: %v", err)
 	}
 	return work
@@ -308,4 +314,158 @@ func TestCandidateCommitGuardsForbiddenPathsTipDriftAndNoImplicitCommit(t *testi
 			t.Fatalf("dirty tree without submit_candidate must never commit: %s != %s", gotTip, f.baseSHA)
 		}
 	})
+}
+
+func TestCandidateCommitStagedUnstagedAndValidationGuards(t *testing.T) {
+	t.Run("staged_and_unstaged_changes_commit_cleanly", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		if err := os.WriteFile(filepath.Join(f.wtPath, "staged.txt"), []byte("S\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGitForPinTest(t, f.wtPath, "add", "staged.txt")
+		if err := os.WriteFile(filepath.Join(f.wtPath, "unstaged.txt"), []byte("U\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: staged + unstaged")
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil {
+			t.Fatalf("finalize staged+unstaged: %v", err)
+		}
+		if res.Status != domain.CandidateCommitApplied || res.TargetSHA == "" {
+			t.Fatalf("status=%s target=%s want applied", res.Status, res.TargetSHA)
+		}
+		if st := runGitForPinTest(t, f.wtPath, "status", "--porcelain"); st != "" {
+			t.Fatalf("expected clean tree after staged+unstaged commit, got %q", st)
+		}
+	})
+
+	t.Run("rejects_oversized_summary_and_equal_sha_foreign_branch", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		target := store.RequestTarget{Action: "submit-candidate", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: f.claim}
+		_, err := f.db.SubmitCandidateCommitIntent(t.Context(), target, uuid.NewV4().String(), f.cardVer, strings.Repeat("x", 4097))
+		var dErr *domain.Error
+		if !errors.As(err, &dErr) || dErr.Code != "invalid_request" {
+			t.Fatalf("expected 400 invalid_request for 4097-byte summary, got %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(f.wtPath, "x.txt"), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: x")
+		// Switch worktree HEAD to an equal-SHA foreign branch -> MUST abort fail-closed.
+		runGitForPinTest(t, f.wtPath, "checkout", "-q", "-b", "foreign-equal-sha")
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil {
+			t.Fatalf("finalize on foreign branch: %v", err)
+		}
+		if res.Status != domain.CandidateCommitAborted {
+			t.Fatalf("expected aborted on equal-SHA foreign branch, got %s", res.Status)
+		}
+	})
+}
+
+func TestCandidateCommitPrePrepareDriftReviewGuardAndAbort(t *testing.T) {
+	t.Run("drift_before_prepared_fails_closed", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		intent := submitFixtureCandidate(t, f, "feat: pre-prepare drift")
+		if intent.ExpectedTip != f.baseSHA {
+			t.Fatalf("expected_tip=%q want %q", intent.ExpectedTip, f.baseSHA)
+		}
+		// Advance branch tip externally BEFORE PrepareCandidateCommit runs.
+		if err := os.WriteFile(filepath.Join(f.wtPath, "drift.txt"), []byte("drift\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGitForPinTest(t, f.wtPath, "add", "drift.txt")
+		runGitForPinTest(t, f.wtPath, "commit", "-m", "external pre-prepare drift")
+		driftedTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD")
+
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil {
+			t.Fatalf("finalize on pre-prepare drift: %v", err)
+		}
+		if res.Status != domain.CandidateCommitAborted {
+			t.Fatalf("expected aborted on pre-prepare drift, got %s", res.Status)
+		}
+		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != driftedTip {
+			t.Fatalf("branch tip moved despite pre-prepare drift: %s != %s", gotTip, driftedTip)
+		}
+	})
+
+	t.Run("review_without_rework_requested_rejected_before_202", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		// Commit directly and move card to review (review_status=pending, NOT rework_requested).
+		if err := os.WriteFile(filepath.Join(f.wtPath, "r.txt"), []byte("r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGitForPinTest(t, f.wtPath, "add", "r.txt")
+		runGitForPinTest(t, f.wtPath, "commit", "-m", "review commit")
+		rev := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD")
+		moveRes, err := f.ws.MutateRequest(t.Context(), store.RequestTarget{
+			Action: "move", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: f.claim,
+		}, uuid.NewV4().String(), store.RequestInput{
+			State: "review", ExpectedVersion: f.cardVer, Revision: rev,
+		})
+		if err != nil {
+			t.Fatalf("move to review: %v", err)
+		}
+		var card domain.RequestCard
+		if err := json.Unmarshal(moveRes.Body, &card); err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.db.SubmitCandidateCommitIntent(t.Context(), store.RequestTarget{
+			Action: "submit-candidate", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: f.claim,
+		}, uuid.NewV4().String(), card.Version, "should reject without rework_requested")
+		assertConflictError(t, err, "submit-candidate on review card without rework_requested")
+	})
+}
+
+func TestCandidateCommitAbortAfter202UnblocksRequest(t *testing.T) {
+	f := setupCandidateCommitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.wtPath, "aborted.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	intent := submitFixtureCandidate(t, f, "feat: aborted turn")
+	// Simulate turn failure (reason != "") after 202.
+	aborted, err := f.db.AbortCandidateCommitIntent(t.Context(), intent.ID, "developer turn failed after candidate submission", store.ACPTurnFinish{
+		FailureKind: "rpc_error",
+	})
+	if err != nil {
+		t.Fatalf("AbortCandidateCommitIntent: %v", err)
+	}
+	if aborted.Status != domain.CandidateCommitAborted {
+		t.Fatalf("status=%s want aborted", aborted.Status)
+	}
+	// Restart recovery must NOT commit aborted intent's dirty files.
+	if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+		t.Fatalf("RecoverCandidateCommits: %v", err)
+	}
+	if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
+		t.Fatalf("aborted intent committed dirty file: %s != %s", gotTip, f.baseSHA)
+	}
+	// Verify RequestEventWorkBlocked was recorded for the aborted candidate commit.
+	eventsPage, err := f.db.RequestEvents(t.Context(), store.RequestEventQuery{RequestID: f.reqID, Limit: 100})
+	if err != nil {
+		t.Fatalf("read events: %v", err)
+	}
+	foundBlock := false
+	for _, ev := range eventsPage.Events {
+		if ev.Kind == domain.RequestEventWorkBlocked && ev.BlockSource == domain.RequestBlockSourceACP && ev.Participant == f.cardID {
+			foundBlock = true
+			break
+		}
+	}
+	if !foundBlock {
+		t.Fatalf("expected work_blocked ACP event for card after abort")
+	}
+	// Verify requestNoActiveExecutor is no longer wedged: owner message to blocked card unblocks and claims it cleanly.
+	if _, err := f.ws.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "message", Actor: domain.RequestOwner, RequestID: f.reqID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Recipient: f.cardID, Text: "please retry after aborted commit",
+	}); err != nil {
+		t.Fatalf("owner unblock message to dev card: %v", err)
+	}
+	work, err := f.db.ClaimProjectWork(t.Context(), f.projID, store.ProjectWorkClaimOptions{})
+	if err != nil || work == nil || work.Assignment == nil || work.Assignment.Participant != f.cardID {
+		t.Fatalf("expected dev card claimable after abort + owner unblock, got work=%+v err=%v", work, err)
+	}
 }

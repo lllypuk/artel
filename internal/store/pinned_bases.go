@@ -21,7 +21,7 @@ type VerifiedCreateBase struct {
 var v43SchemaQueries = []string{
 	"SELECT request_id,base_revision,repo_common_dir,created_at FROM request_pinned_bases LIMIT 0",
 	"SELECT idempotency_key,project_id,role,request_hash,state,status_code,result_json,started_at,finished_at FROM project_smoke_runs LIMIT 0",
-	"SELECT id,request_id,card_id,card_version,claim,attempt_no,idempotency_key,summary,expected_tip,tree_oid,target_sha,status,failure_reason,created_at,updated_at FROM candidate_commit_intents LIMIT 0",
+	"SELECT id,request_id,card_id,card_version,claim,attempt_no,idempotency_key,summary,expected_tip,index_tree_oid,tree_oid,target_sha,status,failure_reason,created_at,updated_at FROM candidate_commit_intents LIMIT 0",
 }
 
 func migrateV43(ctx context.Context, tx *sql.Tx, version int) error {

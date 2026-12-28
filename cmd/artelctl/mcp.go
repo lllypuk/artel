@@ -1117,7 +1117,9 @@ func decodeMCPHTTPResult(spec mcpToolSpec, expectedRequestID, key string, status
 	if statusCode >= 500 && statusCode <= 599 && spec.Method == http.MethodPost && key != "" {
 		return mcpOutcomeUnknownResult(key, fmt.Sprintf("arteld returned HTTP %d", statusCode))
 	}
-	validSuccess := statusCode == http.StatusOK || (spec.Method == http.MethodPost && (statusCode == http.StatusCreated || statusCode == http.StatusAccepted))
+	validSuccess := statusCode == http.StatusOK ||
+		(spec.Method == http.MethodPost && statusCode == http.StatusCreated) ||
+		(spec.Name == "artel_submit_candidate" && statusCode == http.StatusAccepted)
 	if validSuccess {
 		if !validMCPSuccessReceipt(spec, expectedRequestID, data) {
 			if spec.Method == http.MethodPost && key != "" {

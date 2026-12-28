@@ -23,6 +23,7 @@ type CandidateCommitIntent struct {
 	AttemptNo     int                   `json:"attempt_no"`
 	Summary       string                `json:"summary"`
 	ExpectedTip   string                `json:"expected_tip,omitempty"`
+	IndexTreeOID  string                `json:"-"`
 	TreeOID       string                `json:"tree_oid,omitempty"`
 	TargetSHA     string                `json:"target_sha,omitempty"`
 	Status        CandidateCommitStatus `json:"status"`
