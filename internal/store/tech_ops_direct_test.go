@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -344,6 +345,11 @@ func assertSharedBudgetAndCloseSeparation(t *testing.T, s *Store, projID, reqID 
 	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 2}}); err == nil {
 		t.Fatal("final request-review MUST fail closed when shared review budget (2/2) was exhausted by candidate_review")
 	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: candRev, Verification: "tried bypass", Summary: "should fail", CardVersions: []string{card.ID + "@4"},
+	}); err == nil {
+		t.Fatal("close MUST fail when only candidate_check/candidate_review passed without final pre-close gates")
+	}
 	// With MaxRounds=3 (2 candidate_review rounds consumed, 1 remaining), final request-review is admitted with contiguous Round=1.
 	revRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
 		Revision: candRev, Verification: "final review within shared budget 3", CardVersions: []string{card.ID + "@4"},
@@ -355,11 +361,6 @@ func assertSharedBudgetAndCloseSeparation(t *testing.T, s *Store, projID, reqID 
 	_ = json.Unmarshal(revRes.Body, &finalRev)
 	if finalRev.Round != 1 {
 		t.Fatalf("expected contiguous final review Round=1 despite 2 prior candidate_review rounds, got %d", finalRev.Round)
-	}
-	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
-		Revision: candRev, Verification: "tried bypass", Summary: "should fail", CardVersions: []string{card.ID + "@4"},
-	}); err == nil {
-		t.Fatal("close MUST fail when only candidate_check/candidate_review passed without final pre-close gates")
 	}
 
 	// Separately verify candidate_check=passed never bypasses validateCloseAcceptanceChecks even when review_required=false.
@@ -964,4 +965,144 @@ func assertDirectAcceptanceHardBlockAndEmptyRunChecksFailClosed(t *testing.T, s 
 	}, &RequestCommitGuard{AcceptancePolicy: emptyPolicy}); err == nil {
 		t.Fatal("run-checks with all checks waived and no runnable profile MUST reject instead of persisting an empty receipt")
 	}
+}
+
+func TestDirectAcceptedCardUnresolvedTechOpGuardAndSetupBackoff(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("c", 40)
+	proj := mustCreateProject(t, s, "direct-accepted-techop")
+	res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj.ID, Goal: "direct accepted unresolved review", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))
+	card, _, err := s.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify HasSetupRetryBackoff tracks future setup_retry_after_ms on idle developer assignment.
+	futureMS := s.acpNow().Add(time.Minute).UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET setup_retry_after_ms=? WHERE request_id=? AND participant=?`, futureMS, req.ID, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	states, err := s.ListDirectRequests(ctx, proj.ID)
+	if err != nil || len(states) != 1 || !states[0].HasSetupRetryBackoff {
+		t.Fatalf("expected HasSetupRetryBackoff=true for future deadline, got %+v err=%v", states, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET setup_retry_after_ms=NULL WHERE request_id=? AND participant=?`, req.ID, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Advance card to accepted v4 and run a candidate_review that exhausts budget (1/1) with gating failure.
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: card.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: card.Version + 1, Revision: rev1})
+	if ok, err := s.DirectAcceptCard(ctx, req.ID, card.ID, card.Version+2, rev1, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard: ok=%v err=%v", ok, err)
+	}
+	acceptedVer := card.Version + 3
+	policy := TechOpPolicy{MaxReviewRounds: 1, MaxAutoReworkAttempts: 3}
+	op := mustCreateTechOpV44(t, s, req.ID, card.ID, acceptedVer, rev1, domain.TechOpKindCandidateReview, policy)
+	claimed := mustClaimTechOpV44(t, s, proj.ID, op.ID, 1)
+	if err := s.MarkTechOpBudgetConsumed(ctx, op.ID, claimed.Op.Claim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FinishTechOp(ctx, op.ID, claimed.Op.Claim, TechOpFinish{
+		Status: domain.TechOpStatusFailed, BudgetConsumed: true, Summary: "gating defect on accepted card", Policy: policy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate owner directed reply clearing block without changing card version/revision.
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle', directed=0 WHERE request_id=? AND participant=?`, req.ID, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	vc := []domain.VerifiedCard{{CardID: card.ID, Version: acceptedVer, Revision: rev1}}
+	if closed, err := s.DirectCloseRequest(ctx, req.ID, rev1, vc, "", "try close over failed candidate_review", nil, nil); err != nil || closed {
+		t.Fatalf("DirectCloseRequest MUST fail closed with unresolved candidate_review on accepted card, closed=%v err=%v", closed, err)
+	}
+	if restored, err := s.DirectRestoreTechOpBlock(ctx, req.ID, op.ID, acceptedVer, rev1); err != nil || !restored {
+		t.Fatalf("DirectRestoreTechOpBlock on accepted card must restore block, restored=%v err=%v", restored, err)
+	}
+}
+
+func TestDirectGuardedAcceptanceReworkRejectsStaleGroupAndOverLimit(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("d", 40)
+	proj := mustCreateProject(t, s, "direct-guarded-rework")
+	res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj.ID, Goal: "guarded rework", ExecutionMode: domain.ExecutionModeDirect,
+		AcceptanceChecks: []domain.AcceptanceCheckSpec{
+			{ID: "check_a", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "prof_a"},
+			{ID: "check_b", Kind: domain.AcceptanceCheckKindIntegration, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "prof_b"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))
+	card, _, err := s.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: card.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: card.Version + 1, Revision: rev1})
+	if ok, err := s.DirectAcceptCard(ctx, req.ID, card.ID, card.Version+2, rev1, nil); err != nil || !ok {
+		t.Fatal(err)
+	}
+	policy := &AcceptanceCheckPolicy{
+		Profiles:       map[string]bool{"prof_a": true, "prof_b": true},
+		ProfileDigests: map[string]string{"prof_a": strings.Repeat("a", 64), "prof_b": strings.Repeat("b", 64)},
+	}
+	// Group G1: check_a fails, check_b passes.
+	g1Runs, _, err := s.DirectStartAcceptanceChecks(ctx, req.ID, rev1, policy, nil)
+	if err != nil || len(g1Runs) != 2 {
+		t.Fatalf("start G1: %+v err=%v", g1Runs, err)
+	}
+	runG1A := finishAcceptancePair(t, s, proj.ID, "check_a", domain.AcceptanceCheckFailed, domain.AcceptanceCheckPassed)
+	// Owner reruns checks -> Group G2: check_a passes, check_b fails.
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: rev1,
+	}, &RequestCommitGuard{AcceptancePolicy: policy}); err != nil {
+		t.Fatalf("owner rerun G2: %v", err)
+	}
+	runG2B := finishAcceptancePair(t, s, proj.ID, "check_b", domain.AcceptanceCheckFailed, domain.AcceptanceCheckPassed)
+	// Stale rework carrying G1 failed run ID MUST be a no-op against G2.
+	if reworked, err := s.DirectReworkCardForGateGuarded(ctx, req.ID, card.ID, card.Version+3, rev1, domain.RequestBlockSourceAcceptanceCheck, DirectGateReworkGuard{
+		ExpectedAcceptanceRunIDs: []string{runG1A}, MaxAutoReworks: 5,
+	}, "stale G1 check_a failed"); err != nil || reworked {
+		t.Fatalf("expected stale G1 run ID rework to be no-op against G2, reworked=%v err=%v", reworked, err)
+	}
+	// Fresh G2 run ID but FailedAcceptanceAttempts(2) >= MaxAutoReworks(2) MUST also be a no-op inside write-tx.
+	if reworked, err := s.DirectReworkCardForGateGuarded(ctx, req.ID, card.ID, card.Version+3, rev1, domain.RequestBlockSourceAcceptanceCheck, DirectGateReworkGuard{
+		ExpectedAcceptanceRunIDs: []string{runG2B}, MaxAutoReworks: 2,
+	}, "G2 check_b failed over cap"); err != nil || reworked {
+		t.Fatalf("expected rework over MaxAutoReworks cap to be no-op inside tx, reworked=%v err=%v", reworked, err)
+	}
+}
+
+func finishAcceptancePair(t *testing.T, s *Store, projID, targetCheck string, targetState, otherState domain.AcceptanceCheckRunState) string {
+	t.Helper()
+	ctx := t.Context()
+	var targetRunID string
+	for range 2 {
+		c, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+		if err != nil || c == nil || c.AcceptanceCheck == nil {
+			t.Fatalf("claim acceptance check: %+v err=%v", c, err)
+		}
+		st := otherState
+		if c.AcceptanceCheck.Run.CheckID == targetCheck {
+			st = targetState
+			targetRunID = c.AcceptanceCheck.Run.ID
+		}
+		if _, err := s.FinishAcceptanceCheck(ctx, c.AcceptanceCheck, AcceptanceCheckFinish{State: st, Summary: string(st)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return targetRunID
 }

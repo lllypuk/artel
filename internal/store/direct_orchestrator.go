@@ -29,6 +29,7 @@ type DirectRequestState struct {
 	HasActiveReview          bool
 	HasActiveAcceptance      bool
 	HasDirectedDeveloper     bool
+	HasSetupRetryBackoff     bool
 	LatestCheckOp            *domain.RequestTechOp
 	LatestReviewOp           *domain.RequestTechOp
 	LatestReview             *domain.RequestReview
@@ -81,9 +82,14 @@ func (s *Store) ListDirectRequests(ctx context.Context, projectID string) ([]Dir
 		return nil, err
 	}
 
+	hasRetryAfter, err := hasColumn(ctx, tx, "acp_assignments", "setup_retry_after_ms")
+	if err != nil {
+		return nil, err
+	}
+	nowMS := s.acpNow().UnixMilli()
 	out := make([]DirectRequestState, 0, len(reqs))
 	for _, r := range reqs {
-		st, err := loadDirectRequestStateTx(ctx, tx, r)
+		st, err := loadDirectRequestStateTx(ctx, tx, r, hasRetryAfter, nowMS)
 		if err != nil {
 			return nil, err
 		}
@@ -92,7 +98,7 @@ func (s *Store) ListDirectRequests(ctx context.Context, projectID string) ([]Dir
 	return out, tx.Commit()
 }
 
-func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request) (DirectRequestState, error) {
+func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request, hasRetryAfter bool, nowMS int64) (DirectRequestState, error) {
 	st := DirectRequestState{Request: r}
 	ws, hasWS, err := loadRequestWorkspace(ctx, tx, r.ID)
 	if err != nil {
@@ -133,6 +139,10 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 		&st.HasActiveAcceptance,
 		&st.HasDirectedDeveloper,
 	); err != nil {
+		return DirectRequestState{}, err
+	}
+	st.HasSetupRetryBackoff, err = hasDirectSetupRetryBackoffTx(ctx, tx, r.ID, hasRetryAfter, nowMS)
+	if err != nil {
 		return DirectRequestState{}, err
 	}
 	if len(cards) == 1 {
@@ -186,6 +196,21 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 		}
 	}
 	return st, nil
+}
+
+func hasDirectSetupRetryBackoffTx(ctx context.Context, tx *sql.Tx, requestID string, hasRetryAfter bool, nowMS int64) (bool, error) {
+	if !hasRetryAfter {
+		return false, nil
+	}
+	var backoff bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments
+ WHERE request_id=?1 AND participant!='coordinator'
+   AND phase='idle'
+   AND (wake > consumed OR directed=1)
+   AND setup_retry_after_ms IS NOT NULL
+   AND setup_retry_after_ms > ?2)`, requestID, nowMS).Scan(&backoff)
+	return backoff, err
 }
 
 func countCardReworkTransitionsTx(ctx context.Context, tx *sql.Tx, requestID, cardID, afterTime string) (int, error) {
@@ -432,6 +457,11 @@ func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, 
 	if !cardReadyForDirectAccept(req, card, expectedVersion, expectedRevision) {
 		return false, tx.Commit()
 	}
+	if unresolved, uErr := hasUnresolvedTechOpForCardTx(ctx, tx, req.ID, card.ID, card.Version, card.Revision); uErr != nil {
+		return false, uErr
+	} else if unresolved {
+		return false, tx.Commit()
+	}
 	in := RequestInput{
 		State:           card.State,
 		ExpectedVersion: card.Version,
@@ -449,11 +479,20 @@ func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, 
 	return true, tx.Commit()
 }
 
+// DirectGateReworkGuard carries snapshot-time gate identifiers and retry caps
+// re-verified inside the write transaction before performing automatic rework.
+type DirectGateReworkGuard struct {
+	ExpectedAcceptanceRunIDs []string
+	ExpectedReviewID         string
+	MaxReviewRounds          int
+	MaxAutoReworks           int
+}
+
 // DirectReworkCard sends a direct request's internal card back to the developer
 // with structured feedback and wakes the developer participant (never resets
 // review round budgets).
 func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, expectedVersion int64, reason string) (bool, error) {
-	return s.DirectReworkCardForGate(ctx, requestID, cardID, expectedVersion, "", "", reason)
+	return s.DirectReworkCardForGateGuarded(ctx, requestID, cardID, expectedVersion, "", "", DirectGateReworkGuard{}, reason)
 }
 
 // DirectReworkCardForGate sends a direct request's internal card back to the
@@ -461,6 +500,20 @@ func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, 
 // review or acceptance-check failure is still effective (not waived or
 // superseded since the orchestrator read its snapshot).
 func (s *Store) DirectReworkCardForGate(ctx context.Context, requestID, cardID string, expectedVersion int64, expectedRevision, gateSource, reason string) (bool, error) {
+	return s.DirectReworkCardForGateGuarded(ctx, requestID, cardID, expectedVersion, expectedRevision, gateSource, DirectGateReworkGuard{}, reason)
+}
+
+// DirectReworkCardForGateGuarded re-verifies gate freshness, exact failed run
+// or review identity, and retry limits atomically inside the write transaction
+// before returning a direct card to rework.
+func (s *Store) DirectReworkCardForGateGuarded(
+	ctx context.Context,
+	requestID, cardID string,
+	expectedVersion int64,
+	expectedRevision, gateSource string,
+	guard DirectGateReworkGuard,
+	reason string,
+) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -475,7 +528,7 @@ func (s *Store) DirectReworkCardForGate(ctx context.Context, requestID, cardID s
 	} else if paused {
 		return false, tx.Commit()
 	}
-	if stillEffective, gErr := directReworkGateStillEffectiveTx(ctx, tx, req, expectedRevision, gateSource); gErr != nil {
+	if stillEffective, gErr := directReworkGateStillEffectiveTx(ctx, tx, req, cardID, expectedRevision, gateSource, guard); gErr != nil {
 		return false, gErr
 	} else if !stillEffective {
 		return false, tx.Commit()
@@ -530,46 +583,156 @@ func (s *Store) DirectReworkCardForGate(ctx context.Context, requestID, cardID s
 	return true, tx.Commit()
 }
 
-func directReworkGateStillEffectiveTx(ctx context.Context, tx *sql.Tx, req domain.Request, expectedRevision, gateSource string) (bool, error) {
+func directReworkGateStillEffectiveTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req domain.Request,
+	cardID, expectedRevision, gateSource string,
+	guard DirectGateReworkGuard,
+) (bool, error) {
 	switch gateSource {
 	case domain.RequestBlockSourceAcceptanceCheck:
-		criteria, status, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, req.ProjectID, req.ID, expectedRevision)
-		if evalErr != nil {
-			return false, evalErr
-		}
-		if criteria == nil || status != domain.AcceptanceStatusChecksFailed || len(remainingReasons) == 0 {
-			return false, nil
-		}
-		groupID, revision, _, ok, err := loadLatestUnsupersededRunGroupMetaTx(ctx, tx, req.ID)
-		if err != nil || !ok || (expectedRevision != "" && revision != expectedRevision) {
-			return false, err
-		}
-		runs, err := loadActiveRunGroupTx(ctx, tx, req.ID, groupID)
-		if err != nil || len(runs) == 0 {
-			return false, err
-		}
-		waivers, err := loadRequestAcceptanceWaiversTx(ctx, tx, req.ID)
-		if err != nil {
-			return false, err
-		}
-		waiverByCheck := indexWaiversForRevision(req.ProjectID, req.ID, runs[0].CriteriaVersion, revision, waivers)
-		hardBlock, codeFail, _ := classifyEffectiveRunGroupFailures(runs, waiverByCheck)
-		// Only perform automatic rework when the current effective group has a
-		// code failure and NO hard block (unavailable/timed_out/error).
-		return hardBlock == nil && codeFail != nil, nil
+		return directAcceptanceReworkStillEffectiveTx(ctx, tx, req, cardID, expectedRevision, guard)
 	case domain.RequestBlockSourceReview:
-		var revState, headRev string
-		err := tx.QueryRowContext(ctx, `SELECT state, head_revision FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revState, &headRev)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return revState == string(domain.RequestReviewFailed) && (expectedRevision == "" || headRev == expectedRevision), nil
+		return directReviewReworkStillEffectiveTx(ctx, tx, req, expectedRevision, guard)
 	default:
 		return true, nil
 	}
+}
+
+func directAcceptanceReworkStillEffectiveTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req domain.Request,
+	cardID, expectedRevision string,
+	guard DirectGateReworkGuard,
+) (bool, error) {
+	criteria, status, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, req.ProjectID, req.ID, expectedRevision)
+	if evalErr != nil || criteria == nil || status != domain.AcceptanceStatusChecksFailed || len(remainingReasons) == 0 {
+		return false, evalErr
+	}
+	if withinCap, err := directAcceptanceWithinAutoReworkCapTx(ctx, tx, req.ID, cardID, guard.MaxAutoReworks); err != nil || !withinCap {
+		return false, err
+	}
+	groupID, revision, _, ok, err := loadLatestUnsupersededRunGroupMetaTx(ctx, tx, req.ID)
+	if err != nil || !ok || (expectedRevision != "" && revision != expectedRevision) {
+		return false, err
+	}
+	runs, err := loadActiveRunGroupTx(ctx, tx, req.ID, groupID)
+	if err != nil || len(runs) == 0 {
+		return false, err
+	}
+	waivers, err := loadRequestAcceptanceWaiversTx(ctx, tx, req.ID)
+	if err != nil {
+		return false, err
+	}
+	waiverByCheck := indexWaiversForRevision(req.ProjectID, req.ID, runs[0].CriteriaVersion, revision, waivers)
+	hardBlock, codeFail, _ := classifyEffectiveRunGroupFailures(runs, waiverByCheck)
+	if hardBlock != nil || codeFail == nil {
+		return false, nil
+	}
+	if len(guard.ExpectedAcceptanceRunIDs) > 0 {
+		actual := collectUnwaivedFailedRunIDs(runs, waiverByCheck)
+		expected := slices.Clone(guard.ExpectedAcceptanceRunIDs)
+		slices.Sort(expected)
+		if !slices.Equal(actual, expected) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func directAcceptanceWithinAutoReworkCapTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, maxAutoReworks int) (bool, error) {
+	if maxAutoReworks <= 0 {
+		return true, nil
+	}
+	failedAttempts, err := countFailedAcceptanceAttemptsTx(ctx, tx, requestID)
+	if err != nil || failedAttempts >= maxAutoReworks {
+		return false, err
+	}
+	reworks, err := countCardReworkTransitionsTx(ctx, tx, requestID, cardID, "")
+	if err != nil || reworks >= maxAutoReworks {
+		return false, err
+	}
+	return true, nil
+}
+
+func collectUnwaivedFailedRunIDs(runs []domain.AcceptanceCheckRun, waiverByCheck map[string]domain.AcceptanceCheckWaiver) []string {
+	var ids []string
+	for _, r := range runs {
+		if _, waived := waiverByCheck[r.CheckID]; waived {
+			continue
+		}
+		if r.State == domain.AcceptanceCheckFailed {
+			ids = append(ids, r.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func directReviewReworkStillEffectiveTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req domain.Request,
+	expectedRevision string,
+	guard DirectGateReworkGuard,
+) (bool, error) {
+	var revID, revState, headRev string
+	err := tx.QueryRowContext(ctx, `SELECT id, state, head_revision FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revID, &revState, &headRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if revState != string(domain.RequestReviewFailed) {
+		return false, nil
+	}
+	if expectedRevision != "" && headRev != expectedRevision {
+		return false, nil
+	}
+	if guard.ExpectedReviewID != "" && revID != guard.ExpectedReviewID {
+		return false, nil
+	}
+	if guard.MaxReviewRounds > 0 {
+		used, err := countUsedReviewRoundsTx(ctx, tx, req.ID)
+		if err != nil || used >= guard.MaxReviewRounds {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func hasUnresolvedTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, cardVersion int64, revision string) (bool, error) {
+	if revision == "" {
+		return false, nil
+	}
+	for _, kind := range []domain.TechOpKind{domain.TechOpKindCandidateCheck, domain.TechOpKindCandidateReview} {
+		op, err := loadLatestTechOpForCardTx(ctx, tx, requestID, cardID, kind)
+		if err != nil {
+			return false, err
+		}
+		if op != nil && op.CardVersion == cardVersion && op.Revision == revision &&
+			op.Status != domain.TechOpStatusPassed && op.Status != domain.TechOpStatusSuperseded {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hasUnresolvedTechOpForDirectRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	cards, err := loadAllRequestCardsTx(ctx, tx, requestID)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cards {
+		unresolved, err := hasUnresolvedTechOpForCardTx(ctx, tx, requestID, c.ID, c.Version, c.Revision)
+		if err != nil || unresolved {
+			return unresolved, err
+		}
+	}
+	return false, nil
 }
 
 // DirectStartFinalReview triggers the standard mandatory pre-close revmux
@@ -587,6 +750,11 @@ func (s *Store) DirectStartFinalReview(ctx context.Context, requestID, revision 
 	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
 		return domain.RequestReview{}, false, pErr
 	} else if paused {
+		return domain.RequestReview{}, false, tx.Commit()
+	}
+	if unresolved, uErr := hasUnresolvedTechOpForDirectRequestTx(ctx, tx, req.ID); uErr != nil {
+		return domain.RequestReview{}, false, uErr
+	} else if unresolved {
 		return domain.RequestReview{}, false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -659,6 +827,11 @@ func (s *Store) DirectStartAcceptanceChecks(ctx context.Context, requestID, revi
 	} else if paused {
 		return nil, false, tx.Commit()
 	}
+	if unresolved, uErr := hasUnresolvedTechOpForDirectRequestTx(ctx, tx, req.ID); uErr != nil {
+		return nil, false, uErr
+	} else if unresolved {
+		return nil, false, tx.Commit()
+	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
 	t := requestTx{
 		ctx: ctx,
@@ -718,6 +891,11 @@ func (s *Store) DirectCloseRequest(ctx context.Context, requestID, revision stri
 	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
 		return false, pErr
 	} else if paused {
+		return false, tx.Commit()
+	}
+	if unresolved, uErr := hasUnresolvedTechOpForDirectRequestTx(ctx, tx, req.ID); uErr != nil {
+		return false, uErr
+	} else if unresolved {
 		return false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)

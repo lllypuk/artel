@@ -71,11 +71,32 @@ func (w *ACPWorkers) stepDirectProjectRequests(
 func countRunnableDirectRequests(states []store.DirectRequestState) int {
 	n := 0
 	for _, st := range states {
-		if st.Request.State == "in_progress" && !st.HasOpenDecision && !st.HasBlocked && !st.Request.PlanApprovalPending() {
+		if st.Request.State == "in_progress" &&
+			!st.HasOpenDecision &&
+			!st.HasBlocked &&
+			!st.Request.PlanApprovalPending() &&
+			!directWaitingOnlyForSetupBackoff(st) {
 			n++
 		}
 	}
 	return n
+}
+
+func directWaitingOnlyForSetupBackoff(st store.DirectRequestState) bool {
+	if !st.HasSetupRetryBackoff || st.HasActiveExecutor || st.HasOpenCandidate ||
+		st.HasActiveTechOp || st.HasActiveReview || st.HasActiveAcceptance {
+		return false
+	}
+	if st.HasDirectedDeveloper {
+		return true
+	}
+	if len(st.Cards) == 1 {
+		c := st.Cards[0]
+		if c.State == "planned" || c.State == "development" || c.ReviewStatus == domain.CardReviewStatusReworkRequested {
+			return true
+		}
+	}
+	return false
 }
 
 func directRequestBusyOrPaused(st store.DirectRequestState) bool {
@@ -174,6 +195,16 @@ func (w *ACPWorkers) stepDirectInProgressRequest(
 		return false, nil
 	}
 
+	// Stage 0: Before branching between pending/reverify and accepted cards
+	// (and regardless of whether DeliveryChecks is currently configured),
+	// restore any unresolved terminal candidate_check or candidate_review block
+	// matching the exact current (card.Version, card.Revision).
+	if card.Revision != "" {
+		if op := unresolvedDirectTechOp(st, card); op != nil {
+			return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, op.ID, card.Version, card.Revision)
+		}
+	}
+
 	// Stage 1: submitted candidate awaiting intermediate candidate_check / acceptance.
 	if card.ReviewStatus == domain.CardReviewStatusPendingReview || card.ReviewStatus == domain.CardReviewStatusReverifyRequired {
 		return w.stepDirectCandidateAcceptance(ctx, snap, projectID, proj, st, card, workspaces)
@@ -184,6 +215,24 @@ func (w *ACPWorkers) stepDirectInProgressRequest(
 		return w.stepDirectAcceptedGates(ctx, projectID, proj, st, card, workspaces)
 	}
 	return false, nil
+}
+
+func unresolvedDirectTechOp(st store.DirectRequestState, card domain.RequestCard) *domain.RequestTechOp {
+	var found *domain.RequestTechOp
+	for _, op := range []*domain.RequestTechOp{st.LatestCheckOp, st.LatestReviewOp} {
+		if op == nil || op.CardVersion != card.Version || op.Revision != card.Revision {
+			continue
+		}
+		switch op.Status {
+		case domain.TechOpStatusPassed, domain.TechOpStatusSuperseded,
+			domain.TechOpStatusQueued, domain.TechOpStatusRunning:
+			continue
+		}
+		if found == nil || op.UpdatedAt > found.UpdatedAt || (op.UpdatedAt == found.UpdatedAt && op.CreatedAt > found.CreatedAt) {
+			found = op
+		}
+	}
+	return found
 }
 
 func currentCandidateCheckProfile(snap *ACPRuntimeSnapshot, projectID string, proj acp.Project) (name, digest string, ok bool) {
@@ -223,7 +272,8 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 	}
 	if proj.DeliveryChecks != nil {
 		op := st.LatestCheckOp
-		matchesTarget := op != nil && op.CardVersion == card.Version && op.Revision == card.Revision
+		matchesTarget := op != nil && op.CardVersion == card.Version && op.Revision == card.Revision &&
+			op.Status != domain.TechOpStatusSuperseded
 		if matchesTarget && op.Status == domain.TechOpStatusPassed {
 			if curName, curDigest, ok := currentCandidateCheckProfile(snap, projectID, proj); ok {
 				if op.ProfileName != curName || op.ProfileVersion != curDigest {
@@ -237,18 +287,8 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 			return queued, err
 		}
 		if op.Status != domain.TechOpStatusPassed {
-			// Failed ops within budget already auto-reworked the card. If an
-			// owner-directed message cleared a previous tech-op block and the
-			// developer turn finished without resolving the op, restore the
-			// tech-op block so it never stalls a runnable concurrency slot.
 			return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, op.ID, card.Version, card.Revision)
 		}
-	}
-	if revOp := st.LatestReviewOp; revOp != nil && revOp.CardVersion == card.Version && revOp.Revision == card.Revision &&
-		revOp.Status != domain.TechOpStatusPassed && revOp.Status != domain.TechOpStatusSuperseded {
-		// Do not accept a candidate while an unresolved terminal candidate_review
-		// exists on the exact same card version & revision; restore its block.
-		return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, revOp.ID, card.Version, card.Revision)
 	}
 	verifiedCards := []domain.VerifiedCard{{
 		CardID:   card.ID,
@@ -404,7 +444,11 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 			return false, snap.Status, bErr == nil, bErr
 		}
 		feedback := formatAcceptanceFailureForRework(snap.Checks)
-		didRework, rErr := w.Database.DirectReworkCardForGate(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck, feedback)
+		guard := store.DirectGateReworkGuard{
+			ExpectedAcceptanceRunIDs: collectFailedAcceptanceOutcomeRunIDs(snap.Checks),
+			MaxAutoReworks:           store.DefaultTechOpMaxAutoReworks,
+		}
+		didRework, rErr := w.Database.DirectReworkCardForGateGuarded(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck, guard, feedback)
 		return false, snap.Status, didRework, rErr
 	default: // AcceptanceStatusChecksUnavailable
 		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
@@ -433,7 +477,11 @@ func (w *ACPWorkers) stepDirectReviewGate(
 			return false, false, nil
 		case domain.RequestReviewFailed:
 			if st.UsedReviewRounds < maxRounds {
-				didRework, rErr := w.Database.DirectReworkCardForGate(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview, store.FormatReviewFindingsForRework(*rv))
+				guard := store.DirectGateReworkGuard{
+					ExpectedReviewID: rv.ID,
+					MaxReviewRounds:  maxRounds,
+				}
+				didRework, rErr := w.Database.DirectReworkCardForGateGuarded(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview, guard, store.FormatReviewFindingsForRework(*rv))
 				return false, didRework, rErr
 			}
 			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
@@ -542,6 +590,17 @@ func verifiedCardsEqual(a, b []domain.VerifiedCard) bool {
 		}
 	}
 	return true
+}
+
+func collectFailedAcceptanceOutcomeRunIDs(outcomes []domain.AcceptanceCheckOutcome) []string {
+	var ids []string
+	for _, o := range outcomes {
+		if o.Status == "passed" || o.Status == "waived" || o.RunID == "" {
+			continue
+		}
+		ids = append(ids, o.RunID)
+	}
+	return ids
 }
 
 func formatAcceptanceFailureForRework(outcomes []domain.AcceptanceCheckOutcome) string {

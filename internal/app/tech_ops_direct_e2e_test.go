@@ -564,3 +564,162 @@ func TestCandidateReviewPreSpawnFailureDoesNotConsumeRound(t *testing.T) {
 		t.Fatalf("pre-spawn revmuxrun failure MUST record unavailable with budget_consumed=false, got %+v err=%v", ops, err)
 	}
 }
+
+func TestDirectSetupBackoffReleasesConcurrencyAdmission(t *testing.T) {
+	states := []store.DirectRequestState{
+		{
+			Request:              domain.Request{ID: "req-1", State: "in_progress"},
+			Cards:                []domain.RequestCard{{ID: "c1", State: "planned"}},
+			HasSetupRetryBackoff: true,
+		},
+		{
+			Request: domain.Request{ID: "req-2", State: "todo"},
+		},
+	}
+	if got := countRunnableDirectRequests(states); got != 0 {
+		t.Fatalf("expected setup-backoff-only direct request to release admission slot, got runnable=%d", got)
+	}
+	// Once backoff expires (HasSetupRetryBackoff=false), req-1 counts toward max_concurrent_requests.
+	states[0].HasSetupRetryBackoff = false
+	if got := countRunnableDirectRequests(states); got != 1 {
+		t.Fatalf("expected ready in_progress direct request to count as runnable=1, got %d", got)
+	}
+}
+
+func TestDirectAcceptedCardRestoresUnresolvedTechOpWithoutClosing(t *testing.T) {
+	ctx := t.Context()
+	h := setupV44AppHarness(t, "", false)
+	repoDir, headSHA, _ := setupTwoCommitRepoForPinTest(t)
+	receipt := mustAttachV44(t, h, AttachProjectRequest{
+		Name:         "Direct Accepted TechOp",
+		RootPath:     repoDir,
+		ExpectedHead: headSHA,
+		Developer:    AttachProfileSelection{Name: "dev"},
+	})
+	projID := receipt.Project.ID
+	reqRaw, err := h.db.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projID, Goal: "direct accepted unresolved review", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(reqRaw.Body, &req)
+	ws, err := h.ws.Prepare(ctx, req.ID, repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, _, err := h.db.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card = mustSubmitDirectCandidateV44(t, h, projID, req.ID, card, ws.Binding.WorktreePath, ws.Binding.Branch, ws.Binding.BaseRevision)
+	if ok, err := h.db.DirectAcceptCard(ctx, req.ID, card.ID, card.Version, card.Revision, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard: ok=%v err=%v", ok, err)
+	}
+	acceptedVer := card.Version + 1
+
+	// Owner queues candidate_check on the accepted card; it ends unavailable (e.g. profile missing after restart).
+	mustRecordUnavailableCandidateCheckV44(t, h, projID, req.ID, card.ID, acceptedVer, card.Revision)
+	mustRunOwnerDirectedReplyV44(t, h, projID, req.ID, card.ID)
+
+	preStates, err := h.db.ListDirectRequests(ctx, projID)
+	if err != nil || len(preStates) != 1 || preStates[0].HasBlocked || preStates[0].HasDirectedDeveloper {
+		t.Fatalf("expected unblocked idle state after reply-only directed turn, got %+v err=%v", preStates, err)
+	}
+
+	// Orchestrator step with proj.DeliveryChecks==nil MUST restore the tech-op block and MUST NOT close!
+	snap := h.rt.Snapshot()
+	workers := &ACPWorkers{Runtime: h.rt, Database: h.db, Paths: h.paths, Workspaces: h.ws}
+	progressed, err := workers.stepDirectProjectRequests(ctx, snap, projID, snap.Resolved.Config.Projects[projID], h.ws, nil)
+	if err != nil || !progressed {
+		t.Fatalf("expected direct step to restore unresolved tech-op block, progressed=%v err=%v", progressed, err)
+	}
+	states, err := h.db.ListDirectRequests(ctx, projID)
+	if err != nil || len(states) != 1 || states[0].Request.State != "in_progress" || !states[0].HasBlocked {
+		t.Fatalf("expected request to remain in_progress and blocked (not closed), got %+v err=%v", states, err)
+	}
+}
+
+func mustSubmitDirectCandidateV44(t *testing.T, h v44AppHarness, projID, reqID string, card domain.RequestCard, wtPath, branch, headSHA string) domain.RequestCard {
+	t.Helper()
+	ctx := t.Context()
+	claim, err := h.db.ClaimProjectWork(ctx, projID, store.ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || claim == nil || claim.Assignment == nil {
+		t.Fatalf("claim developer: %+v err=%v", claim, err)
+	}
+	if err := h.db.StartACPPromptWithMeta(ctx, claim.Assignment, "sess-dev-1", "prof-key", store.ACPTurnStart{
+		VerifiedBranch: &branch, VerifiedHead: &headSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mvRes, err := h.ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "move", Actor: card.ID, RequestID: reqID, CardID: card.ID, Claim: claim.Assignment.Claim,
+	}, uuid.NewV4().String(), store.RequestInput{State: "development", ExpectedVersion: card.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(mvRes.Body, &card)
+	if err := os.WriteFile(filepath.Join(wtPath, "ok.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subRes, err := h.db.SubmitCandidateCommitIntent(ctx, store.RequestTarget{Action: "submit-candidate", Actor: card.ID, RequestID: reqID, CardID: card.ID, Claim: claim.Assignment.Claim}, uuid.NewV4().String(), card.Version, "commit v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var intent domain.CandidateCommitIntent
+	_ = json.Unmarshal(subRes.Body, &intent)
+	fin, err := h.ws.FinalizeSubmittedCandidateCommit(ctx, intent, store.ACPTurnFinish{}, nil)
+	if err != nil || fin.TargetSHA == "" {
+		t.Fatalf("FinalizeSubmittedCandidateCommit: status=%s failure=%q err=%v", fin.Status, fin.FailureReason, err)
+	}
+	cardRaw, _ := h.db.ReadRequest(ctx, store.RequestTarget{Action: "card", Actor: card.ID, RequestID: reqID, CardID: card.ID}, store.RequestQuery{})
+	return cardRaw.(domain.RequestCard)
+}
+
+func mustRecordUnavailableCandidateCheckV44(t *testing.T, h v44AppHarness, projID, reqID, cardID string, version int64, revision string) {
+	t.Helper()
+	ctx := t.Context()
+	opRes, err := h.db.CreateRequestTechOp(ctx, store.RequestTarget{Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), domain.CreateTechOpInput{
+		CardID: cardID, ExpectedVersion: version, Revision: revision, Kind: domain.TechOpKindCandidateCheck,
+	}, store.TechOpPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var op domain.RequestTechOp
+	_ = json.Unmarshal(opRes.Body, &op)
+	claimedOp, err := h.db.ClaimProjectWork(ctx, projID, store.ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || claimedOp == nil || claimedOp.TechOp == nil {
+		t.Fatalf("claim op: %+v err=%v", claimedOp, err)
+	}
+	if _, err := h.db.FinishTechOp(ctx, op.ID, claimedOp.TechOp.Op.Claim, store.TechOpFinish{
+		Status: domain.TechOpStatusUnavailable, Summary: "verifier missing after restart",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustRunOwnerDirectedReplyV44(t *testing.T, h v44AppHarness, projID, reqID, cardID string) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := h.db.MutateRequest(ctx, store.RequestTarget{Action: "message", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), store.RequestInput{
+		Recipient: cardID, Text: "status?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replyClaim, err := h.db.ClaimProjectWork(ctx, projID, store.ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || replyClaim == nil || replyClaim.Assignment == nil {
+		t.Fatalf("claim directed reply: %+v err=%v", replyClaim, err)
+	}
+	if err := h.db.StartACPPrompt(ctx, replyClaim.Assignment, "sess-dev-2", "prof-key"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "message", Actor: cardID, RequestID: reqID, Claim: replyClaim.Assignment.Claim,
+	}, uuid.NewV4().String(), store.RequestInput{Recipient: domain.RequestOwner, Text: "waiting for verifier fix"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.FinishACP(ctx, replyClaim.Assignment, ""); err != nil {
+		t.Fatal(err)
+	}
+}
