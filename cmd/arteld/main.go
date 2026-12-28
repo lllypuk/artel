@@ -135,7 +135,8 @@ func runResolvedDaemon(
 ) int {
 	listener := resources.listener
 	initialSnap := runtime.Snapshot()
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks, initialSnap.ServicedResearch)
+	workspaces := app.NewRequestWorkspacesWithRuntime(database, opts.paths.DataDir, runtime)
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, workspaces, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks, initialSnap.ServicedResearch)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -143,7 +144,6 @@ func runResolvedDaemon(
 	if cleanupLock != nil {
 		defer func() { _ = cleanupLock.Close() }()
 	}
-	workspaces := app.NewRequestWorkspacesWithRuntime(database, opts.paths.DataDir, runtime)
 	if err = workspaces.RecoverInterruptedWorktreeCleanups(ctx); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot reconcile interrupted worktree cleanups")
 		return 1
@@ -231,10 +231,16 @@ func runResolvedDaemon(
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedChecks, servicedResearch map[string]bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, workspaces *app.RequestWorkspaces, keepLock bool, servicedReviews, servicedChecks, servicedResearch map[string]bool) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
+	}
+	if workspaces != nil {
+		if err = workspaces.RecoverCandidateCommits(ctx); err != nil {
+			_ = cleanupLock.Close()
+			return nil, err
+		}
 	}
 	if err = database.RecoverACP(ctx); err != nil {
 		_ = cleanupLock.Close()

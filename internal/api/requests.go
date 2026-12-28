@@ -42,6 +42,7 @@ var requestRoutes = []requestRoute{
 	{"GET", "/{request}/cards/{card}", "card", "", ""},
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
 	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
+	{"POST", "/{request}/cards/{card}/submit-candidate", "submit-candidate", "expected_version summary", ""},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
 	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
 	{"GET", "/{request}/channel", "channel", "", ""},
@@ -213,6 +214,15 @@ func handleWorkRequestRoute(
 		ctx, cancel = context.WithTimeout(ctx, app.WorkspaceTimeout)
 		defer cancel()
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	}
+	if route.action == "submit-candidate" {
+		result, err := s.SubmitCandidateCommitIntent(ctx, target, m.Key, in.ExpectedVersion, in.Summary)
+		if err != nil {
+			publicError(w, err)
+			return
+		}
+		send(w, result.Status, result.Body)
+		return
 	}
 	result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
 	if err != nil {

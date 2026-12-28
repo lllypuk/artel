@@ -181,8 +181,15 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		return err
 	}
 	defer func() { _ = os.Remove(grants) }()
+	workspaces := w.Workspaces
+	if workspaces == nil {
+		workspaces = NewRequestWorkspacesWithRuntime(w.Database, w.Paths.DataDir, w.Runtime)
+	}
 	initialSnap := w.Runtime.Snapshot()
 	if w.CleanupLock == nil {
+		if err := workspaces.RecoverCandidateCommits(ctx); err != nil {
+			return err
+		}
 		if err := w.Database.RecoverACP(ctx); err != nil {
 			return err
 		}
@@ -200,10 +207,6 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		if err := w.CheckAdmission(); err != nil {
 			return err
 		}
-	}
-	workspaces := w.Workspaces
-	if workspaces == nil {
-		workspaces = NewRequestWorkspacesWithRuntime(w.Database, w.Paths.DataDir, w.Runtime)
 	}
 	workersCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1009,6 +1012,14 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	if turnExpired {
 		obs.HandoffClearance = store.HandoffClearanceVeto
+	}
+	if p.workspaces != nil && reason == "" {
+		if intent, iErr := p.w.Database.OpenCandidateCommitIntentForClaim(ctx, a.Claim); iErr != nil {
+			return iErr
+		} else if intent != nil {
+			_, fErr := p.workspaces.FinalizeSubmittedCandidateCommit(ctx, *intent, obs, nil)
+			return fErr
+		}
 	}
 	return p.w.finishACPWork(ctx, p.workspaces, a, profile, reason, obs, releaseKey, releaseMeta)
 }

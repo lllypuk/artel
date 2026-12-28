@@ -1,0 +1,147 @@
+package app
+
+import (
+	"context"
+	"errors"
+
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
+)
+
+// CandidateCommitHooks exposes deterministic crash/injection points for tests
+// verifying restart reconciliation before and after the atomic Git branch CAS.
+type CandidateCommitHooks struct {
+	AfterPreparedBeforeCAS func(intentID, targetSHA string) error
+	AfterCASBeforeSQLite   func(intentID, targetSHA string) error
+}
+
+func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
+	ctx context.Context,
+	mgr worktree.Manager,
+	ws store.RequestWorkspace,
+	intent domain.CandidateCommitIntent,
+	obs store.ACPTurnFinish,
+	hooks *CandidateCommitHooks,
+) (domain.CandidateCommitIntent, bool, error) {
+	switch intent.Status {
+	case domain.CandidateCommitSubmitted:
+		prepared, pErr := mgr.PrepareCandidateCommit(ctx, ws, intent.Summary)
+		if pErr != nil {
+			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(pErr), obs)
+			return aborted, true, aErr
+		}
+		if err := w.store.MarkCandidateCommitIntentPrepared(ctx, intent.ID, prepared.ExpectedTip, prepared.TreeOID, prepared.TargetSHA); err != nil {
+			return domain.CandidateCommitIntent{}, true, err
+		}
+		intent.ExpectedTip = prepared.ExpectedTip
+		intent.TreeOID = prepared.TreeOID
+		intent.TargetSHA = prepared.TargetSHA
+		intent.Status = domain.CandidateCommitPrepared
+		if hooks != nil && hooks.AfterPreparedBeforeCAS != nil {
+			if hookErr := hooks.AfterPreparedBeforeCAS(intent.ID, intent.TargetSHA); hookErr != nil {
+				return intent, true, hookErr
+			}
+		}
+		return intent, false, nil
+	case domain.CandidateCommitPrepared:
+		verified, vErr := mgr.Verify(ctx, ws)
+		if vErr != nil {
+			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(vErr), obs)
+			return aborted, true, aErr
+		}
+		if verified.BranchRevision == intent.ExpectedTip {
+			if rErr := mgr.VerifyPreparedCandidateForRecovery(ctx, ws, intent.ExpectedTip, intent.TreeOID, intent.TargetSHA); rErr != nil {
+				aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(rErr), obs)
+				return aborted, true, aErr
+			}
+		} else if verified.BranchRevision != intent.TargetSHA {
+			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, "request branch tip drifted from prepared candidate commit", obs)
+			return aborted, true, aErr
+		}
+		return intent, false, nil
+	default:
+		return intent, false, nil
+	}
+}
+
+// FinalizeSubmittedCandidateCommit runs strictly AFTER the developer writer
+// process has stopped (or under the daemon's startup cleanup lock). Under the
+// per-project workspace lock it prepares the deterministic commit object,
+// persists durable 'prepared' state BEFORE Git CAS, applies the standalone
+// atomic branch CAS, safely synchronizes the worktree index, and commits the
+// final card submission and assignment completion in SQLite.
+func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
+	ctx context.Context,
+	intent domain.CandidateCommitIntent,
+	obs store.ACPTurnFinish,
+	hooks *CandidateCommitHooks,
+) (domain.CandidateCommitIntent, error) {
+	ws, hasWS, err := w.store.RequestWorkspace(ctx, intent.RequestID)
+	if err != nil {
+		return domain.CandidateCommitIntent{}, err
+	}
+	if !hasWS || ws.State != store.RequestWorkspaceReady {
+		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, "request workspace is not ready for candidate commit", obs)
+	}
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return domain.CandidateCommitIntent{}, err
+	}
+	defer unlock()
+
+	mgr := w.currentManager()
+	intent, done, err := w.prepareOrVerifyCandidateIntent(ctx, mgr, ws, intent, obs, hooks)
+	if done || err != nil {
+		return intent, err
+	}
+
+	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ExpectedTip, intent.TreeOID, intent.TargetSHA)
+	if aErr != nil {
+		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(aErr), obs)
+	}
+	if hooks != nil && hooks.AfterCASBeforeSQLite != nil {
+		if hookErr := hooks.AfterCASBeforeSQLite(intent.ID, applied.TargetSHA); hookErr != nil {
+			return intent, hookErr
+		}
+	}
+	finalStatus := domain.CandidateCommitApplied
+	if applied.AlreadyApplied {
+		finalStatus = domain.CandidateCommitReconciled
+	}
+	return w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
+}
+
+// RecoverCandidateCommits reconciles every open ('submitted' or 'prepared')
+// candidate commit intent on daemon startup under the exclusive cleanup lock,
+// BEFORE generic RecoverACP runs, ensuring every interrupted candidate commit
+// either finishes cleanly (applying or reconciling the exact target_sha once)
+// or aborts fail-closed without overwriting branch refs or leaving orphaned
+// running assignments.
+func (w *RequestWorkspaces) RecoverCandidateCommits(ctx context.Context) error {
+	if w == nil || w.store == nil {
+		return nil
+	}
+	open, err := w.store.ListOpenCandidateCommitIntents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, intent := range open {
+		if _, err := w.FinalizeSubmittedCandidateCommit(ctx, intent, store.ACPTurnFinish{IsRecovery: true}, nil); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			// Preserve fail-closed abort if completion itself hit a conflict (e.g. card version drifted).
+			if _, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, err.Error(), store.ACPTurnFinish{IsRecovery: true}); aErr != nil {
+				return aErr
+			}
+		}
+	}
+	return nil
+}
+
+// IsCandidateCommitConflict reports whether err is a worktree revision/path
+// mismatch during candidate commit finalization.
+func IsCandidateCommitConflict(err error) bool {
+	return errors.Is(err, worktree.ErrRevisionMismatch) || errors.Is(err, worktree.ErrUnsafePath) || errors.Is(err, worktree.ErrWorkspaceAmbiguous)
+}

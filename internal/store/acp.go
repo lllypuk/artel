@@ -1513,6 +1513,7 @@ func (s *Store) RecoverACP(ctx context.Context) error {
  JOIN work_requests r ON r.id=a.request_id
  WHERE a.phase='running'
    AND `+requestSupportedProtocolSQL+`
+   AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents ci WHERE ci.claim=a.claim AND ci.status IN ('submitted','prepared'))
  LIMIT 1`).Scan(&a.RequestID, &a.ProjectID, &a.Participant, &a.Claim)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.closeOrphanACPTurns(ctx)

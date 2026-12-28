@@ -25,4 +25,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS project_smoke_runs_one_active
  ON project_smoke_runs(project_id, role)
  WHERE state = 'in_progress';
 
+-- Slice 1C: durable write-ahead candidate commit intents submitted by an
+-- assigned developer turn and materialized via atomic Git CAS by arteld after
+-- confirmed writer teardown.
+CREATE TABLE IF NOT EXISTS candidate_commit_intents (
+ id TEXT PRIMARY KEY,
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ card_id TEXT NOT NULL,
+ card_version INTEGER NOT NULL CHECK(card_version >= 1),
+ claim TEXT NOT NULL UNIQUE,
+ attempt_no INTEGER NOT NULL DEFAULT 1 CHECK(attempt_no >= 1),
+ idempotency_key TEXT NOT NULL UNIQUE,
+ summary TEXT NOT NULL CHECK(length(summary) > 0),
+ expected_tip TEXT NOT NULL DEFAULT '',
+ tree_oid TEXT NOT NULL DEFAULT '',
+ target_sha TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL CHECK(status IN ('submitted','prepared','applied','reconciled','aborted')),
+ failure_reason TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL CHECK(length(created_at) > 0),
+ updated_at TEXT NOT NULL CHECK(length(updated_at) > 0),
+ FOREIGN KEY(request_id, card_id) REFERENCES request_cards(request_id, id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS candidate_commit_intents_one_open_per_request
+ ON candidate_commit_intents(request_id)
+ WHERE status IN ('submitted','prepared');
+
 PRAGMA user_version=43;

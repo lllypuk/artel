@@ -635,6 +635,31 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkCard'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/submit-candidate:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: submitCandidateCommitIntent
+      summary: Explicitly submit modified worktree files as a candidate revision for arteld to commit atomically after turn exit (assigned developer only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, summary]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                summary: {type: string, minLength: 1, maxLength: 8192}
+      responses:
+        '202':
+          description: Candidate commit intent durably recorded (status submitted) or idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CandidateCommitIntent'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/cards/{card}/transition:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
     post:
@@ -5452,6 +5477,24 @@ components:
         issues:
           type: array
           items: {$ref: '#/components/schemas/ReadinessIssue'}
+    CandidateCommitIntent:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, card_version, attempt_no, summary, status, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {type: integer, minimum: 1}
+        attempt_no: {type: integer, minimum: 1}
+        summary: {type: string, minLength: 1, maxLength: 8192}
+        expected_tip: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        tree_oid: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        target_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        status: {type: string, enum: [submitted, prepared, applied, reconciled, aborted]}
+        failure_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
     ProjectSmokeReport:
       type: object
       additionalProperties: false

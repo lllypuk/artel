@@ -74,7 +74,8 @@ const (
 	requestNoActiveExecutor = `NOT EXISTS (SELECT 1 FROM acp_assignments req_busy WHERE req_busy.request_id=r.id AND req_busy.phase IN ('setup','running'))
  AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs req_ac WHERE req_ac.request_id=r.id AND req_ac.state='running')
- AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))`
+ AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))
+ AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents req_ci WHERE req_ci.request_id=r.id AND req_ci.status IN ('submitted','prepared'))`
 
 	// projectActiveSlotsCount is used by the legacy single-slot ClaimACPWithProfile
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
