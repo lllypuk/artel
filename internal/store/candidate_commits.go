@@ -53,19 +53,30 @@ func validateSubmitCandidatePreconditions(t *requestTx, target RequestTarget, ex
 	return card, nil
 }
 
+func isReviewFlowSubmissionStage(state string) bool {
+	switch state {
+	case "review", "testing", "pull_request", "release":
+		return true
+	default:
+		return false
+	}
+}
+
 func validateSubmitCandidateCardState(t *requestTx, card domain.RequestCard, expectedVersion int64) error {
 	if card.Version != expectedVersion {
 		return domain.Conflict("card version mismatch")
 	}
-	if card.State != "development" && card.State != "review" {
-		return domain.Conflict("card must be in development or review to submit a candidate")
-	}
-	if t.request.UsesReviewFlow() && card.State == "review" && card.ReviewStatus != domain.CardReviewStatusReworkRequested {
-		return domain.Conflict("card in review must have review_status=rework_requested to submit a candidate")
-	}
 	if t.request.UsesReviewFlow() {
+		if card.State != "development" {
+			if !isReviewFlowSubmissionStage(card.State) || card.ReviewStatus != domain.CardReviewStatusReworkRequested {
+				return domain.Conflict("card must be in development or in a review-flow stage with review_status=rework_requested to submit a candidate")
+			}
+		}
 		_, err := t.requireDependenciesAccepted(card.DependsOn)
 		return err
+	}
+	if card.State != "development" {
+		return domain.Conflict("legacy card must be in development to submit a candidate")
 	}
 	return t.requireDependenciesDone(card.DependsOn)
 }
@@ -119,7 +130,9 @@ func (s *Store) SubmitCandidateCommitIntent(
 		return Result{}, domain.Conflict("turn start branch head was not verified; cannot safely pin candidate commit")
 	}
 	attemptNo := 1
-	_ = tx.QueryRowContext(ctx, `SELECT coalesce(attempt_no,1) FROM acp_turns WHERE claim_id=?`, target.Claim).Scan(&attemptNo)
+	if aErr := tx.QueryRowContext(ctx, `SELECT coalesce(attempt_no,1) FROM acp_turns WHERE claim_id=?`, target.Claim).Scan(&attemptNo); aErr != nil && !errors.Is(aErr, sql.ErrNoRows) {
+		return Result{}, aErr
+	}
 	if attemptNo < 1 {
 		attemptNo = 1
 	}
@@ -420,15 +433,16 @@ func finalizeCardSubmissionForIntentTx(
 		Revision:        intent.TargetSHA,
 		Reason:          intent.Summary,
 	}
-	if req.UsesReviewFlow() && card.State == "review" {
+	if req.UsesReviewFlow() && isReviewFlowSubmissionStage(card.State) {
+		in.State = card.State
 		in.ReviewAction = domain.CardReviewActionResubmit
 	}
 	if _, err := t.move(in, &RequestCommitGuard{ExpectedMoveRevision: intent.TargetSHA}); err != nil {
 		return err
 	}
-	// Wake coordinator cleanly with the committed candidate revision.
+	// Wake coordinator cleanly with a normal wake (not a directed message).
 	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments
- SET directed=1 WHERE request_id=? AND participant=? AND phase='idle'`, intent.RequestID, domain.Coordinator)
+ SET wake=wake+1 WHERE request_id=? AND participant=? AND phase='idle'`, intent.RequestID, domain.Coordinator)
 	return err
 }
 
@@ -470,7 +484,7 @@ func closeClaimedAssignmentForIntentTx(
 		handedOff = 0
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments
- SET phase=?, claim='', handed_off=?, directed=0
+ SET phase=?, claim='', handed_off=?
  WHERE request_id=? AND participant=? AND claim=?`, nextPhase, handedOff, intent.RequestID, intent.CardID, intent.Claim); err != nil {
 		return err
 	}

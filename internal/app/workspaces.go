@@ -1304,6 +1304,29 @@ func (w *RequestWorkspaces) hasConfiguredACPProject(projectID string) bool {
 	return ok
 }
 
+func dirLooksLikeGitRepository(dir string) bool {
+	// Bare repository markers inside dir itself.
+	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err == nil {
+		if st, err := os.Stat(filepath.Join(dir, "objects")); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	// Walk upward for any .git file/dir marker so nested subdirectories inside a
+	// broken/unborn Git checkout are never misclassified as non-Git directories.
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false
+}
+
 func (w *RequestWorkspaces) allowUnpinnedManualNonGitCreate(in store.RequestInput, plan store.RequestMutationPlan, vErr error) bool {
 	if in.ExpectedHead != "" || plan.HasACPBinding || w.hasConfiguredACPProject(plan.ProjectID) {
 		return false
@@ -1312,7 +1335,13 @@ func (w *RequestWorkspaces) allowUnpinnedManualNonGitCreate(in store.RequestInpu
 		return false
 	}
 	st, statErr := os.Stat(plan.ProjectRoot)
-	return statErr == nil && st.IsDir()
+	if statErr != nil || !st.IsDir() {
+		return false
+	}
+	// Reject Git checkouts whose HEAD/metadata could not be verified (unborn HEAD,
+	// damaged .git, unreadable objects); allow unpinned fallback ONLY for
+	// positively non-Git directories.
+	return !dirLooksLikeGitRepository(plan.ProjectRoot)
 }
 
 func (w *RequestWorkspaces) executeCreateWithBasePin(

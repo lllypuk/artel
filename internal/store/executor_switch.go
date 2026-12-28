@@ -389,7 +389,7 @@ ON CONFLICT(request_id, scope_kind, scope_value) DO UPDATE SET
 func applySwitchExecutorAssignmentsTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	requestID string,
+	requestID, now string,
 	unblock, resetOnly []string,
 ) error {
 	for _, p := range unblock {
@@ -403,6 +403,9 @@ func applySwitchExecutorAssignmentsTx(
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return domain.Conflict("participant block state changed concurrently")
+		}
+		if err := clearParticipantBlockBookkeepingTx(ctx, tx, requestID, p, now); err != nil {
+			return err
 		}
 	}
 	for _, p := range resetOnly {
@@ -418,6 +421,32 @@ func applySwitchExecutorAssignmentsTx(
 		}
 	}
 	return nil
+}
+
+func clearParticipantBlockBookkeepingTx(ctx context.Context, tx *sql.Tx, requestID, participant, now string) error {
+	if err := supersedeParticipantBlockNotificationsTx(ctx, tx, requestID, participant, now, domain.NotificationSupersededBlockCleared); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockReactionsTx(ctx, tx, requestID, participant, now, domain.BlockReactionSupersededBlockCleared); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockCallbacksTx(ctx, tx, requestID, participant, now, domain.CallbackSupersededBlockCleared); err != nil {
+		return err
+	}
+	hasTurns, err := hasTable(ctx, tx, "acp_turns")
+	if err != nil || !hasTurns {
+		return err
+	}
+	hasRecoveryCol, err := hasColumn(ctx, tx, "acp_turns", "recovery_mode")
+	if err != nil {
+		return err
+	}
+	if hasRecoveryCol {
+		_, err = tx.ExecContext(ctx, "UPDATE acp_turns SET unblocked_at=?, recovery_mode='owner_unblock' WHERE request_id=? AND participant=? AND blocked=1 AND unblocked_at IS NULL", now, requestID, participant)
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE acp_turns SET unblocked_at=? WHERE request_id=? AND participant=? AND blocked=1 AND unblocked_at IS NULL", now, requestID, participant)
+	return err
 }
 
 func validateSwitchTargetAndFencesTx(
@@ -503,7 +532,7 @@ func (s *Store) SwitchRequestExecutor(
 	if err != nil {
 		return Result{}, err
 	}
-	if err := applySwitchExecutorAssignmentsTx(ctx, tx, target.RequestID, unblock, resetOnly); err != nil {
+	if err := applySwitchExecutorAssignmentsTx(ctx, tx, target.RequestID, now, unblock, resetOnly); err != nil {
 		return Result{}, err
 	}
 	return commitSwitchExecutorReceiptTx(ctx, tx, &t, m, override, unblock, resetOnly, now)

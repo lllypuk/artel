@@ -178,15 +178,55 @@ func dispatchMCPProbeRequest(req mcpRPCRequest, cfg mcpSmokeProbeConfig) mcpRPCR
 	}
 }
 
-func handleMCPProbeToolCall(id json.RawMessage, rawParams json.RawMessage, cfg mcpSmokeProbeConfig) mcpRPCResponse {
-	var params struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
+func decodeStrictProbeObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, errors.New("JSON object required")
 	}
-	if err := decodeStrictProbeJSON(rawParams, &params); err != nil {
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return nil, errors.New("JSON object key must be string")
+		}
+		if _, dup := fields[key]; dup {
+			return nil, errors.New("duplicate JSON key")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		fields[key] = val
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, errors.New("trailing JSON data")
+	}
+	return fields, nil
+}
+
+func handleMCPProbeToolCall(id json.RawMessage, rawParams json.RawMessage, cfg mcpSmokeProbeConfig) mcpRPCResponse {
+	fields, err := decodeStrictProbeObject(rawParams)
+	if err != nil {
 		return mcpRPCResponse{JSONRPC: "2.0", ID: id, Error: &mcpRPCError{Code: -32602, Message: "invalid tool call parameters"}}
 	}
-	if params.Name != mcpSmokePingTool {
+	for k := range fields {
+		if k != "name" && k != "arguments" && k != "_meta" {
+			return mcpRPCResponse{JSONRPC: "2.0", ID: id, Error: &mcpRPCError{Code: -32602, Message: "invalid tool call parameters"}}
+		}
+	}
+	var toolName string
+	if rawName, ok := fields["name"]; !ok || decodeStrictProbeJSON(rawName, &toolName) != nil {
+		return mcpRPCResponse{JSONRPC: "2.0", ID: id, Error: &mcpRPCError{Code: -32602, Message: "invalid tool call parameters"}}
+	}
+	if toolName != mcpSmokePingTool {
 		return mcpRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
@@ -196,12 +236,17 @@ func handleMCPProbeToolCall(id json.RawMessage, rawParams json.RawMessage, cfg m
 			},
 		}
 	}
-	var args map[string]any
-	if err := decodeStrictProbeJSON(params.Arguments, &args); err != nil || len(args) != 1 {
+	rawArgs, ok := fields["arguments"]
+	if !ok {
 		return mcpProbeToolError(id, "artel_smoke_ping requires exactly one string argument: nonce")
 	}
-	nonceVal, ok := args["nonce"].(string)
-	if !ok || nonceVal != cfg.Nonce {
+	argFields, err := decodeStrictProbeObject(rawArgs)
+	if err != nil || len(argFields) != 1 {
+		return mcpProbeToolError(id, "artel_smoke_ping requires exactly one string argument: nonce")
+	}
+	rawNonce, hasNonce := argFields["nonce"]
+	var nonceVal string
+	if !hasNonce || decodeStrictProbeJSON(rawNonce, &nonceVal) != nil || nonceVal != cfg.Nonce {
 		return mcpProbeToolError(id, "smoke probe nonce mismatch")
 	}
 	ackBytes, err := json.Marshal(mcpSmokeAckRecord{Marker: mcpSmokeAckMarker, Nonce: cfg.Nonce})

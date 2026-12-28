@@ -12,6 +12,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 type candidateCommitFixture struct {
@@ -499,24 +500,75 @@ func TestCandidateCommitAfterCASBeforeSyncUnstageAndWorkerAbort(t *testing.T) {
 			idxPath = filepath.Join(f.wtPath, idxPath)
 		}
 		lockPath := idxPath + ".lock"
-		if err := os.WriteFile(lockPath, []byte("transient lock\n"), 0o600); err != nil {
+		// 1. Foreign index.lock -> RecoverCandidateCommits MUST preserve prepared AND NEVER delete foreign lock!
+		if err := os.WriteFile(lockPath, []byte("foreign git lock\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.ws.RecoverCandidateCommits(t.Context()); err == nil {
-			t.Fatalf("expected recovery error while index.lock is held")
+			t.Fatalf("expected recovery error while foreign index.lock is held")
+		}
+		if _, statErr := os.Stat(lockPath); statErr != nil {
+			t.Fatalf("foreign index.lock was improperly removed: %v", statErr)
 		}
 		stillOpen, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
 		if err != nil || stillOpen == nil || stillOpen.Status != domain.CandidateCommitPrepared {
-			t.Fatalf("expected intent to stay prepared after transient post-CAS lock error, got %+v err=%v", stillOpen, err)
+			t.Fatalf("expected intent to stay prepared after foreign lock error, got %+v err=%v", stillOpen, err)
 		}
-		if err := os.Remove(lockPath); err != nil {
+		// 2. Replace with daemon-owned sentinel lock (simulating SIGKILL during index publish):
+		// RecoverCandidateCommits MUST remove ONLY its own sentinel lock and reconcile cleanly!
+		if err := os.WriteFile(lockPath, worktree.CandidateIndexLockSentinel(intent.ID), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
-			t.Fatalf("RecoverCandidateCommits after lock cleared: %v", err)
+			t.Fatalf("RecoverCandidateCommits with daemon-owned sentinel lock: %v", err)
 		}
 		if st := runGitForPinTest(t, f.wtPath, "status", "--porcelain"); st != "" {
 			t.Fatalf("expected clean worktree after pre-sync recovery, got %q", st)
+		}
+	})
+}
+
+func TestCandidateCommitUnavailableRepoPostCASPreservesPrepared(t *testing.T) {
+	t.Run("crash_after_cas_with_temporarily_unavailable_repo_preserves_prepared_until_restored", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		if err := os.WriteFile(filepath.Join(f.wtPath, "unavail.txt"), []byte("ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: unavailable repo post-CAS")
+		var casSHA string
+		crashErr := errors.New("crash after CAS")
+		_, _ = f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, &CandidateCommitHooks{
+			AfterCASBeforeSQLite: func(_, targetSHA string) error {
+				casSHA = targetSHA
+				return crashErr
+			},
+		})
+		// Temporarily move worktree aside so mgr.Verify fails on restart -> MUST NOT abort prepared!
+		movedPath := f.wtPath + ".temporarily-offline"
+		if err := os.Rename(f.wtPath, movedPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err == nil {
+			t.Fatalf("expected recovery error while worktree offline")
+		}
+		stillOpen, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+		if err != nil || stillOpen == nil || stillOpen.Status != domain.CandidateCommitPrepared {
+			t.Fatalf("expected prepared preserved while repo offline, got %+v err=%v", stillOpen, err)
+		}
+		// Restore worktree -> next recovery reconciles exact casSHA with one submission!
+		if err := os.Rename(movedPath, f.wtPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+			t.Fatalf("RecoverCandidateCommits after repo restored: %v", err)
+		}
+		cardRaw, err := f.db.ReadRequest(t.Context(), store.RequestTarget{Action: "card", Actor: domain.RequestOwner, RequestID: f.reqID, CardID: f.cardID}, store.RequestQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		card := cardRaw.(domain.RequestCard)
+		if card.State != "review" || card.Revision != casSHA {
+			t.Fatalf("card state=%s rev=%s want review @ %s", card.State, card.Revision, casSHA)
 		}
 	})
 

@@ -56,7 +56,8 @@ func TestMCPProbeModeRequiresExactNonceAndRejectsForeignTools(t *testing.T) {
 
 	// Exact matching nonce writes private ack file once; a second ping is rejected (replace=false).
 	goodAndRepeat := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"artel_smoke_ping","arguments":{"nonce":"` + nonce + `"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"artel_smoke_ping","arguments":{"nonce":"wrong","nonce":"` + nonce + `"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"artel_smoke_ping","arguments":{"nonce":"` + nonce + `"},"_meta":{"progressToken":"tok-1"}}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"artel_smoke_ping","arguments":{"nonce":"` + nonce + `"}}}`,
 	}, "\n") + "\n"
 	outBuf.Reset()
@@ -65,8 +66,8 @@ func TestMCPProbeModeRequiresExactNonceAndRejectsForeignTools(t *testing.T) {
 		t.Fatalf("probe mode good call rc=%d err=%s", rc, errBuf.String())
 	}
 	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
-	if len(lines) != 2 || strings.Contains(lines[0], `"isError":true`) || !strings.Contains(lines[1], `"isError":true`) {
-		t.Fatalf("expected first ping ok and second ping rejected, got:\n%s", outBuf.String())
+	if len(lines) != 3 || !strings.Contains(lines[0], `"isError":true`) || strings.Contains(lines[1], `"isError":true`) || !strings.Contains(lines[2], `"isError":true`) {
+		t.Fatalf("expected dup-key rejected, _meta ping ok, repeat rejected, got:\n%s", outBuf.String())
 	}
 	ackRaw, err := local.ReadPrivateFile(ackPath)
 	if err != nil {

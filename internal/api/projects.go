@@ -362,13 +362,9 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 	var body struct {
 		Role string `json:"role,omitempty"`
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 64*1024+1))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if err != nil {
-		publicError(w, domain.Invalid("cannot read request body"))
-		return
-	}
-	if len(raw) > 64*1024 {
-		publicError(w, domain.Invalid("request body too large"))
+		publicError(w, &bodyLimitError{})
 		return
 	}
 	if len(strings.TrimSpace(string(raw))) > 0 {

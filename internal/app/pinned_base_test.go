@@ -190,3 +190,39 @@ func verifyNoFlagPinOnA(t *testing.T, ws *RequestWorkspaces, projectID, repoDir,
 		t.Fatalf("no-flag workspace base=%+v want %q", startedNF.Workspace, revA)
 	}
 }
+
+func TestCreateFailsClosedOnUnbornGitRepository(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	db, err := store.Open(ctx, filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ws := NewRequestWorkspaces(db, dataDir)
+
+	// Unborn Git repository (has .git, no commits yet) MUST fail closed instead
+	// of silently falling back to an unpinned manual directory.
+	unbornDir := filepath.Join(t.TempDir(), "unborn-repo")
+	if err := os.MkdirAll(unbornDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitForPinTest(t, unbornDir, "init", "-q")
+	unbornName := "unborn-git-proj"
+	resUnbornProj, err := New(db).Execute(ctx, uuid.NewV4().String(), "POST", "/v1/projects", Command{
+		Action: CreateProject, Name: &unbornName, RootPath: &unbornDir,
+	})
+	if err != nil {
+		t.Fatalf("create unborn project: %v", err)
+	}
+	var unbornProj domain.Project
+	if err := json.Unmarshal(resUnbornProj.Body, &unbornProj); err != nil {
+		t.Fatal(err)
+	}
+	_, unbornErr := ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "create", Actor: domain.RequestOwner,
+	}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: unbornProj.ID, Goal: "must fail on unborn HEAD",
+	})
+	assertConflictError(t, unbornErr, "create on unborn Git repository")
+}

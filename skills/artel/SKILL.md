@@ -303,7 +303,8 @@ and loses the owner's agreed policy.
      updated `workspace` and evaluated fields to the owner, and after fresh owner consent run the
      new attempt with a **fresh `--request-id` UUID** and the new pinned values. Note that
      `--expected-head` guards the attach check only; it does not pin the `base_revision` of future
-     requests (Artel latches `base_revision` from `HEAD` at first worktree preparation).
+     requests (Artel pins `base_revision` from `HEAD` at `requests create`, with optional
+     `--expected-head` per request).
    - For an **existing unbound registered project**, pass `--project <PROJECT_UUID>` (omitting
      `--name` and `--description`); live `--apply --approve-attach` without `--project` or
      `--request-id` prints an error to stderr and exits `1` on an already-registered unbound

@@ -20,6 +20,10 @@ type CandidateCommitHooks struct {
 	AfterCASBeforeSQLite   func(intentID, targetSHA string) error
 }
 
+func isTransientContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	ctx context.Context,
 	mgr worktree.Manager,
@@ -32,6 +36,10 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	case domain.CandidateCommitSubmitted:
 		prepared, pErr := mgr.PrepareCandidateCommit(ctx, ws, intent.ExpectedTip, intent.Summary)
 		if pErr != nil {
+			if isTransientContextError(pErr) {
+				// Leave pre-CAS intent open on transient cancellation/timeout instead of aborting.
+				return intent, true, pErr
+			}
 			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(pErr), obs)
 			return aborted, true, aErr
 		}
@@ -52,11 +60,15 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	case domain.CandidateCommitPrepared:
 		verified, vErr := mgr.Verify(ctx, ws)
 		if vErr != nil {
-			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(vErr), obs)
-			return aborted, true, aErr
+			// Branch state is unknown (repo temporarily unavailable or timed out):
+			// NEVER abort a prepared intent without proving the branch did not move!
+			return intent, true, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, vErr)
 		}
 		if verified.BranchRevision == intent.ExpectedTip {
 			if rErr := mgr.VerifyPreparedCandidateForRecovery(ctx, ws, intent.ExpectedTip, intent.TreeOID, intent.TargetSHA); rErr != nil {
+				if isTransientContextError(rErr) {
+					return intent, true, rErr
+				}
 				aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(rErr), obs)
 				return aborted, true, aErr
 			}
@@ -87,6 +99,9 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 		return domain.CandidateCommitIntent{}, err
 	}
 	if !hasWS || ws.State != store.RequestWorkspaceReady {
+		if intent.Status == domain.CandidateCommitPrepared {
+			return intent, fmt.Errorf("%w: request workspace is not ready for prepared candidate commit", errCandidateCommitPostCASPending)
+		}
 		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, "request workspace is not ready for candidate commit", obs)
 	}
 	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
@@ -113,11 +128,13 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 			return hooks.AfterCASBeforeSync(intent.ID, intent.TargetSHA)
 		}
 	}
-	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA, afterCASBeforeSync)
+	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ID, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA, obs.IsRecovery, afterCASBeforeSync)
 	if aErr != nil {
 		// Preserve durable 'prepared' state if the branch already moved to
-		// TargetSHA or its state cannot be confirmed, so startup reconciliation
-		// can safely finish without losing the committed revision.
+		// TargetSHA, outcome is unknown, or command timed out/cancelled.
+		if isTransientContextError(aErr) {
+			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
+		}
 		if verified, vErr := mgr.Verify(ctx, ws); vErr != nil || verified.BranchRevision == intent.TargetSHA {
 			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
 		}
@@ -132,7 +149,12 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 	if applied.AlreadyApplied {
 		finalStatus = domain.CandidateCommitReconciled
 	}
-	return w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
+	completed, cErr := w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
+	if cErr != nil {
+		// Branch already moved to TargetSHA: never abort on a post-CAS SQLite failure.
+		return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, cErr)
+	}
+	return completed, nil
 }
 
 // RecoverCandidateCommits reconciles every open ('submitted' or 'prepared')

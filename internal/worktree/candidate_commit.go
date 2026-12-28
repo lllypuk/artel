@@ -5,12 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	"uuid"
 
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -31,12 +32,12 @@ type CandidateCommitApplyResult struct {
 	AlreadyApplied bool
 }
 
-// PrepareCandidateCommit validates the request worktree, enforces any pinned
-// turn-start requiredExpectedTip against drift before prepare, rejects any
-// forbidden or sensitive dirty paths fail-closed, snapshots the real index
-// tree OID before CAS, stages the working tree into an isolated temporary
-// GIT_INDEX_FILE (never touching the real index before CAS), and creates a
-// detached commit object on top of the verified branch tip.
+// PrepareCandidateCommit validates the request worktree (including unsafe Git
+// filters, gitlinks, hidden index flags, and sensitive/forbidden dirty paths),
+// enforces the pinned turn-start requiredExpectedTip against drift before
+// prepare, snapshots the current worktree index tree OID, stages the working
+// tree into an isolated temporary GIT_INDEX_FILE, and creates a detached commit
+// object on top of the verified branch tip without advancing any branch ref.
 func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.RequestWorkspace, requiredExpectedTip, summary string) (PreparedCandidateCommit, error) {
 	if strings.TrimSpace(summary) == "" {
 		return PreparedCandidateCommit{}, ErrInvalidInput
@@ -83,8 +84,9 @@ func (m Manager) PrepareCandidateCommit(ctx context.Context, binding store.Reque
 
 // VerifyPreparedCandidateForRecovery re-checks a durable 'prepared' intent on
 // restart when the branch tip is still at expectedTip (crash before CAS). It
-// verifies binding, exact branch symbolic-ref, zero forbidden dirty paths,
-// identical computed working-tree OID, and existence of targetSHA.
+// verifies binding, exact branch symbolic-ref, zero forbidden dirty paths or
+// unsafe filters/gitlinks, identical computed working-tree OID, and existence
+// of targetSHA.
 func (m Manager) VerifyPreparedCandidateForRecovery(
 	ctx context.Context,
 	binding store.RequestWorkspace,
@@ -120,13 +122,14 @@ func (m Manager) VerifyPreparedCandidateForRecovery(
 // ApplyPreparedCandidateCommitCAS validates the real worktree index BEFORE
 // moving the branch, atomically updates ONLY the request's own branch ref via
 // a standalone --no-deref CAS ref transaction (NEVER nested inside verify-only
-// WithLockedTip), safely synchronizes the worktree index only when unchanged
-// from the expected pre-CAS index, and confirms the worktree is clean at
-// targetSHA.
+// WithLockedTip), safely publishes the replacement worktree index under an
+// atomic daemon-owned sentinel index.lock, and confirms the worktree is clean
+// at targetSHA.
 func (m Manager) ApplyPreparedCandidateCommitCAS(
 	ctx context.Context,
 	binding store.RequestWorkspace,
-	expectedTip, expectedIndexTreeOID, expectedTreeOID, targetSHA string,
+	intentID, expectedTip, expectedIndexTreeOID, expectedTreeOID, targetSHA string,
+	isRecovery bool,
 	afterCASBeforeSync func() error,
 ) (CandidateCommitApplyResult, error) {
 	verified, err := m.Verify(ctx, binding)
@@ -137,17 +140,17 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 	if !ok {
 		return CandidateCommitApplyResult{}, ErrInvalidInput
 	}
-	// Recheck direct symbolic-ref target so an equal-SHA foreign branch is rejected.
 	symRef, _, err := gitRunString(ctx, defaultGitTimeout, binding.WorktreePath, true, "symbolic-ref", "--no-recurse", "-q", "HEAD")
 	if err != nil || symRef != wantRef {
 		return CandidateCommitApplyResult{}, gitFailure(err, ErrBranchMismatch)
 	}
 
 	alreadyApplied := verified.BranchRevision == targetSHA
-	// Verify real worktree index BEFORE executing Git CAS: before CAS it must
-	// match the exact snapshotted expectedIndexTreeOID (detecting unstaging or
-	// external index edits); on post-CAS reconciliation it may match either
-	// expectedIndexTreeOID or expectedTreeOID.
+	if isRecovery && alreadyApplied {
+		// Under exclusive startup cleanupLock, remove ONLY a stale index.lock
+		// whose bytes match this intent's own daemon sentinel (never a foreign lock).
+		removeOwnedCandidateIndexLock(ctx, binding.WorktreePath, intentID)
+	}
 	if err := verifyWorktreeIndexMatchesExpected(ctx, binding.WorktreePath, expectedIndexTreeOID, expectedTreeOID, alreadyApplied); err != nil {
 		return CandidateCommitApplyResult{}, err
 	}
@@ -166,12 +169,10 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 		}
 	}
 
-	// Recheck direct symbolic-ref target after CAS and before touching the index,
-	// so any concurrent HEAD switch to a foreign branch never has its index overwritten.
 	if symAfter, _, sErr := gitRunString(ctx, defaultGitTimeout, binding.WorktreePath, true, "symbolic-ref", "--no-recurse", "-q", "HEAD"); sErr != nil || symAfter != wantRef {
 		return CandidateCommitApplyResult{TargetSHA: targetSHA}, gitFailure(sErr, ErrBranchMismatch)
 	}
-	if err := syncWorktreeIndexSafelyAfterCAS(ctx, binding.WorktreePath, expectedIndexTreeOID, expectedTreeOID, targetSHA); err != nil {
+	if err := syncWorktreeIndexSafelyAfterCAS(ctx, binding.WorktreePath, intentID, expectedIndexTreeOID, expectedTreeOID, targetSHA); err != nil {
 		return CandidateCommitApplyResult{TargetSHA: targetSHA}, err
 	}
 	clean, err := m.VerifyCleanWorkspace(ctx, binding, ActivityOptions{
@@ -193,6 +194,16 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 func verifyWorktreeCommitEligibility(ctx context.Context, binding store.RequestWorkspace) error {
 	if hasGitOperationInProgress(binding.Identity.AdminGitDir) {
 		return fmt.Errorf("%w: git operation in progress", ErrWorkspaceAmbiguous)
+	}
+	if err := rejectUnsafeActivityGitFilters(ctx, binding.WorktreePath, DefaultActivityMaxBytes, rejectGitStderr); err != nil {
+		return err
+	}
+	hasGitlinks, err := worktreeHasGitlinkEntries(ctx, binding, rejectGitStderr)
+	if err != nil {
+		return err
+	}
+	if hasGitlinks {
+		return fmt.Errorf("%w: gitlink/submodule entries are not supported in candidate commit", ErrWorkspaceAmbiguous)
 	}
 	hidden, err := worktreeHasHiddenIndexFlags(ctx, binding)
 	if err != nil {
@@ -241,11 +252,13 @@ func checkNoEscapingSymlink(wtRoot, rel string) error {
 }
 
 func listPorcelainDirtyPaths(ctx context.Context, wtDir string) ([]string, error) {
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(true), nil,
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil,
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.fsmonitor=false",
 		"status", "--porcelain=v1", "-z", "--untracked-files=all",
 	)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrWorkspaceAmbiguous, err)
+		return nil, gitFailure(err, ErrWorkspaceAmbiguous)
 	}
 	var paths []string
 	records := bytes.Split(out, []byte{0})
@@ -271,6 +284,23 @@ func listPorcelainDirtyPaths(ctx context.Context, wtDir string) ([]string, error
 	return paths, nil
 }
 
+func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) error {
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil,
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.fsmonitor=false",
+		"ls-tree", "-r", "-z", treeOID,
+	)
+	if err != nil {
+		return gitFailure(err, ErrWorkspaceAmbiguous)
+	}
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if bytes.HasPrefix(entry, []byte("160000 ")) {
+			return fmt.Errorf("%w: prepared candidate tree contains gitlink entry", ErrWorkspaceAmbiguous)
+		}
+	}
+	return nil
+}
+
 func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, baseCommit string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "artel-cand-idx-*")
 	if err != nil {
@@ -281,21 +311,30 @@ func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, baseCommit stri
 		return "", err
 	}
 	idxPath := filepath.Join(tmpDir, "index")
-	env := append(isolatedGitEnv(false), "GIT_INDEX_FILE="+idxPath)
+	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
 
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "read-tree", baseCommit); err != nil {
-		return "", err
+	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "read-tree", baseCommit,
+	); err != nil {
+		return "", gitFailure(err, ErrWorkspaceAmbiguous)
 	}
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "add", "-A"); err != nil {
-		return "", err
+	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "add", "-A",
+	); err != nil {
+		return "", gitFailure(err, ErrWorkspaceAmbiguous)
 	}
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "write-tree")
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "write-tree",
+	)
 	if err != nil {
-		return "", err
+		return "", gitFailure(err, ErrWorkspaceAmbiguous)
 	}
 	treeOID := strings.TrimSpace(string(out))
 	if !validAnyCommitSHA(treeOID) {
 		return "", ErrWorkspaceAmbiguous
+	}
+	if err := verifyTreeContainsNoGitlinks(ctx, wtDir, treeOID); err != nil {
+		return "", err
 	}
 	return treeOID, nil
 }
@@ -321,17 +360,18 @@ func inspectCommitTreeAndParent(ctx context.Context, wtDir, commitSHA string) (t
 }
 
 func createCandidateCommitObject(ctx context.Context, wtDir, treeOID, parentSHA, summary string) (string, error) {
-	env := append(isolatedGitEnv(false),
+	extraEnv := []string{
 		"GIT_AUTHOR_NAME=Artel Daemon",
 		"GIT_AUTHOR_EMAIL=artel@local",
 		"GIT_COMMITTER_NAME=Artel Daemon",
 		"GIT_COMMITTER_EMAIL=artel@local",
-	)
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, strings.NewReader(strings.TrimSpace(summary)+"\n"),
+	}
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, strings.NewReader(strings.TrimSpace(summary)+"\n"),
+		"-c", "core.hooksPath="+os.DevNull,
 		"commit-tree", treeOID, "-p", parentSHA,
 	)
 	if err != nil {
-		return "", err
+		return "", gitFailure(err, ErrWorkspaceAmbiguous)
 	}
 	sha := strings.TrimSpace(string(out))
 	if !validAnyCommitSHA(sha) {
@@ -341,15 +381,11 @@ func createCandidateCommitObject(ctx context.Context, wtDir, treeOID, parentSHA,
 }
 
 func readCurrentWorktreeIndexTreeOID(ctx context.Context, wtDir string) (string, error) {
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), nil, "write-tree")
+	indexPath, err := resolveWorktreeIndexPath(ctx, wtDir)
 	if err != nil {
-		return "", fmt.Errorf("%w: cannot inspect worktree index", ErrWorkspaceAmbiguous)
+		return "", err
 	}
-	oid := strings.TrimSpace(string(out))
-	if !validAnyCommitSHA(oid) {
-		return "", ErrWorkspaceAmbiguous
-	}
-	return oid, nil
+	return readIndexTreeOIDForSnapshot(ctx, wtDir, indexPath)
 }
 
 func applyCandidateRefCAS(ctx context.Context, wtDir, branchRef, expectedTip, targetSHA string) error {
@@ -360,12 +396,12 @@ func applyCandidateRefCAS(ctx context.Context, wtDir, branchRef, expectedTip, ta
 	// HEAD==branchRef is verified immediately before and after this CAS under
 	// the per-project workspace lock.
 	txScript := fmt.Sprintf("start\nupdate %s %s %s\nprepare\ncommit\n", branchRef, targetSHA, expectedTip)
-	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), strings.NewReader(txScript),
+	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, nil, strings.NewReader(txScript),
 		"-c", "core.hooksPath="+os.DevNull,
 		"update-ref", "--no-deref", "--stdin",
 	)
 	if err != nil {
-		return fmt.Errorf("%w: atomic branch CAS failed", ErrRevisionMismatch)
+		return gitFailure(err, fmt.Errorf("%w: atomic branch CAS failed", ErrRevisionMismatch))
 	}
 	return nil
 }
@@ -387,7 +423,7 @@ func verifyWorktreeIndexMatchesExpected(ctx context.Context, wtDir, expectedInde
 func resolveWorktreeIndexPath(ctx context.Context, wtDir string) (string, error) {
 	out, _, err := gitRunString(ctx, defaultGitTimeout, wtDir, true, "rev-parse", "--git-path", "index")
 	if err != nil {
-		return "", fmt.Errorf("%w: cannot locate worktree index", ErrWorkspaceAmbiguous)
+		return "", gitFailure(err, fmt.Errorf("%w: cannot locate worktree index", ErrWorkspaceAmbiguous))
 	}
 	p := strings.TrimSpace(out)
 	if p == "" {
@@ -400,10 +436,12 @@ func resolveWorktreeIndexPath(ctx context.Context, wtDir string) (string, error)
 }
 
 func readIndexTreeOIDForFile(ctx context.Context, wtDir, indexPath string) (string, error) {
-	env := append(isolatedGitEnv(false), "GIT_INDEX_FILE="+indexPath)
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "write-tree")
+	extraEnv := []string{"GIT_INDEX_FILE=" + indexPath}
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "write-tree",
+	)
 	if err != nil {
-		return "", fmt.Errorf("%w: cannot inspect worktree index", ErrWorkspaceAmbiguous)
+		return "", gitFailure(err, fmt.Errorf("%w: cannot inspect worktree index", ErrWorkspaceAmbiguous))
 	}
 	oid := strings.TrimSpace(string(out))
 	if !validAnyCommitSHA(oid) {
@@ -412,12 +450,88 @@ func readIndexTreeOIDForFile(ctx context.Context, wtDir, indexPath string) (stri
 	return oid, nil
 }
 
-func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, expectedIndexTreeOID, expectedTreeOID, targetSHA string) error {
+// readIndexTreeOIDForSnapshot copies indexPath into a private temp directory
+// before running git write-tree so inspecting the real index never touches or
+// contends with index.lock.
+func readIndexTreeOIDForSnapshot(ctx context.Context, wtDir, indexPath string) (string, error) {
+	tmpDir, err := os.MkdirTemp("", "artel-snap-idx-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := os.Chmod(tmpDir, 0o700); err != nil { // #nosec G302 -- private temp dir
+		return "", err
+	}
+	// #nosec G304 -- indexPath is Git's canonical <adminGitDir>/index resolved from verified worktree.
+	raw, err := os.ReadFile(indexPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot read worktree index", ErrWorkspaceAmbiguous)
+	}
+	snapPath := filepath.Join(tmpDir, "index")
+	// #nosec G703 -- snapPath is a fixed filename inside our own private os.MkdirTemp directory.
+	if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+		return "", fmt.Errorf("%w: cannot snapshot worktree index", ErrWorkspaceAmbiguous)
+	}
+	return readIndexTreeOIDForFile(ctx, wtDir, snapPath)
+}
+
+// CandidateIndexLockSentinel returns the exact deterministic sentinel bytes
+// written to <adminGitDir>/index.lock via atomic hardlink during index
+// publication so crash recovery removes ONLY daemon-owned locks.
+func CandidateIndexLockSentinel(intentID string) []byte {
+	return []byte("artel-candidate-index-lock:" + intentID + "\n")
+}
+
+func removeOwnedCandidateIndexLock(ctx context.Context, wtDir, intentID string) {
+	if intentID == "" {
+		return
+	}
+	indexPath, err := resolveWorktreeIndexPath(ctx, wtDir)
+	if err != nil {
+		return
+	}
+	adminDir := filepath.Dir(indexPath)
+	sentinel := CandidateIndexLockSentinel(intentID)
+	lockPath := indexPath + ".lock"
+	// #nosec G304 -- verified private worktree admin directory
+	if raw, rErr := os.ReadFile(lockPath); rErr == nil && bytes.Equal(raw, sentinel) {
+		_ = os.Remove(lockPath)
+	}
+	entries, err := os.ReadDir(adminDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".artel-cand-idx-") && strings.Contains(name, intentID) {
+			_ = os.Remove(filepath.Join(adminDir, name))
+		}
+	}
+}
+
+func acquireCandidateIndexSentinelLock(adminDir, indexPath, intentID string) (func(), error) {
+	sentinel := CandidateIndexLockSentinel(intentID)
+	tmpSentinel := filepath.Join(adminDir, ".artel-cand-idx-lock-"+intentID+"-"+uuid.NewV4().String())
+	// #nosec G703 -- fixed prefix in verified private worktree admin directory
+	if err := os.WriteFile(tmpSentinel, sentinel, 0o600); err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.Remove(tmpSentinel) }()
+
+	lockPath := indexPath + ".lock"
+	// Hardlink provides atomic O_EXCL creation with sentinel content present from nanosecond zero.
+	if err := os.Link(tmpSentinel, lockPath); err != nil {
+		return nil, fmt.Errorf("%w: worktree index is locked", ErrWorkspaceAmbiguous)
+	}
+	return func() { _ = os.Remove(lockPath) }, nil
+}
+
+func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, intentID, expectedIndexTreeOID, expectedTreeOID, targetSHA string) error {
 	indexPath, err := resolveWorktreeIndexPath(ctx, wtDir)
 	if err != nil {
 		return err
 	}
-	curIndexTree, err := readIndexTreeOIDForFile(ctx, wtDir, indexPath)
+	curIndexTree, err := readIndexTreeOIDForSnapshot(ctx, wtDir, indexPath)
 	if err != nil {
 		return err
 	}
@@ -428,56 +542,29 @@ func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, expectedIndexTr
 		return fmt.Errorf("%w: worktree index modified externally; refusing read-tree overwrite", ErrWorkspaceAmbiguous)
 	}
 
-	// Build replacement index into a private temp file first, then acquire
-	// Git's native index.lock (O_CREAT|O_EXCL), re-verify the locked index
-	// tree OID with zero TOCTOU window, write+fsync, and atomically rename.
-	tmpDir, err := os.MkdirTemp("", "artel-sync-idx-*")
+	adminDir := filepath.Dir(indexPath)
+	newIdxPath := filepath.Join(adminDir, ".artel-cand-idx-new-"+intentID+"-"+uuid.NewV4().String())
+	defer func() { _ = os.Remove(newIdxPath) }()
+	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, []string{"GIT_INDEX_FILE=" + newIdxPath}, nil,
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "read-tree", targetSHA,
+	); err != nil {
+		return gitFailure(err, fmt.Errorf("%w: cannot materialize target worktree index", ErrWorkspaceAmbiguous))
+	}
+	// #nosec G304 -- newIdxPath is our freshly materialized sibling index file in adminDir.
+	if f, oErr := os.Open(newIdxPath); oErr == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+
+	releaseLock, err := acquireCandidateIndexSentinelLock(adminDir, indexPath, intentID)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	if err := os.Chmod(tmpDir, 0o700); err != nil { // #nosec G302 -- private temp dir for index materialization
-		return err
-	}
-	stagedIdx := filepath.Join(tmpDir, "index")
-	env := append(isolatedGitEnv(false), "GIT_INDEX_FILE="+stagedIdx)
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "read-tree", targetSHA); err != nil {
-		return fmt.Errorf("%w: cannot materialize target worktree index", ErrWorkspaceAmbiguous)
-	}
-	// #nosec G304 -- stagedIdx is created inside our own private os.MkdirTemp directory.
-	newIdxBytes, err := os.ReadFile(stagedIdx)
-	if err != nil {
-		return fmt.Errorf("%w: cannot read materialized target index", ErrWorkspaceAmbiguous)
-	}
+	defer releaseLock()
 
-	lockPath := indexPath + ".lock"
-	// #nosec G304 -- lockPath is Git's canonical <adminGitDir>/index.lock resolved from verified worktree.
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("%w: worktree index is locked", ErrWorkspaceAmbiguous)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = lockFile.Close()
-			_ = os.Remove(lockPath)
-		}
-	}()
-
-	// Re-verify the real index WHILE holding Git's index.lock by snapshotting
-	// the frozen index file into our private temp dir (since git write-tree
-	// writes cache-tree via index.lock if pointed at indexPath directly).
-	// #nosec G304 -- indexPath is Git's canonical <adminGitDir>/index frozen by our index.lock.
-	curIdxBytes, err := os.ReadFile(indexPath)
-	if err != nil {
-		return fmt.Errorf("%w: cannot read locked worktree index", ErrWorkspaceAmbiguous)
-	}
-	verifyIdx := filepath.Join(tmpDir, "verify-index")
-	// #nosec G703 -- verifyIdx is a fixed filename inside our own private os.MkdirTemp directory.
-	if err := os.WriteFile(verifyIdx, curIdxBytes, 0o600); err != nil {
-		return fmt.Errorf("%w: cannot snapshot locked worktree index", ErrWorkspaceAmbiguous)
-	}
-	lockedTree, err := readIndexTreeOIDForFile(ctx, wtDir, verifyIdx)
+	// Re-verify the real index WHILE holding our sentinel index.lock so no
+	// concurrent git add/reset can slip between verification and atomic rename.
+	lockedTree, err := readIndexTreeOIDForSnapshot(ctx, wtDir, indexPath)
 	if err != nil {
 		return err
 	}
@@ -487,45 +574,33 @@ func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, expectedIndexTr
 	if lockedTree != expectedIndexTreeOID {
 		return fmt.Errorf("%w: worktree index modified externally before lock; refusing overwrite", ErrWorkspaceAmbiguous)
 	}
-	if _, err := lockFile.Write(newIdxBytes); err != nil {
-		return fmt.Errorf("%w: cannot write locked target index", ErrWorkspaceAmbiguous)
-	}
-	if err := lockFile.Sync(); err != nil {
-		return fmt.Errorf("%w: cannot fsync locked target index", ErrWorkspaceAmbiguous)
-	}
-	if err := lockFile.Close(); err != nil {
-		return fmt.Errorf("%w: cannot close locked target index", ErrWorkspaceAmbiguous)
-	}
-	if err := os.Rename(lockPath, indexPath); err != nil {
+	if err := os.Rename(newIdxPath, indexPath); err != nil {
 		return fmt.Errorf("%w: cannot publish locked target index", ErrWorkspaceAmbiguous)
 	}
-	committed = true
 	return nil
 }
 
-func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string, env []string, stdin *strings.Reader, args ...string) ([]byte, error) {
+func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string, readOnly bool, extraEnv []string, stdin *strings.Reader, args ...string) ([]byte, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// #nosec G204 -- Fixed local git executable with controlled argument vector, no shell.
-	cmd := exec.CommandContext(runCtx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = env
+	cmd := gitCommand(runCtx, dir, readOnly, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Env, extraEnv...)
+	}
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	cmd.WaitDelay = time.Second
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	cmd.Stderr = io.Discard
+	err := cmd.Run()
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return nil, context.DeadlineExceeded
 		}

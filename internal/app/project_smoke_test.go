@@ -335,3 +335,43 @@ func TestProjectSmokeRejectsSymlinkedHomeIntoCheckout(t *testing.T) {
 		t.Fatalf("expected config_error with 0 spawns for symlinked HOME, got rep=%+v spawned=%d", rep, spawned)
 	}
 }
+
+func TestProjectSmokeCleanupPendingKeepsReservationAndTMPDIRDataDirRejected(t *testing.T) {
+	ctx := t.Context()
+	db, rt, projID, _ := setupSmokeTestEnv(t, acp.ArtelTransportCLI)
+
+	// 1. TMPDIR pointing inside daemon DataDir MUST fail closed with config_error.
+	t.Setenv("TMPDIR", db.DataDir())
+	svc := NewProjectSmokeService(db, rt, nil)
+	resData, err := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	if err != nil {
+		t.Fatalf("TMPDIR=dataDir smoke error: %v", err)
+	}
+	var repData domain.ProjectSmokeReport
+	if err := json.Unmarshal(resData.Body, &repData); err != nil {
+		t.Fatal(err)
+	}
+	if repData.OK || repData.Diagnosis != domain.SmokeDiagnosisConfigError {
+		t.Fatalf("expected config_error when TMPDIR=dataDir, got %+v", repData)
+	}
+
+	// 2. ErrCleanupPending MUST keep reservation in_progress and block a second key (409).
+	t.Setenv("TMPDIR", t.TempDir())
+	var smokeWS string
+	svc.runTurn = func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		smokeWS = turn.Workspace
+		return acp.TurnObservation{}, acp.ErrCleanupPending
+	}
+	_, err = svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	assertConflictError(t, err, "ErrCleanupPending keeps reservation active")
+	if smokeWS == "" {
+		t.Fatal("expected smoke workspace path recorded")
+	}
+	if _, statErr := os.Stat(smokeWS); statErr != nil {
+		t.Fatalf("expected disposable workspace retained during ErrCleanupPending, stat err=%v", statErr)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(smokeWS) })
+	// Second key MUST fail with 409 because the first reservation is still in_progress!
+	_, err2 := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	assertConflictError(t, err2, "second smoke key blocked while cleanup pending")
+}

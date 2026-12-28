@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -116,7 +117,12 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 		return *reservation.Replay, nil
 	}
 
-	report := s.executeSmokeTurn(ctx, projectID, role, target)
+	report, cleanupPending := s.executeSmokeTurn(ctx, projectID, role, target)
+	if cleanupPending {
+		// Keep the in_progress reservation and disposable workspace until
+		// descendant cleanup is confirmed or daemon startup reconciliation runs.
+		return store.Result{}, domain.Conflict("smoke adapter cleanup is still pending; retry after processes terminate or daemon restarts")
+	}
 	body, mErr := json.Marshal(report)
 	if mErr != nil {
 		_ = s.store.MarkProjectSmokeRunUnknown(context.WithoutCancel(ctx), key)
@@ -179,7 +185,11 @@ func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role
 func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string) ([]string, bool, error) {
 	var projectRoot, repoCommonDir string
 	var bound bool
-	if projRow, found, err := s.store.Project(ctx, projectID); err == nil && found {
+	projRow, found, projErr := s.store.Project(ctx, projectID)
+	if projErr != nil {
+		return nil, true, projErr
+	}
+	if found {
 		projectRoot = projRow.RootPath
 	}
 	if snap != nil {
@@ -209,7 +219,7 @@ func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *A
 	return repositoryBoundaryRoots(projectRoot, repoCommonDir, ""), false, nil
 }
 
-func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, role string, target resolvedSmokeTarget) domain.ProjectSmokeReport {
+func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, role string, target resolvedSmokeTarget) (domain.ProjectSmokeReport, bool) {
 	start := time.Now()
 	report := domain.ProjectSmokeReport{
 		ProjectID:      projectID,
@@ -224,11 +234,16 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		report.Message = "bound project repository worktree roots could not be verified before smoke launch"
 		report.NextAction = "Verify the bound Git repository and its linked worktrees are accessible, then retry with a new idempotency key."
 		report.DurationMS = time.Since(start).Milliseconds()
-		return report
+		return report, false
 	}
 	worktreesRoot := ""
+	protectedRoots := slices.Clone(target.forbiddenRoots)
 	if target.dataDir != "" {
 		worktreesRoot = filepath.Clean(target.dataDir) + ".worktrees"
+		protectedRoots = append(protectedRoots, target.dataDir, worktreesRoot)
+	}
+	if target.tokenFile != "" {
+		protectedRoots = append(protectedRoots, target.tokenFile)
 	}
 	var homeIssues []ReadinessIssue
 	if !verifyRoleHomeAgainstRoots(target.profile.Home, target.dataDir, target.tokenFile, worktreesRoot, target.repoRoots, &homeIssues) {
@@ -236,18 +251,23 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		report.Message = firstIssueMessage(homeIssues, "profile HOME unavailable, non-canonical, or overlaps repository or daemon state")
 		report.NextAction = "Fix the profile HOME directory so it is a canonical private directory outside project repositories and daemon state, then retry."
 		report.DurationMS = time.Since(start).Milliseconds()
-		return report
+		return report, false
 	}
 
-	smokeDir, err := createPrivateSmokeTempDir(target.repoRoots, target.forbiddenRoots)
+	smokeDir, err := createPrivateSmokeTempDir(target.repoRoots, protectedRoots)
 	if err != nil {
 		report.Diagnosis = domain.SmokeDiagnosisConfigError
 		report.Message = "cannot prepare disposable private smoke workspace outside project repositories"
 		report.NextAction = "Check TMPDIR and local temp directory permissions (must be outside project repositories) and retry with a new idempotency key."
 		report.DurationMS = time.Since(start).Milliseconds()
-		return report
+		return report, false
 	}
-	defer func() { _ = os.RemoveAll(smokeDir) }()
+	cleanupPending := false
+	defer func() {
+		if !cleanupPending {
+			_ = os.RemoveAll(smokeDir)
+		}
+	}()
 
 	turn, nonce, ackPath, prepErr := buildSmokeTurn(smokeDir, target, s.cleanupLock)
 	if prepErr != nil {
@@ -255,7 +275,7 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		report.Message = "cannot prepare probe-only smoke turn configuration"
 		report.NextAction = "Verify artelctl binary and profile home directory permissions, then retry."
 		report.DurationMS = time.Since(start).Milliseconds()
-		return report
+		return report, false
 	}
 
 	timeout := s.timeout
@@ -270,6 +290,10 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		runner = acp.Run
 	}
 	obs, runErr := runner(turnCtx, turn)
+	if errors.Is(runErr, acp.ErrCleanupPending) {
+		cleanupPending = true
+		return domain.ProjectSmokeReport{}, true
+	}
 	report.DurationMS = time.Since(start).Milliseconds()
 	if obs.Adapter != nil {
 		report.AdapterName = *obs.Adapter
@@ -284,7 +308,7 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		report.MCPVerified = mcpVerified
 	}
 	classifySmokeReport(&report, target.transport, mcpVerified, obs, runErr, turnCtx.Err())
-	return report
+	return report, false
 }
 
 func createPrivateSmokeTempDir(repoRoots, forbiddenRoots []string) (string, error) {

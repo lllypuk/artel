@@ -640,6 +640,13 @@ paths:
     post:
       operationId: switchRequestExecutor
       summary: Switch the ACP profile for a role or specific card inside an active request as a fresh attempt (owner only)
+      description: >-
+        Records a per-request ACP profile override without modifying project bindings or sibling
+        requests. Supply at most one of role or card_id; omitting both defaults to role=developer.
+        If any targeted participant is currently blocked by an ACP error, expected_block_event_id
+        must match its active ACP work_blocked event ID (discoverable via GET
+        /acp/v1/requests/{request}/events or artelctl requests events), otherwise HTTP 409 is
+        returned. Non-ACP blocks (review or acceptance_check) are never cleared.
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -650,6 +657,8 @@ paths:
               type: object
               additionalProperties: false
               required: [profile]
+              not:
+                required: [role, card_id]
               properties:
                 profile: {type: string, minLength: 1, maxLength: 64}
                 version: {type: string, pattern: '^[0-9a-f]{64}$'}
