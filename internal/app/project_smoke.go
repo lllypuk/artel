@@ -71,17 +71,18 @@ type smokeMCPAckFile struct {
 }
 
 type resolvedSmokeTarget struct {
-	artelctl       string
-	profile        acp.Profile
-	profileName    string
-	profileVersion string
-	transport      string
-	bound          bool
-	repoRoots      []string
-	repoRootsErr   error
-	dataDir        string
-	tokenFile      string
-	forbiddenRoots []string
+	artelctl        string
+	profile         acp.Profile
+	profileName     string
+	profileVersion  string
+	transport       string
+	transportSource string
+	bound           bool
+	repoRoots       []string
+	repoRootsErr    error
+	dataDir         string
+	tokenFile       string
+	forbiddenRoots  []string
 }
 
 // Run performs an opt-in live adapter smoke check for (projectID, role),
@@ -120,8 +121,8 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	report, cleanupPending := s.executeSmokeTurn(ctx, projectID, role, target)
 	if cleanupPending {
 		// Keep the in_progress reservation and disposable workspace until
-		// descendant cleanup is confirmed or daemon startup reconciliation runs.
-		return store.Result{}, domain.Conflict("smoke adapter cleanup is still pending; retry after processes terminate or daemon restarts")
+		// daemon startup reconciliation acquires the cleanup lock.
+		return store.Result{}, domain.Conflict("smoke adapter cleanup is still pending; restart arteld to clear the smoke reservation")
 	}
 	body, mErr := json.Marshal(report)
 	if mErr != nil {
@@ -159,21 +160,22 @@ func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role
 	if len(prof.Command) == 0 || prof.Home == "" {
 		return resolvedSmokeTarget{}, domain.Conflict("requested ACP role profile is not configured")
 	}
-	transport, _ := prof.EffectiveArtelTransport()
+	transport, transportSource := prof.EffectiveArtelTransport()
 	if acp.ProfileUsesSandbox(prof.Command) && transport == acp.ArtelTransportCLI {
 		return resolvedSmokeTarget{}, domain.Conflict("sandboxed profile cannot use artel_transport=cli")
 	}
 	repoRoots, bound, repoRootsErr := s.collectSmokeRepoRoots(ctx, snap, projectID)
 	out := resolvedSmokeTarget{
-		artelctl:       snap.Resolved.Config.Artelctl,
-		profile:        prof,
-		transport:      transport,
-		bound:          bound,
-		repoRoots:      repoRoots,
-		repoRootsErr:   repoRootsErr,
-		dataDir:        s.runtime.paths.DataDir,
-		tokenFile:      s.runtime.paths.TokenFile,
-		forbiddenRoots: snap.ForbiddenRoots,
+		artelctl:        snap.Resolved.Config.Artelctl,
+		profile:         prof,
+		transport:       transport,
+		transportSource: transportSource,
+		bound:           bound,
+		repoRoots:       repoRoots,
+		repoRootsErr:    repoRootsErr,
+		dataDir:         s.runtime.paths.DataDir,
+		tokenFile:       s.runtime.paths.TokenFile,
+		forbiddenRoots:  snap.ForbiddenRoots,
 	}
 	if ref != nil {
 		out.profileName = ref.Name
@@ -312,10 +314,15 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 }
 
 func createPrivateSmokeTempDir(repoRoots, forbiddenRoots []string) (string, error) {
-	base := filepath.Clean(os.TempDir())
-	if resolved, err := filepath.EvalSymlinks(base); err == nil && resolved != "" {
-		base = filepath.Clean(resolved)
+	absBase, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", errors.New("cannot resolve absolute temporary directory")
 	}
+	resolved, err := filepath.EvalSymlinks(absBase)
+	if err != nil || !filepath.IsAbs(resolved) {
+		return "", errors.New("cannot resolve canonical temporary directory")
+	}
+	base := filepath.Clean(resolved)
 	if pathWithinAnyRoot(repoRoots, base) || pathWithinAnyRoot(forbiddenRoots, base) {
 		return "", errors.New("temporary directory is inside project repository or protected daemon path")
 	}
@@ -388,7 +395,15 @@ func buildSmokeTurn(smokeDir string, target resolvedSmokeTarget, cleanupLock *os
 		Args:    []string{"mcp", "--probe-file", probePath},
 	}
 	turn.MCPRequired = true
-	turn.MCPAllowUnknownAdapter = true
+	if target.transportSource == "explicit" {
+		turn.MCPTargetAdapter = ""
+		turn.MCPAllowUnknownAdapter = true
+	} else {
+		// Mirror production automatic MCP attachment policy so smoke never
+		// reports mcp_verified=true when live dispatch would decline MCP.
+		turn.MCPTargetAdapter = acp.AdapterAgy
+		turn.MCPAllowUnknownAdapter = acp.SupportsArtelStdioMCP(target.profile.Command)
+	}
 	turn.MCPAllowedTools = []string{smokeMCPPingTool}
 	turn.MCPPrompt = "Artel live MCP smoke check. Call the MCP tool " + smokeMCPPingTool + " with {\"nonce\":\"" + nonce + "\"}, do not modify files or run shell commands, then finish."
 	return turn, nonce, ackPath, nil

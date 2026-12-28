@@ -645,7 +645,7 @@ paths:
         requests. Supply at most one of role or card_id; omitting both defaults to role=developer.
         If any targeted participant is currently blocked by an ACP error, expected_block_event_id
         must match its active ACP work_blocked event ID (discoverable via GET
-        /acp/v1/requests/{request}/events or artelctl requests events), otherwise HTTP 409 is
+        /acp/v1/events?request_id={request} or artelctl requests events), otherwise HTTP 409 is
         returned. Non-ACP blocks (review or acceptance_check) are never cleared.
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -677,6 +677,7 @@ paths:
     post:
       operationId: submitCandidateCommitIntent
       summary: Explicitly submit modified worktree files as a candidate revision for arteld to commit atomically after turn exit (assigned developer only)
+      security: [{RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:

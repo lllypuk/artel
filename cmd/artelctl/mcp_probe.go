@@ -154,7 +154,7 @@ func dispatchMCPProbeRequest(req mcpRPCRequest, cfg mcpSmokeProbeConfig) mcpRPCR
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": mcpProtocolVersion,
+				"protocolVersion": negotiateMCPProtocolVersion(req.Params),
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "artel-smoke-probe", "version": artelctlVersion},
 			},

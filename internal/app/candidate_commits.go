@@ -82,6 +82,39 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	}
 }
 
+func isDeterministicDomainConflict(err error) bool {
+	var dErr *domain.Error
+	return errors.As(err, &dErr) && (dErr.Code == "conflict" || dErr.Code == "invalid_request" || dErr.Code == "not_found" || dErr.Code == "forbidden")
+}
+
+func (w *RequestWorkspaces) verifyIntentBeforeGit(
+	ctx context.Context,
+	mgr worktree.Manager,
+	ws store.RequestWorkspace,
+	intent domain.CandidateCommitIntent,
+	obs store.ACPTurnFinish,
+) (domain.CandidateCommitIntent, bool, error) {
+	activeIntent, vErr := w.store.VerifyCandidateCommitIntentActiveForGit(ctx, intent.ID)
+	if vErr == nil {
+		return activeIntent, false, nil
+	}
+	// Never abort on transient DB/IO errors, and for 'prepared' intents NEVER
+	// abort without first proving the branch did NOT already move to TargetSHA!
+	if !isDeterministicDomainConflict(vErr) {
+		if intent.Status == domain.CandidateCommitPrepared {
+			return intent, true, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, vErr)
+		}
+		return intent, true, vErr
+	}
+	if intent.Status == domain.CandidateCommitPrepared {
+		if verified, verErr := mgr.Verify(ctx, ws); verErr != nil || verified.BranchRevision == intent.TargetSHA {
+			return intent, true, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, vErr)
+		}
+	}
+	aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, vErr.Error(), obs)
+	return aborted, true, aErr
+}
+
 // FinalizeSubmittedCandidateCommit runs strictly AFTER the developer writer
 // process has stopped (or under the daemon's startup cleanup lock). Under the
 // per-project workspace lock it prepares the deterministic commit object,
@@ -96,6 +129,9 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 ) (domain.CandidateCommitIntent, error) {
 	ws, hasWS, err := w.store.RequestWorkspace(ctx, intent.RequestID)
 	if err != nil {
+		if intent.Status == domain.CandidateCommitPrepared {
+			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, err)
+		}
 		return domain.CandidateCommitIntent{}, err
 	}
 	if !hasWS || ws.State != store.RequestWorkspaceReady {
@@ -106,22 +142,33 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 	}
 	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
 	if err != nil {
+		if intent.Status == domain.CandidateCommitPrepared {
+			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, err)
+		}
 		return domain.CandidateCommitIntent{}, err
 	}
 	defer unlock()
 
-	activeIntent, vErr := w.store.VerifyCandidateCommitIntentActiveForGit(ctx, intent.ID)
-	if vErr != nil {
-		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, vErr.Error(), obs)
-	}
-	intent = activeIntent
-
 	mgr := w.currentManager()
-	intent, done, err := w.prepareOrVerifyCandidateIntent(ctx, mgr, ws, intent, obs, hooks)
+	intent, done, err := w.verifyIntentBeforeGit(ctx, mgr, ws, intent, obs)
 	if done || err != nil {
 		return intent, err
 	}
+	intent, done, err = w.prepareOrVerifyCandidateIntent(ctx, mgr, ws, intent, obs, hooks)
+	if done || err != nil {
+		return intent, err
+	}
+	return w.applyAndCompleteCandidateCommit(ctx, mgr, ws, intent, obs, hooks)
+}
 
+func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
+	ctx context.Context,
+	mgr worktree.Manager,
+	ws store.RequestWorkspace,
+	intent domain.CandidateCommitIntent,
+	obs store.ACPTurnFinish,
+	hooks *CandidateCommitHooks,
+) (domain.CandidateCommitIntent, error) {
 	var afterCASBeforeSync func() error
 	if hooks != nil && hooks.AfterCASBeforeSync != nil {
 		afterCASBeforeSync = func() error {
@@ -130,8 +177,6 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 	}
 	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ID, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA, obs.IsRecovery, afterCASBeforeSync)
 	if aErr != nil {
-		// Preserve durable 'prepared' state if the branch already moved to
-		// TargetSHA, outcome is unknown, or command timed out/cancelled.
 		if isTransientContextError(aErr) {
 			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
 		}
@@ -151,7 +196,6 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 	}
 	completed, cErr := w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
 	if cErr != nil {
-		// Branch already moved to TargetSHA: never abort on a post-CAS SQLite failure.
 		return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, cErr)
 	}
 	return completed, nil
@@ -173,10 +217,10 @@ func (w *RequestWorkspaces) RecoverCandidateCommits(ctx context.Context) error {
 	}
 	for _, intent := range open {
 		if _, err := w.FinalizeSubmittedCandidateCommit(ctx, intent, store.ACPTurnFinish{IsRecovery: true}, nil); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errCandidateCommitPostCASPending) {
+			if isTransientContextError(err) || errors.Is(err, errCandidateCommitPostCASPending) || !isDeterministicDomainConflict(err) {
 				return err
 			}
-			// Preserve fail-closed abort ONLY for pre-CAS conflicts (e.g. card version drifted before branch moved).
+			// Abort ONLY on a confirmed deterministic pre-CAS domain conflict.
 			if _, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, err.Error(), store.ACPTurnFinish{IsRecovery: true}); aErr != nil {
 				return aErr
 			}

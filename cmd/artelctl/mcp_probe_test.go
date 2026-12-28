@@ -39,7 +39,7 @@ func TestMCPProbeModeRequiresExactNonceAndRejectsForeignTools(t *testing.T) {
 
 	// tools/list, foreign tool, wrong nonce, and whitespace-padded nonce must NOT write ack_file.
 	badInput := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"artel_show","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"artel_smoke_ping","arguments":{"nonce":"` + strings.Repeat("b2", 32) + `"}}}`,
@@ -49,6 +49,9 @@ func TestMCPProbeModeRequiresExactNonceAndRejectsForeignTools(t *testing.T) {
 	errBuf.Reset()
 	if rc := mcpCmd([]string{"--probe-file", probePath}, strings.NewReader(badInput), &outBuf, &errBuf); rc != 0 {
 		t.Fatalf("probe mode bad calls rc=%d err=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), `"protocolVersion":"2025-03-26"`) {
+		t.Fatalf("expected negotiated protocolVersion 2025-03-26, got:\n%s", outBuf.String())
 	}
 	if _, statErr := os.Stat(ackPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no ack file after wrong/padded nonce or foreign tool, statErr=%v", statErr)

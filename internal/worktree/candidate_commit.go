@@ -301,7 +301,16 @@ func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) er
 	return nil
 }
 
-func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, baseCommit string) (string, error) {
+func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (string, error) {
+	realIdxPath, err := resolveWorktreeIndexPath(ctx, wtDir)
+	if err != nil {
+		return "", err
+	}
+	// #nosec G304 -- realIdxPath is Git's canonical <adminGitDir>/index resolved from verified worktree.
+	realIdxBytes, err := os.ReadFile(realIdxPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot read worktree index for staging snapshot", ErrWorkspaceAmbiguous)
+	}
 	tmpDir, err := os.MkdirTemp("", "artel-cand-idx-*")
 	if err != nil {
 		return "", err
@@ -311,13 +320,13 @@ func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, baseCommit stri
 		return "", err
 	}
 	idxPath := filepath.Join(tmpDir, "index")
-	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
-
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
-		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "read-tree", baseCommit,
-	); err != nil {
-		return "", gitFailure(err, ErrWorkspaceAmbiguous)
+	// Seed temporary index from a snapshot of the verified real index so
+	// force-added ignored files staged by the developer are never dropped.
+	// #nosec G703 -- idxPath is a fixed filename inside our own private os.MkdirTemp directory.
+	if err := os.WriteFile(idxPath, realIdxBytes, 0o600); err != nil {
+		return "", err
 	}
+	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
 	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "add", "-A",
 	); err != nil {
@@ -584,6 +593,9 @@ func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := gitCommand(runCtx, dir, readOnly, args...)
+	// Use researchGitEnv to disable global/system Git configuration (such as
+	// global core.excludesFile or filters) identically to VerifyCleanWorkspace.
+	cmd.Env = researchGitEnv(readOnly)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(cmd.Env, extraEnv...)
 	}

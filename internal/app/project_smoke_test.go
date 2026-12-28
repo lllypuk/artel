@@ -338,7 +338,7 @@ func TestProjectSmokeRejectsSymlinkedHomeIntoCheckout(t *testing.T) {
 
 func TestProjectSmokeCleanupPendingKeepsReservationAndTMPDIRDataDirRejected(t *testing.T) {
 	ctx := t.Context()
-	db, rt, projID, _ := setupSmokeTestEnv(t, acp.ArtelTransportCLI)
+	db, rt, projID, repoDir := setupSmokeTestEnv(t, acp.ArtelTransportCLI)
 
 	// 1. TMPDIR pointing inside daemon DataDir MUST fail closed with config_error.
 	t.Setenv("TMPDIR", db.DataDir())
@@ -353,6 +353,21 @@ func TestProjectSmokeCleanupPendingKeepsReservationAndTMPDIRDataDirRejected(t *t
 	}
 	if repData.OK || repData.Diagnosis != domain.SmokeDiagnosisConfigError {
 		t.Fatalf("expected config_error when TMPDIR=dataDir, got %+v", repData)
+	}
+
+	// 1b. Relative TMPDIR resolving inside repo checkout MUST fail closed with config_error.
+	t.Chdir(repoDir)
+	t.Setenv("TMPDIR", ".")
+	resRel, err := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	if err != nil {
+		t.Fatalf("relative TMPDIR=. inside repo error: %v", err)
+	}
+	var repRel domain.ProjectSmokeReport
+	if err := json.Unmarshal(resRel.Body, &repRel); err != nil {
+		t.Fatal(err)
+	}
+	if repRel.OK || repRel.Diagnosis != domain.SmokeDiagnosisConfigError {
+		t.Fatalf("expected config_error when relative TMPDIR=. inside repo, got %+v", repRel)
 	}
 
 	// 2. ErrCleanupPending MUST keep reservation in_progress and block a second key (409).

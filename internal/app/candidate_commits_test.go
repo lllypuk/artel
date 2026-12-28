@@ -362,6 +362,31 @@ func TestCandidateCommitStagedUnstagedAndValidationGuards(t *testing.T) {
 			t.Fatalf("expected aborted on equal-SHA foreign branch, got %s", res.Status)
 		}
 	})
+	t.Run("force_added_ignored_file_is_preserved_in_candidate_commit", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		if err := os.WriteFile(filepath.Join(f.wtPath, ".gitignore"), []byte("*.ignored\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.wtPath, "fixture.ignored"), []byte("keep-me\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGitForPinTest(t, f.wtPath, "add", "-f", "fixture.ignored")
+		if err := os.WriteFile(filepath.Join(f.wtPath, "normal.txt"), []byte("ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: keep force-added ignored fixture")
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil || res.Status != domain.CandidateCommitApplied {
+			t.Fatalf("finalize force-added ignored: status=%s err=%v", res.Status, err)
+		}
+		treeFiles := runGitForPinTest(t, f.wtPath, "ls-tree", "-r", "--name-only", res.TargetSHA)
+		if !strings.Contains(treeFiles, "fixture.ignored") || !strings.Contains(treeFiles, "normal.txt") {
+			t.Fatalf("expected both fixture.ignored and normal.txt in commit tree, got:\n%s", treeFiles)
+		}
+		if st := runGitForPinTest(t, f.wtPath, "status", "--porcelain"); st != "" {
+			t.Fatalf("expected clean tree after force-added commit, got %q", st)
+		}
+	})
 }
 
 func TestCandidateCommitPrePrepareDriftReviewGuardAndAbort(t *testing.T) {
