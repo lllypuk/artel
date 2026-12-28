@@ -244,6 +244,12 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 			return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, op.ID, card.Version, card.Revision)
 		}
 	}
+	if revOp := st.LatestReviewOp; revOp != nil && revOp.CardVersion == card.Version && revOp.Revision == card.Revision &&
+		revOp.Status != domain.TechOpStatusPassed && revOp.Status != domain.TechOpStatusSuperseded {
+		// Do not accept a candidate while an unresolved terminal candidate_review
+		// exists on the exact same card version & revision; restore its block.
+		return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, revOp.ID, card.Version, card.Revision)
+	}
 	verifiedCards := []domain.VerifiedCard{{
 		CardID:   card.ID,
 		Version:  card.Version,

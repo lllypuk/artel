@@ -30,6 +30,7 @@ type DirectRequestState struct {
 	HasActiveAcceptance      bool
 	HasDirectedDeveloper     bool
 	LatestCheckOp            *domain.RequestTechOp
+	LatestReviewOp           *domain.RequestTechOp
 	LatestReview             *domain.RequestReview
 	ReviewsCount             int
 	UsedReviewRounds         int
@@ -140,6 +141,11 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 			return DirectRequestState{}, err
 		}
 		st.LatestCheckOp = chkOp
+		revOp, err := loadLatestTechOpForCardTx(ctx, tx, r.ID, cards[0].ID, domain.TechOpKindCandidateReview)
+		if err != nil {
+			return DirectRequestState{}, err
+		}
+		st.LatestReviewOp = revOp
 	}
 	revs, err := t.loadRequestReviews()
 	if err != nil {
@@ -201,13 +207,14 @@ func directOrchestrationPausedTx(ctx context.Context, tx *sql.Tx, req domain.Req
 	if !req.IsDirectMode() || req.State != "in_progress" || req.PlanApprovalPending() {
 		return true, nil
 	}
-	var directed bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM acp_assignments WHERE request_id=? AND participant!='coordinator' AND directed=1
-)`, req.ID).Scan(&directed); err != nil {
+	var busy bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=?1 AND (directed=1 OR phase IN ('setup','running','blocked')))
+ OR EXISTS(SELECT 1 FROM request_decisions WHERE request_id=?1 AND json_extract(record,'$.choice')='')`,
+		req.ID).Scan(&busy); err != nil {
 		return false, err
 	}
-	return directed, nil
+	return busy, nil
 }
 
 func collectFailedReviewRevisions(revs []domain.RequestReview, ws *RequestWorkspace) map[string]bool {
@@ -526,15 +533,30 @@ func (s *Store) DirectReworkCardForGate(ctx context.Context, requestID, cardID s
 func directReworkGateStillEffectiveTx(ctx context.Context, tx *sql.Tx, req domain.Request, expectedRevision, gateSource string) (bool, error) {
 	switch gateSource {
 	case domain.RequestBlockSourceAcceptanceCheck:
-		criteria, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, req.ProjectID, req.ID, expectedRevision)
+		criteria, status, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, req.ProjectID, req.ID, expectedRevision)
 		if evalErr != nil {
 			return false, evalErr
 		}
-		if criteria == nil || len(remainingReasons) == 0 {
+		if criteria == nil || status != domain.AcceptanceStatusChecksFailed || len(remainingReasons) == 0 {
 			return false, nil
 		}
-		_, _, found, err := lookupEffectiveDirectAcceptanceFailureTx(ctx, tx, req, expectedRevision)
-		return found, err
+		groupID, revision, _, ok, err := loadLatestUnsupersededRunGroupMetaTx(ctx, tx, req.ID)
+		if err != nil || !ok || (expectedRevision != "" && revision != expectedRevision) {
+			return false, err
+		}
+		runs, err := loadActiveRunGroupTx(ctx, tx, req.ID, groupID)
+		if err != nil || len(runs) == 0 {
+			return false, err
+		}
+		waivers, err := loadRequestAcceptanceWaiversTx(ctx, tx, req.ID)
+		if err != nil {
+			return false, err
+		}
+		waiverByCheck := indexWaiversForRevision(req.ProjectID, req.ID, runs[0].CriteriaVersion, revision, waivers)
+		hardBlock, codeFail, _ := classifyEffectiveRunGroupFailures(runs, waiverByCheck)
+		// Only perform automatic rework when the current effective group has a
+		// code failure and NO hard block (unavailable/timed_out/error).
+		return hardBlock == nil && codeFail != nil, nil
 	case domain.RequestBlockSourceReview:
 		var revState, headRev string
 		err := tx.QueryRowContext(ctx, `SELECT state, head_revision FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revState, &headRev)

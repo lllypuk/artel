@@ -1069,6 +1069,17 @@ func (t *requestTx) requireRunChecksReady() error {
 	return nil
 }
 
+func runnableAcceptanceSpecs(checks []domain.AcceptanceCheckSpec, policy *AcceptanceCheckPolicy, waived map[string]domain.AcceptanceCheckWaiver) []domain.AcceptanceCheckSpec {
+	var out []domain.AcceptanceCheckSpec
+	for _, spec := range checks {
+		if _, isWaived := waived[spec.ID]; isWaived && policy != nil && !policy.Profiles[spec.Profile] {
+			continue
+		}
+		out = append(out, spec)
+	}
+	return out
+}
+
 func validateRunChecksPolicy(criteria *domain.RequestAcceptanceCriteria, policy *AcceptanceCheckPolicy, waived map[string]domain.AcceptanceCheckWaiver) error {
 	if policy == nil {
 		return nil
@@ -1083,6 +1094,9 @@ func validateRunChecksPolicy(criteria *domain.RequestAcceptanceCriteria, policy 
 		if !policy.Profiles[spec.Profile] {
 			return domain.Conflict(fmt.Sprintf("trusted acceptance check profile %q is not configured for project", spec.Profile))
 		}
+	}
+	if len(runnableAcceptanceSpecs(criteria.Checks, policy, waived)) == 0 {
+		return domain.Conflict("all required acceptance checks are already waived for this revision")
 	}
 	return nil
 }
@@ -1205,10 +1219,11 @@ func (t *requestTx) insertQueuedAcceptanceRuns(criteria *domain.RequestAcceptanc
 		return nil, err
 	}
 	waiverByCheck := indexWaiversForRevision(t.request.ProjectID, t.RequestID, criteria.Version, revision, waivers)
-	for _, spec := range criteria.Checks {
-		if _, isWaived := waiverByCheck[spec.ID]; isWaived && policy != nil && !policy.Profiles[spec.Profile] {
-			continue
-		}
+	runnable := runnableAcceptanceSpecs(criteria.Checks, policy, waiverByCheck)
+	if len(runnable) == 0 {
+		return nil, domain.Conflict("all required acceptance checks are already waived for this revision")
+	}
+	for _, spec := range runnable {
 		var digest string
 		if policy != nil && policy.ProfileDigests != nil {
 			digest = policy.ProfileDigests[spec.Profile]

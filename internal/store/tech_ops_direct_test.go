@@ -344,6 +344,18 @@ func assertSharedBudgetAndCloseSeparation(t *testing.T, s *Store, projID, reqID 
 	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 2}}); err == nil {
 		t.Fatal("final request-review MUST fail closed when shared review budget (2/2) was exhausted by candidate_review")
 	}
+	// With MaxRounds=3 (2 candidate_review rounds consumed, 1 remaining), final request-review is admitted with contiguous Round=1.
+	revRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: candRev, Verification: "final review within shared budget 3", CardVersions: []string{card.ID + "@4"},
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 3}})
+	if err != nil {
+		t.Fatalf("expected final request-review within shared budget (2+1<=3) to succeed: %v", err)
+	}
+	var finalRev domain.RequestReview
+	_ = json.Unmarshal(revRes.Body, &finalRev)
+	if finalRev.Round != 1 {
+		t.Fatalf("expected contiguous final review Round=1 despite 2 prior candidate_review rounds, got %d", finalRev.Round)
+	}
 	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
 		Revision: candRev, Verification: "tried bypass", Summary: "should fail", CardVersions: []string{card.ID + "@4"},
 	}); err == nil {
@@ -920,5 +932,36 @@ func TestDirectMixedAcceptanceMissingProfileWaivedAllowsRemainingCheck(t *testin
 	runs, started, err := s.DirectStartAcceptanceChecks(ctx, req.ID, rev1, policy, nil)
 	if err != nil || !started || len(runs) != 1 || runs[0].CheckID != "check_b" {
 		t.Fatalf("expected DirectStartAcceptanceChecks to queue only check_b, started=%v runs=%+v err=%v", started, runs, err)
+	}
+	assertDirectAcceptanceHardBlockAndEmptyRunChecksFailClosed(t, s, proj.ID, req.ID, card, rev1)
+}
+
+func assertDirectAcceptanceHardBlockAndEmptyRunChecksFailClosed(t *testing.T, s *Store, projID, reqID string, card domain.RequestCard, rev1 string) {
+	t.Helper()
+	ctx := t.Context()
+	// 4. Hard-block check_b as unavailable (G2): stale DirectReworkCardForGate from G1 MUST be a no-op (#497).
+	claimedB, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || claimedB == nil || claimedB.AcceptanceCheck == nil {
+		t.Fatalf("claim check_b: %+v err=%v", claimedB, err)
+	}
+	if _, err := s.FinishAcceptanceCheck(ctx, claimedB.AcceptanceCheck, AcceptanceCheckFinish{
+		State: domain.AcceptanceCheckUnavailable, Summary: "G2 runner down",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reworked, err := s.DirectReworkCardForGate(ctx, reqID, card.ID, card.Version+3, rev1, domain.RequestBlockSourceAcceptanceCheck, "stale G1 rework"); err != nil || reworked {
+		t.Fatalf("stale acceptance rework over hardBlock G2 must be no-op, reworked=%v err=%v", reworked, err)
+	}
+	// 5. After waiving check_b as well, run-checks with no remaining runnable specs must fail closed (never empty 200 receipt).
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "check_b"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: rev1, Scope: "pilot", Reason: "waived check_b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	emptyPolicy := &AcceptanceCheckPolicy{Profiles: map[string]bool{}}
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "run-checks", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: rev1,
+	}, &RequestCommitGuard{AcceptancePolicy: emptyPolicy}); err == nil {
+		t.Fatal("run-checks with all checks waived and no runnable profile MUST reject instead of persisting an empty receipt")
 	}
 }

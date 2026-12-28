@@ -461,10 +461,10 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
-	nextRound := len(history) + candRounds + 1
-	if nextRound > policy.MaxRounds {
+	if len(history)+candRounds+1 > policy.MaxRounds {
 		return domain.RequestReview{}, domain.Conflict("review round limit reached")
 	}
+	nextRound := len(history) + 1
 	requireExactCards := t.request.IsDirectMode() && t.Actor == domain.RequestOwner
 	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history, requireExactCards)
 	if err != nil {
@@ -840,8 +840,12 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
 	switch {
-	case rv.Round > maxRounds:
+	case rv.Round+candRounds > maxRounds:
 		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
 	case !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision:
 		return ws, nil, "request workspace changed before review execution", nil
@@ -897,7 +901,11 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=? AND cycle<?", cand.review.RequestID, cand.review.Cycle).Scan(&priorEarlierCycles); err != nil {
 		return nil, false, err
 	}
-	taskMaxRounds := max(1, maxRounds-priorEarlierCycles)
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, cand.review.RequestID)
+	if err != nil {
+		return nil, false, err
+	}
+	taskMaxRounds := max(1, maxRounds-priorEarlierCycles-candRounds)
 	claim := uuid.NewV4().String()
 	cand.review.State = domain.RequestReviewRunning
 	cand.review.StartedAt = now
@@ -1017,6 +1025,11 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.
 	if err != nil {
 		return err
 	}
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return err
+	}
+	effectiveRound := rv.Round + candRounds
 	switch rv.State {
 	case domain.RequestReviewPassed:
 		if directMode {
@@ -1024,7 +1037,7 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.
 		}
 		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
 	case domain.RequestReviewFailed:
-		if rv.Round >= maxRounds {
+		if effectiveRound >= maxRounds {
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached with %d gating finding(s)", maxRounds, rv.GatingCount)
 			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
 		}
@@ -1033,7 +1046,7 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.
 		}
 		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
 	case domain.RequestReviewDegraded:
-		if rv.Round >= maxRounds {
+		if effectiveRound >= maxRounds {
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached after incomplete report", maxRounds)
 			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
 		}
@@ -1055,7 +1068,7 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.
 		if rv.StopReason == "" {
 			rv.StopReason = "revmux review failed"
 		}
-		if rv.Round >= maxRounds && !strings.Contains(rv.StopReason, "limit") {
+		if effectiveRound >= maxRounds && !strings.Contains(rv.StopReason, "limit") {
 			rv.StopReason += fmt.Sprintf(" (review round limit %d reached)", maxRounds)
 		}
 		state := domain.RequestReviewError
