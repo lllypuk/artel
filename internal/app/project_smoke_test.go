@@ -303,3 +303,35 @@ func TestProjectSmokeRealACPRunWithArtelctlTMPDIRGuardAndDisabledReplay(t *testi
 		t.Fatalf("expected config_error when TMPDIR=repo, got %+v", repTmp)
 	}
 }
+
+func TestProjectSmokeRejectsSymlinkedHomeIntoCheckout(t *testing.T) {
+	ctx := t.Context()
+	db, rt, projID, repoDir := setupSmokeTestEnv(t, acp.ArtelTransportCLI)
+	profHome := rt.Snapshot().Resolved.Config.Projects[projID].Developer.Home
+
+	// Replace profile HOME with a symlink pointing inside the project repo checkout (#359).
+	if err := os.RemoveAll(profHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repoDir, profHome); err != nil {
+		t.Fatal(err)
+	}
+
+	spawned := 0
+	svc := NewProjectSmokeService(db, rt, nil)
+	svc.runTurn = func(_ context.Context, _ acp.Turn) (acp.TurnObservation, error) {
+		spawned++
+		return acp.TurnObservation{}, nil
+	}
+	res, err := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	if err != nil {
+		t.Fatalf("smoke Run with symlinked HOME: %v", err)
+	}
+	var rep domain.ProjectSmokeReport
+	if err := json.Unmarshal(res.Body, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || rep.Diagnosis != domain.SmokeDiagnosisConfigError || spawned != 0 {
+		t.Fatalf("expected config_error with 0 spawns for symlinked HOME, got rep=%+v spawned=%d", rep, spawned)
+	}
+}

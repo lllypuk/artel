@@ -75,7 +75,11 @@ type resolvedSmokeTarget struct {
 	profileName    string
 	profileVersion string
 	transport      string
+	bound          bool
 	repoRoots      []string
+	repoRootsErr   error
+	dataDir        string
+	tokenFile      string
 	forbiddenRoots []string
 }
 
@@ -153,12 +157,16 @@ func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role
 	if acp.ProfileUsesSandbox(prof.Command) && transport == acp.ArtelTransportCLI {
 		return resolvedSmokeTarget{}, domain.Conflict("sandboxed profile cannot use artel_transport=cli")
 	}
-	repoRoots := s.collectSmokeRepoRoots(ctx, snap, projectID)
+	repoRoots, bound, repoRootsErr := s.collectSmokeRepoRoots(ctx, snap, projectID)
 	out := resolvedSmokeTarget{
 		artelctl:       snap.Resolved.Config.Artelctl,
 		profile:        prof,
 		transport:      transport,
+		bound:          bound,
 		repoRoots:      repoRoots,
+		repoRootsErr:   repoRootsErr,
+		dataDir:        s.runtime.paths.DataDir,
+		tokenFile:      s.runtime.paths.TokenFile,
 		forbiddenRoots: snap.ForbiddenRoots,
 	}
 	if ref != nil {
@@ -168,13 +176,15 @@ func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role
 	return out, nil
 }
 
-func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string) []string {
+func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string) ([]string, bool, error) {
 	var projectRoot, repoCommonDir string
+	var bound bool
 	if projRow, found, err := s.store.Project(ctx, projectID); err == nil && found {
 		projectRoot = projRow.RootPath
 	}
 	if snap != nil {
-		if b, bound := snap.Resolved.BoundProjects[projectID]; bound {
+		if b, ok := snap.Resolved.BoundProjects[projectID]; ok {
+			bound = true
 			if b.CanonicalRoot != "" {
 				projectRoot = b.CanonicalRoot
 			}
@@ -184,12 +194,19 @@ func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *A
 		}
 	}
 	if projectRoot == "" && repoCommonDir == "" {
-		return nil
+		return nil, bound, nil
 	}
-	if roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir); err == nil && len(roots) > 0 {
-		return roots
+	roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
+	if err == nil && len(roots) > 0 {
+		return roots, bound, nil
 	}
-	return repositoryBoundaryRoots(projectRoot, repoCommonDir, "")
+	if bound {
+		if err == nil {
+			err = errors.New("bound project repository worktree roots could not be verified")
+		}
+		return nil, true, err
+	}
+	return repositoryBoundaryRoots(projectRoot, repoCommonDir, ""), false, nil
 }
 
 func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, role string, target resolvedSmokeTarget) domain.ProjectSmokeReport {
@@ -200,6 +217,26 @@ func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, r
 		ProfileName:    target.profileName,
 		ProfileVersion: target.profileVersion,
 		Transport:      target.transport,
+	}
+
+	if target.bound && target.repoRootsErr != nil {
+		report.Diagnosis = domain.SmokeDiagnosisConfigError
+		report.Message = "bound project repository worktree roots could not be verified before smoke launch"
+		report.NextAction = "Verify the bound Git repository and its linked worktrees are accessible, then retry with a new idempotency key."
+		report.DurationMS = time.Since(start).Milliseconds()
+		return report
+	}
+	worktreesRoot := ""
+	if target.dataDir != "" {
+		worktreesRoot = filepath.Clean(target.dataDir) + ".worktrees"
+	}
+	var homeIssues []ReadinessIssue
+	if !verifyRoleHomeAgainstRoots(target.profile.Home, target.dataDir, target.tokenFile, worktreesRoot, target.repoRoots, &homeIssues) {
+		report.Diagnosis = domain.SmokeDiagnosisConfigError
+		report.Message = firstIssueMessage(homeIssues, "profile HOME unavailable, non-canonical, or overlaps repository or daemon state")
+		report.NextAction = "Fix the profile HOME directory so it is a canonical private directory outside project repositories and daemon state, then retry."
+		report.DurationMS = time.Since(start).Milliseconds()
+		return report
 	}
 
 	smokeDir, err := createPrivateSmokeTempDir(target.repoRoots, target.forbiddenRoots)

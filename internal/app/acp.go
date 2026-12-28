@@ -1696,6 +1696,10 @@ func (w *ACPWorkers) persistPromptStart(
 		AdapterVersion: info.AdapterVersion,
 		SessionReused:  &reused,
 	}
+	if verified.BranchRevision != "" {
+		headCopy := verified.BranchRevision
+		meta.TurnStartHead = &headCopy
+	}
 	if handoffRecoveryCandidate(a) {
 		if branch, head, ok := w.verifyHandoffTurnStart(ctx, workspaces, verified); ok {
 			meta.VerifiedBranch = &branch

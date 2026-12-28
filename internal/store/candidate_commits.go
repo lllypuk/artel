@@ -108,11 +108,20 @@ func (s *Store) SubmitCandidateCommitIntent(
 	}
 
 	var expectedTip string
-	if tipErr := tx.QueryRowContext(ctx, `SELECT coalesce(start_head,'') FROM acp_turn_starts WHERE claim_id=?`, target.Claim).Scan(&expectedTip); tipErr != nil && !errors.Is(tipErr, sql.ErrNoRows) {
+	if tipErr := tx.QueryRowContext(ctx, `SELECT coalesce(
+ (SELECT start_head FROM acp_turn_starts WHERE claim_id=?),
+ (SELECT start_head FROM acp_turns WHERE claim_id=?),
+ ''
+)`, target.Claim, target.Claim).Scan(&expectedTip); tipErr != nil && !errors.Is(tipErr, sql.ErrNoRows) {
 		return Result{}, tipErr
 	}
 	if !validRevision(expectedTip) {
-		expectedTip = ""
+		return Result{}, domain.Conflict("turn start branch head was not verified; cannot safely pin candidate commit")
+	}
+	attemptNo := 1
+	_ = tx.QueryRowContext(ctx, `SELECT coalesce(attempt_no,1) FROM acp_turns WHERE claim_id=?`, target.Claim).Scan(&attemptNo)
+	if attemptNo < 1 {
+		attemptNo = 1
 	}
 	intent := domain.CandidateCommitIntent{
 		ID:          uuid.NewV4().String(),
@@ -120,7 +129,7 @@ func (s *Store) SubmitCandidateCommitIntent(
 		CardID:      target.CardID,
 		CardVersion: card.Version,
 		Claim:       target.Claim,
-		AttemptNo:   1,
+		AttemptNo:   attemptNo,
 		Summary:     summary,
 		ExpectedTip: expectedTip,
 		Status:      domain.CandidateCommitSubmitted,
@@ -311,7 +320,8 @@ func (s *Store) CompleteCandidateCommitIntent(
 	if intent.Status != domain.CandidateCommitPrepared || !validRevision(intent.TargetSHA) {
 		return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit intent must be prepared with target_sha before completion")
 	}
-	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	nowTime := s.acpNow()
+	now := nowTime.UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `UPDATE candidate_commit_intents
  SET status=?, updated_at=? WHERE id=? AND status='prepared'`, string(finalStatus), now, intent.ID); err != nil {
 		return domain.CandidateCommitIntent{}, err
@@ -322,7 +332,7 @@ func (s *Store) CompleteCandidateCommitIntent(
 	if err := finalizeCardSubmissionForIntentTx(ctx, tx, s.CallbackClients(), intent, now); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
-	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, "", now); err != nil {
+	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, "", nowTime, now); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
 	return intent, tx.Commit()
@@ -356,7 +366,8 @@ func (s *Store) AbortCandidateCommitIntent(
 	if intent.Status != domain.CandidateCommitSubmitted && intent.Status != domain.CandidateCommitPrepared {
 		return intent, tx.Commit()
 	}
-	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	nowTime := s.acpNow()
+	now := nowTime.UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `UPDATE candidate_commit_intents
  SET status='aborted', failure_reason=?, updated_at=?
  WHERE id=? AND status IN ('submitted','prepared')`, reason, now, intent.ID); err != nil {
@@ -366,7 +377,7 @@ func (s *Store) AbortCandidateCommitIntent(
 	intent.FailureReason = reason
 	intent.UpdatedAt = now
 
-	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, reason, now); err != nil {
+	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, reason, nowTime, now); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
 	return intent, tx.Commit()
@@ -428,14 +439,15 @@ func closeClaimedAssignmentForIntentTx(
 	intent domain.CandidateCommitIntent,
 	obs ACPTurnFinish,
 	blockReason string,
+	nowTime time.Time,
 	now string,
 ) error {
 	var projectID string
 	if err := tx.QueryRowContext(ctx, "SELECT project_id FROM work_requests WHERE id=?", intent.RequestID).Scan(&projectID); err != nil {
 		return err
 	}
-	var currentClaim, currentPhase string
-	err := tx.QueryRowContext(ctx, `SELECT claim, phase FROM acp_assignments WHERE request_id=? AND participant=?`, intent.RequestID, intent.CardID).Scan(&currentClaim, &currentPhase)
+	var currentClaim, currentPhase, currentSession string
+	err := tx.QueryRowContext(ctx, `SELECT claim, phase, session FROM acp_assignments WHERE request_id=? AND participant=?`, intent.RequestID, intent.CardID).Scan(&currentClaim, &currentPhase, &currentSession)
 	if errors.Is(err, sql.ErrNoRows) {
 		if blockReason == "" {
 			return domain.Conflict("candidate commit assignment no longer exists")
@@ -453,34 +465,27 @@ func closeClaimedAssignmentForIntentTx(
 	}
 	nextPhase := "idle"
 	handedOff := 1
-	outcome := "completed"
-	blocked := 0
-	var failureKind any
-	if obs.FailureKind != "" {
-		failureKind = obs.FailureKind
-	}
 	if blockReason != "" {
 		nextPhase = "blocked"
 		handedOff = 0
-		outcome = "stalled"
-		blocked = 1
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments
  SET phase=?, claim='', handed_off=?, directed=0
  WHERE request_id=? AND participant=? AND claim=?`, nextPhase, handedOff, intent.RequestID, intent.CardID, intent.Claim); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE acp_turns
- SET status='closed', outcome=?, failure_kind=coalesce(?, failure_kind), stop_reason=coalesce(?, stop_reason), handed_off=?, blocked=?, ended_at=?
- WHERE claim_id=? AND status='open'`, outcome, failureKind, obs.StopReason, handedOff, blocked, now, intent.Claim); err != nil {
+	assign := &ACPAssignment{
+		ProjectID:   projectID,
+		RequestID:   intent.RequestID,
+		Participant: intent.CardID,
+		Claim:       intent.Claim,
+		Session:     currentSession,
+	}
+	if err := finishACPTurn(ctx, tx, assign, "running", handedOff, currentSession, blockReason, nextPhase, "", obs, nowTime, now); err != nil {
 		return err
 	}
 	if blockReason != "" {
-		if err := recordACPBlockTx(ctx, tx, clients, &ACPAssignment{
-			ProjectID:   projectID,
-			RequestID:   intent.RequestID,
-			Participant: intent.CardID,
-		}, "candidate commit aborted: "+blockReason, now); err != nil {
+		if err := recordACPBlockTx(ctx, tx, clients, assign, "candidate commit aborted: "+blockReason, now); err != nil {
 			return err
 		}
 	}

@@ -1213,7 +1213,8 @@ func setupCLISubmitCandidateGrant(t *testing.T) (endpoint, devPath, cardID strin
 	var card domain.RequestCard
 	mustDecodeJSONBytes(t, cardRes.Body, &card)
 
-	claim := claimDevCardForCLITest(t, s, ws, proj.ID, req.ID, card)
+	head := runCLIGit(t, repoDir, "rev-parse", "HEAD")
+	claim := claimDevCardForCLITest(t, s, ws, proj.ID, req.ID, card, head)
 	devGrant := app.NewClaimCredential(ownerToken, instance, req.ID, card.ID, claim)
 	devGrant.Daemon = &record
 	grantBytes, err := json.Marshal(devGrant)
@@ -1234,7 +1235,7 @@ func mustDecodeJSONBytes(t *testing.T, data []byte, dst any) {
 	}
 }
 
-func claimDevCardForCLITest(t *testing.T, s *store.Store, ws *app.RequestWorkspaces, projID, reqID string, card domain.RequestCard) string {
+func claimDevCardForCLITest(t *testing.T, s *store.Store, ws *app.RequestWorkspaces, projID, reqID string, card domain.RequestCard, head string) string {
 	t.Helper()
 	cw, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{})
 	if err != nil || cw == nil || cw.Assignment == nil {
@@ -1255,7 +1256,7 @@ func claimDevCardForCLITest(t *testing.T, s *store.Store, ws *app.RequestWorkspa
 	if err != nil || dw == nil || dw.Assignment == nil || dw.Assignment.Participant != card.ID {
 		t.Fatalf("claim dev: %+v %v", dw, err)
 	}
-	if err := s.StartACPPrompt(t.Context(), dw.Assignment, "s-d", "pk"); err != nil {
+	if err := s.StartACPPromptWithMeta(t.Context(), dw.Assignment, "s-d", "pk", store.ACPTurnStart{TurnStartHead: &head}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{

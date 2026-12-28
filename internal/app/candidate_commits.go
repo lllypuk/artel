@@ -13,6 +13,7 @@ import (
 // verifying restart reconciliation before and after the atomic Git branch CAS.
 type CandidateCommitHooks struct {
 	AfterPreparedBeforeCAS func(intentID, targetSHA string) error
+	AfterCASBeforeSync     func(intentID, targetSHA string) error
 	AfterCASBeforeSQLite   func(intentID, targetSHA string) error
 }
 
@@ -103,8 +104,20 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 		return intent, err
 	}
 
-	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA)
+	var afterCASBeforeSync func() error
+	if hooks != nil && hooks.AfterCASBeforeSync != nil {
+		afterCASBeforeSync = func() error {
+			return hooks.AfterCASBeforeSync(intent.ID, intent.TargetSHA)
+		}
+	}
+	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA, afterCASBeforeSync)
 	if aErr != nil {
+		// Preserve durable 'prepared' state if the branch already moved to
+		// TargetSHA or its state cannot be confirmed, so startup reconciliation
+		// can safely finish without losing the committed revision.
+		if verified, vErr := mgr.Verify(ctx, ws); vErr != nil || verified.BranchRevision == intent.TargetSHA {
+			return intent, aErr
+		}
 		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(aErr), obs)
 	}
 	if hooks != nil && hooks.AfterCASBeforeSQLite != nil {

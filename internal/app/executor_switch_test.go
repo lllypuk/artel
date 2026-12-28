@@ -380,7 +380,8 @@ func TestSwitchExecutorABABlockEventIDReplayAndExternalGateGuards(t *testing.T) 
 
 	runCoordHandoffTurn(t, f, req.ID, card.ID)
 	dw1, _, _ := claimWithRuntime(t, f)
-	if err := f.db.StartACPPrompt(ctx, dw1.Assignment, "sd1", dw1.Assignment.ClaimedProfileKey); err != nil {
+	startHead := runGitForPinTest(t, f.repoDir, "rev-parse", "HEAD")
+	if err := f.db.StartACPPromptWithMeta(ctx, dw1.Assignment, "sd1", dw1.Assignment.ClaimedProfileKey, store.ACPTurnStart{TurnStartHead: &startHead}); err != nil {
 		t.Fatal(err)
 	}
 	// Active turn fence: switching while running MUST return 409 Conflict!

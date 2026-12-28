@@ -83,6 +83,7 @@ type ACPTurnStart struct {
 	SessionReused  *bool
 	VerifiedBranch *string
 	VerifiedHead   *string
+	TurnStartHead  *string
 }
 
 // ACPTurnCost represents a monetary cost reported with an explicit currency code.
@@ -326,6 +327,30 @@ func markACPTurnRunning(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profi
 		return err
 	}
 	setupMS := elapsedMS(a.ClaimedAt, claimedAt, now)
+	var startHead *string
+	if meta.VerifiedHead != nil && validRevision(*meta.VerifiedHead) {
+		startHead = meta.VerifiedHead
+	} else if meta.TurnStartHead != nil && validRevision(*meta.TurnStartHead) {
+		startHead = meta.TurnStartHead
+	}
+	hasStartHead, err := hasColumn(ctx, tx, "acp_turns", "start_head")
+	if err != nil {
+		return err
+	}
+	if hasStartHead {
+		_, err = tx.ExecContext(ctx, `UPDATE acp_turns SET
+ phase='running', prompt_started_at=?, setup_ms=?,
+ adapter=coalesce(?, adapter),
+ adapter_version=coalesce(?, adapter_version),
+ session_reused=coalesce(?, session_reused),
+ profile_key=coalesce(profile_key, ?),
+ start_head=coalesce(?, start_head)
+WHERE claim_id=? AND status='open'`,
+			nowStr, nullableInt64Ptr(setupMS),
+			nullableStrPtr(meta.Adapter), nullableStrPtr(meta.AdapterVersion), nullableBoolPtr(meta.SessionReused),
+			nullable(profileKey), nullableStrPtr(startHead), a.Claim)
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE acp_turns SET
  phase='running', prompt_started_at=?, setup_ms=?,
  adapter=coalesce(?, adapter),
