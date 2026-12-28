@@ -243,6 +243,19 @@ func scanCandidateCommitIntent(scan func(dest ...any) error) (domain.CandidateCo
 
 const selectCandidateCommitIntentCols = `SELECT id,request_id,card_id,card_version,claim,attempt_no,summary,expected_tip,index_tree_oid,tree_oid,target_sha,status,failure_reason,created_at,updated_at FROM candidate_commit_intents`
 
+func hasOpenCandidateCommitIntentTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	exists, err := hasTable(ctx, tx, "candidate_commit_intents")
+	if err != nil || !exists {
+		return false, err
+	}
+	var open bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM candidate_commit_intents
+ WHERE request_id=? AND status IN ('submitted','prepared')
+)`, requestID).Scan(&open)
+	return open, err
+}
+
 // OpenCandidateCommitIntentForClaim loads the open ('submitted' or 'prepared')
 // candidate commit intent for claim, if any.
 func (s *Store) OpenCandidateCommitIntentForClaim(ctx context.Context, claim string) (*domain.CandidateCommitIntent, error) {

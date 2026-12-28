@@ -149,6 +149,11 @@ func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure
 }
 
 func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) error {
+	if open, err := hasOpenCandidateCommitIntentTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if open {
+		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
 	var active bool
 	if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))

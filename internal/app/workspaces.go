@@ -1402,6 +1402,7 @@ var workspaceErrorMappings = []struct {
 	{worktree.ErrInvalidInput, true, "invalid request workspace or revision"},
 	{worktree.ErrNoSubmittedWork, false, "submitted revision has no commits beyond pinned base"},
 	{worktree.ErrWorkspaceAmbiguous, false, "request worktree state is ambiguous"},
+	{worktree.ErrActivityOutputLimit, false, "candidate worktree has too many untracked files to inspect safely; clean your build artifacts or reduce untracked files before submit-candidate"},
 	{worktree.ErrIgnoredCandidateFiles, false, "candidate worktree contains ignored or excluded files; remove ignored artifacts or stage them explicitly before submit-candidate"},
 	{worktree.ErrUnsafePath, false, "request workspace path is unsafe or overlaps private state"},
 	{worktree.ErrInvalidRepository, false, "project root is not a valid git repository with a committed base"},

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"uuid"
 
@@ -823,4 +824,200 @@ func TestCandidateCommitPostCASIgnoredFilePreservesPrepared(t *testing.T) {
 	if card.State != "review" || card.Revision != casSHA {
 		t.Fatalf("card state=%s rev=%s want review @ %s", card.State, card.Revision, casSHA)
 	}
+}
+
+func prepareAcceptedCardAAndOpenIntentB(t *testing.T, f candidateCommitFixture) (domain.RequestCard, domain.CandidateCommitIntent) {
+	t.Helper()
+	ctx := t.Context()
+	if err := os.WriteFile(filepath.Join(f.wtPath, "a.txt"), []byte("a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitForPinTest(t, f.wtPath, "add", "a.txt")
+	runGitForPinTest(t, f.wtPath, "commit", "-m", "card A")
+	revA := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD")
+	moveRes, err := f.ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "move", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: f.claim,
+	}, uuid.NewV4().String(), store.RequestInput{State: "review", ExpectedVersion: f.cardVer, Revision: revA})
+	if err != nil {
+		t.Fatalf("move card A to review: %v", err)
+	}
+	var cardA domain.RequestCard
+	if err := json.Unmarshal(moveRes.Body, &cardA); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.FinishACP(ctx, &store.ACPAssignment{ProjectID: f.projID, RequestID: f.reqID, Participant: f.cardID, Claim: f.claim}, ""); err != nil {
+		t.Fatal(err)
+	}
+	accRes, err := f.ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "move", Actor: domain.Coordinator, RequestID: f.reqID, CardID: f.cardID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		State: "review", ExpectedVersion: cardA.Version, ReviewAction: domain.CardReviewActionAccept, Reason: "accept A",
+	})
+	if err != nil {
+		t.Fatalf("accept card A: %v", err)
+	}
+	if err := json.Unmarshal(accRes.Body, &cardA); err != nil {
+		t.Fatal(err)
+	}
+	addBRes, err := f.ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "add-card", Actor: domain.Coordinator, RequestID: f.reqID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Title: "card B", DependsOn: []string{f.cardID},
+	})
+	if err != nil {
+		t.Fatalf("add card B: %v", err)
+	}
+	var cardB domain.RequestCard
+	if err := json.Unmarshal(addBRes.Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	wsRec, _, err := f.db.RequestWorkspace(ctx, f.reqID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workB := handoffCoordToDevCard(t, f.db, f.ws, f.projID, f.reqID, cardB.ID, wsRec.Branch, revA)
+	devBRes, err := f.ws.MutateRequest(ctx, store.RequestTarget{
+		Action: "move", Actor: cardB.ID, RequestID: f.reqID, CardID: cardB.ID, Claim: workB.Assignment.Claim,
+	}, uuid.NewV4().String(), store.RequestInput{State: "development", ExpectedVersion: cardB.Version})
+	if err != nil {
+		t.Fatalf("move B to development: %v", err)
+	}
+	if err := json.Unmarshal(devBRes.Body, &cardB); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.wtPath, "b.txt"), []byte("b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subRes, err := f.db.SubmitCandidateCommitIntent(ctx, store.RequestTarget{
+		Action: "submit-candidate", Actor: cardB.ID, RequestID: f.reqID, CardID: cardB.ID, Claim: workB.Assignment.Claim,
+	}, uuid.NewV4().String(), cardB.Version, "feat: card B candidate")
+	if err != nil {
+		t.Fatalf("submit-candidate B: %v", err)
+	}
+	var intentB domain.CandidateCommitIntent
+	if err := json.Unmarshal(subRes.Body, &intentB); err != nil {
+		t.Fatal(err)
+	}
+	return cardA, intentB
+}
+
+func TestCandidateCommitFencesConcurrentDependencyRework(t *testing.T) {
+	f := setupCandidateCommitFixture(t)
+	cardA, intentB := prepareAcceptedCardAAndOpenIntentB(t, f)
+	// While card B's candidate commit intent is open, manual coordinator rework on
+	// dependency card A MUST be rejected with 409 so B's version cannot drift!
+	_, reworkErr := f.ws.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "move", Actor: domain.Coordinator, RequestID: f.reqID, CardID: cardA.ID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		State: "review", ExpectedVersion: cardA.Version, ReviewAction: domain.CardReviewActionRework, Reason: "racy rework",
+	})
+	assertConflictError(t, reworkErr, "rework dependency A while B has open candidate commit intent")
+	// Finalizing card B's candidate commit MUST then succeed cleanly!
+	doneB, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intentB, store.ACPTurnFinish{}, nil)
+	if err != nil || doneB.Status != domain.CandidateCommitApplied {
+		t.Fatalf("finalize B: status=%s err=%v", doneB.Status, err)
+	}
+}
+
+func TestCandidateCommitRelativeTMPDIRAndDeterministicSentinels(t *testing.T) {
+	t.Run("relative_tmpdir_still_commits_cleanly", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		relTmpHost := t.TempDir()
+		t.Chdir(relTmpHost)
+		t.Setenv("TMPDIR", ".")
+		if err := os.WriteFile(filepath.Join(f.wtPath, "reltmp.txt"), []byte("ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: relative TMPDIR")
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil || res.Status != domain.CandidateCommitApplied {
+			t.Fatalf("expected clean commit under TMPDIR=., got status=%s err=%v", res.Status, err)
+		}
+	})
+
+	t.Run("deterministic_sentinels_and_deleted_worktree_abort_submitted", func(t *testing.T) {
+		for _, err := range []error{worktree.ErrActivityOutputLimit, worktree.ErrWorkspaceLost, worktree.ErrBranchCollision} {
+			if !isDeterministicCandidateWorktreeFailure(err) {
+				t.Fatalf("expected %v to be deterministic for submitted intents", err)
+			}
+		}
+		if !strings.Contains(SafeWorkspaceReason(worktree.ErrActivityOutputLimit), "too many untracked files") {
+			t.Fatalf("unexpected SafeWorkspaceReason(ErrActivityOutputLimit): %q", SafeWorkspaceReason(worktree.ErrActivityOutputLimit))
+		}
+		f := setupCandidateCommitFixture(t)
+		_ = submitFixtureCandidate(t, f, "feat: deleted worktree pre-CAS")
+		if err := os.RemoveAll(f.wtPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+			t.Fatalf("expected clean abort when worktree deleted pre-CAS, got %v", err)
+		}
+		open, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+		if err != nil || open != nil {
+			t.Fatalf("expected submitted intent aborted when worktree deleted pre-CAS, got %+v err=%v", open, err)
+		}
+	})
+}
+
+func TestCandidateCommitSpecialFilesAndPermissions(t *testing.T) {
+	t.Run("fifo_replacing_tracked_file_aborts_deterministically", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		tracked := filepath.Join(f.wtPath, "a.txt")
+		if err := os.Remove(tracked); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(tracked, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		_ = submitFixtureCandidate(t, f, "feat: fifo tracked replacement")
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+			t.Fatalf("expected deterministic abort on FIFO replacing tracked file, got err=%v", err)
+		}
+		open, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+		if err != nil || open != nil {
+			t.Fatalf("expected submitted intent aborted on FIFO replacement, got %+v err=%v", open, err)
+		}
+	})
+
+	t.Run("unreadable_regular_file_aborts_deterministically", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 000 still readable as root")
+		}
+		f := setupCandidateCommitFixture(t)
+		unreadable := filepath.Join(f.wtPath, "locked.txt")
+		if err := os.WriteFile(unreadable, []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+		_ = submitFixtureCandidate(t, f, "feat: unreadable file")
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
+			t.Fatalf("expected deterministic abort on chmod 000 file, got err=%v", err)
+		}
+		open, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+		if err != nil || open != nil {
+			t.Fatalf("expected submitted intent aborted on unreadable file, got %+v err=%v", open, err)
+		}
+	})
+
+	t.Run("tracked_file_replaced_by_directory_commits_cleanly", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		tracked := filepath.Join(f.wtPath, "a.txt")
+		if err := os.Remove(tracked); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(tracked, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tracked, "index.md"), []byte("dir\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: replace tracked file with dir")
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil || res.Status != domain.CandidateCommitApplied {
+			t.Fatalf("expected tracked-file-to-dir commit to succeed, got status=%s err=%v", res.Status, err)
+		}
+	})
 }

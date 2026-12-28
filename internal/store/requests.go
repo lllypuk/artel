@@ -411,6 +411,13 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 }
 
 func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
+	if t.Action == "move" || t.Action == "close" || t.Action == "request-review" || t.Action == "run-checks" {
+		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return RequestMutationPlan{}, err
+		} else if open {
+			return RequestMutationPlan{}, domain.Conflict("request has an open candidate commit submission pending finalization")
+		}
+	}
 	switch t.Action {
 	case "start":
 		if t.request.State != "todo" {
@@ -921,6 +928,14 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 }
 
 func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	switch t.Action {
+	case "close", "request-review", "run-checks", "approve-card", "move":
+		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return nil, err
+		} else if open {
+			return nil, domain.Conflict("request has an open candidate commit submission pending finalization")
+		}
+	}
 	switch t.Action {
 	case "close":
 		return t.close(in, guard)

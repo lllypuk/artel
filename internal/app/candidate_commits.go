@@ -41,8 +41,11 @@ func isDeterministicCandidateWorktreeFailure(err error) bool {
 		worktree.ErrAncestryViolation,
 		worktree.ErrRepositoryMismatch,
 		worktree.ErrWorkspaceNotReady,
+		worktree.ErrWorkspaceLost,
 		worktree.ErrWorkspaceReplaced,
 		worktree.ErrWorkspaceAmbiguous,
+		worktree.ErrBranchCollision,
+		worktree.ErrActivityOutputLimit,
 		worktree.ErrIgnoredCandidateFiles,
 	} {
 		if errors.Is(err, target) {
@@ -287,5 +290,6 @@ func IsCandidateCommitConflict(err error) bool {
 	return errors.Is(err, worktree.ErrRevisionMismatch) ||
 		errors.Is(err, worktree.ErrUnsafePath) ||
 		errors.Is(err, worktree.ErrWorkspaceAmbiguous) ||
+		errors.Is(err, worktree.ErrActivityOutputLimit) ||
 		errors.Is(err, worktree.ErrIgnoredCandidateFiles)
 }

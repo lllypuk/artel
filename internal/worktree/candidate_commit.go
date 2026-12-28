@@ -269,14 +269,14 @@ func verifyWorktreeCommitEligibility(ctx context.Context, binding store.RequestW
 		if !isSafeActivityPath(p) {
 			return fmt.Errorf("%w: forbidden or sensitive dirty path in candidate worktree", ErrUnsafePath)
 		}
-		if err := checkNoEscapingSymlink(binding.WorktreePath, p); err != nil {
+		if err := checkCandidateDirtyPath(binding.WorktreePath, p); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkNoEscapingSymlink(wtRoot, rel string) error {
+func checkCandidateDirtyPath(wtRoot, rel string) error {
 	full := filepath.Join(wtRoot, filepath.FromSlash(rel))
 	info, err := os.Lstat(full)
 	if errors.Is(err, os.ErrNotExist) {
@@ -286,11 +286,44 @@ func checkNoEscapingSymlink(wtRoot, rel string) error {
 		if isOperationalOSError(err) {
 			return err
 		}
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("%w: unreadable candidate path", ErrUnsafePath)
+		}
 		return fmt.Errorf("%w: cannot inspect candidate path", ErrWorkspaceAmbiguous)
 	}
-	if info.Mode()&os.ModeSymlink == 0 {
+	mode := info.Mode()
+	if mode&os.ModeSymlink != 0 {
+		return checkSymlinkWithinWorktree(wtRoot, full)
+	}
+	if mode.IsDir() {
+		// Ordinary tracked-file-to-directory replacements are allowed; any files
+		// under the directory appear individually via --untracked-files=all.
 		return nil
 	}
+	if !mode.IsRegular() {
+		return fmt.Errorf("%w: unsupported special file type in candidate worktree", ErrUnsafePath)
+	}
+	// Probe readability of regular files Git will stage so chmod-000 files under
+	// a non-root daemon fail closed deterministically before git add -A.
+	// #nosec G304 -- full is a verified safe relative path under wtRoot opened with O_NOFOLLOW.
+	f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if isOperationalOSError(err) {
+			return err
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("%w: unreadable file in candidate worktree", ErrUnsafePath)
+		}
+		return fmt.Errorf("%w: cannot open candidate file", ErrWorkspaceAmbiguous)
+	}
+	_ = f.Close()
+	return nil
+}
+
+func checkSymlinkWithinWorktree(wtRoot, full string) error {
 	target, err := filepath.EvalSymlinks(full)
 	if err != nil {
 		if isOperationalOSError(err) {
@@ -372,6 +405,22 @@ func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) er
 	return nil
 }
 
+func makePrivateAbsTempDir(pattern string) (string, error) {
+	absBase, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", err
+	}
+	tmpDir, err := os.MkdirTemp(absBase, pattern)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmpDir, 0o700); err != nil { // #nosec G302 -- private temp dir for staging index
+		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	return tmpDir, nil
+}
+
 func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (string, error) {
 	realIdxPath, err := resolveWorktreeIndexPath(ctx, wtDir)
 	if err != nil {
@@ -384,14 +433,11 @@ func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (stri
 	if err != nil {
 		return "", err
 	}
-	tmpDir, err := os.MkdirTemp("", "artel-cand-idx-*")
+	tmpDir, err := makePrivateAbsTempDir("artel-cand-idx-*")
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
-	if err := os.Chmod(tmpDir, 0o700); err != nil { // #nosec G302 -- private temp dir for staging index
-		return "", err
-	}
 	idxPath := filepath.Join(tmpDir, "index")
 	// Seed temporary index from a snapshot of the verified real index so
 	// force-added ignored files staged by the developer are never dropped.
@@ -540,14 +586,11 @@ func readIndexTreeOIDForFile(ctx context.Context, wtDir, indexPath string) (stri
 // contends with index.lock. Raw OS/IO errors are preserved without converting
 // transient ENOSPC/EMFILE failures into deterministic candidate conflicts.
 func readIndexTreeOIDForSnapshot(ctx context.Context, wtDir, indexPath string) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "artel-snap-idx-*")
+	tmpDir, err := makePrivateAbsTempDir("artel-snap-idx-*")
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
-	if err := os.Chmod(tmpDir, 0o700); err != nil { // #nosec G302 -- private temp dir
-		return "", err
-	}
 	// #nosec G304 -- indexPath is Git's canonical <adminGitDir>/index resolved from verified worktree.
 	raw, err := os.ReadFile(indexPath)
 	if err != nil {
