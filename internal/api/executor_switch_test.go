@@ -115,6 +115,16 @@ func TestSwitchExecutorHTTPContractAndAuth(t *testing.T) {
 	badVer := `{"role":"developer","profile":"dev-alt","version":"0000000000000000000000000000000000000000000000000000000000000000"}`
 	doSwitchHTTP(t, h, path, ownerToken, "", uuid.NewV4().String(), badVer, http.StatusConflict)
 
+	// Explicitly provided empty optional fields MUST return 400 (never fall back to role=developer or bypass ABA).
+	for _, badBody := range []string{
+		`{"profile":"dev-alt","card_id":""}`,
+		`{"profile":"dev-alt","role":""}`,
+		`{"profile":"dev-alt","version":""}`,
+		`{"profile":"dev-alt","expected_block_event_id":""}`,
+	} {
+		doSwitchHTTP(t, h, path, ownerToken, "", uuid.NewV4().String(), badBody, http.StatusBadRequest)
+	}
+
 	coordCred := app.NewRequestCredential(ownerToken, instance, req.ID, domain.Coordinator)
 	doSwitchHTTP(t, h, path, coordCred.Token, domain.Coordinator, uuid.NewV4().String(), body, http.StatusForbidden)
 }

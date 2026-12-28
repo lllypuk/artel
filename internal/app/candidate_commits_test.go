@@ -488,12 +488,32 @@ func TestCandidateCommitAfterCASBeforeSyncUnstageAndWorkerAbort(t *testing.T) {
 		if !errors.Is(err, crashErr) || res.Status != domain.CandidateCommitPrepared {
 			t.Fatalf("expected preserved prepared intent on post-CAS pre-sync crash, got status=%s err=%v", res.Status, err)
 		}
-		// Branch tip moved, index NOT yet synced -> RecoverCandidateCommits MUST reconcile cleanly!
+		// Branch tip moved, index NOT yet synced. Simulate a transient index.lock
+		// during the first recovery attempt -> RecoverCandidateCommits MUST preserve
+		// 'prepared' (never abort!), and a subsequent recovery MUST finish cleanly!
 		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != casSHA {
 			t.Fatalf("branch tip=%q want %q", gotTip, casSHA)
 		}
+		idxPath := runGitForPinTest(t, f.wtPath, "rev-parse", "--git-path", "index")
+		if !filepath.IsAbs(idxPath) {
+			idxPath = filepath.Join(f.wtPath, idxPath)
+		}
+		lockPath := idxPath + ".lock"
+		if err := os.WriteFile(lockPath, []byte("transient lock\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.ws.RecoverCandidateCommits(t.Context()); err == nil {
+			t.Fatalf("expected recovery error while index.lock is held")
+		}
+		stillOpen, err := f.db.OpenCandidateCommitIntentForClaim(t.Context(), f.claim)
+		if err != nil || stillOpen == nil || stillOpen.Status != domain.CandidateCommitPrepared {
+			t.Fatalf("expected intent to stay prepared after transient post-CAS lock error, got %+v err=%v", stillOpen, err)
+		}
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
 		if err := f.ws.RecoverCandidateCommits(t.Context()); err != nil {
-			t.Fatalf("RecoverCandidateCommits after pre-sync crash: %v", err)
+			t.Fatalf("RecoverCandidateCommits after lock cleared: %v", err)
 		}
 		if st := runGitForPinTest(t, f.wtPath, "status", "--porcelain"); st != "" {
 			t.Fatalf("expected clean worktree after pre-sync recovery, got %q", st)
@@ -520,44 +540,53 @@ func TestCandidateCommitAfterCASBeforeSyncUnstageAndWorkerAbort(t *testing.T) {
 			t.Fatalf("branch moved despite unstaged index drift: %s != %s", gotTip, f.baseSHA)
 		}
 	})
+}
 
-	t.Run("missing_start_head_rejected_before_202_and_worker_finalize_abort_preserves_usage", func(t *testing.T) {
-		f := setupCandidateCommitFixture(t)
-		// Abort first turn via real worker pool method with reason != "" and non-zero usage telemetry.
-		if err := os.WriteFile(filepath.Join(f.wtPath, "w.txt"), []byte("w\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_ = submitFixtureCandidate(t, f, "feat: worker abort")
-		pool := &acpWorkerPool{w: &ACPWorkers{Database: f.db}, workspaces: f.ws}
-		totalTok := int64(1234)
-		handled, err := pool.finalizeOpenCandidateCommitIntent(t.Context(), &store.ACPAssignment{
-			ProjectID: f.projID, RequestID: f.reqID, Participant: f.cardID, Claim: f.claim,
-		}, "adapter failed after 202", false, store.ACPTurnFinish{
-			FailureKind: "rpc_error",
-			Usage:       store.ACPTurnUsage{TotalTokens: &totalTok},
-		})
-		if err != nil || !handled {
-			t.Fatalf("finalizeOpenCandidateCommitIntent: handled=%v err=%v", handled, err)
-		}
-		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
-			t.Fatalf("worker abort committed file: %s != %s", gotTip, f.baseSHA)
-		}
-		// Unblock card and start a turn WITHOUT start_head -> SubmitCandidateCommitIntent MUST reject 409 before 202!
-		if _, err := f.ws.MutateRequest(t.Context(), store.RequestTarget{
-			Action: "message", Actor: domain.RequestOwner, RequestID: f.reqID,
-		}, uuid.NewV4().String(), store.RequestInput{Recipient: f.cardID, Text: "retry"}); err != nil {
-			t.Fatal(err)
-		}
-		w2, err := f.db.ClaimProjectWork(t.Context(), f.projID, store.ProjectWorkClaimOptions{})
-		if err != nil || w2 == nil || w2.Assignment == nil {
-			t.Fatalf("claim w2: %+v %v", w2, err)
-		}
-		if err := f.db.StartACPPrompt(t.Context(), w2.Assignment, "sess-no-head", "pk"); err != nil {
-			t.Fatal(err)
-		}
-		_, noHeadErr := f.db.SubmitCandidateCommitIntent(t.Context(), store.RequestTarget{
-			Action: "submit-candidate", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: w2.Assignment.Claim,
-		}, uuid.NewV4().String(), f.cardVer, "missing start head")
-		assertConflictError(t, noHeadErr, "submit-candidate without verified turn start_head")
+func TestCandidateCommitMissingStartHeadAndWorkerAbortTelemetry(t *testing.T) {
+	f := setupCandidateCommitFixture(t)
+	// Abort first turn via real worker pool method with reason != "" and non-zero usage telemetry.
+	if err := os.WriteFile(filepath.Join(f.wtPath, "w.txt"), []byte("w\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = submitFixtureCandidate(t, f, "feat: worker abort")
+	pool := &acpWorkerPool{w: &ACPWorkers{Database: f.db}, workspaces: f.ws}
+	totalTok := int64(1234)
+	handled, err := pool.finalizeOpenCandidateCommitIntent(t.Context(), &store.ACPAssignment{
+		ProjectID: f.projID, RequestID: f.reqID, Participant: f.cardID, Claim: f.claim,
+	}, "adapter failed after 202", false, store.ACPTurnFinish{
+		FailureKind:    "rpc_error",
+		PromptFinished: true,
+		Usage:          store.ACPTurnUsage{TotalTokens: &totalTok},
 	})
+	if err != nil || !handled {
+		t.Fatalf("finalizeOpenCandidateCommitIntent: handled=%v err=%v", handled, err)
+	}
+	if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
+		t.Fatalf("worker abort committed file: %s != %s", gotTip, f.baseSHA)
+	}
+	// Verify full acp_turns telemetry (usage_total_tokens) was persisted via finishACPTurn!
+	report, err := f.db.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: f.reqID})
+	if err != nil {
+		t.Fatalf("RequestMetrics: %v", err)
+	}
+	if report.Usage.TotalTokens.Total == nil || *report.Usage.TotalTokens.Total < totalTok {
+		t.Fatalf("expected persisted total tokens >= %d, got %+v", totalTok, report.Usage.TotalTokens)
+	}
+	// Unblock card and start a turn WITHOUT start_head -> SubmitCandidateCommitIntent MUST reject 409 before 202!
+	if _, err := f.ws.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "message", Actor: domain.RequestOwner, RequestID: f.reqID,
+	}, uuid.NewV4().String(), store.RequestInput{Recipient: f.cardID, Text: "retry"}); err != nil {
+		t.Fatal(err)
+	}
+	w2, err := f.db.ClaimProjectWork(t.Context(), f.projID, store.ProjectWorkClaimOptions{})
+	if err != nil || w2 == nil || w2.Assignment == nil {
+		t.Fatalf("claim w2: %+v %v", w2, err)
+	}
+	if err := f.db.StartACPPrompt(t.Context(), w2.Assignment, "sess-no-head", "pk"); err != nil {
+		t.Fatal(err)
+	}
+	_, noHeadErr := f.db.SubmitCandidateCommitIntent(t.Context(), store.RequestTarget{
+		Action: "submit-candidate", Actor: f.cardID, RequestID: f.reqID, CardID: f.cardID, Claim: w2.Assignment.Claim,
+	}, uuid.NewV4().String(), f.cardVer, "missing start head")
+	assertConflictError(t, noHeadErr, "submit-candidate without verified turn start_head")
 }

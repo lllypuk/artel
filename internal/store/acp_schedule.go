@@ -1407,7 +1407,9 @@ func claimSelectedACPTx(
 		return err
 	}
 	a.AttemptNo = 1
+	a.ClaimedFromOverride = false
 	if override != nil {
+		a.ClaimedFromOverride = true
 		a.ClaimedProfileName = override.ProfileName
 		a.ClaimedProfileVersion = override.ProfileVersion
 		a.AttemptNo = override.AttemptNo

@@ -1441,8 +1441,38 @@ func mapTurnLookupError(ctx, lookupCtx context.Context, err error, timeoutMsg st
 	return "", "", err
 }
 
+func (w *ACPWorkers) verifyBoundTurnProfileMatch(
+	ctx, lookupCtx context.Context,
+	snap *ACPRuntimeSnapshot,
+	a *store.ACPAssignment,
+	p acp.Profile,
+	binding domain.ProjectACPBinding,
+) (string, string, error) {
+	const changedMsg = "bound ACP profile or repository identity changed before dispatch"
+	if snap != nil {
+		if snapBinding, ok := snap.Resolved.BoundProjects[a.ProjectID]; ok && snapBinding.Version != binding.Version {
+			return changedMsg, acp.FailureConfig, nil
+		}
+	}
+	if !a.ClaimedFromOverride {
+		if acp.VerifyRoleProfileBinding(a.Participant, p, binding) != nil {
+			return changedMsg, acp.FailureConfig, nil
+		}
+		return "", "", nil
+	}
+	ov, ovErr := w.Database.EffectiveProfileOverride(lookupCtx, a.RequestID, a.Participant)
+	if ovErr != nil {
+		return mapTurnLookupError(ctx, lookupCtx, ovErr, "ACP turn timed out during profile override verification")
+	}
+	if ov == nil || ov.ProfileName != a.ClaimedProfileName || ov.ProfileVersion != a.ClaimedProfileVersion || ov.AttemptNo != a.AttemptNo || p.Version() != ov.ProfileVersion {
+		return changedMsg, acp.FailureConfig, nil
+	}
+	return "", "", nil
+}
+
 func (w *ACPWorkers) verifyBoundTurnProject(
 	ctx, lookupCtx context.Context,
+	snap *ACPRuntimeSnapshot,
 	a *store.ACPAssignment,
 	p acp.Profile,
 	binding domain.ProjectACPBinding,
@@ -1455,11 +1485,11 @@ func (w *ACPWorkers) verifyBoundTurnProject(
 	if projFound && (projRow.Archived || projRow.RootPath != binding.CanonicalRoot) {
 		return "", "", store.ErrACPNoLongerReady
 	}
-	if !projFound || projRow.RootPath != a.Workspace {
+	if !projFound || projRow.RootPath != a.Workspace || binding.CanonicalRoot != a.Workspace {
 		return changedMsg, acp.FailureConfig, nil
 	}
-	if binding.CanonicalRoot != a.Workspace || acp.VerifyRoleProfileBinding(a.Participant, p, binding) != nil {
-		return changedMsg, acp.FailureConfig, nil
+	if reason, kind, err := w.verifyBoundTurnProfileMatch(ctx, lookupCtx, snap, a, p, binding); err != nil || reason != "" || ctx.Err() != nil {
+		return reason, kind, err
 	}
 	_, matched, repoErr := verifyLiveBoundRepo(ctx, a.Workspace, binding)
 	if repoErr != nil {
@@ -1489,7 +1519,7 @@ func (w *ACPWorkers) checkTurnProfilePreconditions(ctx context.Context, snap *AC
 			}
 		}
 	} else {
-		reason, kind, verifyErr := w.verifyBoundTurnProject(ctx, lookupCtx, a, p, binding)
+		reason, kind, verifyErr := w.verifyBoundTurnProject(ctx, lookupCtx, snap, a, p, binding)
 		if verifyErr != nil || reason != "" || ctx.Err() != nil {
 			return nil, reason, kind, verifyErr
 		}

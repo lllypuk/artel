@@ -30,8 +30,20 @@ func handleWorkRequestSwitchExecutor(w http.ResponseWriter, r *http.Request, s *
 	var in domain.SwitchExecutorInput
 	allowed := []string{"profile", "version", "role", "card_id", "expected_block_event_id"}
 	required := []string{"profile"}
-	if _, ok := decodeResultJSONFields(w, r, &in, allowed, required); !ok {
+	fields, ok := decodeResultJSONFields(w, r, &in, allowed, required)
+	if !ok {
 		return
+	}
+	for _, pair := range []struct{ key, val string }{
+		{"version", in.Version},
+		{"role", in.Role},
+		{"card_id", in.CardID},
+		{"expected_block_event_id", in.ExpectedBlockEventID},
+	} {
+		if _, present := fields[pair.key]; present && pair.val == "" {
+			publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
+			return
+		}
 	}
 	res, err := s.SwitchRequestExecutor(r.Context(), target, m.Key, in, func() (store.SwitchExecutorResolvedProfile, error) {
 		return app.ResolveSwitchExecutorProfile(runtime, in.Profile, in.Version)

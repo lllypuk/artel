@@ -82,6 +82,22 @@ func resolveEffectiveProfileOverrideTx(ctx context.Context, tx *sql.Tx, requestI
 	return &out, nil
 }
 
+// EffectiveProfileOverride returns the highest-precedence per-request ACP
+// profile override currently active for (requestID, participant), or nil when
+// the participant uses the project binding default.
+func (s *Store) EffectiveProfileOverride(ctx context.Context, requestID, participant string) (*domain.RequestProfileOverride, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	ov, err := resolveEffectiveProfileOverrideTx(ctx, tx, requestID, participant)
+	if err != nil {
+		return nil, err
+	}
+	return ov, tx.Commit()
+}
+
 // RequestProfileOverrides lists every per-request ACP profile override stored
 // for requestID ordered by scope kind and scope value.
 func (s *Store) RequestProfileOverrides(ctx context.Context, requestID string) ([]domain.RequestProfileOverride, error) {
@@ -280,18 +296,60 @@ func planSwitchExecutorUnblocksTx(
 			}
 			return nil, nil, domain.Conflict("cannot unblock participant blocked by non-ACP gate (" + src + ")")
 		}
-		if expectedBlockEventID != "" {
-			if origin.EventID != expectedBlockEventID {
-				return nil, nil, domain.Conflict("expected_block_event_id does not match current active ACP block")
-			}
-			matchedExpected = true
+		if expectedBlockEventID == "" {
+			return nil, nil, domain.Conflict("expected_block_event_id required to unblock active ACP block")
 		}
+		if origin.EventID != expectedBlockEventID {
+			return nil, nil, domain.Conflict("expected_block_event_id does not match current active ACP block")
+		}
+		matchedExpected = true
 		unblock = append(unblock, st.participant)
 	}
 	if expectedBlockEventID != "" && !matchedExpected {
 		return nil, nil, domain.Conflict("expected_block_event_id is not an active ACP block for targeted participant")
 	}
 	return unblock, resetOnly, nil
+}
+
+func nextOverrideAttemptNoTx(ctx context.Context, tx *sql.Tx, requestID, scopeKind, scopeValue string) (int64, error) {
+	var maxAttempt int64 = 1
+	bump := func(v int64) {
+		if v > maxAttempt {
+			maxAttempt = v
+		}
+	}
+	var cur int64
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(attempt_no,0) FROM request_profile_overrides WHERE request_id=? AND scope_kind=? AND scope_value=?`,
+		requestID, scopeKind, scopeValue).Scan(&cur); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	bump(cur)
+	if scopeKind == domain.ProfileOverrideScopeParticipant {
+		role := domain.ExecutorRoleDeveloper
+		if scopeValue == domain.Coordinator {
+			role = domain.ExecutorRoleCoordinator
+		}
+		var roleAttempt int64
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(attempt_no,0) FROM request_profile_overrides WHERE request_id=? AND scope_kind='role' AND scope_value=?`,
+			requestID, role).Scan(&roleAttempt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		bump(roleAttempt)
+		var turnAttempt int64
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(attempt_no),0) FROM acp_turns WHERE request_id=? AND participant=?`,
+			requestID, scopeValue).Scan(&turnAttempt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		bump(turnAttempt)
+	} else {
+		var turnAttempt int64
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(attempt_no),0) FROM acp_turns WHERE request_id=? AND role=?`,
+			requestID, scopeValue).Scan(&turnAttempt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		bump(turnAttempt)
+	}
+	return maxAttempt + 1, nil
 }
 
 func upsertRequestProfileOverrideTx(
@@ -301,15 +359,9 @@ func upsertRequestProfileOverrideTx(
 	resolved SwitchExecutorResolvedProfile,
 	now string,
 ) (domain.RequestProfileOverride, error) {
-	var prevAttempt int64
-	err := tx.QueryRowContext(ctx, `SELECT attempt_no FROM request_profile_overrides WHERE request_id=? AND scope_kind=? AND scope_value=?`,
-		requestID, scopeKind, scopeValue).Scan(&prevAttempt)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	nextAttempt, err := nextOverrideAttemptNoTx(ctx, tx, requestID, scopeKind, scopeValue)
+	if err != nil {
 		return domain.RequestProfileOverride{}, err
-	}
-	nextAttempt := prevAttempt + 1
-	if prevAttempt == 0 {
-		nextAttempt = 2
 	}
 	override := domain.RequestProfileOverride{
 		RequestID:      requestID,

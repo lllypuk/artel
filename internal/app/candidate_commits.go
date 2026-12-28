@@ -3,11 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/worktree"
 )
+
+var errCandidateCommitPostCASPending = errors.New("candidate commit branch already moved or post-CAS state pending reconciliation")
 
 // CandidateCommitHooks exposes deterministic crash/injection points for tests
 // verifying restart reconciliation before and after the atomic Git branch CAS.
@@ -116,13 +119,13 @@ func (w *RequestWorkspaces) FinalizeSubmittedCandidateCommit(
 		// TargetSHA or its state cannot be confirmed, so startup reconciliation
 		// can safely finish without losing the committed revision.
 		if verified, vErr := mgr.Verify(ctx, ws); vErr != nil || verified.BranchRevision == intent.TargetSHA {
-			return intent, aErr
+			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
 		}
 		return w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(aErr), obs)
 	}
 	if hooks != nil && hooks.AfterCASBeforeSQLite != nil {
 		if hookErr := hooks.AfterCASBeforeSQLite(intent.ID, applied.TargetSHA); hookErr != nil {
-			return intent, hookErr
+			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, hookErr)
 		}
 	}
 	finalStatus := domain.CandidateCommitApplied
@@ -148,10 +151,10 @@ func (w *RequestWorkspaces) RecoverCandidateCommits(ctx context.Context) error {
 	}
 	for _, intent := range open {
 		if _, err := w.FinalizeSubmittedCandidateCommit(ctx, intent, store.ACPTurnFinish{IsRecovery: true}, nil); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errCandidateCommitPostCASPending) {
 				return err
 			}
-			// Preserve fail-closed abort if completion itself hit a conflict (e.g. card version drifted).
+			// Preserve fail-closed abort ONLY for pre-CAS conflicts (e.g. card version drifted before branch moved).
 			if _, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, err.Error(), store.ACPTurnFinish{IsRecovery: true}); aErr != nil {
 				return aErr
 			}

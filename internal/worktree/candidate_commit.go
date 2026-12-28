@@ -384,8 +384,40 @@ func verifyWorktreeIndexMatchesExpected(ctx context.Context, wtDir, expectedInde
 	return fmt.Errorf("%w: worktree index modified externally; refusing read-tree overwrite", ErrWorkspaceAmbiguous)
 }
 
+func resolveWorktreeIndexPath(ctx context.Context, wtDir string) (string, error) {
+	out, _, err := gitRunString(ctx, defaultGitTimeout, wtDir, true, "rev-parse", "--git-path", "index")
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot locate worktree index", ErrWorkspaceAmbiguous)
+	}
+	p := strings.TrimSpace(out)
+	if p == "" {
+		return "", fmt.Errorf("%w: empty worktree index path", ErrWorkspaceAmbiguous)
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(wtDir, p)
+	}
+	return filepath.Clean(p), nil
+}
+
+func readIndexTreeOIDForFile(ctx context.Context, wtDir, indexPath string) (string, error) {
+	env := append(isolatedGitEnv(false), "GIT_INDEX_FILE="+indexPath)
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot inspect worktree index", ErrWorkspaceAmbiguous)
+	}
+	oid := strings.TrimSpace(string(out))
+	if !validAnyCommitSHA(oid) {
+		return "", ErrWorkspaceAmbiguous
+	}
+	return oid, nil
+}
+
 func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, expectedIndexTreeOID, expectedTreeOID, targetSHA string) error {
-	curIndexTree, err := readCurrentWorktreeIndexTreeOID(ctx, wtDir)
+	indexPath, err := resolveWorktreeIndexPath(ctx, wtDir)
+	if err != nil {
+		return err
+	}
+	curIndexTree, err := readIndexTreeOIDForFile(ctx, wtDir, indexPath)
 	if err != nil {
 		return err
 	}
@@ -395,9 +427,79 @@ func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, expectedIndexTr
 	if curIndexTree != expectedIndexTreeOID {
 		return fmt.Errorf("%w: worktree index modified externally; refusing read-tree overwrite", ErrWorkspaceAmbiguous)
 	}
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, isolatedGitEnv(false), nil, "read-tree", targetSHA); err != nil {
-		return fmt.Errorf("%w: cannot synchronize worktree index to target commit", ErrWorkspaceAmbiguous)
+
+	// Build replacement index into a private temp file first, then acquire
+	// Git's native index.lock (O_CREAT|O_EXCL), re-verify the locked index
+	// tree OID with zero TOCTOU window, write+fsync, and atomically rename.
+	tmpDir, err := os.MkdirTemp("", "artel-sync-idx-*")
+	if err != nil {
+		return err
 	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := os.Chmod(tmpDir, 0o700); err != nil { // #nosec G302 -- private temp dir for index materialization
+		return err
+	}
+	stagedIdx := filepath.Join(tmpDir, "index")
+	env := append(isolatedGitEnv(false), "GIT_INDEX_FILE="+stagedIdx)
+	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, env, nil, "read-tree", targetSHA); err != nil {
+		return fmt.Errorf("%w: cannot materialize target worktree index", ErrWorkspaceAmbiguous)
+	}
+	// #nosec G304 -- stagedIdx is created inside our own private os.MkdirTemp directory.
+	newIdxBytes, err := os.ReadFile(stagedIdx)
+	if err != nil {
+		return fmt.Errorf("%w: cannot read materialized target index", ErrWorkspaceAmbiguous)
+	}
+
+	lockPath := indexPath + ".lock"
+	// #nosec G304 -- lockPath is Git's canonical <adminGitDir>/index.lock resolved from verified worktree.
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("%w: worktree index is locked", ErrWorkspaceAmbiguous)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = lockFile.Close()
+			_ = os.Remove(lockPath)
+		}
+	}()
+
+	// Re-verify the real index WHILE holding Git's index.lock by snapshotting
+	// the frozen index file into our private temp dir (since git write-tree
+	// writes cache-tree via index.lock if pointed at indexPath directly).
+	// #nosec G304 -- indexPath is Git's canonical <adminGitDir>/index frozen by our index.lock.
+	curIdxBytes, err := os.ReadFile(indexPath)
+	if err != nil {
+		return fmt.Errorf("%w: cannot read locked worktree index", ErrWorkspaceAmbiguous)
+	}
+	verifyIdx := filepath.Join(tmpDir, "verify-index")
+	// #nosec G703 -- verifyIdx is a fixed filename inside our own private os.MkdirTemp directory.
+	if err := os.WriteFile(verifyIdx, curIdxBytes, 0o600); err != nil {
+		return fmt.Errorf("%w: cannot snapshot locked worktree index", ErrWorkspaceAmbiguous)
+	}
+	lockedTree, err := readIndexTreeOIDForFile(ctx, wtDir, verifyIdx)
+	if err != nil {
+		return err
+	}
+	if lockedTree == expectedTreeOID {
+		return nil
+	}
+	if lockedTree != expectedIndexTreeOID {
+		return fmt.Errorf("%w: worktree index modified externally before lock; refusing overwrite", ErrWorkspaceAmbiguous)
+	}
+	if _, err := lockFile.Write(newIdxBytes); err != nil {
+		return fmt.Errorf("%w: cannot write locked target index", ErrWorkspaceAmbiguous)
+	}
+	if err := lockFile.Sync(); err != nil {
+		return fmt.Errorf("%w: cannot fsync locked target index", ErrWorkspaceAmbiguous)
+	}
+	if err := lockFile.Close(); err != nil {
+		return fmt.Errorf("%w: cannot close locked target index", ErrWorkspaceAmbiguous)
+	}
+	if err := os.Rename(lockPath, indexPath); err != nil {
+		return fmt.Errorf("%w: cannot publish locked target index", ErrWorkspaceAmbiguous)
+	}
+	committed = true
 	return nil
 }
 

@@ -278,7 +278,7 @@ func verifyPostSwitchClaims(t *testing.T, f executorSwitchFixture, reqA, reqB do
 			if wsErr != nil || !hasWS || reqWS.WorktreePath != reqA.Workspace.Path {
 				t.Fatalf("reqA worktree changed after switch: got=%q want=%q err=%v", reqWS.WorktreePath, reqA.Workspace.Path, wsErr)
 			}
-			assertResolvedModel(t, snap, proj, a, "model-b", "dev-b", 2)
+			assertResolvedModel(t, snap, proj, a, "model-b", "dev-b", 3)
 			if a.Session != "" || a.Workspace != f.repoDir {
 				t.Fatalf("cardA2 after switch mismatch: sess=%q ws=%q", a.Session, a.Workspace)
 			}
@@ -459,5 +459,95 @@ func TestSwitchExecutorABABlockEventIDReplayAndExternalGateGuards(t *testing.T) 
 	tampered.ClaimedProfileVersion = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 	if _, err := resolveClaimedProfileForDispatch(snap3, proj3, &tampered); err == nil {
 		t.Fatal("expected pre-dispatch version mismatch to fail closed")
+	}
+}
+
+func assertSwitchAttemptNo(t *testing.T, raw []byte, want int64) {
+	t.Helper()
+	var sw domain.SwitchExecutorResult
+	if err := json.Unmarshal(raw, &sw); err != nil || sw.Override.AttemptNo != want {
+		t.Fatalf("got attempt=%d err=%v want %d", sw.Override.AttemptNo, err, want)
+	}
+}
+
+func TestSwitchExecutorBoundProjectRealPreflightMonotonicAttemptsAndBlockGuard(t *testing.T) {
+	f := setupExecutorSwitchFixture(t)
+	ctx := t.Context()
+	reqA, cardsA := startRequestWithCards(t, f, "bound preflight A", "card-A")
+	reqB, cardsB := startRequestWithCards(t, f, "bound preflight B", "card-B")
+	cardA, cardB := cardsA[0], cardsB[0]
+
+	runCoordHandoffTurn(t, f, reqA.ID, cardA.ID)
+	runCoordHandoffTurn(t, f, reqB.ID, cardB.ID)
+
+	// Switch role twice (attempt 2 -> 3), then switch specific card (MUST be attempt 4, strictly monotonic!).
+	assertSwitchAttemptNo(t, switchExecutorForTest(t, f, reqA.ID, uuid.NewV4().String(), domain.SwitchExecutorInput{
+		Role: domain.ExecutorRoleDeveloper, Profile: "dev-b", Version: f.devB.Version(),
+	}).Body, 2)
+	assertSwitchAttemptNo(t, switchExecutorForTest(t, f, reqA.ID, uuid.NewV4().String(), domain.SwitchExecutorInput{
+		Role: domain.ExecutorRoleDeveloper, Profile: "dev-c", Version: f.devC.Version(),
+	}).Body, 3)
+	assertSwitchAttemptNo(t, switchExecutorForTest(t, f, reqA.ID, uuid.NewV4().String(), domain.SwitchExecutorInput{
+		CardID: cardA.ID, Profile: "dev-b", Version: f.devB.Version(),
+	}).Body, 4)
+
+	// Verify REAL ACPWorkers.preflightTurn succeeds on bound project for BOTH:
+	// - cardA (overridden to dev-b, AttemptNo=4)
+	// - sibling cardB (project default dev-a, AttemptNo=1)
+	instance, err := f.db.RequestInstance(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := &ACPWorkers{Database: f.db, Runtime: f.rt, Paths: local.Paths{DataDir: f.db.DataDir()}}
+	var checkedA, checkedB bool
+	for !checkedA || !checkedB {
+		w, snap, proj := claimWithRuntime(t, f)
+		if w == nil || w.Assignment == nil {
+			t.Fatalf("expected claim (checkedA=%v checkedB=%v)", checkedA, checkedB)
+		}
+		a := w.Assignment
+		prof, err := resolveClaimedProfileForDispatch(snap, proj, a)
+		if err != nil {
+			t.Fatalf("resolveClaimedProfileForDispatch(%s): %v", a.Participant, err)
+		}
+		_, _, _, reason, failObs, err := workers.preflightTurn(ctx, instance, snap, snap.Resolved.Config.Artelctl, a, prof, prof.Key(a.Workspace), w.RepoDir, f.ws)
+		if err != nil || reason != "" {
+			t.Fatalf("REAL preflightTurn failed for %s (model=%s): reason=%q failObs=%+v err=%v", a.Participant, prof.Model, reason, failObs, err)
+		}
+		switch a.Participant {
+		case cardA.ID:
+			checkedA = true
+			if prof.Model != "model-b" || a.AttemptNo != 4 {
+				t.Fatalf("cardA preflighted wrong profile/attempt: model=%s attempt=%d", prof.Model, a.AttemptNo)
+			}
+			// Fail cardA into ACP block and confirm switching WITHOUT expected_block_event_id is rejected 409!
+			if err := f.db.StartACPPrompt(ctx, a, "s-a", a.ClaimedProfileKey); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.FinishACPWithObservation(ctx, a, "blocked after preflight", store.ACPTurnFinish{FailureKind: "rpc_error"}); err != nil {
+				t.Fatal(err)
+			}
+			_, noIDErr := f.db.SwitchRequestExecutor(ctx, store.RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: reqA.ID}, uuid.NewV4().String(), domain.SwitchExecutorInput{
+				CardID: cardA.ID, Profile: "dev-c",
+			}, func() (store.SwitchExecutorResolvedProfile, error) {
+				return ResolveSwitchExecutorProfile(f.rt, "dev-c", "")
+			})
+			assertConflictError(t, noIDErr, "switch blocked card without expected_block_event_id")
+		case cardB.ID:
+			checkedB = true
+			if prof.Model != "model-a" || a.AttemptNo != 1 {
+				t.Fatalf("sibling cardB preflighted wrong profile/attempt: model=%s attempt=%d", prof.Model, a.AttemptNo)
+			}
+			// Verify a project binding version mismatch after claim STILL causes preflightTurn to fail closed!
+			staleSnap := *snap
+			staleSnap.Resolved.BoundProjects = map[string]domain.ProjectACPBinding{
+				f.projID: {ProjectID: f.projID, Version: 99, CanonicalRoot: f.repoDir, RepoCommonDir: filepath.Join(f.repoDir, ".git")},
+			}
+			_, _, _, driftReason, driftObs, driftErr := workers.preflightTurn(ctx, instance, &staleSnap, snap.Resolved.Config.Artelctl, a, prof, prof.Key(a.Workspace), w.RepoDir, f.ws)
+			if driftErr != nil || driftReason == "" || driftObs.FailureKind != acp.FailureConfig {
+				t.Fatalf("expected FailureConfig after project binding version drift, got reason=%q obs=%+v err=%v", driftReason, driftObs, driftErr)
+			}
+			completeTurnWithMessage(t, f, a, "s-b", domain.Coordinator, "done B")
+		}
 	}
 }

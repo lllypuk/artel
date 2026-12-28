@@ -697,6 +697,7 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
 	ClaimedProfileName, ClaimedProfileVersion, ClaimedProfileKey             string
+	ClaimedFromOverride                                                      bool
 	AttemptNo                                                                int64
 	ProtocolVersion                                                          string
 	SetupMissingModelRetries                                                 int
