@@ -26,6 +26,7 @@ type RunConfig struct {
 	FilesRefreshInterval time.Duration // optional override for tests; defaults to baseFilesRefreshInterval
 	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
 	WriteEnabled         bool          // explicit opt-in owner write mode (--write); default false (strictly read-only)
+	StartOnKanban        bool          // open ViewKanbanTasks on top of ViewMain once at startup (Esc returns to overview)
 }
 
 type overviewResult struct {
@@ -220,6 +221,9 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	st.Secret = client.secret()
 	st.KanbanTasksLimit = cfg.KanbanTasksLimit
 	st.WriteEnabled = cfg.WriteEnabled && client.WriteEnabled()
+	if cfg.StartOnKanban {
+		_ = st.openKanbanTasks("")
+	}
 	r := &runner{
 		ctx:                         runCtx,
 		client:                      client,

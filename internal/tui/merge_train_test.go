@@ -187,7 +187,6 @@ func TestKanbanMergeTrainIndicatorsAndPreview(t *testing.T) {
 		"поз. #1",
 		"база: 12345678",
 		"CI: идёт",
-		"m очередь MR",
 	} {
 		if !strings.Contains(screen, want) {
 			t.Fatalf("kanban screen missing %q:\n%s", want, screen)

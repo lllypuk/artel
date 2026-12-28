@@ -521,3 +521,52 @@ func closeClaimedAssignmentForIntentTx(
 	}
 	return nil
 }
+
+// loadOwnerCandidateCommitSummaryTx returns an owner-only projection of an
+// open (submitted/prepared) candidate commit intent, or the latest aborted
+// intent while the request is still open. It returns nil when the latest intent
+// already succeeded or no intent exists, and never exposes claim/idempotency
+// keys or developer summaries.
+func loadOwnerCandidateCommitSummaryTx(ctx context.Context, tx *sql.Tx, requestID string, requestClosed bool) (*domain.RequestCandidateCommitSummary, error) {
+	hasTbl, err := hasTable(ctx, tx, "candidate_commit_intents")
+	if err != nil || !hasTbl {
+		return nil, err
+	}
+	var out domain.RequestCandidateCommitSummary
+	var status string
+	err = tx.QueryRowContext(ctx, `SELECT id,card_id,card_version,attempt_no,status,coalesce(expected_tip,''),coalesce(target_sha,''),coalesce(failure_reason,''),updated_at
+ FROM candidate_commit_intents
+ WHERE request_id=? AND status IN ('submitted','prepared')
+ ORDER BY rowid DESC LIMIT 1`, requestID).Scan(
+		&out.ID, &out.CardID, &out.CardVersion, &out.AttemptNo, &status,
+		&out.ExpectedTip, &out.TargetSHA, &out.FailureReason, &out.UpdatedAt,
+	)
+	if err == nil {
+		out.Status = domain.CandidateCommitStatus(status)
+		return &out, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if requestClosed {
+		return nil, nil
+	}
+	err = tx.QueryRowContext(ctx, `SELECT id,card_id,card_version,attempt_no,status,coalesce(expected_tip,''),coalesce(target_sha,''),coalesce(failure_reason,''),updated_at
+ FROM candidate_commit_intents
+ WHERE request_id=?
+ ORDER BY rowid DESC LIMIT 1`, requestID).Scan(
+		&out.ID, &out.CardID, &out.CardVersion, &out.AttemptNo, &status,
+		&out.ExpectedTip, &out.TargetSHA, &out.FailureReason, &out.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out.Status = domain.CandidateCommitStatus(status)
+	if out.Status != domain.CandidateCommitAborted {
+		return nil, nil
+	}
+	return &out, nil
+}

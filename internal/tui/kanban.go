@@ -29,9 +29,13 @@ type KanbanTasksState struct {
 	Truncated         bool
 	NextAfter         string
 	ActiveCol         int
+	ActiveColID       string
 	SelectedID        string
+	ColIDs            []string
 	ColScroll         []int
 	ColLastIdx        []int
+	ColScrollByID     map[string]int
+	ColLastIdxByID    map[string]int
 	LastVisCards      int
 	GroupByRequest    bool
 	CollapsedRequests map[string]bool
@@ -80,8 +84,12 @@ func (t *KanbanTasksState) queryMatchesLoaded(defaultLimit int) bool {
 func (t *KanbanTasksState) beginQueryTransition() {
 	t.LoadedQueryKey = ""
 	t.SelectedID = ""
+	t.ActiveColID = ""
+	t.ColIDs = nil
 	t.ColScroll = nil
 	t.ColLastIdx = nil
+	t.ColScrollByID = nil
+	t.ColLastIdxByID = nil
 	t.ColInitialized = false
 	t.TreeSelectedKey = ""
 	t.TreeScroll = 0
@@ -104,14 +112,12 @@ func (t *KanbanTasksState) fetchAction(defaultLimit int) Action {
 }
 
 func buildTaskColumns(tasks []store.KanbanTaskItem) []kanbanTaskColumn {
-	cols := []kanbanTaskColumn{
-		{id: "waiting", title: "Ожидание"},
-		{id: "development", title: "Разработка"},
-		{id: "review", title: "Ревью"},
-		{id: "testing", title: "Проверка"},
-		{id: "delivery", title: "Поставка"},
-		{id: "done", title: "Готово"},
-	}
+	waiting := kanbanTaskColumn{id: "waiting", title: "Ожидание"}
+	development := kanbanTaskColumn{id: "development", title: "Разработка"}
+	review := kanbanTaskColumn{id: "review", title: "Ревью"}
+	testing := kanbanTaskColumn{id: "testing", title: "Проверка"}
+	var delivery []store.KanbanTaskItem
+	done := kanbanTaskColumn{id: "done", title: "Готово"}
 	var unknown []store.KanbanTaskItem
 	for _, task := range tasks {
 		if task.UnknownStage {
@@ -120,21 +126,31 @@ func buildTaskColumns(tasks []store.KanbanTaskItem) []kanbanTaskColumn {
 		}
 		switch task.BoardStage {
 		case "waiting":
-			cols[0].items = append(cols[0].items, task)
+			waiting.items = append(waiting.items, task)
 		case "development":
-			cols[1].items = append(cols[1].items, task)
+			development.items = append(development.items, task)
 		case "review":
-			cols[2].items = append(cols[2].items, task)
+			review.items = append(review.items, task)
 		case "testing":
-			cols[3].items = append(cols[3].items, task)
+			testing.items = append(testing.items, task)
 		case "delivery":
-			cols[4].items = append(cols[4].items, task)
+			delivery = append(delivery, task)
 		case "done", "closed_external", "rejected":
-			cols[5].items = append(cols[5].items, task)
+			done.items = append(done.items, task)
 		default:
 			unknown = append(unknown, task)
 		}
 	}
+	cols := make([]kanbanTaskColumn, 0, 7)
+	cols = append(cols, waiting, development, review, testing)
+	if len(delivery) > 0 {
+		cols = append(cols, kanbanTaskColumn{
+			id:    "delivery",
+			title: "Поставка",
+			items: delivery,
+		})
+	}
+	cols = append(cols, done)
 	if len(unknown) > 0 {
 		cols = append(cols, kanbanTaskColumn{
 			id:    "unknown",
@@ -232,8 +248,75 @@ func clampColScroll(colScroll []int, col, idx, total int) {
 	}
 }
 
+func (t *KanbanTasksState) saveCurrentColumnMaps() {
+	if len(t.ColIDs) == 0 {
+		return
+	}
+	if t.ColScrollByID == nil {
+		t.ColScrollByID = make(map[string]int, len(t.ColIDs))
+	}
+	if t.ColLastIdxByID == nil {
+		t.ColLastIdxByID = make(map[string]int, len(t.ColIDs))
+	}
+	for i, id := range t.ColIDs {
+		if i < len(t.ColScroll) {
+			t.ColScrollByID[id] = t.ColScroll[i]
+		}
+		if i < len(t.ColLastIdx) {
+			t.ColLastIdxByID[id] = t.ColLastIdx[i]
+		}
+	}
+	if t.ActiveCol >= 0 && t.ActiveCol < len(t.ColIDs) {
+		t.ActiveColID = t.ColIDs[t.ActiveCol]
+	}
+}
+
+func (t *KanbanTasksState) syncColumnStateFor(cols []kanbanTaskColumn) {
+	t.saveCurrentColumnMaps()
+	ids := make([]string, len(cols))
+	scroll := make([]int, len(cols))
+	lastIdx := make([]int, len(cols))
+	matchedActive := -1
+	for i, c := range cols {
+		ids[i] = c.id
+		if t.ColScrollByID != nil {
+			scroll[i] = t.ColScrollByID[c.id]
+		} else if i < len(t.ColScroll) {
+			scroll[i] = t.ColScroll[i]
+		}
+		if t.ColLastIdxByID != nil {
+			lastIdx[i] = t.ColLastIdxByID[c.id]
+		} else if i < len(t.ColLastIdx) {
+			lastIdx[i] = t.ColLastIdx[i]
+		}
+		if t.ActiveColID != "" && c.id == t.ActiveColID {
+			matchedActive = i
+		}
+	}
+	t.ColIDs = ids
+	t.ColScroll = scroll
+	t.ColLastIdx = lastIdx
+	if matchedActive >= 0 {
+		t.ActiveCol = matchedActive
+	} else if t.ActiveCol >= len(cols) {
+		t.ActiveCol = max(0, len(cols)-1)
+	}
+}
+
+func (t *KanbanTasksState) recordColumnsState(cols []kanbanTaskColumn) {
+	ids := make([]string, len(cols))
+	for i, c := range cols {
+		ids[i] = c.id
+	}
+	t.ColIDs = ids
+	t.ColScroll = ensureIntSliceLen(t.ColScroll, len(cols))
+	t.ColLastIdx = ensureIntSliceLen(t.ColLastIdx, len(cols))
+	t.saveCurrentColumnMaps()
+}
+
 func (t *KanbanTasksState) reconcileSelection() {
 	cols := buildTaskColumns(t.Tasks)
+	t.syncColumnStateFor(cols)
 	counts := make([]int, len(cols))
 	for i, c := range cols {
 		counts[i] = len(c.items)
@@ -254,6 +337,7 @@ func (t *KanbanTasksState) reconcileSelection() {
 			return cols[col].items[idx].ID
 		},
 	)
+	t.recordColumnsState(cols)
 }
 
 func (t *KanbanTasksState) selectedTask() (store.KanbanTaskItem, bool) {
@@ -397,6 +481,7 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 		return Action{Kind: ActionNone}
 	}
 	cols := buildTaskColumns(t.Tasks)
+	t.syncColumnStateFor(cols)
 	counts := make([]int, len(cols))
 	for i, c := range cols {
 		counts[i] = len(c.items)
@@ -404,6 +489,7 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	applyKanbanNavKey(k, counts, &t.ActiveCol, &t.SelectedID, &t.ColInitialized, &t.ColLastIdx, &t.ColScroll, max(1, t.LastVisCards), pageHeight, func(col, idx int) string {
 		return cols[col].items[idx].ID
 	})
+	t.recordColumnsState(cols)
 	return Action{Kind: ActionNone}
 }
 

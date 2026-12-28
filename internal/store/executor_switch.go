@@ -104,7 +104,24 @@ func (s *Store) RequestProfileOverrides(ctx context.Context, requestID string) (
 	if !observerUUID(requestID) {
 		return nil, domain.Invalid("canonical request UUID required")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT request_id,scope_kind,scope_value,profile_name,profile_version,attempt_no,updated_at
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	out, err := loadRequestProfileOverridesTx(ctx, tx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	return out, tx.Commit()
+}
+
+func loadRequestProfileOverridesTx(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.RequestProfileOverride, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_profile_overrides")
+	if err != nil || !hasTbl {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT request_id,scope_kind,scope_value,profile_name,profile_version,attempt_no,updated_at
  FROM request_profile_overrides WHERE request_id=? ORDER BY scope_kind, scope_value`, requestID)
 	if err != nil {
 		return nil, err

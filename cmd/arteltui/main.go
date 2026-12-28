@@ -27,7 +27,7 @@ const (
 	arteltuiVersion   = "arteltui 0.6.0"
 	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] [--write] | --help | --version
 
-Общий TUI-обзор всех проектов одного локального arteld.
+Общий TUI-обзор всех проектов одного локального arteld (открывается сразу на доске канбана задач; Esc переводит в общий обзор).
 По умолчанию работает строго в режиме наблюдения (только GET-запросы).
 Флаг --write явно включает режим записи владельца (подтверждённые ответы на вопросы, согласование плана и повтор исследования).
 
@@ -192,6 +192,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	if err := tui.Run(ctx, client, term, keys, resizeCh, tui.RunConfig{
 		RefreshInterval: opts.refresh,
 		WriteEnabled:    opts.write,
+		StartOnKanban:   true,
 	}); err != nil {
 		return failAfterOpen(err.Error())
 	}

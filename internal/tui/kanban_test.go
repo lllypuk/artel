@@ -934,10 +934,10 @@ func checkKanbanDoneCardOpenVsClosedRequest(t *testing.T, now time.Time) {
 		RequestID: kanbanReq4, RequestState: "done", Title: "Закрытая готовая", BoardStage: "done",
 	}
 
-	// All four cards stay in the Готово column (index 5).
+	// All four cards stay in the Готово column (index 4 when empty Поставка is hidden).
 	cols := buildTaskColumns([]store.KanbanTaskItem{reviewDoneCard, queuedDoneCard, blockedReqDoneCard, closedDoneCard})
-	if len(cols[5].items) != 4 {
-		t.Fatalf("expected all 4 done cards in Готово column, got %d", len(cols[5].items))
+	if len(cols) != 5 || cols[4].id != "done" || len(cols[4].items) != 4 {
+		t.Fatalf("expected 5 columns with all 4 done cards in Готово (index 4), got len=%d cols=%+v", len(cols), cols)
 	}
 
 	// Open-request done cards surface active review / queued / request blocker in both primary line and color.
@@ -1201,5 +1201,262 @@ func TestKanbanReviewFlowWideNarrowLegacyAndUnknownProtocol(t *testing.T) {
 				t.Fatalf("%s rendered frame missing %q:\n%s", tc.name, want, frame)
 			}
 		}
+	}
+}
+
+func assertKanbanColState(t *testing.T, label string, kt *KanbanTasksState, wantCol int, wantID, wantSel string) {
+	t.Helper()
+	if kt.ActiveCol != wantCol || kt.ActiveColID != wantID || kt.SelectedID != wantSel {
+		t.Fatalf("%s: got col=%d id=%q sel=%q, want col=%d id=%q sel=%q", label, kt.ActiveCol, kt.ActiveColID, kt.SelectedID, wantCol, wantID, wantSel)
+	}
+}
+
+func TestKanbanDynamicDeliveryColumnPreservesSelectionAndScroll(t *testing.T) {
+	now := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	done1 := store.KanbanTaskItem{ID: "card:done1", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "done", Title: "Готовая 1", BoardStage: "done"}
+	done2 := store.KanbanTaskItem{ID: "card:done2", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq2, RequestState: "done", Title: "Готовая 2", BoardStage: "done"}
+	done3 := store.KanbanTaskItem{ID: "card:done3", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq3, RequestState: "done", Title: "Готовая 3", BoardStage: "done"}
+	deliv1 := store.KanbanTaskItem{ID: "card:deliv1", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq4, RequestState: "in_progress", Title: "PR #1", BoardStage: "delivery", StageDetail: "pull_request"}
+	unk1 := store.KanbanTaskItem{ID: "card:unk1", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq5, RequestState: "in_progress", Title: "Неизв", BoardStage: "weird", UnknownStage: true}
+
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.openKanbanTasks("")
+	kt := s.CurrentView().KanbanTasks
+	applyTasks := func(ts time.Time, tasks ...store.KanbanTaskItem) {
+		s.ApplyKanbanTasks(KanbanTasksUpdate{
+			QueryKey:  kt.queryKey(0),
+			Report:    store.KanbanTasksReport{AsOf: ts.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasks},
+			FetchedAt: ts,
+		})
+	}
+
+	// Start with no delivery tasks: 5 columns, Поставка hidden.
+	applyTasks(now, done1, done2, done3)
+	if plain5 := strings.Join(RenderPlainLines(s, 130, 18, now), "\n"); strings.Contains(plain5, "Поставка") {
+		t.Fatalf("empty Поставка column must be hidden:\n%s", plain5)
+	}
+	// Move down inside Готово (index 4) so scroll > 0 on small height.
+	s.HandleKey(Key{Code: KeyDown}, 18)
+	s.HandleKey(Key{Code: KeyDown}, 18)
+	_ = RenderPlainLines(s, 130, 18, now)
+	assertKanbanColState(t, "initial done", kt, 4, "done", done3.ID)
+	if kt.ColScroll[4] == 0 {
+		t.Fatalf("expected non-zero scroll in Готово, got %v", kt.ColScroll)
+	}
+	savedDoneScroll := kt.ColScroll[4]
+
+	// Delivery and unknown tasks appear between refreshes: Готово shifts 4 -> 5, preserving selection and scroll.
+	applyTasks(now.Add(time.Second), done1, done2, done3, deliv1, unk1)
+	assertKanbanColState(t, "after delivery appeared", kt, 5, "done", done3.ID)
+	if kt.ColScroll[4] != 0 || kt.ColScroll[5] != savedDoneScroll {
+		t.Fatalf("scroll leaked across delivery/done boundary: got %v (want delivery=0, done=%d)", kt.ColScroll, savedDoneScroll)
+	}
+
+	// Delivery disappears again: Готово shifts back 5 -> 4, preserving selection and scroll.
+	applyTasks(now.Add(2*time.Second), done1, done2, done3)
+	assertKanbanColState(t, "after delivery disappeared", kt, 4, "done", done3.ID)
+	if kt.ColScroll[4] != savedDoneScroll {
+		t.Fatalf("scroll lost after delivery disappeared: got %v want %d", kt.ColScroll, savedDoneScroll)
+	}
+
+	// Empty active Готово column also tracks its logical column ID when Поставка appears.
+	applyTasks(now.Add(3 * time.Second))
+	for range 4 {
+		s.HandleKey(Key{Code: KeyRight}, 18)
+	}
+	assertKanbanColState(t, "empty Готово", kt, 4, "done", "")
+	applyTasks(now.Add(4*time.Second), deliv1)
+	assertKanbanColState(t, "empty Готово after delivery arrived", kt, 5, "done", "")
+}
+
+func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *testing.T) {
+	now := time.Date(2026, 12, 28, 19, 10, 0, 0, time.UTC)
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.openKanbanTasks("")
+	kt := s.CurrentView().KanbanTasks
+	qKey := kt.queryKey(0)
+
+	// One open request with 3 cards all sharing OpenQuestions=1 must count as 1 attention and 1 active, not 3.
+	tasks := []store.KanbanTaskItem{
+		{ID: "card:a", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "in_progress", Title: "Карта A", BoardStage: "development", OpenQuestions: 1},
+		{ID: "card:b", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "in_progress", Title: "Карта B", BoardStage: "review", OpenQuestions: 1},
+		{ID: "card:c", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, RequestState: "in_progress", Title: "Карта C", BoardStage: "done", OpenQuestions: 1},
+		{ID: "card:d", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq2, RequestState: "done", Title: "Закрытая", BoardStage: "done"},
+	}
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey:  qKey,
+		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasks},
+		FetchedAt: now,
+	})
+	frame := strings.Join(RenderPlainLines(s, 120, 24, now), "\n")
+	if !strings.Contains(frame, "Внимание: 1 · В работе: 1 · Готово: 1") {
+		t.Fatalf("expected deduplicated summary line, got:\n%s", frame)
+	}
+	if strings.Contains(frame, "На стр.:") {
+		t.Fatalf("non-paginated board must not show page-scoped prefix:\n%s", frame)
+	}
+
+	// Truncated page explicitly marks summary as page-scoped.
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey:  qKey,
+		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasks, Truncated: true, NextAfter: "cursor-2"},
+		FetchedAt: now.Add(time.Second),
+	})
+	truncFrame := strings.Join(RenderPlainLines(s, 120, 24, now), "\n")
+	if !strings.Contains(truncFrame, "На стр.: Внимание: 1 · В работе: 1 · Готово: 1") {
+		t.Fatalf("expected page-scoped summary prefix when truncated, got:\n%s", truncFrame)
+	}
+}
+
+func newKanbanFirstTestHandler(overviewHits *atomic.Int64, pinnedSHA, wsBaseSHA, targetSHA, profVer, bearerVal string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/overview":
+			overviewHits.Add(1)
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:     time.Now().UTC().Format(time.RFC3339Nano),
+				Projects: []store.OverviewProject{{ID: kanbanProjA, Name: "Alpha", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 1}},
+				OpenRequests: []store.OverviewOpenRequest{{
+					ID: kanbanReq1, ProjectID: kanbanProjA,
+					Goal: "Стартовый канбан", State: "in_progress", CardVersionSum: 2, CardsTotal: 1,
+					CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+				}},
+				QueuedRequests: []store.OverviewOpenRequest{},
+				DoneRequests:   []store.OverviewDoneRequest{},
+				OpenQuestions:  []store.OverviewQuestion{},
+				Blockers:       []store.OverviewBlocker{},
+			})
+		case "/v1/kanban/tasks":
+			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
+				AsOf:     time.Now().UTC().Format(time.RFC3339Nano),
+				Projects: []store.KanbanProject{{ID: kanbanProjA, Name: "Alpha", ReviewMode: domain.ReviewModeRevmux}},
+				Tasks: []store.KanbanTaskItem{{
+					ID: "card:" + kanbanCard1, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+					RequestID: kanbanReq1, RequestGoal: "Стартовый канбан", RequestState: "in_progress",
+					CardID: strPtr(kanbanCard1), CardTitle: strPtr("Карточка один"), CardStage: strPtr("development"),
+					Title: "Карточка один", BoardStage: "development",
+				}},
+			})
+		case "/acp/v1/requests/" + kanbanReq1:
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: kanbanReq1, ProjectID: kanbanProjA, Goal: "Стартовый канбан",
+				ProtocolVersion: domain.RequestProtocolReviewFlow, State: "in_progress",
+				Coordinator: domain.Coordinator, PinnedBaseRevision: pinnedSHA,
+				Workspace: &domain.RequestWorkspace{BaseRevision: wsBaseSHA, Branch: "artel/request/" + kanbanReq1, State: "ready"},
+				ProfileOverrides: []domain.RequestProfileOverride{{
+					RequestID: kanbanReq1, ScopeKind: domain.ProfileOverrideScopeRole, ScopeValue: domain.ExecutorRoleDeveloper,
+					ProfileName: "pi-fast", ProfileVersion: profVer, AttemptNo: 2, UpdatedAt: "2026-12-28T19:00:00Z",
+				}},
+				ActiveCandidateCommit: &domain.RequestCandidateCommitSummary{
+					ID: "cc-1", CardID: kanbanCard1, CardVersion: 2, AttemptNo: 2,
+					Status: domain.CandidateCommitPrepared, TargetSHA: targetSHA,
+					FailureReason: "утечка " + bearerVal, UpdatedAt: "2026-12-28T19:01:00Z",
+				},
+			})
+		case "/acp/v1/requests/" + kanbanReq1 + "/cards":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []domain.RequestCard{{
+					ID: kanbanCard1, RequestID: kanbanReq1, Title: "Карточка один", State: "development", Version: 2,
+				}},
+				"next_after": 0,
+			})
+		case "/v1/stats/requests/" + kanbanReq1:
+			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+				ProjectID: kanbanProjA, RequestID: kanbanReq1,
+				Window: store.MetricsWindow{AsOf: time.Now().UTC().Format(time.RFC3339Nano)},
+				Flow:   store.RequestFlow{State: "in_progress"},
+			})
+		case "/v1/kanban/requests/" + kanbanReq1 + "/files":
+			_ = json.NewEncoder(w).Encode(RequestFilesSnapshot{Available: true, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "next_after": 0})
+		}
+	}
+}
+
+func TestKanbanFirstStartupEscToOverviewAndV060RequestDetails(t *testing.T) {
+	pinnedSHA := strings.Repeat("a", 40)
+	wsBaseSHA := strings.Repeat("b", 40)
+	targetSHA := strings.Repeat("c", 40)
+	profVer := strings.Repeat("e", 64)
+	redactedMarker := "artel-kanban-first-test-value"
+
+	var overviewHits atomic.Int64
+	srv := localtest.NewServer(t, newKanbanFirstTestHandler(&overviewHits, pinnedSHA, wsBaseSHA, targetSHA, profVer, redactedMarker))
+	defer srv.Close()
+
+	client, err := NewClient(localtest.Daemon(t, srv.URL), redactedMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	scr := &recordingScreen{w: 120, h: 32}
+	keys := make(chan Key, 16)
+	resize := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- Run(ctx, client, scr, keys, resize, RunConfig{
+			RefreshInterval: 60 * time.Millisecond,
+			StartOnKanban:   true,
+		})
+	}()
+
+	// 1. Starts directly on Kanban board (with Поставка hidden and summary shown).
+	waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
+	waitForScreenText(t, scr, "Карточка один")
+	boardFrame := scr.LastFrame()
+	if strings.Contains(boardFrame, "Поставка") || !strings.Contains(boardFrame, "Внимание: 0 · В работе: 1 · Готово: 0") {
+		t.Fatalf("unexpected startup board frame:\n%s", boardFrame)
+	}
+
+	// 2. Enter opens ViewRequest showing v0.6.0 base, override, and candidate commit without leaking secret.
+	keys <- Key{Code: KeyEnter}
+	waitForScreenText(t, scr, "База worktree: "+ShortID(wsBaseSHA)+" · база при create: "+ShortID(pinnedSHA))
+	reqFrame := scr.LastFrame()
+	for _, want := range []string{"Профиль (override):", "разработчик → pi-fast", "попытка 2", "Фиксация кандидата:", "подготовлен к фиксации ветки", "SHA " + ShortID(targetSHA), "[СКРЫТО]"} {
+		if !strings.Contains(reqFrame, want) {
+			t.Fatalf("request detail missing %q:\n%s", want, reqFrame)
+		}
+	}
+	if strings.Contains(reqFrame, redactedMarker) {
+		t.Fatalf("redacted marker leaked in request detail:\n%s", reqFrame)
+	}
+
+	// 3. Esc returns to Kanban with the same card selected, then Esc moves to ViewMain and stays there across refreshes.
+	keys <- Key{Code: KeyEsc}
+	waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
+	keys <- Key{Code: KeyEsc}
+	waitForScreenText(t, scr, "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ")
+	ovBefore := overviewHits.Load()
+	deadline := time.Now().Add(2 * time.Second)
+	for overviewHits.Load() <= ovBefore && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if overviewHits.Load() <= ovBefore || strings.Contains(scr.LastFrame(), "КАНБАН ЗАДАЧ") {
+		t.Fatalf("overview refresh did not stay on ViewMain (hits %d->%d):\n%s", ovBefore, overviewHits.Load(), scr.LastFrame())
+	}
+
+	// 4. Pressing b re-opens Kanban cleanly and q exits.
+	keys <- Key{Code: KeyRune, Rune: 'b'}
+	waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not exit on q")
 	}
 }

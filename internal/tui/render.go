@@ -303,7 +303,7 @@ func renderFooter(s *State, width int) styledLine {
 	case ViewHelp:
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
 	case ViewKanbanTasks:
-		return styledLine{text: formatKanbanTasksFooter(cur.KanbanTasks, width), style: ansiReverse}
+		return styledLine{text: formatKanbanTasksFooter(cur.KanbanTasks, s.WriteEnabled, width), style: ansiReverse}
 	case ViewFlow:
 		return styledLine{text: formatFlowFooter(cur.Flow, width), style: ansiReverse}
 	case ViewMergeTrain:
@@ -1027,6 +1027,7 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, no
 		lines = append(lines, styledLine{
 			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(state), revReq, req.ID),
 		})
+		lines = appendRequestRuntimeMetadataLines(lines, req, d.Cards, width, s.Secret)
 		lines = appendRequestAcceptanceLines(lines, req, s.Secret)
 		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold, s.Secret)
 	}
@@ -1219,7 +1220,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",
-		"На доске канбана задач:",
+		"На доске канбана задач (стартовый экран):",
 		"  v                  — переключить режим «Карточки» ↔ «Запросы → Карточки»",
 		"  ← / → или h / l    — колонки (или свернуть/развернуть запрос в режиме дерева)",
 		"  ↑ / ↓ или j / k    — выбор карточки/запроса (PgUp/Dn, Home/g, End/G)",
@@ -1229,7 +1230,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  i                  — открыть «Входящие»",
 		"  m                  — открыть экран «Очередь MR»",
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
-		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",
+		"  Esc или Backspace  — перейти в общий обзор проектов (или вернуться назад)",
 		"",
 		"Глобально (вне окна подтверждения записи) и в справке:",
 		"  r                  — принудительное обновление (в окне записи: сверка квитанции / повтор загрузки)",
@@ -1250,6 +1251,117 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		}
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func appendRequestRuntimeMetadataLines(lines []styledLine, req *domain.Request, cards []domain.RequestCard, width int, secret string) []styledLine {
+	if req == nil {
+		return lines
+	}
+	pinnedBase := strings.TrimSpace(req.PinnedBaseRevision)
+	wsBase := ""
+	if req.Workspace != nil {
+		wsBase = strings.TrimSpace(req.Workspace.BaseRevision)
+	}
+	switch {
+	case wsBase != "" && pinnedBase != "" && wsBase == pinnedBase:
+		lines = append(lines, styledLine{
+			text:  " База: " + ShortID(SanitizeInline(RedactSecret(wsBase, secret))) + " (закреплена при create)",
+			style: ansiDim,
+		})
+	case wsBase != "" && pinnedBase != "":
+		lines = append(lines, styledLine{
+			text: fmt.Sprintf(" База worktree: %s · база при create: %s",
+				ShortID(SanitizeInline(RedactSecret(wsBase, secret))),
+				ShortID(SanitizeInline(RedactSecret(pinnedBase, secret)))),
+			style: ansiDim,
+		})
+	case pinnedBase != "":
+		lines = append(lines, styledLine{
+			text:  " Закреплённая база (create): " + ShortID(SanitizeInline(RedactSecret(pinnedBase, secret))),
+			style: ansiDim,
+		})
+	case wsBase != "":
+		lines = append(lines, styledLine{
+			text:  " База worktree: " + ShortID(SanitizeInline(RedactSecret(wsBase, secret))),
+			style: ansiDim,
+		})
+	}
+
+	if len(req.ProfileOverrides) > 0 {
+		cardTitles := make(map[string]string, len(cards))
+		for _, c := range cards {
+			cardTitles[c.ID] = c.Title
+		}
+		parts := make([]string, 0, len(req.ProfileOverrides))
+		for _, ov := range req.ProfileOverrides {
+			scope := profileOverrideScopeRU(ov, cardTitles, secret)
+			prof := SanitizeInline(RedactSecret(ov.ProfileName, secret))
+			if ov.ProfileVersion != "" {
+				prof += " (v" + ShortID(SanitizeInline(RedactSecret(ov.ProfileVersion, secret)))
+				if ov.AttemptNo > 0 {
+					prof += fmt.Sprintf(", попытка %d", ov.AttemptNo)
+				}
+				prof += ")"
+			} else if ov.AttemptNo > 0 {
+				prof += fmt.Sprintf(" (попытка %d)", ov.AttemptNo)
+			}
+			parts = append(parts, scope+" → "+prof)
+		}
+		lines = appendWrappedSection(lines, "Профиль (override):", strings.Join(parts, "; "), width, ansiCyan, secret)
+	}
+
+	if cc := req.ActiveCandidateCommit; cc != nil {
+		statusText, statusStyle := candidateCommitStatusRU(cc.Status)
+		details := fmt.Sprintf("%s · карт.%s v%d · попытка %d",
+			statusText,
+			ShortID(SanitizeInline(RedactSecret(cc.CardID, secret))),
+			cc.CardVersion,
+			cc.AttemptNo,
+		)
+		if cc.TargetSHA != "" {
+			details += " · SHA " + ShortID(SanitizeInline(RedactSecret(cc.TargetSHA, secret)))
+		}
+		if cc.FailureReason != "" {
+			details += " · " + SanitizeInline(RedactSecret(cc.FailureReason, secret))
+		}
+		lines = appendWrappedSection(lines, "Фиксация кандидата:", details, width, statusStyle, secret)
+	}
+	return lines
+}
+
+func profileOverrideScopeRU(ov domain.RequestProfileOverride, cardTitles map[string]string, secret string) string {
+	switch ov.ScopeKind {
+	case domain.ProfileOverrideScopeRole:
+		switch ov.ScopeValue {
+		case domain.ExecutorRoleDeveloper:
+			return "разработчик"
+		case domain.ExecutorRoleCoordinator:
+			return "координатор"
+		default:
+			return SanitizeInline(RedactSecret(ov.ScopeValue, secret))
+		}
+	case domain.ProfileOverrideScopeParticipant:
+		short := ShortID(SanitizeInline(RedactSecret(ov.ScopeValue, secret)))
+		if title := strings.TrimSpace(cardTitles[ov.ScopeValue]); title != "" {
+			return fmt.Sprintf("карт.%s (%s)", short, SanitizeInline(RedactSecret(title, secret)))
+		}
+		return "карт." + short
+	default:
+		return SanitizeInline(RedactSecret(ov.ScopeKind+":"+ov.ScopeValue, secret))
+	}
+}
+
+func candidateCommitStatusRU(status domain.CandidateCommitStatus) (string, string) {
+	switch status {
+	case domain.CandidateCommitSubmitted:
+		return "ожидает фиксации демоном", ansiYellow
+	case domain.CandidateCommitPrepared:
+		return "подготовлен к фиксации ветки", ansiCyan
+	case domain.CandidateCommitAborted:
+		return "сбой фиксации", ansiBoldRed
+	default:
+		return string(status), ansiDim
+	}
 }
 
 func acceptanceStatusRU(status domain.RequestAcceptanceStatus) (string, string) {

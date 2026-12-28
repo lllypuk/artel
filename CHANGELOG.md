@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- **Kanban-first `arteltui` and `v0.6.0` runtime visibility:**
+  - `arteltui` now opens directly on the Kanban tasks board (`Esc` returns to the multi-project overview, which stays active across SSE/overview refreshes; `b`/`t` re-opens Kanban).
+  - The optional **«Поставка»** (`delivery`: `pull_request` / `release`) Kanban column is hidden while empty so everyday local work gets 5 wider columns (`Ожидание · Разработка · Ревью · Проверка · Готово`), while preserving selection and scroll positions by stable column ID when «Поставка» or «Неизв. стадия» appears or disappears between refreshes.
+  - Added a compact request-deduplicated summary line (`Внимание · В работе · Готово`, explicitly marked `На стр.:` when paginated/truncated) in the Kanban header and cleaned up the main footer hints so rarely used screens stay accessible without cluttering everyday navigation.
+  - Extended owner `GET /acp/v1/requests/{id}` (`Request`) with read-only owner-only projections `profile_overrides` and `active_candidate_commit` (`RequestCandidateCommitSummary`, omitting internal claim/idempotency keys and developer summaries, omitted for non-owner callers and never persisted in `work_requests`), and rendered pinned create base vs. workspace base, active profile overrides, and candidate commit status/diagnostics inside `arteltui`'s request detail view.
+
 ## [0.6.0](https://github.com/lllypuk/artel/releases/tag/v0.6.0) - 2026-12-28
 
 ### Added
