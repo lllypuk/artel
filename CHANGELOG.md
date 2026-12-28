@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.6.1](https://github.com/lllypuk/artel/releases/tag/v0.6.1) - 2026-12-29
+
 ### Changed
 
 - **Kanban-first `arteltui` and `v0.6.0` runtime visibility:**
