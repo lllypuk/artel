@@ -237,8 +237,11 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 			return queued, err
 		}
 		if op.Status != domain.TechOpStatusPassed {
-			// Failed ops within budget already auto-reworked the card; exhausted/unavailable/interrupted ops already blocked it.
-			return false, nil
+			// Failed ops within budget already auto-reworked the card. If an
+			// owner-directed message cleared a previous tech-op block and the
+			// developer turn finished without resolving the op, restore the
+			// tech-op block so it never stalls a runnable concurrency slot.
+			return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, op.ID, card.Version, card.Revision)
 		}
 	}
 	verifiedCards := []domain.VerifiedCard{{
@@ -367,14 +370,14 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 	case domain.AcceptanceStatusAwaitingChecks:
 		policy := workspaces.acceptanceCheckPolicyForProject(projectID)
 		if policy == nil || policy.Unavailable {
-			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
+			recorded, bErr := w.Database.DirectRecordPreRunAcceptanceUnavailable(ctx, st.Request.ID, card.ID, card.Version, card.Revision, "",
 				"trusted verifier profile is unavailable for direct-mode acceptance checks")
-			return false, snap.Status, bErr == nil, bErr
+			return false, snap.Status, recorded, bErr
 		}
 		if missing := missingRequiredAcceptanceProfile(snap.Checks, policy); missing != "" {
-			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+			recorded, bErr := w.Database.DirectRecordPreRunAcceptanceUnavailable(ctx, st.Request.ID, card.ID, card.Version, card.Revision, missing,
 				fmt.Sprintf("required acceptance check profile %q is not configured for this project", missing))
-			return false, snap.Status, bErr == nil, bErr
+			return false, snap.Status, recorded, bErr
 		}
 		var started bool
 		lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
@@ -452,12 +455,12 @@ func (w *ACPWorkers) stepDirectReviewGate(
 
 	policy := workspaces.reviewPolicyForProject(projectID)
 	if policy == nil || policy.Unavailable {
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
 			"trusted revmux profile is unavailable for direct-mode mandatory review")
 		return false, bErr == nil, bErr
 	}
 	if st.UsedReviewRounds >= policy.MaxRounds {
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
 			fmt.Sprintf("direct-mode shared review round limit (%d) reached before final review", policy.MaxRounds))
 		return false, bErr == nil, bErr
 	}

@@ -347,6 +347,9 @@ func checkLiveRepeatConflicts(opts initCLIOptions, env *initEnvironment, cur *in
 	if cur.Configured.ResearchMode != nil && *cur.Configured.ResearchMode != acp.ResearchNative {
 		appendUniqueInitIssue(blockers, "existing_research_mode_unsupported", "running project is configured with unsupported legacy research mode; upgrade arteld and migrate to a trusted native research profile")
 	}
+	if opts.directOnly && cur.Configured.CoordinatorProfile != nil {
+		appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already configured with a coordinator profile; --direct-only cannot remove it")
+	}
 	checkLiveProfileRefConflict(opts.coordinator, opts.coordinatorVersion, cur.Configured.CoordinatorProfile, "coordinator", blockers)
 	checkLiveProfileRefConflict(opts.developer, opts.developerVersion, cur.Configured.DeveloperProfile, "developer", blockers)
 	checkLiveProfileRefConflict(opts.review, opts.reviewVersion, cur.Configured.ReviewProfile, "review", blockers)

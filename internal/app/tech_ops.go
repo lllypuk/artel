@@ -229,9 +229,10 @@ func mapAcceptanceToTechOpFinish(acFin store.AcceptanceCheckFinish, profileName,
 		fin.Status = domain.TechOpStatusUnavailable
 		fin.ErrorCode = "check_unavailable"
 	default:
-		fin.Status = domain.TechOpStatusFailed
+		// Infrastructure, snapshot-export, and pre-spawn supervisor errors are
+		// verifier unavailability, not developer code failures.
+		fin.Status = domain.TechOpStatusUnavailable
 		fin.ErrorCode = "check_error"
-		fin.Findings = []domain.TechOpFinding{{Severity: "major", Title: "Candidate check error", Message: acFin.Summary}}
 	}
 	return fin
 }

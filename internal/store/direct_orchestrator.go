@@ -743,15 +743,20 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string
 		return tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	ev, sourceID, stillEffective, err := buildDirectBlockEventTx(ctx, tx, req, cardID, expectedRevision, blockSource, now)
+	if err != nil {
+		return err
+	}
+	if !stillEffective {
+		// Escalated gate failure was already resolved (waived/passed/superseded)
+		// between snapshot read and write transaction; do not write a stale block.
+		return tx.Commit()
+	}
 	if err := postReviewOwnerNotice(ctx, tx, req.ID, now, reason); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
  ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, cardID); err != nil {
-		return err
-	}
-	ev, sourceID, err := buildDirectBlockEventTx(ctx, tx, req, cardID, expectedRevision, blockSource, now)
-	if err != nil {
 		return err
 	}
 	if ev.BlockSource == domain.RequestBlockSourceAcceptanceCheck {
@@ -766,6 +771,143 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string
 		return err
 	}
 	return tx.Commit()
+}
+
+// DirectRestoreTechOpBlock restores a direct card's tech-op block when an
+// owner-directed message cleared the earlier block and the directed turn
+// finished while the same terminal non-passing tech op remains unresolved.
+func (s *Store) DirectRestoreTechOpBlock(ctx context.Context, requestID, opID string, expectedCardVersion int64, expectedRevision string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return false, err
+	}
+	op, found, err := loadTechOpByIDTx(ctx, tx, requestID, opID)
+	if err != nil || !found {
+		return false, err
+	}
+	if op.Status == domain.TechOpStatusPassed || op.Status == domain.TechOpStatusSuperseded ||
+		op.Status == domain.TechOpStatusQueued || op.Status == domain.TechOpStatusRunning {
+		return false, tx.Commit()
+	}
+	if op.CardVersion != expectedCardVersion || op.Revision != expectedRevision {
+		return false, tx.Commit()
+	}
+	okToBlock, err := directBlockPreconditionsOKTx(ctx, tx, req, op.CardID, expectedCardVersion, expectedRevision)
+	if err != nil || !okToBlock {
+		if err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	reason := fmt.Sprintf("Technical operation %s (%s) remains unresolved (%s); retry explicitly to continue.", op.Kind, op.ID, op.Status)
+	if err := blockTechOpParticipantTx(ctx, tx, s.CallbackClients(), req, op, reason, now); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// DirectRecordPreRunAcceptanceUnavailable records a durable 'unavailable'
+// acceptance check run group when a required verifier profile is missing or
+// unavailable before execution, blocking the direct card via the standard
+// acceptance_check block path so either owner run-checks (after fixing config)
+// or owner waive-check can cleanly unblock and advance the request.
+func (s *Store) DirectRecordPreRunAcceptanceUnavailable(
+	ctx context.Context,
+	requestID, cardID string,
+	expectedCardVersion int64,
+	expectedRevision, missingProfile, reason string,
+) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return false, err
+	}
+	okToBlock, err := directBlockPreconditionsOKTx(ctx, tx, req, cardID, expectedCardVersion, expectedRevision)
+	if err != nil || !okToBlock {
+		if err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
+	criteria, _, _, remainingReasons, evalErr := evaluateAcceptanceChecksTx(ctx, tx, req.ProjectID, req.ID, expectedRevision)
+	if evalErr != nil {
+		return false, evalErr
+	}
+	if criteria == nil || len(remainingReasons) == 0 {
+		return false, tx.Commit()
+	}
+	var maxAttempt int
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(attempt), 0) FROM request_acceptance_runs WHERE request_id=?", req.ID).Scan(&maxAttempt); err != nil {
+		return false, err
+	}
+	nextAttempt := maxAttempt + 1
+	runGroupID := uuid.NewV4().String()
+	if err := supersedePriorAcceptanceRunsTx(ctx, tx, req.ID, runGroupID); err != nil {
+		return false, err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	cards := []domain.VerifiedCard{{CardID: cardID, Version: expectedCardVersion, Revision: expectedRevision}}
+	cardsJSON, err := json.Marshal(cards)
+	if err != nil {
+		return false, err
+	}
+	var lastRun domain.AcceptanceCheckRun
+	inserted := false
+	for _, spec := range criteria.Checks {
+		if missingProfile != "" && spec.Profile != missingProfile {
+			continue
+		}
+		run := domain.AcceptanceCheckRun{
+			ID:              uuid.NewV4().String(),
+			RequestID:       req.ID,
+			ProjectID:       req.ProjectID,
+			RunGroupID:      runGroupID,
+			CriteriaVersion: criteria.Version,
+			CheckID:         spec.ID,
+			Kind:            spec.Kind,
+			Source:          spec.Source,
+			Profile:         spec.Profile,
+			Revision:        expectedRevision,
+			Cards:           cards,
+			Attempt:         nextAttempt,
+			State:           domain.AcceptanceCheckUnavailable,
+			Summary:         reason,
+			RequestedBy:     "arteld",
+			CreatedAt:       now,
+			FinishedAt:      now,
+		}
+		rec, mErr := json.Marshal(run)
+		if mErr != nil {
+			return false, mErr
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO request_acceptance_runs(
+ id,request_id,project_id,run_group_id,attempt,criteria_version,check_id,kind,source,profile,revision,cards_json,state,claim,superseded_by,record
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			run.ID, run.RequestID, run.ProjectID, run.RunGroupID, run.Attempt, run.CriteriaVersion,
+			run.CheckID, string(run.Kind), string(run.Source), run.Profile, run.Revision,
+			string(cardsJSON), string(run.State), "", "", string(rec)); err != nil {
+			return false, err
+		}
+		lastRun = run
+		inserted = true
+	}
+	if !inserted {
+		return false, tx.Commit()
+	}
+	if err := reconcileAcceptanceRunGroupFinishTx(ctx, tx, s.CallbackClients(), lastRun, now); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func directBlockPreconditionsOKTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID string, expectedCardVersion int64, expectedRevision string) (bool, error) {
@@ -813,7 +955,7 @@ func directHasActiveWorkflowWorkTx(ctx context.Context, tx *sql.Tx, requestID st
 	return active, err
 }
 
-func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID, expectedRevision, blockSource, now string) (domain.RequestEvent, string, error) {
+func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID, expectedRevision, blockSource, now string) (domain.RequestEvent, string, bool, error) {
 	ev := domain.RequestEvent{
 		EventID:     uuid.NewV4().String(),
 		Kind:        domain.RequestEventWorkBlocked,
@@ -828,28 +970,33 @@ func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request
 	case domain.RequestBlockSourceReview:
 		var revID, revState, headRev string
 		err := tx.QueryRowContext(ctx, `SELECT id, state, head_revision FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revID, &revState, &headRev)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return domain.RequestEvent{}, "", err
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.RequestEvent{}, "", false, nil
 		}
-		if err == nil && domain.ValidRequestBlockReviewState(revState) && (expectedRevision == "" || headRev == expectedRevision) {
-			ev.BlockSource = domain.RequestBlockSourceReview
-			ev.ReviewID = revID
-			ev.ReviewState = revState
-			sourceID = "review:" + revID
+		if err != nil {
+			return domain.RequestEvent{}, "", false, err
 		}
+		if !domain.ValidRequestBlockReviewState(revState) || (expectedRevision != "" && headRev != expectedRevision) {
+			return domain.RequestEvent{}, "", false, nil
+		}
+		ev.BlockSource = domain.RequestBlockSourceReview
+		ev.ReviewID = revID
+		ev.ReviewState = revState
+		sourceID = "review:" + revID
 	case domain.RequestBlockSourceAcceptanceCheck:
 		run, groupID, found, err := lookupEffectiveDirectAcceptanceFailureTx(ctx, tx, req, expectedRevision)
 		if err != nil {
-			return domain.RequestEvent{}, "", err
+			return domain.RequestEvent{}, "", false, err
 		}
-		if found && domain.ValidRequestBlockCheckState(string(run.State)) {
-			ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
-			ev.CheckRunID = run.ID
-			ev.CheckState = string(run.State)
-			sourceID = acceptanceCheckSourceID(groupID, run.ID, cardID)
+		if !found || !domain.ValidRequestBlockCheckState(string(run.State)) {
+			return domain.RequestEvent{}, "", false, nil
 		}
+		ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
+		ev.CheckRunID = run.ID
+		ev.CheckState = string(run.State)
+		sourceID = acceptanceCheckSourceID(groupID, run.ID, cardID)
 	}
-	return ev, sourceID, nil
+	return ev, sourceID, true, nil
 }
 
 func lookupEffectiveDirectAcceptanceFailureTx(ctx context.Context, tx *sql.Tx, req domain.Request, expectedRevision string) (domain.AcceptanceCheckRun, string, bool, error) {

@@ -821,3 +821,48 @@ func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, ca
 		t.Fatalf("expected durable ReworkCount=1 after persisted DirectReworkCard, got %+v err=%v", states, err)
 	}
 }
+
+func TestDirectPreRunAcceptanceUnavailableWaiverAndStaleBlockNoOp(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("9", 40)
+	proj4 := mustCreateProject(t, s, "direct-prerun-unavail")
+	r4Res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj4.ID, Goal: "prerun unavail", ExecutionMode: domain.ExecutionModeDirect,
+		AcceptanceChecks: []domain.AcceptanceCheckSpec{{
+			ID: "missing_1", Kind: domain.AcceptanceCheckKindIntegration,
+			Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "missing_prof",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r4 domain.Request
+	_ = json.Unmarshal(r4Res.Body, &r4)
+	mustInsertReadyWorkspace(t, s, r4.ID, proj4.RootPath, strings.Repeat("1", 40))
+	c4, _, err := s.StartDirectRequest(ctx, r4.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: c4.ID, RequestID: r4.ID, CardID: c4.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: c4.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: c4.ID, RequestID: r4.ID, CardID: c4.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: c4.Version + 1, Revision: rev1})
+	if ok, err := s.DirectAcceptCard(ctx, r4.ID, c4.ID, c4.Version+2, rev1, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard r4: ok=%v err=%v", ok, err)
+	}
+	if rec, err := s.DirectRecordPreRunAcceptanceUnavailable(ctx, r4.ID, c4.ID, c4.Version+3, rev1, "missing_prof", "profile missing"); err != nil || !rec {
+		t.Fatalf("DirectRecordPreRunAcceptanceUnavailable: rec=%v err=%v", rec, err)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: r4.ID, CheckID: "missing_1"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: rev1, Scope: "pilot", Reason: "waived missing profile",
+	}); err != nil {
+		t.Fatalf("waive-check after pre-run unavailable failed: %v", err)
+	}
+	// Stale escalation after waiver MUST be a no-op (card remains idle).
+	if err := s.DirectBlockRequest(ctx, r4.ID, c4.ID, c4.Version+3, rev1, domain.RequestBlockSourceAcceptanceCheck, "stale block"); err != nil {
+		t.Fatal(err)
+	}
+	var c4Phase string
+	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, r4.ID, c4.ID).Scan(&c4Phase); err != nil || c4Phase != "idle" {
+		t.Fatalf("expected direct card idle after waiver + stale block no-op, got phase=%q err=%v", c4Phase, err)
+	}
+}
