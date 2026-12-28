@@ -28,11 +28,13 @@ type DirectRequestState struct {
 	HasActiveTechOp          bool
 	HasActiveReview          bool
 	HasActiveAcceptance      bool
+	HasDirectedDeveloper     bool
 	LatestCheckOp            *domain.RequestTechOp
 	LatestReview             *domain.RequestReview
 	ReviewsCount             int
 	UsedReviewRounds         int
 	FailedAcceptanceAttempts int
+	ReworkCount              int
 	FailedReviewRevisions    map[string]bool
 }
 
@@ -118,7 +120,8 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
  EXISTS(SELECT 1 FROM candidate_commit_intents WHERE request_id=?1 AND status IN ('submitted','prepared')),
  EXISTS(SELECT 1 FROM request_tech_ops WHERE request_id=?1 AND status IN ('queued','running')),
  EXISTS(SELECT 1 FROM request_reviews WHERE request_id=?1 AND state IN ('pending','running')),
- EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=?1 AND state IN ('queued','running') AND superseded_by='')`, r.ID).Scan(
+ EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=?1 AND state IN ('queued','running') AND superseded_by=''),
+ EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=?1 AND participant!='coordinator' AND directed=1)`, r.ID).Scan(
 		&st.HasOpenDecision,
 		&st.HasBlocked,
 		&st.HasActiveExecutor,
@@ -126,6 +129,7 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 		&st.HasActiveTechOp,
 		&st.HasActiveReview,
 		&st.HasActiveAcceptance,
+		&st.HasDirectedDeveloper,
 	); err != nil {
 		return DirectRequestState{}, err
 	}
@@ -156,7 +160,37 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 		return DirectRequestState{}, err
 	}
 	st.FailedAcceptanceAttempts = failedAccAttempts
+	if len(cards) == 1 {
+		reworks, err := countCardReworkTransitionsTx(ctx, tx, r.ID, cards[0].ID)
+		if err != nil {
+			return DirectRequestState{}, err
+		}
+		st.ReworkCount = reworks
+	}
 	return st, nil
+}
+
+func countCardReworkTransitionsTx(ctx context.Context, tx *sql.Tx, requestID, cardID string) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM request_transitions
+ WHERE request_id=? AND card_id=?
+   AND (coalesce(json_extract(record,'$.review_action'),'')='rework'
+        OR (coalesce(json_extract(record,'$.from_state'),'')!='planned' AND coalesce(json_extract(record,'$.to_state'),'')='development'))`,
+		requestID, cardID).Scan(&n)
+	return n, err
+}
+
+func directOrchestrationPausedTx(ctx context.Context, tx *sql.Tx, req domain.Request) (bool, error) {
+	if !req.IsDirectMode() || req.State != "in_progress" || req.PlanApprovalPending() {
+		return true, nil
+	}
+	var directed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments WHERE request_id=? AND participant!='coordinator' AND directed=1
+)`, req.ID).Scan(&directed); err != nil {
+		return false, err
+	}
+	return directed, nil
 }
 
 func collectFailedReviewRevisions(revs []domain.RequestReview, ws *RequestWorkspace) map[string]bool {
@@ -287,7 +321,9 @@ func (s *Store) DirectEnqueueCandidateCheck(ctx context.Context, requestID, card
 	if err != nil {
 		return domain.RequestTechOp{}, false, err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
+		return domain.RequestTechOp{}, false, pErr
+	} else if paused {
 		return domain.RequestTechOp{}, false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -334,7 +370,9 @@ func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, 
 	if err != nil {
 		return false, err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
+		return false, pErr
+	} else if paused {
 		return false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -400,7 +438,9 @@ func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, 
 	if err != nil {
 		return false, err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
+		return false, pErr
+	} else if paused {
 		return false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -465,7 +505,9 @@ func (s *Store) DirectStartFinalReview(ctx context.Context, requestID, revision 
 	if err != nil {
 		return domain.RequestReview{}, false, err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
+		return domain.RequestReview{}, false, pErr
+	} else if paused {
 		return domain.RequestReview{}, false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -533,7 +575,9 @@ func (s *Store) DirectStartAcceptanceChecks(ctx context.Context, requestID, revi
 	if err != nil {
 		return nil, false, err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
+		return nil, false, pErr
+	} else if paused {
 		return nil, false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -592,7 +636,9 @@ func (s *Store) DirectCloseRequest(ctx context.Context, requestID, revision stri
 	if err != nil {
 		return false, err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	if paused, pErr := directOrchestrationPausedTx(ctx, tx, req); pErr != nil {
+		return false, pErr
+	} else if paused {
 		return false, tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -687,7 +733,15 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string
  ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, cardID); err != nil {
 		return err
 	}
-	ev, sourceID := buildDirectBlockEventTx(ctx, tx, req, cardID, blockSource, now)
+	ev, sourceID, err := buildDirectBlockEventTx(ctx, tx, req, cardID, expectedRevision, blockSource, now)
+	if err != nil {
+		return err
+	}
+	if ev.BlockSource == domain.RequestBlockSourceAcceptanceCheck {
+		if err := supersedeParticipantlessAcceptanceBlockSignalsTx(ctx, tx, req.ID, now, "acceptance_check_blocked"); err != nil {
+			return err
+		}
+	}
 	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
 		return err
 	}
@@ -722,7 +776,7 @@ func directBlockPreconditionsOKTx(ctx context.Context, tx *sql.Tx, req domain.Re
 	return true, nil
 }
 
-func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID, blockSource, now string) (domain.RequestEvent, string) {
+func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID, expectedRevision, blockSource, now string) (domain.RequestEvent, string, error) {
 	ev := domain.RequestEvent{
 		EventID:     uuid.NewV4().String(),
 		Kind:        domain.RequestEventWorkBlocked,
@@ -735,23 +789,57 @@ func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request
 	sourceID := "direct:" + ev.EventID
 	switch blockSource {
 	case domain.RequestBlockSourceReview:
-		var revID, revState string
-		if err := tx.QueryRowContext(ctx, `SELECT id, state FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revID, &revState); err == nil && domain.ValidRequestBlockReviewState(revState) {
+		var revID, revState, headRev string
+		err := tx.QueryRowContext(ctx, `SELECT id, state, head_revision FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revID, &revState, &headRev)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return domain.RequestEvent{}, "", err
+		}
+		if err == nil && domain.ValidRequestBlockReviewState(revState) && (expectedRevision == "" || headRev == expectedRevision) {
 			ev.BlockSource = domain.RequestBlockSourceReview
 			ev.ReviewID = revID
 			ev.ReviewState = revState
 			sourceID = "review:" + revID
 		}
 	case domain.RequestBlockSourceAcceptanceCheck:
-		var runID, runGroupID, runState string
-		if err := tx.QueryRowContext(ctx, `SELECT id, run_group_id, state FROM request_acceptance_runs WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&runID, &runGroupID, &runState); err == nil && domain.ValidRequestBlockCheckState(runState) {
+		run, groupID, found, err := lookupEffectiveDirectAcceptanceFailureTx(ctx, tx, req, expectedRevision)
+		if err != nil {
+			return domain.RequestEvent{}, "", err
+		}
+		if found && domain.ValidRequestBlockCheckState(string(run.State)) {
 			ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
-			ev.CheckRunID = runID
-			ev.CheckState = runState
-			sourceID = acceptanceCheckSourceID(runGroupID, runID, cardID)
+			ev.CheckRunID = run.ID
+			ev.CheckState = string(run.State)
+			sourceID = acceptanceCheckSourceID(groupID, run.ID, cardID)
 		}
 	}
-	return ev, sourceID
+	return ev, sourceID, nil
+}
+
+func lookupEffectiveDirectAcceptanceFailureTx(ctx context.Context, tx *sql.Tx, req domain.Request, expectedRevision string) (domain.AcceptanceCheckRun, string, bool, error) {
+	groupID, revision, _, ok, err := loadLatestUnsupersededRunGroupMetaTx(ctx, tx, req.ID)
+	if err != nil || !ok {
+		return domain.AcceptanceCheckRun{}, "", false, err
+	}
+	if expectedRevision != "" && revision != expectedRevision {
+		return domain.AcceptanceCheckRun{}, "", false, nil
+	}
+	runs, err := loadActiveRunGroupTx(ctx, tx, req.ID, groupID)
+	if err != nil || len(runs) == 0 {
+		return domain.AcceptanceCheckRun{}, "", false, err
+	}
+	waivers, err := loadRequestAcceptanceWaiversTx(ctx, tx, req.ID)
+	if err != nil {
+		return domain.AcceptanceCheckRun{}, "", false, err
+	}
+	waiverByCheck := indexWaiversForRevision(req.ProjectID, req.ID, runs[0].CriteriaVersion, revision, waivers)
+	hardBlock, codeFail, _ := classifyEffectiveRunGroupFailures(runs, waiverByCheck)
+	if hardBlock != nil {
+		return *hardBlock, groupID, true, nil
+	}
+	if codeFail != nil {
+		return *codeFail, groupID, true, nil
+	}
+	return domain.AcceptanceCheckRun{}, "", false, nil
 }
 
 func materializeBoundWorkBlockSignalsTx(

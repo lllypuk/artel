@@ -120,7 +120,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestExternalCompletion(mux, s)
 	mountRequestPlans(mux, s, claimActivity)
 	mountRequestPlanApproval(mux, s, workspaces, claimActivity)
-	mountRequestTechOps(mux, s, runtime, claimActivity)
+	mountRequestTechOps(mux, s, runtime, workspaces, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			handleWorkRequestRoute(serverCtx, w, r, s, workspaces, readiness, claimActivity, route)

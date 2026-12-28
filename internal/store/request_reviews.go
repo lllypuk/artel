@@ -331,7 +331,7 @@ func validateSameRangeRetry(latest domain.RequestReview, retryOf string) (int, e
 	return latest.Cycle, nil
 }
 
-func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.VerifiedCard, history []domain.RequestReview) (int, error) {
+func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.VerifiedCard, history []domain.RequestReview, requireExactCards bool) (int, error) {
 	if len(history) == 0 {
 		if in.RetryOf != "" {
 			return 0, domain.Conflict("no prior review to retry")
@@ -348,6 +348,9 @@ func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.
 		return 0, domain.Conflict("review already passed for current revision and cards")
 	}
 	if sameRange && latest.State != domain.RequestReviewPassed {
+		if requireExactCards && !sameTarget {
+			return 0, domain.Conflict("retry_of requires matching card versions for direct-mode review retry")
+		}
 		return validateSameRangeRetry(latest, in.RetryOf)
 	}
 	if in.RetryOf != "" {
@@ -406,16 +409,6 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	if policy.Unavailable {
 		return domain.Conflict("trusted revmux review worker is not configured for project")
 	}
-	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner {
-		return t.validateDirectOwnerReviewRetryPreconditions(in)
-	}
-	blocked, err := t.isRequestBlocked()
-	if err != nil {
-		return err
-	}
-	if blocked {
-		return domain.Conflict("request is blocked pending owner recovery")
-	}
 	active, err := t.hasActiveReview()
 	if err != nil {
 		return err
@@ -427,6 +420,16 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 		return err
 	} else if activeChk {
 		return domain.Conflict("request acceptance checks are in progress")
+	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner {
+		return t.validateDirectOwnerReviewRetryPreconditions(in)
+	}
+	blocked, err := t.isRequestBlocked()
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return domain.Conflict("request is blocked pending owner recovery")
 	}
 	return nil
 }
@@ -462,7 +465,8 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 	if nextRound > policy.MaxRounds {
 		return domain.RequestReview{}, domain.Conflict("review round limit reached")
 	}
-	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history)
+	requireExactCards := t.request.IsDirectMode() && t.Actor == domain.RequestOwner
+	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history, requireExactCards)
 	if err != nil {
 		return domain.RequestReview{}, err
 	}

@@ -223,7 +223,13 @@ paths:
         The coordinator requests an asynchronous revmux review round for the verified final or
         integrated revision after all cards are ready (holding valid intermediate acceptance in
         review_flow_v1 requests, or done in legacy requests) and owner decisions are answered.
-      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+        In execution_mode=direct, the owner credential (OwnerBearer, without participant/claim
+        headers) may explicitly retry a terminal (degraded, error, interrupted) final review
+        round by supplying retry_of with the matching review UUID.
+      security:
+        - {OwnerBearer: []}
+        - {RequestBearer: [], RequestParticipant: []}
+        - {RequestBearer: [], RequestParticipant: [], RequestClaim: []}
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:

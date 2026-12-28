@@ -376,6 +376,11 @@ func (t *requestTx) scheduleChannelMessageTx(message domain.ChannelMessage) erro
 			return err
 		}
 	}
+	if t.request.IsDirectMode() && message.Recipient == domain.RequestOwner {
+		// Informational messages to owner never satisfy handoff in direct mode;
+		// the developer must still submit a candidate or ask a structured decision.
+		return nil
+	}
 	_, err := t.tx.ExecContext(t.ctx, "UPDATE acp_assignments SET handed_off=max(handed_off,1+?) WHERE request_id=? AND participant=? AND phase='running'", false, t.RequestID, t.Actor)
 	return err
 }

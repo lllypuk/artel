@@ -603,13 +603,13 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
  WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant); err != nil {
 			return domain.RequestTechOp{}, err
 		}
-		if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, "tech_op_retried"); err != nil {
+		if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.NotificationSupersededBlockCleared); err != nil {
 			return domain.RequestTechOp{}, err
 		}
-		if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, "tech_op_retried"); err != nil {
+		if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.CallbackSupersededBlockCleared); err != nil {
 			return domain.RequestTechOp{}, err
 		}
-		if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, "tech_op_retried"); err != nil {
+		if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.BlockReactionSupersededBlockCleared); err != nil {
 			return domain.RequestTechOp{}, err
 		}
 	}
@@ -1353,4 +1353,29 @@ func blockTechOpParticipantTx(
 		return err
 	}
 	return nil
+}
+
+func techOpIDForBlockEventTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) (string, bool, error) {
+	if eventID == "" {
+		return "", false, nil
+	}
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return "", false, err
+	}
+	var opID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM request_tech_ops
+ WHERE request_id=? AND block_event_id=? ORDER BY rowid DESC LIMIT 1`, requestID, eventID).Scan(&opID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return opID, opID != "", nil
+}
+
+func eventOwnedByTechOpTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) (bool, error) {
+	_, ok, err := techOpIDForBlockEventTx(ctx, tx, requestID, eventID)
+	return ok, err
 }

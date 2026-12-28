@@ -930,6 +930,11 @@ func resolveACPBlockSourceTx(ctx context.Context, tx *sql.Tx, requestID, partici
  ORDER BY seq DESC LIMIT 1`,
 			requestID, participant).Scan(&eventID)
 		if err == nil && eventID != "" {
+			if opID, ok, tErr := techOpIDForBlockEventTx(ctx, tx, requestID, eventID); tErr != nil {
+				return "", "", tErr
+			} else if ok {
+				return "techop:" + opID, eventID, nil
+			}
 			return "acp:" + eventID, eventID, nil
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

@@ -324,6 +324,7 @@ type RequestCommitGuard struct {
 	VerifiedCreateBase     *VerifiedCreateBase
 	ExpectedUnpinnedRoot   string
 	ProjectDirectOnly      bool
+	ProjectHasACPDeveloper *bool
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {

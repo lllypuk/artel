@@ -97,10 +97,10 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 }
 
 func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
-	if strings.Contains(rv.StopReason, "review round limit") {
+	if strings.Contains(rv.StopReason, "review round limit") || strings.Contains(rv.StopReason, "round limit") {
 		return true
 	}
-	if participant != "" && (rv.State == domain.RequestReviewFailed || rv.State == domain.RequestReviewDegraded) {
+	if participant != "" && rv.State == domain.RequestReviewFailed {
 		return true
 	}
 	return false
@@ -152,8 +152,8 @@ func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockRe
 	if err := json.Unmarshal(raw, &rv); err != nil {
 		return nil, "", err
 	}
-	var totalRounds int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=?", r.RequestID).Scan(&totalRounds); err != nil {
+	totalRounds, err := countUsedReviewRoundsTx(ctx, tx, r.RequestID)
+	if err != nil {
 		return nil, "", err
 	}
 	limitReached := reviewRoundLimitReached(rv, r.Participant)

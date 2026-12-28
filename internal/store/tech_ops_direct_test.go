@@ -776,4 +776,16 @@ func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, ca
 	if err != nil || len(ops) != 1 || ops[0].ID != op.ID || ops[0].Status != domain.TechOpStatusUnavailable || ops[0].BudgetConsumed {
 		t.Fatalf("expected unserviced queued tech op reconciled to unavailable (budget_consumed=false), got %+v err=%v", ops, err)
 	}
+	// switch-executor MUST NOT unblock a participant blocked by a technical operation (#472).
+	verAlt := strings.Repeat("d", 64)
+	if _, err := s.SwitchRequestExecutor(ctx, RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: req2.ID}, uuid.NewV4().String(), domain.SwitchExecutorInput{
+		Role:                 domain.ExecutorRoleCoordinator,
+		Profile:              "coord-alt",
+		Version:              verAlt,
+		ExpectedBlockEventID: ops[0].BlockEventID,
+	}, func() (SwitchExecutorResolvedProfile, error) {
+		return SwitchExecutorResolvedProfile{Name: "coord-alt", Version: verAlt}, nil
+	}); err == nil {
+		t.Fatal("switch-executor MUST NOT unblock a technical-operation block")
+	}
 }

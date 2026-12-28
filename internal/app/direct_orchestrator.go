@@ -81,7 +81,7 @@ func countRunnableDirectRequests(states []store.DirectRequestState) int {
 func directRequestBusyOrPaused(st store.DirectRequestState) bool {
 	return st.HasOpenDecision || st.HasBlocked || st.HasActiveExecutor ||
 		st.HasOpenCandidate || st.HasActiveTechOp || st.HasActiveReview ||
-		st.HasActiveAcceptance || st.Request.PlanApprovalPending()
+		st.HasActiveAcceptance || st.HasDirectedDeveloper || st.Request.PlanApprovalPending()
 }
 
 func (w *ACPWorkers) stepSingleDirectRequest(
@@ -334,7 +334,7 @@ func formatDirectCloseVerification(st store.DirectRequestState, card domain.Requ
 		verified = append(verified, "acceptance_checks waived by owner")
 	}
 	if len(verified) == 0 {
-		return "direct mode: no automated delivery_checks or revmux configured; clean candidate revision verified in isolated worktree"
+		return "direct mode: no automated delivery_checks or revmux configured; candidate revision verified against isolated worktree tip"
 	}
 	return "direct mode verified: " + strings.Join(verified, ", ")
 }
@@ -371,6 +371,11 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 				"trusted verifier profile is unavailable for direct-mode acceptance checks")
 			return false, snap.Status, bErr == nil, bErr
 		}
+		if missing := missingRequiredAcceptanceProfile(snap.Checks, policy); missing != "" {
+			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+				fmt.Sprintf("required acceptance check profile %q is not configured for this project", missing))
+			return false, snap.Status, bErr == nil, bErr
+		}
 		var started bool
 		lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
 			_, okRun, sErr := w.Database.DirectStartAcceptanceChecks(ctx, st.Request.ID, card.Revision, policy, &verified.Binding)
@@ -384,7 +389,7 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 		}
 		return false, snap.Status, started, lockErr
 	case domain.AcceptanceStatusChecksFailed:
-		if st.FailedAcceptanceAttempts >= store.DefaultTechOpMaxAutoReworks {
+		if st.FailedAcceptanceAttempts >= store.DefaultTechOpMaxAutoReworks || st.ReworkCount >= store.DefaultTechOpMaxAutoReworks {
 			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
 				fmt.Sprintf("direct-mode acceptance checks failed and automatic rework limit (%d) reached", store.DefaultTechOpMaxAutoReworks))
 			return false, snap.Status, bErr == nil, bErr
@@ -441,13 +446,16 @@ func (w *ACPWorkers) stepDirectReviewGate(
 		if len(shortRev) > 12 {
 			shortRev = shortRev[:12]
 		}
-		if st.UsedReviewRounds < maxRounds {
+		// Allow at most one automatic warning rework when the developer
+		// resubmits an unchanged SHA that already failed final review; repeated
+		// unchanged submissions (or reaching the global rework bound) fail closed.
+		if st.UsedReviewRounds < maxRounds && st.ReworkCount <= st.UsedReviewRounds && st.ReworkCount < store.DefaultTechOpMaxAutoReworks {
 			didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version,
 				fmt.Sprintf("Resubmitted unchanged revision %s which already failed final review; please commit a new fix revision before resubmitting.", shortRev))
 			return false, didRework, rErr
 		}
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
-			fmt.Sprintf("direct-mode resubmitted previously failed revision %s and review round limit (%d) reached", shortRev, maxRounds))
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+			fmt.Sprintf("direct-mode resubmitted previously failed revision %s without a new commit; owner intervention required", shortRev))
 		return false, bErr == nil, bErr
 	}
 
@@ -474,6 +482,21 @@ func (w *ACPWorkers) stepDirectReviewGate(
 		return false, bErr == nil, bErr
 	}
 	return false, started, lockErr
+}
+
+func missingRequiredAcceptanceProfile(outcomes []domain.AcceptanceCheckOutcome, policy *store.AcceptanceCheckPolicy) string {
+	if policy == nil {
+		return ""
+	}
+	for _, o := range outcomes {
+		if o.Status == "passed" || o.Status == "waived" || o.Profile == "" {
+			continue
+		}
+		if !policy.Profiles[o.Profile] {
+			return o.Profile
+		}
+	}
+	return ""
 }
 
 func verifiedCardsEqual(a, b []domain.VerifiedCard) bool {

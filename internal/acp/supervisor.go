@@ -785,9 +785,9 @@ func waitSupervisorProcess(cmd *exec.Cmd, kind string) error {
 		if errors.As(err, &exit) {
 			switch exit.ExitCode() {
 			case 126:
-				return errors.New("kernel support for " + kind + " supervision unavailable")
+				return fmt.Errorf("%w: kernel support for %s supervision unavailable", ErrSupervisedPreSpawn, kind)
 			case 127:
-				return errors.New("configured " + kind + " command unavailable")
+				return fmt.Errorf("%w: configured %s command unavailable", ErrSupervisedPreSpawn, kind)
 			default:
 				return ErrCleanupPending
 			}

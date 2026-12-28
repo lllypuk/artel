@@ -1278,7 +1278,7 @@ func supersedePriorAcceptanceRunsTx(ctx context.Context, tx *sql.Tx, requestID, 
 
 func acceptanceCheckSourceID(runGroupID, checkRunID, participant string) string {
 	mode := "failed"
-	if participant == domain.Coordinator {
+	if participant != "" {
 		mode = "blocked"
 	}
 	if checkRunID != "" {

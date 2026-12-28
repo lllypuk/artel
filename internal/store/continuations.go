@@ -439,7 +439,35 @@ func (t *requestTx) createFollowUpRequest(in RequestInput, guard *RequestCommitG
 		ParentTeam:         &parentTeam,
 		CreatedAt:          t.now,
 	}
-	return t.persistFollowUpChild(in, parent.ProjectID, parent.ExecutionMode, parentWS.RepoCommonDir, mode, mergedChecks, flowLink, cont)
+	return t.persistFollowUpChild(in, parent.ProjectID, parent.ExecutionMode, parentWS.RepoCommonDir, mode, mergedChecks, flowLink, cont, guard)
+}
+
+func (t *requestTx) validateFollowUpExecutionModeTx(projectID, execMode string, guard *RequestCommitGuard) error {
+	if execMode == domain.ExecutionModeDirect && guard != nil && guard.ProjectHasACPDeveloper != nil && !*guard.ProjectHasACPDeveloper {
+		return domain.Conflict("direct execution mode requires a configured ACP developer profile for the project")
+	}
+	if execMode != domain.ExecutionModeCoordinator {
+		return nil
+	}
+	if guard != nil && guard.ProjectDirectOnly {
+		return domain.Conflict("project is configured for direct mode only (no coordinator profile); coordinator follow-up is unsupported")
+	}
+	hasBindings, err := hasTable(t.ctx, t.tx, "project_acp_bindings")
+	if err != nil || !hasBindings {
+		return err
+	}
+	var coordProf string
+	err = t.tx.QueryRowContext(t.ctx, "SELECT coordinator_profile FROM project_acp_bindings WHERE project_id=?", projectID).Scan(&coordProf)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(coordProf) == "" {
+		return domain.Conflict("project is bound for direct mode only (no coordinator profile); coordinator follow-up is unsupported")
+	}
+	return nil
 }
 
 func (t *requestTx) persistFollowUpChild(
@@ -449,23 +477,11 @@ func (t *requestTx) persistFollowUpChild(
 	mergedChecks []domain.AcceptanceCheckSpec,
 	flowLink preparedFlowLink,
 	cont domain.RequestContinuation,
+	guard *RequestCommitGuard,
 ) (domain.FollowUpCreateResult, error) {
 	execMode := domain.NormalizeExecutionMode(parentExecutionMode)
-	if execMode == domain.ExecutionModeCoordinator {
-		hasBindings, bErr := hasTable(t.ctx, t.tx, "project_acp_bindings")
-		if bErr != nil {
-			return domain.FollowUpCreateResult{}, bErr
-		}
-		if hasBindings {
-			var coordProf string
-			err := t.tx.QueryRowContext(t.ctx, "SELECT coordinator_profile FROM project_acp_bindings WHERE project_id=?", projectID).Scan(&coordProf)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return domain.FollowUpCreateResult{}, err
-			}
-			if err == nil && strings.TrimSpace(coordProf) == "" {
-				return domain.FollowUpCreateResult{}, domain.Conflict("project is bound for direct mode only (no coordinator profile); coordinator follow-up is unsupported")
-			}
-		}
+	if err := t.validateFollowUpExecutionModeTx(projectID, execMode, guard); err != nil {
+		return domain.FollowUpCreateResult{}, err
 	}
 	child := domain.Request{
 		ID:              uuid.NewV4().String(),

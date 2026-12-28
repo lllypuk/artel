@@ -9,12 +9,12 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-func mountRequestTechOps(mux *http.ServeMux, s *store.Store, runtime *app.ACPRuntime, claimActivity *app.ACPClaimActivityTracker) {
+func mountRequestTechOps(mux *http.ServeMux, s *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/requests/{request}/tech-ops", func(w http.ResponseWriter, r *http.Request) {
 		handleListRequestTechOps(w, r, s, claimActivity)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/tech-ops", func(w http.ResponseWriter, r *http.Request) {
-		handleCreateRequestTechOp(w, r, s, runtime, claimActivity)
+		handleCreateRequestTechOp(w, r, s, runtime, workspaces, claimActivity)
 	})
 	mux.HandleFunc("POST /acp/v1/requests/{request}/tech-ops/{op}/retry", func(w http.ResponseWriter, r *http.Request) {
 		handleRetryRequestTechOp(w, r, s, runtime, claimActivity)
@@ -80,7 +80,7 @@ func handleListRequestTechOps(w http.ResponseWriter, r *http.Request, s *store.S
 	send(w, http.StatusOK, data)
 }
 
-func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.Store, runtime *app.ACPRuntime, claimActivity *app.ACPClaimActivityTracker) {
+func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, claimActivity *app.ACPClaimActivityTracker) {
 	target, _, err := requestIdentity(r, s, "tech-op-create")
 	if err != nil {
 		publicError(w, err)
@@ -104,6 +104,12 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 	if !domain.ValidTechOpKind(in.Kind) {
 		publicError(w, domain.Invalid("kind must be candidate_check or candidate_review"))
 		return
+	}
+	if in.Kind == domain.TechOpKindCandidateReview && workspaces != nil {
+		if err := workspaces.VerifyCandidateReviewTip(r.Context(), target.RequestID, in.Revision); err != nil {
+			publicError(w, err)
+			return
+		}
 	}
 	policy := techOpPolicyForRequest(r, s, runtime, target.RequestID)
 	res, err := s.CreateRequestTechOp(r.Context(), target, m.Key, in, policy)

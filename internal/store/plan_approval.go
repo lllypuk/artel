@@ -851,12 +851,18 @@ func (t *requestTx) applyPlanApproveTx(prop domain.RequestProposal) error {
 	t.request.PlanApproval.BlockReasonCode = ""
 	t.request.PlanApproval.BlockID = ""
 	t.request.PlanApproval.ActiveOperationID = ""
-	if _, err := t.tx.ExecContext(t.ctx,
-		`INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,1,0)
+	if t.request.IsDirectMode() {
+		if err := t.handleDirectPlanApproveTx(prop); err != nil {
+			return err
+		}
+	} else {
+		if _, err := t.tx.ExecContext(t.ctx,
+			`INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,1,0)
  ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`,
-		t.RequestID, domain.Coordinator,
-	); err != nil {
-		return err
+			t.RequestID, domain.Coordinator,
+		); err != nil {
+			return err
+		}
 	}
 	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
 		Kind:            domain.RequestEventPlanApproved,
@@ -865,6 +871,46 @@ func (t *requestTx) applyPlanApproveTx(prop domain.RequestProposal) error {
 		OccurredAt:      t.now,
 		ProposalVersion: prop.Version,
 	})
+}
+
+func (t *requestTx) handleDirectPlanApproveTx(prop domain.RequestProposal) error {
+	if t.request.State != "in_progress" {
+		// Direct todo request will be started cleanly by the Go orchestrator.
+		return nil
+	}
+	cards, err := loadAllRequestCardsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || len(cards) != 1 {
+		return err
+	}
+	card := cards[0]
+	notice := fmt.Sprintf("Owner approved replacement plan proposal v%d; align implementation with the updated plan.", prop.Version)
+	if err := postTechOpChannelNoticeTx(t.ctx, t.tx, t.RequestID, card.ID, notice, t.now); err != nil {
+		return err
+	}
+	if card.State != "planned" && card.State != "development" && card.State != "done" {
+		reworkTx := requestTx{
+			ctx:             t.ctx,
+			tx:              t.tx,
+			RequestTarget:   RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: t.RequestID, CardID: card.ID},
+			now:             t.now,
+			request:         t.request,
+			callbackClients: t.callbackClients,
+		}
+		in := RequestInput{State: "development", ExpectedVersion: card.Version, Reason: notice}
+		if t.request.UsesReviewFlow() && isReviewFlowSubmissionStage(card.State) {
+			in.State = card.State
+			in.ReviewAction = domain.CardReviewActionRework
+		}
+		if _, err := reworkTx.move(in, nil); err != nil {
+			return err
+		}
+	}
+	_, err = t.tx.ExecContext(t.ctx,
+		`INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`,
+		t.RequestID, card.ID,
+	)
+	return err
 }
 
 func (t *requestTx) applyPlanReviseTx(prop domain.RequestProposal, note string) error {
@@ -1118,6 +1164,11 @@ func ensureNoActiveExecutionForPlanChangeTx(ctx context.Context, tx *sql.Tx, req
 		return err
 	} else if open {
 		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
+	if activeOp, err := hasActiveTechOpTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if activeOp {
+		return domain.Conflict("request has an active technical operation in progress")
 	}
 	var active bool
 	if err := tx.QueryRowContext(ctx, `SELECT

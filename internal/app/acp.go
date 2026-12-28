@@ -202,6 +202,9 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		if err := w.Database.ReconcileUnservicedAcceptanceChecks(ctx, initialSnap.ServicedAcceptanceChecks); err != nil {
 			return err
 		}
+		if err := w.Database.ReconcileUnservicedTechOps(ctx, initialSnap.ServicedAcceptanceChecks, initialSnap.ServicedReviews); err != nil {
+			return err
+		}
 		if err := w.Database.ReconcileUnservicedRequestResearch(ctx, initialSnap.ServicedResearch); err != nil {
 			return err
 		}
