@@ -1529,17 +1529,28 @@ func acceptanceCheckNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil || len(reasons) == 0 {
 		return false, err
 	}
-	if blockedMode || n.Participant == domain.Coordinator {
-		var blocked bool
-		if err := tx.QueryRowContext(ctx,
-			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-			n.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
-			return false, err
-		}
-		_, isAcc, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, n.RequestID)
-		return isAcc, err
+	if blockedMode || n.Participant != "" {
+		return acceptanceCheckBlockedParticipantActiveTx(ctx, tx, n.RequestID, n.Participant)
 	}
 	return acceptanceRunGroupMatchesCurrentCandidateTx(ctx, tx, n.RequestID, runGroupID)
+}
+
+func acceptanceCheckBlockedParticipantActiveTx(ctx context.Context, tx *sql.Tx, requestID, participant string) (bool, error) {
+	if participant == "" {
+		var err error
+		participant, err = acceptanceBlockParticipantTx(ctx, tx, requestID)
+		if err != nil || participant == "" {
+			return false, err
+		}
+	}
+	var blocked bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+		requestID, participant).Scan(&blocked); err != nil || !blocked {
+		return false, err
+	}
+	_, isAcc, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, requestID)
+	return isAcc, err
 }
 
 func acceptanceCheckBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
@@ -1553,13 +1564,14 @@ func acceptanceCheckBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx,
 			EventID:     r.EventID,
 		})
 	}
-	if r.Participant != domain.Coordinator {
-		return false, nil
+	expectedParticipant, err := acceptanceBlockParticipantTx(ctx, tx, r.RequestID)
+	if err != nil || expectedParticipant == "" || r.Participant != expectedParticipant {
+		return false, err
 	}
 	var blocked bool
 	if err := tx.QueryRowContext(ctx,
 		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-		r.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+		r.RequestID, r.Participant).Scan(&blocked); err != nil || !blocked {
 		return false, err
 	}
 	evID, isAcc, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, r.RequestID)
@@ -1604,35 +1616,35 @@ func resolveActiveAcceptanceBlockCandidateTx(
 	tx *sql.Tx,
 	requestID string,
 	blockedSet map[string]bool,
-) (cand notificationCandidate, active bool, coversCoord bool, err error) {
+) (cand notificationCandidate, active bool, coveredParticipant string, err error) {
 	groupID, revision, projectID, ok, err := loadLatestUnsupersededRunGroupMetaTx(ctx, tx, requestID)
 	if err != nil || !ok {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	if isActive, err := hasActiveAcceptanceChecksTx(ctx, tx, requestID); err != nil || isActive {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	_, _, _, reasons, err := evaluateAcceptanceChecksTx(ctx, tx, projectID, requestID, revision)
 	if err != nil || len(reasons) == 0 {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	checkRunID, evID, participant, found, err := lookupLatestAcceptanceBlockEventForGroupTx(ctx, tx, requestID, groupID)
 	if err != nil || !found {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
-	if participant == domain.Coordinator {
-		if !blockedSet[domain.Coordinator] {
-			return notificationCandidate{}, false, false, nil
+	if participant != "" {
+		if !blockedSet[participant] {
+			return notificationCandidate{}, false, "", nil
 		}
 		_, isAcc, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, requestID)
 		if err != nil || !isAcc {
-			return notificationCandidate{}, false, false, err
+			return notificationCandidate{}, false, "", err
 		}
-		coversCoord = true
+		coveredParticipant = participant
 	} else {
 		matches, err := acceptanceRunGroupMatchesCurrentCandidateTx(ctx, tx, requestID, groupID)
 		if err != nil || !matches {
-			return notificationCandidate{}, false, false, err
+			return notificationCandidate{}, false, "", err
 		}
 	}
 	return notificationCandidate{
@@ -1641,7 +1653,7 @@ func resolveActiveAcceptanceBlockCandidateTx(
 		BlockSource: domain.RequestBlockSourceAcceptanceCheck,
 		Participant: participant,
 		EventID:     evID,
-	}, true, coversCoord, nil
+	}, true, coveredParticipant, nil
 }
 
 func lookupLatestAcceptanceBlockEventForGroupTx(ctx context.Context, tx *sql.Tx, requestID, runGroupID string) (checkRunID, eventID, participant string, found bool, err error) {
@@ -1772,13 +1784,19 @@ func (t *requestTx) handleWaiverOnReplacementCandidate(waivedRev string) error {
 	if evalErr != nil || criteria == nil || len(remainingReasons) > 0 {
 		return evalErr
 	}
-	var coordBlocked bool
-	if err := t.tx.QueryRowContext(t.ctx,
-		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-		t.RequestID, domain.Coordinator).Scan(&coordBlocked); err != nil {
+	participant, err := acceptanceBlockParticipantTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
 		return err
 	}
-	if coordBlocked {
+	var targetBlocked bool
+	if participant != "" {
+		if err := t.tx.QueryRowContext(t.ctx,
+			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+			t.RequestID, participant).Scan(&targetBlocked); err != nil {
+			return err
+		}
+	}
+	if targetBlocked {
 		return nil
 	}
 	if err := supersedeAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_waived"); err != nil {
@@ -1800,13 +1818,19 @@ func (t *requestTx) wakeCoordinatorWhenChecksClear(groupID string, hasGroup bool
 			return err
 		}
 	}
-	var coordBlocked bool
-	if err := t.tx.QueryRowContext(t.ctx,
-		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-		t.RequestID, domain.Coordinator).Scan(&coordBlocked); err != nil {
+	participant, err := acceptanceBlockParticipantTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
 		return err
 	}
-	if coordBlocked {
+	var targetBlocked bool
+	if participant != "" {
+		if err := t.tx.QueryRowContext(t.ctx,
+			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+			t.RequestID, participant).Scan(&targetBlocked); err != nil {
+			return err
+		}
+	}
+	if targetBlocked {
 		expectedEv := ""
 		if hasGroup {
 			if !hadGroupEvent || prevEventID == "" {

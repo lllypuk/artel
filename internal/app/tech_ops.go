@@ -554,7 +554,11 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 	if budgetClaimLost.Load() || ctx.Err() != nil {
 		return nil
 	}
-	return w.finishTechOpSafe(ctx, claimed, mapRevmuxToTechOpFinish(res, budgetSpent.Load(), prep.profileName, prep.profileVersion, policy))
+	spent := budgetSpent.Load()
+	if res.PreSpawnFailed {
+		spent = false
+	}
+	return w.finishTechOpSafe(ctx, claimed, mapRevmuxToTechOpFinish(res, spent, prep.profileName, prep.profileVersion, policy))
 }
 
 func convertRevmuxFindingsToTechOp(in []domain.RequestReviewFinding) []domain.TechOpFinding {

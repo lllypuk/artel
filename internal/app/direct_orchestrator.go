@@ -5,17 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
+
+const directTodoPrepareBackoff = 5 * time.Second
 
 // stepDirectProjectRequests advances deterministic Go orchestration for
 // execution_mode='direct' requests belonging to projectID without ever running
 // an LLM coordinator turn. It respects admission checks, concurrency bounds,
 // candidate_check verification, trusted card acceptance, mandatory pre-close
-// acceptance checks and revmux review, rework loops preserving round budgets,
+// revmux review and acceptance checks, rework loops preserving round budgets,
 // and single atomic close.
 func (w *ACPWorkers) stepDirectProjectRequests(
 	ctx context.Context,
@@ -23,6 +27,7 @@ func (w *ACPWorkers) stepDirectProjectRequests(
 	projectID string,
 	proj acp.Project,
 	workspaces *RequestWorkspaces,
+	prepareBackoff map[string]time.Time,
 ) (bool, error) {
 	if w.Database == nil || workspaces == nil {
 		return false, nil
@@ -46,7 +51,7 @@ func (w *ACPWorkers) stepDirectProjectRequests(
 		if err := w.checkAdmission(); err != nil {
 			return progressed, err
 		}
-		didStep, startedTodo, stepErr := w.stepSingleDirectRequest(ctx, snap, projectID, proj, st, runnableDirect, maxConc, workspaces)
+		didStep, startedTodo, stepErr := w.stepSingleDirectRequest(ctx, snap, projectID, proj, st, runnableDirect, maxConc, workspaces, prepareBackoff)
 		if stepErr != nil {
 			if isIsolatedDirectDomainError(stepErr) {
 				continue
@@ -87,6 +92,7 @@ func (w *ACPWorkers) stepSingleDirectRequest(
 	st store.DirectRequestState,
 	runnableDirect, maxConc int,
 	workspaces *RequestWorkspaces,
+	prepareBackoff map[string]time.Time,
 ) (progressed, startedTodo bool, err error) {
 	if directRequestBusyOrPaused(st) {
 		return false, false, nil
@@ -95,7 +101,7 @@ func (w *ACPWorkers) stepSingleDirectRequest(
 		if runnableDirect >= maxConc {
 			return false, false, nil
 		}
-		didStart, stepErr := w.stepDirectTodoRequest(ctx, snap, projectID, st, workspaces)
+		didStart, stepErr := w.stepDirectTodoRequest(ctx, snap, projectID, st, workspaces, prepareBackoff)
 		return didStart, didStart, stepErr
 	}
 	didStep, stepErr := w.stepDirectInProgressRequest(ctx, snap, projectID, proj, st, workspaces)
@@ -113,7 +119,13 @@ func (w *ACPWorkers) stepDirectTodoRequest(
 	projectID string,
 	st store.DirectRequestState,
 	workspaces *RequestWorkspaces,
+	prepareBackoff map[string]time.Time,
 ) (bool, error) {
+	if prepareBackoff != nil {
+		if until, ok := prepareBackoff[st.Request.ID]; ok && time.Now().Before(until) {
+			return false, nil
+		}
+	}
 	projRoot := ""
 	if snap != nil {
 		projRoot = snap.ProjectRoots[projectID]
@@ -126,8 +138,18 @@ func (w *ACPWorkers) stepDirectTodoRequest(
 		projRoot = p.RootPath
 	}
 	if _, err := workspaces.Prepare(ctx, st.Request.ID, projRoot); err != nil {
-		// Workspace preparation failures are surfaced cleanly without crashing the pool.
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		if prepareBackoff != nil {
+			prepareBackoff[st.Request.ID] = time.Now().Add(directTodoPrepareBackoff)
+		}
+		_ = w.Database.DirectRecordTodoPrepareError(ctx, st.Request.ID,
+			"direct-mode workspace preparation failed (will retry): "+SafeWorkspaceReason(err))
 		return false, nil
+	}
+	if prepareBackoff != nil {
+		delete(prepareBackoff, st.Request.ID)
 	}
 	_, started, err := w.Database.StartDirectRequest(ctx, st.Request.ID)
 	return started, err
@@ -219,22 +241,26 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 			return false, nil
 		}
 	}
-	verified, vErr := workspaces.currentManager().ValidateCloseRevisions(ctx, *st.Workspace, card.Revision, []string{card.Revision})
-	if vErr != nil {
-		if err := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceACP,
-			"direct-mode candidate revision validation failed: "+SafeWorkspaceReason(vErr)); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
+	verifiedCards := []domain.VerifiedCard{{
+		CardID:   card.ID,
+		Version:  card.Version,
+		Revision: card.Revision,
+	}}
 	var accepted bool
-	lockErr := verified.WithLockedTip(ctx, func() error {
+	lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
 		var aErr error
 		accepted, aErr = w.Database.DirectAcceptCard(ctx, st.Request.ID, card.ID, card.Version, card.Revision, &verified.Binding)
 		return aErr
 	})
 	if lockErr != nil {
-		return false, lockErr
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		if err := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+			"direct-mode candidate revision validation failed: "+SafeWorkspaceReason(lockErr)); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	return accepted, nil
 }
@@ -250,14 +276,6 @@ func (w *ACPWorkers) stepDirectAcceptedGates(
 	if card.Revision == "" {
 		return false, nil
 	}
-	verified, vErr := workspaces.currentManager().ValidateCloseRevisions(ctx, *st.Workspace, card.Revision, []string{card.Revision})
-	if vErr != nil {
-		if err := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceACP,
-			"direct-mode candidate revision validation failed: "+SafeWorkspaceReason(vErr)); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
 	verifiedCards := []domain.VerifiedCard{{
 		CardID:   card.ID,
 		Version:  card.Version,
@@ -266,14 +284,14 @@ func (w *ACPWorkers) stepDirectAcceptedGates(
 
 	// Gate 1: Mandatory pre-close external revmux review (plan §2B:145-149).
 	if st.Request.ReviewRequired {
-		revDone, revProgressed, revErr := w.stepDirectReviewGate(ctx, projectID, proj, st, card, verifiedCards, verified, &verified.Binding, workspaces)
+		revDone, revProgressed, revErr := w.stepDirectReviewGate(ctx, projectID, proj, st, card, verifiedCards, workspaces)
 		if revErr != nil || revProgressed || !revDone {
 			return revProgressed, revErr
 		}
 	}
 
 	// Gate 2: Mandatory pre-close acceptance checks on the exact same final SHA.
-	checksDone, accStatus, progressed, err := w.stepDirectAcceptanceGate(ctx, projectID, st, card, verified, &verified.Binding, workspaces)
+	checksDone, accStatus, progressed, err := w.stepDirectAcceptanceGate(ctx, projectID, st, card, verifiedCards, workspaces)
 	if err != nil || progressed || !checksDone {
 		return progressed, err
 	}
@@ -282,13 +300,20 @@ func (w *ACPWorkers) stepDirectAcceptedGates(
 	checksPolicy := workspaces.acceptanceCheckPolicyForProject(projectID)
 	verification := formatDirectCloseVerification(st, card, accStatus)
 	var closed bool
-	lockErr := verified.WithLockedTip(ctx, func() error {
+	lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
 		var cErr error
-		closed, cErr = w.Database.DirectCloseRequest(ctx, st.Request.ID, card.Revision, verifiedCards, verification, "", checksPolicy, &verified.Binding)
+		closed, cErr = w.Database.DirectCloseRequest(ctx, st.Request.ID, card.Revision, verifiedCards, "", verification, checksPolicy, &verified.Binding)
 		return cErr
 	})
 	if lockErr != nil {
-		return false, lockErr
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		if err := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+			"direct-mode close verification failed: "+SafeWorkspaceReason(lockErr)); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	return closed, nil
 }
@@ -296,7 +321,7 @@ func (w *ACPWorkers) stepDirectAcceptedGates(
 func formatDirectCloseVerification(st store.DirectRequestState, card domain.RequestCard, accStatus domain.RequestAcceptanceStatus) string {
 	var verified []string
 	if st.LatestCheckOp != nil && st.LatestCheckOp.Status == domain.TechOpStatusPassed &&
-		st.LatestCheckOp.CardVersion == card.Version && st.LatestCheckOp.Revision == card.Revision {
+		st.LatestCheckOp.Revision == card.Revision && st.LatestCheckOp.CardVersion <= card.Version {
 		verified = append(verified, "candidate_check passed")
 	}
 	if st.Request.ReviewRequired {
@@ -319,10 +344,7 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 	projectID string,
 	st store.DirectRequestState,
 	card domain.RequestCard,
-	verified interface {
-		WithLockedTip(context.Context, func() error) error
-	},
-	expectedWS *store.RequestWorkspace,
+	verifiedCards []domain.VerifiedCard,
 	workspaces *RequestWorkspaces,
 ) (gateSatisfied bool, status domain.RequestAcceptanceStatus, progressed bool, err error) {
 	rawSnap, err := workspaces.ReadRequest(ctx, store.RequestTarget{
@@ -345,20 +367,25 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 	case domain.AcceptanceStatusAwaitingChecks:
 		policy := workspaces.acceptanceCheckPolicyForProject(projectID)
 		if policy == nil || policy.Unavailable {
-			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceAcceptanceCheck,
+			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
 				"trusted verifier profile is unavailable for direct-mode acceptance checks")
 			return false, snap.Status, bErr == nil, bErr
 		}
 		var started bool
-		lockErr := verified.WithLockedTip(ctx, func() error {
-			_, okRun, sErr := w.Database.DirectStartAcceptanceChecks(ctx, st.Request.ID, card.Revision, policy, expectedWS)
+		lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
+			_, okRun, sErr := w.Database.DirectStartAcceptanceChecks(ctx, st.Request.ID, card.Revision, policy, &verified.Binding)
 			started = okRun
 			return sErr
 		})
+		if lockErr != nil && ctx.Err() == nil {
+			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+				"direct-mode acceptance check revision validation failed: "+SafeWorkspaceReason(lockErr))
+			return false, snap.Status, bErr == nil, bErr
+		}
 		return false, snap.Status, started, lockErr
 	case domain.AcceptanceStatusChecksFailed:
 		if st.FailedAcceptanceAttempts >= store.DefaultTechOpMaxAutoReworks {
-			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceAcceptanceCheck,
+			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
 				fmt.Sprintf("direct-mode acceptance checks failed and automatic rework limit (%d) reached", store.DefaultTechOpMaxAutoReworks))
 			return false, snap.Status, bErr == nil, bErr
 		}
@@ -366,7 +393,7 @@ func (w *ACPWorkers) stepDirectAcceptanceGate(
 		didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version, feedback)
 		return false, snap.Status, didRework, rErr
 	default: // AcceptanceStatusChecksUnavailable
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceAcceptanceCheck,
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceAcceptanceCheck,
 			"direct-mode acceptance checks are unavailable; inspect verifier configuration before retrying")
 		return false, snap.Status, bErr == nil, bErr
 	}
@@ -379,10 +406,6 @@ func (w *ACPWorkers) stepDirectReviewGate(
 	st store.DirectRequestState,
 	card domain.RequestCard,
 	verifiedCards []domain.VerifiedCard,
-	verified interface {
-		WithLockedTip(context.Context, func() error) error
-	},
-	expectedWS *store.RequestWorkspace,
 	workspaces *RequestWorkspaces,
 ) (gateSatisfied, progressed bool, err error) {
 	maxRounds := projectReviewMaxRounds(proj)
@@ -399,7 +422,7 @@ func (w *ACPWorkers) stepDirectReviewGate(
 				didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version, store.FormatReviewFindingsForRework(*rv))
 				return false, didRework, rErr
 			}
-			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceReview,
+			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
 				fmt.Sprintf("direct-mode final review failed and shared review round limit (%d) reached", maxRounds))
 			return false, bErr == nil, bErr
 		default: // degraded, error, interrupted, superseded -> fail closed, never auto-retry in a loop
@@ -407,29 +430,49 @@ func (w *ACPWorkers) stepDirectReviewGate(
 			if reason == "" {
 				reason = string(rv.State)
 			}
-			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceReview,
-				fmt.Sprintf("direct-mode final review stopped (%s): %s", rv.State, reason))
+			bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
+				fmt.Sprintf("direct-mode final review stopped (%s): %s. Retry explicitly as owner with retry_of=%s after inspecting.", rv.State, reason, rv.ID))
 			return false, bErr == nil, bErr
 		}
 	}
 
+	if st.FailedReviewRevisions[card.Revision] {
+		shortRev := card.Revision
+		if len(shortRev) > 12 {
+			shortRev = shortRev[:12]
+		}
+		if st.UsedReviewRounds < maxRounds {
+			didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version,
+				fmt.Sprintf("Resubmitted unchanged revision %s which already failed final review; please commit a new fix revision before resubmitting.", shortRev))
+			return false, didRework, rErr
+		}
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
+			fmt.Sprintf("direct-mode resubmitted previously failed revision %s and review round limit (%d) reached", shortRev, maxRounds))
+		return false, bErr == nil, bErr
+	}
+
 	policy := workspaces.reviewPolicyForProject(projectID)
 	if policy == nil || policy.Unavailable {
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceReview,
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
 			"trusted revmux profile is unavailable for direct-mode mandatory review")
 		return false, bErr == nil, bErr
 	}
 	if st.UsedReviewRounds >= policy.MaxRounds {
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, domain.RequestBlockSourceReview,
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceReview,
 			fmt.Sprintf("direct-mode shared review round limit (%d) reached before final review", policy.MaxRounds))
 		return false, bErr == nil, bErr
 	}
 	var started bool
-	lockErr := verified.WithLockedTip(ctx, func() error {
-		_, okRev, sErr := w.Database.DirectStartFinalReview(ctx, st.Request.ID, card.Revision, verifiedCards, *policy, expectedWS)
+	lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
+		_, okRev, sErr := w.Database.DirectStartFinalReview(ctx, st.Request.ID, card.Revision, verifiedCards, *policy, &verified.Binding)
 		started = okRev
 		return sErr
 	})
+	if lockErr != nil && ctx.Err() == nil {
+		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
+			"direct-mode review revision validation failed: "+SafeWorkspaceReason(lockErr))
+		return false, bErr == nil, bErr
+	}
 	return false, started, lockErr
 }
 

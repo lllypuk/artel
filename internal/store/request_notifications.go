@@ -806,59 +806,30 @@ func loadBlockedParticipantsTx(ctx context.Context, tx *sql.Tx, requestID string
 	return list, set, rows.Err()
 }
 
-type coordinatorBlockOrigin struct {
-	Known       bool
-	BlockSource string
-	ReviewID    string
-	EventID     string
-}
-
-func lookupLatestCoordinatorBlockOriginTx(ctx context.Context, tx *sql.Tx, requestID string) (coordinatorBlockOrigin, error) {
-	hasEv, err := hasTable(ctx, tx, "request_events")
-	if err != nil || !hasEv {
-		return coordinatorBlockOrigin{}, err
-	}
-	var out coordinatorBlockOrigin
-	err = tx.QueryRowContext(ctx,
-		`SELECT event_id, coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.review_id'),'')
- FROM request_events
- WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')='coordinator'
- ORDER BY seq DESC LIMIT 1`,
-		requestID).Scan(&out.EventID, &out.BlockSource, &out.ReviewID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return coordinatorBlockOrigin{}, nil
-	}
-	if err != nil {
-		return coordinatorBlockOrigin{}, err
-	}
-	out.Known = true
-	return out, nil
-}
-
-func resolveActiveReviewBlockCandidateTx(ctx context.Context, tx *sql.Tx, requestID string, blockedSet map[string]bool) (notificationCandidate, bool, bool, error) {
+func resolveActiveReviewBlockCandidateTx(ctx context.Context, tx *sql.Tx, requestID string, blockedSet map[string]bool) (notificationCandidate, bool, string, error) {
 	hasReviews, err := hasTable(ctx, tx, "request_reviews")
 	if err != nil || !hasReviews {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	var raw []byte
 	err = tx.QueryRowContext(ctx, "SELECT record FROM request_reviews WHERE request_id=? ORDER BY round DESC LIMIT 1", requestID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return notificationCandidate{}, false, false, nil
+		return notificationCandidate{}, false, "", nil
 	}
 	if err != nil {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	var rv domain.RequestReview
 	if err := json.Unmarshal(raw, &rv); err != nil {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	return evaluateReviewBlockCandidateTx(ctx, tx, requestID, rv, blockedSet)
 }
 
-func evaluateReviewBlockCandidateTx(ctx context.Context, tx *sql.Tx, requestID string, rv domain.RequestReview, blockedSet map[string]bool) (notificationCandidate, bool, bool, error) {
+func evaluateReviewBlockCandidateTx(ctx context.Context, tx *sql.Tx, requestID string, rv domain.RequestReview, blockedSet map[string]bool) (notificationCandidate, bool, string, error) {
 	hasEv, err := hasTable(ctx, tx, "request_events")
 	if err != nil {
-		return notificationCandidate{}, false, false, err
+		return notificationCandidate{}, false, "", err
 	}
 	var evID, evPart, evState string
 	var evFound bool
@@ -872,30 +843,40 @@ func evaluateReviewBlockCandidateTx(ctx context.Context, tx *sql.Tx, requestID s
 		if err == nil {
 			evFound = true
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return notificationCandidate{}, false, false, err
+			return notificationCandidate{}, false, "", err
 		}
 	}
-	coordOrigin, err := lookupLatestCoordinatorBlockOriginTx(ctx, tx, requestID)
-	if err != nil {
-		return notificationCandidate{}, false, false, err
+	targetPart := evPart
+	if targetPart == "" {
+		targetPart = domain.Coordinator
 	}
-	coordCoveredByThisReview := blockedSet[domain.Coordinator] && coordOrigin.Known &&
-		coordOrigin.BlockSource == domain.RequestBlockSourceReview && coordOrigin.ReviewID == rv.ID
+	partOrigin, err := lookupLatestParticipantBlockOriginTx(ctx, tx, requestID, targetPart)
+	if err != nil {
+		return notificationCandidate{}, false, "", err
+	}
+	coveredParticipant := ""
+	if blockedSet[targetPart] && partOrigin.Known &&
+		partOrigin.BlockSource == domain.RequestBlockSourceReview && partOrigin.ReviewID == rv.ID {
+		coveredParticipant = targetPart
+	}
 	if !evFound {
-		return fallbackPreV14ReviewCandidate(rv, blockedSet), isPreV14ReviewActive(rv, blockedSet), blockedSet[domain.Coordinator] && isPreV14ReviewCoordBlock(rv), nil
+		covered := ""
+		if blockedSet[domain.Coordinator] && isPreV14ReviewCoordBlock(rv) {
+			covered = domain.Coordinator
+		}
+		return fallbackPreV14ReviewCandidate(rv, blockedSet), isPreV14ReviewActive(rv, blockedSet), covered, nil
 	}
 	if evState == "" {
 		evState = string(rv.State)
 	}
 	active := false
-	switch evPart {
-	case "":
+	if evPart == "" {
 		active = true
-	case domain.Coordinator:
-		active = blockedSet[domain.Coordinator] && (!coordOrigin.Known || coordOrigin.BlockSource == domain.RequestBlockSourceReview && coordOrigin.ReviewID == rv.ID)
+	} else {
+		active = blockedSet[evPart] && (!partOrigin.Known || partOrigin.BlockSource == domain.RequestBlockSourceReview && partOrigin.ReviewID == rv.ID)
 	}
 	if !active {
-		return notificationCandidate{}, false, coordCoveredByThisReview, nil
+		return notificationCandidate{}, false, coveredParticipant, nil
 	}
 	return notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
@@ -905,7 +886,7 @@ func evaluateReviewBlockCandidateTx(ctx context.Context, tx *sql.Tx, requestID s
 		ReviewID:    rv.ID,
 		ReviewState: evState,
 		EventID:     evID,
-	}, true, coordCoveredByThisReview, nil
+	}, true, coveredParticipant, nil
 }
 
 func isPreV14ReviewCoordBlock(rv domain.RequestReview) bool {
@@ -981,7 +962,7 @@ func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, 
 	if err != nil {
 		return err
 	}
-	rvCand, rvActive, reviewCoversCoord, err := resolveActiveReviewBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	rvCand, rvActive, reviewCoveredPart, err := resolveActiveReviewBlockCandidateTx(ctx, tx, requestID, blockedSet)
 	if err != nil {
 		return err
 	}
@@ -990,7 +971,7 @@ func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, 
 			return err
 		}
 	}
-	acCand, acActive, acceptanceCoversCoord, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
+	acCand, acActive, acceptanceCoveredPart, err := resolveActiveAcceptanceBlockCandidateTx(ctx, tx, requestID, blockedSet)
 	if err != nil {
 		return err
 	}
@@ -1000,7 +981,7 @@ func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, 
 		}
 	}
 	for _, participant := range blockedList {
-		if participant == domain.Coordinator && (reviewCoversCoord || acceptanceCoversCoord) {
+		if participant == reviewCoveredPart || participant == acceptanceCoveredPart {
 			continue
 		}
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)
@@ -1178,11 +1159,11 @@ func workBlockNotificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n doma
 		if err != nil {
 			return false, err
 		}
-		if n.Participant == domain.Coordinator {
+		if n.Participant != "" {
 			var blocked bool
 			err = tx.QueryRowContext(ctx,
 				"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-				n.RequestID, domain.Coordinator).Scan(&blocked)
+				n.RequestID, n.Participant).Scan(&blocked)
 			return blocked, err
 		}
 		return true, nil

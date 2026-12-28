@@ -41,7 +41,7 @@ func mustCreateProjectWithReviewMode(t *testing.T, s *Store, name string, mode d
 	t.Helper()
 	p := mustCreateProject(t, s, name)
 	if mode == domain.ReviewModeRevmux {
-		if _, err := s.db.ExecContext(t.Context(), `UPDATE projects SET record=json_set(record,'$.review_mode','revmux') WHERE id=?`, p.ID); err != nil {
+		if _, err := s.db.ExecContext(t.Context(), `UPDATE projects SET review_mode='revmux', record=json_set(record,'$.review_mode','revmux') WHERE id=?`, p.ID); err != nil {
 			t.Fatalf("set review_mode=revmux: %v", err)
 		}
 		p.ReviewMode = mode
@@ -670,5 +670,110 @@ func TestDirectModeAcceptanceCheckHardBlockAndOwnerRecovery(t *testing.T) {
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, req.ID, card.ID).Scan(&cardPhase); err != nil || cardPhase != "idle" {
 		t.Fatalf("owner run-checks retry must unblock direct card, got phase=%q err=%v", cardPhase, err)
+	}
+
+	assertDirectWaiverAndRBAC(t, s, proj.ID, req.ID, card, rev1, policy)
+}
+
+func assertDirectWaiverAndRBAC(t *testing.T, s *Store, projID, reqID string, card domain.RequestCard, rev1 string, policy *AcceptanceCheckPolicy) {
+	t.Helper()
+	ctx := t.Context()
+	claimed2, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || claimed2 == nil || claimed2.AcceptanceCheck == nil {
+		t.Fatalf("claim 2nd acceptance check: got %+v err=%v", claimed2, err)
+	}
+	if _, err := s.FinishAcceptanceCheck(ctx, claimed2.AcceptanceCheck, AcceptanceCheckFinish{
+		State: domain.AcceptanceCheckUnavailable, Summary: "missing test runner again",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "waive-check", Actor: domain.RequestOwner, RequestID: reqID, CheckID: "integ_1"}, uuid.NewV4().String(), RequestInput{
+		CriteriaVersion: 1, Revision: rev1, Scope: "staging", Reason: "verified manually on staging",
+	}); err != nil {
+		t.Fatalf("owner waive-check on direct request failed: %v", err)
+	}
+	var cardPhase string
+	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, reqID, card.ID).Scan(&cardPhase); err != nil || cardPhase != "idle" {
+		t.Fatalf("owner waive-check must unblock direct card, got phase=%q err=%v", cardPhase, err)
+	}
+	if _, err := s.ReadRequest(ctx, RequestTarget{Action: "reviews", Actor: card.ID, RequestID: reqID}, RequestQuery{}); err == nil {
+		t.Fatal("direct developer MUST NOT read raw review list over HTTP")
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "message", Actor: card.ID, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "hello coord",
+	}); err == nil {
+		t.Fatal("direct developer MUST NOT send messages to coordinator")
+	}
+	if closed, err := s.DirectCloseRequest(ctx, reqID, rev1, []domain.VerifiedCard{{CardID: card.ID, Version: card.Version + 3, Revision: rev1}}, "", "direct mode verified: acceptance_checks waived by owner", policy, nil); err != nil || !closed {
+		t.Fatalf("direct close after owner waiver failed: closed=%v err=%v", closed, err)
+	}
+}
+
+func TestDirectOwnerReviewRetryAndUnservicedTechOpReconcile(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	proj := mustCreateProjectWithReviewMode(t, s, "direct-owner-retry", domain.ReviewModeRevmux)
+	rev1 := strings.Repeat("8", 40)
+
+	resCreate, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj.ID, Goal: "direct owner review retry", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(resCreate.Body, &req)
+	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))
+	card, _, err := s.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: card.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: card.Version + 1, Revision: rev1})
+	if ok, err := s.DirectAcceptCard(ctx, req.ID, card.ID, card.Version+2, rev1, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard: ok=%v err=%v", ok, err)
+	}
+	verifiedCards := []domain.VerifiedCard{{CardID: card.ID, Version: card.Version + 3, Revision: rev1}}
+	rv1, ok, err := s.DirectStartFinalReview(ctx, req.ID, rev1, verifiedCards, ReviewPolicy{MaxRounds: 3, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final"}, nil)
+	if err != nil || !ok {
+		t.Fatalf("DirectStartFinalReview: ok=%v err=%v", ok, err)
+	}
+	claimedRV, err := s.ClaimProjectWork(ctx, proj.ID, ProjectWorkClaimOptions{ReviewMaxRounds: 3})
+	if err != nil || claimedRV == nil || claimedRV.Review == nil {
+		t.Fatalf("claim review: %+v err=%v", claimedRV, err)
+	}
+	if err := s.RecoverReviews(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertDirectOwnerReviewRetryAndUnserviced(t, s, req.ID, card.ID, rv1.ID, rev1)
+}
+
+func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, cardID, rv1ID, rev1 string) {
+	t.Helper()
+	ctx := t.Context()
+	revPolicy := &ReviewPolicy{MaxRounds: 3, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final"}
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: rev1, Verification: "owner retry", CardVersions: []string{cardID + "@4"},
+	}, &RequestCommitGuard{ReviewPolicy: revPolicy}); err == nil {
+		t.Fatal("direct owner request-review without retry_of must fail closed")
+	}
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: rev1, Verification: "owner retry after restart", CardVersions: []string{cardID + "@4"}, RetryOf: rv1ID,
+	}, &RequestCommitGuard{ReviewPolicy: revPolicy}); err != nil {
+		t.Fatalf("direct owner request-review with retry_of failed: %v", err)
+	}
+	var cardPhase string
+	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, reqID, cardID).Scan(&cardPhase); err != nil || cardPhase != "idle" {
+		t.Fatalf("direct owner review retry must release card block, got phase=%q err=%v", cardPhase, err)
+	}
+	proj2 := mustCreateProject(t, s, "unserviced-tech-op")
+	req2, card2 := setupSubmittedCardForTechOpTest(t, s, proj2, rev1)
+	op := mustCreateTechOpV44(t, s, req2.ID, card2.ID, card2.Version, rev1, domain.TechOpKindCandidateReview, TechOpPolicy{MaxReviewRounds: 2})
+	if err := s.ReconcileUnservicedTechOps(ctx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := s.ListRequestTechOps(ctx, RequestTarget{Actor: domain.RequestOwner, RequestID: req2.ID})
+	if err != nil || len(ops) != 1 || ops[0].ID != op.ID || ops[0].Status != domain.TechOpStatusUnavailable || ops[0].BudgetConsumed {
+		t.Fatalf("expected unserviced queued tech op reconciled to unavailable (budget_consumed=false), got %+v err=%v", ops, err)
 	}
 }

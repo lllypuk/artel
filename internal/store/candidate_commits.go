@@ -331,6 +331,21 @@ func (s *Store) CompleteCandidateCommitIntent(
 	finalStatus domain.CandidateCommitStatus,
 	obs ACPTurnFinish,
 ) (domain.CandidateCommitIntent, error) {
+	return s.CompleteCandidateCommitIntentWithVerifier(ctx, intentID, finalStatus, obs, false)
+}
+
+// CompleteCandidateCommitIntentWithVerifier atomically transitions an open
+// candidate commit intent into applied or reconciled, submits/resubmits the
+// card onto target_sha, auto-queues candidate_check when either a durable
+// binding or a static runtime delivery_checks verifier is configured, and
+// closes the developer's active ACP claim cleanly without triggering no_handoff.
+func (s *Store) CompleteCandidateCommitIntentWithVerifier(
+	ctx context.Context,
+	intentID string,
+	finalStatus domain.CandidateCommitStatus,
+	obs ACPTurnFinish,
+	hasRuntimeDeliveryChecks bool,
+) (domain.CandidateCommitIntent, error) {
 	if !observerUUID(intentID) {
 		return domain.CandidateCommitIntent{}, domain.Invalid("canonical intent UUID required")
 	}
@@ -363,7 +378,7 @@ func (s *Store) CompleteCandidateCommitIntent(
 	intent.Status = finalStatus
 	intent.UpdatedAt = now
 
-	if err := finalizeCardSubmissionForIntentTx(ctx, tx, s.CallbackClients(), intent, now); err != nil {
+	if err := finalizeCardSubmissionForIntentTx(ctx, tx, s.CallbackClients(), intent, now, hasRuntimeDeliveryChecks); err != nil {
 		return domain.CandidateCommitIntent{}, err
 	}
 	if err := closeClaimedAssignmentForIntentTx(ctx, tx, s.CallbackClients(), intent, obs, "", nowTime, now); err != nil {
@@ -423,6 +438,7 @@ func finalizeCardSubmissionForIntentTx(
 	clients *domain.CallbackClientRegistry,
 	intent domain.CandidateCommitIntent,
 	now string,
+	hasRuntimeDeliveryChecks bool,
 ) error {
 	t := requestTx{
 		ctx: ctx,
@@ -467,9 +483,13 @@ func finalizeCardSubmissionForIntentTx(
 	if err != nil {
 		return err
 	}
-	hasDeliveryChecks, err := hasProjectDeliveryCheckBindingTx(ctx, tx, req.ProjectID)
-	if err != nil {
-		return err
+	hasDeliveryChecks := hasRuntimeDeliveryChecks
+	if !hasDeliveryChecks {
+		var err error
+		hasDeliveryChecks, err = hasProjectDeliveryCheckBindingTx(ctx, tx, req.ProjectID)
+		if err != nil {
+			return err
+		}
 	}
 	if hasDeliveryChecks {
 		activeOp, activeErr := hasActiveTechOpTx(ctx, tx, intent.RequestID)

@@ -1346,6 +1346,9 @@ func dirLooksLikeGitRepository(dir string) bool {
 }
 
 func (w *RequestWorkspaces) allowUnpinnedManualNonGitCreate(in store.RequestInput, plan store.RequestMutationPlan, vErr error) bool {
+	if in.ExecutionMode == domain.ExecutionModeDirect {
+		return false
+	}
 	if in.ExpectedHead != "" || plan.HasACPBinding || w.hasConfiguredACPProject(plan.ProjectID) {
 		return false
 	}
@@ -1371,6 +1374,9 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 	policy *store.ReviewPolicy,
 	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
+	if in.ExecutionMode == domain.ExecutionModeDirect && !plan.HasACPBinding && !w.hasConfiguredACPProject(plan.ProjectID) {
+		return store.Result{}, domain.Conflict("direct execution mode requires a configured ACP developer profile for the project")
+	}
 	baseRev, repoCommonDir, _, vErr := w.currentManager().InspectCreateBase(ctx, plan.ProjectRoot)
 	guard := &store.RequestCommitGuard{
 		ReviewPolicy:      policy,

@@ -339,10 +339,7 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 			recipient = ""
 		}
 	case domain.RequestDecision:
-		if t.Action == "answer" {
-			recipient = v.Author
-		}
-		handoff = true
+		recipient, handoff, completed = t.decisionSchedule(v)
 	case domain.RequestReview:
 		handoff = true
 		completed = true
@@ -360,6 +357,13 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		return err
 	}
 	return nil
+}
+
+func (t *requestTx) decisionSchedule(v domain.RequestDecision) (recipient string, handoff, completed bool) {
+	if t.Action == "answer" {
+		recipient = v.Author
+	}
+	return recipient, true, t.Action == "ask" && t.request.IsDirectMode()
 }
 
 // scheduleChannelMessageTx applies the standard addressed-message scheduling in

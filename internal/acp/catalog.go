@@ -523,9 +523,12 @@ func VerifyReviewProfileBinding(cfg *ReviewConfig, binding domain.ProjectACPBind
 }
 
 // VerifyResearchProfileBinding checks at dispatch time that project's research
-// and coordinator profiles still match the durable binding versions.
+// and optional coordinator profiles still match the durable binding versions.
 func VerifyResearchProfileBinding(proj Project, binding domain.ProjectACPBinding) error {
-	if !binding.HasCoordinator() || !proj.HasCoordinator() || proj.Coordinator.Version() != binding.Coordinator.Version {
+	if binding.HasCoordinator() != proj.HasCoordinator() {
+		return errors.New("bound coordinator profile presence mismatch")
+	}
+	if binding.HasCoordinator() && proj.Coordinator.Version() != binding.Coordinator.Version {
 		return errors.New("bound coordinator profile version mismatch")
 	}
 	if binding.Research == nil {

@@ -446,19 +446,23 @@ func handoffQuietEndTurn(row acpAssignmentFinishRow, a *ACPAssignment, setupReas
 }
 
 func handoffRecoveryRequestTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (string, bool, error) {
-	var protocol, state, projectRoot, queueWorkspace string
+	var protocol, state, projectRoot, queueWorkspace, executionMode string
 	var archived bool
 	err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(r.record,'$.protocol_version'),''),
- json_extract(r.record,'$.state'),p.archived,p.root_path,coalesce(q.workspace,'')
+ json_extract(r.record,'$.state'),p.archived,p.root_path,coalesce(q.workspace,''),
+ coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')
  FROM work_requests r
  JOIN projects p ON p.id=r.project_id
  LEFT JOIN acp_request_queue q ON q.request_id=r.id
- WHERE r.id=?`, a.RequestID).Scan(&protocol, &state, &archived, &projectRoot, &queueWorkspace)
+ WHERE r.id=?`, a.RequestID).Scan(&protocol, &state, &archived, &projectRoot, &queueWorkspace, &executionMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
+	}
+	if executionMode == domain.ExecutionModeDirect {
+		return "", false, nil
 	}
 	if protocol != domain.RequestProtocolReviewFlow {
 		return "", false, nil

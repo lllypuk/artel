@@ -890,14 +890,20 @@ func awaitCommandIO(ctx context.Context, outCh, errCh, statusCh <-chan pipeReadR
 // RunSupervisedCommand executes a non-ACP command under a dedicated subreaper
 // supervisor, capturing bounded stdout and stderr and reaping all descendants
 // on completion, cancellation, or timeout.
+var (
+	// ErrSupervisedPreSpawn marks confirmed failures before the command
+	// supervisor process ever starts (validation, pipe setup, or cmd.Start).
+	ErrSupervisedPreSpawn = errors.New("supervised command failed before spawn")
+)
+
 func RunSupervisedCommand(ctx context.Context, cfg SupervisedCommand) (SupervisedResult, error) {
 	maxOut, maxErr, err := validateSupervisedCommand(ctx, cfg)
 	if err != nil {
-		return SupervisedResult{}, err
+		return SupervisedResult{}, fmt.Errorf("%w: %w", ErrSupervisedPreSpawn, err)
 	}
 	pipes, err := openCommandPipes()
 	if err != nil {
-		return SupervisedResult{}, err
+		return SupervisedResult{}, fmt.Errorf("%w: %w", ErrSupervisedPreSpawn, err)
 	}
 	cmd := exec.Command("/proc/self/exe") //nolint:noctx // Close the lifetime writer to cancel; the supervisor must survive to reap children.
 	cmd.Args[0] = commandSupervisorName
@@ -911,7 +917,7 @@ func RunSupervisedCommand(ctx context.Context, cfg SupervisedCommand) (Supervise
 	}
 	if err = cmd.Start(); err != nil {
 		pipes.closeAll()
-		return SupervisedResult{}, errors.New("could not start command supervisor")
+		return SupervisedResult{}, fmt.Errorf("%w: could not start command supervisor", ErrSupervisedPreSpawn)
 	}
 	pipes.closeChildSides()
 	defer pipes.closeParentSides()

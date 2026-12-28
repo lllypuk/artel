@@ -421,11 +421,17 @@ func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (in
    WHERE bq.project_id=? AND acbusy.state='running'
     AND `+requestSupportedProtocolSQL+`)
   +
+  (SELECT count(*) FROM request_tech_ops tobusy
+   JOIN acp_request_queue bq ON bq.request_id=tobusy.request_id
+   JOIN work_requests r ON r.id=tobusy.request_id
+   WHERE bq.project_id=? AND tobusy.status='running'
+    AND `+requestSupportedProtocolSQL+`)
+  +
   (SELECT count(*) FROM background_operations obusy
    WHERE obusy.project_id=? AND obusy.state IN ('setup','running'))
   +
   (SELECT count(*) FROM merge_train_items mtbusy
-   WHERE mtbusy.project_id=? AND mtbusy.state IN ('assembling','verifying'))`, projectID, projectID, projectID, projectID, projectID).Scan(&active)
+   WHERE mtbusy.project_id=? AND mtbusy.state IN ('assembling','verifying'))`, projectID, projectID, projectID, projectID, projectID, projectID).Scan(&active)
 	return active, err
 }
 
@@ -1416,7 +1422,7 @@ func (s *Store) commitSelectedCandidateTx(
 	case "acceptance_check":
 		return s.commitAcceptanceCheckClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
 	case "tech_op":
-		return s.commitTechOpClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
+		return s.commitTechOpClaimTx(ctx, tx, projectID, cand, candRepoDir, now, maxRounds)
 	case "request_research":
 		return s.commitRequestResearchClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
 	default:
@@ -1432,10 +1438,17 @@ func (s *Store) commitTechOpClaimTx(
 	cand workCandidate,
 	candRepoDir string,
 	now time.Time,
+	maxRounds int,
 ) (*ClaimedProjectWork, bool, error) {
-	claimed, err := claimTechOpCandidateTx(ctx, tx, projectID, cand.reviewID, cand.reqID, now)
+	claimed, retryNext, err := claimTechOpCandidateTx(ctx, tx, s.CallbackClients(), projectID, cand.reviewID, cand.reqID, now, maxRounds)
 	if err != nil {
 		return nil, false, err
+	}
+	if retryNext {
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
 	}
 	if claimed == nil {
 		return nil, false, nil

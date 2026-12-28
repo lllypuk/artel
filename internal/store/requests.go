@@ -190,20 +190,16 @@ func (t *requestTx) authorize() error {
 
 func (t *requestTx) authorizeDirectAction() error {
 	switch t.Action {
-	case "start", "close", "request-review", "add-card", "approve-card":
+	case "start", "close", "add-card", "approve-card":
 		return requestDenied()
+	case "request-review", "run-checks", "answer", "credential", "waive-check", "reviews", "review":
+		return requireActorEqual(t.Actor, domain.RequestOwner)
 	case "ask":
 		if t.Actor == domain.Coordinator || t.Actor == domain.RequestOwner {
 			return requestDenied()
 		}
-	case "run-checks", "answer", "credential", "waive-check":
-		if t.Actor != domain.RequestOwner {
-			return requestDenied()
-		}
 	case "move":
-		if t.Actor != t.CardID {
-			return requestDenied()
-		}
+		return requireActorEqual(t.Actor, t.CardID)
 	case "card", "transitions":
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
@@ -212,6 +208,13 @@ func (t *requestTx) authorizeDirectAction() error {
 		if t.Actor != t.CardID || t.Actor == domain.RequestOwner || t.Actor == domain.Coordinator {
 			return requestDenied()
 		}
+	}
+	return nil
+}
+
+func requireActorEqual(actor, want string) error {
+	if actor != want {
+		return requestDenied()
 	}
 	return nil
 }
@@ -1647,6 +1650,9 @@ func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error
 func (t *requestTx) message(in RequestInput) (any, error) {
 	if !validResultText(in.Text, 8192, true) || in.Recipient == t.Actor {
 		return nil, domain.Invalid("message text and distinct recipient required")
+	}
+	if t.request.IsDirectMode() && in.Recipient == domain.Coordinator {
+		return nil, domain.Conflict("coordinator recipient is unavailable in direct execution mode")
 	}
 	var responderKind domain.ExternalAssistanceSource
 	if in.ResponderKind != "" {

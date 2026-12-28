@@ -226,10 +226,12 @@ type projectSlotHandle struct {
 }
 
 type projectWorkerEntry struct {
-	id          string
-	wake        chan struct{}
-	slots       []*projectSlotHandle
-	activeSlots int
+	id                   string
+	wake                 chan struct{}
+	slots                []*projectSlotHandle
+	activeSlots          int
+	directMu             sync.Mutex
+	directPrepareBackoff map[string]time.Time
 }
 
 type repoFairState struct {
@@ -1038,7 +1040,14 @@ func (p *acpWorkerPool) claimAndRunSlotWork(
 }
 
 func (p *acpWorkerPool) stepSlotDirectRequests(ctx context.Context, entry *projectWorkerEntry, snap *ACPRuntimeSnapshot, proj acp.Project) bool {
-	progressed, dErr := p.w.stepDirectProjectRequests(ctx, snap, entry.id, proj, p.workspaces)
+	if !entry.directMu.TryLock() {
+		return true
+	}
+	defer entry.directMu.Unlock()
+	if entry.directPrepareBackoff == nil {
+		entry.directPrepareBackoff = make(map[string]time.Time)
+	}
+	progressed, dErr := p.w.stepDirectProjectRequests(ctx, snap, entry.id, proj, p.workspaces, entry.directPrepareBackoff)
 	if dErr != nil {
 		if ctx.Err() == nil {
 			p.recordFatal(dErr)
@@ -1813,20 +1822,11 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 		}}
 	transportCfg := configureTurnMCPBridge(&turn, p, artelctl, w.Endpoint, file, a, planningSkill)
 	defer cleanupTurnMCPStatus(transportCfg.statusFile)
-	if a.Participant == domain.Coordinator {
-		prop, ok, propErr := w.Database.ApprovedRequestProposal(ctx, a.RequestID)
-		if propErr != nil {
-			return "approved plan proposal unavailable for coordinator turn", store.ACPTurnFinish{
-				ProfileKey:  key,
-				FailureKind: acp.FailurePreflight,
-			}, key, store.ACPTurnStart{}, nil
-		}
-		if ok {
-			turn.Prompt = appendApprovedPlanProposal(turn.Prompt, prop)
-			if turn.MCPPrompt != "" {
-				turn.MCPPrompt = appendApprovedPlanProposal(turn.MCPPrompt, prop)
-			}
-		}
+	if errMsg := w.injectApprovedProposalForTurn(ctx, a, &turn); errMsg != "" {
+		return errMsg, store.ACPTurnFinish{
+			ProfileKey:  key,
+			FailureKind: acp.FailurePreflight,
+		}, key, store.ACPTurnStart{}, nil
 	}
 	if w.ClaimActivity != nil {
 		w.ClaimActivity.Begin(a.Claim)

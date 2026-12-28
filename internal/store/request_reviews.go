@@ -406,6 +406,9 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	if policy.Unavailable {
 		return domain.Conflict("trusted revmux review worker is not configured for project")
 	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner {
+		return t.validateDirectOwnerReviewRetryPreconditions(in)
+	}
 	blocked, err := t.isRequestBlocked()
 	if err != nil {
 		return err
@@ -527,7 +530,76 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 	if err := supersedeReviewBlockCallbacksTx(t.ctx, t.tx, t.RequestID, t.now, domain.CallbackSupersededReviewSuperseded); err != nil {
 		return domain.RequestReview{}, err
 	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner && in.RetryOf != "" {
+		if err := t.releaseDirectReviewBlockForRetryTx(in.RetryOf); err != nil {
+			return domain.RequestReview{}, err
+		}
+	}
 	return rv, nil
+}
+
+func (t *requestTx) validateDirectOwnerReviewRetryPreconditions(in RequestInput) error {
+	if in.RetryOf == "" {
+		return domain.Conflict("direct-mode owner review retry requires explicit retry_of")
+	}
+	var openDecision bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", t.RequestID).Scan(&openDecision); err != nil {
+		return err
+	}
+	if openDecision {
+		return domain.Conflict("request has an open owner decision")
+	}
+	var activeDev bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))", t.RequestID).Scan(&activeDev); err != nil {
+		return err
+	}
+	if activeDev {
+		return domain.Conflict("request has an active assignment turn")
+	}
+	participant, _, err := reviewBlockParticipantAndDirectTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	var otherBlocked bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase='blocked' AND participant!=?)", t.RequestID, participant).Scan(&otherBlocked); err != nil {
+		return err
+	}
+	if otherBlocked {
+		return domain.Conflict("request is blocked pending owner recovery for another assignment")
+	}
+	var cardBlocked bool
+	if participant != "" {
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')", t.RequestID, participant).Scan(&cardBlocked); err != nil {
+			return err
+		}
+	}
+	if cardBlocked {
+		origin, err := lookupLatestParticipantBlockOriginTx(t.ctx, t.tx, t.RequestID, participant)
+		if err != nil {
+			return err
+		}
+		if !origin.Known || origin.BlockSource != domain.RequestBlockSourceReview || origin.ReviewID != in.RetryOf {
+			return domain.Conflict("request is blocked by another workflow stage; cannot retry review")
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
+	participant, _, err := reviewBlockParticipantAndDirectTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || participant == "" {
+		return err
+	}
+	origin, err := lookupLatestParticipantBlockOriginTx(t.ctx, t.tx, t.RequestID, participant)
+	if err != nil {
+		return err
+	}
+	if !origin.Known || origin.BlockSource != domain.RequestBlockSourceReview || origin.ReviewID != retryOf {
+		return nil
+	}
+	_, err = t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+ WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, participant)
+	return err
 }
 
 func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {

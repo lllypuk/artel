@@ -482,6 +482,7 @@ func assertDirectClosedLoopResults(t *testing.T, h v44AppHarness, projID, reqID 
 	if len(cards) != 1 || cards[0].State != "done" {
 		t.Fatalf("expected 1 card in done state, got %+v", cards)
 	}
+	assertDirectCloseResultAndEvent(t, h, reqID, finalReq, cards[0].Revision)
 	decFinal, _ := h.db.ReadRequest(ctx, store.RequestTarget{Action: "decisions", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{})
 	if len(decFinal.(store.RequestPage).Items) != 1 {
 		t.Fatalf("expected exactly 1 total owner question, got %d", len(decFinal.(store.RequestPage).Items))
@@ -489,6 +490,34 @@ func assertDirectClosedLoopResults(t *testing.T, h v44AppHarness, projID, reqID 
 	kb, err := h.db.KanbanTasks(ctx, store.KanbanTasksQuery{ProjectID: projID})
 	if err != nil || len(kb.Tasks) != 1 || kb.Tasks[0].ExecutionMode != domain.ExecutionModeDirect || kb.Tasks[0].ResponsibleRole == domain.Coordinator {
 		t.Fatalf("unexpected direct Kanban projection: %+v err=%v", kb.Tasks, err)
+	}
+}
+
+func assertDirectCloseResultAndEvent(t *testing.T, h v44AppHarness, reqID string, finalReq domain.Request, wantRev string) {
+	t.Helper()
+	if finalReq.Result.Revision != wantRev {
+		t.Fatalf("close result revision %q must match exact final card revision %q", finalReq.Result.Revision, wantRev)
+	}
+	if !strings.Contains(finalReq.Result.Verification, "candidate_check passed") ||
+		!strings.Contains(finalReq.Result.Verification, "revmux review passed") ||
+		!strings.Contains(finalReq.Result.Verification, "acceptance_checks passed") {
+		t.Fatalf("expected factual verification report with all 3 gates, got %q", finalReq.Result.Verification)
+	}
+	if strings.Contains(finalReq.Result.Summary, "direct mode verified:") {
+		t.Fatalf("close result summary must not contain swapped verification string, got %q", finalReq.Result.Summary)
+	}
+	evPage, err := h.db.RequestEvents(t.Context(), store.RequestEventQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatalf("RequestEvents: %v", err)
+	}
+	var completedEvs []domain.RequestEvent
+	for _, ev := range evPage.Events {
+		if ev.Kind == domain.RequestEventRequestCompleted {
+			completedEvs = append(completedEvs, ev)
+		}
+	}
+	if len(completedEvs) != 1 || completedEvs[0].Revision != wantRev {
+		t.Fatalf("expected exactly 1 request_completed event on exact final revision %q, got %+v", wantRev, completedEvs)
 	}
 }
 

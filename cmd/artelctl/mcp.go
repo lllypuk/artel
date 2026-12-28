@@ -1582,11 +1582,8 @@ var mcpToolCatalog = []mcpToolSpec{
 		Method:          http.MethodGet,
 		PathSuffix:      "/tech-ops",
 		CoordinatorOnly: true,
-		Schema: mcpSchema(map[string]any{
-			"after": mcpIntProp("Optional integer pagination cursor from next_after"),
-			"limit": mcpIntProp("Optional maximum items to return"),
-		}),
-		AllowedArgs: mcpAllowed("after", "limit"),
+		Schema:          mcpSchema(nil),
+		AllowedArgs:     mcpAllowed(),
 	},
 	{
 		Name:            "artel_run_tech_op",

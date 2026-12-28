@@ -91,10 +91,13 @@ func migrateV44(ctx context.Context, tx *sql.Tx, version int) error {
 	return requireSchemaQueries(ctx, tx, v44SchemaQueries, "invalid v44 tech ops and direct mode schema")
 }
 
-// TechOpPolicy configures review-round and auto-rework budgets for request_tech_ops.
+// TechOpPolicy configures review-round, auto-rework, and worker-availability
+// rules for request_tech_ops.
 type TechOpPolicy struct {
 	MaxReviewRounds       int
 	MaxAutoReworkAttempts int
+	CheckUnavailable      bool
+	ReviewUnavailable     bool
 }
 
 func normalizeTechOpPolicy(p TechOpPolicy) TechOpPolicy {
@@ -184,6 +187,7 @@ func scanRequestTechOp(scan func(dest ...any) error) (domain.RequestTechOp, erro
 	return op, nil
 }
 
+const selectTechOpColumnsNoPrefix = `t.id,t.request_id,t.card_id,t.card_version,t.revision,t.kind,t.attempt_no,t.profile_name,t.profile_version,t.claim,t.status,t.budget_consumed,t.summary,t.findings_json,t.error_code,t.block_event_id,t.blocked_participant,t.created_at,t.started_at,t.finished_at,t.updated_at`
 const selectTechOpColumns = `SELECT id,request_id,card_id,card_version,revision,kind,attempt_no,profile_name,profile_version,claim,status,budget_consumed,summary,findings_json,error_code,block_event_id,blocked_participant,created_at,started_at,finished_at,updated_at FROM request_tech_ops`
 
 func loadTechOpByIDTx(ctx context.Context, tx *sql.Tx, requestID, opID string) (domain.RequestTechOp, bool, error) {
@@ -443,17 +447,31 @@ func validateTechOpCreationPreconditionsTx(
 	if card.Revision != revision {
 		return domain.RequestCard{}, domain.Conflict("card revision mismatch")
 	}
-	if kind == domain.TechOpKindCandidateReview {
-		policy = normalizeTechOpPolicy(policy)
-		used, err := countUsedReviewRoundsTx(t.ctx, t.tx, t.RequestID)
-		if err != nil {
-			return domain.RequestCard{}, err
-		}
-		if used >= policy.MaxReviewRounds {
-			return domain.RequestCard{}, domain.Conflict("review round limit reached")
-		}
+	if err := validateTechOpPolicyTx(t, kind, policy); err != nil {
+		return domain.RequestCard{}, err
 	}
 	return card, nil
+}
+
+func validateTechOpPolicyTx(t *requestTx, kind domain.TechOpKind, policy TechOpPolicy) error {
+	if kind == domain.TechOpKindCandidateCheck && policy.CheckUnavailable {
+		return domain.Conflict("trusted delivery_checks worker is not configured for project")
+	}
+	if kind != domain.TechOpKindCandidateReview {
+		return nil
+	}
+	if policy.ReviewUnavailable {
+		return domain.Conflict("trusted revmux review worker is not configured for project")
+	}
+	policy = normalizeTechOpPolicy(policy)
+	used, err := countUsedReviewRoundsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if used >= policy.MaxReviewRounds {
+		return domain.Conflict("review round limit reached")
+	}
+	return nil
 }
 
 // countUsedReviewRoundsTx counts all review rounds consumed across both
@@ -583,6 +601,15 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
 	if ownedBlockParticipant != "" {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
  WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant); err != nil {
+			return domain.RequestTechOp{}, err
+		}
+		if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, "tech_op_retried"); err != nil {
+			return domain.RequestTechOp{}, err
+		}
+		if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, "tech_op_retried"); err != nil {
+			return domain.RequestTechOp{}, err
+		}
+		if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, "tech_op_retried"); err != nil {
 			return domain.RequestTechOp{}, err
 		}
 	}
@@ -774,56 +801,169 @@ func (s *Store) RecoverTechOps(ctx context.Context) error {
 	return tx.Commit()
 }
 
+// ReconcileUnservicedTechOps transitions any queued request_tech_ops whose
+// project no longer has a configured verifier worker on daemon startup to a
+// recoverable unavailable state without consuming review budget.
+func (s *Store) ReconcileUnservicedTechOps(ctx context.Context, servicedChecks, servicedReviews map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+selectTechOpColumnsNoPrefix+`, r.project_id
+ FROM request_tech_ops t
+ JOIN work_requests r ON r.id=t.request_id
+ WHERE t.status='queued'
+ ORDER BY t.rowid ASC`)
+	if err != nil {
+		return err
+	}
+	type unservicedOp struct {
+		op        domain.RequestTechOp
+		projectID string
+	}
+	var list []unservicedOp
+	for rows.Next() {
+		var op domain.RequestTechOp
+		var kind, status, findingsRaw, projectID string
+		var consumed int
+		if err := rows.Scan(
+			&op.ID, &op.RequestID, &op.CardID, &op.CardVersion, &op.Revision,
+			&kind, &op.AttemptNo, &op.ProfileName, &op.ProfileVersion, &op.Claim,
+			&status, &consumed, &op.Summary, &findingsRaw, &op.ErrorCode,
+			&op.BlockEventID, &op.BlockedParticipant,
+			&op.CreatedAt, &op.StartedAt, &op.FinishedAt, &op.UpdatedAt,
+			&projectID,
+		); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		op.Kind = domain.TechOpKind(kind)
+		op.Status = domain.TechOpStatus(status)
+		op.BudgetConsumed = consumed == 1
+		if op.Kind == domain.TechOpKindCandidateCheck && servicedChecks[projectID] {
+			continue
+		}
+		if op.Kind == domain.TechOpKindCandidateReview && servicedReviews[projectID] {
+			continue
+		}
+		list = append(list, unservicedOp{op: op, projectID: projectID})
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	for _, item := range list {
+		op := item.op
+		errCode := "delivery_checks_unavailable"
+		summary := "trusted delivery_checks worker is not configured for project on daemon startup"
+		if op.Kind == domain.TechOpKindCandidateReview {
+			errCode = "review_worker_unavailable"
+			summary = "trusted revmux review worker is not configured for project on daemon startup"
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='unavailable', claim='', budget_consumed=0, error_code=?, summary=?, finished_at=?, updated_at=?
+ WHERE id=? AND status='queued'`, errCode, summary, now, now, op.ID); err != nil {
+			return err
+		}
+		op.Status = domain.TechOpStatusUnavailable
+		op.ErrorCode = errCode
+		op.Summary = summary
+		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", op.RequestID))
+		if err != nil {
+			return err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, op.RequestID, now, fmt.Sprintf("Technical operation %s (%s, attempt %d) stopped on daemon startup: %s. Configure the verifier and retry explicitly.", op.Kind, op.ID, op.AttemptNo, summary)); err != nil {
+			return err
+		}
+		if err := blockTechOpParticipantTx(ctx, tx, s.CallbackClients(), req, op, summary, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func claimTechOpCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
+	clients *domain.CallbackClientRegistry,
 	projectID, opID, reqID string,
 	now time.Time,
-) (*ClaimedTechOp, error) {
+	maxRounds int,
+) (*ClaimedTechOp, bool, error) {
 	op, found, err := loadTechOpByIDTx(ctx, tx, reqID, opID)
 	if err != nil || !found || op.Status != domain.TechOpStatusQueued {
-		return nil, err
+		return nil, false, err
 	}
 	ws, hasWS, err := loadRequestWorkspace(ctx, tx, reqID)
 	if err != nil || !hasWS || ws.State != RequestWorkspaceReady {
-		return nil, err
+		return nil, false, err
 	}
 	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", reqID))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if req.State != "in_progress" {
-		return nil, nil
+		return nil, false, nil
+	}
+	usedRounds, err := countUsedReviewRoundsTx(ctx, tx, reqID)
+	if err != nil {
+		return nil, false, err
+	}
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	if op.Kind == domain.TechOpKindCandidateReview {
+		maxRounds = normalizeReviewMaxRounds(maxRounds)
+		if usedRounds >= maxRounds {
+			summary := fmt.Sprintf("candidate_review stopped before launch: shared review round limit (%d) reached", maxRounds)
+			if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='unavailable', claim='', budget_consumed=0, error_code='review_round_limit_reached', summary=?, finished_at=?, updated_at=?
+ WHERE id=? AND status='queued'`, summary, nowStr, nowStr, op.ID); err != nil {
+				return nil, false, err
+			}
+			op.Status = domain.TechOpStatusUnavailable
+			op.ErrorCode = "review_round_limit_reached"
+			op.Summary = summary
+			if err := postReviewOwnerNotice(ctx, tx, reqID, nowStr, summary); err != nil {
+				return nil, false, err
+			}
+			if err := blockTechOpParticipantTx(ctx, tx, clients, req, op, summary, nowStr); err != nil {
+				return nil, false, err
+			}
+			return nil, true, nil
+		}
 	}
 	claim := uuid.NewV4().String()
-	nowStr := now.UTC().Format(time.RFC3339Nano)
 	res, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
  SET status='running', claim=?, started_at=?, updated_at=?
  WHERE id=? AND status='queued'`, claim, nowStr, nowStr, op.ID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return nil, err
+		return nil, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, reqID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	op.Status = domain.TechOpStatusRunning
 	op.Claim = claim
 	op.StartedAt = nowStr
 	op.UpdatedAt = nowStr
-	usedRounds, err := countUsedReviewRoundsTx(ctx, tx, reqID)
-	if err != nil {
-		return nil, err
-	}
 	return &ClaimedTechOp{
 		ProjectID:        projectID,
 		Op:               op,
 		Workspace:        ws,
 		Request:          req,
 		UsedReviewRounds: usedRounds,
-	}, nil
+	}, false, nil
 }
 
 // RecordTechOpProfile pins the resolved profile name and version on a running
@@ -900,7 +1040,10 @@ func (s *Store) FinishTechOp(ctx context.Context, opID, claim string, fin TechOp
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
 	findingsJSON := marshalTechOpFindings(fin.Findings)
 	budgetInt := 0
-	if op.BudgetConsumed || fin.BudgetConsumed {
+	if fin.Status == domain.TechOpStatusUnavailable && !fin.BudgetConsumed {
+		// Confirmed pre-spawn failure (no child process ever launched) does not spend a review round.
+		budgetInt = 0
+	} else if op.BudgetConsumed || fin.BudgetConsumed {
 		budgetInt = 1
 	}
 
@@ -1185,24 +1328,23 @@ func blockTechOpParticipantTx(
  ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, participant); err != nil {
 		return err
 	}
+	// Use BlockSource=acp with a dedicated techop:<op.ID> source identity so
+	// final-gate review/acceptance consumers never look up a tech-op UUID in
+	// request_reviews or request_acceptance_runs, while still materializing all
+	// bound notifications, callbacks, and block reactions atomically.
 	ev := domain.RequestEvent{
 		EventID:     uuid.NewV4().String(),
 		Kind:        domain.RequestEventWorkBlocked,
 		RequestID:   req.ID,
 		ProjectID:   req.ProjectID,
 		OccurredAt:  now,
+		BlockSource: domain.RequestBlockSourceACP,
 		Participant: participant,
 	}
-	if op.Kind == domain.TechOpKindCandidateReview {
-		ev.BlockSource = domain.RequestBlockSourceReview
-		ev.ReviewID = op.ID
-		ev.ReviewState = mapTechOpStatusToReviewBlockState(op.Status, op.ErrorCode)
-	} else {
-		ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
-		ev.CheckRunID = op.ID
-		ev.CheckState = mapTechOpStatusToCheckBlockState(op.Status)
-	}
 	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
+		return err
+	}
+	if err := materializeBoundWorkBlockSignalsTx(ctx, tx, clients, req.ID, now, "techop:"+op.ID, ev); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
@@ -1211,34 +1353,4 @@ func blockTechOpParticipantTx(
 		return err
 	}
 	return nil
-}
-
-func mapTechOpStatusToReviewBlockState(st domain.TechOpStatus, errCode string) string {
-	switch st {
-	case domain.TechOpStatusInterrupted:
-		return string(domain.RequestReviewInterrupted)
-	case domain.TechOpStatusFailed:
-		if errCode == "review_degraded" {
-			return string(domain.RequestReviewDegraded)
-		}
-		if errCode == "review_error" {
-			return string(domain.RequestReviewError)
-		}
-		return string(domain.RequestReviewFailed)
-	default:
-		return string(domain.RequestReviewError)
-	}
-}
-
-func mapTechOpStatusToCheckBlockState(st domain.TechOpStatus) string {
-	switch st {
-	case domain.TechOpStatusInterrupted:
-		return string(domain.AcceptanceCheckInterrupted)
-	case domain.TechOpStatusUnavailable:
-		return string(domain.AcceptanceCheckUnavailable)
-	case domain.TechOpStatusFailed:
-		return string(domain.AcceptanceCheckFailed)
-	default:
-		return string(domain.AcceptanceCheckError)
-	}
 }

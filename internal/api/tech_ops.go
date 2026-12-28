@@ -23,7 +23,9 @@ func mountRequestTechOps(mux *http.ServeMux, s *store.Store, runtime *app.ACPRun
 
 func techOpPolicyForRequest(r *http.Request, s *store.Store, runtime *app.ACPRuntime, requestID string) store.TechOpPolicy {
 	policy := store.TechOpPolicy{
-		MaxReviewRounds: store.DefaultReviewMaxRounds,
+		MaxReviewRounds:   store.DefaultReviewMaxRounds,
+		CheckUnavailable:  true,
+		ReviewUnavailable: true,
 	}
 	if runtime == nil || s == nil {
 		return policy
@@ -36,9 +38,17 @@ func techOpPolicyForRequest(r *http.Request, s *store.Store, runtime *app.ACPRun
 	if err != nil || projectID == "" {
 		return policy
 	}
+	proj, configured := snap.Resolved.Config.Projects[projectID]
+	if configured {
+		policy.CheckUnavailable = proj.DeliveryChecks == nil
+		policy.ReviewUnavailable = proj.Review == nil
+	}
 	if rp, ok := snap.ReviewPolicies[projectID]; ok && rp.MaxRounds > 0 {
 		policy.MaxReviewRounds = rp.MaxRounds
-	} else if proj, ok := snap.Resolved.Config.Projects[projectID]; ok && proj.Review != nil && proj.Review.MaxRounds > 0 {
+		if rp.Unavailable {
+			policy.ReviewUnavailable = true
+		}
+	} else if configured && proj.Review != nil && proj.Review.MaxRounds > 0 {
 		policy.MaxReviewRounds = proj.Review.MaxRounds
 	}
 	return policy

@@ -262,6 +262,10 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		_ = cleanupLock.Close()
 		return nil, err
 	}
+	if err = database.ReconcileUnservicedTechOps(ctx, servicedChecks, servicedReviews); err != nil {
+		_ = cleanupLock.Close()
+		return nil, err
+	}
 	if err = database.ReconcileUnservicedRequestResearch(ctx, servicedResearch); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err

@@ -662,14 +662,18 @@ func (in RunInput) runCommand(ctx context.Context, cmd acp.SupervisedCommand) (a
 	return runSupervisedCommand(ctx, cmd)
 }
 
-func prepareBeforeReviewLaunch(ctx context.Context, catalogOut []byte, cfg Config, in RunInput) error {
-	if err := validateProfileExecutables(catalogOut, cfg, in); err != nil {
-		return err
+func (in RunInput) runReviewCommand(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+	if in.BeforeCommand != nil {
+		if err := in.BeforeCommand(ctx); err != nil {
+			return acp.SupervisedResult{}, errDispatchChanged
+		}
 	}
 	if in.BeforeReviewLaunch != nil {
-		return in.BeforeReviewLaunch(ctx)
+		if err := in.BeforeReviewLaunch(ctx); err != nil {
+			return acp.SupervisedResult{}, err
+		}
 	}
-	return nil
+	return runSupervisedCommand(ctx, cmd)
 }
 
 // Run prepares an isolated revmux round and executes revmux under process-tree
@@ -740,10 +744,10 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	if catalog.ExitCode != 0 || catalog.Signaled || catalog.StdoutTruncated {
 		return errorResult(catalog.ExitCode, "revmux config failed")
 	}
-	if err := prepareBeforeReviewLaunch(runCtx, catalog.Stdout, cfg, in); err != nil {
+	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
 		return errorResult(-1, err.Error())
 	}
-	res, err := in.runCommand(runCtx, acp.SupervisedCommand{
+	res, err := in.runReviewCommand(runCtx, acp.SupervisedCommand{
 		Command:        args,
 		Dir:            cwd,
 		Env:            env,
@@ -752,7 +756,11 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		CleanupLock:    in.CleanupLock,
 	})
 	if err != nil {
-		return classifyCommandError(err, "revmux")
+		out := classifyCommandError(err, "revmux")
+		if errors.Is(err, acp.ErrSupervisedPreSpawn) {
+			out.PreSpawnFailed = true
+		}
+		return out
 	}
 	if res.Signaled {
 		return errorResult(res.ExitCode, "revmux terminated by signal")

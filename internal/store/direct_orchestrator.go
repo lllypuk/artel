@@ -33,6 +33,7 @@ type DirectRequestState struct {
 	ReviewsCount             int
 	UsedReviewRounds         int
 	FailedAcceptanceAttempts int
+	FailedReviewRevisions    map[string]bool
 }
 
 // ListDirectRequests returns all open ('todo' or 'in_progress') direct-mode
@@ -143,23 +144,47 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request)
 	if len(revs) > 0 {
 		rv := revs[len(revs)-1]
 		st.LatestReview = &rv
+		st.FailedReviewRevisions = collectFailedReviewRevisions(revs, st.Workspace)
 	}
 	usedRounds, err := countUsedReviewRoundsTx(ctx, tx, r.ID)
 	if err != nil {
 		return DirectRequestState{}, err
 	}
 	st.UsedReviewRounds = usedRounds
-	var failedAccAttempts int
-	if hasAccRuns, hErr := hasTable(ctx, tx, "request_acceptance_runs"); hErr != nil {
-		return DirectRequestState{}, hErr
-	} else if hasAccRuns {
-		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT run_group_id) FROM request_acceptance_runs
- WHERE request_id=? AND state IN ('failed','timed_out','error')`, r.ID).Scan(&failedAccAttempts); err != nil {
-			return DirectRequestState{}, err
-		}
+	failedAccAttempts, err := countFailedAcceptanceAttemptsTx(ctx, tx, r.ID)
+	if err != nil {
+		return DirectRequestState{}, err
 	}
 	st.FailedAcceptanceAttempts = failedAccAttempts
 	return st, nil
+}
+
+func collectFailedReviewRevisions(revs []domain.RequestReview, ws *RequestWorkspace) map[string]bool {
+	var out map[string]bool
+	for _, item := range revs {
+		if item.State != domain.RequestReviewFailed || item.HeadRevision == "" {
+			continue
+		}
+		if ws != nil && item.BaseRevision != ws.BaseRevision {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[item.HeadRevision] = true
+	}
+	return out
+}
+
+func countFailedAcceptanceAttemptsTx(ctx context.Context, tx *sql.Tx, requestID string) (int, error) {
+	hasAccRuns, err := hasTable(ctx, tx, "request_acceptance_runs")
+	if err != nil || !hasAccRuns {
+		return 0, err
+	}
+	var n int
+	err = tx.QueryRowContext(ctx, `SELECT count(DISTINCT run_group_id) FROM request_acceptance_runs
+ WHERE request_id=? AND state IN ('failed','timed_out','error')`, requestID).Scan(&n)
+	return n, err
 }
 
 func loadAllRequestCardsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.RequestCard, error) {
@@ -632,9 +657,12 @@ func (s *Store) DirectCloseRequest(ctx context.Context, requestID, revision stri
 }
 
 // DirectBlockRequest fails closed on a direct-mode request (blocking its
-// developer card without creating any coordinator assignment) and posts an
-// owner notice.
-func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID, blockSource, reason string) error {
+// developer card without creating any coordinator assignment), posts an owner
+// notice, and materializes all active notification, callback, and block-reaction
+// bindings. It enforces CAS against expectedCardVersion/expectedRevision and
+// refuses to overwrite an active ('setup'/'running') or already-blocked
+// assignment.
+func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string, expectedCardVersion int64, expectedRevision, blockSource, reason string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -644,7 +672,11 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID, block
 	if err != nil {
 		return err
 	}
-	if !req.IsDirectMode() || req.State != "in_progress" {
+	okToBlock, err := directBlockPreconditionsOKTx(ctx, tx, req, cardID, expectedCardVersion, expectedRevision)
+	if err != nil || !okToBlock {
+		if err != nil {
+			return err
+		}
 		return tx.Commit()
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
@@ -655,6 +687,42 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID, block
  ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, cardID); err != nil {
 		return err
 	}
+	ev, sourceID := buildDirectBlockEventTx(ctx, tx, req, cardID, blockSource, now)
+	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
+		return err
+	}
+	if err := materializeBoundWorkBlockSignalsTx(ctx, tx, s.CallbackClients(), req.ID, now, sourceID, ev); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func directBlockPreconditionsOKTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID string, expectedCardVersion int64, expectedRevision string) (bool, error) {
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return false, nil
+	}
+	if expectedCardVersion > 0 || expectedRevision != "" {
+		t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: req.ID}, request: req}
+		card, cErr := t.card(cardID)
+		if cErr != nil {
+			return false, nil
+		}
+		if (expectedCardVersion > 0 && card.Version != expectedCardVersion) ||
+			(expectedRevision != "" && card.Revision != expectedRevision) {
+			return false, nil
+		}
+	}
+	var currentPhase string
+	if err := tx.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, req.ID, cardID).Scan(&currentPhase); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if currentPhase == "setup" || currentPhase == "running" || currentPhase == "blocked" {
+		return false, nil
+	}
+	return true, nil
+}
+
+func buildDirectBlockEventTx(ctx context.Context, tx *sql.Tx, req domain.Request, cardID, blockSource, now string) (domain.RequestEvent, string) {
 	ev := domain.RequestEvent{
 		EventID:     uuid.NewV4().String(),
 		Kind:        domain.RequestEventWorkBlocked,
@@ -664,6 +732,7 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID, block
 		BlockSource: domain.RequestBlockSourceACP,
 		Participant: cardID,
 	}
+	sourceID := "direct:" + ev.EventID
 	switch blockSource {
 	case domain.RequestBlockSourceReview:
 		var revID, revState string
@@ -671,16 +740,83 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID, block
 			ev.BlockSource = domain.RequestBlockSourceReview
 			ev.ReviewID = revID
 			ev.ReviewState = revState
+			sourceID = "review:" + revID
 		}
 	case domain.RequestBlockSourceAcceptanceCheck:
-		var runID, runState string
-		if err := tx.QueryRowContext(ctx, `SELECT id, state FROM request_acceptance_runs WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&runID, &runState); err == nil && domain.ValidRequestBlockCheckState(runState) {
+		var runID, runGroupID, runState string
+		if err := tx.QueryRowContext(ctx, `SELECT id, run_group_id, state FROM request_acceptance_runs WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&runID, &runGroupID, &runState); err == nil && domain.ValidRequestBlockCheckState(runState) {
 			ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
 			ev.CheckRunID = runID
 			ev.CheckState = runState
+			sourceID = acceptanceCheckSourceID(runGroupID, runID, cardID)
 		}
 	}
-	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
+	return ev, sourceID
+}
+
+func materializeBoundWorkBlockSignalsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	clients *domain.CallbackClientRegistry,
+	requestID, now, sourceID string,
+	ev domain.RequestEvent,
+) error {
+	if err := materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
+		Kind:        domain.NotificationKindWorkBlocked,
+		SourceID:    sourceID,
+		BlockSource: ev.BlockSource,
+		Participant: ev.Participant,
+		ReviewID:    ev.ReviewID,
+		ReviewState: ev.ReviewState,
+		EventID:     ev.EventID,
+	}); err != nil {
+		return err
+	}
+	if err := materializeCallbackForActiveBindingTx(ctx, tx, clients, requestID, now, callbackCandidate{
+		Kind:        domain.CallbackKindWorkBlocked,
+		SourceID:    sourceID,
+		BlockSource: ev.BlockSource,
+		Participant: ev.Participant,
+		ReviewID:    ev.ReviewID,
+		ReviewState: ev.ReviewState,
+		EventID:     ev.EventID,
+	}); err != nil {
+		return err
+	}
+	return materializeBlockReactionsForActiveBindingsTx(ctx, tx, requestID, now, blockReactionCandidate{
+		SourceID:    sourceID,
+		BlockSource: ev.BlockSource,
+		Participant: ev.Participant,
+		ReviewID:    ev.ReviewID,
+		ReviewState: ev.ReviewState,
+		EventID:     ev.EventID,
+	})
+}
+
+// DirectRecordTodoPrepareError records a single deduplicated owner-visible
+// channel diagnostic when workspace preparation fails for a direct-mode todo
+// request, avoiding repeated spam on subsequent retry ticks.
+func (s *Store) DirectRecordTodoPrepareError(ctx context.Context, requestID, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if !observerUUID(requestID) || reason == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var lastText string
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(record,'$.text'),'')
+ FROM request_channel WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, requestID).Scan(&lastText)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if lastText == reason {
+		return tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	if err := postReviewOwnerNotice(ctx, tx, requestID, now, reason); err != nil {
 		return err
 	}
 	return tx.Commit()

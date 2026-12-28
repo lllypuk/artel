@@ -4458,7 +4458,10 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         block_source: {type: string, enum: [review]}
-        participant: {type: string, enum: [coordinator]}
+        participant:
+          type: string
+          pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+          description: 'coordinator or the direct-mode primary card UUID'
         review_id: {$ref: '#/components/schemas/UUID'}
         review_state: {type: string, enum: [failed, degraded, error, interrupted]}
     WorkRequestAcceptanceCheckBlockedEvent:
@@ -4474,7 +4477,10 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         block_source: {type: string, enum: [acceptance_check]}
-        participant: {type: string, enum: [coordinator]}
+        participant:
+          type: string
+          pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+          description: 'coordinator or the direct-mode primary card UUID'
         check_run_id: {$ref: '#/components/schemas/UUID'}
         check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
     WorkRequestPlanProposalEvent:
