@@ -20,6 +20,7 @@ import (
 type DirectRequestState struct {
 	Request                  domain.Request
 	Workspace                *RequestWorkspace
+	QueuedWorkspace          string
 	Cards                    []domain.RequestCard
 	HasOpenDecision          bool
 	HasBlocked               bool
@@ -100,14 +101,12 @@ func (s *Store) ListDirectRequests(ctx context.Context, projectID string) ([]Dir
 
 func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request, hasRetryAfter bool, nowMS int64) (DirectRequestState, error) {
 	st := DirectRequestState{Request: r}
-	ws, hasWS, err := loadRequestWorkspace(ctx, tx, r.ID)
+	wsPtr, queuedWS, err := loadDirectWorkspacesTx(ctx, tx, r.ID, r.ProjectID)
 	if err != nil {
 		return DirectRequestState{}, err
 	}
-	if hasWS {
-		wsCopy := ws
-		st.Workspace = &wsCopy
-	}
+	st.Workspace = wsPtr
+	st.QueuedWorkspace = queuedWS
 	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: r.ID}, request: r}
 	if r.State == "in_progress" {
 		if revReq, err := t.resolvedReviewRequired(); err != nil {
@@ -196,6 +195,27 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request,
 		}
 	}
 	return st, nil
+}
+
+func loadDirectWorkspacesTx(ctx context.Context, tx *sql.Tx, requestID, projectID string) (*RequestWorkspace, string, error) {
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, requestID)
+	if err != nil {
+		return nil, "", err
+	}
+	var wsPtr *RequestWorkspace
+	if hasWS {
+		wsCopy := ws
+		wsPtr = &wsCopy
+	}
+	queuedWS, qErr := queueWorkspaceForRequestTx(ctx, tx, requestID, projectID)
+	if qErr != nil {
+		var dErr *domain.Error
+		if errors.Is(qErr, sql.ErrNoRows) || (errors.As(qErr, &dErr) && dErr.Code == "conflict") {
+			return wsPtr, "", nil
+		}
+		return nil, "", qErr
+	}
+	return wsPtr, queuedWS, nil
 }
 
 func hasDirectSetupRetryBackoffTx(ctx context.Context, tx *sql.Tx, requestID string, hasRetryAfter bool, nowMS int64) (bool, error) {
@@ -1035,6 +1055,13 @@ func (s *Store) DirectRestoreTechOpBlock(ctx context.Context, requestID, opID st
 		return false, tx.Commit()
 	}
 	if op.CardVersion != expectedCardVersion || op.Revision != expectedRevision {
+		return false, tx.Commit()
+	}
+	latest, err := loadLatestTechOpForCardTx(ctx, tx, req.ID, op.CardID, op.Kind)
+	if err != nil {
+		return false, err
+	}
+	if latest == nil || latest.ID != op.ID {
 		return false, tx.Commit()
 	}
 	okToBlock, err := directBlockPreconditionsOKTx(ctx, tx, req, op.CardID, expectedCardVersion, expectedRevision)

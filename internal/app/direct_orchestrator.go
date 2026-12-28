@@ -147,8 +147,8 @@ func (w *ACPWorkers) stepDirectTodoRequest(
 			return false, nil
 		}
 	}
-	projRoot := ""
-	if snap != nil {
+	projRoot := strings.TrimSpace(st.QueuedWorkspace)
+	if projRoot == "" && snap != nil {
 		projRoot = snap.ProjectRoots[projectID]
 	}
 	if projRoot == "" {

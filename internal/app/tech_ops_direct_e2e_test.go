@@ -723,3 +723,45 @@ func mustRunOwnerDirectedReplyV44(t *testing.T, h v44AppHarness, projID, reqID, 
 		t.Fatal(err)
 	}
 }
+
+func TestDirectTodoUsesPinnedQueuedWorkspaceAfterProjectRootMove(t *testing.T) {
+	ctx := t.Context()
+	h := setupV44AppHarness(t, "", false)
+	repoX, headX, _ := setupTwoCommitRepoForPinTest(t)
+	repoY, _, _ := setupTwoCommitRepoForPinTest(t)
+	receipt := mustAttachV44(t, h, AttachProjectRequest{
+		Name:         "Direct Root Move",
+		RootPath:     repoX,
+		ExpectedHead: headX,
+		Developer:    AttachProfileSelection{Name: "dev"},
+	})
+	projID := receipt.Project.ID
+	reqRaw, err := h.db.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projID, Goal: "direct request pinned to repoX", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(reqRaw.Body, &req)
+
+	// Simulate PATCH moving project root from repoX to repoY while req sits in todo
+	// with its acp_request_queue.workspace still pinned to repoX.
+	if _, err := New(h.db).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+projID, Command{
+		Action: EditProject, ProjectID: projID, RootPath: &repoY, ExpectedVersion: receipt.Project.Version,
+	}); err != nil {
+		t.Fatalf("PATCH project root X->Y: %v", err)
+	}
+	snap := h.rt.Snapshot()
+	snapCopy := *snap
+	snapCopy.ProjectRoots = map[string]string{projID: repoY}
+	workers := &ACPWorkers{Runtime: h.rt, Database: h.db, Paths: h.paths, Workspaces: h.ws}
+	progressed, err := workers.stepDirectProjectRequests(ctx, &snapCopy, projID, snap.Resolved.Config.Projects[projID], h.ws, nil)
+	if err != nil || !progressed {
+		t.Fatalf("expected direct todo to prepare against pinned repoX after root move to repoY, progressed=%v err=%v", progressed, err)
+	}
+	ws, ok, err := h.db.RequestWorkspace(ctx, req.ID)
+	if err != nil || !ok || ws.ProjectRoot != repoX {
+		t.Fatalf("expected request workspace rooted at pinned repoX=%q, got ws=%+v ok=%v err=%v", repoX, ws, ok, err)
+	}
+}

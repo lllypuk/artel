@@ -1028,6 +1028,53 @@ func TestDirectAcceptedCardUnresolvedTechOpGuardAndSetupBackoff(t *testing.T) {
 	}
 }
 
+func TestDirectRestoreTechOpBlockNoOpsAfterNewerPassedRun(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("e", 40)
+	proj := mustCreateProject(t, s, "direct-restore-newer-run")
+	res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj.ID, Goal: "newer run supersedes stale restore", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))
+	card, _, err := s.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: card.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: card.Version + 1, Revision: rev1})
+	if ok, err := s.DirectAcceptCard(ctx, req.ID, card.ID, card.Version+2, rev1, nil); err != nil || !ok {
+		t.Fatal(err)
+	}
+	ver := card.Version + 3
+	op1 := mustCreateTechOpV44(t, s, req.ID, card.ID, ver, rev1, domain.TechOpKindCandidateCheck, TechOpPolicy{})
+	c1 := mustClaimTechOpV44(t, s, proj.ID, op1.ID, 1)
+	if _, err := s.FinishTechOp(ctx, op1.ID, c1.Op.Claim, TechOpFinish{Status: domain.TechOpStatusUnavailable, Summary: "temporary failure"}); err != nil {
+		t.Fatal(err)
+	}
+	// Owner unblocks via message & developer replies, then a fresh run (not retry) passes.
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle', directed=0 WHERE request_id=? AND participant=?`, req.ID, card.ID); err != nil {
+		t.Fatal(err)
+	}
+	op2 := mustCreateTechOpV44(t, s, req.ID, card.ID, ver, rev1, domain.TechOpKindCandidateCheck, TechOpPolicy{})
+	c2 := mustClaimTechOpV44(t, s, proj.ID, op2.ID, 1)
+	if _, err := s.FinishTechOp(ctx, op2.ID, c2.Op.Claim, TechOpFinish{Status: domain.TechOpStatusPassed, Summary: "passed"}); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := s.DirectRestoreTechOpBlock(ctx, req.ID, op1.ID, ver, rev1); err != nil || restored {
+		t.Fatalf("stale DirectRestoreTechOpBlock(op1) MUST no-op after newer op2 passed, restored=%v err=%v", restored, err)
+	}
+	var phase string
+	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, req.ID, card.ID).Scan(&phase); err != nil || phase != "idle" {
+		t.Fatalf("card must remain unblocked (idle), got phase=%q err=%v", phase, err)
+	}
+}
+
 func TestDirectGuardedAcceptanceReworkRejectsStaleGroupAndOverLimit(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStoreV44(t)
