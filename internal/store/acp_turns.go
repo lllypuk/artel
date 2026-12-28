@@ -16,6 +16,9 @@ import (
 // ACPTurnProfile carries privacy-safe profile metadata captured when an ACP turn starts.
 type ACPTurnProfile struct {
 	Key        string
+	Name       string
+	Version    string
+	AttemptNo  int64
 	Model      *string
 	LevelID    *string
 	LevelValue *string
@@ -80,6 +83,7 @@ type ACPTurnStart struct {
 	SessionReused  *bool
 	VerifiedBranch *string
 	VerifiedHead   *string
+	TurnStartHead  *string
 }
 
 // ACPTurnCost represents a monetary cost reported with an explicit currency code.
@@ -286,7 +290,25 @@ func insertOpenACPTurn(ctx context.Context, tx *sql.Tx, a ACPAssignment, profile
 		role = domain.Coordinator
 		cardID = nil
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO acp_turns(
+	attemptNo := profile.AttemptNo
+	if attemptNo < 1 {
+		attemptNo = 1
+	}
+	hasV43Cols, err := hasColumn(ctx, tx, "acp_turns", "attempt_no")
+	if err != nil {
+		return err
+	}
+	if hasV43Cols {
+		_, err = tx.ExecContext(ctx, `INSERT INTO acp_turns(
+ claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,
+ profile_key,profile_name,profile_version,attempt_no,configured_model,configured_level_id,configured_level_value
+) VALUES(?,?,?,?,?,?,'open','setup',?,?,?,?,?,?,?,?)`,
+			a.Claim, a.ProjectID, a.RequestID, a.Participant, role, cardID, claimedAt,
+			nullable(profile.Key), nullable(profile.Name), nullable(profile.Version), attemptNo,
+			nullableStrPtr(profile.Model), nullableStrPtr(profile.LevelID), nullableStrPtr(profile.LevelValue))
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO acp_turns(
  claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,
  profile_key,configured_model,configured_level_id,configured_level_value
 ) VALUES(?,?,?,?,?,?,'open','setup',?,?,?,?,?)`,
@@ -305,6 +327,30 @@ func markACPTurnRunning(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profi
 		return err
 	}
 	setupMS := elapsedMS(a.ClaimedAt, claimedAt, now)
+	var startHead *string
+	if meta.VerifiedHead != nil && validRevision(*meta.VerifiedHead) {
+		startHead = meta.VerifiedHead
+	} else if meta.TurnStartHead != nil && validRevision(*meta.TurnStartHead) {
+		startHead = meta.TurnStartHead
+	}
+	hasStartHead, err := hasColumn(ctx, tx, "acp_turns", "start_head")
+	if err != nil {
+		return err
+	}
+	if hasStartHead {
+		_, err = tx.ExecContext(ctx, `UPDATE acp_turns SET
+ phase='running', prompt_started_at=?, setup_ms=?,
+ adapter=coalesce(?, adapter),
+ adapter_version=coalesce(?, adapter_version),
+ session_reused=coalesce(?, session_reused),
+ profile_key=coalesce(profile_key, ?),
+ start_head=coalesce(?, start_head)
+WHERE claim_id=? AND status='open'`,
+			nowStr, nullableInt64Ptr(setupMS),
+			nullableStrPtr(meta.Adapter), nullableStrPtr(meta.AdapterVersion), nullableBoolPtr(meta.SessionReused),
+			nullable(profileKey), nullableStrPtr(startHead), a.Claim)
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE acp_turns SET
  phase='running', prompt_started_at=?, setup_ms=?,
  adapter=coalesce(?, adapter),

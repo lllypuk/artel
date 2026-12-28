@@ -25,6 +25,7 @@ import (
 const (
 	projectDefaultClientTimeout   = 10 * time.Second
 	projectReadinessClientTimeout = 25 * time.Second
+	projectSmokeClientTimeout     = 70 * time.Second
 	projectCleanupClientTimeout   = app.WorkspaceTimeout + 10*time.Second
 	projectResponseLimit          = 4 * 1024 * 1024
 	projectDescriptionMaxBytes    = 16 * 1024
@@ -33,7 +34,7 @@ const (
 	maxRootPathComponents         = 1024
 )
 
-const projectsUsage = `Usage: artelctl projects <register|attach|profiles|list|readiness|preflight|worktrees|delivery-policy|delivery-grouping-policy> [flags]
+const projectsUsage = `Usage: artelctl projects <register|attach|profiles|list|readiness|preflight|smoke|worktrees|delivery-policy|delivery-grouping-policy> [flags]
 
 Commands:
   register                  Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
@@ -42,6 +43,7 @@ Commands:
   list                      List registered projects via GET /v1/projects without /v1/snapshot ([--name], [--root], [--include-archived])
   readiness                 Inspect non-executing local readiness via GET /v1/projects/{id}/readiness (--project UUID)
   preflight                 Inspect non-executing executor and verifier dependency preflight via GET /v1/projects/{id}/preflight (--project UUID, [--check PROFILE]...)
+  smoke                     Run an explicit opt-in live adapter smoke turn via POST /v1/projects/{id}/smoke (--project UUID, [--role developer|coordinator], [--request-id UUID])
   worktrees                 Preview or execute confirmed merged worktree cleanup (cleanup-preview|cleanup)
   delivery-policy           Inspect or update owner delivery boundary permissions via /v1/projects/{id}/delivery-policy (show|set)
   delivery-grouping-policy  Inspect or update owner PR grouping mode bounds via /v1/projects/{id}/delivery-grouping-policy (show|set)
@@ -136,6 +138,8 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 		return runProjectsReadiness(args[1:], out, errOut)
 	case "preflight":
 		return runProjectsPreflight(args[1:], out, errOut)
+	case "smoke":
+		return runProjectsSmoke(args[1:], out, errOut)
 	case "worktrees":
 		return runProjectsWorktrees(args[1:], out, errOut)
 	case "delivery-policy":
@@ -987,6 +991,50 @@ func runProjectsPreflight(args []string, out, errOut io.Writer) int {
 		return projectsFail(errOut, 1, "could not write stdout")
 	}
 	if !report.Ready {
+		return projectNotReadyExitCode
+	}
+	return 0
+}
+
+func runProjectsSmoke(args []string, out, errOut io.Writer) int {
+	var opts projectCLIOptions
+	var role string
+	fs := newProjectsFlagSet("smoke", &opts, "Run an explicit opt-in live adapter smoke check in a disposable private directory (never modifies repo or creates requests).")
+	fs.StringVar(&opts.projectID, "project", "", "project UUID")
+	fs.StringVar(&role, "role", "developer", "ACP role to smoke test (developer|coordinator)")
+	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for this smoke check")
+	if help, errMsg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if errMsg != "" {
+		return projectsFail(errOut, 2, errMsg)
+	}
+	if opts.projectID == "" || !validCanonicalID(opts.projectID) {
+		return projectsFail(errOut, 2, "valid --project UUID required")
+	}
+	if role != "developer" && role != "coordinator" {
+		return projectsFail(errOut, 2, "--role must be developer or coordinator")
+	}
+	key, err := resultKey(opts.requestID)
+	if err != nil {
+		return projectsFail(errOut, 2, err.Error())
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	reqBody := map[string]string{"role": role}
+	var report domain.ProjectSmokeReport
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/projects/"+opts.projectID+"/smoke", key, projectSmokeClientTimeout, reqBody, &report)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, key, true))
+	}
+	if report.ProjectID != opts.projectID || report.Role != role || report.Diagnosis == "" {
+		return projectsFail(errOut, 1, "invalid API response")
+	}
+	if printOutput(out, strings.TrimSpace(string(raw))) != 0 {
+		return 1
+	}
+	if !report.OK {
 		return projectNotReadyExitCode
 	}
 	return 0

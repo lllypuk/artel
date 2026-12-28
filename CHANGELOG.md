@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [0.6.0](https://github.com/lllypuk/artel/releases/tag/v0.6.0) - 2026-12-28
+
+### Added
+
+- **Closed-Loop Foundation (Release 1, schema v43):**
+  - **Base revision pinning on request creation (Slice 1A):** `POST /acp/v1/requests` (`artelctl requests create`) now pins the live verified repository `HEAD` in `request_pinned_bases` (`pinned_base_revision`), supports optional `--expected-head` (`expected_head`) to fail closed (`HTTP 409`) if the checkout moved before submission, checks idempotent replay before touching Git, and preserves base precedence (`follow-up` → `merge-train` predecessors → creation-time pin).
+  - **Opt-in live adapter smoke check (Slice 1B):** Added owner-only `POST /v1/projects/{id}/smoke` (`artelctl projects smoke --project UUID [--role developer|coordinator]`) with durable pre-spawn reservation and startup reconciliation (`project_smoke_runs`, preventing duplicate paid launches across races/restarts), a disposable private workspace verified outside project repositories/daemon state, probe-only MCP nonce verification (`artelctl mcp --probe-file` / `artel_smoke_ping`), profile HOME canonicalization/overlap fail-closed checks, and private `--agent-dir`/`--session-dir` preparation for Pi ACP profiles.
+  - **Trusted daemon candidate snapshot commit (Slice 1C):** Added `POST /acp/v1/requests/{request}/cards/{card}/submit-candidate` (`HTTP 202`), `artelctl requests submit-candidate`, and MCP `artel_submit_candidate` (`candidate_commit_intents`). Developers explicitly signal readiness without running `git commit`; after confirmed writer teardown, `arteld` verifies turn-start `start_head`, symbolic-ref `HEAD`, and worktree/index integrity (failing closed on unmerged index entries, unsupported special-file replacements, unreadable files, and untracked ignored/excluded artifacts with an explicit message unless cleaned or staged with `git add -f`; ignored files appearing after branch CAS hold startup recovery in `prepared` until removed by the operator), prepares the deterministic commit object in an isolated temporary index, persists durable `prepared` state before atomic `git update-ref --no-deref --stdin` branch CAS, reconciles crashes cleanly on restart (`RecoverCandidateCommits` before `RecoverACP`), and preserves full `acp_turns` telemetry.
+  - **Per-request executor switching (Slice 1D):** Added owner-only `POST /acp/v1/requests/{request}/switch-executor` (`artelctl requests switch-executor --request UUID --profile NAME [--version VER] [--role developer|coordinator | --card CARD_UUID] [--expected-block-event-id UUID]`) backed by `request_profile_overrides` and unified claim-time + pre-dispatch profile verification (`acp_turns.profile_name/profile_version/attempt_no`). Switching resets sessions and selectively unblocks only active ACP-originated blocks for affected participants without affecting sibling requests, card-specific overrides, worktrees, review round budgets, or `revmux`/`acceptance_checks` blocks.
+  - **Upgrade note (schema v42 → v43):** `arteld` advances `PRAGMA user_version` to **43** inside the shared migration transaction by adding `request_pinned_bases`, `project_smoke_runs`, `candidate_commit_intents`, `request_profile_overrides`, and `acp_turns` columns (`profile_name`, `profile_version`, `attempt_no`, `start_head`) without modifying historical rows. Upgrade `arteld`, `artelctl`, and `arteltui` together; pre-v43 binaries fail closed on v43 databases.
+
 ## [0.5.0](https://github.com/lllypuk/artel/releases/tag/v0.5.0) - 2026-12-28
 
 ### Added

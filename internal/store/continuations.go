@@ -151,18 +151,31 @@ func (s *Store) RequestPinnedBase(ctx context.Context, requestID string) (baseRe
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, err
 	}
-	// Fallback: if this request is queued on a task merge train with a single
-	// confirmed merged predecessor, pin that revision directly. When multiple
-	// distinct predecessors exist, callers resolve the containing base commit by
-	// Git ancestry via RequestMergeTrainPredecessorRevisions.
+	// Fallback 1: if this request is queued on a task merge train with
+	// confirmed merged predecessors, never override predecessor ancestry with a
+	// create-time pin. Single predecessor returns directly; multiple distinct
+	// predecessors return pinned=false so callers resolve the containing base
+	// commit via RequestMergeTrainPredecessors.
 	revs, _, err := mergeTrainPredecessorRevisionsTx(ctx, tx, requestID)
 	if err != nil {
 		return "", "", false, err
 	}
-	if len(revs) != 1 {
+	if len(revs) == 1 {
+		return revs[0], "", true, tx.Commit()
+	}
+	if len(revs) > 1 {
 		return "", "", false, tx.Commit()
 	}
-	return revs[0], "", true, tx.Commit()
+	// Fallback 2: ordinary request base revision pinned at creation time
+	// (only when no continuation and no merged merge-train predecessors exist).
+	pinnedRev, pinnedCommonDir, found, err := loadRequestPinnedBaseTx(ctx, tx, requestID)
+	if err != nil {
+		return "", "", false, err
+	}
+	if found {
+		return pinnedRev, pinnedCommonDir, true, tx.Commit()
+	}
+	return "", "", false, tx.Commit()
 }
 
 // RequestMergeTrainPredecessorRevisions returns every distinct confirmed merged

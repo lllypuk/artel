@@ -36,6 +36,7 @@ type serverConfig struct {
 	workspaces        *app.RequestWorkspaces
 	readiness         *app.ProjectReadiness
 	projectAttachment *app.ProjectAttachmentService
+	projectSmoke      *app.ProjectSmokeService
 	revisionDelivery  *app.RevisionDeliveryService
 	deliveryGroups    *app.DeliveryGroupService
 	mergeTrain        *app.MergeTrainService
@@ -82,6 +83,14 @@ func WithProjectAttachment(svc *app.ProjectAttachmentService) Option {
 	}
 }
 
+// WithProjectSmoke configures the strictly opt-in owner-only live adapter smoke
+// service.
+func WithProjectSmoke(svc *app.ProjectSmokeService) Option {
+	return func(c *serverConfig) {
+		c.projectSmoke = svc
+	}
+}
+
 // New routes the domain API. The caller must wrap it with Protect.
 func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	var cfg serverConfig
@@ -109,6 +118,9 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 		instance, _ := s.RequestInstance(ctx)
 		cfg.projectAttachment = app.NewProjectAttachmentService(s, cfg.runtime, cfg.readiness, local.Paths{DataDir: s.DataDir()}, instance, nil)
 	}
+	if cfg.projectSmoke == nil {
+		cfg.projectSmoke = app.NewProjectSmokeService(s, cfg.runtime, nil)
+	}
 	if cfg.revisionDelivery == nil {
 		cfg.revisionDelivery = app.NewRevisionDeliveryService(s, cfg.workspaces, nil)
 	}
@@ -124,12 +136,12 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
-	mountRequests(ctx, mux, s, cfg.workspaces, cfg.readiness, cfg.claimActivity)
+	mountRequests(ctx, mux, s, cfg.runtime, cfg.workspaces, cfg.readiness, cfg.claimActivity)
 	mountStats(mux, s)
 	mountFlow(mux, s)
 	mountOverview(mux, s)
 	mountKanban(mux, s, cfg.workspaces)
-	mountProjects(ctx, mux, s, cfg.readiness, cfg.projectAttachment, cfg.workspaces)
+	mountProjects(ctx, mux, s, cfg.readiness, cfg.projectAttachment, cfg.projectSmoke, cfg.workspaces)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
 	mountMergeTrain(mux, cfg.mergeTrain)

@@ -79,6 +79,7 @@ type RequestInput struct {
 	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
 	ResponderKind       string                       `json:"responder_kind,omitempty"`
 	RequirePlanApproval bool                         `json:"require_plan_approval,omitempty"`
+	ExpectedHead        string                       `json:"expected_head,omitempty"`
 	ResearchUnavailable bool                         `json:"-"`
 	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
 	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
@@ -260,12 +261,14 @@ func (t *requestTx) write(query string, value any, args ...any) error {
 
 // RequestMutationPlan describes pre-Git validation results for a request mutation.
 type RequestMutationPlan struct {
-	Replay           *Result
-	NeedsWorkspaceOp bool
-	Action           string
-	ProjectID        string
-	ProjectRoot      string
-	Workspace        RequestWorkspace
+	Replay             *Result
+	NeedsWorkspaceOp   bool
+	Action             string
+	ProjectID          string
+	ProjectRoot        string
+	HasACPBinding      bool
+	BoundRepoCommonDir string
+	Workspace          RequestWorkspace
 
 	RequireTip        bool
 	EffectiveRevision string
@@ -283,6 +286,8 @@ type RequestCommitGuard struct {
 	ReviewPolicy           *ReviewPolicy
 	AcceptancePolicy       *AcceptanceCheckPolicy
 	VerifiedFollowUpParent *VerifiedFollowUpParent
+	VerifiedCreateBase     *VerifiedCreateBase
+	ExpectedUnpinnedRoot   string
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -344,10 +349,11 @@ func (s *Store) PrepareRequestMutationWithPolicies(
 	if found {
 		return RequestMutationPlan{Replay: &result}, nil
 	}
-	if target.Action != "create" {
-		if err = t.requireSupportedProtocol(); err != nil {
-			return RequestMutationPlan{}, err
-		}
+	if target.Action == "create" {
+		return t.planCreateAction(in)
+	}
+	if err = t.requireSupportedProtocol(); err != nil {
+		return RequestMutationPlan{}, err
 	}
 	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "run-checks" && target.Action != "follow-up" {
 		return RequestMutationPlan{}, nil
@@ -405,6 +411,13 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 }
 
 func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
+	if t.Action == "move" || t.Action == "close" || t.Action == "request-review" || t.Action == "run-checks" {
+		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return RequestMutationPlan{}, err
+		} else if open {
+			return RequestMutationPlan{}, domain.Conflict("request has an open candidate commit submission pending finalization")
+		}
+	}
 	switch t.Action {
 	case "start":
 		if t.request.State != "todo" {
@@ -655,17 +668,100 @@ func (t *requestTx) checkNewRequestRoot(projectID string) error {
 	return nil
 }
 
-func (t *requestTx) createRequest(in RequestInput) (any, error) {
+func (t *requestTx) planCreateAction(in RequestInput) (RequestMutationPlan, error) {
 	if !observerUUID(in.ProjectID) || !validResultText(in.Goal, 16384, true) {
-		return nil, domain.Invalid("project and goal required")
+		return RequestMutationPlan{}, domain.Invalid("project and goal required")
 	}
-	if in.DeliveryGoalID != "" && !domain.ValidDeliveryGoalID(in.DeliveryGoalID) {
-		return nil, domain.Invalid("invalid delivery_goal_id")
+	if in.ExpectedHead != "" && !validRevision(in.ExpectedHead) {
+		return RequestMutationPlan{}, domain.Invalid("expected_head must be a valid full Git revision")
 	}
 	if err := t.writableProject(in.ProjectID); err != nil {
-		return nil, err
+		return RequestMutationPlan{}, err
 	}
 	if err := t.checkNewRequestRoot(in.ProjectID); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	var projectRoot string
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT root_path FROM projects WHERE id=?", in.ProjectID).Scan(&projectRoot); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	var boundCommonDir string
+	hasBinding := false
+	err := t.tx.QueryRowContext(t.ctx, "SELECT repo_common_dir FROM project_acp_bindings WHERE project_id=?", in.ProjectID).Scan(&boundCommonDir)
+	if err == nil {
+		hasBinding = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return RequestMutationPlan{}, err
+	}
+	return RequestMutationPlan{
+		NeedsWorkspaceOp:   true,
+		Action:             "create",
+		ProjectID:          in.ProjectID,
+		ProjectRoot:        projectRoot,
+		HasACPBinding:      hasBinding,
+		BoundRepoCommonDir: boundCommonDir,
+	}, nil
+}
+
+func (t *requestTx) validateCreateBaseGuard(in RequestInput, guard *RequestCommitGuard) (*VerifiedCreateBase, error) {
+	var verifiedBase *VerifiedCreateBase
+	if guard != nil && guard.VerifiedCreateBase != nil {
+		verifiedBase = guard.VerifiedCreateBase
+		if verifiedBase.ProjectID != in.ProjectID || !validRevision(verifiedBase.BaseRevision) || verifiedBase.RepoCommonDir == "" {
+			return nil, domain.Conflict("verified create base does not match target project")
+		}
+		var currentRoot string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT root_path FROM projects WHERE id=?", in.ProjectID).Scan(&currentRoot); err != nil {
+			return nil, err
+		}
+		if currentRoot != verifiedBase.ProjectRoot {
+			return nil, domain.Conflict("project root changed during request creation")
+		}
+		if err := t.verifyCreateBaseBindingRepo(in.ProjectID, verifiedBase.RepoCommonDir); err != nil {
+			return nil, err
+		}
+	} else if guard != nil && guard.ExpectedUnpinnedRoot != "" {
+		var currentRoot string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT root_path FROM projects WHERE id=?", in.ProjectID).Scan(&currentRoot); err != nil {
+			return nil, err
+		}
+		if currentRoot != guard.ExpectedUnpinnedRoot {
+			return nil, domain.Conflict("project root changed during request creation")
+		}
+		var boundCommonDir string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT repo_common_dir FROM project_acp_bindings WHERE project_id=?", in.ProjectID).Scan(&boundCommonDir); err == nil {
+			return nil, domain.Conflict("ACP project binding changed during request creation")
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if in.ExpectedHead != "" && (verifiedBase == nil || verifiedBase.BaseRevision != in.ExpectedHead) {
+		return nil, domain.Conflict("repository HEAD does not match expected_head")
+	}
+	return verifiedBase, nil
+}
+
+func (t *requestTx) verifyCreateBaseBindingRepo(projectID, repoCommonDir string) error {
+	var boundCommonDir string
+	err := t.tx.QueryRowContext(t.ctx, "SELECT repo_common_dir FROM project_acp_bindings WHERE project_id=?", projectID).Scan(&boundCommonDir)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if boundCommonDir != repoCommonDir {
+		return domain.Conflict("repository identity changed relative to ACP project binding")
+	}
+	return nil
+}
+
+func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	if err := t.validateCreateRequestBasics(in); err != nil {
+		return nil, err
+	}
+	verifiedBase, err := t.validateCreateBaseGuard(in, guard)
+	if err != nil {
 		return nil, err
 	}
 	mode, err := projectReviewModeTx(t.ctx, t.tx, in.ProjectID)
@@ -696,9 +792,17 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
 		CreatedAt:       t.now,
 	}
+	if verifiedBase != nil {
+		r.PinnedBaseRevision = verifiedBase.BaseRevision
+	}
 	researchOpID := initCreateRequestPlanApproval(&r, in)
 	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
 		return nil, err
+	}
+	if verifiedBase != nil {
+		if err := persistRequestPinnedBaseTx(t.ctx, t.tx, r.ID, verifiedBase.BaseRevision, verifiedBase.RepoCommonDir, t.now); err != nil {
+			return nil, err
+		}
 	}
 	if err := t.persistCreateRequestPlanApproval(r, researchOpID); err != nil {
 		return nil, err
@@ -718,6 +822,22 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+func (t *requestTx) validateCreateRequestBasics(in RequestInput) error {
+	if !observerUUID(in.ProjectID) || !validResultText(in.Goal, 16384, true) {
+		return domain.Invalid("project and goal required")
+	}
+	if in.ExpectedHead != "" && !validRevision(in.ExpectedHead) {
+		return domain.Invalid("expected_head must be a valid full Git revision")
+	}
+	if in.DeliveryGoalID != "" && !domain.ValidDeliveryGoalID(in.DeliveryGoalID) {
+		return domain.Invalid("invalid delivery_goal_id")
+	}
+	if err := t.writableProject(in.ProjectID); err != nil {
+		return err
+	}
+	return t.checkNewRequestRoot(in.ProjectID)
 }
 
 func initCreateRequestPlanApproval(r *domain.Request, in RequestInput) string {
@@ -764,7 +884,7 @@ func (t *requestTx) persistCreateRequestPlanApproval(r domain.Request, researchO
 
 func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if t.Action == "create" {
-		return t.createRequest(in)
+		return t.createRequest(in, guard)
 	}
 	if err := t.requireSupportedProtocol(); err != nil {
 		return nil, err
@@ -808,6 +928,14 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 }
 
 func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
+	switch t.Action {
+	case "close", "request-review", "run-checks", "approve-card", "move":
+		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return nil, err
+		} else if open {
+			return nil, domain.Conflict("request has an open candidate commit submission pending finalization")
+		}
+	}
 	switch t.Action {
 	case "close":
 		return t.close(in, guard)

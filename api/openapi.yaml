@@ -46,6 +46,10 @@ paths:
                 require_plan_approval:
                   type: boolean
                   description: Optional per-request gate. When true, the daemon runs read-only research via the trusted native research profile and waits for explicit owner plan approval before implementation starts.
+                expected_head:
+                  type: string
+                  pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'
+                  description: Optional full Git commit SHA expected at the project root HEAD when creating the request. Returns 409 if HEAD moved before creation; idempotent replay returns the original pinned request without re-checking live HEAD.
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -630,6 +634,69 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkCard'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/switch-executor:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: switchRequestExecutor
+      summary: Switch the ACP profile for a role or specific card inside an active request as a fresh attempt (owner only)
+      description: >-
+        Records a per-request ACP profile override without modifying project bindings or sibling
+        requests. Supply at most one of role or card_id; omitting both defaults to role=developer.
+        If any targeted participant is currently blocked by an ACP error, expected_block_event_id
+        must match its active ACP work_blocked event ID (discoverable via GET
+        /acp/v1/events?request_id={request} or artelctl requests events), otherwise HTTP 409 is
+        returned. Non-ACP blocks (review or acceptance_check) are never cleared.
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [profile]
+              not:
+                required: [role, card_id]
+              properties:
+                profile: {type: string, minLength: 1, maxLength: 64}
+                version: {type: string, pattern: '^[0-9a-f]{64}$'}
+                role: {type: string, enum: [developer, coordinator]}
+                card_id: {$ref: '#/components/schemas/UUID'}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Executor profile switched or idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SwitchExecutorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/submit-candidate:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: submitCandidateCommitIntent
+      summary: Explicitly submit modified worktree files as a candidate revision for arteld to commit atomically after turn exit (assigned developer only)
+      security: [{RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, summary]
+              properties:
+                expected_version: {type: integer, minimum: 1}
+                summary: {type: string, minLength: 1, maxLength: 4096}
+      responses:
+        '202':
+          description: Candidate commit intent durably recorded (status submitted) or idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CandidateCommitIntent'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/cards/{card}/transition:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
@@ -2200,6 +2267,32 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectPreflightReport'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/smoke:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      operationId: runProjectSmoke
+      summary: Run an explicit opt-in live ACP adapter smoke check for one project role (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                role:
+                  type: string
+                  enum: [developer, coordinator]
+                  default: developer
+      responses:
+        '200':
+          description: Sanitized live adapter smoke report or idempotent replay of the original run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectSmokeReport'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/worktrees/cleanup-preview:
     parameters: [{$ref: '#/components/parameters/ID'}]
     get:
@@ -3766,6 +3859,10 @@ components:
           minLength: 1
           maxLength: 64
           description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported non-empty value is review_flow_v1).
+        pinned_base_revision:
+          type: string
+          pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'
+          description: Full Git commit SHA pinned at request creation time when the project root is a verified Git repository.
         epic_key:
           type: string
           minLength: 1
@@ -5418,6 +5515,44 @@ components:
         issues:
           type: array
           items: {$ref: '#/components/schemas/ReadinessIssue'}
+    CandidateCommitIntent:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, card_version, attempt_no, summary, status, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {type: integer, minimum: 1}
+        attempt_no: {type: integer, minimum: 1}
+        summary: {type: string, minLength: 1, maxLength: 4096}
+        expected_tip: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        tree_oid: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        target_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        status: {type: string, enum: [submitted, prepared, applied, reconciled, aborted]}
+        failure_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ProjectSmokeReport:
+      type: object
+      additionalProperties: false
+      required: [project_id, role, transport, ok, diagnosis, mcp_verified, duration_ms, message]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        role: {type: string, enum: [developer, coordinator]}
+        profile_name: {type: string}
+        profile_version: {type: string}
+        adapter_name: {type: string}
+        adapter_version: {type: string}
+        transport: {type: string, enum: [cli, mcp]}
+        ok: {type: boolean}
+        diagnosis:
+          type: string
+          enum: [ok, auth_missing, proxy_error, model_unavailable, mcp_blocked, adapter_crash, timeout, config_error, unknown_error]
+        mcp_verified: {type: boolean}
+        duration_ms: {type: integer, minimum: 0}
+        message: {type: string}
+        next_action: {type: string}
     ProjectPreflightReport:
       type: object
       additionalProperties: false
@@ -8123,3 +8258,28 @@ components:
         frozen_by_item_id: {$ref: '#/components/schemas/UUID'}
         items: {type: array, items: {$ref: '#/components/schemas/MergeTrainItem'}}
         plans: {type: array, items: {$ref: '#/components/schemas/MergeTrainPlanProgress'}}
+    RequestProfileOverride:
+      type: object
+      additionalProperties: false
+      required: [request_id, scope_kind, scope_value, profile_name, profile_version, attempt_no, updated_at]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        scope_kind: {type: string, enum: [role, participant]}
+        scope_value: {type: string, minLength: 1}
+        profile_name: {type: string, minLength: 1, maxLength: 64}
+        profile_version: {type: string, pattern: '^[0-9a-f]{64}$'}
+        attempt_no: {type: integer, minimum: 1}
+        updated_at: {type: string, format: date-time}
+    SwitchExecutorResponse:
+      type: object
+      additionalProperties: false
+      required: [id, override, unblocked_participants, reset_participants]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        override: {$ref: '#/components/schemas/RequestProfileOverride'}
+        unblocked_participants:
+          type: array
+          items: {type: string}
+        reset_participants:
+          type: array
+          items: {type: string}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2200,6 +2201,13 @@ func stageOfflineRoleProfiles(
 		profilesMap[roleSpec.plan.ProfileName] = rawProf
 		stage.occupiedHomes = append(stage.occupiedHomes, homeDir)
 		stage.dirsToCreate = append(stage.dirsToCreate, homeDir)
+		if roleSpec.plan.Agent == "pi" {
+			stage.dirsToCreate = append(stage.dirsToCreate,
+				filepath.Join(homeDir, ".pi"),
+				filepath.Join(homeDir, ".pi", "agent"),
+				filepath.Join(homeDir, ".pi", "sessions"),
+			)
+		}
 		appendUniqueString(&stage.createdProfiles, roleSpec.plan.ProfileName)
 		appendUniqueString(&stage.createdHomes, homeDir)
 		appendUniqueString(&stage.loginSteps, loginCmd)
@@ -2456,16 +2464,55 @@ func buildAgentCommandAndHint(env *initEnvironment, agent initAgentInfo, piPacka
 		})
 		return cmd, opts, hint
 	case "pi":
-		cmd := []string{agent.AdapterPath}
-		if piPackageDir != "" {
-			cmd = append(cmd, "--pi-package-dir", piPackageDir)
-		}
-		cmd = append(cmd, "--no-delegation")
-		hint := "Configure provider credentials manually under dedicated private HOME=" + shellQuote(homeDir) + " for Pi ACP"
+		agentDir := filepath.Join(homeDir, ".pi", "agent")
+		sessionDir := filepath.Join(homeDir, ".pi", "sessions")
+		cmd := buildPiACPCommand(env, agent.AdapterPath, piPackageDir, agentDir, sessionDir, "")
+		hint := "Configure provider credentials manually under dedicated private HOME=" + shellQuote(homeDir) + " (agent dir " + shellQuote(agentDir) + ") for Pi ACP"
 		return cmd, nil, hint
 	default:
 		return []string{agent.AdapterPath}, nil, "Configure login manually under HOME=" + shellQuote(homeDir)
 	}
+}
+
+func validateExplicitPiProxyURL(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(v, "\r\n\x00 \t") {
+		return "", errors.New("proxy URL must not contain whitespace or control characters")
+	}
+	u, err := url.Parse(v)
+	if err != nil || u == nil {
+		return "", errors.New("invalid proxy URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("proxy URL must use http or https scheme")
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return "", errors.New("proxy URL must include host and must not contain credentials, query, or fragment")
+	}
+	return u.String(), nil
+}
+
+func buildPiACPCommand(env *initEnvironment, adapterPath, piPackageDir, agentDir, sessionDir, explicitProxy string) []string {
+	var cmd []string
+	if cleanProxy, err := validateExplicitPiProxyURL(explicitProxy); err == nil && cleanProxy != "" && env != nil && env.dependencies.EnvBinaryOK {
+		cmd = append(cmd,
+			"/usr/bin/env",
+			"NODE_USE_ENV_PROXY=1",
+			"HTTP_PROXY="+cleanProxy,
+			"HTTPS_PROXY="+cleanProxy,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+		)
+	}
+	cmd = append(cmd, adapterPath, "--agent-dir", agentDir, "--session-dir", sessionDir)
+	if piPackageDir != "" {
+		cmd = append(cmd, "--pi-package-dir", piPackageDir)
+	}
+	cmd = append(cmd, "--no-delegation")
+	return cmd
 }
 
 func stageOfflineOptionalSections(

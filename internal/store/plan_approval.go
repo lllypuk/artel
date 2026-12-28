@@ -1114,6 +1114,11 @@ func (s *Store) ReopenRequestPlanApproval(ctx context.Context, requestID, key st
 }
 
 func ensureNoActiveExecutionForPlanChangeTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	if open, err := hasOpenCandidateCommitIntentTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if open {
+		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
 	var active bool
 	if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))

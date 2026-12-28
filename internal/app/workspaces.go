@@ -1230,6 +1230,8 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	var verified worktree.VerifiedWorkspace
 	var err error
 	switch plan.Action {
+	case "create":
+		return w.executeCreateWithBasePin(ctx, target, key, in, plan, policy, checksPolicy)
 	case "follow-up":
 		repoCommonDir, vErr := w.currentManager().VerifyFollowUpParentRevision(
 			ctx, plan.ProjectRoot, plan.Workspace.RepoCommonDir, plan.Workspace.BaseRevision, plan.EffectiveRevision,
@@ -1286,6 +1288,98 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	return result, MapWorkspaceAPIError(err)
 }
 
+func (w *RequestWorkspaces) hasConfiguredACPProject(projectID string) bool {
+	rt := w.currentRuntime()
+	if rt == nil {
+		return false
+	}
+	snap := rt.Snapshot()
+	if snap == nil {
+		return false
+	}
+	if _, ok := snap.Resolved.Config.Projects[projectID]; ok {
+		return true
+	}
+	_, ok := snap.BaseConfig.Projects[projectID]
+	return ok
+}
+
+func dirLooksLikeGitRepository(dir string) bool {
+	// Bare repository markers inside dir itself.
+	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err == nil {
+		if st, err := os.Stat(filepath.Join(dir, "objects")); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	// Walk upward for any .git file/dir marker so nested subdirectories inside a
+	// broken/unborn Git checkout are never misclassified as non-Git directories.
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false
+}
+
+func (w *RequestWorkspaces) allowUnpinnedManualNonGitCreate(in store.RequestInput, plan store.RequestMutationPlan, vErr error) bool {
+	if in.ExpectedHead != "" || plan.HasACPBinding || w.hasConfiguredACPProject(plan.ProjectID) {
+		return false
+	}
+	if !errors.Is(vErr, worktree.ErrInvalidRepository) {
+		return false
+	}
+	st, statErr := os.Stat(plan.ProjectRoot)
+	if statErr != nil || !st.IsDir() {
+		return false
+	}
+	// Reject Git checkouts whose HEAD/metadata could not be verified (unborn HEAD,
+	// damaged .git, unreadable objects); allow unpinned fallback ONLY for
+	// positively non-Git directories.
+	return !dirLooksLikeGitRepository(plan.ProjectRoot)
+}
+
+func (w *RequestWorkspaces) executeCreateWithBasePin(
+	ctx context.Context,
+	target store.RequestTarget,
+	key string,
+	in store.RequestInput,
+	plan store.RequestMutationPlan,
+	policy *store.ReviewPolicy,
+	checksPolicy *store.AcceptanceCheckPolicy,
+) (store.Result, error) {
+	baseRev, repoCommonDir, _, vErr := w.currentManager().InspectCreateBase(ctx, plan.ProjectRoot)
+	guard := &store.RequestCommitGuard{
+		ReviewPolicy:     policy,
+		AcceptancePolicy: checksPolicy,
+	}
+	if vErr != nil {
+		if !w.allowUnpinnedManualNonGitCreate(in, plan, vErr) {
+			return store.Result{}, MapWorkspaceAPIError(vErr)
+		}
+		guard.ExpectedUnpinnedRoot = plan.ProjectRoot
+	} else {
+		if plan.HasACPBinding && plan.BoundRepoCommonDir != "" && repoCommonDir != plan.BoundRepoCommonDir {
+			return store.Result{}, domain.Conflict("project repository identity changed")
+		}
+		if in.ExpectedHead != "" && baseRev != in.ExpectedHead {
+			return store.Result{}, domain.Conflict("repository HEAD does not match expected_head")
+		}
+		guard.VerifiedCreateBase = &store.VerifiedCreateBase{
+			ProjectID:     plan.ProjectID,
+			ProjectRoot:   plan.ProjectRoot,
+			BaseRevision:  baseRev,
+			RepoCommonDir: repoCommonDir,
+		}
+	}
+	return w.store.MutateRequestVerified(ctx, target, key, in, guard)
+}
+
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {
 	if plan.RequireTip {
 		return w.currentManager().ValidateResultRevision(ctx, plan.Workspace, plan.EffectiveRevision)
@@ -1308,6 +1402,9 @@ var workspaceErrorMappings = []struct {
 	{worktree.ErrInvalidInput, true, "invalid request workspace or revision"},
 	{worktree.ErrNoSubmittedWork, false, "submitted revision has no commits beyond pinned base"},
 	{worktree.ErrWorkspaceAmbiguous, false, "request worktree state is ambiguous"},
+	{worktree.ErrActivityOutputLimit, false, "candidate worktree has too many untracked files to inspect safely; clean your build artifacts or reduce untracked files before submit-candidate"},
+	{worktree.ErrIgnoredCandidateFiles, false, "candidate worktree contains ignored or excluded files; remove ignored artifacts or stage them explicitly before submit-candidate"},
+	{worktree.ErrCandidateStagingRejected, false, "candidate worktree contains files that failed git line-ending or encoding conversion; fix line endings or encoding before submit-candidate"},
 	{worktree.ErrUnsafePath, false, "request workspace path is unsafe or overlaps private state"},
 	{worktree.ErrInvalidRepository, false, "project root is not a valid git repository with a committed base"},
 	{worktree.ErrRepositoryMismatch, false, "project repository identity changed"},

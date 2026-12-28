@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // ProjectWorkClaimOptions controls unified claiming of ready ACP turns and
@@ -56,7 +58,7 @@ type ProjectWorkClaimOptions struct {
 	// blocking I/O. Returning false aborts with ErrClaimRepoStateStale.
 	CheckSnapshotFresh func() bool
 	ReviewMaxRounds    int
-	Profile            func(participant, workspace string) ACPTurnProfile
+	Profile            func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile
 }
 
 // ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
@@ -74,7 +76,8 @@ const (
 	requestNoActiveExecutor = `NOT EXISTS (SELECT 1 FROM acp_assignments req_busy WHERE req_busy.request_id=r.id AND req_busy.phase IN ('setup','running'))
  AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs req_ac WHERE req_ac.request_id=r.id AND req_ac.state='running')
- AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))`
+ AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))
+ AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents req_ci WHERE req_ci.request_id=r.id AND req_ci.status IN ('submitted','prepared'))`
 
 	// projectActiveSlotsCount is used by the legacy single-slot ClaimACPWithProfile
 	// and ClaimReview wrappers (limit=1), where (projectActive + rootActive) < 1
@@ -1262,7 +1265,7 @@ func (s *Store) commitACPAssignmentClaimTx(
 	cand workCandidate,
 	candRepoDir string,
 	now time.Time,
-	profile func(participant, workspace string) ACPTurnProfile,
+	profile func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile,
 ) (*ClaimedProjectWork, error) {
 	a := ACPAssignment{
 		ProjectID:                projectID,
@@ -1349,7 +1352,7 @@ func (s *Store) commitSelectedCandidateTx(
 	candRepoDir string,
 	now time.Time,
 	maxRounds int,
-	profile func(participant, workspace string) ACPTurnProfile,
+	profile func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile,
 ) (*ClaimedProjectWork, bool, error) {
 	switch cand.kind {
 	case "review":
@@ -1391,7 +1394,7 @@ func claimSelectedACPTx(
 	projectID string,
 	a *ACPAssignment,
 	now time.Time,
-	profileFn func(participant, workspace string) ACPTurnProfile,
+	profileFn func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile,
 ) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant); err != nil {
 		return err
@@ -1399,9 +1402,42 @@ func claimSelectedACPTx(
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, a.RequestID); err != nil {
 		return err
 	}
+	override, err := resolveEffectiveProfileOverrideTx(ctx, tx, a.RequestID, a.Participant)
+	if err != nil {
+		return err
+	}
+	a.AttemptNo = 1
+	a.ClaimedFromOverride = false
+	if override != nil {
+		a.ClaimedFromOverride = true
+		a.ClaimedProfileName = override.ProfileName
+		a.ClaimedProfileVersion = override.ProfileVersion
+		a.AttemptNo = override.AttemptNo
+	}
 	var profile ACPTurnProfile
 	if profileFn != nil {
-		profile = profileFn(a.Participant, a.Workspace)
+		profile = profileFn(a.RequestID, a.Participant, a.Workspace, override)
+	}
+	if profile.Name != "" {
+		a.ClaimedProfileName = profile.Name
+	}
+	if profile.Version != "" {
+		a.ClaimedProfileVersion = profile.Version
+	}
+	if profile.Key != "" {
+		a.ClaimedProfileKey = profile.Key
+	}
+	if profile.AttemptNo > 0 {
+		a.AttemptNo = profile.AttemptNo
+	}
+	if profile.Name == "" {
+		profile.Name = a.ClaimedProfileName
+	}
+	if profile.Version == "" {
+		profile.Version = a.ClaimedProfileVersion
+	}
+	if profile.AttemptNo <= 0 {
+		profile.AttemptNo = a.AttemptNo
 	}
 	return insertOpenACPTurn(ctx, tx, *a, profile, now.Format(time.RFC3339Nano))
 }

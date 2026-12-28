@@ -23,7 +23,7 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 )
 
-const mcpUsage = "Usage: artelctl mcp --endpoint URL --agent-file PATH [--status-file PATH]"
+const mcpUsage = "Usage: artelctl mcp (--endpoint URL --agent-file PATH | --probe-file PATH) [--status-file PATH]"
 
 const (
 	mcpProtocolVersion  = "2025-11-25"
@@ -163,9 +163,10 @@ func (w *mcpStatusWriter) recordMethod(method string) {
 func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("artelctl mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var endpoint, agentFile, statusFile string
+	var endpoint, agentFile, probeFile, statusFile string
 	fs.StringVar(&endpoint, "endpoint", "", "local loopback arteld URL")
 	fs.StringVar(&agentFile, "agent-file", "", "private per-turn assignment claim credential file")
+	fs.StringVar(&probeFile, "probe-file", "", "private smoke probe config file (probe-only mode, mutually exclusive with --endpoint/--agent-file)")
 	fs.StringVar(&statusFile, "status-file", "", "optional private status file for safe MCP lifecycle counters")
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return printOutput(out, mcpUsage)
@@ -174,7 +175,11 @@ func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	endpoint = strings.TrimSpace(endpoint)
 	agentFile = strings.TrimSpace(agentFile)
+	probeFile = strings.TrimSpace(probeFile)
 	statusFile = strings.TrimSpace(statusFile)
+	if probeFile != "" {
+		return runMCPProbeMode(in, out, errOut, endpoint, agentFile, probeFile, statusFile)
+	}
 	if endpoint == "" || local.Endpoint(endpoint) != nil {
 		return resultFail(errOut, "mcp", 2, "invalid loopback endpoint")
 	}
@@ -195,6 +200,27 @@ func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	status := newMCPStatusWriter(statusFile)
 	if err := serveMCPStdioWithStatus(in, out, client, grant, status); err != nil {
 		return resultFail(errOut, "mcp", 1, "MCP stdio transport failed")
+	}
+	return 0
+}
+
+func runMCPProbeMode(in io.Reader, out, errOut io.Writer, endpoint, agentFile, probeFile, statusFile string) int {
+	if endpoint != "" || agentFile != "" {
+		return resultFail(errOut, "mcp", 2, "probe-file cannot be combined with --endpoint or --agent-file")
+	}
+	if statusFile != "" && (!filepath.IsAbs(statusFile) || filepath.Clean(statusFile) == filepath.Clean(probeFile)) {
+		return resultFail(errOut, "mcp", 2, "status-file must be an absolute path distinct from probe-file")
+	}
+	cfg, err := loadMCPSmokeProbeConfig(probeFile)
+	if err != nil {
+		return resultFail(errOut, "mcp", 1, err.Error())
+	}
+	if statusFile != "" && filepath.Clean(statusFile) == filepath.Clean(cfg.AckFile) {
+		return resultFail(errOut, "mcp", 2, "status-file must differ from ack-file")
+	}
+	status := newMCPStatusWriter(statusFile)
+	if err := serveMCPProbeStdio(in, out, cfg, status); err != nil {
+		return resultFail(errOut, "mcp", 1, "MCP probe stdio transport failed")
 	}
 	return 0
 }
@@ -830,6 +856,8 @@ func buildMCPPostBody(toolName string, args map[string]json.RawMessage) (map[str
 		return map[string]any{}, nil
 	case "artel_move":
 		return buildMCPMoveBody(args)
+	case "artel_submit_candidate":
+		return buildMCPSubmitCandidateBody(args)
 	case "artel_message":
 		return buildMCPMessageBody(args)
 	case "artel_add_card":
@@ -880,6 +908,18 @@ func buildMCPMoveBody(args map[string]json.RawMessage) (map[string]any, error) {
 		body["review_action"] = ra
 	}
 	return body, nil
+}
+
+func buildMCPSubmitCandidateBody(args map[string]json.RawMessage) (map[string]any, error) {
+	ver, _, err := mcpArgInt64(args, "expected_version", true)
+	if err != nil || ver < 1 {
+		return nil, errors.New("positive expected_version required")
+	}
+	summary, _, err := mcpArgString(args, "summary", true)
+	if err != nil || strings.TrimSpace(summary) == "" {
+		return nil, errors.New("non-empty summary required")
+	}
+	return map[string]any{"expected_version": ver, "summary": summary}, nil
 }
 
 func buildMCPMessageBody(args map[string]json.RawMessage) (map[string]any, error) {
@@ -1077,7 +1117,9 @@ func decodeMCPHTTPResult(spec mcpToolSpec, expectedRequestID, key string, status
 	if statusCode >= 500 && statusCode <= 599 && spec.Method == http.MethodPost && key != "" {
 		return mcpOutcomeUnknownResult(key, fmt.Sprintf("arteld returned HTTP %d", statusCode))
 	}
-	validSuccess := statusCode == http.StatusOK || (spec.Method == http.MethodPost && statusCode == http.StatusCreated)
+	validSuccess := statusCode == http.StatusOK ||
+		(spec.Method == http.MethodPost && statusCode == http.StatusCreated) ||
+		(spec.Name == "artel_submit_candidate" && statusCode == http.StatusAccepted)
 	if validSuccess {
 		if !validMCPSuccessReceipt(spec, expectedRequestID, data) {
 			if spec.Method == http.MethodPost && key != "" {
@@ -1099,6 +1141,15 @@ func decodeMCPHTTPResult(spec mcpToolSpec, expectedRequestID, key string, status
 	return mcpToolErrorResult("api_error", fmt.Sprintf("API rejected operation (HTTP %d)", statusCode))
 }
 
+func validMCPSubmitCandidateReceipt(expectedRequestID string, trimmed []byte) bool {
+	var intent struct {
+		ID        string `json:"id"`
+		RequestID string `json:"request_id"`
+		Status    string `json:"status"`
+	}
+	return json.Unmarshal(trimmed, &intent) == nil && intent.ID != "" && intent.RequestID == expectedRequestID && intent.Status != ""
+}
+
 func validMCPSuccessReceipt(spec mcpToolSpec, expectedRequestID string, data []byte) bool {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
@@ -1106,6 +1157,9 @@ func validMCPSuccessReceipt(spec mcpToolSpec, expectedRequestID string, data []b
 	}
 	if spec.Method != http.MethodPost {
 		return true
+	}
+	if spec.Name == "artel_submit_candidate" {
+		return validMCPSubmitCandidateReceipt(expectedRequestID, trimmed)
 	}
 	if spec.Name == "artel_save_plan" {
 		var receipt struct {
@@ -1264,6 +1318,19 @@ var mcpToolCatalog = []mcpToolSpec{
 			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
 		}, "card", "state", "expected_version"),
 		AllowedArgs: mcpAllowed("card", "state", "expected_version", "reason", "revision", "review_action", "idempotency_key"),
+	},
+	{
+		Name:        "artel_submit_candidate",
+		Description: "Explicitly submit modified worktree files as a candidate revision for arteld to commit atomically after this turn finishes (returns HTTP 202 immediately).",
+		Method:      http.MethodPost,
+		PathSuffix:  "/cards/{card}/submit-candidate",
+		Schema: mcpSchema(map[string]any{
+			"card":             mcpStrProp("Canonical card UUID"),
+			"expected_version": mcpIntProp("Current card version for optimistic concurrency"),
+			"summary":          mcpStrProp("Concise commit summary describing the submitted candidate changes"),
+			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key for safe retries"),
+		}, "card", "expected_version", "summary"),
+		AllowedArgs: mcpAllowed("card", "expected_version", "summary", "idempotency_key"),
 	},
 	{
 		Name:        "artel_channel",

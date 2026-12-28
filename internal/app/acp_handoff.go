@@ -134,19 +134,41 @@ func (w *ACPWorkers) handoffWorkspaceBindingActual(ctx context.Context, a *store
 	return ws, true
 }
 
+func (w *ACPWorkers) handoffOverrideMatches(ctx context.Context, a *store.ACPAssignment, profile acp.Profile) (*domain.RequestProfileOverride, bool) {
+	if !a.ClaimedFromOverride {
+		return nil, true
+	}
+	ov, ovErr := w.Database.EffectiveProfileOverride(ctx, a.RequestID, a.Participant)
+	if ovErr != nil || ov == nil {
+		return nil, false
+	}
+	if ov.ProfileName != a.ClaimedProfileName || ov.ProfileVersion != a.ClaimedProfileVersion || ov.AttemptNo != a.AttemptNo || profile.Version() != ov.ProfileVersion {
+		return nil, false
+	}
+	return ov, true
+}
+
 func (w *ACPWorkers) handoffBindingProfileActual(ctx context.Context, a *store.ACPAssignment, profile acp.Profile, ws store.RequestWorkspace, profileKey string) bool {
 	binding, bound, err := w.Database.ProjectACPBinding(ctx, a.ProjectID)
 	if err != nil {
+		return false
+	}
+	currentOverride, ok := w.handoffOverrideMatches(ctx, a, profile)
+	if !ok {
 		return false
 	}
 	if bound {
 		if binding.CanonicalRoot != a.Workspace || binding.RepoCommonDir != ws.RepoCommonDir {
 			return false
 		}
-		if acp.VerifyRoleProfileBinding(a.Participant, profile, binding) != nil {
+		if !a.ClaimedFromOverride && acp.VerifyRoleProfileBinding(a.Participant, profile, binding) != nil {
 			return false
 		}
 	}
+	return w.handoffSnapshotProfileActual(a, binding, bound, currentOverride, profileKey)
+}
+
+func (w *ACPWorkers) handoffSnapshotProfileActual(a *store.ACPAssignment, binding domain.ProjectACPBinding, bound bool, currentOverride *domain.RequestProfileOverride, profileKey string) bool {
 	if w.Runtime == nil {
 		return true
 	}
@@ -154,16 +176,21 @@ func (w *ACPWorkers) handoffBindingProfileActual(ctx context.Context, a *store.A
 	if snap == nil || !snap.ACPLoaded {
 		return true
 	}
+	if bound {
+		if snapBinding, ok := snap.Resolved.BoundProjects[a.ProjectID]; ok && snapBinding.Version != binding.Version {
+			return false
+		}
+	}
 	currentProj, loaded := loadedProjectFromSnapshot(snap, a.ProjectID)
 	if !loaded {
 		return false
 	}
-	current := currentProj.Developer
-	if a.Participant == domain.Coordinator {
-		current = currentProj.Coordinator
-	}
-	if current.Key(a.Workspace) != profileKey {
+	current, _, _, resolveErr := resolveProfileForAssignment(snap, currentProj, a.Participant, currentOverride)
+	if resolveErr != nil || current.Key(a.Workspace) != profileKey {
 		return false
+	}
+	if a.ClaimedFromOverride {
+		return current.Version() == currentOverride.ProfileVersion
 	}
 	return !bound || acp.VerifyRoleProfileBinding(a.Participant, current, binding) == nil
 }

@@ -23,35 +23,37 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
-	"list":           {"GET", "", "project_id after limit"},
-	"show":           {"GET", "/{request}", ""},
-	"follow-up":      {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
-	"chain":          {"GET", "/{request}/chain", ""},
-	"start":          {"POST", "/{request}/start", ""},
-	"close":          {"POST", "/{request}/close", "revision verification summary card_versions"},
-	"request-review": {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
-	"reviews":        {"GET", "/{request}/reviews", "after limit"},
-	"review":         {"GET", "/{request}/reviews/{review}", ""},
-	"checks":         {"GET", "/{request}/checks", "after limit waivers_after waivers_limit revision"},
-	"run-checks":     {"POST", "/{request}/checks/run", "revision card_versions"},
-	"waive-check":    {"POST", "/{request}/checks/{check}/waive", "criteria_version revision scope reason"},
-	"result":         {"GET", "/{request}/result", ""},
-	"credential":     {"GET", "/{request}/credentials/{participant}", ""},
-	"add-card":       {"POST", "/{request}/cards", "title depends_on consultation"},
-	"cards":          {"GET", "/{request}/cards", "after limit"},
-	"card":           {"GET", "/{request}/cards/{card}", ""},
-	"approve-card":   {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
-	"move":           {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action"},
-	"transitions":    {"GET", "/{request}/cards/{card}/transitions", "after limit"},
-	"message":        {"POST", "/{request}/channel", "recipient text responder_kind"},
-	"channel":        {"GET", "/{request}/channel", "after limit"},
-	"ask":            {"POST", "/{request}/decisions", "question scope options recommendation"},
-	"decisions":      {"GET", "/{request}/decisions", "after limit"},
-	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
+	"create":           {"POST", "", "project_id goal delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
+	"list":             {"GET", "", "project_id after limit"},
+	"show":             {"GET", "/{request}", ""},
+	"follow-up":        {"POST", "/{request}/follow-up", "goal notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
+	"chain":            {"GET", "/{request}/chain", ""},
+	"start":            {"POST", "/{request}/start", ""},
+	"close":            {"POST", "/{request}/close", "revision verification summary card_versions"},
+	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
+	"reviews":          {"GET", "/{request}/reviews", "after limit"},
+	"review":           {"GET", "/{request}/reviews/{review}", ""},
+	"checks":           {"GET", "/{request}/checks", "after limit waivers_after waivers_limit revision"},
+	"run-checks":       {"POST", "/{request}/checks/run", "revision card_versions"},
+	"waive-check":      {"POST", "/{request}/checks/{check}/waive", "criteria_version revision scope reason"},
+	"result":           {"GET", "/{request}/result", ""},
+	"credential":       {"GET", "/{request}/credentials/{participant}", ""},
+	"add-card":         {"POST", "/{request}/cards", "title depends_on consultation"},
+	"cards":            {"GET", "/{request}/cards", "after limit"},
+	"card":             {"GET", "/{request}/cards/{card}", ""},
+	"approve-card":     {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
+	"move":             {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action"},
+	"submit-candidate": {"POST", "/{request}/cards/{card}/submit-candidate", "expected_version summary"},
+	"switch-executor":  {"POST", "/{request}/switch-executor", "profile version role card_id expected_block_event_id"},
+	"transitions":      {"GET", "/{request}/cards/{card}/transitions", "after limit"},
+	"message":          {"POST", "/{request}/channel", "recipient text responder_kind"},
+	"channel":          {"GET", "/{request}/channel", "after limit"},
+	"ask":              {"POST", "/{request}/decisions", "question scope options recommendation"},
+	"decisions":        {"GET", "/{request}/decisions", "after limit"},
+	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -77,6 +79,8 @@ func requestFieldFlagName(field string) string {
 		return "note"
 	case "acceptance_checks":
 		return "check"
+	case "card_id":
+		return "card"
 	default:
 		return strings.ReplaceAll(field, "_", "-")
 	}
@@ -135,7 +139,7 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 			return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 		}
 		c.body[field] = value
-	case "flow_target_branch", "flow_timezone", "flow_previous_request":
+	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id":
 		if value == "" {
 			return errors.New("non-empty value required")
 		}
@@ -387,8 +391,11 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 1, err.Error())
 	}
 	defer closeResultClient(client)
+	if command == "submit-candidate" {
+		client.allowAccepted = true
+	}
 	switch command {
-	case "start", "move", "close", "request-review", "run-checks", "follow-up", "chain":
+	case "create", "start", "move", "close", "request-review", "run-checks", "follow-up", "chain":
 		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
 	}
 	if err = c.prepare(); err != nil {

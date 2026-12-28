@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -42,6 +42,7 @@ var requestRoutes = []requestRoute{
 	{"GET", "/{request}/cards/{card}", "card", "", ""},
 	{"POST", "/{request}/cards/{card}/approve", "approve-card", "expected_version reason", "title depends_on"},
 	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision review_action"},
+	{"POST", "/{request}/cards/{card}/submit-candidate", "submit-candidate", "expected_version summary", ""},
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
 	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
 	{"GET", "/{request}/channel", "channel", "", ""},
@@ -93,14 +94,14 @@ func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, 
 
 func needsWorkspaceTimeout(action string) bool {
 	switch action {
-	case "start", "move", "close", "request-review", "run-checks", "follow-up":
+	case "create", "start", "move", "close", "request-review", "run-checks", "follow-up":
 		return true
 	default:
 		return false
 	}
 }
 
-func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
+func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
 	})
@@ -109,6 +110,9 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	})
 	mux.HandleFunc("GET /acp/v1/receipts/{key}", func(w http.ResponseWriter, r *http.Request) {
 		handleGetMutationReceipt(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/requests/{request}/switch-executor", func(w http.ResponseWriter, r *http.Request) {
+		handleWorkRequestSwitchExecutor(w, r, s, runtime)
 	})
 	mountRequestNotifications(mux, s)
 	mountRequestCallbacks(mux, s)
@@ -214,6 +218,15 @@ func handleWorkRequestRoute(
 		defer cancel()
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
 	}
+	if route.action == "submit-candidate" {
+		result, err := s.SubmitCandidateCommitIntent(ctx, target, m.Key, in.ExpectedVersion, in.Summary)
+		if err != nil {
+			publicError(w, err)
+			return
+		}
+		send(w, result.Status, result.Body)
+		return
+	}
 	result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
 	if err != nil {
 		publicError(w, err)
@@ -223,6 +236,41 @@ func handleWorkRequestRoute(
 		result = enrichFollowUpResult(ctx, readiness, result)
 	}
 	send(w, result.Status, result.Body)
+}
+
+func validateCreateOrFollowUpFields(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if action == "create" {
+		if _, present := fields["expected_head"]; present && in.ExpectedHead == "" {
+			publicError(w, domain.Invalid("expected_head must be non-empty when provided"))
+			return false
+		}
+	}
+	if rawChecks, present := fields["acceptance_checks"]; present {
+		if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
+			publicError(w, err)
+			return false
+		}
+	}
+	for _, pair := range []struct {
+		key, val string
+	}{
+		{"flow_target_branch", in.FlowTargetBranch},
+		{"flow_timezone", in.FlowTimezone},
+		{"flow_previous_request", in.FlowPreviousRequest},
+	} {
+		if _, present := fields[pair.key]; present && pair.val == "" {
+			publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
+			return false
+		}
+	}
+	_, hasPrev := fields["flow_previous_request"]
+	_, hasTarget := fields["flow_target_branch"]
+	_, hasTZ := fields["flow_timezone"]
+	if hasPrev && (hasTarget || hasTZ) {
+		publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
+		return false
+	}
+	return true
 }
 
 func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
@@ -238,32 +286,8 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 			return false
 		}
 	}
-	if route.action == "create" || route.action == "follow-up" {
-		if rawChecks, present := fields["acceptance_checks"]; present {
-			if err := validateStrictAcceptanceChecksJSON(rawChecks); err != nil {
-				publicError(w, err)
-				return false
-			}
-		}
-		for _, pair := range []struct {
-			key, val string
-		}{
-			{"flow_target_branch", in.FlowTargetBranch},
-			{"flow_timezone", in.FlowTimezone},
-			{"flow_previous_request", in.FlowPreviousRequest},
-		} {
-			if _, present := fields[pair.key]; present && pair.val == "" {
-				publicError(w, domain.Invalid(pair.key+" must be non-empty when provided"))
-				return false
-			}
-		}
-		_, hasPrev := fields["flow_previous_request"]
-		_, hasTarget := fields["flow_target_branch"]
-		_, hasTZ := fields["flow_timezone"]
-		if hasPrev && (hasTarget || hasTZ) {
-			publicError(w, domain.Invalid("flow_target_branch and flow_timezone cannot be set when continuing a previous request"))
-			return false
-		}
+	if (route.action == "create" || route.action == "follow-up") && !validateCreateOrFollowUpFields(w, route.action, fields, in) {
+		return false
 	}
 	if route.action == "message" || route.action == "answer" {
 		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {

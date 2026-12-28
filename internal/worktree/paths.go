@@ -137,23 +137,36 @@ func inspectTargetWorktreePath(path string) (bool, error) {
 	return true, nil
 }
 
+func wrapWorkspaceReplacedOrOperational(err error, msg string) error {
+	if isOperationalOSError(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %s", ErrWorkspaceReplaced, msg)
+}
+
 func verifyGitDirBackpointer(wtGitDir, worktreePath string) error {
 	root, err := os.OpenRoot(wtGitDir)
 	if err != nil {
-		return fmt.Errorf("%w: cannot open worktree admin directory", ErrWorkspaceReplaced)
+		return wrapWorkspaceReplacedOrOperational(err, "cannot open worktree admin directory")
 	}
 	defer func() { _ = root.Close() }()
 	f, err := root.Open("gitdir")
 	if err != nil {
-		return fmt.Errorf("%w: missing worktree gitdir backpointer", ErrWorkspaceReplaced)
+		return wrapWorkspaceReplacedOrOperational(err, "missing worktree gitdir backpointer")
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 {
+	if err != nil {
+		return wrapWorkspaceReplacedOrOperational(err, "invalid worktree gitdir backpointer")
+	}
+	if !info.Mode().IsRegular() || info.Size() > 8192 {
 		return fmt.Errorf("%w: invalid worktree gitdir backpointer", ErrWorkspaceReplaced)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 8193))
-	if err != nil || len(data) > 8192 {
+	if err != nil {
+		return wrapWorkspaceReplacedOrOperational(err, "unreadable worktree gitdir backpointer")
+	}
+	if len(data) > 8192 {
 		return fmt.Errorf("%w: unreadable worktree gitdir backpointer", ErrWorkspaceReplaced)
 	}
 	target := strings.TrimSuffix(string(data), "\n")
@@ -166,10 +179,13 @@ func verifyGitDirBackpointer(wtGitDir, worktreePath string) error {
 	}
 	cleanTarget := filepath.Clean(target)
 	if err := local.CheckNoSymlinks(cleanTarget); err != nil {
-		return fmt.Errorf("%w: symlinked worktree gitdir target", ErrWorkspaceReplaced)
+		return wrapWorkspaceReplacedOrOperational(err, "symlinked worktree gitdir target")
 	}
 	resolved, err := filepath.EvalSymlinks(cleanTarget)
-	if err != nil || resolved != filepath.Join(worktreePath, ".git") {
+	if err != nil {
+		return wrapWorkspaceReplacedOrOperational(err, "worktree gitdir backpointer mismatch")
+	}
+	if resolved != filepath.Join(worktreePath, ".git") {
 		return fmt.Errorf("%w: worktree gitdir backpointer mismatch", ErrWorkspaceReplaced)
 	}
 	return nil
@@ -237,6 +253,9 @@ func verifyCheckoutFSIdentity(binding store.RequestWorkspace) error {
 		return fmt.Errorf("%w: %s", ErrWorkspaceLost, binding.WorktreePath)
 	}
 	if err != nil {
+		if isOperationalOSError(err) {
+			return err
+		}
 		return fmt.Errorf("%w: %w", ErrWorkspaceReplaced, err)
 	}
 	if wtDev != binding.Identity.WorktreeDev || wtIno != binding.Identity.WorktreeIno {
@@ -244,6 +263,9 @@ func verifyCheckoutFSIdentity(binding store.RequestWorkspace) error {
 	}
 	gfDev, gfIno, err := statDevIno(filepath.Join(binding.WorktreePath, ".git"), false)
 	if err != nil {
+		if isOperationalOSError(err) {
+			return err
+		}
 		return fmt.Errorf("%w: %w", ErrWorkspaceReplaced, err)
 	}
 	if gfDev != binding.Identity.GitFileDev || gfIno != binding.Identity.GitFileIno {
@@ -262,23 +284,29 @@ func validMarkerInfo(info os.FileInfo) bool {
 func readAdminMarker(wtGitDir string) (string, bool, error) {
 	root, err := os.OpenRoot(wtGitDir)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: cannot open worktree admin directory", ErrWorkspaceReplaced)
+		return "", false, wrapWorkspaceReplacedOrOperational(err, "cannot open worktree admin directory")
 	}
 	defer func() { _ = root.Close() }()
 	info, err := root.Lstat(adminMarkerFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
-	if err != nil || !validMarkerInfo(info) {
+	if err != nil {
+		return "", true, wrapWorkspaceReplacedOrOperational(err, "invalid worktree admin marker metadata")
+	}
+	if !validMarkerInfo(info) {
 		return "", true, fmt.Errorf("%w: invalid worktree admin marker metadata", ErrWorkspaceReplaced)
 	}
 	f, err := root.OpenFile(adminMarkerFile, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return "", true, fmt.Errorf("%w: cannot open worktree admin marker", ErrWorkspaceReplaced)
+		return "", true, wrapWorkspaceReplacedOrOperational(err, "cannot open worktree admin marker")
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, 38))
-	if err != nil || len(data) != 37 || data[36] != '\n' {
+	if err != nil {
+		return "", true, wrapWorkspaceReplacedOrOperational(err, "invalid worktree admin marker contents")
+	}
+	if len(data) != 37 || data[36] != '\n' {
 		return "", true, fmt.Errorf("%w: invalid worktree admin marker contents", ErrWorkspaceReplaced)
 	}
 	marker := string(data[:36])

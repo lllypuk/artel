@@ -231,6 +231,7 @@ func ArtelMCPToolsForParticipant(participant string) []string {
 		"artel_card",
 		"artel_transitions",
 		"artel_move",
+		"artel_submit_candidate",
 		"artel_channel",
 		"artel_message",
 		"artel_decisions",

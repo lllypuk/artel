@@ -17,20 +17,22 @@ import (
 const defaultGitTimeout = 10 * time.Second
 
 var (
-	ErrInvalidInput       = errors.New("invalid worktree input")
-	ErrUnsafePath         = errors.New("unsafe worktree path")
-	ErrInvalidRepository  = errors.New("invalid git repository")
-	ErrRepositoryMismatch = errors.New("repository mismatch")
-	ErrBranchCollision    = errors.New("request branch already exists")
-	ErrWorkspaceCollision = errors.New("request worktree path already exists")
-	ErrWorkspaceAmbiguous = errors.New("request worktree state is ambiguous")
-	ErrWorkspaceLost      = errors.New("request worktree missing")
-	ErrWorkspaceReplaced  = errors.New("request worktree replaced or tampered")
-	ErrBranchMismatch     = errors.New("request worktree branch mismatch")
-	ErrAncestryViolation  = errors.New("revision violates pinned base ancestry")
-	ErrRevisionMismatch   = errors.New("revision does not match verified request branch tip")
-	ErrNoSubmittedWork    = errors.New("revision has no commits beyond pinned base")
-	ErrWorkspaceNotReady  = errors.New("request workspace is not ready")
+	ErrInvalidInput             = errors.New("invalid worktree input")
+	ErrUnsafePath               = errors.New("unsafe worktree path")
+	ErrInvalidRepository        = errors.New("invalid git repository")
+	ErrRepositoryMismatch       = errors.New("repository mismatch")
+	ErrBranchCollision          = errors.New("request branch already exists")
+	ErrWorkspaceCollision       = errors.New("request worktree path already exists")
+	ErrWorkspaceAmbiguous       = errors.New("request worktree state is ambiguous")
+	ErrWorkspaceLost            = errors.New("request worktree missing")
+	ErrWorkspaceReplaced        = errors.New("request worktree replaced or tampered")
+	ErrBranchMismatch           = errors.New("request worktree branch mismatch")
+	ErrAncestryViolation        = errors.New("revision violates pinned base ancestry")
+	ErrRevisionMismatch         = errors.New("revision does not match verified request branch tip")
+	ErrNoSubmittedWork          = errors.New("revision has no commits beyond pinned base")
+	ErrWorkspaceNotReady        = errors.New("request workspace is not ready")
+	ErrIgnoredCandidateFiles    = errors.New("ignored or excluded files present in candidate worktree")
+	ErrCandidateStagingRejected = errors.New("candidate files failed git content or line-ending conversion")
 )
 
 // BindingStore persists and loads durable request workspace bindings.
@@ -217,6 +219,21 @@ func (m Manager) resolveWorkspaceBase(ctx context.Context, requestID, projectRoo
 	}
 	base, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
 	return base, nil, err
+}
+
+// InspectCreateBase reads the live Git HEAD commit and canonical repository
+// common directory for a project root at request-creation time without mutating
+// any Git state or creating worktrees.
+func (m Manager) InspectCreateBase(ctx context.Context, projectRoot string) (baseRev, repoCommonDir, objectFormat string, err error) {
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return "", "", "", err
+	}
+	base, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
+	if err != nil {
+		return "", "", "", err
+	}
+	return base, repo.commonDir, repo.objectFormat, nil
 }
 
 func checkPrePinCollisions(ctx context.Context, projectRoot, branch, expectedPath string) error {

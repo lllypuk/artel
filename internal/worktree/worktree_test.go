@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"uuid"
@@ -1030,5 +1031,114 @@ func assertCardAndCloseRevisions(t *testing.T, m Manager, b store.RequestWorkspa
 	}
 	if err := m.ValidateCardRevision(t.Context(), b, c2, "bad"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for malformed card SHA, got %v", err)
+	}
+}
+
+func TestOperationalErrorsPreservedOverDeterministicWorktreeSentinels(t *testing.T) {
+	emfileErr := &os.PathError{Op: "open", Path: "/tmp/x", Err: syscall.EMFILE}
+	if got := wrapWorkspaceReplacedOrOperational(emfileErr, "tampered"); errors.Is(got, ErrWorkspaceReplaced) || !errors.Is(got, syscall.EMFILE) {
+		t.Fatalf("expected raw EMFILE preserved, got %v", got)
+	}
+	if got := wrapWorkspaceReplacedOrOperational(os.ErrNotExist, "missing"); !errors.Is(got, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced on ENOENT, got %v", got)
+	}
+	pipeErr := errors.New("git ls-files stdout pipe failed: " + syscall.EMFILE.Error())
+	if got := gitFailure(pipeErr, ErrWorkspaceAmbiguous); errors.Is(got, ErrWorkspaceAmbiguous) || got != pipeErr {
+		t.Fatalf("expected non-ExitError operational git failure preserved, got %v", got)
+	}
+	if got := gitFailure(nil, ErrWorkspaceReplaced); !errors.Is(got, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced on nil err mismatch, got %v", got)
+	}
+	if !isPorcelainUnmergedState("UU") || !isPorcelainUnmergedState("DD") || !isPorcelainUnmergedState("AA") ||
+		!isPorcelainUnmergedState("AU") || !isPorcelainUnmergedState("UD") || !isPorcelainUnmergedState("UA") || !isPorcelainUnmergedState("DU") {
+		t.Fatalf("expected all 7 porcelain unmerged states recognized")
+	}
+	if isPorcelainUnmergedState("M ") || isPorcelainUnmergedState("??") || isPorcelainUnmergedState("!!") {
+		t.Fatalf("non-unmerged porcelain state misclassified as unmerged")
+	}
+}
+
+func TestLockCandidateHeadSymrefBlocksCheckoutDuringBranchCAS(t *testing.T) {
+	f := newGitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", "base.txt")
+	f.git(f.repo, "commit", "-m", "base")
+	reqID := f.createRequest(f.project, "head lock test")
+	verified, err := f.manager.Prepare(t.Context(), reqID, f.repo)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	wantRef, ok := expectedBranchRef(verified.Binding.Branch)
+	if !ok {
+		t.Fatalf("invalid branch ref %q", verified.Binding.Branch)
+	}
+	// Create an equal-SHA sibling branch in the main repo.
+	f.git(f.repo, "branch", "other-same-sha", verified.BranchRevision)
+	// Hold Git 2.43-compatible verify-only HEAD lock on the linked worktree: external checkout MUST fail!
+	release, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, verified.BranchRevision)
+	if err != nil {
+		t.Fatalf("lockCandidateHeadVerifyOnly: %v", err)
+	}
+	// #nosec G204 -- fixed local git executable in test t.TempDir().
+	extCmd := exec.CommandContext(t.Context(), "git", "-C", verified.Binding.WorktreePath, "checkout", "-q", "other-same-sha")
+	if out, extErr := extCmd.CombinedOutput(); extErr == nil {
+		release()
+		t.Fatalf("expected external checkout to fail while HEAD verify-only lock is held; out=%s", out)
+	}
+	release()
+	// Mismatched expectedTip MUST return ErrRevisionMismatch!
+	if relBadTip, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, strings.Repeat("1", len(verified.BranchRevision))); !errors.Is(err, ErrRevisionMismatch) {
+		if relBadTip != nil {
+			relBadTip()
+		}
+		t.Fatalf("expected ErrRevisionMismatch on stale tip, got %v", err)
+	}
+	// Switching HEAD to other-same-sha BEFORE locking MUST return ErrBranchMismatch!
+	f.git(verified.Binding.WorktreePath, "checkout", "-q", "other-same-sha")
+	if rel2, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, verified.BranchRevision); !errors.Is(err, ErrBranchMismatch) {
+		if rel2 != nil {
+			rel2()
+		}
+		t.Fatalf("expected ErrBranchMismatch after external switch, got %v", err)
+	}
+	// Detaching HEAD BEFORE locking MUST ALSO return ErrBranchMismatch!
+	f.git(verified.Binding.WorktreePath, "checkout", "-q", "--detach", verified.BranchRevision)
+	if rel3, err := lockCandidateHeadVerifyOnly(t.Context(), verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, wantRef, verified.BranchRevision); !errors.Is(err, ErrBranchMismatch) {
+		if rel3 != nil {
+			rel3()
+		}
+		t.Fatalf("expected ErrBranchMismatch on detached HEAD, got %v", err)
+	}
+}
+
+func TestVerifyTreeChangedPathsSafeRejectsLateForbiddenPath(t *testing.T) {
+	f := newGitFixture(t)
+	if err := os.WriteFile(filepath.Join(f.repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", "base.txt")
+	f.git(f.repo, "commit", "-m", "base")
+	baseTree := strings.TrimSpace(f.git(f.repo, "rev-parse", "HEAD^{tree}"))
+
+	// Add a normal file -> safe.
+	if err := os.WriteFile(filepath.Join(f.repo, "ok.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", "ok.txt")
+	okTree := strings.TrimSpace(f.git(f.repo, "write-tree"))
+	if err := verifyTreeChangedPathsSafe(t.Context(), f.repo, baseTree, okTree); err != nil {
+		t.Fatalf("expected safe tree to pass, got %v", err)
+	}
+
+	// Stage a late-arriving forbidden .env directly into tree -> MUST fail with ErrUnsafePath!
+	if err := os.WriteFile(filepath.Join(f.repo, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "add", ".env")
+	badTree := strings.TrimSpace(f.git(f.repo, "write-tree"))
+	if err := verifyTreeChangedPathsSafe(t.Context(), f.repo, baseTree, badTree); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("expected ErrUnsafePath for late .env in candidate tree, got %v", err)
 	}
 }

@@ -145,6 +145,20 @@ func (w *ACPWorkers) finalizeRequestResearchRun(
 	return nil
 }
 
+func (w *ACPWorkers) resolveResearchTargetHead(ctx context.Context, requestID, claimedRepoDir, liveHead string) (string, bool) {
+	pinnedRev, pinnedCommonDir, pinned, pinErr := w.Database.RequestPinnedBase(ctx, requestID)
+	if pinErr != nil {
+		return "", false
+	}
+	if !pinned {
+		return liveHead, true
+	}
+	if pinnedCommonDir != "" && pinnedCommonDir != claimedRepoDir {
+		return "", false
+	}
+	return pinnedRev, true
+}
+
 func (w *ACPWorkers) preflightRequestResearch(
 	ctx context.Context,
 	instance string,
@@ -173,6 +187,10 @@ func (w *ACPWorkers) preflightRequestResearch(
 		strings.TrimSpace(insp.RepoCommonDir) == "" || insp.RepoCommonDir != claimedRepoDir {
 		return preparedRequestResearch{}, "research_repo_unready", nil
 	}
+	researchHead, headOK := w.resolveResearchTargetHead(ctx, work.RequestID, claimedRepoDir, insp.HeadRevision)
+	if !headOK {
+		return preparedRequestResearch{}, "research_repo_unready", nil
+	}
 	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(ctx, snap, work.ProjectID, work.Workspace, claimedRepoDir)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -195,7 +213,7 @@ func (w *ACPWorkers) preflightRequestResearch(
 		return preparedRequestResearch{}, "research_policy_invalid", nil
 	}
 	return preparedRequestResearch{
-		headSHA:            insp.HeadRevision,
+		headSHA:            researchHead,
 		repoCommonDir:      claimedRepoDir,
 		resolvedLaunch:     resolvedLaunch,
 		blockedLaunchPaths: blockedLaunchPaths,

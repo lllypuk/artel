@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -90,12 +91,12 @@ func TestMergeTrainMigrationV41ToV42AndFailClosedFuture(t *testing.T) {
 		t.Fatalf("open fresh: %v", err)
 	}
 	var ver int
-	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion || schemaVersion != 42 {
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
 		t.Fatalf("user_version=%d schemaVersion=%d err=%v", ver, schemaVersion, err)
 	}
-	// Simulate a clean v41 database by dropping v42 tables and setting user_version=41.
-	for _, tbl := range []string{"merge_train_ref_intents", "merge_train_revisions", "merge_train_intents", "merge_train_attempts", "merge_train_items"} {
-		if _, err := s.db.ExecContext(t.Context(), "DROP TABLE "+tbl); err != nil {
+	// Simulate a clean v41 database by dropping v42+ tables and setting user_version=41.
+	for _, tbl := range []string{"request_profile_overrides", "candidate_commit_intents", "project_smoke_runs", "request_pinned_bases", "merge_train_ref_intents", "merge_train_revisions", "merge_train_intents", "merge_train_attempts", "merge_train_items"} {
+		if _, err := s.db.ExecContext(t.Context(), "DROP TABLE IF EXISTS "+tbl); err != nil {
 			t.Fatalf("drop %s: %v", tbl, err)
 		}
 	}
@@ -106,18 +107,19 @@ func TestMergeTrainMigrationV41ToV42AndFailClosedFuture(t *testing.T) {
 
 	upgraded, err := Open(t.Context(), dbPath)
 	if err != nil {
-		t.Fatalf("upgrade v41->v42 failed: %v", err)
+		t.Fatalf("upgrade v41->v%d failed: %v", schemaVersion, err)
 	}
-	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 42 {
-		t.Fatalf("after upgrade user_version=%d want 42 err=%v", ver, err)
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("after upgrade user_version=%d want %d err=%v", ver, schemaVersion, err)
 	}
-	if _, err := upgraded.db.ExecContext(t.Context(), "PRAGMA user_version=43"); err != nil {
+	futureVer := schemaVersion + 1
+	if _, err := upgraded.db.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version=%d", futureVer)); err != nil {
 		t.Fatal(err)
 	}
 	_ = upgraded.Close()
 
 	if _, err := Open(t.Context(), dbPath); err == nil {
-		t.Fatal("expected future schema v43 to fail closed")
+		t.Fatalf("expected future schema v%d to fail closed", futureVer)
 	}
 }
 

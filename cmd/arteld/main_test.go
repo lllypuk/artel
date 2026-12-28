@@ -829,7 +829,7 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	unservicedResReq := seedQueuedPlanResearch(t, db, unservicedProj, "Queued research unserviced")
 	servicedResReq := seedQueuedPlanResearch(t, db, servicedProj, "Queued research serviced")
 
-	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{servicedProj: true}, nil, map[string]bool{servicedProj: true})
+	lock, err := reconcileStartupACP(t.Context(), dataDir, db, nil, true, map[string]bool{servicedProj: true}, nil, map[string]bool{servicedProj: true})
 	if err != nil || lock == nil {
 		t.Fatalf("reconcileStartupACP partial failed: lock=%v err=%v", lock, err)
 	}
@@ -853,7 +853,7 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	}
 
 	// Restarting without --acp-config (nil serviced map) reconciles remaining pending review too.
-	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil, nil, nil)
+	lock, err = reconcileStartupACP(t.Context(), dataDir, db, nil, false, nil, nil, nil)
 	if err != nil || lock != nil {
 		t.Fatalf("reconcileStartupACP nil failed: lock=%v err=%v", lock, err)
 	}
