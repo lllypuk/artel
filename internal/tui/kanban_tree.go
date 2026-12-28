@@ -84,6 +84,10 @@ func buildKanbanRequestGroups(tasks []store.KanbanTaskItem) []kanbanRequestGroup
 	return groups
 }
 
+func kanbanGroupShowsChildCards(g *kanbanRequestGroup) bool {
+	return len(g.Cards) > 0 && (g.PrimaryTask.ExecutionMode != domain.ExecutionModeDirect || len(g.Cards) != 1)
+}
+
 func (t *KanbanTasksState) buildTreeRows() ([]kanbanRequestGroup, []kanbanTreeRow) {
 	groups := buildKanbanRequestGroups(t.Tasks)
 	rows := make([]kanbanTreeRow, 0, len(groups)+len(t.Tasks))
@@ -95,7 +99,7 @@ func (t *KanbanTasksState) buildTreeRows() ([]kanbanRequestGroup, []kanbanTreeRo
 			RequestID: g.RequestID,
 			Group:     g,
 		})
-		if len(g.Cards) == 0 || (t.CollapsedRequests != nil && t.CollapsedRequests[g.RequestID]) {
+		if !kanbanGroupShowsChildCards(g) || (t.CollapsedRequests != nil && t.CollapsedRequests[g.RequestID]) {
 			continue
 		}
 		for ci := range g.Cards {
@@ -116,7 +120,8 @@ func (t *KanbanTasksState) buildTreeRows() ([]kanbanRequestGroup, []kanbanTreeRo
 func (t *KanbanTasksState) toggleGroupByRequest() {
 	if !t.GroupByRequest {
 		if task, ok := t.selectedTask(); ok {
-			if task.Kind == "card" && task.CardID != nil && *task.CardID != "" &&
+			isHiddenDirectChild := task.ExecutionMode == domain.ExecutionModeDirect
+			if !isHiddenDirectChild && task.Kind == "card" && task.CardID != nil && *task.CardID != "" &&
 				(t.CollapsedRequests == nil || !t.CollapsedRequests[task.RequestID]) {
 				t.TreeSelectedKey = "card:" + task.ID
 			} else {
@@ -335,7 +340,7 @@ func renderKanbanRequestTreeBody(s *State, t *KanbanTasksState, headerLines []st
 
 func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, showProject bool, width int, secret string) styledLine {
 	marker := "·"
-	if len(g.Cards) > 0 {
+	if kanbanGroupShowsChildCards(g) {
 		if collapsed {
 			marker = "▸"
 		} else {
@@ -383,29 +388,38 @@ func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, sho
 	return styledLine{text: text, style: style}
 }
 
+func kanbanTreePlanApprovalTag(pa *domain.RequestPlanApproval, closed bool) string {
+	if pa == nil || !pa.Required {
+		return ""
+	}
+	if closed {
+		if pa.Status == domain.PlanApprovalRejected {
+			return "план отклонён"
+		}
+		return ""
+	}
+	switch pa.Status {
+	case domain.PlanApprovalPendingProposal:
+		return "исследование плана"
+	case domain.PlanApprovalAwaitingApproval:
+		return fmt.Sprintf("◆ план v%d", pa.CurrentProposalVersion)
+	case domain.PlanApprovalResearchBlocked:
+		return "! план заблок."
+	case domain.PlanApprovalRejected:
+		return "план отклонён"
+	default:
+		return ""
+	}
+}
+
 func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	var tags []string
 	if g.UnknownProtocol {
 		tags = append(tags, "! Неизв. прот.")
 	}
 	closed := domain.IsRequestClosed(g.RequestState)
-	if g.PlanApproval != nil && g.PlanApproval.Required {
-		if closed {
-			if g.PlanApproval.Status == domain.PlanApprovalRejected {
-				tags = append(tags, "план отклонён")
-			}
-		} else {
-			switch g.PlanApproval.Status {
-			case domain.PlanApprovalPendingProposal:
-				tags = append(tags, "исследование плана")
-			case domain.PlanApprovalAwaitingApproval:
-				tags = append(tags, fmt.Sprintf("◆ план v%d", g.PlanApproval.CurrentProposalVersion))
-			case domain.PlanApprovalResearchBlocked:
-				tags = append(tags, "! план заблок.")
-			case domain.PlanApprovalRejected:
-				tags = append(tags, "план отклонён")
-			}
-		}
+	if paTag := kanbanTreePlanApprovalTag(g.PlanApproval, closed); paTag != "" {
+		tags = append(tags, paTag)
 	}
 	if !closed && g.OpenQuestions > 0 {
 		tags = append(tags, fmt.Sprintf("◆ вопр:%d", g.OpenQuestions))
@@ -413,7 +427,10 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 	if !closed && g.RequestBlocked {
 		tags = append(tags, "! блок")
 	}
-	if len(g.Cards) > 0 {
+	if g.PrimaryTask.ExecutionMode == domain.ExecutionModeDirect {
+		tags = append(tags, "direct")
+	}
+	if kanbanGroupShowsChildCards(g) {
 		done := 0
 		for _, c := range g.Cards {
 			if !c.UnknownProtocol && c.CardStage != nil && *c.CardStage == "done" {
@@ -496,6 +513,8 @@ func kanbanActorRoleRU(role string) string {
 		return "координатор"
 	case "developer":
 		return "разработчик"
+	case "orchestrator":
+		return "система"
 	default:
 		return SanitizeInline(role)
 	}

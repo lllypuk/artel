@@ -378,7 +378,15 @@ func ValidateCandidateBinding(base Config, existingProjects map[string]Project, 
 
 func materializeBinding(base Config, b domain.ProjectACPBinding) (Project, []BindingIssue) {
 	var issues []BindingIssue
-	coord, ok := resolveRoleBinding(base.Profiles, b.Coordinator, "coordinator", &issues)
+	var (
+		coord    Profile
+		coordRef *domain.ProfileRef
+		ok       = true
+	)
+	if b.HasCoordinator() {
+		coord, ok = resolveRoleBinding(base.Profiles, b.Coordinator, "coordinator", &issues)
+		coordRef = cloneProfileRef(&b.Coordinator)
+	}
 	dev, devOK := resolveRoleBinding(base.Profiles, b.Developer, "developer", &issues)
 
 	var reviewCfg *ReviewConfig
@@ -450,7 +458,7 @@ func materializeBinding(base Config, b domain.ProjectACPBinding) (Project, []Bin
 		DeliveryChecks:        checksCfg,
 		MaxConcurrentRequests: b.MaxConcurrentRequests,
 		ProfileRefs: ProjectProfileRefs{
-			Coordinator:    cloneProfileRef(&b.Coordinator),
+			Coordinator:    coordRef,
 			Developer:      cloneProfileRef(&b.Developer),
 			Review:         cloneProfileRef(b.Review),
 			Research:       cloneProfileRef(b.Research),
@@ -486,6 +494,9 @@ func VerifyRoleProfileBinding(role string, profile Profile, binding domain.Proje
 	var want domain.ProfileRef
 	switch role {
 	case domain.Coordinator:
+		if !binding.HasCoordinator() {
+			return errors.New("project has no bound coordinator profile")
+		}
 		want = binding.Coordinator
 	default:
 		want = binding.Developer
@@ -514,7 +525,7 @@ func VerifyReviewProfileBinding(cfg *ReviewConfig, binding domain.ProjectACPBind
 // VerifyResearchProfileBinding checks at dispatch time that project's research
 // and coordinator profiles still match the durable binding versions.
 func VerifyResearchProfileBinding(proj Project, binding domain.ProjectACPBinding) error {
-	if proj.Coordinator.Version() != binding.Coordinator.Version {
+	if !binding.HasCoordinator() || !proj.HasCoordinator() || proj.Coordinator.Version() != binding.Coordinator.Version {
 		return errors.New("bound coordinator profile version mismatch")
 	}
 	if binding.Research == nil {

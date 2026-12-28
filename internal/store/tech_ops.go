@@ -1,0 +1,1244 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+const (
+	// DefaultTechOpMaxAutoReworks bounds automatic candidate_check /
+	// candidate_review rework returns to the developer per card & op kind.
+	DefaultTechOpMaxAutoReworks = 5
+)
+
+var v44SchemaQueries = []string{
+	"SELECT id,request_id,card_id,card_version,revision,kind,attempt_no,profile_name,profile_version,claim,status,budget_consumed,summary,findings_json,error_code,block_event_id,blocked_participant,created_at,started_at,finished_at,updated_at FROM request_tech_ops LIMIT 0",
+	"SELECT execution_mode FROM work_requests LIMIT 0",
+	"SELECT project_id,coordinator_profile,coordinator_profile_version,developer_profile,developer_profile_version FROM project_acp_bindings LIMIT 0",
+}
+
+const rebuildProjectACPBindingsV44SQL = `
+CREATE TABLE project_acp_bindings_v44 (
+ project_id TEXT PRIMARY KEY REFERENCES projects(id),
+ version INTEGER NOT NULL CHECK(version >= 1),
+ canonical_root TEXT NOT NULL CHECK(canonical_root != ''),
+ repo_common_dir TEXT NOT NULL CHECK(repo_common_dir != ''),
+ object_format TEXT NOT NULL DEFAULT '' CHECK(object_format IN ('','sha1','sha256')),
+ coordinator_profile TEXT NOT NULL DEFAULT '',
+ coordinator_profile_version TEXT NOT NULL DEFAULT '' CHECK((coordinator_profile = '' AND coordinator_profile_version = '') OR (coordinator_profile != '' AND length(coordinator_profile_version) = 64)),
+ developer_profile TEXT NOT NULL CHECK(developer_profile != ''),
+ developer_profile_version TEXT NOT NULL CHECK(length(developer_profile_version) = 64),
+ review_profile TEXT NOT NULL DEFAULT '',
+ review_profile_version TEXT NOT NULL DEFAULT '' CHECK((review_profile = '' AND review_profile_version = '') OR (review_profile != '' AND length(review_profile_version) = 64)),
+ research_profile TEXT NOT NULL DEFAULT '',
+ research_profile_version TEXT NOT NULL DEFAULT '' CHECK((research_profile = '' AND research_profile_version = '') OR (research_profile != '' AND length(research_profile_version) = 64)),
+ delivery_check_profile TEXT NOT NULL DEFAULT '',
+ delivery_check_profile_version TEXT NOT NULL DEFAULT '' CHECK((delivery_check_profile = '' AND delivery_check_profile_version = '') OR (delivery_check_profile != '' AND length(delivery_check_profile_version) = 64)),
+ max_concurrent_requests INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrent_requests >= 1 AND max_concurrent_requests <= 8),
+ created_at TEXT NOT NULL CHECK(created_at != ''),
+ updated_at TEXT NOT NULL CHECK(updated_at != '')
+);
+INSERT INTO project_acp_bindings_v44(
+ project_id,version,canonical_root,repo_common_dir,object_format,
+ coordinator_profile,coordinator_profile_version,developer_profile,developer_profile_version,
+ review_profile,review_profile_version,research_profile,research_profile_version,
+ delivery_check_profile,delivery_check_profile_version,max_concurrent_requests,created_at,updated_at
+)
+SELECT
+ project_id,version,canonical_root,repo_common_dir,object_format,
+ coordinator_profile,coordinator_profile_version,developer_profile,developer_profile_version,
+ review_profile,review_profile_version,research_profile,research_profile_version,
+ delivery_check_profile,delivery_check_profile_version,max_concurrent_requests,created_at,updated_at
+FROM project_acp_bindings;
+DROP TABLE project_acp_bindings;
+ALTER TABLE project_acp_bindings_v44 RENAME TO project_acp_bindings;
+CREATE INDEX IF NOT EXISTS project_acp_bindings_repo_common_dir ON project_acp_bindings(repo_common_dir);
+`
+
+func migrateV44(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 44 {
+		hasMode, err := hasColumn(ctx, tx, "work_requests", "execution_mode")
+		if err != nil {
+			return err
+		}
+		if !hasMode {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE work_requests ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'coordinator' CHECK(execution_mode IN ('coordinator','direct'))`); err != nil {
+				return fmt.Errorf("upgrade work_requests v44 execution_mode: %w", err)
+			}
+		}
+		hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+		if err != nil {
+			return err
+		}
+		if hasBindings {
+			if _, err := tx.ExecContext(ctx, rebuildProjectACPBindingsV44SQL); err != nil {
+				return fmt.Errorf("rebuild project_acp_bindings for v44 optional coordinator: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, v44Schema); err != nil {
+			return fmt.Errorf("upgrade v44 tech ops schema: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, v44SchemaQueries, "invalid v44 tech ops and direct mode schema")
+}
+
+// TechOpPolicy configures review-round and auto-rework budgets for request_tech_ops.
+type TechOpPolicy struct {
+	MaxReviewRounds       int
+	MaxAutoReworkAttempts int
+}
+
+func normalizeTechOpPolicy(p TechOpPolicy) TechOpPolicy {
+	if p.MaxReviewRounds <= 0 {
+		p.MaxReviewRounds = DefaultReviewMaxRounds
+	}
+	if p.MaxAutoReworkAttempts <= 0 {
+		p.MaxAutoReworkAttempts = DefaultTechOpMaxAutoReworks
+	}
+	return p
+}
+
+// ClaimedTechOp carries one claimed queued request_tech_ops row for execution
+// by the isolated daemon runner (delivery checks or revmux).
+type ClaimedTechOp struct {
+	ProjectID        string
+	Op               domain.RequestTechOp
+	Workspace        RequestWorkspace
+	Request          domain.Request
+	UsedReviewRounds int
+}
+
+// TechOpFinish carries the outcome of one isolated candidate_check or
+// candidate_review execution back to Store.FinishTechOp.
+type TechOpFinish struct {
+	Status                 domain.TechOpStatus
+	BudgetConsumed         bool
+	Degraded               bool
+	Summary                string
+	Findings               []domain.TechOpFinding
+	ErrorCode              string
+	ExpectedProfileName    string
+	ExpectedProfileVersion string
+	Policy                 TechOpPolicy
+}
+
+func hasActiveTechOpTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return false, err
+	}
+	var exists bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM request_tech_ops WHERE request_id=? AND status IN ('queued','running')
+)`, requestID).Scan(&exists)
+	return exists, err
+}
+
+// countConsumedCandidateReviewRoundsTx returns how many review budget rounds
+// have been consumed by launched candidate_review tech ops on requestID.
+// Pre-spawn unavailable ops have budget_consumed=0 and never spend a round.
+func countConsumedCandidateReviewRoundsTx(ctx context.Context, tx *sql.Tx, requestID string) (int, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return 0, err
+	}
+	var n int
+	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM request_tech_ops
+ WHERE request_id=? AND kind='candidate_review' AND budget_consumed=1`, requestID).Scan(&n)
+	return n, err
+}
+
+func scanRequestTechOp(scan func(dest ...any) error) (domain.RequestTechOp, error) {
+	var op domain.RequestTechOp
+	var kind, status, findingsRaw string
+	var consumed int
+	err := scan(
+		&op.ID, &op.RequestID, &op.CardID, &op.CardVersion, &op.Revision,
+		&kind, &op.AttemptNo, &op.ProfileName, &op.ProfileVersion, &op.Claim,
+		&status, &consumed, &op.Summary, &findingsRaw, &op.ErrorCode,
+		&op.BlockEventID, &op.BlockedParticipant,
+		&op.CreatedAt, &op.StartedAt, &op.FinishedAt, &op.UpdatedAt,
+	)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	op.Kind = domain.TechOpKind(kind)
+	op.Status = domain.TechOpStatus(status)
+	op.BudgetConsumed = consumed == 1
+	if strings.TrimSpace(findingsRaw) != "" && findingsRaw != "[]" {
+		var findings []domain.TechOpFinding
+		if err := json.Unmarshal([]byte(findingsRaw), &findings); err != nil {
+			return domain.RequestTechOp{}, err
+		}
+		op.Findings = findings
+	}
+	return op, nil
+}
+
+const selectTechOpColumns = `SELECT id,request_id,card_id,card_version,revision,kind,attempt_no,profile_name,profile_version,claim,status,budget_consumed,summary,findings_json,error_code,block_event_id,blocked_participant,created_at,started_at,finished_at,updated_at FROM request_tech_ops`
+
+func loadTechOpByIDTx(ctx context.Context, tx *sql.Tx, requestID, opID string) (domain.RequestTechOp, bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return domain.RequestTechOp{}, false, err
+	}
+	var op domain.RequestTechOp
+	row := tx.QueryRowContext(ctx, selectTechOpColumns+` WHERE request_id=? AND id=?`, requestID, opID)
+	op, err = scanRequestTechOp(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.RequestTechOp{}, false, nil
+	}
+	if err != nil {
+		return domain.RequestTechOp{}, false, err
+	}
+	return op, true, nil
+}
+
+func loadLatestTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, kind domain.TechOpKind) (*domain.RequestTechOp, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return nil, err
+	}
+	row := tx.QueryRowContext(ctx, selectTechOpColumns+`
+ WHERE request_id=? AND card_id=? AND kind=?
+ ORDER BY rowid DESC LIMIT 1`, requestID, cardID, string(kind))
+	op, err := scanRequestTechOp(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+type kanbanTechOpEntry struct {
+	CardVersion int64
+	Revision    string
+	Summary     domain.KanbanTechOpSummary
+}
+
+func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []string) (map[string]kanbanTechOpEntry, error) {
+	out := make(map[string]kanbanTechOpEntry)
+	if len(requestIDs) == 0 {
+		return out, nil
+	}
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return out, err
+	}
+	// Pick the SINGLE latest row per card_id (including passed/superseded) so a
+	// resolved older failure never lingers after a newer passed attempt.
+	inSQL, args := sqlInClause(requestIDs)
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
+	rows, err := tx.QueryContext(ctx, `SELECT card_id,card_version,revision,id,kind,status,attempt_no,budget_consumed,summary,error_code
+ FROM request_tech_ops
+ WHERE request_id IN `+inSQL+`
+ ORDER BY rowid DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	seenCard := make(map[string]struct{})
+	for rows.Next() {
+		var cardID, rev, id, kind, status, summary, errCode string
+		var cardVer int64
+		var attemptNo, consumed int
+		if err := rows.Scan(&cardID, &cardVer, &rev, &id, &kind, &status, &attemptNo, &consumed, &summary, &errCode); err != nil {
+			return nil, err
+		}
+		if _, exists := seenCard[cardID]; exists {
+			continue
+		}
+		seenCard[cardID] = struct{}{}
+		st := domain.TechOpStatus(status)
+		if st == domain.TechOpStatusPassed || st == domain.TechOpStatusSuperseded {
+			continue
+		}
+		out[cardID] = kanbanTechOpEntry{
+			CardVersion: cardVer,
+			Revision:    rev,
+			Summary: domain.KanbanTechOpSummary{
+				ID:             id,
+				Kind:           domain.TechOpKind(kind),
+				Status:         st,
+				AttemptNo:      attemptNo,
+				BudgetConsumed: consumed == 1,
+				Summary:        summary,
+				ErrorCode:      errCode,
+			},
+		}
+	}
+	return out, rows.Err()
+}
+
+func nextTechOpAttemptNoTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, kind domain.TechOpKind) (int, error) {
+	var maxAttempt int
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(attempt_no),0)
+ FROM request_tech_ops WHERE request_id=? AND card_id=? AND kind=?`, requestID, cardID, string(kind)).Scan(&maxAttempt); err != nil {
+		return 0, err
+	}
+	return maxAttempt + 1, nil
+}
+
+func insertQueuedTechOpTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID, cardID string,
+	cardVersion int64,
+	revision string,
+	kind domain.TechOpKind,
+	now string,
+) (domain.RequestTechOp, error) {
+	attemptNo, err := nextTechOpAttemptNoTx(ctx, tx, requestID, cardID, kind)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	op := domain.RequestTechOp{
+		ID:          uuid.NewV4().String(),
+		RequestID:   requestID,
+		CardID:      cardID,
+		CardVersion: cardVersion,
+		Revision:    revision,
+		Kind:        kind,
+		AttemptNo:   attemptNo,
+		Status:      domain.TechOpStatusQueued,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO request_tech_ops(
+ id,request_id,card_id,card_version,revision,kind,attempt_no,profile_name,profile_version,claim,
+ status,budget_consumed,summary,findings_json,error_code,block_event_id,blocked_participant,created_at,started_at,finished_at,updated_at
+) VALUES(?,?,?,?,?,?,?,'','','','queued',0,'','[]','','','',?,'','',?)`,
+		op.ID, op.RequestID, op.CardID, op.CardVersion, op.Revision, string(op.Kind), op.AttemptNo, op.CreatedAt, op.UpdatedAt,
+	); err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	return op, nil
+}
+
+func hasProjectDeliveryCheckBindingTx(ctx context.Context, tx *sql.Tx, projectID string) (bool, error) {
+	hasTbl, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil || !hasTbl {
+		return false, err
+	}
+	var chkName string
+	err = tx.QueryRowContext(ctx, `SELECT delivery_check_profile FROM project_acp_bindings WHERE project_id=?`, projectID).Scan(&chkName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(chkName) != "", nil
+}
+
+func checkTechOpActiveWorkflowFencesTx(t *requestTx, allowOwnedBlockParticipant string) error {
+	if openIntent, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	} else if openIntent {
+		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
+	if activeOp, err := hasActiveTechOpTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	} else if activeOp {
+		return domain.Conflict("request already has an active technical operation")
+	}
+	if activeRev, err := t.hasActiveReview(); err != nil {
+		return err
+	} else if activeRev {
+		return domain.Conflict("request review is in progress")
+	}
+	if activeChk, err := t.hasActiveAcceptanceChecks(); err != nil {
+		return err
+	} else if activeChk {
+		return domain.Conflict("request acceptance checks are in progress")
+	}
+	return checkTechOpAssignmentFencesTx(t, allowOwnedBlockParticipant)
+}
+
+func checkTechOpAssignmentFencesTx(t *requestTx, allowOwnedBlockParticipant string) error {
+	var devRunning bool
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments WHERE request_id=? AND participant!=? AND phase IN ('setup','running')
+)`, t.RequestID, domain.Coordinator).Scan(&devRunning); err != nil {
+		return err
+	}
+	if devRunning {
+		return domain.Conflict("request has an active developer turn in progress")
+	}
+	var otherBlocked bool
+	var err error
+	if allowOwnedBlockParticipant != "" {
+		err = t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments WHERE request_id=? AND phase='blocked' AND participant!=?
+)`, t.RequestID, allowOwnedBlockParticipant).Scan(&otherBlocked)
+	} else {
+		err = t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments WHERE request_id=? AND phase='blocked'
+)`, t.RequestID).Scan(&otherBlocked)
+	}
+	if err != nil {
+		return err
+	}
+	if otherBlocked {
+		return domain.Conflict("request has an active block requiring recovery before queuing a technical operation")
+	}
+	return nil
+}
+
+func validateTechOpCreationPreconditionsTx(
+	t *requestTx,
+	cardID string,
+	expectedVersion int64,
+	revision string,
+	kind domain.TechOpKind,
+	policy TechOpPolicy,
+	allowOwnedBlockParticipant string,
+) (domain.RequestCard, error) {
+	if !domain.ValidTechOpKind(kind) {
+		return domain.RequestCard{}, domain.Invalid("valid tech op kind required (candidate_check or candidate_review)")
+	}
+	if !observerUUID(cardID) || expectedVersion < 1 || !validRevision(revision) {
+		return domain.RequestCard{}, domain.Invalid("canonical card_id, expected_version >= 1, and full revision SHA required")
+	}
+	if err := t.requireSupportedProtocol(); err != nil {
+		return domain.RequestCard{}, err
+	}
+	if err := t.writableProject(t.request.ProjectID); err != nil {
+		return domain.RequestCard{}, err
+	}
+	if t.request.State != "in_progress" {
+		return domain.RequestCard{}, domain.Conflict("request must be in progress")
+	}
+	if t.request.PlanApprovalPending() {
+		return domain.RequestCard{}, domain.Conflict("request plan approval is required before implementation")
+	}
+	if err := checkTechOpActiveWorkflowFencesTx(t, allowOwnedBlockParticipant); err != nil {
+		return domain.RequestCard{}, err
+	}
+	ws, hasWS, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return domain.RequestCard{}, domain.Conflict("request workspace is not ready")
+	}
+	card, err := t.card(cardID)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
+	if card.Version != expectedVersion {
+		return domain.RequestCard{}, domain.Conflict("card version mismatch")
+	}
+	if card.Revision != revision {
+		return domain.RequestCard{}, domain.Conflict("card revision mismatch")
+	}
+	if kind == domain.TechOpKindCandidateReview {
+		policy = normalizeTechOpPolicy(policy)
+		used, err := countUsedReviewRoundsTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return domain.RequestCard{}, err
+		}
+		if used >= policy.MaxReviewRounds {
+			return domain.RequestCard{}, domain.Conflict("review round limit reached")
+		}
+	}
+	return card, nil
+}
+
+// countUsedReviewRoundsTx counts all review rounds consumed across both
+// request_reviews and launched candidate_review request_tech_ops.
+func countUsedReviewRoundsTx(ctx context.Context, tx *sql.Tx, requestID string) (int, error) {
+	var finalCount int
+	if hasRev, err := hasTable(ctx, tx, "request_reviews"); err != nil {
+		return 0, err
+	} else if hasRev {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM request_reviews WHERE request_id=?`, requestID).Scan(&finalCount); err != nil {
+			return 0, err
+		}
+	}
+	candCount, err := countConsumedCandidateReviewRoundsTx(ctx, tx, requestID)
+	if err != nil {
+		return 0, err
+	}
+	return finalCount + candCount, nil
+}
+
+// CreateRequestTechOp queues one typed candidate_check or candidate_review
+// operation bound to an exact (card_id, expected_version, revision).
+// Allowed for owner or coordinator (never expands developer privileges).
+func (s *Store) CreateRequestTechOp(
+	ctx context.Context,
+	target RequestTarget,
+	key string,
+	in domain.CreateTechOpInput,
+	policy TechOpPolicy,
+) (Result, error) {
+	if target.Actor != domain.RequestOwner && target.Actor != domain.Coordinator {
+		return Result{}, requestDenied()
+	}
+	if !observerUUID(key) || !observerUUID(target.RequestID) {
+		return Result{}, domain.Invalid("canonical request and idempotency UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: s.acpNow().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
+	t.Action = "tech-op-create"
+	if err := t.authorizeClaim(); err != nil {
+		return Result{}, err
+	}
+	if err := t.participant(t.Actor); err != nil {
+		return Result{}, err
+	}
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", target.RequestID))
+	if err != nil {
+		return Result{}, err
+	}
+	t.request = req
+	m := Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + target.RequestID + "/tech-ops",
+		Hash: observerHash(struct {
+			Actor string
+			Input domain.CreateTechOpInput
+		}{target.Actor, in}),
+	}
+	if replay, found, rErr := resultReplay(ctx, tx, m, false); rErr != nil {
+		return Result{}, rErr
+	} else if found {
+		return replay, nil
+	}
+	if req.IsDirectMode() && target.Actor == domain.Coordinator {
+		return Result{}, requestDenied()
+	}
+	card, err := validateTechOpCreationPreconditionsTx(&t, in.CardID, in.ExpectedVersion, in.Revision, in.Kind, policy, "")
+	if err != nil {
+		return Result{}, err
+	}
+	op, err := insertQueuedTechOpTx(ctx, tx, target.RequestID, card.ID, card.Version, in.Revision, in.Kind, t.now)
+	if err != nil {
+		return Result{}, err
+	}
+	if t.Actor == domain.Coordinator {
+		if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET handed_off=max(handed_off,2) WHERE request_id=? AND participant='coordinator' AND phase='running'`, target.RequestID); err != nil {
+			return Result{}, err
+		}
+	}
+	body, err := json.Marshal(op)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{Status: http.StatusAccepted, Body: body}
+	if err := resultReceiptWithClaim(ctx, tx, m, res, target); err != nil {
+		return Result{}, err
+	}
+	return res, tx.Commit()
+}
+
+func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.RequestTechOp, error) {
+	if t.request.IsDirectMode() && t.Actor == domain.Coordinator {
+		return domain.RequestTechOp{}, requestDenied()
+	}
+	prev, found, err := loadTechOpByIDTx(t.ctx, t.tx, t.RequestID, opID)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if !found {
+		return domain.RequestTechOp{}, &domain.Error{Code: "not_found", Message: "technical operation not found"}
+	}
+	if prev.Status != domain.TechOpStatusFailed && prev.Status != domain.TechOpStatusUnavailable && prev.Status != domain.TechOpStatusInterrupted {
+		return domain.RequestTechOp{}, domain.Conflict("only failed, unavailable, or interrupted technical operations may be retried")
+	}
+	ownedBlockParticipant, err := techOpOwnsCurrentParticipantBlockTx(t.ctx, t.tx, prev)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if _, err := validateTechOpCreationPreconditionsTx(t, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, policy, ownedBlockParticipant); err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE request_tech_ops
+ SET status='superseded', claim='', updated_at=?
+ WHERE id=? AND status IN ('failed','unavailable','interrupted')`, t.now, prev.ID); err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	nextOp, err := insertQueuedTechOpTx(t.ctx, t.tx, t.RequestID, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, t.now)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if ownedBlockParticipant != "" {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+ WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant); err != nil {
+			return domain.RequestTechOp{}, err
+		}
+	}
+	if t.Actor == domain.Coordinator {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET handed_off=max(handed_off,2) WHERE request_id=? AND participant='coordinator' AND phase='running'`, t.RequestID); err != nil {
+			return domain.RequestTechOp{}, err
+		}
+	}
+	return nextOp, nil
+}
+
+// RetryRequestTechOp supersedes a failed, unavailable, or interrupted tech op
+// and queues a fresh attempt on the exact same (card_id, card_version, revision)
+// with claim-fencing so any late finish from the superseded attempt is rejected.
+func (s *Store) RetryRequestTechOp(
+	ctx context.Context,
+	target RequestTarget,
+	key string,
+	opID string,
+	policy TechOpPolicy,
+) (Result, error) {
+	if target.Actor != domain.RequestOwner && target.Actor != domain.Coordinator {
+		return Result{}, requestDenied()
+	}
+	if !observerUUID(key) || !observerUUID(target.RequestID) || !observerUUID(opID) {
+		return Result{}, domain.Invalid("canonical request, op, and idempotency UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: s.acpNow().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
+	t.Action = "tech-op-retry"
+	if err := t.authorizeClaim(); err != nil {
+		return Result{}, err
+	}
+	if err := t.participant(t.Actor); err != nil {
+		return Result{}, err
+	}
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", target.RequestID))
+	if err != nil {
+		return Result{}, err
+	}
+	t.request = req
+	m := Mutation{
+		Key:    key,
+		Method: http.MethodPost,
+		Path:   "/acp/v1/requests/" + target.RequestID + "/tech-ops/" + opID + "/retry",
+		Hash:   observerHash(struct{ Actor string }{target.Actor}),
+	}
+	if replay, found, rErr := resultReplay(ctx, tx, m, false); rErr != nil {
+		return Result{}, rErr
+	} else if found {
+		return replay, nil
+	}
+	nextOp, err := t.retryTechOpTx(opID, policy)
+	if err != nil {
+		return Result{}, err
+	}
+	body, err := json.Marshal(nextOp)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{Status: http.StatusAccepted, Body: body}
+	if err := resultReceiptWithClaim(ctx, tx, m, res, target); err != nil {
+		return Result{}, err
+	}
+	return res, tx.Commit()
+}
+
+// ListRequestTechOps returns all request_tech_ops rows for requestID ordered
+// chronologically. Allowed for owner, coordinator, or any card participant.
+func (s *Store) ListRequestTechOps(ctx context.Context, target RequestTarget) ([]domain.RequestTechOp, error) {
+	if !observerUUID(target.RequestID) {
+		return nil, domain.Invalid("canonical request UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target}
+	t.Action = "tech-ops-list"
+	if err := t.authorizeClaim(); err != nil {
+		return nil, err
+	}
+	if err := t.participant(t.Actor); err != nil {
+		return nil, err
+	}
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return []domain.RequestTechOp{}, err
+	}
+	rows, err := tx.QueryContext(ctx, selectTechOpColumns+` WHERE request_id=? ORDER BY rowid ASC`, target.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []domain.RequestTechOp{}
+	for rows.Next() {
+		op, err := scanRequestTechOp(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, op)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, tx.Commit()
+}
+
+// MarkTechOpBudgetConsumed durably records budget_consumed=1 right as a
+// candidate_review revmux process is actually launched, while keeping pre-spawn
+// unavailable checks at budget_consumed=0.
+func (s *Store) MarkTechOpBudgetConsumed(ctx context.Context, opID, claim string) error {
+	if !observerUUID(opID) || !observerUUID(claim) {
+		return domain.Invalid("canonical op and claim UUIDs required")
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `UPDATE request_tech_ops
+ SET budget_consumed=1, updated_at=?
+ WHERE id=? AND status='running' AND claim=?`, now, opID, claim)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return domain.Conflict("tech op claim is no longer running")
+	}
+	return nil
+}
+
+// RecoverTechOps reconciles any request_tech_ops rows left in 'running' by a
+// previous daemon crash, marking them 'interrupted' without ever fabricating
+// 'passed' and preserving any already-recorded budget_consumed=1.
+func (s *Store) RecoverTechOps(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	rows, err := tx.QueryContext(ctx, selectTechOpColumns+` WHERE status='running' ORDER BY rowid ASC`)
+	if err != nil {
+		return err
+	}
+	var running []domain.RequestTechOp
+	for rows.Next() {
+		op, err := scanRequestTechOp(rows.Scan)
+		if err != nil {
+			_ = rows.Close()
+			return err
+		}
+		running = append(running, op)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, op := range running {
+		if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='interrupted', claim='', error_code='daemon_restarted',
+ summary=CASE WHEN summary='' THEN 'technical operation interrupted by daemon restart' ELSE summary END,
+ finished_at=?, updated_at=?
+ WHERE id=? AND status='running'`, now, now, op.ID); err != nil {
+			return err
+		}
+		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", op.RequestID))
+		if err != nil {
+			return err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, op.RequestID, now, fmt.Sprintf("Technical operation %s (%s, attempt %d) was interrupted by daemon restart. Retry explicitly after checking host state.", op.Kind, op.ID, op.AttemptNo)); err != nil {
+			return err
+		}
+		if err := blockTechOpParticipantTx(ctx, tx, s.CallbackClients(), req, op, "technical operation interrupted by daemon restart", now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func claimTechOpCandidateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID, opID, reqID string,
+	now time.Time,
+) (*ClaimedTechOp, error) {
+	op, found, err := loadTechOpByIDTx(ctx, tx, reqID, opID)
+	if err != nil || !found || op.Status != domain.TechOpStatusQueued {
+		return nil, err
+	}
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, reqID)
+	if err != nil || !hasWS || ws.State != RequestWorkspaceReady {
+		return nil, err
+	}
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", reqID))
+	if err != nil {
+		return nil, err
+	}
+	if req.State != "in_progress" {
+		return nil, nil
+	}
+	claim := uuid.NewV4().String()
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='running', claim=?, started_at=?, updated_at=?
+ WHERE id=? AND status='queued'`, claim, nowStr, nowStr, op.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, reqID); err != nil {
+		return nil, err
+	}
+	op.Status = domain.TechOpStatusRunning
+	op.Claim = claim
+	op.StartedAt = nowStr
+	op.UpdatedAt = nowStr
+	usedRounds, err := countUsedReviewRoundsTx(ctx, tx, reqID)
+	if err != nil {
+		return nil, err
+	}
+	return &ClaimedTechOp{
+		ProjectID:        projectID,
+		Op:               op,
+		Workspace:        ws,
+		Request:          req,
+		UsedReviewRounds: usedRounds,
+	}, nil
+}
+
+// RecordTechOpProfile pins the resolved profile name and version on a running
+// tech op under its active claim before launching the verifier/revmux runner.
+func (s *Store) RecordTechOpProfile(ctx context.Context, opID, claim, profileName, profileVersion string) error {
+	if !observerUUID(opID) || !observerUUID(claim) {
+		return domain.Invalid("canonical op and claim UUIDs required")
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `UPDATE request_tech_ops
+ SET profile_name=?, profile_version=?, updated_at=?
+ WHERE id=? AND status='running' AND claim=?`, profileName, profileVersion, now, opID, claim)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return domain.Conflict("tech op claim is no longer running")
+	}
+	return nil
+}
+
+func loadAndValidateRunningTechOpTx(ctx context.Context, tx *sql.Tx, opID, claim string, fin TechOpFinish) (domain.RequestTechOp, error) {
+	row := tx.QueryRowContext(ctx, selectTechOpColumns+` WHERE id=? AND status='running' AND claim=?`, opID, claim)
+	op, err := scanRequestTechOp(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.RequestTechOp{}, domain.Conflict("tech op claim is not active or was superseded")
+	}
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if fin.ExpectedProfileName != "" && op.ProfileName != "" && op.ProfileName != fin.ExpectedProfileName {
+		return domain.RequestTechOp{}, domain.Conflict("tech op profile name mismatch")
+	}
+	if fin.ExpectedProfileVersion != "" && op.ProfileVersion != "" && op.ProfileVersion != fin.ExpectedProfileVersion {
+		return domain.RequestTechOp{}, domain.Conflict("tech op profile version mismatch")
+	}
+	return op, nil
+}
+
+func marshalTechOpFindings(findings []domain.TechOpFinding) string {
+	if len(findings) == 0 {
+		return "[]"
+	}
+	if raw, err := json.Marshal(findings); err == nil {
+		return string(raw)
+	}
+	return "[]"
+}
+
+// FinishTechOp commits the result of one running request_tech_ops under strict
+// (id, status='running', claim) CAS, re-verifying card version, revision, and
+// profile match before advancing the workflow or requesting automatic rework.
+func (s *Store) FinishTechOp(ctx context.Context, opID, claim string, fin TechOpFinish) (domain.RequestTechOp, error) {
+	if !observerUUID(opID) || !observerUUID(claim) {
+		return domain.RequestTechOp{}, domain.Invalid("canonical op and claim UUIDs required")
+	}
+	switch fin.Status {
+	case domain.TechOpStatusPassed, domain.TechOpStatusFailed, domain.TechOpStatusUnavailable, domain.TechOpStatusInterrupted:
+	default:
+		return domain.RequestTechOp{}, domain.Invalid("invalid terminal tech op status")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	op, err := loadAndValidateRunningTechOpTx(ctx, tx, opID, claim, fin)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	findingsJSON := marshalTechOpFindings(fin.Findings)
+	budgetInt := 0
+	if op.BudgetConsumed || fin.BudgetConsumed {
+		budgetInt = 1
+	}
+
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", op.RequestID))
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: op.RequestID, CardID: op.CardID}, now: now, request: req, callbackClients: s.CallbackClients()}
+	card, cardErr := t.card(op.CardID)
+	if req.State != "in_progress" || cardErr != nil || card.Version != op.CardVersion || card.Revision != op.Revision {
+		return supersedeStaleTechOpTx(ctx, tx, op, claim, budgetInt, fin, findingsJSON, now)
+	}
+
+	res, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status=?, claim='', budget_consumed=?, summary=?, findings_json=?, error_code=?, finished_at=?, updated_at=?
+ WHERE id=? AND status='running' AND claim=?`,
+		string(fin.Status), budgetInt, fin.Summary, findingsJSON, fin.ErrorCode, now, now, op.ID, claim)
+	if err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return domain.RequestTechOp{}, err
+	} else if n == 0 {
+		return domain.RequestTechOp{}, domain.Conflict("tech op claim lost during finish")
+	}
+	op.Status = fin.Status
+	op.Claim = ""
+	op.BudgetConsumed = budgetInt == 1
+	op.Summary = fin.Summary
+	op.Findings = fin.Findings
+	op.ErrorCode = fin.ErrorCode
+	op.FinishedAt = now
+	op.UpdatedAt = now
+
+	if err := applyTechOpOutcomeTx(ctx, tx, s.CallbackClients(), req, card, op, fin, now); err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	return op, tx.Commit()
+}
+
+func supersedeStaleTechOpTx(ctx context.Context, tx *sql.Tx, op domain.RequestTechOp, claim string, budgetInt int, fin TechOpFinish, findingsJSON, now string) (domain.RequestTechOp, error) {
+	if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET status='superseded', claim='', budget_consumed=?, summary=?, findings_json=?, error_code='target_changed', finished_at=?, updated_at=?
+ WHERE id=? AND status='running' AND claim=?`, budgetInt, fin.Summary, findingsJSON, now, now, op.ID, claim); err != nil {
+		return domain.RequestTechOp{}, err
+	}
+	op.Status = domain.TechOpStatusSuperseded
+	op.Claim = ""
+	op.BudgetConsumed = budgetInt == 1
+	op.Summary = fin.Summary
+	op.Findings = fin.Findings
+	op.ErrorCode = "target_changed"
+	op.FinishedAt = now
+	op.UpdatedAt = now
+	return op, tx.Commit()
+}
+
+func applyTechOpOutcomeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	clients *domain.CallbackClientRegistry,
+	req domain.Request,
+	card domain.RequestCard,
+	op domain.RequestTechOp,
+	fin TechOpFinish,
+	now string,
+) error {
+	policy := normalizeTechOpPolicy(fin.Policy)
+	switch op.Status {
+	case domain.TechOpStatusPassed:
+		notice := fmt.Sprintf("Technical op %s passed for card %s (v%d, rev %s): %s",
+			op.Kind, card.ID, card.Version, shortRev(op.Revision), strings.TrimSpace(op.Summary))
+		if err := postTechOpChannelNoticeTx(ctx, tx, req.ID, techOpNoticeRecipient(req, card.ID), notice, now); err != nil {
+			return err
+		}
+		if !req.IsDirectMode() {
+			return setCoordinatorReviewAssignment(ctx, tx, req.ID, false)
+		}
+		return nil
+
+	case domain.TechOpStatusFailed:
+		if fin.Degraded {
+			msg := fmt.Sprintf("Technical op %s (%s) returned degraded results (budget round consumed): %s", op.Kind, op.ID, strings.TrimSpace(op.Summary))
+			if err := postReviewOwnerNotice(ctx, tx, req.ID, now, msg); err != nil {
+				return err
+			}
+			return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
+		}
+		canRework, limitMsg, err := canAutoReworkAfterTechOpTx(ctx, tx, req.ID, card.ID, op.Kind, policy)
+		if err != nil {
+			return err
+		}
+		if !canRework {
+			msg := fmt.Sprintf("Technical op %s (%s) stopped: %s", op.Kind, op.ID, limitMsg)
+			if err := postReviewOwnerNotice(ctx, tx, req.ID, now, msg); err != nil {
+				return err
+			}
+			return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
+		}
+		return autoReworkCardAfterTechOpTx(ctx, tx, clients, req, card, op, now)
+
+	default: // unavailable | interrupted
+		reason := strings.TrimSpace(op.Summary)
+		if reason == "" {
+			reason = string(op.Status)
+		}
+		if op.ErrorCode != "" {
+			reason = op.ErrorCode + ": " + reason
+		}
+		msg := fmt.Sprintf("Technical op %s (%s) stopped (%s): %s", op.Kind, op.ID, op.Status, reason)
+		if err := postReviewOwnerNotice(ctx, tx, req.ID, now, msg); err != nil {
+			return err
+		}
+		return blockTechOpParticipantTx(ctx, tx, clients, req, op, msg, now)
+	}
+}
+
+func techOpNoticeRecipient(req domain.Request, cardID string) string {
+	if req.IsDirectMode() {
+		return cardID
+	}
+	return domain.Coordinator
+}
+
+func canAutoReworkAfterTechOpTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID, cardID string,
+	kind domain.TechOpKind,
+	policy TechOpPolicy,
+) (bool, string, error) {
+	var failedCount int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM request_tech_ops
+ WHERE request_id=? AND card_id=? AND kind=? AND status='failed'`, requestID, cardID, string(kind)).Scan(&failedCount); err != nil {
+		return false, "", err
+	}
+	if failedCount >= policy.MaxAutoReworkAttempts {
+		return false, fmt.Sprintf("automatic rework limit (%d) reached for %s", policy.MaxAutoReworkAttempts, kind), nil
+	}
+	if kind == domain.TechOpKindCandidateReview {
+		used, err := countUsedReviewRoundsTx(ctx, tx, requestID)
+		if err != nil {
+			return false, "", err
+		}
+		if used >= policy.MaxReviewRounds {
+			return false, fmt.Sprintf("shared review round limit (%d) reached", policy.MaxReviewRounds), nil
+		}
+	}
+	return true, "", nil
+}
+
+func formatTechOpFeedback(op domain.RequestTechOp) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Automated %s (attempt %d on %s) failed", op.Kind, op.AttemptNo, shortRev(op.Revision))
+	if strings.TrimSpace(op.Summary) != "" {
+		b.WriteString(": ")
+		b.WriteString(strings.TrimSpace(op.Summary))
+	}
+	for i, f := range op.Findings {
+		if i >= 8 {
+			fmt.Fprintf(&b, "\n... and %d more finding(s)", len(op.Findings)-i)
+			break
+		}
+		loc := ""
+		if f.File != "" {
+			loc = f.File
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+			}
+			loc += " "
+		}
+		sev := ""
+		if f.Severity != "" {
+			sev = "[" + f.Severity + "] "
+		}
+		b.WriteString("\n- " + sev + loc + strings.TrimSpace(f.Message))
+	}
+	out := truncateUTF8Bytes(b.String(), 4000)
+	return out
+}
+
+// techOpOwnsCurrentParticipantBlockTx returns prev.BlockedParticipant iff prev
+// recorded a durable block_event_id and that exact event is STILL the latest
+// work_blocked event for (prev.RequestID, prev.BlockedParticipant) while that
+// participant is currently in phase='blocked'. Any newer ACP/review/acceptance
+// block prevents prev's retry from clearing the newer block.
+func techOpOwnsCurrentParticipantBlockTx(ctx context.Context, tx *sql.Tx, prev domain.RequestTechOp) (string, error) {
+	if prev.BlockEventID == "" || prev.BlockedParticipant == "" {
+		return "", nil
+	}
+	var isBlocked bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked'
+)`, prev.RequestID, prev.BlockedParticipant).Scan(&isBlocked); err != nil || !isBlocked {
+		return "", err
+	}
+	var latestEventID string
+	err := tx.QueryRowContext(ctx, `SELECT event_id FROM request_events
+ WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=?
+ ORDER BY seq DESC LIMIT 1`, prev.RequestID, prev.BlockedParticipant).Scan(&latestEventID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if latestEventID != prev.BlockEventID {
+		return "", nil
+	}
+	return prev.BlockedParticipant, nil
+}
+
+func autoReworkCardAfterTechOpTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	clients *domain.CallbackClientRegistry,
+	req domain.Request,
+	card domain.RequestCard,
+	op domain.RequestTechOp,
+	now string,
+) error {
+	feedback := formatTechOpFeedback(op)
+	if err := postTechOpChannelNoticeTx(ctx, tx, req.ID, card.ID, feedback, now); err != nil {
+		return err
+	}
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "move",
+			Actor:     domain.Coordinator,
+			RequestID: req.ID,
+			CardID:    card.ID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: clients,
+	}
+	in := RequestInput{
+		State:           "development",
+		ExpectedVersion: card.Version,
+		Reason:          feedback,
+	}
+	if req.UsesReviewFlow() && isReviewFlowSubmissionStage(card.State) {
+		in.State = card.State
+		in.ReviewAction = domain.CardReviewActionRework
+	}
+	if _, err := t.move(in, nil); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1, phase=CASE WHEN phase='idle' THEN 'idle' ELSE phase END`, req.ID, card.ID)
+	return err
+}
+
+func postTechOpChannelNoticeTx(ctx context.Context, tx *sql.Tx, requestID, recipient, text, now string) error {
+	note := domain.ChannelMessage{
+		ID:        uuid.NewV4().String(),
+		RequestID: requestID,
+		Author:    "arteld",
+		Recipient: recipient,
+		Text:      text,
+		CreatedAt: now,
+	}
+	t := requestTx{ctx: ctx, tx: tx}
+	return t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, requestID)
+}
+
+func blockTechOpParticipantTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	clients *domain.CallbackClientRegistry,
+	req domain.Request,
+	op domain.RequestTechOp,
+	reason, now string,
+) error {
+	participant := domain.Coordinator
+	if req.IsDirectMode() {
+		participant = op.CardID
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
+ ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, participant); err != nil {
+		return err
+	}
+	ev := domain.RequestEvent{
+		EventID:     uuid.NewV4().String(),
+		Kind:        domain.RequestEventWorkBlocked,
+		RequestID:   req.ID,
+		ProjectID:   req.ProjectID,
+		OccurredAt:  now,
+		Participant: participant,
+	}
+	if op.Kind == domain.TechOpKindCandidateReview {
+		ev.BlockSource = domain.RequestBlockSourceReview
+		ev.ReviewID = op.ID
+		ev.ReviewState = mapTechOpStatusToReviewBlockState(op.Status, op.ErrorCode)
+	} else {
+		ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
+		ev.CheckRunID = op.ID
+		ev.CheckState = mapTechOpStatusToCheckBlockState(op.Status)
+	}
+	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
+ SET block_event_id=?, blocked_participant=?, updated_at=?
+ WHERE id=?`, ev.EventID, participant, now, op.ID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func mapTechOpStatusToReviewBlockState(st domain.TechOpStatus, errCode string) string {
+	switch st {
+	case domain.TechOpStatusInterrupted:
+		return string(domain.RequestReviewInterrupted)
+	case domain.TechOpStatusFailed:
+		if errCode == "review_degraded" {
+			return string(domain.RequestReviewDegraded)
+		}
+		if errCode == "review_error" {
+			return string(domain.RequestReviewError)
+		}
+		return string(domain.RequestReviewFailed)
+	default:
+		return string(domain.RequestReviewError)
+	}
+}
+
+func mapTechOpStatusToCheckBlockState(st domain.TechOpStatus) string {
+	switch st {
+	case domain.TechOpStatusInterrupted:
+		return string(domain.AcceptanceCheckInterrupted)
+	case domain.TechOpStatusUnavailable:
+		return string(domain.AcceptanceCheckUnavailable)
+	case domain.TechOpStatusFailed:
+		return string(domain.AcceptanceCheckFailed)
+	default:
+		return string(domain.AcceptanceCheckError)
+	}
+}

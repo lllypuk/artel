@@ -1017,28 +1017,46 @@ func (t *requestTx) requireRunChecksReady() error {
 	if !t.request.UsesReviewFlow() {
 		return nil
 	}
+	targetParticipant, err := acceptanceBlockParticipantTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
 	var devBusy bool
-	if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+	if t.request.IsDirectMode() {
+		// In direct mode, allow owner run-checks retry when the primary card is
+		// blocked strictly by an acceptance check (reject setup/running or other blocks).
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments
+ WHERE request_id=? AND participant!=? AND (phase IN ('setup','running') OR (phase='blocked' AND participant!=?))
+)`, t.RequestID, domain.Coordinator, targetParticipant).Scan(&devBusy); err != nil {
+			return err
+		}
+	} else {
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
  SELECT 1 FROM acp_assignments
  WHERE request_id=? AND participant!=? AND phase IN ('setup','running','blocked')
 )`, t.RequestID, domain.Coordinator).Scan(&devBusy); err != nil {
-		return err
+			return err
+		}
 	}
 	if devBusy {
 		return domain.Conflict("request has an active or blocked developer assignment")
 	}
-	var coordPhase string
-	err := t.tx.QueryRowContext(t.ctx, `SELECT phase FROM acp_assignments
- WHERE request_id=? AND participant=?`, t.RequestID, domain.Coordinator).Scan(&coordPhase)
+	var targetPhase string
+	err = t.tx.QueryRowContext(t.ctx, `SELECT phase FROM acp_assignments
+ WHERE request_id=? AND participant=?`, t.RequestID, targetParticipant).Scan(&targetPhase)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	switch coordPhase {
+	switch targetPhase {
 	case "setup", "running":
-		return domain.Conflict("coordinator turn is active")
+		if targetParticipant == domain.Coordinator {
+			return domain.Conflict("coordinator turn is active")
+		}
+		return domain.Conflict("assignment turn is active")
 	case "blocked":
 		_, isCheckBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(t.ctx, t.tx, t.RequestID)
 		if err != nil {
@@ -1323,16 +1341,33 @@ func latestBlockSourceIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, reque
 	return blockSource == domain.RequestBlockSourceAcceptanceCheck, nil
 }
 
+func acceptanceBlockParticipantTx(ctx context.Context, tx *sql.Tx, requestID string) (string, error) {
+	directMode, err := isDirectRequestTx(ctx, tx, requestID)
+	if err != nil || !directMode {
+		return domain.Coordinator, err
+	}
+	var cardID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM request_cards WHERE request_id=? ORDER BY rowid ASC LIMIT 1`, requestID).Scan(&cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cardID, err
+}
+
 func latestCoordinatorBlockIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, requestID string) (string, bool, error) {
 	exists, err := hasTable(ctx, tx, "request_events")
 	if err != nil || !exists {
+		return "", false, err
+	}
+	participant, err := acceptanceBlockParticipantTx(ctx, tx, requestID)
+	if err != nil || participant == "" {
 		return "", false, err
 	}
 	var eventID, blockSource string
 	err = tx.QueryRowContext(ctx, `SELECT event_id, coalesce(json_extract(record,'$.block_source'),'')
  FROM request_events
  WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=?
- ORDER BY seq DESC LIMIT 1`, requestID, domain.Coordinator).Scan(&eventID, &blockSource)
+ ORDER BY seq DESC LIMIT 1`, requestID, participant).Scan(&eventID, &blockSource)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -1343,10 +1378,14 @@ func latestCoordinatorBlockIsAcceptanceCheckTx(ctx context.Context, tx *sql.Tx, 
 }
 
 func coordinatorBlockedByAcceptanceEventTx(ctx context.Context, tx *sql.Tx, requestID, expectedEventID string) (string, bool, error) {
+	participant, err := acceptanceBlockParticipantTx(ctx, tx, requestID)
+	if err != nil || participant == "" {
+		return "", false, err
+	}
 	var blocked bool
 	if err := tx.QueryRowContext(ctx,
 		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-		requestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+		requestID, participant).Scan(&blocked); err != nil || !blocked {
 		return "", false, err
 	}
 	evID, isAccCoordBlock, err := latestCoordinatorBlockIsAcceptanceCheckTx(ctx, tx, requestID)
@@ -1359,7 +1398,7 @@ func coordinatorBlockedByAcceptanceEventTx(ctx context.Context, tx *sql.Tx, requ
 	return evID, true, nil
 }
 
-func recordAcceptanceBlockResolutionTx(ctx context.Context, tx *sql.Tx, requestID, eventID, now, resolvedBy, reason string) error {
+func recordAcceptanceBlockResolutionTx(ctx context.Context, tx *sql.Tx, requestID, eventID, participant, now, resolvedBy, reason string) error {
 	if eventID == "" {
 		return nil
 	}
@@ -1367,10 +1406,13 @@ func recordAcceptanceBlockResolutionTx(ctx context.Context, tx *sql.Tx, requestI
 	if err != nil || !hasResTable {
 		return err
 	}
+	if participant == "" {
+		participant = domain.Coordinator
+	}
 	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO request_acceptance_block_resolutions(
  id,request_id,block_event_id,participant,resolved_at,resolved_by,reason
 ) VALUES(?,?,?,?,?,?,?)`,
-		uuid.NewV4().String(), requestID, eventID, domain.Coordinator, now, resolvedBy, reason)
+		uuid.NewV4().String(), requestID, eventID, participant, now, resolvedBy, reason)
 	return err
 }
 
@@ -1390,8 +1432,12 @@ func releaseAcceptanceCheckCoordBlockForEventTx(ctx context.Context, tx *sql.Tx,
 	if err != nil || !owned {
 		return err
 	}
+	participant, err := acceptanceBlockParticipantTx(ctx, tx, requestID)
+	if err != nil || participant == "" {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle'
- WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, domain.Coordinator)
+ WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, participant)
 	if err != nil {
 		return err
 	}
@@ -1399,7 +1445,7 @@ func releaseAcceptanceCheckCoordBlockForEventTx(ctx context.Context, tx *sql.Tx,
 	if err != nil || n == 0 {
 		return err
 	}
-	return recordAcceptanceBlockResolutionTx(ctx, tx, requestID, evID, now, resolvedBy, reason)
+	return recordAcceptanceBlockResolutionTx(ctx, tx, requestID, evID, participant, now, resolvedBy, reason)
 }
 
 func acceptanceRunGroupMatchesCurrentCandidateTx(ctx context.Context, tx *sql.Tx, requestID, runGroupID string) (bool, error) {
@@ -1862,10 +1908,14 @@ func (t *requestTx) replaceWaivedRepresentativeBlockSignal(groupID string, runs 
 		if !owned {
 			return nil
 		}
-		if err := recordAcceptanceBlockResolutionTx(t.ctx, t.tx, t.RequestID, prevEventID, t.now, t.Actor, "acceptance_check_waiver_replaced"); err != nil {
+		participant, err := acceptanceBlockParticipantTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
 			return err
 		}
-		return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, hardBlock.ID, hardBlock.State, domain.Coordinator)
+		if err := recordAcceptanceBlockResolutionTx(t.ctx, t.tx, t.RequestID, prevEventID, participant, t.now, t.Actor, "acceptance_check_waiver_replaced"); err != nil {
+			return err
+		}
+		return insertAcceptanceCheckBlockedEventTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.request.ProjectID, t.now, groupID, hardBlock.ID, hardBlock.State, participant)
 	}
 	matches, err := acceptanceRunGroupMatchesCurrentCandidateTx(t.ctx, t.tx, t.RequestID, groupID)
 	if err != nil {
@@ -2169,7 +2219,11 @@ func reconcileAcceptanceRunGroupFinishTx(
 		if err := postReviewOwnerNotice(ctx, tx, finished.RequestID, now, notice); err != nil {
 			return err
 		}
-		return insertAcceptanceCheckBlockedEventTx(ctx, tx, clients, finished.RequestID, finished.ProjectID, now, finished.RunGroupID, hardBlock.ID, hardBlock.State, domain.Coordinator)
+		blockParticipant, err := acceptanceBlockParticipantTx(ctx, tx, finished.RequestID)
+		if err != nil {
+			return err
+		}
+		return insertAcceptanceCheckBlockedEventTx(ctx, tx, clients, finished.RequestID, finished.ProjectID, now, finished.RunGroupID, hardBlock.ID, hardBlock.State, blockParticipant)
 	}
 	notice := fmt.Sprintf("Required acceptance checks failed on %s (attempt %d): %s. Close remains blocked; coordinator has been woken to inspect findings and request developer fixes.", shortRev(finished.Revision), finished.Attempt, strings.Join(details, "; "))
 	if err := releaseAcceptanceCheckCoordBlockTx(ctx, tx, finished.RequestID, now, "system", "acceptance_checks_rework"); err != nil {

@@ -32,7 +32,7 @@ type ProjectACPBinding struct {
 	CanonicalRoot         string      `json:"canonical_root"`
 	RepoCommonDir         string      `json:"repo_common_dir"`
 	ObjectFormat          string      `json:"object_format,omitempty"`
-	Coordinator           ProfileRef  `json:"coordinator"`
+	Coordinator           ProfileRef  `json:"coordinator,omitzero"`
 	Developer             ProfileRef  `json:"developer"`
 	Review                *ProfileRef `json:"review,omitempty"`
 	Research              *ProfileRef `json:"research,omitempty"`
@@ -127,7 +127,7 @@ func ValidateProjectACPBinding(b ProjectACPBinding) error {
 	if !ValidProjectObjectFormat(b.ObjectFormat) {
 		return Invalid("unsupported git object format")
 	}
-	if !ValidProfileRef(b.Coordinator) {
+	if (b.Coordinator.Name != "" || b.Coordinator.Version != "") && !ValidProfileRef(b.Coordinator) {
 		return Invalid("invalid coordinator profile reference")
 	}
 	if !ValidProfileRef(b.Developer) {
@@ -146,4 +146,10 @@ func ValidateProjectACPBinding(b ProjectACPBinding) error {
 		return Invalid("max_concurrent_requests must be between 1 and 8")
 	}
 	return nil
+}
+
+// HasCoordinator reports whether the binding configures a coordinator profile
+// (false for direct-only single-developer project bindings).
+func (b ProjectACPBinding) HasCoordinator() bool {
+	return b.Coordinator.Name != "" && b.Coordinator.Version != ""
 }

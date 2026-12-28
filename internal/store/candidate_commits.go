@@ -43,6 +43,11 @@ func validateSubmitCandidatePreconditions(t *requestTx, target RequestTarget, ex
 	} else if activeChk {
 		return domain.RequestCard{}, domain.Conflict("request acceptance checks are in progress")
 	}
+	if activeOp, err := hasActiveTechOpTx(t.ctx, t.tx, target.RequestID); err != nil {
+		return domain.RequestCard{}, err
+	} else if activeOp {
+		return domain.RequestCard{}, domain.Conflict("request technical operation is in progress")
+	}
 	ws, hasWS, err := loadRequestWorkspace(t.ctx, t.tx, target.RequestID)
 	if err != nil {
 		return domain.RequestCard{}, err
@@ -455,6 +460,33 @@ func finalizeCardSubmissionForIntentTx(
 	}
 	if _, err := t.move(in, &RequestCommitGuard{ExpectedMoveRevision: intent.TargetSHA}); err != nil {
 		return err
+	}
+	// Reload post-move card version so any auto-queued candidate_check binds to
+	// the exact post-move version + TargetSHA inside the same transaction.
+	postCard, err := t.card(intent.CardID)
+	if err != nil {
+		return err
+	}
+	hasDeliveryChecks, err := hasProjectDeliveryCheckBindingTx(ctx, tx, req.ProjectID)
+	if err != nil {
+		return err
+	}
+	if hasDeliveryChecks {
+		activeOp, activeErr := hasActiveTechOpTx(ctx, tx, intent.RequestID)
+		if activeErr != nil {
+			return activeErr
+		}
+		if !activeOp {
+			if _, err := insertQueuedTechOpTx(ctx, tx, intent.RequestID, postCard.ID, postCard.Version, intent.TargetSHA, domain.TechOpKindCandidateCheck, now); err != nil {
+				return err
+			}
+		}
+		// Do not wake coordinator (or re-claim developer) until the queued candidate_check completes.
+		return nil
+	}
+	if req.IsDirectMode() {
+		// Direct-mode requests never create or wake a coordinator assignment.
+		return nil
 	}
 	// Wake coordinator cleanly with a normal wake (not a directed message).
 	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments

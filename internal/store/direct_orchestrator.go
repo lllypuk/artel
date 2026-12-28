@@ -1,0 +1,714 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+// DirectRequestState captures the durable snapshot needed by the deterministic
+// Go orchestrator to choose the single next trusted step for one direct-mode
+// request without ever running an LLM coordinator.
+type DirectRequestState struct {
+	Request                  domain.Request
+	Workspace                *RequestWorkspace
+	Cards                    []domain.RequestCard
+	HasOpenDecision          bool
+	HasBlocked               bool
+	HasActiveExecutor        bool
+	HasOpenCandidate         bool
+	HasActiveTechOp          bool
+	HasActiveReview          bool
+	HasActiveAcceptance      bool
+	LatestCheckOp            *domain.RequestTechOp
+	LatestReview             *domain.RequestReview
+	ReviewsCount             int
+	UsedReviewRounds         int
+	FailedAcceptanceAttempts int
+}
+
+// ListDirectRequests returns all open ('todo' or 'in_progress') direct-mode
+// requests for projectID ordered by queue insertion order.
+func (s *Store) ListDirectRequests(ctx context.Context, projectID string) ([]DirectRequestState, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasMode, err := hasColumn(ctx, tx, "work_requests", "execution_mode")
+	if err != nil || !hasMode {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT r.id, r.record FROM work_requests r
+ JOIN projects p ON p.id=r.project_id
+ WHERE r.project_id=? AND p.archived=0
+  AND r.execution_mode='direct'
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+ ORDER BY r.rowid ASC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	var reqs []domain.Request
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		var r domain.Request
+		if err := json.Unmarshal(raw, &r); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		reqs = append(reqs, r)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]DirectRequestState, 0, len(reqs))
+	for _, r := range reqs {
+		st, err := loadDirectRequestStateTx(ctx, tx, r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, tx.Commit()
+}
+
+func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request) (DirectRequestState, error) {
+	st := DirectRequestState{Request: r}
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, r.ID)
+	if err != nil {
+		return DirectRequestState{}, err
+	}
+	if hasWS {
+		wsCopy := ws
+		st.Workspace = &wsCopy
+	}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: r.ID}, request: r}
+	if r.State == "in_progress" {
+		if revReq, err := t.resolvedReviewRequired(); err != nil {
+			return DirectRequestState{}, err
+		} else {
+			st.Request.ReviewRequired = revReq
+		}
+	}
+	cards, err := loadAllRequestCardsTx(ctx, tx, r.ID)
+	if err != nil {
+		return DirectRequestState{}, err
+	}
+	st.Cards = cards
+	if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM request_decisions WHERE request_id=?1 AND json_extract(record,'$.choice')=''),
+ EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=?1 AND phase='blocked'),
+ EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=?1 AND phase IN ('setup','running')),
+ EXISTS(SELECT 1 FROM candidate_commit_intents WHERE request_id=?1 AND status IN ('submitted','prepared')),
+ EXISTS(SELECT 1 FROM request_tech_ops WHERE request_id=?1 AND status IN ('queued','running')),
+ EXISTS(SELECT 1 FROM request_reviews WHERE request_id=?1 AND state IN ('pending','running')),
+ EXISTS(SELECT 1 FROM request_acceptance_runs WHERE request_id=?1 AND state IN ('queued','running') AND superseded_by='')`, r.ID).Scan(
+		&st.HasOpenDecision,
+		&st.HasBlocked,
+		&st.HasActiveExecutor,
+		&st.HasOpenCandidate,
+		&st.HasActiveTechOp,
+		&st.HasActiveReview,
+		&st.HasActiveAcceptance,
+	); err != nil {
+		return DirectRequestState{}, err
+	}
+	if len(cards) == 1 {
+		chkOp, err := loadLatestTechOpForCardTx(ctx, tx, r.ID, cards[0].ID, domain.TechOpKindCandidateCheck)
+		if err != nil {
+			return DirectRequestState{}, err
+		}
+		st.LatestCheckOp = chkOp
+	}
+	revs, err := t.loadRequestReviews()
+	if err != nil {
+		return DirectRequestState{}, err
+	}
+	st.ReviewsCount = len(revs)
+	if len(revs) > 0 {
+		rv := revs[len(revs)-1]
+		st.LatestReview = &rv
+	}
+	usedRounds, err := countUsedReviewRoundsTx(ctx, tx, r.ID)
+	if err != nil {
+		return DirectRequestState{}, err
+	}
+	st.UsedReviewRounds = usedRounds
+	var failedAccAttempts int
+	if hasAccRuns, hErr := hasTable(ctx, tx, "request_acceptance_runs"); hErr != nil {
+		return DirectRequestState{}, hErr
+	} else if hasAccRuns {
+		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT run_group_id) FROM request_acceptance_runs
+ WHERE request_id=? AND state IN ('failed','timed_out','error')`, r.ID).Scan(&failedAccAttempts); err != nil {
+			return DirectRequestState{}, err
+		}
+	}
+	st.FailedAcceptanceAttempts = failedAccAttempts
+	return st, nil
+}
+
+func loadAllRequestCardsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.RequestCard, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT record FROM request_cards WHERE request_id=? ORDER BY rowid ASC`, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var cards []domain.RequestCard
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var c domain.RequestCard
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, err
+		}
+		cards = append(cards, c)
+	}
+	return cards, rows.Err()
+}
+
+// StartDirectRequest atomically starts one 'todo' direct-mode request, creates
+// its single hidden internal RequestCard titled with req.Goal, and wakes the
+// developer participant without ever creating or waking a coordinator assignment.
+func (s *Store) StartDirectRequest(ctx context.Context, requestID string) (domain.RequestCard, bool, error) {
+	if !observerUUID(requestID) {
+		return domain.RequestCard{}, false, domain.Invalid("canonical request UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RequestCard{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return domain.RequestCard{}, false, err
+	}
+	if !req.IsDirectMode() {
+		return domain.RequestCard{}, false, domain.Conflict("StartDirectRequest requires execution_mode=direct")
+	}
+	if req.State != "todo" || req.PlanApprovalPending() {
+		return domain.RequestCard{}, false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "start",
+			Actor:     domain.Coordinator,
+			RequestID: requestID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: s.CallbackClients(),
+	}
+	if _, err := t.mutateWithGuard(RequestInput{}, nil); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return domain.RequestCard{}, false, nil
+		}
+		return domain.RequestCard{}, false, err
+	}
+	// Reload started request and create exactly one internal card matching req.Goal.
+	cards, err := loadAllRequestCardsTx(ctx, tx, requestID)
+	if err != nil {
+		return domain.RequestCard{}, false, err
+	}
+	var card domain.RequestCard
+	if len(cards) == 0 {
+		title := truncateUTF8Bytes(strings.TrimSpace(req.Goal), 1024)
+		t.Action = "add-card"
+		cardAny, err := t.addCard(RequestInput{Title: title})
+		if err != nil {
+			return domain.RequestCard{}, false, err
+		}
+		card = cardAny.(domain.RequestCard)
+	} else {
+		card = cards[0]
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=max(wake,1)`, requestID, card.ID); err != nil {
+		return domain.RequestCard{}, false, err
+	}
+	return card, true, tx.Commit()
+}
+
+// DirectEnqueueCandidateCheck queues a candidate_check tech op for one direct
+// request's card at its exact current version and revision if none is active.
+func (s *Store) DirectEnqueueCandidateCheck(ctx context.Context, requestID, cardID string, expectedVersion int64, revision string) (domain.RequestTechOp, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RequestTechOp{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return domain.RequestTechOp{}, false, err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return domain.RequestTechOp{}, false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID, CardID: cardID, Actor: domain.Coordinator}, now: now, request: req, callbackClients: s.CallbackClients()}
+	card, err := validateTechOpCreationPreconditionsTx(&t, cardID, expectedVersion, revision, domain.TechOpKindCandidateCheck, TechOpPolicy{}, "")
+	if err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return domain.RequestTechOp{}, false, nil
+		}
+		return domain.RequestTechOp{}, false, err
+	}
+	op, err := insertQueuedTechOpTx(ctx, tx, requestID, card.ID, card.Version, revision, domain.TechOpKindCandidateCheck, now)
+	if err != nil {
+		return domain.RequestTechOp{}, false, err
+	}
+	return op, true, tx.Commit()
+}
+
+func (t *requestTx) checkDirectWriteWorkspace(projectID string, guard *RequestCommitGuard) error {
+	if err := t.writableProject(projectID); err != nil {
+		return err
+	}
+	return t.checkWorkspaceGuard(guard)
+}
+
+func cardReadyForDirectAccept(req domain.Request, card domain.RequestCard, expectedVersion int64, expectedRevision string) bool {
+	if card.Version != expectedVersion || card.Revision != expectedRevision {
+		return false
+	}
+	return req.UsesReviewFlow() && isReviewFlowSubmissionStage(card.State) &&
+		(card.ReviewStatus == domain.CardReviewStatusPendingReview || card.ReviewStatus == domain.CardReviewStatusReverifyRequired)
+}
+
+// DirectAcceptCard performs trusted intermediate acceptance of a direct
+// request's internal card on its exact current version and candidate revision.
+func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, expectedVersion int64, expectedRevision string, expectedWS *RequestWorkspace) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return false, err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "move",
+			Actor:     domain.Coordinator,
+			RequestID: requestID,
+			CardID:    cardID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: s.CallbackClients(),
+	}
+	guard := &RequestCommitGuard{
+		RequireReadyWorkspace: expectedWS != nil,
+		ExpectedWorkspace:     expectedWS,
+		ExpectedMoveRevision:  expectedRevision,
+	}
+	if err := t.checkDirectWriteWorkspace(req.ProjectID, guard); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return false, nil
+		}
+		return false, err
+	}
+	card, err := t.card(cardID)
+	if err != nil {
+		return false, err
+	}
+	if !cardReadyForDirectAccept(req, card, expectedVersion, expectedRevision) {
+		return false, tx.Commit()
+	}
+	in := RequestInput{
+		State:           card.State,
+		ExpectedVersion: card.Version,
+		ReviewAction:    domain.CardReviewActionAccept,
+		Revision:        expectedRevision,
+		Reason:          "trusted direct-mode candidate acceptance",
+	}
+	if _, err := t.mutateInProgressRequest(in, guard); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// DirectReworkCard sends a direct request's internal card back to the developer
+// with structured feedback and wakes the developer participant (never resets
+// review round budgets).
+func (s *Store) DirectReworkCard(ctx context.Context, requestID, cardID string, expectedVersion int64, reason string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return false, err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "move",
+			Actor:     domain.Coordinator,
+			RequestID: requestID,
+			CardID:    cardID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: s.CallbackClients(),
+	}
+	card, err := t.card(cardID)
+	if err != nil {
+		return false, err
+	}
+	if card.Version != expectedVersion {
+		return false, tx.Commit()
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "rework required after gate failure"
+	}
+	if err := postTechOpChannelNoticeTx(ctx, tx, req.ID, card.ID, reason, now); err != nil {
+		return false, err
+	}
+	in := RequestInput{
+		State:           "development",
+		ExpectedVersion: card.Version,
+		Reason:          reason,
+	}
+	if req.UsesReviewFlow() && isReviewFlowSubmissionStage(card.State) {
+		in.State = card.State
+		in.ReviewAction = domain.CardReviewActionRework
+	}
+	if _, err := t.mutateInProgressRequest(in, nil); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1, phase=CASE WHEN phase='idle' THEN 'idle' ELSE phase END`, req.ID, card.ID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// DirectStartFinalReview triggers the standard mandatory pre-close revmux
+// review (request_reviews) inside requestTx for one direct-mode request.
+func (s *Store) DirectStartFinalReview(ctx context.Context, requestID, revision string, cards []domain.VerifiedCard, policy ReviewPolicy, expectedWS *RequestWorkspace) (domain.RequestReview, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RequestReview{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return domain.RequestReview{}, false, err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return domain.RequestReview{}, false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "request-review",
+			Actor:     domain.Coordinator,
+			RequestID: requestID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: s.CallbackClients(),
+	}
+	if err := t.writableProject(req.ProjectID); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return domain.RequestReview{}, false, nil
+		}
+		return domain.RequestReview{}, false, err
+	}
+	guard := &RequestCommitGuard{
+		RequireReadyWorkspace: expectedWS != nil,
+		ExpectedWorkspace:     expectedWS,
+		ExpectedCloseCards:    slices.Clone(cards),
+		ReviewPolicy:          &policy,
+	}
+	if err := t.checkWorkspaceGuard(guard); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return domain.RequestReview{}, false, nil
+		}
+		return domain.RequestReview{}, false, err
+	}
+	cardRefs := make([]string, len(cards))
+	for i, vc := range cards {
+		cardRefs[i] = fmt.Sprintf("%s@%d", vc.CardID, vc.Version)
+	}
+	in := RequestInput{
+		Revision:     revision,
+		Verification: "direct-mode candidate verified",
+		CardVersions: cardRefs,
+	}
+	rvAny, err := t.mutateInProgressRequest(in, guard)
+	if err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return domain.RequestReview{}, false, nil
+		}
+		return domain.RequestReview{}, false, err
+	}
+	return rvAny.(domain.RequestReview), true, tx.Commit()
+}
+
+// DirectStartAcceptanceChecks queues pre-close mandatory acceptance checks
+// (request_acceptance_runs) inside requestTx for one direct-mode request.
+func (s *Store) DirectStartAcceptanceChecks(ctx context.Context, requestID, revision string, policy *AcceptanceCheckPolicy, expectedWS *RequestWorkspace) ([]domain.AcceptanceCheckRun, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return nil, false, err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return nil, false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "run-checks",
+			Actor:     domain.Coordinator,
+			RequestID: requestID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: s.CallbackClients(),
+	}
+	if err := t.writableProject(req.ProjectID); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	guard := &RequestCommitGuard{
+		RequireReadyWorkspace: expectedWS != nil,
+		ExpectedWorkspace:     expectedWS,
+		AcceptancePolicy:      policy,
+	}
+	if err := t.checkWorkspaceGuard(guard); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	runsAny, err := t.mutateInProgressRequest(RequestInput{Revision: revision}, guard)
+	if err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return runsAny.([]domain.AcceptanceCheckRun), true, tx.Commit()
+}
+
+// DirectCloseRequest performs the single atomic close of a direct-mode request
+// through the exact same requestTx.close gate (enforcing validateCloseReview
+// and validateCloseAcceptanceChecks on the final verified SHA and card version).
+func (s *Store) DirectCloseRequest(ctx context.Context, requestID, revision string, cards []domain.VerifiedCard, summary, verification string, policy *AcceptanceCheckPolicy, expectedWS *RequestWorkspace) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return false, err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return false, tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	t := requestTx{
+		ctx: ctx,
+		tx:  tx,
+		RequestTarget: RequestTarget{
+			Action:    "close",
+			Actor:     domain.Coordinator,
+			RequestID: requestID,
+		},
+		now:             now,
+		request:         req,
+		callbackClients: s.CallbackClients(),
+	}
+	if err := t.writableProject(req.ProjectID); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return false, nil
+		}
+		return false, err
+	}
+	guard := &RequestCommitGuard{
+		RequireReadyWorkspace: expectedWS != nil,
+		ExpectedWorkspace:     expectedWS,
+		ExpectedCloseCards:    slices.Clone(cards),
+		AcceptancePolicy:      policy,
+	}
+	if err := t.checkWorkspaceGuard(guard); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return false, nil
+		}
+		return false, err
+	}
+	if strings.TrimSpace(summary) == "" {
+		summary = truncateUTF8Bytes("Direct-mode request completed and verified: "+strings.TrimSpace(req.Goal), 8192)
+	} else {
+		summary = truncateUTF8Bytes(summary, 8192)
+	}
+	if strings.TrimSpace(verification) == "" {
+		verification = "verified by arteld direct orchestrator on " + shortRev(revision)
+	}
+	cardRefs := make([]string, len(cards))
+	for i, vc := range cards {
+		cardRefs[i] = fmt.Sprintf("%s@%d", vc.CardID, vc.Version)
+	}
+	in := RequestInput{
+		Summary:      summary,
+		Revision:     revision,
+		Verification: verification,
+		CardVersions: cardRefs,
+	}
+	if _, err := t.mutateInProgressRequest(in, guard); err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "conflict" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// DirectBlockRequest fails closed on a direct-mode request (blocking its
+// developer card without creating any coordinator assignment) and posts an
+// owner notice.
+func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID, blockSource, reason string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return err
+	}
+	if !req.IsDirectMode() || req.State != "in_progress" {
+		return tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	if err := postReviewOwnerNotice(ctx, tx, req.ID, now, reason); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
+ ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, cardID); err != nil {
+		return err
+	}
+	ev := domain.RequestEvent{
+		EventID:     uuid.NewV4().String(),
+		Kind:        domain.RequestEventWorkBlocked,
+		RequestID:   req.ID,
+		ProjectID:   req.ProjectID,
+		OccurredAt:  now,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: cardID,
+	}
+	switch blockSource {
+	case domain.RequestBlockSourceReview:
+		var revID, revState string
+		if err := tx.QueryRowContext(ctx, `SELECT id, state FROM request_reviews WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&revID, &revState); err == nil && domain.ValidRequestBlockReviewState(revState) {
+			ev.BlockSource = domain.RequestBlockSourceReview
+			ev.ReviewID = revID
+			ev.ReviewState = revState
+		}
+	case domain.RequestBlockSourceAcceptanceCheck:
+		var runID, runState string
+		if err := tx.QueryRowContext(ctx, `SELECT id, state FROM request_acceptance_runs WHERE request_id=? ORDER BY rowid DESC LIMIT 1`, req.ID).Scan(&runID, &runState); err == nil && domain.ValidRequestBlockCheckState(runState) {
+			ev.BlockSource = domain.RequestBlockSourceAcceptanceCheck
+			ev.CheckRunID = runID
+			ev.CheckState = runState
+		}
+	}
+	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FormatReviewFindingsForRework creates a compact structured message from
+// gating findings in a failed final revmux round for direct-mode auto-rework.
+func FormatReviewFindingsForRework(rv domain.RequestReview) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Final revmux review round %d found %d gating finding(s); please fix and resubmit:", rv.Round, rv.GatingCount)
+	shown := 0
+	for _, f := range rv.Findings {
+		if f.Severity != "major" && f.Severity != "critical" {
+			continue
+		}
+		if shown >= 8 {
+			fmt.Fprintf(&b, "\n... and %d more gating finding(s)", rv.GatingCount-shown)
+			break
+		}
+		shown++
+		loc := f.File
+		if loc != "" && f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+		}
+		if loc != "" {
+			loc += " "
+		}
+		fmt.Fprintf(&b, "\n- [%s] %s%s: %s", f.Severity, loc, strings.TrimSpace(f.Title), strings.TrimSpace(f.Body))
+	}
+	return truncateUTF8Bytes(b.String(), 4000)
+}

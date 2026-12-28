@@ -699,6 +699,8 @@ func TestAttachProjectOpenAPISchemaMutualExclusivityAndProfileNamePattern(t *tes
 		{"new_project", `{"name":"New","root_path":"/tmp/repo","description":"ok","coordinator":{"name":"coord.v1"},"developer":{"name":"dev_1"}}`},
 		{"existing_project", `{"project_id":"` + sampleID + `","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
 		{"existing_project_with_root", `{"project_id":"` + sampleID + `","root_path":"/tmp/repo","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"new_direct_only_without_coordinator", `{"name":"DirectOnly","root_path":"/tmp/repo","developer":{"name":"dev"}}`},
+		{"existing_direct_only_without_coordinator", `{"project_id":"` + sampleID + `","developer":{"name":"dev"}}`},
 	}
 	for _, tc := range validAttachPayloads {
 		if err := validateOpenAPISchemaValue(t, "AttachProjectRequest", tc.body); err != nil {
@@ -715,7 +717,6 @@ func TestAttachProjectOpenAPISchemaMutualExclusivityAndProfileNamePattern(t *tes
 		{"neither_target", `{"coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
 		{"new_missing_root_path", `{"name":"NoRoot","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
 		{"new_missing_name", `{"root_path":"/tmp/repo","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
-		{"missing_coordinator", `{"name":"NoCoord","root_path":"/tmp/repo","developer":{"name":"dev"}}`},
 		{"missing_developer", `{"name":"NoDev","root_path":"/tmp/repo","coordinator":{"name":"coord"}}`},
 		{"dotdot_profile_name", `{"name":"BadProf","root_path":"/tmp/repo","coordinator":{"name":"bad..name"},"developer":{"name":"dev"}}`},
 	}

@@ -210,10 +210,11 @@ func renderHeader(s *State, width int, now time.Time) []styledLine {
 	if s.WriteEnabled {
 		modeText = "режим записи (--write)"
 	}
-	metaParts := []string{
-		modeText,
-		"HTTP: " + SanitizeInline(s.Endpoint),
+	metaParts := make([]string, 0, 5)
+	if ver := SanitizeInline(strings.TrimSpace(s.AppVersion)); ver != "" {
+		metaParts = append(metaParts, ver)
 	}
+	metaParts = append(metaParts, modeText, "HTTP: "+SanitizeInline(s.Endpoint))
 	if s.HasSnapshot {
 		if s.Snapshot.IncompleteMetrics {
 			metaParts = append(metaParts, "неполные метрики")
@@ -1194,6 +1195,13 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 	}
 	entries := []string{
 		title,
+	}
+	if s != nil {
+		if ver := SanitizeInline(strings.TrimSpace(s.AppVersion)); ver != "" {
+			entries = append(entries, "Версия Artel: "+ver)
+		}
+	}
+	entries = append(entries,
 		"",
 		"На главном экране:",
 		"  ↑ / ↓ или j / k    — выбор вопроса, блокировки или запроса",
@@ -1239,7 +1247,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"",
 		footerNote,
 		"Ответы на вопросы и управление выполняются через artelctl.",
-	}
+	)
 	var lines []styledLine
 	for i, e := range entries {
 		style := ""

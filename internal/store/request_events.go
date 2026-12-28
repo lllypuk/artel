@@ -90,8 +90,8 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 				return requestEventPayload{}, domain.Invalid("invalid review_state for work_blocked")
 			}
 			participant := ""
-			if ev.Participant == domain.Coordinator {
-				participant = domain.Coordinator
+			if ev.Participant == domain.Coordinator || observerUUID(ev.Participant) {
+				participant = ev.Participant
 			}
 			return requestEventPayload{
 				BlockSource: domain.RequestBlockSourceReview,
@@ -104,8 +104,8 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 				return requestEventPayload{}, domain.Invalid("invalid check_state for work_blocked")
 			}
 			participant := ""
-			if ev.Participant == domain.Coordinator {
-				participant = domain.Coordinator
+			if ev.Participant == domain.Coordinator || observerUUID(ev.Participant) {
+				participant = ev.Participant
 			}
 			return requestEventPayload{
 				BlockSource: domain.RequestBlockSourceAcceptanceCheck,

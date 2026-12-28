@@ -41,22 +41,27 @@ type Config struct {
 // RunInput defines the per-round parameters for one isolated revmux invocation.
 type RunInput struct {
 	// BeforeCommand rechecks admission and project registration immediately before each revmux subprocess.
-	BeforeCommand  func(context.Context) error
-	RequestID      string
-	Branch         string
-	BaseRevision   string
-	HeadRevision   string
-	RevmuxTask     string
-	RevmuxRun      string
-	Profile        string
-	MaxRounds      int
-	Workdir        string
-	ReviewsRoot    string
-	ProtectedRoots []string
-	Goal           string
-	Verification   string
-	CardTitles     []string
-	CleanupLock    *os.File
+	BeforeCommand func(context.Context) error
+	// BeforeReviewLaunch runs strictly right before launching the actual revmux
+	// review subprocess (after config validation, dir prep, git summary, revmux
+	// new, revmux config, and executable checks succeed), allowing callers to
+	// account review round budgets strictly on actual spawn.
+	BeforeReviewLaunch func(context.Context) error
+	RequestID          string
+	Branch             string
+	BaseRevision       string
+	HeadRevision       string
+	RevmuxTask         string
+	RevmuxRun          string
+	Profile            string
+	MaxRounds          int
+	Workdir            string
+	ReviewsRoot        string
+	ProtectedRoots     []string
+	Goal               string
+	Verification       string
+	CardTitles         []string
+	CleanupLock        *os.File
 }
 
 type newRoundOutput struct {
@@ -657,6 +662,16 @@ func (in RunInput) runCommand(ctx context.Context, cmd acp.SupervisedCommand) (a
 	return runSupervisedCommand(ctx, cmd)
 }
 
+func prepareBeforeReviewLaunch(ctx context.Context, catalogOut []byte, cfg Config, in RunInput) error {
+	if err := validateProfileExecutables(catalogOut, cfg, in); err != nil {
+		return err
+	}
+	if in.BeforeReviewLaunch != nil {
+		return in.BeforeReviewLaunch(ctx)
+	}
+	return nil
+}
+
 // Run prepares an isolated revmux round and executes revmux under process-tree
 // supervision, returning a strictly parsed RunResult. Never passes --force.
 func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
@@ -725,7 +740,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	if catalog.ExitCode != 0 || catalog.Signaled || catalog.StdoutTruncated {
 		return errorResult(catalog.ExitCode, "revmux config failed")
 	}
-	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
+	if err := prepareBeforeReviewLaunch(runCtx, catalog.Stdout, cfg, in); err != nil {
 		return errorResult(-1, err.Error())
 	}
 	res, err := in.runCommand(runCtx, acp.SupervisedCommand{

@@ -439,17 +439,34 @@ func (t *requestTx) createFollowUpRequest(in RequestInput, guard *RequestCommitG
 		ParentTeam:         &parentTeam,
 		CreatedAt:          t.now,
 	}
-	return t.persistFollowUpChild(in, parent.ProjectID, parentWS.RepoCommonDir, mode, mergedChecks, flowLink, cont)
+	return t.persistFollowUpChild(in, parent.ProjectID, parent.ExecutionMode, parentWS.RepoCommonDir, mode, mergedChecks, flowLink, cont)
 }
 
 func (t *requestTx) persistFollowUpChild(
 	in RequestInput,
-	projectID, repoCommonDir string,
+	projectID, parentExecutionMode, repoCommonDir string,
 	mode domain.ReviewMode,
 	mergedChecks []domain.AcceptanceCheckSpec,
 	flowLink preparedFlowLink,
 	cont domain.RequestContinuation,
 ) (domain.FollowUpCreateResult, error) {
+	execMode := domain.NormalizeExecutionMode(parentExecutionMode)
+	if execMode == domain.ExecutionModeCoordinator {
+		hasBindings, bErr := hasTable(t.ctx, t.tx, "project_acp_bindings")
+		if bErr != nil {
+			return domain.FollowUpCreateResult{}, bErr
+		}
+		if hasBindings {
+			var coordProf string
+			err := t.tx.QueryRowContext(t.ctx, "SELECT coordinator_profile FROM project_acp_bindings WHERE project_id=?", projectID).Scan(&coordProf)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return domain.FollowUpCreateResult{}, err
+			}
+			if err == nil && strings.TrimSpace(coordProf) == "" {
+				return domain.FollowUpCreateResult{}, domain.Conflict("project is bound for direct mode only (no coordinator profile); coordinator follow-up is unsupported")
+			}
+		}
+	}
 	child := domain.Request{
 		ID:              uuid.NewV4().String(),
 		ProjectID:       projectID,
@@ -462,8 +479,21 @@ func (t *requestTx) persistFollowUpChild(
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
 		CreatedAt:       t.now,
 	}
-	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", child, child.ID, child.ProjectID); err != nil {
+	if execMode == domain.ExecutionModeDirect {
+		child.ExecutionMode = domain.ExecutionModeDirect
+	}
+	hasExecModeCol, err := hasColumn(t.ctx, t.tx, "work_requests", "execution_mode")
+	if err != nil {
 		return domain.FollowUpCreateResult{}, err
+	}
+	if hasExecModeCol {
+		if err := t.write("INSERT INTO work_requests(record,id,project_id,execution_mode) VALUES(?,?,?,?)", child, child.ID, child.ProjectID, execMode); err != nil {
+			return domain.FollowUpCreateResult{}, err
+		}
+	} else {
+		if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", child, child.ID, child.ProjectID); err != nil {
+			return domain.FollowUpCreateResult{}, err
+		}
 	}
 	if err := persistRequestContinuationTx(t.ctx, t.tx, child.ID, projectID, repoCommonDir, cont); err != nil {
 		return domain.FollowUpCreateResult{}, err

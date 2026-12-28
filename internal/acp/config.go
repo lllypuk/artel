@@ -225,6 +225,14 @@ func ValidArtelTransport(transport string) bool {
 // ArtelMCPToolsForParticipant returns the exact per-role allowlist of scoped
 // artel_* MCP tools exposed by `artelctl mcp` for participant.
 func ArtelMCPToolsForParticipant(participant string) []string {
+	return ArtelMCPToolsForParticipantWithMode(participant, domain.ExecutionModeCoordinator)
+}
+
+// ArtelMCPToolsForParticipantWithMode returns the exact per-role and
+// per-execution-mode allowlist of scoped artel_* MCP tools. In direct mode the
+// developer receives artel_ask_owner (scoped strictly to asking the owner a
+// real decision), never coordinator close/accept/start/add-card privileges.
+func ArtelMCPToolsForParticipantWithMode(participant, executionMode string) []string {
 	dev := []string{
 		"artel_show",
 		"artel_cards",
@@ -239,6 +247,9 @@ func ArtelMCPToolsForParticipant(participant string) []string {
 		"artel_checks",
 	}
 	if participant != domain.Coordinator {
+		if executionMode == domain.ExecutionModeDirect {
+			return append(dev, "artel_ask_owner")
+		}
 		return dev
 	}
 	return append(dev,
@@ -251,6 +262,9 @@ func ArtelMCPToolsForParticipant(participant string) []string {
 		"artel_review",
 		"artel_request_review",
 		"artel_run_checks",
+		"artel_tech_ops",
+		"artel_run_tech_op",
+		"artel_retry_tech_op",
 		"artel_close",
 	)
 }
@@ -355,6 +369,13 @@ type Project struct {
 	DeliveryChecks        *DeliveryChecksConfig `json:"delivery_checks,omitempty"`
 	MaxConcurrentRequests int                   `json:"max_concurrent_requests,omitempty"`
 	ProfileRefs           ProjectProfileRefs    `json:"-"`
+}
+
+// HasCoordinator reports whether this project has a configured coordinator
+// role profile (false for direct-only projects that run without an LLM
+// coordinator).
+func (p Project) HasCoordinator() bool {
+	return len(p.Coordinator.Command) > 0 && p.Coordinator.Home != "" && p.Coordinator.Model != ""
 }
 
 // EffectiveMaxConcurrentRequests returns the validated per-project concurrency
@@ -939,9 +960,16 @@ func resolveRawDeliveryChecks(inline *rawDeliveryChecksConfig, refName string, c
 }
 
 func resolveRawProject(rp *rawProject, c Config) (Project, error) {
-	coord, coordRef, err := resolveRawRoleProfile(rp.Coordinator, rp.CoordinatorProfile, c.Profiles)
-	if err != nil {
-		return Project{}, err
+	var (
+		coord    Profile
+		coordRef *domain.ProfileRef
+		err      error
+	)
+	if rp.Coordinator != nil || rp.CoordinatorProfile != "" {
+		coord, coordRef, err = resolveRawRoleProfile(rp.Coordinator, rp.CoordinatorProfile, c.Profiles)
+		if err != nil {
+			return Project{}, err
+		}
 	}
 	dev, devRef, err := resolveRawRoleProfile(rp.Developer, rp.DeveloperProfile, c.Profiles)
 	if err != nil {
@@ -985,7 +1013,7 @@ type researchHomeEntry struct {
 	home string
 }
 
-func validateResearchHomes(c Config) error {
+func collectNonResearchHomes(c Config) []string {
 	nonResearchRoots := make([]string, 0, len(c.Profiles)+2*len(c.ReviewProfiles)+4*len(c.Projects))
 	for _, p := range c.Profiles {
 		if p.Home != "" {
@@ -996,11 +1024,21 @@ func validateResearchHomes(c Config) error {
 		nonResearchRoots = append(nonResearchRoots, r.Home, r.ConfigDir)
 	}
 	for _, proj := range c.Projects {
-		nonResearchRoots = append(nonResearchRoots, proj.Coordinator.Home, proj.Developer.Home)
+		if proj.Coordinator.Home != "" {
+			nonResearchRoots = append(nonResearchRoots, proj.Coordinator.Home)
+		}
+		if proj.Developer.Home != "" {
+			nonResearchRoots = append(nonResearchRoots, proj.Developer.Home)
+		}
 		if proj.Review != nil {
 			nonResearchRoots = append(nonResearchRoots, proj.Review.Home, proj.Review.ConfigDir)
 		}
 	}
+	return nonResearchRoots
+}
+
+func validateResearchHomes(c Config) error {
+	nonResearchRoots := collectNonResearchHomes(c)
 
 	researchEntries := make([]researchHomeEntry, 0, len(c.ResearchProfiles)+len(c.Projects))
 	seenNamed := make(map[string]struct{}, len(c.ResearchProfiles))

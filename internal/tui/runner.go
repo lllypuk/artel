@@ -27,6 +27,7 @@ type RunConfig struct {
 	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
 	WriteEnabled         bool          // explicit opt-in owner write mode (--write); default false (strictly read-only)
 	StartOnKanban        bool          // open ViewKanbanTasks on top of ViewMain once at startup (Esc returns to overview)
+	AppVersion           string        // optional display version shown in the TUI header and help screen (e.g. "v0.6.1")
 }
 
 type overviewResult struct {
@@ -225,6 +226,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	defer cancel()
 
 	st := NewState(client.Endpoint())
+	st.AppVersion = cfg.AppVersion
 	st.Secret = client.secret()
 	st.KanbanTasksLimit = cfg.KanbanTasksLimit
 	st.WriteEnabled = cfg.WriteEnabled && client.WriteEnabled()

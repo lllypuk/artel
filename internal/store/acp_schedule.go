@@ -69,6 +69,7 @@ type ClaimedProjectWork struct {
 	Review          *ClaimedReview
 	AcceptanceCheck *ClaimedAcceptanceCheck
 	RequestResearch *ClaimedRequestResearch
+	TechOp          *ClaimedTechOp
 	RepoDir         string
 }
 
@@ -76,6 +77,7 @@ const (
 	requestNoActiveExecutor = `NOT EXISTS (SELECT 1 FROM acp_assignments req_busy WHERE req_busy.request_id=r.id AND req_busy.phase IN ('setup','running'))
  AND NOT EXISTS (SELECT 1 FROM request_reviews req_rv WHERE req_rv.request_id=r.id AND req_rv.state='running')
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs req_ac WHERE req_ac.request_id=r.id AND req_ac.state='running')
+ AND NOT EXISTS (SELECT 1 FROM request_tech_ops req_to WHERE req_to.request_id=r.id AND req_to.status='running')
  AND NOT EXISTS (SELECT 1 FROM request_research_attempts req_rr JOIN background_operations req_bo ON req_bo.id=req_rr.operation_id WHERE req_rr.request_id=r.id AND req_rr.active=1 AND req_bo.state IN ('setup','running'))
  AND NOT EXISTS (SELECT 1 FROM candidate_commit_intents req_ci WHERE req_ci.request_id=r.id AND req_ci.status IN ('submitted','prepared'))`
 
@@ -99,6 +101,12 @@ const (
    JOIN acp_request_queue bq ON bq.request_id=acbusy.request_id
    JOIN work_requests r ON r.id=acbusy.request_id
    WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND acbusy.state='running'
+    AND ` + requestSupportedProtocolSQL + `)
+  +
+  (SELECT count(*) FROM request_tech_ops tobusy
+   JOIN acp_request_queue bq ON bq.request_id=tobusy.request_id
+   JOIN work_requests r ON r.id=tobusy.request_id
+   WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND tobusy.status='running'
     AND ` + requestSupportedProtocolSQL + `)
   +
   (SELECT count(*) FROM background_operations obusy
@@ -746,6 +754,14 @@ SELECT acbusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '
  WHERE acbusy.state='running'
   AND `+requestSupportedProtocolSQL+`
 UNION ALL
+SELECT tobusy.claim, bq.project_id, bq.workspace, COALESCE(rw.repo_common_dir, '')
+ FROM request_tech_ops tobusy
+ JOIN acp_request_queue bq ON bq.request_id=tobusy.request_id
+ JOIN work_requests r ON r.id=tobusy.request_id
+ LEFT JOIN request_workspaces rw ON rw.request_id=tobusy.request_id
+ WHERE tobusy.status='running'
+  AND `+requestSupportedProtocolSQL+`
+UNION ALL
 SELECT obusy.claim, obusy.project_id, obusy.workspace, ''
  FROM background_operations obusy
  WHERE obusy.state IN ('setup','running')
@@ -846,6 +862,18 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
  UNION
+ SELECT q.workspace AS workspace
+ FROM request_tech_ops to_q
+ JOIN work_requests r ON r.id=to_q.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
+  AND to_q.status='queued'
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+  AND `+requestNoActiveExecutor+`
+ UNION
  SELECT bo.workspace AS workspace
  FROM background_operations bo
  JOIN request_research_attempts ra ON ra.operation_id=bo.id
@@ -864,7 +892,7 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
   AND a.phase='idle'
   AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
   AND `+requestNoActiveExecutor+`
-)`, projectID, projectID, projectID, projectID, nowMS)
+)`, projectID, projectID, projectID, projectID, projectID, nowMS)
 	if err != nil {
 		return nil, err
 	}
@@ -1066,6 +1094,33 @@ func listProjectCandidatesTx(
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
   AND `+requestNoActiveExecutor+`
  UNION ALL
+ SELECT 'tech_op' AS kind,
+  r.id AS request_id,
+  to_q.id AS review_id,
+  '' AS participant,
+  q.workspace AS workspace,
+  COALESCE((SELECT rw.repo_common_dir FROM request_workspaces rw WHERE rw.request_id=r.id), '') AS pinned_repo_dir,
+  '' AS session,
+  '' AS profile_key,
+  coalesce(json_extract(r.record,'$.protocol_version'),'') AS protocol_version,
+  0 AS setup_missing_model_retries,
+  q.last_turn AS last_turn,
+  q.served AS served,
+  r.rowid AS req_rowid,
+  1 AS is_coord,
+  1 AS directed,
+  to_q.rowid AS tie_order
+ FROM request_tech_ops to_q
+ JOIN work_requests r ON r.id=to_q.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND `+requestSupportedProtocolSQL+`
+  AND to_q.status='queued'
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+  AND `+requestNoActiveExecutor+`
+ UNION ALL
  SELECT 'request_research' AS kind,
   r.id AS request_id,
   bo.id AS review_id,
@@ -1119,6 +1174,7 @@ func listProjectCandidatesTx(
 SELECT kind, request_id, review_id, participant, workspace, pinned_repo_dir, session, profile_key, protocol_version, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order`,
+		projectID,
 		projectID,
 		projectID,
 		projectID,
@@ -1359,12 +1415,35 @@ func (s *Store) commitSelectedCandidateTx(
 		return s.commitReviewClaimTx(ctx, tx, projectID, cand, candRepoDir, maxRounds)
 	case "acceptance_check":
 		return s.commitAcceptanceCheckClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
+	case "tech_op":
+		return s.commitTechOpClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
 	case "request_research":
 		return s.commitRequestResearchClaimTx(ctx, tx, projectID, cand, candRepoDir, now)
 	default:
 		work, err := s.commitACPAssignmentClaimTx(ctx, tx, projectID, cand, candRepoDir, now, profile)
 		return work, false, err
 	}
+}
+
+func (s *Store) commitTechOpClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	cand workCandidate,
+	candRepoDir string,
+	now time.Time,
+) (*ClaimedProjectWork, bool, error) {
+	claimed, err := claimTechOpCandidateTx(ctx, tx, projectID, cand.reviewID, cand.reqID, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if claimed == nil {
+		return nil, false, nil
+	}
+	if err := s.commitClaimWithRepo(tx, claimed.Op.Claim, candRepoDir); err != nil {
+		return nil, false, err
+	}
+	return &ClaimedProjectWork{TechOp: claimed, RepoDir: candRepoDir}, false, nil
 }
 
 func (s *Store) commitRequestResearchClaimTx(
@@ -1401,6 +1480,11 @@ func claimSelectedACPTx(
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, a.RequestID); err != nil {
 		return err
+	}
+	if isDirect, mErr := isDirectRequestTx(ctx, tx, a.RequestID); mErr == nil && isDirect {
+		a.ExecutionMode = domain.ExecutionModeDirect
+	} else {
+		a.ExecutionMode = domain.ExecutionModeCoordinator
 	}
 	override, err := resolveEffectiveProfileOverrideTx(ctx, tx, a.RequestID, a.Participant)
 	if err != nil {

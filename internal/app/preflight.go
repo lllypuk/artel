@@ -199,6 +199,14 @@ func buildExecutorPreflight(
 	rolePATH := acp.RoleLaunchPATH(artelctlPath)
 
 	evalRole := func(name string, prof acp.Profile, base RoleReadinessCheck) ExecutorRolePreflight {
+		if hasACPProj && name == "coordinator" && !proj.HasCoordinator() {
+			return ExecutorRolePreflight{
+				Role:   name,
+				Status: CheckNotRequired,
+				Tools:  []ToolPreflightStatus{},
+				Issues: []ReadinessIssue{},
+			}
+		}
 		out := ExecutorRolePreflight{
 			Role:                 name,
 			Status:               base.Status,

@@ -121,7 +121,7 @@ func (r *ProjectReadiness) EvaluateTeamSuggestion(
 	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, projectID)
 	projectPermitted := rep.Checks.Project.Status == CheckPass && rep.Checks.Workspace.Status == CheckPass
 	execPreflight := buildExecutorPreflight(snap, hasACPProj, acpProj, rep.Checks.ACP)
-	coordToolsOK := len(execPreflight) > 0 && execPreflight[0].Status == CheckPass
+	coordToolsOK := len(execPreflight) > 0 && (execPreflight[0].Status == CheckPass || execPreflight[0].Status == CheckNotRequired)
 	devToolsOK := len(execPreflight) > 1 && execPreflight[1].Status == CheckPass
 	var coordPreflightIssues, devPreflightIssues []ReadinessIssue
 	if len(execPreflight) > 0 {
@@ -133,10 +133,14 @@ func (r *ProjectReadiness) EvaluateTeamSuggestion(
 	evaluateContinuationRole(&coord, rep, projectPermitted, hasACPProj, coordToolsOK, rep.Configured.CoordinatorProfile, acpProj.Coordinator, rep.Checks.ACP.Coordinator, coordPreflightIssues)
 	evaluateContinuationRole(&dev, rep, projectPermitted, hasACPProj, devToolsOK, rep.Configured.DeveloperProfile, acpProj.Developer, rep.Checks.ACP.Developer, devPreflightIssues)
 
+	canReuseAll := coord.Available && dev.Available
+	if hasACPProj && !acpProj.HasCoordinator() && (parentTeam == nil || parentTeam.Coordinator.SuggestedProfile == nil) {
+		canReuseAll = dev.Available
+	}
 	return domain.ContinuationTeamSuggestion{
 		Coordinator: coord,
 		Developer:   dev,
-		CanReuseAll: coord.Available && dev.Available,
+		CanReuseAll: canReuseAll,
 	}
 }
 

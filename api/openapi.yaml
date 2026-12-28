@@ -34,6 +34,10 @@ paths:
               properties:
                 project_id: {$ref: '#/components/schemas/UUID'}
                 goal: {type: string}
+                execution_mode:
+                  type: string
+                  enum: [coordinator, direct]
+                  description: Optional execution mode (defaults to coordinator). Direct mode runs without an LLM coordinator using arteld's deterministic Go orchestrator; required when creating a request on a direct-only project without a coordinator profile.
                 delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
                 delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
                 flow_target_branch: {type: string, minLength: 1, maxLength: 255}
@@ -671,6 +675,80 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SwitchExecutorResponse'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/tech-ops:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: listRequestTechOps
+      summary: List iterative technical operations (candidate_check / candidate_review) for a request
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      responses:
+        '200':
+          description: Technical operations in chronological order
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/RequestTechOp'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createRequestTechOp
+      summary: Queue a typed candidate_check or candidate_review operation on a card's exact version and candidate revision (owner or coordinator)
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [card_id, expected_version, revision, kind]
+              properties:
+                card_id: {$ref: '#/components/schemas/UUID'}
+                expected_version: {$ref: '#/components/schemas/Version'}
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                kind: {type: string, enum: [candidate_check, candidate_review]}
+      responses:
+        '202':
+          description: Technical operation queued or idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestTechOp'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/tech-ops/{op}/retry:
+    parameters:
+      - {$ref: '#/components/parameters/WorkRequestID'}
+      - name: op
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/UUID'}
+    post:
+      operationId: retryRequestTechOp
+      summary: Supersede a failed, unavailable, or interrupted technical operation and queue a fresh attempt on the same card version and revision
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties: {}
+      responses:
+        '202':
+          description: Retry technical operation queued or idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestTechOp'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/cards/{card}/submit-candidate:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
@@ -3859,6 +3937,10 @@ components:
           minLength: 1
           maxLength: 64
           description: Request workflow protocol version (omitted for legacy pre-v0.3.0 requests; supported non-empty value is review_flow_v1).
+        execution_mode:
+          type: string
+          enum: [coordinator, direct]
+          description: Optional request execution mode (omitted or coordinator for coordinator mode; direct for deterministic Go orchestrator mode).
         pinned_base_revision:
           type: string
           pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'
@@ -5256,7 +5338,7 @@ components:
       oneOf:
         - type: object
           additionalProperties: false
-          required: [name, root_path, coordinator, developer]
+          required: [name, root_path, developer]
           properties:
             name: {type: string, minLength: 1, maxLength: 120}
             root_path: {type: string, minLength: 1}
@@ -5273,7 +5355,7 @@ components:
             max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
         - type: object
           additionalProperties: false
-          required: [project_id, coordinator, developer]
+          required: [project_id, developer]
           properties:
             project_id: {$ref: '#/components/schemas/UUID'}
             root_path: {type: string, minLength: 1}
@@ -5291,7 +5373,7 @@ components:
     ProjectACPBinding:
       type: object
       additionalProperties: false
-      required: [project_id, version, canonical_root, repo_common_dir, coordinator, developer, max_concurrent_requests, created_at, updated_at]
+      required: [project_id, version, canonical_root, repo_common_dir, developer, max_concurrent_requests, created_at, updated_at]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         version: {type: integer, minimum: 1}
@@ -7865,6 +7947,53 @@ components:
         review: {$ref: '#/components/schemas/OverviewReview'}
         blocked_since: {type: string, format: date-time, nullable: true}
         elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+    TechOpFinding:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        severity: {type: string}
+        file: {type: string}
+        line: {type: integer, minimum: 0}
+        title: {type: string}
+        message: {type: string}
+    RequestTechOp:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, card_id, card_version, revision, kind, attempt_no, status, budget_consumed, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {type: integer, format: int64, minimum: 1}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        kind: {type: string, enum: [candidate_check, candidate_review]}
+        attempt_no: {type: integer, minimum: 1}
+        profile_name: {type: string}
+        profile_version: {type: string}
+        status: {type: string, enum: [queued, running, passed, failed, unavailable, interrupted, superseded]}
+        budget_consumed: {type: boolean}
+        summary: {type: string}
+        findings:
+          type: array
+          items: {$ref: '#/components/schemas/TechOpFinding'}
+        error_code: {type: string}
+        created_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    KanbanTechOpSummary:
+      type: object
+      additionalProperties: false
+      required: [id, kind, status, attempt_no]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [candidate_check, candidate_review]}
+        status: {type: string, enum: [queued, running, passed, failed, unavailable, interrupted, superseded]}
+        attempt_no: {type: integer, minimum: 1}
+        budget_consumed: {type: boolean}
+        summary: {type: string}
+        error_code: {type: string}
     KanbanTaskItem:
       type: object
       additionalProperties: false
@@ -7878,6 +8007,7 @@ components:
         request_goal: {type: string}
         request_state: {type: string}
         protocol_version: {type: string}
+        execution_mode: {type: string, enum: [coordinator, direct]}
         unknown_protocol: {type: boolean}
         card_id: {type: string, nullable: true}
         card_title: {type: string, nullable: true}
@@ -7886,7 +8016,7 @@ components:
         card_review_status: {type: string}
         card_review_round: {type: integer, minimum: 0}
         card_revision: {type: string}
-        responsible_role: {type: string, enum: [coordinator, developer]}
+        responsible_role: {type: string, enum: [coordinator, developer, orchestrator]}
         responsible_actor: {type: string}
         title: {type: string}
         board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, rejected, unknown]}
@@ -7904,6 +8034,7 @@ components:
         blocked: {$ref: '#/components/schemas/KanbanBlocker'}
         request_blocked: {type: boolean}
         request_blocker: {$ref: '#/components/schemas/KanbanBlocker'}
+        active_tech_op: {$ref: '#/components/schemas/KanbanTechOpSummary'}
         active_review: {$ref: '#/components/schemas/OverviewReview'}
         latest_review: {$ref: '#/components/schemas/OverviewReview'}
         open_questions: {type: integer, minimum: 0}

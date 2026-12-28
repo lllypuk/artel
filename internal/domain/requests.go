@@ -90,6 +90,7 @@ type Request struct {
 	DeliveryGoalID        string                         `json:"delivery_goal_id,omitempty"`
 	FlowUnitID            string                         `json:"flow_unit_id,omitempty"`
 	ProtocolVersion       string                         `json:"protocol_version,omitempty"`
+	ExecutionMode         string                         `json:"execution_mode,omitempty"`
 	PinnedBaseRevision    string                         `json:"pinned_base_revision,omitempty"`
 	State                 string                         `json:"state"`
 	Coordinator           string                         `json:"coordinator"`
@@ -117,6 +118,18 @@ func (r Request) IsLegacyProtocol() bool {
 // and intermediate acceptance workflow.
 func (r Request) UsesReviewFlow() bool {
 	return r.ProtocolVersion == RequestProtocolReviewFlow
+}
+
+// EffectiveExecutionMode returns "direct" or "coordinator" (defaulting empty
+// historical records to "coordinator").
+func (r Request) EffectiveExecutionMode() string {
+	return NormalizeExecutionMode(r.ExecutionMode)
+}
+
+// IsDirectMode reports whether the request runs under the deterministic Go
+// orchestrator without an LLM coordinator.
+func (r Request) IsDirectMode() bool {
+	return r.EffectiveExecutionMode() == ExecutionModeDirect
 }
 
 // HasSupportedProtocol reports whether the request protocol version is known to

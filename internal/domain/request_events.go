@@ -205,14 +205,14 @@ func (e RequestEvent) validateBlockedACP() error {
 }
 
 func (e RequestEvent) validateBlockedReview() error {
-	if e.CheckRunID != "" || e.CheckState != "" || !isCanonicalUUID(e.ReviewID) || !ValidRequestBlockReviewState(e.ReviewState) || (e.Participant != "" && e.Participant != Coordinator) {
+	if e.CheckRunID != "" || e.CheckState != "" || !isCanonicalUUID(e.ReviewID) || !ValidRequestBlockReviewState(e.ReviewState) || (e.Participant != "" && e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
 		return Invalid("invalid review work_blocked event metadata")
 	}
 	return nil
 }
 
 func (e RequestEvent) validateBlockedAcceptanceCheck() error {
-	if e.ReviewID != "" || e.ReviewState != "" || !isCanonicalUUID(e.CheckRunID) || !ValidRequestBlockCheckState(e.CheckState) || (e.Participant != "" && e.Participant != Coordinator) {
+	if e.ReviewID != "" || e.ReviewState != "" || !isCanonicalUUID(e.CheckRunID) || !ValidRequestBlockCheckState(e.CheckState) || (e.Participant != "" && e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
 		return Invalid("invalid acceptance_check work_blocked event metadata")
 	}
 	return nil

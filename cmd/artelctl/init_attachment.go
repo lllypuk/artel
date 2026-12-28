@@ -120,7 +120,11 @@ func restoreInitDefaults(opts *initCLIOptions, binding domain.ProjectACPBinding)
 			*version = ref.Version
 		}
 	}
-	restore(&opts.coordinator, &opts.coordinatorVersion, &binding.Coordinator)
+	if binding.Coordinator.Name == "" {
+		opts.directOnly = true
+	} else {
+		restore(&opts.coordinator, &opts.coordinatorVersion, &binding.Coordinator)
+	}
 	restore(&opts.developer, &opts.developerVersion, &binding.Developer)
 	restore(&opts.review, &opts.reviewVersion, binding.Review)
 	if opts.research != "" {

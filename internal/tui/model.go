@@ -298,6 +298,7 @@ type SelectableRow struct {
 // State holds the entire pure UI state machine for arteltui.
 type State struct {
 	Endpoint         string
+	AppVersion       string
 	Secret           string // known owner token strictly for pre-render redaction; never displayed
 	Status           ConnectionStatus
 	LastError        string

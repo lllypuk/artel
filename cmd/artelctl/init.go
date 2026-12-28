@@ -84,6 +84,7 @@ type initCLIOptions struct {
 	expectedHead          string
 	expectedRepoCommonDir string
 	expectedObjectFormat  string
+	directOnly            bool
 	coordinator           string
 	coordinatorModel      string
 	coordinatorLevel      string
@@ -348,6 +349,7 @@ func newInitFlagSet(opts *initCLIOptions) *flag.FlagSet {
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD commit SHA to pin during live attach")
 	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory to pin during live attach")
 	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256) to pin during live attach")
+	fs.BoolVar(&opts.directOnly, "direct-only", false, "prepare or attach a direct-only project with only a developer profile (no coordinator profile)")
 	fs.StringVar(&opts.coordinator, "coordinator", "", "coordinator agent (codex|claude|agy|pi) or existing named profile")
 	fs.StringVar(&opts.coordinatorModel, "coordinator-model", "", "explicit model ID for a new offline coordinator profile (never guessed)")
 	fs.StringVar(&opts.coordinatorLevel, "coordinator-level", "", "optional reasoning level id=value for a new offline coordinator profile")
@@ -518,7 +520,17 @@ func validateInitPolicyOptions(opts initCLIOptions) error {
 	return nil
 }
 
+func validateInitDirectOnlyConflict(opts initCLIOptions) error {
+	if opts.directOnly && (opts.coordinator != "" || opts.coordinatorVersion != "" || opts.coordinatorModel != "" || opts.coordinatorLevel != "") {
+		return errors.New("--direct-only cannot be combined with --coordinator, --coordinator-version, --coordinator-model, or --coordinator-level")
+	}
+	return nil
+}
+
 func validateInitProfileOptions(opts initCLIOptions) error {
+	if err := validateInitDirectOnlyConflict(opts); err != nil {
+		return err
+	}
 	for _, item := range []struct {
 		name, version, flag string
 	}{

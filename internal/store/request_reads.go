@@ -60,6 +60,9 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	case "result":
 		return t.readRequestResult(q.ResolvedCandidate, q.AcceptancePolicy)
 	case "credential":
+		if t.request.IsDirectMode() && q.Participant == domain.Coordinator {
+			return nil, domain.Conflict("direct-mode requests do not use coordinator credentials")
+		}
 		return nil, t.participant(q.Participant)
 	case "transitions":
 		if _, err := t.card(t.CardID); err != nil {

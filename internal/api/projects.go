@@ -174,7 +174,7 @@ func decodeAttachProjectJSON(w http.ResponseWriter, r *http.Request) (app.Attach
 			return app.AttachProjectRequest{}, false
 		}
 	}
-	for _, reqField := range []string{"coordinator", "developer"} {
+	for _, reqField := range []string{"developer"} {
 		if _, ok := fields[reqField]; !ok {
 			publicError(w, domain.Invalid("required JSON field missing"))
 			return app.AttachProjectRequest{}, false

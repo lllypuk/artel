@@ -323,7 +323,7 @@ func runProjectsAttach(args []string, out, errOut io.Writer) int {
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD revision")
 	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory")
 	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256)")
-	fs.StringVar(&opts.coordinator, "coordinator", "", "trusted named coordinator profile (required)")
+	fs.StringVar(&opts.coordinator, "coordinator", "", "optional trusted named coordinator profile (omit for direct-only projects)")
 	fs.StringVar(&opts.coordinatorVersion, "coordinator-version", "", "optional expected 64-hex coordinator profile version")
 	fs.StringVar(&opts.developer, "developer", "", "trusted named developer profile (required)")
 	fs.StringVar(&opts.developerVersion, "developer-version", "", "optional expected 64-hex developer profile version")
@@ -460,7 +460,7 @@ func parseAttachProfileFlag(name, version, flagName string, required bool) (*app
 }
 
 func populateAttachProfileCLIOptions(opts projectCLIOptions, req *app.AttachProjectRequest) error {
-	coord, err := parseAttachProfileFlag(opts.coordinator, opts.coordinatorVersion, "coordinator", true)
+	coord, err := parseAttachProfileFlag(opts.coordinator, opts.coordinatorVersion, "coordinator", false)
 	if err != nil {
 		return err
 	}
@@ -480,7 +480,9 @@ func populateAttachProfileCLIOptions(opts projectCLIOptions, req *app.AttachProj
 	if err != nil {
 		return err
 	}
-	req.Coordinator = *coord
+	if coord != nil {
+		req.Coordinator = *coord
+	}
 	req.Developer = *dev
 	req.Review = rev
 	req.Research = res

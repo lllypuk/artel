@@ -1288,6 +1288,24 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	return result, MapWorkspaceAPIError(err)
 }
 
+func (w *RequestWorkspaces) isProjectDirectOnly(projectID string) bool {
+	rt := w.currentRuntime()
+	if rt == nil {
+		return false
+	}
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return false
+	}
+	if proj, ok := snap.Resolved.Config.Projects[projectID]; ok {
+		return !proj.HasCoordinator()
+	}
+	if proj, ok := snap.BaseConfig.Projects[projectID]; ok {
+		return !proj.HasCoordinator()
+	}
+	return false
+}
+
 func (w *RequestWorkspaces) hasConfiguredACPProject(projectID string) bool {
 	rt := w.currentRuntime()
 	if rt == nil {
@@ -1355,8 +1373,9 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 ) (store.Result, error) {
 	baseRev, repoCommonDir, _, vErr := w.currentManager().InspectCreateBase(ctx, plan.ProjectRoot)
 	guard := &store.RequestCommitGuard{
-		ReviewPolicy:     policy,
-		AcceptancePolicy: checksPolicy,
+		ReviewPolicy:      policy,
+		AcceptancePolicy:  checksPolicy,
+		ProjectDirectOnly: w.isProjectDirectOnly(plan.ProjectID),
 	}
 	if vErr != nil {
 		if !w.allowUnpinnedManualNonGitCreate(in, plan, vErr) {

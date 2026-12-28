@@ -190,6 +190,9 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 		if err := workspaces.RecoverCandidateCommits(ctx); err != nil {
 			return err
 		}
+		if err := w.Database.RecoverTechOps(ctx); err != nil {
+			return err
+		}
 		if err := w.Database.RecoverACP(ctx); err != nil {
 			return err
 		}
@@ -948,6 +951,8 @@ func claimedWorkWorkspace(work *store.ClaimedProjectWork) string {
 		return work.Review.Workspace.ProjectRoot
 	case work.AcceptanceCheck != nil:
 		return work.AcceptanceCheck.Workspace.ProjectRoot
+	case work.TechOp != nil:
+		return work.TechOp.Workspace.ProjectRoot
 	case work.RequestResearch != nil:
 		return work.RequestResearch.Workspace
 	default:
@@ -1032,6 +1037,20 @@ func (p *acpWorkerPool) claimAndRunSlotWork(
 	return true, false, nil
 }
 
+func (p *acpWorkerPool) stepSlotDirectRequests(ctx context.Context, entry *projectWorkerEntry, snap *ACPRuntimeSnapshot, proj acp.Project) bool {
+	progressed, dErr := p.w.stepDirectProjectRequests(ctx, snap, entry.id, proj, p.workspaces)
+	if dErr != nil {
+		if ctx.Err() == nil {
+			p.recordFatal(dErr)
+		}
+		return false
+	}
+	if progressed {
+		signalSlotWake(entry.wake)
+	}
+	return true
+}
+
 func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, stopClaim <-chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -1040,6 +1059,9 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 	for ctx.Err() == nil && !channelClosed(stopClaim) {
 		snap, proj, ok := p.waitLoadedProjectSnapshot(ctx, stopClaim, entry.id)
 		if !ok {
+			return
+		}
+		if !p.stepSlotDirectRequests(ctx, entry, snap, proj) {
 			return
 		}
 		claimOpts := buildProjectClaimOptions(snap, proj)
@@ -1097,6 +1119,9 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 	}
 	if work.AcceptanceCheck != nil {
 		return p.w.runAcceptanceCheck(ctx, snap, work.AcceptanceCheck, proj.DeliveryChecks, p.lock)
+	}
+	if work.TechOp != nil {
+		return p.w.runTechOp(ctx, snap, proj, work.TechOp, p.lock, p.workspaces)
 	}
 	if work.RequestResearch != nil {
 		return p.w.runRequestResearch(ctx, p.instance, snap, proj, work.RequestResearch, claimedRepoDir, p.lock, p.workspaces)
@@ -1418,6 +1443,9 @@ func (w *ACPWorkers) publishAssignmentGrant(ctx context.Context, snap *ACPRuntim
 	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	credential := NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim)
+	if a.ExecutionMode == domain.ExecutionModeDirect {
+		credential.ExecutionMode = domain.ExecutionModeDirect
+	}
 	credential.Daemon = w.Daemon
 	grant, err := json.Marshal(credential)
 	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
@@ -1861,7 +1889,7 @@ func configureTurnMCPBridge(turn *acp.Turn, p acp.Profile, artelctl, endpoint, g
 		Command: artelctl,
 		Args:    []string{"mcp", "--endpoint", endpoint, "--agent-file", grantFile, "--status-file", statusFile},
 	}
-	turn.MCPAllowedTools = acp.ArtelMCPToolsForParticipant(a.Participant)
+	turn.MCPAllowedTools = acp.ArtelMCPToolsForParticipantWithMode(a.Participant, a.ExecutionMode)
 	if source == "explicit" {
 		// Owner explicitly selected MCP transport (with or without --sandbox).
 		// Fail closed if MCP cannot be attached; never fall back to CLI prompt.
@@ -1978,6 +2006,9 @@ Use the attached "artel" MCP tools (artel_show, artel_cards, artel_card, artel_t
 }
 
 func assignmentMCPRoleGuidance(a *store.ACPAssignment) string {
+	if a.Participant != domain.Coordinator && a.ExecutionMode == domain.ExecutionModeDirect {
+		return "You are the responsible developer running in direct execution mode (no LLM coordinator; arteld handles verification, review, and close automatically). Your card ID is " + a.Participant + `. Inspect artel_show, artel_card (card=CARD_ID), artel_transitions (card=CARD_ID), artel_channel, and artel_decisions. Move planned work to development via artel_move (card=CARD_ID, state="development", expected_version=VERSION), implement and verify the local change, and either record a local git commit and submit via artel_move (card=CARD_ID, state="review", expected_version=NEW_VERSION, revision=FULL_SHA) or call artel_submit_candidate (card=CARD_ID, expected_version=NEW_VERSION, summary=TEXT) and end the turn without another artel_move so arteld atomically commits and runs automated checks/review. When in a review stage with review_status="rework_requested", inspect the transition reason and channel findings, implement the fixes, test them, and resubmit via artel_move (state=CURRENT_STAGE, review_action="resubmit", expected_version=VERSION, revision=NEW_SHA) or artel_submit_candidate (card=CARD_ID, expected_version=VERSION, summary=TEXT) and end the turn. Do NOT attempt to accept, close, or message a coordinator; use artel_ask_owner (question, scope, options, recommendation) ONLY when a genuine product/policy choice requires the owner's decision, then end the turn and wait for the answer.`
+	}
 	if a.ProtocolVersion == domain.RequestProtocolReviewFlow {
 		if a.Participant == domain.Coordinator {
 			return `You are the coordinator. Check review_required, acceptance_criteria, progress, and continuation in artel_show (when continuation is present, inspect parent_request_id, pinned_base_revision, carried_unmet_checks, and carried_notes before planning; waivers and remote delivery permissions are never inherited), inspect artel_checks when acceptance_criteria is set, and inspect artel_reviews (and artel_review with review UUID for findings or stop reasons). When acceptance_criteria is set, artel_close requires all required trusted verifier checks to pass (or have an explicit owner waiver) on the exact final revision: once all cards are ready/accepted, inspect artel_checks for that exact revision—if any required check is missing or stale call artel_run_checks (revision, plus card_versions with every CARD_UUID@VERSION for multi-card requests) and end the turn so arteld executes the isolated checks; if any check is queued or running end the turn and wait; if any check failed assign developer rework and re-run artel_run_checks on the new revision; if every required check is already passed or waived for that exact revision, do NOT call artel_run_checks again and proceed directly to artel_close (if review_required is false) or inspect artel_reviews to close if a review round already passed for that exact revision and card_versions (otherwise follow the artel_request_review rules below). Start a todo request with artel_start. Choose scope and decomposition via artel_add_card (title, optional depends_on array, optional consultation boolean). Reuse explicitly confirmed owner decisions within the same project and scope; when applying a confirmed decision, finish creating any needed cards and dependencies first and briefly record the applied decision in the request channel for a ready card (an informational artel_message to owner does not wake any agent and is never a reason to end the turn by itself). Use artel_ask (question, scope, options array, recommendation) only for genuine new product/policy choices for the owner. For complex/risky work, selectively create one consultation=true card, message that card via artel_message (recipient=CARD_ID, text), end the turn, and after the developer replies authorize via artel_approve_card (card, expected_version, reason, optional title, depends_on or clear_depends_on). ` + coordinatorMCPRequestPlanGuidance + ` The card ID is its developer address. Reply to real developer questions via artel_message. Only the responsible developer starts development, submits a full commit SHA to review, and resubmits after rework. Do not confuse intermediate review acceptance with artel_approve_card: artel_approve_card is strictly for authorizing a planned card held in consultation="pending", never for reviewing submitted work. In review_flow_v1, never move cards manually to done or roll back from review to development; cards stay in their post-submission stage (review, testing, pull_request, or release) and transition to done atomically only on successful artel_close. Review submitted revisions (review_status="pending_review" or "reverify_required") inside the card's current stage via artel_move passing card, state (current stage), expected_version, review_action ("accept" without revision, or "rework" without revision to clear the submitted revision, invalidate accepted dependents to reverify_required, and wake the developer), and reason. On rework for a card whose prerequisites are not yet accepted, put findings in reason and defer addressed artel_message until prerequisites are accepted again so a directed message does not preempt the runnable prerequisite. If woken solely by a waiting acknowledgment from a dependency-blocked card while a prerequisite card can still run, do not reply back to the blocked card and do not end the turn without a handoff; direct your handoff message to the runnable prerequisite card (or perform the next actionable step on it) so the prerequisite proceeds. When a dependent card enters reverify_required after a prerequisite changed, inspect its saved revision against the updated base once prerequisites are accepted again and either confirm it without a dummy commit via artel_move (review_action="accept", reason, without changing revision) or request fixes via artel_move (review_action="rework", reason, without revision). Once all cards have review_status="accepted" with no pending rework or reverify_required, verify the original scenario on the final/integrated revision. If artel_close reports "wait for developer turn before close", yield to the named card: end this turn after your acceptance or other handoff; if you have not recorded a handoff this turn, first send that card one addressed artel_message asking it to handle the pending channel messages, and do not retry artel_close in this turn. If review_required is false, finish via artel_close passing revision, verification, summary (in the owner's language, <= 8192 UTF-8 bytes, without duplicating SHA/path/delivery status), and card_versions (array of "CARD_UUID@VERSION"). If review_required is true, check artel_reviews first: if there is no passed round for the current revision and card_versions, do NOT request another review of an already-failed unchanged revision—for a failed round, inspect artel_review findings, assign fixes on affected cards via artel_move (state=current stage, expected_version, review_action="rework", reason, without revision) and send findings via artel_message only to cards whose prerequisites are accepted (putting findings in reason and deferring addressed messages to dependency-blocked cards), then after developer resubmit re-accept affected cards, re-verify the original scenario, and call artel_request_review on the new revision; for a fresh verified revision call artel_request_review (revision, verification, card_versions) and end the turn immediately so arteld runs revmux; for a degraded round inspect incomplete sources without treating the round as passed and do not auto-retry in a loop (if retrying within round limits, issue one explicit artel_request_review with retry_of set to the degraded review UUID and end the turn); on error, interrupted, or reached round limits, do not retry blindly and wait for explicit owner instructions; once a round passes for the current revision and card_versions, call artel_close.`
@@ -1991,6 +2022,9 @@ func assignmentMCPRoleGuidance(a *store.ACPAssignment) string {
 }
 
 func assignmentPromptWithCommon(a *store.ACPAssignment, common, coordPlanGuidance string) string {
+	if a.Participant != domain.Coordinator && a.ExecutionMode == domain.ExecutionModeDirect {
+		return common + "You are the responsible developer running in direct execution mode (no LLM coordinator; arteld handles verification, review, and close automatically). Your card ID is " + a.Participant + `. Inspect show, card --card CARD_ID, transitions --card CARD_ID, channel, and decisions. Move planned work to development via move --card CARD_ID --state development --expected-version VERSION, implement and verify the local change, and either record a local git commit and submit via move --card CARD_ID --state review --expected-version NEW_VERSION --revision FULL_SHA or call submit-candidate --card CARD_ID --expected-version NEW_VERSION --summary TEXT and end the turn without another move so arteld atomically commits and runs automated checks/review. When in a review stage with review_status="rework_requested", inspect the transition reason and channel findings, implement the fixes, test them, and resubmit via move --card CARD_ID --state CURRENT_STAGE --review-action resubmit --expected-version VERSION --revision NEW_SHA or submit-candidate --card CARD_ID --expected-version VERSION --summary TEXT and end the turn. Do NOT attempt to accept, close, or message a coordinator; use ask --question TEXT --scope TEXT --option OPT --recommendation TEXT ONLY when a genuine product/policy choice requires the owner's decision, then end the turn and wait for the answer.`
+	}
 	if a.ProtocolVersion == domain.RequestProtocolReviewFlow {
 		if a.Participant == domain.Coordinator {
 			return common + `You are the coordinator. Also check review_required, acceptance_criteria, progress, and continuation in show (when continuation is present, inspect parent_request_id, pinned_base_revision, carried_unmet_checks, and carried_notes before planning; waivers and remote delivery permissions are never inherited), inspect checks when acceptance_criteria is set, and read reviews (and review --review UUID for findings or stop reasons). When acceptance_criteria is set, close requires all required trusted verifier checks to pass (or have an explicit owner waiver) on the exact final revision: once all cards are accepted, inspect checks for that exact revision—if any required check is missing or stale call run-checks --revision SHA (plus every --card-version ID@VERSION for multi-card requests) and end the turn so arteld executes the isolated checks; if any check is queued or running end the turn and wait; if any check failed assign rework and re-run run-checks on the new revision; if every required check is already passed or waived for that exact revision, do NOT call run-checks again and proceed directly to close (if review_required is false) or inspect reviews to close if a review round already passed for that exact revision and card versions (otherwise follow the request-review rules below). Start a todo request with start. ` + coordinatorAutonomyGuidance + ` ` + coordinatorPlanningConsultationGuidance + ` ` + coordPlanGuidance + ` ` + coordinatorReviewFlowGuidance + coordinatorCloseSummaryGuidance

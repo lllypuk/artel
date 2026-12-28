@@ -88,6 +88,7 @@ type KanbanTaskItem struct {
 	RequestGoal      string                          `json:"request_goal"`
 	RequestState     string                          `json:"request_state"`
 	ProtocolVersion  string                          `json:"protocol_version,omitempty"`
+	ExecutionMode    string                          `json:"execution_mode,omitempty"`
 	UnknownProtocol  bool                            `json:"unknown_protocol,omitempty"`
 	CardID           *string                         `json:"card_id"`
 	CardTitle        *string                         `json:"card_title"`
@@ -114,6 +115,7 @@ type KanbanTaskItem struct {
 	RequestBlocker   *KanbanBlocker                  `json:"request_blocker,omitempty"`
 	ActiveReview     *OverviewReview                 `json:"active_review"`
 	LatestReview     *OverviewReview                 `json:"latest_review"`
+	ActiveTechOp     *domain.KanbanTechOpSummary     `json:"active_tech_op,omitempty"`
 	OpenQuestions    int                             `json:"open_questions"`
 	PlanApproval     *domain.RequestPlanApproval     `json:"plan_approval,omitempty"`
 	MergeTrain       *domain.KanbanMergeTrainSummary `json:"merge_train,omitempty"`
@@ -154,6 +156,7 @@ type kanbanReqEnrich struct {
 	accBlock     map[string]*ovAcceptanceBlock
 	openQuestion map[string]int
 	mergeTrain   map[string]*domain.KanbanMergeTrainSummary
+	techOps      map[string]kanbanTechOpEntry
 }
 
 // ValidKanbanTaskCursor reports whether raw is a canonical "<tier>:<req_rowid>:<card_rowid>" cursor.
@@ -515,6 +518,7 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		accBlock:     make(map[string]*ovAcceptanceBlock),
 		openQuestion: make(map[string]int),
 		mergeTrain:   make(map[string]*domain.KanbanMergeTrainSummary),
+		techOps:      make(map[string]kanbanTechOpEntry),
 	}
 	if len(reqIDs) == 0 {
 		return e, nil
@@ -570,6 +574,13 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 		}
 		for rid, summary := range mt {
 			e.mergeTrain[rid] = summary
+		}
+		ops, err := loadKanbanActiveTechOpsTx(ctx, tx, chunk)
+		if err != nil {
+			return err
+		}
+		for cid, op := range ops {
+			e.techOps[cid] = op
 		}
 		return nil
 	})
@@ -759,6 +770,7 @@ func buildKanbanTaskItem(
 		RequestGoal:      truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 		RequestState:     req.State,
 		ProtocolVersion:  req.ProtocolVersion,
+		ExecutionMode:    req.ExecutionMode,
 		UnknownProtocol:  !req.HasSupportedProtocol(),
 		CardDependencies: []KanbanCardDependency{},
 		ActiveReview:     activeRev,
@@ -766,6 +778,17 @@ func buildKanbanTaskItem(
 		OpenQuestions:    openQ,
 		MergeTrain:       enrich.mergeTrain[req.ID],
 		CreatedAt:        req.CreatedAt,
+	}
+	if !terminal && p.cardID != "" {
+		if entry, ok := enrich.techOps[p.cardID]; ok {
+			info, hasCard := cards[p.cardID]
+			isActive := entry.Summary.Status == domain.TechOpStatusQueued || entry.Summary.Status == domain.TechOpStatusRunning
+			matchesCard := hasCard && entry.CardVersion == info.version && entry.Revision == info.revision
+			if isActive || matchesCard {
+				opCopy := entry.Summary
+				item.ActiveTechOp = &opCopy
+			}
+		}
 	}
 
 	if req.PlanApproval != nil && req.PlanApproval.Required {
@@ -843,9 +866,32 @@ func buildKanbanCardDependencies(req domain.Request, dependsOn []string, cards m
 	return deps, hasUnsatisfied
 }
 
+func resolveDirectKanbanResponsible(req domain.Request, c *ovCardInfo) (role, actor string) {
+	if c == nil {
+		return "developer", ""
+	}
+	if c.state == "done" || !domain.CardStage(c.state) {
+		return "", ""
+	}
+	devActor := c.developer
+	if devActor == "" {
+		devActor = c.id
+	}
+	if c.state == "planned" || c.state == "development" {
+		return "developer", devActor
+	}
+	if req.UsesReviewFlow() && domain.CardReviewStage(c.state) && c.reviewStatus == domain.CardReviewStatusReworkRequested {
+		return "developer", devActor
+	}
+	return "orchestrator", "arteld"
+}
+
 func resolveKanbanResponsible(req domain.Request, c *ovCardInfo) (role, actor string) {
 	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) {
 		return "", ""
+	}
+	if req.IsDirectMode() {
+		return resolveDirectKanbanResponsible(req, c)
 	}
 	coord := req.Coordinator
 	if coord == "" {
@@ -906,6 +952,33 @@ func applyKanbanTargetAssignment(
 	}
 }
 
+func applyKanbanTechOpAndDirectStage(item *KanbanTaskItem, req domain.Request, activeChecks bool) {
+	if domain.IsRequestClosed(req.State) || item.UnknownStage || item.BoardStage == "done" {
+		return
+	}
+	if item.ActiveTechOp != nil && (item.ActiveTechOp.Status == domain.TechOpStatusQueued || item.ActiveTechOp.Status == domain.TechOpStatusRunning) {
+		switch item.ActiveTechOp.Kind {
+		case domain.TechOpKindCandidateCheck:
+			item.BoardStage = "testing"
+			item.StageDetail = "candidate_check"
+		case domain.TechOpKindCandidateReview:
+			item.BoardStage = "review"
+			item.StageDetail = "candidate_review"
+		}
+		return
+	}
+	if !req.IsDirectMode() {
+		return
+	}
+	if item.ActiveReview != nil {
+		item.BoardStage = "review"
+		item.StageDetail = "final_review"
+	} else if activeChecks {
+		item.BoardStage = "testing"
+		item.StageDetail = "final_check"
+	}
+}
+
 func populateKanbanCardTask(
 	item *KanbanTaskItem,
 	cardID string,
@@ -938,10 +1011,14 @@ func populateKanbanCardTask(
 	item.ResponsibleRole, item.ResponsibleActor = resolveKanbanResponsible(req, &c)
 	item.InConsultation = c.consultation == domain.CardConsultationPending
 	item.Title = ctitle
+	if req.IsDirectMode() && item.RequestGoal != "" {
+		item.Title = item.RequestGoal
+	}
 	if item.Title == "" {
 		item.Title = item.RequestGoal
 	}
 	item.BoardStage, item.StageDetail, item.ClosedExternal, item.UnknownStage = mapKanbanCardStage(req.State, c.state)
+	applyKanbanTechOpAndDirectStage(item, req, activeChecks)
 
 	var hasUnsatisfiedCardDep bool
 	item.CardDependencies, hasUnsatisfiedCardDep = buildKanbanCardDependencies(req, c.dependsOn, cards)

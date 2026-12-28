@@ -315,7 +315,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		(!reviewCheck.Required || reviewCheck.Status == CheckPass) &&
 		(!verifierCheck.Required || verifierCheck.Status == CheckPass)
 
-	hasSandboxedRole := hasACPProj && (acp.ProfileUsesSandbox(acpProj.Coordinator.Command) ||
+	hasSandboxedRole := hasACPProj && ((acpProj.HasCoordinator() && acp.ProfileUsesSandbox(acpProj.Coordinator.Command)) ||
 		acp.ProfileUsesSandbox(acpProj.Developer.Command))
 	return ProjectReadinessReport{
 		Ready:      ready,
@@ -362,7 +362,7 @@ func researchModeInSnapshot(snap *ACPRuntimeSnapshot, projectID string) (acp.Res
 		return "", domain.Conflict("ACP coordinator is not configured; manual propose remains available")
 	}
 	proj, ok := loadedProjectFromSnapshot(snap, projectID)
-	if !ok {
+	if !ok || !proj.HasCoordinator() {
 		return "", domain.Conflict("project coordinator profile is not configured; manual propose remains available")
 	}
 	if proj.Research.ValidNative() {
@@ -546,7 +546,7 @@ func buildConfiguredFromSnapshot(snap *ACPRuntimeSnapshot, projectID string, mod
 	}
 	maxConc := proj.EffectiveMaxConcurrentRequests()
 	out.MaxConcurrentRequests = &maxConc
-	out.CoordinatorProfileConfigured = len(proj.Coordinator.Command) > 0 && proj.Coordinator.Home != "" && proj.Coordinator.Model != ""
+	out.CoordinatorProfileConfigured = proj.HasCoordinator()
 	out.DeveloperProfileConfigured = len(proj.Developer.Command) > 0 && proj.Developer.Home != "" && proj.Developer.Model != ""
 	out.CoordinatorProfile = cloneConfiguredProfileRef(proj.ProfileRefs.Coordinator)
 	out.DeveloperProfile = cloneConfiguredProfileRef(proj.ProfileRefs.Developer)
@@ -677,32 +677,44 @@ func (r *ProjectReadiness) buildACPCheck(
 
 	var launchBlockedPaths []string
 	if bound {
-		binding := snap.Resolved.BoundProjects[projectID]
-		if binding.CanonicalRoot != "" && projectRoot != binding.CanonicalRoot {
-			appendUniqueIssue(&out.Issues, string(acp.BindingIssueRootMismatch), "stored project ACP binding root does not match registered project root")
-		}
-		if wsInspect.GitRepository {
-			if wsInspect.RepoCommonDir != "" && wsInspect.RepoCommonDir != binding.RepoCommonDir {
-				appendUniqueIssue(&out.Issues, string(acp.BindingIssueRepoCommonDirMismatch), "bound project Git common directory does not match stored binding")
-			}
-			if binding.ObjectFormat != "" && wsInspect.ObjectFormat != "" && wsInspect.ObjectFormat != binding.ObjectFormat {
-				appendUniqueIssue(&out.Issues, string(acp.BindingIssueObjectFormatMismatch), "bound project Git object format does not match stored binding")
-			}
-			if rootErr != nil {
-				appendUniqueIssue(&out.Issues, "acp_repo_roots_unavailable", "bound project repository worktree roots could not be verified")
-			}
-		}
+		appendBoundProjectACPIssues(&out.Issues, snap.Resolved.BoundProjects[projectID], projectRoot, wsInspect, rootErr)
 		launchBlockedPaths = boundaryRoots
 	}
 
-	out.Coordinator = r.checkRoleProfileWithRoots(snap, proj.Coordinator, wsInspect.WorktreesRoot, launchBlockedPaths, boundaryRoots)
+	if proj.HasCoordinator() {
+		out.Coordinator = r.checkRoleProfileWithRoots(snap, proj.Coordinator, wsInspect.WorktreesRoot, launchBlockedPaths, boundaryRoots)
+	} else {
+		out.Coordinator = RoleReadinessCheck{
+			Status:   CheckNotRequired,
+			Required: false,
+			Issues:   []ReadinessIssue{},
+		}
+	}
 	out.Developer = r.checkRoleProfileWithRoots(snap, proj.Developer, wsInspect.WorktreesRoot, launchBlockedPaths, boundaryRoots)
-	if out.Artelctl.Status == CheckPass && out.Coordinator.Status == CheckPass && out.Developer.Status == CheckPass && len(out.Issues) == 0 {
+	if out.Artelctl.Status == CheckPass && (!out.Coordinator.Required || out.Coordinator.Status == CheckPass) && out.Developer.Status == CheckPass && len(out.Issues) == 0 {
 		out.Status = CheckPass
 	} else {
 		out.Status = CheckFail
 	}
 	return out
+}
+
+func appendBoundProjectACPIssues(issues *[]ReadinessIssue, binding domain.ProjectACPBinding, projectRoot string, wsInspect worktree.ProjectInspection, rootErr error) {
+	if binding.CanonicalRoot != "" && projectRoot != binding.CanonicalRoot {
+		appendUniqueIssue(issues, string(acp.BindingIssueRootMismatch), "stored project ACP binding root does not match registered project root")
+	}
+	if !wsInspect.GitRepository {
+		return
+	}
+	if wsInspect.RepoCommonDir != "" && wsInspect.RepoCommonDir != binding.RepoCommonDir {
+		appendUniqueIssue(issues, string(acp.BindingIssueRepoCommonDirMismatch), "bound project Git common directory does not match stored binding")
+	}
+	if binding.ObjectFormat != "" && wsInspect.ObjectFormat != "" && wsInspect.ObjectFormat != binding.ObjectFormat {
+		appendUniqueIssue(issues, string(acp.BindingIssueObjectFormatMismatch), "bound project Git object format does not match stored binding")
+	}
+	if rootErr != nil {
+		appendUniqueIssue(issues, "acp_repo_roots_unavailable", "bound project repository worktree roots could not be verified")
+	}
 }
 
 func checkArtelctlExecutable(path string) BasicCheck {
