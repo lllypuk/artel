@@ -101,7 +101,7 @@ func needsWorkspaceTimeout(action string) bool {
 	}
 }
 
-func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
+func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
 	})
@@ -110,6 +110,9 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	})
 	mux.HandleFunc("GET /acp/v1/receipts/{key}", func(w http.ResponseWriter, r *http.Request) {
 		handleGetMutationReceipt(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/requests/{request}/switch-executor", func(w http.ResponseWriter, r *http.Request) {
+		handleWorkRequestSwitchExecutor(w, r, s, runtime)
 	})
 	mountRequestNotifications(mux, s)
 	mountRequestCallbacks(mux, s)

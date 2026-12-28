@@ -696,6 +696,8 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
+	ClaimedProfileName, ClaimedProfileVersion, ClaimedProfileKey             string
+	AttemptNo                                                                int64
 	ProtocolVersion                                                          string
 	SetupMissingModelRetries                                                 int
 	ClaimedAt, PromptStartedAt                                               time.Time
@@ -845,7 +847,13 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 	if err != nil {
 		return nil, err
 	}
-	if err = claimSelectedACPTx(ctx, tx, project, &a, now, profileFn); err != nil {
+	var wrappedProfile func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile
+	if profileFn != nil {
+		wrappedProfile = func(_, participant, workspace string, _ *domain.RequestProfileOverride) ACPTurnProfile {
+			return profileFn(participant, workspace)
+		}
+	}
+	if err = claimSelectedACPTx(ctx, tx, project, &a, now, wrappedProfile); err != nil {
 		return nil, err
 	}
 	return &a, tx.Commit()

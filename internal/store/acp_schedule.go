@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // ProjectWorkClaimOptions controls unified claiming of ready ACP turns and
@@ -56,7 +58,7 @@ type ProjectWorkClaimOptions struct {
 	// blocking I/O. Returning false aborts with ErrClaimRepoStateStale.
 	CheckSnapshotFresh func() bool
 	ReviewMaxRounds    int
-	Profile            func(participant, workspace string) ACPTurnProfile
+	Profile            func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile
 }
 
 // ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
@@ -1263,7 +1265,7 @@ func (s *Store) commitACPAssignmentClaimTx(
 	cand workCandidate,
 	candRepoDir string,
 	now time.Time,
-	profile func(participant, workspace string) ACPTurnProfile,
+	profile func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile,
 ) (*ClaimedProjectWork, error) {
 	a := ACPAssignment{
 		ProjectID:                projectID,
@@ -1350,7 +1352,7 @@ func (s *Store) commitSelectedCandidateTx(
 	candRepoDir string,
 	now time.Time,
 	maxRounds int,
-	profile func(participant, workspace string) ACPTurnProfile,
+	profile func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile,
 ) (*ClaimedProjectWork, bool, error) {
 	switch cand.kind {
 	case "review":
@@ -1392,7 +1394,7 @@ func claimSelectedACPTx(
 	projectID string,
 	a *ACPAssignment,
 	now time.Time,
-	profileFn func(participant, workspace string) ACPTurnProfile,
+	profileFn func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile,
 ) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant); err != nil {
 		return err
@@ -1400,9 +1402,40 @@ func claimSelectedACPTx(
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=`+nextProjectQueueTurnSQL+` WHERE request_id=?`, projectID, projectID, a.RequestID); err != nil {
 		return err
 	}
+	override, err := resolveEffectiveProfileOverrideTx(ctx, tx, a.RequestID, a.Participant)
+	if err != nil {
+		return err
+	}
+	a.AttemptNo = 1
+	if override != nil {
+		a.ClaimedProfileName = override.ProfileName
+		a.ClaimedProfileVersion = override.ProfileVersion
+		a.AttemptNo = override.AttemptNo
+	}
 	var profile ACPTurnProfile
 	if profileFn != nil {
-		profile = profileFn(a.Participant, a.Workspace)
+		profile = profileFn(a.RequestID, a.Participant, a.Workspace, override)
+	}
+	if profile.Name != "" {
+		a.ClaimedProfileName = profile.Name
+	}
+	if profile.Version != "" {
+		a.ClaimedProfileVersion = profile.Version
+	}
+	if profile.Key != "" {
+		a.ClaimedProfileKey = profile.Key
+	}
+	if profile.AttemptNo > 0 {
+		a.AttemptNo = profile.AttemptNo
+	}
+	if profile.Name == "" {
+		profile.Name = a.ClaimedProfileName
+	}
+	if profile.Version == "" {
+		profile.Version = a.ClaimedProfileVersion
+	}
+	if profile.AttemptNo <= 0 {
+		profile.AttemptNo = a.AttemptNo
 	}
 	return insertOpenACPTurn(ctx, tx, *a, profile, now.Format(time.RFC3339Nano))
 }

@@ -554,15 +554,139 @@ func channelClosed(ch <-chan struct{}) bool {
 	}
 }
 
-func profileResolverForProject(p acp.Project) func(participant, workspace string) store.ACPTurnProfile {
-	return func(participant, workspace string) store.ACPTurnProfile {
-		profile := p.Developer
-		if participant == domain.Coordinator {
-			profile = p.Coordinator
+func resolveProfileForAssignment(
+	snap *ACPRuntimeSnapshot,
+	proj acp.Project,
+	participant string,
+	override *domain.RequestProfileOverride,
+) (acp.Profile, string, string, error) {
+	if override != nil {
+		if snap == nil {
+			return acp.Profile{}, override.ProfileName, override.ProfileVersion, errors.New("ACP runtime snapshot unavailable for profile override")
+		}
+		prof, ok := snap.BaseConfig.Profiles[override.ProfileName]
+		if !ok {
+			prof, ok = snap.Resolved.Config.Profiles[override.ProfileName]
+		}
+		if !ok {
+			return acp.Profile{}, override.ProfileName, override.ProfileVersion, errors.New("overridden ACP profile not found in loaded catalog")
+		}
+		ver := prof.Version()
+		if override.ProfileVersion != "" && ver != override.ProfileVersion {
+			return acp.Profile{}, override.ProfileName, override.ProfileVersion, errors.New("overridden ACP profile version changed in catalog")
+		}
+		return prof, override.ProfileName, ver, nil
+	}
+	if participant == domain.Coordinator {
+		name := ""
+		ver := proj.Coordinator.Version()
+		if proj.ProfileRefs.Coordinator != nil {
+			name = proj.ProfileRefs.Coordinator.Name
+			ver = proj.ProfileRefs.Coordinator.Version
+		}
+		return proj.Coordinator, name, ver, nil
+	}
+	name := ""
+	ver := proj.Developer.Version()
+	if proj.ProfileRefs.Developer != nil {
+		name = proj.ProfileRefs.Developer.Name
+		ver = proj.ProfileRefs.Developer.Version
+	}
+	return proj.Developer, name, ver, nil
+}
+
+func resolveClaimedProfileForDispatch(snap *ACPRuntimeSnapshot, proj acp.Project, a *store.ACPAssignment) (acp.Profile, error) {
+	var prof acp.Profile
+	if a.ClaimedProfileName != "" {
+		var ok bool
+		if snap != nil {
+			prof, ok = snap.BaseConfig.Profiles[a.ClaimedProfileName]
+			if !ok {
+				prof, ok = snap.Resolved.Config.Profiles[a.ClaimedProfileName]
+			}
+		}
+		if !ok {
+			return acp.Profile{}, errors.New("claimed ACP profile is not in loaded catalog")
+		}
+	} else {
+		prof = proj.Developer
+		if a.Participant == domain.Coordinator {
+			prof = proj.Coordinator
+		}
+	}
+	if a.ClaimedProfileVersion != "" && prof.Version() != a.ClaimedProfileVersion {
+		return acp.Profile{}, errors.New("claimed ACP profile version mismatch before dispatch")
+	}
+	if a.ClaimedProfileKey != "" && prof.SafeMeta(a.Workspace).Key != a.ClaimedProfileKey {
+		return acp.Profile{}, errors.New("claimed ACP profile key mismatch before dispatch")
+	}
+	return prof, nil
+}
+
+// ResolveSwitchExecutorProfile validates that name exists in the currently
+// loaded trusted ACP profile catalog, matches expectedVersion when provided,
+// and does not place its private HOME inside forbidden daemon roots.
+func ResolveSwitchExecutorProfile(runtime *ACPRuntime, name, expectedVersion string) (store.SwitchExecutorResolvedProfile, error) {
+	if runtime == nil {
+		return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile catalog is not loaded")
+	}
+	snap := runtime.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile catalog is not loaded")
+	}
+	prof, ok := snap.BaseConfig.Profiles[name]
+	if !ok {
+		prof, ok = snap.Resolved.Config.Profiles[name]
+	}
+	if !ok {
+		return store.SwitchExecutorResolvedProfile{}, &domain.Error{Code: "not_found", Message: "ACP profile not found in loaded catalog"}
+	}
+	ver := prof.Version()
+	if expectedVersion != "" && ver != expectedVersion {
+		return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile version does not match loaded catalog")
+	}
+	if prof.Home != "" {
+		resolvedHome, err := filepath.EvalSymlinks(prof.Home)
+		if err != nil || resolvedHome != prof.Home {
+			return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile home is unavailable or symlinked")
+		}
+		if runtime.paths.DataDir != "" && (within(resolvedHome, runtime.paths.DataDir) || within(runtime.paths.DataDir, resolvedHome)) {
+			return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile home overlaps private daemon data directory")
+		}
+		if runtime.paths.TokenFile != "" && within(resolvedHome, runtime.paths.TokenFile) {
+			return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile home overlaps private daemon token file")
+		}
+		if pathWithinAnyRoot(runtime.extraForbiddenRoots, resolvedHome) {
+			return store.SwitchExecutorResolvedProfile{}, domain.Conflict("ACP profile home overlaps forbidden daemon state")
+		}
+	}
+	return store.SwitchExecutorResolvedProfile{
+		Name:    name,
+		Version: ver,
+	}, nil
+}
+
+func profileResolverForProject(snap *ACPRuntimeSnapshot, p acp.Project) func(requestID, participant, workspace string, override *domain.RequestProfileOverride) store.ACPTurnProfile {
+	return func(_, participant, workspace string, override *domain.RequestProfileOverride) store.ACPTurnProfile {
+		attemptNo := int64(1)
+		if override != nil && override.AttemptNo > 0 {
+			attemptNo = override.AttemptNo
+		}
+		profile, name, ver, err := resolveProfileForAssignment(snap, p, participant, override)
+		if err != nil {
+			// Signal unresolved override cleanly so executeWork fails closed before spawn.
+			return store.ACPTurnProfile{
+				Name:      name,
+				Version:   ver,
+				AttemptNo: attemptNo,
+			}
 		}
 		meta := profile.SafeMeta(workspace)
 		return store.ACPTurnProfile{
 			Key:        meta.Key,
+			Name:       name,
+			Version:    ver,
+			AttemptNo:  attemptNo,
 			Model:      meta.Model,
 			LevelID:    meta.LevelID,
 			LevelValue: meta.LevelValue,
@@ -576,7 +700,7 @@ func buildProjectClaimOptions(snap *ACPRuntimeSnapshot, proj acp.Project) store.
 		ProjectLimits:      maps.Clone(snap.ProjectLimits),
 		VerifyRepoSnapshot: true,
 		ReviewMaxRounds:    projectReviewMaxRounds(proj),
-		Profile:            profileResolverForProject(proj),
+		Profile:            profileResolverForProject(snap, proj),
 	}
 }
 
@@ -978,9 +1102,15 @@ func (p *acpWorkerPool) executeWork(ctx context.Context, snap *ACPRuntimeSnapsho
 		return p.w.runRequestResearch(ctx, p.instance, snap, proj, work.RequestResearch, claimedRepoDir, p.lock, p.workspaces)
 	}
 	a := work.Assignment
-	profile := proj.Developer
-	if a.Participant == domain.Coordinator {
-		profile = proj.Coordinator
+	profile, profErr := resolveClaimedProfileForDispatch(snap, proj, a)
+	if profErr != nil {
+		if err := p.w.checkAdmission(); err != nil {
+			return err
+		}
+		return p.w.Database.FinishACPWithObservation(ctx, a, profErr.Error(), store.ACPTurnFinish{
+			FailureKind:  "config",
+			FailureStage: "preflight",
+		})
 	}
 	timeoutSec := snap.Resolved.Config.TurnTimeoutSeconds
 	if timeoutSec <= 0 {

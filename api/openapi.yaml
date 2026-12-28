@@ -635,6 +635,34 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkCard'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/switch-executor:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: switchRequestExecutor
+      summary: Switch the ACP profile for a role or specific card inside an active request as a fresh attempt (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [profile]
+              properties:
+                profile: {type: string, minLength: 1, maxLength: 64}
+                version: {type: string, pattern: '^[0-9a-f]{64}$'}
+                role: {type: string, enum: [developer, coordinator]}
+                card_id: {$ref: '#/components/schemas/UUID'}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Executor profile switched or idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SwitchExecutorResponse'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/cards/{card}/submit-candidate:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
     post:
@@ -8220,3 +8248,28 @@ components:
         frozen_by_item_id: {$ref: '#/components/schemas/UUID'}
         items: {type: array, items: {$ref: '#/components/schemas/MergeTrainItem'}}
         plans: {type: array, items: {$ref: '#/components/schemas/MergeTrainPlanProgress'}}
+    RequestProfileOverride:
+      type: object
+      additionalProperties: false
+      required: [request_id, scope_kind, scope_value, profile_name, profile_version, attempt_no, updated_at]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        scope_kind: {type: string, enum: [role, participant]}
+        scope_value: {type: string, minLength: 1}
+        profile_name: {type: string, minLength: 1, maxLength: 64}
+        profile_version: {type: string, pattern: '^[0-9a-f]{64}$'}
+        attempt_no: {type: integer, minimum: 1}
+        updated_at: {type: string, format: date-time}
+    SwitchExecutorResponse:
+      type: object
+      additionalProperties: false
+      required: [id, override, unblocked_participants, reset_participants]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        override: {$ref: '#/components/schemas/RequestProfileOverride'}
+        unblocked_participants:
+          type: array
+          items: {type: string}
+        reset_participants:
+          type: array
+          items: {type: string}

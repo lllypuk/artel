@@ -136,7 +136,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
-	mountRequests(ctx, mux, s, cfg.workspaces, cfg.readiness, cfg.claimActivity)
+	mountRequests(ctx, mux, s, cfg.runtime, cfg.workspaces, cfg.readiness, cfg.claimActivity)
 	mountStats(mux, s)
 	mountFlow(mux, s)
 	mountOverview(mux, s)

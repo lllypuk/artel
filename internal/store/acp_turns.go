@@ -16,6 +16,9 @@ import (
 // ACPTurnProfile carries privacy-safe profile metadata captured when an ACP turn starts.
 type ACPTurnProfile struct {
 	Key        string
+	Name       string
+	Version    string
+	AttemptNo  int64
 	Model      *string
 	LevelID    *string
 	LevelValue *string
@@ -286,7 +289,25 @@ func insertOpenACPTurn(ctx context.Context, tx *sql.Tx, a ACPAssignment, profile
 		role = domain.Coordinator
 		cardID = nil
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO acp_turns(
+	attemptNo := profile.AttemptNo
+	if attemptNo < 1 {
+		attemptNo = 1
+	}
+	hasV43Cols, err := hasColumn(ctx, tx, "acp_turns", "attempt_no")
+	if err != nil {
+		return err
+	}
+	if hasV43Cols {
+		_, err = tx.ExecContext(ctx, `INSERT INTO acp_turns(
+ claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,
+ profile_key,profile_name,profile_version,attempt_no,configured_model,configured_level_id,configured_level_value
+) VALUES(?,?,?,?,?,?,'open','setup',?,?,?,?,?,?,?,?)`,
+			a.Claim, a.ProjectID, a.RequestID, a.Participant, role, cardID, claimedAt,
+			nullable(profile.Key), nullable(profile.Name), nullable(profile.Version), attemptNo,
+			nullableStrPtr(profile.Model), nullableStrPtr(profile.LevelID), nullableStrPtr(profile.LevelValue))
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO acp_turns(
  claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,
  profile_key,configured_model,configured_level_id,configured_level_value
 ) VALUES(?,?,?,?,?,?,'open','setup',?,?,?,?,?)`,

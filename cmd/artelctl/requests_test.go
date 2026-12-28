@@ -17,6 +17,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/localtest"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -1312,4 +1313,85 @@ func TestRequestsCLISubmitCandidateAccepts202AndReplays(t *testing.T) {
 		"--endpoint", endpoint,
 		"--agent-file", devPath,
 	)
+}
+
+func TestRequestsCLISwitchExecutor(t *testing.T) {
+	root := t.TempDir()
+	priv := filepath.Join(root, "private")
+	repoDir := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	homeAlt := filepath.Join(root, "home-alt")
+	for _, dir := range []string{priv, repoDir, dataDir, homeAlt} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
+	ownerToken, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initCLIGitRepo(t, repoDir)
+	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	instance, err := s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	altProf := acp.Profile{Command: []string{"/bin/echo", "alt"}, Home: homeAlt, Model: "model-alt"}
+	rt, err := app.NewACPRuntime(t.Context(), s, local.Paths{DataDir: dataDir, TokenFile: tokenPath}, instance, true, acp.Config{
+		Artelctl: "/bin/true",
+		Profiles: map[string]acp.Profile{"dev-alt": altProf},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := app.NewRequestWorkspacesWithRuntime(s, dataDir, rt)
+	srv := httptest.NewUnstartedServer(nil)
+	localtest.Start(t, srv)
+	t.Cleanup(srv.Close)
+	srv.Config.Handler = api.Protect(ownerToken, strings.TrimPrefix(srv.URL, "https://"), api.New(t.Context(), s, api.WithACPRuntime(rt), api.WithRequestWorkspaces(ws)))
+
+	projName := "CLI Switch"
+	pRes, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	mustDecodeJSONBytes(t, pRes.Body, &proj)
+	rRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "CLI switch executor",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	mustDecodeJSONBytes(t, rRes.Body, &req)
+
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+	var out, errOut bytes.Buffer
+	code := run([]string{
+		"requests", "switch-executor",
+		"--request", req.ID,
+		"--role", "developer",
+		"--profile", "dev-alt",
+		"--version", altProf.Version(),
+		"--endpoint", srv.URL,
+		"--token-file", tokenPath,
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("switch-executor exit=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	var sw domain.SwitchExecutorResult
+	mustDecodeJSONBytes(t, out.Bytes(), &sw)
+	if sw.Override.ProfileName != "dev-alt" || sw.Override.ProfileVersion != altProf.Version() || sw.Override.AttemptNo != 2 {
+		t.Fatalf("unexpected CLI switch result: %+v", sw)
+	}
 }

@@ -47,7 +47,7 @@ func TestPinnedBaseV42ToV43MigrationAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open fresh: %v", err)
 	}
-	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE candidate_commit_intents; DROP TABLE project_smoke_runs; DROP TABLE request_pinned_bases; PRAGMA user_version=42;"); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "DROP TABLE request_profile_overrides; DROP TABLE candidate_commit_intents; DROP TABLE project_smoke_runs; DROP TABLE request_pinned_bases; PRAGMA user_version=42;"); err != nil {
 		t.Fatalf("downgrade to v42 fixture: %v", err)
 	}
 	_ = s.Close()

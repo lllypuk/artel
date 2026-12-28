@@ -44,6 +44,7 @@ var requestCommands = map[string]requestCommand{
 	"approve-card":     {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
 	"move":             {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision review_action"},
 	"submit-candidate": {"POST", "/{request}/cards/{card}/submit-candidate", "expected_version summary"},
+	"switch-executor":  {"POST", "/{request}/switch-executor", "profile version role card_id expected_block_event_id"},
 	"transitions":      {"GET", "/{request}/cards/{card}/transitions", "after limit"},
 	"message":          {"POST", "/{request}/channel", "recipient text responder_kind"},
 	"channel":          {"GET", "/{request}/channel", "after limit"},
@@ -52,7 +53,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -78,6 +79,8 @@ func requestFieldFlagName(field string) string {
 		return "note"
 	case "acceptance_checks":
 		return "check"
+	case "card_id":
+		return "card"
 	default:
 		return strings.ReplaceAll(field, "_", "-")
 	}
@@ -136,7 +139,7 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 			return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 		}
 		c.body[field] = value
-	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head":
+	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id":
 		if value == "" {
 			return errors.New("non-empty value required")
 		}

@@ -51,4 +51,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS candidate_commit_intents_one_open_per_request
  ON candidate_commit_intents(request_id)
  WHERE status IN ('submitted','prepared');
 
+-- Slice 1D: per-request (role-level or participant/card-level) ACP profile
+-- overrides for switching adapter/model as a fresh attempt inside the same
+-- Request without affecting sibling requests or project-wide bindings.
+CREATE TABLE IF NOT EXISTS request_profile_overrides (
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ scope_kind TEXT NOT NULL CHECK(scope_kind IN ('role','participant')),
+ scope_value TEXT NOT NULL CHECK(length(scope_value) > 0),
+ profile_name TEXT NOT NULL CHECK(length(profile_name) > 0),
+ profile_version TEXT NOT NULL CHECK(length(profile_version) = 64),
+ attempt_no INTEGER NOT NULL DEFAULT 1 CHECK(attempt_no >= 1),
+ updated_at TEXT NOT NULL CHECK(length(updated_at) > 0),
+ PRIMARY KEY(request_id, scope_kind, scope_value)
+);
+
 PRAGMA user_version=43;
