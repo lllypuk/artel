@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.6.0](https://github.com/lllypuk/artel/releases/tag/v0.6.0) - 2026-12-28
+
 ### Added
 
 - **Closed-Loop Foundation (Release 1, schema v43):**
