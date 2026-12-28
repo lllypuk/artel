@@ -30,6 +30,7 @@ type PreparedCandidateCommit struct {
 type CandidateCommitApplyResult struct {
 	TargetSHA      string
 	AlreadyApplied bool
+	Verified       VerifiedWorkspace
 }
 
 // PrepareCandidateCommit validates the request worktree (including unsafe Git
@@ -188,6 +189,7 @@ func (m Manager) ApplyPreparedCandidateCommitCAS(
 	return CandidateCommitApplyResult{
 		TargetSHA:      targetSHA,
 		AlreadyApplied: alreadyApplied,
+		Verified:       clean,
 	}, nil
 }
 
@@ -211,6 +213,15 @@ func verifyWorktreeCommitEligibility(ctx context.Context, binding store.RequestW
 	}
 	if hidden {
 		return fmt.Errorf("%w: hidden index flags present", ErrWorkspaceAmbiguous)
+	}
+	// Require a warning-free untracked-file scan using the strict activity runner
+	// (rejects unreadable directories / Git warnings BEFORE advancing any branch).
+	if _, _, err := gitRunActivityStream(
+		ctx, binding.WorktreePath, binding.Identity.AdminGitDir, binding.WorktreePath,
+		DefaultActivityMaxBytes, rejectGitStderr,
+		"ls-files", "--others", "--exclude-standard", "-z", "--",
+	); err != nil {
+		return gitFailure(err, ErrWorkspaceAmbiguous)
 	}
 	dirtyPaths, err := listPorcelainDirtyPaths(ctx, binding.WorktreePath)
 	if err != nil {
@@ -252,10 +263,12 @@ func checkNoEscapingSymlink(wtRoot, rel string) error {
 }
 
 func listPorcelainDirtyPaths(ctx context.Context, wtDir string) ([]string, error) {
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil,
+	// Include --ignored=matching so gitignored sensitive files (e.g. .env listed
+	// in .gitignore) are still caught by isSafeActivityPath before prepare.
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil, true,
 		"-c", "core.hooksPath="+os.DevNull,
 		"-c", "core.fsmonitor=false",
-		"status", "--porcelain=v1", "-z", "--untracked-files=all",
+		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
 	)
 	if err != nil {
 		return nil, gitFailure(err, ErrWorkspaceAmbiguous)
@@ -285,7 +298,7 @@ func listPorcelainDirtyPaths(ctx context.Context, wtDir string) ([]string, error
 }
 
 func verifyTreeContainsNoGitlinks(ctx context.Context, wtDir, treeOID string) error {
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil,
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, true, nil, nil, false,
 		"-c", "core.hooksPath="+os.DevNull,
 		"-c", "core.fsmonitor=false",
 		"ls-tree", "-r", "-z", treeOID,
@@ -327,12 +340,12 @@ func buildCandidateTreeFromTempIndex(ctx context.Context, wtDir, _ string) (stri
 		return "", err
 	}
 	extraEnv := []string{"GIT_INDEX_FILE=" + idxPath}
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil, true,
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "add", "-A",
 	); err != nil {
 		return "", gitFailure(err, ErrWorkspaceAmbiguous)
 	}
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil, false,
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "write-tree",
 	)
 	if err != nil {
@@ -375,7 +388,7 @@ func createCandidateCommitObject(ctx context.Context, wtDir, treeOID, parentSHA,
 		"GIT_COMMITTER_NAME=Artel Daemon",
 		"GIT_COMMITTER_EMAIL=artel@local",
 	}
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, strings.NewReader(strings.TrimSpace(summary)+"\n"),
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, strings.NewReader(strings.TrimSpace(summary)+"\n"), false,
 		"-c", "core.hooksPath="+os.DevNull,
 		"commit-tree", treeOID, "-p", parentSHA,
 	)
@@ -405,7 +418,7 @@ func applyCandidateRefCAS(ctx context.Context, wtDir, branchRef, expectedTip, ta
 	// HEAD==branchRef is verified immediately before and after this CAS under
 	// the per-project workspace lock.
 	txScript := fmt.Sprintf("start\nupdate %s %s %s\nprepare\ncommit\n", branchRef, targetSHA, expectedTip)
-	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, nil, strings.NewReader(txScript),
+	_, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, nil, strings.NewReader(txScript), false,
 		"-c", "core.hooksPath="+os.DevNull,
 		"update-ref", "--no-deref", "--stdin",
 	)
@@ -446,7 +459,7 @@ func resolveWorktreeIndexPath(ctx context.Context, wtDir string) (string, error)
 
 func readIndexTreeOIDForFile(ctx context.Context, wtDir, indexPath string) (string, error) {
 	extraEnv := []string{"GIT_INDEX_FILE=" + indexPath}
-	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil,
+	out, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, extraEnv, nil, false,
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "write-tree",
 	)
 	if err != nil {
@@ -554,7 +567,7 @@ func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, intentID, expec
 	adminDir := filepath.Dir(indexPath)
 	newIdxPath := filepath.Join(adminDir, ".artel-cand-idx-new-"+intentID+"-"+uuid.NewV4().String())
 	defer func() { _ = os.Remove(newIdxPath) }()
-	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, []string{"GIT_INDEX_FILE=" + newIdxPath}, nil,
+	if _, err := runGitWithCustomEnv(ctx, defaultGitTimeout, wtDir, false, []string{"GIT_INDEX_FILE=" + newIdxPath}, nil, false,
 		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "read-tree", targetSHA,
 	); err != nil {
 		return gitFailure(err, fmt.Errorf("%w: cannot materialize target worktree index", ErrWorkspaceAmbiguous))
@@ -589,7 +602,7 @@ func syncWorktreeIndexSafelyAfterCAS(ctx context.Context, wtDir, intentID, expec
 	return nil
 }
 
-func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string, readOnly bool, extraEnv []string, stdin *strings.Reader, args ...string) ([]byte, error) {
+func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string, readOnly bool, extraEnv []string, stdin *strings.Reader, rejectStderr bool, args ...string) ([]byte, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := gitCommand(runCtx, dir, readOnly, args...)
@@ -602,9 +615,13 @@ func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string,
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = io.Discard
+	if rejectStderr {
+		cmd.Stderr = &stderr
+	} else {
+		cmd.Stderr = io.Discard
+	}
 	err := cmd.Run()
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -617,6 +634,9 @@ func runGitWithCustomEnv(ctx context.Context, timeout time.Duration, dir string,
 			return nil, context.DeadlineExceeded
 		}
 		return nil, fmt.Errorf("git %s failed: %w", args[0], err)
+	}
+	if rejectStderr && stderr.Len() > 0 {
+		return nil, fmt.Errorf("%w: git %s reported warnings", ErrWorkspaceAmbiguous, args[0])
 	}
 	return stdout.Bytes(), nil
 }

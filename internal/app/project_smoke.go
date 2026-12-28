@@ -184,6 +184,35 @@ func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role
 	return out, nil
 }
 
+func (s *ProjectSmokeService) collectAllRegisteredProjectRoots(ctx context.Context, snap *ACPRuntimeSnapshot) []string {
+	var extra []string
+	if snap != nil {
+		for _, r := range snap.ProjectRoots {
+			if r != "" {
+				extra = append(extra, r)
+			}
+		}
+		for _, r := range snap.ProjectRepoDirs {
+			if r != "" {
+				extra = append(extra, r)
+			}
+		}
+		for _, r := range snap.WorkspaceRepoDirs {
+			if r != "" {
+				extra = append(extra, r)
+			}
+		}
+	}
+	if state, err := s.store.Snapshot(ctx); err == nil {
+		for _, p := range state.Projects {
+			if p.RootPath != "" {
+				extra = append(extra, p.RootPath)
+			}
+		}
+	}
+	return extra
+}
+
 func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string) ([]string, bool, error) {
 	var projectRoot, repoCommonDir string
 	var bound bool
@@ -205,20 +234,23 @@ func (s *ProjectSmokeService) collectSmokeRepoRoots(ctx context.Context, snap *A
 			repoCommonDir = rd
 		}
 	}
-	if projectRoot == "" && repoCommonDir == "" {
-		return nil, bound, nil
-	}
-	roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
-	if err == nil && len(roots) > 0 {
-		return roots, bound, nil
-	}
-	if bound {
-		if err == nil {
-			err = errors.New("bound project repository worktree roots could not be verified")
+	var roots []string
+	if projectRoot != "" || repoCommonDir != "" {
+		collected, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
+		switch {
+		case err == nil && len(collected) > 0:
+			roots = append(roots, collected...)
+		case bound:
+			if err == nil {
+				err = errors.New("bound project repository worktree roots could not be verified")
+			}
+			return nil, true, err
+		default:
+			roots = append(roots, repositoryBoundaryRoots(projectRoot, repoCommonDir, "")...)
 		}
-		return nil, true, err
 	}
-	return repositoryBoundaryRoots(projectRoot, repoCommonDir, ""), false, nil
+	roots = append(roots, s.collectAllRegisteredProjectRoots(ctx, snap)...)
+	return roots, bound, nil
 }
 
 func (s *ProjectSmokeService) executeSmokeTurn(ctx context.Context, projectID, role string, target resolvedSmokeTarget) (domain.ProjectSmokeReport, bool) {
@@ -323,8 +355,8 @@ func createPrivateSmokeTempDir(repoRoots, forbiddenRoots []string) (string, erro
 		return "", errors.New("cannot resolve canonical temporary directory")
 	}
 	base := filepath.Clean(resolved)
-	if pathWithinAnyRoot(repoRoots, base) || pathWithinAnyRoot(forbiddenRoots, base) {
-		return "", errors.New("temporary directory is inside project repository or protected daemon path")
+	if dirLooksLikeGitRepository(base) || pathWithinAnyRoot(repoRoots, base) || pathWithinAnyRoot(forbiddenRoots, base) {
+		return "", errors.New("temporary directory is inside a Git checkout, project repository, or protected daemon path")
 	}
 	dir, err := os.MkdirTemp(base, "artel-smoke-*")
 	if err != nil {
@@ -489,6 +521,12 @@ func classifySmokeReport(
 		report.Message = "adapter failed during startup or ACP initialization"
 		report.NextAction = "Verify adapter installation, runtime dependencies, and clean stdout without npm auto-install output."
 	case acp.FailureConfig:
+		if transport == acp.ArtelTransportMCP && !obs.MCPAttached {
+			report.Diagnosis = domain.SmokeDiagnosisMCPBlocked
+			report.Message = "Artel MCP server could not be attached for this adapter/profile configuration"
+			report.NextAction = "Check adapter MCP server support, sandbox permissions, and explicit artel_transport=mcp configuration."
+			return
+		}
 		report.Diagnosis = domain.SmokeDiagnosisModelUnavailable
 		report.Message = "configured model or session option was rejected by the adapter"
 		report.NextAction = "Check the exact model ID and level supported by the adapter in its private profile HOME."

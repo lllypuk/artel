@@ -813,7 +813,24 @@ func persistProjects(ctx context.Context, tx *sql.Tx, projects []domain.Project)
 	if err != nil {
 		return err
 	}
+	hasCandCommits, err := hasTable(ctx, tx, "candidate_commit_intents")
+	if err != nil {
+		return err
+	}
 	for _, p := range projects {
+		if p.Archived && hasCandCommits {
+			var openCommit bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM candidate_commit_intents ci
+ JOIN work_requests r ON r.id=ci.request_id
+ WHERE r.project_id=? AND ci.status IN ('submitted','prepared')
+)`, p.ID).Scan(&openCommit); err != nil {
+				return err
+			}
+			if openCommit {
+				return domain.Conflict("project has an open candidate commit intent; wait for completion before archiving")
+			}
+		}
 		data, err := json.Marshal(p)
 		if err != nil {
 			return err

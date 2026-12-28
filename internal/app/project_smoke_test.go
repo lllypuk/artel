@@ -370,6 +370,30 @@ func TestProjectSmokeCleanupPendingKeepsReservationAndTMPDIRDataDirRejected(t *t
 		t.Fatalf("expected config_error when relative TMPDIR=. inside repo, got %+v", repRel)
 	}
 
+	// 1c. TMPDIR pointing inside ANOTHER registered project's checkout MUST fail closed with config_error.
+	otherRepo := filepath.Join(t.TempDir(), "other-proj")
+	if err := os.MkdirAll(otherRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherName := "other-registered-proj"
+	if _, err := New(db).Execute(ctx, uuid.NewV4().String(), "POST", "/v1/projects", Command{
+		Action: CreateProject, Name: &otherName, RootPath: &otherRepo,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", otherRepo)
+	resOther, err := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
+	if err != nil {
+		t.Fatalf("TMPDIR=otherRepo smoke error: %v", err)
+	}
+	var repOther domain.ProjectSmokeReport
+	if err := json.Unmarshal(resOther.Body, &repOther); err != nil {
+		t.Fatal(err)
+	}
+	if repOther.OK || repOther.Diagnosis != domain.SmokeDiagnosisConfigError {
+		t.Fatalf("expected config_error when TMPDIR=otherRepo, got %+v", repOther)
+	}
+
 	// 2. ErrCleanupPending MUST keep reservation in_progress and block a second key (409).
 	t.Setenv("TMPDIR", t.TempDir())
 	var smokeWS string

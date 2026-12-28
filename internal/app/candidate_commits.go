@@ -24,6 +24,32 @@ func isTransientContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// isDeterministicCandidateWorktreeFailure reports whether err is a known
+// deterministic candidate/worktree conflict (never a transient OS/temp-FS
+// error such as ENOSPC/EMFILE or cancellation/timeout).
+func isDeterministicCandidateWorktreeFailure(err error) bool {
+	if err == nil || isTransientContextError(err) {
+		return false
+	}
+	for _, target := range []error{
+		worktree.ErrRevisionMismatch,
+		worktree.ErrBranchMismatch,
+		worktree.ErrUnsafePath,
+		worktree.ErrNoSubmittedWork,
+		worktree.ErrInvalidInput,
+		worktree.ErrUnsafeGitFilter,
+		worktree.ErrAncestryViolation,
+		worktree.ErrRepositoryMismatch,
+		worktree.ErrWorkspaceNotReady,
+		worktree.ErrWorkspaceAmbiguous,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	ctx context.Context,
 	mgr worktree.Manager,
@@ -36,8 +62,8 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 	case domain.CandidateCommitSubmitted:
 		prepared, pErr := mgr.PrepareCandidateCommit(ctx, ws, intent.ExpectedTip, intent.Summary)
 		if pErr != nil {
-			if isTransientContextError(pErr) {
-				// Leave pre-CAS intent open on transient cancellation/timeout instead of aborting.
+			if !isDeterministicCandidateWorktreeFailure(pErr) {
+				// Leave pre-CAS intent open on transient cancellation/timeout/FS errors.
 				return intent, true, pErr
 			}
 			aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(pErr), obs)
@@ -66,7 +92,7 @@ func (w *RequestWorkspaces) prepareOrVerifyCandidateIntent(
 		}
 		if verified.BranchRevision == intent.ExpectedTip {
 			if rErr := mgr.VerifyPreparedCandidateForRecovery(ctx, ws, intent.ExpectedTip, intent.TreeOID, intent.TargetSHA); rErr != nil {
-				if isTransientContextError(rErr) {
+				if !isDeterministicCandidateWorktreeFailure(rErr) {
 					return intent, true, rErr
 				}
 				aborted, aErr := w.store.AbortCandidateCommitIntent(ctx, intent.ID, SafeWorkspaceReason(rErr), obs)
@@ -177,7 +203,7 @@ func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
 	}
 	applied, aErr := mgr.ApplyPreparedCandidateCommitCAS(ctx, ws, intent.ID, intent.ExpectedTip, intent.IndexTreeOID, intent.TreeOID, intent.TargetSHA, obs.IsRecovery, afterCASBeforeSync)
 	if aErr != nil {
-		if isTransientContextError(aErr) {
+		if !isDeterministicCandidateWorktreeFailure(aErr) {
 			return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, aErr)
 		}
 		if verified, vErr := mgr.Verify(ctx, ws); vErr != nil || verified.BranchRevision == intent.TargetSHA {
@@ -194,9 +220,22 @@ func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
 	if applied.AlreadyApplied {
 		finalStatus = domain.CandidateCommitReconciled
 	}
-	completed, cErr := w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
-	if cErr != nil {
-		return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, cErr)
+	// Hold verify-only Git ref lock on TargetSHA while recording the final
+	// SQLite submission so an external Git ref change between CAS and SQLite
+	// completion never records a stale tip as applied.
+	var completed domain.CandidateCommitIntent
+	lockErr := applied.Verified.WithLockedTip(ctx, func() error {
+		if cleanErr := applied.Verified.VerifyCleanTree(ctx, worktree.ActivityOptions{
+			MaxBytes: worktree.DefaultActivityMaxBytes,
+		}); cleanErr != nil {
+			return cleanErr
+		}
+		var cErr error
+		completed, cErr = w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
+		return cErr
+	})
+	if lockErr != nil {
+		return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, lockErr)
 	}
 	return completed, nil
 }

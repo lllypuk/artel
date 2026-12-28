@@ -207,7 +207,10 @@ func (s *Store) VerifyCandidateCommitIntentActiveForGit(ctx context.Context, int
 	}
 	var phase, claim string
 	if err := tx.QueryRowContext(ctx, `SELECT phase, claim FROM acp_assignments WHERE request_id=? AND participant=?`, intent.RequestID, intent.CardID).Scan(&phase, &claim); err != nil {
-		return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit assignment no longer exists")
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit assignment no longer exists")
+		}
+		return domain.CandidateCommitIntent{}, err
 	}
 	if phase != "running" || claim != intent.Claim {
 		return domain.CandidateCommitIntent{}, domain.Conflict("candidate commit claim is no longer active")

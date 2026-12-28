@@ -274,6 +274,37 @@ func TestCandidateCommitGuardsForbiddenPathsTipDriftAndNoImplicitCommit(t *testi
 		}
 	})
 
+	t.Run("gitignored_sensitive_env_file_fails_closed_and_archive_blocked_while_intent_open", func(t *testing.T) {
+		f := setupCandidateCommitFixture(t)
+		if err := os.WriteFile(filepath.Join(f.wtPath, ".gitignore"), []byte(".env\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.wtPath, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.wtPath, "ok.txt"), []byte("ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		intent := submitFixtureCandidate(t, f, "feat: hidden ignored .env")
+		// Archiving the project while an open candidate commit intent exists MUST fail with 409 (#375).
+		archivedTrue := true
+		_, archErr := New(f.db).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+f.projID, Command{
+			Action: EditProject, ProjectID: f.projID, Archived: &archivedTrue, ExpectedVersion: 1,
+		})
+		assertConflictError(t, archErr, "archive project with open candidate commit intent")
+
+		res, err := f.ws.FinalizeSubmittedCandidateCommit(t.Context(), intent, store.ACPTurnFinish{}, nil)
+		if err != nil {
+			t.Fatalf("expected clean fail-closed abort, got err=%v", err)
+		}
+		if res.Status != domain.CandidateCommitAborted {
+			t.Fatalf("status=%s want aborted for gitignored .env", res.Status)
+		}
+		if gotTip := runGitForPinTest(t, f.wtPath, "rev-parse", "HEAD"); gotTip != f.baseSHA {
+			t.Fatalf("branch tip moved despite gitignored .env: %s != %s", gotTip, f.baseSHA)
+		}
+	})
+
 	t.Run("tip_drift_and_tampered_index_fail_closed", func(t *testing.T) {
 		f := setupCandidateCommitFixture(t)
 		if err := os.WriteFile(filepath.Join(f.wtPath, "ok.txt"), []byte("v1\n"), 0o600); err != nil {
