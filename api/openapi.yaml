@@ -3883,6 +3883,11 @@ components:
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
         external_closure: {$ref: '#/components/schemas/ExternalRequestClosure'}
+        profile_overrides:
+          type: array
+          items: {$ref: '#/components/schemas/RequestProfileOverride'}
+          description: Read-only owner-only per-request ACP profile overrides (omitted for non-owner callers and never persisted in work_requests).
+        active_candidate_commit: {$ref: '#/components/schemas/RequestCandidateCommitSummary'}
         created_at: {type: string, format: date-time}
     ExternalRequestClosure:
       type: object
@@ -5532,6 +5537,21 @@ components:
         status: {type: string, enum: [submitted, prepared, applied, reconciled, aborted]}
         failure_reason: {type: string}
         created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    RequestCandidateCommitSummary:
+      type: object
+      description: Read-only owner-only projection of the latest candidate commit intent on an open request when its status is submitted, prepared, or aborted (omitted when the latest intent already succeeded, when the request is closed, or for non-owner callers, and never persisted in work_requests).
+      additionalProperties: false
+      required: [id, card_id, card_version, attempt_no, status, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {type: integer, format: int64, minimum: 1}
+        attempt_no: {type: integer, minimum: 1}
+        status: {type: string, enum: [submitted, prepared, aborted]}
+        expected_tip: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        target_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        failure_reason: {type: string}
         updated_at: {type: string, format: date-time}
     ProjectSmokeReport:
       type: object

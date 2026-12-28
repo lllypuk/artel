@@ -2,14 +2,21 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
+	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/tui"
 )
 
@@ -151,5 +158,139 @@ func TestStartupErrorPrintedAfterTerminalRestore(t *testing.T) {
 	}
 	if len(events) < 2 || !slices.Equal(events[:2], []string{"restore", "stderr"}) {
 		t.Fatalf("terminal must be restored before printing startup error, got order %v", events)
+	}
+}
+
+type captureScreen struct {
+	mu     sync.Mutex
+	frames []string
+	notify chan struct{}
+}
+
+func (s *captureScreen) Size() (int, int) { return 120, 30 }
+
+func (s *captureScreen) WriteFrame(frame string) error {
+	s.mu.Lock()
+	s.frames = append(s.frames, frame)
+	s.mu.Unlock()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *captureScreen) Restore() error { return nil }
+
+func (s *captureScreen) firstFrame() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.frames) == 0 {
+		return "", false
+	}
+	return s.frames[0], true
+}
+
+func (s *captureScreen) hasSubstr(want string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.frames) - 1; i >= 0; i-- {
+		if strings.Contains(s.frames[i], want) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCLIStartsOnKanbanBoard(t *testing.T) {
+	privDir := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(privDir, "owner.token")
+	if _, err := local.InitToken(tokFile); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/overview":
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:           time.Now().UTC().Format(time.RFC3339Nano),
+				Projects:       []store.OverviewProject{},
+				OpenRequests:   []store.OverviewOpenRequest{},
+				QueuedRequests: []store.OverviewOpenRequest{},
+				DoneRequests:   []store.OverviewDoneRequest{},
+				OpenQuestions:  []store.OverviewQuestion{},
+				Blockers:       []store.OverviewBlocker{},
+			})
+		case "/v1/projects":
+			_ = json.NewEncoder(w).Encode([]domain.Project{})
+		case "/v1/kanban/tasks":
+			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
+				AsOf: time.Now().UTC().Format(time.RFC3339Nano),
+			})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scr := &captureScreen{notify: make(chan struct{}, 32)}
+	prevOpen := openTUITerminal
+	prevDiscover := discoverTUIDaemon
+	openTUITerminal = func(_, _ *os.File) (tui.Screen, error) { return scr, nil }
+	discoverTUIDaemon = func(string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv.URL), nil
+	}
+	t.Cleanup(func() {
+		openTUITerminal = prevOpen
+		discoverTUIDaemon = prevDiscover
+	})
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+
+	var errOut bytes.Buffer
+	rcCh := make(chan int, 1)
+	go func() {
+		rcCh <- run([]string{"--token-file", tokFile, "--refresh", "200ms"}, pr, os.Stdout, &errOut)
+	}()
+
+	stopAndJoin := func() int {
+		_, _ = pw.Write([]byte("q"))
+		_ = pw.Close()
+		select {
+		case rc := <-rcCh:
+			return rc
+		case <-time.After(3 * time.Second):
+			t.Fatal("arteltui did not exit after 'q'")
+			return -1
+		}
+	}
+
+	deadline := time.After(3 * time.Second)
+	for !scr.hasSubstr("КАНБАН ЗАДАЧ") {
+		select {
+		case <-scr.notify:
+		case <-deadline:
+			_ = stopAndJoin()
+			t.Fatalf("arteltui did not start on Kanban board (stderr=%q)", errOut.String())
+		}
+	}
+	first, ok := scr.firstFrame()
+	if !ok || !strings.Contains(first, "КАНБАН ЗАДАЧ") || strings.Contains(first, "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ") {
+		_ = stopAndJoin()
+		t.Fatalf("first rendered frame must be Kanban directly, not overview:\n%s", first)
+	}
+	if rc := stopAndJoin(); rc != 0 {
+		t.Fatalf("expected clean exit 0, got %d (stderr=%q)", rc, errOut.String())
 	}
 }

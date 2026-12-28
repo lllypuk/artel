@@ -80,6 +80,28 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 	}
 	t.request.Workspace = domainRequestWorkspace(ws, found)
 	t.request.ReviewRequired = reviewRequired
+	if t.request.PinnedBaseRevision == "" {
+		if pinnedRev, _, pinnedFound, err := loadRequestPinnedBaseTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return domain.Request{}, err
+		} else if pinnedFound {
+			t.request.PinnedBaseRevision = pinnedRev
+		}
+	}
+	if t.Actor == domain.RequestOwner {
+		overrides, err := loadRequestProfileOverridesTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return domain.Request{}, err
+		}
+		t.request.ProfileOverrides = overrides
+		ccSummary, err := loadOwnerCandidateCommitSummaryTx(t.ctx, t.tx, t.RequestID, domain.IsRequestClosed(t.request.State))
+		if err != nil {
+			return domain.Request{}, err
+		}
+		t.request.ActiveCandidateCommit = ccSummary
+	} else {
+		t.request.ProfileOverrides = nil
+		t.request.ActiveCandidateCommit = nil
+	}
 	if err := t.enrichRequestAcceptanceWithHint(&t.request, hint); err != nil {
 		return domain.Request{}, err
 	}

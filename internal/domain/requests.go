@@ -84,26 +84,28 @@ type RequestOutcome struct {
 }
 
 type Request struct {
-	ID                 string                     `json:"id"`
-	ProjectID          string                     `json:"project_id"`
-	Goal               string                     `json:"goal"`
-	DeliveryGoalID     string                     `json:"delivery_goal_id,omitempty"`
-	FlowUnitID         string                     `json:"flow_unit_id,omitempty"`
-	ProtocolVersion    string                     `json:"protocol_version,omitempty"`
-	PinnedBaseRevision string                     `json:"pinned_base_revision,omitempty"`
-	State              string                     `json:"state"`
-	Coordinator        string                     `json:"coordinator"`
-	ReviewRequired     bool                       `json:"review_required"`
-	PlanApproval       *RequestPlanApproval       `json:"plan_approval,omitempty"`
-	AcceptanceCriteria *RequestAcceptanceCriteria `json:"acceptance_criteria,omitempty"`
-	AcceptanceStatus   RequestAcceptanceStatus    `json:"acceptance_status,omitempty"`
-	AcceptanceChecks   []AcceptanceCheckOutcome   `json:"acceptance_checks,omitempty"`
-	Progress           *RequestProgressSummary    `json:"progress,omitempty"`
-	Continuation       *RequestContinuation       `json:"continuation,omitempty"`
-	Workspace          *RequestWorkspace          `json:"workspace"`
-	Result             *RequestResult             `json:"result"`
-	ExternalClosure    *ExternalRequestClosure    `json:"external_closure,omitempty"`
-	CreatedAt          string                     `json:"created_at"`
+	ID                    string                         `json:"id"`
+	ProjectID             string                         `json:"project_id"`
+	Goal                  string                         `json:"goal"`
+	DeliveryGoalID        string                         `json:"delivery_goal_id,omitempty"`
+	FlowUnitID            string                         `json:"flow_unit_id,omitempty"`
+	ProtocolVersion       string                         `json:"protocol_version,omitempty"`
+	PinnedBaseRevision    string                         `json:"pinned_base_revision,omitempty"`
+	State                 string                         `json:"state"`
+	Coordinator           string                         `json:"coordinator"`
+	ReviewRequired        bool                           `json:"review_required"`
+	PlanApproval          *RequestPlanApproval           `json:"plan_approval,omitempty"`
+	AcceptanceCriteria    *RequestAcceptanceCriteria     `json:"acceptance_criteria,omitempty"`
+	AcceptanceStatus      RequestAcceptanceStatus        `json:"acceptance_status,omitempty"`
+	AcceptanceChecks      []AcceptanceCheckOutcome       `json:"acceptance_checks,omitempty"`
+	Progress              *RequestProgressSummary        `json:"progress,omitempty"`
+	Continuation          *RequestContinuation           `json:"continuation,omitempty"`
+	Workspace             *RequestWorkspace              `json:"workspace"`
+	Result                *RequestResult                 `json:"result"`
+	ExternalClosure       *ExternalRequestClosure        `json:"external_closure,omitempty"`
+	ProfileOverrides      []RequestProfileOverride       `json:"profile_overrides,omitempty"`
+	ActiveCandidateCommit *RequestCandidateCommitSummary `json:"active_candidate_commit,omitempty"`
+	CreatedAt             string                         `json:"created_at"`
 }
 
 // IsLegacyProtocol reports whether the request uses the pre-v0.3.0 workflow.

@@ -580,7 +580,9 @@ sys.exit(0)
                 try:
                     screen = PtyScreen(master_fd)
 
-                    # 1. Main overview across all projects simultaneously.
+                    # 1. arteltui opens directly on Kanban; Esc enters the multi-project main overview.
+                    screen.wait_for("startup kanban board", lambda f: "КАНБАН ЗАДАЧ" in f)
+                    screen.send("\x1b")
                     frame = screen.wait_for(
                         "multi-project main overview",
                         lambda f: (
@@ -865,6 +867,8 @@ sys.exit(0)
         with subprocess.Popen(args, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=self.env, close_fds=True) as proc:
             try:
                 screen = PtyScreen(master_fd)
+                screen.wait_for("startup kanban before daemon restart", lambda f: "КАНБАН ЗАДАЧ" in f)
+                screen.send("\x1b")
                 screen.wait_for("main overview before daemon restart", lambda f: "Реализовать движок обработки" in f)
                 screen.send("\t")
                 for _ in range(5):
@@ -940,6 +944,8 @@ class SlotProjectionHandler(BaseHTTPRequestHandler):
         if path == "/v1/overview":
             server.overview_step = step
             payload = snapshot["overview"]
+        elif path == "/v1/kanban/tasks":
+            payload = {"as_of": snapshot["overview"].get("as_of", ""), "projects": [], "tasks": []}
         elif path == f"/v1/stats/requests/{server.request_id}":
             server.metrics_hits += 1
             if step == "backoff" and server.hold_backoff:
@@ -1012,6 +1018,8 @@ def run_research_slot_replay(root):
 
 
 def verify_slot_projection_screen(screen, server):
+    screen.wait_for("startup narrow kanban before main", lambda f: "ЗАДАЧИ" in f)
+    screen.send("\x1b")
     screen.wait_for("request on main", lambda f: "Запрос при занятом слоте" in f)
     screen.send("\r")
     ready = screen.wait_for("ready even with no free slot", lambda f: "Готово к запуску" in f
@@ -1197,12 +1205,10 @@ def run_kanban_acceptance(root):
                 ) as proc:
                     try:
                         screen = PtyScreen(master_fd)
-                        screen.wait_for("main overview loaded", lambda f: "Альфа" in f and "Свежие" in f)
 
-                        # 1. Open Kanban tasks directly via 'b', showing both req_b (waiting, cardless) and req_a (development card).
-                        screen.send("b")
-                        screen.wait_for(
-                            "kanban tasks with active card and waiting request",
+                        # 1. arteltui opens directly on Kanban without pressing 'b', hiding empty Поставка.
+                        startup_kanban = screen.wait_for(
+                            "startup kanban tasks with active card and waiting request",
                             lambda f: (
                                 "КАНБАН ЗАДАЧ" in f
                                 and "Ожидание (1)" in f
@@ -1210,6 +1216,7 @@ def run_kanban_acceptance(root):
                                 and "Разработка движка" in f
                             ),
                         )
+                        assert "Поставка" not in startup_kanban, startup_kanban
 
                         # 2. Move right to Разработка (req_a card) and open Request details via Enter.
                         screen.send("\x1b[C")

@@ -26,6 +26,7 @@ type RunConfig struct {
 	FilesRefreshInterval time.Duration // optional override for tests; defaults to baseFilesRefreshInterval
 	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
 	WriteEnabled         bool          // explicit opt-in owner write mode (--write); default false (strictly read-only)
+	StartOnKanban        bool          // open ViewKanbanTasks on top of ViewMain once at startup (Esc returns to overview)
 }
 
 type overviewResult struct {
@@ -44,6 +45,10 @@ type detailResult struct {
 	fetchedAgents        bool
 	fetchedHistory       bool
 	requestMetricsOnly   bool
+	requestMetaOnly      bool
+	fetchedRequestMeta   bool
+	requestMetaErr       bool
+	requestMeta          *domain.Request
 	requestID            string
 	requestMetrics       *store.RequestMetricsReport
 	requestMetricsFailed bool
@@ -72,6 +77,8 @@ type pendingDetailAction struct {
 	includeAgents              bool
 	includeHistory             bool
 	metricsOnly                bool
+	requestMetaOnly            bool
+	includeRequestMeta         bool
 	prevAgents                 *store.AgentMetricsReport
 	prevAgentsError            string
 	prevAgentsStale            bool
@@ -159,6 +166,7 @@ type runner struct {
 	metricsRetryCount           map[string]int
 	metricsRetryAfter           map[string]time.Time
 	requestLiveAfter            map[string]time.Time
+	requestMetaAfter            map[string]time.Time
 	reportMetricsErrCount       map[string]int
 	reportMetricsErrAfter       map[string]time.Time
 	reportReviewsErrCount       map[string]int
@@ -220,6 +228,10 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	st.Secret = client.secret()
 	st.KanbanTasksLimit = cfg.KanbanTasksLimit
 	st.WriteEnabled = cfg.WriteEnabled && client.WriteEnabled()
+	var initialKanban Action
+	if cfg.StartOnKanban {
+		initialKanban = st.openKanbanTasks("")
+	}
 	r := &runner{
 		ctx:                         runCtx,
 		client:                      client,
@@ -239,6 +251,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		metricsRetryCount:           make(map[string]int),
 		metricsRetryAfter:           make(map[string]time.Time),
 		requestLiveAfter:            make(map[string]time.Time),
+		requestMetaAfter:            make(map[string]time.Time),
 		reportMetricsErrCount:       make(map[string]int),
 		reportMetricsErrAfter:       make(map[string]time.Time),
 		reportReviewsErrCount:       make(map[string]int),
@@ -278,6 +291,9 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	}
 	r.startWatcher()
 	r.startOverviewFetch()
+	if initialKanban.Kind == ActionFetchDetail {
+		r.startDetailFetch(pendingDetailAction{action: initialKanban, force: true})
+	}
 	return r.eventLoop(keys, resize, cfg.RefreshInterval)
 }
 
@@ -327,7 +343,29 @@ func (r *runner) eventLoop(keys <-chan Key, resize <-chan os.Signal, refreshInte
 
 func (r *runner) handleClockTick() error {
 	r.maybeStartRequestFilesFetch(false)
+	r.maybeStartRequestMetaPoll()
 	return r.renderNow()
+}
+
+func (r *runner) maybeStartRequestMetaPoll() {
+	cur := r.state.CurrentView()
+	if cur.Kind != ViewRequest || cur.Request == nil || r.state.Status != StatusFresh {
+		return
+	}
+	req := cur.Request
+	act := Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: req.RequestID}
+	target := actionTargetKey(act)
+	now := time.Now()
+	if !r.isRequestMetaPollDue(target, req, now) {
+		return
+	}
+	if requestChildNeedsRetry(req, false) || r.wantRequestMetricsRefresh(target, req, false, now) {
+		return
+	}
+	if r.detailInFlight && r.detailTarget == target {
+		return
+	}
+	r.startDetailFetch(pendingDetailAction{action: act, requestMetaOnly: true, includeRequestMeta: true})
 }
 
 func (r *runner) handleAuthErr() error {
@@ -461,6 +499,22 @@ func (r *runner) detailFingerprint(target string) string {
 	return r.detailFingerprints[target]
 }
 
+func mergePendingDetailAction(prev, next pendingDetailAction) pendingDetailAction {
+	next.force = next.force || prev.force
+	next.includeMetrics = next.includeMetrics || prev.includeMetrics
+	next.includeReviews = next.includeReviews || prev.includeReviews
+	next.includeQuestions = next.includeQuestions || prev.includeQuestions
+	next.includeCards = next.includeCards || prev.includeCards
+	next.includeTask = next.includeTask || prev.includeTask
+	next.includeTransitions = next.includeTransitions || prev.includeTransitions
+	next.includeAgents = next.includeAgents || prev.includeAgents
+	next.includeHistory = next.includeHistory || prev.includeHistory
+	next.includeRequestMeta = next.includeRequestMeta || prev.includeRequestMeta
+	next.metricsOnly = next.metricsOnly && prev.metricsOnly && !next.force && !next.requestMetaOnly
+	next.requestMetaOnly = next.requestMetaOnly && prev.requestMetaOnly && !next.force && !next.includeMetrics
+	return next
+}
+
 func (r *runner) startDetailFetch(next pendingDetailAction) {
 	action := next.action
 	target := actionTargetKey(action)
@@ -473,16 +527,7 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 			return
 		}
 		if r.detailPending != nil {
-			next.force = next.force || r.detailPending.force
-			next.includeMetrics = next.includeMetrics || r.detailPending.includeMetrics
-			next.includeReviews = next.includeReviews || r.detailPending.includeReviews
-			next.includeQuestions = next.includeQuestions || r.detailPending.includeQuestions
-			next.includeCards = next.includeCards || r.detailPending.includeCards
-			next.includeTask = next.includeTask || r.detailPending.includeTask
-			next.includeTransitions = next.includeTransitions || r.detailPending.includeTransitions
-			next.includeAgents = next.includeAgents || r.detailPending.includeAgents
-			next.includeHistory = next.includeHistory || r.detailPending.includeHistory
-			next.metricsOnly = next.metricsOnly && r.detailPending.metricsOnly && !next.force
+			next = mergePendingDetailAction(*r.detailPending, next)
 		}
 		r.detailPending = &next
 		return
@@ -516,44 +561,7 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 	case ViewAttention:
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
-		reqID := action.RequestID
-		if next.metricsOnly {
-			go func() {
-				startedAt := time.Now()
-				rep, err := r.client.RequestMetrics(detCtx, reqID)
-				var repPtr *store.RequestMetricsReport
-				if err == nil {
-					repPtr = &rep
-				}
-				select {
-				case r.detailCh <- detailResult{
-					seq:                  seq,
-					fetchedMetrics:       true,
-					requestMetricsOnly:   true,
-					requestID:            reqID,
-					requestMetrics:       repPtr,
-					requestMetricsFailed: err != nil,
-					requestMetricsStart:  startedAt,
-				}:
-				case <-detCtx.Done():
-				}
-			}()
-			return
-		}
-		pName := r.state.findProjectNameByRequest(reqID)
-		opts := FetchRequestDetailOptions{
-			Force:             next.force,
-			IncludeMetrics:    next.includeMetrics,
-			PrevMetrics:       cloneMetricsReport(next.prevMetrics),
-			PrevMetricsFailed: next.prevMetricsFailed,
-		}
-		go func() {
-			det := r.client.FetchRequestDetailWithOptions(detCtx, reqID, pName, opts)
-			select {
-			case r.detailCh <- detailResult{seq: seq, fetchedMetrics: opts.shouldFetchMetrics(det.Request), request: &det}:
-			case <-detCtx.Done():
-			}
-		}()
+		r.launchRequestDetailFetch(detCtx, seq, next)
 	case ViewRequestReport:
 		r.launchRequestReportFetch(detCtx, seq, next)
 	case ViewCardCompare:
@@ -565,6 +573,81 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 	case ViewRequestAcceptance:
 		r.launchRequestAcceptanceFetch(detCtx, seq, next)
 	}
+}
+
+func (r *runner) launchRequestDetailFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
+	reqID := next.action.RequestID
+	if next.requestMetaOnly {
+		go func() {
+			reqObj, err := r.client.GetRequest(detCtx, reqID)
+			var reqPtr *domain.Request
+			if err == nil {
+				reqPtr = &reqObj
+			}
+			select {
+			case r.detailCh <- detailResult{
+				seq:                seq,
+				requestMetaOnly:    true,
+				fetchedRequestMeta: true,
+				requestMetaErr:     err != nil,
+				requestID:          reqID,
+				requestMeta:        reqPtr,
+			}:
+			case <-detCtx.Done():
+			}
+		}()
+		return
+	}
+	if next.metricsOnly {
+		includeMeta := next.includeRequestMeta
+		go func() {
+			startedAt := time.Now()
+			rep, err := r.client.RequestMetrics(detCtx, reqID)
+			var repPtr *store.RequestMetricsReport
+			if err == nil {
+				repPtr = &rep
+			}
+			var reqPtr *domain.Request
+			var metaErr bool
+			if includeMeta {
+				if reqObj, rErr := r.client.GetRequest(detCtx, reqID); rErr == nil {
+					reqPtr = &reqObj
+				} else {
+					metaErr = true
+				}
+			}
+			select {
+			case r.detailCh <- detailResult{
+				seq:                  seq,
+				fetchedMetrics:       true,
+				requestMetricsOnly:   true,
+				fetchedRequestMeta:   includeMeta,
+				requestMetaErr:       metaErr,
+				requestMeta:          reqPtr,
+				requestID:            reqID,
+				requestMetrics:       repPtr,
+				requestMetricsFailed: err != nil,
+				requestMetricsStart:  startedAt,
+			}:
+			case <-detCtx.Done():
+			}
+		}()
+		return
+	}
+	pName := r.state.findProjectNameByRequest(reqID)
+	opts := FetchRequestDetailOptions{
+		Force:             next.force,
+		IncludeMetrics:    next.includeMetrics,
+		PrevMetrics:       cloneMetricsReport(next.prevMetrics),
+		PrevMetricsFailed: next.prevMetricsFailed,
+	}
+	go func() {
+		det := r.client.FetchRequestDetailWithOptions(detCtx, reqID, pName, opts)
+		select {
+		case r.detailCh <- detailResult{seq: seq, fetchedMetrics: opts.shouldFetchMetrics(det.Request), request: &det}:
+		case <-detCtx.Done():
+		}
+	}()
 }
 
 func (r *runner) launchRequestReportFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
@@ -1094,6 +1177,19 @@ func (r *runner) clearRequestSchedule(target string) {
 	delete(r.metricsRetryCount, target)
 	delete(r.metricsRetryAfter, target)
 	delete(r.requestLiveAfter, target)
+	delete(r.requestMetaAfter, target)
+}
+
+func (r *runner) requestMetaNeedsPoll(req *RequestDetail) bool {
+	if req == nil || !req.Loaded || req.LoadError != "" || req.Request == nil {
+		return false
+	}
+	if domain.IsRequestClosed(req.Request.State) {
+		return false
+	}
+	state := req.Request.State
+	r.state.syncRequestStateFromSnapshot(req.RequestID, &state)
+	return !domain.IsRequestClosed(state)
 }
 
 func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fpChanged bool, now time.Time) bool {
@@ -1110,6 +1206,14 @@ func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fp
 		return !now.Before(r.requestLiveAfter[target])
 	}
 	return false
+}
+
+func (r *runner) isRequestMetaPollDue(target string, req *RequestDetail, now time.Time) bool {
+	return r.requestMetaNeedsPoll(req) && !now.Before(r.requestMetaAfter[target])
+}
+
+func (r *runner) canFetchRequestMetricsOnly(req *RequestDetail, wantMetrics, childNeedsRetry, fpChanged bool) bool {
+	return wantMetrics && !childNeedsRetry && !fpChanged && !req.MetricsFailed && req.Loaded && req.LoadError == "" && r.canRefreshRequestMetricsAlone(req)
 }
 
 func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
@@ -1134,21 +1238,21 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 	if !req.Loaded && r.detailInFlight && r.detailTarget == target && !fpChanged {
 		return
 	}
+	now := time.Now()
 	childNeedsRetry := requestChildNeedsRetry(req, fpChanged)
 	livePoll := r.requestLivePoll(req)
-	if !childNeedsRetry && !req.MetricsFailed && !livePoll {
-		// Cleanly loaded (including immutable done requests and idle active requests): skip unchanged auto ticks.
-		return
-	}
-	wantMetrics := r.wantRequestMetricsRefresh(target, req, fpChanged, time.Now())
+	metaDue := r.isRequestMetaPollDue(target, req, now)
+	wantMetrics := (childNeedsRetry || req.MetricsFailed || livePoll) && r.wantRequestMetricsRefresh(target, req, fpChanged, now)
 	if !wantMetrics && !childNeedsRetry {
-		// Metrics retry or live poll is not yet due (or exhausted) and all bounded child endpoints are healthy.
+		if metaDue {
+			r.startDetailFetch(pendingDetailAction{action: act, requestMetaOnly: true, includeRequestMeta: true})
+		}
 		return
 	}
-	metricsOnly := wantMetrics && !childNeedsRetry && !fpChanged && !req.MetricsFailed && req.Loaded && req.LoadError == ""
 	r.startDetailFetch(pendingDetailAction{
-		action: act, includeMetrics: wantMetrics, metricsOnly: metricsOnly && r.canRefreshRequestMetricsAlone(req),
-		prevMetrics: req.Metrics, prevMetricsFailed: req.MetricsFailed,
+		action: act, includeMetrics: wantMetrics, metricsOnly: r.canFetchRequestMetricsOnly(req, wantMetrics, childNeedsRetry, fpChanged),
+		includeRequestMeta: metaDue,
+		prevMetrics:        req.Metrics, prevMetricsFailed: req.MetricsFailed,
 	})
 }
 
@@ -1786,7 +1890,7 @@ func (r *runner) handleOverviewResult(res overviewResult) error {
 
 func (r *runner) applyOverviewFailure(err error) {
 	r.cancelFilesFetch()
-	if r.detailInFlight && (strings.HasPrefix(r.detailTarget, "req:") || strings.HasPrefix(r.detailTarget, "kanban:")) {
+	if r.detailInFlight && (strings.HasPrefix(r.detailTarget, "req:") || (err == ErrUnauthorized && strings.HasPrefix(r.detailTarget, "kanban:"))) {
 		r.cancelDetailFetch()
 	}
 	r.state.ApplySnapshot(OverviewSnapshot{}, err)
@@ -2031,6 +2135,7 @@ func (r *runner) needsTrackingPrune() bool {
 		len(r.acceptanceReviewsErrCount),
 		len(r.acceptanceHistoryErrCount),
 		len(r.acceptanceLiveAfter),
+		len(r.requestMetaAfter),
 		len(r.filesNextAt),
 	}
 	for _, n := range sizes {
@@ -2059,6 +2164,7 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 	r.metricsRetryCount = pruneMap(r.metricsRetryCount, keepTarget)
 	r.metricsRetryAfter = pruneMap(r.metricsRetryAfter, keepTarget)
 	r.requestLiveAfter = pruneMap(r.requestLiveAfter, keepTarget)
+	r.requestMetaAfter = pruneMap(r.requestMetaAfter, keepTarget)
 	r.reportMetricsErrCount = pruneMap(r.reportMetricsErrCount, keepTarget)
 	r.reportMetricsErrAfter = pruneMap(r.reportMetricsErrAfter, keepTarget)
 	r.reportReviewsErrCount = pruneMap(r.reportReviewsErrCount, keepTarget)
@@ -2128,6 +2234,9 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 	if det.requestMetricsOnly {
 		r.applyRequestMetricsOnlyResult(det)
 	}
+	if det.requestMetaOnly {
+		r.applyRequestMetaOnlyResult(det)
+	}
 	if det.report != nil {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
 		r.recordReportRetryResult(det.report, det.fetchedMetrics, det.fetchedReviews, det.fetchedQuestions)
@@ -2171,9 +2280,47 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 		}
 		r.state.ApplyMergeTrain(*det.mergeTrain)
 	}
-	if det.request != nil || det.requestMetricsOnly {
+	if det.request != nil || det.requestMetricsOnly || det.requestMetaOnly {
 		r.maybeStartRequestFilesFetch(false)
 	}
+}
+
+func (r *runner) scheduleNextRequestMeta(target string) {
+	if r.requestMetaAfter == nil {
+		r.requestMetaAfter = make(map[string]time.Time)
+	}
+	r.requestMetaAfter[target] = time.Now().Add(r.reportLiveInterval)
+}
+
+func (r *runner) requestMetaRequiresFullRefresh(requestID string, fresh *domain.Request) bool {
+	if fresh == nil {
+		return false
+	}
+	if domain.IsRequestClosed(fresh.State) {
+		return true
+	}
+	for i := range r.state.Views {
+		frame := &r.state.Views[i]
+		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != requestID || frame.Request.Request == nil {
+			continue
+		}
+		if frame.Request.Request.State != fresh.State {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *runner) enqueueFullRequestRefresh(requestID string) {
+	next := pendingDetailAction{
+		action:         Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: requestID},
+		force:          true,
+		includeMetrics: true,
+	}
+	if r.detailPending != nil {
+		next = mergePendingDetailAction(*r.detailPending, next)
+	}
+	r.detailPending = &next
 }
 
 func (r *runner) applyRequestDetailResult(det detailResult) {
@@ -2182,6 +2329,7 @@ func (r *runner) applyRequestDetailResult(det detailResult) {
 	}
 	if det.request.LoadError == "" {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		r.scheduleNextRequestMeta(r.detailTarget)
 	} else if det.fetchedMetrics {
 		// A child-only failure must keep the existing metrics retry schedule.
 		delete(r.detailFingerprints, r.detailTarget)
@@ -2190,11 +2338,39 @@ func (r *runner) applyRequestDetailResult(det detailResult) {
 	r.state.ApplyRequestDetail(*det.request)
 }
 
+func (r *runner) applyRequestMetaOnlyResult(det detailResult) {
+	r.scheduleNextRequestMeta(r.detailTarget)
+	if det.requestMetaErr || det.requestMeta == nil {
+		r.state.MarkRequestMetaRefreshError(det.requestID)
+		return
+	}
+	if r.requestMetaRequiresFullRefresh(det.requestID, det.requestMeta) {
+		// State transition (especially closure) must reload cards/reviews/decisions
+		// together instead of mixing a closed Request with pre-closure child lists.
+		r.enqueueFullRequestRefresh(det.requestID)
+		return
+	}
+	if r.state.ApplyRequestDetailMeta(det.requestID, det.requestMeta) {
+		delete(r.filesNextAt, det.requestID)
+	}
+}
+
 func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
 	r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
 	overview := ""
 	if r.state.Status == StatusFresh {
 		overview = r.loadingRequestLive
+	}
+	if det.fetchedRequestMeta {
+		r.scheduleNextRequestMeta(r.detailTarget)
+		if !det.requestMetaErr && det.requestMeta != nil && r.requestMetaRequiresFullRefresh(det.requestID, det.requestMeta) {
+			// Do not promote or cache a mixed done snapshot; reload Request and children together.
+			r.enqueueFullRequestRefresh(det.requestID)
+			return
+		}
+		if !det.requestMetaErr && det.requestMeta != nil && r.state.ApplyRequestDetailMeta(det.requestID, det.requestMeta) {
+			delete(r.filesNextAt, det.requestID)
+		}
 	}
 	if updated := r.state.ApplyRequestDetailMetrics(det.requestID, det.requestMetrics, det.requestMetricsFailed,
 		det.requestMetricsStart, overview); updated != nil {
@@ -2202,6 +2378,9 @@ func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
 		dCopy.Metrics = cloneMetricsReport(updated.Metrics)
 		r.client.storeDoneRequestDetail(dCopy)
 		r.recordMetricsRetryResult(updated, true)
+	}
+	if det.fetchedRequestMeta && det.requestMetaErr {
+		r.state.MarkRequestMetaRefreshError(det.requestID)
 	}
 }
 
