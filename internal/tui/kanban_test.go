@@ -1660,9 +1660,12 @@ func TestViewRequestRuntimeMetaRefreshesWithStaticOverview(t *testing.T) {
 		t.Fatalf("cleared ActiveCandidateCommit remained stale on ViewRequest:\n%s", scr2.LastFrame())
 	}
 
-	// Transient GET show failure warns instead of silently presenting stale metadata as fresh.
+	// Transient GET show failure warns while preserving previously loaded overrides.
 	metaStage.Store(3)
 	waitForScreenText(t, scr2, "метаданные запроса (показаны прежние данные)")
+	if !strings.Contains(scr2.LastFrame(), "разработчик → codex-alt") {
+		t.Fatalf("transient metadata failure wiped previously loaded overrides:\n%s", scr2.LastFrame())
+	}
 
 	keys2 <- Key{Code: KeyRune, Rune: 'q'}
 	if err := <-done2; err != nil {
@@ -1732,6 +1735,25 @@ func newClosureTransitionHandler(closed *atomic.Bool) http.HandlerFunc {
 				Window: store.MetricsWindow{AsOf: "2026-12-28T19:05:00Z"},
 				Flow:   store.RequestFlow{State: st},
 			})
+		case "/v1/kanban/requests/" + kanbanReq1 + "/files":
+			if isClosed {
+				_ = json.NewEncoder(w).Encode(RequestFilesSnapshot{
+					ObservedAt:        "2026-12-28T19:05:00Z",
+					ProjectID:         kanbanProjA,
+					RequestID:         kanbanReq1,
+					Available:         false,
+					UnavailableReason: "request_not_active",
+					Files:             []string{},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(RequestFilesSnapshot{
+					ObservedAt: "2026-12-28T19:00:00Z",
+					ProjectID:  kanbanProjA,
+					RequestID:  kanbanReq1,
+					Available:  true,
+					Files:      []string{"internal/a.go"},
+				})
+			}
 		case "/acp/v1/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
@@ -1743,46 +1765,58 @@ func newClosureTransitionHandler(closed *atomic.Bool) http.HandlerFunc {
 }
 
 func TestViewRequestClosureObservedByMetaPollReloadsFinalCardsWithoutCachingStale(t *testing.T) {
-	var closed atomic.Bool
-	srv := localtest.NewServer(t, newClosureTransitionHandler(&closed))
-	defer srv.Close()
+	for _, tc := range []struct {
+		name               string
+		reportLiveInterval time.Duration
+		filesInterval      time.Duration
+	}{
+		{name: "meta_poll_first", reportLiveInterval: 60 * time.Millisecond, filesInterval: 10 * time.Second},
+		{name: "file_poll_first", reportLiveInterval: 10 * time.Second, filesInterval: 40 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var closed atomic.Bool
+			srv := localtest.NewServer(t, newClosureTransitionHandler(&closed))
+			defer srv.Close()
 
-	client, err := NewClient(localtest.Daemon(t, srv.URL), "tok-close")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+			client, err := NewClient(localtest.Daemon(t, srv.URL), "tok-close")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	scr := &recordingScreen{w: 120, h: 32}
-	keys := make(chan Key, 8)
-	doneCh := make(chan error, 1)
-	go func() {
-		doneCh <- Run(ctx, client, scr, keys, nil, RunConfig{
-			RefreshInterval:    50 * time.Millisecond,
-			ReportLiveInterval: 60 * time.Millisecond,
-			StartOnKanban:      true,
+			scr := &recordingScreen{w: 120, h: 32}
+			keys := make(chan Key, 8)
+			doneCh := make(chan error, 1)
+			go func() {
+				doneCh <- Run(ctx, client, scr, keys, nil, RunConfig{
+					RefreshInterval:      50 * time.Millisecond,
+					ReportLiveInterval:   tc.reportLiveInterval,
+					FilesRefreshInterval: tc.filesInterval,
+					StartOnKanban:        true,
+				})
+			}()
+
+			waitForScreenText(t, scr, "Финальная карта")
+			keys <- Key{Code: KeyEnter}
+			waitForScreenText(t, scr, "[ревью] Финальная карта")
+
+			// Request closes while overview still lags at in_progress: neither meta-poll nor
+			// file-poll may cache done + stale [ревью] card; both must reload final cards.
+			closed.Store(true)
+			waitForScreenText(t, scr, "[готова] Финальная карта")
+
+			// Reopening ViewRequest without pressing 'r' must still show the final [готова] card.
+			keys <- Key{Code: KeyEsc}
+			waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
+			keys <- Key{Code: KeyEnter}
+			waitForScreenText(t, scr, "[готова] Финальная карта")
+
+			keys <- Key{Code: KeyRune, Rune: 'q'}
+			if err := <-doneCh; err != nil {
+				t.Fatalf("Run closure transition: %v", err)
+			}
 		})
-	}()
-
-	waitForScreenText(t, scr, "Финальная карта")
-	keys <- Key{Code: KeyEnter}
-	waitForScreenText(t, scr, "[ревью] Финальная карта")
-
-	// Request closes while overview still lags at in_progress: the combined poll must
-	// trigger a full reload instead of caching done + stale [ревью] card.
-	closed.Store(true)
-	waitForScreenText(t, scr, "[готова] Финальная карта")
-
-	// Reopening ViewRequest without pressing 'r' must still show the final [готова] card.
-	keys <- Key{Code: KeyEsc}
-	waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
-	keys <- Key{Code: KeyEnter}
-	waitForScreenText(t, scr, "[готова] Финальная карта")
-
-	keys <- Key{Code: KeyRune, Rune: 'q'}
-	if err := <-doneCh; err != nil {
-		t.Fatalf("Run closure transition: %v", err)
 	}
 }

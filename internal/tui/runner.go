@@ -355,7 +355,11 @@ func (r *runner) maybeStartRequestMetaPoll() {
 	req := cur.Request
 	act := Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: req.RequestID}
 	target := actionTargetKey(act)
-	if !r.isRequestMetaPollDue(target, req, time.Now()) {
+	now := time.Now()
+	if !r.isRequestMetaPollDue(target, req, now) {
+		return
+	}
+	if requestChildNeedsRetry(req, false) || r.wantRequestMetricsRefresh(target, req, false, now) {
 		return
 	}
 	if r.detailInFlight && r.detailTarget == target {
@@ -2360,7 +2364,7 @@ func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
 	if det.fetchedRequestMeta {
 		r.scheduleNextRequestMeta(r.detailTarget)
 		if !det.requestMetaErr && det.requestMeta != nil && r.requestMetaRequiresFullRefresh(det.requestID, det.requestMeta) {
-			// Do not promote or cache a mixed done snapshot; reload Request + children atomically.
+			// Do not promote or cache a mixed done snapshot; reload Request and children together.
 			r.enqueueFullRequestRefresh(det.requestID)
 			return
 		}

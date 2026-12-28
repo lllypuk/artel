@@ -156,9 +156,20 @@ func (r *runner) handleFilesResult(res requestFilesResult) error {
 		return nil
 	}
 	if res.freshReq != nil && requestFilesBindingSignature(cur.Request.Request) != requestFilesBindingSignature(res.freshReq) {
+		clearRequestFiles(cur.Request)
+		if r.filesNextAt == nil {
+			r.filesNextAt = make(map[string]time.Time)
+		}
+		if domain.IsRequestClosed(res.freshReq.State) || (cur.Request.Request != nil && cur.Request.Request.State != res.freshReq.State) {
+			// Do not replace d.Request with a terminal state while leaving pre-closure
+			// cards/reviews in place (which could be cached as done by a subsequent
+			// metrics-only poll). Back off file polling and trigger a full reload.
+			r.filesNextAt[res.requestID] = time.Now().Add(r.filesRefreshInterval)
+			r.refreshOpenRequestDetail(cur.Request, true)
+			return r.renderNow()
+		}
 		reqCopy := *res.freshReq
 		cur.Request.Request = &reqCopy
-		clearRequestFiles(cur.Request)
 		delete(r.filesNextAt, res.requestID)
 		if reqCopy.State == "in_progress" {
 			r.refreshOpenRequestDetail(cur.Request, true)

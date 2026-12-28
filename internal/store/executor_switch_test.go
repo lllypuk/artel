@@ -205,6 +205,19 @@ func assertOwnerShowV060Fields(t *testing.T, ownerReq domain.Request, pinnedSHA,
 	}
 }
 
+func insertTestCandidateCommitIntent(t *testing.T, s *Store, reqID, cardID string, attempt int, expectedTip, targetSHA, status, failureReason, ts string) string {
+	t.Helper()
+	id := uuid.NewV4().String()
+	if _, err := s.db.ExecContext(t.Context(), `INSERT INTO candidate_commit_intents
+ (id,request_id,card_id,card_version,claim,attempt_no,idempotency_key,summary,expected_tip,target_sha,status,failure_reason,created_at,updated_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, reqID, cardID, 2, uuid.NewV4().String(), attempt, uuid.NewV4().String(), "s", expectedTip, targetSHA, status, failureReason, ts, ts,
+	); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func TestReadShowRequestOwnerOnlyV060Projections(t *testing.T) {
 	ctx := t.Context()
 	s, err := Open(ctx, filepath.Join(t.TempDir(), "artel.sqlite"))
@@ -250,18 +263,20 @@ func TestReadShowRequestOwnerOnlyV060Projections(t *testing.T) {
 	}
 
 	// An aborted latest intent on an open request is surfaced to the owner with its failure reason.
-	abortID := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO candidate_commit_intents
- (id,request_id,card_id,card_version,claim,attempt_no,idempotency_key,summary,expected_tip,status,failure_reason,created_at,updated_at)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		abortID, req.ID, card.ID, 2, uuid.NewV4().String(), 3, uuid.NewV4().String(), "s", wsBaseSHA, "aborted", "ignored untracked file: build.log", "2026-12-28T16:05:00Z", "2026-12-28T16:06:00Z",
-	); err != nil {
-		t.Fatal(err)
-	}
+	abortID := insertTestCandidateCommitIntent(t, s, req.ID, card.ID, 3, wsBaseSHA, "", "aborted", "ignored untracked file: build.log", "2026-12-28T16:06:00Z")
 	ccAbort := readShowRequestOrFatal(t, s, domain.RequestOwner, req.ID).ActiveCandidateCommit
 	if ccAbort == nil || ccAbort.ID != abortID || ccAbort.Status != domain.CandidateCommitAborted || ccAbort.FailureReason != "ignored untracked file: build.log" {
 		t.Fatalf("expected aborted candidate commit summary, got %+v", ccAbort)
 	}
+
+	// A subsequent successful intent supersedes the older abort and clears ActiveCandidateCommit.
+	insertTestCandidateCommitIntent(t, s, req.ID, card.ID, 4, wsBaseSHA, targetSHA, "applied", "", "2026-12-28T16:08:00Z")
+	if ccSuperseded := readShowRequestOrFatal(t, s, domain.RequestOwner, req.ID).ActiveCandidateCommit; ccSuperseded != nil {
+		t.Fatalf("successful retry must clear prior aborted candidate commit, got %+v", ccSuperseded)
+	}
+
+	// Insert a fresh abort before closing the request to verify requestClosed hides it.
+	insertTestCandidateCommitIntent(t, s, req.ID, card.ID, 5, wsBaseSHA, "", "aborted", "second abort", "2026-12-28T16:10:00Z")
 
 	// Once the request is closed, an older aborted intent must no longer surface as ActiveCandidateCommit.
 	closedReq := readShowRequestOrFatal(t, s, domain.RequestOwner, req.ID)

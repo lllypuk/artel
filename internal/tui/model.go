@@ -247,6 +247,7 @@ type RequestDetail struct {
 	LoadError        string
 	RefreshError     string
 	Request          *domain.Request
+	MetaFailed       bool
 	Metrics          *store.RequestMetricsReport
 	MetricsFailed    bool
 	Cards            []domain.RequestCard
@@ -770,6 +771,7 @@ func (s *State) ApplyRequestDetailMeta(requestID string, fresh *domain.Request) 
 		reqCopy := *fresh
 		d.Request = &reqCopy
 		d.KnownState = reqCopy.State
+		d.MetaFailed = false
 		if !d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
 			d.RefreshError = ""
 		}
@@ -789,6 +791,7 @@ func (s *State) MarkRequestMetaRefreshError(requestID string) {
 		}
 		d := frame.Request
 		if d.Request != nil {
+			d.MetaFailed = true
 			d.RefreshError = "не удалось обновить: метаданные запроса (показаны прежние данные)"
 		}
 	}
@@ -814,7 +817,7 @@ func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.Reque
 			d.MetricsFailed = false
 			d.metricsStartedAt = startedAt
 			d.metricsOverview = overview
-			if !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
+			if !d.MetaFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
 				d.RefreshError = ""
 			}
 		}
