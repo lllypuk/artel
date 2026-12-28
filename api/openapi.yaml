@@ -2204,6 +2204,32 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectPreflightReport'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/smoke:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    post:
+      operationId: runProjectSmoke
+      summary: Run an explicit opt-in live ACP adapter smoke check for one project role (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                role:
+                  type: string
+                  enum: [developer, coordinator]
+                  default: developer
+      responses:
+        '200':
+          description: Sanitized live adapter smoke report or idempotent replay of the original run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectSmokeReport'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/worktrees/cleanup-preview:
     parameters: [{$ref: '#/components/parameters/ID'}]
     get:
@@ -5426,6 +5452,26 @@ components:
         issues:
           type: array
           items: {$ref: '#/components/schemas/ReadinessIssue'}
+    ProjectSmokeReport:
+      type: object
+      additionalProperties: false
+      required: [project_id, role, transport, ok, diagnosis, mcp_verified, duration_ms, message]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        role: {type: string, enum: [developer, coordinator]}
+        profile_name: {type: string}
+        profile_version: {type: string}
+        adapter_name: {type: string}
+        adapter_version: {type: string}
+        transport: {type: string, enum: [cli, mcp]}
+        ok: {type: boolean}
+        diagnosis:
+          type: string
+          enum: [ok, auth_missing, proxy_error, model_unavailable, mcp_blocked, adapter_crash, timeout, config_error, unknown_error]
+        mcp_verified: {type: boolean}
+        duration_ms: {type: integer, minimum: 0}
+        message: {type: string}
+        next_action: {type: string}
     ProjectPreflightReport:
       type: object
       additionalProperties: false

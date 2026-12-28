@@ -23,7 +23,7 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 )
 
-const mcpUsage = "Usage: artelctl mcp --endpoint URL --agent-file PATH [--status-file PATH]"
+const mcpUsage = "Usage: artelctl mcp (--endpoint URL --agent-file PATH | --probe-file PATH) [--status-file PATH]"
 
 const (
 	mcpProtocolVersion  = "2025-11-25"
@@ -163,9 +163,10 @@ func (w *mcpStatusWriter) recordMethod(method string) {
 func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("artelctl mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var endpoint, agentFile, statusFile string
+	var endpoint, agentFile, probeFile, statusFile string
 	fs.StringVar(&endpoint, "endpoint", "", "local loopback arteld URL")
 	fs.StringVar(&agentFile, "agent-file", "", "private per-turn assignment claim credential file")
+	fs.StringVar(&probeFile, "probe-file", "", "private smoke probe config file (probe-only mode, mutually exclusive with --endpoint/--agent-file)")
 	fs.StringVar(&statusFile, "status-file", "", "optional private status file for safe MCP lifecycle counters")
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return printOutput(out, mcpUsage)
@@ -174,7 +175,11 @@ func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	endpoint = strings.TrimSpace(endpoint)
 	agentFile = strings.TrimSpace(agentFile)
+	probeFile = strings.TrimSpace(probeFile)
 	statusFile = strings.TrimSpace(statusFile)
+	if probeFile != "" {
+		return runMCPProbeMode(in, out, errOut, endpoint, agentFile, probeFile, statusFile)
+	}
 	if endpoint == "" || local.Endpoint(endpoint) != nil {
 		return resultFail(errOut, "mcp", 2, "invalid loopback endpoint")
 	}
@@ -195,6 +200,27 @@ func mcpCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	status := newMCPStatusWriter(statusFile)
 	if err := serveMCPStdioWithStatus(in, out, client, grant, status); err != nil {
 		return resultFail(errOut, "mcp", 1, "MCP stdio transport failed")
+	}
+	return 0
+}
+
+func runMCPProbeMode(in io.Reader, out, errOut io.Writer, endpoint, agentFile, probeFile, statusFile string) int {
+	if endpoint != "" || agentFile != "" {
+		return resultFail(errOut, "mcp", 2, "probe-file cannot be combined with --endpoint or --agent-file")
+	}
+	if statusFile != "" && (!filepath.IsAbs(statusFile) || filepath.Clean(statusFile) == filepath.Clean(probeFile)) {
+		return resultFail(errOut, "mcp", 2, "status-file must be an absolute path distinct from probe-file")
+	}
+	cfg, err := loadMCPSmokeProbeConfig(probeFile)
+	if err != nil {
+		return resultFail(errOut, "mcp", 1, err.Error())
+	}
+	if statusFile != "" && filepath.Clean(statusFile) == filepath.Clean(cfg.AckFile) {
+		return resultFail(errOut, "mcp", 2, "status-file must differ from ack-file")
+	}
+	status := newMCPStatusWriter(statusFile)
+	if err := serveMCPProbeStdio(in, out, cfg, status); err != nil {
+		return resultFail(errOut, "mcp", 1, "MCP probe stdio transport failed")
 	}
 	return 0
 }

@@ -16,13 +16,16 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const readinessCheckTimeout = 15 * time.Second
+const (
+	readinessCheckTimeout = 15 * time.Second
+	projectSmokeTimeout   = 60 * time.Second
+)
 
 type projectListDTO struct {
 	Items []app.ProjectSummary `json:"items"`
 }
 
-func mountProjects(serverCtx context.Context, mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService, workspaces *app.RequestWorkspaces) {
+func mountProjects(serverCtx context.Context, mux *http.ServeMux, s *store.Store, readiness *app.ProjectReadiness, attachment *app.ProjectAttachmentService, smoke *app.ProjectSmokeService, workspaces *app.RequestWorkspaces) {
 	mux.HandleFunc("GET /v1/acp/profiles", func(w http.ResponseWriter, r *http.Request) {
 		handleListACPProfiles(w, r, attachment)
 	})
@@ -40,6 +43,9 @@ func mountProjects(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	})
 	mux.HandleFunc("GET /v1/projects/{id}/preflight", func(w http.ResponseWriter, r *http.Request) {
 		handleProjectPreflight(w, r, readiness)
+	})
+	mux.HandleFunc("POST /v1/projects/{id}/smoke", func(w http.ResponseWriter, r *http.Request) {
+		handleProjectSmoke(serverCtx, w, r, smoke)
 	})
 	mux.HandleFunc("GET /v1/projects/{id}/worktrees/cleanup-preview", func(w http.ResponseWriter, r *http.Request) {
 		handleWorktreeCleanupPreview(w, r, workspaces)
@@ -336,6 +342,73 @@ func handleProjectPreflight(w http.ResponseWriter, r *http.Request, readiness *a
 		return
 	}
 	send(w, http.StatusOK, data)
+}
+
+func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *http.Request, smoke *app.ProjectSmokeService) {
+	projectID := r.PathValue("id")
+	if !validNonNilUUID(projectID) {
+		publicError(w, domain.Invalid("canonical project UUID required"))
+		return
+	}
+	if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown query parameter"))
+		return
+	}
+	m, ok := resultMutation(r)
+	if !ok {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+		return
+	}
+	var body struct {
+		Role string `json:"role,omitempty"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 64*1024+1))
+	if err != nil {
+		publicError(w, domain.Invalid("cannot read request body"))
+		return
+	}
+	if len(raw) > 64*1024 {
+		publicError(w, domain.Invalid("request body too large"))
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		fields, decErr := decodeObject(raw)
+		if decErr != nil {
+			publicError(w, decErr)
+			return
+		}
+		for k := range fields {
+			if k != "role" {
+				publicError(w, domain.Invalid("unknown JSON field"))
+				return
+			}
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			publicError(w, domain.Invalid("invalid JSON body"))
+			return
+		}
+		if _, hasRole := fields["role"]; hasRole && body.Role == "" {
+			publicError(w, domain.Invalid("role must be non-empty when provided"))
+			return
+		}
+	}
+	if body.Role == "" {
+		body.Role = "developer"
+	}
+	if body.Role != "developer" && body.Role != "coordinator" {
+		publicError(w, domain.Invalid("role must be developer or coordinator"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(serverCtx, projectSmokeTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(projectSmokeTimeout + 5*time.Second))
+
+	res, err := smoke.Run(ctx, m.Key, projectID, body.Role)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, res.Status, res.Body)
 }
 
 func handleWorktreeCleanupPreview(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {

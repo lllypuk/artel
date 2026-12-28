@@ -150,6 +150,7 @@ func runResolvedDaemon(
 	}
 	readiness := app.NewProjectReadinessWithRuntime(database, opts.paths, instance, runtime)
 	projectAttachment := app.NewProjectAttachmentService(database, runtime, readiness, opts.paths, instance, checkLocks)
+	projectSmoke := app.NewProjectSmokeService(database, runtime, cleanupLock)
 	record, tlsConfig, err := local.NewDaemonTLS(listener.Addr().String(), instance)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize daemon identity")
@@ -200,7 +201,7 @@ func runResolvedDaemon(
 			}
 		}()
 	}
-	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, deliveryGroups, mergeTrain, claimActivity, token, opts.observerPath, out, checkLocks, publish, startAllWorkers)
+	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, projectSmoke, deliveryGroups, mergeTrain, claimActivity, token, opts.observerPath, out, checkLocks, publish, startAllWorkers)
 	cancel(nil)
 	var workerErr error
 	if done != nil {
@@ -236,6 +237,10 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		return nil, err
 	}
 	if err = database.RecoverACP(ctx); err != nil {
+		_ = cleanupLock.Close()
+		return nil, err
+	}
+	if err = database.RecoverProjectSmokeRuns(ctx); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}
@@ -277,7 +282,7 @@ func guardAdmission(check func() error, next http.Handler) http.Handler {
 	})
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, deliveryGroups *app.DeliveryGroupService, mergeTrain *app.MergeTrainService, claimActivity *app.ACPClaimActivityTracker, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, projectSmoke *app.ProjectSmokeService, deliveryGroups *app.DeliveryGroupService, mergeTrain *app.MergeTrainService, claimActivity *app.ACPClaimActivityTracker, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -296,7 +301,7 @@ func serveListeners(ctx context.Context, listener net.Listener, record local.Dae
 	if mergeTrain == nil {
 		mergeTrain = app.NewMergeTrainService(database, workspaces)
 	}
-	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithDeliveryGroups(deliveryGroups), api.WithMergeTrain(mergeTrain), api.WithClaimActivity(claimActivity)), record)
+	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithProjectSmoke(projectSmoke), api.WithDeliveryGroups(deliveryGroups), api.WithMergeTrain(mergeTrain), api.WithClaimActivity(claimActivity)), record)
 	server := &http.Server{BaseContext: baseContext, TLSConfig: tlsConfig, Handler: guardAdmission(checkLocks, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	if err = publish(); err != nil {
 		return err

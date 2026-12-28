@@ -1,0 +1,235 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/local"
+)
+
+func decodeStrictProbeJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
+const (
+	mcpSmokeProbeMarker = "artel_mcp_smoke_probe_v1"
+	mcpSmokeAckMarker   = "artel_mcp_smoke_ack_v1"
+	mcpSmokePingTool    = "artel_smoke_ping"
+)
+
+type mcpSmokeProbeConfig struct {
+	Marker  string `json:"marker"`
+	Nonce   string `json:"nonce"`
+	AckFile string `json:"ack_file"`
+}
+
+type mcpSmokeAckRecord struct {
+	Marker string `json:"marker"`
+	Nonce  string `json:"nonce"`
+}
+
+func loadMCPSmokeProbeConfig(probePath string) (mcpSmokeProbeConfig, error) {
+	if !filepath.IsAbs(probePath) {
+		return mcpSmokeProbeConfig{}, errors.New("probe-file must be an absolute path")
+	}
+	raw, err := local.ReadPrivateFile(probePath)
+	if err != nil {
+		return mcpSmokeProbeConfig{}, errors.New("cannot read private smoke probe file")
+	}
+	var cfg mcpSmokeProbeConfig
+	if err := decodeStrictProbeJSON(raw, &cfg); err != nil {
+		return mcpSmokeProbeConfig{}, errors.New("invalid smoke probe file")
+	}
+	if cfg.Marker != mcpSmokeProbeMarker || !isLowerHex64(cfg.Nonce) {
+		return mcpSmokeProbeConfig{}, errors.New("invalid smoke probe marker or nonce")
+	}
+	if !filepath.IsAbs(cfg.AckFile) || filepath.Clean(cfg.AckFile) == filepath.Clean(probePath) {
+		return mcpSmokeProbeConfig{}, errors.New("invalid smoke probe ack_file")
+	}
+	if filepath.Dir(filepath.Clean(cfg.AckFile)) != filepath.Dir(filepath.Clean(probePath)) {
+		return mcpSmokeProbeConfig{}, errors.New("smoke probe ack_file must stay inside probe directory")
+	}
+	return cfg, nil
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func smokeProbeToolDefs() []mcpToolDef {
+	return []mcpToolDef{
+		{
+			Name:        mcpSmokePingTool,
+			Description: "Confirm live MCP connectivity by echoing the single-use smoke probe nonce.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"nonce": map[string]any{"type": "string"},
+				},
+				"required":             []string{"nonce"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+func serveMCPProbeStdio(in io.Reader, out io.Writer, cfg mcpSmokeProbeConfig, status *mcpStatusWriter) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), mcpMaxFrameBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if err := handleMCPProbeFrame(out, line, cfg, status); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func writeMCPProbeFrame(out io.Writer, resp mcpRPCResponse) error {
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(append(raw, '\n'))
+	return err
+}
+
+func handleMCPProbeFrame(out io.Writer, line []byte, cfg mcpSmokeProbeConfig, status *mcpStatusWriter) error {
+	var req mcpRPCRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		return writeMCPProbeFrame(out, mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32700, Message: "invalid JSON"},
+		})
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		if len(bytes.TrimSpace(req.ID)) == 0 {
+			return nil
+		}
+		return writeMCPProbeFrame(out, mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32600, Message: "invalid JSON-RPC request"},
+		})
+	}
+	if len(bytes.TrimSpace(req.ID)) == 0 {
+		// JSON-RPC notification (e.g. notifications/initialized): no response.
+		return nil
+	}
+	status.recordMethod(req.Method)
+	resp := dispatchMCPProbeRequest(req, cfg)
+	return writeMCPProbeFrame(out, resp)
+}
+
+func dispatchMCPProbeRequest(req mcpRPCRequest, cfg mcpSmokeProbeConfig) mcpRPCResponse {
+	switch req.Method {
+	case "initialize":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": mcpProtocolVersion,
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "artel-smoke-probe", "version": artelctlVersion},
+			},
+		}
+	case "ping":
+		return mcpRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+	case "tools/list":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"tools": smokeProbeToolDefs()},
+		}
+	case "tools/call":
+		return handleMCPProbeToolCall(req.ID, req.Params, cfg)
+	default:
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32601, Message: "method not supported by smoke probe bridge"},
+		}
+	}
+}
+
+func handleMCPProbeToolCall(id json.RawMessage, rawParams json.RawMessage, cfg mcpSmokeProbeConfig) mcpRPCResponse {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := decodeStrictProbeJSON(rawParams, &params); err != nil {
+		return mcpRPCResponse{JSONRPC: "2.0", ID: id, Error: &mcpRPCError{Code: -32602, Message: "invalid tool call parameters"}}
+	}
+	if params.Name != mcpSmokePingTool {
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: mcpToolCallResult{
+				Content: []mcpContentBlock{{Type: "text", Text: `{"error":"tool not permitted in smoke probe mode"}`}},
+				IsError: true,
+			},
+		}
+	}
+	var args map[string]any
+	if err := decodeStrictProbeJSON(params.Arguments, &args); err != nil || len(args) != 1 {
+		return mcpProbeToolError(id, "artel_smoke_ping requires exactly one string argument: nonce")
+	}
+	nonceVal, ok := args["nonce"].(string)
+	if !ok || strings.TrimSpace(nonceVal) != cfg.Nonce {
+		return mcpProbeToolError(id, "smoke probe nonce mismatch")
+	}
+	ackBytes, err := json.Marshal(mcpSmokeAckRecord{Marker: mcpSmokeAckMarker, Nonce: cfg.Nonce})
+	if err != nil {
+		return mcpProbeToolError(id, "cannot encode smoke ack")
+	}
+	if err := local.WritePrivateFile(cfg.AckFile, ackBytes, true); err != nil {
+		return mcpProbeToolError(id, "cannot record smoke probe ack")
+	}
+	respText, _ := json.Marshal(map[string]any{"ok": true, "nonce": cfg.Nonce})
+	return mcpRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: mcpToolCallResult{
+			Content: []mcpContentBlock{{Type: "text", Text: string(respText)}},
+		},
+	}
+}
+
+func mcpProbeToolError(id json.RawMessage, msg string) mcpRPCResponse {
+	payload, _ := json.Marshal(map[string]string{"error": msg})
+	return mcpRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: mcpToolCallResult{
+			Content: []mcpContentBlock{{Type: "text", Text: string(payload)}},
+			IsError: true,
+		},
+	}
+}

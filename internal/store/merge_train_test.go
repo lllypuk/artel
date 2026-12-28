@@ -95,7 +95,7 @@ func TestMergeTrainMigrationV41ToV42AndFailClosedFuture(t *testing.T) {
 		t.Fatalf("user_version=%d schemaVersion=%d err=%v", ver, schemaVersion, err)
 	}
 	// Simulate a clean v41 database by dropping v42+ tables and setting user_version=41.
-	for _, tbl := range []string{"request_pinned_bases", "merge_train_ref_intents", "merge_train_revisions", "merge_train_intents", "merge_train_attempts", "merge_train_items"} {
+	for _, tbl := range []string{"project_smoke_runs", "request_pinned_bases", "merge_train_ref_intents", "merge_train_revisions", "merge_train_intents", "merge_train_attempts", "merge_train_items"} {
 		if _, err := s.db.ExecContext(t.Context(), "DROP TABLE IF EXISTS "+tbl); err != nil {
 			t.Fatalf("drop %s: %v", tbl, err)
 		}
