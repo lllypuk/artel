@@ -761,18 +761,47 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	if item.Kind == "card" && item.RequestState != "" {
 		reqBadge += " (" + requestStateRU(item.RequestState) + ")"
 	}
-	title := SanitizeInline(RedactSecret(item.Title, secret))
-	if displayID := item.DisplayShortID(); displayID > 0 {
-		title = fmt.Sprintf("#%d %s", displayID, title)
-	}
-	head := fmt.Sprintf(" Выбрано: %s · %s · [%s] · запрос %s",
-		title, stage, SanitizeInline(item.ProjectName), reqBadge)
+	head := formatTaskPreviewHead(item, stage, reqBadge, width, secret)
 	details := formatTaskPreviewDetails(item, t.FetchedAt, now, secret)
 	lines := []styledLine{{text: head, style: ansiBold}}
 	for _, dl := range packTaskPreviewDetailLines(details, width) {
 		lines = append(lines, styledLine{text: dl, style: ansiCyan})
 	}
 	return lines
+}
+
+func formatTaskPreviewHead(item store.KanbanTaskItem, stage, reqBadge string, width int, secret string) string {
+	title := SanitizeInline(RedactSecret(item.Title, secret))
+	minTitle := 12
+	if displayID := item.DisplayShortID(); displayID > 0 {
+		prefixNum := fmt.Sprintf("#%d ", displayID)
+		title = prefixNum + title
+		minTitle = max(minTitle, len(prefixNum)+6)
+	}
+	proj := SanitizeInline(item.ProjectName)
+	const lead = " Выбрано: "
+	suffix := fmt.Sprintf(" · %s · [%s] · запрос %s", stage, proj, reqBadge)
+	full := lead + title + suffix
+	if width <= 0 || DisplayWidth(full) <= width {
+		return full
+	}
+	// Reserve room for the trailing parent request badge so long card titles or
+	// project names never clip #N / запрос #M off narrow terminals.
+	availTitle := width - DisplayWidth(lead) - DisplayWidth(suffix)
+	if availTitle < minTitle && DisplayWidth(proj) > 10 {
+		proj = Truncate(proj, 10)
+		suffix = fmt.Sprintf(" · %s · [%s] · запрос %s", stage, proj, reqBadge)
+		availTitle = width - DisplayWidth(lead) - DisplayWidth(suffix)
+	}
+	if availTitle < minTitle {
+		compactSuffix := " · запрос " + reqBadge
+		availCompact := width - DisplayWidth(lead) - DisplayWidth(compactSuffix)
+		if availCompact >= 6 {
+			return lead + Truncate(title, availCompact) + compactSuffix
+		}
+		return lead + title + compactSuffix
+	}
+	return lead + Truncate(title, availTitle) + suffix
 }
 
 func packTaskPreviewDetailLines(details []string, width int) []string {

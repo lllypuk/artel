@@ -279,22 +279,27 @@ func (c *artelClient) resolveRequestRef(ctx context.Context, raw string) (domain
 	if err := c.getJSON(ctx, "/v1/requests/by-number/"+trimmed, &out); err != nil {
 		return domain.RequestNumberLookup{}, err
 	}
-	if out.ShortID != n || !isCanonicalUUID(out.RequestID) {
+	return validateResolvedNumberLookup(n, out)
+}
+
+func validateResolvedNumberLookup(n int64, out domain.RequestNumberLookup) (domain.RequestNumberLookup, error) {
+	if out.ShortID != n || !isCanonicalUUID(out.RequestID) || !isCanonicalUUID(out.ProjectID) || strings.TrimSpace(out.State) == "" {
 		return domain.RequestNumberLookup{}, fmt.Errorf("некорректный ответ arteld при разрешении #%d", n)
 	}
 	switch out.Kind {
 	case domain.RequestNumberKindCard:
-		if !isCanonicalUUID(out.CardID) || out.RequestShortID <= 0 {
-			return domain.RequestNumberLookup{}, fmt.Errorf("неполный ответ arteld для карточки #%d (требуются card_id и request_short_id)", n)
+		if !isCanonicalUUID(out.CardID) || out.RequestShortID <= 0 || out.RequestShortID == out.ShortID {
+			return domain.RequestNumberLookup{}, fmt.Errorf("неполный или противоречивый ответ arteld для карточки #%d", n)
 		}
 	case "", domain.RequestNumberKindRequest:
-		if out.CardID != "" {
-			return domain.RequestNumberLookup{}, fmt.Errorf("противоречивый ответ arteld для #%d: card_id без kind=card", n)
+		if out.CardID != "" || out.CardTitle != "" || out.CardStage != "" {
+			return domain.RequestNumberLookup{}, fmt.Errorf("противоречивый ответ arteld для #%d: карточные поля без kind=card", n)
+		}
+		if out.RequestShortID != 0 && out.RequestShortID != out.ShortID {
+			return domain.RequestNumberLookup{}, fmt.Errorf("противоречивый ответ arteld для #%d: request_short_id=%d не совпадает с short_id", n, out.RequestShortID)
 		}
 		out.Kind = domain.RequestNumberKindRequest
-		if out.RequestShortID == 0 {
-			out.RequestShortID = out.ShortID
-		}
+		out.RequestShortID = out.ShortID
 	default:
 		return domain.RequestNumberLookup{}, fmt.Errorf("неизвестный тип объекта %q для #%d", out.Kind, n)
 	}

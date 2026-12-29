@@ -160,15 +160,7 @@ func TestV46MigrationFromV45PreservesGapsBackfillsNonDirectCardsAndReopenVacuum(
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
 		t.Fatalf("upgraded user_version=%d want %d err=%v", ver, schemaVersion, err)
 	}
-	fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fkRows.Next() {
-		t.Fatal("PRAGMA foreign_key_check failed after v46 upgrade")
-	}
-	_ = fkRows.Close()
-
+	assertV46ForeignKeysDeclaredAndEnforced(t, s)
 	assertV46BackfillAndSequence(t, s, f)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -240,6 +232,48 @@ func assertV46ReopenVacuumAndPostUpgrade(t *testing.T, dbPath string) {
 	}
 }
 
+func assertV46ForeignKeysDeclaredAndEnforced(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := t.Context()
+	fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fkRows.Next() {
+		t.Fatal("PRAGMA foreign_key_check failed after v46 upgrade")
+	}
+	_ = fkRows.Close()
+
+	listRows, err := s.db.QueryContext(ctx, `SELECT "table", "from", "to" FROM pragma_foreign_key_list('request_numbers')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listRows.Close() }()
+	var hasReqFK, hasCardFK bool
+	for listRows.Next() {
+		var tbl, fromCol, toCol string
+		if err := listRows.Scan(&tbl, &fromCol, &toCol); err != nil {
+			t.Fatal(err)
+		}
+		if tbl == "work_requests" && fromCol == "request_id" && toCol == "id" {
+			hasReqFK = true
+		}
+		if tbl == "request_cards" && fromCol == "card_id" && toCol == "id" {
+			hasCardFK = true
+		}
+	}
+	if !hasReqFK || !hasCardFK {
+		t.Fatalf("request_numbers missing expected foreign keys: req=%v card=%v", hasReqFK, hasCardFK)
+	}
+	// Orphan request_id and card_id inserts must be rejected by foreign keys.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_numbers(request_id) VALUES(?)`, uuid.NewV4().String()); err == nil {
+		t.Fatal("expected FK rejection for orphan request_id")
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_numbers(card_id) VALUES(?)`, uuid.NewV4().String()); err == nil {
+		t.Fatal("expected FK rejection for orphan card_id")
+	}
+}
+
 func TestV46MigrationEmptyRollbackAndCorruptedSchemaFailClosed(t *testing.T) {
 	ctx := t.Context()
 
@@ -284,42 +318,71 @@ PRAGMA user_version=45;`); err != nil {
 	}
 	_ = upgraded.Close()
 
-	// 2. Corrupted v45 DB rolls back atomically to user_version=45.
-	rollbackPath := filepath.Join(t.TempDir(), "v46-rollback.sqlite")
-	sr, err := Open(ctx, rollbackPath)
+	assertV46AtomicRollbackInsideMigration(t)
+	assertCorruptedV46SchemaFailClosed(t)
+}
+
+func assertV46AtomicRollbackInsideMigration(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	// Valid v45 fixture that passes migrateV45 and rebuilds request_numbers inside
+	// migrateV46, then overflows sqlite_sequence (MaxInt64) during v46 card backfill!
+	f := seedV45FixtureWithGapsForV46Test(t)
+	raw, err := Open(ctx, filepath.Join(t.TempDir(), "seed-overflow.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sr.db.ExecContext(ctx, `
-DROP TABLE request_numbers;
-CREATE TABLE request_numbers(bad_col TEXT);
-PRAGMA user_version=45;`); err != nil {
+	if _, err := raw.db.ExecContext(ctx, `ATTACH DATABASE ? AS target`, f.dbPath); err != nil {
 		t.Fatal(err)
 	}
-	_ = sr.Close()
-	if _, err := OpenWithoutFreshTemplateForTest(ctx, rollbackPath); err == nil {
-		t.Fatal("expected v45->v46 migration failure on corrupted request_numbers")
+	if _, err := raw.db.ExecContext(ctx, `UPDATE target.sqlite_sequence SET seq=9223372036854775807 WHERE name='request_numbers'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	if _, err := OpenWithoutFreshTemplateForTest(ctx, f.dbPath); err == nil {
+		t.Fatal("expected v46 backfill overflow to fail and roll back migration")
 	}
 	probe, err := Open(ctx, filepath.Join(t.TempDir(), "probe.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = probe.Close() }()
-	if _, err := probe.db.ExecContext(ctx, `ATTACH DATABASE ? AS rolled`, rollbackPath); err != nil {
+	if _, err := probe.db.ExecContext(ctx, `ATTACH DATABASE ? AS rolled`, f.dbPath); err != nil {
 		t.Fatal(err)
 	}
-	var rolledVer int
+	var rolledVer, hasCardCol, stagingTbl, rowCount int
+	var rolledSeq int64
 	if err := probe.db.QueryRowContext(ctx, `PRAGMA rolled.user_version`).Scan(&rolledVer); err != nil || rolledVer != 45 {
 		t.Fatalf("expected rolled-back user_version=45, got %d err=%v", rolledVer, err)
 	}
+	if err := probe.db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('request_numbers','rolled') WHERE name='card_id'`).Scan(&hasCardCol); err != nil || hasCardCol != 0 {
+		t.Fatalf("expected original v45 request_numbers without card_id after rollback, got %d err=%v", hasCardCol, err)
+	}
+	if err := probe.db.QueryRowContext(ctx, `SELECT count(*) FROM rolled.sqlite_master WHERE type='table' AND name='request_numbers_v45'`).Scan(&stagingTbl); err != nil || stagingTbl != 0 {
+		t.Fatalf("staging table request_numbers_v45 leaked after rollback: %d err=%v", stagingTbl, err)
+	}
+	if err := probe.db.QueryRowContext(ctx, `SELECT count(*) FROM rolled.request_numbers`).Scan(&rowCount); err != nil || rowCount != 3 {
+		t.Fatalf("original v45 request_numbers rows altered by rollback: got %d want 3 err=%v", rowCount, err)
+	}
+	if err := probe.db.QueryRowContext(ctx, `SELECT seq FROM rolled.sqlite_sequence WHERE name='request_numbers'`).Scan(&rolledSeq); err != nil || rolledSeq != 9223372036854775807 {
+		t.Fatalf("original sqlite_sequence altered by rollback: got %d err=%v", rolledSeq, err)
+	}
+}
 
-	// 3. Corrupted DB claiming v46 (missing card_id index or missing CHECK) fails closed on Open.
+func assertCorruptedV46SchemaFailClosed(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
 	for _, tc := range []struct {
 		name string
 		sql  string
 	}{
 		{"missing_card_index", `DROP INDEX request_numbers_card_id_idx;`},
-		{"missing_check_constraint", `DROP TABLE request_numbers; CREATE TABLE request_numbers(short_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, card_id TEXT); CREATE UNIQUE INDEX request_numbers_request_id_idx ON request_numbers(request_id) WHERE request_id IS NOT NULL; CREATE UNIQUE INDEX request_numbers_card_id_idx ON request_numbers(card_id) WHERE card_id IS NOT NULL;`},
+		{"non_unique_card_index", `DROP INDEX request_numbers_card_id_idx; CREATE INDEX request_numbers_card_id_idx ON request_numbers(card_id) WHERE card_id IS NOT NULL;`},
+		{"non_partial_card_index", `DROP INDEX request_numbers_card_id_idx; CREATE UNIQUE INDEX request_numbers_card_id_idx ON request_numbers(card_id);`},
+		{"missing_check_constraint", `DROP TABLE request_numbers; CREATE TABLE request_numbers(short_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT REFERENCES work_requests(id), card_id TEXT REFERENCES request_cards(id)); CREATE UNIQUE INDEX request_numbers_request_id_idx ON request_numbers(request_id) WHERE request_id IS NOT NULL; CREATE UNIQUE INDEX request_numbers_card_id_idx ON request_numbers(card_id) WHERE card_id IS NOT NULL;`},
+		{"wrong_check_constraint", `DROP TABLE request_numbers; CREATE TABLE request_numbers(short_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT REFERENCES work_requests(id), card_id TEXT REFERENCES request_cards(id), CHECK(request_id IS NOT NULL)); CREATE UNIQUE INDEX request_numbers_request_id_idx ON request_numbers(request_id) WHERE request_id IS NOT NULL; CREATE UNIQUE INDEX request_numbers_card_id_idx ON request_numbers(card_id) WHERE card_id IS NOT NULL;`},
+		{"missing_foreign_keys", `DROP TABLE request_numbers; CREATE TABLE request_numbers(short_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, card_id TEXT, CHECK((request_id IS NOT NULL AND card_id IS NULL) OR (request_id IS NULL AND card_id IS NOT NULL))); CREATE UNIQUE INDEX request_numbers_request_id_idx ON request_numbers(request_id) WHERE request_id IS NOT NULL; CREATE UNIQUE INDEX request_numbers_card_id_idx ON request_numbers(card_id) WHERE card_id IS NOT NULL;`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), tc.name+".sqlite")
@@ -487,18 +550,38 @@ func assertV46KanbanAndLookup(
 	if k2.CardShortID != 4 || k2.RequestShortID != 2 || k2.DisplayShortID() != 4 || len(k2.CardDependencies) != 1 || k2.CardDependencies[0].CardShortID != 3 {
 		t.Fatalf("kanban c2=%+v want card=4 req=2 dep=3", k2)
 	}
-	assertV46CardLookup(t, s, coordReq.ID, c1.ID)
+	assertV46CardLookup(t, s, coordReq, c1)
 }
 
-func assertV46CardLookup(t *testing.T, s *Store, coordReqID, cardID string) {
+func assertV46CardLookup(t *testing.T, s *Store, coordReq domain.Request, c1 domain.RequestCard) {
 	t.Helper()
-	// LookupRequestByNumber resolves card #3 with parent request #2 and state in_progress.
-	lkp, err := s.LookupRequestByNumber(t.Context(), 3)
+	ctx := t.Context()
+	// Live move of a numbered card MUST preserve short_id on the response while
+	// NEVER persisting short_id inside request_cards.record JSON!
+	moveRes, err := s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: c1.ID, RequestID: coordReq.ID, CardID: c1.ID}, uuid.NewV4().String(), RequestInput{
+		State: "development", ExpectedVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("move numbered card: %v", err)
+	}
+	var moved domain.RequestCard
+	if err := json.Unmarshal(moveRes.Body, &moved); err != nil || moved.ShortID != 3 || moved.State != "development" {
+		t.Fatalf("move response must retain short_id=3: got %+v err=%v", moved, err)
+	}
+	var storedCardJSON string
+	if err := s.db.QueryRowContext(ctx, `SELECT record FROM request_cards WHERE id=?`, c1.ID).Scan(&storedCardJSON); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(storedCardJSON, `"short_id"`) {
+		t.Fatalf("request_cards.record persisted short_id after live move: %s", storedCardJSON)
+	}
+	// LookupRequestByNumber resolves card #3 with updated stage=development and parent #2.
+	lkp, err := s.LookupRequestByNumber(ctx, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if lkp.Kind != domain.RequestNumberKindCard || lkp.ShortID != 3 || lkp.RequestShortID != 2 ||
-		lkp.RequestID != coordReqID || lkp.CardID != cardID || lkp.CardTitle != "Card A" || lkp.CardStage != "planned" || lkp.State != "in_progress" {
+		lkp.RequestID != coordReq.ID || lkp.CardID != c1.ID || lkp.CardTitle != "Card A" || lkp.CardStage != "development" || lkp.State != "in_progress" {
 		t.Fatalf("unexpected card lookup: %+v", lkp)
 	}
 }

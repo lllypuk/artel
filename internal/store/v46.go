@@ -106,20 +106,116 @@ func requireV46SchemaTx(ctx context.Context, tx *sql.Tx) error {
 	if err := requireSchemaQueries(ctx, tx, v46SchemaQueries, "invalid v46 unified request/card numbers schema"); err != nil {
 		return err
 	}
+	if err := requireV46RequestNumbersTableSQL(ctx, tx); err != nil {
+		return err
+	}
+	if err := requireV46RequestNumbersForeignKeys(ctx, tx); err != nil {
+		return err
+	}
+	return requireV46RequestNumbersIndexes(ctx, tx)
+}
+
+func normalizeSQLForCheck(raw string) string {
+	return strings.Join(strings.Fields(strings.ToUpper(raw)), " ")
+}
+
+func requireV46RequestNumbersTableSQL(ctx context.Context, tx *sql.Tx) error {
 	var tableSQL string
 	err := tx.QueryRowContext(ctx, `SELECT coalesce(sql,'') FROM sqlite_master WHERE type='table' AND name='request_numbers'`).Scan(&tableSQL)
 	if err != nil {
 		return errors.New("invalid v46 unified request/card numbers schema")
 	}
-	upperSQL := strings.ToUpper(tableSQL)
-	if !strings.Contains(upperSQL, "AUTOINCREMENT") || !strings.Contains(upperSQL, "CHECK") {
+	norm := normalizeSQLForCheck(tableSQL)
+	if !strings.Contains(norm, "AUTOINCREMENT") ||
+		!strings.Contains(norm, "CHECK") ||
+		!strings.Contains(norm, "REQUEST_ID IS NOT NULL AND CARD_ID IS NULL") ||
+		!strings.Contains(norm, "REQUEST_ID IS NULL AND CARD_ID IS NOT NULL") {
 		return errors.New("invalid v46 unified request/card numbers schema")
 	}
-	var idxCount int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master
- WHERE type='index' AND tbl_name='request_numbers'
-   AND name IN ('request_numbers_request_id_idx','request_numbers_card_id_idx')`).Scan(&idxCount)
-	if err != nil || idxCount != 2 {
+	return nil
+}
+
+func requireV46RequestNumbersForeignKeys(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT "table", "from", "to" FROM pragma_foreign_key_list('request_numbers')`)
+	if err != nil {
+		return errors.New("invalid v46 unified request/card numbers schema")
+	}
+	defer func() { _ = rows.Close() }()
+	var hasReqFK, hasCardFK bool
+	for rows.Next() {
+		var tbl, fromCol, toCol string
+		if err := rows.Scan(&tbl, &fromCol, &toCol); err != nil {
+			return errors.New("invalid v46 unified request/card numbers schema")
+		}
+		if tbl == "work_requests" && fromCol == "request_id" && toCol == "id" {
+			hasReqFK = true
+		}
+		if tbl == "request_cards" && fromCol == "card_id" && toCol == "id" {
+			hasCardFK = true
+		}
+	}
+	if rows.Err() != nil || !hasReqFK || !hasCardFK {
+		return errors.New("invalid v46 unified request/card numbers schema")
+	}
+	return nil
+}
+
+func requireV46RequestNumbersIndexes(ctx context.Context, tx *sql.Tx) error {
+	specs := []struct {
+		name      string
+		col       string
+		predicate string
+		infoSQL   string
+	}{
+		{
+			name:      "request_numbers_request_id_idx",
+			col:       "request_id",
+			predicate: "REQUEST_ID IS NOT NULL",
+			infoSQL:   `SELECT name FROM pragma_index_info('request_numbers_request_id_idx')`,
+		},
+		{
+			name:      "request_numbers_card_id_idx",
+			col:       "card_id",
+			predicate: "CARD_ID IS NOT NULL",
+			infoSQL:   `SELECT name FROM pragma_index_info('request_numbers_card_id_idx')`,
+		},
+	}
+	for _, sp := range specs {
+		var uniqueFlag, partialFlag int
+		var idxSQL string
+		err := tx.QueryRowContext(ctx, `SELECT il."unique", il.partial, coalesce(sm.sql,'')
+ FROM pragma_index_list('request_numbers') il
+ JOIN sqlite_master sm ON sm.type='index' AND sm.tbl_name='request_numbers' AND sm.name=il.name
+ WHERE il.name=?`, sp.name).Scan(&uniqueFlag, &partialFlag, &idxSQL)
+		if err != nil || uniqueFlag != 1 || partialFlag != 1 {
+			return errors.New("invalid v46 unified request/card numbers schema")
+		}
+		norm := normalizeSQLForCheck(idxSQL)
+		if !strings.Contains(norm, "WHERE "+sp.predicate) {
+			return errors.New("invalid v46 unified request/card numbers schema")
+		}
+		if err := requireSingleIndexColumnTx(ctx, tx, sp.infoSQL, sp.col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requireSingleIndexColumnTx(ctx context.Context, tx *sql.Tx, query, wantCol string) error {
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return errors.New("invalid v46 unified request/card numbers schema")
+	}
+	defer func() { _ = rows.Close() }()
+	var cols []string
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return errors.New("invalid v46 unified request/card numbers schema")
+		}
+		cols = append(cols, col)
+	}
+	if rows.Err() != nil || len(cols) != 1 || cols[0] != wantCol {
 		return errors.New("invalid v46 unified request/card numbers schema")
 	}
 	return nil

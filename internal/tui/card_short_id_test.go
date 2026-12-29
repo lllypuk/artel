@@ -106,3 +106,30 @@ func TestKanbanUniqueCardShortIDsPreviewTreeDiffAndRequestDetails(t *testing.T) 
 		}
 	}
 }
+
+func TestKanbanNarrowSelectionPreviewPreservesParentShortIDWithLongTitle(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	s := NewState("http://127.0.0.1:7331")
+	s.Status = StatusFresh
+	s.HasSnapshot = true
+	_ = s.openKanbanTasks("")
+	kt := s.CurrentView().KanbanTasks
+
+	c1 := kanbanCard1
+	longTitle := "Очень длинное название карточки больше восьмидесяти символов для проверки сохранения номера родительского запроса на узком экране"
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey: kt.queryKey(0), FetchedAt: now,
+		Report: store.KanbanTasksReport{
+			AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(),
+			Tasks: []store.KanbanTaskItem{{
+				ID: "card:" + c1, Kind: "card", ProjectID: kanbanProjA, ProjectName: "LongProjectNameAlpha",
+				RequestID: kanbanReq1, RequestShortID: 27, RequestGoal: "Epic feature", RequestState: "in_progress",
+				CardID: &c1, CardShortID: 28, Title: longTitle, BoardStage: "development", StageDetail: "development",
+			}},
+		},
+	})
+	narrow := strings.Join(RenderPlainLines(s, 80, 24, now), "\n")
+	if !strings.Contains(narrow, "Выбрано: #28") || !strings.Contains(narrow, "запрос #27 ("+ShortID(kanbanReq1)+")") {
+		t.Fatalf("80-col narrow selection preview clipped card #28 or parent #27:\n%s", narrow)
+	}
+}

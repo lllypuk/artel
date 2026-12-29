@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"uuid"
 
@@ -40,9 +41,12 @@ func runGitInDir(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func newDiffAcceptFixtureServer(t *testing.T, repoDir, baseSHA, resultSHA, projID, rootReqID, reqID, cardID string, lastDiffScope *string) http.Handler {
+func newDiffAcceptFixtureServer(t *testing.T, repoDir, baseSHA, resultSHA, projID, rootReqID, reqID, cardID string, lastDiffScope *string, postCalls *atomic.Int32) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+		}
 		switch r.URL.Path {
 		case "/healthz":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -110,7 +114,8 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	reqID := uuid.NewV4().String()
 	cardID := uuid.NewV4().String()
 	var lastDiffScope string
-	srv := localtest.NewServer(t, newDiffAcceptFixtureServer(t, repoDir, baseSHA, resultSHA, projID, rootReqID, reqID, cardID, &lastDiffScope))
+	var postCalls atomic.Int32
+	srv := localtest.NewServer(t, newDiffAcceptFixtureServer(t, repoDir, baseSHA, resultSHA, projID, rootReqID, reqID, cardID, &lastDiffScope, &postCalls))
 	defer srv.Close()
 	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
 		return localtest.Daemon(t, srv.URL), nil
@@ -125,7 +130,7 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 		t.Fatalf("unexpected diff output: scope=%q out=%q", lastDiffScope, out.String())
 	}
 
-	assertCardDiffAndAcceptGuards(t, repoDir, tokFile, reqID)
+	assertCardDiffAndAcceptGuards(t, repoDir, tokFile, reqID, &postCalls)
 
 	// 2. artel accept #12 on clean fast-forward checkout prints git -C <quoted-root> merge --ff-only <full-sha> + follow-up ancestor warning, without modifying HEAD.
 	out.Reset()
@@ -153,7 +158,7 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	assertAcceptRejectionsAndDivergence(t, repoDir, tokFile, resultSHA)
 }
 
-func assertCardDiffAndAcceptGuards(t *testing.T, repoDir, tokFile, reqID string) {
+func assertCardDiffAndAcceptGuards(t *testing.T, repoDir, tokFile, reqID string, postCalls *atomic.Int32) {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	// artel diff #13 (card of #12): text prints explicit card+parent header; --json prints pure JSON.
@@ -173,12 +178,14 @@ func assertCardDiffAndAcceptGuards(t *testing.T, repoDir, tokFile, reqID string)
 		t.Fatalf("card diff --json must output pure RequestDiffPatch JSON, got err=%v out=%q", err, out.String())
 	}
 
-	// artel accept #13 (card of #12) MUST fail closed directing to parent request #12 (no git merge command).
+	// artel accept #13 (card of #12) MUST fail closed with 0 POSTs, preserving --root/--token-file and `--`.
 	out.Reset()
 	errOut.Reset()
-	if rc := acceptCmd([]string{"13", "--root", repoDir, "--token-file", tokFile}, &out, &errOut); rc != 1 ||
-		strings.Contains(out.String(), "merge --") || !strings.Contains(errOut.String(), "artel accept 12") {
-		t.Fatalf("card accept must fail closed with parent hint: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	rc := acceptCmd([]string{"13", "--root", repoDir, "--token-file", tokFile}, &out, &errOut)
+	wantHint := "artel accept --root " + shellQuote(repoDir) + " --token-file " + shellQuote(tokFile) + " -- '12'"
+	if rc != 1 || postCalls.Load() != 0 || strings.Contains(out.String(), "merge --") || !strings.Contains(errOut.String(), wantHint) {
+		t.Fatalf("card accept must fail closed with 0 POSTs and full hint %q: rc=%d posts=%d out=%q err=%q",
+			wantHint, rc, postCalls.Load(), out.String(), errOut.String())
 	}
 }
 

@@ -7,7 +7,7 @@
 | Понять продукт и роль владельца | [Artel и закрытый пилот](../PRODUCT.md) · [История изменений](../CHANGELOG.md) |
 | Посмотреть целевую архитектуру и канбан в TUI | [Целевая архитектура](architecture/target.md) · [Канбан в TUI](tui.md) |
 | Посмотреть будущий WebUI владельца | [Макеты, сценарии и критерии приёмки](webui/README.md) · [Локальный HTML-прототип](webui/artel.html) |
-| Разобраться в очереди, ролях, `review_flow_v1`, схеме v46 и восстановлении | [Архитектура Artel v3](architecture/README.md) |
+| Разобраться в очереди, ролях, `review_flow_v1`, схеме v46 и восстановлении | [Архитектура Artel v3](architecture/README.md) · [Нумерация `#N` и хелперы v46](development.md#build-and-run) |
 | Собрать сервис и запустить изолированный экземпляр | [Инструменты и проверки](development.md#toolchain-and-gates) · [Запуск демона и CLI](development.md#isolated-cli-example) |
 | Подключить проект, проверить готовность и убрать влитые worktree | [Настройка через `artelctl init`](development.md#guided-setup-and-attachment-with-artelctl-init) · [Профили ACP и `readiness`](development.md#autonomous-requests-through-acp) · [Предпроверка `preflight` и очистка `worktrees`](development.md#non-executing-preflight-and-confirmed-merged-worktree-cleanup-projects-preflight-projects-worktrees) |
 | Подать запрос, задать приёмочные проверки и продолжить от проверенного SHA | [Карточки, канал, решения и восстановление](development.md#submit-follow-and-recover-a-request) · [Приёмочные проверки (`checks`, `run-checks`, `waive-check`)](development.md#pre-close-required-acceptance-checks-requests-checks-run-checks-waive-check) · [Продолжения (`follow-up`, `chain`)](development.md#follow-up-requests-from-verified-resultrevision-requests-follow-up-requests-chain) |

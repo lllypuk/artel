@@ -86,7 +86,7 @@ func reworkCmd(args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	if isCardRef(ref) {
-		return printReworkRejectedForCard(errOut, ref, opts.comment)
+		return printReworkRejectedForCard(errOut, ref, opts)
 	}
 	label := formatRefLabel(ref)
 	retryRefArg := ref.RequestID
@@ -117,12 +117,21 @@ func reworkCmd(args []string, out, errOut io.Writer) int {
 	return submitReworkFollowUp(ctx, client, req, label, opts.comment, opts.requestID, opts.endpoint, opts.tokenFile, out, errOut)
 }
 
-func printReworkRejectedForCard(errOut io.Writer, ref domain.RequestNumberLookup, comment string) int {
+func printReworkRejectedForCard(errOut io.Writer, ref domain.RequestNumberLookup, opts reworkOptions) int {
 	parentLbl := formatParentRequestLabel(ref)
 	parentArg := parentRequestCLIArg(ref)
 	if ref.State == "done" {
-		_, _ = fmt.Fprintf(errOut, "artel rework: #%d — карточка запроса %s; follow-up создаётся от всего запроса и не отправлял POST. Выполните:\n  artel rework %s %s\n",
-			ref.ShortID, parentLbl, parentArg, shellQuote(comment))
+		var flags []string
+		if opts.requestID != "" {
+			flags = append(flags, "--request-id", shellQuote(opts.requestID))
+		}
+		flags = appendConnectionRecoveryFlags(flags, opts.endpoint, opts.tokenFile)
+		prefix := "artel rework"
+		if len(flags) > 0 {
+			prefix += " " + strings.Join(flags, " ")
+		}
+		_, _ = fmt.Fprintf(errOut, "artel rework: #%d — карточка запроса %s; follow-up создаётся от всего запроса и не отправлял POST. Выполните:\n  %s -- %s %s\n",
+			ref.ShortID, parentLbl, prefix, shellQuote(parentArg), shellQuote(opts.comment))
 		return 1
 	}
 	if domain.IsRequestClosed(ref.State) {
@@ -130,11 +139,16 @@ func printReworkRejectedForCard(errOut io.Writer, ref domain.RequestNumberLookup
 			ref.ShortID, parentLbl, ref.State)
 		return 1
 	}
+	retryFlags := appendConnectionRecoveryFlags(nil, opts.endpoint, opts.tokenFile)
+	retryPrefix := "artel retry"
+	if len(retryFlags) > 0 {
+		retryPrefix += " " + strings.Join(retryFlags, " ")
+	}
 	_, _ = fmt.Fprintf(errOut, "artel rework: #%d — карточка открытого запроса %s (state=%s). artel rework работает строго для завершённых запросов (done → follow-up) и не отправлял POST.\n",
 		ref.ShortID, parentLbl, ref.State)
 	_, _ = fmt.Fprintln(errOut, "Доступные действия:")
 	_, _ = fmt.Fprintf(errOut, "  • Проверить состояние: artel status / artelctl requests show --request %s\n", ref.RequestID)
-	_, _ = fmt.Fprintf(errOut, "  • Переключить агента на этой карточке: artel retry %d --agent <профиль>\n", ref.ShortID)
+	_, _ = fmt.Fprintf(errOut, "  • Переключить агента на этой карточке: %s --agent <профиль> -- %d\n", retryPrefix, ref.ShortID)
 	_, _ = fmt.Fprintf(errOut, "  • Отправить инструкцию вручную: artelctl requests message --request %s --recipient %s --text \"...\"\n", ref.RequestID, ref.CardID)
 	_, _ = fmt.Fprintln(errOut, "Внимание: requests message не является нейтральной заметкой — он снимает текущий блок, сбрасывает backoff и будит платный ход агента без expected_block_event_id.")
 	return 1

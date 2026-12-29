@@ -324,23 +324,8 @@ func (f *runFixtureServer) handler() http.HandlerFunc {
 			})
 		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
 			f.handleCreate(w, r)
-		case r.URL.Path == "/v1/requests/by-number/7":
-			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
-				ShortID: 7, Kind: domain.RequestNumberKindRequest, RequestShortID: 7,
-				RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "todo",
-			})
-		case r.URL.Path == "/v1/requests/by-number/8":
-			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
-				ShortID: 8, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
-				RequestID: uuid.NewV4().String(), CardID: uuid.NewV4().String(),
-				CardTitle: "SD11", CardStage: "development", ProjectID: f.projID, State: "in_progress",
-			})
-		case r.URL.Path == "/v1/requests/by-number/99":
-			// Incomplete card lookup (missing card_id) MUST be rejected by resolveRequestRef.
-			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
-				ShortID: 99, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
-				RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "in_progress",
-			})
+		case strings.HasPrefix(r.URL.Path, "/v1/requests/by-number/"):
+			f.handleByNumber(w, r)
 		case r.URL.Path == "/v1/kanban/tasks":
 			f.mu.Lock()
 			f.lastStatusQuery = r.URL.RawQuery
@@ -380,6 +365,50 @@ func (f *runFixtureServer) handler() http.HandlerFunc {
 			http.NotFound(w, r)
 		}
 	}
+}
+
+func (f *runFixtureServer) handleByNumber(w http.ResponseWriter, r *http.Request) {
+	num := strings.TrimPrefix(r.URL.Path, "/v1/requests/by-number/")
+	fixtures := map[string]domain.RequestNumberLookup{
+		"7": {
+			ShortID: 7, Kind: domain.RequestNumberKindRequest, RequestShortID: 7,
+			RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "todo",
+		},
+		"8": {
+			ShortID: 8, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
+			RequestID: uuid.NewV4().String(), CardID: uuid.NewV4().String(),
+			CardTitle: "SD11", CardStage: "development", ProjectID: f.projID, State: "in_progress",
+		},
+		"99": { // missing card_id
+			ShortID: 99, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
+			RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "in_progress",
+		},
+		"98": { // missing project_id
+			ShortID: 98, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
+			RequestID: uuid.NewV4().String(), CardID: uuid.NewV4().String(), State: "in_progress",
+		},
+		"97": { // missing state
+			ShortID: 97, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
+			RequestID: uuid.NewV4().String(), CardID: uuid.NewV4().String(), ProjectID: f.projID,
+		},
+		"96": { // card request_short_id == short_id
+			ShortID: 96, Kind: domain.RequestNumberKindCard, RequestShortID: 96,
+			RequestID: uuid.NewV4().String(), CardID: uuid.NewV4().String(), ProjectID: f.projID, State: "in_progress",
+		},
+		"95": { // legacy/request request_short_id != short_id
+			ShortID: 95, RequestShortID: 7,
+			RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "done",
+		},
+		"94": { // legacy response with card metadata
+			ShortID: 94, RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "done", CardTitle: "Leaked",
+		},
+	}
+	lookup, ok := fixtures[num]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(lookup)
 }
 
 func (f *runFixtureServer) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -489,8 +518,15 @@ func assertArtelRefLookups(t *testing.T, tokFile string) {
 	if err != nil || cardLookup.ShortID != 8 || cardLookup.Kind != domain.RequestNumberKindCard || cardLookup.RequestShortID != 7 || cardLookup.CardID == "" {
 		t.Fatalf("resolveRequestRef(#8)=%+v err=%v", cardLookup, err)
 	}
-	if _, err := client.resolveRequestRef(t.Context(), "#99"); err == nil {
-		t.Fatal("resolveRequestRef must reject incomplete card lookup without card_id")
+	for _, badRef := range []string{"#99", "#98", "#97", "#96", "#95", "#94"} {
+		if _, err := client.resolveRequestRef(t.Context(), badRef); err == nil {
+			t.Fatalf("resolveRequestRef(%s) must reject malformed/contradictory lookup", badRef)
+		}
+	}
+	// Verify retry rejects malformed card lookup (#98 missing project_id) BEFORE issuing any POST.
+	var retryOut, retryErr bytes.Buffer
+	if rc := retryCmd([]string{"98", "--agent", "dev", "--token-file", tokFile}, &retryOut, &retryErr); rc != 1 {
+		t.Fatalf("retry on malformed card lookup #98 got rc=%d want 1 err=%q", rc, retryErr.String())
 	}
 }
 

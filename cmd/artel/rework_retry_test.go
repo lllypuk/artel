@@ -111,25 +111,44 @@ func assertReworkOutcomes(t *testing.T, tokFile string, postCalls *atomic.Int32,
 		t.Fatalf("open->done race rework must send 0 POSTs and emit bare decimal retry hint: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
 	}
 
-	// Card numbers MUST fail closed with 0 POSTs on both done and open requests!
-	out.Reset()
-	errOut.Reset()
-	rc = reworkCmd([]string{"#14", "Доделай", "--token-file", tokFile}, &out, &errOut)
-	if rc != 1 || postCalls.Load() != 0 || !strings.Contains(errOut.String(), "artel rework 12") {
-		t.Fatalf("done card rework must fail closed with 0 POSTs and hint parent #12: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
-	}
-	out.Reset()
-	errOut.Reset()
-	rc = reworkCmd([]string{"15", "Переделай", "--token-file", tokFile}, &out, &errOut)
-	if rc != 1 || postCalls.Load() != 0 || !strings.Contains(errOut.String(), "artel retry 15 --agent") {
-		t.Fatalf("open card rework must fail closed with 0 POSTs and hint card retry #15: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
-	}
+	assertCardReworkRejections(t, tokFile, postCalls, lastGoal)
 
 	out.Reset()
 	errOut.Reset()
 	rc = reworkCmd([]string{"#12", "Добавь проверку", "--token-file", tokFile}, &out, &errOut)
-	if rc != 0 || postCalls.Load() != 1 || *lastGoal != "Добавь проверку" || !strings.Contains(out.String(), "#13") {
+	if rc != 0 || postCalls.Load() != 2 || *lastGoal != "Добавь проверку" || !strings.Contains(out.String(), "#13") {
 		t.Fatalf("done rework positional-first failed: rc=%d posts=%d goal=%q out=%q err=%q", rc, postCalls.Load(), *lastGoal, out.String(), errOut.String())
+	}
+}
+
+func assertCardReworkRejections(t *testing.T, tokFile string, postCalls *atomic.Int32, lastGoal *string) {
+	t.Helper()
+	// Card numbers MUST fail closed with 0 POSTs on both done and open requests,
+	// preserving explicit --request-id/--token-file and `--` before hyphen-leading comments!
+	var out, errOut bytes.Buffer
+	idemKey := uuid.NewV4().String()
+	const hyphenComment = "- fix the tests"
+	rc := reworkCmd([]string{"--request-id", idemKey, "--token-file", tokFile, "--", "#14", hyphenComment}, &out, &errOut)
+	wantHint := "artel rework --request-id " + shellQuote(idemKey) + " --token-file " + shellQuote(tokFile) + " -- '12' '" + hyphenComment + "'"
+	if rc != 1 || postCalls.Load() != 0 || !strings.Contains(errOut.String(), wantHint) {
+		t.Fatalf("done card rework must fail closed with 0 POSTs and safe hint %q: rc=%d posts=%d err=%q",
+			wantHint, rc, postCalls.Load(), errOut.String())
+	}
+	// Round-trip: executing the exact suggested args (with `--` and hyphen-leading comment) MUST succeed!
+	out.Reset()
+	errOut.Reset()
+	rc = reworkCmd([]string{"--request-id", idemKey, "--token-file", tokFile, "--", "12", hyphenComment}, &out, &errOut)
+	if rc != 0 || postCalls.Load() != 1 || *lastGoal != hyphenComment {
+		t.Fatalf("suggested parent rework round-trip failed: rc=%d posts=%d goal=%q out=%q err=%q",
+			rc, postCalls.Load(), *lastGoal, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	rc = reworkCmd([]string{"15", "Переделай", "--token-file", tokFile}, &out, &errOut)
+	wantRetryHint := "artel retry --token-file " + shellQuote(tokFile) + " --agent <профиль> -- 15"
+	if rc != 1 || postCalls.Load() != 1 || !strings.Contains(errOut.String(), wantRetryHint) {
+		t.Fatalf("open card rework must fail closed with 0 POSTs and hint %q: rc=%d posts=%d err=%q",
+			wantRetryHint, rc, postCalls.Load(), errOut.String())
 	}
 }
 

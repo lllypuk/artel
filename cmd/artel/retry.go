@@ -186,7 +186,9 @@ func resolveRetryTargetScope(
 	if err := client.getJSON(ctx, "/acp/v1/requests/"+req.ID+"/cards?limit=50", &cardsPage); err != nil {
 		return "", "", 1, fmt.Sprintf("не удалось получить список карточек: %v", err)
 	}
-	// Multi-card requests ALWAYS require explicit --card or --role before POST.
+	// Multi-card requests addressed by their parent request number or UUID
+	// (without a card-number target resolved in applyRetryCardRefGuard) require
+	// explicit --card or --role before POST.
 	if len(cardsPage.Items) > 1 {
 		var cardList []string
 		for _, raw := range cardsPage.Items {

@@ -92,9 +92,7 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	if isCardRef(ref) {
-		_, _ = fmt.Fprintf(errOut, "artel accept: #%d — карточка запроса %s; принятие сливает весь запрос целиком. Выполните:\n  artel accept %s\n",
-			ref.ShortID, formatParentRequestLabel(ref), parentRequestCLIArg(ref))
-		return 1
+		return printAcceptRejectedForCard(errOut, ref, *root, *endpoint, *tokenFile)
 	}
 	var req domain.Request
 	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {
@@ -118,6 +116,21 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 		}
 	}
 	return inspectCheckoutAndPrintAcceptCommand(ctx, client, workDir, ref, req, chain, chainErr, out, errOut)
+}
+
+func printAcceptRejectedForCard(errOut io.Writer, ref domain.RequestNumberLookup, root, endpoint, tokenFile string) int {
+	var flags []string
+	if root != "" {
+		flags = append(flags, "--root", shellQuote(root))
+	}
+	flags = appendConnectionRecoveryFlags(flags, endpoint, tokenFile)
+	prefix := "artel accept"
+	if len(flags) > 0 {
+		prefix += " " + strings.Join(flags, " ")
+	}
+	_, _ = fmt.Fprintf(errOut, "artel accept: #%d — карточка запроса %s; принятие сливает весь запрос целиком. Выполните:\n  %s -- %s\n",
+		ref.ShortID, formatParentRequestLabel(ref), prefix, shellQuote(parentRequestCLIArg(ref)))
+	return 1
 }
 
 func formatRefLabel(ref domain.RequestNumberLookup) string {
