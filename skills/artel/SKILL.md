@@ -71,11 +71,11 @@ artelctl status --json
   live `projects attach`. If `v0.1.0` is already installed on the host, explain this limitation
   explicitly and do not try to run `artelctl init` or `artelctl projects attach` (or promise
   live multi-project attachment) against `v0.1.0`.
-- The v0.6.1 release reports **`0.6.1`** (`artelctl --version` →
-  `artelctl 0.6.1`) and includes `init`, `projects profiles|attach|register|list|readiness|preflight|smoke|worktrees`,
-  ordinary `requests` (with creation-time base pinning, optional `--expected-head`, `--require-plan-approval` via trusted native research, trusted daemon `submit-candidate` / MCP `artel_submit_candidate`, and per-request `switch-executor`) across one or more attached projects on a single daemon,
+- The v0.7.0 release reports **`0.7.0`** (`artelctl --version` →
+  `artelctl 0.7.0`) and includes `init` (including `--direct-only`), `projects profiles|attach|register|list|readiness|preflight|smoke|worktrees`,
+  ordinary `requests` (with `--mode direct|coordinator`, creation-time base pinning, optional `--expected-head`, `--require-plan-approval` via trusted native research, trusted daemon `submit-candidate` / MCP `artel_submit_candidate`, typed `requests tech-ops list|run|retry`, and per-request `switch-executor`) across one or more attached projects on a single daemon,
   owner-only `merge-train` sequential task MR queue commands (external delivery disabled by default in `arteld`), opt-in
-  `callbacks`/`notifications`, and shared `arteltui` (read-only by default including the «Очередь MR» view, explicit `--write` for owner Inbox/answers).
+  `callbacks`/`notifications`, and shared `arteltui` (Kanban-first, displaying Artel version, read-only by default including «Очередь MR», explicit `--write` for owner Inbox/answers).
 - Check the actual published releases on `https://github.com/lllypuk/artel/releases` (and their
   `SHA256SUMS` asset) before recommending any download. Never guess a release tag or archive name.
 

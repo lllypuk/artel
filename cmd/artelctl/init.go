@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	artelctlVersion     = "0.6.1"
+	artelctlVersion     = "0.7.0"
 	initDefaultListen   = "127.0.0.1:7331"
 	initProbeTimeout    = 10 * time.Second
 	initHealthzTimeout  = 2 * time.Second

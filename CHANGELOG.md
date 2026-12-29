@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.7.0](https://github.com/lllypuk/artel/releases/tag/v0.7.0) - 2026-12-29
+
 ### Added
 
 - **Iterative Technical Operations & Direct Execution Mode (Release 2, schema v44):**
