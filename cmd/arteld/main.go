@@ -25,7 +25,22 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/observerapi"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/version"
 )
+
+const arteldUsageText = `Usage: arteld [flags] | --help | --version
+
+Local Artel daemon owning SQLite state, isolated Git worktrees, and ACP workers.
+
+Flags:
+  --data-dir PATH           private data directory (default: $XDG_DATA_HOME/artel/v2)
+  --token-file PATH         private owner credential file (default: $XDG_CONFIG_HOME/artel/local-owner.token)
+  --listen ADDR             numeric loopback listen address (default: 127.0.0.1:7331)
+  --acp-config PATH         opt-in private project ACP profiles configuration
+  --agy-auto-request UUID   opt in to sandboxed agy auto mode for one legacy request UUID
+  --observer-socket PATH    opt-in private observer Unix socket
+  --help, -h                show this help and exit
+  --version                 show version and exit`
 
 type daemonOptions struct {
 	paths                          local.Paths
@@ -33,7 +48,17 @@ type daemonOptions struct {
 	address, acpPath, observerPath string
 }
 
-func parseDaemonOptions(args []string, errOut io.Writer) (daemonOptions, int) {
+func parseDaemonOptions(args []string, out, errOut io.Writer) (opts daemonOptions, handled bool, code int) {
+	if len(args) == 1 {
+		switch args[0] {
+		case "--help", "-h":
+			_, _ = fmt.Fprintln(out, arteldUsageText)
+			return daemonOptions{}, true, 0
+		case "--version":
+			_, _ = fmt.Fprintln(out, "arteld "+version.Release)
+			return daemonOptions{}, true, 0
+		}
+	}
 	flags := flag.NewFlagSet("arteld", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	data := flags.String("data-dir", "", "private data directory")
@@ -42,34 +67,38 @@ func parseDaemonOptions(args []string, errOut io.Writer) (daemonOptions, int) {
 	acpPath := flags.String("acp-config", "", "opt-in private project ACP profiles")
 	agyAuto := flags.String("agy-auto-request", "", "opt in to sandboxed agy auto mode for one legacy request UUID")
 	observerPath := flags.String("observer-socket", "", "opt-in private observer Unix socket")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: invalid arguments")
-		return daemonOptions{}, 2
+		return daemonOptions{}, true, 2
+	}
+	if flags.NArg() != 0 {
+		_, _ = fmt.Fprintln(errOut, "arteld: invalid arguments")
+		return daemonOptions{}, true, 2
 	}
 	if *agyAuto != "" {
 		if id, err := uuid.Parse(*agyAuto); err != nil || id.String() != *agyAuto || *acpPath == "" {
 			_, _ = fmt.Fprintln(errOut, "arteld: --agy-auto-request requires a canonical request UUID and --acp-config")
-			return daemonOptions{}, 2
+			return daemonOptions{}, true, 2
 		}
 	}
 	if err := local.ListenAddress(*address); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
-		return daemonOptions{}, 1
+		return daemonOptions{}, true, 1
 	}
 	paths, err := local.Resolve(*data, *tokenPath)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
-		return daemonOptions{}, 1
+		return daemonOptions{}, true, 1
 	}
-	return daemonOptions{paths: paths, agyAutoRequest: *agyAuto, address: *address, acpPath: *acpPath, observerPath: *observerPath}, 0
+	return daemonOptions{paths: paths, agyAutoRequest: *agyAuto, address: *address, acpPath: *acpPath, observerPath: *observerPath}, false, 0
 }
 
 func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, scope daemonScope, callbackClients *domain.CallbackClientRegistry) int {
 	if callbackClients == nil {
 		callbackClients = callbacks.DefaultRegistry().Clients()
 	}
-	opts, code := parseDaemonOptions(args, errOut)
-	if code != 0 {
+	opts, handled, code := parseDaemonOptions(args, out, errOut)
+	if handled {
 		return code
 	}
 	var baseConfig acp.Config

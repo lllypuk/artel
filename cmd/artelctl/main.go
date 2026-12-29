@@ -14,6 +14,7 @@ import (
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/version"
 )
 
 var discoverDaemon = local.DiscoverDaemon
@@ -42,7 +43,7 @@ func run(args []string, out, errOut io.Writer) int {
 		case "--help", "-h":
 			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | mcp --help | flow --help | delivery-groups --help | merge-train --help | notifications --help | callbacks --help | block-reactions --help | stats project|flow|request|reviews|task|agents [flags]")
 		case "--version":
-			return printOutput(out, "artelctl 0.7.1")
+			return printOutput(out, "artelctl "+version.Release)
 		}
 	}
 	if len(args) > 0 {

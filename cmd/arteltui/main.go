@@ -17,6 +17,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/tui"
+	"github.com/lllypuk/artel/internal/version"
 )
 
 const (
@@ -24,7 +25,7 @@ const (
 	defaultRefresh      = 2 * time.Second
 	minRefresh          = 100 * time.Millisecond
 	maxRefresh          = 60 * time.Second
-	artelReleaseVersion = "0.7.1"
+	artelReleaseVersion = version.Release
 	arteltuiVersion     = "arteltui " + artelReleaseVersion
 	arteltuiUsageText   = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] [--write] | --help | --version
 

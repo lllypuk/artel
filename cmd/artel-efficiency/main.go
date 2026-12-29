@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/lllypuk/artel/internal/efficiency"
+	"github.com/lllypuk/artel/internal/version"
 )
 
 const cliUsage = `Usage:
@@ -62,7 +63,7 @@ func run(args []string, out, errOut io.Writer) int {
 		case "--help", "-h":
 			return writeAll(out, []byte(cliUsage+"\n"))
 		case "--version":
-			return writeAll(out, []byte("artel-efficiency 0.7.1\n"))
+			return writeAll(out, []byte("artel-efficiency "+version.Release+"\n"))
 		}
 	}
 	if len(args) > 0 {
@@ -239,7 +240,7 @@ func runAnalyze(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	if showVersion {
-		return writeAll(out, []byte("artel-efficiency 0.7.1\n"))
+		return writeAll(out, []byte("artel-efficiency "+version.Release+"\n"))
 	}
 	for _, pos := range fs.Args() {
 		if strings.TrimSpace(pos) == "" {
