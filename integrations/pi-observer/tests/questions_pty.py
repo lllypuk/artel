@@ -229,12 +229,12 @@ class Fixture:
         self.daemon = self.pi = None
         self.master = None
         self.output = bytearray()
-        for name in ['agent', 'private', 'work', 'runtime']:
+        for name in ['agent', 'p', 'work', 'runtime']:
             (root / name).mkdir(mode=0o700)
-        self.socket = str(root / 'private/observer.sock')
-        self.daemon_socket = str(root / 'private/daemon-observer.sock') if spend_proxy else self.socket
-        self.token_path = root / 'private/owner.token'
-        self.delivery_config = root / 'private/delivery.json'
+        self.socket = str(root / 'p/observer.sock')
+        self.daemon_socket = str(root / 'p/daemon-observer.sock') if spend_proxy else self.socket
+        self.token_path = root / 'p/owner.token'
+        self.delivery_config = root / 'p/delivery.json'
         self.env = {
             'PATH': str(Path(shutil.which('node')).parent) + ':/usr/bin:/bin',
             'HOME': str(root), 'XDG_RUNTIME_DIR': str(root / 'runtime'),
@@ -451,12 +451,12 @@ class Fixture:
     def prepare(self, enable=True):
         self.launch()
         self.run([str(self.old_ctl or Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'observer', 'provision', '--name', 'fictional-questions',
-                  '--observer-socket', self.socket, '--output', str(self.root / 'private/observer.json'),
+                  '--observer-socket', self.socket, '--output', str(self.root / 'p/observer.json'),
                   '--endpoint', self.endpoint, '--token-file', str(self.token_path)])
-        config = json.loads((self.root / 'private/observer.json').read_text())
+        config = json.loads((self.root / 'p/observer.json').read_text())
         self.observer_id = config['observer_id']
         Provider.forbidden.append(Path(config['token_file']).read_text().strip())
-        self.env['ARTEL_OBSERVER_CONFIG'] = str(self.root / 'private/observer.json')
+        self.env['ARTEL_OBSERVER_CONFIG'] = str(self.root / 'p/observer.json')
         project = self.owner_request('POST', '/v1/projects',
                                      {'name': 'Fictional questions', 'root_path': str(self.root / 'work')}, 201)
         self.project = project['id']
@@ -478,7 +478,7 @@ class Fixture:
         self.binding = uid()
         self.delivery_token = uid().replace('-', '') * 2
         journal_id = uid()
-        binding_dir = self.root / 'private/delivery' / self.binding
+        binding_dir = self.root / 'p/delivery' / self.binding
         binding_dir.mkdir(parents=True, mode=0o700)
         token_path = binding_dir / 'token'
         token_path.write_text(self.delivery_token + '\n')
@@ -578,7 +578,7 @@ await build({{ entryPoints: [{json.dumps(str(base / 'integrations/pi-observer/sr
 
 class OwnerQuestions(unittest.TestCase):
     def test_real_tool_answer_same_pi_and_revoke(self):
-        with tempfile.TemporaryDirectory(prefix='artel-questions-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True)
             try:
                 fixture.prepare()
@@ -639,7 +639,7 @@ class OwnerQuestions(unittest.TestCase):
         self.assertFalse(Path(tmp).exists())
 
     def test_stopped_original_pi_answer_and_replacement_refusal(self):
-        with tempfile.TemporaryDirectory(prefix='artel-questions-stopped-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True)
             try:
                 fixture.prepare()
@@ -705,7 +705,7 @@ class OwnerQuestions(unittest.TestCase):
         self.assertFalse(Path(tmp).exists())
 
     def test_manual_turn_precedes_answer(self):
-        with tempfile.TemporaryDirectory(prefix='artel-questions-manual-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True, spend_proxy=True)
             try:
                 fixture.prepare()
@@ -745,7 +745,7 @@ class OwnerQuestions(unittest.TestCase):
         self.assertFalse(Path(tmp).exists())
 
     def test_ambiguous_spend_never_repeats(self):
-        with tempfile.TemporaryDirectory(prefix='artel-questions-spend-ack-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True, spend_proxy=True)
             try:
                 fixture.prepare()
@@ -795,9 +795,9 @@ class OwnerQuestions(unittest.TestCase):
         self.assertEqual(database_identity(), before)
 
     def test_actual_base_extension_and_old_daemon_compatibility(self):
-        with tempfile.TemporaryDirectory(prefix='artel-base-artifacts-') as artifacts:
+        with tempfile.TemporaryDirectory(prefix='aq-') as artifacts:
             old_daemon, old_ctl, old_extension = build_base_artifacts(Path(artifacts))
-            with tempfile.TemporaryDirectory(prefix='artel-base-writer-') as tmp:
+            with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
                 fixture = Fixture(Path(tmp), False, extension_dir=old_extension, spend_proxy=True)
                 try:
                     fixture.prepare()
@@ -831,7 +831,7 @@ class OwnerQuestions(unittest.TestCase):
                     fixture.close()
             self.assertFalse(Path(tmp).exists())
 
-            with tempfile.TemporaryDirectory(prefix='artel-old-daemon-') as tmp:
+            with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
                 fixture = Fixture(Path(tmp), True, daemon_binary=old_daemon, old_ctl=old_ctl)
                 try:
                     fixture.prepare(enable=False)
@@ -839,7 +839,7 @@ class OwnerQuestions(unittest.TestCase):
                     out, err = child.communicate(timeout=20)
                     self.assertNotEqual(child.returncode, 0, (out, err))
                     self.assertFalse(fixture.delivery_config.exists())
-                    self.assertFalse((fixture.root / 'private/delivery').exists())
+                    self.assertFalse((fixture.root / 'p/delivery').exists())
                     fixture.quit_pi()
                 finally:
                     fixture.close()
@@ -847,7 +847,7 @@ class OwnerQuestions(unittest.TestCase):
         self.assertFalse(Path(artifacts).exists())
 
     def test_tree_restores_only_current_owner_question_capability(self):
-        with tempfile.TemporaryDirectory(prefix='artel-tree-tools-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True)
             try:
                 def branch_to(prompt):
@@ -883,7 +883,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.close()
 
     def test_revoked_question_tool_stays_hidden_on_registry_refresh(self):
-        with tempfile.TemporaryDirectory(prefix='artel-refresh-tools-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True)
             try:
                 owner_tool, marker = 'artel_ask_owner', 'fixture_registry_refresh'
@@ -904,7 +904,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.close()
 
     def test_question_requires_explicit_opt_in(self):
-        with tempfile.TemporaryDirectory(prefix='artel-questions-off-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), False)
             try:
                 fixture.prepare()
@@ -929,7 +929,7 @@ class OwnerQuestions(unittest.TestCase):
         self.assertFalse(Path(tmp).exists())
 
     def test_opted_in_tool_stays_hidden_when_attach_is_refused(self):
-        with tempfile.TemporaryDirectory(prefix='artel-attach-refused-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='aq-') as tmp:
             fixture = Fixture(Path(tmp), True, spend_proxy=True)
             try:
                 fixture.tool_selection = 'artel_ask_owner'
