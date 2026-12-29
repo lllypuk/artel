@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.7.1](https://github.com/lllypuk/artel/releases/tag/v0.7.1) - 2026-12-29
+
 ### Changed
 
 - **Pilot feedback hardening (`v0.7.1`, schema v44, no migration):**
