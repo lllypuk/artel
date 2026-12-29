@@ -42,6 +42,7 @@ type KanbanProject struct {
 // KanbanCardDependency describes an intra-request card dependency.
 type KanbanCardDependency struct {
 	CardID           string `json:"card_id"`
+	CardShortID      int64  `json:"card_short_id,omitempty"`
 	CardTitle        string `json:"card_title,omitempty"`
 	CardStage        string `json:"card_stage"`
 	CardReviewStatus string `json:"card_review_status,omitempty"`
@@ -53,6 +54,7 @@ type KanbanQueued struct {
 	Participant     string  `json:"participant"`
 	Role            string  `json:"role"`
 	CardID          *string `json:"card_id"`
+	CardShortID     int64   `json:"card_short_id,omitempty"`
 	CardTitle       *string `json:"card_title"`
 	CardStage       *string `json:"card_stage"`
 	QueueReason     string  `json:"queue_reason"`
@@ -65,6 +67,7 @@ type KanbanBlocker struct {
 	Participant     string          `json:"participant"`
 	Role            string          `json:"role"`
 	CardID          *string         `json:"card_id"`
+	CardShortID     int64           `json:"card_short_id,omitempty"`
 	CardTitle       *string         `json:"card_title"`
 	BlockSource     string          `json:"block_source"`
 	BlockerKind     string          `json:"blocker_kind"`
@@ -93,6 +96,7 @@ type KanbanTaskItem struct {
 	ExecutionMode    string                          `json:"execution_mode,omitempty"`
 	UnknownProtocol  bool                            `json:"unknown_protocol,omitempty"`
 	CardID           *string                         `json:"card_id"`
+	CardShortID      int64                           `json:"card_short_id,omitempty"`
 	CardTitle        *string                         `json:"card_title"`
 	CardStage        *string                         `json:"card_stage"`
 	CardVersion      int64                           `json:"card_version"`
@@ -123,6 +127,15 @@ type KanbanTaskItem struct {
 	PlanApproval     *domain.RequestPlanApproval     `json:"plan_approval,omitempty"`
 	MergeTrain       *domain.KanbanMergeTrainSummary `json:"merge_train,omitempty"`
 	CreatedAt        string                          `json:"created_at"`
+}
+
+// DisplayShortID returns the card's unique monotonic short_id when present,
+// falling back to the parent request's short_id for cardless and direct-mode tasks.
+func (it KanbanTaskItem) DisplayShortID() int64 {
+	if it.CardShortID > 0 {
+		return it.CardShortID
+	}
+	return it.RequestShortID
 }
 
 // KanbanTasksReport is the bounded response for GET /v1/kanban/tasks.
@@ -681,7 +694,7 @@ func buildKanbanRunning(a ovAssignment, openByClaim map[string]ovTurn, cards map
 }
 
 func buildKanbanQueuedForParticipant(a ovAssignment, cards map[string]ovCardInfo, asOf time.Time) *KanbanQueued {
-	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	reason := "ready_for_slot"
 	var retryAfter *string
 	if a.deferred(asOf) {
@@ -695,6 +708,7 @@ func buildKanbanQueuedForParticipant(a ovAssignment, cards map[string]ovCardInfo
 		Participant:     a.participant,
 		Role:            role,
 		CardID:          cardID,
+		CardShortID:     cardShortID,
 		CardTitle:       cardTitle,
 		CardStage:       cardStage,
 		QueueReason:     reason,
@@ -708,6 +722,7 @@ func buildKanbanBlockerFromOverview(b OverviewBlocker) *KanbanBlocker {
 		Participant:     b.Participant,
 		Role:            b.Role,
 		CardID:          b.CardID,
+		CardShortID:     b.CardShortID,
 		CardTitle:       b.CardTitle,
 		BlockSource:     b.BlockSource,
 		BlockerKind:     b.BlockerKind,
@@ -1104,6 +1119,7 @@ func buildKanbanCardDependencies(req domain.Request, dependsOn []string, cards m
 	for _, depID := range dependsOn {
 		dep := KanbanCardDependency{CardID: depID, CardStage: "unknown"}
 		if dc, ok := cards[depID]; ok {
+			dep.CardShortID = dc.shortID
 			dep.CardTitle = truncateOverviewPreview(dc.title, overviewQuestionPreviewRunes)
 			if dc.state != "" {
 				dep.CardStage = dc.state
@@ -1264,6 +1280,7 @@ func populateKanbanCardTask(
 	item.ID = "card:" + cardID
 	item.Kind = "card"
 	item.CardID = &cid
+	item.CardShortID = c.shortID
 	item.CardTitle = &ctitle
 	item.CardStage = &cstage
 	item.CardVersion = c.version

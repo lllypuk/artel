@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -130,12 +131,12 @@ func assertV45ReopenVacuumAndFutureRejection(t *testing.T, dbPath string, wantSe
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `PRAGMA user_version=46`); err != nil {
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion+1)); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Close()
 	if _, err := Open(ctx, dbPath); err == nil {
-		t.Fatal("expected Open to reject future schema version 46")
+		t.Fatalf("expected Open to reject future schema version %d", schemaVersion+1)
 	}
 }
 
@@ -191,8 +192,8 @@ func TestV45MigrationBackfillReopenVacuumAndFailureRollback(t *testing.T) {
 		t.Fatalf("upgrade v44->v45 failed: %v", err)
 	}
 	var ver int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != 45 {
-		t.Fatalf("upgraded user_version=%d want 45 err=%v", ver, err)
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("upgraded user_version=%d want %d err=%v", ver, schemaVersion, err)
 	}
 	fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
@@ -306,6 +307,9 @@ func completeCloseAndFollowUpV45(t *testing.T, s *Store, proj domain.Project, re
 	cardRes := mustMutate(RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID}, RequestInput{Title: "c1"})
 	var card domain.RequestCard
 	_ = json.Unmarshal(cardRes.Body, &card)
+	if card.ShortID != req.ShortID+1 {
+		t.Fatalf("card short_id=%d want %d", card.ShortID, req.ShortID+1)
+	}
 	mustMutate(RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, RequestInput{State: "development", ExpectedVersion: 1})
 	mustMutate(RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
 	mustMutate(RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, RequestInput{State: "review", ExpectedVersion: 3, ReviewAction: domain.CardReviewActionAccept, Reason: "lgtm"})
@@ -345,8 +349,8 @@ func completeCloseAndFollowUpV45(t *testing.T, s *Store, proj domain.Project, re
 		t.Fatalf("follow-up: %v", err)
 	}
 	var fu domain.FollowUpCreateResult
-	if err := json.Unmarshal(fuRes.Body, &fu); err != nil || fu.Request.ShortID != req.ShortID+1 {
-		t.Fatalf("follow-up short_id=%d want %d err=%v", fu.Request.ShortID, req.ShortID+1, err)
+	if err := json.Unmarshal(fuRes.Body, &fu); err != nil || fu.Request.ShortID != card.ShortID+1 {
+		t.Fatalf("follow-up short_id=%d want %d err=%v", fu.Request.ShortID, card.ShortID+1, err)
 	}
 }
 

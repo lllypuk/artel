@@ -2225,7 +2225,7 @@ paths:
   /v1/requests/by-number/{short_id}:
     get:
       operationId: getRequestByNumber
-      summary: Resolve a stable positive request short_id to its canonical UUID, project_id, and state (owner only)
+      summary: Resolve a stable positive request or card short_id to canonical request/card metadata (owner only)
       parameters:
         - name: short_id
           in: path
@@ -2233,7 +2233,7 @@ paths:
           schema: {type: string, pattern: '^[1-9][0-9]*$'}
       responses:
         '200':
-          description: Resolved request metadata
+          description: Resolved request or card metadata
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RequestNumberLookup'}
@@ -4158,6 +4158,7 @@ components:
       required: [id, request_id, title, developer, depends_on, state, revision, version]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
+        short_id: {type: integer, format: int64, minimum: 1, readOnly: true}
         request_id: {$ref: '#/components/schemas/UUID'}
         title: {type: string}
         developer: {$ref: '#/components/schemas/UUID'}
@@ -7882,6 +7883,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         turn_phase: {type: string, enum: [setup, running]}
@@ -7907,6 +7909,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         queue_reason: {type: string, minLength: 1}
@@ -7940,14 +7943,30 @@ components:
         active_ms: {type: integer, format: int64, nullable: true, minimum: 0}
         unknown_duration_turns: {type: integer, minimum: 0}
     RequestNumberLookup:
-      type: object
-      additionalProperties: false
-      required: [short_id, request_id, project_id, state]
-      properties:
-        short_id: {type: integer, format: int64, minimum: 1}
-        request_id: {$ref: '#/components/schemas/UUID'}
-        project_id: {$ref: '#/components/schemas/UUID'}
-        state: {type: string, minLength: 1}
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [short_id, kind, request_id, request_short_id, project_id, state]
+          properties:
+            short_id: {type: integer, format: int64, minimum: 1}
+            kind: {type: string, enum: [request]}
+            request_id: {$ref: '#/components/schemas/UUID'}
+            request_short_id: {type: integer, format: int64, minimum: 1}
+            project_id: {$ref: '#/components/schemas/UUID'}
+            state: {type: string, minLength: 1}
+        - type: object
+          additionalProperties: false
+          required: [short_id, kind, request_id, request_short_id, card_id, project_id, state]
+          properties:
+            short_id: {type: integer, format: int64, minimum: 1}
+            kind: {type: string, enum: [card]}
+            request_id: {$ref: '#/components/schemas/UUID'}
+            request_short_id: {type: integer, format: int64, minimum: 1}
+            card_id: {$ref: '#/components/schemas/UUID'}
+            card_title: {type: string}
+            card_stage: {type: string}
+            project_id: {$ref: '#/components/schemas/UUID'}
+            state: {type: string, minLength: 1}
     RequestDiffPatch:
       type: object
       additionalProperties: false
@@ -8029,6 +8048,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
         blocker_kind: {type: string, minLength: 1}
@@ -8088,6 +8108,7 @@ components:
       required: [card_id, card_stage, satisfied]
       properties:
         card_id: {type: string, minLength: 1}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string}
         card_stage: {type: string, minLength: 1}
         card_review_status: {type: string}
@@ -8101,6 +8122,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         queue_reason: {type: string, minLength: 1}
@@ -8115,6 +8137,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
         blocker_kind: {type: string, minLength: 1}
@@ -8191,6 +8214,7 @@ components:
         execution_mode: {type: string, enum: [coordinator, direct]}
         unknown_protocol: {type: boolean}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         card_version: {type: integer, format: int64, minimum: 0}

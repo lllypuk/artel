@@ -1141,7 +1141,11 @@ func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int, se
 		if card.Revision != "" {
 			extra += " · " + ShortID(card.Revision)
 		}
-		row := fmt.Sprintf("  [%s] %s%s", stage, SanitizeInline(RedactSecret(card.Title, secret)), extra)
+		cardTitle := SanitizeInline(RedactSecret(card.Title, secret))
+		if card.ShortID > 0 {
+			cardTitle = fmt.Sprintf("#%d %s", card.ShortID, cardTitle)
+		}
+		row := fmt.Sprintf("  [%s] %s%s", stage, cardTitle, extra)
 		style := ""
 		switch card.State {
 		case "done":

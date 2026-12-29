@@ -167,6 +167,12 @@ func mergeKanbanStatusTasks(existing, incoming []store.KanbanTaskItem) []store.K
 	return out
 }
 
+type statusCardRow struct {
+	shortID int64
+	stage   string
+	title   string
+}
+
 type statusRequestRow struct {
 	requestID   string
 	shortID     int64
@@ -174,6 +180,7 @@ type statusRequestRow struct {
 	goal        string
 	stages      []string
 	cardCount   int
+	cards       []statusCardRow
 }
 
 func aggregateStatusRequests(tasks []store.KanbanTaskItem) []statusRequestRow {
@@ -192,10 +199,21 @@ func aggregateStatusRequests(tasks []store.KanbanTaskItem) []statusRequestRow {
 			})
 		}
 		r := &rows[idx]
+		st := statusStageLabelRU(t)
 		if t.Kind == "card" {
 			r.cardCount++
+			if t.CardShortID > 0 {
+				title := tui.SanitizeInline(t.Title)
+				if title == "" && t.CardTitle != nil {
+					title = tui.SanitizeInline(*t.CardTitle)
+				}
+				r.cards = append(r.cards, statusCardRow{
+					shortID: t.CardShortID,
+					stage:   st,
+					title:   title,
+				})
+			}
 		}
-		st := statusStageLabelRU(t)
 		seenStage := false
 		for _, existing := range r.stages {
 			if existing == st {
@@ -237,6 +255,10 @@ func printStatusText(out io.Writer, report store.KanbanTasksReport, scopeLabel, 
 		goal := tui.Truncate(r.goal, 72)
 		proj := tui.Truncate(r.projectName, 16)
 		_, _ = fmt.Fprintf(out, "  %-6s [%-16s] %-16s %s\n", num, stage, proj, goal)
+		for _, c := range r.cards {
+			cTitle := tui.Truncate(c.title, 72)
+			_, _ = fmt.Fprintf(out, "    %-6s [%-16s] %s\n", fmt.Sprintf("#%d", c.shortID), c.stage, cTitle)
+		}
 	}
 	return 0
 }

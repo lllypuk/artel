@@ -131,7 +131,16 @@ func requestRecord[T any](row *sql.Row) (T, error) {
 }
 
 func (t *requestTx) card(id string) (domain.RequestCard, error) {
-	return requestRecord[domain.RequestCard](t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_cards WHERE request_id=? AND id=?", t.RequestID, id))
+	c, err := requestRecord[domain.RequestCard](t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_cards WHERE request_id=? AND id=?", t.RequestID, id))
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
+	shortID, err := lookupCardNumberTx(t.ctx, t.tx, c.ID)
+	if err != nil {
+		return domain.RequestCard{}, err
+	}
+	c.ShortID = shortID
+	return c, nil
 }
 
 func requestDenied() error {
@@ -278,6 +287,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('delivery_group_members') WHERE name=?"
 	case "request_workspaces":
 		query = "SELECT count(*) FROM pragma_table_info('request_workspaces') WHERE name=?"
+	case "request_numbers":
+		query = "SELECT count(*) FROM pragma_table_info('request_numbers') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}
@@ -288,7 +299,7 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 
 func (t *requestTx) write(query string, value any, args ...any) error {
 	// short_id and delivery_stage are read-only projections and must never be
-	// duplicated into work_requests.record JSON.
+	// duplicated into work_requests.record or request_cards.record JSON.
 	switch v := value.(type) {
 	case domain.Request:
 		v.ShortID = 0
@@ -299,6 +310,15 @@ func (t *requestTx) write(query string, value any, args ...any) error {
 			cp := *v
 			cp.ShortID = 0
 			cp.DeliveryStage = ""
+			value = cp
+		}
+	case domain.RequestCard:
+		v.ShortID = 0
+		value = v
+	case *domain.RequestCard:
+		if v != nil {
+			cp := *v
+			cp.ShortID = 0
 			value = cp
 		}
 	}
@@ -1395,6 +1415,13 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 		if err := t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID); err != nil {
 			return nil, err
 		}
+	}
+	if !t.request.IsDirectMode() {
+		shortID, err := allocateCardNumberTx(t.ctx, t.tx, id)
+		if err != nil {
+			return nil, err
+		}
+		c.ShortID = shortID
 	}
 	return c, supersedeParticipantlessAcceptanceBlockSignalsTx(t.ctx, t.tx, t.RequestID, t.now, "acceptance_checks_superseded")
 }

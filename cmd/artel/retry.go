@@ -26,7 +26,9 @@ const retryUsageText = `Использование: artel retry N --agent ПРО
 и снимает активный ACP-блок (при совпадении expected_block_event_id).
 Не используется как универсальный повтор revmux-ревью или проверок.
 
-На многокарточных задачах обязательно укажите --card или --role явно.`
+При передаче номера конкретной карточки #N цель переключения определяется
+автоматически (без --card). На многокарточном запросе по номеру запроса
+укажите номер карточки или явно --card / --role.`
 
 type retryOptions struct {
 	ref            string
@@ -190,10 +192,14 @@ func resolveRetryTargetScope(
 		for _, raw := range cardsPage.Items {
 			var c domain.RequestCard
 			if json.Unmarshal(raw, &c) == nil && c.ID != "" {
-				cardList = append(cardList, fmt.Sprintf("%s (%s)", c.ID, tui.SanitizeInline(c.Title)))
+				if c.ShortID > 0 {
+					cardList = append(cardList, fmt.Sprintf("#%d %s (%s)", c.ShortID, tui.SanitizeInline(c.Title), c.ID))
+				} else {
+					cardList = append(cardList, fmt.Sprintf("%s (%s)", c.ID, tui.SanitizeInline(c.Title)))
+				}
 			}
 		}
-		return "", "", 2, fmt.Sprintf("в задаче несколько карточек (%s) — укажите явно --card <UUID> или --role developer|coordinator", strings.Join(cardList, "; "))
+		return "", "", 2, fmt.Sprintf("в задаче несколько карточек (%s) — укажите номер карточки (artel retry <N> --agent ...) либо явно --card <UUID> / --role developer|coordinator", strings.Join(cardList, "; "))
 	}
 	// If there is an unambiguous active ACP blocker (e.g. blocked coordinator on
 	// a 1-card team request), target that blocked participant instead of blindly
@@ -290,6 +296,23 @@ func tryExactRetryRecoveryReplay(ctx context.Context, client *artelClient, opts 
 	}, out, errOut)
 }
 
+func applyRetryCardRefGuard(opts *retryOptions, ref domain.RequestNumberLookup, errOut io.Writer) int {
+	if !isCardRef(ref) {
+		return 0
+	}
+	if opts.role != "" {
+		_, _ = fmt.Fprintf(errOut, "artel retry: #%d — номер карточки; нельзя одновременно указывать --role (для смены роли используйте номер запроса %s)\n",
+			ref.ShortID, formatParentRequestLabel(ref))
+		return 2
+	}
+	if opts.cardID != "" && opts.cardID != ref.CardID {
+		_, _ = fmt.Fprintf(errOut, "artel retry: --card %s не совпадает с карточкой #%d (%s)\n", opts.cardID, ref.ShortID, ref.CardID)
+		return 2
+	}
+	opts.cardID = ref.CardID
+	return 0
+}
+
 func retryCmd(args []string, out, errOut io.Writer) int {
 	opts, handled, code, errMsg := parseRetryArgs(args, out)
 	if handled {
@@ -316,6 +339,9 @@ func retryCmd(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel retry: %v\n", err)
 		return 1
+	}
+	if rc := applyRetryCardRefGuard(&opts, ref, errOut); rc != 0 {
+		return rc
 	}
 	var req domain.Request
 	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {

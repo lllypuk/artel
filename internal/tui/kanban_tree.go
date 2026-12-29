@@ -495,6 +495,9 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 		stage = "Неизв. прот."
 	}
 	title := SanitizeInline(RedactSecret(item.Title, secret))
+	if item.CardShortID > 0 {
+		title = fmt.Sprintf("#%d %s", item.CardShortID, title)
+	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s%s[%s] %s", prefix, branch, stage, title))
 	if item.CardReviewStatus != "" {
@@ -596,7 +599,11 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 	}
 	if row.Kind == "card" && row.Task != nil {
 		task := *row.Task
-		details = append(details, "Карточка: "+SanitizeInline(RedactSecret(task.Title, secret)))
+		cardLabel := SanitizeInline(RedactSecret(task.Title, secret))
+		if task.CardShortID > 0 {
+			cardLabel = fmt.Sprintf("#%d %s", task.CardShortID, cardLabel)
+		}
+		details = append(details, "Карточка: "+cardLabel)
 		details = append(details, "Стадия: "+kanbanBoardStageRU(task.BoardStage))
 		if task.WaitReason != "" {
 			details = append(details, "Ожидание: "+kanbanWaitReasonRU(task.WaitReason))

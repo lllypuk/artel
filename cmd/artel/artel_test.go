@@ -325,26 +325,54 @@ func (f *runFixtureServer) handler() http.HandlerFunc {
 		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
 			f.handleCreate(w, r)
 		case r.URL.Path == "/v1/requests/by-number/7":
-			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 7, RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "todo"})
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 7, Kind: domain.RequestNumberKindRequest, RequestShortID: 7,
+				RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "todo",
+			})
+		case r.URL.Path == "/v1/requests/by-number/8":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 8, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
+				RequestID: uuid.NewV4().String(), CardID: uuid.NewV4().String(),
+				CardTitle: "SD11", CardStage: "development", ProjectID: f.projID, State: "in_progress",
+			})
+		case r.URL.Path == "/v1/requests/by-number/99":
+			// Incomplete card lookup (missing card_id) MUST be rejected by resolveRequestRef.
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 99, Kind: domain.RequestNumberKindCard, RequestShortID: 7,
+				RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "in_progress",
+			})
 		case r.URL.Path == "/v1/kanban/tasks":
 			f.mu.Lock()
 			f.lastStatusQuery = r.URL.RawQuery
 			f.mu.Unlock()
 			longCyrillic := "Очень длинная кириллическая цель задачи для проверки корректного усечения по ширине без разрыва UTF-8 байтов"
 			reqID7 := uuid.NewV4().String()
-			c1, c2 := uuid.NewV4().String(), uuid.NewV4().String()
+			reqID10 := uuid.NewV4().String()
+			reqID12 := uuid.NewV4().String()
+			c1, c2, c3, cDir := uuid.NewV4().String(), uuid.NewV4().String(), uuid.NewV4().String(), uuid.NewV4().String()
 			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
 				AsOf: time.Now().UTC().Format(time.RFC3339Nano),
 				Tasks: []store.KanbanTaskItem{
 					{
 						ID: "card:" + c1, Kind: "card", ProjectID: f.projID, ProjectName: "demo",
 						RequestID: reqID7, RequestShortID: 7, RequestGoal: longCyrillic,
-						RequestState: "in_progress", CardID: &c1, BoardStage: "development",
+						RequestState: "in_progress", CardID: &c1, CardShortID: 8, Title: "SD11", BoardStage: "development",
 					},
 					{
 						ID: "card:" + c2, Kind: "card", ProjectID: f.projID, ProjectName: "demo",
 						RequestID: reqID7, RequestShortID: 7, RequestGoal: longCyrillic,
-						RequestState: "in_progress", CardID: &c2, BoardStage: "review",
+						RequestState: "in_progress", CardID: &c2, CardShortID: 9, Title: "SD12", BoardStage: "review",
+					},
+					{
+						ID: "card:" + c3, Kind: "card", ProjectID: f.projID, ProjectName: "demo",
+						RequestID: reqID10, RequestShortID: 10, RequestGoal: "Single coord task",
+						RequestState: "in_progress", CardID: &c3, CardShortID: 11, Title: "Solo card", BoardStage: "development",
+					},
+					{
+						ID: "card:" + cDir, Kind: "card", ProjectID: f.projID, ProjectName: "demo",
+						RequestID: reqID12, RequestShortID: 12, RequestGoal: "Direct fix",
+						ExecutionMode: domain.ExecutionModeDirect,
+						RequestState:  "in_progress", CardID: &cDir, CardShortID: 0, Title: "Direct fix", BoardStage: "development",
 					},
 				},
 			})
@@ -417,10 +445,18 @@ func assertArtelStatusAndRefLookup(t *testing.T, fx *runFixtureServer, repoDir, 
 	t.Helper()
 	var out, errOut bytes.Buffer
 	rc := statusCmd([]string{"--root", repoDir, "--closed", "7d", "--token-file", tokFile}, &out, &errOut)
-	if rc != 0 || !utf8.ValidString(out.String()) || !strings.Contains(out.String(), "задач: 1") ||
-		!strings.Contains(out.String(), "#7") || !strings.Contains(out.String(), "разработка/ревью (2к)") ||
+	statusOut := out.String()
+	if rc != 0 || !utf8.ValidString(statusOut) {
+		t.Fatalf("status scoped failed: rc=%d validUTF8=%v out=%q err=%q", rc, utf8.ValidString(statusOut), statusOut, errOut.String())
+	}
+	for _, want := range []string{"задач: 3", "#7", "разработка/ревью (2к)", "#8", "SD11", "#9", "SD12", "#11", "Solo card", "#12"} {
+		if !strings.Contains(statusOut, want) {
+			t.Fatalf("status output missing %q:\n%s", want, statusOut)
+		}
+	}
+	if strings.Count(statusOut, "Direct fix") != 1 ||
 		!strings.Contains(fx.lastStatusQuery, "project_id="+fx.projID) || !strings.Contains(fx.lastStatusQuery, "closed=recent") {
-		t.Fatalf("status scoped failed: rc=%d validUTF8=%v q=%q out=%q err=%q", rc, utf8.ValidString(out.String()), fx.lastStatusQuery, out.String(), errOut.String())
+		t.Fatalf("unexpected direct dedup or query: q=%q out=%q", fx.lastStatusQuery, statusOut)
 	}
 	out.Reset()
 	rc = statusCmd([]string{"--all", "--token-file", tokFile}, &out, &errOut)
@@ -435,15 +471,26 @@ func assertArtelStatusAndRefLookup(t *testing.T, fx *runFixtureServer, repoDir, 
 	if rc != 1 || !strings.Contains(errOut.String(), "--root") {
 		t.Fatalf("explicit invalid --root must fail closed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 	}
+	assertArtelRefLookups(t, tokFile)
+}
 
+func assertArtelRefLookups(t *testing.T, tokFile string) {
+	t.Helper()
 	client, st, err := probeDaemon(t.Context(), "", tokFile)
 	if err != nil || st != daemonReady {
 		t.Fatalf("probeDaemon: st=%v err=%v", st, err)
 	}
 	defer client.close()
 	lookup, err := client.resolveRequestRef(t.Context(), "#7")
-	if err != nil || lookup.ShortID != 7 {
+	if err != nil || lookup.ShortID != 7 || lookup.Kind != domain.RequestNumberKindRequest {
 		t.Fatalf("resolveRequestRef(#7)=%+v err=%v", lookup, err)
+	}
+	cardLookup, err := client.resolveRequestRef(t.Context(), "#8")
+	if err != nil || cardLookup.ShortID != 8 || cardLookup.Kind != domain.RequestNumberKindCard || cardLookup.RequestShortID != 7 || cardLookup.CardID == "" {
+		t.Fatalf("resolveRequestRef(#8)=%+v err=%v", cardLookup, err)
+	}
+	if _, err := client.resolveRequestRef(t.Context(), "#99"); err == nil {
+		t.Fatal("resolveRequestRef must reject incomplete card lookup without card_id")
 	}
 }
 

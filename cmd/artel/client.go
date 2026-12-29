@@ -223,22 +223,52 @@ func (c *artelClient) listProjects(ctx context.Context) ([]app.ProjectSummary, e
 	return resp.Items, nil
 }
 
-// resolveRequestRef resolves a positive #N / N short_id or canonical UUID via arteld.
+func isCanonicalUUID(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	parsed, err := uuid.Parse(raw)
+	return err == nil && parsed.String() == raw
+}
+
+func isCardRef(ref domain.RequestNumberLookup) bool {
+	return ref.Kind == domain.RequestNumberKindCard || ref.CardID != ""
+}
+
+func parentRequestCLIArg(ref domain.RequestNumberLookup) string {
+	if ref.RequestShortID > 0 {
+		return strconv.FormatInt(ref.RequestShortID, 10)
+	}
+	return ref.RequestID
+}
+
+func formatParentRequestLabel(ref domain.RequestNumberLookup) string {
+	if ref.RequestShortID > 0 {
+		return fmt.Sprintf("#%d", ref.RequestShortID)
+	}
+	return ref.RequestID
+}
+
+// resolveRequestRef resolves a positive #N / N short_id (request or card) or
+// canonical request UUID via arteld, validating lookup consistency before any
+// caller can issue mutating requests.
 func (c *artelClient) resolveRequestRef(ctx context.Context, raw string) (domain.RequestNumberLookup, error) {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
 	if trimmed == "" {
 		return domain.RequestNumberLookup{}, errors.New("требуется номер задачи #N или UUID")
 	}
-	if parsed, err := uuid.Parse(trimmed); err == nil && parsed.String() == trimmed {
+	if isCanonicalUUID(trimmed) {
 		var req domain.Request
 		if err := c.getJSON(ctx, "/acp/v1/requests/"+trimmed, &req); err != nil {
 			return domain.RequestNumberLookup{}, err
 		}
 		return domain.RequestNumberLookup{
-			ShortID:   req.ShortID,
-			RequestID: req.ID,
-			ProjectID: req.ProjectID,
-			State:     req.State,
+			ShortID:        req.ShortID,
+			Kind:           domain.RequestNumberKindRequest,
+			RequestID:      req.ID,
+			RequestShortID: req.ShortID,
+			ProjectID:      req.ProjectID,
+			State:          req.State,
 		}, nil
 	}
 	n, err := strconv.ParseInt(trimmed, 10, 64)
@@ -248,6 +278,25 @@ func (c *artelClient) resolveRequestRef(ctx context.Context, raw string) (domain
 	var out domain.RequestNumberLookup
 	if err := c.getJSON(ctx, "/v1/requests/by-number/"+trimmed, &out); err != nil {
 		return domain.RequestNumberLookup{}, err
+	}
+	if out.ShortID != n || !isCanonicalUUID(out.RequestID) {
+		return domain.RequestNumberLookup{}, fmt.Errorf("некорректный ответ arteld при разрешении #%d", n)
+	}
+	switch out.Kind {
+	case domain.RequestNumberKindCard:
+		if !isCanonicalUUID(out.CardID) || out.RequestShortID <= 0 {
+			return domain.RequestNumberLookup{}, fmt.Errorf("неполный ответ arteld для карточки #%d (требуются card_id и request_short_id)", n)
+		}
+	case "", domain.RequestNumberKindRequest:
+		if out.CardID != "" {
+			return domain.RequestNumberLookup{}, fmt.Errorf("противоречивый ответ arteld для #%d: card_id без kind=card", n)
+		}
+		out.Kind = domain.RequestNumberKindRequest
+		if out.RequestShortID == 0 {
+			out.RequestShortID = out.ShortID
+		}
+	default:
+		return domain.RequestNumberLookup{}, fmt.Errorf("неизвестный тип объекта %q для #%d", out.Kind, n)
 	}
 	return out, nil
 }

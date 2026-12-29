@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 func TestGetRequestByNumberContractAuthAndValidation(t *testing.T) {
@@ -66,15 +68,18 @@ func TestGetRequestByNumberContractAuthAndValidation(t *testing.T) {
 		}
 	}
 
-	// 2. Owner valid lookup -> 200 validated against OpenAPI contract.
+	// 2. Owner valid request lookup -> 200 validated against strict OpenAPI oneOf contract.
 	body := request(t, raw, http.MethodGet, validPath, "", "", http.StatusOK)
 	var lookup domain.RequestNumberLookup
 	if err := json.Unmarshal(body, &lookup); err != nil {
 		t.Fatal(err)
 	}
-	if lookup.ShortID != created.ShortID || lookup.RequestID != created.ID || lookup.ProjectID != projID || lookup.State != "todo" {
-		t.Fatalf("unexpected lookup: %+v", lookup)
+	if lookup.ShortID != created.ShortID || lookup.Kind != domain.RequestNumberKindRequest ||
+		lookup.RequestShortID != created.ShortID || lookup.RequestID != created.ID ||
+		lookup.ProjectID != projID || lookup.State != "todo" || lookup.CardID != "" {
+		t.Fatalf("unexpected request lookup: %+v", lookup)
 	}
+	assertCardNumberLookupAndOpenAPI(t, st, raw, protected, ownerTok, projID, created)
 
 	// 3. Unknown valid positive number -> 404.
 	request(t, raw, http.MethodGet, "/v1/requests/by-number/999999", "", "", http.StatusNotFound)
@@ -93,5 +98,48 @@ func TestGetRequestByNumberContractAuthAndValidation(t *testing.T) {
 		if errMap := decodeRawErrorMap(t, errBody); errMap["code"] != "invalid_request" {
 			t.Fatalf("%s: expected invalid_request, got %s", bad, errBody)
 		}
+	}
+}
+
+func assertCardNumberLookupAndOpenAPI(t *testing.T, st *store.Store, raw, protected http.Handler, ownerTok, projID string, created domain.Request) {
+	t.Helper()
+	if _, err := st.MutateRequest(t.Context(), store.RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: created.ID}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatalf("start request: %v", err)
+	}
+	cardRes, err := st.MutateRequest(t.Context(), store.RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: created.ID}, uuid.NewV4().String(), store.RequestInput{Title: "Unique card number"})
+	if err != nil {
+		t.Fatalf("add-card: %v", err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.ShortID != created.ShortID+1 {
+		t.Fatalf("card short_id=%d want %d", card.ShortID, created.ShortID+1)
+	}
+	cardPath := "/v1/requests/by-number/" + strconv.FormatInt(card.ShortID, 10)
+	cardLookupBody := request(t, raw, http.MethodGet, cardPath, "", "", http.StatusOK)
+	var cardLookup domain.RequestNumberLookup
+	if err := json.Unmarshal(cardLookupBody, &cardLookup); err != nil {
+		t.Fatal(err)
+	}
+	if cardLookup.ShortID != card.ShortID || cardLookup.Kind != domain.RequestNumberKindCard ||
+		cardLookup.RequestID != created.ID || cardLookup.RequestShortID != created.ShortID ||
+		cardLookup.CardID != card.ID || cardLookup.CardTitle != "Unique card number" ||
+		cardLookup.CardStage != "planned" || cardLookup.ProjectID != projID || cardLookup.State != "in_progress" {
+		t.Fatalf("unexpected card lookup: %+v", cardLookup)
+	}
+	gotCardBody := reqWithAuth(t, protected, ownerTok, http.MethodGet, "/acp/v1/requests/"+created.ID+"/cards/"+card.ID, "", "", http.StatusOK)
+	var gotCard domain.RequestCard
+	if err := json.Unmarshal(gotCardBody, &gotCard); err != nil || gotCard.ShortID != card.ShortID {
+		t.Fatalf("getWorkCard short_id=%d want %d err=%v", gotCard.ShortID, card.ShortID, err)
+	}
+	cardsPageBody := reqWithAuth(t, protected, ownerTok, http.MethodGet, "/acp/v1/requests/"+created.ID+"/cards", "", "", http.StatusOK)
+	if !strings.Contains(string(cardsPageBody), `"short_id":`+strconv.FormatInt(card.ShortID, 10)) {
+		t.Fatalf("listWorkCards missing short_id=%d: %s", card.ShortID, cardsPageBody)
+	}
+	kbBody := request(t, raw, http.MethodGet, "/v1/kanban/tasks?project_id="+projID, "", "", http.StatusOK)
+	if !strings.Contains(string(kbBody), `"card_short_id":`+strconv.FormatInt(card.ShortID, 10)) {
+		t.Fatalf("kanban tasks missing card_short_id=%d: %s", card.ShortID, kbBody)
 	}
 }

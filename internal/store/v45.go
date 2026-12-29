@@ -336,31 +336,6 @@ func loadRequestNumbersMapTx(ctx context.Context, tx *sql.Tx, requestIDs []strin
 	return out, rows.Err()
 }
 
-// LookupRequestByNumber resolves a stable positive request short_id to its
-// canonical UUID, project ID, and current state.
-func (s *Store) LookupRequestByNumber(ctx context.Context, shortID int64) (domain.RequestNumberLookup, error) {
-	if shortID <= 0 {
-		return domain.RequestNumberLookup{}, domain.Invalid("short_id must be a positive integer")
-	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return domain.RequestNumberLookup{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var out domain.RequestNumberLookup
-	err = tx.QueryRowContext(ctx, `SELECT rn.short_id, r.id, r.project_id, coalesce(json_extract(r.record,'$.state'),'')
- FROM request_numbers rn
- JOIN work_requests r ON r.id=rn.request_id
- WHERE rn.short_id=?`, shortID).Scan(&out.ShortID, &out.RequestID, &out.ProjectID, &out.State)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.RequestNumberLookup{}, &domain.Error{Code: "not_found", Message: "request not found"}
-	}
-	if err != nil {
-		return domain.RequestNumberLookup{}, err
-	}
-	return out, tx.Commit()
-}
-
 func recordRequestBlockResolutionTx(ctx context.Context, tx *sql.Tx, requestID, blockEventID, participant, resolvedAt, resolvedBy, reason string) error {
 	if strings.TrimSpace(blockEventID) == "" || strings.TrimSpace(participant) == "" {
 		return nil

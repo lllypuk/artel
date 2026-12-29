@@ -68,6 +68,7 @@ type OverviewRunning struct {
 	Participant     string            `json:"participant"`
 	Role            string            `json:"role"`
 	CardID          *string           `json:"card_id"`
+	CardShortID     int64             `json:"card_short_id,omitempty"`
 	CardTitle       *string           `json:"card_title"`
 	CardStage       *string           `json:"card_stage"`
 	TurnPhase       string            `json:"turn_phase"`
@@ -89,6 +90,7 @@ type OverviewQueued struct {
 	Participant     string  `json:"participant"`
 	Role            string  `json:"role"`
 	CardID          *string `json:"card_id"`
+	CardShortID     int64   `json:"card_short_id,omitempty"`
 	CardTitle       *string `json:"card_title"`
 	CardStage       *string `json:"card_stage"`
 	QueueReason     string  `json:"queue_reason"`
@@ -180,6 +182,7 @@ type OverviewBlocker struct {
 	Participant     string          `json:"participant"`
 	Role            string          `json:"role"`
 	CardID          *string         `json:"card_id"`
+	CardShortID     int64           `json:"card_short_id,omitempty"`
 	CardTitle       *string         `json:"card_title"`
 	BlockSource     string          `json:"block_source"`
 	BlockerKind     string          `json:"blocker_kind"`
@@ -227,6 +230,7 @@ type ovPickedRow struct {
 
 type ovCardInfo struct {
 	id           string
+	shortID      int64
 	version      int64
 	title        string
 	state        string
@@ -1289,10 +1293,19 @@ func enrichOverviewSections(
 }
 
 func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[string]map[string]ovCardInfo, map[string]int, map[string]int, error) {
+	hasCardNums, err := hasCardNumbersColumnTx(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasCardNums {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.card_id=c.id"
+	}
 	inSQL, args := sqlInClause(ids)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, id, record FROM request_cards WHERE request_id IN "+inSQL,
+		"SELECT c.request_id, c.id, c.record, "+numExpr+" FROM request_cards c"+numJoin+" WHERE c.request_id IN "+inSQL,
 		args...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1304,7 +1317,8 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	for rows.Next() {
 		var rid, cid string
 		var raw []byte
-		if err := rows.Scan(&rid, &cid, &raw); err != nil {
+		var shortID int64
+		if err := rows.Scan(&rid, &cid, &raw, &shortID); err != nil {
 			return nil, nil, nil, err
 		}
 		var card domain.RequestCard
@@ -1319,6 +1333,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 		}
 		byReq[rid][cid] = ovCardInfo{
 			id:           card.ID,
+			shortID:      shortID,
 			version:      card.Version,
 			title:        card.Title,
 			state:        card.State,
@@ -1666,12 +1681,13 @@ func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardIn
 	if turn.claimID != a.claim || turn.participant != a.participant || turn.status != "open" {
 		turn = ovTurn{}
 	}
-	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	r := &OverviewRunning{
 		ClaimID:         a.claim,
 		Participant:     a.participant,
 		Role:            role,
 		CardID:          cardID,
+		CardShortID:     cardShortID,
 		CardTitle:       cardTitle,
 		CardStage:       cardStage,
 		TurnPhase:       a.phase,
@@ -1700,7 +1716,7 @@ func (a ovAssignment) deferred(asOf time.Time) bool {
 }
 
 func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.Time) *OverviewQueued {
-	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	reason := "ready_for_slot"
 	if a.deferred(asOf) {
 		reason = "setup_retry_backoff"
@@ -1709,6 +1725,7 @@ func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.
 		Participant:     a.participant,
 		Role:            role,
 		CardID:          cardID,
+		CardShortID:     cardShortID,
 		CardTitle:       cardTitle,
 		CardStage:       cardStage,
 		QueueReason:     reason,
@@ -1884,7 +1901,7 @@ func buildOverviewBlocker(
 	accBlock *ovAcceptanceBlock,
 	asOf time.Time,
 ) OverviewBlocker {
-	role, cardID, cardTitle, _ := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, _ := overviewRoleCard(a.participant, cards)
 	var blkTurn *ovTurn
 	for i := len(turns) - 1; i >= 0; i-- {
 		if turns[i].participant == a.participant && turns[i].blocked && turns[i].unblockedAt == nil {
@@ -1902,6 +1919,7 @@ func buildOverviewBlocker(
 		Participant:    a.participant,
 		Role:           role,
 		CardID:         cardID,
+		CardShortID:    cardShortID,
 		CardTitle:      cardTitle,
 		BlockSource:    domain.RequestBlockSourceACP,
 		BlockerKind:    "assignment_blocked",
@@ -2003,13 +2021,15 @@ func classifyOverviewBlockerKind(t *ovTurn) string {
 	return "assignment_blocked"
 }
 
-func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role string, cardID, cardTitle, cardStage *string) {
+func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role string, cardID *string, cardShortID int64, cardTitle, cardStage *string) {
 	if participant == domain.Coordinator {
-		return domain.Coordinator, nil, nil, nil
+		return domain.Coordinator, nil, 0, nil, nil
 	}
 	cid := participant
 	var title, stage *string
+	var shortID int64
 	if c, ok := cards[participant]; ok {
+		shortID = c.shortID
 		if c.title != "" {
 			t := truncateOverviewPreview(c.title, overviewQuestionPreviewRunes)
 			title = &t
@@ -2019,5 +2039,5 @@ func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role str
 			stage = &s
 		}
 	}
-	return "developer", &cid, title, stage
+	return "developer", &cid, shortID, title, stage
 }

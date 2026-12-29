@@ -26,6 +26,8 @@ func TestArtelReworkStrictDoneOnlyAndZeroPostOnOpenOrBlocked(t *testing.T) {
 	doneReqID := uuid.NewV4().String()
 	openReqID := uuid.NewV4().String()
 	extReqID := uuid.NewV4().String()
+	doneCardID := uuid.NewV4().String()
+	openCardID := uuid.NewV4().String()
 	rev := strings.Repeat("a", 40)
 
 	var postCalls atomic.Int32
@@ -48,6 +50,18 @@ func TestArtelReworkStrictDoneOnlyAndZeroPostOnOpenOrBlocked(t *testing.T) {
 		case "/v1/requests/by-number/13":
 			// Simulates open->done race: lookup sees in_progress while show sees done!
 			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 13, RequestID: doneReqID, ProjectID: projID, State: "in_progress"})
+		case "/v1/requests/by-number/14":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 14, Kind: domain.RequestNumberKindCard, RequestShortID: 12,
+				RequestID: doneReqID, CardID: doneCardID, CardTitle: "Done card", CardStage: "done",
+				ProjectID: projID, State: "done",
+			})
+		case "/v1/requests/by-number/15":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 15, Kind: domain.RequestNumberKindCard, RequestShortID: 10,
+				RequestID: openReqID, CardID: openCardID, CardTitle: "Open card", CardStage: "development",
+				ProjectID: projID, State: "in_progress",
+			})
 		case "/acp/v1/requests/" + openReqID:
 			_ = json.NewEncoder(w).Encode(domain.Request{ID: openReqID, ShortID: 10, ProjectID: projID, State: "in_progress"})
 		case "/acp/v1/requests/" + extReqID:
@@ -97,6 +111,20 @@ func assertReworkOutcomes(t *testing.T, tokFile string, postCalls *atomic.Int32,
 		t.Fatalf("open->done race rework must send 0 POSTs and emit bare decimal retry hint: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
 	}
 
+	// Card numbers MUST fail closed with 0 POSTs on both done and open requests!
+	out.Reset()
+	errOut.Reset()
+	rc = reworkCmd([]string{"#14", "Доделай", "--token-file", tokFile}, &out, &errOut)
+	if rc != 1 || postCalls.Load() != 0 || !strings.Contains(errOut.String(), "artel rework 12") {
+		t.Fatalf("done card rework must fail closed with 0 POSTs and hint parent #12: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	rc = reworkCmd([]string{"15", "Переделай", "--token-file", tokFile}, &out, &errOut)
+	if rc != 1 || postCalls.Load() != 0 || !strings.Contains(errOut.String(), "artel retry 15 --agent") {
+		t.Fatalf("open card rework must fail closed with 0 POSTs and hint card retry #15: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
+	}
+
 	out.Reset()
 	errOut.Reset()
 	rc = reworkCmd([]string{"#12", "Добавь проверку", "--token-file", tokFile}, &out, &errOut)
@@ -118,6 +146,7 @@ func TestArtelRetryMultiCardGuardBlockEventIDAndNoAutoRetryOn409(t *testing.T) {
 	evB := uuid.NewV4().String()
 
 	var switchCalls atomic.Int32
+	var lastSwitchInput domain.SwitchExecutorInput
 	committedKeys := map[string]domain.SwitchExecutorInput{}
 	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -151,17 +180,33 @@ func TestArtelRetryMultiCardGuardBlockEventIDAndNoAutoRetryOn409(t *testing.T) {
 				NextAfter: 1, HasMore: false,
 			})
 		case "/v1/requests/by-number/20":
-			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 20, RequestID: reqID, ProjectID: projID, State: "in_progress"})
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 20, Kind: domain.RequestNumberKindRequest, RequestShortID: 20,
+				RequestID: reqID, ProjectID: projID, State: "in_progress",
+			})
+		case "/v1/requests/by-number/21":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 21, Kind: domain.RequestNumberKindCard, RequestShortID: 20,
+				RequestID: reqID, CardID: card1, CardTitle: "Backend", CardStage: "development",
+				ProjectID: projID, State: "in_progress",
+			})
+		case "/v1/requests/by-number/22":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 22, Kind: domain.RequestNumberKindCard, RequestShortID: 20,
+				RequestID: reqID, CardID: card2, CardTitle: "Frontend", CardStage: "development",
+				ProjectID: projID, State: "in_progress",
+			})
 		case "/acp/v1/requests/" + reqID:
 			_ = json.NewEncoder(w).Encode(domain.Request{ID: reqID, ShortID: 20, ProjectID: projID, State: "in_progress"})
 		case "/acp/v1/requests/" + reqID + "/cards":
-			c1, _ := json.Marshal(domain.RequestCard{ID: card1, RequestID: reqID, Title: "Backend"})
-			c2, _ := json.Marshal(domain.RequestCard{ID: card2, RequestID: reqID, Title: "Frontend"})
+			c1, _ := json.Marshal(domain.RequestCard{ID: card1, ShortID: 21, RequestID: reqID, Title: "Backend"})
+			c2, _ := json.Marshal(domain.RequestCard{ID: card2, ShortID: 22, RequestID: reqID, Title: "Frontend"})
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []json.RawMessage{c1, c2}, "next_after": 0})
 		case "/acp/v1/requests/" + reqID + "/switch-executor":
 			switchCalls.Add(1)
 			var in domain.SwitchExecutorInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
+			lastSwitchInput = in
 			idem := r.Header.Get("Idempotency-Key")
 			if prev, exists := committedKeys[idem]; exists {
 				if prev != in {
@@ -176,7 +221,26 @@ func TestArtelRetryMultiCardGuardBlockEventIDAndNoAutoRetryOn409(t *testing.T) {
 				})
 				return
 			}
-			if in.ExpectedBlockEventID != evB || in.Version != strings.Repeat("b", 64) {
+			if in.Version != strings.Repeat("b", 64) {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(apiErrorBody{Code: "conflict", Message: "profile version mismatch"})
+				return
+			}
+			// Card2 is NOT blocked: passing card1's block event would be a bug!
+			if in.CardID == card2 {
+				if in.ExpectedBlockEventID != "" {
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(apiErrorBody{Code: "conflict", Message: "unexpected block_event_id for unblocked card2"})
+					return
+				}
+				committedKeys[idem] = in
+				_ = json.NewEncoder(w).Encode(domain.SwitchExecutorResult{
+					ID:       uuid.NewV4().String(),
+					Override: domain.RequestProfileOverride{ScopeKind: "participant", ScopeValue: card2, ProfileName: in.Profile, AttemptNo: 2},
+				})
+				return
+			}
+			if in.ExpectedBlockEventID != evB {
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(apiErrorBody{Code: "conflict", Message: "expected_block_event_id mismatch (block changed A->B)"})
 				return
@@ -196,23 +260,17 @@ func TestArtelRetryMultiCardGuardBlockEventIDAndNoAutoRetryOn409(t *testing.T) {
 		return localtest.Daemon(t, srv.URL), nil
 	}
 
-	assertRetryScenarios(t, tokFile, reqID, card1, evA, evB, &switchCalls)
+	assertRetryScenarios(t, tokFile, reqID, card1, card2, evA, evB, &switchCalls, &lastSwitchInput)
 }
 
-func assertRetryScenarios(t *testing.T, tokFile, reqID, card1, evA, evB string, switchCalls *atomic.Int32) {
+func assertRetryScenarios(t *testing.T, tokFile, reqID, card1, card2, evA, evB string, switchCalls *atomic.Int32, lastSwitchInput *domain.SwitchExecutorInput) {
 	t.Helper()
-	// 1. Positional-first multi-card request without --card or --role -> exit 2 BEFORE any POST!
-	var out, errOut bytes.Buffer
-	rc := retryCmd([]string{"20", "--agent", "dev-alt", "--token-file", tokFile}, &out, &errOut)
-	if rc != 2 || switchCalls.Load() != 0 || !strings.Contains(errOut.String(), "--card") {
-		t.Fatalf("multi-card retry without --card/--role must reject before POST: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
-	}
+	assertCardRefRetryScenarios(t, tokFile, card1, card2, evB, switchCalls, lastSwitchInput)
 
-	// 2. Stale explicit block_event_id A when current block is B -> HTTP 409, NO automatic retry (exactly 1 POST).
-	out.Reset()
-	errOut.Reset()
-	rc = retryCmd([]string{"20", "--agent", "dev-alt", "--card", card1, "--block-event-id", evA, "--token-file", tokFile}, &out, &errOut)
-	if rc != 1 || switchCalls.Load() != 1 || !strings.Contains(errOut.String(), "409") {
+	// 2. Stale explicit block_event_id A when current block is B -> HTTP 409, NO automatic retry (exactly 1 additional POST).
+	var out, errOut bytes.Buffer
+	rc := retryCmd([]string{"20", "--agent", "dev-alt", "--card", card1, "--block-event-id", evA, "--token-file", tokFile}, &out, &errOut)
+	if rc != 1 || switchCalls.Load() != 3 || !strings.Contains(errOut.String(), "409") {
 		t.Fatalf("stale block_event_id must fail 409 without auto-retry: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
 	}
 
@@ -221,7 +279,7 @@ func assertRetryScenarios(t *testing.T, tokFile, reqID, card1, evA, evB string, 
 	errOut.Reset()
 	replayKey := uuid.NewV4().String()
 	rc = retryCmd([]string{"20", "--agent", "dev-alt", "--role", "developer", "--request-id", replayKey, "--token-file", tokFile}, &out, &errOut)
-	if rc != 0 || switchCalls.Load() != 2 || !strings.Contains(out.String(), "dev-alt") {
+	if rc != 0 || switchCalls.Load() != 4 || !strings.Contains(out.String(), "dev-alt") {
 		t.Fatalf("auto-discovered role developer retry failed: rc=%d calls=%d out=%q err=%q", rc, switchCalls.Load(), out.String(), errOut.String())
 	}
 
@@ -237,6 +295,49 @@ func assertRetryScenarios(t *testing.T, tokFile, reqID, card1, evA, evB string, 
 	rc = retryCmd([]string{"--request-id", replayKey, "--agent", "dev-alt", "--profile-version", strings.Repeat("b", 64), "--card", card1, "--block-event-id", evB, "--token-file", tokFile, "--", reqID}, &out, &errOut)
 	if rc != 1 || !strings.Contains(errOut.String(), "409") {
 		t.Fatalf("reused key with mismatched payload must fail 409, not return false success: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	}
+}
+
+func assertCardRefRetryScenarios(t *testing.T, tokFile, card1, card2, evB string, switchCalls *atomic.Int32, lastSwitchInput *domain.SwitchExecutorInput) {
+	t.Helper()
+	// 1. Positional-first multi-card request without --card or --role -> exit 2 BEFORE any POST, listing card #N hints!
+	var out, errOut bytes.Buffer
+	rc := retryCmd([]string{"20", "--agent", "dev-alt", "--token-file", tokFile}, &out, &errOut)
+	if rc != 2 || switchCalls.Load() != 0 || !strings.Contains(errOut.String(), "--card") || !strings.Contains(errOut.String(), "#21") || !strings.Contains(errOut.String(), "#22") {
+		t.Fatalf("multi-card retry without --card/--role must reject before POST with card #N hints: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
+	}
+
+	// 1b. Card #22 (unblocked sibling while card #21 is blocked) with conflicting --role or --card -> exit 2, 0 POST!
+	out.Reset()
+	errOut.Reset()
+	rc = retryCmd([]string{"22", "--agent", "dev-alt", "--role", "coordinator", "--token-file", tokFile}, &out, &errOut)
+	if rc != 2 || switchCalls.Load() != 0 {
+		t.Fatalf("card ref + --role must reject exit 2 with 0 POSTs: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	rc = retryCmd([]string{"22", "--agent", "dev-alt", "--card", card1, "--token-file", tokFile}, &out, &errOut)
+	if rc != 2 || switchCalls.Load() != 0 {
+		t.Fatalf("card ref + mismatched --card must reject exit 2 with 0 POSTs: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
+	}
+
+	// 1c. Flagship end-to-end check: retry #22 (unblocked card2) while sibling card1 is blocked ->
+	// MUST target card2 directly and MUST NOT attach card1's expected_block_event_id!
+	out.Reset()
+	errOut.Reset()
+	rc = retryCmd([]string{"#22", "--agent", "dev-alt", "--token-file", tokFile}, &out, &errOut)
+	if rc != 0 || switchCalls.Load() != 1 || lastSwitchInput.CardID != card2 || lastSwitchInput.Role != "" || lastSwitchInput.ExpectedBlockEventID != "" {
+		t.Fatalf("card #22 retry must switch card2 without sibling block event: rc=%d calls=%d in=%+v out=%q err=%q",
+			rc, switchCalls.Load(), *lastSwitchInput, out.String(), errOut.String())
+	}
+
+	// 1d. Card #21 (blocked card1) without --card -> targets card1 and attaches evB!
+	out.Reset()
+	errOut.Reset()
+	rc = retryCmd([]string{"21", "--agent", "dev-alt", "--token-file", tokFile}, &out, &errOut)
+	if rc != 0 || switchCalls.Load() != 2 || lastSwitchInput.CardID != card1 || lastSwitchInput.ExpectedBlockEventID != evB {
+		t.Fatalf("blocked card #21 retry failed: rc=%d calls=%d in=%+v out=%q err=%q",
+			rc, switchCalls.Load(), *lastSwitchInput, out.String(), errOut.String())
 	}
 }
 

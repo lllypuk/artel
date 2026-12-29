@@ -40,38 +40,29 @@ func runGitInDir(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
-	repoDir, baseSHA := initTempGitRepoForArtelTest(t)
-	// Create a candidate branch with a new commit, then return to main.
-	runGitInDir(t, repoDir, "checkout", "-b", "artel/candidate")
-	if err := os.WriteFile(filepath.Join(repoDir, "feature.txt"), []byte("new feature\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGitInDir(t, repoDir, "add", "feature.txt")
-	runGitInDir(t, repoDir, "commit", "-m", "feat")
-	resultSHA := runGitInDir(t, repoDir, "rev-parse", "HEAD")
-	runGitInDir(t, repoDir, "checkout", "main")
-
-	tokFile, _ := writePrivateOwnerToken(t)
-	origDiscover := discoverArtelDaemon
-	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
-
-	projID := uuid.NewV4().String()
-	rootReqID := uuid.NewV4().String()
-	reqID := uuid.NewV4().String()
-	var lastDiffScope string
-	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newDiffAcceptFixtureServer(t *testing.T, repoDir, baseSHA, resultSHA, projID, rootReqID, reqID, cardID string, lastDiffScope *string) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/healthz":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case "/v1/projects":
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []app.ProjectSummary{{ID: projID, Name: "demo", RootPath: repoDir}}})
 		case "/v1/requests/by-number/12":
-			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 12, RequestID: reqID, ProjectID: projID, State: "done"})
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 12, Kind: domain.RequestNumberKindRequest, RequestShortID: 12,
+				RequestID: reqID, ProjectID: projID, State: "done",
+			})
+		case "/v1/requests/by-number/13":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{
+				ShortID: 13, Kind: domain.RequestNumberKindCard, RequestShortID: 12,
+				RequestID: reqID, CardID: cardID, CardTitle: "SD11", CardStage: "done",
+				ProjectID: projID, State: "done",
+			})
 		case "/v1/requests/" + reqID + "/diff":
-			lastDiffScope = r.URL.Query().Get("scope")
+			*lastDiffScope = r.URL.Query().Get("scope")
 			_ = json.NewEncoder(w).Encode(domain.RequestDiffPatch{
-				RequestID: reqID, ProjectID: projID, Scope: lastDiffScope,
+				RequestID: reqID, ProjectID: projID, Scope: *lastDiffScope,
 				BaseRevision: baseSHA, HeadRevision: resultSHA, Range: baseSHA + ".." + resultSHA,
 				Available: true, Patch: "+new feature\n", Truncated: true, HiddenCount: 1, ChangedFiles: 2,
 			})
@@ -95,7 +86,31 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})
+}
+
+func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
+	repoDir, baseSHA := initTempGitRepoForArtelTest(t)
+	// Create a candidate branch with a new commit, then return to main.
+	runGitInDir(t, repoDir, "checkout", "-b", "artel/candidate")
+	if err := os.WriteFile(filepath.Join(repoDir, "feature.txt"), []byte("new feature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, repoDir, "add", "feature.txt")
+	runGitInDir(t, repoDir, "commit", "-m", "feat")
+	resultSHA := runGitInDir(t, repoDir, "rev-parse", "HEAD")
+	runGitInDir(t, repoDir, "checkout", "main")
+
+	tokFile, _ := writePrivateOwnerToken(t)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+
+	projID := uuid.NewV4().String()
+	rootReqID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	var lastDiffScope string
+	srv := localtest.NewServer(t, newDiffAcceptFixtureServer(t, repoDir, baseSHA, resultSHA, projID, rootReqID, reqID, cardID, &lastDiffScope))
 	defer srv.Close()
 	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
 		return localtest.Daemon(t, srv.URL), nil
@@ -109,6 +124,8 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	if lastDiffScope != "chain" || !strings.Contains(out.String(), "+new feature") || !strings.Contains(out.String(), "truncated=true") {
 		t.Fatalf("unexpected diff output: scope=%q out=%q", lastDiffScope, out.String())
 	}
+
+	assertCardDiffAndAcceptGuards(t, repoDir, tokFile, reqID)
 
 	// 2. artel accept #12 on clean fast-forward checkout prints git -C <quoted-root> merge --ff-only <full-sha> + follow-up ancestor warning, without modifying HEAD.
 	out.Reset()
@@ -134,6 +151,35 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	}
 
 	assertAcceptRejectionsAndDivergence(t, repoDir, tokFile, resultSHA)
+}
+
+func assertCardDiffAndAcceptGuards(t *testing.T, repoDir, tokFile, reqID string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	// artel diff #13 (card of #12): text prints explicit card+parent header; --json prints pure JSON.
+	if rc := diffCmd([]string{"13", "--token-file", tokFile}, &out, &errOut); rc != 0 {
+		t.Fatalf("card diff rc=%d err=%q", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Карточка #13 (запрос #12)") || !strings.Contains(out.String(), "+new feature") {
+		t.Fatalf("unexpected card diff text output:\n%s", out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := diffCmd([]string{"13", "--json", "--token-file", tokFile}, &out, &errOut); rc != 0 {
+		t.Fatalf("card diff --json rc=%d err=%q", rc, errOut.String())
+	}
+	var jsonPatch domain.RequestDiffPatch
+	if err := json.Unmarshal(out.Bytes(), &jsonPatch); err != nil || jsonPatch.RequestID != reqID || !jsonPatch.Available {
+		t.Fatalf("card diff --json must output pure RequestDiffPatch JSON, got err=%v out=%q", err, out.String())
+	}
+
+	// artel accept #13 (card of #12) MUST fail closed directing to parent request #12 (no git merge command).
+	out.Reset()
+	errOut.Reset()
+	if rc := acceptCmd([]string{"13", "--root", repoDir, "--token-file", tokFile}, &out, &errOut); rc != 1 ||
+		strings.Contains(out.String(), "merge --") || !strings.Contains(errOut.String(), "artel accept 12") {
+		t.Fatalf("card accept must fail closed with parent hint: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	}
 }
 
 func assertAcceptRejectionsAndDivergence(t *testing.T, repoDir, tokFile, resultSHA string) {

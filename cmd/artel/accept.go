@@ -19,6 +19,7 @@ const acceptUsageText = `Использование: artel accept N [--root PATH
 Строго read-only команда: проверяет локальный Git-репозиторий (совпадение репо,
 чистоту рабочего дерева, наличие объектов ревизии, соотношение с HEAD) и печатает
 точную Git-команду слияния по полному неизменяемому SHA.
+Принятие выполняется на уровне запроса #N (номер отдельной карточки отклоняется).
 Никогда не изменяет checkout, не пишет .git/index и не делает git push.`
 
 func runReadOnlyGitNoLock(ctx context.Context, dir string, gitArgs ...string) (string, int, error) {
@@ -90,6 +91,11 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "artel accept: %v\n", err)
 		return 1
 	}
+	if isCardRef(ref) {
+		_, _ = fmt.Fprintf(errOut, "artel accept: #%d — карточка запроса %s; принятие сливает весь запрос целиком. Выполните:\n  artel accept %s\n",
+			ref.ShortID, formatParentRequestLabel(ref), parentRequestCLIArg(ref))
+		return 1
+	}
 	var req domain.Request
 	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel accept: %v\n", err)
@@ -115,6 +121,12 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 }
 
 func formatRefLabel(ref domain.RequestNumberLookup) string {
+	if isCardRef(ref) && ref.ShortID > 0 {
+		if ref.RequestShortID > 0 {
+			return fmt.Sprintf("#%d (запрос #%d)", ref.ShortID, ref.RequestShortID)
+		}
+		return fmt.Sprintf("#%d", ref.ShortID)
+	}
 	if ref.ShortID > 0 {
 		return fmt.Sprintf("#%d", ref.ShortID)
 	}

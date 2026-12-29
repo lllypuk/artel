@@ -17,6 +17,7 @@ const diffUsageText = `Использование: artel diff N [--chain] [--jso
 
 Показывает проверенный unified patch задачи #N (или UUID), полученный read-only
 из доверенного Git-хранилища arteld (работает и после очистки worktree).
+При передаче номера карточки #N показывает diff её родительского запроса.
 
 Флаги:
   --chain             Показать объединённый diff всей follow-up-цепочки (root.base..result)
@@ -83,11 +84,12 @@ func diffCmd(args []string, out, errOut io.Writer) int {
 }
 
 func printDiffText(out, errOut io.Writer, ref domain.RequestNumberLookup, patch domain.RequestDiffPatch) int {
-	label := ref.RequestID
-	if ref.ShortID > 0 {
-		label = fmt.Sprintf("#%d", ref.ShortID)
-	}
 	if !patch.Available {
+		if isCardRef(ref) {
+			_, _ = fmt.Fprintf(errOut, "artel diff: патч для запроса %s (карточка #%d) недоступен (%s)\n", formatParentRequestLabel(ref), ref.ShortID, patch.UnavailableReason)
+			return 1
+		}
+		label := formatRefLabel(ref)
 		_, _ = fmt.Fprintf(errOut, "artel diff: патч для задачи %s недоступен (%s)\n", label, patch.UnavailableReason)
 		return 1
 	}
@@ -95,7 +97,11 @@ func printDiffText(out, errOut io.Writer, ref domain.RequestNumberLookup, patch 
 	if patch.Scope == "chain" {
 		scopeTitle = "объединённый diff follow-up-цепочки"
 	}
-	_, _ = fmt.Fprintf(out, "Задача %s · %s · %s · файлов: %d\n", label, scopeTitle, patch.Range, patch.ChangedFiles)
+	if isCardRef(ref) {
+		_, _ = fmt.Fprintf(out, "Карточка #%d (запрос %s) · %s · %s · файлов: %d\n", ref.ShortID, formatParentRequestLabel(ref), scopeTitle, patch.Range, patch.ChangedFiles)
+	} else {
+		_, _ = fmt.Fprintf(out, "Задача %s · %s · %s · файлов: %d\n", formatRefLabel(ref), scopeTitle, patch.Range, patch.ChangedFiles)
+	}
 	if patch.Note != "" {
 		_, _ = fmt.Fprintln(out, "Примечание:", patch.Note)
 	}

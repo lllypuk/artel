@@ -496,8 +496,8 @@ func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetch
 		prefix = "▸ "
 	}
 	title := SanitizeInline(RedactSecret(item.Title, secret))
-	if item.RequestShortID > 0 {
-		title = fmt.Sprintf("#%d %s", item.RequestShortID, title)
+	if displayID := item.DisplayShortID(); displayID > 0 {
+		title = fmt.Sprintf("#%d %s", displayID, title)
 	}
 	if item.Kind == "request" {
 		title += " (запрос)"
@@ -755,11 +755,18 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	}
 	stage := formatTaskPreviewStage(item)
 	reqBadge := ShortID(item.RequestID)
+	if item.RequestShortID > 0 {
+		reqBadge = fmt.Sprintf("#%d (%s)", item.RequestShortID, reqBadge)
+	}
 	if item.Kind == "card" && item.RequestState != "" {
 		reqBadge += " (" + requestStateRU(item.RequestState) + ")"
 	}
+	title := SanitizeInline(RedactSecret(item.Title, secret))
+	if displayID := item.DisplayShortID(); displayID > 0 {
+		title = fmt.Sprintf("#%d %s", displayID, title)
+	}
 	head := fmt.Sprintf(" Выбрано: %s · %s · [%s] · запрос %s",
-		SanitizeInline(RedactSecret(item.Title, secret)), stage, SanitizeInline(item.ProjectName), reqBadge)
+		title, stage, SanitizeInline(item.ProjectName), reqBadge)
 	details := formatTaskPreviewDetails(item, t.FetchedAt, now, secret)
 	lines := []styledLine{{text: head, style: ansiBold}}
 	for _, dl := range packTaskPreviewDetailLines(details, width) {

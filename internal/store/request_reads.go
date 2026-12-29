@@ -215,14 +215,26 @@ func (t *requestTx) enrichCardsPage(items []json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	memo := make(map[string]bool, len(cardsByID))
-	visiting := make(map[string]bool, len(cardsByID))
+	decoded := make([]domain.RequestCard, len(items))
+	cardIDs := make([]string, 0, len(items))
 	for i, data := range items {
-		var c domain.RequestCard
-		if err := json.Unmarshal(data, &c); err != nil {
+		if err := json.Unmarshal(data, &decoded[i]); err != nil {
 			return err
 		}
-		t.populateCardDependencyReadiness(&c, cardsByID, memo, visiting)
+		if decoded[i].ID != "" {
+			cardIDs = append(cardIDs, decoded[i].ID)
+		}
+	}
+	shortIDs, err := loadCardNumbersMapTx(t.ctx, t.tx, cardIDs)
+	if err != nil {
+		return err
+	}
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	for i := range decoded {
+		c := &decoded[i]
+		c.ShortID = shortIDs[c.ID]
+		t.populateCardDependencyReadiness(c, cardsByID, memo, visiting)
 		encoded, err := json.Marshal(c)
 		if err != nil {
 			return err
