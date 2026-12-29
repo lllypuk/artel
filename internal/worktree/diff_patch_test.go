@@ -153,3 +153,16 @@ func TestInspectRevisionRangePatchDefeatsPathspecGlobCopyHarderFileToDirAndLatin
 		t.Fatalf("sanitized cap violated: len=%d trunc=%v avail=%v", len(capped.Patch), capped.Truncated, capped.Available)
 	}
 }
+
+func TestSanitizeAndCapDiffStreamEnforcesPostExpansionByteLimit(t *testing.T) {
+	// Raw input is 6 bytes ("a\x1b\x1b\x1b\x1bb"), which expands to 1 + 4*4 + 1 = 18 bytes.
+	// With a 10-byte cap (between raw 6B and escaped 18B), output MUST stop cleanly at
+	// complete escape sequences ("a\x1b\x1b" = 9 bytes <= 10) and report truncated=true!
+	out, truncated, err := sanitizeAndCapDiffStream(strings.NewReader("a\x1b\x1b\x1b\x1bb"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated || out != `a\x1b\x1b` || len(out) > 10 {
+		t.Fatalf("expected truncated=true out=%q (len<=10), got truncated=%v out=%q (len=%d)", `a\x1b\x1b`, truncated, out, len(out))
+	}
+}

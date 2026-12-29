@@ -60,7 +60,11 @@ func statusCmd(args []string, out, errOut io.Writer) int {
 
 	q := url.Values{}
 	q.Set("closed", closedVal)
-	scopeLabel := resolveStatusProjectScope(ctx, client, *showAll, *root, q)
+	scopeLabel, scopeErr := resolveStatusProjectScope(ctx, client, *showAll, *root, q)
+	if scopeErr != nil {
+		_, _ = fmt.Fprintf(errOut, "artel status: %v\n", scopeErr)
+		return 1
+	}
 
 	report, err := fetchAllKanbanStatusPages(ctx, client, q)
 	if err != nil {
@@ -78,30 +82,36 @@ func statusCmd(args []string, out, errOut io.Writer) int {
 	return printStatusText(out, report, scopeLabel, closedVal)
 }
 
-func resolveStatusProjectScope(ctx context.Context, client *artelClient, showAll bool, root string, q url.Values) string {
+func resolveStatusProjectScope(ctx context.Context, client *artelClient, showAll bool, explicitRoot string, q url.Values) (string, error) {
 	if showAll {
-		return "все проекты"
+		return "все проекты", nil
 	}
-	dir := root
+	dir := explicitRoot
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
 	if dir == "" {
-		return "все проекты"
+		return "все проекты", nil
 	}
 	gitInfo, gErr := inspectLocalGitRepo(ctx, dir)
 	if gErr != nil {
-		return "все проекты"
+		if explicitRoot != "" {
+			return "", fmt.Errorf("--root %q: %w", explicitRoot, gErr)
+		}
+		return "все проекты", nil
 	}
 	projects, pErr := client.listProjects(ctx)
 	if pErr != nil {
-		return "все проекты"
+		return "", fmt.Errorf("не удалось загрузить список проектов: %w", pErr)
 	}
 	if proj, ok := findProjectByRoot(projects, gitInfo.root); ok {
 		q.Set("project_id", proj.ID)
-		return proj.Name
+		return proj.Name, nil
 	}
-	return "все проекты"
+	if explicitRoot != "" {
+		return "", fmt.Errorf("репозиторий %s не зарегистрирован в arteld", gitInfo.root)
+	}
+	return "все проекты", nil
 }
 
 func fetchAllKanbanStatusPages(ctx context.Context, client *artelClient, baseQuery url.Values) (store.KanbanTasksReport, error) {

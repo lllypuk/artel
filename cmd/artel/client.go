@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -24,10 +23,11 @@ import (
 )
 
 const (
-	artelHTTPTimeout   = 15 * time.Second
-	artelMaxRespBytes  = 4 << 20
-	artelGitTimeout    = 5 * time.Second
-	daemonStartTimeout = 10 * time.Second
+	artelHTTPTimeout      = 15 * time.Second
+	artelSmokeHTTPTimeout = 65 * time.Second
+	artelMaxRespBytes     = 4 << 20
+	artelGitTimeout       = 5 * time.Second
+	daemonStartTimeout    = 10 * time.Second
 )
 
 type daemonProbeState int
@@ -112,7 +112,7 @@ func probeDaemon(ctx context.Context, endpoint, tokenFile string) (*artelClient,
 	}
 	client := &artelClient{
 		conn:  conn,
-		http:  conn.HTTPClient(artelHTTPTimeout),
+		http:  conn.HTTPClient(0),
 		token: token,
 	}
 	var health map[string]any
@@ -147,6 +147,12 @@ func probeDaemon(ctx context.Context, endpoint, tokenFile string) (*artelClient,
 }
 
 func (c *artelClient) doJSON(ctx context.Context, method, path, idempotencyKey string, reqBody, out any) error {
+	return c.doJSONWithTimeout(ctx, artelHTTPTimeout, method, path, idempotencyKey, reqBody, out)
+}
+
+func (c *artelClient) doJSONWithTimeout(ctx context.Context, timeout time.Duration, method, path, idempotencyKey string, reqBody, out any) error {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -156,7 +162,7 @@ func (c *artelClient) doJSON(ctx context.Context, method, path, idempotencyKey s
 		bodyReader = bytes.NewReader(raw)
 	}
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback with pinned daemon TLS discovery.
-	req, err := http.NewRequestWithContext(ctx, method, c.conn.Endpoint()+path, bodyReader)
+	req, err := http.NewRequestWithContext(reqCtx, method, c.conn.Endpoint()+path, bodyReader)
 	if err != nil {
 		return err
 	}
@@ -201,6 +207,10 @@ func (c *artelClient) getJSON(ctx context.Context, path string, out any) error {
 
 func (c *artelClient) postJSON(ctx context.Context, path, idempotencyKey string, reqBody, out any) error {
 	return c.doJSON(ctx, http.MethodPost, path, idempotencyKey, reqBody, out)
+}
+
+func (c *artelClient) postJSONWithTimeout(ctx context.Context, timeout time.Duration, path, idempotencyKey string, reqBody, out any) error {
+	return c.doJSONWithTimeout(ctx, timeout, http.MethodPost, path, idempotencyKey, reqBody, out)
 }
 
 func (c *artelClient) listProjects(ctx context.Context) ([]app.ProjectSummary, error) {
@@ -250,27 +260,14 @@ type localGitInfo struct {
 }
 
 func runTrustedGit(ctx context.Context, dir string, gitArgs ...string) (string, error) {
-	gCtx, cancel := context.WithTimeout(ctx, artelGitTimeout)
-	defer cancel()
-	gitPath, err := local.ResolveTrustedGitBinary()
+	out, _, err := runReadOnlyGitNoLock(ctx, dir, gitArgs...)
 	if err != nil {
 		return "", err
 	}
-	args := append([]string{"-C", dir}, gitArgs...)
-	// #nosec G204 -- gitPath comes from local.TrustedGitBinary() with fixed PATH.
-	cmd := exec.CommandContext(gCtx, gitPath, args...)
-	cmd.Env = []string{
-		"PATH=" + local.TrustedSystemPATH,
-		"HOME=" + os.Getenv("HOME"),
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-		"GIT_TERMINAL_PROMPT=0",
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
+	// Strip only the trailing line terminator so directory names ending in spaces stay intact.
+	out = strings.TrimSuffix(out, "\n")
+	out = strings.TrimSuffix(out, "\r")
+	return out, nil
 }
 
 func inspectLocalGitRepo(ctx context.Context, dir string) (localGitInfo, error) {

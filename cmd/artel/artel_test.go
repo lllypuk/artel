@@ -407,6 +407,14 @@ func assertArtelStatusAndRefLookup(t *testing.T, fx *runFixtureServer, repoDir, 
 		t.Fatalf("status --all failed: rc=%d q=%q out=%q", rc, fx.lastStatusQuery, out.String())
 	}
 
+	out.Reset()
+	errOut.Reset()
+	// Explicit --root pointing to non-Git directory MUST fail closed (not silently fall back to all projects!).
+	rc = statusCmd([]string{"--root", t.TempDir(), "--token-file", tokFile}, &out, &errOut)
+	if rc != 1 || !strings.Contains(errOut.String(), "--root") {
+		t.Fatalf("explicit invalid --root must fail closed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	}
+
 	client, st, err := probeDaemon(t.Context(), "", tokFile)
 	if err != nil || st != daemonReady {
 		t.Fatalf("probeDaemon: st=%v err=%v", st, err)
@@ -415,5 +423,99 @@ func assertArtelStatusAndRefLookup(t *testing.T, fx *runFixtureServer, repoDir, 
 	lookup, err := client.resolveRequestRef(t.Context(), "#7")
 	if err != nil || lookup.ShortID != 7 {
 		t.Fatalf("resolveRequestRef(#7)=%+v err=%v", lookup, err)
+	}
+}
+
+func TestArtelRunFailedSmokeUnreadyTeamAndCreateRecoveryReplay(t *testing.T) {
+	repoDir, headSHA := initTempGitRepoForArtelTest(t)
+	tokFile, _ := writePrivateOwnerToken(t)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+
+	projID := uuid.NewV4().String()
+	var attached atomic.Bool
+	var readyFlag atomic.Bool
+	var coordCfg atomic.Bool
+	var createCalls atomic.Int32
+	var lastCreateKey atomic.Value
+	readyFlag.Store(true)
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/v1/projects" && r.Method == http.MethodGet:
+			var items []app.ProjectSummary
+			if attached.Load() {
+				items = append(items, app.ProjectSummary{ID: projID, Name: "demo", RootPath: repoDir})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.URL.Path == "/v1/acp/profiles":
+			_ = json.NewEncoder(w).Encode(app.ACPProfileCatalogResponse{
+				ACPConfigLoaded: true,
+				Profiles:        []acp.SafeRoleProfileSummary{{Name: "dev-pi", Version: strings.Repeat("a", 64)}},
+			})
+		case r.URL.Path == "/v1/projects/attach" && r.Method == http.MethodPost:
+			attached.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"project": app.ProjectSummary{ID: projID, Name: "demo", RootPath: repoDir}})
+		case r.URL.Path == "/v1/projects/"+projID+"/readiness":
+			_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
+				Ready:   readyFlag.Load(),
+				Project: app.ProjectSummary{ID: projID, Name: "demo", RootPath: repoDir},
+				Configured: app.ProjectConfiguredSummary{
+					BindingSource:                app.BindingSourceDurable,
+					CoordinatorProfileConfigured: coordCfg.Load(),
+					DeveloperProfileConfigured:   true,
+				},
+			})
+		case r.URL.Path == "/v1/projects/"+projID+"/smoke" && r.Method == http.MethodPost:
+			// HTTP 200 with OK=false MUST surface failure and stop when owner declines continuation!
+			_ = json.NewEncoder(w).Encode(domain.ProjectSmokeReport{
+				ProjectID: projID, Role: "developer", OK: false,
+				Diagnosis: domain.SmokeDiagnosisAuthMissing, Message: "invalid api key", NextAction: "re-login",
+			})
+		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
+			createCalls.Add(1)
+			lastCreateKey.Store(r.Header.Get("Idempotency-Key"))
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: uuid.NewV4().String(), ShortID: 99, ProjectID: projID, State: "todo"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv.URL), nil
+	}
+
+	assertFailedSmokeUnreadyTeamAndReplay(t, repoDir, headSHA, tokFile, projID, &readyFlag, &coordCfg, &createCalls, &lastCreateKey)
+}
+
+func assertFailedSmokeUnreadyTeamAndReplay(t *testing.T, repoDir, headSHA, tokFile, projID string, readyFlag, coordCfg *atomic.Bool, createCalls *atomic.Int32, lastCreateKey *atomic.Value) {
+	t.Helper()
+	// 1. HTTP 200 smoke OK=false + owner answers "n" to proceed -> stops BEFORE POST /acp/v1/requests!
+	var out, errOut bytes.Buffer
+	rc := runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "Smoke fail task"}, strings.NewReader("y\ny\nn\n"), &out, &errOut)
+	if rc != 1 || createCalls.Load() != 0 || !strings.Contains(errOut.String(), "invalid api key") {
+		t.Fatalf("failed HTTP 200 smoke must stop on decline with 0 create POSTs: rc=%d creates=%d err=%q", rc, createCalls.Load(), errOut.String())
+	}
+
+	// 2. Team mode with CoordinatorProfileConfigured=true BUT Ready=false -> stops BEFORE POST!
+	coordCfg.Store(true)
+	readyFlag.Store(false)
+	out.Reset()
+	errOut.Reset()
+	rc = runTaskCmd([]string{"--team", "--root", repoDir, "--token-file", tokFile, "Unready team task"}, strings.NewReader(""), &out, &errOut)
+	if rc != 1 || createCalls.Load() != 0 || !strings.Contains(errOut.String(), "не готов") {
+		t.Fatalf("team mode with ready=false must stop before POST: rc=%d creates=%d err=%q", rc, createCalls.Load(), errOut.String())
+	}
+
+	// 3. Recovery fast-path with --request-id + --project-id + --expected-head + --token-file works WITHOUT Git checkout!
+	readyFlag.Store(true)
+	recKey := uuid.NewV4().String()
+	out.Reset()
+	errOut.Reset()
+	rc = runTaskCmd([]string{"--request-id", recKey, "--project-id", projID, "--expected-head", headSHA, "--token-file", tokFile, "--", "Recovered goal"}, strings.NewReader(""), &out, &errOut)
+	if rc != 0 || createCalls.Load() != 1 || lastCreateKey.Load() != recKey || !strings.Contains(out.String(), "#99") {
+		t.Fatalf("recovery replay without Git failed: rc=%d creates=%d key=%v out=%q err=%q", rc, createCalls.Load(), lastCreateKey.Load(), out.String(), errOut.String())
 	}
 }

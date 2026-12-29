@@ -1155,7 +1155,7 @@ func sqlInClause(ids []string) (string, []any) {
 	return "(" + strings.Join(placeholders, ",") + ")", args
 }
 
-func collectOverviewQuestionShortIDs(ctx context.Context, tx *sql.Tx, openReqs, queuedReqs []domain.Request, rawQuestions []ovRawQuestion) map[string]int64 {
+func collectOverviewQuestionShortIDs(ctx context.Context, tx *sql.Tx, openReqs, queuedReqs []domain.Request, rawQuestions []ovRawQuestion) (map[string]int64, error) {
 	shortIDByReq := make(map[string]int64, len(openReqs)+len(queuedReqs)+len(rawQuestions))
 	for _, list := range [][]domain.Request{openReqs, queuedReqs} {
 		for _, r := range list {
@@ -1164,20 +1164,24 @@ func collectOverviewQuestionShortIDs(ctx context.Context, tx *sql.Tx, openReqs, 
 			}
 		}
 	}
+	seenMissing := make(map[string]bool, len(rawQuestions))
 	var missing []string
 	for _, rq := range rawQuestions {
-		if _, ok := shortIDByReq[rq.requestID]; !ok {
+		if _, ok := shortIDByReq[rq.requestID]; !ok && !seenMissing[rq.requestID] {
+			seenMissing[rq.requestID] = true
 			missing = append(missing, rq.requestID)
 		}
 	}
 	if len(missing) > 0 {
-		if extraNums, err := loadRequestNumbersMapTx(ctx, tx, missing); err == nil {
-			for rid, num := range extraNums {
-				shortIDByReq[rid] = num
-			}
+		extraNums, err := loadRequestNumbersMapTx(ctx, tx, missing)
+		if err != nil {
+			return nil, err
+		}
+		for rid, num := range extraNums {
+			shortIDByReq[rid] = num
 		}
 	}
-	return shortIDByReq
+	return shortIDByReq, nil
 }
 
 func enrichOverviewSections(
@@ -1259,7 +1263,10 @@ func enrichOverviewSections(
 			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
-	shortIDByReq := collectOverviewQuestionShortIDs(ctx, tx, openReqs, queuedReqs, rawQuestions)
+	shortIDByReq, err := collectOverviewQuestionShortIDs(ctx, tx, openReqs, queuedReqs, rawQuestions)
+	if err != nil {
+		return err
+	}
 	for _, rq := range rawQuestions {
 		el := int64(0)
 		if created, parseErr := time.Parse(time.RFC3339Nano, rq.decision.CreatedAt); parseErr == nil {

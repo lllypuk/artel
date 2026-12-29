@@ -63,38 +63,51 @@ func reworkCmd(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "artel rework: %v\n", err)
 		return 1
 	}
+	label := formatRefLabel(ref)
+	retryRefArg := ref.RequestID
+	if ref.ShortID > 0 {
+		retryRefArg = fmt.Sprintf("%d", ref.ShortID)
+	}
+	// Guard open->done race between by-number lookup and show: if the task was
+	// not already done when resolved, NEVER send POST /follow-up (0 POST).
+	if ref.State != "done" {
+		return printReworkRejectedForState(errOut, label, ref.RequestID, retryRefArg, ref.State)
+	}
 	var req domain.Request
 	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel rework: %v\n", err)
 		return 1
 	}
-	label := formatRefLabel(ref)
 	comment := strings.TrimSpace(fs.Arg(1))
 
 	// Strict v0.8.0 contract: artel rework works ONLY for done -> follow-up.
 	// Open/blocked tasks NEVER send any POST (no hidden message/move).
 	if req.State != "done" {
-		if domain.IsRequestClosed(req.State) {
-			_, _ = fmt.Fprintf(errOut, "artel rework: задача %s закрыта в состоянии %s без локальной проверенной ревизии; создайте новую задачу через artel run.\n", label, req.State)
-			return 1
-		}
-		_, _ = fmt.Fprintf(errOut, "artel rework: задача %s ещё открыта (state=%s). artel rework работает строго для завершённых задач (done → follow-up) и не отправлял POST.\n", label, req.State)
-		_, _ = fmt.Fprintln(errOut, "Доступные действия:")
-		_, _ = fmt.Fprintf(errOut, "  • Проверить состояние: artel status / artelctl requests show --request %s\n", req.ID)
-		_, _ = fmt.Fprintf(errOut, "  • Переключить агента при ACP-блоке: artel retry %s --agent <профиль>\n", label)
-		_, _ = fmt.Fprintf(errOut, "  • Отправить инструкцию вручную: artelctl requests message --request %s --recipient <участник> --text \"...\"\n", req.ID)
-		_, _ = fmt.Fprintln(errOut, "Внимание: requests message не является нейтральной заметкой — он снимает текущий блок, сбрасывает backoff и будит платный ход агента без expected_block_event_id.")
-		return 1
+		return printReworkRejectedForState(errOut, label, req.ID, retryRefArg, req.State)
 	}
 	if req.Result == nil || !isHexRevision(req.Result.Revision) {
 		_, _ = fmt.Fprintf(errOut, "artel rework: у задачи %s отсутствует проверенная ревизия результата; follow-up невозможен.\n", label)
 		return 1
 	}
 
-	return submitReworkFollowUp(ctx, client, req, label, comment, *requestID, out, errOut)
+	return submitReworkFollowUp(ctx, client, req, label, comment, *requestID, *endpoint, *tokenFile, out, errOut)
 }
 
-func submitReworkFollowUp(ctx context.Context, client *artelClient, req domain.Request, label, comment, explicitKey string, out, errOut io.Writer) int {
+func printReworkRejectedForState(errOut io.Writer, label, reqID, retryRefArg, state string) int {
+	if domain.IsRequestClosed(state) {
+		_, _ = fmt.Fprintf(errOut, "artel rework: задача %s закрыта в состоянии %s без локальной проверенной ревизии; создайте новую задачу через artel run.\n", label, state)
+		return 1
+	}
+	_, _ = fmt.Fprintf(errOut, "artel rework: задача %s ещё открыта (state=%s). artel rework работает строго для завершённых задач (done → follow-up) и не отправлял POST.\n", label, state)
+	_, _ = fmt.Fprintln(errOut, "Доступные действия:")
+	_, _ = fmt.Fprintf(errOut, "  • Проверить состояние: artel status / artelctl requests show --request %s\n", reqID)
+	_, _ = fmt.Fprintf(errOut, "  • Переключить агента при ACP-блоке: artel retry %s --agent <профиль>\n", retryRefArg)
+	_, _ = fmt.Fprintf(errOut, "  • Отправить инструкцию вручную: artelctl requests message --request %s --recipient <участник> --text \"...\"\n", reqID)
+	_, _ = fmt.Fprintln(errOut, "Внимание: requests message не является нейтральной заметкой — он снимает текущий блок, сбрасывает backoff и будит платный ход агента без expected_block_event_id.")
+	return 1
+}
+
+func submitReworkFollowUp(ctx context.Context, client *artelClient, req domain.Request, label, comment, explicitKey, endpoint, tokenFile string, out, errOut io.Writer) int {
 	key := explicitKey
 	if key == "" {
 		key = uuid.NewV4().String()
@@ -110,8 +123,9 @@ func submitReworkFollowUp(ctx context.Context, client *artelClient, req domain.R
 			_, _ = fmt.Fprintf(errOut, "artel rework: ошибка создания follow-up: %v\n", stErr)
 			return 1
 		}
+		flags := appendConnectionRecoveryFlags([]string{"--request-id", shellQuote(key)}, endpoint, tokenFile)
 		_, _ = fmt.Fprintf(errOut, "artel rework: потерян ответ от arteld (%v). Для безопасного повтора выполните:\n", err)
-		_, _ = fmt.Fprintf(errOut, "  artel rework --request-id %s -- %s %s\n", shellQuote(key), shellQuote(req.ID), shellQuote(comment))
+		_, _ = fmt.Fprintf(errOut, "  artel rework %s -- %s %s\n", strings.Join(flags, " "), shellQuote(req.ID), shellQuote(comment))
 		return 1
 	}
 	childLabel := fu.Request.ID

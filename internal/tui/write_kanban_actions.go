@@ -203,6 +203,10 @@ func (s *State) applyKanbanActionWriteLoad(m *WriteModalState, res WriteLoadResu
 		}
 		m.ConflictReloadPending = false
 		m.ConflictReloadSucceeded = true
+		if prevStage == WriteStageConflict {
+			m.StatusMessage = "Актуальное состояние перечитано. Нажмите Enter, чтобы отредактировать задачу, или Esc для выхода."
+			return
+		}
 		m.Stage = WriteStageSelect
 		m.EditingNote = true
 		m.ErrorMessage = ""

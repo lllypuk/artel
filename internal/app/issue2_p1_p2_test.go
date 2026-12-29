@@ -806,6 +806,21 @@ func assertPostCleanupFollowUp(t *testing.T, s *store.Store, ws *RequestWorkspac
 		!slices.Contains(chain.CombinedDiff.Files, "r1.txt") || !slices.Contains(chain.CombinedDiff.Files, "r5.txt") {
 		t.Fatalf("unexpected post-cleanup combined diff: %+v", chain.CombinedDiff)
 	}
+	assertPostCleanupDiffPatchScopes(t, ws, fu.Request.ID, sha1, sha5)
+}
+
+func assertPostCleanupDiffPatchScopes(t *testing.T, ws *RequestWorkspaces, reqID, sha1, sha5 string) {
+	t.Helper()
+	localPatch, err := ws.InspectRequestDiffPatch(t.Context(), reqID, "local")
+	if err != nil || !localPatch.Available || localPatch.BaseRevision != sha1 || localPatch.HeadRevision != sha5 ||
+		!strings.Contains(localPatch.Patch, "r5.txt") || strings.Contains(localPatch.Patch, "r1.txt") {
+		t.Fatalf("unexpected post-cleanup local patch: %+v err=%v", localPatch, err)
+	}
+	chainPatch, err := ws.InspectRequestDiffPatch(t.Context(), reqID, "chain")
+	if err != nil || !chainPatch.Available || chainPatch.BaseRevision == sha1 || chainPatch.HeadRevision != sha5 ||
+		!strings.Contains(chainPatch.Patch, "r1.txt") || !strings.Contains(chainPatch.Patch, "r5.txt") {
+		t.Fatalf("unexpected post-cleanup chain patch: %+v err=%v", chainPatch, err)
+	}
 }
 
 func createTestProjectForChecks(t *testing.T, s *store.Store, repoDir string, reviewMode domain.ReviewMode, checks []domain.AcceptanceCheckSpec) domain.Project {

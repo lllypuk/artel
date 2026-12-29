@@ -8,6 +8,24 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func shellQuoteArgs(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func appendConnectionRecoveryFlags(flags []string, endpoint, tokenFile string) []string {
+	if endpoint != "" {
+		flags = append(flags, "--endpoint", shellQuote(endpoint))
+	}
+	if tokenFile != "" {
+		flags = append(flags, "--token-file", shellQuote(tokenFile))
+	}
+	return flags
+}
+
 // reorderFlags allows both positional-first (e.g. `artel retry 1 --agent dev`)
 // and flags-first syntax with Go's standard flag.FlagSet while preserving `--`
 // as an explicit end-of-options marker for literal goal/comment text.

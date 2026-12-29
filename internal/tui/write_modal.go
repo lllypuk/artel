@@ -699,6 +699,14 @@ func (s *State) resumeAfterWriteConflict(m *WriteModalState) Action {
 		m.LoadGen++
 		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
 	}
+	if m.Kind == WriteKindFollowUp {
+		m.ErrorMessage = ""
+		m.StatusMessage = ""
+		m.Stage = WriteStageSelect
+		m.EditingNote = true
+		s.resetWriteModalScroll(m.OpSeq)
+		return Action{Kind: ActionNone}
+	}
 	if m.Kind == WriteKindSwitchExecutor {
 		if m.SwitchBlockChanged {
 			// Never silently adopt a changed block_event_id; owner must close and reopen.

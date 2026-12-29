@@ -20,6 +20,7 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 const runUsageText = `Использование: artel run [флаги] "Текст задачи"
@@ -182,20 +183,14 @@ func resolveTrustedArteldBinary(explicitPath, repoRoot string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
-func resolveDefaultACPConfigPath(explicit string) string {
+func resolveDefaultACPConfigPath(explicit, tokenFile string) string {
 	if strings.TrimSpace(explicit) != "" {
 		return strings.TrimSpace(explicit)
 	}
-	cfgHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
-	if cfgHome == "" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cfgHome = filepath.Join(home, ".config")
-		}
+	if dir := filepath.Dir(strings.TrimSpace(tokenFile)); dir != "" && dir != "." {
+		return filepath.Join(dir, "acp.json")
 	}
-	if cfgHome == "" {
-		return ""
-	}
-	return filepath.Join(cfgHome, "artel", "acp.json")
+	return ""
 }
 
 func buildTrustedStartCommand(arteldPath string, paths local.Paths, listen, acpConfigPath string) []string {
@@ -259,7 +254,7 @@ func ensureDaemonReady(ctx context.Context, opts runTaskOptions, repoRoot string
 		_, _ = fmt.Fprintf(errOut, "artel run: arteld не запущен; %v\n", bErr)
 		return nil, 1
 	}
-	acpCfg := resolveDefaultACPConfigPath(opts.acpConfig)
+	acpCfg := resolveDefaultACPConfigPath(opts.acpConfig, paths.TokenFile)
 	if acpCfg != "" {
 		if _, statErr := os.Stat(acpCfg); statErr != nil {
 			if opts.acpConfig != "" {
@@ -271,7 +266,7 @@ func ensureDaemonReady(ctx context.Context, opts runTaskOptions, repoRoot string
 	}
 	startCmd := buildTrustedStartCommand(arteldPath, paths, opts.listen, acpCfg)
 	_, _ = fmt.Fprintln(out, "Локальный arteld не запущен. Команда запуска:")
-	_, _ = fmt.Fprintln(out, "  "+strings.Join(startCmd, " "))
+	_, _ = fmt.Fprintln(out, "  "+shellQuoteArgs(startCmd))
 	if !promptConfirm(reader, out, "Запустить arteld локально сейчас?", true, opts.nonInteractive) {
 		_, _ = fmt.Fprintln(errOut, "artel run: запуск arteld отменён; запустите команду выше вручную и повторите artel run")
 		return nil, 1
@@ -318,7 +313,7 @@ func selectCatalogProfile(profiles []acp.SafeRoleProfileSummary, explicit string
 	return app.AttachProfileSelection{}, fmt.Errorf("найдено несколько профилей (%s): укажите --%s явно", strings.Join(names, ", "), roleLabel)
 }
 
-func attachUnboundProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, reader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, int) {
+func attachUnboundProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, existing *app.ProjectSummary, reader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, int) {
 	var catalog app.ACPProfileCatalogResponse
 	if err := client.getJSON(ctx, "/v1/acp/profiles", &catalog); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить каталог профилей arteld: %v\n", err)
@@ -362,7 +357,6 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 		return app.ProjectSummary{}, 1
 	}
 	attachReq := app.AttachProjectRequest{
-		Name:                  projName,
 		RootPath:              gitInfo.root,
 		ExpectedHead:          gitInfo.head,
 		ExpectedRepoCommonDir: gitInfo.commonDir,
@@ -370,6 +364,12 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 		Coordinator:           coordSel,
 		Developer:             devSel,
 		Review:                revSel,
+	}
+	if existing != nil {
+		attachReq.ProjectID = existing.ID
+		attachReq.ExpectedProjectVersion = existing.Version
+	} else {
+		attachReq.Name = projName
 	}
 	attachKey := uuid.NewV4().String()
 	var attachResp struct {
@@ -399,8 +399,8 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 func runOptionalAttachSmoke(ctx context.Context, client *artelClient, projID string, reader *bufio.Reader, nonInteractive bool, out, errOut io.Writer) int {
 	smokeKey := uuid.NewV4().String()
 	var smokeResp domain.ProjectSmokeReport
-	if err := client.postJSON(ctx, "/v1/projects/"+projID+"/smoke", smokeKey, map[string]any{}, &smokeResp); err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel run: ошибка проверки smoke: %v\n", err)
+	if err := client.postJSONWithTimeout(ctx, artelSmokeHTTPTimeout, "/v1/projects/"+projID+"/smoke", smokeKey, map[string]any{}, &smokeResp); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: ошибка проверки smoke (key=%s): %v\n", smokeKey, err)
 		if !promptConfirm(reader, out, "Продолжить постановку задачи несмотря на ошибку smoke?", false, nonInteractive) {
 			return 1
 		}
@@ -469,12 +469,17 @@ func submitRunRequest(ctx context.Context, client *artelClient, proj app.Project
 			return 1
 		}
 		_, _ = fmt.Fprintf(errOut, "artel run: потерян ответ от arteld (%v). Для безопасного повтора без дубля выполните:\n", err)
-		teamFlag := ""
+		var flags []string
 		if opts.team {
-			teamFlag = " --team"
+			flags = append(flags, "--team")
 		}
-		_, _ = fmt.Fprintf(errOut, "  artel run%s --request-id %s --project-id %s --expected-head %s -- %s\n",
-			teamFlag, shellQuote(createKey), shellQuote(proj.ID), shellQuote(expectedHead), shellQuote(opts.goal))
+		flags = append(flags,
+			"--request-id", shellQuote(createKey),
+			"--project-id", shellQuote(proj.ID),
+			"--expected-head", shellQuote(expectedHead),
+		)
+		flags = appendConnectionRecoveryFlags(flags, opts.endpoint, opts.tokenFile)
+		_, _ = fmt.Fprintf(errOut, "  artel run %s -- %s\n", strings.Join(flags, " "), shellQuote(opts.goal))
 		return 1
 	}
 	shortID := created.ShortID
@@ -508,12 +513,7 @@ func runTaskCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 		promptReader = bufio.NewReader(in)
 	}
 	if opts.requestID != "" && opts.projectID != "" && opts.expectedHead != "" {
-		client, rc := ensureDaemonReady(ctx, opts, "", promptReader, out, errOut)
-		if rc != 0 {
-			return rc
-		}
-		defer client.close()
-		return submitRunRequest(ctx, client, app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}, opts, opts.expectedHead, out, errOut)
+		return runTaskRecoveryReplay(ctx, opts, promptReader, out, errOut)
 	}
 	workDir := opts.root
 	if workDir == "" {
@@ -540,17 +540,9 @@ func runTaskCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	defer client.close()
 
-	projects, err := client.listProjects(ctx)
-	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить список проектов: %v\n", err)
-		return 1
-	}
-	proj, found := findProjectByRoot(projects, gitInfo.root)
-	if !found {
-		proj, rc = attachUnboundProject(ctx, client, opts, gitInfo, promptReader, out, errOut)
-		if rc != 0 {
-			return rc
-		}
+	proj, rc := resolveOrAttachRunProject(ctx, client, opts, gitInfo, promptReader, out, errOut)
+	if rc != 0 {
+		return rc
 	}
 	if opts.team {
 		if rc := verifyTeamCoordinatorReady(ctx, client, proj.ID, errOut); rc != 0 {
@@ -558,4 +550,39 @@ func runTaskCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 	}
 	return submitRunRequest(ctx, client, proj, opts, expectedHead, out, errOut)
+}
+
+func runTaskRecoveryReplay(ctx context.Context, opts runTaskOptions, promptReader *bufio.Reader, out, errOut io.Writer) int {
+	client, rc := ensureDaemonReady(ctx, opts, "", promptReader, out, errOut)
+	if rc != 0 {
+		return rc
+	}
+	defer client.close()
+	if opts.team {
+		var rec store.MutationReceiptStatus
+		if err := client.getJSON(ctx, "/acp/v1/receipts/"+opts.requestID, &rec); err != nil || !rec.Found {
+			if rc := verifyTeamCoordinatorReady(ctx, client, opts.projectID, errOut); rc != 0 {
+				return rc
+			}
+		}
+	}
+	return submitRunRequest(ctx, client, app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}, opts, opts.expectedHead, out, errOut)
+}
+
+func resolveOrAttachRunProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, promptReader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, int) {
+	projects, err := client.listProjects(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить список проектов: %v\n", err)
+		return app.ProjectSummary{}, 1
+	}
+	proj, found := findProjectByRoot(projects, gitInfo.root)
+	if !found {
+		return attachUnboundProject(ctx, client, opts, gitInfo, nil, promptReader, out, errOut)
+	}
+	var readiness app.ProjectReadinessReport
+	if err := client.getJSON(ctx, "/v1/projects/"+proj.ID+"/readiness", &readiness); err == nil &&
+		readiness.Configured.BindingSource == app.BindingSourceNone {
+		return attachUnboundProject(ctx, client, opts, gitInfo, &proj, promptReader, out, errOut)
+	}
+	return proj, 0
 }

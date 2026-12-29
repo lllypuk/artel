@@ -158,14 +158,8 @@ func inspectCheckoutAndPrintAcceptCommand(
 		return 1
 	}
 
-	statusOut, _, err := runReadOnlyGitNoLock(ctx, localGit.root, "status", "--porcelain", "--untracked-files=normal")
-	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить чистоту рабочего дерева: %v\n", err)
-		return 1
-	}
-	if strings.TrimSpace(statusOut) != "" {
-		_, _ = fmt.Fprintln(errOut, "artel accept: рабочее дерево содержит незакоммиченные изменения; очистите или закоммитьте их перед слиянием")
-		return 1
+	if rc := checkAcceptReadOnlyFiltersAndCleanTree(ctx, localGit.root, errOut); rc != 0 {
+		return rc
 	}
 
 	rev := req.Result.Revision
@@ -194,12 +188,33 @@ func inspectCheckoutAndPrintAcceptCommand(
 	}
 	printAcceptFollowUpWarning(out, req, chain, chainErr, rev)
 
+	quotedRoot := shellQuote(localGit.root)
 	if isFF {
 		_, _ = fmt.Fprintln(out, "Команда слияния (fast-forward):")
-		_, _ = fmt.Fprintf(out, "  git merge --ff-only %s\n", rev)
+		_, _ = fmt.Fprintf(out, "  git -C %s merge --ff-only %s\n", quotedRoot, rev)
 	} else {
 		_, _ = fmt.Fprintln(out, "Текущий HEAD разошёлся с базой задачи (fast-forward невозможен). Команда слияния:")
-		_, _ = fmt.Fprintf(out, "  git merge --no-ff %s\n", rev)
+		_, _ = fmt.Fprintf(out, "  git -C %s merge --no-ff %s\n", quotedRoot, rev)
+	}
+	return 0
+}
+
+func checkAcceptReadOnlyFiltersAndCleanTree(ctx context.Context, repoRoot string, errOut io.Writer) int {
+	if filterOut, filterRC, filterErr := runReadOnlyGitNoLock(ctx, repoRoot, "config", "--local", "--get-regexp", `^filter\..*\.(clean|process)$`); filterErr == nil && strings.TrimSpace(filterOut) != "" {
+		_, _ = fmt.Fprintln(errOut, "artel accept: в локальной конфигурации Git заданы внешние фильтры (filter.*.clean/process) — read-only проверка git status заблокирована")
+		return 1
+	} else if filterErr != nil && filterRC != 1 {
+		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить локальную конфигурацию фильтров Git: %v\n", filterErr)
+		return 1
+	}
+	statusOut, _, err := runReadOnlyGitNoLock(ctx, repoRoot, "status", "--porcelain", "--untracked-files=normal")
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить чистоту рабочего дерева: %v\n", err)
+		return 1
+	}
+	if strings.TrimSpace(statusOut) != "" {
+		_, _ = fmt.Fprintln(errOut, "artel accept: рабочее дерево содержит незакоммиченные изменения; очистите или закоммитьте их перед слиянием")
+		return 1
 	}
 	return 0
 }

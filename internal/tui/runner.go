@@ -1219,9 +1219,6 @@ func (r *runner) requestMetaNeedsPoll(req *RequestDetail) bool {
 	if req == nil || !req.Loaded || req.LoadError != "" || req.Request == nil {
 		return false
 	}
-	if domain.IsRequestClosed(req.Request.State) {
-		return false
-	}
 	state := req.Request.State
 	r.state.syncRequestStateFromSnapshot(req.RequestID, &state)
 	if !domain.IsRequestClosed(state) {
@@ -2369,9 +2366,6 @@ func (r *runner) scheduleNextRequestMeta(target string) {
 func (r *runner) requestMetaRequiresFullRefresh(requestID string, fresh *domain.Request) bool {
 	if fresh == nil {
 		return false
-	}
-	if domain.IsRequestClosed(fresh.State) {
-		return true
 	}
 	for i := range r.state.Views {
 		frame := &r.state.Views[i]

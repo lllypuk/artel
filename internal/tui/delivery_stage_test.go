@@ -1,11 +1,15 @@
 package tui
 
 import (
+	"encoding/json"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -86,5 +90,71 @@ func TestKanbanShortIDDeliveryStageAndUnfrozenDoneTransition(t *testing.T) {
 	})
 	if cached, ok := c.cachedDoneRequestDetail(kanbanReq1, "Alpha"); !ok || cached.DeliveryStage != "" {
 		t.Fatalf("doneRequestCache must not freeze DeliveryStage: ok=%v stage=%q", ok, cached.DeliveryStage)
+	}
+}
+
+func TestRunnerPollsPostDoneDeliveryStageWithoutFullRefresh(t *testing.T) {
+	var stageVal atomic.Value
+	stageVal.Store(domain.KanbanDeliveryStageLocal)
+	var reqHits atomic.Int32
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/acp/v1/requests/"+kanbanReq1 {
+			reqHits.Add(1)
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: kanbanReq1, ShortID: 11, ProjectID: kanbanProjA,
+				Goal: "Локальная задача", State: "done",
+				DeliveryStage: stageVal.Load().(string),
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cl, err := NewClient(localtest.Daemon(t, srv.URL), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := NewState(srv.URL)
+	st.Status = StatusFresh
+	st.HasSnapshot = true
+	st.Views = append(st.Views, ViewFrame{
+		Kind: ViewRequest,
+		Request: &RequestDetail{
+			RequestID: kanbanReq1, ProjectName: "Alpha", KnownState: "done",
+			DeliveryStage: domain.KanbanDeliveryStageLocal, Loaded: true,
+			Request: &domain.Request{
+				ID: kanbanReq1, ShortID: 11, ProjectID: kanbanProjA,
+				Goal: "Локальная задача", State: "done", DeliveryStage: domain.KanbanDeliveryStageLocal,
+			},
+			Metrics: &store.RequestMetricsReport{Flow: store.RequestFlow{State: "done"}},
+		},
+	})
+	target := actionTargetKey(Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: kanbanReq1})
+	r := &runner{
+		ctx:                t.Context(),
+		client:             cl,
+		screen:             &recordingScreen{w: 120, h: 24},
+		state:              st,
+		detailCh:           make(chan detailResult, 4),
+		detailFingerprints: map[string]string{target: requestMaterialFingerprint(st.Snapshot, kanbanReq1)},
+		requestMetaAfter:   map[string]time.Time{},
+		filesNextAt:        map[string]time.Time{},
+	}
+
+	// Transition on daemon from local -> delivered; runner overview refresh MUST schedule a meta poll and update in place!
+	stageVal.Store(domain.KanbanDeliveryStageDelivered)
+	r.refreshOpenDetail(false)
+	det := <-r.detailCh
+	if err := r.handleDetailResult(det); err != nil {
+		t.Fatalf("handleDetailResult: %v", err)
+	}
+	if reqHits.Load() != 1 || r.state.CurrentView().Request.DeliveryStage != domain.KanbanDeliveryStageDelivered {
+		t.Fatalf("expected runner meta poll to update DeliveryStage->delivered without full refresh: hits=%d stage=%q",
+			reqHits.Load(), r.state.CurrentView().Request.DeliveryStage)
+	}
+	// Once delivered, requestMetaNeedsPoll stops polling permanently.
+	if r.requestMetaNeedsPoll(r.state.CurrentView().Request) {
+		t.Fatal("delivered done request must stop meta polling")
 	}
 }

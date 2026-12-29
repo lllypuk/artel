@@ -110,13 +110,13 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 		t.Fatalf("unexpected diff output: scope=%q out=%q", lastDiffScope, out.String())
 	}
 
-	// 2. artel accept #12 on clean fast-forward checkout prints git merge --ff-only <full-sha> + follow-up ancestor warning, without modifying HEAD.
+	// 2. artel accept #12 on clean fast-forward checkout prints git -C <quoted-root> merge --ff-only <full-sha> + follow-up ancestor warning, without modifying HEAD.
 	out.Reset()
 	errOut.Reset()
 	if rc := acceptCmd([]string{"--root", repoDir, "--token-file", tokFile, "12"}, &out, &errOut); rc != 0 {
 		t.Fatalf("accept ff rc=%d err=%q", rc, errOut.String())
 	}
-	if !strings.Contains(out.String(), "git merge --ff-only "+resultSHA) || !strings.Contains(out.String(), "follow-up") {
+	if !strings.Contains(out.String(), "git -C "+shellQuote(repoDir)+" merge --ff-only "+resultSHA) || !strings.Contains(out.String(), "follow-up") {
 		t.Fatalf("unexpected accept ff output:\n%s", out.String())
 	}
 	if curHead := runGitInDir(t, repoDir, "rev-parse", "HEAD"); curHead != baseSHA {
@@ -160,8 +160,8 @@ func assertAcceptRejectionsAndDivergence(t *testing.T, repoDir, tokFile, resultS
 	if rc := acceptCmd([]string{"--root", repoDir, "--token-file", tokFile, "12"}, &out, &errOut); rc != 0 {
 		t.Fatalf("accept diverged rc=%d err=%q", rc, errOut.String())
 	}
-	if strings.Contains(out.String(), "--ff-only") || !strings.Contains(out.String(), "git merge --no-ff "+resultSHA) {
-		t.Fatalf("diverged checkout must suggest --no-ff, never --ff-only:\n%s", out.String())
+	if strings.Contains(out.String(), "--ff-only") || !strings.Contains(out.String(), "git -C "+shellQuote(repoDir)+" merge --no-ff "+resultSHA) {
+		t.Fatalf("diverged checkout must suggest git -C <root> merge --no-ff, never --ff-only:\n%s", out.String())
 	}
 
 	runGitInDir(t, repoDir, "merge", "--no-ff", "-m", "merge feat", resultSHA)

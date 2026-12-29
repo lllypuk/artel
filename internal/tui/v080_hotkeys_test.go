@@ -210,7 +210,28 @@ func TestKanbanWriteFollowUpAndSwitchReceiptReconciliation(t *testing.T) {
 	if fuSub.Kind != ActionSubmitWrite || fm.FrozenMethod != "ACP" || fm.FrozenPath != "follow-up" || fm.FrozenNote != "Поправь краевой случай" {
 		t.Fatalf("follow-up submit must freeze ACP/follow-up receipt identity: act=%+v fm=%+v", fuSub, fm)
 	}
+	// Follow-up HTTP 409 preserves WriteStageConflict + server diagnostic until explicit Enter!
+	s.ApplyWriteSubmitResult(WriteSubmitResult{
+		OpSeq: fm.OpSeq,
+		Err:   &WriteHTTPStatusError{StatusCode: 409, Code: "conflict", Message: "chain depth limit reached"},
+	})
+	if fm.Stage != WriteStageConflict {
+		t.Fatalf("expected WriteStageConflict on follow-up 409, got %v", fm.Stage)
+	}
+	s.ApplyWriteLoadResult(WriteLoadResult{
+		OpSeq: fm.OpSeq, LoadGen: fm.LoadGen, RequestState: "done",
+		RequestResult: &domain.RequestResult{Revision: strings.Repeat("c", 40)},
+	})
+	if fm.Stage != WriteStageConflict || !strings.Contains(fm.ErrorMessage, "chain depth limit") {
+		t.Fatalf("follow-up 409 reload must preserve WriteStageConflict and server error: stage=%v err=%q", fm.Stage, fm.ErrorMessage)
+	}
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone || fm.Stage != WriteStageSelect {
+		t.Fatalf("Enter after follow-up conflict review must return to WriteStageSelect: act=%+v stage=%v", act, fm.Stage)
+	}
 	// Lost response -> store-shaped ACP/follow-up receipt confirms success without re-POSTing.
+	fm.EditingNote = false
+	_ = s.HandleKey(Key{Code: KeyEnter}, 24)
+	_ = s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 24)
 	s.ApplyWriteSubmitResult(WriteSubmitResult{OpSeq: fm.OpSeq, Err: context.DeadlineExceeded})
 	if fm.Stage != WriteStageUncertain {
 		t.Fatalf("expected WriteStageUncertain on lost response, got %v", fm.Stage)
@@ -223,6 +244,42 @@ func TestKanbanWriteFollowUpAndSwitchReceiptReconciliation(t *testing.T) {
 	})
 	if fm.Stage != WriteStageDone {
 		t.Fatalf("store-shaped ACP/follow-up receipt must reconcile to WriteStageDone, got %v (err=%q)", fm.Stage, fm.ErrorMessage)
+	}
+	_ = s.HandleKey(Key{Code: KeyEsc}, 24)
+
+	assertSwitchExecutorReceiptReconciliation(t, s)
+}
+
+func assertSwitchExecutorReceiptReconciliation(t *testing.T, s *State) {
+	t.Helper()
+	// Switch-executor lost response -> store-shaped ACP/switch-executor receipt confirms WriteStageDone without extra POST.
+	c1 := kanbanCard1
+	swAct := s.openWriteModalForSwitchExecutor(store.KanbanTaskItem{
+		ID: "card:" + c1, Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq1, RequestGoal: "Open", RequestState: "in_progress", CardID: &c1,
+	})
+	if swAct.Kind != ActionLoadWriteTarget {
+		t.Fatalf("expected switch modal load, got %+v", swAct)
+	}
+	sm := s.CurrentView().WriteModal
+	s.ApplyWriteLoadResult(WriteLoadResult{
+		OpSeq: sm.OpSeq, LoadGen: sm.LoadGen, RequestState: "in_progress",
+		Profiles: []acp.SafeRoleProfileSummary{{Name: "dev-alt", Version: strings.Repeat("b", 64)}},
+	})
+	_ = s.HandleKey(Key{Code: KeyEnter}, 24)
+	swSub := s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 24)
+	if swSub.Kind != ActionSubmitWrite || sm.FrozenMethod != "ACP" || sm.FrozenPath != "switch-executor" {
+		t.Fatalf("switch submit must freeze ACP/switch-executor receipt identity: act=%+v sm=%+v", swSub, sm)
+	}
+	s.ApplyWriteSubmitResult(WriteSubmitResult{OpSeq: sm.OpSeq, Err: context.DeadlineExceeded})
+	s.ApplyWriteReceiptResult(WriteReceiptResult{
+		OpSeq: sm.OpSeq,
+		Receipt: store.MutationReceiptStatus{
+			Key: sm.IdempotencyKey, Found: true, Method: "ACP", Path: "switch-executor", Status: 200,
+		},
+	})
+	if sm.Stage != WriteStageDone {
+		t.Fatalf("store-shaped ACP/switch-executor receipt must reconcile to WriteStageDone, got %v (err=%q)", sm.Stage, sm.ErrorMessage)
 	}
 }
 

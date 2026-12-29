@@ -621,9 +621,22 @@ func TestKanbanDeliveryStageVerificationAndAttachFixSuperseded(t *testing.T) {
 	if stageByReq[reqA.ID] == domain.KanbanDeliveryStageDelivered {
 		t.Fatalf("superseded initial_request_id A must NOT be labeled delivered, got %q", stageByReq[reqA.ID])
 	}
-	// Owner ReadRequest(show) also projects live delivery_stage for B and strips it for non-owner.
-	showB, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqB.ID}, RequestQuery{})
+	assertDeliveryStageOwnerAndNonOwnerRead(t, s, reqB.ID)
+}
+
+func assertDeliveryStageOwnerAndNonOwnerRead(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	ctx := t.Context()
+	showB, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
 	if err != nil || showB.(domain.Request).DeliveryStage != domain.KanbanDeliveryStageDelivered {
 		t.Fatalf("ReadRequest(show) owner delivery_stage for B=%q want delivered err=%v", showB.(domain.Request).DeliveryStage, err)
+	}
+	showBCoord, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.Coordinator, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatalf("ReadRequest(show) coordinator failed: %v", err)
+	}
+	coordJSON, _ := json.Marshal(showBCoord)
+	if showBCoord.(domain.Request).DeliveryStage != "" || strings.Contains(string(coordJSON), "delivery_stage") {
+		t.Fatalf("non-owner ReadRequest(show) leaked delivery_stage: %s", string(coordJSON))
 	}
 }

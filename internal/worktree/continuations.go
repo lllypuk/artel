@@ -80,31 +80,8 @@ func (m Manager) InspectRevisionRangeDiff(
 		Range:        baseRev + ".." + headRev,
 		Files:        []string{},
 	}
-	if !validAnyCommitSHA(baseRev) || !validAnyCommitSHA(headRev) {
-		out.UnavailableReason = "invalid_revision"
-		return out
-	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		out.UnavailableReason = "invalid_repository"
-		return out
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
-	if err != nil {
-		out.UnavailableReason = "invalid_repository"
-		return out
-	}
-	if expectedRepoCommonDir != "" && repo.commonDir != expectedRepoCommonDir {
-		out.UnavailableReason = "repository_mismatch"
-		return out
-	}
-	okBase, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, baseRev, repo.objectFormat)
-	if err != nil || !okBase {
-		out.UnavailableReason = "base_revision_unavailable"
-		return out
-	}
-	okHead, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, headRev, repo.objectFormat)
-	if err != nil || !okHead {
-		out.UnavailableReason = "head_revision_unavailable"
+	if reason := verifyDiffPatchRepoAndRevisions(ctx, projectRoot, expectedRepoCommonDir, baseRev, headRev); reason != "" {
+		out.UnavailableReason = reason
 		return out
 	}
 	countStr, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-list", "--count", baseRev+".."+headRev)
@@ -142,7 +119,11 @@ func (m Manager) InspectRevisionRangeDiff(
 	return out
 }
 
-const defaultDiffPatchMaxBytes = 512 * 1024
+const (
+	defaultDiffPatchMaxBytes     = 512 * 1024
+	maxDiffNameStatusStreamBytes = 2 * 1024 * 1024
+	maxDiffPathspecArgs          = 400
+)
 
 // InspectRevisionRangePatch produces a bounded, read-only, escape-safe unified
 // patch for baseRev..headRev from the verified repository common dir (working
@@ -162,41 +143,20 @@ func (m Manager) InspectRevisionRangePatch(
 		HeadRevision: headRev,
 		Range:        baseRev + ".." + headRev,
 	}
-	if !validAnyCommitSHA(baseRev) || !validAnyCommitSHA(headRev) {
-		out.UnavailableReason = "invalid_revision"
-		return out
-	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		out.UnavailableReason = "invalid_repository"
-		return out
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
-	if err != nil {
-		out.UnavailableReason = "invalid_repository"
-		return out
-	}
-	if expectedRepoCommonDir != "" && repo.commonDir != expectedRepoCommonDir {
-		out.UnavailableReason = "repository_mismatch"
-		return out
-	}
-	okBase, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, baseRev, repo.objectFormat)
-	if err != nil || !okBase {
-		out.UnavailableReason = "base_revision_unavailable"
-		return out
-	}
-	okHead, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, headRev, repo.objectFormat)
-	if err != nil || !okHead {
-		out.UnavailableReason = "head_revision_unavailable"
+	if reason := verifyDiffPatchRepoAndRevisions(ctx, projectRoot, expectedRepoCommonDir, baseRev, headRev); reason != "" {
+		out.UnavailableReason = reason
 		return out
 	}
 
-	rawStatus, statusStderr, err := runBoundedReadOnlyGitNameStatus(ctx, defaultGitTimeout, projectRoot,
+	rawStatus, statusStderr, statusTruncated, err := runBoundedReadOnlyGitNameStatus(ctx, defaultGitTimeout, projectRoot, maxDiffNameStatusStreamBytes,
 		"-c", "core.quotePath=true",
 		"-c", "core.fsmonitor=false",
 		"-c", "diff.renameLimit=5000",
 		"diff", "--name-status", "-z", "-M", "-C", "--find-copies-harder", baseRev+".."+headRev,
 	)
-	if err != nil || strings.Contains(strings.ToLower(statusStderr), "inexact rename detection was skipped") {
+	// Fail closed on any error, truncated listing, or unexpected Git stderr
+	// diagnostics (including exhaustive/inexact rename or copy-detection limits).
+	if err != nil || statusTruncated || strings.TrimSpace(statusStderr) != "" {
 		out.UnavailableReason = "diff_unavailable"
 		return out
 	}
@@ -205,6 +165,11 @@ func (m Manager) InspectRevisionRangePatch(
 	out.HiddenCount = hiddenCount
 	out.Available = true
 	if len(safePaths) == 0 {
+		return out
+	}
+	if len(safePaths)+len(hiddenPaths) > maxDiffPathspecArgs {
+		out.Available = false
+		out.UnavailableReason = "diff_too_many_files"
 		return out
 	}
 
@@ -231,6 +196,29 @@ func (m Manager) InspectRevisionRangePatch(
 	out.Patch = patchText
 	out.Truncated = truncated
 	return out
+}
+
+func verifyDiffPatchRepoAndRevisions(ctx context.Context, projectRoot, expectedRepoCommonDir, baseRev, headRev string) string {
+	if !validAnyCommitSHA(baseRev) || !validAnyCommitSHA(headRev) {
+		return "invalid_revision"
+	}
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return "invalid_repository"
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return "invalid_repository"
+	}
+	if expectedRepoCommonDir != "" && repo.commonDir != expectedRepoCommonDir {
+		return "repository_mismatch"
+	}
+	if okBase, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, baseRev, repo.objectFormat); err != nil || !okBase {
+		return "base_revision_unavailable"
+	}
+	if okHead, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, headRev, repo.objectFormat); err != nil || !okHead {
+		return "head_revision_unavailable"
+	}
+	return ""
 }
 
 func filterSafeDiffNameStatusPaths(raw []byte) (safe, hidden []string, hiddenCount, totalChanged int) {
@@ -289,10 +277,10 @@ func filterSafeDiffNameStatusPaths(raw []byte) (safe, hidden []string, hiddenCou
 	return safe, hidden, hiddenCount, totalChanged
 }
 
-func runBoundedReadOnlyGitNameStatus(ctx context.Context, timeout time.Duration, repoDir string, args ...string) ([]byte, string, error) {
+func runBoundedReadOnlyGitNameStatus(ctx context.Context, timeout time.Duration, repoDir string, maxBytes int, args ...string) ([]byte, string, bool, error) {
 	gitBin, err := local.ResolveTrustedGitBinary()
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	gCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -301,14 +289,29 @@ func runBoundedReadOnlyGitNameStatus(ctx context.Context, timeout time.Duration,
 		"GIT_EXTERNAL_DIFF=",
 		"GIT_DIFF_OPTS=",
 	)
-	var stdout bytes.Buffer
-	stderrLim := &cappedBuffer{max: 4096}
-	cmd.Stdout = &stdout
-	cmd.Stderr = stderrLim
-	if err := cmd.Run(); err != nil {
-		return nil, stderrLim.buf.String(), err
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, "", false, err
 	}
-	return stdout.Bytes(), stderrLim.buf.String(), nil
+	stderrLim := &cappedBuffer{max: 4096}
+	cmd.Stderr = stderrLim
+	if err := cmd.Start(); err != nil {
+		return nil, "", false, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(stdout, int64(maxBytes)+1))
+	truncated := len(raw) > maxBytes
+	if truncated {
+		cancel()
+		_ = stdout.Close()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, stderrLim.buf.String(), truncated, readErr
+	}
+	if !truncated && waitErr != nil {
+		return nil, stderrLim.buf.String(), false, waitErr
+	}
+	return raw, stderrLim.buf.String(), truncated, nil
 }
 
 type cappedBuffer struct {

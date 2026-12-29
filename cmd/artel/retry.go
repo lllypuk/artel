@@ -116,63 +116,8 @@ func parseRetryArgs(args []string, out io.Writer) (retryOptions, bool, int, stri
 	return opts, false, 0, ""
 }
 
-func resolveRetryTargetScope(ctx context.Context, client *artelClient, req domain.Request, opts retryOptions) (cardID, role string, code int, errMsg string) {
-	if opts.cardID != "" || opts.role != "" {
-		return opts.cardID, opts.role, 0, ""
-	}
-	var cardsPage struct {
-		Items []json.RawMessage `json:"items"`
-	}
-	if err := client.getJSON(ctx, "/acp/v1/requests/"+req.ID+"/cards?limit=50", &cardsPage); err != nil {
-		return "", "", 1, fmt.Sprintf("не удалось получить список карточек: %v", err)
-	}
-	if len(cardsPage.Items) == 1 {
-		var card domain.RequestCard
-		if err := json.Unmarshal(cardsPage.Items[0], &card); err == nil && card.ID != "" {
-			return card.ID, "", 0, ""
-		}
-	}
-	if len(cardsPage.Items) == 0 && req.ExecutionMode == domain.ExecutionModeDirect {
-		return "", domain.ExecutorRoleDeveloper, 0, ""
-	}
-	var cardList []string
-	for _, raw := range cardsPage.Items {
-		var c domain.RequestCard
-		if json.Unmarshal(raw, &c) == nil && c.ID != "" {
-			cardList = append(cardList, fmt.Sprintf("%s (%s)", c.ID, tui.SanitizeInline(c.Title)))
-		}
-	}
-	if len(cardList) > 1 {
-		return "", "", 2, fmt.Sprintf("в задаче несколько карточек (%s) — укажите явно --card <UUID> или --role developer|coordinator", strings.Join(cardList, "; "))
-	}
-	return "", "", 2, "укажите цель переключения явно через --card <UUID> или --role coordinator|developer"
-}
-
-func checkRetryReceiptBeforeReplay(ctx context.Context, client *artelClient, key string, out, errOut io.Writer) (done bool, code int) {
-	var rec store.MutationReceiptStatus
-	if err := client.getJSON(ctx, "/acp/v1/receipts/"+key, &rec); err != nil {
-		return false, 0
-	}
-	if !rec.Found {
-		return false, 0
-	}
-	if rec.Method != "ACP" || rec.Path != "switch-executor" {
-		_, _ = fmt.Fprintf(errOut, "artel retry: квитанция %s относится к другой операции (%s %s) — повтор запрещён\n", key, rec.Method, rec.Path)
-		return true, 1
-	}
-	if rec.Status == 0 {
-		_, _ = fmt.Fprintf(errOut, "artel retry: операция %s ещё выполняется на сервере — повторите проверку чуть позже\n", key)
-		return true, 1
-	}
-	if rec.Status >= 200 && rec.Status < 300 {
-		_, _ = fmt.Fprintf(out, "Подтверждено по квитанции (%s): переключение исполнителя уже записано на сервере.\n", key)
-		return true, 0
-	}
-	_, _ = fmt.Fprintf(errOut, "artel retry: квитанция %s зафиксировала отказ сервера (HTTP %d)\n", key, rec.Status)
-	return true, 1
-}
-
-func hasActiveACPBlockerInOverview(ctx context.Context, client *artelClient, requestID, participant string) (bool, error) {
+func listActiveACPBlockersForRequest(ctx context.Context, client *artelClient, requestID string) ([]store.OverviewBlocker, error) {
+	var out []store.OverviewBlocker
 	openAfter := ""
 	for range 20 {
 		path := "/v1/overview"
@@ -183,33 +128,29 @@ func hasActiveACPBlockerInOverview(ctx context.Context, client *artelClient, req
 		}
 		var ov store.OverviewReport
 		if err := client.getJSON(ctx, path, &ov); err != nil {
-			return false, err
+			return nil, fmt.Errorf("не удалось прочитать активные блокировки overview: %w", err)
 		}
 		for _, b := range ov.Blockers {
-			if b.RequestID == requestID && b.Participant == participant && b.BlockSource == domain.RequestBlockSourceACP {
-				return true, nil
+			if b.RequestID == requestID && b.BlockSource == domain.RequestBlockSourceACP {
+				out = append(out, b)
 			}
 		}
 		if !ov.OpenTruncated || ov.OpenNextAfter == "" || ov.OpenNextAfter == openAfter {
-			return false, nil
+			return out, nil
 		}
 		openAfter = ov.OpenNextAfter
 	}
-	return false, nil
+	return nil, errors.New("список активных блокировок overview превысил лимит пагинации — укажите --block-event-id явно")
 }
 
-func lookupActiveACPBlockForRetry(ctx context.Context, client *artelClient, requestID, participant string) (string, error) {
-	blocked, err := hasActiveACPBlockerInOverview(ctx, client, requestID, participant)
-	if err != nil || !blocked {
-		return "", err
-	}
+func lookupLatestACPBlockEventForParticipant(ctx context.Context, client *artelClient, requestID, participant string) (string, error) {
 	latest := ""
 	after := int64(0)
 	for range 20 {
 		var page store.RequestEventPage
 		path := fmt.Sprintf("/acp/v1/events?request_id=%s&after=%d&limit=500", requestID, after)
 		if err := client.getJSON(ctx, path, &page); err != nil {
-			return "", err
+			return "", fmt.Errorf("не удалось прочитать события запроса: %w", err)
 		}
 		for _, ev := range page.Events {
 			if ev.Participant == participant && ev.Kind == domain.RequestEventWorkBlocked && ev.BlockSource == domain.RequestBlockSourceACP {
@@ -217,25 +158,130 @@ func lookupActiveACPBlockForRetry(ctx context.Context, client *artelClient, requ
 			}
 		}
 		if !page.HasMore || page.NextAfter <= after {
+			if latest == "" {
+				return "", fmt.Errorf("для активного ACP-блока участника %s не найден work_blocked event_id — укажите --block-event-id явно", participant)
+			}
 			return latest, nil
 		}
 		after = page.NextAfter
 	}
-	return "", errors.New("история событий превысила лимит пагинации при поиске активного ACP-блока")
+	return "", errors.New("история событий превысила лимит пагинации при поиске активного ACP-блока — укажите --block-event-id явно")
+}
+
+func resolveRetryTargetScope(
+	ctx context.Context,
+	client *artelClient,
+	req domain.Request,
+	opts retryOptions,
+	acpBlockers []store.OverviewBlocker,
+) (cardID, role string, code int, errMsg string) {
+	if opts.cardID != "" || opts.role != "" {
+		return opts.cardID, opts.role, 0, ""
+	}
+	var cardsPage struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := client.getJSON(ctx, "/acp/v1/requests/"+req.ID+"/cards?limit=50", &cardsPage); err != nil {
+		return "", "", 1, fmt.Sprintf("не удалось получить список карточек: %v", err)
+	}
+	// Multi-card requests ALWAYS require explicit --card or --role before POST.
+	if len(cardsPage.Items) > 1 {
+		var cardList []string
+		for _, raw := range cardsPage.Items {
+			var c domain.RequestCard
+			if json.Unmarshal(raw, &c) == nil && c.ID != "" {
+				cardList = append(cardList, fmt.Sprintf("%s (%s)", c.ID, tui.SanitizeInline(c.Title)))
+			}
+		}
+		return "", "", 2, fmt.Sprintf("в задаче несколько карточек (%s) — укажите явно --card <UUID> или --role developer|coordinator", strings.Join(cardList, "; "))
+	}
+	// If there is an unambiguous active ACP blocker (e.g. blocked coordinator on
+	// a 1-card team request), target that blocked participant instead of blindly
+	// switching the idle developer card (#adversarial-4).
+	if len(acpBlockers) == 1 {
+		if acpBlockers[0].Participant == domain.Coordinator {
+			return "", domain.ExecutorRoleCoordinator, 0, ""
+		}
+		return acpBlockers[0].Participant, "", 0, ""
+	}
+	if len(acpBlockers) > 1 {
+		return "", "", 2, "в задаче несколько активных ACP-блокировок — укажите явно --card <UUID> или --role coordinator"
+	}
+	if len(cardsPage.Items) == 1 {
+		var card domain.RequestCard
+		if err := json.Unmarshal(cardsPage.Items[0], &card); err == nil && card.ID != "" {
+			return card.ID, "", 0, ""
+		}
+	}
+	if len(cardsPage.Items) == 0 && req.ExecutionMode == domain.ExecutionModeDirect {
+		return "", domain.ExecutorRoleDeveloper, 0, ""
+	}
+	return "", "", 2, "укажите цель переключения явно через --card <UUID> или --role coordinator|developer"
+}
+
+func resolveRetryBlockEventID(
+	ctx context.Context,
+	client *artelClient,
+	req domain.Request,
+	cardID, role, explicit string,
+	acpBlockers []store.OverviewBlocker,
+) (string, int, error) {
+	if explicit != "" {
+		return explicit, 0, nil
+	}
+	if cardID != "" {
+		for _, b := range acpBlockers {
+			if b.Participant == cardID {
+				evID, err := lookupLatestACPBlockEventForParticipant(ctx, client, req.ID, cardID)
+				return evID, 1, err
+			}
+		}
+		return "", 0, nil
+	}
+	if role == domain.ExecutorRoleCoordinator {
+		for _, b := range acpBlockers {
+			if b.Participant == domain.Coordinator {
+				evID, err := lookupLatestACPBlockEventForParticipant(ctx, client, req.ID, domain.Coordinator)
+				return evID, 1, err
+			}
+		}
+		return "", 0, nil
+	}
+	// Role-level developer switch affects only non-overridden developer cards.
+	overridden := make(map[string]bool)
+	for _, ov := range req.ProfileOverrides {
+		if ov.ScopeKind == domain.ProfileOverrideScopeParticipant {
+			overridden[ov.ScopeValue] = true
+		}
+	}
+	var affectedBlocked []string
+	for _, b := range acpBlockers {
+		if b.Participant != domain.Coordinator && !overridden[b.Participant] {
+			affectedBlocked = append(affectedBlocked, b.Participant)
+		}
+	}
+	if len(affectedBlocked) == 0 {
+		return "", 0, nil
+	}
+	if len(affectedBlocked) > 1 {
+		return "", 2, fmt.Errorf("под ролью developer заблокировано несколько карточек (%s) — переключайте их явно через --card <UUID>", strings.Join(affectedBlocked, ", "))
+	}
+	evID, err := lookupLatestACPBlockEventForParticipant(ctx, client, req.ID, affectedBlocked[0])
+	return evID, 1, err
 }
 
 func tryExactRetryRecoveryReplay(ctx context.Context, client *artelClient, opts retryOptions, out, errOut io.Writer) (bool, int) {
 	if opts.requestID == "" {
 		return false, 0
 	}
-	if done, rc := checkRetryReceiptBeforeReplay(ctx, client, opts.requestID, out, errOut); done {
-		return true, rc
-	}
 	parsed, uErr := uuid.Parse(opts.ref)
 	if uErr != nil || parsed.String() != opts.ref || opts.profileVersion == "" || (opts.cardID == "" && opts.role == "") {
 		return false, 0
 	}
-	return true, submitRetrySwitch(ctx, client, opts.ref, opts.ref, opts.requestID, domain.SwitchExecutorInput{
+	// Replay the exact frozen SwitchExecutorInput via the idempotent POST endpoint
+	// so the daemon cryptographically verifies target+payload identity against the
+	// stored receipt (returning 200 on exact match or 409 on any mismatch).
+	return true, submitRetrySwitch(ctx, client, opts.ref, opts.ref, opts.requestID, opts.endpoint, opts.tokenFile, domain.SwitchExecutorInput{
 		Profile:              opts.agent,
 		Version:              opts.profileVersion,
 		CardID:               opts.cardID,
@@ -287,42 +333,39 @@ func retryCmd(args []string, out, errOut io.Writer) int {
 		return profCode
 	}
 
-	cardID, role, scopeCode, scopeErr := resolveRetryTargetScope(ctx, client, req, opts)
+	var acpBlockers []store.OverviewBlocker
+	if opts.blockEventID == "" || (opts.cardID == "" && opts.role == "") {
+		var blkErr error
+		acpBlockers, blkErr = listActiveACPBlockersForRequest(ctx, client, req.ID)
+		if blkErr != nil {
+			_, _ = fmt.Fprintf(errOut, "artel retry: %v\n", blkErr)
+			return 1
+		}
+	}
+
+	cardID, role, scopeCode, scopeErr := resolveRetryTargetScope(ctx, client, req, opts, acpBlockers)
 	if scopeCode != 0 {
 		_, _ = fmt.Fprintln(errOut, "artel retry:", scopeErr)
 		return scopeCode
 	}
 
-	blockEventID := resolveRetryBlockEventID(ctx, client, req.ID, cardID, role, opts.blockEventID)
+	blockEventID, blkCode, blkErr := resolveRetryBlockEventID(ctx, client, req, cardID, role, opts.blockEventID, acpBlockers)
+	if blkErr != nil {
+		_, _ = fmt.Fprintf(errOut, "artel retry: %v\n", blkErr)
+		return blkCode
+	}
 
 	key := opts.requestID
 	if key == "" {
 		key = uuid.NewV4().String()
 	}
-	return submitRetrySwitch(ctx, client, req.ID, label, key, domain.SwitchExecutorInput{
+	return submitRetrySwitch(ctx, client, req.ID, label, key, opts.endpoint, opts.tokenFile, domain.SwitchExecutorInput{
 		Profile:              profileName,
 		Version:              profileVersion,
 		CardID:               cardID,
 		Role:                 role,
 		ExpectedBlockEventID: blockEventID,
 	}, out, errOut)
-}
-
-func resolveRetryBlockEventID(ctx context.Context, client *artelClient, reqID, cardID, role, explicit string) string {
-	if explicit != "" {
-		return explicit
-	}
-	participant := cardID
-	if participant == "" && role == domain.ExecutorRoleCoordinator {
-		participant = domain.Coordinator
-	}
-	if participant == "" {
-		return ""
-	}
-	if foundID, err := lookupActiveACPBlockForRetry(ctx, client, reqID, participant); err == nil {
-		return foundID
-	}
-	return ""
 }
 
 func resolveRetryProfile(ctx context.Context, client *artelClient, opts retryOptions, errOut io.Writer) (name, version string, code int) {
@@ -342,7 +385,7 @@ func resolveRetryProfile(ctx context.Context, client *artelClient, opts retryOpt
 	return selectedProf.Name, selectedProf.Version, 0
 }
 
-func submitRetrySwitch(ctx context.Context, client *artelClient, reqID, label, key string, payload domain.SwitchExecutorInput, out, errOut io.Writer) int {
+func submitRetrySwitch(ctx context.Context, client *artelClient, reqID, label, key, endpoint, tokenFile string, payload domain.SwitchExecutorInput, out, errOut io.Writer) int {
 	var res domain.SwitchExecutorResult
 	if err := client.postJSON(ctx, "/acp/v1/requests/"+reqID+"/switch-executor", key, payload, &res); err != nil {
 		var stErr *apiHTTPStatusError
@@ -371,6 +414,7 @@ func submitRetrySwitch(ctx context.Context, client *artelClient, reqID, label, k
 		if payload.ExpectedBlockEventID != "" {
 			flags = append(flags, "--block-event-id", shellQuote(payload.ExpectedBlockEventID))
 		}
+		flags = appendConnectionRecoveryFlags(flags, endpoint, tokenFile)
 		_, _ = fmt.Fprintf(errOut, "  artel retry %s -- %s\n", strings.Join(flags, " "), shellQuote(reqID))
 		return 1
 	}

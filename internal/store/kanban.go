@@ -920,6 +920,57 @@ func isKanbanRequestIndependentlyVerified(req domain.Request, latestRev *Overvie
 // request's exact result revision (merged merge-train item, flow_units delivered
 // matching current_request_id + result.revision, or succeeded merge/release
 // delivery unit — never PR creation or another attempt's delivery, #632).
+// markMergeTrainDeliveredRequestsTx marks only requests that actually
+// contributed to a merged merge_train_item using the exact same
+// resolveMergeTrainContinuationRangeTx semantics as candidate assembly and
+// Flow delivery sync (never marking attach-fix superseded requests or
+// unattached continuation ancestors as delivered).
+func markMergeTrainDeliveredRequestsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, out map[string]bool) error {
+	reqSet := make(map[string]bool, len(reqIDs))
+	for _, id := range reqIDs {
+		reqSet[id] = true
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT mt.id, mt.current_request_id
+		FROM merge_train_items mt
+		JOIN work_requests mr ON mr.id = mt.current_request_id
+		WHERE mt.state='merged' AND mt.merged_revision != ''
+		  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))`)
+	if err != nil {
+		return err
+	}
+	type mergedItem struct {
+		itemID string
+		curReq string
+	}
+	var merged []mergedItem
+	for rows.Next() {
+		var m mergedItem
+		if err := rows.Scan(&m.itemID, &m.curReq); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		merged = append(merged, m)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, m := range merged {
+		_, _, contrib, err := resolveMergeTrainContinuationRangeTx(ctx, tx, m.itemID, m.curReq)
+		if err != nil {
+			return err
+		}
+		for _, cid := range contrib {
+			if reqSet[cid] {
+				out[cid] = true
+			}
+		}
+	}
+	return nil
+}
+
 func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []string) (map[string]bool, error) {
 	out := make(map[string]bool)
 	if len(reqIDs) == 0 {
@@ -945,38 +996,7 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 	if hasMT, err := hasTable(ctx, tx, "merge_train_items"); err != nil {
 		return nil, err
 	} else if hasMT {
-		hasCont, cErr := hasTable(ctx, tx, "request_continuations")
-		if cErr != nil {
-			return nil, cErr
-		}
-		// Tie delivery strictly to the merged item's current_request_id (with
-		// verified source revision when recorded) and its contributing follow-up
-		// ancestors, never to unrelated requests superseded by attach-fix.
-		mtQuery := `SELECT r.id FROM work_requests r
-			WHERE r.id IN ` + inSQL + `
-			  AND EXISTS (
-				SELECT 1 FROM merge_train_items mt
-				WHERE mt.state='merged' AND mt.merged_revision != ''
-				  AND mt.current_request_id = r.id
-				  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(r.record,'$.result.revision'),''))
-			  )`
-		if hasCont {
-			mtQuery = `WITH RECURSIVE delivered_mt(req_id) AS (
-				SELECT mt.current_request_id
-				FROM merge_train_items mt
-				JOIN work_requests mr ON mr.id = mt.current_request_id
-				WHERE mt.state='merged' AND mt.merged_revision != ''
-				  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))
-				UNION
-				SELECT rc.parent_request_id
-				FROM request_continuations rc
-				JOIN delivered_mt dm ON dm.req_id = rc.request_id
-			)
-			SELECT r.id FROM work_requests r
-			WHERE r.id IN ` + inSQL + ` AND r.id IN (SELECT req_id FROM delivered_mt)`
-		}
-		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-		if err := scanIDs(mtQuery, args); err != nil {
+		if err := markMergeTrainDeliveredRequestsTx(ctx, tx, reqIDs, out); err != nil {
 			return nil, err
 		}
 	}
