@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -429,6 +430,9 @@ func printAttachRecoveryHint(errOut io.Writer, attachKey string, req app.AttachP
 	flags := []string{"--request-id", shellQuote(attachKey)}
 	if req.ProjectID != "" {
 		flags = append(flags, "--project", shellQuote(req.ProjectID))
+		if req.ExpectedProjectVersion > 0 {
+			flags = append(flags, "--expected-project-version", strconv.FormatInt(req.ExpectedProjectVersion, 10))
+		}
 	} else if req.Name != "" {
 		flags = append(flags, "--name", shellQuote(req.Name))
 	}
@@ -493,18 +497,20 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-func verifyTeamCoordinatorReady(ctx context.Context, client *artelClient, projID string, errOut io.Writer) int {
+func verifyProjectReadyForCreate(ctx context.Context, client *artelClient, projID string, team bool, errOut io.Writer) int {
 	var readiness app.ProjectReadinessReport
 	if err := client.getJSON(ctx, "/v1/projects/"+projID+"/readiness", &readiness); err != nil {
-		_, _ = fmt.Fprintf(errOut, "artel run: не удалось проверить готовность координатора: %v\n", err)
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось проверить готовность проекта: %v\n", err)
 		return 1
 	}
-	if !readiness.Configured.CoordinatorProfileConfigured {
+	if team && !readiness.Configured.CoordinatorProfileConfigured {
 		_, _ = fmt.Fprintln(errOut, "artel run: режим --team недоступен — у проекта не настроен профиль координатора (уберите --team или настройте координатор)")
 		return 1
 	}
-	if !readiness.Ready {
-		_, _ = fmt.Fprintf(errOut, "artel run: режим --team недоступен — проект не готов к запуску (проверьте artelctl projects readiness --project %s)\n", projID)
+	if readiness.Configured.BindingSource == app.BindingSourceNone ||
+		readiness.Configured.BindingSource == app.BindingSourceDurableInvalid ||
+		!readiness.Ready {
+		_, _ = fmt.Fprintf(errOut, "artel run: проект %s не готов к запуску (binding=%s; проверьте artelctl projects readiness --project %s)\n", projID, readiness.Configured.BindingSource, projID)
 		return 1
 	}
 	return 0
@@ -629,12 +635,13 @@ func runTaskRecoveryReplay(ctx context.Context, opts runTaskOptions, promptReade
 		return rc
 	}
 	defer client.close()
-	if opts.team {
-		var rec store.MutationReceiptStatus
-		if err := client.getJSON(ctx, "/acp/v1/receipts/"+opts.requestID, &rec); err != nil || !rec.Found {
-			if rc := verifyTeamCoordinatorReady(ctx, client, opts.projectID, errOut); rc != 0 {
-				return rc
-			}
+	var rec store.MutationReceiptStatus
+	recFound := client.getJSON(ctx, "/acp/v1/receipts/"+opts.requestID, &rec) == nil && rec.Found
+	if !recFound {
+		// No committed receipt exists yet: enforce the same direct/team readiness
+		// and binding guards as a fresh create before submitting POST.
+		if rc := verifyProjectReadyForCreate(ctx, client, opts.projectID, opts.team, errOut); rc != 0 {
+			return rc
 		}
 	}
 	return submitRunRequest(ctx, client, app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}, opts, opts.expectedHead, out, errOut)

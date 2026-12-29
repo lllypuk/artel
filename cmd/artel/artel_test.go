@@ -457,9 +457,12 @@ func TestArtelRunFailedSmokeUnreadyTeamAndCreateRecoveryReplay(t *testing.T) {
 	var attached atomic.Bool
 	var readyFlag atomic.Bool
 	var coordCfg atomic.Bool
+	var bindingSrc atomic.Value
+	var receiptFound atomic.Bool
 	var createCalls atomic.Int32
 	var lastCreateKey atomic.Value
 	readyFlag.Store(true)
+	bindingSrc.Store(app.BindingSourceDurable)
 
 	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -484,10 +487,15 @@ func TestArtelRunFailedSmokeUnreadyTeamAndCreateRecoveryReplay(t *testing.T) {
 				Ready:   readyFlag.Load(),
 				Project: app.ProjectSummary{ID: projID, Name: "demo", RootPath: repoDir},
 				Configured: app.ProjectConfiguredSummary{
-					BindingSource:                app.BindingSourceDurable,
+					BindingSource:                bindingSrc.Load().(app.BindingSource),
 					CoordinatorProfileConfigured: coordCfg.Load(),
 					DeveloperProfileConfigured:   true,
 				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/acp/v1/receipts/"):
+			key := strings.TrimPrefix(r.URL.Path, "/acp/v1/receipts/")
+			_ = json.NewEncoder(w).Encode(store.MutationReceiptStatus{
+				Key: key, Found: receiptFound.Load(), Method: "ACP", Path: "create", Status: 200,
 			})
 		case r.URL.Path == "/v1/projects/"+projID+"/smoke" && r.Method == http.MethodPost:
 			// HTTP 200 with OK=false MUST surface failure and stop when owner declines continuation!
@@ -508,10 +516,10 @@ func TestArtelRunFailedSmokeUnreadyTeamAndCreateRecoveryReplay(t *testing.T) {
 		return localtest.Daemon(t, srv.URL), nil
 	}
 
-	assertFailedSmokeUnreadyTeamAndReplay(t, repoDir, headSHA, tokFile, projID, &readyFlag, &coordCfg, &createCalls, &lastCreateKey)
+	assertFailedSmokeUnreadyTeamAndReplay(t, repoDir, headSHA, tokFile, projID, &readyFlag, &coordCfg, &bindingSrc, &receiptFound, &createCalls, &lastCreateKey)
 }
 
-func assertFailedSmokeUnreadyTeamAndReplay(t *testing.T, repoDir, headSHA, tokFile, projID string, readyFlag, coordCfg *atomic.Bool, createCalls *atomic.Int32, lastCreateKey *atomic.Value) {
+func assertFailedSmokeUnreadyTeamAndReplay(t *testing.T, repoDir, headSHA, tokFile, projID string, readyFlag, coordCfg *atomic.Bool, bindingSrc *atomic.Value, receiptFound *atomic.Bool, createCalls *atomic.Int32, lastCreateKey *atomic.Value) {
 	t.Helper()
 	// 1. HTTP 200 smoke OK=false + owner answers "n" to proceed -> stops BEFORE POST /acp/v1/requests!
 	var out, errOut bytes.Buffer
@@ -537,12 +545,34 @@ func assertFailedSmokeUnreadyTeamAndReplay(t *testing.T, repoDir, headSHA, tokFi
 	if rc := runTaskCmd([]string{"--endpoint", "https://127.0.0.1:8443", "--listen", "127.0.0.1:7331", "--token-file", tokFile, "Mismatch"}, strings.NewReader(""), &out, &errOut); rc != 2 {
 		t.Fatalf("mismatched --endpoint/--listen must exit 2, got %d err=%q", rc, errOut.String())
 	}
-	readyFlag.Store(true)
+	// 3. Direct recovery with NO receipt and durable_invalid MUST fail closed (0 POSTs)!
+	bindingSrc.Store(app.BindingSourceDurableInvalid)
+	readyFlag.Store(false)
+	receiptFound.Store(false)
 	recKey := uuid.NewV4().String()
+	out.Reset()
+	errOut.Reset()
+	rc = runTaskCmd([]string{"--request-id", recKey, "--project-id", projID, "--expected-head", headSHA, "--token-file", tokFile, "--", "Unready direct recovery"}, strings.NewReader(""), &out, &errOut)
+	if rc != 1 || createCalls.Load() != 0 || !strings.Contains(errOut.String(), "durable_invalid") {
+		t.Fatalf("direct recovery without receipt on durable_invalid must fail closed: rc=%d creates=%d err=%q", rc, createCalls.Load(), errOut.String())
+	}
+
+	// 4. Direct recovery WITH committed receipt replays independently of current readiness (and without Git checkout)!
+	receiptFound.Store(true)
 	out.Reset()
 	errOut.Reset()
 	rc = runTaskCmd([]string{"--request-id", recKey, "--project-id", projID, "--expected-head", headSHA, "--token-file", tokFile, "--", "Recovered goal"}, strings.NewReader(""), &out, &errOut)
 	if rc != 0 || createCalls.Load() != 1 || lastCreateKey.Load() != recKey || !strings.Contains(out.String(), "#99") {
-		t.Fatalf("recovery replay without Git failed: rc=%d creates=%d key=%v out=%q err=%q", rc, createCalls.Load(), lastCreateKey.Load(), out.String(), errOut.String())
+		t.Fatalf("recovery replay with committed receipt failed: rc=%d creates=%d key=%v out=%q err=%q", rc, createCalls.Load(), lastCreateKey.Load(), out.String(), errOut.String())
+	}
+
+	// 5. Verify printAttachRecoveryHint preserves --expected-project-version when attaching existing project.
+	var hintBuf bytes.Buffer
+	printAttachRecoveryHint(&hintBuf, recKey, app.AttachProjectRequest{
+		ProjectID: projID, ExpectedProjectVersion: 4, RootPath: repoDir,
+		Developer: app.AttachProfileSelection{Name: "dev-pi", Version: strings.Repeat("a", 64)},
+	}, "", tokFile)
+	if !strings.Contains(hintBuf.String(), "--expected-project-version 4") || !strings.Contains(hintBuf.String(), "--project "+shellQuote(projID)) {
+		t.Fatalf("attach recovery hint missing --expected-project-version: %q", hintBuf.String())
 	}
 }

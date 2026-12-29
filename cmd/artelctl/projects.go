@@ -65,31 +65,33 @@ Notes:
 Run "artelctl projects COMMAND --help" for command flags.`
 
 type projectCLIOptions struct {
-	endpoint              string
-	tokenPath             string
-	name                  string
-	root                  string
-	description           string
-	hasDescription        bool
-	reviewMode            string
-	hasReviewMode         bool
-	requestID             string
-	projectID             string
-	includeArchived       bool
-	expectedHead          string
-	expectedRepoCommonDir string
-	expectedObjectFormat  string
-	coordinator           string
-	coordinatorVersion    string
-	developer             string
-	developerVersion      string
-	review                string
-	reviewVersion         string
-	research              string
-	researchVersion       string
-	deliveryChecks        string
-	deliveryChecksVersion string
-	maxConcurrent         int
+	endpoint                  string
+	tokenPath                 string
+	name                      string
+	root                      string
+	description               string
+	hasDescription            bool
+	reviewMode                string
+	hasReviewMode             bool
+	requestID                 string
+	projectID                 string
+	expectedProjectVersion    int64
+	hasExpectedProjectVersion bool
+	includeArchived           bool
+	expectedHead              string
+	expectedRepoCommonDir     string
+	expectedObjectFormat      string
+	coordinator               string
+	coordinatorVersion        string
+	developer                 string
+	developerVersion          string
+	review                    string
+	reviewVersion             string
+	research                  string
+	researchVersion           string
+	deliveryChecks            string
+	deliveryChecksVersion     string
+	maxConcurrent             int
 }
 
 type createProjectRequest struct {
@@ -182,6 +184,10 @@ func parseProjectsFlags(fs *flag.FlagSet, args []string, opts *projectCLIOptions
 		}
 		if f.Name == "review-mode" {
 			opts.hasReviewMode = true
+			return
+		}
+		if f.Name == "expected-project-version" {
+			opts.hasExpectedProjectVersion = true
 		}
 		if f.Name == "json" || f.Name == "include-archived" || f.Name == "confirm" || f.Name == "check" || f.Name == "request" {
 			return
@@ -316,6 +322,7 @@ func runProjectsAttach(args []string, out, errOut io.Writer) int {
 		"Owner-only: validate local Git identity, HEAD, protected paths, and non-executing readiness, atomically register/bind the project to trusted named ACP profiles via POST /v1/projects/attach, and activate it live without restarting arteld.",
 	)
 	fs.StringVar(&opts.projectID, "project", "", "existing unbound project UUID (mutually exclusive with --name and --description)")
+	fs.Int64Var(&opts.expectedProjectVersion, "expected-project-version", 0, "optional expected positive project version when attaching an existing --project")
 	fs.StringVar(&opts.name, "name", "", "project name, 1..120 UTF-8 characters (required when --project is omitted)")
 	fs.StringVar(&opts.root, "root", "", "canonical absolute local directory path (required when --project is omitted; verified when --project is set)")
 	fs.StringVar(&opts.description, "description", "", "optional project description for new project (up to 16 KiB UTF-8)")
@@ -367,13 +374,14 @@ func buildAttachProjectCLIRequest(opts projectCLIOptions) (app.AttachProjectRequ
 		return app.AttachProjectRequest{}, "", err
 	}
 	req := app.AttachProjectRequest{
-		ProjectID:             opts.projectID,
-		Name:                  opts.name,
-		RootPath:              opts.root,
-		ExpectedHead:          opts.expectedHead,
-		ExpectedRepoCommonDir: opts.expectedRepoCommonDir,
-		ExpectedObjectFormat:  opts.expectedObjectFormat,
-		MaxConcurrentRequests: opts.maxConcurrent,
+		ProjectID:              opts.projectID,
+		Name:                   opts.name,
+		RootPath:               opts.root,
+		ExpectedProjectVersion: opts.expectedProjectVersion,
+		ExpectedHead:           opts.expectedHead,
+		ExpectedRepoCommonDir:  opts.expectedRepoCommonDir,
+		ExpectedObjectFormat:   opts.expectedObjectFormat,
+		MaxConcurrentRequests:  opts.maxConcurrent,
 	}
 	if opts.hasDescription {
 		desc := opts.description
@@ -393,18 +401,28 @@ func buildAttachProjectCLIRequest(opts projectCLIOptions) (app.AttachProjectRequ
 	return req, key, nil
 }
 
+func validateAttachExistingProjectOptions(opts projectCLIOptions) error {
+	if !validCanonicalID(opts.projectID) {
+		return errors.New("valid --project UUID required")
+	}
+	if opts.name != "" || opts.hasDescription {
+		return errors.New("--name and --description cannot be used with --project")
+	}
+	if opts.hasExpectedProjectVersion && opts.expectedProjectVersion < 1 {
+		return errors.New("--expected-project-version must be a positive integer")
+	}
+	if opts.root != "" && (!validProjectPathArg(opts.root) || !filepath.IsAbs(opts.root) || filepath.Clean(opts.root) != opts.root) {
+		return errors.New("--root must be a clean absolute path")
+	}
+	return nil
+}
+
 func validateAttachTargetCLIOptions(opts projectCLIOptions) error {
 	if opts.projectID != "" {
-		if !validCanonicalID(opts.projectID) {
-			return errors.New("valid --project UUID required")
-		}
-		if opts.name != "" || opts.hasDescription {
-			return errors.New("--name and --description cannot be used with --project")
-		}
-		if opts.root != "" && (!validProjectPathArg(opts.root) || !filepath.IsAbs(opts.root) || filepath.Clean(opts.root) != opts.root) {
-			return errors.New("--root must be a clean absolute path")
-		}
-		return nil
+		return validateAttachExistingProjectOptions(opts)
+	}
+	if opts.hasExpectedProjectVersion {
+		return errors.New("--expected-project-version requires --project")
 	}
 	if opts.name == "" {
 		return errors.New("--name is required when --project is omitted")
