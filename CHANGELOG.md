@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.0](https://github.com/lllypuk/artel/releases/tag/v0.8.0) - 2026-12-29
+
 ### Added
 
 - **Simple entry (`artel` CLI), human task numbers (`#N`), 7-day Kanban hygiene, and read-only diff/accept (schema v45):**
