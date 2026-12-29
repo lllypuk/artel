@@ -218,6 +218,14 @@ func (w *ACPWorkers) stepDirectInProgressRequest(
 }
 
 func unresolvedDirectTechOp(st store.DirectRequestState, card domain.RequestCard) *domain.RequestTechOp {
+	if op := st.UnresolvedTechOp; op != nil && op.CardVersion == card.Version && op.Revision == card.Revision {
+		switch op.Status {
+		case domain.TechOpStatusPassed, domain.TechOpStatusSuperseded,
+			domain.TechOpStatusQueued, domain.TechOpStatusRunning:
+		default:
+			return op
+		}
+	}
 	var found *domain.RequestTechOp
 	for _, op := range []*domain.RequestTechOp{st.LatestCheckOp, st.LatestReviewOp} {
 		if op == nil || op.CardVersion != card.Version || op.Revision != card.Revision {
@@ -271,23 +279,15 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 		return false, nil
 	}
 	if proj.DeliveryChecks != nil {
-		op := st.LatestCheckOp
-		matchesTarget := op != nil && op.CardVersion == card.Version && op.Revision == card.Revision &&
-			op.Status != domain.TechOpStatusSuperseded
-		if matchesTarget && op.Status == domain.TechOpStatusPassed {
-			if curName, curDigest, ok := currentCandidateCheckProfile(snap, projectID, proj); ok {
-				if op.ProfileName != curName || op.ProfileVersion != curDigest {
-					// Verifier profile changed after the earlier passed run; re-check before accepting.
-					matchesTarget = false
-				}
-			}
+		defaultPassed := false
+		if curName, curDigest, ok := currentCandidateCheckProfile(snap, projectID, proj); ok {
+			defaultPassed = st.PassedCheckDigests[curName] == curDigest
+		} else if op := st.LatestCheckOp; op != nil && op.CardVersion == card.Version && op.Revision == card.Revision && op.Status == domain.TechOpStatusPassed {
+			defaultPassed = true
 		}
-		if !matchesTarget {
+		if !defaultPassed {
 			_, queued, err := w.Database.DirectEnqueueCandidateCheck(ctx, st.Request.ID, card.ID, card.Version, card.Revision)
 			return queued, err
-		}
-		if op.Status != domain.TechOpStatusPassed {
-			return w.Database.DirectRestoreTechOpBlock(ctx, st.Request.ID, op.ID, card.Version, card.Revision)
 		}
 	}
 	verifiedCards := []domain.VerifiedCard{{

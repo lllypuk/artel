@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
@@ -391,7 +392,18 @@ func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckI
 	}
 	defer func() { _ = statusFile.Close() }()
 
-	runCmd, runDir, runEnv, err := prepareAcceptanceCheckCommand(bins, stableExec, in, dirs, statusHostPath, timeout)
+	reportHostPath := filepath.Join(dirs.report, "report.json")
+	// Pre-open an isolated regular report file FD in a dedicated directory
+	// separate from dirs.launch so verifiers can optionally emit a bounded
+	// structured v1 failure report without touching the launch status dir.
+	// #nosec G304 -- private ephemeral 0700 report directory created by arteld
+	reportFile, err := os.OpenFile(reportHostPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "failed to prepare isolated check report file"}, nil
+	}
+	defer func() { _ = reportFile.Close() }()
+
+	runCmd, runDir, runEnv, err := prepareAcceptanceCheckCommand(bins, stableExec, in, dirs, statusHostPath, reportHostPath, timeout)
 	if err != nil {
 		return store.AcceptanceCheckFinish{State: domain.AcceptanceCheckUnavailable, Summary: "failed to prepare isolated check launcher"}, nil
 	}
@@ -407,7 +419,7 @@ func runIsolatedAcceptanceCheck(ctx context.Context, in isolatedAcceptanceCheckI
 		MaxStderrBytes: acceptanceCheckMaxOutputBytes,
 		CleanupLock:    in.CleanupLock,
 	})
-	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, statusFile, res, runErr)
+	return classifySupervisedAcceptanceOutcome(ctx, runCtx, in, timeout, statusFile, reportFile, res, runErr)
 }
 
 func readBoundedLaunchStatus(f *os.File) (string, bool) {
@@ -434,6 +446,7 @@ func classifySupervisedAcceptanceOutcome(
 	in isolatedAcceptanceCheckInput,
 	timeout time.Duration,
 	statusFile *os.File,
+	reportFile *os.File,
 	res acp.SupervisedResult,
 	runErr error,
 ) (store.AcceptanceCheckFinish, error) {
@@ -479,11 +492,199 @@ func classifySupervisedAcceptanceOutcome(
 			Summary:  fmt.Sprintf("check %s (%s) passed (profile %s)", in.CheckID, in.CheckKind, in.Profile),
 		}, nil
 	}
-	return store.AcceptanceCheckFinish{
+	baseSummary := fmt.Sprintf("check %s (%s) failed with exit %d (profile %s)", in.CheckID, in.CheckKind, exitCode, in.Profile)
+	fin := store.AcceptanceCheckFinish{
 		State:    domain.AcceptanceCheckFailed,
 		ExitCode: &exitCode,
-		Summary:  fmt.Sprintf("check %s (%s) failed with exit %d (profile %s)", in.CheckID, in.CheckKind, exitCode, in.Profile),
-	}, nil
+		Summary:  baseSummary,
+	}
+	if structuredSummary, findings, ok := readBoundedStructuredCheckReport(reportFile, baseSummary); ok {
+		fin.Summary = structuredSummary
+		fin.Findings = findings
+	}
+	return fin, nil
+}
+
+const (
+	acceptanceCheckReportMaxBytes     = 16 * 1024
+	acceptanceCheckReportMaxCases     = 8
+	acceptanceCheckReportMaxSummary   = 240
+	acceptanceCheckReportMaxName      = 120
+	acceptanceCheckReportMaxCategory  = 48
+	acceptanceCheckReportMaxMessage   = 240
+	acceptanceCheckReportMaxReproduce = 200
+	acceptanceCheckSummaryMaxBytes    = 1024
+)
+
+type structuredCheckReportV1 struct {
+	Version     int                       `json:"version"`
+	Summary     string                    `json:"summary,omitempty"`
+	FailedCases []structuredCheckFailCase `json:"failed_cases"`
+}
+
+type structuredCheckFailCase struct {
+	Name      string `json:"name"`
+	Category  string `json:"category,omitempty"`
+	Message   string `json:"message"`
+	Reproduce string `json:"reproduce,omitempty"`
+}
+
+func readBoundedStructuredCheckReport(f *os.File, baseSummary string) (string, []domain.TechOpFinding, bool) {
+	raw, ok := readBoundedRegularFileBytes(f, acceptanceCheckReportMaxBytes)
+	if !ok {
+		return "", nil, false
+	}
+	rep, ok := parseStructuredCheckReportV1(raw)
+	if !ok {
+		return "", nil, false
+	}
+	return formatStructuredCheckFailure(baseSummary, rep)
+}
+
+func readBoundedRegularFileBytes(f *os.File, maxBytes int64) ([]byte, bool) {
+	if f == nil || maxBytes <= 0 {
+		return nil, false
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
+		return nil, false
+	}
+	buf := make([]byte, maxBytes+1)
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	if n <= 0 || int64(n) > maxBytes {
+		return nil, false
+	}
+	return buf[:n], true
+}
+
+func parseStructuredCheckReportV1(raw []byte) (structuredCheckReportV1, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var rep structuredCheckReportV1
+	if err := dec.Decode(&rep); err != nil {
+		return structuredCheckReportV1{}, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return structuredCheckReportV1{}, false
+	}
+	if rep.Version != 1 || len(rep.FailedCases) == 0 || len(rep.FailedCases) > acceptanceCheckReportMaxCases {
+		return structuredCheckReportV1{}, false
+	}
+	if rep.Summary != "" {
+		cleanSummary, ok := sanitizeStructuredReportField(rep.Summary, acceptanceCheckReportMaxSummary)
+		if !ok {
+			return structuredCheckReportV1{}, false
+		}
+		rep.Summary = cleanSummary
+	}
+	seen := make(map[string]struct{}, len(rep.FailedCases))
+	for i := range rep.FailedCases {
+		fc, ok := sanitizeStructuredFailCase(rep.FailedCases[i], seen)
+		if !ok {
+			return structuredCheckReportV1{}, false
+		}
+		rep.FailedCases[i] = fc
+	}
+	return rep, true
+}
+
+func sanitizeStructuredFailCase(fc structuredCheckFailCase, seen map[string]struct{}) (structuredCheckFailCase, bool) {
+	name, ok := sanitizeStructuredReportField(fc.Name, acceptanceCheckReportMaxName)
+	if !ok || name == "" {
+		return structuredCheckFailCase{}, false
+	}
+	if _, dup := seen[name]; dup {
+		return structuredCheckFailCase{}, false
+	}
+	seen[name] = struct{}{}
+	msg, ok := sanitizeStructuredReportField(fc.Message, acceptanceCheckReportMaxMessage)
+	if !ok || msg == "" {
+		return structuredCheckFailCase{}, false
+	}
+	cat := ""
+	if fc.Category != "" {
+		cat, ok = sanitizeStructuredReportField(fc.Category, acceptanceCheckReportMaxCategory)
+		if !ok {
+			return structuredCheckFailCase{}, false
+		}
+	}
+	repro := ""
+	if fc.Reproduce != "" {
+		repro, ok = sanitizeStructuredReportField(fc.Reproduce, acceptanceCheckReportMaxReproduce)
+		if !ok {
+			return structuredCheckFailCase{}, false
+		}
+	}
+	return structuredCheckFailCase{Name: name, Category: cat, Message: msg, Reproduce: repro}, true
+}
+
+func sanitizeStructuredReportField(s string, maxBytes int) (string, bool) {
+	if !utf8.ValidString(s) {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		if r == 0 || r == 0x7f || (r < 0x20 && r != '\t' && r != '\n' && r != '\r') {
+			return "", false
+		}
+		if r == '\t' || r == '\n' || r == '\r' || r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	clean := strings.TrimSpace(b.String())
+	if len(clean) > maxBytes {
+		return "", false
+	}
+	lower := strings.ToLower(clean)
+	for _, forbidden := range []string{"bearer ", "/home/", "/root/", "artel_token", "authorization:"} {
+		if strings.Contains(lower, forbidden) {
+			return "", false
+		}
+	}
+	return clean, true
+}
+
+func formatStructuredCheckFailure(baseSummary string, rep structuredCheckReportV1) (string, []domain.TechOpFinding, bool) {
+	findings := make([]domain.TechOpFinding, 0, len(rep.FailedCases))
+	var b strings.Builder
+	b.WriteString(baseSummary)
+	if rep.Summary != "" {
+		b.WriteString(" — ")
+		b.WriteString(rep.Summary)
+	}
+	b.WriteString(":")
+	for i, fc := range rep.FailedCases {
+		title := fc.Name
+		if fc.Category != "" {
+			title = fmt.Sprintf("[%s] %s", fc.Category, fc.Name)
+		}
+		msg := fc.Message
+		if fc.Reproduce != "" {
+			msg = fmt.Sprintf("%s (reproduce: %s)", fc.Message, fc.Reproduce)
+		}
+		findings = append(findings, domain.TechOpFinding{
+			Severity: "major",
+			Title:    title,
+			Message:  msg,
+		})
+		if i > 0 {
+			b.WriteString(";")
+		}
+		fmt.Fprintf(&b, " %s: %s", title, msg)
+	}
+	return truncateUTF8AppBytes(b.String(), acceptanceCheckSummaryMaxBytes), findings, true
 }
 
 type acceptanceSandboxDirs struct {
@@ -493,6 +694,7 @@ type acceptanceSandboxDirs struct {
 	tmp    string
 	tmpDB  string
 	launch string
+	report string
 }
 
 func createAcceptanceSandboxDirs(protected []string) (acceptanceSandboxDirs, error) {
@@ -519,8 +721,9 @@ func createAcceptanceSandboxDirs(protected []string) (acceptanceSandboxDirs, err
 		tmp:    filepath.Join(root, "tmp"),
 		tmpDB:  filepath.Join(root, "tmpdb"),
 		launch: filepath.Join(root, "launch"),
+		report: filepath.Join(root, "report"),
 	}
-	for _, dir := range []string{dirs.work, dirs.home, dirs.tmp, dirs.tmpDB, dirs.launch} {
+	for _, dir := range []string{dirs.work, dirs.home, dirs.tmp, dirs.tmpDB, dirs.launch, dirs.report} {
 		if err = os.Mkdir(dir, 0o700); err != nil {
 			_ = os.RemoveAll(root)
 			return acceptanceSandboxDirs{}, err
@@ -938,6 +1141,7 @@ func prepareAcceptanceCheckCommand(
 	in isolatedAcceptanceCheckInput,
 	dirs acceptanceSandboxDirs,
 	statusHostPath string,
+	reportHostPath string,
 	timeout time.Duration,
 ) (cmd []string, dir string, env []string, err error) {
 	if bins.useBwrap {
@@ -959,6 +1163,7 @@ func prepareAcceptanceCheckCommand(
 		"ARTEL_CHECK_ID=" + in.CheckID,
 		"ARTEL_CHECK_KIND=" + string(in.CheckKind),
 		"ARTEL_CHECK_PROFILE=" + in.Profile,
+		"ARTEL_CHECK_REPORT_FILE=" + reportHostPath,
 	}
 	return cmd, dirs.work, env, nil
 }
@@ -1017,11 +1222,13 @@ func buildEmptyRootBwrapCommand(
 		"--dir", "/tmpdb",
 		"--dir", "/verifier",
 		"--dir", "/.artel-launch",
+		"--dir", "/.artel-report",
 		"--bind", dirs.work, "/work",
 		"--bind", dirs.home, "/home/check",
 		"--bind", dirs.tmp, "/tmp",
 		"--bind", dirs.tmpDB, "/tmpdb",
 		"--bind", dirs.launch, "/.artel-launch",
+		"--bind", dirs.report, "/.artel-report",
 		"--ro-bind", bins.selfExe, helperInside,
 		"--chdir", "/work",
 		"--setenv", "PATH", "/usr/bin:/bin",
@@ -1033,6 +1240,7 @@ func buildEmptyRootBwrapCommand(
 		"--setenv", "ARTEL_CHECK_ID", in.CheckID,
 		"--setenv", "ARTEL_CHECK_KIND", string(in.CheckKind),
 		"--setenv", "ARTEL_CHECK_PROFILE", in.Profile,
+		"--setenv", "ARTEL_CHECK_REPORT_FILE", "/.artel-report/report.json",
 	)
 
 	execInside := stableExec

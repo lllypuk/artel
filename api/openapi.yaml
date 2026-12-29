@@ -245,6 +245,7 @@ paths:
                 verification: {type: string}
                 card_versions: {type: array, uniqueItems: true, items: {type: string}, description: Each entry is a card UUID followed by @ and its current decimal version. Required for multi-card integration.}
                 retry_of: {$ref: '#/components/schemas/UUID'}
+                review_scope: {type: string, enum: [request, chain], description: Optional diff scope. Defaults to request (workspace base to head). Use chain on follow-up requests to review the combined diff from the continuation root base to head.}
       responses:
         '200':
           description: Queued revmux review round or exact original mutation receipt
@@ -721,6 +722,7 @@ paths:
                 expected_version: {$ref: '#/components/schemas/Version'}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 kind: {type: string, enum: [candidate_check, candidate_review]}
+                profile: {type: string, minLength: 1, maxLength: 64}
       responses:
         '202':
           description: Technical operation queued or idempotent replay
@@ -5324,7 +5326,7 @@ components:
         name: {$ref: '#/components/schemas/ProfileName'}
         version: {$ref: '#/components/schemas/ProfileVersionDigest'}
         default: {type: string, minLength: 1, maxLength: 64}
-        timeout_seconds: {type: integer, minimum: 1, maximum: 60}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 600}
         check_names:
           type: array
           items: {type: string, minLength: 1, maxLength: 64}
@@ -5754,6 +5756,30 @@ components:
         acp: {$ref: '#/components/schemas/ACPReadinessCheck'}
         review: {$ref: '#/components/schemas/ReviewReadinessCheck'}
         verifier: {$ref: '#/components/schemas/VerifierReadinessCheck'}
+    RoleSmokeSummary:
+      type: object
+      additionalProperties: false
+      required: [state, stale]
+      properties:
+        state: {type: string, enum: [completed, in_progress, unknown]}
+        ok: {type: boolean}
+        diagnosis: {type: string, minLength: 1}
+        profile_name: {$ref: '#/components/schemas/ProfileName'}
+        profile_version: {$ref: '#/components/schemas/ProfileVersionDigest'}
+        adapter_name: {type: string, minLength: 1}
+        adapter_version: {type: string, minLength: 1}
+        transport: {type: string, enum: [cli, mcp]}
+        mcp_verified: {type: boolean}
+        duration_ms: {type: integer, minimum: 0}
+        started_at: {type: string, minLength: 1}
+        finished_at: {type: string, minLength: 1}
+        stale: {type: boolean}
+    ProjectLastSmokeSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        developer: {$ref: '#/components/schemas/RoleSmokeSummary'}
+        coordinator: {$ref: '#/components/schemas/RoleSmokeSummary'}
     ProjectReadiness:
       type: object
       additionalProperties: false
@@ -5763,6 +5789,7 @@ components:
         project: {$ref: '#/components/schemas/ProjectSummary'}
         configured: {$ref: '#/components/schemas/ProjectConfiguredSummary'}
         checks: {$ref: '#/components/schemas/ProjectReadinessChecks'}
+        last_smoke: {$ref: '#/components/schemas/ProjectLastSmokeSummary'}
         unverified:
           type: array
           items: {$ref: '#/components/schemas/ReadinessUnverifiedItem'}
@@ -6408,10 +6435,62 @@ components:
         dismissed_or_superseded: {type: integer, minimum: 0}
         time_to_confirmation: {$ref: '#/components/schemas/DurationSummary'}
         confirmation_to_answer: {$ref: '#/components/schemas/DurationSummary'}
+    CandidateCommitMetrics:
+      type: object
+      additionalProperties: false
+      required: [submitted, applied, aborted, pending]
+      properties:
+        submitted: {type: integer, minimum: 0}
+        applied: {type: integer, minimum: 0}
+        aborted: {type: integer, minimum: 0}
+        pending: {type: integer, minimum: 0}
+    TechOpMetrics:
+      type: object
+      additionalProperties: false
+      required: [total, candidate_checks, candidate_reviews, passed, failed, unavailable, interrupted, superseded, active, avg_duration_ms]
+      properties:
+        total: {type: integer, minimum: 0}
+        candidate_checks: {type: integer, minimum: 0}
+        candidate_reviews: {type: integer, minimum: 0}
+        passed: {type: integer, minimum: 0}
+        failed: {type: integer, minimum: 0}
+        unavailable: {type: integer, minimum: 0}
+        interrupted: {type: integer, minimum: 0}
+        superseded: {type: integer, minimum: 0}
+        active: {type: integer, minimum: 0}
+        avg_duration_ms: {type: integer, minimum: 0, nullable: true}
+    ExecutorSwitchMetrics:
+      type: object
+      additionalProperties: false
+      required: [applied, active_overrides]
+      properties:
+        applied: {type: integer, minimum: 0}
+        active_overrides: {type: integer, minimum: 0}
+    InterventionBreakdownMetrics:
+      type: object
+      additionalProperties: false
+      required: [human_answers, initiator_agent_answers, unknown_answers, owner_unblocks, human_wait_ms, initiator_agent_wait_ms, unknown_wait_ms]
+      properties:
+        human_answers: {type: integer, minimum: 0}
+        initiator_agent_answers: {type: integer, minimum: 0}
+        unknown_answers: {type: integer, minimum: 0}
+        owner_unblocks: {type: integer, minimum: 0}
+        human_wait_ms: {type: integer, minimum: 0}
+        initiator_agent_wait_ms: {type: integer, minimum: 0}
+        unknown_wait_ms: {type: integer, minimum: 0}
+    WorkflowOperationsMetrics:
+      type: object
+      additionalProperties: false
+      required: [candidate_commits, tech_ops, executor_switches, interventions]
+      properties:
+        candidate_commits: {$ref: '#/components/schemas/CandidateCommitMetrics'}
+        tech_ops: {$ref: '#/components/schemas/TechOpMetrics'}
+        executor_switches: {$ref: '#/components/schemas/ExecutorSwitchMetrics'}
+        interventions: {$ref: '#/components/schemas/InterventionBreakdownMetrics'}
     ProjectMetricsReport:
       type: object
       additionalProperties: false
-      required: [project_id, archived, window, live, flow, effort, waits, decision_delivery, quality, autonomy, reliability, usage, agents]
+      required: [project_id, archived, window, live, flow, effort, waits, decision_delivery, quality, autonomy, reliability, usage, operations, agents]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         archived: {type: boolean}
@@ -6425,6 +6504,7 @@ components:
         autonomy: {$ref: '#/components/schemas/AutonomyMetrics'}
         reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
         usage: {$ref: '#/components/schemas/UsageMetrics'}
+        operations: {$ref: '#/components/schemas/WorkflowOperationsMetrics'}
         agents: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
     ExternalAssistanceSource:
       type: string
@@ -6483,7 +6563,7 @@ components:
     RequestMetricsReport:
       type: object
       additionalProperties: false
-      required: [project_id, request_id, window, live, flow, effort, waits, decision_delivery, quality, autonomy, external_completion, reliability, usage, cards, agents]
+      required: [project_id, request_id, window, live, flow, effort, waits, decision_delivery, quality, autonomy, external_completion, reliability, usage, operations, cards, agents]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
@@ -6498,6 +6578,7 @@ components:
         external_completion: {$ref: '#/components/schemas/NullableRequestExternalCompletion'}
         reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
         usage: {$ref: '#/components/schemas/UsageMetrics'}
+        operations: {$ref: '#/components/schemas/WorkflowOperationsMetrics'}
         cards: {type: array, items: {$ref: '#/components/schemas/RequestCardSummary'}}
         agents: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
     CardMetricsReport:

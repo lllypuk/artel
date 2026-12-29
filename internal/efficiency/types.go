@@ -325,6 +325,7 @@ type ProjectMetricsReport struct {
 	Autonomy         AutonomyMetrics    `json:"autonomy"`
 	Reliability      ReliabilityMetrics `json:"reliability"`
 	Usage            UsageMetrics       `json:"usage"`
+	Operations       json.RawMessage    `json:"operations,omitempty"`
 	Agents           []AgentGroupStats  `json:"agents"`
 }
 
@@ -343,6 +344,7 @@ type RequestMetricsReport struct {
 	ExternalCompletion json.RawMessage        `json:"external_completion,omitempty"`
 	Reliability        ReliabilityMetrics     `json:"reliability"`
 	Usage              UsageMetrics           `json:"usage"`
+	Operations         json.RawMessage        `json:"operations,omitempty"`
 	Cards              []RequestCardSummary   `json:"cards"`
 	Agents             []AgentGroupStats      `json:"agents"`
 	// Present says which result fields the saved report carries. It is filled

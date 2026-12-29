@@ -91,6 +91,7 @@ type CreateTechOpInput struct {
 	ExpectedVersion int64      `json:"expected_version"`
 	Revision        string     `json:"revision"`
 	Kind            TechOpKind `json:"kind"`
+	Profile         string     `json:"profile,omitempty"`
 }
 
 // KanbanTechOpSummary is the compact read-only Kanban projection of the latest

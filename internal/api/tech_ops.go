@@ -51,6 +51,12 @@ func techOpPolicyForRequest(r *http.Request, s *store.Store, runtime *app.ACPRun
 		policy.CheckUnavailable = proj.DeliveryChecks == nil
 		policy.ReviewUnavailable = proj.Review == nil
 	}
+	if dc, ok := snap.DeliveryChecks[projectID]; ok && len(dc.Checks) > 0 {
+		policy.AllowedCheckProfiles = make(map[string]bool, len(dc.Checks))
+		for name := range dc.Checks {
+			policy.AllowedCheckProfiles[name] = true
+		}
+	}
 	if rp, ok := snap.ReviewPolicies[projectID]; ok && rp.MaxRounds > 0 {
 		policy.MaxReviewRounds = rp.MaxRounds
 		if rp.Unavailable {
@@ -106,7 +112,8 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 	}
 	var in domain.CreateTechOpInput
 	required := []string{"card_id", "expected_version", "revision", "kind"}
-	if _, ok := decodeResultJSONFields(w, r, &in, required, required); !ok {
+	allowed := []string{"card_id", "expected_version", "revision", "kind", "profile"}
+	if _, ok := decodeResultJSONFields(w, r, &in, allowed, required); !ok {
 		return
 	}
 	if !domain.ValidTechOpKind(in.Kind) {

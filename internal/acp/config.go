@@ -32,7 +32,7 @@ const (
 	DefaultReviewCodexSandbox    = "read-only"
 
 	DefaultDeliveryCheckTimeoutSeconds = 30
-	MaxDeliveryCheckTimeoutSeconds     = 60
+	MaxDeliveryCheckTimeoutSeconds     = 600
 	MaxDeliveryCheckNameBytes          = 64
 	MaxDeliveryChecksPerProject        = 32
 	MaxDeliveryCheckArgs               = 64

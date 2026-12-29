@@ -485,21 +485,69 @@ type RequestCardSummary struct {
 	Usage                  UsageMetrics               `json:"usage"`
 }
 
+// CandidateCommitMetrics reports unique daemon candidate commit intents in the window.
+type CandidateCommitMetrics struct {
+	Submitted int `json:"submitted"`
+	Applied   int `json:"applied"`
+	Aborted   int `json:"aborted"`
+	Pending   int `json:"pending"`
+}
+
+// TechOpMetrics reports typed candidate_check / candidate_review activity in the window.
+type TechOpMetrics struct {
+	Total            int    `json:"total"`
+	CandidateChecks  int    `json:"candidate_checks"`
+	CandidateReviews int    `json:"candidate_reviews"`
+	Passed           int    `json:"passed"`
+	Failed           int    `json:"failed"`
+	Unavailable      int    `json:"unavailable"`
+	Interrupted      int    `json:"interrupted"`
+	Superseded       int    `json:"superseded"`
+	Active           int    `json:"active"`
+	AvgDurationMS    *int64 `json:"avg_duration_ms"`
+}
+
+// ExecutorSwitchMetrics reports applied switch-executor receipts and active overrides.
+type ExecutorSwitchMetrics struct {
+	Applied         int `json:"applied"`
+	ActiveOverrides int `json:"active_overrides"`
+}
+
+// InterventionBreakdownMetrics separates human vs initiator_agent vs unknown answers and unblocks.
+type InterventionBreakdownMetrics struct {
+	HumanAnswers          int   `json:"human_answers"`
+	InitiatorAgentAnswers int   `json:"initiator_agent_answers"`
+	UnknownAnswers        int   `json:"unknown_answers"`
+	OwnerUnblocks         int   `json:"owner_unblocks"`
+	HumanWaitMS           int64 `json:"human_wait_ms"`
+	InitiatorAgentWaitMS  int64 `json:"initiator_agent_wait_ms"`
+	UnknownWaitMS         int64 `json:"unknown_wait_ms"`
+}
+
+// WorkflowOperationsMetrics summarizes v43/v44 closed-loop operations and intervention breakdown.
+type WorkflowOperationsMetrics struct {
+	CandidateCommits CandidateCommitMetrics       `json:"candidate_commits"`
+	TechOps          TechOpMetrics                `json:"tech_ops"`
+	ExecutorSwitches ExecutorSwitchMetrics        `json:"executor_switches"`
+	Interventions    InterventionBreakdownMetrics `json:"interventions"`
+}
+
 // ProjectMetricsReport is the SQLite projection returned by ProjectMetrics.
 type ProjectMetricsReport struct {
-	ProjectID        string                  `json:"project_id"`
-	Archived         bool                    `json:"archived"`
-	Window           MetricsWindow           `json:"window"`
-	Live             LiveMetrics             `json:"live"`
-	Flow             ProjectFlow             `json:"flow"`
-	Effort           RoleEffortSummary       `json:"effort"`
-	Waits            ProjectWaits            `json:"waits"`
-	DecisionDelivery DecisionDeliveryMetrics `json:"decision_delivery"`
-	Quality          QualityMetrics          `json:"quality"`
-	Autonomy         AutonomyMetrics         `json:"autonomy"`
-	Reliability      ReliabilityMetrics      `json:"reliability"`
-	Usage            UsageMetrics            `json:"usage"`
-	Agents           []AgentGroupStats       `json:"agents"`
+	ProjectID        string                    `json:"project_id"`
+	Archived         bool                      `json:"archived"`
+	Window           MetricsWindow             `json:"window"`
+	Live             LiveMetrics               `json:"live"`
+	Flow             ProjectFlow               `json:"flow"`
+	Effort           RoleEffortSummary         `json:"effort"`
+	Waits            ProjectWaits              `json:"waits"`
+	DecisionDelivery DecisionDeliveryMetrics   `json:"decision_delivery"`
+	Quality          QualityMetrics            `json:"quality"`
+	Autonomy         AutonomyMetrics           `json:"autonomy"`
+	Reliability      ReliabilityMetrics        `json:"reliability"`
+	Usage            UsageMetrics              `json:"usage"`
+	Operations       WorkflowOperationsMetrics `json:"operations"`
+	Agents           []AgentGroupStats         `json:"agents"`
 }
 
 // RequestMetricsReport is the SQLite projection returned by RequestMetrics.
@@ -517,6 +565,7 @@ type RequestMetricsReport struct {
 	ExternalCompletion *domain.ExternalCompletion `json:"external_completion"`
 	Reliability        ReliabilityMetrics         `json:"reliability"`
 	Usage              UsageMetrics               `json:"usage"`
+	Operations         WorkflowOperationsMetrics  `json:"operations"`
 	Cards              []RequestCardSummary       `json:"cards"`
 	Agents             []AgentGroupStats          `json:"agents"`
 }

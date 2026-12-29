@@ -74,10 +74,18 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 	return out
 }
 
-func kanbanSummaryCounts(tasks []store.KanbanTaskItem) (attention, active, done int) {
+type kanbanRequestCounts struct {
+	attention      int
+	active         int
+	done           int
+	closedExternal int
+	rejected       int
+}
+
+func kanbanSummaryCounts(tasks []store.KanbanTaskItem) kanbanRequestCounts {
 	type reqSummary struct {
-		attention bool
-		closed    bool
+		attention   bool
+		closedState string
 	}
 	byReq := make(map[string]reqSummary, len(tasks))
 	for _, item := range tasks {
@@ -87,9 +95,9 @@ func kanbanSummaryCounts(tasks []store.KanbanTaskItem) (attention, active, done 
 		}
 		cur := byReq[key]
 		if domain.IsRequestClosed(item.RequestState) {
-			cur.closed = true
+			cur.closedState = item.RequestState
 			cur.attention = false
-		} else if !cur.closed {
+		} else if cur.closedState == "" {
 			if item.OpenQuestions > 0 || item.Blocked != nil || item.RequestBlocked || item.RequestBlocker != nil || item.UnknownProtocol ||
 				(item.PlanApproval != nil && item.PlanApproval.Required && (item.PlanApproval.Status == domain.PlanApprovalAwaitingApproval || item.PlanApproval.Status == domain.PlanApprovalResearchBlocked)) {
 				cur.attention = true
@@ -97,17 +105,41 @@ func kanbanSummaryCounts(tasks []store.KanbanTaskItem) (attention, active, done 
 		}
 		byReq[key] = cur
 	}
+	var out kanbanRequestCounts
 	for _, r := range byReq {
-		if r.closed {
-			done++
+		switch r.closedState {
+		case "done":
+			out.done++
+			continue
+		case domain.RequestClosedExternal:
+			out.closedExternal++
+			continue
+		case "rejected":
+			out.rejected++
 			continue
 		}
 		if r.attention {
-			attention++
+			out.attention++
 		}
-		active++
+		out.active++
 	}
-	return attention, active, done
+	return out
+}
+
+func formatKanbanSummaryLine(c kanbanRequestCounts, pageScoped bool) string {
+	prefix := " "
+	if pageScoped {
+		prefix = " На стр.: "
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%sВнимание: %d · В работе: %d · Выполнено: %d", prefix, c.attention, c.active, c.done)
+	if c.closedExternal > 0 {
+		fmt.Fprintf(&b, " · Закрыто извне: %d", c.closedExternal)
+	}
+	if c.rejected > 0 {
+		fmt.Fprintf(&b, " · Отклонено: %d", c.rejected)
+	}
+	return b.String()
 }
 
 func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width, bodyHeight int) []styledLine {
@@ -131,14 +163,10 @@ func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width, bodyHeight int
 	}
 	lines := []styledLine{{text: title, style: ansiBoldCyn}}
 	if bodyHeight >= 9 && t.queryMatchesLoaded(s.KanbanTasksLimit) && len(t.Tasks) > 0 {
-		attn, active, done := kanbanSummaryCounts(t.Tasks)
-		prefix := " "
-		if t.Truncated || t.pageNumber() > 1 {
-			prefix = " На стр.: "
-		}
-		summary := fmt.Sprintf("%sВнимание: %d · В работе: %d · Готово: %d", prefix, attn, active, done)
+		counts := kanbanSummaryCounts(t.Tasks)
+		summary := formatKanbanSummaryLine(counts, t.Truncated || t.pageNumber() > 1)
 		style := ansiDim
-		if attn > 0 {
+		if counts.attention > 0 {
 			style = ansiBoldYel
 		}
 		lines = append(lines, styledLine{text: summary, style: style})
@@ -792,10 +820,13 @@ func appendTaskPreviewReviewFlowDetails(details []string, item store.KanbanTaskI
 	return details
 }
 
-func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, secret string) string {
+func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, cardRevision, secret string) string {
 	revInfo := fmt.Sprintf("%s r%d (%s)", label, rv.Round, reviewStateRU(rv.State))
 	if rv.Revision != "" {
 		revInfo += ", SHA пров.: " + ShortID(SanitizeInline(RedactSecret(rv.Revision, secret)))
+		if cardRevision != "" && rv.Revision != cardRevision {
+			revInfo += " (другой SHA)"
+		}
 	}
 	return revInfo
 }
@@ -809,10 +840,13 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 	if item.ActiveTechOp != nil {
 		details = append(details, fmt.Sprintf("тех. операция: %s a%d (%s)", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)))
 	}
-	if item.ActiveReview != nil {
-		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, secret))
-	} else if item.LatestReview != nil {
-		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, secret))
+	switch {
+	case item.ActiveReview != nil:
+		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, item.CardRevision, secret))
+	case item.LatestReview != nil:
+		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, item.CardRevision, secret))
+	case item.RequestState == "done":
+		details = append(details, "итог: завершён локально (без встроенного revmux)")
 	}
 	switch {
 	case item.Running != nil:

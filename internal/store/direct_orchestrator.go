@@ -33,6 +33,8 @@ type DirectRequestState struct {
 	HasSetupRetryBackoff     bool
 	LatestCheckOp            *domain.RequestTechOp
 	LatestReviewOp           *domain.RequestTechOp
+	UnresolvedTechOp         *domain.RequestTechOp
+	PassedCheckDigests       map[string]string
 	LatestReview             *domain.RequestReview
 	ReviewsCount             int
 	UsedReviewRounds         int
@@ -145,16 +147,9 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request,
 		return DirectRequestState{}, err
 	}
 	if len(cards) == 1 {
-		chkOp, err := loadLatestTechOpForCardTx(ctx, tx, r.ID, cards[0].ID, domain.TechOpKindCandidateCheck)
-		if err != nil {
+		if err := loadDirectCardTechOpsTx(ctx, tx, r.ID, cards[0], &st); err != nil {
 			return DirectRequestState{}, err
 		}
-		st.LatestCheckOp = chkOp
-		revOp, err := loadLatestTechOpForCardTx(ctx, tx, r.ID, cards[0].ID, domain.TechOpKindCandidateReview)
-		if err != nil {
-			return DirectRequestState{}, err
-		}
-		st.LatestReviewOp = revOp
 	}
 	revs, err := t.loadRequestReviews()
 	if err != nil {
@@ -216,6 +211,30 @@ func loadDirectWorkspacesTx(ctx context.Context, tx *sql.Tx, requestID, projectI
 		return nil, "", qErr
 	}
 	return wsPtr, queuedWS, nil
+}
+
+func loadDirectCardTechOpsTx(ctx context.Context, tx *sql.Tx, requestID string, card domain.RequestCard, st *DirectRequestState) error {
+	chkOp, err := loadLatestTechOpForCardTx(ctx, tx, requestID, card.ID, domain.TechOpKindCandidateCheck)
+	if err != nil {
+		return err
+	}
+	st.LatestCheckOp = chkOp
+	revOp, err := loadLatestTechOpForCardTx(ctx, tx, requestID, card.ID, domain.TechOpKindCandidateReview)
+	if err != nil {
+		return err
+	}
+	st.LatestReviewOp = revOp
+	unres, err := loadUnresolvedTechOpForCardTx(ctx, tx, requestID, card.ID, card.Version, card.Revision)
+	if err != nil {
+		return err
+	}
+	st.UnresolvedTechOp = unres
+	passed, err := loadPassedCheckDigestsForCardTx(ctx, tx, requestID, card.ID, card.Version, card.Revision)
+	if err != nil {
+		return err
+	}
+	st.PassedCheckDigests = passed
+	return nil
 }
 
 func hasDirectSetupRetryBackoffTx(ctx context.Context, tx *sql.Tx, requestID string, hasRetryAfter bool, nowMS int64) (bool, error) {
@@ -397,7 +416,7 @@ func (s *Store) DirectEnqueueCandidateCheck(ctx context.Context, requestID, card
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
 	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID, CardID: cardID, Actor: domain.Coordinator}, now: now, request: req, callbackClients: s.CallbackClients()}
-	card, err := validateTechOpCreationPreconditionsTx(&t, cardID, expectedVersion, revision, domain.TechOpKindCandidateCheck, TechOpPolicy{}, "")
+	card, err := validateTechOpCreationPreconditionsTx(&t, cardID, expectedVersion, revision, domain.TechOpKindCandidateCheck, "", TechOpPolicy{}, "")
 	if err != nil {
 		var dErr *domain.Error
 		if errors.As(err, &dErr) && dErr.Code == "conflict" {
@@ -725,20 +744,8 @@ func directReviewReworkStillEffectiveTx(
 }
 
 func hasUnresolvedTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, cardVersion int64, revision string) (bool, error) {
-	if revision == "" {
-		return false, nil
-	}
-	for _, kind := range []domain.TechOpKind{domain.TechOpKindCandidateCheck, domain.TechOpKindCandidateReview} {
-		op, err := loadLatestTechOpForCardTx(ctx, tx, requestID, cardID, kind)
-		if err != nil {
-			return false, err
-		}
-		if op != nil && op.CardVersion == cardVersion && op.Revision == revision &&
-			op.Status != domain.TechOpStatusPassed && op.Status != domain.TechOpStatusSuperseded {
-			return true, nil
-		}
-	}
-	return false, nil
+	unres, err := loadUnresolvedTechOpForCardTx(ctx, tx, requestID, cardID, cardVersion, revision)
+	return unres != nil, err
 }
 
 func hasUnresolvedTechOpForDirectRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
@@ -1057,7 +1064,7 @@ func (s *Store) DirectRestoreTechOpBlock(ctx context.Context, requestID, opID st
 	if op.CardVersion != expectedCardVersion || op.Revision != expectedRevision {
 		return false, tx.Commit()
 	}
-	latest, err := loadLatestTechOpForCardTx(ctx, tx, req.ID, op.CardID, op.Kind)
+	latest, err := loadLatestTechOpForCardScopeTx(ctx, tx, req.ID, op.CardID, op.Kind, op.ProfileName)
 	if err != nil {
 		return false, err
 	}

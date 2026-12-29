@@ -45,6 +45,10 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 	autonomy := buildProjectAutonomy(ds, w)
 	reliability := buildReliability(ds.turns, w)
 	usage := buildUsage(ds.turns, w)
+	operations, err := buildWorkflowOperationsTx(ctx, tx, ds, "", w)
+	if err != nil {
+		return ProjectMetricsReport{}, err
+	}
 	agents := buildAgentGroups(ds.turns, w)
 
 	return ProjectMetricsReport{
@@ -60,6 +64,7 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 		Autonomy:         autonomy,
 		Reliability:      reliability,
 		Usage:            usage,
+		Operations:       operations,
 		Agents:           agents,
 	}, nil
 }
@@ -99,6 +104,10 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	autonomy := buildRequestAutonomy(req, ds, w)
 	reliability := buildReliability(ds.turns, w)
 	usage := buildUsage(ds.turns, w)
+	operations, err := buildWorkflowOperationsTx(ctx, tx, ds, req.ID, w)
+	if err != nil {
+		return RequestMetricsReport{}, err
+	}
 	cards := buildRequestCardSummaries(ds, timelines, w)
 	agents := buildAgentGroups(ds.turns, w)
 
@@ -116,6 +125,7 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 		ExternalCompletion: externalCompletion,
 		Reliability:        reliability,
 		Usage:              usage,
+		Operations:         operations,
 		Cards:              cards,
 		Agents:             agents,
 	}, nil

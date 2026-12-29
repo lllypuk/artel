@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- **Pilot feedback hardening (`v0.7.1`, schema v44, no migration):**
+  - **Honest Kanban summary & review visibility (`arteltui`):** Split closed outcomes in the Kanban header into separate `Выполнено` (`done`), `Закрыто извне` (`closed_external`), and `Отклонено` (`rejected`) counts (deduplicated per unique `RequestID` on the page, keeping «Внимание» strictly among open requests), mark stale review SHAs explicitly (`другой SHA`) in the selection preview, and note locally completed requests without an integrated `revmux` pass.
+  - **Verifier feedback, timeouts, and named `candidate_check` profiles:** Raised `MaxDeliveryCheckTimeoutSeconds` from `60` to `600` seconds (keeping the `30` s default), mapped `candidate_check` timeouts to `unavailable` (`check_timed_out`) instead of triggering developer auto-rework, added optional `--profile NAME` (`profile`) on `POST /acp/v1/requests/{request}/tech-ops` and `artelctl requests tech-ops run` (preserving profile across `retry` and tracking unresolved named checks per profile without letting a passing `default` hide an unresolved named check), and added an optional isolated `ARTEL_CHECK_REPORT_FILE` (`version: 1`, up to 8 sanitized `failed_cases` read via a pre-opened regular FD in a dedicated report directory without raw stdout/stderr fallback).
+  - **v43/v44 operational observability:** Added owner-only read-only `last_smoke` per role (`developer`/`coordinator`, with `stale` detection on profile/version changes and honest `unknown`/`in_progress` states without affecting `ready`) to `GET /v1/projects/{id}/readiness`, and added an `operations` block to `stats project` and `stats request` (`candidate_commits`, `tech_ops`, `executor_switches` from committed receipts, and separate `human` vs `initiator_agent` vs `unknown` intervention counts/waits and `owner_unblocks`).
+  - **Follow-up chain-scope review:** Added optional `review_scope: "request" | "chain"` (`artelctl requests request-review --review-scope chain`) on `POST /acp/v1/requests/{request}/reviews` so follow-up deliveries can run asynchronous `revmux` over the full continuation chain (`root.base_revision..head_revision`, verified via `git merge-base --is-ancestor`) and satisfy `validateCloseReview`.
+
 ## [0.7.0](https://github.com/lllypuk/artel/releases/tag/v0.7.0) - 2026-12-29
 
 ### Added

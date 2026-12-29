@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -171,4 +172,70 @@ func (s *Store) RecoverProjectSmokeRuns(ctx context.Context) error {
  SET state='unknown', finished_at=?
  WHERE state='in_progress'`, now)
 	return err
+}
+
+// ProjectSmokeHistoryRecord is a sanitized read-only summary of the latest
+// smoke run row for one (project, role) without idempotency keys or hashes.
+type ProjectSmokeHistoryRecord struct {
+	Role       string
+	State      string
+	StartedAt  string
+	FinishedAt string
+	Report     *domain.ProjectSmokeReport
+}
+
+// LatestProjectSmokeRuns reads the latest durable smoke run per role
+// ('developer' / 'coordinator') for projectID without launching any adapter.
+func (s *Store) LatestProjectSmokeRuns(ctx context.Context, projectID string) (map[string]ProjectSmokeHistoryRecord, error) {
+	if !observerUUID(projectID) {
+		return nil, domain.Invalid("canonical project UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasTbl, err := hasTable(ctx, tx, "project_smoke_runs")
+	if err != nil || !hasTbl {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT role, state, result_json, started_at, coalesce(finished_at,'')
+ FROM project_smoke_runs
+ WHERE project_id=?
+ ORDER BY rowid DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out map[string]ProjectSmokeHistoryRecord
+	for rows.Next() {
+		var role, state, resultJSON, startedAt, finishedAt string
+		if err := rows.Scan(&role, &state, &resultJSON, &startedAt, &finishedAt); err != nil {
+			return nil, err
+		}
+		if out != nil {
+			if _, exists := out[role]; exists {
+				continue
+			}
+		} else {
+			out = make(map[string]ProjectSmokeHistoryRecord)
+		}
+		rec := ProjectSmokeHistoryRecord{
+			Role:       role,
+			State:      state,
+			StartedAt:  startedAt,
+			FinishedAt: finishedAt,
+		}
+		if state == "completed" && strings.TrimSpace(resultJSON) != "" {
+			var rep domain.ProjectSmokeReport
+			if json.Unmarshal([]byte(resultJSON), &rep) == nil {
+				rec.Report = &rep
+			}
+		}
+		out[role] = rec
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, tx.Commit()
 }

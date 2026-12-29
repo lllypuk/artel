@@ -161,12 +161,37 @@ type ProjectReadinessChecks struct {
 	Verifier  VerifierReadinessCheck  `json:"verifier"`
 }
 
+// RoleSmokeSummary is an owner-only read-only projection of the latest opt-in
+// live adapter smoke run for a role. It never launches models or alters ready.
+type RoleSmokeSummary struct {
+	State          string                       `json:"state"`
+	OK             *bool                        `json:"ok,omitempty"`
+	Diagnosis      domain.ProjectSmokeDiagnosis `json:"diagnosis,omitempty"`
+	ProfileName    string                       `json:"profile_name,omitempty"`
+	ProfileVersion string                       `json:"profile_version,omitempty"`
+	AdapterName    string                       `json:"adapter_name,omitempty"`
+	AdapterVersion string                       `json:"adapter_version,omitempty"`
+	Transport      string                       `json:"transport,omitempty"`
+	MCPVerified    *bool                        `json:"mcp_verified,omitempty"`
+	DurationMS     *int64                       `json:"duration_ms,omitempty"`
+	StartedAt      string                       `json:"started_at,omitempty"`
+	FinishedAt     string                       `json:"finished_at,omitempty"`
+	Stale          bool                         `json:"stale"`
+}
+
+// ProjectLastSmokeSummary groups latest per-role opt-in smoke runs for a project.
+type ProjectLastSmokeSummary struct {
+	Developer   *RoleSmokeSummary `json:"developer,omitempty"`
+	Coordinator *RoleSmokeSummary `json:"coordinator,omitempty"`
+}
+
 // ProjectReadinessReport is the owner-only diagnostic snapshot for a project.
 type ProjectReadinessReport struct {
 	Ready            bool                     `json:"ready"`
 	Project          ProjectSummary           `json:"project"`
 	Configured       ProjectConfiguredSummary `json:"configured"`
 	Checks           ProjectReadinessChecks   `json:"checks"`
+	LastSmoke        *ProjectLastSmokeSummary `json:"last_smoke,omitempty"`
 	Unverified       []UnverifiedItem         `json:"unverified"`
 	DeliveryBoundary DeliveryBoundary         `json:"delivery_boundary"`
 }
@@ -315,6 +340,10 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		(!reviewCheck.Required || reviewCheck.Status == CheckPass) &&
 		(!verifierCheck.Required || verifierCheck.Status == CheckPass)
 
+	lastSmoke, smokeErr := r.buildLastSmokeSummary(ctx, p.ID, configured)
+	if smokeErr != nil {
+		return ProjectReadinessReport{}, smokeErr
+	}
 	hasSandboxedRole := hasACPProj && ((acpProj.HasCoordinator() && acp.ProfileUsesSandbox(acpProj.Coordinator.Command)) ||
 		acp.ProfileUsesSandbox(acpProj.Developer.Command))
 	return ProjectReadinessReport{
@@ -328,9 +357,58 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 			Review:    reviewCheck,
 			Verifier:  verifierCheck,
 		},
+		LastSmoke:        lastSmoke,
 		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
 	}, nil
+}
+
+func (r *ProjectReadiness) buildLastSmokeSummary(ctx context.Context, projectID string, configured ProjectConfiguredSummary) (*ProjectLastSmokeSummary, error) {
+	if r.store == nil {
+		return nil, nil
+	}
+	runs, err := r.store.LatestProjectSmokeRuns(ctx, projectID)
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	summary := &ProjectLastSmokeSummary{}
+	if rec, ok := runs["developer"]; ok {
+		summary.Developer = mapRoleSmokeSummary(rec, configured.DeveloperProfile)
+	}
+	if rec, ok := runs["coordinator"]; ok {
+		summary.Coordinator = mapRoleSmokeSummary(rec, configured.CoordinatorProfile)
+	}
+	if summary.Developer == nil && summary.Coordinator == nil {
+		return nil, nil
+	}
+	return summary, nil
+}
+
+func mapRoleSmokeSummary(rec store.ProjectSmokeHistoryRecord, currentProfile *domain.ProfileRef) *RoleSmokeSummary {
+	out := &RoleSmokeSummary{
+		State:      rec.State,
+		StartedAt:  rec.StartedAt,
+		FinishedAt: rec.FinishedAt,
+		Stale:      rec.State != "completed",
+	}
+	if rec.Report != nil {
+		okVal := rec.Report.OK
+		mcpVal := rec.Report.MCPVerified
+		durVal := rec.Report.DurationMS
+		out.OK = &okVal
+		out.Diagnosis = rec.Report.Diagnosis
+		out.ProfileName = rec.Report.ProfileName
+		out.ProfileVersion = rec.Report.ProfileVersion
+		out.AdapterName = rec.Report.AdapterName
+		out.AdapterVersion = rec.Report.AdapterVersion
+		out.Transport = rec.Report.Transport
+		out.MCPVerified = &mcpVal
+		out.DurationMS = &durVal
+		if currentProfile != nil && (currentProfile.Name != rec.Report.ProfileName || currentProfile.Version != rec.Report.ProfileVersion) {
+			out.Stale = true
+		}
+	}
+	return out
 }
 
 // CheckResearchProjectPaths protects private state and managed worktrees
