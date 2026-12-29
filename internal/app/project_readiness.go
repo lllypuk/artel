@@ -373,10 +373,10 @@ func (r *ProjectReadiness) buildLastSmokeSummary(ctx context.Context, projectID 
 	}
 	summary := &ProjectLastSmokeSummary{}
 	if rec, ok := runs["developer"]; ok {
-		summary.Developer = mapRoleSmokeSummary(rec, configured.DeveloperProfile)
+		summary.Developer = mapRoleSmokeSummary(rec, configured, "developer")
 	}
 	if rec, ok := runs["coordinator"]; ok {
-		summary.Coordinator = mapRoleSmokeSummary(rec, configured.CoordinatorProfile)
+		summary.Coordinator = mapRoleSmokeSummary(rec, configured, "coordinator")
 	}
 	if summary.Developer == nil && summary.Coordinator == nil {
 		return nil, nil
@@ -384,31 +384,57 @@ func (r *ProjectReadiness) buildLastSmokeSummary(ctx context.Context, projectID 
 	return summary, nil
 }
 
-func mapRoleSmokeSummary(rec store.ProjectSmokeHistoryRecord, currentProfile *domain.ProfileRef) *RoleSmokeSummary {
+func mapRoleSmokeSummary(rec store.ProjectSmokeHistoryRecord, configured ProjectConfiguredSummary, role string) *RoleSmokeSummary {
 	out := &RoleSmokeSummary{
 		State:      rec.State,
 		StartedAt:  rec.StartedAt,
 		FinishedAt: rec.FinishedAt,
-		Stale:      rec.State != "completed",
+		Stale:      rec.State != "completed" || rec.Report == nil,
 	}
-	if rec.Report != nil {
-		okVal := rec.Report.OK
-		mcpVal := rec.Report.MCPVerified
-		durVal := rec.Report.DurationMS
-		out.OK = &okVal
-		out.Diagnosis = rec.Report.Diagnosis
+	if rec.Report == nil {
+		return out
+	}
+	okVal := rec.Report.OK
+	mcpVal := rec.Report.MCPVerified
+	durVal := rec.Report.DurationMS
+	out.OK = &okVal
+	out.Diagnosis = rec.Report.Diagnosis
+	out.AdapterName = rec.Report.AdapterName
+	out.AdapterVersion = rec.Report.AdapterVersion
+	out.Transport = rec.Report.Transport
+	out.MCPVerified = &mcpVal
+	out.DurationMS = &durVal
+	if configured.BindingSource != BindingSourceDurableInvalid {
 		out.ProfileName = rec.Report.ProfileName
 		out.ProfileVersion = rec.Report.ProfileVersion
-		out.AdapterName = rec.Report.AdapterName
-		out.AdapterVersion = rec.Report.AdapterVersion
-		out.Transport = rec.Report.Transport
-		out.MCPVerified = &mcpVal
-		out.DurationMS = &durVal
-		if currentProfile != nil && (currentProfile.Name != rec.Report.ProfileName || currentProfile.Version != rec.Report.ProfileVersion) {
-			out.Stale = true
-		}
+	}
+	if !roleSmokeMatchesCurrentConfig(rec.Report, configured, role) {
+		out.Stale = true
 	}
 	return out
+}
+
+func roleSmokeMatchesCurrentConfig(rep *domain.ProjectSmokeReport, configured ProjectConfiguredSummary, role string) bool {
+	if rep == nil || !configured.ACPConfigLoaded || !configured.ACPProjectConfigured || configured.BindingSource == BindingSourceDurableInvalid {
+		return false
+	}
+	var roleConfigured bool
+	var currentProfile *domain.ProfileRef
+	switch role {
+	case "developer":
+		roleConfigured = configured.DeveloperProfileConfigured
+		currentProfile = configured.DeveloperProfile
+	case "coordinator":
+		roleConfigured = configured.CoordinatorProfileConfigured
+		currentProfile = configured.CoordinatorProfile
+	default:
+		return false
+	}
+	if !roleConfigured || currentProfile == nil {
+		return false
+	}
+	return rep.ProfileName != "" && rep.ProfileVersion != "" &&
+		currentProfile.Name == rep.ProfileName && currentProfile.Version == rep.ProfileVersion
 }
 
 // CheckResearchProjectPaths protects private state and managed worktrees

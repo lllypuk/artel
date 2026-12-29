@@ -1,9 +1,11 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -71,15 +73,24 @@ func TestTechOpNamedProfileRetryAndUnresolvedNamedGuard(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	states, err := s.ListDirectRequests(ctx, proj.ID)
-	if err != nil || len(states) != 1 || states[0].UnresolvedTechOp == nil || states[0].UnresolvedTechOp.ID != opNamed.ID {
-		t.Fatalf("expected UnresolvedTechOp to still point to unresolved named op %s, got %+v err=%v", opNamed.ID, states, err)
+	assertUnresolvedNamedOpAndRetryV071(t, s, proj.ID, req.ID, card.ID, ver, rev1, opNamed.ID, policy)
+}
+
+func assertUnresolvedNamedOpAndRetryV071(t *testing.T, s *Store, projID, reqID, cardID string, ver int64, rev, opNamedID string, policy TechOpPolicy) {
+	t.Helper()
+	ctx := t.Context()
+	states, err := s.ListDirectRequests(ctx, projID)
+	if err != nil || len(states) != 1 || states[0].UnresolvedTechOp == nil || states[0].UnresolvedTechOp.ID != opNamedID {
+		t.Fatalf("expected UnresolvedTechOp to still point to unresolved named op %s, got %+v err=%v", opNamedID, states, err)
 	}
-	if accepted, err := s.DirectAcceptCard(ctx, req.ID, card.ID, ver, rev1, nil); err != nil || accepted {
+	kb, err := s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: projID})
+	if err != nil || len(kb.Tasks) != 1 || kb.Tasks[0].ActiveTechOp == nil || kb.Tasks[0].ActiveTechOp.ID != opNamedID {
+		t.Fatalf("Kanban MUST surface unresolved named check %s, got %+v err=%v", opNamedID, kb.Tasks, err)
+	}
+	if accepted, err := s.DirectAcceptCard(ctx, reqID, cardID, ver, rev, nil); err != nil || accepted {
 		t.Fatalf("DirectAcceptCard MUST refuse while named integration op is unresolved, accepted=%v err=%v", accepted, err)
 	}
-	// Retry preserves the named profile "integration".
-	retryRes, err := s.RetryRequestTechOp(ctx, RequestTarget{Actor: domain.RequestOwner, RequestID: req.ID}, uuid.NewV4().String(), opNamed.ID, policy)
+	retryRes, err := s.RetryRequestTechOp(ctx, RequestTarget{Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), opNamedID, policy)
 	if err != nil {
 		t.Fatalf("RetryRequestTechOp named profile: %v", err)
 	}
@@ -87,6 +98,66 @@ func TestTechOpNamedProfileRetryAndUnresolvedNamedGuard(t *testing.T) {
 	_ = json.Unmarshal(retryRes.Body, &retried)
 	if retried.ProfileName != "integration" {
 		t.Fatalf("expected retry to preserve profile_name=integration, got %q", retried.ProfileName)
+	}
+}
+
+func TestTechOpLogicalScopeClearsOlderAttemptAcrossProfileNames(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("e", 40)
+	proj := mustCreateProject(t, s, "techop-scope-clear")
+	req, card := setupSubmittedCardForTechOpTest(t, s, proj, rev1)
+
+	// 1. Pre-spawn unnamed default candidate_check fails -> newer default check with recorded profile passes -> cleared.
+	opUnnamed := mustCreateNamedTechOpV071(t, s, req.ID, card.ID, card.Version, rev1, "", TechOpPolicy{})
+	cUnnamed := mustClaimTechOpV44(t, s, proj.ID, opUnnamed.ID, 1)
+	if _, err := s.FinishTechOp(ctx, opUnnamed.ID, cUnnamed.Op.Claim, TechOpFinish{Status: domain.TechOpStatusUnavailable, Summary: "pre-spawn"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=?`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	opDefPass := mustCreateNamedTechOpV071(t, s, req.ID, card.ID, card.Version, rev1, "default", TechOpPolicy{AllowedCheckProfiles: map[string]bool{"default": true}})
+	cDefPass := mustClaimTechOpV44(t, s, proj.ID, opDefPass.ID, 1)
+	if _, err := s.FinishTechOp(ctx, opDefPass.ID, cDefPass.Op.Claim, TechOpFinish{Status: domain.TechOpStatusPassed, Summary: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. candidate_review attempt 1 records "hybrid" and fails -> attempt 2 records "hybrid-final" and passes -> cleared.
+	opRev1 := mustCreateTechOpV44(t, s, req.ID, card.ID, card.Version, rev1, domain.TechOpKindCandidateReview, TechOpPolicy{})
+	cRev1 := mustClaimTechOpV44(t, s, proj.ID, opRev1.ID, 3)
+	if err := s.RecordTechOpProfile(ctx, opRev1.ID, cRev1.Op.Claim, "hybrid", strings.Repeat("1", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FinishTechOp(ctx, opRev1.ID, cRev1.Op.Claim, TechOpFinish{Status: domain.TechOpStatusUnavailable, Summary: "degraded"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=?`, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	opRev2 := mustCreateTechOpV44(t, s, req.ID, card.ID, card.Version, rev1, domain.TechOpKindCandidateReview, TechOpPolicy{})
+	cRev2 := mustClaimTechOpV44(t, s, proj.ID, opRev2.ID, 3)
+	if err := s.RecordTechOpProfile(ctx, opRev2.ID, cRev2.Op.Claim, "hybrid-final", strings.Repeat("2", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FinishTechOp(ctx, opRev2.ID, cRev2.Op.Claim, TechOpFinish{Status: domain.TechOpStatusPassed, Summary: "passed"}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unres, err := loadUnresolvedTechOpForCardTx(ctx, tx, req.ID, card.ID, card.Version, rev1)
+	_ = tx.Rollback()
+	if err != nil || unres != nil {
+		t.Fatalf("expected all scopes resolved after newer passing runs, got %+v err=%v", unres, err)
+	}
+	if restored, err := s.DirectRestoreTechOpBlock(ctx, req.ID, opRev1.ID, card.Version, rev1); err != nil || restored {
+		t.Fatalf("superseded candidate_review must not restore block: restored=%v err=%v", restored, err)
+	}
+	if restored, err := s.DirectRestoreTechOpBlock(ctx, req.ID, opUnnamed.ID, card.Version, rev1); err != nil || restored {
+		t.Fatalf("superseded unnamed candidate_check must not restore block: restored=%v err=%v", restored, err)
 	}
 }
 
@@ -131,9 +202,15 @@ func TestFollowUpChainScopeReviewCoversRootBaseAndSatisfiesClose(t *testing.T) {
 	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: pReq.ID, CardID: pCard.ID}, uuid.NewV4().String(), RequestInput{
 		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "ok",
 	})
+	// Reject explicit review_scope=chain on non-follow-up root request.
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: pReq.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: parentRev, Verification: "non-followup chain must fail", CardVersions: []string{pCard.ID + "@4"}, ReviewScope: "chain",
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}}); err == nil {
+		t.Fatal("review_scope=chain MUST be rejected on non-follow-up request")
+	}
 	rvParentRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: pReq.ID}, uuid.NewV4().String(), RequestInput{
 		Revision: parentRev, Verification: "parent ok", CardVersions: []string{pCard.ID + "@4"},
-	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 3}})
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,46 +246,140 @@ func TestFollowUpChainScopeReviewCoversRootBaseAndSatisfiesClose(t *testing.T) {
 		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
 	})
 
-	// Request chain-scope review on follow-up: BaseRevision MUST resolve to rootBase (X), not parentRev (A)!
-	rvRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
+	// Round 1: chain-scope review on followRev FAILS -> narrower request-scope on unchanged followRev MUST be rejected.
+	rvFailRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
 		Revision: followRev, Verification: "chain review X..B", CardVersions: []string{fuCard.ID + "@4"}, ReviewScope: "chain",
-	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 3}})
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
 	if err != nil {
-		t.Fatalf("request-review --scope chain: %v", err)
+		t.Fatalf("request-review --review-scope chain: %v", err)
+	}
+	var rvFail domain.RequestReview
+	_ = json.Unmarshal(rvFailRes.Body, &rvFail)
+	if rvFail.BaseRevision != rootBase || rvFail.HeadRevision != followRev {
+		t.Fatalf("expected chain review range %s..%s, got %s..%s", rootBase, followRev, rvFail.BaseRevision, rvFail.HeadRevision)
+	}
+	mustFinishReviewV071(t, s, proj.ID, rvFail.ID, ReviewFinish{
+		State: domain.RequestReviewFailed, GatePassed: false, GatingCount: 1,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	})
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: followRev, Verification: "narrower bypass attempt", CardVersions: []string{fuCard.ID + "@4"}, ReviewScope: "request",
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}}); err == nil {
+		t.Fatal("narrower request-scope review on unchanged head after failed chain review MUST fail")
+	}
+
+	// Rework to followRev2: explicit downgrade to request MUST fail, while omitted scope keeps chain base (rootBase).
+	followRev2 := strings.Repeat("5", 40)
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: fuReq.ID, CardID: fuCard.ID}, uuid.NewV4().String(), RequestInput{
+		State: "review", ExpectedVersion: 4, ReviewAction: domain.CardReviewActionRework, Reason: "fix chain issue",
+	}); err != nil {
+		t.Fatalf("move rework: %v", err)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: fuCard.ID, RequestID: fuReq.ID, CardID: fuCard.ID}, uuid.NewV4().String(), RequestInput{
+		State: "review", ExpectedVersion: 5, ReviewAction: domain.CardReviewActionResubmit, Revision: followRev2,
+	}); err != nil {
+		t.Fatalf("move resubmit: %v", err)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: fuReq.ID, CardID: fuCard.ID}, uuid.NewV4().String(), RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 6, Reason: "accepted v2",
+	}); err != nil {
+		t.Fatalf("move accept v2: %v", err)
+	}
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: followRev2, Verification: "downgrade attempt", CardVersions: []string{fuCard.ID + "@7"}, ReviewScope: "request",
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}}); err == nil {
+		t.Fatal("explicit downgrade from chain to request on rework round MUST fail")
+	}
+	rvDegRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: followRev2, Verification: "omitted scope preserves chain", CardVersions: []string{fuCard.ID + "@7"},
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
+	if err != nil {
+		t.Fatalf("rework round with omitted scope failed: %v", err)
+	}
+	var rvDeg domain.RequestReview
+	_ = json.Unmarshal(rvDegRes.Body, &rvDeg)
+	if rvDeg.BaseRevision != rootBase {
+		t.Fatalf("omitted scope after chain review MUST keep rootBase %s, got %s", rootBase, rvDeg.BaseRevision)
+	}
+	mustFinishReviewV071(t, s, proj.ID, rvDeg.ID, ReviewFinish{
+		State: domain.RequestReviewDegraded, GatePassed: false, GatingCount: 0,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"s2"}},
+	})
+	// Degraded review MUST require explicit retry_of even if caller tries changing scope or omitting retry_of.
+	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: followRev2, Verification: "missing retry_of", CardVersions: []string{fuCard.ID + "@7"}, ReviewScope: "chain",
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}}); err == nil {
+		t.Fatal("degraded chain review MUST require explicit retry_of")
+	}
+	rvPassRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
+		Revision: followRev2, Verification: "retry chain X..B2", CardVersions: []string{fuCard.ID + "@7"}, RetryOf: rvDeg.ID,
+	}, &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: 5}})
+	if err != nil {
+		t.Fatalf("explicit retry_of degraded chain review failed: %v", err)
 	}
 	var rvChain domain.RequestReview
-	_ = json.Unmarshal(rvRes.Body, &rvChain)
-	if rvChain.BaseRevision != rootBase || rvChain.HeadRevision != followRev {
-		t.Fatalf("expected chain review range %s..%s, got %s..%s", rootBase, followRev, rvChain.BaseRevision, rvChain.HeadRevision)
+	_ = json.Unmarshal(rvPassRes.Body, &rvChain)
+	if rvChain.BaseRevision != rootBase {
+		t.Fatalf("retried chain review base=%s, want %s", rvChain.BaseRevision, rootBase)
 	}
 	mustPassReviewV071(t, s, proj.ID, rvChain.ID)
 
-	// Passing chain review satisfies close for followRev, while a different revision still fails closed.
-	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
-		Revision: strings.Repeat("4", 40), Verification: "stale", Summary: "must fail", CardVersions: []string{fuCard.ID + "@4"},
+	// Open request progress projection MUST report review_satisfied=true for passed chain review.
+	assertChainProgressAndPostCloseValidatorsV071(t, s, fuReq.ID, parentRev, followRev2, []domain.VerifiedCard{{CardID: fuCard.ID, Version: 7, Revision: followRev2}})
+}
+
+func assertChainProgressAndPostCloseValidatorsV071(t *testing.T, s *Store, reqID, wsBaseRev, rev string, cards []domain.VerifiedCard) {
+	t.Helper()
+	ctx := t.Context()
+	rawReq, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatalf("ReadRequest: %v", err)
+	}
+	showReq := rawReq.(domain.Request)
+	if showReq.Progress == nil || !showReq.Progress.ReviewSatisfied || showReq.Progress.ResultReadiness != domain.ResultReadyToClose {
+		t.Fatalf("expected progress review_satisfied=true and ready_to_close for passed chain review, got %+v", showReq.Progress)
+	}
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: strings.Repeat("4", 40), Verification: "stale", Summary: "must fail", CardVersions: []string{cards[0].CardID + "@7"},
 	}); err == nil {
 		t.Fatal("close on different revision MUST fail even after chain review pass")
 	}
-	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: fuReq.ID}, uuid.NewV4().String(), RequestInput{
-		Revision: followRev, Verification: "chain review X..B passed", Summary: "done", CardVersions: []string{fuCard.ID + "@4"},
+	if _, err := s.MutateRequest(ctx, RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
+		Revision: rev, Verification: "chain review X..B2 passed", Summary: "done", CardVersions: []string{cards[0].CardID + "@7"},
 	}); err != nil {
 		t.Fatalf("close after passed chain review failed: %v", err)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := validateClosedRequestReviewTx(ctx, tx, reqID, wsBaseRev, rev, cards); err != nil {
+		t.Fatalf("delivery_policy validator MUST accept closed chain review: %v", err)
+	}
+	if _, err := loadPassingClosedRequestReviewTx(ctx, tx, reqID, wsBaseRev, rev, cards); err != nil {
+		t.Fatalf("delivery_groups validator MUST accept closed chain review: %v", err)
+	}
+}
+
+func mustFinishReviewV071(t *testing.T, s *Store, projID, reviewID string, fin ReviewFinish) {
+	t.Helper()
+	ctx := t.Context()
+	w, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 1, ReviewMaxRounds: 5})
+	if err != nil || w == nil || w.Review == nil || w.Review.Review.ID != reviewID {
+		t.Fatalf("claim review %s: %+v err=%v", reviewID, w, err)
+	}
+	if _, err := s.FinishReview(ctx, w.Review, fin, 5); err != nil {
+		t.Fatalf("FinishReview: %v", err)
 	}
 }
 
 func mustPassReviewV071(t *testing.T, s *Store, projID, reviewID string) {
 	t.Helper()
-	ctx := t.Context()
-	w, err := s.ClaimProjectWork(ctx, projID, ProjectWorkClaimOptions{MaxConcurrent: 1, ReviewMaxRounds: 3})
-	if err != nil || w == nil || w.Review == nil || w.Review.Review.ID != reviewID {
-		t.Fatalf("claim review %s: %+v err=%v", reviewID, w, err)
-	}
-	if _, err := s.FinishReview(ctx, w.Review, ReviewFinish{
+	mustFinishReviewV071(t, s, projID, reviewID, ReviewFinish{
 		State: domain.RequestReviewPassed, GatePassed: true, GatingCount: 0,
 		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
-	}, 3); err != nil {
-		t.Fatalf("FinishReview: %v", err)
-	}
+	})
 }
 
 func TestMetricsOperationsV43V44AndInterventionBreakdown(t *testing.T) {
@@ -290,4 +461,121 @@ func assertOperationsMetricsV071(t *testing.T, ops WorkflowOperationsMetrics) {
 	if ops.Interventions.HumanAnswers != 1 || ops.Interventions.InitiatorAgentAnswers != 1 || ops.Interventions.UnknownAnswers != 0 {
 		t.Fatalf("expected human=1 initiator_agent=1 unknown=0, got %+v", ops.Interventions)
 	}
+}
+
+func TestMetricsOperationsHalfOpenBoundariesHistoricalCutoffAndSwitchUnblocks(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("8", 40)
+	proj := mustCreateProject(t, s, "metrics-ops-bounds")
+	req, card := setupSubmittedCardForTechOpTest(t, s, proj, rev1)
+
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Minute)
+	t2 := t0.Add(20 * time.Minute)
+	t3 := t0.Add(30 * time.Minute)
+
+	// 1. Tech op created at t0+1m, finished at t1+1m (AFTER t1 cutoff).
+	s.acpClock = func() time.Time { return t0.Add(time.Minute) }
+	op1 := mustCreateTechOpV44(t, s, req.ID, card.ID, card.Version, rev1, domain.TechOpKindCandidateCheck, TechOpPolicy{})
+	cOp1 := mustClaimTechOpV44(t, s, proj.ID, op1.ID, 1)
+	s.acpClock = func() time.Time { return t1.Add(time.Minute) }
+	if _, err := s.FinishTechOp(ctx, op1.ID, cOp1.Op.Claim, TechOpFinish{Status: domain.TechOpStatusPassed, Summary: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Tech op created at exact boundary t1 (MUST belong only to [t1, t2), NEVER [t0, t1)).
+	s.acpClock = func() time.Time { return t1 }
+	op2 := mustCreateTechOpV44(t, s, req.ID, card.ID, card.Version, rev1, domain.TechOpKindCandidateCheck, TechOpPolicy{})
+	cOp2 := mustClaimTechOpV44(t, s, proj.ID, op2.ID, 1)
+	s.acpClock = func() time.Time { return t1.Add(2 * time.Minute) }
+	if _, err := s.FinishTechOp(ctx, op2.ID, cOp2.Op.Claim, TechOpFinish{Status: domain.TechOpStatusPassed, Summary: "ok2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Decision created at t0+2m and answered by human at t1+5m -> in [t0, t1) MUST count as unknown wait, 0 human answers.
+	dID := uuid.NewV4().String()
+	decRec, _ := json.Marshal(domain.RequestDecision{
+		ID: dID, RequestID: req.ID, Author: domain.Coordinator, Question: "q", Options: []string{"A", "B"},
+		Choice: "A", ResponderKind: domain.ExternalAssistanceHuman,
+		CreatedAt:  t0.Add(2 * time.Minute).Format(time.RFC3339Nano),
+		AnsweredAt: t1.Add(5 * time.Minute).Format(time.RFC3339Nano),
+	})
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_decisions(id,request_id,record) VALUES(?,?,?)`, dID, req.ID, string(decRec)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. SwitchRequestExecutor unblocking a blocked developer at t1+3m -> OwnerUnblocks += 1 (replay doesn't double-count).
+	evID := uuid.NewV4().String()
+	if err := insertACPBlockFixtureV071(t, s, req.ID, proj.ID, card.ID, evID, t1.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	s.acpClock = func() time.Time { return t1.Add(3 * time.Minute) }
+	swKey := uuid.NewV4().String()
+	resolveFn := func() (SwitchExecutorResolvedProfile, error) {
+		return SwitchExecutorResolvedProfile{Name: "dev-recovered", Version: strings.Repeat("5", 64)}, nil
+	}
+	if _, err := s.SwitchRequestExecutor(ctx, RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: req.ID}, swKey, domain.SwitchExecutorInput{
+		Profile: "dev-recovered", CardID: card.ID, ExpectedBlockEventID: evID,
+	}, resolveFn); err != nil {
+		t.Fatalf("SwitchRequestExecutor unblock: %v", err)
+	}
+	if _, err := s.SwitchRequestExecutor(ctx, RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: req.ID}, swKey, domain.SwitchExecutorInput{
+		Profile: "dev-recovered", CardID: card.ID, ExpectedBlockEventID: evID,
+	}, resolveFn); err != nil {
+		t.Fatalf("SwitchRequestExecutor replay: %v", err)
+	}
+
+	assertHalfOpenOperationsWindowsV071(t, s, req.ID, t0, t1, t2, t3)
+}
+
+func assertHalfOpenOperationsWindowsV071(t *testing.T, s *Store, reqID string, t0, t1, t2, t3 time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	// Window 1: [t0, t1) as of t3 -> op1 active (not passed yet), op2 excluded, decision wait is unknown (8m), 0 human answers, 0 switch unblocks.
+	rep1, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{From: &t0, To: &t1, AsOf: t3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.Operations.TechOps.Total != 1 || rep1.Operations.TechOps.Active != 1 || rep1.Operations.TechOps.Passed != 0 || rep1.Operations.TechOps.AvgDurationMS != nil {
+		t.Fatalf("window [t0,t1) must not leak post-cutoff tech-op finish or boundary op2: %+v", rep1.Operations.TechOps)
+	}
+	if rep1.Operations.Interventions.HumanAnswers != 0 || rep1.Operations.Interventions.HumanWaitMS != 0 || rep1.Operations.Interventions.UnknownWaitMS != int64((8*time.Minute).Milliseconds()) {
+		t.Fatalf("window [t0,t1) must not attribute post-cutoff human answer: %+v", rep1.Operations.Interventions)
+	}
+	if rep1.Operations.Interventions.OwnerUnblocks != 0 {
+		t.Fatalf("window [t0,t1) expected 0 owner unblocks, got %+v", rep1.Operations.Interventions)
+	}
+
+	// Window 2: [t1, t2) as of t3 -> op2 counted once (passed), human answer counted once, switch-executor unblock counted once.
+	rep2, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{From: &t1, To: &t2, AsOf: t3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Operations.TechOps.Total != 1 || rep2.Operations.TechOps.Passed != 1 || rep2.Operations.TechOps.AvgDurationMS == nil {
+		t.Fatalf("window [t1,t2) expected boundary op2 passed: %+v", rep2.Operations.TechOps)
+	}
+	if rep2.Operations.Interventions.HumanAnswers != 1 || rep2.Operations.Interventions.HumanWaitMS != int64((5*time.Minute).Milliseconds()) || rep2.Operations.Interventions.OwnerUnblocks != 1 {
+		t.Fatalf("window [t1,t2) expected human answer + 5m wait + 1 switch unblock: %+v", rep2.Operations.Interventions)
+	}
+}
+
+func insertACPBlockFixtureV071(t *testing.T, s *Store, reqID, projID, participant, eventID string, at time.Time) error {
+	t.Helper()
+	tx, err := s.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
+ ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, reqID, participant); err != nil {
+		return err
+	}
+	if err := insertRequestEventTx(t.Context(), tx, domain.RequestEvent{
+		EventID: eventID, Kind: domain.RequestEventWorkBlocked, RequestID: reqID, ProjectID: projID,
+		OccurredAt: at.UTC().Format(time.RFC3339Nano), BlockSource: domain.RequestBlockSourceACP, Participant: participant,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

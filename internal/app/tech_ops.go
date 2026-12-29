@@ -165,6 +165,14 @@ func (w *ACPWorkers) prepareCandidateCheckTechOp(
 		}, nil
 	}
 	profileVersion := acceptanceCheckConfigDigest(spec, timeout)
+	if claimed.Op.ProfileVersion != "" && claimed.Op.ProfileVersion != profileVersion {
+		return nil, &store.TechOpFinish{
+			Status:    domain.TechOpStatusUnavailable,
+			Summary:   fmt.Sprintf("delivery check profile %q changed after admission", checkName),
+			ErrorCode: "check_profile_changed",
+			Policy:    policy,
+		}, nil
+	}
 	if err := w.Database.RecordTechOpProfile(ctx, claimed.Op.ID, claimed.Op.Claim, checkName, profileVersion); err != nil {
 		var dErr *domain.Error
 		if errors.As(err, &dErr) && dErr.Code == "conflict" {

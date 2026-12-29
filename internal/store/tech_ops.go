@@ -98,7 +98,9 @@ type TechOpPolicy struct {
 	MaxAutoReworkAttempts int
 	CheckUnavailable      bool
 	ReviewUnavailable     bool
+	DefaultCheckProfile   string
 	AllowedCheckProfiles  map[string]bool
+	CheckProfileDigests   map[string]string
 }
 
 func normalizeTechOpPolicy(p TechOpPolicy) TechOpPolicy {
@@ -226,7 +228,31 @@ func loadLatestTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardI
 	return &op, nil
 }
 
+func techOpLogicalScopeKey(kind domain.TechOpKind, profileName string) string {
+	if kind == domain.TechOpKindCandidateReview {
+		return string(domain.TechOpKindCandidateReview)
+	}
+	return string(kind) + "\x00" + profileName
+}
+
+func resolveAdmissionTechOpProfile(kind domain.TechOpKind, profileName string, policy TechOpPolicy) (name, version string) {
+	if kind != domain.TechOpKindCandidateCheck {
+		return "", ""
+	}
+	name = strings.TrimSpace(profileName)
+	if name == "" {
+		name = strings.TrimSpace(policy.DefaultCheckProfile)
+	}
+	if name != "" && len(policy.CheckProfileDigests) > 0 {
+		version = policy.CheckProfileDigests[name]
+	}
+	return name, version
+}
+
 func loadLatestTechOpForCardScopeTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, kind domain.TechOpKind, profileName string) (*domain.RequestTechOp, error) {
+	if kind == domain.TechOpKindCandidateReview || (kind == domain.TechOpKindCandidateCheck && profileName == "") {
+		return loadLatestTechOpForCardTx(ctx, tx, requestID, cardID, kind)
+	}
 	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
 	if err != nil || !hasTbl {
 		return nil, err
@@ -257,16 +283,24 @@ func loadUnresolvedTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, c
 	}
 	defer func() { _ = rows.Close() }()
 	seenScope := make(map[string]bool)
+	hasPassedCheck := false
 	for rows.Next() {
 		op, err := scanRequestTechOp(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
-		scopeKey := string(op.Kind) + "\x00" + op.ProfileName
+		scopeKey := techOpLogicalScopeKey(op.Kind, op.ProfileName)
 		if seenScope[scopeKey] {
 			continue
 		}
 		seenScope[scopeKey] = true
+		if op.Kind == domain.TechOpKindCandidateCheck && op.Status == domain.TechOpStatusPassed {
+			hasPassedCheck = true
+			continue
+		}
+		if op.Kind == domain.TechOpKindCandidateCheck && op.ProfileName == "" && hasPassedCheck {
+			continue
+		}
 		if op.Status != domain.TechOpStatusPassed && op.Status != domain.TechOpStatusSuperseded {
 			opCopy := op
 			return &opCopy, nil
@@ -308,6 +342,69 @@ type kanbanTechOpEntry struct {
 	Summary     domain.KanbanTechOpSummary
 }
 
+type kanbanTechOpRow struct {
+	cardID      string
+	cardVer     int64
+	rev         string
+	id          string
+	kind        domain.TechOpKind
+	profileName string
+	status      domain.TechOpStatus
+	attemptNo   int
+	consumed    bool
+	summary     string
+	errCode     string
+}
+
+func shouldReplaceKanbanTechOp(existing kanbanTechOpEntry, has bool, candidateStatus domain.TechOpStatus) bool {
+	if !has {
+		return true
+	}
+	existingActive := existing.Summary.Status == domain.TechOpStatusQueued || existing.Summary.Status == domain.TechOpStatusRunning
+	candidateActive := candidateStatus == domain.TechOpStatusQueued || candidateStatus == domain.TechOpStatusRunning
+	return !existingActive && candidateActive
+}
+
+func applyKanbanTechOpRow(
+	out map[string]kanbanTechOpEntry,
+	seenScope map[string]bool,
+	hasPassedCheck map[string]bool,
+	r kanbanTechOpRow,
+) {
+	scopeKey := r.cardID + "\x00" + techOpLogicalScopeKey(r.kind, r.profileName)
+	if seenScope[scopeKey] {
+		return
+	}
+	seenScope[scopeKey] = true
+	if r.kind == domain.TechOpKindCandidateCheck && r.status == domain.TechOpStatusPassed {
+		hasPassedCheck[r.cardID] = true
+		return
+	}
+	if r.status == domain.TechOpStatusPassed || r.status == domain.TechOpStatusSuperseded {
+		return
+	}
+	if r.kind == domain.TechOpKindCandidateCheck && r.profileName == "" && hasPassedCheck[r.cardID] {
+		return
+	}
+	existing, has := out[r.cardID]
+	if !shouldReplaceKanbanTechOp(existing, has, r.status) {
+		return
+	}
+	out[r.cardID] = kanbanTechOpEntry{
+		CardVersion: r.cardVer,
+		Revision:    r.rev,
+		Summary: domain.KanbanTechOpSummary{
+			ID:             r.id,
+			Kind:           r.kind,
+			Status:         r.status,
+			AttemptNo:      r.attemptNo,
+			BudgetConsumed: r.consumed,
+			Summary:        r.summary,
+			ErrorCode:      r.errCode,
+		},
+	}
+}
+
 func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []string) (map[string]kanbanTechOpEntry, error) {
 	out := make(map[string]kanbanTechOpEntry)
 	if len(requestIDs) == 0 {
@@ -317,11 +414,12 @@ func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []str
 	if err != nil || !hasTbl {
 		return out, err
 	}
-	// Pick the SINGLE latest row per card_id (including passed/superseded) so a
-	// resolved older failure never lingers after a newer passed attempt.
+	// Evaluate logical scopes on each card's latest (card_version, revision) so
+	// an unresolved named check is not hidden behind a newer passing default
+	// check, while older resolved attempts never linger.
 	inSQL, args := sqlInClause(requestIDs)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-	rows, err := tx.QueryContext(ctx, `SELECT card_id,card_version,revision,id,kind,status,attempt_no,budget_consumed,summary,error_code
+	rows, err := tx.QueryContext(ctx, `SELECT card_id,card_version,revision,id,kind,profile_name,status,attempt_no,budget_consumed,summary,error_code
  FROM request_tech_ops
  WHERE request_id IN `+inSQL+`
  ORDER BY rowid DESC`, args...)
@@ -329,35 +427,30 @@ func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []str
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	seenCard := make(map[string]struct{})
+	type cardTarget struct {
+		ver int64
+		rev string
+	}
+	latestTarget := make(map[string]cardTarget)
+	seenScope := make(map[string]bool)
+	hasPassedCheck := make(map[string]bool)
 	for rows.Next() {
-		var cardID, rev, id, kind, status, summary, errCode string
-		var cardVer int64
-		var attemptNo, consumed int
-		if err := rows.Scan(&cardID, &cardVer, &rev, &id, &kind, &status, &attemptNo, &consumed, &summary, &errCode); err != nil {
+		var r kanbanTechOpRow
+		var kind, status string
+		var consumed int
+		if err := rows.Scan(&r.cardID, &r.cardVer, &r.rev, &r.id, &kind, &r.profileName, &status, &r.attemptNo, &consumed, &r.summary, &r.errCode); err != nil {
 			return nil, err
 		}
-		if _, exists := seenCard[cardID]; exists {
+		target := cardTarget{ver: r.cardVer, rev: r.rev}
+		if prev, exists := latestTarget[r.cardID]; !exists {
+			latestTarget[r.cardID] = target
+		} else if prev != target {
 			continue
 		}
-		seenCard[cardID] = struct{}{}
-		st := domain.TechOpStatus(status)
-		if st == domain.TechOpStatusPassed || st == domain.TechOpStatusSuperseded {
-			continue
-		}
-		out[cardID] = kanbanTechOpEntry{
-			CardVersion: cardVer,
-			Revision:    rev,
-			Summary: domain.KanbanTechOpSummary{
-				ID:             id,
-				Kind:           domain.TechOpKind(kind),
-				Status:         st,
-				AttemptNo:      attemptNo,
-				BudgetConsumed: consumed == 1,
-				Summary:        summary,
-				ErrorCode:      errCode,
-			},
-		}
+		r.kind = domain.TechOpKind(kind)
+		r.status = domain.TechOpStatus(status)
+		r.consumed = consumed == 1
+		applyKanbanTechOpRow(out, seenScope, hasPassedCheck, r)
 	}
 	return out, rows.Err()
 }
@@ -380,7 +473,7 @@ func insertQueuedTechOpTx(
 	kind domain.TechOpKind,
 	now string,
 ) (domain.RequestTechOp, error) {
-	return insertQueuedTechOpWithProfileTx(ctx, tx, requestID, cardID, cardVersion, revision, kind, "", now)
+	return insertQueuedTechOpWithProfileTx(ctx, tx, requestID, cardID, cardVersion, revision, kind, "", "", now)
 }
 
 func insertQueuedTechOpWithProfileTx(
@@ -390,7 +483,7 @@ func insertQueuedTechOpWithProfileTx(
 	cardVersion int64,
 	revision string,
 	kind domain.TechOpKind,
-	profileName string,
+	profileName, profileVersion string,
 	now string,
 ) (domain.RequestTechOp, error) {
 	attemptNo, err := nextTechOpAttemptNoTx(ctx, tx, requestID, cardID, kind)
@@ -398,23 +491,24 @@ func insertQueuedTechOpWithProfileTx(
 		return domain.RequestTechOp{}, err
 	}
 	op := domain.RequestTechOp{
-		ID:          uuid.NewV4().String(),
-		RequestID:   requestID,
-		CardID:      cardID,
-		CardVersion: cardVersion,
-		Revision:    revision,
-		Kind:        kind,
-		AttemptNo:   attemptNo,
-		ProfileName: profileName,
-		Status:      domain.TechOpStatusQueued,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:             uuid.NewV4().String(),
+		RequestID:      requestID,
+		CardID:         cardID,
+		CardVersion:    cardVersion,
+		Revision:       revision,
+		Kind:           kind,
+		AttemptNo:      attemptNo,
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+		Status:         domain.TechOpStatusQueued,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO request_tech_ops(
  id,request_id,card_id,card_version,revision,kind,attempt_no,profile_name,profile_version,claim,
  status,budget_consumed,summary,findings_json,error_code,block_event_id,blocked_participant,created_at,started_at,finished_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,'','','queued',0,'','[]','','','',?,'','',?)`,
-		op.ID, op.RequestID, op.CardID, op.CardVersion, op.Revision, string(op.Kind), op.AttemptNo, op.ProfileName, op.CreatedAt, op.UpdatedAt,
+) VALUES(?,?,?,?,?,?,?,?,?,'','queued',0,'','[]','','','',?,'','',?)`,
+		op.ID, op.RequestID, op.CardID, op.CardVersion, op.Revision, string(op.Kind), op.AttemptNo, op.ProfileName, op.ProfileVersion, op.CreatedAt, op.UpdatedAt,
 	); err != nil {
 		return domain.RequestTechOp{}, err
 	}
@@ -818,7 +912,8 @@ func (s *Store) CreateRequestTechOp(
 	if err != nil {
 		return Result{}, err
 	}
-	op, err := insertQueuedTechOpWithProfileTx(ctx, tx, target.RequestID, card.ID, card.Version, in.Revision, in.Kind, in.Profile, t.now)
+	pinnedName, pinnedVersion := resolveAdmissionTechOpProfile(in.Kind, in.Profile, policy)
+	op, err := insertQueuedTechOpWithProfileTx(ctx, tx, target.RequestID, card.ID, card.Version, in.Revision, in.Kind, pinnedName, pinnedVersion, t.now)
 	if err != nil {
 		return Result{}, err
 	}
@@ -868,7 +963,8 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
  WHERE id=? AND status IN ('failed','unavailable','interrupted')`, t.now, prev.ID); err != nil {
 		return domain.RequestTechOp{}, err
 	}
-	nextOp, err := insertQueuedTechOpWithProfileTx(t.ctx, t.tx, t.RequestID, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, retryProfile, t.now)
+	pinnedName, pinnedVersion := resolveAdmissionTechOpProfile(prev.Kind, retryProfile, policy)
+	nextOp, err := insertQueuedTechOpWithProfileTx(t.ctx, t.tx, t.RequestID, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, pinnedName, pinnedVersion, t.now)
 	if err != nil {
 		return domain.RequestTechOp{}, err
 	}

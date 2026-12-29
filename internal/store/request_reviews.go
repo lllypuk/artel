@@ -294,9 +294,21 @@ func (t *requestTx) review(id string) (domain.RequestReview, error) {
 	return requestRecord[domain.RequestReview](t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", t.RequestID, id))
 }
 
-func hasFailedReviewForRange(history []domain.RequestReview, baseRev, headRev string) bool {
+func hasFailedReviewForHead(history []domain.RequestReview, headRev string) bool {
 	for _, r := range history {
-		if r.State == domain.RequestReviewFailed && r.BaseRevision == baseRev && r.HeadRevision == headRev {
+		if r.State == domain.RequestReviewFailed && r.HeadRevision == headRev {
+			return true
+		}
+	}
+	return false
+}
+
+func historyUsesBaseRevision(history []domain.RequestReview, baseRev string) bool {
+	if baseRev == "" {
+		return false
+	}
+	for _, r := range history {
+		if r.BaseRevision == baseRev {
 			return true
 		}
 	}
@@ -338,16 +350,20 @@ func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.
 		}
 		return 1, nil
 	}
-	if hasFailedReviewForRange(history, baseRev, in.Revision) {
+	if hasFailedReviewForHead(history, in.Revision) {
 		return 0, domain.Conflict("blocking review findings require a new revision before another review")
 	}
 	latest := history[len(history)-1]
-	sameRange := latest.BaseRevision == baseRev && latest.HeadRevision == in.Revision
+	sameHead := latest.HeadRevision == in.Revision
+	sameRange := sameHead && latest.BaseRevision == baseRev
 	sameTarget := sameRange && slices.Equal(latest.Cards, cards)
 	if sameTarget && latest.State == domain.RequestReviewPassed {
 		return 0, domain.Conflict("review already passed for current revision and cards")
 	}
-	if sameRange && latest.State != domain.RequestReviewPassed {
+	if sameHead && latest.State != domain.RequestReviewPassed {
+		if latest.BaseRevision != baseRev {
+			return 0, domain.Conflict("explicit retry_of with matching review_scope required to retry incomplete review")
+		}
 		if requireExactCards && !sameTarget {
 			return 0, domain.Conflict("retry_of requires matching card versions for direct-mode review retry")
 		}
@@ -463,7 +479,7 @@ func resolveChainRootBaseRevisionTx(ctx context.Context, tx *sql.Tx, requestID s
 		return "", false, err
 	} else if hasPin {
 		var pinRev string
-		err := tx.QueryRowContext(ctx, `SELECT pinned_base_revision FROM request_pinned_bases WHERE request_id=?`, rootID).Scan(&pinRev)
+		err := tx.QueryRowContext(ctx, `SELECT base_revision FROM request_pinned_bases WHERE request_id=?`, rootID).Scan(&pinRev)
 		if err == nil && validRevision(pinRev) {
 			return pinRev, true, nil
 		}
@@ -472,6 +488,30 @@ func resolveChainRootBaseRevisionTx(ctx context.Context, tx *sql.Tx, requestID s
 		}
 	}
 	return "", false, nil
+}
+
+func resolveRetryReviewBaseRevision(
+	history []domain.RequestReview,
+	retryOf, scope, wsBase, chainBase string,
+	hasChainBase bool,
+	desired string,
+) (string, error) {
+	for _, item := range history {
+		if item.ID != retryOf {
+			continue
+		}
+		if scope == "" {
+			if item.BaseRevision == wsBase || (hasChainBase && item.BaseRevision == chainBase) {
+				return item.BaseRevision, nil
+			}
+			return wsBase, nil
+		}
+		if item.BaseRevision != desired {
+			return "", domain.Conflict("retry_of review_scope does not match original review base")
+		}
+		return desired, nil
+	}
+	return desired, nil
 }
 
 func resolveReviewBaseRevisionTx(
@@ -490,29 +530,21 @@ func resolveReviewBaseRevisionTx(
 	if err != nil {
 		return "", err
 	}
+	if scope == "chain" && !hasChainBase {
+		return "", domain.Conflict("review_scope=chain requires a follow-up request with a verified continuation root")
+	}
+	chainUsed := hasChainBase && chainBase != ws.BaseRevision && historyUsesBaseRevision(history, chainBase)
+	if chainUsed && scope == "request" {
+		return "", domain.Conflict("cannot downgrade review_scope from chain to request after a chain-scope review")
+	}
 	desired := ws.BaseRevision
-	if scope == "chain" && hasChainBase {
+	if scope == "chain" || (scope == "" && chainUsed) {
 		desired = chainBase
 	}
 	if in.RetryOf == "" {
 		return desired, nil
 	}
-	for _, item := range history {
-		if item.ID != in.RetryOf {
-			continue
-		}
-		if scope == "" {
-			if item.BaseRevision == ws.BaseRevision || (hasChainBase && item.BaseRevision == chainBase) {
-				return item.BaseRevision, nil
-			}
-			return ws.BaseRevision, nil
-		}
-		if item.BaseRevision != desired {
-			return "", domain.Conflict("retry_of review_scope does not match original review base")
-		}
-		return desired, nil
-	}
-	return desired, nil
+	return resolveRetryReviewBaseRevision(history, in.RetryOf, scope, ws.BaseRevision, chainBase, hasChainBase, desired)
 }
 
 func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, hasWS bool, policy ReviewPolicy) (domain.RequestReview, error) {
@@ -699,8 +731,12 @@ func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID strin
 	return loadRequestWorkspace(ctx, tx, requestID)
 }
 
-func reviewMatchesCloseTarget(latest domain.RequestReview, requestID, wsBaseRev, revision string, cards []domain.VerifiedCard) error {
-	return reviewMatchesCloseTargetWithChainBase(latest, requestID, wsBaseRev, "", revision, cards)
+func reviewMatchesClosedRequestTx(ctx context.Context, tx *sql.Tx, latest domain.RequestReview, requestID, wsBaseRev, revision string, cards []domain.VerifiedCard) error {
+	chainRoot, _, err := resolveChainRootBaseRevisionTx(ctx, tx, requestID)
+	if err != nil {
+		return err
+	}
+	return reviewMatchesCloseTargetWithChainBase(latest, requestID, wsBaseRev, chainRoot, revision, cards)
 }
 
 func reviewMatchesCloseTargetWithChainBase(latest domain.RequestReview, requestID, wsBaseRev, chainRootBase, revision string, cards []domain.VerifiedCard) error {
@@ -749,11 +785,7 @@ func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revisio
 	if err := json.Unmarshal(raw, &latest); err != nil {
 		return err
 	}
-	chainRoot, _, err := resolveChainRootBaseRevisionTx(t.ctx, t.tx, t.RequestID)
-	if err != nil {
-		return err
-	}
-	if err := reviewMatchesCloseTargetWithChainBase(latest, t.RequestID, ws.BaseRevision, chainRoot, revision, cards); err != nil {
+	if err := reviewMatchesClosedRequestTx(t.ctx, t.tx, latest, t.RequestID, ws.BaseRevision, revision, cards); err != nil {
 		return err
 	}
 	return nil

@@ -1342,6 +1342,27 @@ func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *te
 	if !strings.Contains(truncFrame, "На стр.: Внимание: 1 · В работе: 1 · Выполнено: 1 · Закрыто извне: 1 · Отклонено: 1") {
 		t.Fatalf("expected page-scoped summary separating done/closed_external/rejected, got:\n%s", truncFrame)
 	}
+
+	// Stale review SHA marker "(другой SHA)" applies only to single-card direct mode,
+	// not multi-card coordinator requests where an integrated review SHA naturally differs from one card's SHA.
+	directMismatch := strings.Join(formatTaskPreviewDetails(store.KanbanTaskItem{
+		ExecutionMode: domain.ExecutionModeDirect,
+		RequestState:  "in_progress",
+		CardRevision:  strings.Repeat("a", 40),
+		LatestReview:  &store.OverviewReview{State: domain.RequestReviewPassed, Round: 1, Revision: strings.Repeat("b", 40)},
+	}, now, now, ""), " | ")
+	if !strings.Contains(directMismatch, "(другой SHA)") {
+		t.Fatalf("expected (другой SHA) on direct review SHA mismatch, got %q", directMismatch)
+	}
+	coordMultiCard := strings.Join(formatTaskPreviewDetails(store.KanbanTaskItem{
+		ExecutionMode: domain.ExecutionModeCoordinator,
+		RequestState:  "in_progress",
+		CardRevision:  strings.Repeat("a", 40),
+		LatestReview:  &store.OverviewReview{State: domain.RequestReviewPassed, Round: 1, Revision: strings.Repeat("b", 40)},
+	}, now, now, ""), " | ")
+	if strings.Contains(coordMultiCard, "(другой SHA)") {
+		t.Fatalf("coordinator multi-card review must not falsely flag (другой SHA), got %q", coordMultiCard)
+	}
 }
 
 func newKanbanFirstTestHandler(overviewPhase *atomic.Int64, pinnedSHA, wsBaseSHA, targetSHA, profVer, bearerVal string) http.HandlerFunc {

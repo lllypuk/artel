@@ -97,17 +97,24 @@ func TestStructuredCheckReportV1EnrichesFailureAndRejectsUnsafeInputs(t *testing
 
 func assertRejectsUnsafeCheckReportsAndBwrapEnv(t *testing.T, headSHA string) {
 	t.Helper()
-	badPayloads := []string{
-		`not json`,
-		`{"version":2,"failed_cases":[{"name":"A","message":"m"}]}`,
-		`{"version":1,"unknown":true,"failed_cases":[{"name":"A","message":"m"}]}`,
-		`{"version":1,"failed_cases":[{"name":"Dup","message":"1"},{"name":"Dup","message":"2"}]}`,
-		`{"version":1,"failed_cases":[{"name":"Sec","message":"Bearer supersecret"}]}`,
-		`{"version":1,"failed_cases":[{"name":"Path","message":"failed at /home/sasha/secret"}]}`,
-		strings.Repeat("x", acceptanceCheckReportMaxBytes+32),
+	badPayloads := [][]byte{
+		[]byte(`not json`),
+		[]byte(`{"version":2,"failed_cases":[{"name":"A","message":"m"}]}`),
+		[]byte(`{"version":1,"unknown":true,"failed_cases":[{"name":"A","message":"m"}]}`),
+		[]byte(`{"version":1,"version":1,"failed_cases":[{"name":"A","message":"m"}]}`),
+		[]byte(`{"version":1,"failed_cases":null}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"A","name":"B","message":"m"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"A","message":"bad ` + "\xff" + ` utf8"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"Dup","message":"1"},{"name":"Dup","message":"2"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"Sec","message":"Bearer supersecret"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"Conn","message":"dial postgres://admin:s3cr3t@db.internal:5432/app failed"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"URLTok","message":"GET https://ci.example/run?token=abcd1234 failed"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"APIKey","message":"invalid api_key=sk-1234567890"}]}`),
+		[]byte(`{"version":1,"failed_cases":[{"name":"Path","message":"failed at /home/sasha/secret"}]}`),
+		[]byte(strings.Repeat("x", acceptanceCheckReportMaxBytes+32)),
 	}
 	for i, raw := range badPayloads {
-		if _, ok := parseStructuredCheckReportV1([]byte(raw)); ok {
+		if _, ok := parseStructuredCheckReportV1(raw); ok {
 			t.Fatalf("bad payload #%d MUST be rejected fail-closed", i)
 		}
 	}
@@ -154,6 +161,19 @@ func TestProjectReadinessLastSmokeReadOnlyAndStaleDetection(t *testing.T) {
 	}
 	assertFreshCompletedDeveloperSmoke(t, rep1.LastSmoke)
 
+	// Unloaded ACP runtime MUST mark completed smoke stale even without a new smoke run.
+	rdNoACP := NewProjectReadinessWithRuntime(h.db, h.paths, "inst-smoke-rd", nil)
+	repNoACP, err := rdNoACP.Check(ctx, projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repNoACP.LastSmoke == nil || repNoACP.LastSmoke.Developer == nil || !repNoACP.LastSmoke.Developer.Stale {
+		t.Fatalf("expected stale=true when ACP config is unloaded, got %+v", repNoACP.LastSmoke)
+	}
+
+	// Drifted/invalid durable binding MUST mark smoke stale AND redact profile identifiers.
+	assertStaleAndRedactedOnInvalidBindingV071(t, rep1.LastSmoke.Developer)
+
 	// Subsequent unknown smoke run (e.g. crash/restart) MUST surface as state=unknown, stale=true.
 	key2 := uuid.NewV4().String()
 	if _, err := h.db.ReserveProjectSmokeRun(ctx, key2, projID, "developer"); err != nil {
@@ -168,6 +188,39 @@ func TestProjectReadinessLastSmokeReadOnlyAndStaleDetection(t *testing.T) {
 	}
 	if rep2.LastSmoke == nil || rep2.LastSmoke.Developer == nil || rep2.LastSmoke.Developer.State != "unknown" || !rep2.LastSmoke.Developer.Stale || rep2.LastSmoke.Developer.OK != nil {
 		t.Fatalf("expected unknown smoke run to surface honestly without hiding behind prior pass, got %+v", rep2.LastSmoke)
+	}
+}
+
+func assertStaleAndRedactedOnInvalidBindingV071(t *testing.T, fresh *RoleSmokeSummary) {
+	t.Helper()
+	rec := store.ProjectSmokeHistoryRecord{
+		Role:  "developer",
+		State: "completed",
+		Report: &domain.ProjectSmokeReport{
+			Role:           "developer",
+			ProfileName:    fresh.ProfileName,
+			ProfileVersion: fresh.ProfileVersion,
+			OK:             true,
+			Diagnosis:      domain.SmokeDiagnosisOK,
+		},
+	}
+	cfgInvalid := ProjectConfiguredSummary{
+		ACPConfigLoaded:      true,
+		ACPProjectConfigured: true,
+		BindingSource:        BindingSourceDurableInvalid,
+	}
+	gotInvalid := mapRoleSmokeSummary(rec, cfgInvalid, "developer")
+	if gotInvalid == nil || !gotInvalid.Stale || gotInvalid.ProfileName != "" || gotInvalid.ProfileVersion != "" {
+		t.Fatalf("expected invalid durable binding to mark smoke stale and omit profile identifiers, got %+v", gotInvalid)
+	}
+	cfgRemovedRole := ProjectConfiguredSummary{
+		ACPConfigLoaded:      true,
+		ACPProjectConfigured: true,
+		BindingSource:        BindingSourceDurable,
+	}
+	gotRemoved := mapRoleSmokeSummary(rec, cfgRemovedRole, "developer")
+	if gotRemoved == nil || !gotRemoved.Stale {
+		t.Fatalf("expected removed role profile to mark smoke stale, got %+v", gotRemoved)
 	}
 }
 

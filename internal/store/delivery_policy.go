@@ -1020,7 +1020,7 @@ func validateClosedRequestReviewTx(ctx context.Context, tx *sql.Tx, requestID, b
 	if err := json.Unmarshal(raw, &latest); err != nil {
 		return err
 	}
-	return reviewMatchesCloseTarget(latest, requestID, baseRev, headRev, cards)
+	return reviewMatchesClosedRequestTx(ctx, tx, latest, requestID, baseRev, headRev, cards)
 }
 
 func ensureNoBlockingDeliveryTx(ctx context.Context, tx *sql.Tx, requestID string, action domain.DeliveryAction) error {

@@ -281,13 +281,10 @@ func directOrchestrationPausedTx(ctx context.Context, tx *sql.Tx, req domain.Req
 	return busy, nil
 }
 
-func collectFailedReviewRevisions(revs []domain.RequestReview, ws *RequestWorkspace) map[string]bool {
+func collectFailedReviewRevisions(revs []domain.RequestReview, _ *RequestWorkspace) map[string]bool {
 	var out map[string]bool
 	for _, item := range revs {
 		if item.State != domain.RequestReviewFailed || item.HeadRevision == "" {
-			continue
-		}
-		if ws != nil && item.BaseRevision != ws.BaseRevision {
 			continue
 		}
 		if out == nil {

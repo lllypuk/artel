@@ -77,6 +77,12 @@ var (
 	lookupAcceptancePrlimitBin = findTrustedPrlimitBinary
 )
 
+// AcceptanceCheckConfigDigest returns the canonical digest for a delivery check
+// spec and effective timeout so admission and execution can pin the profile.
+func AcceptanceCheckConfigDigest(spec DeliveryUnitCheckSpec, timeout time.Duration) string {
+	return acceptanceCheckConfigDigest(spec, timeout)
+}
+
 func acceptanceCheckConfigDigest(spec DeliveryUnitCheckSpec, timeout time.Duration) string {
 	if timeout <= 0 {
 		timeout = defaultDeliveryCheckTimeout
@@ -561,6 +567,12 @@ func readBoundedRegularFileBytes(f *os.File, maxBytes int64) ([]byte, bool) {
 }
 
 func parseStructuredCheckReportV1(raw []byte) (structuredCheckReportV1, bool) {
+	if len(raw) == 0 || len(raw) > acceptanceCheckReportMaxBytes || !utf8.Valid(raw) {
+		return structuredCheckReportV1{}, false
+	}
+	if !validateStrictCheckReportJSON(raw) {
+		return structuredCheckReportV1{}, false
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var rep structuredCheckReportV1
@@ -590,6 +602,100 @@ func parseStructuredCheckReportV1(raw []byte) (structuredCheckReportV1, bool) {
 		rep.FailedCases[i] = fc
 	}
 	return rep, true
+}
+
+func validateStrictCheckReportJSON(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seenTop := make(map[string]bool, 3)
+	for dec.More() {
+		kTok, err := dec.Token()
+		key, ok := kTok.(string)
+		if err != nil || !ok || seenTop[key] {
+			return false
+		}
+		seenTop[key] = true
+		switch key {
+		case "version":
+			vTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			if _, ok := vTok.(json.Number); !ok {
+				return false
+			}
+		case "summary":
+			vTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			if _, ok := vTok.(string); !ok {
+				return false
+			}
+		case "failed_cases":
+			if !validateStrictFailedCasesArray(dec) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return false
+	}
+	_, err = dec.Token()
+	return errors.Is(err, io.EOF)
+}
+
+func validateStrictFailedCasesArray(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return false
+	}
+	count := 0
+	for dec.More() {
+		count++
+		if count > acceptanceCheckReportMaxCases || !validateStrictFailedCaseObject(dec) {
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	return err == nil && endTok == json.Delim(']') && count > 0
+}
+
+func validateStrictFailedCaseObject(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool, 4)
+	for dec.More() {
+		kTok, err := dec.Token()
+		key, ok := kTok.(string)
+		if err != nil || !ok || seen[key] {
+			return false
+		}
+		seen[key] = true
+		switch key {
+		case "name", "category", "message", "reproduce":
+			vTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			if _, ok := vTok.(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	return err == nil && endTok == json.Delim('}')
 }
 
 func sanitizeStructuredFailCase(fc structuredCheckFailCase, seen map[string]struct{}) (structuredCheckFailCase, bool) {
@@ -644,16 +750,47 @@ func sanitizeStructuredReportField(s string, maxBytes int) (string, bool) {
 		prevSpace = false
 	}
 	clean := strings.TrimSpace(b.String())
-	if len(clean) > maxBytes {
+	if len(clean) > maxBytes || containsSensitiveCheckReportText(clean) {
 		return "", false
 	}
+	return clean, true
+}
+
+func containsSensitiveCheckReportText(clean string) bool {
 	lower := strings.ToLower(clean)
-	for _, forbidden := range []string{"bearer ", "/home/", "/root/", "artel_token", "authorization:"} {
+	for _, forbidden := range []string{
+		"bearer ", "basic ", "/home/", "/root/", "artel_token", "authorization:",
+		"password=", "passwd=", "secret=", "api_key=", "apikey=", "token=",
+		"access_token=", "refresh_token=", "private_key", "-----begin ",
+		"ghp_", "glpat-", "xoxb-", "xoxp-", "sk-",
+		"?key=", "&key=", "?auth=", "&auth=", "?sig=", "&sig=", "?signature=", "&signature=",
+	} {
 		if strings.Contains(lower, forbidden) {
-			return "", false
+			return true
 		}
 	}
-	return clean, true
+	return containsCredentialBearingURL(lower)
+}
+
+func containsCredentialBearingURL(lower string) bool {
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], "://")
+		if idx < 0 {
+			return false
+		}
+		authStart := start + idx + 3
+		rest := lower[authStart:]
+		end := strings.IndexAny(rest, "/?# \t")
+		authority := rest
+		if end >= 0 {
+			authority = rest[:end]
+		}
+		if strings.Contains(authority, "@") {
+			return true
+		}
+		start = authStart
+	}
+	return false
 }
 
 func formatStructuredCheckFailure(baseSummary string, rep structuredCheckReportV1) (string, []domain.TechOpFinding, bool) {

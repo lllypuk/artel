@@ -820,11 +820,11 @@ func appendTaskPreviewReviewFlowDetails(details []string, item store.KanbanTaskI
 	return details
 }
 
-func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, cardRevision, secret string) string {
+func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, cardRevision string, singleCardDirect bool, secret string) string {
 	revInfo := fmt.Sprintf("%s r%d (%s)", label, rv.Round, reviewStateRU(rv.State))
 	if rv.Revision != "" {
 		revInfo += ", SHA пров.: " + ShortID(SanitizeInline(RedactSecret(rv.Revision, secret)))
-		if cardRevision != "" && rv.Revision != cardRevision {
+		if singleCardDirect && cardRevision != "" && rv.Revision != cardRevision {
 			revInfo += " (другой SHA)"
 		}
 	}
@@ -833,7 +833,8 @@ func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, c
 
 func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Time, secret string) []string {
 	var details []string
-	if item.ExecutionMode == domain.ExecutionModeDirect {
+	isDirect := item.ExecutionMode == domain.ExecutionModeDirect
+	if isDirect {
 		details = append(details, "режим: direct (без координатора)")
 	}
 	details = appendTaskPreviewReviewFlowDetails(details, item, secret)
@@ -842,9 +843,9 @@ func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Tim
 	}
 	switch {
 	case item.ActiveReview != nil:
-		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, item.CardRevision, secret))
+		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, item.CardRevision, isDirect, secret))
 	case item.LatestReview != nil:
-		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, item.CardRevision, secret))
+		details = append(details, formatTaskPreviewIntegratedReview("посл. общее ревью", item.LatestReview, item.CardRevision, isDirect, secret))
 	case item.RequestState == "done":
 		details = append(details, "итог: завершён локально (без встроенного revmux)")
 	}

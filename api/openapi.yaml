@@ -714,15 +714,24 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [card_id, expected_version, revision, kind]
-              properties:
-                card_id: {$ref: '#/components/schemas/UUID'}
-                expected_version: {$ref: '#/components/schemas/Version'}
-                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
-                kind: {type: string, enum: [candidate_check, candidate_review]}
-                profile: {type: string, minLength: 1, maxLength: 64}
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [card_id, expected_version, revision, kind]
+                  properties:
+                    card_id: {$ref: '#/components/schemas/UUID'}
+                    expected_version: {$ref: '#/components/schemas/Version'}
+                    revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                    kind: {type: string, enum: [candidate_check]}
+                    profile: {type: string, minLength: 1, maxLength: 64}
+                - type: object
+                  additionalProperties: false
+                  required: [card_id, expected_version, revision, kind]
+                  properties:
+                    card_id: {$ref: '#/components/schemas/UUID'}
+                    expected_version: {$ref: '#/components/schemas/Version'}
+                    revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                    kind: {type: string, enum: [candidate_review]}
       responses:
         '202':
           description: Technical operation queued or idempotent replay

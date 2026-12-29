@@ -52,9 +52,15 @@ func techOpPolicyForRequest(r *http.Request, s *store.Store, runtime *app.ACPRun
 		policy.ReviewUnavailable = proj.Review == nil
 	}
 	if dc, ok := snap.DeliveryChecks[projectID]; ok && len(dc.Checks) > 0 {
+		policy.DefaultCheckProfile = dc.Default
+		if configured && proj.DeliveryChecks != nil && proj.DeliveryChecks.Default != "" {
+			policy.DefaultCheckProfile = proj.DeliveryChecks.Default
+		}
 		policy.AllowedCheckProfiles = make(map[string]bool, len(dc.Checks))
-		for name := range dc.Checks {
+		policy.CheckProfileDigests = make(map[string]string, len(dc.Checks))
+		for name, spec := range dc.Checks {
 			policy.AllowedCheckProfiles[name] = true
+			policy.CheckProfileDigests[name] = app.AcceptanceCheckConfigDigest(spec, dc.Timeout)
 		}
 	}
 	if rp, ok := snap.ReviewPolicies[projectID]; ok && rp.MaxRounds > 0 {
