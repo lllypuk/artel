@@ -51,6 +51,18 @@ func techOpPolicyForRequest(r *http.Request, s *store.Store, runtime *app.ACPRun
 		policy.CheckUnavailable = proj.DeliveryChecks == nil
 		policy.ReviewUnavailable = proj.Review == nil
 	}
+	if dc, ok := snap.DeliveryChecks[projectID]; ok && len(dc.Checks) > 0 {
+		policy.DefaultCheckProfile = dc.Default
+		if configured && proj.DeliveryChecks != nil && proj.DeliveryChecks.Default != "" {
+			policy.DefaultCheckProfile = proj.DeliveryChecks.Default
+		}
+		policy.AllowedCheckProfiles = make(map[string]bool, len(dc.Checks))
+		policy.CheckProfileDigests = make(map[string]string, len(dc.Checks))
+		for name, spec := range dc.Checks {
+			policy.AllowedCheckProfiles[name] = true
+			policy.CheckProfileDigests[name] = app.AcceptanceCheckConfigDigest(spec, dc.Timeout)
+		}
+	}
 	if rp, ok := snap.ReviewPolicies[projectID]; ok && rp.MaxRounds > 0 {
 		policy.MaxReviewRounds = rp.MaxRounds
 		if rp.Unavailable {
@@ -106,12 +118,24 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 	}
 	var in domain.CreateTechOpInput
 	required := []string{"card_id", "expected_version", "revision", "kind"}
-	if _, ok := decodeResultJSONFields(w, r, &in, required, required); !ok {
+	allowed := []string{"card_id", "expected_version", "revision", "kind", "profile"}
+	fields, ok := decodeResultJSONFields(w, r, &in, allowed, required)
+	if !ok {
 		return
 	}
 	if !domain.ValidTechOpKind(in.Kind) {
 		publicError(w, domain.Invalid("kind must be candidate_check or candidate_review"))
 		return
+	}
+	if _, hasProfile := fields["profile"]; hasProfile {
+		if in.Kind != domain.TechOpKindCandidateCheck {
+			publicError(w, domain.Invalid("profile is only supported for candidate_check"))
+			return
+		}
+		if in.Profile == "" {
+			publicError(w, domain.Invalid("profile must be non-empty when provided"))
+			return
+		}
 	}
 	policy := techOpPolicyForRequest(r, s, runtime, target.RequestID)
 	opCtx, cancel := techOpWorkspaceContext(w, r)

@@ -64,6 +64,7 @@ type RequestInput struct {
 	Verification        string                       `json:"verification,omitempty"`
 	Summary             string                       `json:"summary,omitempty"`
 	RetryOf             string                       `json:"retry_of,omitempty"`
+	ReviewScope         string                       `json:"review_scope,omitempty"`
 	Reason              string                       `json:"reason,omitempty"`
 	Recipient           string                       `json:"recipient,omitempty"`
 	Text                string                       `json:"text,omitempty"`

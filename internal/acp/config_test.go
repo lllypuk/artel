@@ -446,7 +446,7 @@ func TestConfigPlanningSkillRejectsInvalidInputsWithoutLeakingDetails(t *testing
 
 func TestConfigDeliveryChecksValidationAndDefaults(t *testing.T) {
 	// Observable failure: invalid delivery_checks config (unknown default check,
-	// relative executable, timeout > 60s, or unknown fields) passes daemon startup
+	// relative executable, timeout > 600s, or unknown fields) passes daemon startup
 	// or leaks configured check names/paths in startup errors.
 	writeRaw := func(t *testing.T, extra string) (Config, string, error) {
 		t.Helper()
@@ -482,8 +482,8 @@ func TestConfigDeliveryChecksValidationAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected delivery_checks defaults: %+v", dc)
 	}
 
-	// Explicit timeout_seconds up to 60 and multiple named checks.
-	cfg, id, err = writeRaw(t, `"delivery_checks":{"default":"unit_v1","timeout_seconds":60,"checks":{"unit_v1":{"command":["/usr/bin/env","true"]},"lint.fast":{"command":["/srv/checks/lint"]}}}`)
+	// Explicit timeout_seconds up to 600 and multiple named checks.
+	cfg, id, err = writeRaw(t, `"delivery_checks":{"default":"unit_v1","timeout_seconds":600,"checks":{"unit_v1":{"command":["/usr/bin/env","true"]},"lint.fast":{"command":["/srv/checks/lint"]}}}`)
 	if err != nil {
 		t.Fatalf("valid custom delivery_checks failed: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestConfigDeliveryChecksValidationAndDefaults(t *testing.T) {
 		"root-command":          `{"default":"smoke","checks":{"smoke":{"command":["/"]}}}`,
 		"timeout-zero":          `{"default":"smoke","timeout_seconds":0,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
 		"timeout-negative":      `{"default":"smoke","timeout_seconds":-1,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
-		"timeout-above-max":     `{"default":"smoke","timeout_seconds":61,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"timeout-above-max":     `{"default":"smoke","timeout_seconds":601,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
 		"timeout-null":          `{"default":"smoke","timeout_seconds":null,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
 		"timeout-float":         `{"default":"smoke","timeout_seconds":10.5,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
 		"unknown-field":         `{"default":"smoke","path_dirs":["/bin"],"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,

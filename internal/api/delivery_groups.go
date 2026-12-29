@@ -518,9 +518,9 @@ func handleVerifyDeliveryUnit(w http.ResponseWriter, r *http.Request, svc *app.D
 	if !decodeStrictDeliveryJSON(w, r, &dto, []string{"expected_version"}, []string{"expected_version"}) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), app.DeliveryGroupVerifyTimeout)
 	defer cancel()
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.DeliveryGroupVerifyTimeout + 5*time.Second))
 
 	updated, err := svc.VerifyUnit(ctx, app.VerifyDeliveryUnitInput{
 		Actor:           domain.RequestOwner,

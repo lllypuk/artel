@@ -43,6 +43,7 @@ type AcceptanceCheckFinish struct {
 	State    domain.AcceptanceCheckRunState
 	ExitCode *int
 	Summary  string
+	Findings []domain.TechOpFinding
 }
 
 func migrateAcceptanceChecksV39(ctx context.Context, tx *sql.Tx, version int) error {

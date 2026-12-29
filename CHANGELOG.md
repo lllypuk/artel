@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.7.1](https://github.com/lllypuk/artel/releases/tag/v0.7.1) - 2026-12-29
+
+### Changed
+
+- **Pilot feedback hardening (`v0.7.1`, schema v44, no migration):**
+  - **Honest Kanban summary & review visibility (`arteltui`):** Split closed outcomes in the Kanban header into separate `Выполнено` (`done`), `Закрыто извне` (`closed_external`), and `Отклонено` (`rejected`) counts (deduplicated per unique `RequestID` on the page, keeping «Внимание» strictly among open requests), mark stale review SHAs explicitly (`другой SHA`) in the selection preview for single-card `direct` requests, and note locally completed requests without an integrated `revmux` pass.
+  - **Verifier feedback, timeouts, and named `candidate_check` profiles:** Raised `MaxDeliveryCheckTimeoutSeconds` from `60` to `600` seconds (keeping the `30` s default), mapped `candidate_check` timeouts to `unavailable` (`check_timed_out`) instead of triggering developer auto-rework, added optional `--profile NAME` (`profile`) on `POST /acp/v1/requests/{request}/tech-ops` and `artelctl requests tech-ops run` (only for `candidate_check`, pinning profile digest at admission, preserving profile across `retry`, and tracking unresolved named checks per profile across store, direct orchestrator, and Kanban without letting a passing `default` hide an unresolved named check), and added an optional isolated `ARTEL_CHECK_REPORT_FILE` (`version: 1`, written in-place to a pre-opened regular `0600` FD in a dedicated report directory, validated as strict UTF-8 JSON with up to 8 `failed_cases` and heuristic credential/URL/host-path filtering, silently falling back to the generic summary without raw stdout/stderr leakage).
+  - **v43/v44 operational observability:** Added owner-only read-only `last_smoke` per role (`developer`/`coordinator`, with `stale` detection on missing/unloaded/drifted/invalid profile bindings, redacting profile identifiers on invalid durable bindings, and honest `unknown`/`in_progress` states without affecting `ready`) to `GET /v1/projects/{id}/readiness`, and added an `operations` block to `stats project` and `stats request` (`candidate_commits`, `tech_ops`, `executor_switches` from committed receipts with strict half-open `[from, to)` boundaries and historical cutoff accuracy, plus separate `human` vs `initiator_agent` vs `unknown` intervention counts/waits and `owner_unblocks` including `switch-executor` recoveries).
+  - **Follow-up chain-scope review:** Added optional `review_scope: "request" | "chain"` (`artelctl requests request-review --review-scope chain`) on `POST /acp/v1/requests/{request}/reviews` so follow-up deliveries can run asynchronous `revmux` over the full continuation chain (`root.base_revision..head_revision`, verified via `git merge-base --is-ancestor`, non-downgradable once `chain` is used, blocking cross-scope unchanged-head/retry bypasses) and satisfy `validateCloseReview`, `progress`, and post-close `delivery`/`delivery-groups` review validators.
+
 ## [0.7.0](https://github.com/lllypuk/artel/releases/tag/v0.7.0) - 2026-12-29
 
 ### Added

@@ -273,7 +273,11 @@ func latestReviewSatisfiedTx(ctx context.Context, tx *sql.Tx, req domain.Request
 	if err := json.Unmarshal(raw, &rev); err != nil {
 		return false, err
 	}
-	if rev.State != domain.RequestReviewPassed || rev.BaseRevision != ws.BaseRevision || !slices.Equal(rev.Cards, cards) {
+	baseOK, err := reviewBaseMatchesWorkspaceOrChainTx(ctx, tx, req.ID, ws, hasWS, rev.BaseRevision)
+	if err != nil || !baseOK {
+		return false, err
+	}
+	if rev.State != domain.RequestReviewPassed || !slices.Equal(rev.Cards, cards) {
 		return false, nil
 	}
 	if candidateRev != "" && rev.HeadRevision != candidateRev {

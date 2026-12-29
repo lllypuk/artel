@@ -114,6 +114,7 @@ type loadedMessage struct {
 	Author            string
 	Recipient         string
 	ResponderKind     domain.ExternalAssistanceSource
+	Text              string
 	CreatedAt         time.Time
 	ReleasedBlock     bool
 	NonBlockingNotice bool
@@ -677,6 +678,7 @@ func loadMessagesForScope(ctx context.Context, tx *sql.Tx, projectID, requestID 
 			Author:            m.Author,
 			Recipient:         m.Recipient,
 			ResponderKind:     m.ResponderKind,
+			Text:              m.Text,
 			CreatedAt:         ts,
 			ReleasedBlock:     released != 0,
 			NonBlockingNotice: nonBlocking,

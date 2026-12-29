@@ -1404,7 +1404,7 @@ func loadPassingClosedRequestReviewTx(ctx context.Context, tx *sql.Tx, requestID
 	if err := json.Unmarshal(raw, &latest); err != nil {
 		return "", err
 	}
-	if err := reviewMatchesCloseTarget(latest, requestID, baseRev, headRev, cards); err != nil {
+	if err := reviewMatchesClosedRequestTx(ctx, tx, latest, requestID, baseRev, headRev, cards); err != nil {
 		return "", err
 	}
 	return latest.ID, nil

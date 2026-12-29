@@ -294,9 +294,21 @@ func (t *requestTx) review(id string) (domain.RequestReview, error) {
 	return requestRecord[domain.RequestReview](t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", t.RequestID, id))
 }
 
-func hasFailedReviewForRange(history []domain.RequestReview, baseRev, headRev string) bool {
+func hasFailedReviewForHead(history []domain.RequestReview, headRev string) bool {
 	for _, r := range history {
-		if r.State == domain.RequestReviewFailed && r.BaseRevision == baseRev && r.HeadRevision == headRev {
+		if r.State == domain.RequestReviewFailed && r.HeadRevision == headRev {
+			return true
+		}
+	}
+	return false
+}
+
+func historyUsesBaseRevision(history []domain.RequestReview, baseRev string) bool {
+	if baseRev == "" {
+		return false
+	}
+	for _, r := range history {
+		if r.BaseRevision == baseRev {
 			return true
 		}
 	}
@@ -338,16 +350,20 @@ func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.
 		}
 		return 1, nil
 	}
-	if hasFailedReviewForRange(history, baseRev, in.Revision) {
+	if hasFailedReviewForHead(history, in.Revision) {
 		return 0, domain.Conflict("blocking review findings require a new revision before another review")
 	}
 	latest := history[len(history)-1]
-	sameRange := latest.BaseRevision == baseRev && latest.HeadRevision == in.Revision
+	sameHead := latest.HeadRevision == in.Revision
+	sameRange := sameHead && latest.BaseRevision == baseRev
 	sameTarget := sameRange && slices.Equal(latest.Cards, cards)
 	if sameTarget && latest.State == domain.RequestReviewPassed {
 		return 0, domain.Conflict("review already passed for current revision and cards")
 	}
-	if sameRange && latest.State != domain.RequestReviewPassed {
+	if sameHead && latest.State != domain.RequestReviewPassed {
+		if latest.BaseRevision != baseRev {
+			return 0, domain.Conflict("explicit retry_of with matching review_scope required to retry incomplete review")
+		}
 		if requireExactCards && !sameTarget {
 			return 0, domain.Conflict("retry_of requires matching card versions for direct-mode review retry")
 		}
@@ -434,6 +450,103 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	return nil
 }
 
+func resolveChainRootBaseRevisionTx(ctx context.Context, tx *sql.Tx, requestID string) (string, bool, error) {
+	hasCont, err := hasTable(ctx, tx, "request_continuations")
+	if err != nil || !hasCont {
+		return "", false, err
+	}
+	var rootID string
+	err = tx.QueryRowContext(ctx, `SELECT root_request_id FROM request_continuations WHERE request_id=?`, requestID).Scan(&rootID)
+	if errors.Is(err, sql.ErrNoRows) || rootID == "" || rootID == requestID {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if hasWS, err := hasTable(ctx, tx, "request_workspaces"); err != nil {
+		return "", false, err
+	} else if hasWS {
+		var baseRev string
+		err := tx.QueryRowContext(ctx, `SELECT base_revision FROM request_workspaces WHERE request_id=?`, rootID).Scan(&baseRev)
+		if err == nil && validRevision(baseRev) {
+			return baseRev, true, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", false, err
+		}
+	}
+	if hasPin, err := hasTable(ctx, tx, "request_pinned_bases"); err != nil {
+		return "", false, err
+	} else if hasPin {
+		var pinRev string
+		err := tx.QueryRowContext(ctx, `SELECT base_revision FROM request_pinned_bases WHERE request_id=?`, rootID).Scan(&pinRev)
+		if err == nil && validRevision(pinRev) {
+			return pinRev, true, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", false, err
+		}
+	}
+	return "", false, nil
+}
+
+func resolveRetryReviewBaseRevision(
+	history []domain.RequestReview,
+	retryOf, scope, wsBase, chainBase string,
+	hasChainBase bool,
+	desired string,
+) (string, error) {
+	for _, item := range history {
+		if item.ID != retryOf {
+			continue
+		}
+		if scope == "" {
+			if item.BaseRevision == wsBase || (hasChainBase && item.BaseRevision == chainBase) {
+				return item.BaseRevision, nil
+			}
+			return wsBase, nil
+		}
+		if item.BaseRevision != desired {
+			return "", domain.Conflict("retry_of review_scope does not match original review base")
+		}
+		return desired, nil
+	}
+	return desired, nil
+}
+
+func resolveReviewBaseRevisionTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID string,
+	ws RequestWorkspace,
+	in RequestInput,
+	history []domain.RequestReview,
+) (string, error) {
+	scope := strings.TrimSpace(in.ReviewScope)
+	if scope != "" && scope != "request" && scope != "chain" {
+		return "", domain.Invalid("review_scope must be request or chain")
+	}
+	chainBase, hasChainBase, err := resolveChainRootBaseRevisionTx(ctx, tx, requestID)
+	if err != nil {
+		return "", err
+	}
+	if scope == "chain" && !hasChainBase {
+		return "", domain.Conflict("review_scope=chain requires a follow-up request with a verified continuation root")
+	}
+	chainUsed := hasChainBase && chainBase != ws.BaseRevision && historyUsesBaseRevision(history, chainBase)
+	if chainUsed && scope == "request" {
+		return "", domain.Conflict("cannot downgrade review_scope from chain to request after a chain-scope review")
+	}
+	desired := ws.BaseRevision
+	if scope == "chain" || (scope == "" && chainUsed) {
+		desired = chainBase
+	}
+	if in.RetryOf == "" {
+		return desired, nil
+	}
+	return resolveRetryReviewBaseRevision(history, in.RetryOf, scope, ws.BaseRevision, chainBase, hasChainBase, desired)
+}
+
 func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, hasWS bool, policy ReviewPolicy) (domain.RequestReview, error) {
 	policy = policy.normalized()
 	if err := t.validateRequestReviewPreconditions(in, policy); err != nil {
@@ -464,9 +577,13 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 	if len(history)+candRounds+1 > policy.MaxRounds {
 		return domain.RequestReview{}, domain.Conflict("review round limit reached")
 	}
+	baseRev, err := resolveReviewBaseRevisionTx(t.ctx, t.tx, t.RequestID, ws, in, history)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
 	nextRound := len(history) + 1
 	requireExactCards := t.request.IsDirectMode() && t.Actor == domain.RequestOwner
-	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history, requireExactCards)
+	cycle, err := resolveReviewCycleAndRetry(baseRev, in, cards, history, requireExactCards)
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
@@ -480,7 +597,7 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 		RevmuxRun:    run,
 		Profile:      profile,
 		State:        domain.RequestReviewPending,
-		BaseRevision: ws.BaseRevision,
+		BaseRevision: baseRev,
 		HeadRevision: in.Revision,
 		Cards:        cards,
 		Verification: in.Verification,
@@ -589,6 +706,33 @@ func (t *requestTx) validateDirectOwnerReviewRetryPreconditions(in RequestInput)
 	return nil
 }
 
+func recordOwnerRetryUnblockTx(t *requestTx, participant string, res sql.Result, noticeText string) error {
+	if t.Actor != domain.RequestOwner || participant == "" || res == nil {
+		return nil
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	if hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns"); err != nil {
+		return err
+	} else if hasTurns {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_turns SET unblocked_at=?, recovery_mode='owner_unblock'
+ WHERE request_id=? AND participant=? AND blocked=1 AND unblocked_at IS NULL`, t.now, t.RequestID, participant); err != nil {
+			return err
+		}
+	}
+	note := domain.ChannelMessage{
+		ID:        uuid.NewV4().String(),
+		RequestID: t.RequestID,
+		Author:    "arteld",
+		Recipient: domain.RequestOwner,
+		Text:      noticeText,
+		CreatedAt: t.now,
+	}
+	return t.write("INSERT INTO request_channel(record,id,request_id,released_block) VALUES(?,?,?,1)", note, note.ID, t.RequestID)
+}
+
 func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
 	participant, _, err := reviewBlockParticipantAndDirectTx(t.ctx, t.tx, t.RequestID)
 	if err != nil || participant == "" {
@@ -601,9 +745,12 @@ func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
 	if !origin.Known || origin.BlockSource != domain.RequestBlockSourceReview || origin.ReviewID != retryOf {
 		return nil
 	}
-	_, err = t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
  WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, participant)
-	return err
+	if err != nil {
+		return err
+	}
+	return recordOwnerRetryUnblockTx(t, participant, res, fmt.Sprintf("Owner retried direct-mode review (%s), releasing participant block.", retryOf))
 }
 
 func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
@@ -614,7 +761,15 @@ func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID strin
 	return loadRequestWorkspace(ctx, tx, requestID)
 }
 
-func reviewMatchesCloseTarget(latest domain.RequestReview, requestID, baseRev, revision string, cards []domain.VerifiedCard) error {
+func reviewMatchesClosedRequestTx(ctx context.Context, tx *sql.Tx, latest domain.RequestReview, requestID, wsBaseRev, revision string, cards []domain.VerifiedCard) error {
+	chainRoot, _, err := resolveChainRootBaseRevisionTx(ctx, tx, requestID)
+	if err != nil {
+		return err
+	}
+	return reviewMatchesCloseTargetWithChainBase(latest, requestID, wsBaseRev, chainRoot, revision, cards)
+}
+
+func reviewMatchesCloseTargetWithChainBase(latest domain.RequestReview, requestID, wsBaseRev, chainRootBase, revision string, cards []domain.VerifiedCard) error {
 	if latest.State != domain.RequestReviewPassed {
 		return domain.Conflict("latest revmux review did not pass")
 	}
@@ -622,7 +777,8 @@ func reviewMatchesCloseTarget(latest domain.RequestReview, requestID, baseRev, r
 		len(latest.Sources.Degraded) != 0 || latest.Sources.Expected < 1 || latest.Sources.Reported != latest.Sources.Expected {
 		return domain.Conflict("revmux review confirmation is incomplete")
 	}
-	if latest.RequestID != requestID || latest.BaseRevision != baseRev || latest.HeadRevision != revision ||
+	baseOK := latest.BaseRevision == wsBaseRev || (chainRootBase != "" && latest.BaseRevision == chainRootBase)
+	if latest.RequestID != requestID || !baseOK || latest.HeadRevision != revision ||
 		!slices.Equal(latest.Cards, cards) || strings.TrimSpace(latest.Verification) == "" {
 		return domain.Conflict("revmux review confirmation is stale for current revision or cards")
 	}
@@ -659,7 +815,7 @@ func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revisio
 	if err := json.Unmarshal(raw, &latest); err != nil {
 		return err
 	}
-	if err := reviewMatchesCloseTarget(latest, t.RequestID, ws.BaseRevision, revision, cards); err != nil {
+	if err := reviewMatchesClosedRequestTx(t.ctx, t.tx, latest, t.RequestID, ws.BaseRevision, revision, cards); err != nil {
 		return err
 	}
 	return nil
@@ -824,6 +980,20 @@ func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string)
 	return decodeReviewCandidate(rawRV, rawReq, projID, projRoot)
 }
 
+func reviewBaseMatchesWorkspaceOrChainTx(ctx context.Context, tx *sql.Tx, requestID string, ws RequestWorkspace, hasWS bool, baseRev string) (bool, error) {
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return false, nil
+	}
+	if ws.BaseRevision == baseRev {
+		return true, nil
+	}
+	chainRoot, ok, err := resolveChainRootBaseRevisionTx(ctx, tx, requestID)
+	if err != nil {
+		return false, err
+	}
+	return ok && baseRev == chainRoot, nil
+}
+
 func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, protocolVersion string, maxRounds int) (RequestWorkspace, []string, string, error) {
 	if !domain.SupportedRequestProtocol(protocolVersion) {
 		return RequestWorkspace{}, nil, "", domain.Conflict("unsupported request protocol version")
@@ -844,10 +1014,14 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	if err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
+	baseMatches, err := reviewBaseMatchesWorkspaceOrChainTx(ctx, tx, rv.RequestID, ws, hasWS, rv.BaseRevision)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
 	switch {
 	case rv.Round+candRounds > maxRounds:
 		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
-	case !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision:
+	case !baseMatches:
 		return ws, nil, "request workspace changed before review execution", nil
 	case !ready || !slices.Equal(cards, rv.Cards):
 		return ws, nil, "request cards changed before review execution", nil
@@ -986,8 +1160,9 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 	if err != nil {
 		return false, err
 	}
-	if !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision {
-		return false, nil
+	baseMatches, err := reviewBaseMatchesWorkspaceOrChainTx(ctx, tx, rv.RequestID, ws, hasWS, rv.BaseRevision)
+	if err != nil || !baseMatches {
+		return false, err
 	}
 	cards, _, ready, err := loadReadyCandidateCardsTx(ctx, tx, rv.RequestID, protocolVersion)
 	if err != nil {

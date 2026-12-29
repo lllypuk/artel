@@ -98,6 +98,9 @@ type TechOpPolicy struct {
 	MaxAutoReworkAttempts int
 	CheckUnavailable      bool
 	ReviewUnavailable     bool
+	DefaultCheckProfile   string
+	AllowedCheckProfiles  map[string]bool
+	CheckProfileDigests   map[string]string
 }
 
 func normalizeTechOpPolicy(p TechOpPolicy) TechOpPolicy {
@@ -225,10 +228,181 @@ func loadLatestTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardI
 	return &op, nil
 }
 
+func techOpLogicalScopeKey(kind domain.TechOpKind, profileName string) string {
+	if kind == domain.TechOpKindCandidateReview {
+		return string(domain.TechOpKindCandidateReview)
+	}
+	return string(kind) + "\x00" + profileName
+}
+
+func resolveAdmissionTechOpProfile(kind domain.TechOpKind, profileName string, policy TechOpPolicy) (name, version string) {
+	if kind != domain.TechOpKindCandidateCheck {
+		return "", ""
+	}
+	name = strings.TrimSpace(profileName)
+	if name == "" {
+		name = strings.TrimSpace(policy.DefaultCheckProfile)
+	}
+	if name != "" && len(policy.CheckProfileDigests) > 0 {
+		version = policy.CheckProfileDigests[name]
+	}
+	return name, version
+}
+
+func loadLatestTechOpForCardScopeTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, kind domain.TechOpKind, profileName string) (*domain.RequestTechOp, error) {
+	if kind == domain.TechOpKindCandidateReview || (kind == domain.TechOpKindCandidateCheck && profileName == "") {
+		return loadLatestTechOpForCardTx(ctx, tx, requestID, cardID, kind)
+	}
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl {
+		return nil, err
+	}
+	row := tx.QueryRowContext(ctx, selectTechOpColumns+`
+ WHERE request_id=? AND card_id=? AND kind=? AND profile_name=?
+ ORDER BY rowid DESC LIMIT 1`, requestID, cardID, string(kind), profileName)
+	op, err := scanRequestTechOp(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func loadUnresolvedTechOpForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, cardVersion int64, revision string) (*domain.RequestTechOp, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl || revision == "" {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, selectTechOpColumns+`
+ WHERE request_id=? AND card_id=? AND card_version=? AND revision=?
+ ORDER BY rowid DESC`, requestID, cardID, cardVersion, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	seenScope := make(map[string]bool)
+	hasPassedCheck := false
+	for rows.Next() {
+		op, err := scanRequestTechOp(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		scopeKey := techOpLogicalScopeKey(op.Kind, op.ProfileName)
+		if seenScope[scopeKey] {
+			continue
+		}
+		seenScope[scopeKey] = true
+		if op.Kind == domain.TechOpKindCandidateCheck && op.Status == domain.TechOpStatusPassed {
+			hasPassedCheck = true
+			continue
+		}
+		if op.Kind == domain.TechOpKindCandidateCheck && op.ProfileName == "" && hasPassedCheck {
+			continue
+		}
+		if op.Status != domain.TechOpStatusPassed && op.Status != domain.TechOpStatusSuperseded {
+			opCopy := op
+			return &opCopy, nil
+		}
+	}
+	return nil, rows.Err()
+}
+
+func loadPassedCheckDigestsForCardTx(ctx context.Context, tx *sql.Tx, requestID, cardID string, cardVersion int64, revision string) (map[string]string, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
+	if err != nil || !hasTbl || revision == "" {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT profile_name, profile_version FROM request_tech_ops
+ WHERE request_id=? AND card_id=? AND card_version=? AND revision=?
+   AND kind='candidate_check' AND status='passed' AND profile_name!=''
+ ORDER BY rowid ASC`, requestID, cardID, cardVersion, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out map[string]string
+	for rows.Next() {
+		var name, ver string
+		if err := rows.Scan(&name, &ver); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[name] = ver
+	}
+	return out, rows.Err()
+}
+
 type kanbanTechOpEntry struct {
 	CardVersion int64
 	Revision    string
 	Summary     domain.KanbanTechOpSummary
+}
+
+type kanbanTechOpRow struct {
+	cardID      string
+	cardVer     int64
+	rev         string
+	id          string
+	kind        domain.TechOpKind
+	profileName string
+	status      domain.TechOpStatus
+	attemptNo   int
+	consumed    bool
+	summary     string
+	errCode     string
+}
+
+func shouldReplaceKanbanTechOp(existing kanbanTechOpEntry, has bool, candidateStatus domain.TechOpStatus) bool {
+	if !has {
+		return true
+	}
+	existingActive := existing.Summary.Status == domain.TechOpStatusQueued || existing.Summary.Status == domain.TechOpStatusRunning
+	candidateActive := candidateStatus == domain.TechOpStatusQueued || candidateStatus == domain.TechOpStatusRunning
+	return !existingActive && candidateActive
+}
+
+func applyKanbanTechOpRow(
+	out map[string]kanbanTechOpEntry,
+	seenScope map[string]bool,
+	hasPassedCheck map[string]bool,
+	r kanbanTechOpRow,
+) {
+	scopeKey := r.cardID + "\x00" + techOpLogicalScopeKey(r.kind, r.profileName)
+	if seenScope[scopeKey] {
+		return
+	}
+	seenScope[scopeKey] = true
+	if r.kind == domain.TechOpKindCandidateCheck && r.status == domain.TechOpStatusPassed {
+		hasPassedCheck[r.cardID] = true
+		return
+	}
+	if r.status == domain.TechOpStatusPassed || r.status == domain.TechOpStatusSuperseded {
+		return
+	}
+	if r.kind == domain.TechOpKindCandidateCheck && r.profileName == "" && hasPassedCheck[r.cardID] {
+		return
+	}
+	existing, has := out[r.cardID]
+	if !shouldReplaceKanbanTechOp(existing, has, r.status) {
+		return
+	}
+	out[r.cardID] = kanbanTechOpEntry{
+		CardVersion: r.cardVer,
+		Revision:    r.rev,
+		Summary: domain.KanbanTechOpSummary{
+			ID:             r.id,
+			Kind:           r.kind,
+			Status:         r.status,
+			AttemptNo:      r.attemptNo,
+			BudgetConsumed: r.consumed,
+			Summary:        r.summary,
+			ErrorCode:      r.errCode,
+		},
+	}
 }
 
 func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []string) (map[string]kanbanTechOpEntry, error) {
@@ -240,11 +414,12 @@ func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []str
 	if err != nil || !hasTbl {
 		return out, err
 	}
-	// Pick the SINGLE latest row per card_id (including passed/superseded) so a
-	// resolved older failure never lingers after a newer passed attempt.
+	// Evaluate logical scopes on each card's latest (card_version, revision) so
+	// an unresolved named check is not hidden behind a newer passing default
+	// check, while older resolved attempts never linger.
 	inSQL, args := sqlInClause(requestIDs)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-	rows, err := tx.QueryContext(ctx, `SELECT card_id,card_version,revision,id,kind,status,attempt_no,budget_consumed,summary,error_code
+	rows, err := tx.QueryContext(ctx, `SELECT card_id,card_version,revision,id,kind,profile_name,status,attempt_no,budget_consumed,summary,error_code
  FROM request_tech_ops
  WHERE request_id IN `+inSQL+`
  ORDER BY rowid DESC`, args...)
@@ -252,35 +427,30 @@ func loadKanbanActiveTechOpsTx(ctx context.Context, tx *sql.Tx, requestIDs []str
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	seenCard := make(map[string]struct{})
+	type cardTarget struct {
+		ver int64
+		rev string
+	}
+	latestTarget := make(map[string]cardTarget)
+	seenScope := make(map[string]bool)
+	hasPassedCheck := make(map[string]bool)
 	for rows.Next() {
-		var cardID, rev, id, kind, status, summary, errCode string
-		var cardVer int64
-		var attemptNo, consumed int
-		if err := rows.Scan(&cardID, &cardVer, &rev, &id, &kind, &status, &attemptNo, &consumed, &summary, &errCode); err != nil {
+		var r kanbanTechOpRow
+		var kind, status string
+		var consumed int
+		if err := rows.Scan(&r.cardID, &r.cardVer, &r.rev, &r.id, &kind, &r.profileName, &status, &r.attemptNo, &consumed, &r.summary, &r.errCode); err != nil {
 			return nil, err
 		}
-		if _, exists := seenCard[cardID]; exists {
+		target := cardTarget{ver: r.cardVer, rev: r.rev}
+		if prev, exists := latestTarget[r.cardID]; !exists {
+			latestTarget[r.cardID] = target
+		} else if prev != target {
 			continue
 		}
-		seenCard[cardID] = struct{}{}
-		st := domain.TechOpStatus(status)
-		if st == domain.TechOpStatusPassed || st == domain.TechOpStatusSuperseded {
-			continue
-		}
-		out[cardID] = kanbanTechOpEntry{
-			CardVersion: cardVer,
-			Revision:    rev,
-			Summary: domain.KanbanTechOpSummary{
-				ID:             id,
-				Kind:           domain.TechOpKind(kind),
-				Status:         st,
-				AttemptNo:      attemptNo,
-				BudgetConsumed: consumed == 1,
-				Summary:        summary,
-				ErrorCode:      errCode,
-			},
-		}
+		r.kind = domain.TechOpKind(kind)
+		r.status = domain.TechOpStatus(status)
+		r.consumed = consumed == 1
+		applyKanbanTechOpRow(out, seenScope, hasPassedCheck, r)
 	}
 	return out, rows.Err()
 }
@@ -303,27 +473,42 @@ func insertQueuedTechOpTx(
 	kind domain.TechOpKind,
 	now string,
 ) (domain.RequestTechOp, error) {
+	return insertQueuedTechOpWithProfileTx(ctx, tx, requestID, cardID, cardVersion, revision, kind, "", "", now)
+}
+
+func insertQueuedTechOpWithProfileTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	requestID, cardID string,
+	cardVersion int64,
+	revision string,
+	kind domain.TechOpKind,
+	profileName, profileVersion string,
+	now string,
+) (domain.RequestTechOp, error) {
 	attemptNo, err := nextTechOpAttemptNoTx(ctx, tx, requestID, cardID, kind)
 	if err != nil {
 		return domain.RequestTechOp{}, err
 	}
 	op := domain.RequestTechOp{
-		ID:          uuid.NewV4().String(),
-		RequestID:   requestID,
-		CardID:      cardID,
-		CardVersion: cardVersion,
-		Revision:    revision,
-		Kind:        kind,
-		AttemptNo:   attemptNo,
-		Status:      domain.TechOpStatusQueued,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:             uuid.NewV4().String(),
+		RequestID:      requestID,
+		CardID:         cardID,
+		CardVersion:    cardVersion,
+		Revision:       revision,
+		Kind:           kind,
+		AttemptNo:      attemptNo,
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+		Status:         domain.TechOpStatusQueued,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO request_tech_ops(
  id,request_id,card_id,card_version,revision,kind,attempt_no,profile_name,profile_version,claim,
  status,budget_consumed,summary,findings_json,error_code,block_event_id,blocked_participant,created_at,started_at,finished_at,updated_at
-) VALUES(?,?,?,?,?,?,?,'','','','queued',0,'','[]','','','',?,'','',?)`,
-		op.ID, op.RequestID, op.CardID, op.CardVersion, op.Revision, string(op.Kind), op.AttemptNo, op.CreatedAt, op.UpdatedAt,
+) VALUES(?,?,?,?,?,?,?,?,?,'','queued',0,'','[]','','','',?,'','',?)`,
+		op.ID, op.RequestID, op.CardID, op.CardVersion, op.Revision, string(op.Kind), op.AttemptNo, op.ProfileName, op.ProfileVersion, op.CreatedAt, op.UpdatedAt,
 	); err != nil {
 		return domain.RequestTechOp{}, err
 	}
@@ -406,6 +591,7 @@ func validateTechOpCreationPreconditionsTx(
 	expectedVersion int64,
 	revision string,
 	kind domain.TechOpKind,
+	profileName string,
 	policy TechOpPolicy,
 	allowOwnedBlockParticipant string,
 ) (domain.RequestCard, error) {
@@ -414,6 +600,9 @@ func validateTechOpCreationPreconditionsTx(
 	}
 	if !observerUUID(cardID) || expectedVersion < 1 || !validRevision(revision) {
 		return domain.RequestCard{}, domain.Invalid("canonical card_id, expected_version >= 1, and full revision SHA required")
+	}
+	if err := validateTechOpProfileName(kind, profileName); err != nil {
+		return domain.RequestCard{}, err
 	}
 	if err := t.requireSupportedProtocol(); err != nil {
 		return domain.RequestCard{}, err
@@ -447,15 +636,40 @@ func validateTechOpCreationPreconditionsTx(
 	if card.Revision != revision {
 		return domain.RequestCard{}, domain.Conflict("card revision mismatch")
 	}
-	if err := validateTechOpPolicyTx(t, kind, policy); err != nil {
+	if err := validateTechOpPolicyTx(t, kind, profileName, policy); err != nil {
 		return domain.RequestCard{}, err
 	}
 	return card, nil
 }
 
-func validateTechOpPolicyTx(t *requestTx, kind domain.TechOpKind, policy TechOpPolicy) error {
-	if kind == domain.TechOpKindCandidateCheck && policy.CheckUnavailable {
-		return domain.Conflict("trusted delivery_checks worker is not configured for project")
+func validateTechOpProfileName(kind domain.TechOpKind, profileName string) error {
+	if profileName == "" {
+		return nil
+	}
+	if kind != domain.TechOpKindCandidateCheck {
+		return domain.Invalid("profile is only supported for candidate_check")
+	}
+	if len(profileName) > 64 || strings.TrimSpace(profileName) != profileName {
+		return domain.Invalid("invalid candidate_check profile name")
+	}
+	for i := 0; i < len(profileName); i++ {
+		c := profileName[i]
+		if c <= 0x20 || c >= 0x7f {
+			return domain.Invalid("invalid candidate_check profile name")
+		}
+	}
+	return nil
+}
+
+func validateTechOpPolicyTx(t *requestTx, kind domain.TechOpKind, profileName string, policy TechOpPolicy) error {
+	if kind == domain.TechOpKindCandidateCheck {
+		if policy.CheckUnavailable {
+			return domain.Conflict("trusted delivery_checks worker is not configured for project")
+		}
+		if profileName != "" && len(policy.AllowedCheckProfiles) > 0 && !policy.AllowedCheckProfiles[profileName] {
+			return domain.Conflict(fmt.Sprintf("delivery_checks profile %q is not configured for project", profileName))
+		}
+		return nil
 	}
 	if kind != domain.TechOpKindCandidateReview {
 		return nil
@@ -544,7 +758,7 @@ func (s *Store) PreflightCreateRequestTechOp(
 	if req.IsDirectMode() && target.Actor == domain.Coordinator {
 		return TechOpPreflight{}, requestDenied()
 	}
-	if _, err := validateTechOpCreationPreconditionsTx(&t, in.CardID, in.ExpectedVersion, in.Revision, in.Kind, policy, ""); err != nil {
+	if _, err := validateTechOpCreationPreconditionsTx(&t, in.CardID, in.ExpectedVersion, in.Revision, in.Kind, in.Profile, policy, ""); err != nil {
 		return TechOpPreflight{}, err
 	}
 	return TechOpPreflight{
@@ -619,7 +833,11 @@ func loadRetryableTechOpForPreflightTx(t *requestTx, opID string, policy TechOpP
 	if err != nil {
 		return domain.RequestTechOp{}, err
 	}
-	if _, err := validateTechOpCreationPreconditionsTx(t, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, policy, ownedBlockParticipant); err != nil {
+	retryProfile := ""
+	if prev.Kind == domain.TechOpKindCandidateCheck {
+		retryProfile = prev.ProfileName
+	}
+	if _, err := validateTechOpCreationPreconditionsTx(t, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, retryProfile, policy, ownedBlockParticipant); err != nil {
 		return domain.RequestTechOp{}, err
 	}
 	return prev, nil
@@ -690,11 +908,12 @@ func (s *Store) CreateRequestTechOp(
 	if req.IsDirectMode() && target.Actor == domain.Coordinator {
 		return Result{}, requestDenied()
 	}
-	card, err := validateTechOpCreationPreconditionsTx(&t, in.CardID, in.ExpectedVersion, in.Revision, in.Kind, policy, "")
+	card, err := validateTechOpCreationPreconditionsTx(&t, in.CardID, in.ExpectedVersion, in.Revision, in.Kind, in.Profile, policy, "")
 	if err != nil {
 		return Result{}, err
 	}
-	op, err := insertQueuedTechOpTx(ctx, tx, target.RequestID, card.ID, card.Version, in.Revision, in.Kind, t.now)
+	pinnedName, pinnedVersion := resolveAdmissionTechOpProfile(in.Kind, in.Profile, policy)
+	op, err := insertQueuedTechOpWithProfileTx(ctx, tx, target.RequestID, card.ID, card.Version, in.Revision, in.Kind, pinnedName, pinnedVersion, t.now)
 	if err != nil {
 		return Result{}, err
 	}
@@ -732,7 +951,11 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
 	if err != nil {
 		return domain.RequestTechOp{}, err
 	}
-	if _, err := validateTechOpCreationPreconditionsTx(t, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, policy, ownedBlockParticipant); err != nil {
+	retryProfile := ""
+	if prev.Kind == domain.TechOpKindCandidateCheck {
+		retryProfile = prev.ProfileName
+	}
+	if _, err := validateTechOpCreationPreconditionsTx(t, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, retryProfile, policy, ownedBlockParticipant); err != nil {
 		return domain.RequestTechOp{}, err
 	}
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE request_tech_ops
@@ -740,24 +963,13 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
  WHERE id=? AND status IN ('failed','unavailable','interrupted')`, t.now, prev.ID); err != nil {
 		return domain.RequestTechOp{}, err
 	}
-	nextOp, err := insertQueuedTechOpTx(t.ctx, t.tx, t.RequestID, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, t.now)
+	pinnedName, pinnedVersion := resolveAdmissionTechOpProfile(prev.Kind, retryProfile, policy)
+	nextOp, err := insertQueuedTechOpWithProfileTx(t.ctx, t.tx, t.RequestID, prev.CardID, prev.CardVersion, prev.Revision, prev.Kind, pinnedName, pinnedVersion, t.now)
 	if err != nil {
 		return domain.RequestTechOp{}, err
 	}
-	if ownedBlockParticipant != "" {
-		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
- WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant); err != nil {
-			return domain.RequestTechOp{}, err
-		}
-		if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.NotificationSupersededBlockCleared); err != nil {
-			return domain.RequestTechOp{}, err
-		}
-		if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.CallbackSupersededBlockCleared); err != nil {
-			return domain.RequestTechOp{}, err
-		}
-		if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.BlockReactionSupersededBlockCleared); err != nil {
-			return domain.RequestTechOp{}, err
-		}
+	if err := t.clearOwnedTechOpBlockTx(ownedBlockParticipant, prev); err != nil {
+		return domain.RequestTechOp{}, err
 	}
 	if t.Actor == domain.Coordinator {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET handed_off=max(handed_off,2) WHERE request_id=? AND participant='coordinator' AND phase='running'`, t.RequestID); err != nil {
@@ -765,6 +977,27 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
 		}
 	}
 	return nextOp, nil
+}
+
+func (t *requestTx) clearOwnedTechOpBlockTx(ownedBlockParticipant string, prev domain.RequestTechOp) error {
+	if ownedBlockParticipant == "" {
+		return nil
+	}
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+ WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant)
+	if err != nil {
+		return err
+	}
+	if err := recordOwnerRetryUnblockTx(t, ownedBlockParticipant, res, fmt.Sprintf("Owner retried technical operation %s (%s), releasing participant block.", prev.Kind, prev.ID)); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.NotificationSupersededBlockCleared); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.CallbackSupersededBlockCleared); err != nil {
+		return err
+	}
+	return supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.BlockReactionSupersededBlockCleared)
 }
 
 // RetryRequestTechOp supersedes a failed, unavailable, or interrupted tech op

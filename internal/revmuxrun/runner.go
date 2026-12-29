@@ -470,6 +470,9 @@ type gitRangeSummary struct {
 
 func collectGitSummary(ctx context.Context, workdir, base, head string) (gitRangeSummary, error) {
 	var summary gitRangeSummary
+	if _, err := runGitReadOnly(ctx, workdir, "merge-base", "--is-ancestor", base, head); err != nil {
+		return summary, errors.New("review base revision is not an ancestor of head revision")
+	}
 	rangeSpec := base + ".." + head
 	shortstat, err := runGitReadOnly(ctx, workdir, "diff", "--shortstat", rangeSpec)
 	if err != nil {

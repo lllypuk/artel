@@ -1315,22 +1315,53 @@ func TestKanbanHeaderSummaryDeduplicatesMultiCardRequestAndMarksPagination(t *te
 		FetchedAt: now,
 	})
 	frame := strings.Join(RenderPlainLines(s, 120, 24, now), "\n")
-	if !strings.Contains(frame, "Внимание: 1 · В работе: 1 · Готово: 1") {
-		t.Fatalf("expected deduplicated summary line excluding closed attention, got:\n%s", frame)
+	if !strings.Contains(frame, "Внимание: 1 · В работе: 1 · Выполнено: 0 · Закрыто извне: 1") {
+		t.Fatalf("expected deduplicated summary line separating done vs closed_external and excluding closed attention, got:\n%s", frame)
 	}
 	if strings.Contains(frame, "На стр.:") {
 		t.Fatalf("non-paginated board must not show page-scoped prefix:\n%s", frame)
 	}
 
-	// Truncated page explicitly marks summary as page-scoped.
+	// Truncated page explicitly marks summary as page-scoped and separates done/closed_external/rejected.
+	tasksWithAllClosed := append(append([]store.KanbanTaskItem(nil), tasks...),
+		store.KanbanTaskItem{
+			ID: "card:e", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: "33333333-3333-4333-8333-333333333333",
+			RequestState: "done", Title: "Выполненная", BoardStage: "done",
+		},
+		store.KanbanTaskItem{
+			ID: "card:f", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: "44444444-4444-4444-8444-444444444444",
+			RequestState: "rejected", Title: "Отклонённая", BoardStage: "done",
+		},
+	)
 	s.ApplyKanbanTasks(KanbanTasksUpdate{
 		QueryKey:  qKey,
-		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasks, Truncated: true, NextAfter: "cursor-2"},
+		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: tasksWithAllClosed, Truncated: true, NextAfter: "cursor-2"},
 		FetchedAt: now.Add(time.Second),
 	})
 	truncFrame := strings.Join(RenderPlainLines(s, 120, 24, now), "\n")
-	if !strings.Contains(truncFrame, "На стр.: Внимание: 1 · В работе: 1 · Готово: 1") {
-		t.Fatalf("expected page-scoped summary prefix when truncated, got:\n%s", truncFrame)
+	if !strings.Contains(truncFrame, "На стр.: Внимание: 1 · В работе: 1 · Выполнено: 1 · Закрыто извне: 1 · Отклонено: 1") {
+		t.Fatalf("expected page-scoped summary separating done/closed_external/rejected, got:\n%s", truncFrame)
+	}
+
+	// Stale review SHA marker "(другой SHA)" applies only to single-card direct mode,
+	// not multi-card coordinator requests where an integrated review SHA naturally differs from one card's SHA.
+	directMismatch := strings.Join(formatTaskPreviewDetails(store.KanbanTaskItem{
+		ExecutionMode: domain.ExecutionModeDirect,
+		RequestState:  "in_progress",
+		CardRevision:  strings.Repeat("a", 40),
+		LatestReview:  &store.OverviewReview{State: domain.RequestReviewPassed, Round: 1, Revision: strings.Repeat("b", 40)},
+	}, now, now, ""), " | ")
+	if !strings.Contains(directMismatch, "(другой SHA)") {
+		t.Fatalf("expected (другой SHA) on direct review SHA mismatch, got %q", directMismatch)
+	}
+	coordMultiCard := strings.Join(formatTaskPreviewDetails(store.KanbanTaskItem{
+		ExecutionMode: domain.ExecutionModeCoordinator,
+		RequestState:  "in_progress",
+		CardRevision:  strings.Repeat("a", 40),
+		LatestReview:  &store.OverviewReview{State: domain.RequestReviewPassed, Round: 1, Revision: strings.Repeat("b", 40)},
+	}, now, now, ""), " | ")
+	if strings.Contains(coordMultiCard, "(другой SHA)") {
+		t.Fatalf("coordinator multi-card review must not falsely flag (другой SHA), got %q", coordMultiCard)
 	}
 }
 
@@ -1444,7 +1475,7 @@ func TestKanbanFirstStartupEscToOverviewAndV060RequestDetails(t *testing.T) {
 	waitForScreenText(t, scr, "КАНБАН ЗАДАЧ")
 	waitForScreenText(t, scr, "Карточка один")
 	boardFrame := scr.LastFrame()
-	if strings.Contains(boardFrame, "Поставка") || !strings.Contains(boardFrame, "Внимание: 0 · В работе: 1 · Готово: 0") {
+	if strings.Contains(boardFrame, "Поставка") || !strings.Contains(boardFrame, "Внимание: 0 · В работе: 1 · Выполнено: 0") {
 		t.Fatalf("unexpected startup board frame:\n%s", boardFrame)
 	}
 

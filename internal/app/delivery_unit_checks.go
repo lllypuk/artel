@@ -23,6 +23,10 @@ import (
 const (
 	defaultDeliveryCheckTimeout = time.Duration(acp.DefaultDeliveryCheckTimeoutSeconds) * time.Second
 	maxDeliveryCheckTimeout     = time.Duration(acp.MaxDeliveryCheckTimeoutSeconds) * time.Second
+	// DeliveryGroupVerifyTimeout gives synchronous delivery-groups verify
+	// enough budget for an owner-configured delivery check up to
+	// MaxDeliveryCheckTimeoutSeconds plus Git verification and reservation.
+	DeliveryGroupVerifyTimeout  = maxDeliveryCheckTimeout + WorkspaceTimeout
 	deliveryCheckGitTimeout     = 10 * time.Second
 	deliveryCheckContextReserve = 5 * time.Second
 	deliveryCheckWaitDelay      = time.Second

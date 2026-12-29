@@ -30,7 +30,7 @@ var requestCommands = map[string]requestCommand{
 	"chain":            {"GET", "/{request}/chain", ""},
 	"start":            {"POST", "/{request}/start", ""},
 	"close":            {"POST", "/{request}/close", "revision verification summary card_versions"},
-	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
+	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of review_scope"},
 	"reviews":          {"GET", "/{request}/reviews", "after limit"},
 	"review":           {"GET", "/{request}/reviews/{review}", ""},
 	"checks":           {"GET", "/{request}/checks", "after limit waivers_after waivers_limit revision"},

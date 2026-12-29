@@ -132,7 +132,10 @@ func (w *ACPWorkers) prepareCandidateCheckTechOp(
 			Policy:    policy,
 		}, nil
 	}
-	checkName := proj.DeliveryChecks.Default
+	checkName := strings.TrimSpace(claimed.Op.ProfileName)
+	if checkName == "" {
+		checkName = proj.DeliveryChecks.Default
+	}
 	if checkName == "" {
 		checkName = projChecks.Default
 	}
@@ -140,7 +143,7 @@ func (w *ACPWorkers) prepareCandidateCheckTechOp(
 	if !ok || !acp.ValidDeliveryCheckCommand(spec.Command) {
 		return nil, &store.TechOpFinish{
 			Status:    domain.TechOpStatusUnavailable,
-			Summary:   fmt.Sprintf("default delivery check %q is missing or invalid", checkName),
+			Summary:   fmt.Sprintf("delivery check %q is missing or invalid", checkName),
 			ErrorCode: "check_profile_invalid",
 			Policy:    policy,
 		}, nil
@@ -162,6 +165,14 @@ func (w *ACPWorkers) prepareCandidateCheckTechOp(
 		}, nil
 	}
 	profileVersion := acceptanceCheckConfigDigest(spec, timeout)
+	if claimed.Op.ProfileVersion != "" && claimed.Op.ProfileVersion != profileVersion {
+		return nil, &store.TechOpFinish{
+			Status:    domain.TechOpStatusUnavailable,
+			Summary:   fmt.Sprintf("delivery check profile %q changed after admission", checkName),
+			ErrorCode: "check_profile_changed",
+			Policy:    policy,
+		}, nil
+	}
 	if err := w.Database.RecordTechOpProfile(ctx, claimed.Op.ID, claimed.Op.Claim, checkName, profileVersion); err != nil {
 		var dErr *domain.Error
 		if errors.As(err, &dErr) && dErr.Code == "conflict" {
@@ -220,11 +231,17 @@ func mapAcceptanceToTechOpFinish(acFin store.AcceptanceCheckFinish, profileName,
 	case domain.AcceptanceCheckFailed:
 		fin.Status = domain.TechOpStatusFailed
 		fin.ErrorCode = "check_failed"
-		fin.Findings = []domain.TechOpFinding{{Severity: "major", Title: "Candidate check failed", Message: acFin.Summary}}
+		if len(acFin.Findings) > 0 {
+			fin.Findings = acFin.Findings
+		} else {
+			fin.Findings = []domain.TechOpFinding{{Severity: "major", Title: "Candidate check failed", Message: acFin.Summary}}
+		}
 	case domain.AcceptanceCheckTimedOut:
-		fin.Status = domain.TechOpStatusFailed
+		// Verifier timeout is an environment/execution bound rather than a
+		// confirmed code defect; fail closed as unavailable without burning an
+		// automatic rework turn.
+		fin.Status = domain.TechOpStatusUnavailable
 		fin.ErrorCode = "check_timed_out"
-		fin.Findings = []domain.TechOpFinding{{Severity: "major", Title: "Candidate check timed out", Message: acFin.Summary}}
 	case domain.AcceptanceCheckUnavailable:
 		fin.Status = domain.TechOpStatusUnavailable
 		fin.ErrorCode = "check_unavailable"
