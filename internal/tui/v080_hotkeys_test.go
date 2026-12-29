@@ -239,7 +239,7 @@ func TestKanbanWriteFollowUpAndSwitchReceiptReconciliation(t *testing.T) {
 	s.ApplyWriteReceiptResult(WriteReceiptResult{
 		OpSeq: fm.OpSeq,
 		Receipt: store.MutationReceiptStatus{
-			Key: fm.IdempotencyKey, Found: true, Method: "ACP", Path: "follow-up", Status: 201,
+			Key: fm.IdempotencyKey, Found: true, Method: "ACP", Path: "follow-up", Status: 200,
 		},
 	})
 	if fm.Stage != WriteStageDone {

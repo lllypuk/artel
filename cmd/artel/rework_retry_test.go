@@ -239,3 +239,72 @@ func assertRetryScenarios(t *testing.T, tokFile, reqID, card1, evA, evB string, 
 		t.Fatalf("reused key with mismatched payload must fail 409, not return false success: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 	}
 }
+
+func TestArtelRetryImplicitBlockedCoordinatorOnSingleCardTeamRequest(t *testing.T) {
+	tokFile, _ := writePrivateOwnerToken(t)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+
+	projID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	card1 := uuid.NewV4().String()
+	coordEv := uuid.NewV4().String()
+
+	var gotInput domain.SwitchExecutorInput
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []app.ProjectSummary{}})
+		case "/v1/acp/profiles":
+			_ = json.NewEncoder(w).Encode(app.ACPProfileCatalogResponse{
+				ACPConfigLoaded: true,
+				Profiles:        []acp.SafeRoleProfileSummary{{Name: "coord-alt", Version: strings.Repeat("c", 64)}},
+			})
+		case "/v1/overview":
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf: "2026-12-29T12:00:00Z", Projects: []store.OverviewProject{},
+				OpenRequests: []store.OverviewOpenRequest{}, QueuedRequests: []store.OverviewOpenRequest{},
+				DoneRequests: []store.OverviewDoneRequest{}, OpenQuestions: []store.OverviewQuestion{},
+				Blockers: []store.OverviewBlocker{{
+					ProjectID: projID, RequestID: reqID, Participant: domain.Coordinator, BlockSource: domain.RequestBlockSourceACP,
+				}},
+			})
+		case "/acp/v1/events":
+			_ = json.NewEncoder(w).Encode(store.RequestEventPage{
+				Events: []domain.RequestEvent{{
+					Seq: 1, EventID: coordEv, RequestID: reqID, ProjectID: projID,
+					Kind: domain.RequestEventWorkBlocked, Participant: domain.Coordinator, BlockSource: domain.RequestBlockSourceACP,
+				}},
+				NextAfter: 1,
+			})
+		case "/v1/requests/by-number/30":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 30, RequestID: reqID, ProjectID: projID, State: "in_progress"})
+		case "/acp/v1/requests/" + reqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: reqID, ShortID: 30, ProjectID: projID, State: "in_progress"})
+		case "/acp/v1/requests/" + reqID + "/cards":
+			c1, _ := json.Marshal(domain.RequestCard{ID: card1, RequestID: reqID, Title: "Only card"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []json.RawMessage{c1}, "next_after": 0})
+		case "/acp/v1/requests/" + reqID + "/switch-executor":
+			_ = json.NewDecoder(r.Body).Decode(&gotInput)
+			_ = json.NewEncoder(w).Encode(domain.SwitchExecutorResult{
+				ID:                    uuid.NewV4().String(),
+				Override:              domain.RequestProfileOverride{ScopeKind: "role", ScopeValue: "coordinator", ProfileName: gotInput.Profile, AttemptNo: 2},
+				UnblockedParticipants: []string{domain.Coordinator},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv.URL), nil
+	}
+
+	var out, errOut bytes.Buffer
+	rc := retryCmd([]string{"30", "--agent", "coord-alt", "--token-file", tokFile}, &out, &errOut)
+	if rc != 0 || gotInput.Role != domain.ExecutorRoleCoordinator || gotInput.CardID != "" || gotInput.ExpectedBlockEventID != coordEv {
+		t.Fatalf("implicit retry on blocked coordinator targeted wrong participant: rc=%d in=%+v out=%q err=%q", rc, gotInput, out.String(), errOut.String())
+	}
+}

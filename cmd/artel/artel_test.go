@@ -195,6 +195,18 @@ func TestArtelRun401AndDeclinedStartNeverLaunchDaemon(t *testing.T) {
 	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
 		return local.DaemonConnection{}, local.ErrDaemonDiscoveryNotFound
 	}
+	// 1. Missing acp.json beside token-file MUST NOT offer/start a manual-only daemon!
+	rc = runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "--data-dir", t.TempDir(), "--arteld", fakeBin, "Fix bug"}, strings.NewReader("y\n"), &out, &errOut)
+	if rc != 1 || starts.Load() != 0 || !strings.Contains(errOut.String(), "artelctl init --apply") {
+		t.Fatalf("missing acp.json must direct to artelctl init --apply without starting daemon: rc=%d starts=%d out=%q err=%q", rc, starts.Load(), out.String(), errOut.String())
+	}
+
+	// 2. With acp.json present beside token-file, declining [Y/n] prints shell-quoted command and does not start.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(tokFile), "acp.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
 	rc = runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "--data-dir", t.TempDir(), "--arteld", fakeBin, "Fix bug"}, strings.NewReader("n\n"), &out, &errOut)
 	if rc != 1 || starts.Load() != 0 || !strings.Contains(out.String(), fakeBin) || !strings.Contains(out.String(), "[Y/n]") {
 		t.Fatalf("declined start must print command and not start: rc=%d starts=%d out=%q err=%q", rc, starts.Load(), out.String(), errOut.String())
@@ -204,6 +216,9 @@ func TestArtelRun401AndDeclinedStartNeverLaunchDaemon(t *testing.T) {
 func TestArtelRunConfirmedLocalStartWhenStopped(t *testing.T) {
 	repoDir, _ := initTempGitRepoForArtelTest(t)
 	tokFile, _ := writePrivateOwnerToken(t)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(tokFile), "acp.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	fakeBin := writeFakeArteldBin(t)
 
 	origDiscover := discoverArtelDaemon
@@ -220,6 +235,12 @@ func TestArtelRunConfirmedLocalStartWhenStopped(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case r.URL.Path == "/v1/projects" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []app.ProjectSummary{{ID: projID, Name: "demo", RootPath: repoDir}}})
+		case r.URL.Path == "/v1/projects/"+projID+"/readiness":
+			_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
+				Ready:      true,
+				Project:    app.ProjectSummary{ID: projID, Name: "demo", RootPath: repoDir},
+				Configured: app.ProjectConfiguredSummary{BindingSource: app.BindingSourceDurable, DeveloperProfileConfigured: true},
+			})
 		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
 			_ = json.NewEncoder(w).Encode(domain.Request{ID: uuid.NewV4().String(), ShortID: 42, ProjectID: projID, State: "todo"})
 		default:
@@ -510,6 +531,12 @@ func assertFailedSmokeUnreadyTeamAndReplay(t *testing.T, repoDir, headSHA, tokFi
 	}
 
 	// 3. Recovery fast-path with --request-id + --project-id + --expected-head + --token-file works WITHOUT Git checkout!
+	// Also verify --endpoint/--listen mismatch fails closed with exit 2.
+	out.Reset()
+	errOut.Reset()
+	if rc := runTaskCmd([]string{"--endpoint", "https://127.0.0.1:8443", "--listen", "127.0.0.1:7331", "--token-file", tokFile, "Mismatch"}, strings.NewReader(""), &out, &errOut); rc != 2 {
+		t.Fatalf("mismatched --endpoint/--listen must exit 2, got %d err=%q", rc, errOut.String())
+	}
 	readyFlag.Store(true)
 	recKey := uuid.NewV4().String()
 	out.Reset()

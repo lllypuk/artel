@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,7 @@ type runTaskOptions struct {
 	dataDir        string
 	acpConfig      string
 	listen         string
+	listenExplicit bool
 	arteldBin      string
 	developer      string
 	coordinator    string
@@ -107,27 +109,48 @@ func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, 
 	if err := fs.Parse(reordered); err != nil {
 		return runTaskOptions{}, false, 2, "некорректные аргументы (используйте artel run --help)"
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "listen" {
+			opts.listenExplicit = true
+		}
+	})
 	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
 		return runTaskOptions{}, false, 2, `ожидается одна непустая цель: artel run "Текст задачи"`
 	}
 	opts.goal = strings.TrimSpace(fs.Arg(0))
-	if opts.endpoint != "" && local.Endpoint(opts.endpoint) != nil {
-		return runTaskOptions{}, false, 2, "некорректный --endpoint"
+	if msg := validateRunTaskOptions(&opts); msg != "" {
+		return runTaskOptions{}, false, 2, msg
+	}
+	return opts, false, 0, ""
+}
+
+func validateRunTaskOptions(opts *runTaskOptions) string {
+	if opts.endpoint != "" {
+		if local.Endpoint(opts.endpoint) != nil {
+			return "некорректный --endpoint"
+		}
+		if u, uErr := url.Parse(opts.endpoint); uErr == nil && u.Host != "" {
+			if !opts.listenExplicit {
+				opts.listen = u.Host
+			} else if opts.listen != u.Host {
+				return fmt.Sprintf("--listen (%s) не совпадает с адресом --endpoint (%s)", opts.listen, u.Host)
+			}
+		}
 	}
 	if opts.requestID != "" {
 		if parsed, err := uuid.Parse(opts.requestID); err != nil || parsed.String() != opts.requestID {
-			return runTaskOptions{}, false, 2, "--request-id должен быть каноническим UUID"
+			return "--request-id должен быть каноническим UUID"
 		}
 	}
 	if opts.projectID != "" {
 		if parsed, err := uuid.Parse(opts.projectID); err != nil || parsed.String() != opts.projectID {
-			return runTaskOptions{}, false, 2, "--project-id должен быть каноническим UUID"
+			return "--project-id должен быть каноническим UUID"
 		}
 	}
 	if opts.expectedHead != "" && !isHexRevision(opts.expectedHead) {
-		return runTaskOptions{}, false, 2, "--expected-head должен быть полным SHA коммита"
+		return "--expected-head должен быть полным SHA коммита"
 	}
-	return opts, false, 0, ""
+	return ""
 }
 
 func promptConfirm(reader *bufio.Reader, out io.Writer, question string, defaultYes, nonInteractive bool) bool {
@@ -255,14 +278,19 @@ func ensureDaemonReady(ctx context.Context, opts runTaskOptions, repoRoot string
 		return nil, 1
 	}
 	acpCfg := resolveDefaultACPConfigPath(opts.acpConfig, paths.TokenFile)
-	if acpCfg != "" {
-		if _, statErr := os.Stat(acpCfg); statErr != nil {
-			if opts.acpConfig != "" {
-				_, _ = fmt.Fprintf(errOut, "artel run: файл --acp-config не найден: %s\n", acpCfg)
-				return nil, 1
-			}
-			acpCfg = ""
+	if acpCfg == "" {
+		_, _ = fmt.Fprintln(errOut, "artel run: локальный arteld не запущен и путь к ACP-конфигурации не определён. Выполните настройку: artelctl init --apply")
+		return nil, 1
+	}
+	if _, statErr := os.Stat(acpCfg); statErr != nil {
+		if opts.acpConfig != "" {
+			_, _ = fmt.Fprintf(errOut, "artel run: файл --acp-config не найден: %s\n", acpCfg)
+			return nil, 1
 		}
+		_, _ = fmt.Fprintf(errOut, "artel run: локальный arteld не запущен и ACP-конфигурация (%s) ещё не создана.\n", acpCfg)
+		_, _ = fmt.Fprintf(errOut, "Выполните первичную настройку до запуска arteld:\n  artelctl init --apply --token-file %s --data-dir %s\n",
+			shellQuote(paths.TokenFile), shellQuote(paths.DataDir))
+		return nil, 1
 	}
 	startCmd := buildTrustedStartCommand(arteldPath, paths, opts.listen, acpCfg)
 	_, _ = fmt.Fprintln(out, "Локальный arteld не запущен. Команда запуска:")
@@ -313,23 +341,23 @@ func selectCatalogProfile(profiles []acp.SafeRoleProfileSummary, explicit string
 	return app.AttachProfileSelection{}, fmt.Errorf("найдено несколько профилей (%s): укажите --%s явно", strings.Join(names, ", "), roleLabel)
 }
 
-func attachUnboundProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, existing *app.ProjectSummary, reader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, int) {
+func attachUnboundProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, existing *app.ProjectSummary, reader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, app.ProjectReadinessReport, int) {
 	var catalog app.ACPProfileCatalogResponse
 	if err := client.getJSON(ctx, "/v1/acp/profiles", &catalog); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить каталог профилей arteld: %v\n", err)
-		return app.ProjectSummary{}, 1
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	devSel, err := selectCatalogProfile(catalog.Profiles, opts.developer, "developer")
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: %v\n", err)
-		return app.ProjectSummary{}, 1
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	var coordSel app.AttachProfileSelection
 	if opts.team || opts.coordinator != "" {
 		coordSel, err = selectCatalogProfile(catalog.Profiles, opts.coordinator, "coordinator")
 		if err != nil {
 			_, _ = fmt.Fprintf(errOut, "artel run: %v\n", err)
-			return app.ProjectSummary{}, 1
+			return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 		}
 	}
 	var revSel *app.AttachProfileSelection
@@ -343,7 +371,7 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 		}
 		if revSel == nil {
 			_, _ = fmt.Fprintf(errOut, "artel run: профиль ревью %q не найден\n", opts.review)
-			return app.ProjectSummary{}, 1
+			return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 		}
 	}
 	projName := filepath.Base(gitInfo.root)
@@ -354,7 +382,7 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 	}
 	if !promptConfirm(reader, out, "Привязать этот репозиторий к arteld?", true, opts.nonInteractive) {
 		_, _ = fmt.Fprintln(errOut, "artel run: привязка проекта отменена")
-		return app.ProjectSummary{}, 1
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	attachReq := app.AttachProjectRequest{
 		RootPath:              gitInfo.root,
@@ -377,23 +405,63 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 	}
 	if err := client.postJSON(ctx, "/v1/projects/attach", attachKey, attachReq, &attachResp); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: ошибка привязки проекта: %v\n", err)
-		return app.ProjectSummary{}, 1
+		printAttachRecoveryHint(errOut, attachKey, attachReq, opts.endpoint, opts.tokenFile)
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	var readiness app.ProjectReadinessReport
 	if err := client.getJSON(ctx, "/v1/projects/"+attachResp.Project.ID+"/readiness", &readiness); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: проект привязан, но readiness недоступен: %v\n", err)
-		return app.ProjectSummary{}, 1
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	if !readiness.Ready {
 		_, _ = fmt.Fprintf(errOut, "artel run: проект %s привязан, но не готов к запуску (проверьте artelctl projects readiness --project %s)\n", attachResp.Project.Name, attachResp.Project.ID)
-		return app.ProjectSummary{}, 1
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	if promptConfirm(reader, out, "Выполнить живую проверку smoke (запустит тестовый ход агента)?", false, opts.nonInteractive) {
 		if rc := runOptionalAttachSmoke(ctx, client, attachResp.Project.ID, reader, opts.nonInteractive, out, errOut); rc != 0 {
-			return app.ProjectSummary{}, rc
+			return app.ProjectSummary{}, app.ProjectReadinessReport{}, rc
 		}
 	}
-	return attachResp.Project, 0
+	return attachResp.Project, readiness, 0
+}
+
+func printAttachRecoveryHint(errOut io.Writer, attachKey string, req app.AttachProjectRequest, endpoint, tokenFile string) {
+	flags := []string{"--request-id", shellQuote(attachKey)}
+	if req.ProjectID != "" {
+		flags = append(flags, "--project", shellQuote(req.ProjectID))
+	} else if req.Name != "" {
+		flags = append(flags, "--name", shellQuote(req.Name))
+	}
+	if req.RootPath != "" {
+		flags = append(flags, "--root", shellQuote(req.RootPath))
+	}
+	flags = append(flags, "--developer", shellQuote(req.Developer.Name))
+	if req.Developer.Version != "" {
+		flags = append(flags, "--developer-version", shellQuote(req.Developer.Version))
+	}
+	if req.Coordinator.Name != "" {
+		flags = append(flags, "--coordinator", shellQuote(req.Coordinator.Name))
+		if req.Coordinator.Version != "" {
+			flags = append(flags, "--coordinator-version", shellQuote(req.Coordinator.Version))
+		}
+	}
+	if req.Review != nil && req.Review.Name != "" {
+		flags = append(flags, "--review", shellQuote(req.Review.Name))
+		if req.Review.Version != "" {
+			flags = append(flags, "--review-version", shellQuote(req.Review.Version))
+		}
+	}
+	if req.ExpectedHead != "" {
+		flags = append(flags, "--expected-head", shellQuote(req.ExpectedHead))
+	}
+	if req.ExpectedRepoCommonDir != "" {
+		flags = append(flags, "--expected-repo-common-dir", shellQuote(req.ExpectedRepoCommonDir))
+	}
+	if req.ExpectedObjectFormat != "" {
+		flags = append(flags, "--expected-object-format", shellQuote(req.ExpectedObjectFormat))
+	}
+	flags = appendConnectionRecoveryFlags(flags, endpoint, tokenFile)
+	_, _ = fmt.Fprintf(errOut, "Для безопасного повтора привязки с тем же ключом выполните:\n  artelctl projects attach %s\n", strings.Join(flags, " "))
 }
 
 func runOptionalAttachSmoke(ctx context.Context, client *artelClient, projID string, reader *bufio.Reader, nonInteractive bool, out, errOut io.Writer) int {
@@ -540,14 +608,17 @@ func runTaskCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	defer client.close()
 
-	proj, rc := resolveOrAttachRunProject(ctx, client, opts, gitInfo, promptReader, out, errOut)
+	proj, readiness, rc := resolveOrAttachRunProject(ctx, client, opts, gitInfo, promptReader, out, errOut)
 	if rc != 0 {
 		return rc
 	}
-	if opts.team {
-		if rc := verifyTeamCoordinatorReady(ctx, client, proj.ID, errOut); rc != 0 {
-			return rc
-		}
+	if opts.team && !readiness.Configured.CoordinatorProfileConfigured {
+		_, _ = fmt.Fprintln(errOut, "artel run: режим --team недоступен — у проекта не настроен профиль координатора (уберите --team или настройте координатор)")
+		return 1
+	}
+	if readiness.Configured.BindingSource == app.BindingSourceDurableInvalid || !readiness.Ready {
+		_, _ = fmt.Fprintf(errOut, "artel run: проект %s не готов к запуску (binding=%s; проверьте artelctl projects readiness --project %s)\n", proj.Name, readiness.Configured.BindingSource, proj.ID)
+		return 1
 	}
 	return submitRunRequest(ctx, client, proj, opts, expectedHead, out, errOut)
 }
@@ -569,20 +640,23 @@ func runTaskRecoveryReplay(ctx context.Context, opts runTaskOptions, promptReade
 	return submitRunRequest(ctx, client, app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}, opts, opts.expectedHead, out, errOut)
 }
 
-func resolveOrAttachRunProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, promptReader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, int) {
+func resolveOrAttachRunProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, promptReader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, app.ProjectReadinessReport, int) {
 	projects, err := client.listProjects(ctx)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить список проектов: %v\n", err)
-		return app.ProjectSummary{}, 1
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	proj, found := findProjectByRoot(projects, gitInfo.root)
 	if !found {
 		return attachUnboundProject(ctx, client, opts, gitInfo, nil, promptReader, out, errOut)
 	}
 	var readiness app.ProjectReadinessReport
-	if err := client.getJSON(ctx, "/v1/projects/"+proj.ID+"/readiness", &readiness); err == nil &&
-		readiness.Configured.BindingSource == app.BindingSourceNone {
+	if err := client.getJSON(ctx, "/v1/projects/"+proj.ID+"/readiness", &readiness); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось проверить готовность проекта %s: %v\n", proj.Name, err)
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
+	}
+	if readiness.Configured.BindingSource == app.BindingSourceNone {
 		return attachUnboundProject(ctx, client, opts, gitInfo, &proj, promptReader, out, errOut)
 	}
-	return proj, 0
+	return proj, readiness, 0
 }

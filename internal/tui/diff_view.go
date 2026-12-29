@@ -189,6 +189,7 @@ func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []st
 		lines = append(lines, styledLine{text: "  (изменений нет или все пути скрыты)", style: ansiDim})
 		return sliceScrolledLines(lines, cur, bodyHeight)
 	}
+	wrapW := max(16, width-1)
 	for _, rawLine := range strings.Split(p.Patch, "\n") {
 		style := ""
 		switch {
@@ -201,9 +202,35 @@ func renderRequestDiffBody(s *State, cur *ViewFrame, width, bodyHeight int) []st
 		case strings.HasPrefix(rawLine, "-"):
 			style = ansiRed
 		}
-		lines = append(lines, styledLine{text: " " + SanitizePreservingSpaces(RedactSecret(rawLine, s.Secret)), style: style})
+		clean := SanitizePreservingSpaces(RedactSecret(rawLine, s.Secret))
+		for _, seg := range wrapDiffPatchLine(clean, wrapW) {
+			lines = append(lines, styledLine{text: " " + seg, style: style})
+		}
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func wrapDiffPatchLine(s string, maxWidth int) []string {
+	if s == "" || DisplayWidth(s) <= maxWidth {
+		return []string{s}
+	}
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	for _, r := range s {
+		rw := DisplayWidth(string(r))
+		if curW > 0 && curW+rw > maxWidth {
+			out = append(out, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+		cur.WriteRune(r)
+		curW += rw
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 func formatRequestDiffFooter(d *RequestDiffDetail, width int) string {

@@ -132,7 +132,7 @@ func fetchAllKanbanStatusPages(ctx context.Context, client *artelClient, baseQue
 		if pageIdx == 0 {
 			combined = page
 		} else {
-			combined.Tasks = append(combined.Tasks, page.Tasks...)
+			combined.Tasks = mergeKanbanStatusTasks(combined.Tasks, page.Tasks)
 			combined.Truncated = page.Truncated
 			combined.NextAfter = page.NextAfter
 		}
@@ -144,6 +144,27 @@ func fetchAllKanbanStatusPages(ctx context.Context, client *artelClient, baseQue
 		after = page.NextAfter
 	}
 	return combined, nil
+}
+
+// mergeKanbanStatusTasks deduplicates across page snapshots by stable item ID,
+// keeping the newer observation when a task transitions between open and closed
+// tiers between paginated requests.
+func mergeKanbanStatusTasks(existing, incoming []store.KanbanTaskItem) []store.KanbanTaskItem {
+	idxByID := make(map[string]int, len(existing)+len(incoming))
+	out := make([]store.KanbanTaskItem, 0, len(existing)+len(incoming))
+	for _, it := range existing {
+		idxByID[it.ID] = len(out)
+		out = append(out, it)
+	}
+	for _, it := range incoming {
+		if prevIdx, ok := idxByID[it.ID]; ok {
+			out[prevIdx] = it
+			continue
+		}
+		idxByID[it.ID] = len(out)
+		out = append(out, it)
+	}
+	return out
 }
 
 type statusRequestRow struct {

@@ -113,6 +113,12 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	// 2. artel accept #12 on clean fast-forward checkout prints git -C <quoted-root> merge --ff-only <full-sha> + follow-up ancestor warning, without modifying HEAD.
 	out.Reset()
 	errOut.Reset()
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	// #nosec G304 -- test reads .git/index inside t.TempDir().
+	indexBefore, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if rc := acceptCmd([]string{"--root", repoDir, "--token-file", tokFile, "12"}, &out, &errOut); rc != 0 {
 		t.Fatalf("accept ff rc=%d err=%q", rc, errOut.String())
 	}
@@ -121,6 +127,10 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	}
 	if curHead := runGitInDir(t, repoDir, "rev-parse", "HEAD"); curHead != baseSHA {
 		t.Fatalf("accept mutated HEAD: %s -> %s", baseSHA, curHead)
+	}
+	// #nosec G304 -- test reads .git/index inside t.TempDir().
+	if indexAfter, err := os.ReadFile(indexPath); err != nil || !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatalf("accept mutated .git/index on read-only path (err=%v)", err)
 	}
 
 	assertAcceptRejectionsAndDivergence(t, repoDir, tokFile, resultSHA)
@@ -136,7 +146,7 @@ func assertAcceptRejectionsAndDivergence(t *testing.T, repoDir, tokFile, resultS
 	out.Reset()
 	errOut.Reset()
 	otherRepo, _ := initTempGitRepoForArtelTest(t)
-	if rc := acceptCmd([]string{"12", "--root", otherRepo, "--token-file", tokFile}, &out, &errOut); rc != 1 || strings.Contains(out.String(), "git merge") {
+	if rc := acceptCmd([]string{"12", "--root", otherRepo, "--token-file", tokFile}, &out, &errOut); rc != 1 || strings.Contains(out.String(), "merge --") {
 		t.Fatalf("foreign repo must fail without printing command: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 	}
 
@@ -145,7 +155,7 @@ func assertAcceptRejectionsAndDivergence(t *testing.T, repoDir, tokFile, resultS
 	}
 	out.Reset()
 	errOut.Reset()
-	if rc := acceptCmd([]string{"--root", repoDir, "--token-file", tokFile, "12"}, &out, &errOut); rc != 1 || strings.Contains(out.String(), "git merge") {
+	if rc := acceptCmd([]string{"--root", repoDir, "--token-file", tokFile, "12"}, &out, &errOut); rc != 1 || strings.Contains(out.String(), "merge --") {
 		t.Fatalf("dirty tree must fail without printing command: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 	}
 	_ = os.Remove(filepath.Join(repoDir, "dirty.txt"))
@@ -170,7 +180,7 @@ func assertAcceptRejectionsAndDivergence(t *testing.T, repoDir, tokFile, resultS
 	if rc := acceptCmd([]string{"--root", repoDir, "--token-file", tokFile, "12"}, &out, &errOut); rc != 0 {
 		t.Fatalf("accept already contained rc=%d err=%q", rc, errOut.String())
 	}
-	if strings.Contains(out.String(), "git merge ") || !strings.Contains(out.String(), "уже содержится") {
+	if strings.Contains(out.String(), "merge --") || !strings.Contains(out.String(), "уже содержится") {
 		t.Fatalf("already-contained result must not suggest merging again:\n%s", out.String())
 	}
 }

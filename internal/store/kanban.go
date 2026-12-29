@@ -917,24 +917,49 @@ func isKanbanRequestIndependentlyVerified(req domain.Request, latestRev *Overvie
 }
 
 // loadKanbanDeliveredRequestMapTx confirms post-done delivery strictly for each
-// request's exact result revision (merged merge-train item, flow_units delivered
-// matching current_request_id + result.revision, or succeeded merge/release
-// delivery unit — never PR creation or another attempt's delivery, #632).
-// markMergeTrainDeliveredRequestsTx marks only requests that actually
-// contributed to a merged merge_train_item using the exact same
-// resolveMergeTrainContinuationRangeTx semantics as candidate assembly and
-// Flow delivery sync (never marking attach-fix superseded requests or
-// unattached continuation ancestors as delivered).
-func markMergeTrainDeliveredRequestsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, out map[string]bool) error {
-	reqSet := make(map[string]bool, len(reqIDs))
-	for _, id := range reqIDs {
+// markMergeTrainDeliveredRequestsTx marks only requests in doneReqIDs that
+// fall inside a merged merge_train_item's contributing range as resolved by
+// resolveMergeTrainContinuationRangeTx (excluding attach-fix superseded
+// requests and continuation ancestors outside the merged contributing range).
+// Queries only merged items referencing doneReqIDs or their continuation
+// descendants so read cost stays bounded to the requested page.
+func markMergeTrainDeliveredRequestsTx(ctx context.Context, tx *sql.Tx, doneReqIDs []string, out map[string]bool) error {
+	if len(doneReqIDs) == 0 {
+		return nil
+	}
+	reqSet := make(map[string]bool, len(doneReqIDs))
+	for _, id := range doneReqIDs {
 		reqSet[id] = true
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT mt.id, mt.current_request_id
+	inSQL, args := sqlInClause(doneReqIDs)
+	hasCont, err := hasTable(ctx, tx, "request_continuations")
+	if err != nil {
+		return err
+	}
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders.
+	query := `SELECT mt.id, mt.current_request_id
 		FROM merge_train_items mt
 		JOIN work_requests mr ON mr.id = mt.current_request_id
 		WHERE mt.state='merged' AND mt.merged_revision != ''
-		  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))`)
+		  AND mt.current_request_id IN ` + inSQL + `
+		  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))`
+	if hasCont {
+		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
+		query = `WITH RECURSIVE candidate_desc(req_id) AS (
+			SELECT id FROM work_requests WHERE id IN ` + inSQL + `
+			UNION
+			SELECT rc.request_id FROM request_continuations rc
+			JOIN candidate_desc cd ON cd.req_id = rc.parent_request_id
+		)
+		SELECT mt.id, mt.current_request_id
+		FROM merge_train_items mt
+		JOIN work_requests mr ON mr.id = mt.current_request_id
+		WHERE mt.state='merged' AND mt.merged_revision != ''
+		  AND mt.current_request_id IN (SELECT req_id FROM candidate_desc)
+		  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))`
+	}
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders.
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -971,12 +996,46 @@ func markMergeTrainDeliveredRequestsTx(ctx context.Context, tx *sql.Tx, reqIDs [
 	return nil
 }
 
+// loadKanbanDeliveredRequestMapTx checks confirmed delivery for completed
+// requests matching the request's exact result revision (merged merge-train
+// contributor, flow_units owner_confirm_done, or succeeded merge/release
+// delivery unit — never local_close, PR creation, or another attempt's delivery).
 func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []string) (map[string]bool, error) {
 	out := make(map[string]bool)
 	if len(reqIDs) == 0 {
 		return out, nil
 	}
-	inSQL, args := sqlInClause(reqIDs)
+	rawInSQL, rawArgs := sqlInClause(reqIDs)
+	// Restrict to done requests with a recorded result revision so pages of open
+	// requests skip all delivery tables completely.
+	// #nosec G202 -- rawInSQL consists strictly of parameter placeholders.
+	doneRows, err := tx.QueryContext(ctx,
+		`SELECT id FROM work_requests
+		 WHERE id IN `+rawInSQL+`
+		   AND coalesce(json_extract(record,'$.state'),'') = 'done'
+		   AND coalesce(json_extract(record,'$.result.revision'),'') != ''`, rawArgs...)
+	if err != nil {
+		return nil, err
+	}
+	var doneIDs []string
+	for doneRows.Next() {
+		var id string
+		if err := doneRows.Scan(&id); err != nil {
+			_ = doneRows.Close()
+			return nil, err
+		}
+		doneIDs = append(doneIDs, id)
+	}
+	if err := doneRows.Err(); err != nil {
+		_ = doneRows.Close()
+		return nil, err
+	}
+	_ = doneRows.Close()
+	if len(doneIDs) == 0 {
+		return out, nil
+	}
+	inSQL, args := sqlInClause(doneIDs)
+	reqIDs = doneIDs
 	scanIDs := func(query string, qArgs []any) error {
 		rows, err := tx.QueryContext(ctx, query, qArgs...)
 		if err != nil {

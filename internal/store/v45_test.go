@@ -622,6 +622,48 @@ func TestKanbanDeliveryStageVerificationAndAttachFixSuperseded(t *testing.T) {
 		t.Fatalf("superseded initial_request_id A must NOT be labeled delivered, got %q", stageByReq[reqA.ID])
 	}
 	assertDeliveryStageOwnerAndNonOwnerRead(t, s, reqB.ID)
+	assertUnattachedContinuationAncestorNotDelivered(t, s, proj, now, mkDone)
+}
+
+func assertUnattachedContinuationAncestorNotDelivered(t *testing.T, s *Store, proj domain.Project, now time.Time, mkDone func(goal, rev string) domain.Request) {
+	t.Helper()
+	ctx := t.Context()
+	nowStr := now.Format(time.RFC3339Nano)
+	revC := strings.Repeat("4", 40)
+	revD := strings.Repeat("5", 40)
+	reqC := mkDone("unattached parent C", revC)
+	fuRes, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "follow-up", Actor: domain.RequestOwner, RequestID: reqC.ID}, uuid.NewV4().String(), RequestInput{Goal: "follow-up D"}, &RequestCommitGuard{
+		VerifiedFollowUpParent: &VerifiedFollowUpParent{
+			ParentRequestID: reqC.ID, ProjectID: proj.ID, ProjectRoot: proj.RootPath,
+			RepoCommonDir: filepath.Join(proj.RootPath, ".git"), ResultRevision: revC, BaseRevision: strings.Repeat("0", 40),
+		},
+	})
+	if err != nil {
+		t.Fatalf("follow-up D failed: %v", err)
+	}
+	var fuD domain.FollowUpCreateResult
+	_ = json.Unmarshal(fuRes.Body, &fuD)
+	completeCloseAndFollowUpV45(t, s, proj, fuD.Request, revD, now)
+	mtD := uuid.NewV4().String()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO merge_train_items(
+		id,project_id,repo_queue_key,target_branch,initial_request_id,current_request_id,
+		delivery_branch,source_request_revision,state,merged_revision,enqueued_at,created_at,updated_at
+	) VALUES(?,?,?,?,?,?,?,?,'merged',?,?,?,?)`,
+		mtD, proj.ID, "repo:key", "main", fuD.Request.ID, fuD.Request.ID, "artel/mr/"+mtD, revD, strings.Repeat("8", 40), nowStr, nowStr, nowStr,
+	); err != nil {
+		t.Fatal(err)
+	}
+	kbCD, err := s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: proj.ID, Closed: "all", Limit: 50, AsOf: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageCD := map[string]string{}
+	for _, it := range kbCD.Tasks {
+		stageCD[it.RequestID] = it.DeliveryStage
+	}
+	if stageCD[fuD.Request.ID] != domain.KanbanDeliveryStageDelivered || stageCD[reqC.ID] == domain.KanbanDeliveryStageDelivered {
+		t.Fatalf("unattached continuation ancestor C must stay non-delivered when only D merged: C=%q D=%q", stageCD[reqC.ID], stageCD[fuD.Request.ID])
+	}
 }
 
 func assertDeliveryStageOwnerAndNonOwnerRead(t *testing.T, s *Store, reqID string) {

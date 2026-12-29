@@ -1729,19 +1729,20 @@ runtime instructions; this stable page remains the entry point.
 Build with `make build`, which produces `build/bin/artel` (unified owner CLI with embedded TUI) and `build/bin/arteltui` alongside `arteld` and `artelctl`. Launch in any standard interactive terminal (TTY):
 
 ```sh
-# Unified owner CLI (opens Kanban TUI with no arguments, or runs day-to-day commands):
+# Unified owner CLI (opens Kanban TUI with no arguments, or runs day-to-day commands inside $REPO):
+export ARTEL="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/artel" ARTELTUI="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/arteltui"
 export ARTEL_TOKEN_FILE="$ARTEL_TOKEN"
-./build/bin/artel --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-./build/bin/artel run "Add validation for empty config"
-./build/bin/artel status
-./build/bin/artel diff 1
-./build/bin/artel accept 1
-./build/bin/artel rework 1 "Handle missing trailing slash"
-./build/bin/artel retry 1 --agent dev-alt
+"$ARTEL" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+"$ARTEL" run --root "$REPO" "Add validation for empty config"
+"$ARTEL" status --root "$REPO"
+"$ARTEL" diff 1
+"$ARTEL" accept 1 --root "$REPO"
+"$ARTEL" rework 1 "Handle missing trailing slash"
+"$ARTEL" retry 1 --agent dev-alt
 # Standalone TUI entrypoint (equivalent to `artel` with no subcommand):
-./build/bin/arteltui --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+"$ARTELTUI" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 # Explicit owner write mode (opt-in; default remains strictly read-only):
-./build/bin/artel --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --write
+"$ARTEL" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --write
 ```
 
 `arteld --help` / `-h` and `arteld --version` exit `0` immediately before daemon discovery, SQLite open, or socket bind, sharing `internal/version` with `artel`, `artelctl`, `arteltui`, and `artel-efficiency`.

@@ -112,7 +112,7 @@ func probeDaemon(ctx context.Context, endpoint, tokenFile string) (*artelClient,
 	}
 	client := &artelClient{
 		conn:  conn,
-		http:  conn.HTTPClient(0),
+		http:  conn.HTTPClient(artelSmokeHTTPTimeout),
 		token: token,
 	}
 	var health map[string]any

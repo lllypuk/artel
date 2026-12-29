@@ -200,14 +200,16 @@ func inspectCheckoutAndPrintAcceptCommand(
 }
 
 func checkAcceptReadOnlyFiltersAndCleanTree(ctx context.Context, repoRoot string, errOut io.Writer) int {
-	if filterOut, filterRC, filterErr := runReadOnlyGitNoLock(ctx, repoRoot, "config", "--local", "--get-regexp", `^filter\..*\.(clean|process)$`); filterErr == nil && strings.TrimSpace(filterOut) != "" {
-		_, _ = fmt.Fprintln(errOut, "artel accept: в локальной конфигурации Git заданы внешние фильтры (filter.*.clean/process) — read-only проверка git status заблокирована")
-		return 1
-	} else if filterErr != nil && filterRC != 1 {
-		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить локальную конфигурацию фильтров Git: %v\n", filterErr)
+	cfgOut, _, cfgErr := runReadOnlyGitNoLock(ctx, repoRoot, "config", "--list", "-z")
+	if cfgErr != nil {
+		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить эффективную конфигурацию Git: %v\n", cfgErr)
 		return 1
 	}
-	statusOut, _, err := runReadOnlyGitNoLock(ctx, repoRoot, "status", "--porcelain", "--untracked-files=normal")
+	if hasActiveGitContentFilter(cfgOut) {
+		_, _ = fmt.Fprintln(errOut, "artel accept: в эффективной конфигурации Git заданы внешние фильтры (filter.*.clean/process/smudge) — read-only проверка git status заблокирована")
+		return 1
+	}
+	statusOut, _, err := runReadOnlyGitNoLock(ctx, repoRoot, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=dirty")
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить чистоту рабочего дерева: %v\n", err)
 		return 1
@@ -217,6 +219,32 @@ func checkAcceptReadOnlyFiltersAndCleanTree(ctx context.Context, repoRoot string
 		return 1
 	}
 	return 0
+}
+
+func hasActiveGitContentFilter(nulList string) bool {
+	effective := make(map[string]string)
+	for _, entry := range strings.Split(nulList, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(entry, "\n")
+		if !ok {
+			key, val, ok = strings.Cut(entry, "=")
+		}
+		if !ok {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(key))
+		if strings.HasPrefix(k, "filter.") && (strings.HasSuffix(k, ".clean") || strings.HasSuffix(k, ".process") || strings.HasSuffix(k, ".smudge")) {
+			effective[k] = strings.TrimSpace(val)
+		}
+	}
+	for _, v := range effective {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyAcceptRevisionAncestry returns (isFF, code) where code=-1 means already contained (exit 0).

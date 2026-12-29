@@ -192,7 +192,7 @@ func (s *State) applyKanbanActionWriteLoad(m *WriteModalState, res WriteLoadResu
 	if m.Kind == WriteKindFollowUp {
 		if res.RequestState != "done" || res.RequestResult == nil || res.RequestResult.Revision == "" {
 			m.ConflictReloadPending = false
-			m.ConflictReloadSucceeded = true
+			m.ConflictReloadSucceeded = false
 			m.Stage = WriteStageConflict
 			m.ErrorMessage = "Follow-up доступен только для завершённой (done) задачи с проверенной ревизией."
 			m.StatusMessage = "Текущее состояние: " + requestStateRU(res.RequestState) + " (POST не отправлялся)."
@@ -371,11 +371,22 @@ func appendKanbanActionConfirmLines(lines []styledLine, m *WriteModalState, widt
 		profName = m.SwitchProfiles[m.SelectedOptionIdx].Name
 		profVer = m.SwitchProfiles[m.SelectedOptionIdx].Version
 	}
-	lines = append(lines,
-		styledLine{text: fmt.Sprintf("  Действие: switch-executor (%s) → %s (digest %s)", scopeDesc, SanitizeInline(profName), ShortID(profVer)), style: ansiBoldGrn},
-	)
+	lines = append(lines, styledLine{text: "  Действие: switch-executor (переключение ACP-исполнителя)", style: ansiBoldGrn})
+	for _, wl := range WrapText("Цель: "+scopeDesc, max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl})
+	}
+	for _, wl := range WrapText("Профиль: "+SanitizeInline(profName), max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl, style: ansiBoldGrn})
+	}
+	if profVer != "" {
+		for _, wl := range WrapText("Digest: "+profVer, max(10, width-2)) {
+			lines = append(lines, styledLine{text: "  " + wl, style: ansiDim})
+		}
+	}
 	if m.TargetBlockEventID != "" {
-		lines = append(lines, styledLine{text: "  Ожидаемый ACP block_event_id: " + m.TargetBlockEventID})
+		for _, wl := range WrapText("Ожидаемый ACP block_event_id: "+m.TargetBlockEventID, max(10, width-2)) {
+			lines = append(lines, styledLine{text: "  " + wl, style: ansiYellow})
+		}
 	}
 	return lines
 }

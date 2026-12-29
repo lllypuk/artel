@@ -69,6 +69,9 @@ func collectActiveDeliveryRequestIDsTx(ctx context.Context, tx *sql.Tx) ([]strin
 		if err := addRows(q); err != nil {
 			return nil, err
 		}
+		if err := addActiveMergeTrainContributorsTx(ctx, tx, seen); err != nil {
+			return nil, err
+		}
 	}
 
 	if hasDG, err := hasTable(ctx, tx, "delivery_groups"); err != nil {
@@ -104,6 +107,40 @@ func collectActiveDeliveryRequestIDsTx(ctx context.Context, tx *sql.Tx) ([]strin
 		out = append(out, id)
 	}
 	return out, nil
+}
+
+func addActiveMergeTrainContributorsTx(ctx context.Context, tx *sql.Tx, seen map[string]bool) error {
+	mtRows, err := tx.QueryContext(ctx, `SELECT id, current_request_id FROM merge_train_items WHERE state NOT IN ('merged','cancelled')`)
+	if err != nil {
+		return err
+	}
+	type activeMT struct{ id, cur string }
+	var activeItems []activeMT
+	for mtRows.Next() {
+		var it activeMT
+		if err := mtRows.Scan(&it.id, &it.cur); err != nil {
+			_ = mtRows.Close()
+			return err
+		}
+		activeItems = append(activeItems, it)
+	}
+	if err := mtRows.Err(); err != nil {
+		_ = mtRows.Close()
+		return err
+	}
+	_ = mtRows.Close()
+	for _, it := range activeItems {
+		_, _, contrib, err := resolveMergeTrainContinuationRangeTx(ctx, tx, it.id, it.cur)
+		if err != nil {
+			return err
+		}
+		for _, cid := range contrib {
+			if cid != "" {
+				seen[cid] = true
+			}
+		}
+	}
+	return nil
 }
 
 // recentClosedRequestPredicateTx builds the shared SQL visibility predicate for
