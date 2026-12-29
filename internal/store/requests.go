@@ -366,18 +366,26 @@ type RequestCommitGuard struct {
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
+	hashIn := in
+	if target.Action == "create" {
+		// Policy version pins guard fresh creates against concurrent binding/project
+		// updates without altering the semantic request payload or breaking replay
+		// when a caller retries with omitted or refreshed version preconditions.
+		hashIn.ExpectedProjectVersion = 0
+		hashIn.ExpectedBindingVersion = 0
+	}
 	var hash string
-	if target.Action == "approve-card" && in.DependsOn != nil && len(in.DependsOn) == 0 {
+	if target.Action == "approve-card" && hashIn.DependsOn != nil && len(hashIn.DependsOn) == 0 {
 		hash = observerHash(struct {
 			Target         RequestTarget
 			Input          RequestInput
 			ClearDependsOn bool
-		}{target, in, true})
+		}{target, hashIn, true})
 	} else {
 		hash = observerHash(struct {
 			Target RequestTarget
 			Input  RequestInput
-		}{target, in})
+		}{target, hashIn})
 	}
 	return Mutation{
 		Key:    key,

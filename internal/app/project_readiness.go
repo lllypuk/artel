@@ -299,22 +299,23 @@ func SummarizeProject(p domain.Project) ProjectSummary {
 // Check evaluates local readiness for projectID without launching external
 // adapters, revmux, or modifying Git/disk state.
 func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (ProjectReadinessReport, error) {
-	p, found, err := r.store.Project(ctx, projectID)
+	rep, _, _, _, _, err := r.checkWithState(ctx, projectID)
+	return rep, err
+}
+
+func (r *ProjectReadiness) checkWithState(ctx context.Context, projectID string) (ProjectReadinessReport, *ACPRuntimeSnapshot, acp.Project, bool, store.ProjectReadinessState, error) {
+	snap, state, found, err := r.syncedStateForProject(ctx, projectID)
 	if err != nil {
-		return ProjectReadinessReport{}, err
+		return ProjectReadinessReport{}, nil, acp.Project{}, false, store.ProjectReadinessState{}, err
 	}
 	if !found {
-		return ProjectReadinessReport{}, &domain.Error{Code: "not_found", Message: "project not found"}
+		return ProjectReadinessReport{}, nil, acp.Project{}, false, store.ProjectReadinessState{}, &domain.Error{Code: "not_found", Message: "project not found"}
 	}
-
-	snap, sqlBinding, hasBinding, bErr := r.syncedSnapshotForProject(ctx, p)
-	if bErr != nil {
-		return ProjectReadinessReport{}, bErr
-	}
+	p := state.Project
 	summary := SummarizeProject(p)
 	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, p.ID)
 	configured := buildConfiguredFromSnapshot(snap, p.ID, summary.ReviewMode, hasACPProj, acpProj)
-	attachBindingVersion(&configured, hasBinding, sqlBinding)
+	attachBindingVersion(&configured, state.HasBinding, state.Binding)
 
 	projectCheck := checkProjectActive(p)
 	manager := worktree.Manager{
@@ -336,13 +337,9 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}
 	_, bound := snap.Resolved.BoundProjects[p.ID]
 	acpCheck := r.buildACPCheck(snap, p.ID, bound, hasACPProj, acpProj, p.RootPath, wsInspect, boundaryRoots, rootErr)
-	applyStaleBindingSnapshotCheck(&acpCheck, snap, p.ID, hasBinding, sqlBinding)
+	applyStaleBindingSnapshotCheck(&acpCheck, snap, p.ID, state.HasBinding, state.Binding)
 	reviewCheck := r.buildReviewCheckWithRoots(snap, summary.ReviewMode, bound, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, boundaryRoots, wsInspect.GitRepository, rootErr)
-	reqChecks, reqErr := r.store.ProjectAcceptanceChecks(ctx, p.ID)
-	if reqErr != nil {
-		return ProjectReadinessReport{}, reqErr
-	}
-	verifierCheck, _ := r.buildVerifierPreflight(ctx, snap, p.RootPath, wsInspect.RepoCommonDir, wsInspect.HeadRevision, hasACPProj, acpProj, reqChecks, nil)
+	verifierCheck, _ := r.buildVerifierPreflight(ctx, snap, p.RootPath, wsInspect.RepoCommonDir, wsInspect.HeadRevision, hasACPProj, acpProj, state.AcceptanceChecks, nil)
 
 	ready := projectCheck.Status == CheckPass &&
 		wsCheck.Status == CheckPass &&
@@ -352,11 +349,11 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 
 	lastSmoke, smokeErr := r.buildLastSmokeSummary(ctx, p.ID, configured)
 	if smokeErr != nil {
-		return ProjectReadinessReport{}, smokeErr
+		return ProjectReadinessReport{}, nil, acp.Project{}, false, store.ProjectReadinessState{}, smokeErr
 	}
 	hasSandboxedRole := hasACPProj && ((acpProj.HasCoordinator() && acp.ProfileUsesSandbox(acpProj.Coordinator.Command)) ||
 		acp.ProfileUsesSandbox(acpProj.Developer.Command))
-	return ProjectReadinessReport{
+	rep := ProjectReadinessReport{
 		Ready:      ready,
 		Project:    summary,
 		Configured: configured,
@@ -370,21 +367,27 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		LastSmoke:        lastSmoke,
 		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
-	}, nil
+	}
+	return rep, snap, acpProj, hasACPProj, state, nil
 }
 
-func (r *ProjectReadiness) syncedSnapshotForProject(ctx context.Context, p domain.Project) (*ACPRuntimeSnapshot, domain.ProjectACPBinding, bool, error) {
+func (r *ProjectReadiness) syncedStateForProject(ctx context.Context, projectID string) (*ACPRuntimeSnapshot, store.ProjectReadinessState, bool, error) {
 	snap := r.snapshot()
-	sqlBinding, hasBinding, err := r.store.ProjectACPBinding(ctx, p.ID)
-	if err != nil {
-		return nil, domain.ProjectACPBinding{}, false, err
+	state, found, err := r.store.ProjectReadinessState(ctx, projectID)
+	if err != nil || !found {
+		return nil, store.ProjectReadinessState{}, found, err
 	}
-	if hasBinding && snap != nil && snap.ACPLoaded && r.runtime != nil && readinessSnapshotNeedsSync(snap, p, sqlBinding) {
+	if state.HasBinding && snap != nil && snap.ACPLoaded && r.runtime != nil && readinessSnapshotNeedsSync(snap, state.Project, state.Binding) {
 		if refreshed, rErr := r.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout); rErr == nil && refreshed != nil {
 			snap = refreshed
+			if reState, reFound, reErr := r.store.ProjectReadinessState(ctx, projectID); reErr != nil || !reFound {
+				return nil, store.ProjectReadinessState{}, reFound, reErr
+			} else {
+				state = reState
+			}
 		}
 	}
-	return snap, sqlBinding, hasBinding, nil
+	return snap, state, true, nil
 }
 
 func attachBindingVersion(configured *ProjectConfiguredSummary, hasBinding bool, sqlBinding domain.ProjectACPBinding) {

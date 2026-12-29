@@ -284,6 +284,7 @@ func TestReadinessStaleSnapshotAttachUpgradeAcceptanceGuardAndCreateVersionPin(t
 	}
 
 	assertReadinessStaleSnapshotAndCreateVersionPins(t, st, paths, instance, rt, readiness, svc, att, head1)
+	assertPreflightUsesSynchronizedBindingInPostCommitGap(t, readiness, svc, cat)
 }
 
 func assertReadinessStaleSnapshotAndCreateVersionPins(
@@ -359,5 +360,69 @@ func assertReadinessStaleSnapshotAndCreateVersionPins(
 		ExpectedBindingVersion: 2,
 	}); err == nil || !strings.Contains(err.Error(), "project policy changed") {
 		t.Fatalf("expected conflict on stale ExpectedProjectVersion, got %v", err)
+	}
+
+	// 4. Committed create with ExpectedProjectVersion/ExpectedBindingVersion MUST replay cleanly
+	//    with the same Idempotency-Key even when the caller omits those precondition fields on retry.
+	createKey := uuid.NewV4().String()
+	createdRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, createKey, store.RequestInput{
+		ProjectID:              att.Project.ID,
+		Goal:                   "Pinned create replay",
+		ExecutionMode:          domain.ExecutionModeDirect,
+		ExpectedHead:           head1,
+		ExpectedProjectVersion: att.Project.Version,
+		ExpectedBindingVersion: 2,
+	})
+	if err != nil {
+		t.Fatalf("pinned create failed: %v", err)
+	}
+	replayedRes, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, createKey, store.RequestInput{
+		ProjectID:     att.Project.ID,
+		Goal:          "Pinned create replay",
+		ExecutionMode: domain.ExecutionModeDirect,
+		ExpectedHead:  head1,
+	})
+	if err != nil || string(replayedRes.Body) != string(createdRes.Body) {
+		t.Fatalf("committed replay without version pins failed or diverged: err=%v got=%s want=%s", err, replayedRes.Body, createdRes.Body)
+	}
+}
+
+func assertPreflightUsesSynchronizedBindingInPostCommitGap(
+	t *testing.T,
+	readiness *app.ProjectReadiness,
+	svc *app.ProjectAttachmentService,
+	cat runtimeTestCatalog,
+) {
+	t.Helper()
+	repo2, head2 := initCleanGitRepoDir(t, t.TempDir(), "repo-preflight-gap")
+	attRes, err := svc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		Name:           "preflight-gap",
+		RootPath:       repo2,
+		ExpectedHead:   head2,
+		Developer:      app.AttachProfileSelection{Name: "dev", Version: cat.dev.Version()},
+		DeliveryChecks: &app.AttachProfileSelection{Name: "checks", Version: cat.checks.Version()},
+	})
+	if err != nil {
+		t.Fatalf("Attach preflight-gap: %v", err)
+	}
+	var att domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(attRes.Body, &att); err != nil {
+		t.Fatal(err)
+	}
+	var gapPreflight app.ProjectPreflightReport
+	app.SetAttachAfterCommitHookForTest(svc, func(hookCtx context.Context) error {
+		var pErr error
+		gapPreflight, pErr = readiness.Preflight(hookCtx, att.Project.ID, []string{"unit"})
+		return pErr
+	})
+	if _, err := svc.UpdateBinding(t.Context(), uuid.NewV4().String(), http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 1,
+		ClearDeliveryChecks:    true,
+	}); err != nil {
+		t.Fatalf("UpdateBinding clear delivery_checks: %v", err)
+	}
+	app.SetAttachAfterCommitHookForTest(svc, nil)
+	if gapPreflight.Ready {
+		t.Fatalf("Preflight --check unit during post-commit gap after clearing delivery_checks MUST NOT report ready=true: %+v", gapPreflight)
 	}
 }

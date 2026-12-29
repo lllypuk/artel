@@ -18,20 +18,22 @@ import (
 )
 
 type runRevmuxFixture struct {
-	mu             sync.Mutex
-	projID         string
-	repoDir        string
-	existing       *app.ProjectSummary
-	bindingSrc     app.BindingSource
-	bindingVer     int64
-	reviewMode     domain.ReviewMode
-	reviewProf     *domain.ProfileRef
-	checksProf     *domain.ProfileRef
-	catalog        app.ACPProfileCatalogResponse
-	lastAttach     *app.AttachProjectRequest
-	lastCreateBody map[string]any
-	receipts       map[string]bool
-	createCalled   int
+	mu                  sync.Mutex
+	projID              string
+	repoDir             string
+	existing            *app.ProjectSummary
+	bindingSrc          app.BindingSource
+	bindingVer          int64
+	reviewMode          domain.ReviewMode
+	reviewProf          *domain.ProfileRef
+	checksProf          *domain.ProfileRef
+	catalog             app.ACPProfileCatalogResponse
+	lastAttach          *app.AttachProjectRequest
+	lastCreateBody      map[string]any
+	receipts            map[string]bool
+	readinessBindingVer int64
+	smokeCalled         int
+	createCalled        int
 }
 
 func (f *runRevmuxFixture) handler() http.HandlerFunc {
@@ -50,53 +52,12 @@ func (f *runRevmuxFixture) handler() http.HandlerFunc {
 		case r.URL.Path == "/v1/acp/profiles":
 			_ = json.NewEncoder(w).Encode(f.catalog)
 		case r.URL.Path == "/v1/projects/attach" && r.Method == http.MethodPost:
-			var req app.AttachProjectRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			f.lastAttach = &req
-			mode := domain.ReviewModeCoordinator
-			if req.ReviewMode != nil {
-				mode = *req.ReviewMode
-			}
-			f.reviewMode = mode
-			f.bindingSrc = app.BindingSourceDurable
-			f.bindingVer = 1
-			if req.Review != nil {
-				f.reviewProf = &domain.ProfileRef{Name: req.Review.Name, Version: req.Review.Version}
-			}
-			if req.DeliveryChecks != nil {
-				f.checksProf = &domain.ProfileRef{Name: req.DeliveryChecks.Name, Version: req.DeliveryChecks.Version}
-			}
-			p := app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir, ReviewMode: mode, Version: 1}
-			f.existing = &p
-			_ = json.NewEncoder(w).Encode(map[string]any{"project": p})
+			f.handleAttach(w, r)
+		case r.URL.Path == "/v1/projects/"+f.projID+"/smoke" && r.Method == http.MethodPost:
+			f.smokeCalled++
+			_ = json.NewEncoder(w).Encode(domain.ProjectSmokeReport{OK: true})
 		case r.URL.Path == "/v1/projects/"+f.projID+"/readiness":
-			ver := f.bindingVer
-			var bv *int64
-			if ver > 0 {
-				bv = &ver
-			}
-			proj := app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir, ReviewMode: f.reviewMode, Version: 1}
-			if f.existing != nil {
-				proj = *f.existing
-			}
-			_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
-				Ready:   true,
-				Project: proj,
-				Configured: app.ProjectConfiguredSummary{
-					ReviewMode:                   f.reviewMode,
-					ReviewRequiredForNewRequests: f.reviewMode == domain.ReviewModeRevmux,
-					BindingSource:                f.bindingSrc,
-					BindingVersion:               bv,
-					DeveloperProfileConfigured:   true,
-					DeveloperProfile:             &domain.ProfileRef{Name: "dev-pi", Version: strings.Repeat("a", 64)},
-					ReviewProfile:                f.reviewProf,
-					DeliveryChecksProfile:        f.checksProf,
-					RevmuxConfigured:             f.reviewProf != nil,
-				},
-			})
+			f.handleReadiness(w)
 		case strings.HasPrefix(r.URL.Path, "/acp/v1/receipts/") && r.Method == http.MethodGet:
 			key := strings.TrimPrefix(r.URL.Path, "/acp/v1/receipts/")
 			_ = json.NewEncoder(w).Encode(store.MutationReceiptStatus{Found: f.receipts[key]})
@@ -110,6 +71,64 @@ func (f *runRevmuxFixture) handler() http.HandlerFunc {
 			http.NotFound(w, r)
 		}
 	}
+}
+
+func (f *runRevmuxFixture) handleAttach(w http.ResponseWriter, r *http.Request) {
+	var req app.AttachProjectRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.lastAttach = &req
+	mode := domain.ReviewModeCoordinator
+	if req.ReviewMode != nil {
+		mode = *req.ReviewMode
+	}
+	f.reviewMode = mode
+	f.bindingSrc = app.BindingSourceDurable
+	f.bindingVer = 1
+	if req.Review != nil {
+		f.reviewProf = &domain.ProfileRef{Name: req.Review.Name, Version: req.Review.Version}
+	}
+	if req.DeliveryChecks != nil {
+		f.checksProf = &domain.ProfileRef{Name: req.DeliveryChecks.Name, Version: req.DeliveryChecks.Version}
+	}
+	p := app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir, ReviewMode: mode, Version: 1}
+	f.existing = &p
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"project": p,
+		"binding": domain.ProjectACPBinding{ProjectID: f.projID, Version: 1},
+	})
+}
+
+func (f *runRevmuxFixture) handleReadiness(w http.ResponseWriter) {
+	ver := f.bindingVer
+	if f.readinessBindingVer > 0 {
+		ver = f.readinessBindingVer
+	}
+	var bv *int64
+	if ver > 0 {
+		bv = &ver
+	}
+	proj := app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir, ReviewMode: f.reviewMode, Version: 1}
+	if f.existing != nil {
+		proj = *f.existing
+	}
+	_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
+		Ready:   true,
+		Project: proj,
+		Configured: app.ProjectConfiguredSummary{
+			ReviewMode:                   f.reviewMode,
+			ReviewRequiredForNewRequests: f.reviewMode == domain.ReviewModeRevmux,
+			BindingSource:                f.bindingSrc,
+			BindingVersion:               bv,
+			DeveloperProfileConfigured:   true,
+			DeveloperProfile:             &domain.ProfileRef{Name: "dev-pi", Version: strings.Repeat("a", 64)},
+			ReviewProfile:                f.reviewProf,
+			DeliveryChecksProfile:        f.checksProf,
+			RevmuxConfigured:             f.reviewProf != nil,
+		},
+	})
 }
 
 func TestArtelRunDefaultsMandatoryRevmuxWhenAvailableAndGuardsDeliveryChecks(t *testing.T) {
@@ -158,6 +177,29 @@ func TestArtelRunDefaultsMandatoryRevmuxWhenAvailableAndGuardsDeliveryChecks(t *
 	}
 	if !strings.Contains(out.String(), "Проверки кандидата: не настроены (доступны: go-checks") {
 		t.Fatalf("expected available delivery_checks hint in preview, got:\n%s", out.String())
+	}
+
+	// Regression: if binding version advances between attach (v1) and readiness (v2)
+	// with unchanged project.version, artel run MUST fail closed with 0 smoke & 0 create POST.
+	fxDrift := &runRevmuxFixture{
+		projID:              uuid.NewV4().String(),
+		repoDir:             repoDir,
+		bindingSrc:          app.BindingSourceNone,
+		readinessBindingVer: 2,
+		catalog:             fx.catalog,
+	}
+	srvDrift := localtest.NewServer(t, fxDrift.handler())
+	t.Cleanup(srvDrift.Close)
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) { return localtest.Daemon(t, srvDrift.URL), nil }
+	out.Reset()
+	errOut.Reset()
+	if code := runTaskCmd([]string{
+		"--root", repoDir, "--endpoint", srvDrift.URL, "--token-file", tokPath, "Drift goal",
+	}, strings.NewReader("y\ny\n"), &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 when binding advances v1->v2 between attach and readiness, got %d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if fxDrift.smokeCalled != 0 || fxDrift.createCalled != 0 {
+		t.Fatalf("expected 0 smoke and 0 create POST on attach->readiness binding drift, smoke=%d create=%d", fxDrift.smokeCalled, fxDrift.createCalled)
 	}
 }
 

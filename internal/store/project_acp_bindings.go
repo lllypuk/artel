@@ -937,6 +937,14 @@ func (s *Store) projectACPBinding(ctx context.Context, projectID, root string) (
 			return domain.ProjectACPBinding{}, false, ErrACPNoLongerReady
 		}
 	}
+	b, found, err := loadProjectACPBindingTx(ctx, tx, projectID)
+	if err != nil {
+		return domain.ProjectACPBinding{}, false, err
+	}
+	return b, found, tx.Commit()
+}
+
+func loadProjectACPBindingTx(ctx context.Context, tx *sql.Tx, projectID string) (domain.ProjectACPBinding, bool, error) {
 	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
 	if err != nil || !hasBindings {
 		return domain.ProjectACPBinding{}, false, err
@@ -944,12 +952,49 @@ func (s *Store) projectACPBinding(ctx context.Context, projectID, root string) (
 	row := tx.QueryRowContext(ctx, selectProjectACPBindingColumns+" WHERE project_id=?", projectID)
 	b, err := scanProjectACPBinding(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.ProjectACPBinding{}, false, tx.Commit()
+		return domain.ProjectACPBinding{}, false, nil
 	}
 	if err != nil {
 		return domain.ProjectACPBinding{}, false, err
 	}
-	return b, true, tx.Commit()
+	return b, true, nil
+}
+
+// ProjectReadinessState holds a project's policy, optional durable ACP binding,
+// and required acceptance checks read from one consistent SQLite snapshot.
+type ProjectReadinessState struct {
+	Project          domain.Project
+	HasBinding       bool
+	Binding          domain.ProjectACPBinding
+	AcceptanceChecks []domain.AcceptanceCheckSpec
+}
+
+// ProjectReadinessState loads project metadata/policy, optional durable ACP
+// binding, and required acceptance checks in one read-only SQLite transaction.
+func (s *Store) ProjectReadinessState(ctx context.Context, projectID string) (ProjectReadinessState, bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ProjectReadinessState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	proj, found, err := loadProjectTx(ctx, tx, projectID)
+	if err != nil || !found {
+		return ProjectReadinessState{}, false, err
+	}
+	binding, hasBinding, err := loadProjectACPBindingTx(ctx, tx, projectID)
+	if err != nil {
+		return ProjectReadinessState{}, false, err
+	}
+	checks, err := loadProjectAcceptanceChecksTx(ctx, tx, projectID)
+	if err != nil {
+		return ProjectReadinessState{}, false, err
+	}
+	return ProjectReadinessState{
+		Project:          proj,
+		HasBinding:       hasBinding,
+		Binding:          binding,
+		AcceptanceChecks: checks,
+	}, true, tx.Commit()
 }
 
 // ListProjectACPBindings returns all stored project ACP bindings ordered by project ID.

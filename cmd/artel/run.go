@@ -517,7 +517,8 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 	}
 	attachKey := uuid.NewV4().String()
 	var attachResp struct {
-		Project app.ProjectSummary `json:"project"`
+		Project app.ProjectSummary       `json:"project"`
+		Binding domain.ProjectACPBinding `json:"binding"`
 	}
 	if err := client.postJSON(ctx, "/v1/projects/attach", attachKey, attachReq, &attachResp); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: ошибка привязки проекта: %v\n", err)
@@ -529,6 +530,9 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 		_, _ = fmt.Fprintf(errOut, "artel run: проект привязан, но readiness недоступен: %v\n", err)
 		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
+	if rc := verifyAttachedReadinessConsistency(attachResp.Project, attachResp.Binding, readiness, errOut); rc != 0 {
+		return app.ProjectSummary{}, app.ProjectReadinessReport{}, rc
+	}
 	if !readiness.Ready {
 		_, _ = fmt.Fprintf(errOut, "artel run: проект %s привязан, но не готов к запуску (проверьте artelctl projects readiness --project %s)\n", attachResp.Project.Name, attachResp.Project.ID)
 		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
@@ -538,7 +542,25 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 			return app.ProjectSummary{}, app.ProjectReadinessReport{}, rc
 		}
 	}
+	if attachResp.Binding.Version > 0 {
+		v := attachResp.Binding.Version
+		readiness.Configured.BindingVersion = &v
+	}
 	return attachResp.Project, readiness, 0
+}
+
+func verifyAttachedReadinessConsistency(proj app.ProjectSummary, binding domain.ProjectACPBinding, readiness app.ProjectReadinessReport, errOut io.Writer) int {
+	if proj.Version > 0 && readiness.Project.Version > 0 && readiness.Project.Version != proj.Version {
+		_, _ = fmt.Fprintf(errOut, "artel run: политика проекта %s изменилась сразу после привязки (version %d -> %d); повторите запуск\n",
+			proj.Name, proj.Version, readiness.Project.Version)
+		return 1
+	}
+	if binding.Version > 0 && (readiness.Configured.BindingVersion == nil || *readiness.Configured.BindingVersion != binding.Version) {
+		_, _ = fmt.Fprintf(errOut, "artel run: привязка проекта %s изменилась сразу после attach (ожидалась binding_version=%d); повторите запуск\n",
+			proj.Name, binding.Version)
+		return 1
+	}
+	return 0
 }
 
 func printAttachRecoveryHint(errOut io.Writer, attachKey string, req app.AttachProjectRequest, endpoint, tokenFile string) {
