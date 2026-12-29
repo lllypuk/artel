@@ -430,8 +430,19 @@ if __name__ == '__main__':
     if len(sys.argv) == 1 and not serial:
         _run_parallel_probes()
     else:
+        _cancel_sig = [0]
+
         def _child_signal(signum, _frame):
-            raise SystemExit(128 + signum)
+            if _cancel_sig[0] == 0:
+                _cancel_sig[0] = signum
+            # Raise KeyboardInterrupt (NOT SystemExit) so unittest aborts the
+            # whole suite immediately instead of catching it as one test error
+            # and continuing into subsequent probes.
+            raise KeyboardInterrupt()
+
         signal.signal(signal.SIGTERM, _child_signal)
         signal.signal(signal.SIGINT, _child_signal)
-        unittest.main()
+        try:
+            unittest.main()
+        except KeyboardInterrupt:
+            raise SystemExit(128 + (_cancel_sig[0] or signal.SIGINT))

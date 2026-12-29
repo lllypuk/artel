@@ -1995,6 +1995,8 @@ if __name__ == "__main__":
     cli_args = parser.parse_args()
 
     if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
+        if cli_args.workdir is not None:
+            parser.error("--workdir requires --group or E2E_JOBS=1")
         run_parallel_groups(
             __file__,
             BIN,

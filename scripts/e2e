@@ -319,7 +319,10 @@ def build_suites(root, parallel=False):
         }
         q_tests.sort(key=lambda t: (priority.get(t, 10), t))
         for tname in q_tests:
-            suites.append((f"questions:{tname.split('.', 1)[1]}", ["python3", "-B", questions_pty, tname], 120.0))
+            # The historical compatibility test builds old Go binaries (180s internal build budget)
+            # before running two real daemon/Pi scenarios, so keep the full 240s suite budget.
+            q_timeout = 240.0 if tname == "OwnerQuestions.test_actual_base_extension_and_old_daemon_compatibility" else 120.0
+            suites.append((f"questions:{tname.split('.', 1)[1]}", ["python3", "-B", questions_pty, tname], q_timeout))
     else:
         suites.append(("questions_pty", ["python3", "-B", questions_pty], 240.0))
 
@@ -362,12 +365,15 @@ def run_isolated_suite(supervisor, root, with_binaries, env, name, cmd, timeout_
 
 
 def main():
+    orig_cwd = os.getcwd()
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
     external_cache = None
     argv = sys.argv[1:]
     if len(argv) == 2 and argv[0] == "--from-cache":
-        external_cache = Path(argv[1]).resolve()
+        # Preserve the final path component (do not resolve symlinks here) while
+        # resolving relative arguments against the caller's original cwd.
+        external_cache = os.path.normpath(os.path.join(orig_cwd, argv[1]))
     elif argv:
         sys.stderr.write("usage: scripts/e2e [--from-cache DIR]\n")
         return 2
@@ -395,6 +401,9 @@ def main():
             return rc
 
         preset_bin_dir = env.get("ARTEL_TEST_BIN_DIR", "").strip()
+        if external_cache is not None and preset_bin_dir:
+            sys.stderr.write("scripts/e2e: cannot combine --from-cache with preset ARTEL_TEST_BIN_DIR\n")
+            return 2
         is_parallel = not preset_bin_dir and jobs > 1
         suites = build_suites(root, parallel=is_parallel)
 

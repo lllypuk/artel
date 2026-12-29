@@ -110,7 +110,16 @@ def terminate_group(proc, grace_s=DEFAULT_KILL_GRACE_S):
             pass
 
 
-def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float, label: str, prefix: str):
+def run_parallel_groups(
+    script_path,
+    src_bin: Path,
+    groups,
+    *,
+    timeout_s: float,
+    label: str,
+    prefix: str,
+    timeout_by_group=None,
+):
     lock = threading.Lock()
     active_procs = set()
     aborted = threading.Event()
@@ -159,7 +168,8 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
             rt = threading.Thread(target=_reader, daemon=True)
             rt.start()
             timed_out = False
-            deadline = time.monotonic() + timeout_s
+            grp_timeout = timeout_by_group.get(group, timeout_s) if timeout_by_group else timeout_s
+            deadline = time.monotonic() + grp_timeout
             while proc.poll() is None:
                 if aborted.is_set():
                     terminate_group(proc)
@@ -180,7 +190,7 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
             rt.join(timeout=3.0)
             out = "".join(chunks)
             if timed_out:
-                out += f"\n{label} --group {group} timed out after {timeout_s:.0f}s\n"
+                out += f"\n{label} --group {group} timed out after {grp_timeout:.1f}s\n"
                 rc = 124
             return group, rc, out, timed_out
         finally:

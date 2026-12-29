@@ -383,6 +383,10 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
     bin_cache.mkdir(mode=0o700)
     log_dir = run_dir / "logs"
     log_dir.mkdir(mode=0o700)
+    # Short private temporary root inside run_dir so canceled E2E suites never
+    # leave fixture workdirs/DBs/credentials behind outside supervisor cleanup.
+    e2e_tmp = run_dir / "t"
+    e2e_tmp.mkdir(mode=0o700)
 
     try:
         plan = plan_builder(root, bin_cache, lint_bin)
@@ -405,7 +409,7 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
 
         # Sequential mode when E2E_JOBS=1.
         if e2e_jobs == 1:
-            seq_env = dict(env, E2E_JOBS="1", ARTEL_E2E_KILL_GRACE_S="2.5")
+            seq_env = dict(env, E2E_JOBS="1", ARTEL_E2E_KILL_GRACE_S="2.5", TMPDIR=str(e2e_tmp))
             seq_steps = [
                 *plan["fast"],
                 (bin_cache_name, bin_cache_cmd),
@@ -442,8 +446,9 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
             *[n for n, _ in e2e_specs],
         ]
         # Give nested scripts/e2e a strictly shorter SIGTERM grace (2.5s) than
-        # outer run-check (5.0s) so inner supervisors can escalate & clean up first.
-        e2e_env = dict(env, E2E_JOBS=str(min(e2e_jobs, 12)), ARTEL_E2E_KILL_GRACE_S="2.5")
+        # outer run-check (5.0s) so inner supervisors can escalate & clean up first,
+        # and contain all suite temporary directories inside run_dir/t.
+        e2e_env = dict(env, E2E_JOBS=str(min(e2e_jobs, 12)), ARTEL_E2E_KILL_GRACE_S="2.5", TMPDIR=str(e2e_tmp))
         e2e_sem = threading.Semaphore(e2e_jobs)
         phase1_workers = max(8, min(16, e2e_jobs + 4))
 

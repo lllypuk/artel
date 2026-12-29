@@ -151,8 +151,9 @@ sys.stdout.write("clean:" + os.environ.get("ARTEL_SENTINEL", ""))
 		t.Fatal(err)
 	}
 
-	callerEnv := []string{"PATH=/usr/bin:/bin", "ARTEL_SENTINEL=ok"}
-	origLen := len(callerEnv)
+	backing := []string{"PATH=/usr/bin:/bin", "ARTEL_SENTINEL=ok", "ARTEL_BEYOND_LEN=untouched"}
+	wantBacking := append([]string(nil), backing...)
+	callerEnv := backing[:2]
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	res, err := RunSupervisedCommand(ctx, SupervisedCommand{
@@ -166,7 +167,9 @@ sys.stdout.write("clean:" + os.environ.get("ARTEL_SENTINEL", ""))
 	if res.ExitCode != 0 || string(res.Stdout) != "clean:ok" || len(res.Stderr) != 0 {
 		t.Fatalf("unexpected command result: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
 	}
-	if len(callerEnv) != origLen {
-		t.Fatalf("callerEnv mutated: %v", callerEnv)
+	for i := range wantBacking {
+		if backing[i] != wantBacking[i] {
+			t.Fatalf("caller backing env[%d] mutated: got %q want %q", i, backing[i], wantBacking[i])
+		}
 	}
 }

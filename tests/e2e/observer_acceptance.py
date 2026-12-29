@@ -628,14 +628,14 @@ class Acceptance:
         self.observer_request('GET', 'context?runtime_id=' + live, status=401)
         count = len(self.record()['runtimes'])
         self.command('/fixture-wait')
-        # Observe the live bridge hitting the revoked observer endpoint (either GET /context
-        # or PUT /report carrying live's runtime_id in body) and receiving terminal 401.
+        # Observe both the live bridge hitting the revoked observer endpoint (GET /context
+        # or PUT /report) with 401 AND the live Pi runtime displaying terminal unauthorized status.
         self.wait(
             lambda: any(
                 ev[2] == 401 and (ev[4] == live or live in ev[1])
                 for ev in self.proxy_events[before_revoke_events:]
-            ),
-            'live bridge observed 401 revocation through proxy',
+            ) and b'unauthorized' in self.output,
+            'live bridge observed terminal 401 unauthorized through proxy',
             timeout=15,
         )
         assert len(self.record()['runtimes']) == count

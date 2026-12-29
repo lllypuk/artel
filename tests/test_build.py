@@ -190,6 +190,9 @@ class BuildTests(unittest.TestCase):
                 matched = [t for t in tests if rx.match(t)]
                 mode = os.environ.get("STUB_MODE", "")
                 if mode == "hang":
+                    hang_dir = os.environ.get("STUB_HANG_DIR")
+                    if hang_dir:
+                        Path(hang_dir, f"pid-{os.getpid()}").write_text(str(os.getpid()))
                     time.sleep(30)
                 if mode == "leak-pipe" and "TestStub0" in matched:
                     child = subprocess.Popen(["sleep", "30"], stdout=sys.stdout, stderr=sys.stderr)
@@ -226,6 +229,17 @@ class BuildTests(unittest.TestCase):
                     print("github.com/lllypuk/artel/internal/jsonwire\\t{pkg_notest}\\t0\\t0")
                     sys.exit(0)
                 if args and args[0] == "test" and "-c" not in args:
+                    expect_fixture = os.environ.get("STUB_EXPECT_FIXTURE_ENV", "")
+                    if expect_fixture:
+                        want_bc, want_db, want_sha = expect_fixture.split("|", 2)
+                        got = (
+                            os.environ.get("ARTEL_TEST_BIN_CACHE", ""),
+                            os.environ.get("ARTEL_TEST_BLANK_DB", ""),
+                            os.environ.get("ARTEL_TEST_BLANK_DB_SHA256", ""),
+                        )
+                        if got != (want_bc, want_db, want_sha):
+                            sys.stderr.write(f"serial fixture env mismatch: got={{got!r}} want={{(want_bc, want_db, want_sha)!r}}\\n")
+                            sys.exit(1)
                     sleep_s = float(os.environ.get("STUB_SERIAL_SLEEP", "0"))
                     if sleep_s > 0:
                         time.sleep(sleep_s)
@@ -370,6 +384,34 @@ class BuildTests(unittest.TestCase):
             self.assertIn("-parallel=1", seq_lines[0])
             self.assertNotIn("-gcflags=", seq_lines[0])
 
+            # Single-worker fallback must also forward explicit --bin-cache / --blank-db / --blank-db-sha256.
+            good_cli_cache = temp / "good-cli-cache"
+            good_cli_cache.mkdir(mode=0o700)
+            good_cli_cache.chmod(0o700)
+            for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
+                bp = good_cli_cache / name
+                bp.write_text("bin")
+                bp.chmod(0o700)
+            explicit_blank = str(temp / "explicit-blank.sqlite")
+            explicit_sha = "a" * 64
+            res_seq_fx = subprocess.run(
+                [
+                    "python3", "-B", str(ROOT / "scripts/run-go-tests"),
+                    "--bin-cache", str(good_cli_cache),
+                    "--blank-db", explicit_blank,
+                    "--blank-db-sha256", explicit_sha,
+                    "./...",
+                ],
+                cwd=ROOT,
+                env=dict(
+                    base_env,
+                    ARTEL_TEST_WORKERS="1",
+                    STUB_EXPECT_FIXTURE_ENV=f"{good_cli_cache}|{explicit_blank}|{explicit_sha}",
+                ),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res_seq_fx.returncode, 0, res_seq_fx.stdout + res_seq_fx.stderr)
+
             # --bin-cache with non-0700 directory must fail closed with exit code 2.
             bad_cli_cache = temp / "bad-cli-cache"
             bad_cli_cache.mkdir(mode=0o755)
@@ -458,18 +500,28 @@ class BuildTests(unittest.TestCase):
 
             # SIGTERM while additional shards remain queued (4 shards on 2 workers) must exit
             # promptly with signal status without deadlocking the results collector.
-            queued_pid_file = temp / "queued-shard.pid"
+            hang_dir = temp / "hang-markers"
+            hang_dir.mkdir(mode=0o700)
             with subprocess.Popen(
                 ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "./..."],
                 cwd=ROOT,
-                env=dict(base_env, STUB_MODE="hang", STUB_TEST_COUNT="20", STUB_LEAK_PID=str(queued_pid_file)),
+                env=dict(base_env, STUB_MODE="hang", STUB_TEST_COUNT="20", STUB_HANG_DIR=str(hang_dir)),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as proc:
                 try:
-                    time.sleep(0.35)
+                    # Wait until BOTH workers have genuinely entered their hanging shards
+                    # so the remaining 2 of 4 shards are provably queued when SIGTERM arrives.
+                    deadline = time.monotonic() + 10.0
+                    while len(list(hang_dir.iterdir())) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    markers = list(hang_dir.iterdir())
+                    self.assertGreaterEqual(len(markers), 2, "workers did not enter hanging shards")
+                    shard_pids = [int(m.read_text().strip()) for m in markers]
                     proc.send_signal(signal.SIGTERM)
                     proc.wait(timeout=10)
                     self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+                    for spid in shard_pids:
+                        self.assertFalse(_pid_is_live(spid), f"hanging shard {spid} survived SIGTERM")
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -887,7 +939,9 @@ class BuildTests(unittest.TestCase):
                 time.sleep(30)
             """))
 
-            # 1) Timeout path in a fresh interpreter with TMPDIR=pg_tmp (so tempfile.tempdir uses pg_tmp).
+            # 1) Deterministic timeout masking check in a fresh interpreter with TMPDIR=pg_tmp:
+            #    earlier-listed 'sibling' has a 30s deadline while later-listed 'hang' times out
+            #    at 0.5s, proving canceled 'sibling' cannot mask initiating timeout exit 124.
             pg_tmp = temp / "pg-tmp"
             pg_tmp.mkdir(mode=0o700)
             pg_tmp.chmod(0o700)
@@ -895,7 +949,8 @@ class BuildTests(unittest.TestCase):
                 f"import sys; from pathlib import Path; sys.path.insert(0, {str(ROOT / 'tests/e2e')!r}); "
                 f"import parallel_groups; parallel_groups.run_parallel_groups("
                 f"{str(stub_group_script)!r}, Path({str(stale_cache)!r}), ('sibling', 'hang'), "
-                f"timeout_s=0.6, label='stub', prefix='artel-pg')"
+                f"timeout_s=30.0, timeout_by_group={{'sibling': 30.0, 'hang': 0.5}}, "
+                f"label='stub', prefix='artel-pg')"
             )
             res_pg_to = subprocess.run(
                 ["python3", "-B", "-c", pg_runner_code],
@@ -903,7 +958,8 @@ class BuildTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertEqual(res_pg_to.returncode, 124, res_pg_to.stdout + res_pg_to.stderr)
-            self.assertIn("timed out", res_pg_to.stderr)
+            self.assertIn("--- FAIL stub --group hang (rc=124) ---", res_pg_to.stderr)
+            self.assertIn("--- CANCELED stub --group sibling", res_pg_to.stderr)
             recorded_wds = [Path(ln) for ln in seen_workdirs.read_text().splitlines() if ln.strip()]
             self.assertTrue(recorded_wds and all(wd.parent == pg_tmp for wd in recorded_wds), recorded_wds)
             self.assertTrue(child_pid_file.exists())
