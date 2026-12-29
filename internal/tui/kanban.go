@@ -409,6 +409,26 @@ func (s *State) ApplyKanbanTasks(upd KanbanTasksUpdate) {
 		t.NextAfter = upd.Report.NextAfter
 		t.reconcileSelection()
 		t.reconcileTreeSelection()
+		s.syncOpenRequestDeliveryStageFromKanban(t.Tasks)
+	}
+}
+
+func (s *State) syncOpenRequestDeliveryStageFromKanban(tasks []store.KanbanTaskItem) {
+	if len(tasks) == 0 {
+		return
+	}
+	stageByReq := make(map[string]string, len(tasks))
+	for _, it := range tasks {
+		if it.DeliveryStage != "" {
+			stageByReq[it.RequestID] = it.DeliveryStage
+		}
+	}
+	for i := range s.Views {
+		if s.Views[i].Kind == ViewRequest && s.Views[i].Request != nil {
+			if st, ok := stageByReq[s.Views[i].Request.RequestID]; ok {
+				s.Views[i].Request.DeliveryStage = st
+			}
+		}
 	}
 }
 
@@ -445,9 +465,10 @@ func (s *State) openRequestFromKanbanTask(task store.KanbanTaskItem) Action {
 	s.Views = append(s.Views, ViewFrame{
 		Kind: ViewRequest,
 		Request: &RequestDetail{
-			RequestID:   task.RequestID,
-			ProjectName: task.ProjectName,
-			KnownState:  task.RequestState,
+			RequestID:     task.RequestID,
+			ProjectName:   task.ProjectName,
+			KnownState:    task.RequestState,
+			DeliveryStage: task.DeliveryStage,
 		},
 	})
 	return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: task.RequestID}

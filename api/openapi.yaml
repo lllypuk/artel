@@ -2204,6 +2204,24 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/OverviewReport'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/requests/{id}/diff:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getRequestDiff
+      summary: Bounded owner-only read-only unified patch for a request (local or full follow-up chain)
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema: {type: string, enum: [local, chain]}
+      responses:
+        '200':
+          description: Sanitized unified patch or structured unavailability notice
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDiffPatch'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/requests/by-number/{short_id}:
     get:
       operationId: getRequestByNumber
@@ -7926,6 +7944,24 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         state: {type: string, minLength: 1}
+    RequestDiffPatch:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, scope, available, patch, truncated, changed_files]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        scope: {type: string, enum: [local, chain]}
+        base_revision: {type: string}
+        head_revision: {type: string}
+        range: {type: string}
+        available: {type: boolean}
+        unavailable_reason: {type: string}
+        patch: {type: string}
+        truncated: {type: boolean}
+        hidden_count: {type: integer, minimum: 0}
+        changed_files: {type: integer, minimum: 0}
+        note: {type: string}
     OverviewOpenRequest:
       type: object
       additionalProperties: false
@@ -8163,6 +8199,7 @@ components:
         board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, rejected, unknown]}
         stage_detail: {type: string, minLength: 1}
         closed_external: {type: boolean}
+        delivery_stage: {type: string, enum: [local, verified, delivered]}
         unknown_stage: {type: boolean}
         in_consultation: {type: boolean}
         wait_reason: {type: string}

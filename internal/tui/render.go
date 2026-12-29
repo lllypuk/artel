@@ -1010,13 +1010,33 @@ func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int, s
 	return lines
 }
 
+func formatRequestDeliveryStageRU(stage string) string {
+	switch stage {
+	case domain.KanbanDeliveryStageDelivered:
+		return "Поставлено (подтверждено в целевой ветке)"
+	case domain.KanbanDeliveryStageVerified:
+		return "Проверено независимо (локально, не опубликовано)"
+	case domain.KanbanDeliveryStageLocal:
+		return "Реализовано локально (без полного независимого подтверждения / не опубликовано)"
+	default:
+		return ""
+	}
+}
+
 func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
 	if cur.Request == nil {
 		return []styledLine{{text: "  Нет выбранного запроса.", style: ansiDim}}
 	}
 	d := cur.Request
+	reqTitle := ShortID(d.RequestID)
+	if d.Request != nil && d.Request.ShortID > 0 {
+		reqTitle = fmt.Sprintf("#%d (%s)", d.Request.ShortID, reqTitle)
+	}
 	lines := []styledLine{
-		{text: fmt.Sprintf(" ДЕТАЛИ ЗАПРОСА %s — Проект: %s", ShortID(d.RequestID), d.ProjectName), style: ansiBoldCyn},
+		{text: fmt.Sprintf(" ДЕТАЛИ ЗАПРОСА %s — Проект: %s", reqTitle, d.ProjectName), style: ansiBoldCyn},
+	}
+	if stageText := formatRequestDeliveryStageRU(d.DeliveryStage); stageText != "" {
+		lines = append(lines, styledLine{text: " Статус результата: " + stageText, style: ansiCyan})
 	}
 	if d.RefreshError != "" {
 		lines = append(lines, styledLine{text: " ! " + d.RefreshError, style: ansiYellow})

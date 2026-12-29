@@ -73,6 +73,93 @@ func (w *RequestWorkspaces) InspectRequestChain(
 	return chain, nil
 }
 
+func (w *RequestWorkspaces) resolveDiffTargetRevisions(
+	ctx context.Context,
+	data store.RequestChainData,
+	requestID, scope string,
+) (baseRev, headRev, unavailableReason string) {
+	chain := data.Chain
+	var rootBase, targetBase, targetHead, targetState string
+	if len(chain.Nodes) > 0 {
+		rootBase = chain.Nodes[0].BaseRevision
+	}
+	for i := range chain.Nodes {
+		n := &chain.Nodes[i]
+		if n.RequestID != requestID {
+			continue
+		}
+		targetState = n.State
+		targetBase = n.BaseRevision
+		targetHead = n.HeadRevision
+		if n.State == "in_progress" {
+			targetHead = ""
+			if ws, ok := data.Workspaces[n.RequestID]; ok && ws.State == "ready" {
+				if verified, vErr := w.currentManager().Verify(ctx, ws); vErr == nil && verified.HeadRevision != "" {
+					targetHead = verified.HeadRevision
+				}
+			}
+		}
+	}
+	if targetState == domain.RequestClosedExternal || targetState == domain.RequestPlanRejected {
+		return "", "", "no_result_revision"
+	}
+	baseRev = targetBase
+	if scope == "chain" && rootBase != "" {
+		baseRev = rootBase
+	}
+	if baseRev == "" || targetHead == "" {
+		return "", "", "revisions_unavailable"
+	}
+	return baseRev, targetHead, ""
+}
+
+// InspectRequestDiffPatch returns a bounded, read-only unified patch for a
+// request ("local" = request base..head, "chain" = continuation root..head).
+// Completed requests always use their immutable result revision.
+func (w *RequestWorkspaces) InspectRequestDiffPatch(
+	ctx context.Context,
+	requestID, scope string,
+) (domain.RequestDiffPatch, error) {
+	if scope == "" {
+		scope = "local"
+	}
+	if scope != "local" && scope != "chain" {
+		return domain.RequestDiffPatch{}, domain.Invalid("scope must be local or chain")
+	}
+	data, err := w.store.LoadRequestChainData(ctx, requestID)
+	if err != nil {
+		return domain.RequestDiffPatch{}, err
+	}
+	chain := data.Chain
+	out := domain.RequestDiffPatch{
+		RequestID: requestID,
+		ProjectID: chain.ProjectID,
+		Scope:     scope,
+	}
+	baseRev, targetHead, reason := w.resolveDiffTargetRevisions(ctx, data, requestID, scope)
+	if reason != "" {
+		out.UnavailableReason = reason
+		return out, nil
+	}
+	if data.ProjectRoot == "" {
+		out.UnavailableReason = "invalid_repository"
+		return out, nil
+	}
+	unlock, lockErr := w.lockPath(ctx, data.ProjectRoot)
+	if lockErr != nil {
+		return domain.RequestDiffPatch{}, lockErr
+	}
+	defer unlock()
+	patch := w.currentManager().InspectRevisionRangePatch(ctx, data.ProjectRoot, data.RepoCommonDir, baseRev, targetHead, 0)
+	patch.RequestID = requestID
+	patch.ProjectID = chain.ProjectID
+	patch.Scope = scope
+	if scope == "chain" && len(chain.Nodes) > 1 {
+		patch.Note = "Объединённый diff всей follow-up-цепочки от базового коммита корня до результата."
+	}
+	return patch, nil
+}
+
 func (w *RequestWorkspaces) enrichOpenChainNodeProgress(ctx context.Context, projectID string, n *domain.RequestChainNode) {
 	hint, ok := w.ResolveVerifiedCandidateHint(ctx, n.RequestID)
 	policy := w.acceptanceCheckPolicyForProject(projectID)

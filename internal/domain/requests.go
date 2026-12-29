@@ -83,11 +83,33 @@ type RequestOutcome struct {
 	Continuation *RequestContinuation    `json:"continuation,omitempty"`
 }
 
+const (
+	KanbanDeliveryStageLocal     = "local"
+	KanbanDeliveryStageVerified  = "verified"
+	KanbanDeliveryStageDelivered = "delivered"
+)
+
 type RequestNumberLookup struct {
 	ShortID   int64  `json:"short_id"`
 	RequestID string `json:"request_id"`
 	ProjectID string `json:"project_id"`
 	State     string `json:"state"`
+}
+
+type RequestDiffPatch struct {
+	RequestID         string `json:"request_id"`
+	ProjectID         string `json:"project_id"`
+	Scope             string `json:"scope"`
+	BaseRevision      string `json:"base_revision,omitempty"`
+	HeadRevision      string `json:"head_revision,omitempty"`
+	Range             string `json:"range,omitempty"`
+	Available         bool   `json:"available"`
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
+	Patch             string `json:"patch"`
+	Truncated         bool   `json:"truncated"`
+	HiddenCount       int    `json:"hidden_count,omitempty"`
+	ChangedFiles      int    `json:"changed_files"`
+	Note              string `json:"note,omitempty"`
 }
 
 type Request struct {

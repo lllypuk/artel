@@ -524,6 +524,8 @@ func (c *Client) storeDoneRequestDetail(d RequestDetail) {
 			break
 		}
 	}
+	// Never freeze mutable post-done delivery state in doneRequestCache (#632).
+	d.DeliveryStage = ""
 	c.doneRequestCache[d.RequestID] = d
 }
 

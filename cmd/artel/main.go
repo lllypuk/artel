@@ -52,6 +52,10 @@ func runArtel(args []string, in, out *os.File, errOut io.Writer) int {
 			return runTaskCmd(args[1:], in, out, errOut)
 		case "status":
 			return statusCmd(args[1:], out, errOut)
+		case "diff":
+			return diffCmd(args[1:], out, errOut)
+		case "accept":
+			return acceptCmd(args[1:], out, errOut)
 		case "help":
 			_, _ = fmt.Fprintln(out, artelUsageText)
 			return 0

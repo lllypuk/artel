@@ -21,8 +21,17 @@ func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWork
 	mux.HandleFunc("GET /v1/kanban/requests/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanRequestFiles(w, r, workspaces)
 	})
-	mux.HandleFunc("GET /v1/requests/by-number/{short_id}", func(w http.ResponseWriter, r *http.Request) {
-		handleRequestByNumber(w, r, s)
+	mux.HandleFunc("GET /v1/requests/{seg1}/{seg2}", func(w http.ResponseWriter, r *http.Request) {
+		seg1 := r.PathValue("seg1")
+		seg2 := r.PathValue("seg2")
+		switch {
+		case seg1 == "by-number":
+			handleRequestByNumber(w, r, s, seg2)
+		case seg2 == "diff":
+			handleRequestDiffPatch(w, r, workspaces, seg1)
+		default:
+			Error(w, http.StatusNotFound, "not_found", "endpoint not found")
+		}
 	})
 }
 
@@ -135,7 +144,7 @@ func parseCanonicalShortID(raw string) (int64, bool) {
 	return v, true
 }
 
-func handleRequestByNumber(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handleRequestByNumber(w http.ResponseWriter, r *http.Request, s *store.Store, rawShortID string) {
 	params, err := requireKanbanOwnerQuery(r)
 	if err != nil {
 		publicError(w, err)
@@ -145,7 +154,7 @@ func handleRequestByNumber(w http.ResponseWriter, r *http.Request, s *store.Stor
 		publicError(w, domain.Invalid("request lookup by number accepts no query parameters"))
 		return
 	}
-	shortID, ok := parseCanonicalShortID(r.PathValue("short_id"))
+	shortID, ok := parseCanonicalShortID(rawShortID)
 	if !ok {
 		publicError(w, domain.Invalid("canonical positive integer short_id required"))
 		return
@@ -156,6 +165,36 @@ func handleRequestByNumber(w http.ResponseWriter, r *http.Request, s *store.Stor
 		return
 	}
 	sendKanbanResponse(w, lookup)
+}
+
+func handleRequestDiffPatch(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces, reqID string) {
+	params, err := requireKanbanOwnerQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	scope := "local"
+	for name, values := range params {
+		if name != "scope" {
+			publicError(w, domain.Invalid("unknown request diff query parameter"))
+			return
+		}
+		if values[0] != "local" && values[0] != "chain" {
+			publicError(w, domain.Invalid("scope must be local or chain"))
+			return
+		}
+		scope = values[0]
+	}
+	if !validUUID(reqID) {
+		publicError(w, domain.Invalid("canonical request UUID required"))
+		return
+	}
+	patch, err := workspaces.InspectRequestDiffPatch(r.Context(), reqID, scope)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	sendKanbanResponse(w, patch)
 }
 
 func sendKanbanResponse(w http.ResponseWriter, v any) {

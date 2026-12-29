@@ -496,6 +496,9 @@ func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetch
 		prefix = "▸ "
 	}
 	title := SanitizeInline(RedactSecret(item.Title, secret))
+	if item.RequestShortID > 0 {
+		title = fmt.Sprintf("#%d %s", item.RequestShortID, title)
+	}
 	if item.Kind == "request" {
 		title += " (запрос)"
 	}
@@ -541,6 +544,19 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 	}
 }
 
+func formatClosedKanbanDeliveryLine(stage string) (string, string) {
+	switch stage {
+	case domain.KanbanDeliveryStageDelivered:
+		return "Поставлено", ansiBoldGrn
+	case domain.KanbanDeliveryStageVerified:
+		return "Проверено (локально)", ansiCyan
+	case domain.KanbanDeliveryStageLocal:
+		return "Готово (локально)", ansiDim
+	default:
+		return "Готово", ansiDim
+	}
+}
+
 func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
 	if item.UnknownProtocol {
 		return "Неподдерж. протокол", ansiYellow
@@ -555,7 +571,7 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 		if item.Running != nil {
 			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
 		}
-		return "Готово", ansiDim
+		return formatClosedKanbanDeliveryLine(item.DeliveryStage)
 	}
 	if item.Running != nil {
 		return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen

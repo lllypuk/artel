@@ -245,6 +245,7 @@ type RequestDetail struct {
 	RequestID        string
 	ProjectName      string
 	KnownState       string
+	DeliveryStage    string
 	Loaded           bool
 	LoadError        string
 	RefreshError     string
@@ -758,6 +759,9 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 			continue
 		}
 		merged := mergeRequestDetailFrame(frame.Request, detail)
+		if merged.DeliveryStage == "" {
+			merged.DeliveryStage = frame.Request.DeliveryStage
+		}
 		if detail.metricsStartedAt.IsZero() && (requestMayBeOmitted(s.Snapshot, merged.Request) ||
 			requestDetailStatesDisagree(merged) ||
 			(merged.Request != nil && !domain.IsRequestClosed(merged.Request.State) && (s.Snapshot.OpenTruncated || s.Snapshot.QueuedTruncated || s.Snapshot.DoneTruncated))) {

@@ -10,10 +10,12 @@ import (
 
 type kanbanRequestGroup struct {
 	RequestID       string
+	RequestShortID  int64
 	ProjectID       string
 	ProjectName     string
 	RequestGoal     string
 	RequestState    string
+	DeliveryStage   string
 	UnknownProtocol bool
 	PlanApproval    *domain.RequestPlanApproval
 	OpenQuestions   int
@@ -44,10 +46,12 @@ func buildKanbanRequestGroups(tasks []store.KanbanTaskItem) []kanbanRequestGroup
 			byID[task.RequestID] = idx
 			groups = append(groups, kanbanRequestGroup{
 				RequestID:       task.RequestID,
+				RequestShortID:  task.RequestShortID,
 				ProjectID:       task.ProjectID,
 				ProjectName:     task.ProjectName,
 				RequestGoal:     task.RequestGoal,
 				RequestState:    task.RequestState,
+				DeliveryStage:   task.DeliveryStage,
 				UnknownProtocol: task.UnknownProtocol,
 				PlanApproval:    task.PlanApproval,
 				OpenQuestions:   task.OpenQuestions,
@@ -360,8 +364,12 @@ func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, sho
 		head.WriteString(SanitizeInline(RedactSecret(g.ProjectName, secret)))
 		head.WriteString("] ")
 	}
-	head.WriteString(ShortID(g.RequestID))
-	head.WriteString(" ")
+	if g.RequestShortID > 0 {
+		fmt.Fprintf(&head, "#%d ", g.RequestShortID)
+	} else {
+		head.WriteString(ShortID(g.RequestID))
+		head.WriteString(" ")
+	}
 	head.WriteString(SanitizeInline(RedactSecret(g.RequestGoal, secret)))
 
 	tags := kanbanTreeRequestTags(g)
@@ -544,8 +552,12 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 	}
 	g := row.Group
 	sep := styledLine{text: strings.Repeat("─", width), style: ansiDim}
+	reqLabel := ShortID(g.RequestID)
+	if g.RequestShortID > 0 {
+		reqLabel = fmt.Sprintf("#%d (%s)", g.RequestShortID, reqLabel)
+	}
 	line1 := fmt.Sprintf(" Запрос %s · [%s] %s",
-		ShortID(g.RequestID),
+		reqLabel,
 		SanitizeInline(RedactSecret(g.ProjectName, secret)),
 		SanitizeInline(RedactSecret(g.RequestGoal, secret)),
 	)
