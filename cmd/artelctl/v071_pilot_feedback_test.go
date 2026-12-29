@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"uuid"
@@ -82,6 +83,35 @@ func TestMCPCoordinatorToolsExposeReviewScopeAndTechOpProfile(t *testing.T) {
 			"profile":          raw(tc.profile),
 		}); err == nil {
 			t.Fatalf("buildMCPRunTechOpBody MUST reject kind=%s profile=%q", tc.kind, tc.profile)
+		}
+	}
+}
+
+func TestCLITechOpsRunRejectsEmptyOrCandidateReviewProfile(t *testing.T) {
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	rev := "1111111111111111111111111111111111111111"
+	for _, tc := range []struct {
+		kind    string
+		profile string
+	}{
+		{kind: "candidate_check", profile: ""},
+		{kind: "candidate_check", profile: "   "},
+		{kind: "candidate_check", profile: " unit "},
+		{kind: "candidate_review", profile: ""},
+		{kind: "candidate_review", profile: "unit"},
+	} {
+		var out, errOut bytes.Buffer
+		code := runRequestTechOpsRun([]string{
+			"--request", reqID,
+			"--card", cardID,
+			"--expected-version", "1",
+			"--revision", rev,
+			"--kind", tc.kind,
+			"--profile", tc.profile,
+		}, &out, &errOut)
+		if code != 2 {
+			t.Fatalf("CLI tech-ops run kind=%s profile=%q: got exit %d want 2 (stderr=%q)", tc.kind, tc.profile, code, errOut.String())
 		}
 	}
 }

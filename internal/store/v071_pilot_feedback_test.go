@@ -652,9 +652,14 @@ func TestMetricsOperationsHistoricalRetryAndOwnerRetryUnblocks(t *testing.T) {
 		t.Fatalf("SwitchRequestExecutor: %v", err)
 	}
 
-	// 3. Owner acceptance-check block resolution at 10:16 MUST increment OwnerUnblocks; coordinator resolution at 10:17 MUST NOT.
+	// 3. Owner acceptance-check block resolution at 10:16 MUST increment OwnerUnblocks;
+	// replacement resolution (acceptance_check_waiver_replaced) and coordinator resolution MUST NOT.
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_acceptance_block_resolutions(id,request_id,block_event_id,participant,resolved_at,resolved_by,reason) VALUES(?,?,?,?,?,?,?)`,
 		uuid.NewV4().String(), req.ID, uuid.NewV4().String(), domain.Coordinator, t1.Add(6*time.Minute).Format(time.RFC3339Nano), domain.RequestOwner, "owner_waiver"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_acceptance_block_resolutions(id,request_id,block_event_id,participant,resolved_at,resolved_by,reason) VALUES(?,?,?,?,?,?,?)`,
+		uuid.NewV4().String(), req.ID, uuid.NewV4().String(), domain.Coordinator, t1.Add(6*time.Minute+30*time.Second).Format(time.RFC3339Nano), domain.RequestOwner, "acceptance_check_waiver_replaced"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_acceptance_block_resolutions(id,request_id,block_event_id,participant,resolved_at,resolved_by,reason) VALUES(?,?,?,?,?,?,?)`,

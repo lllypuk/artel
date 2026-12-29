@@ -387,7 +387,7 @@ func loadOwnerAcceptanceBlockResolutionsTx(ctx context.Context, tx *sql.Tx, reqI
 	args = append(args, domain.RequestOwner)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx, `SELECT resolved_at FROM request_acceptance_block_resolutions
- WHERE request_id IN `+inSQL+` AND resolved_by=?`, args...)
+ WHERE request_id IN `+inSQL+` AND resolved_by=? AND reason != 'acceptance_check_waiver_replaced'`, args...)
 	if err != nil {
 		return 0, err
 	}
