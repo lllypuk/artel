@@ -1140,6 +1140,9 @@ func loadBlockEventsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 	if err := attachAcceptanceBlockResolutionsTx(ctx, tx, projectID, requestID, out); err != nil {
 		return out, err
 	}
+	if err := attachRequestBlockResolutionsTx(ctx, tx, projectID, requestID, out); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 

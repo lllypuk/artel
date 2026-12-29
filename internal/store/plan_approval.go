@@ -1016,8 +1016,18 @@ func (t *requestTx) applyPlanRejectTx(prop *domain.RequestProposal, note string)
 	t.request.PlanApproval.BlockReasonCode = ""
 	t.request.PlanApproval.BlockID = ""
 	t.request.PlanApproval.ActiveOperationID = ""
-	if err := t.write("UPDATE work_requests SET record=?, review_required=? WHERE id=?", t.request, effectiveReviewRequired, t.RequestID); err != nil {
+	hasClosedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "closed_at")
+	if err != nil {
 		return err
+	}
+	if hasClosedAt {
+		if err := t.write("UPDATE work_requests SET record=?, review_required=?, closed_at=? WHERE id=?", t.request, effectiveReviewRequired, normalizeClosedAtUTC(t.now), t.RequestID); err != nil {
+			return err
+		}
+	} else {
+		if err := t.write("UPDATE work_requests SET record=?, review_required=? WHERE id=?", t.request, effectiveReviewRequired, t.RequestID); err != nil {
+			return err
+		}
 	}
 	if err := t.supersedeRequestSignals(); err != nil {
 		return err

@@ -988,6 +988,13 @@ func (t *requestTx) clearOwnedTechOpBlockTx(ownedBlockParticipant string, prev d
 	if err != nil {
 		return err
 	}
+	if n, rErr := res.RowsAffected(); rErr != nil {
+		return rErr
+	} else if n > 0 && prev.BlockEventID != "" {
+		if err := recordRequestBlockResolutionTx(t.ctx, t.tx, t.RequestID, prev.BlockEventID, ownedBlockParticipant, t.now, t.Actor, "tech_op_retry"); err != nil {
+			return err
+		}
+	}
 	if err := recordOwnerRetryUnblockTx(t, ownedBlockParticipant, res, fmt.Sprintf("Owner retried technical operation %s (%s), releasing participant block.", prev.Kind, prev.ID)); err != nil {
 		return err
 	}

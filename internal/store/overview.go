@@ -122,6 +122,7 @@ type OverviewUsage struct {
 // OverviewOpenRequest describes one unfinished request across active projects.
 type OverviewOpenRequest struct {
 	ID             string                      `json:"id"`
+	ShortID        int64                       `json:"short_id,omitempty"`
 	ProjectID      string                      `json:"project_id"`
 	Goal           string                      `json:"goal"`
 	State          string                      `json:"state"`
@@ -144,6 +145,7 @@ type OverviewOpenRequest struct {
 // OverviewDoneRequest describes one recent completed request.
 type OverviewDoneRequest struct {
 	ID         string `json:"id"`
+	ShortID    int64  `json:"short_id,omitempty"`
 	ProjectID  string `json:"project_id"`
 	Goal       string `json:"goal"`
 	State      string `json:"state"`
@@ -1000,21 +1002,30 @@ func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPi
 	if err != nil {
 		return nil, err
 	}
+	hasNumbers, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil {
+		return nil, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasNumbers {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
+	}
 	rowIDs := make([]int64, len(picked))
 	for i, p := range picked {
 		rowIDs[i] = p.rowid
 	}
 	inSQL, args := sqlInt64InClause(rowIDs)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-	query := `SELECT r.rowid, r.record, 0, 'coordinator'
+	query := `SELECT r.rowid, r.record, 0, 'coordinator', ` + numExpr + `
 		FROM work_requests r
-		JOIN projects p ON p.id=r.project_id
+		JOIN projects p ON p.id=r.project_id` + numJoin + `
 		WHERE r.rowid IN ` + inSQL
 	if hasReqCol && hasProjMode {
 		// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-		query = `SELECT r.rowid, r.record, r.review_required, p.review_mode
+		query = `SELECT r.rowid, r.record, r.review_required, p.review_mode, ` + numExpr + `
 			FROM work_requests r
-			JOIN projects p ON p.id=r.project_id
+			JOIN projects p ON p.id=r.project_id` + numJoin + `
 			WHERE r.rowid IN ` + inSQL
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -1024,17 +1035,18 @@ func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPi
 	defer func() { _ = rows.Close() }()
 	byRowID := make(map[int64]domain.Request, len(picked))
 	for rows.Next() {
-		var rid int64
+		var rid, shortID int64
 		var raw []byte
 		var reqRequired bool
 		var projMode string
-		if err := rows.Scan(&rid, &raw, &reqRequired, &projMode); err != nil {
+		if err := rows.Scan(&rid, &raw, &reqRequired, &projMode, &shortID); err != nil {
 			return nil, err
 		}
 		var req domain.Request
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		req.ShortID = shortID
 		if hasReqCol && hasProjMode {
 			req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
 		}
@@ -1056,10 +1068,20 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 	if limit == 0 {
 		return []OverviewDoneRequest{}, false, nil
 	}
+	hasNumbers, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil {
+		return nil, false, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasNumbers {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
+	}
+	// #nosec G202 -- numExpr and numJoin are fixed constants.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.record
+		SELECT r.record, `+numExpr+`
 		FROM work_requests r
-		CROSS JOIN projects p ON p.id=r.project_id
+		CROSS JOIN projects p ON p.id=r.project_id`+numJoin+`
 		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1
 		  AND json_extract(r.record,'$.state') IN ('done','closed_external','rejected')
 		  AND p.archived=0
@@ -1077,7 +1099,8 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 			break
 		}
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		var shortID int64
+		if err := rows.Scan(&raw, &shortID); err != nil {
 			return nil, false, err
 		}
 		var req domain.Request
@@ -1087,6 +1110,7 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		hasSummary := req.Result != nil && strings.TrimSpace(req.Result.Summary) != ""
 		out = append(out, OverviewDoneRequest{
 			ID:         req.ID,
+			ShortID:    shortID,
 			ProjectID:  req.ProjectID,
 			Goal:       truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 			State:      req.State,
@@ -1428,6 +1452,7 @@ func buildOverviewOpenRequest(
 ) OverviewOpenRequest {
 	or := OverviewOpenRequest{
 		ID:             req.ID,
+		ShortID:        req.ShortID,
 		ProjectID:      req.ProjectID,
 		Goal:           truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 		State:          req.State,

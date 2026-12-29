@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/lllypuk/artel/internal/app"
@@ -19,6 +20,9 @@ func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWork
 	})
 	mux.HandleFunc("GET /v1/kanban/requests/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanRequestFiles(w, r, workspaces)
+	})
+	mux.HandleFunc("GET /v1/requests/by-number/{short_id}", func(w http.ResponseWriter, r *http.Request) {
+		handleRequestByNumber(w, r, s)
 	})
 }
 
@@ -108,6 +112,45 @@ func handleKanbanRequestFiles(w http.ResponseWriter, r *http.Request, workspaces
 		return
 	}
 	sendKanbanResponse(w, snap)
+}
+
+func parseCanonicalShortID(raw string) (int64, bool) {
+	if len(raw) == 0 || raw[0] < '1' || raw[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func handleRequestByNumber(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	params, err := requireKanbanOwnerQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if len(params) != 0 || r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("request lookup by number accepts no query parameters"))
+		return
+	}
+	shortID, ok := parseCanonicalShortID(r.PathValue("short_id"))
+	if !ok {
+		publicError(w, domain.Invalid("canonical positive integer short_id required"))
+		return
+	}
+	lookup, err := s.LookupRequestByNumber(r.Context(), shortID)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	sendKanbanResponse(w, lookup)
 }
 
 func sendKanbanResponse(w http.ResponseWriter, v any) {

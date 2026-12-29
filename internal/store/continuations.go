@@ -498,19 +498,11 @@ func (t *requestTx) persistFollowUpChild(
 	if execMode == domain.ExecutionModeDirect {
 		child.ExecutionMode = domain.ExecutionModeDirect
 	}
-	hasExecModeCol, err := hasColumn(t.ctx, t.tx, "work_requests", "execution_mode")
+	shortID, err := t.insertWorkRequestRow(child, execMode)
 	if err != nil {
 		return domain.FollowUpCreateResult{}, err
 	}
-	if hasExecModeCol {
-		if err := t.write("INSERT INTO work_requests(record,id,project_id,execution_mode) VALUES(?,?,?,?)", child, child.ID, child.ProjectID, execMode); err != nil {
-			return domain.FollowUpCreateResult{}, err
-		}
-	} else {
-		if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", child, child.ID, child.ProjectID); err != nil {
-			return domain.FollowUpCreateResult{}, err
-		}
-	}
+	child.ShortID = shortID
 	if err := persistRequestContinuationTx(t.ctx, t.tx, child.ID, projectID, repoCommonDir, cont); err != nil {
 		return domain.FollowUpCreateResult{}, err
 	}

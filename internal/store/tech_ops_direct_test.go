@@ -149,8 +149,8 @@ func assertV44SchemaAndBindings(t *testing.T, s *Store, projID, coordVer, devVer
 	t.Helper()
 	ctx := t.Context()
 	var ver int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != 44 {
-		t.Fatalf("user_version=%d want 44 err=%v", ver, err)
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("user_version=%d want %d err=%v", ver, schemaVersion, err)
 	}
 	fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {

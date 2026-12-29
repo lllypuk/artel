@@ -287,6 +287,19 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 }
 
 func (t *requestTx) write(query string, value any, args ...any) error {
+	// short_id is projected solely from request_numbers and must never be
+	// duplicated into work_requests.record JSON.
+	switch v := value.(type) {
+	case domain.Request:
+		v.ShortID = 0
+		value = v
+	case *domain.Request:
+		if v != nil {
+			cp := *v
+			cp.ShortID = 0
+			value = cp
+		}
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -820,15 +833,21 @@ func (t *requestTx) validateCreateExecutionMode(projectID, mode string, guard *R
 	return execMode, nil
 }
 
-func (t *requestTx) insertWorkRequestRow(r domain.Request, execMode string) error {
+func (t *requestTx) insertWorkRequestRow(r domain.Request, execMode string) (int64, error) {
 	hasExecModeCol, err := hasColumn(t.ctx, t.tx, "work_requests", "execution_mode")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if hasExecModeCol {
-		return t.write("INSERT INTO work_requests(record,id,project_id,execution_mode) VALUES(?,?,?,?)", r, r.ID, r.ProjectID, execMode)
+		if err := t.write("INSERT INTO work_requests(record,id,project_id,execution_mode) VALUES(?,?,?,?)", r, r.ID, r.ProjectID, execMode); err != nil {
+			return 0, err
+		}
+	} else {
+		if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
+			return 0, err
+		}
 	}
-	return t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID)
+	return allocateRequestNumberTx(t.ctx, t.tx, r.ID)
 }
 
 func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
@@ -878,9 +897,11 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 		r.PinnedBaseRevision = verifiedBase.BaseRevision
 	}
 	researchOpID := initCreateRequestPlanApproval(&r, in)
-	if err := t.insertWorkRequestRow(r, execMode); err != nil {
+	shortID, err := t.insertWorkRequestRow(r, execMode)
+	if err != nil {
 		return nil, err
 	}
+	r.ShortID = shortID
 	if verifiedBase != nil {
 		if err := persistRequestPinnedBaseTx(t.ctx, t.tx, r.ID, verifiedBase.BaseRevision, verifiedBase.RepoCommonDir, t.now); err != nil {
 			return nil, err
@@ -1086,6 +1107,11 @@ func (t *requestTx) persistStartedRequest() (any, error) {
 	if err := t.recordFlowCommitment(); err != nil {
 		return t.request, err
 	}
+	shortID, err := lookupRequestNumberTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return t.request, err
+	}
+	t.request.ShortID = shortID
 	return t.request, nil
 }
 
@@ -1155,8 +1181,18 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 		res.AcceptanceChecks = checkOutcomes
 	}
 	t.request.Result = res
-	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
+	hasClosedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "closed_at")
+	if err != nil {
 		return nil, err
+	}
+	if hasClosedAt {
+		if err := t.write("UPDATE work_requests SET record=?, closed_at=? WHERE id=?", t.request, normalizeClosedAtUTC(res.CreatedAt), t.RequestID); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
+			return nil, err
+		}
 	}
 	if t.request.UsesReviewFlow() {
 		if err := t.closeReviewFlowCards(cards, in.Summary); err != nil {
@@ -1183,6 +1219,11 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if err := syncMergeTrainOnRequestClosedTx(t.ctx, t.tx, t.RequestID, in.Revision, t.now); err != nil {
 		return nil, err
 	}
+	shortID, err := lookupRequestNumberTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	t.request.ShortID = shortID
 	return t.request, nil
 }
 

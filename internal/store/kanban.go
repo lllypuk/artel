@@ -85,6 +85,7 @@ type KanbanTaskItem struct {
 	ProjectID        string                          `json:"project_id"`
 	ProjectName      string                          `json:"project_name"`
 	RequestID        string                          `json:"request_id"`
+	RequestShortID   int64                           `json:"request_short_id,omitempty"`
 	RequestGoal      string                          `json:"request_goal"`
 	RequestState     string                          `json:"request_state"`
 	ProtocolVersion  string                          `json:"protocol_version,omitempty"`
@@ -469,13 +470,22 @@ func loadKanbanRequestsByIDs(ctx context.Context, tx *sql.Tx, ids []string) (map
 	if err != nil {
 		return nil, err
 	}
+	hasNumbers, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil {
+		return nil, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasNumbers {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
+	}
 	err = forEachIDChunk(ids, func(chunk []string) error {
 		inSQL, args := sqlInClause(chunk)
 		// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-		query := `SELECT r.record, 0, 'coordinator' FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id IN ` + inSQL
+		query := `SELECT r.record, 0, 'coordinator', ` + numExpr + ` FROM work_requests r JOIN projects p ON p.id=r.project_id` + numJoin + ` WHERE r.id IN ` + inSQL
 		if hasReqCol && hasProjMode {
 			// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-			query = `SELECT r.record, r.review_required, p.review_mode FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id IN ` + inSQL
+			query = `SELECT r.record, r.review_required, p.review_mode, ` + numExpr + ` FROM work_requests r JOIN projects p ON p.id=r.project_id` + numJoin + ` WHERE r.id IN ` + inSQL
 		}
 		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -486,13 +496,15 @@ func loadKanbanRequestsByIDs(ctx context.Context, tx *sql.Tx, ids []string) (map
 			var raw []byte
 			var reqRequired bool
 			var projMode string
-			if err := rows.Scan(&raw, &reqRequired, &projMode); err != nil {
+			var shortID int64
+			if err := rows.Scan(&raw, &reqRequired, &projMode, &shortID); err != nil {
 				return err
 			}
 			var req domain.Request
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return err
 			}
+			req.ShortID = shortID
 			if hasReqCol && hasProjMode {
 				if domain.IsRequestClosed(req.State) {
 					req.ReviewRequired = reqRequired
@@ -767,6 +779,7 @@ func buildKanbanTaskItem(
 		ProjectID:        req.ProjectID,
 		ProjectName:      projectName,
 		RequestID:        req.ID,
+		RequestShortID:   req.ShortID,
 		RequestGoal:      truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 		RequestState:     req.State,
 		ProtocolVersion:  req.ProtocolVersion,

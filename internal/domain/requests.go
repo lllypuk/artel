@@ -83,8 +83,16 @@ type RequestOutcome struct {
 	Continuation *RequestContinuation    `json:"continuation,omitempty"`
 }
 
+type RequestNumberLookup struct {
+	ShortID   int64  `json:"short_id"`
+	RequestID string `json:"request_id"`
+	ProjectID string `json:"project_id"`
+	State     string `json:"state"`
+}
+
 type Request struct {
 	ID                    string                         `json:"id"`
+	ShortID               int64                          `json:"short_id,omitempty"`
 	ProjectID             string                         `json:"project_id"`
 	Goal                  string                         `json:"goal"`
 	DeliveryGoalID        string                         `json:"delivery_goal_id,omitempty"`
