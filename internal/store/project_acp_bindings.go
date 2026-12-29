@@ -121,9 +121,10 @@ func lookupMutationReceiptTx(ctx context.Context, tx *sql.Tx, m Mutation) (Resul
 	return existing, true, nil
 }
 
-// A request latches mandatory review, and a durable binding cannot
-// acquire a reviewer later. Check only newly enabled projects so an old
-// invalid binding cannot block unrelated edits or its own downgrade.
+// A request latches mandatory review. An ordinary project edit cannot add a
+// missing reviewer to an existing durable binding (use PATCH /v1/projects/{id}/binding
+// to add the review profile and enable revmux atomically). Check only newly enabled
+// projects so an old invalid binding cannot block unrelated edits or its own downgrade.
 func validateReviewTransitionsTx(ctx context.Context, tx *sql.Tx, priorRevmux map[string]bool, projects []domain.Project) error {
 	for _, p := range projects {
 		if p.EffectiveReviewMode() != domain.ReviewModeRevmux || priorRevmux[p.ID] {
@@ -219,15 +220,16 @@ func (s *Store) LookupMutationReceipt(ctx context.Context, m Mutation) (Result, 
 // Store.AttachProject for either a newly registered project (ExistingProjectID
 // empty) or an already-registered unbound project (ExistingProjectID set).
 type AttachProjectInput struct {
-	ExistingProjectID      string
-	Name                   string
-	Description            string
-	ReviewMode             domain.ReviewMode
-	ExpectedReviewMode     domain.ReviewMode
-	UpgradeReviewMode      bool
-	ExpectedProjectVersion int64
-	Binding                domain.ProjectACPBinding
-	HeadRevision           string
+	ExistingProjectID         string
+	Name                      string
+	Description               string
+	ReviewMode                domain.ReviewMode
+	ExpectedReviewMode        domain.ReviewMode
+	UpgradeReviewMode         bool
+	ExpectedProjectVersion    int64
+	Binding                   domain.ProjectACPBinding
+	HeadRevision              string
+	AllowedDeliveryCheckNames map[string]bool
 }
 
 // UpdateProjectACPBindingInput describes the validated fields persisted
@@ -544,6 +546,9 @@ func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachPr
 	if err := ensureNoOpenAutonomousWorkTx(ctx, tx, proj.ID); err != nil {
 		return domain.Project{}, err
 	}
+	if err := validateUpdateBindingAcceptanceChecks(proj.AcceptanceChecks, in.Binding, in.AllowedDeliveryCheckNames); err != nil {
+		return domain.Project{}, err
+	}
 	if upgradeToRevmux {
 		before := proj
 		proj.ReviewMode = domain.ReviewModeRevmux
@@ -839,6 +844,7 @@ func (s *Store) UpdateProjectACPBinding(ctx context.Context, m Mutation, in Upda
 	return res, false, tx.Commit()
 }
 
+// CreateProjectACPBinding durably stores one validated project ACP binding
 // together with its idempotency receipt in a single immediate transaction.
 // It refuses to overwrite an existing binding or bind an archived project.
 func (s *Store) CreateProjectACPBinding(ctx context.Context, m Mutation, binding domain.ProjectACPBinding) (Result, error) {

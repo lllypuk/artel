@@ -105,6 +105,28 @@ func TestPatchProjectBindingOpenAPIAndAuth(t *testing.T) {
 		t.Fatalf("expected readiness binding_version=2, got %+v", rep.Configured)
 	}
 
+	// Replay-only with an absent key MUST return 409 without modifying binding version.
+	absentReplayKey := uuid.NewV4().String()
+	replayBody, _ := json.Marshal(map[string]any{
+		"expected_binding_version": 2,
+		"max_concurrent_requests":  3,
+	})
+	request(t, h, http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding?replay_only=true", string(replayBody), absentReplayKey, http.StatusConflict)
+	rawRdAfterAbsent := request(t, h, http.MethodGet, "/v1/projects/"+att.Project.ID+"/readiness", "", "", http.StatusOK)
+	var repAfterAbsent app.ProjectReadinessReport
+	if err := json.Unmarshal([]byte(rawRdAfterAbsent), &repAfterAbsent); err != nil {
+		t.Fatal(err)
+	}
+	if repAfterAbsent.Configured.BindingVersion == nil || *repAfterAbsent.Configured.BindingVersion != 2 {
+		t.Fatalf("replay_only with absent key must not mutate binding, got %+v", repAfterAbsent.Configured)
+	}
+
+	// Replay-only with the committed updKey returns the original 200 receipt.
+	rawReplay := request(t, h, http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding?replay_only=true", string(updBody), updKey, http.StatusOK)
+	if string(rawReplay) != string(rawUpd) {
+		t.Fatalf("replay_only with committed key diverged:\ngot:  %s\nwant: %s", rawReplay, rawUpd)
+	}
+
 	// Unknown JSON field rejected with 400.
 	request(t, h, http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", `{"expected_binding_version":2,"unknown":1}`, uuid.NewV4().String(), http.StatusBadRequest)
 

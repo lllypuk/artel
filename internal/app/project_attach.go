@@ -376,7 +376,17 @@ func (svc *ProjectAttachmentService) prepareAndVerifyAttach(
 	if err := svc.verifyAttachLocalReadiness(ctx, snap, effectiveReviewMode, candidateProj, canonicalRoot, wsInspect); err != nil {
 		return store.AttachProjectInput{}, err
 	}
-	return buildStoreAttachInput(normalized, effectiveReviewMode, binding, wsInspect.HeadRevision), nil
+	allowedCheckNames := deliveryCheckNameSet(candidateProj.DeliveryChecks)
+	if normalized.ProjectID != "" {
+		if proj, found, pErr := svc.store.Project(ctx, normalized.ProjectID); pErr != nil {
+			return store.AttachProjectInput{}, pErr
+		} else if found {
+			if err := checkAcceptanceChecksAgainstVerifier(proj.AcceptanceChecks, candidateProj.DeliveryChecks, allowedCheckNames); err != nil {
+				return store.AttachProjectInput{}, err
+			}
+		}
+	}
+	return buildStoreAttachInput(normalized, effectiveReviewMode, binding, wsInspect.HeadRevision, allowedCheckNames), nil
 }
 
 func validCanonicalNonNilUUID(s string) bool {
@@ -784,15 +794,17 @@ func buildStoreAttachInput(
 	effectiveReviewMode domain.ReviewMode,
 	binding domain.ProjectACPBinding,
 	headRevision string,
+	allowedCheckNames map[string]bool,
 ) store.AttachProjectInput {
 	in := store.AttachProjectInput{
-		ExistingProjectID:      req.ProjectID,
-		ExpectedProjectVersion: req.ExpectedProjectVersion,
-		Name:                   req.Name,
-		ReviewMode:             effectiveReviewMode,
-		UpgradeReviewMode:      req.UpgradeReviewMode,
-		Binding:                binding,
-		HeadRevision:           headRevision,
+		ExistingProjectID:         req.ProjectID,
+		ExpectedProjectVersion:    req.ExpectedProjectVersion,
+		Name:                      req.Name,
+		ReviewMode:                effectiveReviewMode,
+		UpgradeReviewMode:         req.UpgradeReviewMode,
+		Binding:                   binding,
+		HeadRevision:              headRevision,
+		AllowedDeliveryCheckNames: allowedCheckNames,
 	}
 	if req.Description != nil {
 		in.Description = *req.Description

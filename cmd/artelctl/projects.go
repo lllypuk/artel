@@ -497,6 +497,9 @@ func buildUpdateBindingCLIRequest(opts projectCLIOptions) (app.UpdateProjectBind
 	if !hasUpdateBindingCLIChange(req) {
 		return app.UpdateProjectBindingRequest{}, "", errors.New("at least one profile, --review-mode, or --max-concurrent update is required")
 	}
+	if opts.replayOnly && opts.requestID == "" {
+		return app.UpdateProjectBindingRequest{}, "", errors.New("--replay-only requires --request-id")
+	}
 	key, err := resultKey(opts.requestID)
 	if err != nil {
 		return app.UpdateProjectBindingRequest{}, "", err
@@ -645,17 +648,31 @@ func validateAttachTargetCLIOptions(opts projectCLIOptions) error {
 	return nil
 }
 
+func validateAttachUpgradeReviewModeOptions(opts projectCLIOptions) error {
+	if !opts.upgradeReviewMode {
+		return nil
+	}
+	if opts.projectID == "" {
+		return errors.New("--upgrade-review-mode requires --project")
+	}
+	if !opts.hasExpectedProjectVersion || opts.expectedProjectVersion < 1 {
+		return errors.New("--upgrade-review-mode requires a positive --expected-project-version")
+	}
+	if !opts.hasReviewMode || domain.ReviewMode(opts.reviewMode) != domain.ReviewModeRevmux {
+		return errors.New("--upgrade-review-mode requires --review-mode revmux")
+	}
+	if opts.review == "" {
+		return errors.New("--upgrade-review-mode requires --review")
+	}
+	return nil
+}
+
 func validateAttachExpectationCLIOptions(opts projectCLIOptions) error {
 	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return errors.New("invalid --review-mode (expected coordinator or revmux)")
 	}
-	if opts.upgradeReviewMode {
-		if opts.projectID == "" {
-			return errors.New("--upgrade-review-mode requires --project")
-		}
-		if !opts.hasReviewMode || domain.ReviewMode(opts.reviewMode) != domain.ReviewModeRevmux {
-			return errors.New("--upgrade-review-mode requires --review-mode revmux")
-		}
+	if err := validateAttachUpgradeReviewModeOptions(opts); err != nil {
+		return err
 	}
 	if opts.expectedHead != "" && !domain.ValidGitRevision(opts.expectedHead) {
 		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")
@@ -855,7 +872,7 @@ func doPinnedProjectRequest(connection local.DaemonConnection, token, method, pa
 }
 
 func decodeProjectResponse(response *http.Response, method, key string, out any) ([]byte, error) {
-	if method == http.MethodPost && key != "" && response.StatusCode >= 500 && response.StatusCode <= 599 {
+	if method != http.MethodGet && method != http.MethodHead && key != "" && response.StatusCode >= 500 && response.StatusCode <= 599 {
 		return nil, fmt.Errorf("API server error; outcome unknown; retry with --request-id %s", key)
 	}
 	validStatus := response.StatusCode == http.StatusOK || (method == http.MethodPost && response.StatusCode == http.StatusCreated)

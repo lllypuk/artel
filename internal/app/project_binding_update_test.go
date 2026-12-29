@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"path/filepath"
@@ -219,5 +220,144 @@ func TestProjectBindingUpdateRejectsRepoIdentityChangeAndHandlesConcurrentIdempo
 	curBinding, ok, err := st.ProjectACPBinding(t.Context(), att.Project.ID)
 	if err != nil || !ok || curBinding.Version != 2 || curBinding.CanonicalRoot != repoA {
 		t.Fatalf("binding must remain unchanged after repo identity rejection: ok=%v binding=%+v err=%v", ok, curBinding, err)
+	}
+}
+
+func TestReadinessStaleSnapshotAttachUpgradeAcceptanceGuardAndCreateVersionPin(t *testing.T) {
+	cat, st, paths, instance, rt, readiness, svc := setupBindingUpdateTestEnv(t)
+
+	// 1. Existing unbound project with required acceptance_checks cannot attach+upgrade without compatible delivery_checks.
+	repo1, head1 := initCleanGitRepoDir(t, t.TempDir(), "repo-acc-attach")
+	pName := "acc-unbound"
+	pRes, err := app.New(st).Execute(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects", app.Command{
+		Action:   app.CreateProject,
+		Name:     &pName,
+		RootPath: &repo1,
+		AcceptanceChecks: &[]domain.AcceptanceCheckSpec{
+			{ID: "unit", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "unit"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var regProj domain.Project
+	if err := json.Unmarshal(pRes.Body, &regProj); err != nil {
+		t.Fatal(err)
+	}
+	revMode := domain.ReviewModeRevmux
+	_, attachErr := svc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		ProjectID:              regProj.ID,
+		ExpectedProjectVersion: regProj.Version,
+		RootPath:               repo1,
+		ExpectedHead:           head1,
+		ReviewMode:             &revMode,
+		UpgradeReviewMode:      true,
+		Developer:              app.AttachProfileSelection{Name: "dev", Version: cat.dev.Version()},
+		Review:                 &app.AttachProfileSelection{Name: "revmux", Version: cat.rev.Version()},
+	})
+	if attachErr == nil {
+		t.Fatal("expected first-attachment upgrade without compatible delivery_checks to fail closed")
+	}
+	stillUnbound, _, err := st.Project(t.Context(), regProj.ID)
+	if err != nil || stillUnbound.ReviewMode != domain.ReviewModeCoordinator || stillUnbound.Version != 1 {
+		t.Fatalf("failed attach upgrade must leave project untouched, got %+v err=%v", stillUnbound, err)
+	}
+
+	// 2. Attach with compatible delivery_checks succeeds; then test stale snapshot detection & create policy version pinning.
+	attRes, err := svc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		ProjectID:              regProj.ID,
+		ExpectedProjectVersion: regProj.Version,
+		RootPath:               repo1,
+		ExpectedHead:           head1,
+		ReviewMode:             &revMode,
+		UpgradeReviewMode:      true,
+		Developer:              app.AttachProfileSelection{Name: "dev", Version: cat.dev.Version()},
+		Review:                 &app.AttachProfileSelection{Name: "revmux", Version: cat.rev.Version()},
+		DeliveryChecks:         &app.AttachProfileSelection{Name: "checks", Version: cat.checks.Version()},
+	})
+	if err != nil {
+		t.Fatalf("Attach with compatible delivery_checks failed: %v", err)
+	}
+	var att domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(attRes.Body, &att); err != nil {
+		t.Fatal(err)
+	}
+
+	assertReadinessStaleSnapshotAndCreateVersionPins(t, st, paths, instance, rt, readiness, svc, att, head1)
+}
+
+func assertReadinessStaleSnapshotAndCreateVersionPins(
+	t *testing.T,
+	st *store.Store,
+	paths local.Paths,
+	instance string,
+	rt *app.ACPRuntime,
+	readiness *app.ProjectReadiness,
+	svc *app.ProjectAttachmentService,
+	att domain.ProjectAttachmentReceipt,
+	head1 string,
+) {
+	t.Helper()
+	// Capture frozen v1 runtime snapshot before bumping binding to v2.
+	staleSnap := rt.Snapshot()
+	var midGapRep app.ProjectReadinessReport
+	app.SetAttachAfterCommitHookForTest(svc, func(hookCtx context.Context) error {
+		var rErr error
+		midGapRep, rErr = readiness.Check(hookCtx, att.Project.ID)
+		return rErr
+	})
+	maxC := 2
+	if _, err := svc.UpdateBinding(t.Context(), uuid.NewV4().String(), http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 1,
+		MaxConcurrentRequests:  &maxC,
+	}); err != nil {
+		t.Fatalf("UpdateBinding v1->v2 failed: %v", err)
+	}
+	app.SetAttachAfterCommitHookForTest(svc, nil)
+	// During the post-commit gap, live readiness auto-synchronizes and returns consistent v2 config + v2 version.
+	if !midGapRep.Ready || midGapRep.Configured.BindingVersion == nil || *midGapRep.Configured.BindingVersion != 2 ||
+		midGapRep.Configured.MaxConcurrentRequests == nil || *midGapRep.Configured.MaxConcurrentRequests != 2 {
+		t.Fatalf("mid-gap live readiness must sync v2 config + v2 version, got ready=%v cfg=%+v", midGapRep.Ready, midGapRep.Configured)
+	}
+	// If runtime refresh is unavailable/lagged (frozen v1 snapshot vs SQLite v2 binding),
+	// readiness MUST fail closed (ready=false, binding_snapshot_stale) and never report ready=true.
+	staleReadiness := app.NewProjectReadinessWithFrozenSnapshotForTest(st, paths, instance, staleSnap)
+	staleRep, err := staleReadiness.Check(t.Context(), att.Project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staleRep.Ready {
+		t.Fatalf("readiness with stale v1 snapshot and SQLite v2 binding MUST NOT report ready=true: %+v", staleRep)
+	}
+	hasStaleIssue := false
+	for _, iss := range staleRep.Checks.ACP.Issues {
+		if iss.Code == "binding_snapshot_stale" {
+			hasStaleIssue = true
+			break
+		}
+	}
+	if !hasStaleIssue {
+		t.Fatalf("expected binding_snapshot_stale issue on frozen v1 snapshot, got %+v", staleRep.Checks.ACP.Issues)
+	}
+
+	// 3. CreateRequest pinning stale ExpectedProjectVersion or ExpectedBindingVersion fails closed with conflict.
+	ws := app.NewRequestWorkspaces(st, paths.DataDir)
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID:              att.Project.ID,
+		Goal:                   "Stale binding version",
+		ExpectedHead:           head1,
+		ExpectedProjectVersion: att.Project.Version,
+		ExpectedBindingVersion: 1, // stale (now 2)
+	}); err == nil || !strings.Contains(err.Error(), "binding changed") {
+		t.Fatalf("expected conflict on stale ExpectedBindingVersion, got %v", err)
+	}
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID:              att.Project.ID,
+		Goal:                   "Stale project version",
+		ExpectedHead:           head1,
+		ExpectedProjectVersion: 1, // stale (now 2 after upgrade)
+		ExpectedBindingVersion: 2,
+	}); err == nil || !strings.Contains(err.Error(), "project policy changed") {
+		t.Fatalf("expected conflict on stale ExpectedProjectVersion, got %v", err)
 	}
 }

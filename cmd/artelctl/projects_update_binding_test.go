@@ -106,6 +106,10 @@ func TestProjectsUpdateBindingCLI(t *testing.T) {
 	}
 	env.run(t, 2, "update-binding", "--project", att.Project.ID, "--expected-binding-version", "1", "--review", "revmux", "--clear-review")
 	env.run(t, 2, "update-binding", "--project", att.Project.ID, "--expected-binding-version", "1")
+	_, replayErr := env.run(t, 2, "update-binding", "--project", att.Project.ID, "--expected-binding-version", "1", "--max-concurrent", "2", "--replay-only")
+	if !strings.Contains(replayErr, "--replay-only requires --request-id") {
+		t.Fatalf("expected --replay-only without --request-id to fail exit 2, got: %s", replayErr)
+	}
 
 	// Valid live update enables revmux + delivery_checks.
 	updOut, errText := env.run(t, 0, "update-binding",
@@ -146,7 +150,9 @@ func TestProjectsUpdateBindingCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.run(t, 2, "attach", "--name", "new-invalid", "--root", repoDir2, "--developer", "dev", "--review-mode", "revmux", "--review", "revmux", "--upgrade-review-mode")
-	env.run(t, 2, "attach", "--project", regProj.ID, "--developer", "dev", "--review-mode", "coordinator", "--upgrade-review-mode")
+	env.run(t, 2, "attach", "--project", regProj.ID, "--expected-project-version", "1", "--developer", "dev", "--review-mode", "coordinator", "--upgrade-review-mode")
+	env.run(t, 2, "attach", "--project", regProj.ID, "--developer", "dev", "--review-mode", "revmux", "--review", "revmux", "--upgrade-review-mode")
+	env.run(t, 2, "attach", "--project", regProj.ID, "--expected-project-version", "1", "--developer", "dev", "--review-mode", "revmux", "--upgrade-review-mode")
 	upgOut, errText := env.run(t, 0, "attach",
 		"--project", regProj.ID, "--expected-project-version", "1",
 		"--root", repoDir2, "--expected-head", headSHA2,

@@ -200,13 +200,14 @@ type ProjectReadinessReport struct {
 // ProjectReadiness inspects a registered project's local readiness against the
 // daemon's loaded configuration without launching adapters, revmux, or worktrees.
 type ProjectReadiness struct {
-	store     *store.Store
-	paths     local.Paths
-	instance  string
-	acpLoaded bool
-	config    acp.Config
-	manager   worktree.Manager
-	runtime   *ACPRuntime
+	store      *store.Store
+	paths      local.Paths
+	instance   string
+	acpLoaded  bool
+	config     acp.Config
+	manager    worktree.Manager
+	runtime    *ACPRuntime
+	staticSnap *ACPRuntimeSnapshot
 }
 
 // NewProjectReadiness constructs a read-only readiness checker using the same
@@ -262,6 +263,9 @@ func (r *ProjectReadiness) snapshot() *ACPRuntimeSnapshot {
 			return snap
 		}
 	}
+	if r.staticSnap != nil {
+		return r.staticSnap
+	}
 	cfg := acp.Config{}
 	if r.acpLoaded {
 		cfg = r.config
@@ -303,16 +307,14 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		return ProjectReadinessReport{}, &domain.Error{Code: "not_found", Message: "project not found"}
 	}
 
-	snap := r.snapshot()
+	snap, sqlBinding, hasBinding, bErr := r.syncedSnapshotForProject(ctx, p)
+	if bErr != nil {
+		return ProjectReadinessReport{}, bErr
+	}
 	summary := SummarizeProject(p)
 	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, p.ID)
 	configured := buildConfiguredFromSnapshot(snap, p.ID, summary.ReviewMode, hasACPProj, acpProj)
-	if binding, hasBinding, bErr := r.store.ProjectACPBinding(ctx, p.ID); bErr != nil {
-		return ProjectReadinessReport{}, bErr
-	} else if hasBinding && binding.Version >= 1 {
-		v := binding.Version
-		configured.BindingVersion = &v
-	}
+	attachBindingVersion(&configured, hasBinding, sqlBinding)
 
 	projectCheck := checkProjectActive(p)
 	manager := worktree.Manager{
@@ -334,6 +336,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}
 	_, bound := snap.Resolved.BoundProjects[p.ID]
 	acpCheck := r.buildACPCheck(snap, p.ID, bound, hasACPProj, acpProj, p.RootPath, wsInspect, boundaryRoots, rootErr)
+	applyStaleBindingSnapshotCheck(&acpCheck, snap, p.ID, hasBinding, sqlBinding)
 	reviewCheck := r.buildReviewCheckWithRoots(snap, summary.ReviewMode, bound, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, boundaryRoots, wsInspect.GitRepository, rootErr)
 	reqChecks, reqErr := r.store.ProjectAcceptanceChecks(ctx, p.ID)
 	if reqErr != nil {
@@ -368,6 +371,49 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
 	}, nil
+}
+
+func (r *ProjectReadiness) syncedSnapshotForProject(ctx context.Context, p domain.Project) (*ACPRuntimeSnapshot, domain.ProjectACPBinding, bool, error) {
+	snap := r.snapshot()
+	sqlBinding, hasBinding, err := r.store.ProjectACPBinding(ctx, p.ID)
+	if err != nil {
+		return nil, domain.ProjectACPBinding{}, false, err
+	}
+	if hasBinding && snap != nil && snap.ACPLoaded && r.runtime != nil && readinessSnapshotNeedsSync(snap, p, sqlBinding) {
+		if refreshed, rErr := r.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout); rErr == nil && refreshed != nil {
+			snap = refreshed
+		}
+	}
+	return snap, sqlBinding, hasBinding, nil
+}
+
+func attachBindingVersion(configured *ProjectConfiguredSummary, hasBinding bool, sqlBinding domain.ProjectACPBinding) {
+	if hasBinding && sqlBinding.Version >= 1 {
+		v := sqlBinding.Version
+		configured.BindingVersion = &v
+	}
+}
+
+func applyStaleBindingSnapshotCheck(acpCheck *ACPReadinessCheck, snap *ACPRuntimeSnapshot, projectID string, hasBinding bool, sqlBinding domain.ProjectACPBinding) {
+	if hasBinding && snap != nil && snap.ACPLoaded && readinessBindingVersionMismatched(snap, projectID, sqlBinding) {
+		acpCheck.Status = CheckFail
+		acpCheck.Issues = append(acpCheck.Issues, ReadinessIssue{
+			Code:    "binding_snapshot_stale",
+			Message: "project ACP binding version is not yet synchronized in runtime snapshot",
+		})
+	}
+}
+
+func readinessSnapshotNeedsSync(snap *ACPRuntimeSnapshot, p domain.Project, sqlBinding domain.ProjectACPBinding) bool {
+	if snapBinding, inSnap := snap.Resolved.BoundProjects[p.ID]; inSnap {
+		return snapBinding.Version != sqlBinding.Version
+	}
+	return !p.Archived && len(snap.Resolved.BindingIssues[p.ID]) == 0
+}
+
+func readinessBindingVersionMismatched(snap *ACPRuntimeSnapshot, projectID string, sqlBinding domain.ProjectACPBinding) bool {
+	snapBinding, inSnap := snap.Resolved.BoundProjects[projectID]
+	return inSnap && snapBinding.Version != sqlBinding.Version
 }
 
 func (r *ProjectReadiness) buildLastSmokeSummary(ctx context.Context, projectID string, configured ProjectConfiguredSummary) (*ProjectLastSmokeSummary, error) {

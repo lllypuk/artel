@@ -75,4 +75,46 @@ func TestInitLiveDefaultsMandatoryRevmuxWhenCatalogHasReviewProfile(t *testing.T
 	if report.Team.ReviewMode != string(domain.ReviewModeRevmux) || report.Team.ReviewProfile != "revmux" {
 		t.Fatalf("expected live init preview to select review_mode=revmux and profile=revmux, got %+v", report.Team)
 	}
+	hasRevmuxUnverified := false
+	for _, u := range report.Unverified {
+		if u.Code == "revmux_execution_not_run" {
+			hasRevmuxUnverified = true
+			break
+		}
+	}
+	if !hasRevmuxUnverified {
+		t.Fatalf("expected revmux_execution_not_run in Unverified when live init defaults to revmux, got %+v", report.Unverified)
+	}
+
+	// Historical replay after a superseding update-binding cleared coordinator & delivery_checks
+	// MUST NOT retain cleared profiles from the stale v1 attach receipt.
+	v2 := int64(2)
+	team := buildTeamFromAttachedReceipt(
+		domain.ProjectAttachmentReceipt{
+			Project: domain.Project{ReviewMode: domain.ReviewModeRevmux},
+			Binding: domain.ProjectACPBinding{
+				Version:               1,
+				Coordinator:           domain.ProfileRef{Name: "old-coord", Version: strings.Repeat("a", 64)},
+				Developer:             domain.ProfileRef{Name: "dev", Version: strings.Repeat("b", 64)},
+				Review:                &domain.ProfileRef{Name: "revmux", Version: strings.Repeat("c", 64)},
+				DeliveryChecks:        &domain.ProfileRef{Name: "old-checks", Version: strings.Repeat("d", 64)},
+				MaxConcurrentRequests: 1,
+			},
+		},
+		app.ProjectReadinessReport{
+			Project: app.ProjectSummary{ReviewMode: domain.ReviewModeRevmux},
+			Configured: app.ProjectConfiguredSummary{
+				ReviewMode:       domain.ReviewModeRevmux,
+				BindingVersion:   &v2,
+				DeveloperProfile: &domain.ProfileRef{Name: "dev", Version: strings.Repeat("b", 64)},
+				ReviewProfile:    &domain.ProfileRef{Name: "revmux", Version: strings.Repeat("c", 64)},
+			},
+		},
+	)
+	if team.Coordinator.ProfileName != "" || team.DeliveryChecksProfile != "" {
+		t.Fatalf("expected cleared profiles omitted on superseding binding v2, got %+v", team)
+	}
+	if team.Developer.ProfileName != "dev" || team.ReviewProfile != "revmux" {
+		t.Fatalf("expected current profiles preserved on superseding binding v2, got %+v", team)
+	}
 }

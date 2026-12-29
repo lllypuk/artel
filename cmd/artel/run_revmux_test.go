@@ -14,21 +14,24 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/localtest"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 type runRevmuxFixture struct {
-	mu           sync.Mutex
-	projID       string
-	repoDir      string
-	existing     *app.ProjectSummary
-	bindingSrc   app.BindingSource
-	bindingVer   int64
-	reviewMode   domain.ReviewMode
-	reviewProf   *domain.ProfileRef
-	checksProf   *domain.ProfileRef
-	catalog      app.ACPProfileCatalogResponse
-	lastAttach   *app.AttachProjectRequest
-	createCalled int
+	mu             sync.Mutex
+	projID         string
+	repoDir        string
+	existing       *app.ProjectSummary
+	bindingSrc     app.BindingSource
+	bindingVer     int64
+	reviewMode     domain.ReviewMode
+	reviewProf     *domain.ProfileRef
+	checksProf     *domain.ProfileRef
+	catalog        app.ACPProfileCatalogResponse
+	lastAttach     *app.AttachProjectRequest
+	lastCreateBody map[string]any
+	receipts       map[string]bool
+	createCalled   int
 }
 
 func (f *runRevmuxFixture) handler() http.HandlerFunc {
@@ -94,8 +97,14 @@ func (f *runRevmuxFixture) handler() http.HandlerFunc {
 					RevmuxConfigured:             f.reviewProf != nil,
 				},
 			})
+		case strings.HasPrefix(r.URL.Path, "/acp/v1/receipts/") && r.Method == http.MethodGet:
+			key := strings.TrimPrefix(r.URL.Path, "/acp/v1/receipts/")
+			_ = json.NewEncoder(w).Encode(store.MutationReceiptStatus{Found: f.receipts[key]})
 		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
 			f.createCalled++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.lastCreateBody = body
 			_ = json.NewEncoder(w).Encode(domain.Request{ID: uuid.NewV4().String(), ShortID: 42, ProjectID: f.projID, State: "todo"})
 		default:
 			http.NotFound(w, r)
@@ -231,5 +240,67 @@ func TestArtelRunMultiReviewFailClosedUpgradeExistingAndBoundConflictGuards(t *t
 	hint := hintBuf.String()
 	if !strings.Contains(hint, "--review-mode 'revmux'") || !strings.Contains(hint, "--upgrade-review-mode") {
 		t.Fatalf("expected recovery hint to preserve both --review-mode revmux and --upgrade-review-mode, got:\n%s", hint)
+	}
+
+	// Verify fresh create pinned expected_project_version and expected_binding_version.
+	if fxBound.lastCreateBody["expected_project_version"] != float64(1) || fxBound.lastCreateBody["expected_binding_version"] != float64(1) {
+		t.Fatalf("expected create POST to pin project/binding versions, got %+v", fxBound.lastCreateBody)
+	}
+	assertArtelRunRecoveryConflictGuardsAndFlags(t, fxBound, srvBound.URL, projID, tokPath)
+}
+
+func assertArtelRunRecoveryConflictGuardsAndFlags(t *testing.T, fxBound *runRevmuxFixture, endpoint, projID, tokPath string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+
+	// Recovery replay without a committed receipt MUST enforce bound-project flag conflict guards (0 POST).
+	headSHA := strings.Repeat("a", 40)
+	uncommittedKey := uuid.NewV4().String()
+	fxBound.createCalled = 0
+	if code := runTaskCmd([]string{
+		"--request-id", uncommittedKey, "--project-id", projID, "--expected-head", headSHA,
+		"--review-mode", "revmux",
+		"--endpoint", endpoint, "--token-file", tokPath, "Goal",
+	}, nil, &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 for uncommitted recovery with conflicting --review-mode, got %d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if fxBound.createCalled != 0 || !strings.Contains(errOut.String(), "update-binding") {
+		t.Fatalf("expected 0 POST on uncommitted recovery conflict, creates=%d stderr=%s", fxBound.createCalled, errOut.String())
+	}
+
+	// Recovery replay WITH a committed receipt succeeds unconditionally even if flags differ from current policy.
+	committedKey := uuid.NewV4().String()
+	fxBound.receipts = map[string]bool{committedKey: true}
+	out.Reset()
+	errOut.Reset()
+	if code := runTaskCmd([]string{
+		"--request-id", committedKey, "--project-id", projID, "--expected-head", headSHA,
+		"--review-mode", "revmux",
+		"--endpoint", endpoint, "--token-file", tokPath, "Goal",
+	}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("expected exit 0 for committed receipt replay, got %d stderr=%s", code, errOut.String())
+	}
+	if fxBound.createCalled != 1 {
+		t.Fatalf("expected 1 replay POST for committed receipt, got %d", fxBound.createCalled)
+	}
+
+	// Recovery hint flags preserve explicit policy/profile selections and pinned versions.
+	recFlags := strings.Join(buildRunRecoveryFlags(runTaskOptions{
+		team:           true,
+		hasReviewMode:  true,
+		reviewMode:     "revmux",
+		review:         "revmux-default",
+		deliveryChecks: "go-checks",
+		endpoint:       endpoint,
+		tokenFile:      tokPath,
+	}, uncommittedKey, projID, headSHA, 2, 3), " ")
+	for _, want := range []string{
+		"--team", "--review-mode 'revmux'", "--review 'revmux-default'",
+		"--delivery-checks 'go-checks'", "--expected-project-version 2", "--expected-binding-version 3",
+		"--endpoint", "--token-file",
+	} {
+		if !strings.Contains(recFlags, want) {
+			t.Fatalf("buildRunRecoveryFlags missing %q:\n%s", want, recFlags)
+		}
 	}
 }

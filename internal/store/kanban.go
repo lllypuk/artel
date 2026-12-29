@@ -870,7 +870,7 @@ func buildKanbanTaskItem(
 		a := assigns[i]
 		if !terminal && a.phase == "blocked" {
 			item.RequestBlocked = true
-			if a.participant == domain.Coordinator {
+			if isKanbanRequestGateParticipant(a.participant, req) {
 				item.RequestBlocker = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, a, turns, cards, latestRev, accBlock, asOf))
 			}
 		}
@@ -891,6 +891,10 @@ func buildKanbanTaskItem(
 	}
 	item.DeliveryStage = resolveKanbanDoneDeliveryStage(req, latestRev, enrich.delivered[req.ID])
 	return item
+}
+
+func isKanbanRequestGateParticipant(participant string, req domain.Request) bool {
+	return participant == domain.Coordinator || req.EffectiveExecutionMode() == domain.ExecutionModeDirect
 }
 
 func resolveKanbanDoneDeliveryStage(req domain.Request, latestRev *OverviewReview, confirmedDelivered bool) string {

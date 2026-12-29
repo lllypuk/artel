@@ -1841,11 +1841,21 @@ func loadOverviewAcceptanceState(ctx context.Context, tx *sql.Tx, ids []string) 
 	if err != nil || !hasEv {
 		return active, blocks, err
 	}
+	hasExecMode, err := hasColumn(ctx, tx, "work_requests", "execution_mode")
+	if err != nil {
+		return nil, nil, err
+	}
+	evQuery := `SELECT coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.check_run_id'),''), coalesce(json_extract(record,'$.check_state'),''), occurred_at
+ FROM request_events WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=? ORDER BY seq DESC LIMIT 1`
+	if hasExecMode {
+		evQuery = `SELECT coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.check_run_id'),''), coalesce(json_extract(record,'$.check_state'),''), occurred_at
+ FROM request_events WHERE request_id=? AND kind='work_blocked'
+   AND (json_extract(record,'$.participant')=? OR EXISTS(SELECT 1 FROM work_requests w WHERE w.id=request_events.request_id AND w.execution_mode='direct'))
+ ORDER BY seq DESC LIMIT 1`
+	}
 	for _, rid := range ids {
 		var blockSource, checkRunID, checkState, occurredAt string
-		err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.check_run_id'),''), coalesce(json_extract(record,'$.check_state'),''), occurred_at
- FROM request_events WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=? ORDER BY seq DESC LIMIT 1`,
-			rid, domain.Coordinator).Scan(&blockSource, &checkRunID, &checkState, &occurredAt)
+		err := tx.QueryRowContext(ctx, evQuery, rid, domain.Coordinator).Scan(&blockSource, &checkRunID, &checkState, &occurredAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -1925,11 +1935,12 @@ func buildOverviewBlocker(
 		BlockerKind:    "assignment_blocked",
 	}
 
-	if a.participant == domain.Coordinator && accBlock != nil {
+	isRequestGateOwner := a.participant == domain.Coordinator || req.EffectiveExecutionMode() == domain.ExecutionModeDirect
+	if isRequestGateOwner && accBlock != nil {
 		return applyOverviewAcceptanceBlocker(b, accBlock, asOf)
 	}
 
-	if a.participant == domain.Coordinator && isReviewBlockerNewer(latestRev, blkTurn) {
+	if isRequestGateOwner && isReviewBlockerNewer(latestRev, blkTurn) {
 		b.BlockSource = domain.RequestBlockSourceReview
 		b.BlockerKind = "review_" + string(latestRev.State)
 		b.Review = latestRev

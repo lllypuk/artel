@@ -166,9 +166,15 @@ func (s *ProjectSmokeService) ensureSmokeRuntimeSynchronized(ctx context.Context
 	if refreshed == nil || !refreshed.ACPLoaded {
 		return nil, domain.Conflict("ACP configuration is not loaded on this daemon")
 	}
-	if snapBinding, hasSnap := refreshed.Resolved.BoundProjects[projectID]; !hasSnap || snapBinding.Version != dbBinding.Version {
-		return nil, &domain.Error{Code: "daemon_unavailable", Message: "project ACP binding snapshot is not yet synchronized; retry smoke"}
+	if snapBinding, hasSnap := refreshed.Resolved.BoundProjects[projectID]; hasSnap {
+		if snapBinding.Version != dbBinding.Version {
+			return nil, &domain.Error{Code: "daemon_unavailable", Message: "project ACP binding snapshot is not yet synchronized; retry smoke"}
+		}
+		return refreshed, nil
 	}
+	// After a fresh RefreshAfterCommit, absence from BoundProjects means the
+	// project is archived or its durable binding is invalid (never a transient
+	// synchronization lag); let resolveTarget return an explicit 409 conflict.
 	return refreshed, nil
 }
 
@@ -182,6 +188,9 @@ func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role
 	}
 	proj, ok := snap.Resolved.Config.Projects[projectID]
 	if !ok {
+		if issues := snap.Resolved.BindingIssues[projectID]; len(issues) > 0 {
+			return resolvedSmokeTarget{}, domain.Conflict("project ACP binding is invalid (check readiness and repair with update-binding): " + issues[0].Message)
+		}
 		return resolvedSmokeTarget{}, domain.Conflict("project is not bound to an active ACP configuration")
 	}
 	var prof acp.Profile

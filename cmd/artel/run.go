@@ -50,26 +50,28 @@ const runUsageText = `Использование: artel run [флаги] "Тек
   --help, -h             Показать эту справку`
 
 type runTaskOptions struct {
-	team           bool
-	root           string
-	endpoint       string
-	tokenFile      string
-	dataDir        string
-	acpConfig      string
-	listen         string
-	listenExplicit bool
-	arteldBin      string
-	developer      string
-	coordinator    string
-	reviewMode     string
-	hasReviewMode  bool
-	review         string
-	deliveryChecks string
-	requestID      string
-	projectID      string
-	expectedHead   string
-	nonInteractive bool
-	goal           string
+	team                   bool
+	root                   string
+	endpoint               string
+	tokenFile              string
+	dataDir                string
+	acpConfig              string
+	listen                 string
+	listenExplicit         bool
+	arteldBin              string
+	developer              string
+	coordinator            string
+	reviewMode             string
+	hasReviewMode          bool
+	review                 string
+	deliveryChecks         string
+	requestID              string
+	projectID              string
+	expectedHead           string
+	expectedProjectVersion int64
+	expectedBindingVersion int64
+	nonInteractive         bool
+	goal                   string
 }
 
 var startLocalDaemonFn = startDetachedArteld
@@ -104,6 +106,8 @@ func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, 
 	fs.StringVar(&opts.requestID, "request-id", "", "explicit idempotency UUID for create recovery")
 	fs.StringVar(&opts.projectID, "project-id", "", "explicit project UUID for create recovery")
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "explicit expected HEAD SHA")
+	fs.Int64Var(&opts.expectedProjectVersion, "expected-project-version", 0, "optional expected project version for create policy pinning")
+	fs.Int64Var(&opts.expectedBindingVersion, "expected-binding-version", 0, "optional expected durable binding version for create policy pinning")
 	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "disable interactive confirmations")
 	reordered := reorderFlags(args,
 		map[string]bool{"team": true, "non-interactive": true},
@@ -113,6 +117,7 @@ func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, 
 			"developer": true, "coordinator": true, "review-mode": true, "review": true,
 			"delivery-checks": true,
 			"request-id":      true, "project-id": true, "expected-head": true,
+			"expected-project-version": true, "expected-binding-version": true,
 		},
 	)
 	if err := fs.Parse(reordered); err != nil {
@@ -164,6 +169,12 @@ func validateRunTaskOptions(opts *runTaskOptions) string {
 	}
 	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return "--review-mode должен быть revmux или coordinator"
+	}
+	if opts.expectedProjectVersion < 0 {
+		return "--expected-project-version должен быть положительным целым"
+	}
+	if opts.expectedBindingVersion < 0 {
+		return "--expected-binding-version должен быть положительным целым"
 	}
 	return ""
 }
@@ -613,26 +624,72 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-func verifyProjectReadyForCreate(ctx context.Context, client *artelClient, projID string, team bool, errOut io.Writer) int {
+func verifyProjectReadyForCreate(ctx context.Context, client *artelClient, projID string, opts runTaskOptions, errOut io.Writer) (app.ProjectReadinessReport, int) {
 	var readiness app.ProjectReadinessReport
 	if err := client.getJSON(ctx, "/v1/projects/"+projID+"/readiness", &readiness); err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel run: не удалось проверить готовность проекта: %v\n", err)
-		return 1
+		return app.ProjectReadinessReport{}, 1
 	}
-	if team && !readiness.Configured.CoordinatorProfileConfigured {
+	if opts.team && !readiness.Configured.CoordinatorProfileConfigured {
 		_, _ = fmt.Fprintln(errOut, "artel run: режим --team недоступен — у проекта не настроен профиль координатора (уберите --team или настройте координатор)")
-		return 1
+		return app.ProjectReadinessReport{}, 1
 	}
 	if readiness.Configured.BindingSource == app.BindingSourceNone ||
 		readiness.Configured.BindingSource == app.BindingSourceDurableInvalid ||
 		!readiness.Ready {
 		_, _ = fmt.Fprintf(errOut, "artel run: проект %s не готов к запуску (binding=%s; проверьте artelctl projects readiness --project %s)\n", projID, readiness.Configured.BindingSource, projID)
-		return 1
+		return app.ProjectReadinessReport{}, 1
 	}
-	return 0
+	proj := readiness.Project
+	if proj.ID == "" {
+		proj.ID = projID
+	}
+	if proj.Name == "" {
+		proj.Name = projID
+	}
+	if conflict := checkBoundProjectFlagConflicts(opts, proj, readiness); conflict != "" {
+		_, _ = fmt.Fprintf(errOut, "artel run: %s. Для обновления привязки выполните artelctl projects update-binding --project %s%s\n",
+			conflict, proj.ID, formatConnFlagsSuffix(opts.endpoint, opts.tokenFile))
+		return app.ProjectReadinessReport{}, 1
+	}
+	return readiness, 0
 }
 
-func submitRunRequest(ctx context.Context, client *artelClient, proj app.ProjectSummary, opts runTaskOptions, expectedHead string, out, errOut io.Writer) int {
+func buildRunRecoveryFlags(opts runTaskOptions, createKey, projID, expectedHead string, projVer, bindingVer int64) []string {
+	var flags []string
+	if opts.team {
+		flags = append(flags, "--team")
+	}
+	if opts.hasReviewMode {
+		flags = append(flags, "--review-mode", shellQuote(opts.reviewMode))
+	}
+	if opts.review != "" {
+		flags = append(flags, "--review", shellQuote(opts.review))
+	}
+	if opts.deliveryChecks != "" {
+		flags = append(flags, "--delivery-checks", shellQuote(opts.deliveryChecks))
+	}
+	if opts.developer != "" {
+		flags = append(flags, "--developer", shellQuote(opts.developer))
+	}
+	if opts.coordinator != "" {
+		flags = append(flags, "--coordinator", shellQuote(opts.coordinator))
+	}
+	flags = append(flags,
+		"--request-id", shellQuote(createKey),
+		"--project-id", shellQuote(projID),
+		"--expected-head", shellQuote(expectedHead),
+	)
+	if projVer > 0 {
+		flags = append(flags, "--expected-project-version", strconv.FormatInt(projVer, 10))
+	}
+	if bindingVer > 0 {
+		flags = append(flags, "--expected-binding-version", strconv.FormatInt(bindingVer, 10))
+	}
+	return appendConnectionRecoveryFlags(flags, opts.endpoint, opts.tokenFile)
+}
+
+func submitRunRequest(ctx context.Context, client *artelClient, proj app.ProjectSummary, readiness *app.ProjectReadinessReport, opts runTaskOptions, expectedHead string, out, errOut io.Writer) int {
 	createKey := opts.requestID
 	if createKey == "" {
 		createKey = uuid.NewV4().String()
@@ -641,11 +698,25 @@ func submitRunRequest(ctx context.Context, client *artelClient, proj app.Project
 	if opts.team {
 		execMode = domain.ExecutionModeCoordinator
 	}
+	projVer := opts.expectedProjectVersion
+	if projVer == 0 && proj.Version > 0 {
+		projVer = proj.Version
+	}
+	bindingVer := opts.expectedBindingVersion
+	if bindingVer == 0 && readiness != nil && readiness.Configured.BindingVersion != nil && *readiness.Configured.BindingVersion > 0 {
+		bindingVer = *readiness.Configured.BindingVersion
+	}
 	payload := map[string]any{
 		"project_id":     proj.ID,
 		"goal":           opts.goal,
 		"execution_mode": execMode,
 		"expected_head":  expectedHead,
+	}
+	if projVer > 0 {
+		payload["expected_project_version"] = projVer
+	}
+	if bindingVer > 0 {
+		payload["expected_binding_version"] = bindingVer
 	}
 	var created domain.Request
 	if err := client.postJSON(ctx, "/acp/v1/requests", createKey, payload, &created); err != nil {
@@ -659,16 +730,7 @@ func submitRunRequest(ctx context.Context, client *artelClient, proj app.Project
 			return 1
 		}
 		_, _ = fmt.Fprintf(errOut, "artel run: потерян ответ от arteld (%v). Для безопасного повтора без дубля выполните:\n", err)
-		var flags []string
-		if opts.team {
-			flags = append(flags, "--team")
-		}
-		flags = append(flags,
-			"--request-id", shellQuote(createKey),
-			"--project-id", shellQuote(proj.ID),
-			"--expected-head", shellQuote(expectedHead),
-		)
-		flags = appendConnectionRecoveryFlags(flags, opts.endpoint, opts.tokenFile)
+		flags := buildRunRecoveryFlags(opts, createKey, proj.ID, expectedHead, projVer, bindingVer)
 		_, _ = fmt.Fprintf(errOut, "  artel run %s -- %s\n", strings.Join(flags, " "), shellQuote(opts.goal))
 		return 1
 	}
@@ -742,8 +804,8 @@ func runTaskCmd(args []string, in io.Reader, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "artel run: проект %s не готов к запуску (binding=%s; проверьте artelctl projects readiness --project %s)\n", proj.Name, readiness.Configured.BindingSource, proj.ID)
 		return 1
 	}
-	warnBoundProjectReviewPolicy(errOut, proj, readiness)
-	return submitRunRequest(ctx, client, proj, opts, expectedHead, out, errOut)
+	warnBoundProjectReviewPolicy(errOut, proj, readiness, opts.endpoint, opts.tokenFile)
+	return submitRunRequest(ctx, client, proj, &readiness, opts, expectedHead, out, errOut)
 }
 
 func profileRefName(ref *domain.ProfileRef) string {
@@ -773,14 +835,22 @@ func checkBoundProjectFlagConflicts(opts runTaskOptions, proj app.ProjectSummary
 	return ""
 }
 
-func warnBoundProjectReviewPolicy(errOut io.Writer, proj app.ProjectSummary, readiness app.ProjectReadinessReport) {
+func formatConnFlagsSuffix(endpoint, tokenFile string) string {
+	flags := appendConnectionRecoveryFlags(nil, endpoint, tokenFile)
+	if len(flags) == 0 {
+		return ""
+	}
+	return " " + strings.Join(flags, " ")
+}
+
+func warnBoundProjectReviewPolicy(errOut io.Writer, proj app.ProjectSummary, readiness app.ProjectReadinessReport, endpoint, tokenFile string) {
 	if readiness.Configured.ReviewMode == domain.ReviewModeRevmux {
 		return
 	}
 	hint := ""
 	if readiness.Configured.BindingSource == app.BindingSourceDurable && readiness.Configured.BindingVersion != nil {
-		hint = fmt.Sprintf(" (включить: artelctl projects update-binding --project %s --expected-binding-version %d --expected-project-version %d --review-mode revmux --review <ПРОФИЛЬ>)",
-			proj.ID, *readiness.Configured.BindingVersion, proj.Version)
+		hint = fmt.Sprintf(" (включить: artelctl projects update-binding --project %s --expected-binding-version %d --expected-project-version %d --review-mode revmux --review <ПРОФИЛЬ>%s)",
+			proj.ID, *readiness.Configured.BindingVersion, proj.Version, formatConnFlagsSuffix(endpoint, tokenFile))
 	}
 	_, _ = fmt.Fprintf(errOut, "artel run: внимание — проект %s привязан без обязательного revmux (review_mode=%s)%s\n", proj.Name, readiness.Configured.ReviewMode, hint)
 }
@@ -793,14 +863,22 @@ func runTaskRecoveryReplay(ctx context.Context, opts runTaskOptions, promptReade
 	defer client.close()
 	var rec store.MutationReceiptStatus
 	recFound := client.getJSON(ctx, "/acp/v1/receipts/"+opts.requestID, &rec) == nil && rec.Found
+	proj := app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}
+	var readinessPtr *app.ProjectReadinessReport
 	if !recFound {
-		// No committed receipt exists yet: enforce the same direct/team readiness
-		// and binding guards as a fresh create before submitting POST.
-		if rc := verifyProjectReadyForCreate(ctx, client, opts.projectID, opts.team, errOut); rc != 0 {
+		// No committed receipt exists yet: enforce the same direct/team readiness,
+		// bound-project flag conflict guards, and review warning as a fresh create.
+		rd, rc := verifyProjectReadyForCreate(ctx, client, opts.projectID, opts, errOut)
+		if rc != 0 {
 			return rc
 		}
+		if rd.Project.ID != "" {
+			proj = rd.Project
+		}
+		readinessPtr = &rd
+		warnBoundProjectReviewPolicy(errOut, proj, rd, opts.endpoint, opts.tokenFile)
 	}
-	return submitRunRequest(ctx, client, app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}, opts, opts.expectedHead, out, errOut)
+	return submitRunRequest(ctx, client, proj, readinessPtr, opts, opts.expectedHead, out, errOut)
 }
 
 func resolveOrAttachRunProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, promptReader *bufio.Reader, out, errOut io.Writer) (app.ProjectSummary, app.ProjectReadinessReport, int) {

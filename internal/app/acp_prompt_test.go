@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"os"
@@ -512,5 +513,114 @@ func TestCoordinatorPromptsIncludeTechOpsAndSafeCapabilitiesWithoutSecrets(t *te
 	devPrompt := appendCoordinatorProjectTechOpsCapabilities(assignmentMCPPrompt(devAssign), devAssign, proj, true)
 	if strings.Contains(devPrompt, "Configured project technical operations") {
 		t.Fatalf("developer prompt unexpectedly received coordinator tech-ops capabilities:\n%s", devPrompt)
+	}
+}
+
+func TestACPWorkersTurnProductionPromptsIncludeTechOpsAndSafeCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sandbox  bool
+		wantText []string
+	}{
+		{
+			name:    "cli",
+			sandbox: false,
+			wantText: []string{
+				"tech-ops list",
+				"tech-ops run --card CARD_ID --expected-version VERSION --revision SHA --kind candidate_check [--profile NAME]",
+				"default=unit; all=chromium, unit; select via --profile NAME",
+				"candidate_review available",
+			},
+		},
+		{
+			name:    "mcp",
+			sandbox: true,
+			wantText: []string{
+				"artel_tech_ops",
+				"artel_run_tech_op",
+				"default=unit; all=chromium, unit; select via profile=NAME",
+				"candidate_review available",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupSandboxReadinessFixture(t)
+			reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+				ProjectID: fx.projectID, Goal: "Capture production coordinator prompt",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req domain.Request
+			if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+				t.Fatal(err)
+			}
+			claim, err := fx.store.ClaimACP(t.Context(), fx.projectID)
+			if err != nil || claim == nil {
+				t.Fatalf("claim failed: %+v err=%v", claim, err)
+			}
+			prof := acp.Profile{Command: []string{fx.agyBin, "acp"}, Home: fx.agentHome, Model: "gemini-4-neon"}
+			if tc.sandbox {
+				prof = acp.Profile{Command: acp.SandboxedAgyCommand(fx.agyBin), Home: fx.agentHome, Model: "gemini-4-neon", Options: acp.AgyAutoOptions()}
+			}
+			cfg := acp.Config{
+				Artelctl: fx.artelctlBin,
+				Projects: map[string]acp.Project{
+					fx.projectID: {
+						Coordinator: prof,
+						Developer:   prof,
+						Review:      &acp.ReviewConfig{Binary: "/secret/revmux-bin", Home: "/secret/revmux-home"},
+						DeliveryChecks: &acp.DeliveryChecksConfig{
+							Default: "unit",
+							Checks: map[string]acp.DeliveryCheck{
+								"unit":     {Command: []string{"/secret/go-test", "--secret-token=xyz"}},
+								"chromium": {Command: []string{"/secret/playwright"}},
+							},
+						},
+					},
+				},
+			}
+			ws := NewRequestWorkspaces(fx.store, fx.paths.DataDir)
+			workers := &ACPWorkers{
+				Config:     cfg,
+				Database:   fx.store,
+				Paths:      fx.paths,
+				OwnerToken: fx.ownerToken,
+				Endpoint:   "https://127.0.0.1:7331",
+				Workspaces: ws,
+			}
+			if err := prepareGrantDirectory(workers.grantDirectory(fx.instance)); err != nil {
+				t.Fatal(err)
+			}
+			inspectRepo, _ := currentRepoInspector()
+			repoInfo, err := inspectRepo(t.Context(), claim.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap := &ACPRuntimeSnapshot{Resolved: acp.ResolvedConfig{Config: cfg}}
+
+			origRunACP := runACP
+			t.Cleanup(func() { runACP = origRunACP })
+			var captured acp.Turn
+			runACP = func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+				captured = turn
+				endTurn := "end_turn"
+				return acp.TurnObservation{StopReason: &endTurn}, nil
+			}
+			_, _, _, _, turnErr := workers.turn(t.Context(), fx.instance, snap, claim, prof, repoInfo.CommonDir, nil, ws)
+			if turnErr != nil {
+				t.Fatalf("workers.turn failed: %v", turnErr)
+			}
+			promptText := captured.Prompt
+			if tc.sandbox {
+				promptText = captured.MCPPrompt
+			}
+			assertPromptContainsAll(t, "production "+tc.name, promptText, tc.wantText...)
+			for _, forbidden := range []string{"/secret/revmux-bin", "/secret/revmux-home", "/secret/go-test", "--secret-token=xyz", "/secret/playwright"} {
+				if strings.Contains(promptText, forbidden) {
+					t.Fatalf("production %s prompt leaked private detail %q:\n%s", tc.name, forbidden, promptText)
+				}
+			}
+		})
 	}
 }

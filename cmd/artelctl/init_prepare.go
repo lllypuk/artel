@@ -48,7 +48,6 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 		Blockers:       []initIssue{},
 		MissingInputs:  []initMissingInput{},
 		Limitations:    buildInitLimitations(),
-		Unverified:     buildInitUnverified(opts, env),
 		NextSteps:      []string{},
 	}
 
@@ -66,6 +65,7 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 	default:
 		planOfflineInit(opts, env, &report)
 	}
+	report.Unverified = buildInitUnverified(opts, env, report.Team)
 	if report.Team.Mode == "indeterminate" {
 		report.Limitations = append(report.Limitations, "team adapter mix is indeterminate because at least one selected catalog profile uses an unrecognized adapter command")
 	}
@@ -169,7 +169,7 @@ func buildInitLimitations() []string {
 	}
 }
 
-func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.UnverifiedItem {
+func buildInitUnverified(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) []app.UnverifiedItem {
 	items := []app.UnverifiedItem{
 		{
 			Code:    "adapter_execution_not_run",
@@ -189,6 +189,7 @@ func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.Unveri
 		},
 	}
 	if opts.reviewMode == string(domain.ReviewModeRevmux) || opts.review != "" ||
+		team.ReviewMode == string(domain.ReviewModeRevmux) || team.ReviewProfile != "" ||
 		(env.currentProject != nil && env.currentProject.Project.ReviewMode == domain.ReviewModeRevmux) {
 		items = append(items, app.UnverifiedItem{
 			Code:    "revmux_execution_not_run",
@@ -3036,6 +3037,13 @@ func buildTeamFromAttachedReceipt(receipt domain.ProjectAttachmentReceipt, readi
 		MaxConcurrentRequests:    maxConc,
 		CanCustomizeRoles:        false,
 		SeparateSessionsEnforced: true,
+	}
+	// When a superseding durable binding update has occurred since the historical
+	// attach receipt was created, build Team strictly from current readiness so
+	// profiles cleared by update-binding are never echoed from the stale receipt.
+	if readiness.Configured.BindingVersion != nil && *readiness.Configured.BindingVersion > receipt.Binding.Version {
+		populateTeamFromConfigured(&readiness.Configured, &team)
+		return team
 	}
 	if receipt.Binding.Coordinator.Name != "" {
 		team.Coordinator = initRolePlan{

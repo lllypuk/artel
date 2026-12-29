@@ -54,6 +54,14 @@ paths:
                   type: string
                   pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'
                   description: Optional full Git commit SHA expected at the project root HEAD when creating the request. Returns 409 if HEAD moved before creation; idempotent replay returns the original pinned request without re-checking live HEAD.
+                expected_project_version:
+                  type: integer
+                  minimum: 1
+                  description: Optional positive project version inspected by the caller before creation. Returns 409 if project policy (such as review_mode) changed before the create transaction commits.
+                expected_binding_version:
+                  type: integer
+                  minimum: 1
+                  description: Optional positive durable ACP binding version inspected by the caller before creation. Returns 409 if project_acp_bindings changed before the create transaction commits.
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -5495,7 +5503,28 @@ components:
     UpdateProjectBindingRequest:
       type: object
       additionalProperties: false
+      description: Requires expected_binding_version plus at least one profile, clear_*, review_mode, or max_concurrent_requests update. Setting review_mode requires expected_project_version. Selecting and clearing the same profile in one request is rejected with HTTP 400.
       required: [expected_binding_version]
+      anyOf:
+        - required: [review_mode]
+        - required: [coordinator]
+        - required: [clear_coordinator]
+        - required: [developer]
+        - required: [review]
+        - required: [clear_review]
+        - required: [research]
+        - required: [clear_research]
+        - required: [delivery_checks]
+        - required: [clear_delivery_checks]
+        - required: [max_concurrent_requests]
+      allOf:
+        - anyOf:
+            - not: {required: [review_mode]}
+            - required: [expected_project_version]
+        - not: {required: [coordinator, clear_coordinator]}
+        - not: {required: [review, clear_review]}
+        - not: {required: [research, clear_research]}
+        - not: {required: [delivery_checks, clear_delivery_checks]}
       properties:
         expected_binding_version: {type: integer, minimum: 1}
         expected_project_version: {type: integer, minimum: 1}

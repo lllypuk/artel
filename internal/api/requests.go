@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
+	{"POST", "", "create", "project_id goal", "execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head expected_project_version expected_binding_version"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -247,6 +247,14 @@ func validateCreateOrFollowUpFields(w http.ResponseWriter, action string, fields
 		}
 		if _, present := fields["expected_head"]; present && in.ExpectedHead == "" {
 			publicError(w, domain.Invalid("expected_head must be non-empty when provided"))
+			return false
+		}
+		if _, present := fields["expected_project_version"]; present && in.ExpectedProjectVersion <= 0 {
+			publicError(w, domain.Invalid("expected_project_version must be a positive integer"))
+			return false
+		}
+		if _, present := fields["expected_binding_version"]; present && in.ExpectedBindingVersion <= 0 {
+			publicError(w, domain.Invalid("expected_binding_version must be a positive integer"))
 			return false
 		}
 	}
