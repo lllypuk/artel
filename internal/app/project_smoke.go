@@ -104,15 +104,23 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	} else if found && existing.Replay != nil {
 		return *existing.Replay, nil
 	}
-	target, err := s.resolveTarget(ctx, projectID, role)
-	if err != nil {
-		return store.Result{}, err
-	}
-
-	// Atomically re-check replay and reserve single active slot BEFORE spawn.
-	reservation, err := s.store.ReserveProjectSmokeRun(ctx, key, projectID, role)
-	if err != nil {
-		return store.Result{}, err
+	var (
+		target      resolvedSmokeTarget
+		reservation store.SmokeReservation
+	)
+	// Serialize smoke target resolution + SQLite reservation against concurrent
+	// live binding updates so smoke never launches an obsolete profile after a
+	// binding update commits, and release the lock before spawning the adapter.
+	if lockErr := s.store.WithDeliveryPolicyLock(ctx, projectID, func() error {
+		var rErr error
+		target, rErr = s.resolveTarget(ctx, projectID, role)
+		if rErr != nil {
+			return rErr
+		}
+		reservation, rErr = s.store.ReserveProjectSmokeRun(ctx, key, projectID, role)
+		return rErr
+	}); lockErr != nil {
+		return store.Result{}, MapWorkspaceAPIError(lockErr)
 	}
 	if reservation.Replay != nil {
 		return *reservation.Replay, nil
@@ -136,13 +144,41 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	return store.Result{Status: http.StatusOK, Body: body}, nil
 }
 
+func (s *ProjectSmokeService) ensureSmokeRuntimeSynchronized(ctx context.Context, projectID string) (*ACPRuntimeSnapshot, error) {
+	snap := s.runtime.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return nil, domain.Conflict("ACP configuration is not loaded on this daemon")
+	}
+	dbBinding, hasDBBinding, bErr := s.store.ProjectACPBinding(ctx, projectID)
+	if bErr != nil {
+		return nil, bErr
+	}
+	if !hasDBBinding {
+		return snap, nil
+	}
+	if snapBinding, hasSnap := snap.Resolved.BoundProjects[projectID]; hasSnap && snapBinding.Version == dbBinding.Version {
+		return snap, nil
+	}
+	refreshed, rErr := s.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout)
+	if rErr != nil {
+		return nil, rErr
+	}
+	if refreshed == nil || !refreshed.ACPLoaded {
+		return nil, domain.Conflict("ACP configuration is not loaded on this daemon")
+	}
+	if snapBinding, hasSnap := refreshed.Resolved.BoundProjects[projectID]; !hasSnap || snapBinding.Version != dbBinding.Version {
+		return nil, &domain.Error{Code: "daemon_unavailable", Message: "project ACP binding snapshot is not yet synchronized; retry smoke"}
+	}
+	return refreshed, nil
+}
+
 func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role string) (resolvedSmokeTarget, error) {
 	if s == nil || s.runtime == nil {
 		return resolvedSmokeTarget{}, domain.Conflict("ACP runtime is not enabled on this daemon")
 	}
-	snap := s.runtime.Snapshot()
-	if snap == nil || !snap.ACPLoaded {
-		return resolvedSmokeTarget{}, domain.Conflict("ACP configuration is not loaded on this daemon")
+	snap, err := s.ensureSmokeRuntimeSynchronized(ctx, projectID)
+	if err != nil {
+		return resolvedSmokeTarget{}, err
 	}
 	proj, ok := snap.Resolved.Config.Projects[projectID]
 	if !ok {

@@ -46,6 +46,7 @@ type AttachProjectRequest struct {
 	RootPath               string                  `json:"root_path,omitempty"`
 	Description            *string                 `json:"description,omitempty"`
 	ReviewMode             *domain.ReviewMode      `json:"review_mode,omitempty"`
+	UpgradeReviewMode      bool                    `json:"upgrade_review_mode,omitempty"`
 	ExpectedProjectVersion int64                   `json:"expected_project_version,omitempty"`
 	ExpectedHead           string                  `json:"expected_head,omitempty"`
 	ExpectedRepoCommonDir  string                  `json:"expected_repo_common_dir,omitempty"`
@@ -208,7 +209,7 @@ func sameProjectACPBinding(a, b domain.ProjectACPBinding) bool {
 		a.MaxConcurrentRequests == b.MaxConcurrentRequests
 }
 
-func (svc *ProjectAttachmentService) refreshAndVerifyActiveBinding(ctx context.Context, res store.Result) error {
+func (svc *ProjectAttachmentService) refreshAndVerifyActiveBinding(ctx context.Context, res store.Result, replayed bool) error {
 	if svc.runtime == nil {
 		return nil
 	}
@@ -220,14 +221,26 @@ func (svc *ProjectAttachmentService) refreshAndVerifyActiveBinding(ctx context.C
 	if err := json.Unmarshal(res.Body, &receipt); err != nil {
 		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding activation could not be verified"}
 	}
+	return verifyActiveBindingSnapshot(snap, receipt.Binding, replayed)
+}
+
+func verifyActiveBindingSnapshot(snap *ACPRuntimeSnapshot, expected domain.ProjectACPBinding, replayed bool) error {
 	if snap == nil || !snap.ACPLoaded {
 		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; retry with the same Idempotency-Key"}
 	}
-	if _, ok := snap.Resolved.Config.Projects[receipt.Binding.ProjectID]; !ok {
+	if _, ok := snap.Resolved.Config.Projects[expected.ProjectID]; !ok {
 		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; restore repository and retry with the same Idempotency-Key"}
 	}
-	activeBinding, ok := snap.Resolved.BoundProjects[receipt.Binding.ProjectID]
-	if !ok || !sameProjectACPBinding(activeBinding, receipt.Binding) {
+	activeBinding, ok := snap.Resolved.BoundProjects[expected.ProjectID]
+	if !ok {
+		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; restore repository and retry with the same Idempotency-Key"}
+	}
+	if replayed && activeBinding.ProjectID == expected.ProjectID && activeBinding.Version > expected.Version {
+		// A later live binding update already superseded this historical receipt;
+		// do not fail replay demanding the older superseded version.
+		return nil
+	}
+	if !sameProjectACPBinding(activeBinding, expected) {
 		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; restore repository and retry with the same Idempotency-Key"}
 	}
 	return nil
@@ -269,7 +282,7 @@ func (svc *ProjectAttachmentService) attach(ctx context.Context, key, method, pa
 	if existing, found, err := svc.store.LookupMutationReceipt(ctx, m); err != nil {
 		return store.Result{}, err
 	} else if found {
-		if err := svc.refreshAndVerifyActiveBinding(ctx, existing); err != nil {
+		if err := svc.refreshAndVerifyActiveBinding(ctx, existing, true); err != nil {
 			return store.Result{}, err
 		}
 		return existing, nil
@@ -292,8 +305,19 @@ func (svc *ProjectAttachmentService) attach(ctx context.Context, key, method, pa
 		return store.Result{}, err
 	}
 
-	res, replayed, err := svc.store.AttachProject(ctx, m, attachInput)
-	if err != nil {
+	var (
+		res      store.Result
+		replayed bool
+	)
+	commitAttach := func() error {
+		res, replayed, err = svc.store.AttachProject(ctx, m, attachInput)
+		return err
+	}
+	if normalized.ProjectID != "" {
+		if lockErr := svc.store.WithDeliveryPolicyLock(ctx, normalized.ProjectID, commitAttach); lockErr != nil {
+			return store.Result{}, MapWorkspaceAPIError(lockErr)
+		}
+	} else if err := commitAttach(); err != nil {
 		return store.Result{}, err
 	}
 	if !replayed && svc.testHookAfterCommit != nil {
@@ -301,7 +325,7 @@ func (svc *ProjectAttachmentService) attach(ctx context.Context, key, method, pa
 			return store.Result{}, err
 		}
 	}
-	if err := svc.refreshAndVerifyActiveBinding(ctx, res); err != nil {
+	if err := svc.refreshAndVerifyActiveBinding(ctx, res, replayed); err != nil {
 		return store.Result{}, err
 	}
 	return res, nil
@@ -417,6 +441,11 @@ func validateAttachExpectationRequest(req AttachProjectRequest) error {
 	if req.ReviewMode != nil && !domain.ValidReviewMode(*req.ReviewMode) {
 		return domain.Invalid("invalid review_mode")
 	}
+	if req.UpgradeReviewMode {
+		if req.ProjectID == "" || req.ExpectedProjectVersion < 1 || req.ReviewMode == nil || *req.ReviewMode != domain.ReviewModeRevmux || req.Review == nil {
+			return domain.Invalid("upgrade_review_mode requires project_id, expected_project_version, review_mode=revmux, and review")
+		}
+	}
 	if req.ExpectedHead != "" && !domain.ValidGitRevision(req.ExpectedHead) {
 		return domain.Invalid("expected_head must be a 40- or 64-character lowercase hex revision")
 	}
@@ -493,7 +522,11 @@ func (svc *ProjectAttachmentService) resolveAttachTarget(
 		return "", "", domain.Conflict("root_path does not match registered project root")
 	}
 	mode := proj.EffectiveReviewMode()
-	if req.ReviewMode != nil && *req.ReviewMode != mode {
+	if req.UpgradeReviewMode {
+		if mode == domain.ReviewModeCoordinator {
+			mode = domain.ReviewModeRevmux
+		}
+	} else if req.ReviewMode != nil && *req.ReviewMode != mode {
 		return "", "", domain.Conflict("requested review_mode does not match registered project review_mode")
 	}
 	return proj.RootPath, mode, nil
@@ -739,13 +772,14 @@ func buildStoreAttachInput(
 		ExpectedProjectVersion: req.ExpectedProjectVersion,
 		Name:                   req.Name,
 		ReviewMode:             effectiveReviewMode,
+		UpgradeReviewMode:      req.UpgradeReviewMode,
 		Binding:                binding,
 		HeadRevision:           headRevision,
 	}
 	if req.Description != nil {
 		in.Description = *req.Description
 	}
-	if req.ProjectID != "" && req.ReviewMode != nil {
+	if req.ProjectID != "" && req.ReviewMode != nil && !req.UpgradeReviewMode {
 		in.ExpectedReviewMode = *req.ReviewMode
 	}
 	return in

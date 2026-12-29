@@ -79,6 +79,7 @@ type ProjectConfiguredSummary struct {
 	TurnTimeoutSeconds           *int               `json:"turn_timeout_seconds"`
 	ACPProjectConfigured         bool               `json:"acp_project_configured"`
 	BindingSource                BindingSource      `json:"binding_source,omitempty"`
+	BindingVersion               *int64             `json:"binding_version,omitempty"`
 	MaxConcurrentRequests        *int               `json:"max_concurrent_requests,omitempty"`
 	CoordinatorProfileConfigured bool               `json:"coordinator_profile_configured"`
 	DeveloperProfileConfigured   bool               `json:"developer_profile_configured"`
@@ -306,6 +307,12 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	summary := SummarizeProject(p)
 	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, p.ID)
 	configured := buildConfiguredFromSnapshot(snap, p.ID, summary.ReviewMode, hasACPProj, acpProj)
+	if binding, hasBinding, bErr := r.store.ProjectACPBinding(ctx, p.ID); bErr != nil {
+		return ProjectReadinessReport{}, bErr
+	} else if hasBinding && binding.Version >= 1 {
+		v := binding.Version
+		configured.BindingVersion = &v
+	}
 
 	projectCheck := checkProjectActive(p)
 	manager := worktree.Manager{

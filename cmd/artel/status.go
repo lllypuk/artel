@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/tui"
@@ -171,16 +172,24 @@ type statusCardRow struct {
 	shortID int64
 	stage   string
 	title   string
+	stopMsg string
 }
 
 type statusRequestRow struct {
-	requestID   string
-	shortID     int64
-	projectName string
-	goal        string
-	stages      []string
-	cardCount   int
-	cards       []statusCardRow
+	requestID       string
+	shortID         int64
+	projectName     string
+	goal            string
+	stages          []string
+	cardCount       int
+	cards           []statusCardRow
+	openQuestions   int
+	planApproval    *domain.RequestPlanApproval
+	requestBlocked  bool
+	requestBlocker  *store.KanbanBlocker
+	blockedTechOp   *domain.KanbanTechOpSummary
+	directMode      bool
+	responsibleRole string
 }
 
 func aggregateStatusRequests(tasks []store.KanbanTaskItem) []statusRequestRow {
@@ -192,40 +201,223 @@ func aggregateStatusRequests(tasks []store.KanbanTaskItem) []statusRequestRow {
 			idx = len(rows)
 			byReq[t.RequestID] = idx
 			rows = append(rows, statusRequestRow{
-				requestID:   t.RequestID,
-				shortID:     t.RequestShortID,
-				projectName: tui.SanitizeInline(t.ProjectName),
-				goal:        tui.SanitizeInline(t.RequestGoal),
+				requestID:       t.RequestID,
+				shortID:         t.RequestShortID,
+				projectName:     tui.SanitizeInline(t.ProjectName),
+				goal:            tui.SanitizeInline(t.RequestGoal),
+				directMode:      t.ExecutionMode == domain.ExecutionModeDirect,
+				responsibleRole: t.ResponsibleRole,
 			})
 		}
 		r := &rows[idx]
-		st := statusStageLabelRU(t)
-		if t.Kind == "card" {
-			r.cardCount++
-			if t.CardShortID > 0 {
-				title := tui.SanitizeInline(t.Title)
-				if title == "" && t.CardTitle != nil {
-					title = tui.SanitizeInline(*t.CardTitle)
-				}
-				r.cards = append(r.cards, statusCardRow{
-					shortID: t.CardShortID,
-					stage:   st,
-					title:   title,
-				})
-			}
-		}
-		seenStage := false
-		for _, existing := range r.stages {
-			if existing == st {
-				seenStage = true
-				break
-			}
-		}
-		if !seenStage {
-			r.stages = append(r.stages, st)
-		}
+		mergeStatusTaskIntoRequestRow(r, t)
 	}
 	return rows
+}
+
+func mergeStatusTaskIntoRequestRow(r *statusRequestRow, t store.KanbanTaskItem) {
+	st := statusStageLabelRU(t)
+	if t.OpenQuestions > r.openQuestions {
+		r.openQuestions = t.OpenQuestions
+	}
+	if t.PlanApproval != nil && r.planApproval == nil {
+		r.planApproval = t.PlanApproval
+	}
+	if t.RequestBlocked {
+		r.requestBlocked = true
+	}
+	if t.RequestBlocker != nil && r.requestBlocker == nil {
+		r.requestBlocker = t.RequestBlocker
+	} else if t.Blocked != nil && r.requestBlocker == nil {
+		r.requestBlocker = t.Blocked
+	}
+	if isStoppedTechOp(t.ActiveTechOp) && r.blockedTechOp == nil {
+		r.blockedTechOp = t.ActiveTechOp
+	}
+	if t.Kind == "card" {
+		r.cardCount++
+		if t.CardShortID > 0 {
+			title := tui.SanitizeInline(t.Title)
+			if title == "" && t.CardTitle != nil {
+				title = tui.SanitizeInline(*t.CardTitle)
+			}
+			r.cards = append(r.cards, statusCardRow{
+				shortID: t.CardShortID,
+				stage:   st,
+				title:   title,
+				stopMsg: formatStatusCardStopHint(t),
+			})
+		}
+	}
+	seenStage := false
+	for _, existing := range r.stages {
+		if existing == st {
+			seenStage = true
+			break
+		}
+	}
+	if !seenStage {
+		r.stages = append(r.stages, st)
+	}
+}
+
+func isStoppedTechOp(op *domain.KanbanTechOpSummary) bool {
+	if op == nil {
+		return false
+	}
+	switch op.Status {
+	case domain.TechOpStatusUnavailable, domain.TechOpStatusFailed, domain.TechOpStatusInterrupted:
+		return true
+	default:
+		return false
+	}
+}
+
+func formatTechOpKindRU(kind domain.TechOpKind) string {
+	switch kind {
+	case domain.TechOpKindCandidateCheck:
+		return "проверка кандидата"
+	case domain.TechOpKindCandidateReview:
+		return "ревью кандидата"
+	default:
+		return string(kind)
+	}
+}
+
+func formatBlockerRoleRU(role string) string {
+	switch role {
+	case "coordinator":
+		return "координатор"
+	case "developer":
+		return "разработчик"
+	case "orchestrator":
+		return "система"
+	case "owner":
+		return "владелец"
+	default:
+		return tui.SanitizeInline(role)
+	}
+}
+
+func isUnambiguousACPExecutorBlock(b *store.KanbanBlocker) bool {
+	if b == nil || b.BlockSource != domain.RequestBlockSourceACP {
+		return false
+	}
+	// tech_ops records blocks with BlockSource=acp and BlockerKind=assignment_blocked
+	// without an ACP turn failure; require explicit turn failure/outcome evidence
+	// before suggesting artel retry --agent.
+	if b.FailureKind != nil && *b.FailureKind != "" {
+		return true
+	}
+	if b.Outcome != nil && *b.Outcome != "" && b.TurnPhase != nil && *b.TurnPhase != "" {
+		return true
+	}
+	return false
+}
+
+func formatStatusCardStopHint(t store.KanbanTaskItem) string {
+	if isStoppedTechOp(t.ActiveTechOp) {
+		codePart := ""
+		if t.ActiveTechOp.ErrorCode != "" {
+			codePart = ", " + tui.SanitizeInline(t.ActiveTechOp.ErrorCode)
+		}
+		return fmt.Sprintf("остановка: %s (%s%s) · диагностика: artelctl requests tech-ops list --request %s",
+			formatTechOpKindRU(t.ActiveTechOp.Kind), t.ActiveTechOp.Status, codePart, t.RequestID)
+	}
+	if t.Blocked == nil {
+		return ""
+	}
+	if isUnambiguousACPExecutorBlock(t.Blocked) && t.Blocked.Role == "developer" && t.CardShortID > 0 {
+		return fmt.Sprintf("ACP-блок (разработчик: %s) · смена исполнителя: artel retry #%d --agent <профиль>",
+			tui.SanitizeInline(t.Blocked.BlockerKind), t.CardShortID)
+	}
+	return ""
+}
+
+func formatStatusRequestStopHints(r statusRequestRow) []string {
+	var hints []string
+	if r.openQuestions > 0 {
+		hints = append(hints, fmt.Sprintf("ждёт владельца: открытый вопрос (%d) · действие: artel --write (i/a) или artelctl requests decisions --request %s",
+			r.openQuestions, r.requestID))
+	}
+	if r.planApproval != nil {
+		switch r.planApproval.Status {
+		case domain.PlanApprovalAwaitingApproval:
+			hints = append(hints, fmt.Sprintf("ждёт владельца: согласование плана · действие: artel --write (i/a) или artelctl requests proposals --request %s", r.requestID))
+		case domain.PlanApprovalResearchBlocked:
+			hints = append(hints, fmt.Sprintf("остановка: исследование плана заблокировано · диагностика: artelctl requests proposals --request %s", r.requestID))
+		}
+	}
+	if blkHint := formatStatusRequestBlockerHint(r); blkHint != "" {
+		hints = append(hints, blkHint)
+	}
+	return hints
+}
+
+func formatStatusRequestBlockerHint(r statusRequestRow) string {
+	// Check stopped tech-ops BEFORE BlockSource=acp because tech-op blocks are
+	// persisted with BlockSource=acp on the coordinator/card assignment.
+	if r.blockedTechOp != nil {
+		codePart := ""
+		if r.blockedTechOp.ErrorCode != "" {
+			codePart = ", " + tui.SanitizeInline(r.blockedTechOp.ErrorCode)
+		}
+		return fmt.Sprintf("остановка: %s (%s%s) · диагностика: artelctl requests tech-ops list --request %s",
+			formatTechOpKindRU(r.blockedTechOp.Kind), r.blockedTechOp.Status, codePart, r.requestID)
+	}
+	if !r.requestBlocked && r.requestBlocker == nil {
+		return ""
+	}
+	b := r.requestBlocker
+	if b == nil {
+		return fmt.Sprintf("остановка: запрос заблокирован · диагностика: artelctl requests show --request %s", r.requestID)
+	}
+	switch b.BlockSource {
+	case domain.RequestBlockSourceReview:
+		return fmt.Sprintf("остановка: финальное ревью (%s) · диагностика: artelctl requests reviews --request %s",
+			tui.SanitizeInline(b.BlockerKind), r.requestID)
+	case domain.RequestBlockSourceAcceptanceCheck:
+		return fmt.Sprintf("остановка: приёмочные проверки (%s) · диагностика: artelctl requests checks --request %s",
+			tui.SanitizeInline(b.BlockerKind), r.requestID)
+	case domain.RequestBlockSourceACP:
+		return formatStatusACPBlockerHint(r, b)
+	default:
+		return fmt.Sprintf("остановка (%s) · диагностика: artelctl requests show --request %s",
+			tui.SanitizeInline(b.BlockerKind), r.requestID)
+	}
+}
+
+func formatStatusACPBlockerHint(r statusRequestRow, b *store.KanbanBlocker) string {
+	roleLbl := formatBlockerRoleRU(b.Role)
+	kind := tui.SanitizeInline(b.BlockerKind)
+	if !isUnambiguousACPExecutorBlock(b) {
+		return fmt.Sprintf("остановка (%s: %s) · диагностика: artelctl requests show --request %s",
+			roleLbl, kind, r.requestID)
+	}
+	reqRef := r.requestID
+	if r.shortID > 0 {
+		reqRef = fmt.Sprintf("#%d", r.shortID)
+	}
+	switch b.Role {
+	case "coordinator":
+		return fmt.Sprintf("ACP-блок (%s: %s) · смена исполнителя: artel retry %s --role coordinator --agent <профиль>",
+			roleLbl, kind, reqRef)
+	case "developer":
+		if b.CardShortID > 0 {
+			return fmt.Sprintf("ACP-блок (%s: %s) · смена исполнителя: artel retry #%d --agent <профиль>",
+				roleLbl, kind, b.CardShortID)
+		}
+		if r.directMode || r.cardCount <= 1 {
+			return fmt.Sprintf("ACP-блок (%s: %s) · смена исполнителя: artel retry %s --agent <профиль>",
+				roleLbl, kind, reqRef)
+		}
+		if b.CardID != nil && *b.CardID != "" {
+			return fmt.Sprintf("ACP-блок (%s: %s) · смена исполнителя: artel retry %s --card %s --agent <профиль>",
+				roleLbl, kind, reqRef, *b.CardID)
+		}
+	}
+	return fmt.Sprintf("остановка (%s: %s) · диагностика: artelctl requests show --request %s",
+		roleLbl, kind, r.requestID)
 }
 
 func printStatusText(out io.Writer, report store.KanbanTasksReport, scopeLabel, closed string) int {
@@ -255,9 +447,15 @@ func printStatusText(out io.Writer, report store.KanbanTasksReport, scopeLabel, 
 		goal := tui.Truncate(r.goal, 72)
 		proj := tui.Truncate(r.projectName, 16)
 		_, _ = fmt.Fprintf(out, "  %-6s [%-16s] %-16s %s\n", num, stage, proj, goal)
+		for _, hint := range formatStatusRequestStopHints(r) {
+			_, _ = fmt.Fprintf(out, "    ↳ %s\n", hint)
+		}
 		for _, c := range r.cards {
 			cTitle := tui.Truncate(c.title, 72)
 			_, _ = fmt.Fprintf(out, "    %-6s [%-16s] %s\n", fmt.Sprintf("#%d", c.shortID), c.stage, cTitle)
+			if c.stopMsg != "" {
+				_, _ = fmt.Fprintf(out, "      ↳ %s\n", c.stopMsg)
+			}
 		}
 	}
 	return 0

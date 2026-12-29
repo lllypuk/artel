@@ -2356,6 +2356,29 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectAttachmentReceipt'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/binding:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    patch:
+      operationId: updateProjectBinding
+      summary: Atomically update an existing durable project's ACP profiles and optional review_mode live without restarting arteld (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - name: replay_only
+          in: query
+          required: false
+          schema: {type: string, enum: ['true']}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateProjectBindingRequest'}
+      responses:
+        '200':
+          description: Project binding updated and activated live, or exact original mutation receipt on retry
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectBindingUpdateReceipt'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}:
     parameters: [{$ref: '#/components/parameters/ID'}]
     patch:
@@ -5431,6 +5454,7 @@ components:
             project_id: {$ref: '#/components/schemas/UUID'}
             root_path: {type: string, minLength: 1}
             review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+            upgrade_review_mode: {type: boolean}
             expected_project_version: {type: integer, minimum: 1}
             expected_head: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
             expected_repo_common_dir: {type: string, minLength: 1}
@@ -5468,6 +5492,35 @@ components:
         binding: {$ref: '#/components/schemas/ProjectACPBinding'}
         head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         created_project: {type: boolean}
+    UpdateProjectBindingRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_binding_version]
+      properties:
+        expected_binding_version: {type: integer, minimum: 1}
+        expected_project_version: {type: integer, minimum: 1}
+        expected_head: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        expected_repo_common_dir: {type: string, minLength: 1}
+        expected_object_format: {type: string, enum: [sha1, sha256]}
+        review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        coordinator: {$ref: '#/components/schemas/AttachProfileSelection'}
+        clear_coordinator: {type: boolean}
+        developer: {$ref: '#/components/schemas/AttachProfileSelection'}
+        review: {$ref: '#/components/schemas/AttachProfileSelection'}
+        clear_review: {type: boolean}
+        research: {$ref: '#/components/schemas/AttachProfileSelection'}
+        clear_research: {type: boolean}
+        delivery_checks: {$ref: '#/components/schemas/AttachProfileSelection'}
+        clear_delivery_checks: {type: boolean}
+        max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
+    ProjectBindingUpdateReceipt:
+      type: object
+      additionalProperties: false
+      required: [project, binding, head_revision]
+      properties:
+        project: {$ref: '#/components/schemas/ProjectReceipt'}
+        binding: {$ref: '#/components/schemas/ProjectACPBinding'}
+        head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
     ReadinessCheckStatus:
       type: string
       enum: [pass, fail, not_checked, not_required]
@@ -5509,6 +5562,7 @@ components:
         turn_timeout_seconds: {type: integer, minimum: 1, maximum: 3600, nullable: true}
         acp_project_configured: {type: boolean}
         binding_source: {type: string, enum: [none, static, durable, durable_invalid]}
+        binding_version: {type: integer, minimum: 1}
         max_concurrent_requests: {type: integer, minimum: 1, maximum: 8}
         coordinator_profile_configured: {type: boolean}
         developer_profile_configured: {type: boolean}

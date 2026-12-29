@@ -1,0 +1,218 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
+)
+
+type runRevmuxFixture struct {
+	mu           sync.Mutex
+	projID       string
+	repoDir      string
+	existing     *app.ProjectSummary
+	bindingSrc   app.BindingSource
+	bindingVer   int64
+	reviewMode   domain.ReviewMode
+	reviewProf   *domain.ProfileRef
+	checksProf   *domain.ProfileRef
+	catalog      app.ACPProfileCatalogResponse
+	lastAttach   *app.AttachProjectRequest
+	createCalled int
+}
+
+func (f *runRevmuxFixture) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case r.URL.Path == "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/v1/projects" && r.Method == http.MethodGet:
+			items := []app.ProjectSummary{}
+			if f.existing != nil {
+				items = append(items, *f.existing)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.URL.Path == "/v1/acp/profiles":
+			_ = json.NewEncoder(w).Encode(f.catalog)
+		case r.URL.Path == "/v1/projects/attach" && r.Method == http.MethodPost:
+			var req app.AttachProjectRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			f.lastAttach = &req
+			mode := domain.ReviewModeCoordinator
+			if req.ReviewMode != nil {
+				mode = *req.ReviewMode
+			}
+			f.reviewMode = mode
+			f.bindingSrc = app.BindingSourceDurable
+			f.bindingVer = 1
+			if req.Review != nil {
+				f.reviewProf = &domain.ProfileRef{Name: req.Review.Name, Version: req.Review.Version}
+			}
+			if req.DeliveryChecks != nil {
+				f.checksProf = &domain.ProfileRef{Name: req.DeliveryChecks.Name, Version: req.DeliveryChecks.Version}
+			}
+			p := app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir, ReviewMode: mode, Version: 1}
+			f.existing = &p
+			_ = json.NewEncoder(w).Encode(map[string]any{"project": p})
+		case r.URL.Path == "/v1/projects/"+f.projID+"/readiness":
+			ver := f.bindingVer
+			var bv *int64
+			if ver > 0 {
+				bv = &ver
+			}
+			proj := app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir, ReviewMode: f.reviewMode, Version: 1}
+			if f.existing != nil {
+				proj = *f.existing
+			}
+			_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
+				Ready:   true,
+				Project: proj,
+				Configured: app.ProjectConfiguredSummary{
+					ReviewMode:                   f.reviewMode,
+					ReviewRequiredForNewRequests: f.reviewMode == domain.ReviewModeRevmux,
+					BindingSource:                f.bindingSrc,
+					BindingVersion:               bv,
+					DeveloperProfileConfigured:   true,
+					DeveloperProfile:             &domain.ProfileRef{Name: "dev-pi", Version: strings.Repeat("a", 64)},
+					ReviewProfile:                f.reviewProf,
+					DeliveryChecksProfile:        f.checksProf,
+					RevmuxConfigured:             f.reviewProf != nil,
+				},
+			})
+		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
+			f.createCalled++
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: uuid.NewV4().String(), ShortID: 42, ProjectID: f.projID, State: "todo"})
+		default:
+			http.NotFound(w, r)
+		}
+	}
+}
+
+func TestArtelRunDefaultsMandatoryRevmuxWhenAvailableAndGuardsDeliveryChecks(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	repoDir, _ := initTempGitRepoForArtelTest(t)
+	tokPath, _ := writePrivateOwnerToken(t)
+	fx := &runRevmuxFixture{
+		projID:     uuid.NewV4().String(),
+		repoDir:    repoDir,
+		bindingSrc: app.BindingSourceNone,
+		catalog: app.ACPProfileCatalogResponse{
+			ACPConfigLoaded: true,
+			Profiles:        []acp.SafeRoleProfileSummary{{Name: "dev-pi", Version: strings.Repeat("a", 64)}},
+			ReviewProfiles:  []acp.SafeReviewProfileSummary{{Name: "revmux-default", Version: strings.Repeat("b", 64)}},
+			DeliveryCheckProfiles: []acp.SafeDeliveryCheckProfileSummary{
+				{Name: "go-checks", Version: strings.Repeat("c", 64), CheckNames: []string{"unit"}},
+			},
+		},
+	}
+	srv := localtest.NewServer(t, fx.handler())
+	t.Cleanup(srv.Close)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) { return localtest.Daemon(t, srv.URL), nil }
+
+	// Confirm attach=y, smoke=n -> revmux automatically enabled as mandatory, delivery_checks NOT silently bound.
+	var out, errOut bytes.Buffer
+	code := runTaskCmd([]string{
+		"--root", repoDir, "--endpoint", srv.URL, "--token-file", tokPath,
+		"Ship feature",
+	}, strings.NewReader("y\nn\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d\nstdout=%s\nstderr=%s", code, out.String(), errOut.String())
+	}
+	if fx.lastAttach == nil || fx.lastAttach.ReviewMode == nil || *fx.lastAttach.ReviewMode != domain.ReviewModeRevmux {
+		t.Fatalf("expected review_mode=revmux in attach payload, got %+v", fx.lastAttach)
+	}
+	if fx.lastAttach.Review == nil || fx.lastAttach.Review.Name != "revmux-default" {
+		t.Fatalf("expected auto-selected revmux-default review profile, got %+v", fx.lastAttach.Review)
+	}
+	if fx.lastAttach.DeliveryChecks != nil {
+		t.Fatalf("expected delivery_checks NOT to be silently auto-attached, got %+v", fx.lastAttach.DeliveryChecks)
+	}
+	if !strings.Contains(out.String(), "Режим ревью: revmux (профиль revmux-default, обязательное)") {
+		t.Fatalf("expected mandatory revmux preview line, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "Проверки кандидата: не настроены (доступны: go-checks") {
+		t.Fatalf("expected available delivery_checks hint in preview, got:\n%s", out.String())
+	}
+}
+
+func TestArtelRunMultiReviewFailClosedUpgradeExistingAndBoundConflictGuards(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	repoDir, _ := initTempGitRepoForArtelTest(t)
+	tokPath, _ := writePrivateOwnerToken(t)
+	projID := uuid.NewV4().String()
+
+	// Multiple review profiles without --review must fail closed (0 POST).
+	fxMulti := &runRevmuxFixture{
+		projID:     projID,
+		repoDir:    repoDir,
+		bindingSrc: app.BindingSourceNone,
+		catalog: app.ACPProfileCatalogResponse{
+			ACPConfigLoaded: true,
+			Profiles:        []acp.SafeRoleProfileSummary{{Name: "dev-pi", Version: strings.Repeat("a", 64)}},
+			ReviewProfiles: []acp.SafeReviewProfileSummary{
+				{Name: "rev-a", Version: strings.Repeat("b", 64)},
+				{Name: "rev-b", Version: strings.Repeat("c", 64)},
+			},
+		},
+	}
+	srvMulti := localtest.NewServer(t, fxMulti.handler())
+	t.Cleanup(srvMulti.Close)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) { return localtest.Daemon(t, srvMulti.URL), nil }
+	var out, errOut bytes.Buffer
+	if code := runTaskCmd([]string{"--root", repoDir, "--endpoint", srvMulti.URL, "--token-file", tokPath, "Goal"}, strings.NewReader("y\n"), &out, &errOut); code != 1 {
+		t.Fatalf("expected fail-closed exit 1 on ambiguous revmux profiles, got %d", code)
+	}
+	if fxMulti.lastAttach != nil || fxMulti.createCalled != 0 || !strings.Contains(errOut.String(), "--review NAME") {
+		t.Fatalf("expected 0 POST and --review hint, attach=%+v creates=%d stderr=%s", fxMulti.lastAttach, fxMulti.createCalled, errOut.String())
+	}
+
+	// Already-bound project without mandatory revmux: warns BEFORE create, and rejects conflicting flags (0 POST).
+	fxBound := &runRevmuxFixture{
+		projID:     projID,
+		repoDir:    repoDir,
+		existing:   &app.ProjectSummary{ID: projID, Name: "demo", RootPath: repoDir, ReviewMode: domain.ReviewModeCoordinator, Version: 1},
+		bindingSrc: app.BindingSourceDurable,
+		bindingVer: 1,
+		reviewMode: domain.ReviewModeCoordinator,
+	}
+	srvBound := localtest.NewServer(t, fxBound.handler())
+	t.Cleanup(srvBound.Close)
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) { return localtest.Daemon(t, srvBound.URL), nil }
+
+	out.Reset()
+	errOut.Reset()
+	if code := runTaskCmd([]string{"--root", repoDir, "--endpoint", srvBound.URL, "--token-file", tokPath, "--review-mode", "revmux", "Goal"}, nil, &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 on conflicting --review-mode for bound project, got %d", code)
+	}
+	if fxBound.createCalled != 0 || !strings.Contains(errOut.String(), "update-binding") {
+		t.Fatalf("expected 0 POST and update-binding hint, creates=%d stderr=%s", fxBound.createCalled, errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runTaskCmd([]string{"--root", repoDir, "--endpoint", srvBound.URL, "--token-file", tokPath, "Goal"}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("expected exit 0 on bound coordinator project without conflicting flags, got %d stderr=%s", code, errOut.String())
+	}
+	if fxBound.createCalled != 1 || !strings.Contains(errOut.String(), "без обязательного revmux") || !strings.Contains(errOut.String(), "update-binding") {
+		t.Fatalf("expected warning with update-binding hint before create, creates=%d stderr=%s", fxBound.createCalled, errOut.String())
+	}
+}

@@ -449,3 +449,68 @@ func TestAssignmentPromptReviewFlowProtocolInstructionsAndMixedQueue(t *testing.
 		t.Fatalf("unknown-protocol request must never be claimed, got %+v err=%v", w, err)
 	}
 }
+
+func TestCoordinatorPromptsIncludeTechOpsAndSafeCapabilitiesWithoutSecrets(t *testing.T) {
+	coordAssign := &store.ACPAssignment{
+		RequestID:       "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant:     domain.Coordinator,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+	}
+	devAssign := &store.ACPAssignment{
+		RequestID:       "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant:     "11111111-1111-4111-8111-111111111111",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+	}
+	proj := &acp.Project{
+		Review: &acp.ReviewConfig{Binary: "/secret/path/to/revmux", Home: "/secret/revmux-home"},
+		DeliveryChecks: &acp.DeliveryChecksConfig{
+			Default: "unit",
+			Checks: map[string]acp.DeliveryCheck{
+				"unit":     {Command: []string{"/secret/bin/go-test", "--secret-token=xyz"}},
+				"chromium": {Command: []string{"/secret/bin/playwright"}},
+			},
+		},
+	}
+
+	cliPrompt := appendCoordinatorProjectTechOpsCapabilities(
+		assignmentPromptWithPlanningSkill(coordAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", nil),
+		coordAssign, proj, false,
+	)
+	assertPromptContainsAll(t, "coordinator CLI tech-ops", cliPrompt,
+		"tech-ops list",
+		"tech-ops run --card CARD_ID --expected-version VERSION --revision SHA --kind candidate_check [--profile NAME]",
+		"tech-ops retry --op OP_ID",
+		"Never route routine technical verification",
+		"shares the request review round budget",
+		"default=unit; all=chromium, unit; select via --profile NAME",
+		"candidate_review available",
+	)
+	for _, forbidden := range []string{"/secret/bin/go-test", "--secret-token=xyz", "/secret/path/to/revmux", "/secret/revmux-home"} {
+		if strings.Contains(cliPrompt, forbidden) {
+			t.Fatalf("CLI prompt leaked private verifier detail %q:\n%s", forbidden, cliPrompt)
+		}
+	}
+
+	mcpPrompt := appendCoordinatorProjectTechOpsCapabilities(
+		assignmentMCPPromptWithPlanningSkill(coordAssign, nil),
+		coordAssign, proj, true,
+	)
+	assertPromptContainsAll(t, "coordinator MCP tech-ops", mcpPrompt,
+		"artel_tech_ops",
+		"artel_run_tech_op",
+		"artel_retry_tech_op",
+		"Never route routine technical verification",
+		"shares the request review round budget",
+		"default=unit; all=chromium, unit; select via profile=NAME",
+	)
+	for _, forbidden := range []string{"/secret/bin/go-test", "--secret-token=xyz", "/secret/path/to/revmux"} {
+		if strings.Contains(mcpPrompt, forbidden) {
+			t.Fatalf("MCP prompt leaked private verifier detail %q:\n%s", forbidden, mcpPrompt)
+		}
+	}
+
+	devPrompt := appendCoordinatorProjectTechOpsCapabilities(assignmentMCPPrompt(devAssign), devAssign, proj, true)
+	if strings.Contains(devPrompt, "Configured project technical operations") {
+		t.Fatalf("developer prompt unexpectedly received coordinator tech-ops capabilities:\n%s", devPrompt)
+	}
+}

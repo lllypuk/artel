@@ -382,7 +382,7 @@ func planLiveUnattachedProject(opts initCLIOptions, env *initEnvironment, report
 	}
 	checkExpectedGitIdentityPins(opts, env.workspace, &report.Blockers)
 
-	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
+	effectiveReviewMode := resolveDefaultLiveInitReviewMode(opts, env.daemon.Catalog, env.currentProject)
 	if env.currentProject != nil && (opts.projectID != "" || !opts.apply) {
 		if opts.hasRoot && env.workspace.GitRoot != env.currentProject.Project.RootPath {
 			appendUniqueInitIssue(&report.Blockers, "project_root_mismatch", "specified --root does not match registered project root")
@@ -2936,10 +2936,7 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 		return app.AttachProjectRequest{}, 1, err
 	}
 
-	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
-	if !opts.hasReviewMode && opts.projectID != "" && env.currentProject != nil {
-		effectiveReviewMode = env.currentProject.Project.ReviewMode
-	}
+	effectiveReviewMode := resolveLiveAttachPayloadReviewMode(opts, cat, env.currentProject, saved)
 	reviewCatalog := cat
 	if saved != nil {
 		// Even an absent reviewer is fixed by the receipt.
@@ -2964,8 +2961,31 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 			req.ExpectedProjectVersion = env.currentProject.Project.Version
 		}
 	}
-	populateLiveAttachTarget(&req, opts, ws.rootPath)
+	populateLiveAttachTarget(&req, opts, ws.rootPath, effectiveReviewMode)
 	return req, 0, nil
+}
+
+func resolveLiveAttachPayloadReviewMode(opts initCLIOptions, cat *app.ACPProfileCatalogResponse, currentProject *initCurrentProjectInfo, saved *domain.ProjectAttachmentReceipt) domain.ReviewMode {
+	if saved != nil {
+		return saved.Project.EffectiveReviewMode()
+	}
+	if !opts.hasReviewMode && opts.projectID != "" && currentProject != nil {
+		return currentProject.Project.ReviewMode
+	}
+	return resolveDefaultLiveInitReviewMode(opts, cat, currentProject)
+}
+
+func resolveDefaultLiveInitReviewMode(opts initCLIOptions, cat *app.ACPProfileCatalogResponse, currentProject *initCurrentProjectInfo) domain.ReviewMode {
+	if opts.hasReviewMode {
+		return domain.ReviewMode(opts.reviewMode)
+	}
+	if currentProject != nil {
+		return currentProject.Project.ReviewMode
+	}
+	if opts.projectID == "" && cat != nil && len(cat.ReviewProfiles) > 0 {
+		return domain.ReviewModeRevmux
+	}
+	return domain.ReviewMode(opts.reviewMode)
 }
 
 func firstNonEmptyString(primary, fallback string) string {
@@ -2975,7 +2995,7 @@ func firstNonEmptyString(primary, fallback string) string {
 	return fallback
 }
 
-func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions, rootPath string) {
+func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions, rootPath string, effectiveReviewMode domain.ReviewMode) {
 	if opts.projectID != "" {
 		req.ProjectID = opts.projectID
 		if opts.hasReviewMode {
@@ -2993,7 +3013,7 @@ func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions
 		desc := opts.description
 		req.Description = &desc
 	}
-	mode := domain.ReviewMode(opts.reviewMode)
+	mode := effectiveReviewMode
 	req.ReviewMode = &mode
 }
 

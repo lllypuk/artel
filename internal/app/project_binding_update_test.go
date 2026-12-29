@@ -1,0 +1,146 @@
+package app_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+func setupBindingUpdateTestEnv(t *testing.T) (runtimeTestCatalog, *store.Store, local.Paths, string, *app.ACPRuntime, *app.ProjectReadiness, *app.ProjectAttachmentService) {
+	t.Helper()
+	cat, _ := makeSentinelCatalog(t)
+	dataDir := makePrivateDir(t, t.TempDir(), "artel-data")
+	st, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	instance, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: dataDir, TokenFile: filepath.Join(dataDir, "owner.token")}
+	rt, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(st, paths, instance, rt)
+	svc := app.NewProjectAttachmentService(st, rt, readiness, paths, instance, nil)
+	return cat, st, paths, instance, rt, readiness, svc
+}
+
+func TestProjectBindingUpdateLiveRefreshReplayAndDurableInvalidRepair(t *testing.T) {
+	cat, st, paths, instance, rt, readiness, svc := setupBindingUpdateTestEnv(t)
+
+	repoDir, headSHA := initCleanGitRepoDir(t, t.TempDir(), "repo-upd")
+	attachKey := uuid.NewV4().String()
+	attachReq := app.AttachProjectRequest{
+		Name:         "demo",
+		RootPath:     repoDir,
+		ExpectedHead: headSHA,
+		Coordinator:  app.AttachProfileSelection{Name: "coord", Version: cat.coord.Version()},
+		Developer:    app.AttachProfileSelection{Name: "dev", Version: cat.dev.Version()},
+	}
+	attRes, err := svc.Attach(t.Context(), attachKey, http.MethodPost, "/v1/projects/attach", attachReq)
+	if err != nil || attRes.Status != http.StatusCreated {
+		t.Fatalf("Attach failed: status=%d err=%v", attRes.Status, err)
+	}
+	var attReceipt domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(attRes.Body, &attReceipt); err != nil {
+		t.Fatal(err)
+	}
+	projID := attReceipt.Project.ID
+
+	repBefore, err := readiness.Check(t.Context(), projID)
+	if err != nil || !repBefore.Ready || repBefore.Configured.BindingVersion == nil || *repBefore.Configured.BindingVersion != 1 {
+		t.Fatalf("readiness before update: ready=%v cfg=%+v err=%v", repBefore.Ready, repBefore.Configured, err)
+	}
+
+	// Update binding live: enable revmux + review + delivery_checks without restarting arteld.
+	revmuxMode := domain.ReviewModeRevmux
+	updKey := uuid.NewV4().String()
+	updRes, err := svc.UpdateBinding(t.Context(), updKey, http.MethodPatch, "/v1/projects/"+projID+"/binding", projID, app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 1,
+		ExpectedProjectVersion: attReceipt.Project.Version,
+		ReviewMode:             &revmuxMode,
+		Review:                 &app.AttachProfileSelection{Name: "revmux", Version: cat.rev.Version()},
+		DeliveryChecks:         &app.AttachProfileSelection{Name: "checks", Version: cat.checks.Version()},
+	})
+	if err != nil || updRes.Status != http.StatusOK {
+		t.Fatalf("UpdateBinding failed: status=%d err=%v", updRes.Status, err)
+	}
+	snap := rt.Snapshot()
+	liveProj, ok := snap.Resolved.Config.Projects[projID]
+	if !ok || liveProj.Review == nil || liveProj.DeliveryChecks == nil {
+		t.Fatalf("ACPRuntime did not activate updated review/delivery_checks live: ok=%v proj=%+v", ok, liveProj)
+	}
+	repAfter, err := readiness.Check(t.Context(), projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUpdatedRevmuxReadiness(t, repAfter)
+
+	// Replaying historical v1 Attach receipt after v1->v2 update must still succeed cleanly.
+	if replayRes, err := svc.Attach(t.Context(), attachKey, http.MethodPost, "/v1/projects/attach", attachReq); err != nil || string(replayRes.Body) != string(attRes.Body) {
+		t.Fatalf("historical attach replay failed after v1->v2 update: err=%v", err)
+	}
+
+	assertDurableInvalidRepairViaUpdateBinding(t, st, paths, instance, cat.cfg, projID)
+}
+
+func assertUpdatedRevmuxReadiness(t *testing.T, rep app.ProjectReadinessReport) {
+	t.Helper()
+	if !rep.Ready || rep.Configured.ReviewMode != domain.ReviewModeRevmux || !rep.Configured.RevmuxConfigured {
+		t.Fatalf("expected ready revmux after update, got ready=%v cfg=%+v", rep.Ready, rep.Configured)
+	}
+	if rep.Configured.BindingVersion == nil || *rep.Configured.BindingVersion != 2 || rep.Configured.DeliveryChecksProfile == nil {
+		t.Fatalf("expected binding_version=2 and delivery_checks profile, got %+v", rep.Configured)
+	}
+}
+
+func assertDurableInvalidRepairViaUpdateBinding(t *testing.T, st *store.Store, paths local.Paths, instance string, baseCfg acp.Config, projID string) {
+	t.Helper()
+	brokenCfg := acp.CloneConfig(baseCfg)
+	delete(brokenCfg.ReviewProfiles, "revmux")
+	rtBroken, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, brokenCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readinessBroken := app.NewProjectReadinessWithRuntime(st, paths, instance, rtBroken)
+	svcBroken := app.NewProjectAttachmentService(st, rtBroken, readinessBroken, paths, instance, nil)
+	repBroken, err := readinessBroken.Check(t.Context(), projID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repBroken.Ready || repBroken.Configured.BindingSource != app.BindingSourceDurableInvalid {
+		t.Fatalf("expected durable_invalid, got ready=%v src=%s", repBroken.Ready, repBroken.Configured.BindingSource)
+	}
+	if repBroken.Configured.BindingVersion == nil || *repBroken.Configured.BindingVersion != 2 {
+		t.Fatalf("expected binding_version=2 on durable_invalid, got %+v", repBroken.Configured.BindingVersion)
+	}
+	coordMode := domain.ReviewModeCoordinator
+	repairRes, err := svcBroken.UpdateBinding(t.Context(), uuid.NewV4().String(), http.MethodPatch, "/v1/projects/"+projID+"/binding", projID, app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 2,
+		ExpectedProjectVersion: repBroken.Project.Version,
+		ReviewMode:             &coordMode,
+		ClearReview:            true,
+	})
+	if err != nil || repairRes.Status != http.StatusOK {
+		t.Fatalf("durable_invalid repair failed: status=%d err=%v", repairRes.Status, err)
+	}
+	repRepaired, err := readinessBroken.Check(t.Context(), projID)
+	if err != nil || !repRepaired.Ready || repRepaired.Configured.BindingSource != app.BindingSourceDurable {
+		t.Fatalf("expected repaired durable binding, got ready=%v src=%s err=%v", repRepaired.Ready, repRepaired.Configured.BindingSource, err)
+	}
+	if repRepaired.Configured.BindingVersion == nil || *repRepaired.Configured.BindingVersion != 3 {
+		t.Fatalf("expected binding_version=3 after repair, got %+v", repRepaired.Configured.BindingVersion)
+	}
+}
