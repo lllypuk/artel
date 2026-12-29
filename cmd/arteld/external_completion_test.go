@@ -55,9 +55,11 @@ func setupExternalRestartFixture(t *testing.T) externalRestartFixture {
 	arteldBin := filepath.Join(base, "arteld")
 	artelctlBin := filepath.Join(base, "artelctl")
 	buildTestDaemon(t, arteldBin, base)
-	// #nosec G204 -- Builds test binaries into a temporary directory without a shell.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+base, "-o", artelctlBin, "../artelctl").CombinedOutput(); err != nil {
-		t.Fatalf("build artelctl: %v\n%s", err, out)
+	if !reuseCachedTestBinary("artelctl", artelctlBin, base) {
+		// #nosec G204 -- Builds test binaries into a temporary directory without a shell.
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+base, "-o", artelctlBin, "../artelctl").CombinedOutput(); err != nil {
+			t.Fatalf("build artelctl: %v\n%s", err, out)
+		}
 	}
 
 	home := filepath.Join(base, "home")

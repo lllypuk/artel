@@ -297,6 +297,9 @@ func writeMixedClaudeFixture(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if resolved, err := filepath.EvalSymlinks(python); err == nil {
+		python = resolved
+	}
 	script := filepath.Join(t.TempDir(), "mixed_claude_agent.py")
 	if err := os.WriteFile(script, []byte(mixedClaudeFixtureAgent), 0o600); err != nil {
 		t.Fatal(err)
@@ -779,15 +782,16 @@ func runClaudeDeveloperMixedTest(t *testing.T, cli, python, script string) {
 	}
 }
 
-func TestACPClaudeMixedRolesChannelReviewAndStats(t *testing.T) {
+func TestACPClaudeCoordinatorCodexDeveloperWithRevmux(t *testing.T) {
 	cli := buildFixtureCLI(t)
 	python, script := writeMixedClaudeFixture(t)
-	t.Run("claude_coordinator_codex_developer_with_revmux", func(t *testing.T) {
-		runClaudeCoordinatorMixedTest(t, cli, python, script)
-	})
-	t.Run("codex_coordinator_claude_developer_with_rework_and_claim_scope", func(t *testing.T) {
-		runClaudeDeveloperMixedTest(t, cli, python, script)
-	})
+	runClaudeCoordinatorMixedTest(t, cli, python, script)
+}
+
+func TestACPCodexCoordinatorClaudeDeveloperWithReworkAndClaimScope(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	python, script := writeMixedClaudeFixture(t)
+	runClaudeDeveloperMixedTest(t, cli, python, script)
 }
 
 func mustReadChannelMessages(t *testing.T, s *store.Store, reqID string) []domain.ChannelMessage {
@@ -873,57 +877,42 @@ func runPlainNonACPClaudeTest(t *testing.T, cli, python, script string) {
 	assertSingleSetupBlock(t, env, "Plain non-ACP claude diagnostic", acp.FailureInit, "invalid or interrupted ACP exchange", "SECRET_PLAIN_CLAUDE_")
 }
 
-func TestACPClaudeUnavailableAdapterNonACPAndUnsupportedParamsDiagnostics(t *testing.T) {
+func TestACPClaudeMissingAdapterBinaryReadinessAndRuntimeBlock(t *testing.T) {
 	cli := buildFixtureCLI(t)
 	python, script := writeMixedClaudeFixture(t)
+	runMissingClaudeAdapterTest(t, cli, python, script)
+}
 
-	t.Run("missing_claude_adapter_binary_readiness_and_runtime_block", func(t *testing.T) {
-		runMissingClaudeAdapterTest(t, cli, python, script)
-	})
-	t.Run("plain_non_acp_claude_binary_unverified_in_readiness_and_blocked_without_leak", func(t *testing.T) {
-		runPlainNonACPClaudeTest(t, cli, python, script)
-	})
+func TestACPClaudePlainNonACPBinaryBlockedWithoutLeak(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	python, script := writeMixedClaudeFixture(t)
+	runPlainNonACPClaudeTest(t, cli, python, script)
+}
 
-	for _, tc := range []struct {
-		name      string
-		behavior  string
-		model     string
-		level     *acp.Level
-		options   []acp.Option
-		wantError string
-	}{
-		{
-			name:      "silent_model_substitution",
-			behavior:  "substitute-model",
-			model:     "claude-opus-4-6[1m]",
-			wantError: "adapter did not confirm configured model",
-		},
-		{
-			name:      "unsupported_mode_option",
-			behavior:  "normal",
-			model:     "sonnet[1m]",
-			options:   []acp.Option{{ID: "mode", Value: "unsupportedMode"}},
-			wantError: "configured mode value is unavailable",
-		},
-		{
-			name:      "thought_level_unsupported_for_selected_model",
-			behavior:  "normal",
-			model:     "haiku",
-			level:     &acp.Level{ID: "thought_level", Value: "high"},
-			wantError: "configured thought_level value is unavailable",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			coord := acp.Profile{
-				Command: []string{python, script, "claude", tc.behavior},
-				Home:    t.TempDir(),
-				Model:   tc.model,
-				Level:   tc.level,
-				Options: tc.options,
-			}
-			dev := acp.Profile{Command: []string{python, script, "codex", "normal"}, Home: t.TempDir(), Model: "gpt-6.2-astra"}
-			env := setupMixedClaudeEnv(t, cli, domain.ReviewModeCoordinator, coord, dev, nil)
-			assertSingleSetupBlock(t, env, "Unsupported Claude parameter: "+tc.name, acp.FailureConfig, tc.wantError, "")
-		})
+func runUnsupportedClaudeParamTest(t *testing.T, name, behavior, model string, level *acp.Level, options []acp.Option, wantError string) {
+	t.Helper()
+	cli := buildFixtureCLI(t)
+	python, script := writeMixedClaudeFixture(t)
+	coord := acp.Profile{
+		Command: []string{python, script, "claude", behavior},
+		Home:    t.TempDir(),
+		Model:   model,
+		Level:   level,
+		Options: options,
 	}
+	dev := acp.Profile{Command: []string{python, script, "codex", "normal"}, Home: t.TempDir(), Model: "gpt-6.2-astra"}
+	env := setupMixedClaudeEnv(t, cli, domain.ReviewModeCoordinator, coord, dev, nil)
+	assertSingleSetupBlock(t, env, "Unsupported Claude parameter: "+name, acp.FailureConfig, wantError, "")
+}
+
+func TestACPClaudeSilentModelSubstitutionBlocked(t *testing.T) {
+	runUnsupportedClaudeParamTest(t, "silent_model_substitution", "substitute-model", "claude-opus-4-6[1m]", nil, nil, "adapter did not confirm configured model")
+}
+
+func TestACPClaudeUnsupportedModeOptionBlocked(t *testing.T) {
+	runUnsupportedClaudeParamTest(t, "unsupported_mode_option", "normal", "sonnet[1m]", nil, []acp.Option{{ID: "mode", Value: "unsupportedMode"}}, "configured mode value is unavailable")
+}
+
+func TestACPClaudeUnsupportedThoughtLevelBlocked(t *testing.T) {
+	runUnsupportedClaudeParamTest(t, "thought_level_unsupported_for_selected_model", "normal", "haiku", &acp.Level{ID: "thought_level", Value: "high"}, nil, "configured thought_level value is unavailable")
 }

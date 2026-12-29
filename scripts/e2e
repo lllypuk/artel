@@ -9,6 +9,7 @@ terminated before unregistering, and fixture directories are always removed
 after process-group cleanup.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import math
 import os
 from pathlib import Path
 import selectors
@@ -20,14 +21,28 @@ import tempfile
 import threading
 import time
 
-KILL_GRACE_S = 5.0
+def _finite_nonneg_float_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return val
+
+
+KILL_GRACE_S = _finite_nonneg_float_env("ARTEL_E2E_KILL_GRACE_S", 5.0)
 BUILD_BUDGET_S = 300.0
 
 
 def resolve_jobs():
     raw = os.environ.get("E2E_JOBS")
     if raw is None or raw.strip() == "":
-        return 4
+        cpus = os.cpu_count() or 4
+        return min(max(4, cpus), 16)
     try:
         n = int(raw.strip())
     except ValueError as exc:
@@ -238,8 +253,31 @@ class SuiteSupervisor:
                 pass
 
 
-def build_suites(root):
-    """Return the four independent Pi-observer and service/CLI E2E suites."""
+def _discover_owner_question_tests(questions_path):
+    """Discover all OwnerQuestions.test_* methods dynamically so new tests are never dropped."""
+    import ast
+    try:
+        tree = ast.parse(Path(questions_path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    found = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "OwnerQuestions":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
+                    found.append(f"OwnerQuestions.{item.name}")
+    return found
+
+
+def _observer_supports_phases(observer_path):
+    try:
+        return "scenario_sigkill_stale" in Path(observer_path).read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def build_suites(root, parallel=False):
+    """Return the independent Pi-observer and service/CLI E2E suites."""
     result_pty = str(root / "integrations/pi-observer/tests/result_pty.py")
     observer = str(root / "tests/e2e/observer_acceptance.py")
     questions_pty = str(root / "integrations/pi-observer/tests/questions_pty.py")
@@ -250,21 +288,61 @@ def build_suites(root):
         'ARTEL_TEST_BIN_DIR="$ARTEL_TEST_BIN_DIR" python3 -B "$1"',
         "_", result_pty,
     ]
-    return [
-        ("result_pty", result_cmd, 180.0),
-        ("observer_acceptance", ["python3", "-B", observer], 240.0),
-        ("observer_negative", ["python3", "-B", observer, "--negative-probe"], 70.0),
-        ("questions_pty", ["python3", "-B", questions_pty], 240.0),
-    ]
+    if not parallel:
+        return [
+            ("result_pty", result_cmd, 180.0),
+            ("observer_acceptance", ["python3", "-B", observer], 240.0),
+            ("observer_negative", ["python3", "-B", observer, "--negative-probe"], 70.0),
+            ("questions_pty", ["python3", "-B", questions_pty], 240.0),
+        ]
+
+    suites = []
+    if _observer_supports_phases(observer):
+        # Launch the real 20s SIGKILL->stale phase first so its wall-clock TTL overlaps everything else.
+        suites.extend([
+            ("observer_sigkill_stale", ["python3", "-B", observer, "--phase", "sigkill-stale"], 90.0),
+            ("observer_lifecycle", ["python3", "-B", observer, "--phase", "lifecycle"], 120.0),
+            ("observer_transitions", ["python3", "-B", observer, "--phase", "transitions"], 120.0),
+            ("observer_quota", ["python3", "-B", observer, "--phase", "quota"], 90.0),
+            ("observer_pin_revoke", ["python3", "-B", observer, "--phase", "pin-revoke"], 90.0),
+        ])
+    else:
+        suites.append(("observer_acceptance", ["python3", "-B", observer], 240.0))
+
+    q_tests = _discover_owner_question_tests(questions_pty)
+    if q_tests:
+        # Put the longest question tests first so parallel workers stay well balanced.
+        priority = {
+            "OwnerQuestions.test_stopped_original_pi_answer_and_replacement_refusal": 0,
+            "OwnerQuestions.test_actual_base_extension_and_old_daemon_compatibility": 1,
+            "OwnerQuestions.test_real_tool_answer_same_pi_and_revoke": 2,
+        }
+        q_tests.sort(key=lambda t: (priority.get(t, 10), t))
+        for tname in q_tests:
+            # The historical compatibility test builds old Go binaries (180s internal build budget)
+            # before running two real daemon/Pi scenarios, so keep the full 240s suite budget.
+            q_timeout = 240.0 if tname == "OwnerQuestions.test_actual_base_extension_and_old_daemon_compatibility" else 120.0
+            suites.append((f"questions:{tname.split('.', 1)[1]}", ["python3", "-B", questions_pty, tname], q_timeout))
+    else:
+        suites.append(("questions_pty", ["python3", "-B", questions_pty], 240.0))
+
+    suites.append(("result_pty", result_cmd, 180.0))
+    suites.append(("observer_negative", ["python3", "-B", observer, "--negative-probe"], 70.0))
+    return suites
 
 
-def run_isolated_suite(supervisor, root, with_binaries, env, name, cmd, timeout_s, log_path):
-    """Build private fixture binaries under BUILD_BUDGET_S, then run suite under timeout_s."""
-    bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-"))
+def run_isolated_suite(supervisor, root, with_binaries, env, name, cmd, timeout_s, log_path, cache_dir=None):
+    """Build or hardlink private fixture binaries under BUILD_BUDGET_S, then run suite under timeout_s."""
+    bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-")).resolve()
+    os.chmod(bin_dir, 0o700)
     suite_env = dict(env, ARTEL_TEST_BIN_DIR=str(bin_dir))
     try:
+        build_cmd = [str(with_binaries)]
+        if cache_dir is not None:
+            build_cmd.extend(["--from-cache", str(cache_dir)])
+        build_cmd.extend(["--build-only", str(bin_dir)])
         rc, timed_out = supervisor.run_cmd(
-            [str(with_binaries), "--build-only", str(bin_dir)],
+            build_cmd,
             cwd=root,
             env=suite_env,
             timeout_s=BUILD_BUDGET_S,
@@ -287,8 +365,19 @@ def run_isolated_suite(supervisor, root, with_binaries, env, name, cmd, timeout_
 
 
 def main():
+    orig_cwd = os.getcwd()
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
+    external_cache = None
+    argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "--from-cache":
+        # Preserve the final path component (do not resolve symlinks here) while
+        # resolving relative arguments against the caller's original cwd.
+        external_cache = os.path.normpath(os.path.join(orig_cwd, argv[1]))
+    elif argv:
+        sys.stderr.write("usage: scripts/e2e [--from-cache DIR]\n")
+        return 2
+
     try:
         jobs = resolve_jobs()
     except ValueError as exc:
@@ -302,6 +391,7 @@ def main():
     supervisor = SuiteSupervisor()
     log_dir = None
     shared_bin_dir = None
+    own_cache_dir = None
     try:
         # Required dependencies are checked explicitly; missing pinned Pi is not a skip.
         rc, timed_out = supervisor.run_cmd(["node", str(preflight)], cwd=root, env=env, timeout_s=60.0)
@@ -310,18 +400,27 @@ def main():
                 sys.stderr.write("scripts/e2e: preflight timed out\n")
             return rc
 
-        suites = build_suites(root)
         preset_bin_dir = env.get("ARTEL_TEST_BIN_DIR", "").strip()
+        if external_cache is not None and preset_bin_dir:
+            sys.stderr.write("scripts/e2e: cannot combine --from-cache with preset ARTEL_TEST_BIN_DIR\n")
+            return 2
+        is_parallel = not preset_bin_dir and jobs > 1
+        suites = build_suites(root, parallel=is_parallel)
 
         # Sequential execution (preset ARTEL_TEST_BIN_DIR or E2E_JOBS=1) builds
         # binaries once (when not preset) and runs all four suites under one supervisor.
-        if preset_bin_dir or jobs == 1:
+        if not is_parallel:
             seq_env = dict(env)
             if not preset_bin_dir:
-                shared_bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-"))
+                shared_bin_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-binaries-")).resolve()
+                os.chmod(shared_bin_dir, 0o700)
                 seq_env["ARTEL_TEST_BIN_DIR"] = str(shared_bin_dir)
+                build_cmd = [str(with_binaries)]
+                if external_cache is not None:
+                    build_cmd.extend(["--from-cache", str(external_cache)])
+                build_cmd.extend(["--build-only", str(shared_bin_dir)])
                 rc, timed_out = supervisor.run_cmd(
-                    [str(with_binaries), "--build-only", str(shared_bin_dir)],
+                    build_cmd,
                     cwd=root, env=seq_env, timeout_s=BUILD_BUDGET_S,
                 )
                 if rc != 0:
@@ -344,6 +443,31 @@ def main():
                     return rc
             return 0
 
+        cache_dir = external_cache
+        # Build one shared artel_e2e cache when running the real with-test-binaries script
+        # (skip if stubbed in unit tests without --build-cache).
+        if cache_dir is None:
+            try:
+                has_build_cache = "--build-cache" in with_binaries.read_text(encoding="utf-8")
+            except OSError:
+                has_build_cache = False
+            if has_build_cache:
+                own_cache_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-cache-")).resolve()
+                os.chmod(own_cache_dir, 0o700)
+                rc, timed_out = supervisor.run_cmd(
+                    [str(with_binaries), "--build-cache", str(own_cache_dir)],
+                    cwd=root, env=env, timeout_s=BUILD_BUDGET_S,
+                )
+                if rc != 0:
+                    if supervisor.is_aborted():
+                        return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+                    if timed_out:
+                        sys.stderr.write("scripts/e2e: fixture cache build timed out\n")
+                    else:
+                        sys.stderr.write(f"scripts/e2e: fixture cache build failed (exit {rc})\n")
+                    return rc
+                cache_dir = own_cache_dir
+
         log_dir = Path(tempfile.mkdtemp(prefix="artel-e2e-logs-"))
         max_workers = min(jobs, len(suites))
         results = {}
@@ -351,7 +475,7 @@ def main():
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {}
             for name, cmd, timeout_s in suites:
-                log_path = log_dir / f"{name}.log"
+                log_path = log_dir / f"{name.replace(':', '_')}.log"
                 fut = pool.submit(
                     run_isolated_suite,
                     supervisor,
@@ -362,6 +486,7 @@ def main():
                     cmd,
                     timeout_s,
                     log_path,
+                    cache_dir,
                 )
                 futs[fut] = (name, log_path)
             for fut in as_completed(futs):
@@ -392,6 +517,8 @@ def main():
         supervisor.close()
         if shared_bin_dir is not None:
             shutil.rmtree(shared_bin_dir, ignore_errors=True)
+        if own_cache_dir is not None:
+            shutil.rmtree(own_cache_dir, ignore_errors=True)
         if log_dir is not None:
             shutil.rmtree(log_dir, ignore_errors=True)
 

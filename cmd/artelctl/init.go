@@ -15,10 +15,11 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/version"
 )
 
 const (
-	artelctlVersion     = "0.7.1"
+	artelctlVersion     = version.Release
 	initDefaultListen   = "127.0.0.1:7331"
 	initProbeTimeout    = 10 * time.Second
 	initHealthzTimeout  = 2 * time.Second

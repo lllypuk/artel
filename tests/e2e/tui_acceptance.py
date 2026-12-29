@@ -40,6 +40,7 @@ from verified_tls import VerifiedHTTPSConnection, fixture_tls
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
+PYTHON_BIN = os.path.realpath(sys.executable)
 
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -315,7 +316,7 @@ class TuiAcceptance:
             stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stub.chmod(0o700)
         script_path = self.root / "bin/fake-revmux"
-        script = f"""#!{sys.executable}
+        script = f"""#!{PYTHON_BIN}
 import json, os, sys
 from pathlib import Path
 
@@ -477,7 +478,7 @@ sys.exit(0)
                 self.projects[slug] = rec["id"]
 
         def profile_pair(mode, with_review=False):
-            cmd = [sys.executable, "-B", str(self.agent_script), mode, str(self.hold_file)]
+            cmd = [PYTHON_BIN, "-B", str(self.agent_script), mode, str(self.hold_file)]
             prof = {
                 "coordinator": {
                     "command": cmd,
@@ -496,7 +497,7 @@ sys.exit(0)
                     "binary": str(self.revmux_bin),
                     "config_dir": str(self.root / "revmux-config"),
                     "home": str(self.root / "revmux-home"),
-                    "path_dirs": [str(self.root / "bin"), str(Path(sys.executable).parent)],
+                    "path_dirs": [str(self.root / "bin"), str(Path(PYTHON_BIN).parent)],
                     "timeout_seconds": 30,
                     "initial_profile": "hybrid",
                     "confirm_profile": "hybrid-final",
@@ -1101,6 +1102,7 @@ class GetOnlyAuditProxy(ThreadingHTTPServer):
         self.target_port = parsed.port
         self.methods = set()
         self.paths = []
+        self.full_paths = []
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), GetOnlyAuditHandler)
         tls = fixture_tls(self.socket, (self.target_host, self.target_port))
@@ -1117,6 +1119,7 @@ class GetOnlyAuditHandler(BaseHTTPRequestHandler):
             with self.server.lock:
                 self.server.methods.add(self.command)
                 self.server.paths.append(self.path.split("?", 1)[0])
+                self.server.full_paths.append(self.path)
         return parsed
 
     def do_GET(self):
@@ -1219,8 +1222,14 @@ def run_kanban_acceptance(root):
                         assert "Поставка" not in startup_kanban, startup_kanban
 
                         # 2. Move right to Разработка (req_a card) and open Request details via Enter.
+                        assert "Поставлено" not in startup_kanban, (
+                            f"locally closed tasks must not be labeled Поставлено:\n{startup_kanban}"
+                        )
                         screen.send("\x1b[C")
-                        screen.wait_for("req_a card highlighted", lambda f: "▸ Разработка движка" in f)
+                        screen.wait_for(
+                            "req_a card highlighted",
+                            lambda f: bool(re.search(r"▸ #\d+ Разработка движка", f)),
+                        )
                         screen.send("\r")
                         screen.wait_for(
                             "req_a request detail with clean files",
@@ -1256,7 +1265,7 @@ def run_kanban_acceptance(root):
                         screen.send("\x1b")
                         screen.wait_for(
                             "back to Kanban preserving Разработка selection",
-                            lambda f: "КАНБАН ЗАДАЧ" in f and "▸ Разработка движка" in f,
+                            lambda f: "КАНБАН ЗАДАЧ" in f and bool(re.search(r"▸ #\d+ Разработка движка", f)),
                         )
                         screen.send("\x1b")
                         screen.wait_for("back to overview", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
@@ -1298,6 +1307,27 @@ def run_kanban_acceptance(root):
                         screen.send("\x1b")
                         screen.wait_for("back to overview after flow", lambda f: "Artel — обзор всех проектов" in f)
 
+                        # 8. Compact 80x8 PTY z/я closed-task filter toggle (7д <-> все) and zero POSTs.
+                        set_pty_winsize(slave_fd, 8, 80)
+                        os.kill(proc.pid, signal.SIGWINCH)
+                        screen.send("t")
+                        compact_7d = screen.wait_for(
+                            "80x8 kanban with 7д closed filter hint",
+                            lambda f: "Закр.:7д" in f and "z закр:7д" in f,
+                        )
+                        for line in compact_7d.splitlines():
+                            assert len(line.rstrip()) <= 80, f"80x8 kanban line exceeded 80 cols: {line!r}"
+                        screen.send("z")
+                        screen.wait_for(
+                            "80x8 kanban switched to Закрытые: все via z",
+                            lambda f: "Закр.:все" in f and "z закр:все" in f,
+                        )
+                        screen.send("я")
+                        screen.wait_for(
+                            "80x8 kanban switched back to 7д via Cyrillic я",
+                            lambda f: "Закр.:7д" in f and "z закр:7д" in f,
+                        )
+
                         screen.send("q")
                         assert proc.wait(timeout=5) == 0
                     finally:
@@ -1314,17 +1344,64 @@ def run_kanban_acceptance(root):
             assert proxy.methods == {"GET"}, f"non-GET methods observed: {proxy.methods}"
             assert "/v1/kanban/goals" not in proxy.paths, proxy.paths
             assert "/v1/kanban/tasks" in proxy.paths, proxy.paths
+            assert any(p.startswith("/v1/kanban/tasks?") and "closed=recent" in p for p in proxy.full_paths), proxy.full_paths
+            assert any(p.startswith("/v1/kanban/tasks?") and "closed=all" in p for p in proxy.full_paths), proxy.full_paths
             assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
             assert any(p.startswith(f"/v1/stats/projects/{app.projects['alpha']}/flow") for p in proxy.paths), proxy.paths
 
+            # Verify unified `artel` and `arteld` CLI metadata flags match and never touch state.
+            arteld_ver = subprocess.check_output([str(BIN / "arteld"), "--version"], text=True, timeout=5).strip()
+            artel_ver = subprocess.check_output([str(BIN / "artel"), "--version"], text=True, timeout=5).strip()
+            assert arteld_ver.startswith("arteld ") and artel_ver.startswith("artel "), (arteld_ver, artel_ver)
+            assert arteld_ver.split(" ", 1)[1] == artel_ver.split(" ", 1)[1], (arteld_ver, artel_ver)
+
+
+TUI_GROUPS = ("overview", "research_slot", "kanban")
+VALID_TUI_GROUPS = ("all", *TUI_GROUPS)
+
+
+def _run_tui_group(root: Path, group: str):
+    if group in ("all", "overview"):
+        TuiAcceptance(root).run_scenario()
+    if group in ("all", "research_slot"):
+        run_research_slot_replay(root)
+    if group in ("all", "kanban"):
+        run_kanban_acceptance(root)
+
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
-        root = Path(directory)
-        os.chmod(root, 0o700)
-        TuiAcceptance(root).run_scenario()
-        run_research_slot_replay(root)
-        run_kanban_acceptance(root)
+    import argparse
+    from parallel_groups import install_child_signal_handlers, run_parallel_groups, validate_private_empty_workdir
+
+    parser = argparse.ArgumentParser(description="Artel TUI PTY end-to-end acceptance suite.")
+    parser.add_argument("--group", choices=VALID_TUI_GROUPS, default=None, help="Run a single TUI acceptance group.")
+    parser.add_argument("--workdir", default=None, help="Pre-created empty private 0700 work directory owned by caller.")
+    cli_args = parser.parse_args()
+
+    if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
+        if cli_args.workdir is not None:
+            parser.error("--workdir requires --group or E2E_JOBS=1")
+        run_parallel_groups(
+            __file__,
+            BIN,
+            TUI_GROUPS,
+            timeout_s=120.0,
+            label="tui_acceptance",
+            prefix="artel-tui",
+        )
+        print("tui acceptance: ok")
+        return
+
+    install_child_signal_handlers()
+    selected = cli_args.group or "all"
+    if cli_args.workdir:
+        root = validate_private_empty_workdir(cli_args.workdir)
+        _run_tui_group(root, selected)
+    else:
+        with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            _run_tui_group(root, selected)
     print("tui acceptance: ok")
 
 

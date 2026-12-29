@@ -483,6 +483,9 @@ func TestDaemonLiveAttachFromZeroProjectsAndSurvivesRestart(t *testing.T) {
 
 func buildTestCLI(t *testing.T, binary, scope string) {
 	t.Helper()
+	if reuseCachedTestBinary("artelctl", binary, scope) {
+		return
+	}
 	flags := "-X github.com/lllypuk/artel/internal/local.ownerLockBase=" + scope
 	// #nosec G204 -- Builds only the local artelctl binary with an isolated test owner scope.
 	if output, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", flags, "-o", binary, "../artelctl").CombinedOutput(); err != nil {

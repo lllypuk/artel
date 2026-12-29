@@ -68,7 +68,7 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 		rCols[ci] = rc
 	}
 	preview := buildTaskSelectionPreview(t, width, now, s.Secret)
-	emptyHint := "Задач по выбранному фильтру нет. Нажмите f для смены проекта или Esc для перехода к обзору."
+	emptyHint := "Задач по выбранному фильтру нет. Нажмите z (закрытые: 7д/все), f (проект) или Esc (обзор)."
 	out := renderKanbanLayout(headerLines, rCols, t.ActiveCol, &t.ColScroll, &t.LastVisCards, preview, width, bodyHeight, len(t.Tasks) == 0, emptyHint)
 	t.recordColumnsState(cols)
 	return out
@@ -148,17 +148,21 @@ func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width, bodyHeight int
 	if t.Truncated {
 		countSuffix += "+"
 	}
-	title := fmt.Sprintf(" КАНБАН ЗАДАЧ · Проект: %s · Стр. %d · Загружено: %s",
-		SanitizeInline(projName), t.pageNumber(), countSuffix)
+	closedLbl := "7д"
+	if t.effectiveClosed() == store.ClosedFilterAll {
+		closedLbl = "все"
+	}
+	title := fmt.Sprintf(" КАНБАН ЗАДАЧ · Проект: %s · Закрытые: %s · Стр. %d · Загружено: %s",
+		SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 	if t.GroupByRequest {
-		title = fmt.Sprintf(" КАНБАН ЗАДАЧ (Запросы → Карточки) · Проект: %s · Стр. %d · Загружено: %s",
-			SanitizeInline(projName), t.pageNumber(), countSuffix)
+		title = fmt.Sprintf(" КАНБАН ЗАДАЧ (Запросы → Карточки) · Проект: %s · Закрытые: %s · Стр. %d · Загружено: %s",
+			SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 	}
 	if width < kanbanMultiColMinWidth {
 		if t.GroupByRequest {
-			title = fmt.Sprintf(" ЗАПР.→КАРТ. · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+			title = fmt.Sprintf(" ЗАПР.→КАРТ. · Пр.: %s · Закр.:%s · Стр.%d (%s)", SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 		} else {
-			title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+			title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Закр.:%s · Стр.%d (%s)", SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 		}
 	}
 	lines := []styledLine{{text: title, style: ansiBoldCyn}}
@@ -492,6 +496,9 @@ func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetch
 		prefix = "▸ "
 	}
 	title := SanitizeInline(RedactSecret(item.Title, secret))
+	if displayID := item.DisplayShortID(); displayID > 0 {
+		title = fmt.Sprintf("#%d %s", displayID, title)
+	}
 	if item.Kind == "request" {
 		title += " (запрос)"
 	}
@@ -537,6 +544,19 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 	}
 }
 
+func formatClosedKanbanDeliveryLine(stage string) (string, string) {
+	switch stage {
+	case domain.KanbanDeliveryStageDelivered:
+		return "Поставлено", ansiBoldGrn
+	case domain.KanbanDeliveryStageVerified:
+		return "Проверено (локально)", ansiCyan
+	case domain.KanbanDeliveryStageLocal:
+		return "Готово (локально)", ansiDim
+	default:
+		return "Готово", ansiDim
+	}
+}
+
 func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
 	if item.UnknownProtocol {
 		return "Неподдерж. протокол", ansiYellow
@@ -551,7 +571,7 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 		if item.Running != nil {
 			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
 		}
-		return "Готово", ansiDim
+		return formatClosedKanbanDeliveryLine(item.DeliveryStage)
 	}
 	if item.Running != nil {
 		return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
@@ -735,17 +755,53 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	}
 	stage := formatTaskPreviewStage(item)
 	reqBadge := ShortID(item.RequestID)
+	if item.RequestShortID > 0 {
+		reqBadge = fmt.Sprintf("#%d (%s)", item.RequestShortID, reqBadge)
+	}
 	if item.Kind == "card" && item.RequestState != "" {
 		reqBadge += " (" + requestStateRU(item.RequestState) + ")"
 	}
-	head := fmt.Sprintf(" Выбрано: %s · %s · [%s] · запрос %s",
-		SanitizeInline(RedactSecret(item.Title, secret)), stage, SanitizeInline(item.ProjectName), reqBadge)
+	head := formatTaskPreviewHead(item, stage, reqBadge, width, secret)
 	details := formatTaskPreviewDetails(item, t.FetchedAt, now, secret)
 	lines := []styledLine{{text: head, style: ansiBold}}
 	for _, dl := range packTaskPreviewDetailLines(details, width) {
 		lines = append(lines, styledLine{text: dl, style: ansiCyan})
 	}
 	return lines
+}
+
+func formatTaskPreviewHead(item store.KanbanTaskItem, stage, reqBadge string, width int, secret string) string {
+	title := SanitizeInline(RedactSecret(item.Title, secret))
+	minTitle := 12
+	if displayID := item.DisplayShortID(); displayID > 0 {
+		prefixNum := fmt.Sprintf("#%d ", displayID)
+		title = prefixNum + title
+		minTitle = max(minTitle, len(prefixNum)+6)
+	}
+	proj := SanitizeInline(item.ProjectName)
+	const lead = " Выбрано: "
+	suffix := fmt.Sprintf(" · %s · [%s] · запрос %s", stage, proj, reqBadge)
+	full := lead + title + suffix
+	if width <= 0 || DisplayWidth(full) <= width {
+		return full
+	}
+	// Reserve room for the trailing parent request badge so long card titles or
+	// project names never clip #N / запрос #M off narrow terminals.
+	availTitle := width - DisplayWidth(lead) - DisplayWidth(suffix)
+	if availTitle < minTitle && DisplayWidth(proj) > 10 {
+		proj = Truncate(proj, 10)
+		suffix = fmt.Sprintf(" · %s · [%s] · запрос %s", stage, proj, reqBadge)
+		availTitle = width - DisplayWidth(lead) - DisplayWidth(suffix)
+	}
+	if availTitle < minTitle {
+		compactSuffix := " · запрос " + reqBadge
+		availCompact := width - DisplayWidth(lead) - DisplayWidth(compactSuffix)
+		if availCompact >= 6 {
+			return lead + Truncate(title, availCompact) + compactSuffix
+		}
+		return lead + title + compactSuffix
+	}
+	return lead + Truncate(title, availTitle) + suffix
 }
 
 func packTaskPreviewDetailLines(details []string, width int) []string {
@@ -1086,21 +1142,23 @@ func countUnsatisfiedCardDeps(deps []store.KanbanCardDependency) int {
 func formatKanbanTasksFooter(t *KanbanTasksState, writeEnabled bool, width int) string {
 	writeHint := ""
 	if writeEnabled {
-		writeHint = " · a ответить"
+		writeHint = " · w/s/a запись"
+	}
+	closedHint := "z закр:7д"
+	if t != nil && t.effectiveClosed() == store.ClosedFilterAll {
+		closedHint = "z закр:все"
 	}
 	var candidates []string
 	if t != nil && t.GroupByRequest {
 		candidates = []string{
-			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · i вход. · f проект · [/] стр. · Esc · r · ? · q",
-			" ↑/↓ · ←/→ сверн. · v кол. · Enter · i · f пр. · [/] · Esc · q",
+			" ↑/↓ выбор · ←/→ свернуть · v колонки · d diff · Enter детали" + writeHint + " · " + closedHint + " · i вход. · f проект · [/] стр. · Esc · q",
+			" ↑/↓ · ←/→ · v кол. · d diff · Enter" + writeHint + " · " + closedHint + " · i · f пр. · [/] · Esc · q",
 		}
 	} else {
 		candidates = []string{
-			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали" + writeHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ←/→ колонки · ↑/↓ выбор · v дерево · Enter детали" + writeHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ←/→ кол. · ↑/↓ · v дерево · Enter детали · i вход. · f проект · [/] стр. · Esc · r · ? · q",
-			" ←/→ · ↑/↓ · v · Enter · i · f пр. · [/] · Esc · q",
+			" ←/→ колонки · ↑/↓ выбор · v дерево · d diff · Enter детали" + writeHint + " · " + closedHint + " · i вход. · f проект · [/] стр. · Esc · q",
+			" ←/→ кол. · ↑/↓ · v дерево · d diff · Enter" + writeHint + " · " + closedHint + " · i · f пр. · [/] · Esc · q",
+			" ←/→ · ↑/↓ · v · d · Enter · " + closedHint + " · i · f · [/] · Esc · q",
 		}
 	}
 	for _, c := range candidates {
@@ -1137,12 +1195,13 @@ func appendTaskPreviewMergeTrainDetails(details []string, mt *domain.KanbanMerge
 	return details
 }
 
-func formatMainFooter(width int) string {
+func formatMainFooter(closedLabel string, width int) string {
+	zHint := "z закр:" + closedLabel
 	candidates := []string{
-		" ↑/↓ выбор · b/t канбан · i входящие · Enter открыть · c завершённые · r обновить · ? справка · q выход",
-		" ↑/↓ выбор · b/t канбан · i вход. · Enter открыть · c завершённые · r обновить · ? справка · q выход",
-		" ↑/↓ выбор · b/t канбан · i · Enter · c завершённые · r · ? · q",
-		" ↑/↓ · b/t канбан · Enter · c заверш. · r · ? · q",
+		" ↑/↓ выбор · b/t канбан · i входящие · Enter открыть · c завершённые · " + zHint + " · r обновить · ? справка · q выход",
+		" ↑/↓ выбор · b/t канбан · i вход. · Enter открыть · c заверш. · " + zHint + " · r обновить · ? справка · q выход",
+		" ↑/↓ выбор · b/t канбан · i · Enter · c заверш. · " + zHint + " · r · ? · q",
+		" ↑/↓ · b/t канбан · Enter · c · " + zHint + " · r · ? · q",
 	}
 	for _, c := range candidates {
 		if DisplayWidth(c) <= width {

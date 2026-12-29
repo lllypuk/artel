@@ -2193,12 +2193,50 @@ paths:
           in: query
           required: false
           schema: {type: integer, format: int64, minimum: 1}
+        - name: closed
+          in: query
+          required: false
+          schema: {type: string, enum: [recent, all]}
       responses:
         '200':
           description: Current-state overview across active projects
           content:
             application/json:
               schema: {$ref: '#/components/schemas/OverviewReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/requests/{id}/diff:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getRequestDiff
+      summary: Bounded owner-only read-only unified patch for a request (local or full follow-up chain)
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema: {type: string, enum: [local, chain]}
+      responses:
+        '200':
+          description: Sanitized unified patch or structured unavailability notice
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDiffPatch'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/requests/by-number/{short_id}:
+    get:
+      operationId: getRequestByNumber
+      summary: Resolve a stable positive request or card short_id to canonical request/card metadata (owner only)
+      parameters:
+        - name: short_id
+          in: path
+          required: true
+          schema: {type: string, pattern: '^[1-9][0-9]*$'}
+      responses:
+        '200':
+          description: Resolved request or card metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestNumberLookup'}
         default: {$ref: '#/components/responses/Error'}
   /v1/kanban/tasks:
     get:
@@ -2217,6 +2255,10 @@ paths:
           in: query
           required: false
           schema: {type: string, pattern: '^[12]:[1-9][0-9]*:[0-9]+$'}
+        - name: closed
+          in: query
+          required: false
+          schema: {type: string, enum: [recent, all]}
       responses:
         '200':
           description: Bounded Downstream kanban tasks page
@@ -3945,6 +3987,7 @@ components:
       required: [id, project_id, goal, state, coordinator, result, created_at]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
+        short_id: {type: integer, format: int64, minimum: 1}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
@@ -3987,6 +4030,10 @@ components:
           items: {$ref: '#/components/schemas/RequestProfileOverride'}
           description: Read-only owner-only per-request ACP profile overrides (omitted for non-owner callers and never persisted in work_requests).
         active_candidate_commit: {$ref: '#/components/schemas/RequestCandidateCommitSummary'}
+        delivery_stage:
+          type: string
+          enum: [local, verified, delivered]
+          description: Read-only owner-only delivery stage projection for done requests (omitted for non-owner callers and non-done requests; never persisted in work_requests).
         created_at: {type: string, format: date-time}
     ExternalRequestClosure:
       type: object
@@ -4111,6 +4158,7 @@ components:
       required: [id, request_id, title, developer, depends_on, state, revision, version]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
+        short_id: {type: integer, format: int64, minimum: 1, readOnly: true}
         request_id: {$ref: '#/components/schemas/UUID'}
         title: {type: string}
         developer: {$ref: '#/components/schemas/UUID'}
@@ -7835,6 +7883,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         turn_phase: {type: string, enum: [setup, running]}
@@ -7860,6 +7909,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         queue_reason: {type: string, minLength: 1}
@@ -7892,12 +7942,56 @@ components:
         overflow: {type: boolean}
         active_ms: {type: integer, format: int64, nullable: true, minimum: 0}
         unknown_duration_turns: {type: integer, minimum: 0}
+    RequestNumberLookup:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [short_id, kind, request_id, request_short_id, project_id, state]
+          properties:
+            short_id: {type: integer, format: int64, minimum: 1}
+            kind: {type: string, enum: [request]}
+            request_id: {$ref: '#/components/schemas/UUID'}
+            request_short_id: {type: integer, format: int64, minimum: 1}
+            project_id: {$ref: '#/components/schemas/UUID'}
+            state: {type: string, minLength: 1}
+        - type: object
+          additionalProperties: false
+          required: [short_id, kind, request_id, request_short_id, card_id, project_id, state]
+          properties:
+            short_id: {type: integer, format: int64, minimum: 1}
+            kind: {type: string, enum: [card]}
+            request_id: {$ref: '#/components/schemas/UUID'}
+            request_short_id: {type: integer, format: int64, minimum: 1}
+            card_id: {$ref: '#/components/schemas/UUID'}
+            card_title: {type: string}
+            card_stage: {type: string}
+            project_id: {$ref: '#/components/schemas/UUID'}
+            state: {type: string, minLength: 1}
+    RequestDiffPatch:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, scope, available, patch, truncated, changed_files]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        scope: {type: string, enum: [local, chain]}
+        base_revision: {type: string}
+        head_revision: {type: string}
+        range: {type: string}
+        available: {type: boolean}
+        unavailable_reason: {type: string}
+        patch: {type: string}
+        truncated: {type: boolean}
+        hidden_count: {type: integer, minimum: 0}
+        changed_files: {type: integer, minimum: 0}
+        note: {type: string}
     OverviewOpenRequest:
       type: object
       additionalProperties: false
       required: [id, project_id, goal, state, review_required, created_at, elapsed_ms, cards_total, cards_done, card_version_sum, running, queued, active_review, latest_review, usage, open_questions, active_blockers]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
+        short_id: {type: integer, format: int64, minimum: 1}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         state: {type: string, enum: [todo, in_progress]}
@@ -7921,6 +8015,7 @@ components:
       required: [id, project_id, goal, state, has_summary, created_at]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
+        short_id: {type: integer, format: int64, minimum: 1}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         state: {type: string, enum: [done, closed_external, rejected]}
@@ -7934,6 +8029,7 @@ components:
         decision_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
+        request_short_id: {type: integer, format: int64, minimum: 1}
         request_goal: {type: string}
         author: {type: string, minLength: 1}
         author_model: {type: string, nullable: true}
@@ -7947,10 +8043,12 @@ components:
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
+        request_short_id: {type: integer, format: int64, minimum: 1}
         request_goal: {type: string}
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
         blocker_kind: {type: string, minLength: 1}
@@ -8010,6 +8108,7 @@ components:
       required: [card_id, card_stage, satisfied]
       properties:
         card_id: {type: string, minLength: 1}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string}
         card_stage: {type: string, minLength: 1}
         card_review_status: {type: string}
@@ -8023,6 +8122,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         queue_reason: {type: string, minLength: 1}
@@ -8037,6 +8137,7 @@ components:
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
         blocker_kind: {type: string, minLength: 1}
@@ -8106,12 +8207,14 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         project_name: {type: string}
         request_id: {$ref: '#/components/schemas/UUID'}
+        request_short_id: {type: integer, format: int64, minimum: 1}
         request_goal: {type: string}
         request_state: {type: string}
         protocol_version: {type: string}
         execution_mode: {type: string, enum: [coordinator, direct]}
         unknown_protocol: {type: boolean}
         card_id: {type: string, nullable: true}
+        card_short_id: {type: integer, format: int64, minimum: 1}
         card_title: {type: string, nullable: true}
         card_stage: {type: string, nullable: true}
         card_version: {type: integer, format: int64, minimum: 0}
@@ -8124,6 +8227,7 @@ components:
         board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, rejected, unknown]}
         stage_detail: {type: string, minLength: 1}
         closed_external: {type: boolean}
+        delivery_stage: {type: string, enum: [local, verified, delivered]}
         unknown_stage: {type: boolean}
         in_consultation: {type: boolean}
         wait_reason: {type: string}

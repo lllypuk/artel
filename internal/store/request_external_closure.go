@@ -137,8 +137,18 @@ func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure
 	t.request.ExternalClosure = &closure
 	t.request.Result = nil
 	t.request.ReviewRequired = reviewRequired
-	if err := t.write("UPDATE work_requests SET record=?,review_required=? WHERE id=?", t.request, reviewRequired, t.RequestID); err != nil {
+	hasClosedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "closed_at")
+	if err != nil {
 		return err
+	}
+	if hasClosedAt {
+		if err := t.write("UPDATE work_requests SET record=?,review_required=?,closed_at=? WHERE id=?", t.request, reviewRequired, normalizeClosedAtUTC(closure.ClosedAt), t.RequestID); err != nil {
+			return err
+		}
+	} else {
+		if err := t.write("UPDATE work_requests SET record=?,review_required=? WHERE id=?", t.request, reviewRequired, t.RequestID); err != nil {
+			return err
+		}
 	}
 	if err := t.supersedeRequestSignals(); err != nil {
 		return err

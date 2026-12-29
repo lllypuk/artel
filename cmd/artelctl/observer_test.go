@@ -49,9 +49,11 @@ func TestObserverCLIProcessProvisionResume(t *testing.T) {
 	defer server.Close()
 	binary := filepath.Join(base, "artelctl")
 	localtest.Publish(t, server, local.OwnerDirectory(base))
-	// #nosec G204 -- Build this CLI into a private test path, without shell.
-	if b, e := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+base, "-o", binary, ".").CombinedOutput(); e != nil {
-		t.Fatalf("build: %v %s", e, b)
+	if !reuseCachedTestBinary("artelctl", binary, base) {
+		// #nosec G204 -- Build this CLI into a private test path, without shell.
+		if b, e := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+base, "-o", binary, ".").CombinedOutput(); e != nil {
+			t.Fatalf("build: %v %s", e, b)
+		}
 	}
 	call := func(expectSuccess bool, args ...string) []byte {
 		t.Helper()

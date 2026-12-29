@@ -48,6 +48,7 @@ type OverviewQuery struct {
 	OmitQuestions bool
 	OpenAfter     string
 	QuestionAfter int64
+	Closed        string
 	AsOf          time.Time
 }
 
@@ -67,6 +68,7 @@ type OverviewRunning struct {
 	Participant     string            `json:"participant"`
 	Role            string            `json:"role"`
 	CardID          *string           `json:"card_id"`
+	CardShortID     int64             `json:"card_short_id,omitempty"`
 	CardTitle       *string           `json:"card_title"`
 	CardStage       *string           `json:"card_stage"`
 	TurnPhase       string            `json:"turn_phase"`
@@ -88,6 +90,7 @@ type OverviewQueued struct {
 	Participant     string  `json:"participant"`
 	Role            string  `json:"role"`
 	CardID          *string `json:"card_id"`
+	CardShortID     int64   `json:"card_short_id,omitempty"`
 	CardTitle       *string `json:"card_title"`
 	CardStage       *string `json:"card_stage"`
 	QueueReason     string  `json:"queue_reason"`
@@ -122,6 +125,7 @@ type OverviewUsage struct {
 // OverviewOpenRequest describes one unfinished request across active projects.
 type OverviewOpenRequest struct {
 	ID             string                      `json:"id"`
+	ShortID        int64                       `json:"short_id,omitempty"`
 	ProjectID      string                      `json:"project_id"`
 	Goal           string                      `json:"goal"`
 	State          string                      `json:"state"`
@@ -144,6 +148,7 @@ type OverviewOpenRequest struct {
 // OverviewDoneRequest describes one recent completed request.
 type OverviewDoneRequest struct {
 	ID         string `json:"id"`
+	ShortID    int64  `json:"short_id,omitempty"`
 	ProjectID  string `json:"project_id"`
 	Goal       string `json:"goal"`
 	State      string `json:"state"`
@@ -156,25 +161,28 @@ type OverviewDoneRequest struct {
 // via GET /acp/v1/requests/{id}/decisions so many large decisions on one request
 // can never overflow the overview response cap.
 type OverviewQuestion struct {
-	DecisionID  string  `json:"decision_id"`
-	ProjectID   string  `json:"project_id"`
-	RequestID   string  `json:"request_id"`
-	RequestGoal string  `json:"request_goal"`
-	Author      string  `json:"author"`
-	AuthorModel *string `json:"author_model"`
-	Question    string  `json:"question"`
-	CreatedAt   string  `json:"created_at"`
-	ElapsedMS   int64   `json:"elapsed_ms"`
+	DecisionID     string  `json:"decision_id"`
+	ProjectID      string  `json:"project_id"`
+	RequestID      string  `json:"request_id"`
+	RequestShortID int64   `json:"request_short_id,omitempty"`
+	RequestGoal    string  `json:"request_goal"`
+	Author         string  `json:"author"`
+	AuthorModel    *string `json:"author_model"`
+	Question       string  `json:"question"`
+	CreatedAt      string  `json:"created_at"`
+	ElapsedMS      int64   `json:"elapsed_ms"`
 }
 
 // OverviewBlocker describes an active ACP or revmux review blocker on an open request.
 type OverviewBlocker struct {
 	ProjectID       string          `json:"project_id"`
 	RequestID       string          `json:"request_id"`
+	RequestShortID  int64           `json:"request_short_id,omitempty"`
 	RequestGoal     string          `json:"request_goal"`
 	Participant     string          `json:"participant"`
 	Role            string          `json:"role"`
 	CardID          *string         `json:"card_id"`
+	CardShortID     int64           `json:"card_short_id,omitempty"`
 	CardTitle       *string         `json:"card_title"`
 	BlockSource     string          `json:"block_source"`
 	BlockerKind     string          `json:"blocker_kind"`
@@ -222,6 +230,7 @@ type ovPickedRow struct {
 
 type ovCardInfo struct {
 	id           string
+	shortID      int64
 	version      int64
 	title        string
 	state        string
@@ -308,6 +317,7 @@ type normalizedOverviewQuery struct {
 	questionLimit int
 	cur           overviewCursor
 	questionAfter int64
+	closed        string
 }
 
 // ValidOverviewCursor reports whether raw is a valid canonical open_after cursor ("<tier>:<rowid>").
@@ -432,7 +442,7 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 	report.QuestionsTruncated = qTrunc
 	report.QuestionNextAfter = qNextAfter
 
-	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, nq.doneLimit)
+	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, nq.doneLimit, nq.closed, asOf)
 	if err != nil {
 		return OverviewReport{}, err
 	}
@@ -482,6 +492,10 @@ func normalizeOverviewQuery(q OverviewQuery) (normalizedOverviewQuery, error) {
 	if err != nil {
 		return normalizedOverviewQuery{}, err
 	}
+	closed, err := normalizeClosedFilter(q.Closed)
+	if err != nil {
+		return normalizedOverviewQuery{}, err
+	}
 	return normalizedOverviewQuery{
 		openLimit:     openLimit,
 		queueLimit:    queueLimit,
@@ -489,6 +503,7 @@ func normalizeOverviewQuery(q OverviewQuery) (normalizedOverviewQuery, error) {
 		questionLimit: questionLimit,
 		cur:           cur,
 		questionAfter: q.QuestionAfter,
+		closed:        closed,
 	}, nil
 }
 
@@ -1000,21 +1015,30 @@ func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPi
 	if err != nil {
 		return nil, err
 	}
+	hasNumbers, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil {
+		return nil, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasNumbers {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
+	}
 	rowIDs := make([]int64, len(picked))
 	for i, p := range picked {
 		rowIDs[i] = p.rowid
 	}
 	inSQL, args := sqlInt64InClause(rowIDs)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-	query := `SELECT r.rowid, r.record, 0, 'coordinator'
+	query := `SELECT r.rowid, r.record, 0, 'coordinator', ` + numExpr + `
 		FROM work_requests r
-		JOIN projects p ON p.id=r.project_id
+		JOIN projects p ON p.id=r.project_id` + numJoin + `
 		WHERE r.rowid IN ` + inSQL
 	if hasReqCol && hasProjMode {
 		// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-		query = `SELECT r.rowid, r.record, r.review_required, p.review_mode
+		query = `SELECT r.rowid, r.record, r.review_required, p.review_mode, ` + numExpr + `
 			FROM work_requests r
-			JOIN projects p ON p.id=r.project_id
+			JOIN projects p ON p.id=r.project_id` + numJoin + `
 			WHERE r.rowid IN ` + inSQL
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -1024,17 +1048,18 @@ func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPi
 	defer func() { _ = rows.Close() }()
 	byRowID := make(map[int64]domain.Request, len(picked))
 	for rows.Next() {
-		var rid int64
+		var rid, shortID int64
 		var raw []byte
 		var reqRequired bool
 		var projMode string
-		if err := rows.Scan(&rid, &raw, &reqRequired, &projMode); err != nil {
+		if err := rows.Scan(&rid, &raw, &reqRequired, &projMode, &shortID); err != nil {
 			return nil, err
 		}
 		var req domain.Request
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		req.ShortID = shortID
 		if hasReqCol && hasProjMode {
 			req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
 		}
@@ -1052,19 +1077,44 @@ func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPi
 	return out, nil
 }
 
-func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]OverviewDoneRequest, bool, error) {
+func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int, closed string, asOf time.Time) ([]OverviewDoneRequest, bool, error) {
 	if limit == 0 {
 		return []OverviewDoneRequest{}, false, nil
 	}
+	hasNumbers, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil {
+		return nil, false, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasNumbers {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
+	}
+	conds := []string{
+		"(json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1",
+		"json_extract(r.record,'$.state') IN ('done','closed_external','rejected')",
+		"p.archived=0",
+	}
+	var args []any
+	if closed == ClosedFilterRecent {
+		pred, predArgs, err := recentClosedRequestPredicateTx(ctx, tx, asOf)
+		if err != nil {
+			return nil, false, err
+		}
+		if pred != "" {
+			conds = append(conds, pred)
+			args = append(args, predArgs...)
+		}
+	}
+	args = append(args, limit+1)
+	// #nosec G202 -- numExpr, numJoin, and conds are fixed constants with placeholders.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.record
+		SELECT r.record, `+numExpr+`
 		FROM work_requests r
-		CROSS JOIN projects p ON p.id=r.project_id
-		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1
-		  AND json_extract(r.record,'$.state') IN ('done','closed_external','rejected')
-		  AND p.archived=0
+		CROSS JOIN projects p ON p.id=r.project_id`+numJoin+`
+		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY r.rowid DESC
-		LIMIT ?`, limit+1)
+		LIMIT ?`, args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1077,7 +1127,8 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 			break
 		}
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		var shortID int64
+		if err := rows.Scan(&raw, &shortID); err != nil {
 			return nil, false, err
 		}
 		var req domain.Request
@@ -1087,6 +1138,7 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		hasSummary := req.Result != nil && strings.TrimSpace(req.Result.Summary) != ""
 		out = append(out, OverviewDoneRequest{
 			ID:         req.ID,
+			ShortID:    shortID,
 			ProjectID:  req.ProjectID,
 			Goal:       truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 			State:      req.State,
@@ -1105,6 +1157,35 @@ func sqlInClause(ids []string) (string, []any) {
 		args[i] = id
 	}
 	return "(" + strings.Join(placeholders, ",") + ")", args
+}
+
+func collectOverviewQuestionShortIDs(ctx context.Context, tx *sql.Tx, openReqs, queuedReqs []domain.Request, rawQuestions []ovRawQuestion) (map[string]int64, error) {
+	shortIDByReq := make(map[string]int64, len(openReqs)+len(queuedReqs)+len(rawQuestions))
+	for _, list := range [][]domain.Request{openReqs, queuedReqs} {
+		for _, r := range list {
+			if r.ShortID > 0 {
+				shortIDByReq[r.ID] = r.ShortID
+			}
+		}
+	}
+	seenMissing := make(map[string]bool, len(rawQuestions))
+	var missing []string
+	for _, rq := range rawQuestions {
+		if _, ok := shortIDByReq[rq.requestID]; !ok && !seenMissing[rq.requestID] {
+			seenMissing[rq.requestID] = true
+			missing = append(missing, rq.requestID)
+		}
+	}
+	if len(missing) > 0 {
+		extraNums, err := loadRequestNumbersMapTx(ctx, tx, missing)
+		if err != nil {
+			return nil, err
+		}
+		for rid, num := range extraNums {
+			shortIDByReq[rid] = num
+		}
+	}
+	return shortIDByReq, nil
 }
 
 func enrichOverviewSections(
@@ -1186,31 +1267,45 @@ func enrichOverviewSections(
 			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
+	shortIDByReq, err := collectOverviewQuestionShortIDs(ctx, tx, openReqs, queuedReqs, rawQuestions)
+	if err != nil {
+		return err
+	}
 	for _, rq := range rawQuestions {
 		el := int64(0)
 		if created, parseErr := time.Parse(time.RFC3339Nano, rq.decision.CreatedAt); parseErr == nil {
 			el = max(int64(0), asOf.Sub(created).Milliseconds())
 		}
 		report.OpenQuestions = append(report.OpenQuestions, OverviewQuestion{
-			DecisionID:  rq.decision.ID,
-			ProjectID:   rq.projectID,
-			RequestID:   rq.requestID,
-			RequestGoal: truncateOverviewPreview(rq.requestGoal, overviewQuestionPreviewRunes),
-			Author:      rq.decision.Author,
-			AuthorModel: unambiguousAuthorModel(turnsByReq[rq.requestID], rq.decision.Author),
-			Question:    truncateOverviewPreview(rq.decision.Question, overviewQuestionPreviewRunes),
-			CreatedAt:   rq.decision.CreatedAt,
-			ElapsedMS:   el,
+			DecisionID:     rq.decision.ID,
+			ProjectID:      rq.projectID,
+			RequestID:      rq.requestID,
+			RequestShortID: shortIDByReq[rq.requestID],
+			RequestGoal:    truncateOverviewPreview(rq.requestGoal, overviewQuestionPreviewRunes),
+			Author:         rq.decision.Author,
+			AuthorModel:    unambiguousAuthorModel(turnsByReq[rq.requestID], rq.decision.Author),
+			Question:       truncateOverviewPreview(rq.decision.Question, overviewQuestionPreviewRunes),
+			CreatedAt:      rq.decision.CreatedAt,
+			ElapsedMS:      el,
 		})
 	}
 	return nil
 }
 
 func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[string]map[string]ovCardInfo, map[string]int, map[string]int, error) {
+	hasCardNums, err := hasCardNumbersColumnTx(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasCardNums {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.card_id=c.id"
+	}
 	inSQL, args := sqlInClause(ids)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, id, record FROM request_cards WHERE request_id IN "+inSQL,
+		"SELECT c.request_id, c.id, c.record, "+numExpr+" FROM request_cards c"+numJoin+" WHERE c.request_id IN "+inSQL,
 		args...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1222,7 +1317,8 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	for rows.Next() {
 		var rid, cid string
 		var raw []byte
-		if err := rows.Scan(&rid, &cid, &raw); err != nil {
+		var shortID int64
+		if err := rows.Scan(&rid, &cid, &raw, &shortID); err != nil {
 			return nil, nil, nil, err
 		}
 		var card domain.RequestCard
@@ -1237,6 +1333,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 		}
 		byReq[rid][cid] = ovCardInfo{
 			id:           card.ID,
+			shortID:      shortID,
 			version:      card.Version,
 			title:        card.Title,
 			state:        card.State,
@@ -1428,6 +1525,7 @@ func buildOverviewOpenRequest(
 ) OverviewOpenRequest {
 	or := OverviewOpenRequest{
 		ID:             req.ID,
+		ShortID:        req.ShortID,
 		ProjectID:      req.ProjectID,
 		Goal:           truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 		State:          req.State,
@@ -1583,12 +1681,13 @@ func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardIn
 	if turn.claimID != a.claim || turn.participant != a.participant || turn.status != "open" {
 		turn = ovTurn{}
 	}
-	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	r := &OverviewRunning{
 		ClaimID:         a.claim,
 		Participant:     a.participant,
 		Role:            role,
 		CardID:          cardID,
+		CardShortID:     cardShortID,
 		CardTitle:       cardTitle,
 		CardStage:       cardStage,
 		TurnPhase:       a.phase,
@@ -1617,7 +1716,7 @@ func (a ovAssignment) deferred(asOf time.Time) bool {
 }
 
 func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.Time) *OverviewQueued {
-	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	reason := "ready_for_slot"
 	if a.deferred(asOf) {
 		reason = "setup_retry_backoff"
@@ -1626,6 +1725,7 @@ func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.
 		Participant:     a.participant,
 		Role:            role,
 		CardID:          cardID,
+		CardShortID:     cardShortID,
 		CardTitle:       cardTitle,
 		CardStage:       cardStage,
 		QueueReason:     reason,
@@ -1801,7 +1901,7 @@ func buildOverviewBlocker(
 	accBlock *ovAcceptanceBlock,
 	asOf time.Time,
 ) OverviewBlocker {
-	role, cardID, cardTitle, _ := overviewRoleCard(a.participant, cards)
+	role, cardID, cardShortID, cardTitle, _ := overviewRoleCard(a.participant, cards)
 	var blkTurn *ovTurn
 	for i := len(turns) - 1; i >= 0; i-- {
 		if turns[i].participant == a.participant && turns[i].blocked && turns[i].unblockedAt == nil {
@@ -1812,15 +1912,17 @@ func buildOverviewBlocker(
 	}
 
 	b := OverviewBlocker{
-		ProjectID:   req.ProjectID,
-		RequestID:   req.ID,
-		RequestGoal: truncateOverviewPreview(req.Goal, overviewQuestionPreviewRunes),
-		Participant: a.participant,
-		Role:        role,
-		CardID:      cardID,
-		CardTitle:   cardTitle,
-		BlockSource: domain.RequestBlockSourceACP,
-		BlockerKind: "assignment_blocked",
+		ProjectID:      req.ProjectID,
+		RequestID:      req.ID,
+		RequestShortID: req.ShortID,
+		RequestGoal:    truncateOverviewPreview(req.Goal, overviewQuestionPreviewRunes),
+		Participant:    a.participant,
+		Role:           role,
+		CardID:         cardID,
+		CardShortID:    cardShortID,
+		CardTitle:      cardTitle,
+		BlockSource:    domain.RequestBlockSourceACP,
+		BlockerKind:    "assignment_blocked",
 	}
 
 	if a.participant == domain.Coordinator && accBlock != nil {
@@ -1919,13 +2021,15 @@ func classifyOverviewBlockerKind(t *ovTurn) string {
 	return "assignment_blocked"
 }
 
-func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role string, cardID, cardTitle, cardStage *string) {
+func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role string, cardID *string, cardShortID int64, cardTitle, cardStage *string) {
 	if participant == domain.Coordinator {
-		return domain.Coordinator, nil, nil, nil
+		return domain.Coordinator, nil, 0, nil, nil
 	}
 	cid := participant
 	var title, stage *string
+	var shortID int64
 	if c, ok := cards[participant]; ok {
+		shortID = c.shortID
 		if c.title != "" {
 			t := truncateOverviewPreview(c.title, overviewQuestionPreviewRunes)
 			title = &t
@@ -1935,5 +2039,5 @@ func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role str
 			stage = &s
 		}
 	}
-	return "developer", &cid, title, stage
+	return "developer", &cid, shortID, title, stage
 }

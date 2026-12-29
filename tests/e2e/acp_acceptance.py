@@ -336,7 +336,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             "binary": str(fake_revmux),
             "config_dir": str(self.root / "revmux-config"),
             "home": str(self.root / "revmux-home"),
-            "path_dirs": [str(Path(sys.executable).parent)],
+            "path_dirs": [str(Path(os.path.realpath(sys.executable)).parent)],
             "timeout_seconds": 30,
             "initial_profile": "hybrid",
             "confirm_profile": "hybrid-final",
@@ -1036,7 +1036,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             assert card["card_id"] not in clean_text, (card["card_id"], clean_text)
         assert len(self.invocations(clean_req)) == inv_before
 
-    def verify_setup_recovery(self):
+    def verify_setup_recovery(self, part="all"):
         rec_repo = self.root / "recovery-repo"
         rec_repo.mkdir(mode=0o700)
         self.git_in(rec_repo, "init", "-q")
@@ -1087,256 +1087,282 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 tmp.replace(scenario_path)
                 return self.cli("create", "--project", rec_proj, "--goal", goal)["id"]
 
-            with self.daemon() as proc1:
-                # 1) Transient EX_TEMPFAIL=75 on both coordinator and developer -> setup grant rejected 401,
-                #    detached child reaped, 1 actual prompt per turn, automatic recovery without restart, zero work_blocked.
-                req_ok = create_recovery_request(
-                    "transient_both",
-                    "Recovery transient both roles: single actual task after setup interruption",
-                )
-                ok_res = self.wait(req_ok, lambda: self.cli("result", "--request", req_ok)["result"], timeout=30)
-                self.wait_idle(req_ok)
-                assert "automatic setup recovery" in ok_res["summary"], ok_res
-                ok_wt = Path(self.cli("show", "--request", req_ok)["workspace"]["path"])
-                for pid in (ok_wt / "fixture-child-pids").read_text(encoding="utf-8").split():
-                    assert not Path("/proc", pid).exists(), f"setup child {pid} survived cleanup"
-                ok_inv = self.invocations(req_ok)
-                assert len([i for i in ok_inv if i["event"] == "prompt"]) == 3, ok_inv
-                assert len([i for i in ok_inv if i["event"] == "spawn"]) == 5, ok_inv
-                assert work_blocked_events(req_ok) == []
-                assert self.items("channel", req_ok) == []
-                assert_stale_grant_rejected(ok_wt / "stale-grants/stale-grant-coordinator.json")
-                assert_stale_grant_rejected(ok_wt / "stale-grants/stale-grant-developer.json")
-                ok_stats = self.stats("request", "--request", req_ok)
-                rel = ok_stats["reliability"]
-                assert rel["total_turns"] == 5 and rel["setup_only_attempts"] == 2 and rel["prompted_turns"] == 3, rel
-                assert rel["automatic_setup_retries"] == 2 and rel["blocked_turns"] == 0, rel
-                assert rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, rel
-                assert rel["follow_up_after_setup_retry"] == 2, rel
-                assert ok_stats["autonomy"]["completed_without_recorded_owner_help"] is True, ok_stats["autonomy"]
-                assert ok_stats["waits"]["blocked_ms"] == 0, ok_stats["waits"]
+            def assert_running_timeout_notice_text(text, participant, want_handoff, forbid_handoff):
+                for expected in (
+                    f"ACP assignment {participant} blocked:",
+                    "ACP turn timed out in running phase (prompt delivery and execution unconfirmed)",
+                    want_handoff,
+                    "turn outcome unknown",
+                    "inspect the card, channel, workspace and any external actions before resuming",
+                ):
+                    assert expected in text, (expected, text)
+                assert forbid_handoff not in text, (forbid_handoff, text)
+                for secret in (str(self.root), str(rec_repo), self.token.read_text().strip(), "developer-timeout-edit"):
+                    assert secret not in text, (secret, text)
 
-                # 2) Queue fairness + restart safety + exhaustion (EX_TEMPFAIL=75) -> single work_blocked + stale grant rejected.
-                req_exhaust = create_recovery_request(
-                    "exhaust_restart",
-                    "Recovery exhaust with restart: stop after finite retries",
-                )
-                # Wait for attempt 1 backoff, verify stale grant is already rejected, and verify peer request runs immediately.
-                self.wait(req_exhaust, lambda: any(
-                    q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 1 and q["retry_after"] is not None
-                    for q in self.stats("request", "--request", req_exhaust)["live"]["queued"]
-                ), timeout=15)
-                ex_wt = Path(self.cli("show", "--request", req_exhaust)["workspace"]["path"])
-                assert_stale_grant_rejected(ex_wt / "stale-grants/stale-grant-exhaust.json")
-                assert work_blocked_events(req_exhaust) == []
+            if part not in ("all", "retry", "exhaust", "timeouts_a", "timeouts_b"):
+                raise ValueError(f"unknown setup_recovery part: {part!r}")
+            run_transient = part in ("all", "retry")
+            run_exhaust = part in ("all", "exhaust")
+            run_perm = part in ("all", "retry")
+            run_to_a = part in ("all", "timeouts_a")
+            run_to_b = part in ("all", "timeouts_b")
 
-                req_peer = create_recovery_request(
-                    "peer",
-                    "Recovery peer while backing off: must not wait behind retry backoff",
-                )
-                self.wait(req_peer, lambda: self.cli("result", "--request", req_peer)["result"], timeout=20)
-                self.wait_idle(req_peer)
+            req_exhaust = None
+            ex_wt = None
+            if run_transient or run_exhaust:
+                with self.daemon() as proc1:
+                    if run_transient:
+                        # 1) Transient EX_TEMPFAIL=75 on both coordinator and developer -> setup grant rejected 401,
+                        #    detached child reaped, 1 actual prompt per turn, automatic recovery without restart, zero work_blocked.
+                        req_ok = create_recovery_request(
+                            "transient_both",
+                            "Recovery transient both roles: single actual task after setup interruption",
+                        )
+                        ok_res = self.wait(req_ok, lambda: self.cli("result", "--request", req_ok)["result"], timeout=30)
+                        self.wait_idle(req_ok)
+                        assert "automatic setup recovery" in ok_res["summary"], ok_res
+                        ok_wt = Path(self.cli("show", "--request", req_ok)["workspace"]["path"])
+                        for pid in (ok_wt / "fixture-child-pids").read_text(encoding="utf-8").split():
+                            assert not Path("/proc", pid).exists(), f"setup child {pid} survived cleanup"
+                        ok_inv = self.invocations(req_ok)
+                        assert len([i for i in ok_inv if i["event"] == "prompt"]) == 3, ok_inv
+                        assert len([i for i in ok_inv if i["event"] == "spawn"]) == 5, ok_inv
+                        assert work_blocked_events(req_ok) == []
+                        assert self.items("channel", req_ok) == []
+                        assert_stale_grant_rejected(ok_wt / "stale-grants/stale-grant-coordinator.json")
+                        assert_stale_grant_rejected(ok_wt / "stale-grants/stale-grant-developer.json")
+                        ok_stats = self.stats("request", "--request", req_ok)
+                        rel = ok_stats["reliability"]
+                        assert rel["total_turns"] == 5 and rel["setup_only_attempts"] == 2 and rel["prompted_turns"] == 3, rel
+                        assert rel["automatic_setup_retries"] == 2 and rel["blocked_turns"] == 0, rel
+                        assert rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, rel
+                        assert rel["follow_up_after_setup_retry"] == 2, rel
+                        assert ok_stats["autonomy"]["completed_without_recorded_owner_help"] is True, ok_stats["autonomy"]
+                        assert ok_stats["waits"]["blocked_ms"] == 0, ok_stats["waits"]
 
-                # Wait for attempt 2 backoff (4s window), then restart arteld mid-backoff to verify durable budget preservation.
-                self.wait(req_exhaust, lambda: any(
-                    q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 2 and q["retry_after"] is not None
-                    for q in self.stats("request", "--request", req_exhaust)["live"]["queued"]
-                ), timeout=15)
-                proc1.terminate()
-                proc1.wait(timeout=10)
+                    if run_exhaust:
+                        # 2) Queue fairness + restart safety + exhaustion (EX_TEMPFAIL=75) -> single work_blocked + stale grant rejected.
+                        req_exhaust = create_recovery_request(
+                            "exhaust_restart",
+                            "Recovery exhaust with restart: stop after finite retries",
+                        )
+                        # Wait for attempt 1 backoff, verify stale grant is already rejected, and verify peer request runs immediately.
+                        self.wait(req_exhaust, lambda: any(
+                            q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 1 and q["retry_after"] is not None
+                            for q in self.stats("request", "--request", req_exhaust)["live"]["queued"]
+                        ), timeout=15)
+                        ex_wt = Path(self.cli("show", "--request", req_exhaust)["workspace"]["path"])
+                        assert_stale_grant_rejected(ex_wt / "stale-grants/stale-grant-exhaust.json")
+                        assert work_blocked_events(req_exhaust) == []
+
+                        req_peer = create_recovery_request(
+                            "peer",
+                            "Recovery peer while backing off: must not wait behind retry backoff",
+                        )
+                        self.wait(req_peer, lambda: self.cli("result", "--request", req_peer)["result"], timeout=20)
+                        self.wait_idle(req_peer)
+
+                        # Wait for attempt 2 backoff (4s window), then restart arteld mid-backoff to verify durable budget preservation.
+                        self.wait(req_exhaust, lambda: any(
+                            q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 2 and q["retry_after"] is not None
+                            for q in self.stats("request", "--request", req_exhaust)["live"]["queued"]
+                        ), timeout=15)
+                    proc1.terminate()
+                    proc1.wait(timeout=10)
+
+            req_to = to_inv = to_ch = None
+            req_dev_to = dev_id = dev_wt = dev_inv = dev_ch = dev_rel = None
+            req_interim = interim_inv = interim_ch = None
 
             with self.daemon() as proc2:
-                # Post-restart: budget was preserved at 2 retries used, so only attempt 3 runs and then blocks cleanly.
-                self.wait(req_exhaust, lambda: len(self.stats("request", "--request", req_exhaust)["live"]["blocked"]) == 1, timeout=15)
-                assert (ex_wt / "exhaust-attempts").read_text(encoding="utf-8").strip() == "3"
-                ex_inv = self.invocations(req_exhaust)
-                assert len([i for i in ex_inv if i["event"] == "prompt"]) == 0, ex_inv
-                assert len([i for i in ex_inv if i["event"] == "spawn"]) == 3, ex_inv
-                assert len(work_blocked_events(req_exhaust)) == 1
-                ex_ch = self.items("channel", req_exhaust)
-                assert len(ex_ch) == 1 and "automatic retry budget exhausted (2 retries after 3 attempts)" in ex_ch[0]["text"], ex_ch
-                ex_rel = self.stats("request", "--request", req_exhaust)["reliability"]
-                assert ex_rel["total_turns"] == 3 and ex_rel["setup_only_attempts"] == 3 and ex_rel["prompted_turns"] == 0, ex_rel
-                assert ex_rel["automatic_setup_retries"] == 2 and ex_rel["blocked_turns"] == 1, ex_rel
-                assert ex_rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, ex_rel
+                if run_exhaust:
+                    # Post-restart: budget was preserved at 2 retries used, so only attempt 3 runs and then blocks cleanly.
+                    self.wait(req_exhaust, lambda: len(self.stats("request", "--request", req_exhaust)["live"]["blocked"]) == 1, timeout=15)
+                    assert (ex_wt / "exhaust-attempts").read_text(encoding="utf-8").strip() == "3"
+                    ex_inv = self.invocations(req_exhaust)
+                    assert len([i for i in ex_inv if i["event"] == "prompt"]) == 0, ex_inv
+                    assert len([i for i in ex_inv if i["event"] == "spawn"]) == 3, ex_inv
+                    assert len(work_blocked_events(req_exhaust)) == 1
+                    ex_ch = self.items("channel", req_exhaust)
+                    assert len(ex_ch) == 1 and "automatic retry budget exhausted (2 retries after 3 attempts)" in ex_ch[0]["text"], ex_ch
+                    ex_rel = self.stats("request", "--request", req_exhaust)["reliability"]
+                    assert ex_rel["total_turns"] == 3 and ex_rel["setup_only_attempts"] == 3 and ex_rel["prompted_turns"] == 0, ex_rel
+                    assert ex_rel["automatic_setup_retries"] == 2 and ex_rel["blocked_turns"] == 1, ex_rel
+                    assert ex_rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, ex_rel
 
-                # 3) Early unexplained exit 1 & permanent exit 78 without reply -> immediate block on attempt 1 with 0 retries.
-                for slug, want_code in (("permanent_exit1", "code 1"), ("permanent_exit78", "code 78")):
-                    req_early = create_recovery_request(slug, f"Recovery early exit {slug}: blocks immediately")
-                    self.wait(req_early, lambda r=req_early: len(self.stats("request", "--request", r)["live"]["blocked"]) == 1, timeout=15)
-                    early_inv = self.invocations(req_early)
-                    assert len([i for i in early_inv if i["event"] == "spawn"]) == 1 and len([i for i in early_inv if i["event"] == "prompt"]) == 0, early_inv
-                    assert len(work_blocked_events(req_early)) == 1
-                    early_ch = self.items("channel", req_early)
-                    assert len(early_ch) == 1 and want_code in early_ch[0]["text"], early_ch
-                    early_rel = self.stats("request", "--request", req_early)["reliability"]
-                    assert early_rel["total_turns"] == 1 and early_rel["setup_only_attempts"] == 1 and early_rel["prompted_turns"] == 0, early_rel
-                    assert early_rel["automatic_setup_retries"] == 0 and early_rel["blocked_turns"] == 1, early_rel
+                if run_perm:
+                    # 3) Early unexplained exit 1 & permanent exit 78 without reply -> immediate block on attempt 1 with 0 retries.
+                    for slug, want_code in (("permanent_exit1", "code 1"), ("permanent_exit78", "code 78")):
+                        req_early = create_recovery_request(slug, f"Recovery early exit {slug}: blocks immediately")
+                        self.wait(req_early, lambda r=req_early: len(self.stats("request", "--request", r)["live"]["blocked"]) == 1, timeout=15)
+                        early_inv = self.invocations(req_early)
+                        assert len([i for i in early_inv if i["event"] == "spawn"]) == 1 and len([i for i in early_inv if i["event"] == "prompt"]) == 0, early_inv
+                        assert len(work_blocked_events(req_early)) == 1
+                        early_ch = self.items("channel", req_early)
+                        assert len(early_ch) == 1 and want_code in early_ch[0]["text"], early_ch
+                        early_rel = self.stats("request", "--request", req_early)["reliability"]
+                        assert early_rel["total_turns"] == 1 and early_rel["setup_only_attempts"] == 1 and early_rel["prompted_turns"] == 0, early_rel
+                        assert early_rel["automatic_setup_retries"] == 0 and early_rel["blocked_turns"] == 1, early_rel
 
-                # 4) Permanent config error (model substitution) -> immediate block on attempt 1 with 0 retries.
-                req_perm = create_recovery_request(
-                    "permanent_config",
-                    "Recovery permanent config: model substitution blocks immediately",
-                )
-                self.wait(req_perm, lambda: len(self.stats("request", "--request", req_perm)["live"]["blocked"]) == 1, timeout=15)
-                perm_inv = self.invocations(req_perm)
-                assert len([i for i in perm_inv if i["event"] == "spawn"]) == 1 and len([i for i in perm_inv if i["event"] == "prompt"]) == 0, perm_inv
-                assert len(work_blocked_events(req_perm)) == 1
-                perm_rel = self.stats("request", "--request", req_perm)["reliability"]
-                assert perm_rel["total_turns"] == 1 and perm_rel["setup_only_attempts"] == 1 and perm_rel["prompted_turns"] == 0, perm_rel
-                assert perm_rel["automatic_setup_retries"] == 0 and perm_rel["blocked_turns"] == 1, perm_rel
+                    # 4) Permanent config error (model substitution) -> immediate block on attempt 1 with 0 retries.
+                    req_perm = create_recovery_request(
+                        "permanent_config",
+                        "Recovery permanent config: model substitution blocks immediately",
+                    )
+                    self.wait(req_perm, lambda: len(self.stats("request", "--request", req_perm)["live"]["blocked"]) == 1, timeout=15)
+                    perm_inv = self.invocations(req_perm)
+                    assert len([i for i in perm_inv if i["event"] == "spawn"]) == 1 and len([i for i in perm_inv if i["event"] == "prompt"]) == 0, perm_inv
+                    assert len(work_blocked_events(req_perm)) == 1
+                    perm_rel = self.stats("request", "--request", req_perm)["reliability"]
+                    assert perm_rel["total_turns"] == 1 and perm_rel["setup_only_attempts"] == 1 and perm_rel["prompted_turns"] == 0, perm_rel
+                    assert perm_rel["automatic_setup_retries"] == 0 and perm_rel["blocked_turns"] == 1, perm_rel
 
-                # 5) Post-prompt timeout (coordinator before card creation) -> immediate block with 0 retries and no duplicate prompt.
-                def assert_running_timeout_notice_text(text, participant, want_handoff, forbid_handoff):
-                    for expected in (
-                        f"ACP assignment {participant} blocked:",
-                        "ACP turn timed out in running phase (prompt delivery and execution unconfirmed)",
-                        want_handoff,
-                        "turn outcome unknown",
-                        "inspect the card, channel, workspace and any external actions before resuming",
-                    ):
-                        assert expected in text, (expected, text)
-                    assert forbid_handoff not in text, (forbid_handoff, text)
-                    for secret in (str(self.root), str(rec_repo), self.token.read_text().strip(), "developer-timeout-edit"):
-                        assert secret not in text, (secret, text)
+                if run_to_a:
+                    # 5) Post-prompt timeout (coordinator before card creation) -> immediate block with 0 retries and no duplicate prompt.
+                    req_to = create_recovery_request(
+                        "post_prompt_timeout",
+                        "Recovery post-prompt timeout: unknown outcome must never auto-retry",
+                    )
+                    self.wait(req_to, lambda: len(self.stats("request", "--request", req_to)["live"]["blocked"]) == 1, timeout=15)
+                    time.sleep(2.5)
+                    to_inv = self.invocations(req_to)
+                    assert len([i for i in to_inv if i["event"] == "spawn"]) == 1 and len([i for i in to_inv if i["event"] == "prompt"]) == 1, to_inv
+                    assert len(work_blocked_events(req_to)) == 1
+                    to_ch = self.items("channel", req_to)
+                    assert len(to_ch) == 1, to_ch
+                    assert_running_timeout_notice_text(to_ch[0]["text"], "coordinator", "no handoff recorded", "interim handoff")
+                    to_rel = self.stats("request", "--request", req_to)["reliability"]
+                    assert to_rel["total_turns"] == 1 and to_rel["setup_only_attempts"] == 0 and to_rel["prompted_turns"] == 1, to_rel
+                    assert to_rel["timeouts"] == 1 and to_rel["automatic_setup_retries"] == 0 and to_rel["blocked_turns"] == 1, to_rel
 
-                req_to = create_recovery_request(
-                    "post_prompt_timeout",
-                    "Recovery post-prompt timeout: unknown outcome must never auto-retry",
-                )
-                self.wait(req_to, lambda: len(self.stats("request", "--request", req_to)["live"]["blocked"]) == 1, timeout=15)
-                time.sleep(2.5)
-                to_inv = self.invocations(req_to)
-                assert len([i for i in to_inv if i["event"] == "spawn"]) == 1 and len([i for i in to_inv if i["event"] == "prompt"]) == 1, to_inv
-                assert len(work_blocked_events(req_to)) == 1
-                to_ch = self.items("channel", req_to)
-                assert len(to_ch) == 1, to_ch
-                assert_running_timeout_notice_text(to_ch[0]["text"], "coordinator", "no handoff recorded", "interim handoff")
-                to_rel = self.stats("request", "--request", req_to)["reliability"]
-                assert to_rel["total_turns"] == 1 and to_rel["setup_only_attempts"] == 0 and to_rel["prompted_turns"] == 1, to_rel
-                assert to_rel["timeouts"] == 1 and to_rel["automatic_setup_retries"] == 0 and to_rel["blocked_turns"] == 1, to_rel
+                if run_to_b:
+                    # 6) Developer running timeout after editing worktree file before handoff -> preserves edit, 1 dev attempt, 1 block.
+                    req_dev_to = create_recovery_request(
+                        "dev_post_prompt_timeout",
+                        "Recovery dev post-prompt timeout: preserve worktree edit without retrying developer",
+                    )
+                    cursor = self.root / "private" / "developer-timeout.cursor"
+                    watched = self.cli("watch", "--request", req_dev_to, "--until", "attention", "--cursor-file", cursor)
+                    assert watched["request_id"] == req_dev_to and watched["kind"] == "work_blocked", watched
+                    saved = json.loads(cursor.read_text(encoding="utf-8"))
+                    assert saved["request_id"] == req_dev_to and saved["instance_id"] == watched["instance_id"], saved
+                    assert saved["last_seq"] == watched["seq"] and saved["last_event_id"] == watched["event_id"], saved
+                    time.sleep(2.5)
+                    dev_card, = self.items("cards", req_dev_to)
+                    dev_id = dev_card["id"]
+                    assert dev_card["state"] == "development" and dev_card["revision"] == "", dev_card
+                    dev_ws = self.workspace(req_dev_to)
+                    dev_wt = Path(dev_ws["path"])
+                    assert (dev_wt / "README.txt").read_text(encoding="utf-8") == "base\ndeveloper-timeout-edit\n"
+                    assert self.git_in(dev_wt, "status", "--porcelain", "--", "README.txt") == " M README.txt\n"
+                    assert self.git_in(rec_repo, "rev-parse", "HEAD").strip() == rec_base
+                    assert self.git_in(rec_repo, "status", "--porcelain") == ""
+                    assert (rec_repo / "README.txt").read_text(encoding="utf-8") == "base\n"
 
-                # 6) Developer running timeout after editing worktree file before handoff -> preserves edit, 1 dev attempt, 1 block.
-                req_dev_to = create_recovery_request(
-                    "dev_post_prompt_timeout",
-                    "Recovery dev post-prompt timeout: preserve worktree edit without retrying developer",
-                )
-                cursor = self.root / "private" / "developer-timeout.cursor"
-                watched = self.cli("watch", "--request", req_dev_to, "--until", "attention", "--cursor-file", cursor)
-                assert watched["request_id"] == req_dev_to and watched["kind"] == "work_blocked", watched
-                saved = json.loads(cursor.read_text(encoding="utf-8"))
-                assert saved["request_id"] == req_dev_to and saved["instance_id"] == watched["instance_id"], saved
-                assert saved["last_seq"] == watched["seq"] and saved["last_event_id"] == watched["event_id"], saved
-                time.sleep(2.5)
-                dev_card, = self.items("cards", req_dev_to)
-                dev_id = dev_card["id"]
-                assert dev_card["state"] == "development" and dev_card["revision"] == "", dev_card
-                dev_ws = self.workspace(req_dev_to)
-                dev_wt = Path(dev_ws["path"])
-                assert (dev_wt / "README.txt").read_text(encoding="utf-8") == "base\ndeveloper-timeout-edit\n"
-                assert self.git_in(dev_wt, "status", "--porcelain", "--", "README.txt") == " M README.txt\n"
-                assert self.git_in(rec_repo, "rev-parse", "HEAD").strip() == rec_base
-                assert self.git_in(rec_repo, "status", "--porcelain") == ""
-                assert (rec_repo / "README.txt").read_text(encoding="utf-8") == "base\n"
+                    dev_inv = self.invocations(req_dev_to)
+                    coord_dev_inv = [i for i in dev_inv if i["role"] == "coordinator"]
+                    worker_dev_inv = [i for i in dev_inv if i["role"] == dev_id]
+                    assert len([i for i in coord_dev_inv if i["event"] == "spawn"]) == 1, coord_dev_inv
+                    assert len([i for i in coord_dev_inv if i["event"] == "prompt"]) == 1, coord_dev_inv
+                    assert len([i for i in worker_dev_inv if i["event"] == "spawn"]) == 1, worker_dev_inv
+                    assert len([i for i in worker_dev_inv if i["event"] == "prompt"]) == 1, worker_dev_inv
+                    assert len(dev_inv) == 4, dev_inv
+                    assert self.turns(req_dev_to) == ["coordinator", dev_id]
 
-                dev_inv = self.invocations(req_dev_to)
-                coord_dev_inv = [i for i in dev_inv if i["role"] == "coordinator"]
-                worker_dev_inv = [i for i in dev_inv if i["role"] == dev_id]
-                assert len([i for i in coord_dev_inv if i["event"] == "spawn"]) == 1, coord_dev_inv
-                assert len([i for i in coord_dev_inv if i["event"] == "prompt"]) == 1, coord_dev_inv
-                assert len([i for i in worker_dev_inv if i["event"] == "spawn"]) == 1, worker_dev_inv
-                assert len([i for i in worker_dev_inv if i["event"] == "prompt"]) == 1, worker_dev_inv
-                assert len(dev_inv) == 4, dev_inv
-                assert self.turns(req_dev_to) == ["coordinator", dev_id]
+                    dev_wb = work_blocked_events(req_dev_to)
+                    assert len(dev_wb) == 1 and dev_wb[0]["block_source"] == "acp" and dev_wb[0]["participant"] == dev_id, dev_wb
+                    assert watched == dev_wb[0], (watched, dev_wb)
+                    for private in ("developer-timeout-edit", "turn outcome unknown", str(self.root), self.token.read_text().strip()):
+                        assert private not in json.dumps(watched), watched
+                    dev_ch = self.items("channel", req_dev_to)
+                    assert len(dev_ch) == 1 and dev_ch[0]["author"] == "arteld" and dev_ch[0]["recipient"] == "owner", dev_ch
+                    assert_running_timeout_notice_text(dev_ch[0]["text"], dev_id, "no handoff recorded", "interim handoff")
+                    dev_stats = self.stats("request", "--request", req_dev_to)
+                    assert dev_stats["live"]["running"] == [] and dev_stats["live"]["queued"] == [], dev_stats["live"]
+                    assert len(dev_stats["live"]["blocked"]) == 1 and dev_stats["live"]["blocked"][0]["participant"] == dev_id, dev_stats["live"]
+                    dev_rel = dev_stats["reliability"]
+                    assert dev_rel["total_turns"] == 2 and dev_rel["setup_only_attempts"] == 0 and dev_rel["prompted_turns"] == 2, dev_rel
+                    assert dev_rel["timeouts"] == 1 and dev_rel["automatic_setup_retries"] == 0 and dev_rel["blocked_turns"] == 1, dev_rel
 
-                dev_wb = work_blocked_events(req_dev_to)
-                assert len(dev_wb) == 1 and dev_wb[0]["block_source"] == "acp" and dev_wb[0]["participant"] == dev_id, dev_wb
-                assert watched == dev_wb[0], (watched, dev_wb)
-                for private in ("developer-timeout-edit", "turn outcome unknown", str(self.root), self.token.read_text().strip()):
-                    assert private not in json.dumps(watched), watched
-                dev_ch = self.items("channel", req_dev_to)
-                assert len(dev_ch) == 1 and dev_ch[0]["author"] == "arteld" and dev_ch[0]["recipient"] == "owner", dev_ch
-                assert_running_timeout_notice_text(dev_ch[0]["text"], dev_id, "no handoff recorded", "interim handoff")
-                dev_stats = self.stats("request", "--request", req_dev_to)
-                assert dev_stats["live"]["running"] == [] and dev_stats["live"]["queued"] == [], dev_stats["live"]
-                assert len(dev_stats["live"]["blocked"]) == 1 and dev_stats["live"]["blocked"][0]["participant"] == dev_id, dev_stats["live"]
-                dev_rel = dev_stats["reliability"]
-                assert dev_rel["total_turns"] == 2 and dev_rel["setup_only_attempts"] == 0 and dev_rel["prompted_turns"] == 2, dev_rel
-                assert dev_rel["timeouts"] == 1 and dev_rel["automatic_setup_retries"] == 0 and dev_rel["blocked_turns"] == 1, dev_rel
+                if run_to_a:
+                    # 7) Interim action (card creation) without confirmed completion before timeout -> blocks with interim handoff status.
+                    req_interim = create_recovery_request(
+                        "interim_card_timeout",
+                        "Recovery interim card timeout: interim handoff without completion must block",
+                    )
+                    self.wait(req_interim, lambda: len(self.stats("request", "--request", req_interim)["live"]["blocked"]) == 1, timeout=15)
+                    interim_cards = self.items("cards", req_interim)
+                    assert len(interim_cards) == 1 and interim_cards[0]["state"] == "planned", interim_cards
+                    interim_inv = self.invocations(req_interim)
+                    assert len([i for i in interim_inv if i["role"] == "coordinator" and i["event"] == "prompt"]) == 1, interim_inv
+                    assert [i for i in interim_inv if i["role"] != "coordinator"] == [], interim_inv
+                    assert len(work_blocked_events(req_interim)) == 1
+                    interim_ch = self.items("channel", req_interim)
+                    assert len(interim_ch) == 1, interim_ch
+                    assert_running_timeout_notice_text(
+                        interim_ch[0]["text"],
+                        "coordinator",
+                        "interim handoff recorded without confirmed completion",
+                        "no handoff recorded",
+                    )
 
-                # 7) Interim action (card creation) without confirmed completion before timeout -> blocks with interim handoff status.
-                req_interim = create_recovery_request(
-                    "interim_card_timeout",
-                    "Recovery interim card timeout: interim handoff without completion must block",
-                )
-                self.wait(req_interim, lambda: len(self.stats("request", "--request", req_interim)["live"]["blocked"]) == 1, timeout=15)
-                interim_cards = self.items("cards", req_interim)
-                assert len(interim_cards) == 1 and interim_cards[0]["state"] == "planned", interim_cards
-                interim_inv = self.invocations(req_interim)
-                assert len([i for i in interim_inv if i["role"] == "coordinator" and i["event"] == "prompt"]) == 1, interim_inv
-                assert [i for i in interim_inv if i["role"] != "coordinator"] == [], interim_inv
-                assert len(work_blocked_events(req_interim)) == 1
-                interim_ch = self.items("channel", req_interim)
-                assert len(interim_ch) == 1, interim_ch
-                assert_running_timeout_notice_text(
-                    interim_ch[0]["text"],
-                    "coordinator",
-                    "interim handoff recorded without confirmed completion",
-                    "no handoff recorded",
-                )
-
-                # 8) Confirmed handoff (move to review) before prompt timeout -> submission preserved without block or duplicate developer prompt.
-                req_confirmed = create_recovery_request(
-                    "confirmed_handoff_timeout",
-                    "Recovery confirmed handoff timeout: lost response after review submission must finish cleanly",
-                )
-                conf_res = self.wait(req_confirmed, lambda: self.cli("result", "--request", req_confirmed)["result"], timeout=25)
-                self.wait_idle(req_confirmed)
-                conf_card, = self.items("cards", req_confirmed)
-                assert conf_card["state"] == "done" and conf_card["revision"] == conf_res["revision"], (conf_card, conf_res)
-                assert work_blocked_events(req_confirmed) == []
-                assert self.items("channel", req_confirmed) == []
-                conf_inv = self.invocations(req_confirmed)
-                assert len([i for i in conf_inv if i["role"] == conf_card["id"] and i["event"] == "prompt"]) == 1, conf_inv
-                assert len([i for i in conf_inv if i["role"] == "coordinator" and i["event"] == "prompt"]) == 2, conf_inv
-                conf_rel = self.stats("request", "--request", req_confirmed)["reliability"]
-                assert conf_rel["total_turns"] == 3 and conf_rel["prompted_turns"] == 3 and conf_rel["timeouts"] == 1 and conf_rel["blocked_turns"] == 0, conf_rel
-                assert self.git_in(rec_repo, "show", f"{conf_res['revision']}:recovery-{conf_card['id']}.txt").startswith("Recovery confirmed handoff timeout:")
+                if run_to_b:
+                    # 8) Confirmed handoff (move to review) before prompt timeout -> submission preserved without block or duplicate developer prompt.
+                    req_confirmed = create_recovery_request(
+                        "confirmed_handoff_timeout",
+                        "Recovery confirmed handoff timeout: lost response after review submission must finish cleanly",
+                    )
+                    conf_res = self.wait(req_confirmed, lambda: self.cli("result", "--request", req_confirmed)["result"], timeout=25)
+                    self.wait_idle(req_confirmed)
+                    conf_card, = self.items("cards", req_confirmed)
+                    assert conf_card["state"] == "done" and conf_card["revision"] == conf_res["revision"], (conf_card, conf_res)
+                    assert work_blocked_events(req_confirmed) == []
+                    assert self.items("channel", req_confirmed) == []
+                    conf_inv = self.invocations(req_confirmed)
+                    assert len([i for i in conf_inv if i["role"] == conf_card["id"] and i["event"] == "prompt"]) == 1, conf_inv
+                    assert len([i for i in conf_inv if i["role"] == "coordinator" and i["event"] == "prompt"]) == 2, conf_inv
+                    conf_rel = self.stats("request", "--request", req_confirmed)["reliability"]
+                    assert conf_rel["total_turns"] == 3 and conf_rel["prompted_turns"] == 3 and conf_rel["timeouts"] == 1 and conf_rel["blocked_turns"] == 0, conf_rel
+                    assert self.git_in(rec_repo, "show", f"{conf_res['revision']}:recovery-{conf_card['id']}.txt").startswith("Recovery confirmed handoff timeout:")
 
                 proc2.terminate()
                 proc2.wait(timeout=10)
 
-            with self.daemon():
-                # 9) After daemon restart: peer work proceeds normally, while prior running-timeout blocks never resume or duplicate,
-                #    and the developer's uncommitted worktree edit remains intact.
-                req_peer_after = create_recovery_request(
-                    "peer_after_timeout",
-                    "Recovery peer after timeout restart: scheduler skips existing blocks",
-                )
-                self.wait(req_peer_after, lambda: self.cli("result", "--request", req_peer_after)["result"], timeout=20)
-                self.wait_idle(req_peer_after)
+            if run_to_a or run_to_b:
+                with self.daemon():
+                    # 9) After daemon restart: peer work proceeds normally, while prior running-timeout blocks never resume or duplicate,
+                    #    and the developer's uncommitted worktree edit remains intact.
+                    req_peer_after = create_recovery_request(
+                        "peer_after_timeout",
+                        "Recovery peer after timeout restart: scheduler skips existing blocks",
+                    )
+                    self.wait(req_peer_after, lambda: self.cli("result", "--request", req_peer_after)["result"], timeout=20)
+                    self.wait_idle(req_peer_after)
 
-                assert (dev_wt / "README.txt").read_text(encoding="utf-8") == "base\ndeveloper-timeout-edit\n"
-                assert self.git_in(dev_wt, "status", "--porcelain", "--", "README.txt") == " M README.txt\n"
-                assert self.git_in(rec_repo, "rev-parse", "HEAD").strip() == rec_base
-                assert self.git_in(rec_repo, "status", "--porcelain") == ""
-                assert (rec_repo / "README.txt").read_text(encoding="utf-8") == "base\n"
-                assert self.invocations(req_dev_to) == dev_inv
-                assert self.turns(req_dev_to) == ["coordinator", dev_id]
-                assert len(work_blocked_events(req_dev_to)) == 1
-                assert self.items("channel", req_dev_to) == dev_ch
-                dev_stats_after = self.stats("request", "--request", req_dev_to)
-                assert dev_stats_after["live"]["running"] == [] and dev_stats_after["live"]["queued"] == [], dev_stats_after["live"]
-                assert len(dev_stats_after["live"]["blocked"]) == 1 and dev_stats_after["live"]["blocked"][0]["participant"] == dev_id, dev_stats_after["live"]
-                assert dev_stats_after["reliability"] == dev_rel, (dev_stats_after["reliability"], dev_rel)
+                    if run_to_b:
+                        assert (dev_wt / "README.txt").read_text(encoding="utf-8") == "base\ndeveloper-timeout-edit\n"
+                        assert self.git_in(dev_wt, "status", "--porcelain", "--", "README.txt") == " M README.txt\n"
+                        assert self.git_in(rec_repo, "rev-parse", "HEAD").strip() == rec_base
+                        assert self.git_in(rec_repo, "status", "--porcelain") == ""
+                        assert (rec_repo / "README.txt").read_text(encoding="utf-8") == "base\n"
+                        assert self.invocations(req_dev_to) == dev_inv
+                        assert self.turns(req_dev_to) == ["coordinator", dev_id]
+                        assert len(work_blocked_events(req_dev_to)) == 1
+                        assert self.items("channel", req_dev_to) == dev_ch
+                        dev_stats_after = self.stats("request", "--request", req_dev_to)
+                        assert dev_stats_after["live"]["running"] == [] and dev_stats_after["live"]["queued"] == [], dev_stats_after["live"]
+                        assert len(dev_stats_after["live"]["blocked"]) == 1 and dev_stats_after["live"]["blocked"][0]["participant"] == dev_id, dev_stats_after["live"]
+                        assert dev_stats_after["reliability"] == dev_rel, (dev_stats_after["reliability"], dev_rel)
 
-                assert self.invocations(req_to) == to_inv
-                assert len(work_blocked_events(req_to)) == 1
-                assert self.items("channel", req_to) == to_ch
+                    if run_to_a:
+                        assert self.invocations(req_to) == to_inv
+                        assert len(work_blocked_events(req_to)) == 1
+                        assert self.items("channel", req_to) == to_ch
 
-                assert self.invocations(req_interim) == interim_inv
-                assert len(work_blocked_events(req_interim)) == 1
-                assert self.items("channel", req_interim) == interim_ch
+                        assert self.invocations(req_interim) == interim_inv
+                        assert len(work_blocked_events(req_interim)) == 1
+                        assert self.items("channel", req_interim) == interim_ch
         finally:
             self.config = saved_config
 
@@ -1586,7 +1612,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             "binary": str(self.root / "bin/fake-revmux"),
             "config_dir": str(self.root / "revmux-config"),
             "home": str(self.root / "revmux-home"),
-            "path_dirs": [str(Path(sys.executable).parent)],
+            "path_dirs": [str(Path(os.path.realpath(sys.executable)).parent)],
             "timeout_seconds": 30,
             "initial_profile": "hybrid",
             "confirm_profile": "hybrid-final",
@@ -1831,7 +1857,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         events = self.cli("events", "--request", req_id, "--limit", "100")["events"]
         assert [ev["kind"] for ev in events] == ["card_done", "card_done", "request_completed"], events
 
-    def run(self):
+    def run_core(self):
         self.bootstrap()
         with self.daemon() as process:
             self.verify_post_restart_projects_readiness()
@@ -1845,14 +1871,29 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             process.wait(timeout=5)
         with self.daemon():
             assert self.verify(request, "orchard") == submitted["revision"]
+
+    def run_autonomy(self):
+        self.bootstrap()
+        with self.daemon():
             self.owner_questions()
             self.verify_coordinator_autonomy()
             self.verify_planning_consultation()
+
+    def run_worktrees(self):
+        self.bootstrap()
+        with self.daemon():
             state = self.start_worktree_interleaving()
         with self.daemon():
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
-        with self.daemon() as process:
+        with self.daemon():
             self.verify_after_loss_restart(state, loss)
+
+    def run_revmux(self):
+        self.bootstrap()
+        with self.daemon() as process:
+            # Create one closed coordinator-mode request before verify_revmux_reviews()
+            # so verify_closed_visibility_after_project_upgrade checks review_required=false retention.
+            self.verify(self.submit("Write a local label"), "orchard")
             clean_req, manual_grant = self.verify_revmux_reviews()
             rf_req, rf_round2_sha = self.start_review_flow_deps_two_rounds_until_restart()
             process.kill()
@@ -1862,13 +1903,114 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         with self.daemon(configured=False):
             self.verify_manual_grants_after_restart(clean_req, manual_grant)
             self.verify_closed_visibility_after_project_upgrade(clean_req)
-        self.verify_setup_recovery()
+
+    def run_setup_recovery(self, part="all"):
+        self.verify_setup_recovery(part=part)
+
+    def run_handoff_recovery(self):
         self.verify_handoff_recovery()
+
+    def run_parallel_requests(self):
+        self.write_fake_revmux()
         self.verify_parallel_project_requests()
+
+    def run(self, group="all"):
+        if group == "core":
+            self.run_core()
+        elif group == "autonomy":
+            self.run_autonomy()
+        elif group == "worktrees":
+            self.run_worktrees()
+        elif group == "revmux":
+            self.run_revmux()
+        elif group == "setup_recovery":
+            self.run_setup_recovery("all")
+        elif group.startswith("setup_recovery_"):
+            self.run_setup_recovery(group.removeprefix("setup_recovery_"))
+        elif group == "handoff_recovery":
+            self.run_handoff_recovery()
+        elif group == "parallel_requests":
+            self.run_parallel_requests()
+        elif group == "all":
+            self.bootstrap()
+            with self.daemon() as process:
+                self.verify_post_restart_projects_readiness()
+                self.verify(self.submit("Write a local label"), "orchard")
+                request = self.submit("Recover the submitted label")
+                ws = self.wait(request, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", request)["workspace"]))
+                self.wait(request, (Path(ws["path"]) / "result-handed-off").exists)
+                submitted, = self.items("cards", request)
+                assert submitted["state"] == "review" and self.cli("result", "--request", request)["result"] is None
+                process.kill()  # Adapter is paused between the durable submission and its ACP response.
+                process.wait(timeout=5)
+            with self.daemon():
+                assert self.verify(request, "orchard") == submitted["revision"]
+                self.owner_questions()
+                self.verify_coordinator_autonomy()
+                self.verify_planning_consultation()
+                state = self.start_worktree_interleaving()
+            with self.daemon():
+                loss = self.finish_worktree_interleaving_and_trigger_loss(state)
+            with self.daemon() as process:
+                self.verify_after_loss_restart(state, loss)
+                clean_req, manual_grant = self.verify_revmux_reviews()
+                rf_req, rf_round2_sha = self.start_review_flow_deps_two_rounds_until_restart()
+                process.kill()
+                process.wait(timeout=5)
+            with self.daemon():
+                self.verify_review_flow_deps_two_rounds_after_restart(rf_req, rf_round2_sha)
+            with self.daemon(configured=False):
+                self.verify_manual_grants_after_restart(clean_req, manual_grant)
+                self.verify_closed_visibility_after_project_upgrade(clean_req)
+            self.verify_setup_recovery()
+            self.verify_handoff_recovery()
+            self.verify_parallel_project_requests()
+        else:
+            raise ValueError(f"unknown group: {group}")
+
+
+PARALLEL_GROUPS = (
+    "revmux",
+    "setup_recovery_exhaust",
+    "setup_recovery_timeouts_a",
+    "setup_recovery_timeouts_b",
+    "setup_recovery_retry",
+    "handoff_recovery",
+    "parallel_requests",
+    "worktrees",
+    "autonomy",
+    "core",
+)
+
+VALID_GROUPS = ("all", "setup_recovery", *PARALLEL_GROUPS)
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
+    import argparse
+    from parallel_groups import install_child_signal_handlers, run_parallel_groups, validate_private_empty_workdir
+
+    parser = argparse.ArgumentParser(description="Artel ACP CLI end-to-end acceptance suite.")
+    parser.add_argument("--group", choices=VALID_GROUPS, default=None, help="Run a single acceptance group.")
+    parser.add_argument("--workdir", default=None, help="Pre-created empty private 0700 work directory owned by caller.")
+    cli_args = parser.parse_args()
+
+    if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
+        if cli_args.workdir is not None:
+            parser.error("--workdir requires --group or E2E_JOBS=1")
+        run_parallel_groups(
+            __file__,
+            BIN,
+            PARALLEL_GROUPS,
+            timeout_s=180.0,
+            label="acp_acceptance",
+            prefix="artel-acp",
+        )
+    else:
+        install_child_signal_handlers()
         os.umask(0o077)
-        Acceptance(Path(directory).resolve()).run()
+        if cli_args.workdir:
+            Acceptance(validate_private_empty_workdir(cli_args.workdir)).run(cli_args.group or "all")
+        else:
+            with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
+                Acceptance(Path(directory).resolve()).run(cli_args.group or "all")
     print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, mandatory revmux review, bounded ACP setup retry recovery, and per-project parallel request scheduling)")

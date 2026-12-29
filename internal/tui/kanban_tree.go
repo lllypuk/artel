@@ -10,10 +10,12 @@ import (
 
 type kanbanRequestGroup struct {
 	RequestID       string
+	RequestShortID  int64
 	ProjectID       string
 	ProjectName     string
 	RequestGoal     string
 	RequestState    string
+	DeliveryStage   string
 	UnknownProtocol bool
 	PlanApproval    *domain.RequestPlanApproval
 	OpenQuestions   int
@@ -44,10 +46,12 @@ func buildKanbanRequestGroups(tasks []store.KanbanTaskItem) []kanbanRequestGroup
 			byID[task.RequestID] = idx
 			groups = append(groups, kanbanRequestGroup{
 				RequestID:       task.RequestID,
+				RequestShortID:  task.RequestShortID,
 				ProjectID:       task.ProjectID,
 				ProjectName:     task.ProjectName,
 				RequestGoal:     task.RequestGoal,
 				RequestState:    task.RequestState,
+				DeliveryStage:   task.DeliveryStage,
 				UnknownProtocol: task.UnknownProtocol,
 				PlanApproval:    task.PlanApproval,
 				OpenQuestions:   task.OpenQuestions,
@@ -191,6 +195,26 @@ func (t *KanbanTasksState) selectedTreeRow() (kanbanTreeRow, int, []kanbanTreeRo
 		}
 	}
 	return rows[0], 0, rows, true
+}
+
+func (t *KanbanTasksState) selectedKanbanActionTarget() (task store.KanbanTaskItem, isTreeParent bool, ok bool) {
+	if !t.GroupByRequest {
+		item, found := t.selectedTask()
+		return item, false, found
+	}
+	row, _, _, found := t.selectedTreeRow()
+	if !found {
+		return store.KanbanTaskItem{}, false, false
+	}
+	if row.Task != nil {
+		return *row.Task, false, true
+	}
+	if row.Group != nil {
+		// Parent request row with child cards (whether expanded or collapsed) is
+		// ambiguous for card-scoped mutations and MUST NOT fall back to PrimaryTask.
+		return row.Group.PrimaryTask, kanbanGroupShowsChildCards(row.Group), true
+	}
+	return store.KanbanTaskItem{}, false, false
 }
 
 func (t *KanbanTasksState) selectedTaskForAction() (store.KanbanTaskItem, bool) {
@@ -360,8 +384,12 @@ func formatKanbanTreeRequestLine(g *kanbanRequestGroup, collapsed, selected, sho
 		head.WriteString(SanitizeInline(RedactSecret(g.ProjectName, secret)))
 		head.WriteString("] ")
 	}
-	head.WriteString(ShortID(g.RequestID))
-	head.WriteString(" ")
+	if g.RequestShortID > 0 {
+		fmt.Fprintf(&head, "#%d ", g.RequestShortID)
+	} else {
+		head.WriteString(ShortID(g.RequestID))
+		head.WriteString(" ")
+	}
 	head.WriteString(SanitizeInline(RedactSecret(g.RequestGoal, secret)))
 
 	tags := kanbanTreeRequestTags(g)
@@ -438,8 +466,17 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 			}
 		}
 		tags = append(tags, fmt.Sprintf("карт:%d/%d", done, len(g.Cards)))
+		if g.RequestState == "done" && g.DeliveryStage != "" {
+			stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
+			tags = append(tags, stageLabel)
+		}
 	} else {
-		tags = append(tags, kanbanBoardStageRU(g.PrimaryTask.BoardStage))
+		if g.RequestState == "done" && g.DeliveryStage != "" {
+			stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
+			tags = append(tags, stageLabel)
+		} else {
+			tags = append(tags, kanbanBoardStageRU(g.PrimaryTask.BoardStage))
+		}
 	}
 	return tags
 }
@@ -458,6 +495,9 @@ func formatKanbanTreeCardLine(item store.KanbanTaskItem, isLast, selected bool, 
 		stage = "Неизв. прот."
 	}
 	title := SanitizeInline(RedactSecret(item.Title, secret))
+	if item.CardShortID > 0 {
+		title = fmt.Sprintf("#%d %s", item.CardShortID, title)
+	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s%s[%s] %s", prefix, branch, stage, title))
 	if item.CardReviewStatus != "" {
@@ -544,8 +584,12 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 	}
 	g := row.Group
 	sep := styledLine{text: strings.Repeat("─", width), style: ansiDim}
+	reqLabel := ShortID(g.RequestID)
+	if g.RequestShortID > 0 {
+		reqLabel = fmt.Sprintf("#%d (%s)", g.RequestShortID, reqLabel)
+	}
 	line1 := fmt.Sprintf(" Запрос %s · [%s] %s",
-		ShortID(g.RequestID),
+		reqLabel,
 		SanitizeInline(RedactSecret(g.ProjectName, secret)),
 		SanitizeInline(RedactSecret(g.RequestGoal, secret)),
 	)
@@ -555,7 +599,11 @@ func buildTreeSelectionPreview(t *KanbanTasksState, width int, secret string) []
 	}
 	if row.Kind == "card" && row.Task != nil {
 		task := *row.Task
-		details = append(details, "Карточка: "+SanitizeInline(RedactSecret(task.Title, secret)))
+		cardLabel := SanitizeInline(RedactSecret(task.Title, secret))
+		if task.CardShortID > 0 {
+			cardLabel = fmt.Sprintf("#%d %s", task.CardShortID, cardLabel)
+		}
+		details = append(details, "Карточка: "+cardLabel)
 		details = append(details, "Стадия: "+kanbanBoardStageRU(task.BoardStage))
 		if task.WaitReason != "" {
 			details = append(details, "Ожидание: "+kanbanWaitReasonRU(task.WaitReason))

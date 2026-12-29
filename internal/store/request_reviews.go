@@ -750,6 +750,13 @@ func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
 	if err != nil {
 		return err
 	}
+	if n, rErr := res.RowsAffected(); rErr != nil {
+		return rErr
+	} else if n > 0 && origin.EventID != "" {
+		if err := recordRequestBlockResolutionTx(t.ctx, t.tx, t.RequestID, origin.EventID, participant, t.now, t.Actor, "review_retry"); err != nil {
+			return err
+		}
+	}
 	return recordOwnerRetryUnblockTx(t, participant, res, fmt.Sprintf("Owner retried direct-mode review (%s), releasing participant block.", retryOf))
 }
 

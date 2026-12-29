@@ -31,8 +31,10 @@ type RunConfig struct {
 }
 
 type overviewResult struct {
-	snap OverviewSnapshot
-	err  error
+	epoch      uint64
+	closedMode string
+	snap       OverviewSnapshot
+	err        error
 }
 
 type detailResult struct {
@@ -56,6 +58,7 @@ type detailResult struct {
 	requestMetricsStart  time.Time
 	attention            *AttentionDetail
 	request              *RequestDetail
+	requestDiff          *RequestDiffUpdate
 	report               *RequestReportDetail
 	cardCompare          *CardCompareDetail
 	cardHistory          *CardHistoryDetail
@@ -133,21 +136,24 @@ type pendingDetailAction struct {
 }
 
 type runner struct {
-	ctx                  context.Context
-	client               *Client
-	screen               Screen
-	state                *State
-	overviewCh           chan overviewResult
-	detailCh             chan detailResult
-	filesCh              chan requestFilesResult
-	writeCh              chan writeEvent
-	wakeCh               chan struct{}
-	authErrCh            chan struct{}
-	fetchInFlight        bool
-	pendingRefresh       bool
-	metricsRetryDelay    time.Duration
-	reportLiveInterval   time.Duration
-	filesRefreshInterval time.Duration
+	ctx                    context.Context
+	client                 *Client
+	screen                 Screen
+	state                  *State
+	overviewCh             chan overviewResult
+	detailCh               chan detailResult
+	filesCh                chan requestFilesResult
+	writeCh                chan writeEvent
+	wakeCh                 chan struct{}
+	authErrCh              chan struct{}
+	fetchInFlight          bool
+	pendingRefresh         bool
+	overviewEpoch          uint64
+	overviewInFlightClosed string
+	overviewCancel         context.CancelFunc
+	metricsRetryDelay      time.Duration
+	reportLiveInterval     time.Duration
+	filesRefreshInterval   time.Duration
 
 	filesSeq      uint64
 	filesInFlight bool
@@ -286,6 +292,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		acceptanceHistoryErrAfter:   make(map[string]time.Time),
 		acceptanceLiveAfter:         make(map[string]time.Time),
 	}
+	defer r.cancelOverviewFetch()
 	defer r.cancelDetailFetch()
 	defer r.cancelFilesFetch()
 	if err := r.renderNow(); err != nil {
@@ -394,18 +401,37 @@ func (r *runner) startWatcher() {
 	})
 }
 
-func (r *runner) startOverviewFetch() {
-	if r.fetchInFlight {
-		r.pendingRefresh = true
-		return
+func (r *runner) cancelOverviewFetch() {
+	if r.overviewCancel != nil {
+		r.overviewCancel()
+		r.overviewCancel = nil
 	}
+	r.fetchInFlight = false
+	r.overviewInFlightClosed = ""
+	r.overviewEpoch++
+}
+
+func (r *runner) startOverviewFetch() {
+	closedMode := r.state.closedFilterParam()
+	if r.fetchInFlight {
+		if r.overviewInFlightClosed == closedMode {
+			r.pendingRefresh = true
+			return
+		}
+		r.cancelOverviewFetch()
+	}
+	r.overviewEpoch++
+	epoch := r.overviewEpoch
+	ovCtx, cancel := context.WithCancel(r.ctx)
+	r.overviewCancel = cancel
+	r.overviewInFlightClosed = closedMode
 	r.fetchInFlight = true
 	r.pendingRefresh = false
 	go func() {
-		snap, err := r.client.FetchOverview(r.ctx)
+		snap, err := r.client.FetchOverviewWithClosed(ovCtx, closedMode)
 		select {
-		case r.overviewCh <- overviewResult{snap: snap, err: err}:
-		case <-r.ctx.Done():
+		case r.overviewCh <- overviewResult{epoch: epoch, closedMode: closedMode, snap: snap, err: err}:
+		case <-ovCtx.Done():
 		}
 	}()
 }
@@ -413,7 +439,7 @@ func (r *runner) startOverviewFetch() {
 func actionTargetKey(action Action) string {
 	switch action.View {
 	case ViewKanbanTasks:
-		return fmt.Sprintf("kanban:tasks:%s:%s:%d", action.ProjectID, action.After, action.Limit)
+		return fmt.Sprintf("kanban:tasks:%s:%s:%d:%s", action.ProjectID, action.After, action.Limit, action.Closed)
 	case ViewFlow:
 		if action.FlowParams != nil {
 			return flowParamsKey(*action.FlowParams)
@@ -441,6 +467,8 @@ func requestViewTargetKey(action Action) string {
 	switch action.View {
 	case ViewRequest:
 		return "req:" + action.RequestID
+	case ViewRequestDiff:
+		return "diff:" + action.RequestID + ":" + action.DiffScope
 	case ViewRequestReport:
 		return "report:" + action.RequestID
 	case ViewCardCompare:
@@ -564,6 +592,8 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
 		r.launchRequestDetailFetch(detCtx, seq, next)
+	case ViewRequestDiff:
+		r.launchRequestDiffFetch(detCtx, seq, next)
 	case ViewRequestReport:
 		r.launchRequestReportFetch(detCtx, seq, next)
 	case ViewCardCompare:
@@ -1014,6 +1044,9 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewRequest:
 		r.refreshOpenRequestDetail(cur.Request, manual)
 		r.maybeStartRequestFilesFetch(manual)
+	case ViewRequestDiff:
+		r.cancelFilesFetch()
+		r.refreshOpenRequestDiff(cur.RequestDiff, manual)
 	case ViewRequestReport:
 		r.cancelFilesFetch()
 		r.refreshOpenRequestReport(cur.Report, manual)
@@ -1186,12 +1219,30 @@ func (r *runner) requestMetaNeedsPoll(req *RequestDetail) bool {
 	if req == nil || !req.Loaded || req.LoadError != "" || req.Request == nil {
 		return false
 	}
-	if domain.IsRequestClosed(req.Request.State) {
-		return false
-	}
 	state := req.Request.State
 	r.state.syncRequestStateFromSnapshot(req.RequestID, &state)
-	return !domain.IsRequestClosed(state)
+	if !domain.IsRequestClosed(state) {
+		return true
+	}
+	return state == "done" && req.DeliveryStage != domain.KanbanDeliveryStageDelivered
+}
+
+func (r *runner) refreshOpenRequestDiff(diff *RequestDiffDetail, manual bool) {
+	if diff == nil || diff.RequestID == "" {
+		return
+	}
+	scope := diff.Scope
+	if scope == "" {
+		scope = "local"
+	}
+	act := Action{Kind: ActionFetchDetail, View: ViewRequestDiff, RequestID: diff.RequestID, DiffScope: scope}
+	target := actionTargetKey(act)
+	if !manual && !diff.Loaded && r.detailInFlight && r.detailTarget == target {
+		return
+	}
+	if manual || (!diff.Loaded && diff.LoadError == "") {
+		r.startDetailFetch(pendingDetailAction{action: act, force: manual})
+	}
 }
 
 func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fpChanged bool, now time.Time) bool {
@@ -1861,8 +1912,26 @@ func attentionMaterialFingerprint(snap OverviewSnapshot, item AttentionItem) str
 	return fmt.Sprintf("missing|%t", snap.AttentionUncertain)
 }
 
+func (r *runner) isStaleOverviewResult(res overviewResult) bool {
+	if (res.epoch != 0 || r.overviewEpoch != 0) && res.epoch != r.overviewEpoch {
+		return true
+	}
+	return res.closedMode != "" && res.closedMode != r.state.closedFilterParam()
+}
+
 func (r *runner) handleOverviewResult(res overviewResult) error {
+	if r.isStaleOverviewResult(res) {
+		if !r.fetchInFlight && r.pendingRefresh {
+			r.startOverviewFetch()
+		}
+		return nil
+	}
 	r.fetchInFlight = false
+	if r.overviewCancel != nil {
+		r.overviewCancel()
+		r.overviewCancel = nil
+	}
+	r.overviewInFlightClosed = ""
 	wasFresh := r.state.Status == StatusFresh
 	if res.err != nil {
 		r.applyOverviewFailure(res.err)
@@ -2264,11 +2333,11 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 		r.recordAcceptanceRetryResult(det.acceptance, det.fetchedMetrics, det.fetchedReviews, det.fetchedHistory)
 		r.state.ApplyRequestAcceptance(*det.acceptance)
 	}
+	if det.requestDiff != nil {
+		r.state.ApplyRequestDiff(*det.requestDiff)
+	}
 	if det.kanbanTasks != nil {
-		if det.kanbanTasks.Err == nil {
-			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		}
-		r.state.ApplyKanbanTasks(*det.kanbanTasks)
+		r.applyKanbanTasksDetailResult(det.kanbanTasks)
 	}
 	if det.flow != nil {
 		if det.flow.Err == nil {
@@ -2297,9 +2366,6 @@ func (r *runner) scheduleNextRequestMeta(target string) {
 func (r *runner) requestMetaRequiresFullRefresh(requestID string, fresh *domain.Request) bool {
 	if fresh == nil {
 		return false
-	}
-	if domain.IsRequestClosed(fresh.State) {
-		return true
 	}
 	for i := range r.state.Views {
 		frame := &r.state.Views[i]
@@ -2389,6 +2455,7 @@ func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
 func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 	_, h := r.screen.Size()
 	prevView := r.state.CurrentView().Kind
+	prevClosed := r.state.closedFilterParam()
 	action := r.state.HandleKey(k, h)
 	switch action.Kind {
 	case ActionQuit:
@@ -2397,6 +2464,9 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.startOverviewFetch()
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
+		if prevClosed != r.state.closedFilterParam() {
+			r.startOverviewFetch()
+		}
 		r.dispatchFetchDetailAction(action)
 	case ActionLoadWriteTarget:
 		r.startWriteLoad(action.WriteOpSeq, action.WriteLoadGen)

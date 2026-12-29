@@ -353,7 +353,8 @@ class BlockReactionsAcceptance:
         return subprocess.check_output(["git", *args], cwd=repo, env=self.owner_env, text=True, timeout=5)
 
     def write_fake_revmux(self):
-        script = f"""#!{sys.executable}
+        python_bin = os.path.realpath(sys.executable)
+        script = f"""#!{python_bin}
 import json, os, re, sys
 from pathlib import Path
 
@@ -432,7 +433,8 @@ sys.exit(1)
         self.revmux_bin.chmod(0o700)
 
     def write_fake_acp_agent(self):
-        script = f"""#!{sys.executable}
+        python_bin = os.path.realpath(sys.executable)
+        script = f"""#!{python_bin}
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -681,14 +683,15 @@ for raw in sys.stdin:
         return proc
 
     def write_acp_config(self, review_proj_id, acp_proj_id):
+        python_bin = os.path.realpath(sys.executable)
         profiles = {
             "coordinator": {
-                "command": [sys.executable, "-B", str(self.agent_bin)],
+                "command": [python_bin, "-B", str(self.agent_bin)],
                 "home": str(self.root / "coordinator"),
                 "model": "fake-model",
             },
             "developer": {
-                "command": [sys.executable, "-B", str(self.agent_bin)],
+                "command": [python_bin, "-B", str(self.agent_bin)],
                 "home": str(self.root / "developer"),
                 "model": "fake-model",
             },
@@ -698,7 +701,7 @@ for raw in sys.stdin:
             "binary": str(self.revmux_bin),
             "config_dir": str(self.root / "revmux-config"),
             "home": str(self.root / "revmux-home"),
-            "path_dirs": [str(Path(sys.executable).parent)],
+            "path_dirs": [str(Path(python_bin).parent)],
             "timeout_seconds": 30,
             "initial_profile": "hybrid",
             "confirm_profile": "hybrid-final",

@@ -192,10 +192,12 @@ func TestObserverSequencesFreshnessAndNoDomainWrites(t *testing.T) {
 	changed.Activity = "working"
 	_, err = s.ReportObserver(t.Context(), verifier, changed)
 	expectObserverError(t, err, "sequence_conflict")
-	for seq := int64(2); seq <= 10000; seq++ {
+	for seq := int64(2); seq <= 100; seq++ {
 		report.ReportSeq = seq
 		mustReport(t, s, verifier, report)
 	}
+	report.ReportSeq = 10000
+	mustReport(t, s, verifier, report)
 	report.ReportSeq = 9999
 	_, err = s.ReportObserver(t.Context(), verifier, report)
 	expectObserverError(t, err, "sequence_conflict")

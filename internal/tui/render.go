@@ -168,6 +168,8 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 		return renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
 		return renderRequestDetailBody(s, cur, width, bodyHeight, now)
+	case ViewRequestDiff:
+		return renderRequestDiffBody(s, cur, width, bodyHeight)
 	case ViewRequestReport:
 		return renderRequestReportBody(s, cur, width, bodyHeight)
 	case ViewCardCompare:
@@ -317,6 +319,8 @@ func renderFooter(s *State, width int) styledLine {
 		return formatAttentionFooter(s, cur, width)
 	case ViewRequest:
 		return formatRequestFooter(s, cur, width)
+	case ViewRequestDiff:
+		return styledLine{text: formatRequestDiffFooter(cur.RequestDiff, width), style: ansiReverse}
 	case ViewRequestReport:
 		return styledLine{text: formatReportFooter(width), style: ansiReverse}
 	case ViewCardCompare:
@@ -328,7 +332,7 @@ func renderFooter(s *State, width int) styledLine {
 	case ViewRequestAcceptance:
 		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
-		return styledLine{text: formatMainFooter(width), style: ansiReverse}
+		return styledLine{text: formatMainFooter(s.closedFilterLabel(), width), style: ansiReverse}
 	}
 }
 
@@ -349,7 +353,7 @@ func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
 			extra += " · a ответить"
 		}
 	}
-	return styledLine{text: Truncate(" ↑/↓ прокрутка · t/Enter время и ревью"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
+	return styledLine{text: Truncate(" ↑/↓ прокрутка · d diff · t/Enter время и ревью"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
 }
 
 func renderMainBody(s *State, width, bodyHeight int) []styledLine {
@@ -569,10 +573,18 @@ func formatProjectStripEntry(p ProjectOverview, doneTruncated bool) (string, boo
 
 func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 	var all []styledLine
-	totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + len(s.Snapshot.DoneRequests)
-	if totalReqs == 0 {
+	visibleDoneCount := 0
+	if s.overviewClosedModeMatches() {
+		visibleDoneCount = len(s.Snapshot.DoneRequests)
+	}
+	totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + visibleDoneCount
+	if totalReqs == 0 && s.overviewClosedModeMatches() {
 		all = append(all, styledLine{text: " ЛЕНТА ЗАПРОСОВ", style: ansiBold})
-		all = append(all, styledLine{text: "  Запросов нет. Создайте запрос через artelctl requests create.", style: ansiDim})
+		if !s.ShowAllClosed {
+			all = append(all, styledLine{text: "  Активных и недавних задач (7д) нет. Нажмите z чтобы показать всю историю, или создайте запрос.", style: ansiDim})
+		} else {
+			all = append(all, styledLine{text: "  Запросов нет. Создайте запрос через artel run или artelctl requests create.", style: ansiDim})
+		}
 		return all
 	}
 
@@ -612,7 +624,12 @@ func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 		}
 	}
 
-	if len(s.Snapshot.DoneRequests) > 0 {
+	if !s.overviewClosedModeMatches() {
+		all = append(all, styledLine{
+			text:  fmt.Sprintf("  ЗАВЕРШЁННЫЕ (%s) — обновление данных… (z: 7д/все)", s.closedFilterLabel()),
+			style: ansiYellow,
+		})
+	} else if len(s.Snapshot.DoneRequests) > 0 {
 		marker := "▸"
 		hint := "Enter/c — раскрыть"
 		if s.DoneExpanded {
@@ -627,7 +644,7 @@ func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 			style = ansiReverse
 		}
 		all = append(all, styledLine{
-			text:  fmt.Sprintf("%s %s ЗАВЕРШЁННЫЕ (%d) — %s", prefix, marker, len(s.Snapshot.DoneRequests), hint),
+			text:  fmt.Sprintf("%s %s ЗАВЕРШЁННЫЕ (%d) · %s — %s · z: 7д/все", prefix, marker, len(s.Snapshot.DoneRequests), s.closedFilterLabel(), hint),
 			style: style,
 			key:   "toggle:done",
 		})
@@ -997,13 +1014,33 @@ func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int, s
 	return lines
 }
 
+func formatRequestDeliveryStageRU(stage string) string {
+	switch stage {
+	case domain.KanbanDeliveryStageDelivered:
+		return "Поставлено (подтверждено в целевой ветке)"
+	case domain.KanbanDeliveryStageVerified:
+		return "Проверено независимо (локально, не опубликовано)"
+	case domain.KanbanDeliveryStageLocal:
+		return "Реализовано локально (без полного независимого подтверждения / не опубликовано)"
+	default:
+		return ""
+	}
+}
+
 func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
 	if cur.Request == nil {
 		return []styledLine{{text: "  Нет выбранного запроса.", style: ansiDim}}
 	}
 	d := cur.Request
+	reqTitle := ShortID(d.RequestID)
+	if d.Request != nil && d.Request.ShortID > 0 {
+		reqTitle = fmt.Sprintf("#%d (%s)", d.Request.ShortID, reqTitle)
+	}
 	lines := []styledLine{
-		{text: fmt.Sprintf(" ДЕТАЛИ ЗАПРОСА %s — Проект: %s", ShortID(d.RequestID), d.ProjectName), style: ansiBoldCyn},
+		{text: fmt.Sprintf(" ДЕТАЛИ ЗАПРОСА %s — Проект: %s", reqTitle, d.ProjectName), style: ansiBoldCyn},
+	}
+	if stageText := formatRequestDeliveryStageRU(d.DeliveryStage); stageText != "" {
+		lines = append(lines, styledLine{text: " Статус результата: " + stageText, style: ansiCyan})
 	}
 	if d.RefreshError != "" {
 		lines = append(lines, styledLine{text: " ! " + d.RefreshError, style: ansiYellow})
@@ -1104,7 +1141,11 @@ func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int, se
 		if card.Revision != "" {
 			extra += " · " + ShortID(card.Revision)
 		}
-		row := fmt.Sprintf("  [%s] %s%s", stage, SanitizeInline(RedactSecret(card.Title, secret)), extra)
+		cardTitle := SanitizeInline(RedactSecret(card.Title, secret))
+		if card.ShortID > 0 {
+			cardTitle = fmt.Sprintf("#%d %s", card.ShortID, cardTitle)
+		}
+		row := fmt.Sprintf("  [%s] %s%s", stage, cardTitle, extra)
 		style := ""
 		switch card.State {
 		case "done":
@@ -1210,6 +1251,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  Tab                — переход между блоком внимания и лентой",
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
+		"  z / я              — переключить показ закрытых задач (за 7 дней / все)",
 		"  b / t              — открыть канбан задач",
 		"  i                  — открыть «Входящие» (вопросы, планы, блокировки)",
 		"  f                  — открыть экран «Поток задач»",
@@ -1234,6 +1276,9 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  ↑ / ↓ или j / k    — выбор карточки/запроса (PgUp/Dn, Home/g, End/G)",
 		"  Tab                — переход к следующей непустой колонке",
 		"  Enter              — открыть детали запроса выбранной задачи",
+		"  d / в              — открыть unified diff задачи (c — локальный/цепочка)",
+		"  z / я              — переключить показ закрытых задач (за 7 дней / все)",
+		"  w / s / a          — только с --write: follow-up (done) / сменить агента / ответить",
 		"  f                  — переключить фильтр проекта",
 		"  i                  — открыть «Входящие»",
 		"  m                  — открыть экран «Очередь MR»",

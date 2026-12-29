@@ -228,6 +228,7 @@ func TestRefuseDatabaseSymlinksAndSpecialFiles(t *testing.T) {
 }
 
 func TestMigrationAtomicityAndPersistentIdentity(t *testing.T) {
+	defer DisableFreshTemplateForTest()()
 	path := filepath.Join(t.TempDir(), "new.sqlite")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

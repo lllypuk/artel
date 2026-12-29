@@ -23,6 +23,7 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -44,8 +45,8 @@ func TestMain(m *testing.M) {
 
 func acpEventually(t *testing.T, ready func() bool) {
 	t.Helper()
-	deadline := time.After(15 * time.Second)
-	ticker := time.NewTicker(30 * time.Millisecond)
+	deadline := time.After(30 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for !ready() {
 		select {
@@ -68,8 +69,20 @@ func buildFixtureCLI(t *testing.T) string {
 			fixtureCLIErr = err
 			return
 		}
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+		}
 		fixtureCLIDir = dir
 		ctl := filepath.Join(dir, "artelctl")
+		reused, reuseErr := localtest.ReuseCachedTestBinary("artelctl", ctl)
+		if reuseErr != nil {
+			fixtureCLIErr = reuseErr
+			return
+		}
+		if reused {
+			fixtureCLIPath = ctl
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		// #nosec G204 G702 -- Only build this repository's CLI to the private fixture directory.

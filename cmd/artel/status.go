@@ -1,0 +1,287 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/tui"
+)
+
+const statusUsageText = `Использование: artel status [--all] [--closed recent|all] [--json] [--root PATH] [--endpoint URL] [--token-file PATH]
+
+Показывает краткую сводку задач с короткими номерами #N.
+Внутри привязанного Git-репозитория по умолчанию фильтрует по текущему проекту; --all показывает все проекты.`
+
+func statusCmd(args []string, out, errOut io.Writer) int {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		_, _ = fmt.Fprintln(out, statusUsageText)
+		return 0
+	}
+	fs := flag.NewFlagSet("artel status", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	showAll := fs.Bool("all", false, "show tasks across all projects")
+	asJSON := fs.Bool("json", false, "JSON output")
+	closed := fs.String("closed", store.ClosedFilterRecent, "closed filter: recent (or 7d) or all")
+	root := fs.String("root", "", "git repository directory")
+	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local daemon URL")
+	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")), "owner token file")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		_, _ = fmt.Fprintln(errOut, "artel status: некорректные аргументы (используйте artel status --help)")
+		return 2
+	}
+	closedVal := strings.TrimSpace(*closed)
+	if closedVal == "7d" {
+		closedVal = store.ClosedFilterRecent
+	}
+	if closedVal != store.ClosedFilterRecent && closedVal != store.ClosedFilterAll {
+		_, _ = fmt.Fprintln(errOut, "artel status: --closed должен быть recent (7d) или all")
+		return 2
+	}
+	if *endpoint != "" && local.Endpoint(*endpoint) != nil {
+		_, _ = fmt.Fprintln(errOut, "artel status: некорректный --endpoint")
+		return 2
+	}
+
+	ctx := context.Background()
+	client, state, err := probeDaemon(ctx, *endpoint, *tokenFile)
+	if state != daemonReady {
+		_, _ = fmt.Fprintf(errOut, "artel status: %v\n", err)
+		return 1
+	}
+	defer client.close()
+
+	q := url.Values{}
+	q.Set("closed", closedVal)
+	scopeLabel, scopeErr := resolveStatusProjectScope(ctx, client, *showAll, *root, q)
+	if scopeErr != nil {
+		_, _ = fmt.Fprintf(errOut, "artel status: %v\n", scopeErr)
+		return 1
+	}
+
+	report, err := fetchAllKanbanStatusPages(ctx, client, q)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel status: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return 1
+		}
+		return 0
+	}
+	return printStatusText(out, report, scopeLabel, closedVal)
+}
+
+func resolveStatusProjectScope(ctx context.Context, client *artelClient, showAll bool, explicitRoot string, q url.Values) (string, error) {
+	if showAll {
+		return "все проекты", nil
+	}
+	dir := explicitRoot
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	if dir == "" {
+		return "все проекты", nil
+	}
+	gitInfo, gErr := inspectLocalGitRepo(ctx, dir)
+	if gErr != nil {
+		if explicitRoot != "" {
+			return "", fmt.Errorf("--root %q: %w", explicitRoot, gErr)
+		}
+		return "все проекты", nil
+	}
+	projects, pErr := client.listProjects(ctx)
+	if pErr != nil {
+		return "", fmt.Errorf("не удалось загрузить список проектов: %w", pErr)
+	}
+	if proj, ok := findProjectByRoot(projects, gitInfo.root); ok {
+		q.Set("project_id", proj.ID)
+		return proj.Name, nil
+	}
+	if explicitRoot != "" {
+		return "", fmt.Errorf("репозиторий %s не зарегистрирован в arteld", gitInfo.root)
+	}
+	return "все проекты", nil
+}
+
+func fetchAllKanbanStatusPages(ctx context.Context, client *artelClient, baseQuery url.Values) (store.KanbanTasksReport, error) {
+	var combined store.KanbanTasksReport
+	after := ""
+	for pageIdx := range 10 {
+		q := url.Values{}
+		for k, vals := range baseQuery {
+			q[k] = append([]string(nil), vals...)
+		}
+		if after != "" {
+			q.Set("after", after)
+		}
+		var page store.KanbanTasksReport
+		if err := client.getJSON(ctx, "/v1/kanban/tasks?"+q.Encode(), &page); err != nil {
+			return store.KanbanTasksReport{}, err
+		}
+		if pageIdx == 0 {
+			combined = page
+		} else {
+			combined.Tasks = mergeKanbanStatusTasks(combined.Tasks, page.Tasks)
+			combined.Truncated = page.Truncated
+			combined.NextAfter = page.NextAfter
+		}
+		if !page.Truncated || page.NextAfter == "" || page.NextAfter == after {
+			combined.Truncated = false
+			combined.NextAfter = ""
+			break
+		}
+		after = page.NextAfter
+	}
+	return combined, nil
+}
+
+// mergeKanbanStatusTasks deduplicates across page snapshots by stable item ID,
+// keeping the newer observation when a task transitions between open and closed
+// tiers between paginated requests.
+func mergeKanbanStatusTasks(existing, incoming []store.KanbanTaskItem) []store.KanbanTaskItem {
+	idxByID := make(map[string]int, len(existing)+len(incoming))
+	out := make([]store.KanbanTaskItem, 0, len(existing)+len(incoming))
+	for _, it := range existing {
+		idxByID[it.ID] = len(out)
+		out = append(out, it)
+	}
+	for _, it := range incoming {
+		if prevIdx, ok := idxByID[it.ID]; ok {
+			out[prevIdx] = it
+			continue
+		}
+		idxByID[it.ID] = len(out)
+		out = append(out, it)
+	}
+	return out
+}
+
+type statusCardRow struct {
+	shortID int64
+	stage   string
+	title   string
+}
+
+type statusRequestRow struct {
+	requestID   string
+	shortID     int64
+	projectName string
+	goal        string
+	stages      []string
+	cardCount   int
+	cards       []statusCardRow
+}
+
+func aggregateStatusRequests(tasks []store.KanbanTaskItem) []statusRequestRow {
+	byReq := make(map[string]int, len(tasks))
+	rows := make([]statusRequestRow, 0, len(tasks))
+	for _, t := range tasks {
+		idx, ok := byReq[t.RequestID]
+		if !ok {
+			idx = len(rows)
+			byReq[t.RequestID] = idx
+			rows = append(rows, statusRequestRow{
+				requestID:   t.RequestID,
+				shortID:     t.RequestShortID,
+				projectName: tui.SanitizeInline(t.ProjectName),
+				goal:        tui.SanitizeInline(t.RequestGoal),
+			})
+		}
+		r := &rows[idx]
+		st := statusStageLabelRU(t)
+		if t.Kind == "card" {
+			r.cardCount++
+			if t.CardShortID > 0 {
+				title := tui.SanitizeInline(t.Title)
+				if title == "" && t.CardTitle != nil {
+					title = tui.SanitizeInline(*t.CardTitle)
+				}
+				r.cards = append(r.cards, statusCardRow{
+					shortID: t.CardShortID,
+					stage:   st,
+					title:   title,
+				})
+			}
+		}
+		seenStage := false
+		for _, existing := range r.stages {
+			if existing == st {
+				seenStage = true
+				break
+			}
+		}
+		if !seenStage {
+			r.stages = append(r.stages, st)
+		}
+	}
+	return rows
+}
+
+func printStatusText(out io.Writer, report store.KanbanTasksReport, scopeLabel, closed string) int {
+	closedLbl := "7д"
+	if closed == store.ClosedFilterAll {
+		closedLbl = "все"
+	}
+	rows := aggregateStatusRequests(report.Tasks)
+	truncNote := ""
+	if report.Truncated {
+		truncNote = ", показано не всё"
+	}
+	_, _ = fmt.Fprintf(out, "Artel — %s (закрытые: %s, задач: %d%s)\n", tui.SanitizeInline(scopeLabel), closedLbl, len(rows), truncNote)
+	if len(rows) == 0 {
+		_, _ = fmt.Fprintln(out, "  Задач нет.")
+		return 0
+	}
+	for _, r := range rows {
+		num := r.requestID
+		if r.shortID > 0 {
+			num = fmt.Sprintf("#%d", r.shortID)
+		}
+		stage := strings.Join(r.stages, "/")
+		if r.cardCount > 1 {
+			stage = fmt.Sprintf("%s (%dк)", stage, r.cardCount)
+		}
+		goal := tui.Truncate(r.goal, 72)
+		proj := tui.Truncate(r.projectName, 16)
+		_, _ = fmt.Fprintf(out, "  %-6s [%-16s] %-16s %s\n", num, stage, proj, goal)
+		for _, c := range r.cards {
+			cTitle := tui.Truncate(c.title, 72)
+			_, _ = fmt.Fprintf(out, "    %-6s [%-16s] %s\n", fmt.Sprintf("#%d", c.shortID), c.stage, cTitle)
+		}
+	}
+	return 0
+}
+
+func statusStageLabelRU(t store.KanbanTaskItem) string {
+	switch t.BoardStage {
+	case "waiting":
+		return "ожидание"
+	case "development":
+		return "разработка"
+	case "review":
+		return "ревью"
+	case "testing":
+		return "проверка"
+	case "delivery":
+		return "поставка"
+	case "done":
+		return "готово"
+	case "closed_external":
+		return "закрыт извне"
+	case "rejected":
+		return "отклонён"
+	default:
+		return t.RequestState
+	}
+}

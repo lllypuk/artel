@@ -15,6 +15,7 @@ type KanbanTasksState struct {
 	ProjectID         string
 	Limit             int
 	After             string
+	Closed            string
 	PageCursors       []string
 	Loaded            bool
 	LoadedQueryKey    string
@@ -73,8 +74,15 @@ func (t *KanbanTasksState) effectiveLimit(defaultLimit int) int {
 	return store.DefaultKanbanTasksLimit
 }
 
+func (t *KanbanTasksState) effectiveClosed() string {
+	if t.Closed == store.ClosedFilterAll {
+		return store.ClosedFilterAll
+	}
+	return store.ClosedFilterRecent
+}
+
 func (t *KanbanTasksState) queryKey(defaultLimit int) string {
-	return fmt.Sprintf("tasks|%s|%s|%d", t.ProjectID, t.After, t.effectiveLimit(defaultLimit))
+	return fmt.Sprintf("tasks|%s|%s|%d|%s", t.ProjectID, t.After, t.effectiveLimit(defaultLimit), t.effectiveClosed())
 }
 
 func (t *KanbanTasksState) queryMatchesLoaded(defaultLimit int) bool {
@@ -109,6 +117,7 @@ func (t *KanbanTasksState) fetchAction(defaultLimit int) Action {
 		ProjectID: t.ProjectID,
 		After:     t.After,
 		Limit:     t.effectiveLimit(defaultLimit),
+		Closed:    t.effectiveClosed(),
 	}
 }
 
@@ -381,6 +390,12 @@ func (s *State) ApplyKanbanTasks(upd KanbanTasksUpdate) {
 			}
 			continue
 		}
+		if len(upd.Report.Tasks) == 0 && len(t.PageCursors) > 0 && t.After != "" {
+			t.After = t.PageCursors[len(t.PageCursors)-1]
+			t.PageCursors = t.PageCursors[:len(t.PageCursors)-1]
+			t.beginQueryTransition()
+			continue
+		}
 		t.Loaded = true
 		t.LoadedQueryKey = curKey
 		t.Stale = false
@@ -394,6 +409,26 @@ func (s *State) ApplyKanbanTasks(upd KanbanTasksUpdate) {
 		t.NextAfter = upd.Report.NextAfter
 		t.reconcileSelection()
 		t.reconcileTreeSelection()
+		s.syncOpenRequestDeliveryStageFromKanban(t.Tasks)
+	}
+}
+
+func (s *State) syncOpenRequestDeliveryStageFromKanban(tasks []store.KanbanTaskItem) {
+	if len(tasks) == 0 {
+		return
+	}
+	stageByReq := make(map[string]string, len(tasks))
+	for _, it := range tasks {
+		if it.DeliveryStage != "" {
+			stageByReq[it.RequestID] = it.DeliveryStage
+		}
+	}
+	for i := range s.Views {
+		if s.Views[i].Kind == ViewRequest && s.Views[i].Request != nil {
+			if st, ok := stageByReq[s.Views[i].Request.RequestID]; ok {
+				s.Views[i].Request.DeliveryStage = st
+			}
+		}
 	}
 }
 
@@ -414,6 +449,7 @@ func (s *State) openKanbanTasks(projectID string) Action {
 	t := &KanbanTasksState{
 		ProjectID: projectID,
 		Limit:     s.KanbanTasksLimit,
+		Closed:    s.closedFilterParam(),
 	}
 	s.Views = append(s.Views, ViewFrame{
 		Kind:        ViewKanbanTasks,
@@ -429,9 +465,10 @@ func (s *State) openRequestFromKanbanTask(task store.KanbanTaskItem) Action {
 	s.Views = append(s.Views, ViewFrame{
 		Kind: ViewRequest,
 		Request: &RequestDetail{
-			RequestID:   task.RequestID,
-			ProjectName: task.ProjectName,
-			KnownState:  task.RequestState,
+			RequestID:     task.RequestID,
+			ProjectName:   task.ProjectName,
+			KnownState:    task.RequestState,
+			DeliveryStage: task.DeliveryStage,
 		},
 	})
 	return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: task.RequestID}
@@ -450,29 +487,8 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	if act, handled := s.handleKanbanTasksQueryKey(t, k); handled {
 		return act
 	}
-	if matchRune(k, "vVмМ") {
-		t.toggleGroupByRequest()
-		return Action{Kind: ActionNone}
-	}
-	if matchRune(k, "iIшШ") {
-		return s.openInboxView()
-	}
-	if matchRune(k, "mMьЬ") {
-		return s.openMergeTrainView(t.ProjectID)
-	}
-	if s.WriteEnabled && matchRune(k, "aAфФ") && t.queryMatchesLoaded(s.KanbanTasksLimit) {
-		if task, ok := t.selectedTaskForAction(); ok && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
-			return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval)
-		}
-		return Action{Kind: ActionNone}
-	}
-	if k.Code == KeyEnter {
-		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
-			if task, ok := t.selectedTaskForAction(); ok {
-				return s.openRequestFromKanbanTask(task)
-			}
-		}
-		return Action{Kind: ActionNone}
+	if act, handled := s.handleKanbanTasksActionKey(t, k); handled {
+		return act
 	}
 	if !t.queryMatchesLoaded(s.KanbanTasksLimit) {
 		return Action{Kind: ActionNone}
@@ -494,7 +510,74 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	return Action{Kind: ActionNone}
 }
 
+func (s *State) handleKanbanTasksActionKey(t *KanbanTasksState, k Key) (Action, bool) {
+	switch {
+	case matchRune(k, "vVмМ"):
+		t.toggleGroupByRequest()
+		return Action{Kind: ActionNone}, true
+	case matchRune(k, "iIшШ"):
+		return s.openInboxView(), true
+	case matchRune(k, "mMьЬ"):
+		return s.openMergeTrainView(t.ProjectID), true
+	case matchRune(k, "dDвВ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, _, ok := t.selectedKanbanActionTarget(); ok {
+				return s.openRequestDiff(task.RequestID, task.RequestShortID, task.ProjectName), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	case k.Code == KeyEnter:
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, ok := t.selectedTaskForAction(); ok {
+				return s.openRequestFromKanbanTask(task), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	default:
+		return s.handleKanbanTasksWriteKey(t, k)
+	}
+}
+
+func (s *State) handleKanbanTasksWriteKey(t *KanbanTasksState, k Key) (Action, bool) {
+	if !s.WriteEnabled {
+		return Action{Kind: ActionNone}, false
+	}
+	switch {
+	case matchRune(k, "wWцЦ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, _, ok := t.selectedKanbanActionTarget(); ok && task.RequestState == "done" {
+				return s.openWriteModalForFollowUp(task.RequestID, task.ProjectName, task.RequestGoal), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	case matchRune(k, "sSыЫ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, isTreeParent, ok := t.selectedKanbanActionTarget(); ok && !isTreeParent && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
+				return s.openWriteModalForSwitchExecutor(task), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	case matchRune(k, "aAфФ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, ok := t.selectedTaskForAction(); ok && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
+				return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	default:
+		return Action{Kind: ActionNone}, false
+	}
+}
+
 func (s *State) handleKanbanTasksQueryKey(t *KanbanTasksState, k Key) (Action, bool) {
+	if matchRune(k, "zZяЯ") {
+		s.ShowAllClosed = !s.ShowAllClosed
+		t.Closed = s.closedFilterParam()
+		t.PageCursors = nil
+		t.After = ""
+		t.beginQueryTransition()
+		return t.fetchAction(s.KanbanTasksLimit), true
+	}
 	if matchRune(k, "fFаА") {
 		t.ProjectID = s.nextKanbanProjectID(t.Projects, t.ProjectID)
 		t.PageCursors = nil

@@ -264,9 +264,11 @@ func assertPipeRelease(t *testing.T, waitErr error, stderrText, wantError string
 func TestBlockReactionsCLIAgentStdoutPipeReleasesAttempt(t *testing.T) {
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	binary := filepath.Join(t.TempDir(), "artelctl")
-	// #nosec G204 -- Builds only this package into a test-owned temporary path, without a shell.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+filepath.Dir(binary), "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build artelctl: %v: %s", err, out)
+	if !reuseCachedTestBinary("artelctl", binary, filepath.Dir(binary)) {
+		// #nosec G204 -- Builds only this package into a test-owned temporary path, without a shell.
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+filepath.Dir(binary), "-o", binary, ".").CombinedOutput(); err != nil {
+			t.Fatalf("build artelctl: %v: %s", err, out)
+		}
 	}
 
 	t.Run("broken", func(t *testing.T) { checkStdoutPipeRelease(t, binary, false) })

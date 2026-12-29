@@ -99,13 +99,29 @@ class Lifecycle(unittest.TestCase):
 
     def test_negative_cleanup(self):
         with tempfile.TemporaryDirectory(prefix='artel-pi-negative-') as tmp:
-            result = subprocess.run([shutil.which('python3'), '-B', __file__,
-                                     'Lifecycle.test_pty_lifecycle'],
-                                    env={**os.environ, 'TMPDIR': tmp,
-                                         'ARTEL_FIXTURE_NEGATIVE': '1'},
-                                    capture_output=True, timeout=25)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b'intentional shipping observer assertion', result.stderr)
+            nested = subprocess.Popen(
+                [shutil.which('python3'), '-B', __file__, 'Lifecycle.test_pty_lifecycle'],
+                env={**os.environ, 'TMPDIR': tmp, 'ARTEL_FIXTURE_NEGATIVE': '1'},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                _out, err = nested.communicate(timeout=25)
+            except BaseException:
+                # Signal nested Python with SIGTERM first so test_pty_lifecycle's finally
+                # block kills its detached Pi session and cleans TemporaryDirectory cleanly.
+                _terminate_child_gracefully(nested, grace_s=1.0)
+                raise
+            finally:
+                if nested.poll() is None or _group_alive(nested.pid):
+                    _terminate_child_gracefully(nested, grace_s=1.0)
+                if nested.stdout is not None:
+                    nested.stdout.close()
+                if nested.stderr is not None:
+                    nested.stderr.close()
+            self.assertNotEqual(nested.returncode, 0)
+            self.assertIn(b'intentional shipping observer assertion', err)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_pty_lifecycle(self):
@@ -258,5 +274,175 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(root.exists())
 
 
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_child_gracefully(proc, grace_s=1.5):
+    """Send SIGTERM first so child finally blocks kill Pi sessions and remove temp dirs, then SIGKILL group.
+
+    Grace period (1.5s) is strictly shorter than run_check.mjs (3.0s) so inner
+    probe workers always escalate and drain before an outer kill arrives.
+    """
+    pgid = proc.pid
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _group_alive(pgid):
+            break
+        time.sleep(0.05)
+    if proc.poll() is None or _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+        drain_deadline = time.monotonic() + 0.5
+        while _group_alive(pgid) and time.monotonic() < drain_deadline:
+            time.sleep(0.02)
+    else:
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_parallel_probes():
+    import sys
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    names = unittest.TestLoader().getTestCaseNames(Lifecycle)
+    if len(names) <= 1:
+        unittest.main()
+        return
+
+    lock = threading.Lock()
+    active_procs = set()
+    aborted = threading.Event()
+    cancel_sig = [0]
+
+    def on_signal(signum, _frame):
+        if cancel_sig[0] == 0:
+            cancel_sig[0] = signum
+        aborted.set()
+
+    prev_int = signal.signal(signal.SIGINT, on_signal)
+    prev_term = signal.signal(signal.SIGTERM, on_signal)
+
+    def run_one(name):
+        with lock:
+            if aborted.is_set():
+                return name, 128 + (cancel_sig[0] or signal.SIGTERM), ''
+            proc = subprocess.Popen(
+                [sys.executable, '-B', __file__, f'Lifecycle.{name}'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            active_procs.add(proc)
+        out_chunks = []
+
+        def reader():
+            if proc.stdout is not None:
+                try:
+                    out_chunks.append(proc.stdout.read())
+                finally:
+                    proc.stdout.close()
+
+        rt = threading.Thread(target=reader, daemon=True)
+        rt.start()
+        timed_out = False
+        deadline = time.monotonic() + 60.0
+        try:
+            while proc.poll() is None:
+                if aborted.is_set():
+                    _terminate_child_gracefully(proc)
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    _terminate_child_gracefully(proc)
+                    break
+                time.sleep(0.05)
+            if aborted.is_set() and proc.poll() is None:
+                _terminate_child_gracefully(proc)
+            rc = proc.wait()
+            rt.join(timeout=3.0)
+            out = ''.join(out_chunks)
+            if timed_out:
+                out += f'\nLifecycle.{name} timed out after 60s\n'
+                rc = 124
+            return name, rc, out
+        finally:
+            with lock:
+                active_procs.discard(proc)
+
+    results = {}
+    try:
+        with ThreadPoolExecutor(max_workers=len(names)) as pool:
+            futs = [pool.submit(run_one, name) for name in names]
+            for fut in as_completed(futs):
+                name, rc, out = fut.result()
+                results[name] = (rc, out)
+    finally:
+        with lock:
+            remaining = list(active_procs)
+        for proc in remaining:
+            _terminate_child_gracefully(proc)
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+    if aborted.is_set():
+        raise SystemExit(128 + (cancel_sig[0] or signal.SIGTERM))
+
+    status = 0
+    for name in names:
+        rc, out = results[name]
+        if rc != 0:
+            sys.stderr.write(f'--- FAIL Lifecycle.{name} (rc={rc}) ---\n{out}\n')
+            if status == 0:
+                status = rc
+    if status != 0:
+        raise SystemExit(status)
+    print(f'Ran {len(names)} PTY probe tests in parallel: OK')
+
+
 if __name__ == '__main__':
-    unittest.main()
+    import sys
+    serial = os.environ.get('ARTEL_PTY_PROBE_SERIAL') == '1' or os.environ.get('E2E_JOBS', '').strip() == '1'
+    if len(sys.argv) == 1 and not serial:
+        _run_parallel_probes()
+    else:
+        _cancel_sig = [0]
+
+        def _child_signal(signum, _frame):
+            if _cancel_sig[0] == 0:
+                _cancel_sig[0] = signum
+            # Raise KeyboardInterrupt (NOT SystemExit) so unittest aborts the
+            # whole suite immediately instead of catching it as one test error
+            # and continuing into subsequent probes.
+            raise KeyboardInterrupt()
+
+        signal.signal(signal.SIGTERM, _child_signal)
+        signal.signal(signal.SIGINT, _child_signal)
+        try:
+            unittest.main()
+        except KeyboardInterrupt:
+            raise SystemExit(128 + (_cancel_sig[0] or signal.SIGINT))

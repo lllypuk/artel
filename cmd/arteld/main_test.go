@@ -585,7 +585,7 @@ func verifyCleanupFenceBlocksWorkerFreeStart(t *testing.T, env restartTestEnv) {
 		t.Fatalf("adapter pid %d still exists after cleanup lock acquired: %v", pid, err)
 	}
 
-	shortCtx, cancelShort := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	var outB, diagB bytes.Buffer
 	codeB := serveTest(t, shortCtx, env.workerFree, &outB, &diagB)
 	cancelShort()

@@ -126,7 +126,13 @@ var v43Schema string
 //go:embed v44_schema.sql
 var v44Schema string
 
-const schemaVersion = 44
+//go:embed v45_schema.sql
+var v45Schema string
+
+//go:embed v46_schema.sql
+var v46Schema string
+
+const schemaVersion = 46
 
 type Store struct {
 	db                  *sql.DB
@@ -195,6 +201,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 // callback client registry before any migrations, recovery, or API operations.
 // Passing nil uses domain.DefaultCallbackClientRegistry().
 func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.CallbackClientRegistry) (*Store, error) {
+	return openSQLiteStore(ctx, path, clients, true)
+}
+
+func openSQLiteStore(ctx context.Context, path string, clients *domain.CallbackClientRegistry, allowFreshTemplate bool) (*Store, error) {
 	if clients == nil {
 		clients = domain.DefaultCallbackClientRegistry()
 	}
@@ -202,8 +212,25 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 	if err != nil {
 		return nil, fmt.Errorf("database path: %w", err)
 	}
-	if err := prepareFiles(absolute); err != nil {
+	createdNew, err := prepareFiles(absolute)
+	if err != nil {
 		return nil, err
+	}
+	usedTemplate := false
+	removeNewDB := func() {
+		if !createdNew {
+			return
+		}
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			_ = os.Remove(absolute + suffix)
+		}
+	}
+	if createdNew && allowFreshTemplate && isFreshTemplateEnabled() {
+		if err := populateFreshTemplateFile(ctx, absolute); err != nil {
+			removeNewDB()
+			return nil, err
+		}
+		usedTemplate = true
 	}
 	uri := url.URL{Scheme: "file", Path: absolute}
 	query := uri.Query()
@@ -234,7 +261,13 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 		callbackClients:     clients,
 		flowSnapshotKey:     snapKey,
 	}
-	if err := s.migrate(ctx); err != nil {
+	if usedTemplate {
+		if err := s.initClonedFreshDB(ctx); err != nil {
+			_ = db.Close()
+			removeNewDB()
+			return nil, err
+		}
+	} else if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -249,25 +282,34 @@ func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.C
 
 // prepareFiles refuses symlinks/special files, including SQLite sidecars. The
 // daemon's private, locked data directory protects these names during its life.
-func prepareFiles(path string) error {
+// createdNew is true only when the main database file was newly created by
+// O_CREATE|O_EXCL and no sidecars existed beforehand.
+func prepareFiles(path string) (bool, error) {
+	hadSidecar := false
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		info, err := os.Lstat(path + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil || !info.Mode().IsRegular() {
-			return errors.New("unsafe database file")
+			return false, errors.New("unsafe database file")
+		}
+		if suffix != "" {
+			hadSidecar = true
 		}
 	}
 	// #nosec G304 -- Explicit daemon-owned database path; exclusive creation cannot follow a symlink.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if errors.Is(err, os.ErrExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return errors.New("cannot create database file")
+		return false, errors.New("cannot create database file")
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	return !hadSidecar, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -508,6 +550,8 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateMergeTrainV42,
 		migrateV43,
 		migrateV44,
+		migrateV45,
+		migrateV46,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

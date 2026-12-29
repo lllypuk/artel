@@ -39,6 +39,7 @@ const (
 	ViewConfirmWrite      ViewKind = "confirm_write"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
+	ViewRequestDiff       ViewKind = "request_diff"
 	ViewRequestReport     ViewKind = "request_report"
 	ViewCardCompare       ViewKind = "card_compare"
 	ViewCardHistory       ViewKind = "card_history"
@@ -99,6 +100,8 @@ type Action struct {
 	ProjectID        string
 	After            string
 	Limit            int
+	Closed           string
+	DiffScope        string
 	FlowParams       *FlowFetchParams
 	MergeTrainParams *MergeTrainFetchParams
 	WriteOpSeq       uint64
@@ -186,6 +189,7 @@ type RequestRow struct {
 // OverviewSnapshot holds the merged read-only overview across all active projects.
 type OverviewSnapshot struct {
 	FetchedAt          time.Time
+	ClosedMode         string // "recent" or "all" when fetched via FetchOverviewWithClosed; empty in legacy direct fixtures
 	activityFetchedAt  map[string]time.Time
 	ServerAsOf         string
 	Projects           []ProjectOverview
@@ -243,6 +247,7 @@ type RequestDetail struct {
 	RequestID        string
 	ProjectName      string
 	KnownState       string
+	DeliveryStage    string
 	Loaded           bool
 	LoadError        string
 	RefreshError     string
@@ -280,6 +285,7 @@ type ViewFrame struct {
 	WriteModal   *WriteModalState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
+	RequestDiff  *RequestDiffDetail
 	Report       *RequestReportDetail
 	CardCompare  *CardCompareDetail
 	CardHistory  *CardHistoryDetail
@@ -305,6 +311,7 @@ type State struct {
 	Snapshot         OverviewSnapshot
 	HasSnapshot      bool
 	DoneExpanded     bool
+	ShowAllClosed    bool
 	SelectedKey      string
 	LastMainIndex    int
 	KanbanTasksLimit int
@@ -328,6 +335,27 @@ func (s *State) CurrentView() *ViewFrame {
 		s.Views = []ViewFrame{{Kind: ViewMain}}
 	}
 	return &s.Views[len(s.Views)-1]
+}
+
+func (s *State) closedFilterParam() string {
+	if s.ShowAllClosed {
+		return store.ClosedFilterAll
+	}
+	return store.ClosedFilterRecent
+}
+
+func (s *State) closedFilterLabel() string {
+	if s.ShowAllClosed {
+		return "все"
+	}
+	return "7д"
+}
+
+func (s *State) overviewClosedModeMatches() bool {
+	if s.Snapshot.ClosedMode == "" {
+		return true
+	}
+	return s.Snapshot.ClosedMode == s.closedFilterParam()
 }
 
 // SelectableRows returns the ordered selectable rows currently visible on ViewMain.
@@ -357,7 +385,7 @@ func (s *State) SelectableRows() []SelectableRow {
 			Request: &req,
 		})
 	}
-	if len(s.Snapshot.DoneRequests) > 0 {
+	if len(s.Snapshot.DoneRequests) > 0 && s.overviewClosedModeMatches() {
 		rows = append(rows, SelectableRow{
 			Key:  "toggle:done",
 			Kind: "toggle_done",
@@ -734,6 +762,12 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 			continue
 		}
 		merged := mergeRequestDetailFrame(frame.Request, detail)
+		if detail.Request != nil && detail.Request.DeliveryStage != "" {
+			merged.DeliveryStage = detail.Request.DeliveryStage
+		}
+		if merged.DeliveryStage == "" {
+			merged.DeliveryStage = frame.Request.DeliveryStage
+		}
 		if detail.metricsStartedAt.IsZero() && (requestMayBeOmitted(s.Snapshot, merged.Request) ||
 			requestDetailStatesDisagree(merged) ||
 			(merged.Request != nil && !domain.IsRequestClosed(merged.Request.State) && (s.Snapshot.OpenTruncated || s.Snapshot.QueuedTruncated || s.Snapshot.DoneTruncated))) {
@@ -772,6 +806,9 @@ func (s *State) ApplyRequestDetailMeta(requestID string, fresh *domain.Request) 
 		reqCopy := *fresh
 		d.Request = &reqCopy
 		d.KnownState = reqCopy.State
+		if reqCopy.DeliveryStage != "" {
+			d.DeliveryStage = reqCopy.DeliveryStage
+		}
 		d.MetaFailed = false
 		if !d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
 			d.RefreshError = ""
@@ -1031,6 +1068,8 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
 		return s.handleRequestKey(k, pageHeight)
+	case ViewRequestDiff:
+		return s.handleRequestDiffKey(k, pageHeight)
 	case ViewRequestReport:
 		return s.handleRequestReportKey(k, pageHeight)
 	case ViewCardCompare:
@@ -1065,8 +1104,13 @@ func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	if matchRune(k, "iIшШ") {
 		return s.openInboxView()
 	}
+	if matchRune(k, "zZяЯ") {
+		s.ShowAllClosed = !s.ShowAllClosed
+		s.ReconcileSelection()
+		return Action{Kind: ActionRefresh}
+	}
 	if matchRune(k, "cCсС") {
-		if len(s.Snapshot.DoneRequests) > 0 {
+		if len(s.Snapshot.DoneRequests) > 0 && s.overviewClosedModeMatches() {
 			s.DoneExpanded = !s.DoneExpanded
 			s.ReconcileSelection()
 		}
@@ -1306,6 +1350,13 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	}
 	if k.Code == KeyEnter || matchRune(k, "tTеЕ") {
 		return s.openRequestReport(cur)
+	}
+	if matchRune(k, "dDвВ") && cur.Request != nil {
+		var shortID int64
+		if cur.Request.Request != nil {
+			shortID = cur.Request.Request.ShortID
+		}
+		return s.openRequestDiff(cur.Request.RequestID, shortID, cur.Request.ProjectName)
 	}
 	if matchRune(k, "oOщЩ") {
 		return s.openAttentionFromRequest(cur)

@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -19,6 +22,18 @@ func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWork
 	})
 	mux.HandleFunc("GET /v1/kanban/requests/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanRequestFiles(w, r, workspaces)
+	})
+	mux.HandleFunc("GET /v1/requests/{seg1}/{seg2}", func(w http.ResponseWriter, r *http.Request) {
+		seg1 := r.PathValue("seg1")
+		seg2 := r.PathValue("seg2")
+		switch {
+		case seg1 == "by-number":
+			handleRequestByNumber(w, r, s, seg2)
+		case seg2 == "diff":
+			handleRequestDiffPatch(w, r, workspaces, seg1)
+		default:
+			Error(w, http.StatusNotFound, "not_found", "endpoint not found")
+		}
 	})
 }
 
@@ -66,6 +81,11 @@ func parseKanbanTasksQuery(r *http.Request) (store.KanbanTasksQuery, error) {
 				return q, domain.Invalid("invalid kanban tasks cursor")
 			}
 			q.After = val
+		case "closed":
+			if val != store.ClosedFilterRecent && val != store.ClosedFilterAll {
+				return q, domain.Invalid("closed must be recent or all")
+			}
+			q.Closed = val
 		default:
 			return q, domain.Invalid("unknown kanban tasks query parameter")
 		}
@@ -108,6 +128,78 @@ func handleKanbanRequestFiles(w http.ResponseWriter, r *http.Request, workspaces
 		return
 	}
 	sendKanbanResponse(w, snap)
+}
+
+func parseCanonicalShortID(raw string) (int64, bool) {
+	if len(raw) == 0 || raw[0] < '1' || raw[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func handleRequestByNumber(w http.ResponseWriter, r *http.Request, s *store.Store, rawShortID string) {
+	params, err := requireKanbanOwnerQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if len(params) != 0 || r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("request lookup by number accepts no query parameters"))
+		return
+	}
+	shortID, ok := parseCanonicalShortID(rawShortID)
+	if !ok {
+		publicError(w, domain.Invalid("canonical positive integer short_id required"))
+		return
+	}
+	lookup, err := s.LookupRequestByNumber(r.Context(), shortID)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	sendKanbanResponse(w, lookup)
+}
+
+func handleRequestDiffPatch(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces, reqID string) {
+	params, err := requireKanbanOwnerQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	scope := "local"
+	for name, values := range params {
+		if name != "scope" {
+			publicError(w, domain.Invalid("unknown request diff query parameter"))
+			return
+		}
+		if values[0] != "local" && values[0] != "chain" {
+			publicError(w, domain.Invalid("scope must be local or chain"))
+			return
+		}
+		scope = values[0]
+	}
+	if !validUUID(reqID) {
+		publicError(w, domain.Invalid("canonical request UUID required"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	patch, err := workspaces.InspectRequestDiffPatch(ctx, reqID, scope)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	sendKanbanResponse(w, patch)
 }
 
 func sendKanbanResponse(w http.ResponseWriter, v any) {

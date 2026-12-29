@@ -83,8 +83,46 @@ type RequestOutcome struct {
 	Continuation *RequestContinuation    `json:"continuation,omitempty"`
 }
 
+const (
+	KanbanDeliveryStageLocal     = "local"
+	KanbanDeliveryStageVerified  = "verified"
+	KanbanDeliveryStageDelivered = "delivered"
+
+	RequestNumberKindRequest = "request"
+	RequestNumberKindCard    = "card"
+)
+
+type RequestNumberLookup struct {
+	ShortID        int64  `json:"short_id"`
+	Kind           string `json:"kind,omitempty"`
+	RequestID      string `json:"request_id"`
+	RequestShortID int64  `json:"request_short_id,omitempty"`
+	CardID         string `json:"card_id,omitempty"`
+	CardTitle      string `json:"card_title,omitempty"`
+	CardStage      string `json:"card_stage,omitempty"`
+	ProjectID      string `json:"project_id"`
+	State          string `json:"state"`
+}
+
+type RequestDiffPatch struct {
+	RequestID         string `json:"request_id"`
+	ProjectID         string `json:"project_id"`
+	Scope             string `json:"scope"`
+	BaseRevision      string `json:"base_revision,omitempty"`
+	HeadRevision      string `json:"head_revision,omitempty"`
+	Range             string `json:"range,omitempty"`
+	Available         bool   `json:"available"`
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
+	Patch             string `json:"patch"`
+	Truncated         bool   `json:"truncated"`
+	HiddenCount       int    `json:"hidden_count,omitempty"`
+	ChangedFiles      int    `json:"changed_files"`
+	Note              string `json:"note,omitempty"`
+}
+
 type Request struct {
 	ID                    string                         `json:"id"`
+	ShortID               int64                          `json:"short_id,omitempty"`
 	ProjectID             string                         `json:"project_id"`
 	Goal                  string                         `json:"goal"`
 	DeliveryGoalID        string                         `json:"delivery_goal_id,omitempty"`
@@ -106,6 +144,7 @@ type Request struct {
 	ExternalClosure       *ExternalRequestClosure        `json:"external_closure,omitempty"`
 	ProfileOverrides      []RequestProfileOverride       `json:"profile_overrides,omitempty"`
 	ActiveCandidateCommit *RequestCandidateCommitSummary `json:"active_candidate_commit,omitempty"`
+	DeliveryStage         string                         `json:"delivery_stage,omitempty"`
 	CreatedAt             string                         `json:"created_at"`
 }
 
@@ -177,6 +216,7 @@ type CardAcceptance struct {
 
 type RequestCard struct {
 	ID                      string          `json:"id"`
+	ShortID                 int64           `json:"short_id,omitempty"`
 	RequestID               string          `json:"request_id"`
 	Title                   string          `json:"title"`
 	Developer               string          `json:"developer"`

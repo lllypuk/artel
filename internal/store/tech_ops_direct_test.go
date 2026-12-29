@@ -149,8 +149,8 @@ func assertV44SchemaAndBindings(t *testing.T, s *Store, projID, coordVer, devVer
 	t.Helper()
 	ctx := t.Context()
 	var ver int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != 44 {
-		t.Fatalf("user_version=%d want 44 err=%v", ver, err)
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("user_version=%d want %d err=%v", ver, schemaVersion, err)
 	}
 	fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
@@ -761,7 +761,7 @@ func TestDirectOwnerReviewRetryAndUnservicedTechOpReconcile(t *testing.T) {
 	assertDirectOwnerReviewRetryAndUnserviced(t, s, req.ID, card.ID, rv1.ID, rev1)
 }
 
-func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, cardID, rv1ID, rev1 string) {
+func assertDirectOwnerReviewRetryFlow583(t *testing.T, s *Store, reqID, cardID, rv1ID, rev1 string) {
 	t.Helper()
 	ctx := t.Context()
 	revPolicy := &ReviewPolicy{MaxRounds: 3, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final"}
@@ -769,6 +769,13 @@ func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, ca
 		Revision: rev1, Verification: "owner retry", CardVersions: []string{cardID + "@4"},
 	}, &RequestCommitGuard{ReviewPolicy: revPolicy}); err == nil {
 		t.Fatal("direct owner request-review without retry_of must fail closed")
+	}
+	var projID string
+	if err := s.db.QueryRowContext(ctx, `SELECT project_id FROM work_requests WHERE id=?`, reqID).Scan(&projID); err != nil {
+		t.Fatal(err)
+	}
+	if !flowHasBlockedWaitReason(t, s, projID, nil, nil, time.Now().UTC().Add(time.Minute)) {
+		t.Fatal("expected Flow 'blocked' before direct-mode owner review retry")
 	}
 	if _, err := s.MutateRequestVerified(ctx, RequestTarget{Action: "request-review", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), RequestInput{
 		Revision: rev1, Verification: "owner retry after restart", CardVersions: []string{cardID + "@4"}, RetryOf: rv1ID,
@@ -779,6 +786,16 @@ func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, ca
 	if err := s.db.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, reqID, cardID).Scan(&cardPhase); err != nil || cardPhase != "idle" {
 		t.Fatalf("direct owner review retry must release card block, got phase=%q err=%v", cardPhase, err)
 	}
+	assertBlockResolutionCountV45(t, s, reqID, 1)
+	if flowHasBlockedWaitReason(t, s, projID, nil, nil, time.Now().UTC().Add(2*time.Minute)) {
+		t.Fatal("#583 regression: Flow must not stay 'blocked' after direct-mode owner review retry")
+	}
+}
+
+func assertDirectOwnerReviewRetryAndUnserviced(t *testing.T, s *Store, reqID, cardID, rv1ID, rev1 string) {
+	t.Helper()
+	ctx := t.Context()
+	assertDirectOwnerReviewRetryFlow583(t, s, reqID, cardID, rv1ID, rev1)
 	proj2 := mustCreateProject(t, s, "unserviced-tech-op")
 	req2, card2 := setupSubmittedCardForTechOpTest(t, s, proj2, rev1)
 	op := mustCreateTechOpV44(t, s, req2.ID, card2.ID, card2.Version, rev1, domain.TechOpKindCandidateReview, TechOpPolicy{MaxReviewRounds: 2})

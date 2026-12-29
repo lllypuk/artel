@@ -32,7 +32,7 @@
 | --- | --- | --- | --- |
 | **Релиз 1 (`v0.6.0`)** — Фундамент цикла (схема v43) | **1A** Фиксация базы при `create`<br>**1B** Живой opt-in `smoke` адаптера<br>**1C** Доверенная фиксация кандидата демоном<br>**1D** Смена адаптера внутри одного `Request` | Пункты **2, 3, 5** + база для пункта **1** | Работает уже для текущих задач `Leadmes`: нет прокси-коммитов через координатора, нет новых проектов и `closed_external` при смене модели/адаптера, битый профиль ловится за 30 сек, переключение ветки владельцем не сбивает базу |
 | **Релиз 2 (`v0.7.0`)** — Замкнутый цикл и Go-оркестратор (схема v44) | **2A** Типизированные технические операции (проверки + ревью по SHA → автодоработка)<br>**2B** Детерминированный Go-оркестратор (`execution_mode: direct`) + direct-only привязки без `coordinator` | Пункты **4** и ядро пункта **1** | Исчезают внешние watcher-скрипты и 66/66 технических «вопросов владельцу»; простые задачи идут без LLM-координатора (`0` ходов координатора) и без обязательного второго профиля, сложные остаются с координатором на тех же операциях |
-| **Релиз 3 (`v0.8.0`)** — Простой вход `artel` и пилот (схема v45) | **3A** Единый пользовательский вход `artel` (`artel`, `artel run`, `artel diff/rework/retry/accept`) + `arteld --help`<br>**3B** Полевая проверка (10 задач в 3 репо) и ворота удаления legacy | Пункт **6** + UX пункта **1** | Вход без ручного JSON и 50 флагов `init`, чистый экран «Внимание / Готово / В работе» без UUID и внутренних терминов; основание для честного удаления мёртвых контуров |
+| **Релиз 3 (`v0.8.0`)** — Простой вход `artel`, гигиена Канбана и пилот (схема v45) | **8A** `arteld --help/--version`, схема v45 (`short_id`, `closed_at`, `#583`), скрытие закрытых задач старше 7 дней (`closed=recent\|all`, `z`/`я`)<br>**8B** Единый пользовательский вход `cmd/artel` (`artel`, `artel run`, `artel diff/rework/retry/accept/status`) поверх Канбана<br>**3B → 8C** Полевая проверка (10 задач в 3 репо) и отдельное Go/No-Go на вырезку legacy | Пункт **6** + UX пункта **1** | Вход без ручного JSON и 50 флагов `init`, чистый Канбан с `#N` и автоскрытием закрытых старше 7 дней без UUID и внутренних терминов; основание для честного решения по удалению мёртвых контуров |
 
 ---
 
@@ -43,8 +43,8 @@
 #### Срез 1A — Фиксация `base_revision` при постановке запроса (основа для п. 1)
 - **Проблема сейчас:** для обычного `Request` база фиксируется только при подготовке worktree на `start` (`skills/artel/SKILL.md:356`), поэтому переключение ветки владельцем между `create` и `start` меняет исходную ревизию.
 - **Где в коде:**
-  - Расширить существующий контракт `PinnedBaseStore.RequestPinnedBase` ([`internal/worktree/worktree.go`](../../internal/worktree/worktree.go)) для обычных запросов, **не заводя второй путь `Prepare`** и не меняя семантику `follow-up` (`request_continuations`) и `merge-train` (`RequestMergeTrainPredecessors`).
-  - В [`internal/app/workspaces.go`](../../internal/app/workspaces.go) (`MutateRequest`) выполнять проверку идемпотентного replay **до** чтения текущего `HEAD` репозитория.
+  - Расширить существующий контракт `PinnedBaseStore.RequestPinnedBase` ([`internal/worktree/worktree.go`](../../../../internal/worktree/worktree.go)) для обычных запросов, **не заводя второй путь `Prepare`** и не меняя семантику `follow-up` (`request_continuations`) и `merge-train` (`RequestMergeTrainPredecessors`).
+  - В [`internal/app/workspaces.go`](../../../../internal/app/workspaces.go) (`MutateRequest`) выполнять проверку идемпотентного replay **до** чтения текущего `HEAD` репозитория.
 - **Хранение / схема (v43):** таблица `request_pinned_bases (request_id PRIMARY KEY REFERENCES work_requests(id), base_revision TEXT NOT NULL, repo_common_dir TEXT NOT NULL, created_at TEXT NOT NULL)` (запросы без записи сохраняют прежнее поведение).
 - **Границы:** `create` читает `HEAD` и `repo_common_dir` под проектной блокировкой только для нового ключа (при переданном `expected_head` сверяет его с живым `HEAD` и при расхождении отвечает `HTTP 409`, защищая от смены ветки до `POST`); при потере ответа и повторе с тем же `Idempotency-Key` после `git checkout B` возвращается исходный запрос, закреплённый на `A`.
 - **Минимальные проверки:**
@@ -52,7 +52,7 @@
   - Регрессия `follow-up` и `merge-train`: их закреплённые базы и проверка предков не меняются.
 
 #### Срез 1B — Явный живой `smoke`-тест адаптера при настройке (п. 2)
-- **Проблема сейчас:** `projects readiness` и `projects preflight` не запускают модели и не проверяют логин, прокси, квоту или живую работу `artelctl mcp` в песочнице; сбой вскрывается уже на боевой задаче (как `SD05-Agy` и `SD05-Pi`). При этом [`cmd/artelctl/mcp.go`](../../cmd/artelctl/mcp.go) (`newMCPClaimClient`, строки 202–220) требует существующий `RequestID`, `participant` и `claim`.
+- **Проблема сейчас:** `projects readiness` и `projects preflight` не запускают модели и не проверяют логин, прокси, квоту или живую работу `artelctl mcp` в песочнице; сбой вскрывается уже на боевой задаче (как `SD05-Agy` и `SD05-Pi`). При этом [`cmd/artelctl/mcp.go`](../../../../cmd/artelctl/mcp.go) (`newMCPClaimClient`, строки 202–220) требует существующий `RequestID`, `participant` и `claim`.
 - **Контракт:**
   - Строго **opt-in**, только по явному действию владельца: `POST /v1/projects/{id}/smoke` (и CLI `artelctl projects smoke --project UUID [--role developer|coordinator]`) с обязательным `Idempotency-Key`, чтобы повтор после обрыва связи не запускал второй платный ход модели. Read-only `init`, `readiness` и `preflight` по-прежнему **никогда** не запускают модели.
   - Запускает один ограниченный по времени (~30–45 с) одноразовый ACP-ход в пустом приватном временном каталоге вне любого рабочего репозитория (без создания `Request`, worktree или Git-записей).
@@ -63,7 +63,7 @@
   - Тест с фейковым ACP-адаптером: `ok` (включая nonce-подтверждение probe-only MCP), `auth_missing`, `mcp_blocked`, `timeout`, а также replay с тем же `Idempotency-Key` (ровно один запуск адаптера, `0` строк в `work_requests`, `0` файлов в репозитории).
 
 #### Срез 1C — Доверенная фиксация кандидата демоном `arteld` (п. 3)
-- **Проблема сейчас:** [`FinishVerifiedHandoffTurn`](../../internal/app/workspaces.go) требует уже чистый worktree и новый SHA, а разработчик в песочнице (`agy --sandbox` и др.) часто может править файлы, но не имеет доступа к `.git`. При этом [`WithLockedTip`](../../internal/worktree/ref.go) (строки 297–318) держит verify-only ref-lock и всегда делает `abort` — вложенный `git update-ref` той же ветки внутри `WithLockedTip` не получит lock.
+- **Проблема сейчас:** [`FinishVerifiedHandoffTurn`](../../../../internal/app/workspaces.go) требует уже чистый worktree и новый SHA, а разработчик в песочнице (`agy --sandbox` и др.) часто может править файлы, но не имеет доступа к `.git`. При этом [`WithLockedTip`](../../../../internal/worktree/ref.go) (строки 297–318) держит verify-only ref-lock и всегда делает `abort` — вложенный `git update-ref` той же ветки внутри `WithLockedTip` не получит lock.
 - **Критическая граница (инвариант безопасности и восстановления):**
   - **Грязные файлы после выхода, таймаута или крэша НИКОГДА не считаются автоматической сдачей кандидата.**
   - **Разделённая машина состояний `candidate_commit_intents`** (таблица в v43: `id`, `request_id`, `attempt_no`, `claim`, `card_id`, `card_version`, `expected_tip`, `tree_oid`, `target_sha`, `status`, `summary`, `created_at`, `updated_at`):
@@ -86,15 +86,15 @@
   - Аварийный выход разработчика с грязным деревом **без** `submit_candidate` → коммит не создаётся.
 
 #### Срез 1D — Смена адаптера/модели как новая попытка внутри того же `Request` (п. 5)
-- **Проблема сейчас:** `project_acp_bindings` общепроектные, а профиль выбирается дважды: в [`internal/store/acp_schedule.go`](../../internal/store/acp_schedule.go) (строка 1388: `profileFn(participant, workspace)` без `requestID`) и повторно в [`internal/app/acp.go`](../../internal/app/acp.go) (строка 978: `proj.Developer`). Кроме того, в [`cmd/artelctl/mcp.go`](../../cmd/artelctl/mcp.go) (строка 207) `participant` — это `"coordinator"` или **UUID конкретной карточки**, а не строка `"developer"`.
+- **Проблема сейчас:** `project_acp_bindings` общепроектные, а профиль выбирается дважды: в [`internal/store/acp_schedule.go`](../../../../internal/store/acp_schedule.go) (строка 1388: `profileFn(participant, workspace)` без `requestID`) и повторно в [`internal/app/acp.go`](../../../../internal/app/acp.go) (строка 978: `proj.Developer`). Кроме того, в [`cmd/artelctl/mcp.go`](../../../../cmd/artelctl/mcp.go) (строка 207) `participant` — это `"coordinator"` или **UUID конкретной карточки**, а не строка `"developer"`.
 - **Контракт и инварианты:**
   1. **Единый неизменяемый выбор профиля на claim:** ввести таблицу `request_profile_overrides` (с поддержкой области: роль `developer` / `coordinator` на уровне `Request` **или** точечно конкретный `participant` = UUID карточки, с полями `profile_name`, `profile_version`, `attempt_no`, `updated_at`) и записывать точные `(profile_name, profile_version, attempt_no)` в `acp_assignments` / `acp_turns` в момент claim.
-  2. Изменить `profileFn` на `profileFn(requestID, participant, workspace)` (приоритет: override конкретной карточки → override роли на `Request` → проектная привязка) и **перед dispatch** в [`internal/app/acp.go`](../../internal/app/acp.go) проверять совпадение запускаемого профиля с закреплённым в claim (при расхождении — fail-closed без запуска).
+  2. Изменить `profileFn` на `profileFn(requestID, participant, workspace)` (приоритет: override конкретной карточки → override роли на `Request` → проектная привязка) и **перед dispatch** в [`internal/app/acp.go`](../../../../internal/app/acp.go) проверять совпадение запускаемого профиля с закреплённым в claim (при расхождении — fail-closed без запуска).
   3. **Владельческая операция смены исполнителя:** `POST /acp/v1/requests/{id}/switch-executor` (CLI `artelctl requests switch-executor --request UUID --profile NAME [--version VER] [--role developer|coordinator | --card CARD_UUID]`, с `Idempotency-Key` и проверкой версии).
   4. **Безопасность переключения и снятие блокировки:**
      - Запрещено (`HTTP 409`), пока по затронутому участнику активен ход или не разрешён `candidate_commit_intent` (требуется подтверждённая остановка предыдущего исполнителя).
      - Инвалидирует прежнюю сессию (`session_id = ""`), увеличивает `attempt_no`, **сохраняет тот же `Request`, `worktree`, историю карточек и бюджет раундов ревью** (не сбрасывая лимит).
-     - **Избирательное снятие блокировки (не безусловный unblock):** `phase='blocked'` используется также для остановленного `revmux` ([`request_reviews.go:651`](../../internal/store/request_reviews.go)) и блокировок `acceptance_checks` ([`acceptance_checks.go:1348–1394`](../../internal/store/acceptance_checks.go)). Поэтому `switch-executor` снимает **только** актуальную блокировку самого заменяемого ACP-исполнителя по точному источнику и поколению; любую блокировку ревью, приёмочных проверок или неизвестного/чужого источника сохраняет нетронутой (либо возвращает `HTTP 409`, если запрос заблокирован внешним гейтом).
+     - **Избирательное снятие блокировки (не безусловный unblock):** `phase='blocked'` используется также для остановленного `revmux` ([`request_reviews.go:651`](../../../../internal/store/request_reviews.go)) и блокировок `acceptance_checks` ([`acceptance_checks.go:1348–1394`](../../../../internal/store/acceptance_checks.go)). Поэтому `switch-executor` снимает **только** актуальную блокировку самого заменяемого ACP-исполнителя по точному источнику и поколению; любую блокировку ревью, приёмочных проверок или неизвестного/чужого источника сохраняет нетронутой (либо возвращает `HTTP 409`, если запрос заблокирован внешним гейтом).
      - Не затрагивает соседние открытые запросы того же проекта.
 - **Минимальные проверки:**
   - Два активных запроса `A` и `B` одного проекта → `switch-executor` по роли `developer` (и отдельный тест по `--card UUID`) на `A` → заблокированная из-за сбоя ACP-адаптера карточка `A` разблокируется на новом профиле со свежей сессией и прежним worktree/бюджетом ревью, а `B` продолжает работать на исходном профиле.
@@ -106,15 +106,15 @@
 ### Релиз 2 (`v0.7.0`, схема SQLite v44): Типизированные операции и детерминированный Go-оркестратор
 
 #### Срез 2A — Типизированные технические операции вместо «вопросов владельцу» (п. 4)
-- **Проблема сейчас:** `request_acceptance_runs` ([`internal/store/acceptance_checks.go`](../../internal/store/acceptance_checks.go), строка 526; [`docs/development.md`](../development.md), строка 983) и `revmux` предназначены для предзакрыточного гейта на `close`, а промежуточные технические проверки разработки не имеют штатного контракта — на `Leadmes` их эмулировали через `66/66` «вопросов владельцу» и watcher-скрипты.
+- **Проблема сейчас:** `request_acceptance_runs` ([`internal/store/acceptance_checks.go`](../../../../internal/store/acceptance_checks.go), строка 526; [`docs/development.md`](../../development.md), строка 983) и `revmux` предназначены для предзакрыточного гейта на `close`, а промежуточные технические проверки разработки не имеют штатного контракта — на `Leadmes` их эмулировали через `66/66` «вопросов владельцу» и watcher-скрипты.
 - **Критическая граница:**
   - **Чётко разделить** итеративные **технические проверки кандидата** (`candidate_check`, `candidate_review`) во время разработки и **финальные предзакрыточные гейты** (`request_acceptance_runs` + финальный `request-review` на `close`). Промежуточные проверки никогда не подменяют вопрос владельцу и не означают автоматическую приёмку задачи.
-  - **Единый субстрат исполнения:** переиспользовать существующий изолированный раннер `exportExactRevisionTreeSnapshot` + `delivery_checks` ([`internal/app/acceptance_checks.go`](../../internal/app/acceptance_checks.go)) и `internal/revmuxrun`, не создавая второй параллельный механизм.
+  - **Единый субстрат исполнения:** переиспользовать существующий изолированный раннер `exportExactRevisionTreeSnapshot` + `delivery_checks` ([`internal/app/acceptance_checks.go`](../../../../internal/app/acceptance_checks.go)) и `internal/revmuxrun`, не создавая второй параллельный механизм.
 - **Контракт операций:**
   - Durable-таблица `request_tech_ops` (v44) с обязательной привязкой к **`(request_id, card_id, card_version, revision, attempt_no, profile_name, profile_version, claim)`**, типом `candidate_check | candidate_review`, статусом `queued | running | passed | failed | unavailable | interrupted | superseded`, структурированной сводкой замечаний и claim-fencing: **после retry на том же SHA поздний ответ от заменённого `claim` отклоняется fail-closed**.
   - **Различие `unavailable` до запуска и `degraded` запущенного `revmux`:**
     - `unavailable` **до запуска** проверки кандидата (отсутствие хост-инструмента, ошибка подготовки обёртки) останавливает шаг с понятной диагностикой и **не** списывает раунд ревью;
-    - `degraded` или технический повтор **уже запущенного** `revmux` (как в [`internal/store/request_reviews.go`](../../internal/store/request_reviews.go), строки 904–912) **расходует раунд бюджета ревью** — лимит никогда не сбрасывается и не обходится.
+    - `degraded` или технический повтор **уже запущенного** `revmux` (как в [`internal/store/request_reviews.go`](../../../../internal/store/request_reviews.go), строки 904–912) **расходует раунд бюджета ревью** — лимит никогда не сбрасывается и не обходится.
   - **Автоматическое продолжение (`arteld`):** `passed` продвигает цикл дальше (в `direct` — к следующему гейту, в `coordinator` — будит координатора с готовым фактом без `requests decisions`); `failed` в пределах бюджета возвращает структурированные замечания разработчику; исчерпание бюджета останавливает запрос fail-closed.
 - **Минимальные проверки:**
   - Сквозной тест: сдача SHA1 → `candidate_check` fail → автовозврат замечаний разработчику (`0` вопросов владельцу) → сдача SHA2 → `candidate_check` pass → готовность к финальным гейтам.
@@ -124,8 +124,8 @@
 
 #### Срез 2B — Детерминированный Go-оркестратор (`execution_mode: direct`) и direct-only привязки (ядро п. 1)
 - **Проблема сейчас:**
-  1. [`internal/store/requests.go`](../../internal/store/requests.go) (`authorizeAction`, строка 189) закрепляет `start/add-card/ask/request-review/close` за `domain.Coordinator`, а [`internal/store/acp.go`](../../internal/store/acp.go) (строки 491, 687, 807) ведут wake/handoff через координатора.
-  2. [`internal/store/project_acp_bindings_schema.sql`](../../internal/store/project_acp_bindings_schema.sql) (строки 9–10) и [`internal/acp/config.go`](../../internal/acp/config.go) (строка 940), а также `attach`/`init`/`readiness` сейчас **жёстко требуют непустой `coordinator_profile`** — без снятия этого требования «один разработчик без скрытой второй настройки» невозможен.
+  1. [`internal/store/requests.go`](../../../../internal/store/requests.go) (`authorizeAction`, строка 189) закрепляет `start/add-card/ask/request-review/close` за `domain.Coordinator`, а [`internal/store/acp.go`](../../../../internal/store/acp.go) (строки 491, 687, 807) ведут wake/handoff через координатора.
+  2. [`internal/store/project_acp_bindings_schema.sql`](../../../../internal/store/project_acp_bindings_schema.sql) (строки 9–10) и [`internal/acp/config.go`](../../../../internal/acp/config.go) (строка 940), а также `attach`/`init`/`readiness` сейчас **жёстко требуют непустой `coordinator_profile`** — без снятия этого требования «один разработчик без скрытой второй настройки» невозможен.
 - **Контракт и инварианты:**
   1. **Опциональный `coordinator_profile` для direct-only проектов (v44):**
      - FK-безопасное обновление `project_acp_bindings`: `coordinator_profile` и `coordinator_profile_version` могут быть оба пустыми (direct-only проект) либо оба заданы (`coordinator_profile != ''` и `length(coordinator_profile_version) = 64`), аналогично `review_profile`/`research_profile`.
@@ -134,7 +134,7 @@
   2. **Неизменяемый `execution_mode` на `Request` (`direct | coordinator`):**
      - **Обратная совместимость по умолчанию:** для всех исторических записей в SQLite и для существующих клиентов, не передавших `execution_mode`, значение по умолчанию остаётся **`coordinator`**. Новый UX `artel run` (и явный `--mode direct`) передаёт `execution_mode: "direct"`.
      - **Взаимоисключение:** планировщик ACP никогда не назначает LLM-координатора на `direct`-запрос, а Go-оркестратор никогда не вмешивается в `coordinator`-запрос.
-  3. **Полный доверенный цикл `direct`-задачи (соблюдая все гейты [`requests.go:895, 914–918`](../../internal/store/requests.go)):**
+  3. **Полный доверенный цикл `direct`-задачи (соблюдая все гейты [`requests.go:895, 914–918`](../../../../internal/store/requests.go)):**
      - Разработчик по-прежнему не получает прав координатора и не может сам вызвать `accept`/`close`.
      - Все системные переходы выполняет одна доверенная реализация внутри `arteld`/`requestTx`:
        ```text
@@ -168,30 +168,33 @@
 
 ---
 
-### Релиз 3 (`v0.8.0`, схема SQLite v45): Простой пользовательский вход `artel`, вырезка legacy и полевая приёмка
+### Релиз 3 (`v0.8.0`, схема SQLite v45): Простой пользовательский вход `artel`, гигиена Канбана, вырезка legacy и полевая приёмка
+
+> Детальная инженерная раскладка срезов `8A1–8A3`, `8B1–8B3`, `8C`, схемы SQLite v45 (`request_numbers`, `work_requests.closed_at`, `request_block_resolutions`) и контракта скрытия закрытых задач старше 7 дней вынесена в [20261229-v080-simple-entry-and-kanban-hygiene.md](../20261229-v080-simple-entry-and-kanban-hygiene.md).
 
 #### Срез 3A — Единый UX-вход `artel` поверх Канбана (п. 6 + UX п. 1)
 - **Принцип:** один простой пользовательский вход поверх HTTP API `arteld` без дублирования бизнес-логики (`arteld` и `artelctl` остаются внутренними компонентами; `arteltui` сохраняет **Канбан задач** как основной экран владельца — не заменять доску тремя плоскими списками).
 - **Команды `artel` (основной повседневный набор):**
   1. **`artel run "Текст задачи"`** (из любого Git-репозитория):
-     - При первом запуске в новом репо: проверяет локальный `arteld` (если не запущен — предлагает явный запуск владельцем по `[Y/n]`, без скрытых системных сервисов), определяет корень Git, показывает `HEAD` в сводке и передаёт его как `expected_head` в `create` (смена ветки до `POST` → конфликт `HTTP 409`, replay с тем же `Idempotency-Key` возвращает исходный закреплённый запрос), выбирает 1 эталонный адаптер в direct-only привязке (с опциональным `--agent` и предложением живого `smoke` из 1B), показывает 5 строк сводки и `[Y/n]`. Без ручного JSON и 50 флагов `init`.
+     - При первом запуске в новом репо: проверяет локальный `arteld` (если не запущен — показывает доверенную команду запуска и предлагает явный локальный старт по `[Y/n]`, без systemd/автостарта и никогда при `401`/таймауте; см. [20261229-v080-simple-entry-and-kanban-hygiene.md](../20261229-v080-simple-entry-and-kanban-hygiene.md#4-утверждённые-решения-владельца-29-декабря-2026)), определяет корень Git, показывает `HEAD` в сводке и передаёт его как `expected_head` в `create` (смена ветки до `POST` → конфликт `HTTP 409`, replay с тем же `Idempotency-Key` возвращает исходный закреплённый запрос), выбирает 1 эталонный адаптер в direct-only привязке (с опциональным `--agent` и отдельным подтверждением живого `smoke` из 1B), показывает 5 строк сводки и `[Y/n]`. Без ручного JSON и 50 флагов `init`.
      - По умолчанию создаёт `direct`-задачу; `--team` явно запрашивает `coordinator`-режим (и заранее предупреждает, если для проекта не настроен профиль координатора).
      - На повторном вызове сразу печатает `#42 Задача принята. Можно закрыть терминал.` и выходит.
   2. **Короткая нумерация и Канбан (`artel` / `arteltui`):**
      - Монотонная человеческая нумерация `short_id` (v45, отображается как `#42` в TUI/выводе) поверх UUID — на основном экране нет UUID, версий профилей, квитанций, workspace bindings и номеров стадий.
-     - На доске Канбана и в карточке готовой задачи: явное разделение «реализовано локально / проверено независимо / поставлено», что сделано, что проверено, что не проверено, клавиши `d` (diff), `w` (вернуть на доработку с комментарием; `r` остаётся за глобальным обновлением), `s` (сменить адаптер), `a` (ответить / показать локальную команду принятия).
+     - **Гигиена доски (автоскрытие закрытых задач старше недели):** в Канбане и Обзоре (`arteltui` / `artel`) по умолчанию скрываются завершённые/закрытые запросы (`done`, `closed_external`, `rejected`), закрытые **7 дней назад и больше** (`closed_at <= serverAsOfUTC - 168h`, серверный фильтр до `LIMIT+1`, без удаления истории из SQLite/`stats`/`list`/`show`/`follow-up`) с read-only тумблером `z`/`я` «7д / все».
+     - На доске Канбана и в карточке готовой задачи: явное разделение «реализовано локально / проверено независимо / поставлено», что сделано, что проверено, что не проверено, клавиши `d` (diff), `z`/`я` (тумблер закрытых `7д / все`), а при `--write` — `w` (доработка / `follow-up` для `done`), `s` (сменить адаптер), `a` (ответить / показать локальную команду принятия); `r` остаётся за глобальным обновлением.
   3. **Короткие CLI-команды (числовой ID без `#`, чтобы не ломать shell-комментарии!):**
-     - `artel diff 42` — показывает проверенный diff от закреплённой базы до финального SHA.
-     - `artel rework 42 "Комментарий"` — для активной/заблокированной задачи отправляет на доработку; для уже завершённой (`done`) создаёт **`follow-up`** от проверенной `result.revision` (никогда не переоткрывает закрытый `done`-запрос).
-     - `artel retry 42 --agent codex` — вызывает `switch-executor` (1D) внутри того же `Request`.
+     - `artel diff 42` — показывает проверенный unified patch от закреплённой базы до финального SHA (и отдельно диапазон `chain`-ревью для `follow-up`).
+     - `artel rework 42 "Комментарий"` — строго для завершённой (`done`) задачи создаёт **`follow-up`** от проверенной `result.revision` (никогда не переоткрывает закрытый `done`-запрос; для открытых/заблокированных задач не отправляет `POST`, а показывает доступные действия и предупреждение о последствиях wake-сообщения).
+     - `artel retry 42 --agent codex` — вызывает `switch-executor` (1D) внутри того же `Request` (с явным выбором `--card`/`--role` при многокарточном запросе).
      - `artel accept 42` — **только выводит точную проверенную локальную Git-команду по неизменяемому `result.revision`** (`git merge --ff-only <result.revision>` при подходящей базе либо `git merge --no-ff <result.revision>` / диапазон `<base_revision>..<result.revision>`, не подвижное имя ветки и без обманчивого одиночного `cherry-pick` для многокоммитного результата) без автоматической записи в рабочую копию владельца и без `git push`.
      - `artel status` — краткая сводка очереди.
-  4. **Гигиена и заморозка шума:** починить `arteld --help` (сейчас падает с `invalid arguments`, exit 2); убрать из основного help/UX замороженные контуры (`domain.Task`, `pi-observer`, `delivery-groups`, `merge-train`, `flow`, `artel-efficiency`).
+  4. **Гигиена и заморозка шума:** починить `arteld --help` / `--version` (сейчас падает с `invalid arguments`, exit 2); убрать из основного help/UX `artel` замороженные контуры (`domain.Task`, `pi-observer`, `delivery-groups`, `merge-train`, `flow`, `artel-efficiency`).
 
 #### Срез 3B — Полевой эксперимент `v0.7.1 → v0.8.0` и ворота физического удаления legacy
 - **Обязательная проверка `v0.7.1` на ноутбуке (`Leadmes`) до масштабирования `v0.8.0`:**
   1. Классифицировать 8 внешних технических протоколов Hermes (длительность, права, какие ложатся в `delivery_checks` до 600 с, а для каких нужен отдельный внешний контракт).
-  2. Прогнать минимум **1 обычную задачу в `direct`** (`requests create --mode direct` — проверяет `pinned_base`, `submit-candidate`, `candidate_check` с `ARTEL_CHECK_REPORT_FILE`, встроенный `revmux` и 0 ходов координатора) и **1 сложную `follow-up`-цепочку в `coordinator`-режиме** с ревью цепочки через `artelctl requests request-review --review-scope chain` (или MCP `artel_request_review`) и проверяемыми граничными критериями до первой сдачи.
+  2. Прогнать минимум **1 обычную задачу в `direct`** (`requests create --mode direct` — проверяет `pinned_base`, `submit-candidate`, `candidate_check` с `ARTEL_CHECK_REPORT_FILE`, встроенный `revmux` и 0 ходов координатора) и **1 сложную `follow-up`-цепочку в `coordinator`-режиме**, где координатор (со своим request-grant через MCP `artel_request_review` или `artelctl requests request-review --review-scope chain`) запускает ревью цепочки с проверяемыми граничными критериями до первой сдачи.
   3. Проверить вживую, достаточно ли Agy структурированного `ARTEL_CHECK_REPORT_FILE` для самоисправления без подсказки Hermes.
 - **Расширенный пилот (вместо `check-order`/`token-utility`):** прогон **10 обычных повседневных задач в 3 реальных репозиториях** + контрольные многокарточные задачи уровня `SD06`/`INS-04`.
 - **Измеряемые критерии приёмки упрощения:**
@@ -199,10 +202,10 @@
   2. Первый запуск (при уже установленном адаптере) — **≤ 5 мин**, без ручного JSON; постановка следующей задачи — **≤ 30 сек**.
   3. **≥ 8/10 задач** доходят до проверенного diff без ремонта инфраструктуры (0 чтений SQLite, 0 ручных правок профилей, 0 перезапусков демона).
   4. Для каждой остановки сразу видно, **кто** должен действовать и **какую конкретную команду** выполнить.
-  5. **Главный критерий:** активные минуты владельца и оператора (`human` и `initiator_agent` отдельно), `%` проверенных поставок без внешних RPC, число возвратов и дефектов после `done` строго лучше, чем при ручном запуске агента в worktree.
+  5. **Главный критерий:** активные минуты владельца и оператора (отдельный хронометраж `human` и `initiator_agent` рядом с `wait_ms` из `stats`), `%` проверенных поставок без внешних RPC, число возвратов и дефектов после `done` строго лучше, чем при ручном запуске агента в worktree.
 
-#### Срез 3C — Физическая вырезка устаревших контуров и асинхронный `delivery-groups` (после пилота 3B)
-- **Вырезка legacy (согласовано владельцем как следующий шаг после обкатки `v0.7.x`):** физически удалить из кода и CLI/TUI невостребованные контуры — ручные задачи `domain.Task`, `integrations/pi-observer`, ручную доставку (`stage 4a`) и невостребованные отчёты TUI (сохранив всю историю в Git и оставив Канбан + `stats` + `flow` по данным пилота).
+#### Срез 3C — Физическая вырезка устаревших контуров и асинхронный `delivery-groups` (отдельное Go/No-Go после пилота 3B)
+- **Вырезка legacy (отдельное Go/No-Go владельца после пилота 3B, не блокирует выпуск `8A`+`8B`):** поэтапно удалить из кода и CLI/TUI невостребованные контуры — ручные задачи `domain.Task`, `integrations/pi-observer`, ручную доставку (`stage 4a`) и невостребованные отчёты TUI (после явного обновления `AGENTS.md` и таблицы выживших тестов, без `DROP TABLE` в SQLite, сохранив всю историю в Git и оставив Канбан + `stats` + `flow` по данным пилота).
 - **Опционально по итогам пилота 3B:** если для объединённых `single_pr` из разных независимых веток (не одной `follow-up`-цепочки) понадобится серверное ревью в `delivery-groups`, перевести `VerifyUnit` в асинхронную фоновую очередь с durable reservation и изолированным checkout (вне синхронного HTTP-хендлера `VerifyUnit`, для которого в `v0.7.1` бюджет увеличен до 690 с под потолок проверок 600 с).
 
 ---

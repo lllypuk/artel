@@ -290,12 +290,17 @@ func checkSwitchExecutorFencesTx(
 	return nil
 }
 
+type switchUnblockTarget struct {
+	participant  string
+	blockEventID string
+}
+
 func planSwitchExecutorUnblocksTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	requestID, expectedBlockEventID string,
 	affected []switchParticipantState,
-) (unblock []string, resetOnly []string, err error) {
+) (unblock []switchUnblockTarget, resetOnly []string, err error) {
 	matchedExpected := false
 	for _, st := range affected {
 		if st.phase != "blocked" {
@@ -325,7 +330,7 @@ func planSwitchExecutorUnblocksTx(
 			return nil, nil, domain.Conflict("expected_block_event_id does not match current active ACP block")
 		}
 		matchedExpected = true
-		unblock = append(unblock, st.participant)
+		unblock = append(unblock, switchUnblockTarget{participant: st.participant, blockEventID: origin.EventID})
 	}
 	if expectedBlockEventID != "" && !matchedExpected {
 		return nil, nil, domain.Conflict("expected_block_event_id is not an active ACP block for targeted participant")
@@ -412,21 +417,25 @@ func applySwitchExecutorAssignmentsTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	requestID, now string,
-	unblock, resetOnly []string,
+	unblock []switchUnblockTarget,
+	resetOnly []string,
 ) error {
-	for _, p := range unblock {
+	for _, u := range unblock {
 		res, err := tx.ExecContext(ctx, `UPDATE acp_assignments
  SET phase='idle', claim='', session='', profile_key='',
      wake=wake+1, directed=1, handed_off=0,
      setup_retry_count=0, setup_retry_after_ms=NULL, setup_missing_model_retries=0
- WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, p)
+ WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, u.participant)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return domain.Conflict("participant block state changed concurrently")
 		}
-		if err := clearParticipantBlockBookkeepingTx(ctx, tx, requestID, p, now); err != nil {
+		if err := recordRequestBlockResolutionTx(ctx, tx, requestID, u.blockEventID, u.participant, now, domain.RequestOwner, "switch_executor"); err != nil {
+			return err
+		}
+		if err := clearParticipantBlockBookkeepingTx(ctx, tx, requestID, u.participant, now); err != nil {
 			return err
 		}
 	}
@@ -477,7 +486,7 @@ func validateSwitchTargetAndFencesTx(
 	clients *domain.CallbackClientRegistry,
 	target RequestTarget,
 	scopeKind, scopeValue, expectedBlockEventID, now string,
-) (t requestTx, unblock, resetOnly []string, err error) {
+) (t requestTx, unblock []switchUnblockTarget, resetOnly []string, err error) {
 	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", target.RequestID))
 	if err != nil {
 		return requestTx{}, nil, nil, err
@@ -557,7 +566,11 @@ func (s *Store) SwitchRequestExecutor(
 	if err := applySwitchExecutorAssignmentsTx(ctx, tx, target.RequestID, now, unblock, resetOnly); err != nil {
 		return Result{}, err
 	}
-	return commitSwitchExecutorReceiptTx(ctx, tx, &t, m, override, unblock, resetOnly, now)
+	unblockParticipants := make([]string, len(unblock))
+	for i, u := range unblock {
+		unblockParticipants[i] = u.participant
+	}
+	return commitSwitchExecutorReceiptTx(ctx, tx, &t, m, override, unblockParticipants, resetOnly, now)
 }
 
 func commitSwitchExecutorReceiptTx(

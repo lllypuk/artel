@@ -22,10 +22,12 @@ func TestCLIWithTemporaryDaemon(t *testing.T) {
 	defer cancel()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "arteld")
-	// #nosec G204 -- Fixed Go build command; output is a test-private temporary path.
-	build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+dir+" -X main.legacyAddress=127.0.0.1:0", "-o", binary, "../arteld")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v %s", err, out)
+	if !reuseCachedTestBinary("arteld", binary, dir) {
+		// #nosec G204 -- Fixed Go build command; output is a test-private temporary path.
+		build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+dir+" -X main.legacyAddress=127.0.0.1:0", "-o", binary, "../arteld")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build: %v %s", err, out)
+		}
 	}
 	home := filepath.Join(dir, "home")
 	if err := os.Mkdir(home, 0700); err != nil {

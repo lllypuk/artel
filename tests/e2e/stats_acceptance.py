@@ -102,7 +102,8 @@ class StatsAcceptance:
             stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stub.chmod(0o700)
         script_path = self.root / "bin/fake-revmux"
-        script = f"""#!{sys.executable}
+        python_bin = os.path.realpath(sys.executable)
+        script = f"""#!{python_bin}
 import json, os, sys
 from pathlib import Path
 
@@ -243,7 +244,8 @@ sys.exit(0)
                     setattr(self, attr, json.load(response)["id"])
             finally:
                 conn.close()
-        command = [sys.executable, "-B", str(AGENT), "stats-e2e"]
+        python_bin = os.path.realpath(sys.executable)
+        command = [python_bin, "-B", str(AGENT), "stats-e2e"]
         profiles = {
             role: {"command": command, "home": str(self.root / role), "model": model}
             for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
@@ -254,13 +256,13 @@ sys.exit(0)
             "binary": str(fake_revmux),
             "config_dir": str(self.root / "revmux-config"),
             "home": str(self.root / "revmux-home"),
-            "path_dirs": [str(self.root / "bin"), str(Path(sys.executable).parent)],
+            "path_dirs": [str(self.root / "bin"), str(Path(python_bin).parent)],
             "timeout_seconds": 30,
             "initial_profile": "hybrid",
             "confirm_profile": "hybrid-final",
             "max_rounds": 3,
         }
-        handoff_cmd = [sys.executable, "-B", str(AGENT), "handoff-e2e", "", str(self.handoff_scenario_path)]
+        handoff_cmd = [python_bin, "-B", str(AGENT), "handoff-e2e", "", str(self.handoff_scenario_path)]
         handoff_profiles = {
             role: {"command": handoff_cmd, "home": str(self.root / ("handoff-" + role)), "model": model}
             for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))

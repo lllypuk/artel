@@ -1,6 +1,9 @@
 """Tests for the offline check-order protocol analyzer (scripts/check_order.py)."""
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +15,18 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "check_order.py"
 
+
+def _load_check_order_module():
+    spec = importlib.util.spec_from_file_location("artel_check_order", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CHECK_ORDER_MOD = _load_check_order_module()
+
 BASE_A = "40768f4b58645e2696241166ba1a3585b75d7ecd"
 BASE_B = "c12e6c91c4233fef1c9750db2f4650139d7ecbb6"
 HEAD_1 = "1111111111111111111111111111111111111111"
@@ -19,7 +34,44 @@ HEAD_2 = "2222222222222222222222222222222222222222"
 MERGE_1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
-def run_cli(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+@contextlib.contextmanager
+def _chdir(path: Path):
+    prev = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
+
+
+def run_cli(
+    *args: str,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    force_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if env is None and not force_subprocess:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        rc = 0
+        with _chdir(cwd or ROOT), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = int(_CHECK_ORDER_MOD.main(list(args)))
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = code
+                else:
+                    err_buf.write(str(code) + "\n")
+                    rc = 1
+        return subprocess.CompletedProcess(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            rc,
+            out_buf.getvalue(),
+            err_buf.getvalue(),
+        )
     run_env = env if env is not None else {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPT), *args],
@@ -1567,6 +1619,24 @@ class CheckOrderReviewFixTests(unittest.TestCase):
                 self.assertFalse(p2b_p["delivery_evidence_complete"], case_name)
                 self.assertIn("delivery_review_contradictory_interval", p2b_p["delivery_evidence_issues"], case_name)
                 self.assertEqual(rep_part["summary"]["evaluation"]["status"], "insufficient_data", case_name)
+
+    def test_cli_subprocess_entrypoint_exit_codes_and_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # rc=0 via real subprocess with relative path resolved against cwd.
+            j = root / "sample.jsonl"
+            write_jsonl(j, [])
+            res_ok = run_cli("report", "sample.jsonl", cwd=root, force_subprocess=True)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertEqual(json.loads(res_ok.stdout)["goals"], [])
+
+            # rc=2 on invalid arguments via real subprocess.
+            res_bad = run_cli("report", "--nonexistent-flag", cwd=root, force_subprocess=True)
+            self.assertEqual(res_bad.returncode, 2)
+
+            # rc=1 on missing journal file via real subprocess.
+            res_missing = run_cli("report", "missing.jsonl", cwd=root, force_subprocess=True)
+            self.assertNotEqual(res_missing.returncode, 0)
 
 
 if __name__ == "__main__":

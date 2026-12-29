@@ -2891,29 +2891,32 @@ func runPatchRaceVariant(t *testing.T, opts patchRaceOptions, buildPatch func(*p
 	h.stopWorkers()
 }
 
-func TestACPWorkersPatchRootRaceBeforeClaimWithDelayedRefreshEnforcesSharedLimit(t *testing.T) {
-	patchBToLinkedA := func(h *patchRaceHarness) app.Command {
-		return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.linkedA, ExpectedVersion: h.projB.Version}
-	}
-	t.Run("patch-idle-b-root-to-linked-a", func(t *testing.T) {
-		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB"}, patchBToLinkedA)
+func patchBToLinkedACmd(h *patchRaceHarness) app.Command {
+	return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.linkedA, ExpectedVersion: h.projB.Version}
+}
+
+func TestACPWorkersPatchRootRaceIdleBToLinkedA(t *testing.T) {
+	runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB"}, patchBToLinkedACmd)
+}
+
+func TestACPWorkersPatchRootRaceReusedArchivedBinding(t *testing.T) {
+	runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB", seedArchivedBindingAtA: true}, patchBToLinkedACmd)
+}
+
+func TestACPWorkersPatchRootRaceStaleWorkspaceCache(t *testing.T) {
+	runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB", seedStaleWSCacheAtA: true}, patchBToLinkedACmd)
+}
+
+func TestACPWorkersPatchRootRaceUnarchiveStricterB(t *testing.T) {
+	runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "linkedA", archiveBInitially: true}, func(h *patchRaceHarness) app.Command {
+		archivedFalse := false
+		return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, Archived: &archivedFalse, ExpectedVersion: h.projB.Version}
 	})
-	t.Run("patch-idle-b-root-to-linked-a-reused-archived-binding-path", func(t *testing.T) {
-		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB", seedArchivedBindingAtA: true}, patchBToLinkedA)
-	})
-	t.Run("patch-idle-b-root-to-linked-a-stale-workspace-cache", func(t *testing.T) {
-		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "repoB", seedStaleWSCacheAtA: true}, patchBToLinkedA)
-	})
-	t.Run("unarchive-stricter-b-on-linked-a", func(t *testing.T) {
-		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "linkedA", archiveBInitially: true}, func(h *patchRaceHarness) app.Command {
-			archivedFalse := false
-			return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, Archived: &archivedFalse, ExpectedVersion: h.projB.Version}
-		})
-	})
-	t.Run("patch-b-root-away-preserving-unpinned-queue", func(t *testing.T) {
-		runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "linkedA", seedOldBReq: true, wantPostRefreshBRepo: "repoB2"}, func(h *patchRaceHarness) app.Command {
-			return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.repoB2, ExpectedVersion: h.projB.Version}
-		})
+}
+
+func TestACPWorkersPatchRootRaceAwayPreservesUnpinnedQueue(t *testing.T) {
+	runPatchRaceVariant(t, patchRaceOptions{initialBRootKind: "linkedA", seedOldBReq: true, wantPostRefreshBRepo: "repoB2"}, func(h *patchRaceHarness) app.Command {
+		return app.Command{Action: app.EditProject, ProjectID: h.projB.ID, RootPath: &h.repoB2, ExpectedVersion: h.projB.Version}
 	})
 }
 

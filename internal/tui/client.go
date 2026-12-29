@@ -182,6 +182,7 @@ type OverviewFetchParams struct {
 	QuestionLimit int
 	OpenAfter     string
 	QuestionAfter int64
+	Closed        string
 }
 
 // GetOverview fetches one bounded page of the current-state overview via GET /v1/overview
@@ -206,6 +207,9 @@ func (c *Client) GetOverview(ctx context.Context, p OverviewFetchParams) (store.
 	}
 	if p.QuestionAfter > 0 {
 		v.Set("question_after", strconv.FormatInt(p.QuestionAfter, 10))
+	}
+	if p.Closed != "" {
+		v.Set("closed", p.Closed)
 	}
 	path := "/v1/overview"
 	if encoded := v.Encode(); encoded != "" {
@@ -837,6 +841,7 @@ type KanbanTasksFetchParams struct {
 	ProjectID string
 	Limit     int
 	After     string
+	Closed    string
 }
 
 // RequestSharedFilesPeer mirrors one sibling active request's overlapping paths.
@@ -933,6 +938,9 @@ func (c *Client) GetKanbanTasks(ctx context.Context, p KanbanTasksFetchParams) (
 			return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid kanban tasks cursor", ErrUnavailable)
 		}
 		v.Set("after", p.After)
+	}
+	if p.Closed != "" {
+		v.Set("closed", p.Closed)
 	}
 	path := "/v1/kanban/tasks"
 	if encoded := v.Encode(); encoded != "" {

@@ -87,6 +87,12 @@ func setupRealProcessCheckFixture(t *testing.T) *realProcessCheckFixture {
 
 func buildGoBinary(t *testing.T, outPath, pkg, scope string) {
 	t.Helper()
+	if pkg == "../artelctl" && reuseCachedTestBinary("artelctl", outPath, scope) {
+		return
+	}
+	if pkg == "." && reuseCachedTestBinary("arteld", outPath, scope) {
+		return
+	}
 	// #nosec G204 -- Fixed local go build of workspace binaries into temp dir.
 	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+scope, "-o", outPath, pkg)
 	if out, err := cmd.CombinedOutput(); err != nil {

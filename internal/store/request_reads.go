@@ -83,6 +83,11 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 	}
 	t.request.Workspace = domainRequestWorkspace(ws, found)
 	t.request.ReviewRequired = reviewRequired
+	shortID, err := lookupRequestNumberTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	t.request.ShortID = shortID
 	if t.request.PinnedBaseRevision == "" {
 		if pinnedRev, _, pinnedFound, err := loadRequestPinnedBaseTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return domain.Request{}, err
@@ -101,9 +106,22 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 			return domain.Request{}, err
 		}
 		t.request.ActiveCandidateCommit = ccSummary
+		t.request.DeliveryStage = ""
+		if t.request.State == "done" && t.request.Result != nil && t.request.Result.Revision != "" {
+			delivMap, err := loadKanbanDeliveredRequestMapTx(t.ctx, t.tx, []string{t.RequestID})
+			if err != nil {
+				return domain.Request{}, err
+			}
+			_, latestRevMap, err := loadOverviewReviews(t.ctx, t.tx, []string{t.RequestID})
+			if err != nil {
+				return domain.Request{}, err
+			}
+			t.request.DeliveryStage = resolveKanbanDoneDeliveryStage(t.request, latestRevMap[t.RequestID], delivMap[t.RequestID])
+		}
 	} else {
 		t.request.ProfileOverrides = nil
 		t.request.ActiveCandidateCommit = nil
+		t.request.DeliveryStage = ""
 	}
 	if err := t.enrichRequestAcceptanceWithHint(&t.request, hint); err != nil {
 		return domain.Request{}, err
@@ -197,14 +215,26 @@ func (t *requestTx) enrichCardsPage(items []json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	memo := make(map[string]bool, len(cardsByID))
-	visiting := make(map[string]bool, len(cardsByID))
+	decoded := make([]domain.RequestCard, len(items))
+	cardIDs := make([]string, 0, len(items))
 	for i, data := range items {
-		var c domain.RequestCard
-		if err := json.Unmarshal(data, &c); err != nil {
+		if err := json.Unmarshal(data, &decoded[i]); err != nil {
 			return err
 		}
-		t.populateCardDependencyReadiness(&c, cardsByID, memo, visiting)
+		if decoded[i].ID != "" {
+			cardIDs = append(cardIDs, decoded[i].ID)
+		}
+	}
+	shortIDs, err := loadCardNumbersMapTx(t.ctx, t.tx, cardIDs)
+	if err != nil {
+		return err
+	}
+	memo := make(map[string]bool, len(cardsByID))
+	visiting := make(map[string]bool, len(cardsByID))
+	for i := range decoded {
+		c := &decoded[i]
+		c.ShortID = shortIDs[c.ID]
+		t.populateCardDependencyReadiness(c, cardsByID, memo, visiting)
 		encoded, err := json.Marshal(c)
 		if err != nil {
 			return err
@@ -325,15 +355,24 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		return out, err
 	}
 	hasReviewCols := hasReviewReq && hasProjMode
-	query := `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state, 0, 'coordinator'
+	hasNumbers, err := hasTable(t.ctx, t.tx, "request_numbers")
+	if err != nil {
+		return out, err
+	}
+	numExpr, numJoin := "0", ""
+	if hasNumbers {
+		numExpr = "coalesce(rn.short_id, 0)"
+		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
+	}
+	query := `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state, 0, 'coordinator', ` + numExpr + `
  FROM work_requests r
- LEFT JOIN request_workspaces w ON w.request_id=r.id
+ LEFT JOIN request_workspaces w ON w.request_id=r.id` + numJoin + `
  WHERE r.project_id=? AND r.rowid>? ORDER BY r.rowid LIMIT ?`
 	if hasReviewCols {
-		query = `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state, r.review_required, p.review_mode
+		query = `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state, r.review_required, p.review_mode, ` + numExpr + `
  FROM work_requests r
  JOIN projects p ON p.id=r.project_id
- LEFT JOIN request_workspaces w ON w.request_id=r.id
+ LEFT JOIN request_workspaces w ON w.request_id=r.id` + numJoin + `
  WHERE r.project_id=? AND r.rowid>? ORDER BY r.rowid LIMIT ?`
 	}
 	rows, err := t.tx.QueryContext(t.ctx, query, q.ProjectID, q.After, q.Limit+1)
@@ -348,15 +387,15 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 			out.NextAfter = cursor
 			break
 		}
-		var rowID int64
+		var rowID, shortID int64
 		var data []byte
 		var baseRev, branch, wtPath, wsState sql.NullString
 		var reqRequired bool
 		var projMode string
-		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
+		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode, &shortID); err != nil {
 			return out, err
 		}
-		encoded, err := t.hydrateListedRequest(data, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode, q.ResolvedCandidates, q.AcceptancePolicy)
+		encoded, err := t.hydrateListedRequest(data, shortID, baseRev, branch, wtPath, wsState, hasReviewCols, reqRequired, projMode, q.ResolvedCandidates, q.AcceptancePolicy)
 		if err != nil {
 			return out, err
 		}
@@ -376,6 +415,7 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 
 func (t *requestTx) hydrateListedRequest(
 	data []byte,
+	shortID int64,
 	baseRev, branch, wtPath, wsState sql.NullString,
 	hasReviewCols, reqRequired bool,
 	projMode string,
@@ -386,6 +426,7 @@ func (t *requestTx) hydrateListedRequest(
 	if err := json.Unmarshal(data, &req); err != nil {
 		return nil, err
 	}
+	req.ShortID = shortID
 	if hasReviewCols {
 		if domain.IsRequestClosed(req.State) {
 			req.ReviewRequired = reqRequired

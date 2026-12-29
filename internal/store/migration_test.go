@@ -143,6 +143,8 @@ func TestCurrentReviewIndexUpgradesV5(t *testing.T) {
 }
 
 func TestFailedMigrationRollsBackDDL(t *testing.T) {
+	restoreTemplate := DisableFreshTemplateForTest()
+	defer restoreTemplate()
 	path := filepath.Join(t.TempDir(), "migration.sqlite")
 	original := schema
 	schema = original + "\nTHIS IS AN INJECTED MIGRATION ERROR;"
@@ -1140,6 +1142,7 @@ ALTER TABLE work_requests_corrupt RENAME TO work_requests;`)
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := createV34Fixture(t, tc.name)
 			tc.mutate(t, f)
 			archiveBefore := countArchiveObjects(t, f.path)
@@ -1329,6 +1332,7 @@ func TestV35ReopenRejectsTamperedLegacyEpicData(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := filepath.Join(t.TempDir(), tc.name+".sqlite")
 			s, err := Open(t.Context(), path)
 			if err != nil {
@@ -1940,6 +1944,7 @@ func testV35ToV36RejectsIncompatibleLegacyEpicData(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := filepath.Join(t.TempDir(), tc.name+".sqlite")
 			s, err := Open(t.Context(), path)
 			if err != nil {

@@ -806,6 +806,27 @@ func assertPostCleanupFollowUp(t *testing.T, s *store.Store, ws *RequestWorkspac
 		!slices.Contains(chain.CombinedDiff.Files, "r1.txt") || !slices.Contains(chain.CombinedDiff.Files, "r5.txt") {
 		t.Fatalf("unexpected post-cleanup combined diff: %+v", chain.CombinedDiff)
 	}
+	assertPostCleanupDiffPatchScopes(t, ws, r1, sha1, fu.Request.ID, sha5)
+}
+
+func assertPostCleanupDiffPatchScopes(t *testing.T, ws *RequestWorkspaces, r1, sha1, fuID, sha5 string) {
+	t.Helper()
+	// 1. Inspect R1 directly AFTER its linked worktree directory was removed on disk!
+	r1Patch, err := ws.InspectRequestDiffPatch(t.Context(), r1, "local")
+	if err != nil || !r1Patch.Available || r1Patch.HeadRevision != sha1 || !strings.Contains(r1Patch.Patch, "r1.txt") {
+		t.Fatalf("post-cleanup direct R1 patch failed: %+v err=%v", r1Patch, err)
+	}
+	// 2. Inspect follow-up R5 for both local (r5 only) and chain (r1 + r5) scopes.
+	localPatch, err := ws.InspectRequestDiffPatch(t.Context(), fuID, "local")
+	if err != nil || !localPatch.Available || localPatch.BaseRevision != sha1 || localPatch.HeadRevision != sha5 ||
+		!strings.Contains(localPatch.Patch, "r5.txt") || strings.Contains(localPatch.Patch, "r1.txt") {
+		t.Fatalf("unexpected post-cleanup local patch: %+v err=%v", localPatch, err)
+	}
+	chainPatch, err := ws.InspectRequestDiffPatch(t.Context(), fuID, "chain")
+	if err != nil || !chainPatch.Available || chainPatch.BaseRevision == sha1 || chainPatch.HeadRevision != sha5 ||
+		!strings.Contains(chainPatch.Patch, "r1.txt") || !strings.Contains(chainPatch.Patch, "r5.txt") {
+		t.Fatalf("unexpected post-cleanup chain patch: %+v err=%v", chainPatch, err)
+	}
 }
 
 func createTestProjectForChecks(t *testing.T, s *store.Store, repoDir string, reviewMode domain.ReviewMode, checks []domain.AcceptanceCheckSpec) domain.Project {
