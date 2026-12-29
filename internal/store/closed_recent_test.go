@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -279,4 +280,37 @@ func TestClosedRecentKeepsActiveMergeTrainAndDeliveryGroupRequests(t *testing.T)
 		t.Fatal(err)
 	}
 	assertVisibleInKanbanAndOverview(t, s, proj.ID, idDG, asOf, true, "second active delivery group keeps done request visible")
+
+	// Verify EXPLAIN QUERY PLAN for closed=recent Overview has no CORRELATED SCALAR SUBQUERY (#634).
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	pred, predArgs, err := recentClosedRequestPredicateTx(ctx, tx, asOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G202 -- pred is built from fixed SQL constants and placeholders in recentClosedRequestPredicateTx.
+	planRows, err := tx.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		SELECT r.record FROM work_requests r
+		CROSS JOIN projects p ON p.id=r.project_id
+		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1
+		  AND json_extract(r.record,'$.state') IN ('done','closed_external','rejected')
+		  AND p.archived=0 AND `+pred+`
+		ORDER BY r.rowid DESC LIMIT 51`, predArgs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = planRows.Close() }()
+	for planRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.ToUpper(detail), "CORRELATED") {
+			t.Fatalf("closed=recent query plan must avoid correlated per-row subqueries: %s", detail)
+		}
+	}
 }

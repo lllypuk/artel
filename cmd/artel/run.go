@@ -1,0 +1,524 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const runUsageText = `Использование: artel run [флаги] "Текст задачи"
+
+Ставит задачу на выполнение в текущем Git-репозитории через локальный arteld.
+По умолчанию используется режим direct (без координатора).
+
+Флаги:
+  --team                 Использовать режим coordinator (требует профиль координатора в проекте)
+  --root PATH            Каталог Git-репозитория (по умолчанию текущий каталог)
+  --endpoint URL         Адрес локального arteld
+  --token-file PATH      Файл токена владельца
+  --data-dir PATH        Каталог данных arteld (для локального запуска, если демон остановлен)
+  --acp-config PATH      Путь к acp.json (для локального запуска, если демон остановлен)
+  --listen ADDR          Адрес для локального запуска arteld (по умолчанию 127.0.0.1:7331)
+  --arteld PATH          Явный доверенный абсолютный путь к бинарнику arteld
+  --developer NAME       Профиль разработчика при первой привязке проекта
+  --coordinator NAME     Профиль координатора при первой привязке с --team
+  --review NAME          Профиль revmux при первой привязке проекта
+  --request-id UUID      Явный Idempotency-Key для повторного запроса при потере ответа
+  --expected-head SHA    Явный HEAD коммит для повторного запроса (не пересчитывать HEAD)
+  --non-interactive      Запретить интерактивные запросы [Y/n] (отказ вместо ожидания ввода)
+  --help, -h             Показать эту справку`
+
+type runTaskOptions struct {
+	team           bool
+	root           string
+	endpoint       string
+	tokenFile      string
+	dataDir        string
+	acpConfig      string
+	listen         string
+	arteldBin      string
+	developer      string
+	coordinator    string
+	review         string
+	requestID      string
+	projectID      string
+	expectedHead   string
+	nonInteractive bool
+	goal           string
+}
+
+var startLocalDaemonFn = startDetachedArteld
+
+func parseRunTaskArgs(args []string, out io.Writer) (runTaskOptions, bool, int, string) {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		_, _ = fmt.Fprintln(out, runUsageText)
+		return runTaskOptions{}, true, 0, ""
+	}
+	opts := runTaskOptions{
+		endpoint: strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")),
+		listen:   "127.0.0.1:7331",
+	}
+	if envTok := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")); envTok != "" {
+		opts.tokenFile = envTok
+	}
+	fs := flag.NewFlagSet("artel run", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&opts.team, "team", false, "coordinator mode")
+	fs.StringVar(&opts.root, "root", "", "git repository directory")
+	fs.StringVar(&opts.endpoint, "endpoint", opts.endpoint, "local daemon URL")
+	fs.StringVar(&opts.tokenFile, "token-file", opts.tokenFile, "owner token file")
+	fs.StringVar(&opts.dataDir, "data-dir", "", "arteld data directory")
+	fs.StringVar(&opts.acpConfig, "acp-config", "", "arteld ACP config path")
+	fs.StringVar(&opts.listen, "listen", opts.listen, "arteld listen address")
+	fs.StringVar(&opts.arteldBin, "arteld", "", "trusted absolute path to arteld")
+	fs.StringVar(&opts.developer, "developer", "", "developer profile for first-time attach")
+	fs.StringVar(&opts.coordinator, "coordinator", "", "coordinator profile for first-time attach")
+	fs.StringVar(&opts.review, "review", "", "review profile for first-time attach")
+	fs.StringVar(&opts.requestID, "request-id", "", "explicit idempotency UUID for create recovery")
+	fs.StringVar(&opts.projectID, "project-id", "", "explicit project UUID for create recovery")
+	fs.StringVar(&opts.expectedHead, "expected-head", "", "explicit expected HEAD SHA")
+	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "disable interactive confirmations")
+	if err := fs.Parse(args); err != nil {
+		return runTaskOptions{}, false, 2, "некорректные аргументы (используйте artel run --help)"
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		return runTaskOptions{}, false, 2, `ожидается одна непустая цель: artel run "Текст задачи"`
+	}
+	opts.goal = strings.TrimSpace(fs.Arg(0))
+	if opts.endpoint != "" && local.Endpoint(opts.endpoint) != nil {
+		return runTaskOptions{}, false, 2, "некорректный --endpoint"
+	}
+	if opts.requestID != "" {
+		if parsed, err := uuid.Parse(opts.requestID); err != nil || parsed.String() != opts.requestID {
+			return runTaskOptions{}, false, 2, "--request-id должен быть каноническим UUID"
+		}
+	}
+	if opts.projectID != "" {
+		if parsed, err := uuid.Parse(opts.projectID); err != nil || parsed.String() != opts.projectID {
+			return runTaskOptions{}, false, 2, "--project-id должен быть каноническим UUID"
+		}
+	}
+	if opts.expectedHead != "" && !isHexRevision(opts.expectedHead) {
+		return runTaskOptions{}, false, 2, "--expected-head должен быть полным SHA коммита"
+	}
+	return opts, false, 0, ""
+}
+
+func promptConfirm(in io.Reader, out io.Writer, question string, defaultYes, nonInteractive bool) bool {
+	if nonInteractive || in == nil {
+		return false
+	}
+	suffix := " [y/N]: "
+	if defaultYes {
+		suffix = " [Y/n]: "
+	}
+	_, _ = fmt.Fprint(out, question+suffix)
+	reader := bufio.NewReader(in)
+	line, err := reader.ReadString('\n')
+	if err != nil && len(strings.TrimSpace(line)) == 0 {
+		return false
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "" {
+		return defaultYes
+	}
+	return ans == "y" || ans == "yes" || ans == "д" || ans == "да"
+}
+
+func resolveTrustedArteldBinary(explicitPath, repoRoot string) (string, error) {
+	candidate := strings.TrimSpace(explicitPath)
+	if candidate == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", errors.New("не удалось определить путь к бинарнику artel")
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		candidate = filepath.Join(filepath.Dir(exe), "arteld")
+	}
+	if !filepath.IsAbs(candidate) {
+		return "", errors.New("путь к arteld должен быть абсолютным")
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("бинарник arteld недоступен: %s", candidate)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("arteld не является исполняемым файлом: %s", resolved)
+	}
+	if repoRoot != "" {
+		cleanRepo := canonicalPath(repoRoot)
+		cleanBin := filepath.Clean(resolved)
+		if cleanBin == cleanRepo || strings.HasPrefix(cleanBin, cleanRepo+string(filepath.Separator)) {
+			return "", errors.New("отказ запускать arteld, расположенный внутри рабочего Git-репозитория")
+		}
+	}
+	return filepath.Clean(resolved), nil
+}
+
+func resolveDefaultACPConfigPath(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return strings.TrimSpace(explicit)
+	}
+	cfgHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	if cfgHome == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cfgHome = filepath.Join(home, ".config")
+		}
+	}
+	if cfgHome == "" {
+		return ""
+	}
+	return filepath.Join(cfgHome, "artel", "acp.json")
+}
+
+func buildTrustedStartCommand(arteldPath string, paths local.Paths, listen, acpConfigPath string) []string {
+	cmd := []string{
+		"/usr/bin/env",
+		"PATH=" + local.TrustedSystemPATH,
+		arteldPath,
+		"--data-dir", paths.DataDir,
+		"--token-file", paths.TokenFile,
+		"--listen", listen,
+	}
+	if acpConfigPath != "" {
+		cmd = append(cmd, "--acp-config", acpConfigPath)
+	}
+	return cmd
+}
+
+func startDetachedArteld(cmdArgs []string, dataDir string) error {
+	if len(cmdArgs) < 3 {
+		return errors.New("некорректная команда запуска arteld")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	logPath := filepath.Join(dataDir, "arteld.log")
+	// #nosec G304 -- logPath is strictly inside the owner's private dataDir.
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logFile.Close() }()
+	// #nosec G204 -- cmdArgs begins with /usr/bin/env and a verified absolute arteld path outside repo.
+	cmd := exec.CommandContext(context.Background(), cmdArgs[0], cmdArgs[1:]...)
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func ensureDaemonReady(ctx context.Context, opts runTaskOptions, repoRoot string, in io.Reader, out, errOut io.Writer) (*artelClient, int) {
+	client, state, err := probeDaemon(ctx, opts.endpoint, opts.tokenFile)
+	if state == daemonReady {
+		return client, 0
+	}
+	if state == daemonAuthError || state == daemonUnavailable {
+		_, _ = fmt.Fprintf(errOut, "artel run: %v\n", err)
+		return nil, 1
+	}
+	// Confirmed stopped: show trusted command and offer explicit local start [Y/n].
+	paths, pErr := local.Resolve(opts.dataDir, opts.tokenFile)
+	if pErr != nil {
+		_, _ = fmt.Fprintln(errOut, "artel run: не удалось определить локальные пути artel")
+		return nil, 1
+	}
+	arteldPath, bErr := resolveTrustedArteldBinary(opts.arteldBin, repoRoot)
+	if bErr != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: arteld не запущен; %v\n", bErr)
+		return nil, 1
+	}
+	acpCfg := resolveDefaultACPConfigPath(opts.acpConfig)
+	if acpCfg != "" {
+		if _, statErr := os.Stat(acpCfg); statErr != nil {
+			if opts.acpConfig != "" {
+				_, _ = fmt.Fprintf(errOut, "artel run: файл --acp-config не найден: %s\n", acpCfg)
+				return nil, 1
+			}
+			acpCfg = ""
+		}
+	}
+	startCmd := buildTrustedStartCommand(arteldPath, paths, opts.listen, acpCfg)
+	_, _ = fmt.Fprintln(out, "Локальный arteld не запущен. Команда запуска:")
+	_, _ = fmt.Fprintln(out, "  "+strings.Join(startCmd, " "))
+	if !promptConfirm(in, out, "Запустить arteld локально сейчас?", true, opts.nonInteractive) {
+		_, _ = fmt.Fprintln(errOut, "artel run: запуск arteld отменён; запустите команду выше вручную и повторите artel run")
+		return nil, 1
+	}
+	if err := startLocalDaemonFn(startCmd, paths.DataDir); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось запустить arteld: %v\n", err)
+		return nil, 1
+	}
+	deadline := time.Now().Add(daemonStartTimeout)
+	for time.Now().Before(deadline) {
+		c, st, pErr := probeDaemon(ctx, opts.endpoint, opts.tokenFile)
+		if st == daemonReady {
+			return c, 0
+		}
+		if st == daemonAuthError {
+			_, _ = fmt.Fprintf(errOut, "artel run: %v\n", pErr)
+			return nil, 1
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	_, _ = fmt.Fprintln(errOut, "artel run: arteld не вышел на связь за 10 с; проверьте лог в data-dir")
+	return nil, 1
+}
+
+func selectCatalogProfile(profiles []acp.SafeRoleProfileSummary, explicit string, roleLabel string) (app.AttachProfileSelection, error) {
+	if explicit != "" {
+		for _, p := range profiles {
+			if p.Name == explicit {
+				return app.AttachProfileSelection{Name: p.Name, Version: p.Version}, nil
+			}
+		}
+		return app.AttachProfileSelection{}, fmt.Errorf("профиль %s %q не найден в каталоге arteld", roleLabel, explicit)
+	}
+	if len(profiles) == 1 {
+		return app.AttachProfileSelection{Name: profiles[0].Name, Version: profiles[0].Version}, nil
+	}
+	if len(profiles) == 0 {
+		return app.AttachProfileSelection{}, fmt.Errorf("в arteld нет загруженных профилей для %s (выполните artelctl init --apply)", roleLabel)
+	}
+	names := make([]string, len(profiles))
+	for i, p := range profiles {
+		names[i] = p.Name
+	}
+	return app.AttachProfileSelection{}, fmt.Errorf("найдено несколько профилей (%s): укажите --%s явно", strings.Join(names, ", "), roleLabel)
+}
+
+func attachUnboundProject(ctx context.Context, client *artelClient, opts runTaskOptions, gitInfo localGitInfo, in io.Reader, out, errOut io.Writer) (app.ProjectSummary, int) {
+	var catalog app.ACPProfileCatalogResponse
+	if err := client.getJSON(ctx, "/v1/acp/profiles", &catalog); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить каталог профилей arteld: %v\n", err)
+		return app.ProjectSummary{}, 1
+	}
+	devSel, err := selectCatalogProfile(catalog.Profiles, opts.developer, "developer")
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: %v\n", err)
+		return app.ProjectSummary{}, 1
+	}
+	var coordSel app.AttachProfileSelection
+	if opts.team || opts.coordinator != "" {
+		coordSel, err = selectCatalogProfile(catalog.Profiles, opts.coordinator, "coordinator")
+		if err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel run: %v\n", err)
+			return app.ProjectSummary{}, 1
+		}
+	}
+	var revSel *app.AttachProfileSelection
+	if opts.review != "" {
+		for _, rp := range catalog.ReviewProfiles {
+			if rp.Name == opts.review {
+				sel := app.AttachProfileSelection{Name: rp.Name, Version: rp.Version}
+				revSel = &sel
+				break
+			}
+		}
+		if revSel == nil {
+			_, _ = fmt.Fprintf(errOut, "artel run: профиль ревью %q не найден\n", opts.review)
+			return app.ProjectSummary{}, 1
+		}
+	}
+	projName := filepath.Base(gitInfo.root)
+	_, _ = fmt.Fprintf(out, "Репозиторий %s (HEAD %s) ещё не привязан к arteld.\n", gitInfo.root, shortSHA(gitInfo.head))
+	_, _ = fmt.Fprintf(out, "Профиль разработчика: %s\n", devSel.Name)
+	if coordSel.Name != "" {
+		_, _ = fmt.Fprintf(out, "Профиль координатора: %s\n", coordSel.Name)
+	}
+	if !promptConfirm(in, out, "Привязать этот репозиторий к arteld?", true, opts.nonInteractive) {
+		_, _ = fmt.Fprintln(errOut, "artel run: привязка проекта отменена")
+		return app.ProjectSummary{}, 1
+	}
+	attachReq := app.AttachProjectRequest{
+		Name:                  projName,
+		RootPath:              gitInfo.root,
+		ExpectedHead:          gitInfo.head,
+		ExpectedRepoCommonDir: gitInfo.commonDir,
+		ExpectedObjectFormat:  gitInfo.objectFormat,
+		Coordinator:           coordSel,
+		Developer:             devSel,
+		Review:                revSel,
+	}
+	attachKey := uuid.NewV4().String()
+	var attachResp struct {
+		Project app.ProjectSummary `json:"project"`
+	}
+	if err := client.postJSON(ctx, "/v1/projects/attach", attachKey, attachReq, &attachResp); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: ошибка привязки проекта: %v\n", err)
+		return app.ProjectSummary{}, 1
+	}
+	var readiness app.ProjectReadinessReport
+	if err := client.getJSON(ctx, "/v1/projects/"+attachResp.Project.ID+"/readiness", &readiness); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: проект привязан, но readiness недоступен: %v\n", err)
+		return app.ProjectSummary{}, 1
+	}
+	if !readiness.Ready {
+		_, _ = fmt.Fprintf(errOut, "artel run: проект %s привязан, но не готов к запуску (проверьте artelctl projects readiness --id %s)\n", attachResp.Project.Name, attachResp.Project.ID)
+		return app.ProjectSummary{}, 1
+	}
+	if promptConfirm(in, out, "Выполнить живую проверку smoke (запустит тестовый ход агента)?", false, opts.nonInteractive) {
+		smokeKey := uuid.NewV4().String()
+		var smokeResp map[string]any
+		if err := client.postJSON(ctx, "/v1/projects/"+attachResp.Project.ID+"/smoke", smokeKey, map[string]any{}, &smokeResp); err != nil {
+			_, _ = fmt.Fprintf(errOut, "artel run: предупреждение: smoke не пройден: %v\n", err)
+		}
+	}
+	return attachResp.Project, 0
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+func verifyTeamCoordinatorReady(ctx context.Context, client *artelClient, projID string, errOut io.Writer) int {
+	var readiness app.ProjectReadinessReport
+	if err := client.getJSON(ctx, "/v1/projects/"+projID+"/readiness", &readiness); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось проверить готовность координатора: %v\n", err)
+		return 1
+	}
+	if !readiness.Configured.CoordinatorProfileConfigured {
+		_, _ = fmt.Fprintln(errOut, "artel run: режим --team недоступен — у проекта не настроен профиль координатора (уберите --team или настройте координатор)")
+		return 1
+	}
+	return 0
+}
+
+func submitRunRequest(ctx context.Context, client *artelClient, proj app.ProjectSummary, opts runTaskOptions, expectedHead string, out, errOut io.Writer) int {
+	createKey := opts.requestID
+	if createKey == "" {
+		createKey = uuid.NewV4().String()
+	}
+	execMode := domain.ExecutionModeDirect
+	if opts.team {
+		execMode = domain.ExecutionModeCoordinator
+	}
+	payload := map[string]any{
+		"project_id":     proj.ID,
+		"goal":           opts.goal,
+		"execution_mode": execMode,
+		"expected_head":  expectedHead,
+	}
+	var created domain.Request
+	if err := client.postJSON(ctx, "/acp/v1/requests", createKey, payload, &created); err != nil {
+		var stErr *apiHTTPStatusError
+		if errors.As(err, &stErr) {
+			if stErr.Status == http.StatusConflict {
+				_, _ = fmt.Fprintf(errOut, "artel run: конфликт (HTTP 409): %s\n", stErr.Message)
+				return 1
+			}
+			_, _ = fmt.Fprintf(errOut, "artel run: ошибка создания задачи: %v\n", stErr)
+			return 1
+		}
+		_, _ = fmt.Fprintf(errOut, "artel run: потерян ответ от arteld (%v). Для безопасного повтора без дубля выполните:\n", err)
+		teamFlag := ""
+		if opts.team {
+			teamFlag = " --team"
+		}
+		_, _ = fmt.Fprintf(errOut, "  artel run%s --request-id %s --project-id %s --expected-head %s %q\n", teamFlag, createKey, proj.ID, expectedHead, opts.goal)
+		return 1
+	}
+	shortID := created.ShortID
+	if shortID == 0 && created.ID != "" {
+		var refreshed domain.Request
+		if gErr := client.getJSON(ctx, "/acp/v1/requests/"+created.ID, &refreshed); gErr == nil && refreshed.ShortID > 0 {
+			shortID = refreshed.ShortID
+		}
+	}
+	if shortID > 0 {
+		_, _ = fmt.Fprintf(out, "#%d Задача принята. Можно закрыть терминал.\n", shortID)
+	} else {
+		_, _ = fmt.Fprintf(out, "Задача %s принята. Можно закрыть терминал.\n", created.ID)
+	}
+	_, _ = fmt.Fprintf(out, "Проект: %s · Режим: %s · HEAD: %s\n", proj.Name, execMode, shortSHA(expectedHead))
+	return 0
+}
+
+func runTaskCmd(args []string, in io.Reader, out, errOut io.Writer) int {
+	opts, handled, code, errMsg := parseRunTaskArgs(args, out)
+	if handled {
+		return code
+	}
+	if errMsg != "" {
+		_, _ = fmt.Fprintln(errOut, "artel run:", errMsg)
+		return code
+	}
+	ctx := context.Background()
+	if opts.requestID != "" && opts.projectID != "" && opts.expectedHead != "" {
+		client, rc := ensureDaemonReady(ctx, opts, "", in, out, errOut)
+		if rc != 0 {
+			return rc
+		}
+		defer client.close()
+		return submitRunRequest(ctx, client, app.ProjectSummary{ID: opts.projectID, Name: opts.projectID}, opts, opts.expectedHead, out, errOut)
+	}
+	workDir := opts.root
+	if workDir == "" {
+		var err error
+		workDir, err = os.Getwd()
+		if err != nil {
+			_, _ = fmt.Fprintln(errOut, "artel run: не удалось определить текущий каталог")
+			return 1
+		}
+	}
+	gitInfo, err := inspectLocalGitRepo(ctx, workDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: %v\n", err)
+		return 1
+	}
+	expectedHead := gitInfo.head
+	if opts.expectedHead != "" {
+		expectedHead = opts.expectedHead
+	}
+
+	client, rc := ensureDaemonReady(ctx, opts, gitInfo.root, in, out, errOut)
+	if rc != 0 {
+		return rc
+	}
+	defer client.close()
+
+	projects, err := client.listProjects(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel run: не удалось получить список проектов: %v\n", err)
+		return 1
+	}
+	proj, found := findProjectByRoot(projects, gitInfo.root)
+	if !found {
+		proj, rc = attachUnboundProject(ctx, client, opts, gitInfo, in, out, errOut)
+		if rc != 0 {
+			return rc
+		}
+	}
+	if opts.team {
+		if rc := verifyTeamCoordinatorReady(ctx, client, proj.ID, errOut); rc != 0 {
+			return rc
+		}
+	}
+	return submitRunRequest(ctx, client, proj, opts, expectedHead, out, errOut)
+}

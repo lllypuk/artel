@@ -480,38 +480,38 @@ func TestV45BlockResolutionsFixFlow583(t *testing.T) {
 		t.Fatal("historical window [10:00,10:04) must still observe block A")
 	}
 
-	// 3. Second block B on same participant at 10:07 must NOT be masked by A's resolution.
+	// 3. Second block B on the SAME participant (coordinator, which op1 blocked!) at 10:07 must NOT be masked by A's resolution.
 	evB := uuid.NewV4().String()
-	if err := insertACPBlockFixtureV071(t, s, req.ID, proj.ID, card.ID, evB, t0.Add(7*time.Minute)); err != nil {
+	if err := insertACPBlockFixtureV071(t, s, req.ID, proj.ID, domain.Coordinator, evB, t0.Add(7*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE request_tech_ops SET status='superseded' WHERE request_id=? AND status='queued'`, req.ID); err != nil {
 		t.Fatal(err)
 	}
 	if !flowHasBlockedWaitReason(t, s, proj.ID, nil, nil, t0.Add(8*time.Minute)) {
-		t.Fatal("expected Flow 'blocked' when second block B opens on same participant")
+		t.Fatal("expected Flow 'blocked' when second block B opens on same participant (coordinator)")
 	}
 
-	// 4. SwitchRequestExecutor unblocks card.ID (block B) at 10:09; resetOnly on idle coordinator adds no resolution.
+	// 4. SwitchRequestExecutor unblocks coordinator (block B) at 10:09; resetOnly on idle developer card adds no resolution.
 	s.acpClock = func() time.Time { return t0.Add(9 * time.Minute) }
 	if _, err := s.SwitchRequestExecutor(ctx, RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: req.ID}, uuid.NewV4().String(), domain.SwitchExecutorInput{
-		Profile: "dev-v2", CardID: card.ID, ExpectedBlockEventID: evB,
+		Profile: "coord-v2", Role: "coordinator", ExpectedBlockEventID: evB,
 	}, func() (SwitchExecutorResolvedProfile, error) {
-		return SwitchExecutorResolvedProfile{Name: "dev-v2", Version: strings.Repeat("d", 64)}, nil
+		return SwitchExecutorResolvedProfile{Name: "coord-v2", Version: strings.Repeat("d", 64)}, nil
 	}); err != nil {
-		t.Fatalf("SwitchRequestExecutor unblock B: %v", err)
+		t.Fatalf("SwitchRequestExecutor unblock coordinator B: %v", err)
 	}
 	if _, err := s.SwitchRequestExecutor(ctx, RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: req.ID}, uuid.NewV4().String(), domain.SwitchExecutorInput{
-		Profile: "coord-v2", Role: "coordinator",
+		Profile: "dev-v2", CardID: card.ID,
 	}, func() (SwitchExecutorResolvedProfile, error) {
-		return SwitchExecutorResolvedProfile{Name: "coord-v2", Version: strings.Repeat("e", 64)}, nil
+		return SwitchExecutorResolvedProfile{Name: "dev-v2", Version: strings.Repeat("e", 64)}, nil
 	}); err != nil {
-		t.Fatalf("SwitchRequestExecutor resetOnly coordinator: %v", err)
+		t.Fatalf("SwitchRequestExecutor resetOnly developer card: %v", err)
 	}
 	assertBlockResolutionCountV45(t, s, req.ID, 2)
 	t1010 := t0.Add(10 * time.Minute)
 	if flowHasBlockedWaitReason(t, s, proj.ID, nil, nil, t1010) {
-		t.Fatal("expected no 'blocked' reason after switch-executor resolved block B")
+		t.Fatal("expected no 'blocked' reason after switch-executor resolved coordinator block B")
 	}
 	rep, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: req.ID, Period: MetricsPeriod{AsOf: t1010}})
 	if err != nil || rep.Operations.Interventions.OwnerUnblocks != 2 {

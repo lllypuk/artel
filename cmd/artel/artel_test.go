@@ -1,0 +1,381 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
+	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/tui"
+	"github.com/lllypuk/artel/internal/version"
+)
+
+func initTempGitRepoForArtelTest(t *testing.T) (repoDir, headSHA string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	gitBin, err := local.ResolveTrustedGitBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		// #nosec G204 -- test helper runs trusted git against t.TempDir().
+		cmd := exec.CommandContext(t.Context(), gitBin, append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = []string{
+			"PATH=" + local.TrustedSystemPATH,
+			"HOME=" + t.TempDir(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@local",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@local",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+	return repoDir, runGit("rev-parse", "HEAD")
+}
+
+func writePrivateOwnerToken(t *testing.T) (tokFile, secret string) {
+	t.Helper()
+	priv := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokFile = filepath.Join(priv, "owner.token")
+	secret, err := local.InitToken(tokFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tokFile, secret
+}
+
+func writeFakeArteldBin(t *testing.T) string {
+	t.Helper()
+	fakeBin := filepath.Join(t.TempDir(), "arteld")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G302 -- test fixture requires executable bit for fake arteld binary.
+	if err := os.Chmod(fakeBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return fakeBin
+}
+
+func TestArtelHelpVersionAndBadCommand(t *testing.T) {
+	var errOut bytes.Buffer
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+
+	tmpOut, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tmpOut.Close() }()
+
+	if rc := runArtel([]string{"--version"}, pr, tmpOut, &errOut); rc != 0 {
+		t.Fatalf("--version rc=%d err=%q", rc, errOut.String())
+	}
+	data, _ := os.ReadFile(tmpOut.Name())
+	if strings.TrimSpace(string(data)) != "artel "+version.Release {
+		t.Fatalf("--version=%q want %q", strings.TrimSpace(string(data)), "artel "+version.Release)
+	}
+	if rc := runArtel([]string{"unknown-subcmd"}, pr, tmpOut, &errOut); rc != 2 {
+		t.Fatalf("unknown subcmd rc=%d want 2", rc)
+	}
+}
+
+func TestArtelNoArgsUsesEmbeddedTUICLI(t *testing.T) {
+	tokFile, _ := writePrivateOwnerToken(t)
+	origOpen := openArtelTerminal
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() {
+		openArtelTerminal = origOpen
+		discoverArtelDaemon = origDiscover
+	})
+
+	calledEmbedded := false
+	openArtelTerminal = func(_, _ *os.File) (tui.Screen, error) {
+		calledEmbedded = true
+		return nil, os.ErrInvalid
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+
+	var errOut bytes.Buffer
+	rc := runArtel([]string{"--token-file", tokFile}, pr, pw, &errOut)
+	if rc != 1 || !calledEmbedded {
+		t.Fatalf("expected embedded TUI entrypoint invocation, got rc=%d called=%v err=%q", rc, calledEmbedded, errOut.String())
+	}
+}
+
+func TestArtelRun401AndDeclinedStartNeverLaunchDaemon(t *testing.T) {
+	repoDir, _ := initTempGitRepoForArtelTest(t)
+	tokFile, _ := writePrivateOwnerToken(t)
+	fakeBin := writeFakeArteldBin(t)
+
+	origDiscover := discoverArtelDaemon
+	origStart := startLocalDaemonFn
+	t.Cleanup(func() {
+		discoverArtelDaemon = origDiscover
+		startLocalDaemonFn = origStart
+	})
+
+	var starts atomic.Int32
+	startLocalDaemonFn = func(_ []string, _ string) error {
+		starts.Add(1)
+		return nil
+	}
+
+	srv401 := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "unauthorized", "message": "bad token"})
+	}))
+	defer srv401.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv401.URL), nil
+	}
+	var out, errOut bytes.Buffer
+	rc := runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "--arteld", fakeBin, "Fix bug"}, strings.NewReader("y\n"), &out, &errOut)
+	if rc != 1 || starts.Load() != 0 || !strings.Contains(errOut.String(), "401") {
+		t.Fatalf("401 must never start daemon: rc=%d starts=%d out=%q err=%q", rc, starts.Load(), out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return local.DaemonConnection{}, local.ErrDaemonDiscoveryNotFound
+	}
+	rc = runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "--data-dir", t.TempDir(), "--arteld", fakeBin, "Fix bug"}, strings.NewReader("n\n"), &out, &errOut)
+	if rc != 1 || starts.Load() != 0 || !strings.Contains(out.String(), fakeBin) || !strings.Contains(out.String(), "[Y/n]") {
+		t.Fatalf("declined start must print command and not start: rc=%d starts=%d out=%q err=%q", rc, starts.Load(), out.String(), errOut.String())
+	}
+}
+
+func TestArtelRunConfirmedLocalStartWhenStopped(t *testing.T) {
+	repoDir, _ := initTempGitRepoForArtelTest(t)
+	tokFile, _ := writePrivateOwnerToken(t)
+	fakeBin := writeFakeArteldBin(t)
+
+	origDiscover := discoverArtelDaemon
+	origStart := startLocalDaemonFn
+	t.Cleanup(func() {
+		discoverArtelDaemon = origDiscover
+		startLocalDaemonFn = origStart
+	})
+
+	projID := uuid.NewV4().String()
+	srvReady := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/v1/projects" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []app.ProjectSummary{{ID: projID, Name: "demo", RootPath: repoDir}}})
+		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: uuid.NewV4().String(), ShortID: 42, ProjectID: projID, State: "todo"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvReady.Close()
+
+	var starts atomic.Int32
+	var started atomic.Bool
+	startLocalDaemonFn = func(cmd []string, _ string) error {
+		starts.Add(1)
+		started.Store(true)
+		if len(cmd) < 3 || cmd[0] != "/usr/bin/env" || !strings.HasPrefix(cmd[1], "PATH=") {
+			t.Errorf("untrusted start command: %v", cmd)
+		}
+		return nil
+	}
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		if !started.Load() {
+			return local.DaemonConnection{}, local.ErrDaemonDiscoveryNotFound
+		}
+		return localtest.Daemon(t, srvReady.URL), nil
+	}
+	var out, errOut bytes.Buffer
+	rc := runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "--data-dir", t.TempDir(), "--arteld", fakeBin, "Fix bug"}, strings.NewReader("y\n"), &out, &errOut)
+	if rc != 0 || starts.Load() != 1 || !strings.Contains(out.String(), "#42 Задача принята.") {
+		t.Fatalf("confirmed start failed: rc=%d starts=%d out=%q err=%q", rc, starts.Load(), out.String(), errOut.String())
+	}
+}
+
+type runFixtureServer struct {
+	projID          string
+	repoDir         string
+	headSHA         string
+	mu              sync.Mutex
+	attached        bool
+	keysSeen        map[string]string
+	createCalls     atomic.Int32
+	forceConflict   atomic.Bool
+	lastStatusQuery string
+}
+
+func (f *runFixtureServer) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/v1/projects" && r.Method == http.MethodGet:
+			f.mu.Lock()
+			isAtt := f.attached
+			f.mu.Unlock()
+			items := []app.ProjectSummary{}
+			if isAtt {
+				items = append(items, app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.URL.Path == "/v1/acp/profiles":
+			_ = json.NewEncoder(w).Encode(app.ACPProfileCatalogResponse{
+				ACPConfigLoaded: true,
+				Profiles:        []acp.SafeRoleProfileSummary{{Name: "dev-pi", Version: strings.Repeat("a", 64)}},
+			})
+		case r.URL.Path == "/v1/projects/attach" && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.attached = true
+			f.keysSeen["attach"] = r.Header.Get("Idempotency-Key")
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"project": app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir}})
+		case r.URL.Path == "/v1/projects/"+f.projID+"/readiness":
+			_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
+				Ready:      true,
+				Project:    app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir},
+				Configured: app.ProjectConfiguredSummary{CoordinatorProfileConfigured: false, DeveloperProfileConfigured: true},
+			})
+		case r.URL.Path == "/acp/v1/requests" && r.Method == http.MethodPost:
+			f.handleCreate(w, r)
+		case r.URL.Path == "/v1/requests/by-number/7":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 7, RequestID: uuid.NewV4().String(), ProjectID: f.projID, State: "todo"})
+		case r.URL.Path == "/v1/kanban/tasks":
+			f.mu.Lock()
+			f.lastStatusQuery = r.URL.RawQuery
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
+				AsOf: time.Now().UTC().Format(time.RFC3339Nano),
+				Tasks: []store.KanbanTaskItem{{
+					ID: "req:1", Kind: "request", ProjectID: f.projID, ProjectName: "demo",
+					RequestID: uuid.NewV4().String(), RequestShortID: 7, RequestGoal: "Add widget",
+					RequestState: "todo", BoardStage: "waiting",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}
+}
+
+func (f *runFixtureServer) handleCreate(w http.ResponseWriter, r *http.Request) {
+	f.createCalls.Add(1)
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body["expected_head"] != f.headSHA || f.forceConflict.Load() {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(apiErrorBody{Code: "conflict", Message: "head drifted"})
+		return
+	}
+	f.mu.Lock()
+	f.keysSeen["create"] = r.Header.Get("Idempotency-Key")
+	f.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(domain.Request{ID: uuid.NewV4().String(), ShortID: 7, ProjectID: f.projID, State: "todo"})
+}
+
+func TestArtelRunAttachTeamGuardHeadConflictAndStatus(t *testing.T) {
+	repoDir, headSHA := initTempGitRepoForArtelTest(t)
+	tokFile, _ := writePrivateOwnerToken(t)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+
+	fx := &runFixtureServer{projID: uuid.NewV4().String(), repoDir: repoDir, headSHA: headSHA, keysSeen: map[string]string{}}
+	srv := localtest.NewServer(t, fx.handler())
+	defer srv.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv.URL), nil
+	}
+
+	var out, errOut bytes.Buffer
+	rc := runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "Add widget"}, strings.NewReader("y\nn\n"), &out, &errOut)
+	if rc != 0 || !strings.Contains(out.String(), "#7 Задача принята.") {
+		t.Fatalf("first run attach+create failed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	}
+	if fx.keysSeen["attach"] == "" || fx.keysSeen["create"] == "" || fx.keysSeen["attach"] == fx.keysSeen["create"] {
+		t.Fatalf("attach and create must use distinct idempotency keys: %+v", fx.keysSeen)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	beforeCalls := fx.createCalls.Load()
+	rc = runTaskCmd([]string{"--team", "--root", repoDir, "--token-file", tokFile, "Team task"}, strings.NewReader(""), &out, &errOut)
+	if rc != 1 || fx.createCalls.Load() != beforeCalls || !strings.Contains(errOut.String(), "координатора") {
+		t.Fatalf("--team without coordinator must fail before POST: rc=%d calls=%d->%d err=%q", rc, beforeCalls, fx.createCalls.Load(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	fx.forceConflict.Store(true)
+	rc = runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "Drift task"}, strings.NewReader(""), &out, &errOut)
+	if rc != 1 || !strings.Contains(errOut.String(), "409") {
+		t.Fatalf("expected 409 error, got rc=%d err=%q", rc, errOut.String())
+	}
+	fx.forceConflict.Store(false)
+
+	assertArtelStatusAndRefLookup(t, fx, repoDir, tokFile)
+}
+
+func assertArtelStatusAndRefLookup(t *testing.T, fx *runFixtureServer, repoDir, tokFile string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	rc := statusCmd([]string{"--root", repoDir, "--token-file", tokFile}, &out, &errOut)
+	if rc != 0 || !strings.Contains(out.String(), "#7") || !strings.Contains(fx.lastStatusQuery, "project_id="+fx.projID) || !strings.Contains(fx.lastStatusQuery, "closed=recent") {
+		t.Fatalf("status scoped failed: rc=%d q=%q out=%q err=%q", rc, fx.lastStatusQuery, out.String(), errOut.String())
+	}
+	out.Reset()
+	rc = statusCmd([]string{"--all", "--token-file", tokFile}, &out, &errOut)
+	if rc != 0 || strings.Contains(fx.lastStatusQuery, "project_id=") {
+		t.Fatalf("status --all failed: rc=%d q=%q out=%q", rc, fx.lastStatusQuery, out.String())
+	}
+
+	client, st, err := probeDaemon(t.Context(), "", tokFile)
+	if err != nil || st != daemonReady {
+		t.Fatalf("probeDaemon: st=%v err=%v", st, err)
+	}
+	defer client.close()
+	lookup, err := client.resolveRequestRef(t.Context(), "#7")
+	if err != nil || lookup.ShortID != 7 {
+		t.Fatalf("resolveRequestRef(#7)=%+v err=%v", lookup, err)
+	}
+}

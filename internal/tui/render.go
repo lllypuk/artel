@@ -569,10 +569,18 @@ func formatProjectStripEntry(p ProjectOverview, doneTruncated bool) (string, boo
 
 func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 	var all []styledLine
-	totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + len(s.Snapshot.DoneRequests)
-	if totalReqs == 0 {
+	visibleDoneCount := 0
+	if s.overviewClosedModeMatches() {
+		visibleDoneCount = len(s.Snapshot.DoneRequests)
+	}
+	totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + visibleDoneCount
+	if totalReqs == 0 && s.overviewClosedModeMatches() {
 		all = append(all, styledLine{text: " ЛЕНТА ЗАПРОСОВ", style: ansiBold})
-		all = append(all, styledLine{text: "  Запросов нет. Создайте запрос через artelctl requests create.", style: ansiDim})
+		if !s.ShowAllClosed {
+			all = append(all, styledLine{text: "  Активных и недавних задач (7д) нет. Нажмите z чтобы показать всю историю, или создайте запрос.", style: ansiDim})
+		} else {
+			all = append(all, styledLine{text: "  Запросов нет. Создайте запрос через artel run или artelctl requests create.", style: ansiDim})
+		}
 		return all
 	}
 
@@ -612,7 +620,12 @@ func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 		}
 	}
 
-	if len(s.Snapshot.DoneRequests) > 0 {
+	if !s.overviewClosedModeMatches() {
+		all = append(all, styledLine{
+			text:  fmt.Sprintf("  ЗАВЕРШЁННЫЕ (%s) — обновление данных… (z: 7д/все)", s.closedFilterLabel()),
+			style: ansiYellow,
+		})
+	} else if len(s.Snapshot.DoneRequests) > 0 {
 		marker := "▸"
 		hint := "Enter/c — раскрыть"
 		if s.DoneExpanded {

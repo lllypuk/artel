@@ -27,6 +27,7 @@ func (c *Client) FetchOverviewWithClosed(ctx context.Context, closed string) (Ov
 		return OverviewSnapshot{}, err
 	}
 	snap := c.snapshotFromOverviewReport(rep)
+	snap.ClosedMode = closed
 	snap.activityFetchedAt = activityFetchedAt
 	return snap, nil
 }

@@ -4,15 +4,9 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/lllypuk/artel/internal/local"
@@ -21,10 +15,6 @@ import (
 )
 
 const (
-	defaultEndpoint     = ""
-	defaultRefresh      = 2 * time.Second
-	minRefresh          = 100 * time.Millisecond
-	maxRefresh          = 60 * time.Second
 	artelReleaseVersion = version.Release
 	arteltuiVersion     = "arteltui " + artelReleaseVersion
 	arteltuiUsageText   = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] [--write] | --help | --version
@@ -44,6 +34,7 @@ const (
 Клавиши:
   ↑ / ↓, j / k         Выбор элемента или прокрутка деталей
   b / t                Открыть доску канбана задач (v — переключить Карточки / Запросы → Карточки)
+  z / я                Переключить показ закрытых задач (за 7 дней / все)
   i                    Открыть «Входящие» (вопросы владельцу, согласование плана, блокировки)
   f                    Открыть экран «Поток задач»
   a                    В режиме --write: ответить на вопрос или принять решение по плану с подтверждением
@@ -67,70 +58,13 @@ type cliOptions struct {
 }
 
 func parseArgs(args []string, out io.Writer) (opts cliOptions, handled bool, code int, errMsg string) {
-	if len(args) == 1 {
-		switch args[0] {
-		case "--help", "-h":
-			_, _ = fmt.Fprintln(out, arteltuiUsageText)
-			return opts, true, 0, ""
-		case "--version":
-			_, _ = fmt.Fprintln(out, arteltuiVersion)
-			return opts, true, 0, ""
-		}
-	}
-
-	opts = cliOptions{
-		endpoint: defaultEndpoint,
-		refresh:  defaultRefresh,
-	}
-	fs := flag.NewFlagSet("arteltui", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", defaultEndpoint, "local daemon URL")
-	fs.StringVar(&opts.tokenFile, "token-file", "", "private owner credential file")
-	fs.DurationVar(&opts.refresh, "refresh", defaultRefresh, "refresh interval")
-	fs.BoolVar(&opts.write, "write", false, "enable explicit owner write mode with confirmation")
-
-	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
-		_, _ = fmt.Fprintln(out, arteltuiUsageText)
-		return opts, true, 0, ""
-	} else if err != nil || fs.NArg() != 0 {
-		return opts, false, 2, "некорректные аргументы (используйте --help)"
-	}
-
-	var endpointSet, tokenSet bool
-	var emptyFlag string
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "endpoint":
-			endpointSet = true
-		case "token-file":
-			tokenSet = true
-		}
-		if emptyFlag == "" && f.Value.String() == "" {
-			emptyFlag = f.Name
-		}
-	})
-	if emptyFlag != "" {
-		return opts, false, 2, "флаг --" + emptyFlag + " требует непустое значение"
-	}
-
-	if !endpointSet {
-		if env := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")); env != "" {
-			opts.endpoint = env
-		}
-	}
-	if !tokenSet {
-		if env := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")); env != "" {
-			opts.tokenFile = env
-		}
-	}
-
-	if local.Endpoint(opts.endpoint) != nil {
-		return opts, false, 2, "некорректный --endpoint (ожидается адрес 127.0.0.1 с портом)"
-	}
-	if opts.refresh < minRefresh || opts.refresh > maxRefresh {
-		return opts, false, 2, "некорректный --refresh (допустимо от 100ms до 60s)"
-	}
-	return opts, false, 0, ""
+	shared, handled, code, errMsg := tui.ParseCLIArgs("arteltui", arteltuiVersion, arteltuiUsageText, args, out)
+	return cliOptions{
+		endpoint:  shared.Endpoint,
+		tokenFile: shared.TokenFile,
+		refresh:   shared.Refresh,
+		write:     shared.Write,
+	}, handled, code, errMsg
 }
 
 var (
@@ -147,59 +81,15 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "arteltui:", errMsg)
 		return code
 	}
-
-	paths, err := local.Resolve("", opts.tokenFile)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui: локальные пути недоступны")
-		return 1
-	}
-	token, err := local.ReadToken(paths.TokenFile)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui: файл токена владельца недоступен или небезопасен")
-		return 1
-	}
-
-	term, err := openTUITerminal(in, out)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
-		return 1
-	}
-	defer func() {
-		_ = term.Restore()
-	}()
-	failAfterOpen := func(msg string) int {
-		_ = term.Restore()
-		_, _ = fmt.Fprintln(errOut, "arteltui:", msg)
-		return 1
-	}
-
-	connection, err := discoverTUIDaemon(opts.endpoint)
-	if err != nil {
-		return failAfterOpen(err.Error())
-	}
-	client, err := tui.NewClientWithOptions(connection, token, opts.write)
-	if err != nil {
-		return failAfterOpen("не удалось создать HTTP-клиент")
-	}
-	defer client.Close()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
-
-	resizeCh := make(chan os.Signal, 4)
-	signal.Notify(resizeCh, syscall.SIGWINCH)
-	defer signal.Stop(resizeCh)
-
-	keys := tui.StartKeyReader(in)
-	if err := tui.Run(ctx, client, term, keys, resizeCh, tui.RunConfig{
-		RefreshInterval: opts.refresh,
-		WriteEnabled:    opts.write,
-		StartOnKanban:   true,
-		AppVersion:      "v" + artelReleaseVersion,
-	}); err != nil {
-		return failAfterOpen(err.Error())
-	}
-	return 0
+	return tui.RunCLIWithDeps(tui.CLIOptions{
+		AppName:       "arteltui",
+		Endpoint:      opts.endpoint,
+		TokenFile:     opts.tokenFile,
+		Refresh:       opts.refresh,
+		Write:         opts.write,
+		StartOnKanban: true,
+		AppVersion:    "v" + artelReleaseVersion,
+	}, in, out, errOut, openTUITerminal, discoverTUIDaemon)
 }
 
 func main() {

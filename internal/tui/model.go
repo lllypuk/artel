@@ -187,6 +187,7 @@ type RequestRow struct {
 // OverviewSnapshot holds the merged read-only overview across all active projects.
 type OverviewSnapshot struct {
 	FetchedAt          time.Time
+	ClosedMode         string // "recent" or "all" when fetched via FetchOverviewWithClosed; empty in legacy direct fixtures
 	activityFetchedAt  map[string]time.Time
 	ServerAsOf         string
 	Projects           []ProjectOverview
@@ -346,6 +347,13 @@ func (s *State) closedFilterLabel() string {
 	return "7д"
 }
 
+func (s *State) overviewClosedModeMatches() bool {
+	if s.Snapshot.ClosedMode == "" {
+		return true
+	}
+	return s.Snapshot.ClosedMode == s.closedFilterParam()
+}
+
 // SelectableRows returns the ordered selectable rows currently visible on ViewMain.
 func (s *State) SelectableRows() []SelectableRow {
 	rows := make([]SelectableRow, 0, len(s.Snapshot.Attention)+len(s.Snapshot.ActiveRequests)+len(s.Snapshot.QueuedRequests)+len(s.Snapshot.DoneRequests)+1)
@@ -373,7 +381,7 @@ func (s *State) SelectableRows() []SelectableRow {
 			Request: &req,
 		})
 	}
-	if len(s.Snapshot.DoneRequests) > 0 {
+	if len(s.Snapshot.DoneRequests) > 0 && s.overviewClosedModeMatches() {
 		rows = append(rows, SelectableRow{
 			Key:  "toggle:done",
 			Kind: "toggle_done",
@@ -1083,10 +1091,11 @@ func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	}
 	if matchRune(k, "zZяЯ") {
 		s.ShowAllClosed = !s.ShowAllClosed
+		s.ReconcileSelection()
 		return Action{Kind: ActionRefresh}
 	}
 	if matchRune(k, "cCсС") {
-		if len(s.Snapshot.DoneRequests) > 0 {
+		if len(s.Snapshot.DoneRequests) > 0 && s.overviewClosedModeMatches() {
 			s.DoneExpanded = !s.DoneExpanded
 			s.ReconcileSelection()
 		}

@@ -209,3 +209,42 @@ func TestRunnerClosedToggleZeroPostsAndPreservesOpenRequestAndWriteModal(t *test
 		t.Fatalf("refresh altered open ViewRequest/ViewConfirmWrite stack: %+v", st.Views)
 	}
 }
+
+func TestOverviewClosedModeMismatchHidesStaleDoneUntilRefreshSucceeds(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	s := NewState("http://127.0.0.1:7331")
+	s.ShowAllClosed = true
+	s.DoneExpanded = true
+	s.ApplySnapshot(OverviewSnapshot{
+		FetchedAt:  now,
+		ClosedMode: store.ClosedFilterAll,
+		DoneRequests: []RequestRow{{
+			Key: "req:old-10d", RequestID: kanbanReq1, ProjectName: "Alpha", Goal: "Old 10d task", State: "done",
+		}},
+	}, nil)
+	if len(s.SelectableRows()) != 2 {
+		t.Fatalf("expected toggle:done + old done row under closed=all, got %d", len(s.SelectableRows()))
+	}
+
+	// Switch all -> recent (7d); before fresh Overview arrives (or after 503 failure),
+	// stale 10d done task MUST NOT appear or remain selectable under the 7d header (#633).
+	act := s.HandleKey(Key{Code: KeyRune, Rune: 'z'}, 24)
+	if act.Kind != ActionRefresh || s.ShowAllClosed {
+		t.Fatalf("expected toggle to recent + refresh, got act=%+v all=%v", act, s.ShowAllClosed)
+	}
+	s.ApplySnapshot(OverviewSnapshot{}, ErrUnavailable)
+	if len(s.SelectableRows()) != 0 {
+		t.Fatalf("stale closed=all DoneRequests must not be selectable after switching to recent + 503: %+v", s.SelectableRows())
+	}
+	pendingFrame := Render(s, 100, 16, now)
+	if strings.Contains(pendingFrame, "Old 10d task") || !strings.Contains(pendingFrame, "обновление данных") {
+		t.Fatalf("stale old done task leaked under 7d label:\n%s", pendingFrame)
+	}
+
+	// Once recent snapshot arrives empty, render explains 7d filter instead of claiming no requests exist at all.
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now.Add(time.Second), ClosedMode: store.ClosedFilterRecent}, nil)
+	emptyRecentFrame := Render(s, 100, 16, now.Add(time.Second))
+	if !strings.Contains(emptyRecentFrame, "7д") || !strings.Contains(emptyRecentFrame, "z") {
+		t.Fatalf("empty recent overview must mention 7d filter and z toggle:\n%s", emptyRecentFrame)
+	}
+}

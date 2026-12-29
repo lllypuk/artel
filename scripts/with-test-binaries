@@ -13,7 +13,7 @@ if test "${1:-}" = "--build-only"; then
     scope="-X github.com/lllypuk/artel/internal/local.ownerLockBase=$ARTEL_TEST_BIN_DIR"
     go build -ldflags "$scope -X main.legacyAddress=127.0.0.1:0" \
         -o "$ARTEL_TEST_BIN_DIR/arteld" ./cmd/arteld
-    go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./tests/e2e/tlsfixture
+    go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./tests/e2e/tlsfixture
     exit 0
 fi
 ARTEL_TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-binaries.XXXXXXXX")
@@ -24,5 +24,5 @@ trap 'exit 143' TERM
 scope="-X github.com/lllypuk/artel/internal/local.ownerLockBase=$ARTEL_TEST_BIN_DIR"
 go build -ldflags "$scope -X main.legacyAddress=127.0.0.1:0" \
     -o "$ARTEL_TEST_BIN_DIR/arteld" ./cmd/arteld
-go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./tests/e2e/tlsfixture
+go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./tests/e2e/tlsfixture
 "$@"

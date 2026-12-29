@@ -13,6 +13,7 @@ build: preflight
 	go build -o build/bin/arteld ./cmd/arteld
 	go build -o build/bin/artelctl ./cmd/artelctl
 	go build -o build/bin/arteltui ./cmd/arteltui
+	go build -o build/bin/artel ./cmd/artel
 	go build -o build/bin/artel-efficiency ./cmd/artel-efficiency
 
 lint: preflight
