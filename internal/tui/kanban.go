@@ -487,29 +487,8 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	if act, handled := s.handleKanbanTasksQueryKey(t, k); handled {
 		return act
 	}
-	if matchRune(k, "vVмМ") {
-		t.toggleGroupByRequest()
-		return Action{Kind: ActionNone}
-	}
-	if matchRune(k, "iIшШ") {
-		return s.openInboxView()
-	}
-	if matchRune(k, "mMьЬ") {
-		return s.openMergeTrainView(t.ProjectID)
-	}
-	if s.WriteEnabled && matchRune(k, "aAфФ") && t.queryMatchesLoaded(s.KanbanTasksLimit) {
-		if task, ok := t.selectedTaskForAction(); ok && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
-			return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval)
-		}
-		return Action{Kind: ActionNone}
-	}
-	if k.Code == KeyEnter {
-		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
-			if task, ok := t.selectedTaskForAction(); ok {
-				return s.openRequestFromKanbanTask(task)
-			}
-		}
-		return Action{Kind: ActionNone}
+	if act, handled := s.handleKanbanTasksActionKey(t, k); handled {
+		return act
 	}
 	if !t.queryMatchesLoaded(s.KanbanTasksLimit) {
 		return Action{Kind: ActionNone}
@@ -529,6 +508,65 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	})
 	t.recordColumnsState(cols)
 	return Action{Kind: ActionNone}
+}
+
+func (s *State) handleKanbanTasksActionKey(t *KanbanTasksState, k Key) (Action, bool) {
+	switch {
+	case matchRune(k, "vVмМ"):
+		t.toggleGroupByRequest()
+		return Action{Kind: ActionNone}, true
+	case matchRune(k, "iIшШ"):
+		return s.openInboxView(), true
+	case matchRune(k, "mMьЬ"):
+		return s.openMergeTrainView(t.ProjectID), true
+	case matchRune(k, "dDвВ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, _, ok := t.selectedKanbanActionTarget(); ok {
+				return s.openRequestDiff(task.RequestID, task.RequestShortID, task.ProjectName), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	case k.Code == KeyEnter:
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, ok := t.selectedTaskForAction(); ok {
+				return s.openRequestFromKanbanTask(task), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	default:
+		return s.handleKanbanTasksWriteKey(t, k)
+	}
+}
+
+func (s *State) handleKanbanTasksWriteKey(t *KanbanTasksState, k Key) (Action, bool) {
+	if !s.WriteEnabled {
+		return Action{Kind: ActionNone}, false
+	}
+	switch {
+	case matchRune(k, "wWцЦ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, _, ok := t.selectedKanbanActionTarget(); ok && task.RequestState == "done" {
+				return s.openWriteModalForFollowUp(task.RequestID, task.ProjectName, task.RequestGoal), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	case matchRune(k, "sSыЫ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, isTreeParent, ok := t.selectedKanbanActionTarget(); ok && !isTreeParent && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
+				return s.openWriteModalForSwitchExecutor(task), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	case matchRune(k, "aAфФ"):
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, ok := t.selectedTaskForAction(); ok && !domain.IsRequestClosed(task.RequestState) && !task.UnknownProtocol {
+				return s.openWriteModalForRequest(task.RequestID, task.ProjectName, task.RequestGoal, task.PlanApproval), true
+			}
+		}
+		return Action{Kind: ActionNone}, true
+	default:
+		return Action{Kind: ActionNone}, false
+	}
 }
 
 func (s *State) handleKanbanTasksQueryKey(t *KanbanTasksState, k Key) (Action, bool) {

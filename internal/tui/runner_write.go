@@ -17,14 +17,12 @@ func (r *runner) startWriteLoad(opSeq, loadGen uint64) {
 	if m == nil {
 		return
 	}
-	kind := m.Kind
-	reqID := m.RequestID
-	decID := m.DecisionID
+	snap := *m
 	if loadGen == 0 {
-		loadGen = m.LoadGen
+		loadGen = snap.LoadGen
 	}
 	go func() {
-		res := r.loadWriteTarget(r.ctx, opSeq, loadGen, kind, reqID, decID)
+		res := r.loadWriteTarget(r.ctx, opSeq, loadGen, snap)
 		select {
 		case r.writeCh <- writeEvent{load: &res}:
 		case <-r.ctx.Done():
@@ -33,15 +31,17 @@ func (r *runner) startWriteLoad(opSeq, loadGen uint64) {
 }
 
 // loadWriteTarget fetches the authoritative live request state alongside the
-// targeted decision or latest proposal so closed requests and active plan gates
-// are detected on both initial open and 409 conflict reloads.
-func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, kind WriteActionKind, reqID, decID string) WriteLoadResult {
-	req, reqErr := r.client.GetRequest(ctx, reqID)
+// targeted decision, latest proposal, or follow-up/switch-executor metadata.
+func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, m WriteModalState) WriteLoadResult {
+	req, reqErr := r.client.GetRequest(ctx, m.RequestID)
 	if reqErr != nil {
 		return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: reqErr}
 	}
-	if kind == WriteKindAnswerDecision {
-		found, clipped, err := r.client.FindDecisionBounded(ctx, reqID, decID)
+	if m.Kind == WriteKindFollowUp || m.Kind == WriteKindSwitchExecutor {
+		return r.loadFollowUpOrSwitchTarget(ctx, opSeq, loadGen, m, req)
+	}
+	if m.Kind == WriteKindAnswerDecision {
+		found, clipped, err := r.client.FindDecisionBounded(ctx, m.RequestID, m.DecisionID)
 		if err != nil {
 			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: err}
 		}
@@ -55,7 +55,7 @@ func (r *runner) loadWriteTarget(ctx context.Context, opSeq, loadGen uint64, kin
 			HistoryClipped: clipped,
 		}
 	}
-	list, err := r.client.GetRequestProposals(ctx, reqID, true)
+	list, err := r.client.GetRequestProposals(ctx, m.RequestID, true)
 	if err != nil {
 		return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: err}
 	}
@@ -90,6 +90,16 @@ func (r *runner) startWriteSubmit(opSeq uint64) {
 		switch {
 		case snap.Kind == WriteKindAnswerDecision:
 			_, err = r.client.AnswerDecision(r.ctx, snap.RequestID, snap.DecisionID, snap.IdempotencyKey, snap.FrozenChoice)
+		case snap.Kind == WriteKindFollowUp:
+			_, err = r.client.CreateFollowUp(r.ctx, snap.RequestID, snap.IdempotencyKey, snap.FrozenNote)
+		case snap.Kind == WriteKindSwitchExecutor:
+			_, err = r.client.SwitchRequestExecutor(r.ctx, snap.RequestID, snap.IdempotencyKey, domain.SwitchExecutorInput{
+				Profile:              snap.FrozenProfile,
+				Version:              snap.FrozenProfileDigest,
+				CardID:               snap.FrozenCardID,
+				Role:                 snap.FrozenRole,
+				ExpectedBlockEventID: snap.FrozenBlockEventID,
+			})
 		case snap.Kind == WriteKindResearchRetry && snap.FrozenPath == "/acp/v1/requests/"+snap.RequestID+"/research-retry":
 			_, err = r.client.RetryRequestResearch(r.ctx, snap.RequestID, snap.IdempotencyKey, snap.FrozenVersion, snap.FrozenBlockID, snap.FrozenNote)
 		default:

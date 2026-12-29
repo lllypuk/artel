@@ -175,6 +175,22 @@ func TestArtelRun401AndDeclinedStartNeverLaunchDaemon(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
+	// Server returns 503/unexpected error on /healthz (not ErrDaemonDiscoveryNotFound / connection refused) -> NEVER offer/start daemon.
+	srvTimeout := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "timeout", "message": "gateway timeout"})
+	}))
+	defer srvTimeout.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srvTimeout.URL), nil
+	}
+	rc = runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "--arteld", fakeBin, "Fix bug"}, strings.NewReader("y\n"), &out, &errOut)
+	if rc != 1 || starts.Load() != 0 || strings.Contains(out.String(), "[Y/n]") {
+		t.Fatalf("timeout/504 must never offer or start daemon: rc=%d starts=%d out=%q err=%q", rc, starts.Load(), out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
 	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
 		return local.DaemonConnection{}, local.ErrDaemonDiscoveryNotFound
 	}

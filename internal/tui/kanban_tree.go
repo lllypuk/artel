@@ -197,6 +197,26 @@ func (t *KanbanTasksState) selectedTreeRow() (kanbanTreeRow, int, []kanbanTreeRo
 	return rows[0], 0, rows, true
 }
 
+func (t *KanbanTasksState) selectedKanbanActionTarget() (task store.KanbanTaskItem, isTreeParent bool, ok bool) {
+	if !t.GroupByRequest {
+		item, found := t.selectedTask()
+		return item, false, found
+	}
+	row, _, _, found := t.selectedTreeRow()
+	if !found {
+		return store.KanbanTaskItem{}, false, false
+	}
+	if row.Task != nil {
+		return *row.Task, false, true
+	}
+	if row.Group != nil {
+		// Parent request row with child cards (whether expanded or collapsed) is
+		// ambiguous for card-scoped mutations and MUST NOT fall back to PrimaryTask.
+		return row.Group.PrimaryTask, kanbanGroupShowsChildCards(row.Group), true
+	}
+	return store.KanbanTaskItem{}, false, false
+}
+
 func (t *KanbanTasksState) selectedTaskForAction() (store.KanbanTaskItem, bool) {
 	if !t.GroupByRequest {
 		return t.selectedTask()

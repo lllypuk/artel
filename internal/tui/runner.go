@@ -58,6 +58,7 @@ type detailResult struct {
 	requestMetricsStart  time.Time
 	attention            *AttentionDetail
 	request              *RequestDetail
+	requestDiff          *RequestDiffUpdate
 	report               *RequestReportDetail
 	cardCompare          *CardCompareDetail
 	cardHistory          *CardHistoryDetail
@@ -466,6 +467,8 @@ func requestViewTargetKey(action Action) string {
 	switch action.View {
 	case ViewRequest:
 		return "req:" + action.RequestID
+	case ViewRequestDiff:
+		return "diff:" + action.RequestID + ":" + action.DiffScope
 	case ViewRequestReport:
 		return "report:" + action.RequestID
 	case ViewCardCompare:
@@ -589,6 +592,8 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
 		r.launchRequestDetailFetch(detCtx, seq, next)
+	case ViewRequestDiff:
+		r.launchRequestDiffFetch(detCtx, seq, next)
 	case ViewRequestReport:
 		r.launchRequestReportFetch(detCtx, seq, next)
 	case ViewCardCompare:
@@ -2306,6 +2311,9 @@ func (r *runner) applyDetailResultPayload(det detailResult) {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
 		r.recordAcceptanceRetryResult(det.acceptance, det.fetchedMetrics, det.fetchedReviews, det.fetchedHistory)
 		r.state.ApplyRequestAcceptance(*det.acceptance)
+	}
+	if det.requestDiff != nil {
+		r.state.ApplyRequestDiff(*det.requestDiff)
 	}
 	if det.kanbanTasks != nil {
 		r.applyKanbanTasksDetailResult(det.kanbanTasks)

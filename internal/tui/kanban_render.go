@@ -1106,7 +1106,7 @@ func countUnsatisfiedCardDeps(deps []store.KanbanCardDependency) int {
 func formatKanbanTasksFooter(t *KanbanTasksState, writeEnabled bool, width int) string {
 	writeHint := ""
 	if writeEnabled {
-		writeHint = " · a ответить"
+		writeHint = " · w/s/a запись"
 	}
 	closedHint := "z закр:7д"
 	if t != nil && t.effectiveClosed() == store.ClosedFilterAll {
@@ -1115,16 +1115,14 @@ func formatKanbanTasksFooter(t *KanbanTasksState, writeEnabled bool, width int) 
 	var candidates []string
 	if t != nil && t.GroupByRequest {
 		candidates = []string{
-			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · " + closedHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · " + closedHint + " · i вход. · f проект · [/] стр. · Esc · r · ? · q",
-			" ↑/↓ · ←/→ · v кол. · Enter · " + closedHint + " · i · f пр. · [/] · Esc · q",
+			" ↑/↓ выбор · ←/→ свернуть · v колонки · d diff · Enter детали" + writeHint + " · " + closedHint + " · i вход. · f проект · [/] стр. · Esc · q",
+			" ↑/↓ · ←/→ · v кол. · d diff · Enter" + writeHint + " · " + closedHint + " · i · f пр. · [/] · Esc · q",
 		}
 	} else {
 		candidates = []string{
-			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали" + writeHint + " · " + closedHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ←/→ колонки · ↑/↓ выбор · v дерево · Enter детали" + writeHint + " · " + closedHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ←/→ кол. · ↑/↓ · v дерево · Enter · " + closedHint + " · i вход. · f пр. · [/] · Esc · q",
-			" ←/→ · ↑/↓ · v · Enter · " + closedHint + " · i · f · [/] · Esc · q",
+			" ←/→ колонки · ↑/↓ выбор · v дерево · d diff · Enter детали" + writeHint + " · " + closedHint + " · i вход. · f проект · [/] стр. · Esc · q",
+			" ←/→ кол. · ↑/↓ · v дерево · d diff · Enter" + writeHint + " · " + closedHint + " · i · f пр. · [/] · Esc · q",
+			" ←/→ · ↑/↓ · v · d · Enter · " + closedHint + " · i · f · [/] · Esc · q",
 		}
 	}
 	for _, c := range candidates {

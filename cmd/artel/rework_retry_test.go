@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
+)
+
+func TestArtelReworkStrictDoneOnlyAndZeroPostOnOpenOrBlocked(t *testing.T) {
+	tokFile, _ := writePrivateOwnerToken(t)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+
+	projID := uuid.NewV4().String()
+	doneReqID := uuid.NewV4().String()
+	openReqID := uuid.NewV4().String()
+	extReqID := uuid.NewV4().String()
+	rev := strings.Repeat("a", 40)
+
+	var postCalls atomic.Int32
+	var lastGoal string
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+		}
+		switch r.URL.Path {
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []app.ProjectSummary{}})
+		case "/v1/requests/by-number/10":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 10, RequestID: openReqID, ProjectID: projID, State: "in_progress"})
+		case "/v1/requests/by-number/11":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 11, RequestID: extReqID, ProjectID: projID, State: domain.RequestClosedExternal})
+		case "/v1/requests/by-number/12":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 12, RequestID: doneReqID, ProjectID: projID, State: "done"})
+		case "/acp/v1/requests/" + openReqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: openReqID, ShortID: 10, ProjectID: projID, State: "in_progress"})
+		case "/acp/v1/requests/" + extReqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: extReqID, ShortID: 11, ProjectID: projID, State: domain.RequestClosedExternal})
+		case "/acp/v1/requests/" + doneReqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: doneReqID, ShortID: 12, ProjectID: projID, State: "done",
+				Result: &domain.RequestResult{Revision: rev},
+			})
+		case "/acp/v1/requests/" + doneReqID + "/follow-up":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastGoal = body["goal"]
+			_ = json.NewEncoder(w).Encode(domain.FollowUpCreateResult{
+				Request: domain.Request{ID: uuid.NewV4().String(), ShortID: 13, ProjectID: projID, State: "todo"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv.URL), nil
+	}
+
+	assertReworkOutcomes(t, tokFile, &postCalls, &lastGoal)
+}
+
+func assertReworkOutcomes(t *testing.T, tokFile string, postCalls *atomic.Int32, lastGoal *string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	rc := reworkCmd([]string{"--token-file", tokFile, "10", "Поправь ещё тест"}, &out, &errOut)
+	if rc != 1 || postCalls.Load() != 0 || !strings.Contains(errOut.String(), "requests message") || !strings.Contains(errOut.String(), "не является нейтральной заметкой") {
+		t.Fatalf("open task rework must send 0 POSTs and print wake warning: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	rc = reworkCmd([]string{"--token-file", tokFile, "11", "Доработай"}, &out, &errOut)
+	if rc != 1 || postCalls.Load() != 0 {
+		t.Fatalf("closed_external rework must send 0 POSTs: rc=%d posts=%d err=%q", rc, postCalls.Load(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	rc = reworkCmd([]string{"--token-file", tokFile, "#12", "Добавь проверку"}, &out, &errOut)
+	if rc != 0 || postCalls.Load() != 1 || *lastGoal != "Добавь проверку" || !strings.Contains(out.String(), "#13") {
+		t.Fatalf("done rework failed: rc=%d posts=%d goal=%q out=%q err=%q", rc, postCalls.Load(), *lastGoal, out.String(), errOut.String())
+	}
+}
+
+func TestArtelRetryMultiCardGuardBlockEventIDAndNoAutoRetryOn409(t *testing.T) {
+	tokFile, _ := writePrivateOwnerToken(t)
+	origDiscover := discoverArtelDaemon
+	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
+
+	projID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	card1 := uuid.NewV4().String()
+	card2 := uuid.NewV4().String()
+	evA := uuid.NewV4().String()
+	evB := uuid.NewV4().String()
+
+	var switchCalls atomic.Int32
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []app.ProjectSummary{}})
+		case "/v1/acp/profiles":
+			_ = json.NewEncoder(w).Encode(app.ACPProfileCatalogResponse{
+				ACPConfigLoaded: true,
+				Profiles:        []acp.SafeRoleProfileSummary{{Name: "dev-alt", Version: strings.Repeat("b", 64)}},
+			})
+		case "/v1/requests/by-number/20":
+			_ = json.NewEncoder(w).Encode(domain.RequestNumberLookup{ShortID: 20, RequestID: reqID, ProjectID: projID, State: "in_progress"})
+		case "/acp/v1/requests/" + reqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: reqID, ShortID: 20, ProjectID: projID, State: "in_progress"})
+		case "/acp/v1/requests/" + reqID + "/cards":
+			c1, _ := json.Marshal(domain.RequestCard{ID: card1, RequestID: reqID, Title: "Backend"})
+			c2, _ := json.Marshal(domain.RequestCard{ID: card2, RequestID: reqID, Title: "Frontend"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []json.RawMessage{c1, c2}, "next_after": 0})
+		case "/acp/v1/requests/" + reqID + "/switch-executor":
+			switchCalls.Add(1)
+			var in domain.SwitchExecutorInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.ExpectedBlockEventID != evB {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(apiErrorBody{Code: "conflict", Message: "expected_block_event_id mismatch (block changed A->B)"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(domain.SwitchExecutorResult{
+				ID:                    uuid.NewV4().String(),
+				Override:              domain.RequestProfileOverride{ScopeKind: "participant", ScopeValue: card1, ProfileName: in.Profile, AttemptNo: 2},
+				UnblockedParticipants: []string{card1},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) {
+		return localtest.Daemon(t, srv.URL), nil
+	}
+
+	// 1. Multi-card request without --card or --role -> exit 2 BEFORE any POST!
+	var out, errOut bytes.Buffer
+	rc := retryCmd([]string{"--token-file", tokFile, "--agent", "dev-alt", "20"}, &out, &errOut)
+	if rc != 2 || switchCalls.Load() != 0 || !strings.Contains(errOut.String(), "--card") {
+		t.Fatalf("multi-card retry without --card/--role must reject before POST: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
+	}
+
+	// 2. Stale block_event_id A when current block is B -> HTTP 409, NO automatic retry (exactly 1 POST).
+	out.Reset()
+	errOut.Reset()
+	rc = retryCmd([]string{"--token-file", tokFile, "--agent", "dev-alt", "--card", card1, "--block-event-id", evA, "20"}, &out, &errOut)
+	if rc != 1 || switchCalls.Load() != 1 || !strings.Contains(errOut.String(), "409") {
+		t.Fatalf("stale block_event_id must fail 409 without auto-retry: rc=%d calls=%d err=%q", rc, switchCalls.Load(), errOut.String())
+	}
+
+	// 3. Matching block_event_id B + explicit --card -> succeeds.
+	out.Reset()
+	errOut.Reset()
+	rc = retryCmd([]string{"--token-file", tokFile, "--agent", "dev-alt", "--card", card1, "--block-event-id", evB, "20"}, &out, &errOut)
+	if rc != 0 || switchCalls.Load() != 2 || !strings.Contains(out.String(), "dev-alt") {
+		t.Fatalf("valid retry failed: rc=%d calls=%d out=%q err=%q", rc, switchCalls.Load(), out.String(), errOut.String())
+	}
+}

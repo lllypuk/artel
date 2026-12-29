@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const reworkUsageText = `Использование: artel rework N "Комментарий" [--request-id UUID] [--endpoint URL] [--token-file PATH]
+
+Создаёт follow-up задачу от завершённой (done) задачи #N с проверенной ревизией.
+Для открытых/заблокированных задач НЕ отправляет скрытых POST-запросов:
+показывает доступные действия и предупреждает о последствиях wake-сообщений.`
+
+func reworkCmd(args []string, out, errOut io.Writer) int {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		_, _ = fmt.Fprintln(out, reworkUsageText)
+		return 0
+	}
+	fs := flag.NewFlagSet("artel rework", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	requestID := fs.String("request-id", "", "explicit idempotency UUID for recovery")
+	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local daemon URL")
+	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")), "owner token file")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 2 || strings.TrimSpace(fs.Arg(1)) == "" {
+		_, _ = fmt.Fprintln(errOut, `artel rework: ожидается artel rework N "Комментарий" (используйте artel rework --help)`)
+		return 2
+	}
+	if *endpoint != "" && local.Endpoint(*endpoint) != nil {
+		_, _ = fmt.Fprintln(errOut, "artel rework: некорректный --endpoint")
+		return 2
+	}
+	if *requestID != "" {
+		if parsed, err := uuid.Parse(*requestID); err != nil || parsed.String() != *requestID {
+			_, _ = fmt.Fprintln(errOut, "artel rework: --request-id должен быть каноническим UUID")
+			return 2
+		}
+	}
+
+	ctx := context.Background()
+	client, state, err := probeDaemon(ctx, *endpoint, *tokenFile)
+	if state != daemonReady {
+		_, _ = fmt.Fprintf(errOut, "artel rework: %v\n", err)
+		return 1
+	}
+	defer client.close()
+
+	ref, err := client.resolveRequestRef(ctx, fs.Arg(0))
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel rework: %v\n", err)
+		return 1
+	}
+	var req domain.Request
+	if err := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID, &req); err != nil {
+		_, _ = fmt.Fprintf(errOut, "artel rework: %v\n", err)
+		return 1
+	}
+	label := formatRefLabel(ref)
+	comment := strings.TrimSpace(fs.Arg(1))
+
+	// Strict v0.8.0 contract: artel rework works ONLY for done -> follow-up.
+	// Open/blocked tasks NEVER send any POST (no hidden message/move).
+	if req.State != "done" {
+		if domain.IsRequestClosed(req.State) {
+			_, _ = fmt.Fprintf(errOut, "artel rework: задача %s закрыта в состоянии %s без локальной проверенной ревизии; создайте новую задачу через artel run.\n", label, req.State)
+			return 1
+		}
+		_, _ = fmt.Fprintf(errOut, "artel rework: задача %s ещё открыта (state=%s). artel rework работает строго для завершённых задач (done → follow-up) и не отправлял POST.\n", label, req.State)
+		_, _ = fmt.Fprintln(errOut, "Доступные действия:")
+		_, _ = fmt.Fprintf(errOut, "  • Проверить состояние: artel status / artelctl requests show --request %s\n", req.ID)
+		_, _ = fmt.Fprintf(errOut, "  • Переключить агента при ACP-блоке: artel retry %s --agent <профиль>\n", label)
+		_, _ = fmt.Fprintf(errOut, "  • Отправить инструкцию вручную: artelctl requests message --request %s --recipient <участник> --text \"...\"\n", req.ID)
+		_, _ = fmt.Fprintln(errOut, "Внимание: requests message не является нейтральной заметкой — он снимает текущий блок, сбрасывает backoff и будит платный ход агента без expected_block_event_id.")
+		return 1
+	}
+	if req.Result == nil || !isHexRevision(req.Result.Revision) {
+		_, _ = fmt.Fprintf(errOut, "artel rework: у задачи %s отсутствует проверенная ревизия результата; follow-up невозможен.\n", label)
+		return 1
+	}
+
+	return submitReworkFollowUp(ctx, client, req, label, comment, *requestID, out, errOut)
+}
+
+func submitReworkFollowUp(ctx context.Context, client *artelClient, req domain.Request, label, comment, explicitKey string, out, errOut io.Writer) int {
+	key := explicitKey
+	if key == "" {
+		key = uuid.NewV4().String()
+	}
+	var fu domain.FollowUpCreateResult
+	if err := client.postJSON(ctx, "/acp/v1/requests/"+req.ID+"/follow-up", key, map[string]any{"goal": comment}, &fu); err != nil {
+		var stErr *apiHTTPStatusError
+		if errors.As(err, &stErr) {
+			if stErr.Status == http.StatusConflict {
+				_, _ = fmt.Fprintf(errOut, "artel rework: конфликт (HTTP 409): %s\n", stErr.Message)
+				return 1
+			}
+			_, _ = fmt.Fprintf(errOut, "artel rework: ошибка создания follow-up: %v\n", stErr)
+			return 1
+		}
+		_, _ = fmt.Fprintf(errOut, "artel rework: потерян ответ от arteld (%v). Для безопасного повтора выполните:\n", err)
+		_, _ = fmt.Fprintf(errOut, "  artel rework --request-id %s %s %q\n", key, req.ID, comment)
+		return 1
+	}
+	childLabel := fu.Request.ID
+	if fu.Request.ShortID > 0 {
+		childLabel = fmt.Sprintf("#%d", fu.Request.ShortID)
+	}
+	_, _ = fmt.Fprintf(out, "%s Создан follow-up от задачи %s.\n", childLabel, label)
+	return 0
+}

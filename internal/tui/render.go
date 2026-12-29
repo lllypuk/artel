@@ -168,6 +168,8 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 		return renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
 		return renderRequestDetailBody(s, cur, width, bodyHeight, now)
+	case ViewRequestDiff:
+		return renderRequestDiffBody(s, cur, width, bodyHeight)
 	case ViewRequestReport:
 		return renderRequestReportBody(s, cur, width, bodyHeight)
 	case ViewCardCompare:
@@ -317,6 +319,8 @@ func renderFooter(s *State, width int) styledLine {
 		return formatAttentionFooter(s, cur, width)
 	case ViewRequest:
 		return formatRequestFooter(s, cur, width)
+	case ViewRequestDiff:
+		return styledLine{text: formatRequestDiffFooter(cur.RequestDiff, width), style: ansiReverse}
 	case ViewRequestReport:
 		return styledLine{text: formatReportFooter(width), style: ansiReverse}
 	case ViewCardCompare:
@@ -349,7 +353,7 @@ func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
 			extra += " · a ответить"
 		}
 	}
-	return styledLine{text: Truncate(" ↑/↓ прокрутка · t/Enter время и ревью"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
+	return styledLine{text: Truncate(" ↑/↓ прокрутка · d diff · t/Enter время и ревью"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
 }
 
 func renderMainBody(s *State, width, bodyHeight int) []styledLine {
@@ -1268,6 +1272,9 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  ↑ / ↓ или j / k    — выбор карточки/запроса (PgUp/Dn, Home/g, End/G)",
 		"  Tab                — переход к следующей непустой колонке",
 		"  Enter              — открыть детали запроса выбранной задачи",
+		"  d / в              — открыть unified diff задачи (c — локальный/цепочка)",
+		"  z / я              — переключить показ закрытых задач (за 7 дней / все)",
+		"  w / s / a          — только с --write: follow-up (done) / сменить агента / ответить",
 		"  f                  — переключить фильтр проекта",
 		"  i                  — открыть «Входящие»",
 		"  m                  — открыть экран «Очередь MR»",

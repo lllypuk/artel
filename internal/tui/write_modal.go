@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -18,6 +19,8 @@ const (
 	WriteKindAnswerDecision WriteActionKind = "answer_decision"
 	WriteKindPlanDecision   WriteActionKind = "plan_decision"
 	WriteKindResearchRetry  WriteActionKind = "research_retry"
+	WriteKindFollowUp       WriteActionKind = "follow_up"
+	WriteKindSwitchExecutor WriteActionKind = "switch_executor"
 )
 
 // WriteModalStage tracks the explicit multi-step confirmation and reconciliation lifecycle.
@@ -56,6 +59,12 @@ type WriteModalState struct {
 	ExpectedStatus  string
 	ExpectedBlockID string
 
+	// Target fields for Kanban follow-up (w) and switch-executor (s) actions.
+	TargetCardID       string
+	TargetRole         string
+	TargetBlockEventID string
+	SwitchProfiles     []acp.SafeRoleProfileSummary
+
 	// Loaded target detail for user inspection.
 	Decision                *domain.RequestDecision
 	PlanApproval            *domain.RequestPlanApproval
@@ -74,15 +83,20 @@ type WriteModalState struct {
 
 	// Immutable submission payload locked at Confirm (reused verbatim on retry
 	// after receipt verification; NEVER regenerated while uncertain).
-	IdempotencyKey     string
-	FrozenMethod       string
-	FrozenPath         string
-	FrozenChoice       string
-	FrozenPlanDecision string
-	FrozenNote         string
-	FrozenVersion      int64
-	FrozenStatus       string
-	FrozenBlockID      string
+	IdempotencyKey      string
+	FrozenMethod        string
+	FrozenPath          string
+	FrozenChoice        string
+	FrozenPlanDecision  string
+	FrozenNote          string
+	FrozenVersion       int64
+	FrozenStatus        string
+	FrozenBlockID       string
+	FrozenProfile       string
+	FrozenProfileDigest string
+	FrozenCardID        string
+	FrozenRole          string
+	FrozenBlockEventID  string
 
 	StatusMessage   string
 	ErrorMessage    string
@@ -91,15 +105,18 @@ type WriteModalState struct {
 
 // WriteLoadResult carries the fresh target details loaded for ViewConfirmWrite.
 type WriteLoadResult struct {
-	OpSeq          uint64
-	LoadGen        uint64
-	Decision       *domain.RequestDecision
-	PlanApproval   *domain.RequestPlanApproval
-	Proposal       *domain.RequestProposal
-	RequestState   string
-	RequestGoal    string
-	HistoryClipped bool
-	Err            error
+	OpSeq              uint64
+	LoadGen            uint64
+	Decision           *domain.RequestDecision
+	PlanApproval       *domain.RequestPlanApproval
+	Proposal           *domain.RequestProposal
+	RequestState       string
+	RequestGoal        string
+	RequestResult      *domain.RequestResult
+	Profiles           []acp.SafeRoleProfileSummary
+	ActiveBlockEventID string
+	HistoryClipped     bool
+	Err                error
 }
 
 // WriteSubmitResult carries the outcome of one POST owner mutation.
@@ -345,6 +362,10 @@ func (s *State) ApplyWriteLoadResult(res WriteLoadResult) {
 		m.Stage = WriteStageError
 		m.ErrorMessage = "Не удалось загрузить данные цели: " + errRU
 		s.resetWriteModalScroll(m.OpSeq)
+		return
+	}
+	if m.Kind == WriteKindFollowUp || m.Kind == WriteKindSwitchExecutor {
+		s.applyKanbanActionWriteLoad(m, res, prevStage)
 		return
 	}
 	m.RequestClosed = domain.IsRequestClosed(res.RequestState)
@@ -784,10 +805,16 @@ func (s *State) handleWriteSelectKey(cur *ViewFrame, m *WriteModalState, k Key, 
 		cur.scrollToEnd = true
 		return Action{Kind: ActionNone}
 	}
-	if m.Kind == WriteKindAnswerDecision {
+	switch m.Kind {
+	case WriteKindAnswerDecision:
 		return s.handleSelectDecisionKey(cur, m, k)
+	case WriteKindFollowUp:
+		return s.handleSelectFollowUpKey(cur, m, k)
+	case WriteKindSwitchExecutor:
+		return s.handleSelectSwitchExecutorKey(cur, m, k)
+	default:
+		return s.handleSelectPlanKey(cur, m, k)
 	}
-	return s.handleSelectPlanKey(cur, m, k)
 }
 
 func (s *State) handleSelectDecisionKey(cur *ViewFrame, m *WriteModalState, k Key) Action {
@@ -927,6 +954,20 @@ func (m *WriteModalState) lockSubmissionPayload() {
 		m.IdempotencyKey = uuid.NewV4().String()
 	}
 	switch {
+	case m.Kind == WriteKindFollowUp:
+		m.FrozenMethod = "POST"
+		m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/follow-up"
+		m.FrozenNote = strings.TrimSpace(m.Note)
+	case m.Kind == WriteKindSwitchExecutor:
+		m.FrozenMethod = "POST"
+		m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/switch-executor"
+		m.FrozenCardID = m.TargetCardID
+		m.FrozenRole = m.TargetRole
+		m.FrozenBlockEventID = m.TargetBlockEventID
+		if m.SelectedOptionIdx >= 0 && m.SelectedOptionIdx < len(m.SwitchProfiles) {
+			m.FrozenProfile = m.SwitchProfiles[m.SelectedOptionIdx].Name
+			m.FrozenProfileDigest = m.SwitchProfiles[m.SelectedOptionIdx].Version
+		}
 	case m.Kind == WriteKindAnswerDecision:
 		m.FrozenMethod = "ACP"
 		m.FrozenPath = "answer"
@@ -1030,12 +1071,19 @@ func writeModalTitleRU(m *WriteModalState) string {
 		return "Ответ на вопрос " + ShortID(m.DecisionID)
 	case WriteKindResearchRetry:
 		return fmt.Sprintf("Заблокированное исследование плана (v%d)", m.ExpectedVersion)
+	case WriteKindFollowUp:
+		return "Создание follow-up от завершённой задачи"
+	case WriteKindSwitchExecutor:
+		return "Переключение исполнителя (switch-executor)"
 	default:
 		return fmt.Sprintf("Согласование плана (v%d)", m.ExpectedVersion)
 	}
 }
 
 func appendWriteSelectLines(lines []styledLine, m *WriteModalState, width int, sec string) []styledLine {
+	if m.Kind == WriteKindFollowUp || m.Kind == WriteKindSwitchExecutor {
+		return appendKanbanActionSelectLines(lines, m, width, sec)
+	}
 	if m.Kind == WriteKindAnswerDecision && m.Decision != nil {
 		if m.Decision.Scope != "" {
 			lines = appendWrappedSection(lines, "Область решения:", m.Decision.Scope, width, "", sec)
@@ -1148,6 +1196,9 @@ func appendWriteConfirmLines(lines []styledLine, m *WriteModalState, width int, 
 		styledLine{text: "  [y / Enter] Подтвердить и отправить   ·   [Esc] Назад без отправки", style: ansiBoldCyn},
 		styledLine{text: fmt.Sprintf("  Запрос: %s", m.RequestID)},
 	)
+	if m.Kind == WriteKindFollowUp || m.Kind == WriteKindSwitchExecutor {
+		return appendKanbanActionConfirmLines(lines, m, width, sec)
+	}
 	if m.Kind == WriteKindAnswerDecision && m.Decision != nil {
 		choice := ""
 		if m.SelectedOptionIdx >= 0 && m.SelectedOptionIdx < len(m.Decision.Options) {
@@ -1238,6 +1289,20 @@ func formatWriteModalFooter(m *WriteModalState, width int) string {
 			switch {
 			case m.EditingNote:
 				text = " Ввод комментария · Enter/Esc завершить ввод · Backspace удалить"
+			case m.Kind == WriteKindFollowUp:
+				m.FrozenMethod = "POST"
+				m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/follow-up"
+				m.FrozenNote = strings.TrimSpace(m.Note)
+			case m.Kind == WriteKindSwitchExecutor:
+				m.FrozenMethod = "POST"
+				m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/switch-executor"
+				m.FrozenCardID = m.TargetCardID
+				m.FrozenRole = m.TargetRole
+				m.FrozenBlockEventID = m.TargetBlockEventID
+				if m.SelectedOptionIdx >= 0 && m.SelectedOptionIdx < len(m.SwitchProfiles) {
+					m.FrozenProfile = m.SwitchProfiles[m.SelectedOptionIdx].Name
+					m.FrozenProfileDigest = m.SwitchProfiles[m.SelectedOptionIdx].Version
+				}
 			case m.Kind == WriteKindAnswerDecision:
 				text = " ↑/↓ или 1..9 вариант · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
 			default:

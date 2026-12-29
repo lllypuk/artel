@@ -39,6 +39,7 @@ const (
 	ViewConfirmWrite      ViewKind = "confirm_write"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
+	ViewRequestDiff       ViewKind = "request_diff"
 	ViewRequestReport     ViewKind = "request_report"
 	ViewCardCompare       ViewKind = "card_compare"
 	ViewCardHistory       ViewKind = "card_history"
@@ -100,6 +101,7 @@ type Action struct {
 	After            string
 	Limit            int
 	Closed           string
+	DiffScope        string
 	FlowParams       *FlowFetchParams
 	MergeTrainParams *MergeTrainFetchParams
 	WriteOpSeq       uint64
@@ -283,6 +285,7 @@ type ViewFrame struct {
 	WriteModal   *WriteModalState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
+	RequestDiff  *RequestDiffDetail
 	Report       *RequestReportDetail
 	CardCompare  *CardCompareDetail
 	CardHistory  *CardHistoryDetail
@@ -1059,6 +1062,8 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
 		return s.handleRequestKey(k, pageHeight)
+	case ViewRequestDiff:
+		return s.handleRequestDiffKey(k, pageHeight)
 	case ViewRequestReport:
 		return s.handleRequestReportKey(k, pageHeight)
 	case ViewCardCompare:
@@ -1339,6 +1344,13 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	}
 	if k.Code == KeyEnter || matchRune(k, "tTеЕ") {
 		return s.openRequestReport(cur)
+	}
+	if matchRune(k, "dDвВ") && cur.Request != nil {
+		var shortID int64
+		if cur.Request.Request != nil {
+			shortID = cur.Request.Request.ShortID
+		}
+		return s.openRequestDiff(cur.Request.RequestID, shortID, cur.Request.ProjectName)
 	}
 	if matchRune(k, "oOщЩ") {
 		return s.openAttentionFromRequest(cur)

@@ -56,6 +56,10 @@ func runArtel(args []string, in, out *os.File, errOut io.Writer) int {
 			return diffCmd(args[1:], out, errOut)
 		case "accept":
 			return acceptCmd(args[1:], out, errOut)
+		case "rework":
+			return reworkCmd(args[1:], out, errOut)
+		case "retry":
+			return retryCmd(args[1:], out, errOut)
 		case "help":
 			_, _ = fmt.Fprintln(out, artelUsageText)
 			return 0
