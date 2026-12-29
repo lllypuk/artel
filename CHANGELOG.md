@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.1](https://github.com/lllypuk/artel/releases/tag/v0.8.1) - 2026-12-30
+
 ### Added
 
 - **Unique unified monotonic `#N` numbering for Kanban cards and requests (schema v46):**
