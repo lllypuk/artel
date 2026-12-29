@@ -17,7 +17,7 @@ import (
 const artelUsageText = `Использование:
   artel [флаги TUI]                        Открыть встроенную доску канбана задач
   artel run [флаги] "Текст задачи"         Поставить задачу в текущем Git-репозитории
-  artel status [--all] [--closed 7d|all]   Краткая сводка очереди задач с номерами #N
+  artel status [--all] [--closed recent|all]  Краткая сводка очереди задач с номерами #N
   artel diff N [--chain]                   Показать проверенный unified patch задачи #N
   artel accept N                           Показать безопасную Git-команду слияния задачи #N (только чтение)
   artel rework N "Комментарий"             Создать follow-up от завершённой задачи #N

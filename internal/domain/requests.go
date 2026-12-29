@@ -136,6 +136,7 @@ type Request struct {
 	ExternalClosure       *ExternalRequestClosure        `json:"external_closure,omitempty"`
 	ProfileOverrides      []RequestProfileOverride       `json:"profile_overrides,omitempty"`
 	ActiveCandidateCommit *RequestCandidateCommitSummary `json:"active_candidate_commit,omitempty"`
+	DeliveryStage         string                         `json:"delivery_stage,omitempty"`
 	CreatedAt             string                         `json:"created_at"`
 }
 

@@ -1044,6 +1044,9 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	case ViewRequest:
 		r.refreshOpenRequestDetail(cur.Request, manual)
 		r.maybeStartRequestFilesFetch(manual)
+	case ViewRequestDiff:
+		r.cancelFilesFetch()
+		r.refreshOpenRequestDiff(cur.RequestDiff, manual)
 	case ViewRequestReport:
 		r.cancelFilesFetch()
 		r.refreshOpenRequestReport(cur.Report, manual)
@@ -1221,7 +1224,28 @@ func (r *runner) requestMetaNeedsPoll(req *RequestDetail) bool {
 	}
 	state := req.Request.State
 	r.state.syncRequestStateFromSnapshot(req.RequestID, &state)
-	return !domain.IsRequestClosed(state)
+	if !domain.IsRequestClosed(state) {
+		return true
+	}
+	return state == "done" && req.DeliveryStage != domain.KanbanDeliveryStageDelivered
+}
+
+func (r *runner) refreshOpenRequestDiff(diff *RequestDiffDetail, manual bool) {
+	if diff == nil || diff.RequestID == "" {
+		return
+	}
+	scope := diff.Scope
+	if scope == "" {
+		scope = "local"
+	}
+	act := Action{Kind: ActionFetchDetail, View: ViewRequestDiff, RequestID: diff.RequestID, DiffScope: scope}
+	target := actionTargetKey(act)
+	if !manual && !diff.Loaded && r.detailInFlight && r.detailTarget == target {
+		return
+	}
+	if manual || (!diff.Loaded && diff.LoadError == "") {
+		r.startDetailFetch(pendingDetailAction{action: act, force: manual})
+	}
 }
 
 func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fpChanged bool, now time.Time) bool {

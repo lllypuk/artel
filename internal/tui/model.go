@@ -762,6 +762,9 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 			continue
 		}
 		merged := mergeRequestDetailFrame(frame.Request, detail)
+		if detail.Request != nil && detail.Request.DeliveryStage != "" {
+			merged.DeliveryStage = detail.Request.DeliveryStage
+		}
 		if merged.DeliveryStage == "" {
 			merged.DeliveryStage = frame.Request.DeliveryStage
 		}
@@ -803,6 +806,9 @@ func (s *State) ApplyRequestDetailMeta(requestID string, fresh *domain.Request) 
 		reqCopy := *fresh
 		d.Request = &reqCopy
 		d.KnownState = reqCopy.State
+		if reqCopy.DeliveryStage != "" {
+			d.DeliveryStage = reqCopy.DeliveryStage
+		}
 		d.MetaFailed = false
 		if !d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
 			d.RefreshError = ""

@@ -287,16 +287,18 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 }
 
 func (t *requestTx) write(query string, value any, args ...any) error {
-	// short_id is projected solely from request_numbers and must never be
+	// short_id and delivery_stage are read-only projections and must never be
 	// duplicated into work_requests.record JSON.
 	switch v := value.(type) {
 	case domain.Request:
 		v.ShortID = 0
+		v.DeliveryStage = ""
 		value = v
 	case *domain.Request:
 		if v != nil {
 			cp := *v
 			cp.ShortID = 0
+			cp.DeliveryStage = ""
 			value = cp
 		}
 	}

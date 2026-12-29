@@ -119,8 +119,19 @@ func (r *runner) loadFollowUpOrSwitchTarget(ctx context.Context, opSeq, loadGen 
 		}
 	}
 	blockEventID := ""
-	if r.hasActiveACPBlock(ctx, req.ID, participant) {
-		blockEventID = r.lookupLatestACPBlockEventID(ctx, req.ID, participant)
+	blocked, bErr := r.hasActiveACPBlock(ctx, req.ID, participant)
+	if bErr != nil {
+		return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: bErr}
+	}
+	if blocked {
+		evID, evErr := r.lookupLatestACPBlockEventID(ctx, req.ID, participant)
+		if evErr != nil {
+			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: evErr}
+		}
+		if evID == "" {
+			return WriteLoadResult{OpSeq: opSeq, LoadGen: loadGen, Err: fmt.Errorf("не удалось определить активный ACP block_event_id для участника %s", participant)}
+		}
+		blockEventID = evID
 	}
 	return WriteLoadResult{
 		OpSeq:              opSeq,
@@ -132,33 +143,36 @@ func (r *runner) loadFollowUpOrSwitchTarget(ctx context.Context, opSeq, loadGen 
 	}
 }
 
-func (r *runner) hasActiveACPBlock(ctx context.Context, requestID, participant string) bool {
-	ov, err := r.client.GetOverview(ctx, OverviewFetchParams{})
-	if err != nil {
-		return false
-	}
-	for _, b := range ov.Blockers {
-		if b.RequestID == requestID && b.Participant == participant && b.BlockSource == domain.RequestBlockSourceACP {
-			return true
+func (r *runner) hasActiveACPBlock(ctx context.Context, requestID, participant string) (bool, error) {
+	openAfter := ""
+	for range 20 {
+		ov, err := r.client.GetOverview(ctx, OverviewFetchParams{OpenAfter: openAfter})
+		if err != nil {
+			return false, err
 		}
+		for _, b := range ov.Blockers {
+			if b.RequestID == requestID && b.Participant == participant && b.BlockSource == domain.RequestBlockSourceACP {
+				return true, nil
+			}
+		}
+		if !ov.OpenTruncated || ov.OpenNextAfter == "" || ov.OpenNextAfter == openAfter {
+			return false, nil
+		}
+		openAfter = ov.OpenNextAfter
 	}
-	return false
+	return false, fmt.Errorf("не удалось прочитать полный список блокировок (превышен лимит страниц overview)")
 }
 
-func (r *runner) lookupLatestACPBlockEventID(ctx context.Context, requestID, participant string) string {
+func (r *runner) lookupLatestACPBlockEventID(ctx context.Context, requestID, participant string) (string, error) {
 	latest := ""
 	after := int64(0)
 	for range 20 {
-		var page struct {
-			Items     []domain.RequestEvent `json:"items"`
-			NextAfter int64                 `json:"next_after"`
-			Truncated bool                  `json:"truncated"`
-		}
+		var page store.RequestEventPage
 		path := fmt.Sprintf("/acp/v1/events?request_id=%s&after=%d&limit=500", requestID, after)
 		if err := r.client.getJSON(ctx, path, &page); err != nil {
-			return ""
+			return "", err
 		}
-		for _, ev := range page.Items {
+		for _, ev := range page.Events {
 			if ev.Participant != participant {
 				continue
 			}
@@ -166,12 +180,12 @@ func (r *runner) lookupLatestACPBlockEventID(ctx context.Context, requestID, par
 				latest = ev.EventID
 			}
 		}
-		if !page.Truncated || page.NextAfter <= after {
-			break
+		if !page.HasMore || page.NextAfter <= after {
+			return latest, nil
 		}
 		after = page.NextAfter
 	}
-	return latest
+	return "", fmt.Errorf("история событий запроса превысила лимит пагинации при поиске block_event_id")
 }
 
 func (s *State) applyKanbanActionWriteLoad(m *WriteModalState, res WriteLoadResult, prevStage WriteModalStage) {
@@ -222,13 +236,21 @@ func (s *State) applyKanbanActionWriteLoad(m *WriteModalState, res WriteLoadResu
 	// overwrite a previously frozen block ID without explicit user review (#632).
 	if prevStage == WriteStageLoading {
 		m.TargetBlockEventID = res.ActiveBlockEventID
+		m.SwitchBlockChanged = false
 	}
 	m.ConflictReloadPending = false
 	m.ConflictReloadSucceeded = true
 	if prevStage == WriteStageConflict {
-		m.StatusMessage = "Актуальное состояние перечитано. Выберите профиль заново или закройте окно (Esc)."
-		if res.ActiveBlockEventID != "" && res.ActiveBlockEventID != m.TargetBlockEventID {
-			m.StatusMessage = "Блокировка изменилась (новый block_event_id " + ShortID(res.ActiveBlockEventID) + ") — автоматическое снятие нового блока запрещено."
+		if res.ActiveBlockEventID != m.TargetBlockEventID {
+			m.SwitchBlockChanged = true
+			if res.ActiveBlockEventID != "" {
+				m.StatusMessage = "Блокировка изменилась (новый block_event_id " + ShortID(res.ActiveBlockEventID) + ") — автоматическое снятие нового блока запрещено. Закройте окно (Esc) и откройте заново после проверки."
+			} else {
+				m.StatusMessage = "Активная блокировка снята или изменилась — закройте окно (Esc) и откройте заново."
+			}
+		} else {
+			m.SwitchBlockChanged = false
+			m.StatusMessage = "Актуальное состояние перечитано (блок прежний). Нажмите Enter, чтобы выбрать профиль заново, или Esc для выхода."
 		}
 		return
 	}

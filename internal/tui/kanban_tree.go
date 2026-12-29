@@ -466,8 +466,17 @@ func kanbanTreeRequestTags(g *kanbanRequestGroup) []string {
 			}
 		}
 		tags = append(tags, fmt.Sprintf("карт:%d/%d", done, len(g.Cards)))
+		if g.RequestState == "done" && g.DeliveryStage != "" {
+			stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
+			tags = append(tags, stageLabel)
+		}
 	} else {
-		tags = append(tags, kanbanBoardStageRU(g.PrimaryTask.BoardStage))
+		if g.RequestState == "done" && g.DeliveryStage != "" {
+			stageLabel, _ := formatClosedKanbanDeliveryLine(g.DeliveryStage)
+			tags = append(tags, stageLabel)
+		} else {
+			tags = append(tags, kanbanBoardStageRU(g.PrimaryTask.BoardStage))
+		}
 	}
 	return tags
 }

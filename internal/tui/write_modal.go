@@ -63,6 +63,7 @@ type WriteModalState struct {
 	TargetCardID       string
 	TargetRole         string
 	TargetBlockEventID string
+	SwitchBlockChanged bool
 	SwitchProfiles     []acp.SafeRoleProfileSummary
 
 	// Loaded target detail for user inspection.
@@ -580,7 +581,7 @@ func (s *State) ApplyWriteReceiptResult(res WriteReceiptResult) Action {
 		m.StatusMessage = "Уточняем результат: операция ещё выполняется на сервере. Повторите сверку (r/Enter)."
 		return Action{Kind: ActionNone}
 	}
-	if res.Receipt.Status == 200 {
+	if res.Receipt.Status >= 200 && res.Receipt.Status < 300 {
 		m.Stage = WriteStageDone
 		m.ErrorMessage = ""
 		m.StatusMessage = "Подтверждено по квитанции: ответ уже записан на сервере (повтор не требуется)."
@@ -687,6 +688,26 @@ func (s *State) resumeAfterWriteConflict(m *WriteModalState) Action {
 	}
 	if m.Kind == WriteKindAnswerDecision {
 		if m.Decision != nil && m.Decision.Choice == "" {
+			m.ErrorMessage = ""
+			m.StatusMessage = ""
+			m.Stage = WriteStageSelect
+			s.resetWriteModalScroll(m.OpSeq)
+			return Action{Kind: ActionNone}
+		}
+		m.ConflictReloadPending = true
+		m.ConflictReloadSucceeded = false
+		m.LoadGen++
+		return Action{Kind: ActionLoadWriteTarget, WriteOpSeq: m.OpSeq, WriteLoadGen: m.LoadGen}
+	}
+	if m.Kind == WriteKindSwitchExecutor {
+		if m.SwitchBlockChanged {
+			// Never silently adopt a changed block_event_id; owner must close and reopen.
+			return Action{Kind: ActionNone}
+		}
+		if len(m.SwitchProfiles) > 0 {
+			if m.SelectedOptionIdx >= len(m.SwitchProfiles) {
+				m.SelectedOptionIdx = 0
+			}
 			m.ErrorMessage = ""
 			m.StatusMessage = ""
 			m.Stage = WriteStageSelect
@@ -955,12 +976,12 @@ func (m *WriteModalState) lockSubmissionPayload() {
 	}
 	switch {
 	case m.Kind == WriteKindFollowUp:
-		m.FrozenMethod = "POST"
-		m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/follow-up"
+		m.FrozenMethod = "ACP"
+		m.FrozenPath = "follow-up"
 		m.FrozenNote = strings.TrimSpace(m.Note)
 	case m.Kind == WriteKindSwitchExecutor:
-		m.FrozenMethod = "POST"
-		m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/switch-executor"
+		m.FrozenMethod = "ACP"
+		m.FrozenPath = "switch-executor"
 		m.FrozenCardID = m.TargetCardID
 		m.FrozenRole = m.TargetRole
 		m.FrozenBlockEventID = m.TargetBlockEventID
@@ -1290,19 +1311,9 @@ func formatWriteModalFooter(m *WriteModalState, width int) string {
 			case m.EditingNote:
 				text = " Ввод комментария · Enter/Esc завершить ввод · Backspace удалить"
 			case m.Kind == WriteKindFollowUp:
-				m.FrozenMethod = "POST"
-				m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/follow-up"
-				m.FrozenNote = strings.TrimSpace(m.Note)
+				text = " e редактировать текст · Enter к подтверждению · Esc отмена"
 			case m.Kind == WriteKindSwitchExecutor:
-				m.FrozenMethod = "POST"
-				m.FrozenPath = "/acp/v1/requests/" + m.RequestID + "/switch-executor"
-				m.FrozenCardID = m.TargetCardID
-				m.FrozenRole = m.TargetRole
-				m.FrozenBlockEventID = m.TargetBlockEventID
-				if m.SelectedOptionIdx >= 0 && m.SelectedOptionIdx < len(m.SwitchProfiles) {
-					m.FrozenProfile = m.SwitchProfiles[m.SelectedOptionIdx].Name
-					m.FrozenProfileDigest = m.SwitchProfiles[m.SelectedOptionIdx].Version
-				}
+				text = " ↑/↓ или 1..9 профиль · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
 			case m.Kind == WriteKindAnswerDecision:
 				text = " ↑/↓ или 1..9 вариант · PgUp/Dn прокрутка · Enter к подтверждению · Esc отмена"
 			default:

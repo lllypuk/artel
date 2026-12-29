@@ -4030,6 +4030,10 @@ components:
           items: {$ref: '#/components/schemas/RequestProfileOverride'}
           description: Read-only owner-only per-request ACP profile overrides (omitted for non-owner callers and never persisted in work_requests).
         active_candidate_commit: {$ref: '#/components/schemas/RequestCandidateCommitSummary'}
+        delivery_stage:
+          type: string
+          enum: [local, verified, delivered]
+          description: Read-only owner-only delivery stage projection for done requests (omitted for non-owner callers and non-done requests; never persisted in work_requests).
         created_at: {type: string, format: date-time}
     ExternalRequestClosure:
       type: object

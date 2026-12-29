@@ -35,7 +35,11 @@ func diffCmd(args []string, out, errOut io.Writer) int {
 	asJSON := fs.Bool("json", false, "JSON output")
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local daemon URL")
 	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")), "owner token file")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	reordered := reorderFlags(args,
+		map[string]bool{"chain": true, "json": true},
+		map[string]bool{"endpoint": true, "token-file": true},
+	)
+	if err := fs.Parse(reordered); err != nil || fs.NArg() != 1 {
 		_, _ = fmt.Fprintln(errOut, "artel diff: ожидается номер задачи #N или UUID (используйте artel diff --help)")
 		return 2
 	}

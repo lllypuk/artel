@@ -106,9 +106,22 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 			return domain.Request{}, err
 		}
 		t.request.ActiveCandidateCommit = ccSummary
+		t.request.DeliveryStage = ""
+		if t.request.State == "done" && t.request.Result != nil && t.request.Result.Revision != "" {
+			delivMap, err := loadKanbanDeliveredRequestMapTx(t.ctx, t.tx, []string{t.RequestID})
+			if err != nil {
+				return domain.Request{}, err
+			}
+			_, latestRevMap, err := loadOverviewReviews(t.ctx, t.tx, []string{t.RequestID})
+			if err != nil {
+				return domain.Request{}, err
+			}
+			t.request.DeliveryStage = resolveKanbanDoneDeliveryStage(t.request, latestRevMap[t.RequestID], delivMap[t.RequestID])
+		}
 	} else {
 		t.request.ProfileOverrides = nil
 		t.request.ActiveCandidateCommit = nil
+		t.request.DeliveryStage = ""
 	}
 	if err := t.enrichRequestAcceptanceWithHint(&t.request, hint); err != nil {
 		return domain.Request{}, err

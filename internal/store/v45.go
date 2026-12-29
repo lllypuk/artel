@@ -108,7 +108,9 @@ func collectActiveDeliveryRequestIDsTx(ctx context.Context, tx *sql.Tx) ([]strin
 
 // recentClosedRequestPredicateTx builds the shared SQL visibility predicate for
 // closed=recent on terminal work_requests (strictly before LIMIT+1, without
-// joins that duplicate rows and without per-row correlated scans).
+// joins that duplicate rows; uses an uncorrelated IN(...) list up to
+// kanbanInChunkSize=500 active delivery requests and falls back to EXISTS above
+// that threshold to stay below SQLite's bind-parameter limit).
 func recentClosedRequestPredicateTx(ctx context.Context, tx *sql.Tx, asOf time.Time) (string, []any, error) {
 	hasClosedAt, err := hasColumn(ctx, tx, "work_requests", "closed_at")
 	if err != nil || !hasClosedAt {
@@ -268,6 +270,33 @@ func lookupRequestNumberTx(ctx context.Context, tx *sql.Tx, requestID string) (i
 		return 0, nil
 	}
 	return shortID, err
+}
+
+func loadRequestNumbersMapTx(ctx context.Context, tx *sql.Tx, requestIDs []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(requestIDs))
+	if len(requestIDs) == 0 {
+		return out, nil
+	}
+	hasTbl, err := hasTable(ctx, tx, "request_numbers")
+	if err != nil || !hasTbl {
+		return out, err
+	}
+	inSQL, args := sqlInClause(requestIDs)
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders.
+	rows, err := tx.QueryContext(ctx, `SELECT request_id, short_id FROM request_numbers WHERE request_id IN `+inSQL, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id string
+		var num int64
+		if err := rows.Scan(&id, &num); err != nil {
+			return nil, err
+		}
+		out[id] = num
+	}
+	return out, rows.Err()
 }
 
 // LookupRequestByNumber resolves a stable positive request short_id to its

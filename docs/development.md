@@ -1748,7 +1748,7 @@ Build with `make build`, which produces `build/bin/artel` (unified owner CLI wit
 Owner-only HTTP helpers added for `artel` and Kanban hygiene (schema v45):
 - `GET /v1/requests/by-number/{short_id}` resolves a monotonic `#N` (`request_numbers`) short ID to `{short_id, request_id, project_id, state}`.
 - `GET /v1/kanban/tasks?closed=recent|all` and `GET /v1/overview?closed=recent|all` optionally hide terminal requests (`done`, `closed_external`, `rejected`) closed `>= 168h` ago before `LIMIT+1` while keeping `done` requests that participate in unfinished `merge-train` or `delivery-groups` pipelines visible (`all` remains the API default; `arteltui` and `artel` pass `closed=recent` by default and toggle live via `z`/`я`).
-- `GET /v1/requests/{id}/diff?scope=local|chain` returns a bounded (512 KiB), sanitized, read-only unified diff verified against `repo_common_dir` (hiding sensitive paths including both sides of renames/copies, disabling ext-diff/textconv, and working even after worktree cleanup).
+- `GET /v1/requests/{id}/diff?scope=local|chain` returns a bounded (512 KiB sanitized output cap), read-only unified diff verified against `repo_common_dir` (hiding sensitive paths including both sides of renames and copies via `--find-copies-harder` and literal/exclude pathspecs, disabling ext-diff/textconv/lazy-fetch, and working even after worktree cleanup). Path filtering and terminal escape sanitization do not scan arbitrary source file contents for secrets; the endpoint stays strictly owner-only.
 
 Options and defaults:
 - `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or local daemon discovery).

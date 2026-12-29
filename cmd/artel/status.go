@@ -12,6 +12,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/tui"
 )
 
 const statusUsageText = `Использование: artel status [--all] [--closed recent|all] [--json] [--root PATH] [--endpoint URL] [--token-file PATH]
@@ -28,7 +29,7 @@ func statusCmd(args []string, out, errOut io.Writer) int {
 	fs.SetOutput(io.Discard)
 	showAll := fs.Bool("all", false, "show tasks across all projects")
 	asJSON := fs.Bool("json", false, "JSON output")
-	closed := fs.String("closed", store.ClosedFilterRecent, "closed filter: recent or all")
+	closed := fs.String("closed", store.ClosedFilterRecent, "closed filter: recent (or 7d) or all")
 	root := fs.String("root", "", "git repository directory")
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local daemon URL")
 	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")), "owner token file")
@@ -36,8 +37,12 @@ func statusCmd(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "artel status: некорректные аргументы (используйте artel status --help)")
 		return 2
 	}
-	if *closed != store.ClosedFilterRecent && *closed != store.ClosedFilterAll {
-		_, _ = fmt.Fprintln(errOut, "artel status: --closed должен быть recent или all")
+	closedVal := strings.TrimSpace(*closed)
+	if closedVal == "7d" {
+		closedVal = store.ClosedFilterRecent
+	}
+	if closedVal != store.ClosedFilterRecent && closedVal != store.ClosedFilterAll {
+		_, _ = fmt.Fprintln(errOut, "artel status: --closed должен быть recent (7d) или all")
 		return 2
 	}
 	if *endpoint != "" && local.Endpoint(*endpoint) != nil {
@@ -54,27 +59,11 @@ func statusCmd(args []string, out, errOut io.Writer) int {
 	defer client.close()
 
 	q := url.Values{}
-	q.Set("closed", *closed)
-	scopeLabel := "все проекты"
-	if !*showAll {
-		dir := *root
-		if dir == "" {
-			dir, _ = os.Getwd()
-		}
-		if dir != "" {
-			if gitInfo, gErr := inspectLocalGitRepo(ctx, dir); gErr == nil {
-				if projects, pErr := client.listProjects(ctx); pErr == nil {
-					if proj, ok := findProjectByRoot(projects, gitInfo.root); ok {
-						q.Set("project_id", proj.ID)
-						scopeLabel = proj.Name
-					}
-				}
-			}
-		}
-	}
+	q.Set("closed", closedVal)
+	scopeLabel := resolveStatusProjectScope(ctx, client, *showAll, *root, q)
 
-	var report store.KanbanTasksReport
-	if err := client.getJSON(ctx, "/v1/kanban/tasks?"+q.Encode(), &report); err != nil {
+	report, err := fetchAllKanbanStatusPages(ctx, client, q)
+	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel status: %v\n", err)
 		return 1
 	}
@@ -86,7 +75,108 @@ func statusCmd(args []string, out, errOut io.Writer) int {
 		}
 		return 0
 	}
-	return printStatusText(out, report, scopeLabel, *closed)
+	return printStatusText(out, report, scopeLabel, closedVal)
+}
+
+func resolveStatusProjectScope(ctx context.Context, client *artelClient, showAll bool, root string, q url.Values) string {
+	if showAll {
+		return "все проекты"
+	}
+	dir := root
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	if dir == "" {
+		return "все проекты"
+	}
+	gitInfo, gErr := inspectLocalGitRepo(ctx, dir)
+	if gErr != nil {
+		return "все проекты"
+	}
+	projects, pErr := client.listProjects(ctx)
+	if pErr != nil {
+		return "все проекты"
+	}
+	if proj, ok := findProjectByRoot(projects, gitInfo.root); ok {
+		q.Set("project_id", proj.ID)
+		return proj.Name
+	}
+	return "все проекты"
+}
+
+func fetchAllKanbanStatusPages(ctx context.Context, client *artelClient, baseQuery url.Values) (store.KanbanTasksReport, error) {
+	var combined store.KanbanTasksReport
+	after := ""
+	for pageIdx := range 10 {
+		q := url.Values{}
+		for k, vals := range baseQuery {
+			q[k] = append([]string(nil), vals...)
+		}
+		if after != "" {
+			q.Set("after", after)
+		}
+		var page store.KanbanTasksReport
+		if err := client.getJSON(ctx, "/v1/kanban/tasks?"+q.Encode(), &page); err != nil {
+			return store.KanbanTasksReport{}, err
+		}
+		if pageIdx == 0 {
+			combined = page
+		} else {
+			combined.Tasks = append(combined.Tasks, page.Tasks...)
+			combined.Truncated = page.Truncated
+			combined.NextAfter = page.NextAfter
+		}
+		if !page.Truncated || page.NextAfter == "" || page.NextAfter == after {
+			combined.Truncated = false
+			combined.NextAfter = ""
+			break
+		}
+		after = page.NextAfter
+	}
+	return combined, nil
+}
+
+type statusRequestRow struct {
+	requestID   string
+	shortID     int64
+	projectName string
+	goal        string
+	stages      []string
+	cardCount   int
+}
+
+func aggregateStatusRequests(tasks []store.KanbanTaskItem) []statusRequestRow {
+	byReq := make(map[string]int, len(tasks))
+	rows := make([]statusRequestRow, 0, len(tasks))
+	for _, t := range tasks {
+		idx, ok := byReq[t.RequestID]
+		if !ok {
+			idx = len(rows)
+			byReq[t.RequestID] = idx
+			rows = append(rows, statusRequestRow{
+				requestID:   t.RequestID,
+				shortID:     t.RequestShortID,
+				projectName: tui.SanitizeInline(t.ProjectName),
+				goal:        tui.SanitizeInline(t.RequestGoal),
+			})
+		}
+		r := &rows[idx]
+		if t.Kind == "card" {
+			r.cardCount++
+		}
+		st := statusStageLabelRU(t)
+		seenStage := false
+		for _, existing := range r.stages {
+			if existing == st {
+				seenStage = true
+				break
+			}
+		}
+		if !seenStage {
+			r.stages = append(r.stages, st)
+		}
+	}
+	return rows
 }
 
 func printStatusText(out io.Writer, report store.KanbanTasksReport, scopeLabel, closed string) int {
@@ -94,26 +184,28 @@ func printStatusText(out io.Writer, report store.KanbanTasksReport, scopeLabel, 
 	if closed == store.ClosedFilterAll {
 		closedLbl = "все"
 	}
-	_, _ = fmt.Fprintf(out, "Artel — %s (закрытые: %s, задач: %d)\n", scopeLabel, closedLbl, len(report.Tasks))
-	if len(report.Tasks) == 0 {
+	rows := aggregateStatusRequests(report.Tasks)
+	truncNote := ""
+	if report.Truncated {
+		truncNote = ", показано не всё"
+	}
+	_, _ = fmt.Fprintf(out, "Artel — %s (закрытые: %s, задач: %d%s)\n", tui.SanitizeInline(scopeLabel), closedLbl, len(rows), truncNote)
+	if len(rows) == 0 {
 		_, _ = fmt.Fprintln(out, "  Задач нет.")
 		return 0
 	}
-	seenReq := make(map[string]bool, len(report.Tasks))
-	for _, t := range report.Tasks {
-		if seenReq[t.RequestID] {
-			continue
+	for _, r := range rows {
+		num := r.requestID
+		if r.shortID > 0 {
+			num = fmt.Sprintf("#%d", r.shortID)
 		}
-		seenReq[t.RequestID] = true
-		num := t.RequestID
-		if t.RequestShortID > 0 {
-			num = fmt.Sprintf("#%d", t.RequestShortID)
+		stage := strings.Join(r.stages, "/")
+		if r.cardCount > 1 {
+			stage = fmt.Sprintf("%s (%dк)", stage, r.cardCount)
 		}
-		goal := strings.ReplaceAll(strings.TrimSpace(t.RequestGoal), "\n", " ")
-		if len(goal) > 72 {
-			goal = goal[:69] + "..."
-		}
-		_, _ = fmt.Fprintf(out, "  %-6s [%-12s] %-16s %s\n", num, statusStageLabelRU(t), t.ProjectName, goal)
+		goal := tui.Truncate(r.goal, 72)
+		proj := tui.Truncate(r.projectName, 16)
+		_, _ = fmt.Fprintf(out, "  %-6s [%-16s] %-16s %s\n", num, stage, proj, goal)
 	}
 	return 0
 }

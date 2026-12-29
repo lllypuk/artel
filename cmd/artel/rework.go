@@ -31,7 +31,11 @@ func reworkCmd(args []string, out, errOut io.Writer) int {
 	requestID := fs.String("request-id", "", "explicit idempotency UUID for recovery")
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local daemon URL")
 	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")), "owner token file")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 2 || strings.TrimSpace(fs.Arg(1)) == "" {
+	reordered := reorderFlags(args,
+		map[string]bool{},
+		map[string]bool{"request-id": true, "endpoint": true, "token-file": true},
+	)
+	if err := fs.Parse(reordered); err != nil || fs.NArg() != 2 || strings.TrimSpace(fs.Arg(1)) == "" {
 		_, _ = fmt.Fprintln(errOut, `artel rework: ожидается artel rework N "Комментарий" (используйте artel rework --help)`)
 		return 2
 	}
@@ -107,7 +111,7 @@ func submitReworkFollowUp(ctx context.Context, client *artelClient, req domain.R
 			return 1
 		}
 		_, _ = fmt.Fprintf(errOut, "artel rework: потерян ответ от arteld (%v). Для безопасного повтора выполните:\n", err)
-		_, _ = fmt.Fprintf(errOut, "  artel rework --request-id %s %s %q\n", key, req.ID, comment)
+		_, _ = fmt.Fprintf(errOut, "  artel rework --request-id %s -- %s %s\n", shellQuote(key), shellQuote(req.ID), shellQuote(comment))
 		return 1
 	}
 	childLabel := fu.Request.ID

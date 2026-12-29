@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -20,29 +21,37 @@ const acceptUsageText = `Использование: artel accept N [--root PATH
 точную Git-команду слияния по полному неизменяемому SHA.
 Никогда не изменяет checkout, не пишет .git/index и не делает git push.`
 
-func runReadOnlyGitNoLock(ctx context.Context, dir string, gitArgs ...string) (string, error) {
+func runReadOnlyGitNoLock(ctx context.Context, dir string, gitArgs ...string) (string, int, error) {
 	gCtx, cancel := context.WithTimeout(ctx, artelGitTimeout)
 	defer cancel()
 	gitPath, err := local.ResolveTrustedGitBinary()
 	if err != nil {
-		return "", err
+		return "", -1, err
 	}
-	args := append([]string{"-C", dir}, gitArgs...)
-	// #nosec G204 -- gitPath comes from local.ResolveTrustedGitBinary() with read-only args and GIT_OPTIONAL_LOCKS=0.
+	args := append([]string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, gitArgs...)
+	// #nosec G204 -- gitPath comes from local.ResolveTrustedGitBinary() with hardened read-only flags.
 	cmd := exec.CommandContext(gCtx, gitPath, args...)
 	cmd.Env = []string{
 		"PATH=" + local.TrustedSystemPATH,
-		"HOME=" + os.Getenv("HOME"),
+		"HOME=" + os.DevNull,
 		"LANG=C.UTF-8",
 		"LC_ALL=C.UTF-8",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1",
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		return "", err
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return string(out), exitErr.ExitCode(), err
+		}
+		return "", -1, err
 	}
-	return string(out), nil
+	return string(out), 0, nil
 }
 
 func acceptCmd(args []string, out, errOut io.Writer) int {
@@ -55,7 +64,11 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 	root := fs.String("root", "", "local git checkout directory")
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")), "local daemon URL")
 	tokenFile := fs.String("token-file", strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")), "owner token file")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+	reordered := reorderFlags(args,
+		map[string]bool{},
+		map[string]bool{"root": true, "endpoint": true, "token-file": true},
+	)
+	if err := fs.Parse(reordered); err != nil || fs.NArg() != 1 {
 		_, _ = fmt.Fprintln(errOut, "artel accept: ожидается номер задачи #N или UUID (используйте artel accept --help)")
 		return 2
 	}
@@ -87,7 +100,7 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	var chain domain.RequestChain
-	_ = client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID+"/chain", &chain)
+	chainErr := client.getJSON(ctx, "/acp/v1/requests/"+ref.RequestID+"/chain", &chain)
 
 	workDir := *root
 	if workDir == "" {
@@ -98,7 +111,7 @@ func acceptCmd(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 	}
-	return inspectCheckoutAndPrintAcceptCommand(ctx, client, workDir, ref, req, chain, out, errOut)
+	return inspectCheckoutAndPrintAcceptCommand(ctx, client, workDir, ref, req, chain, chainErr, out, errOut)
 }
 
 func formatRefLabel(ref domain.RequestNumberLookup) string {
@@ -115,6 +128,7 @@ func inspectCheckoutAndPrintAcceptCommand(
 	ref domain.RequestNumberLookup,
 	req domain.Request,
 	chain domain.RequestChain,
+	chainErr error,
 	out, errOut io.Writer,
 ) int {
 	localGit, err := inspectLocalGitRepo(ctx, workDir)
@@ -144,7 +158,7 @@ func inspectCheckoutAndPrintAcceptCommand(
 		return 1
 	}
 
-	statusOut, err := runReadOnlyGitNoLock(ctx, localGit.root, "status", "--porcelain", "--untracked-files=normal")
+	statusOut, _, err := runReadOnlyGitNoLock(ctx, localGit.root, "status", "--porcelain", "--untracked-files=normal")
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить чистоту рабочего дерева: %v\n", err)
 		return 1
@@ -155,17 +169,19 @@ func inspectCheckoutAndPrintAcceptCommand(
 	}
 
 	rev := req.Result.Revision
-	objType, err := runReadOnlyGitNoLock(ctx, localGit.root, "cat-file", "-t", rev)
+	objType, _, err := runReadOnlyGitNoLock(ctx, localGit.root, "cat-file", "-t", rev)
 	if err != nil || strings.TrimSpace(objType) != "commit" {
 		_, _ = fmt.Fprintf(errOut, "artel accept: коммит результата %s недоступен в локальном Git-хранилище\n", rev)
 		return 1
 	}
 
 	label := formatRefLabel(ref)
-	// Check if result revision is already contained in current HEAD (#632).
-	if _, err := runReadOnlyGitNoLock(ctx, localGit.root, "merge-base", "--is-ancestor", rev, "HEAD"); err == nil {
-		_, _ = fmt.Fprintf(out, "Задача %s (%s) уже содержится в текущем HEAD (%s) — повторное слияние не требуется.\n", label, shortSHA(rev), shortSHA(localGit.head))
-		return 0
+	isFF, ancCode := verifyAcceptRevisionAncestry(ctx, localGit, label, rev, out, errOut)
+	if ancCode != 0 {
+		if ancCode < 0 {
+			return 0
+		}
+		return ancCode
 	}
 
 	baseRev := ""
@@ -176,13 +192,9 @@ func inspectCheckoutAndPrintAcceptCommand(
 	if baseRev != "" {
 		_, _ = fmt.Fprintf(out, "Диапазон задачи: %s..%s\n", baseRev, rev)
 	}
-	if len(chain.Nodes) > 1 {
-		rootBase := chain.Nodes[0].BaseRevision
-		_, _ = fmt.Fprintf(out, "Внимание (follow-up цепочка из %d задач): слияние %s принесёт также коммиты предков (%s..%s).\n", len(chain.Nodes), shortSHA(rev), rootBase, rev)
-	}
+	printAcceptFollowUpWarning(out, req, chain, chainErr, rev)
 
-	// Only suggest --ff-only when HEAD is a direct ancestor of rev; on divergence suggest --no-ff (#632).
-	if _, err := runReadOnlyGitNoLock(ctx, localGit.root, "merge-base", "--is-ancestor", "HEAD", rev); err == nil {
+	if isFF {
 		_, _ = fmt.Fprintln(out, "Команда слияния (fast-forward):")
 		_, _ = fmt.Fprintf(out, "  git merge --ff-only %s\n", rev)
 	} else {
@@ -190,4 +202,79 @@ func inspectCheckoutAndPrintAcceptCommand(
 		_, _ = fmt.Fprintf(out, "  git merge --no-ff %s\n", rev)
 	}
 	return 0
+}
+
+// verifyAcceptRevisionAncestry returns (isFF, code) where code=-1 means already contained (exit 0).
+func verifyAcceptRevisionAncestry(ctx context.Context, localGit localGitInfo, label, rev string, out, errOut io.Writer) (bool, int) {
+	_, rcRevAnc, revAncErr := runReadOnlyGitNoLock(ctx, localGit.root, "merge-base", "--is-ancestor", rev, "HEAD")
+	if revAncErr == nil {
+		_, _ = fmt.Fprintf(out, "Задача %s (%s) уже содержится в текущем HEAD (%s) — повторное слияние не требуется.\n", label, shortSHA(rev), shortSHA(localGit.head))
+		return false, -1
+	}
+	if rcRevAnc != 1 {
+		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить отношение %s к HEAD (%v)\n", shortSHA(rev), revAncErr)
+		return false, 1
+	}
+	_, rcHeadAnc, headAncErr := runReadOnlyGitNoLock(ctx, localGit.root, "merge-base", "--is-ancestor", "HEAD", rev)
+	if headAncErr == nil {
+		return true, 0
+	}
+	if rcHeadAnc != 1 {
+		_, _ = fmt.Fprintf(errOut, "artel accept: не удалось проверить историю между HEAD и %s (%v)\n", shortSHA(rev), headAncErr)
+		return false, 1
+	}
+	mbOut, _, mbErr := runReadOnlyGitNoLock(ctx, localGit.root, "merge-base", "HEAD", rev)
+	if mbErr != nil || strings.TrimSpace(mbOut) == "" {
+		_, _ = fmt.Fprintf(errOut, "artel accept: HEAD и %s не имеют общего предка (unrelated histories) — автоматическая рекомендация слияния невозможна\n", shortSHA(rev))
+		return false, 1
+	}
+	return false, 0
+}
+
+func printAcceptFollowUpWarning(out io.Writer, req domain.Request, chain domain.RequestChain, chainErr error, rev string) {
+	isChild := req.Continuation != nil && req.Continuation.ParentRequestID != ""
+	if !isChild {
+		if chainErr != nil {
+			_, _ = fmt.Fprintf(out, "Примечание: не удалось проверить принадлежность к follow-up-цепочке (%v).\n", chainErr)
+		}
+		return
+	}
+	ancCount := countChainAncestors(req.ID, chain)
+	if ancCount == 0 && req.Continuation.ChainDepth > 0 {
+		ancCount = req.Continuation.ChainDepth
+	}
+	rootBase := ""
+	if len(chain.Nodes) > 0 && chain.RootRequestID != "" {
+		for _, n := range chain.Nodes {
+			if n.RequestID == chain.RootRequestID {
+				rootBase = n.BaseRevision
+				break
+			}
+		}
+	}
+	if rootBase != "" {
+		_, _ = fmt.Fprintf(out, "Внимание (follow-up, предков в цепочке: %d): слияние %s принесёт также коммиты предков (%s..%s).\n", ancCount, shortSHA(rev), rootBase, rev)
+	} else {
+		_, _ = fmt.Fprintf(out, "Внимание (follow-up, предков в цепочке: %d): слияние %s принесёт также коммиты предков.\n", ancCount, shortSHA(rev))
+	}
+}
+
+func countChainAncestors(reqID string, chain domain.RequestChain) int {
+	byID := make(map[string]domain.RequestChainNode, len(chain.Nodes))
+	for _, n := range chain.Nodes {
+		byID[n.RequestID] = n
+	}
+	count := 0
+	seen := map[string]bool{reqID: true}
+	cur := reqID
+	for range len(chain.Nodes) {
+		node, ok := byID[cur]
+		if !ok || node.ParentRequestID == "" || seen[node.ParentRequestID] {
+			break
+		}
+		seen[node.ParentRequestID] = true
+		count++
+		cur = node.ParentRequestID
+	}
+	return count
 }

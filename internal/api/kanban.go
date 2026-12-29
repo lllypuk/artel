@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -189,7 +191,10 @@ func handleRequestDiffPatch(w http.ResponseWriter, r *http.Request, workspaces *
 		publicError(w, domain.Invalid("canonical request UUID required"))
 		return
 	}
-	patch, err := workspaces.InspectRequestDiffPatch(r.Context(), reqID, scope)
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+	patch, err := workspaces.InspectRequestDiffPatch(ctx, reqID, scope)
 	if err != nil {
 		publicError(w, err)
 		return

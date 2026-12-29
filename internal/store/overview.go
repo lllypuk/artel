@@ -159,21 +159,23 @@ type OverviewDoneRequest struct {
 // via GET /acp/v1/requests/{id}/decisions so many large decisions on one request
 // can never overflow the overview response cap.
 type OverviewQuestion struct {
-	DecisionID  string  `json:"decision_id"`
-	ProjectID   string  `json:"project_id"`
-	RequestID   string  `json:"request_id"`
-	RequestGoal string  `json:"request_goal"`
-	Author      string  `json:"author"`
-	AuthorModel *string `json:"author_model"`
-	Question    string  `json:"question"`
-	CreatedAt   string  `json:"created_at"`
-	ElapsedMS   int64   `json:"elapsed_ms"`
+	DecisionID     string  `json:"decision_id"`
+	ProjectID      string  `json:"project_id"`
+	RequestID      string  `json:"request_id"`
+	RequestShortID int64   `json:"request_short_id,omitempty"`
+	RequestGoal    string  `json:"request_goal"`
+	Author         string  `json:"author"`
+	AuthorModel    *string `json:"author_model"`
+	Question       string  `json:"question"`
+	CreatedAt      string  `json:"created_at"`
+	ElapsedMS      int64   `json:"elapsed_ms"`
 }
 
 // OverviewBlocker describes an active ACP or revmux review blocker on an open request.
 type OverviewBlocker struct {
 	ProjectID       string          `json:"project_id"`
 	RequestID       string          `json:"request_id"`
+	RequestShortID  int64           `json:"request_short_id,omitempty"`
 	RequestGoal     string          `json:"request_goal"`
 	Participant     string          `json:"participant"`
 	Role            string          `json:"role"`
@@ -1153,6 +1155,31 @@ func sqlInClause(ids []string) (string, []any) {
 	return "(" + strings.Join(placeholders, ",") + ")", args
 }
 
+func collectOverviewQuestionShortIDs(ctx context.Context, tx *sql.Tx, openReqs, queuedReqs []domain.Request, rawQuestions []ovRawQuestion) map[string]int64 {
+	shortIDByReq := make(map[string]int64, len(openReqs)+len(queuedReqs)+len(rawQuestions))
+	for _, list := range [][]domain.Request{openReqs, queuedReqs} {
+		for _, r := range list {
+			if r.ShortID > 0 {
+				shortIDByReq[r.ID] = r.ShortID
+			}
+		}
+	}
+	var missing []string
+	for _, rq := range rawQuestions {
+		if _, ok := shortIDByReq[rq.requestID]; !ok {
+			missing = append(missing, rq.requestID)
+		}
+	}
+	if len(missing) > 0 {
+		if extraNums, err := loadRequestNumbersMapTx(ctx, tx, missing); err == nil {
+			for rid, num := range extraNums {
+				shortIDByReq[rid] = num
+			}
+		}
+	}
+	return shortIDByReq
+}
+
 func enrichOverviewSections(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1232,21 +1259,23 @@ func enrichOverviewSections(
 			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
+	shortIDByReq := collectOverviewQuestionShortIDs(ctx, tx, openReqs, queuedReqs, rawQuestions)
 	for _, rq := range rawQuestions {
 		el := int64(0)
 		if created, parseErr := time.Parse(time.RFC3339Nano, rq.decision.CreatedAt); parseErr == nil {
 			el = max(int64(0), asOf.Sub(created).Milliseconds())
 		}
 		report.OpenQuestions = append(report.OpenQuestions, OverviewQuestion{
-			DecisionID:  rq.decision.ID,
-			ProjectID:   rq.projectID,
-			RequestID:   rq.requestID,
-			RequestGoal: truncateOverviewPreview(rq.requestGoal, overviewQuestionPreviewRunes),
-			Author:      rq.decision.Author,
-			AuthorModel: unambiguousAuthorModel(turnsByReq[rq.requestID], rq.decision.Author),
-			Question:    truncateOverviewPreview(rq.decision.Question, overviewQuestionPreviewRunes),
-			CreatedAt:   rq.decision.CreatedAt,
-			ElapsedMS:   el,
+			DecisionID:     rq.decision.ID,
+			ProjectID:      rq.projectID,
+			RequestID:      rq.requestID,
+			RequestShortID: shortIDByReq[rq.requestID],
+			RequestGoal:    truncateOverviewPreview(rq.requestGoal, overviewQuestionPreviewRunes),
+			Author:         rq.decision.Author,
+			AuthorModel:    unambiguousAuthorModel(turnsByReq[rq.requestID], rq.decision.Author),
+			Question:       truncateOverviewPreview(rq.decision.Question, overviewQuestionPreviewRunes),
+			CreatedAt:      rq.decision.CreatedAt,
+			ElapsedMS:      el,
 		})
 	}
 	return nil
@@ -1859,15 +1888,16 @@ func buildOverviewBlocker(
 	}
 
 	b := OverviewBlocker{
-		ProjectID:   req.ProjectID,
-		RequestID:   req.ID,
-		RequestGoal: truncateOverviewPreview(req.Goal, overviewQuestionPreviewRunes),
-		Participant: a.participant,
-		Role:        role,
-		CardID:      cardID,
-		CardTitle:   cardTitle,
-		BlockSource: domain.RequestBlockSourceACP,
-		BlockerKind: "assignment_blocked",
+		ProjectID:      req.ProjectID,
+		RequestID:      req.ID,
+		RequestShortID: req.ShortID,
+		RequestGoal:    truncateOverviewPreview(req.Goal, overviewQuestionPreviewRunes),
+		Participant:    a.participant,
+		Role:           role,
+		CardID:         cardID,
+		CardTitle:      cardTitle,
+		BlockSource:    domain.RequestBlockSourceACP,
+		BlockerKind:    "assignment_blocked",
 	}
 
 	if a.participant == domain.Coordinator && accBlock != nil {

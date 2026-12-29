@@ -897,12 +897,12 @@ func classifyKanbanDoneDeliveryStage(req domain.Request, latestRev *OverviewRevi
 
 // isKanbanRequestIndependentlyVerified returns true only when an independent
 // revmux review passed for the exact result revision (with 0 gating issues) AND
-// every recorded acceptance check passed without waivers or failures (#632).
+// configured acceptance checks were executed and passed without waivers (#632, docs+tests-5).
 func isKanbanRequestIndependentlyVerified(req domain.Request, latestRev *OverviewReview) bool {
 	if req.Result == nil || req.Result.Revision == "" {
 		return false
 	}
-	if !req.ReviewRequired {
+	if !req.ReviewRequired || len(req.Result.AcceptanceChecks) == 0 {
 		return false
 	}
 	if latestRev == nil || latestRev.State != domain.RequestReviewPassed || latestRev.GatingCount != 0 || latestRev.Revision != req.Result.Revision {
@@ -945,15 +945,38 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 	if hasMT, err := hasTable(ctx, tx, "merge_train_items"); err != nil {
 		return nil, err
 	} else if hasMT {
-		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-		if err := scanIDs(`SELECT r.id FROM work_requests r
-			WHERE r.id IN `+inSQL+`
+		hasCont, cErr := hasTable(ctx, tx, "request_continuations")
+		if cErr != nil {
+			return nil, cErr
+		}
+		// Tie delivery strictly to the merged item's current_request_id (with
+		// verified source revision when recorded) and its contributing follow-up
+		// ancestors, never to unrelated requests superseded by attach-fix.
+		mtQuery := `SELECT r.id FROM work_requests r
+			WHERE r.id IN ` + inSQL + `
 			  AND EXISTS (
 				SELECT 1 FROM merge_train_items mt
 				WHERE mt.state='merged' AND mt.merged_revision != ''
-				  AND (mt.current_request_id=r.id OR mt.initial_request_id=r.id
-				    OR EXISTS (SELECT 1 FROM merge_train_revisions mtr WHERE mtr.item_id=mt.id AND mtr.request_id=r.id))
-			  )`, args); err != nil {
+				  AND mt.current_request_id = r.id
+				  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(r.record,'$.result.revision'),''))
+			  )`
+		if hasCont {
+			mtQuery = `WITH RECURSIVE delivered_mt(req_id) AS (
+				SELECT mt.current_request_id
+				FROM merge_train_items mt
+				JOIN work_requests mr ON mr.id = mt.current_request_id
+				WHERE mt.state='merged' AND mt.merged_revision != ''
+				  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))
+				UNION
+				SELECT rc.parent_request_id
+				FROM request_continuations rc
+				JOIN delivered_mt dm ON dm.req_id = rc.request_id
+			)
+			SELECT r.id FROM work_requests r
+			WHERE r.id IN ` + inSQL + ` AND r.id IN (SELECT req_id FROM delivered_mt)`
+		}
+		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
+		if err := scanIDs(mtQuery, args); err != nil {
 			return nil, err
 		}
 	}

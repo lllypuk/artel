@@ -1,13 +1,19 @@
 package tui
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -140,6 +146,11 @@ func TestKanbanWriteTreeParentNoSwitchPrimaryTaskAndSwitch409NoOverwrite(t *test
 	if subAct.Kind != ActionSubmitWrite || m.FrozenBlockEventID != evA || m.FrozenCardID != c1 || m.FrozenProfile != "dev-alt" || m.FrozenProfileDigest != strings.Repeat("b", 64) {
 		t.Fatalf("switch submit did not freeze exact target/block/digest: act=%+v m=%+v", subAct, m)
 	}
+	assertSwitch409ConflictRecovery(t, s, m, evA, evB)
+}
+
+func assertSwitch409ConflictRecovery(t *testing.T, s *State, m *WriteModalState, evA, evB string) {
+	t.Helper()
 	// Simulate 409 conflict when block changed A -> B: reload MUST NOT silently overwrite TargetBlockEventID to B!
 	s.ApplyWriteSubmitResult(WriteSubmitResult{
 		OpSeq: m.OpSeq,
@@ -153,12 +164,25 @@ func TestKanbanWriteTreeParentNoSwitchPrimaryTaskAndSwitch409NoOverwrite(t *test
 		Profiles:           []acp.SafeRoleProfileSummary{{Name: "dev-alt", Version: strings.Repeat("b", 64)}},
 		ActiveBlockEventID: evB,
 	})
-	if m.TargetBlockEventID != evA || m.Stage != WriteStageConflict {
-		t.Fatalf("409 conflict reload must not silently adopt new block B (%s): stage=%v target=%q", evB, m.Stage, m.TargetBlockEventID)
+	if m.TargetBlockEventID != evA || m.Stage != WriteStageConflict || !m.SwitchBlockChanged {
+		t.Fatalf("409 conflict reload must not silently adopt new block B (%s): stage=%v target=%q changed=%v", evB, m.Stage, m.TargetBlockEventID, m.SwitchBlockChanged)
+	}
+	// Pressing Enter when block changed A->B MUST NOT return to selection.
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone || m.Stage != WriteStageConflict {
+		t.Fatalf("Enter on changed block A->B must stay in WriteStageConflict: act=%+v stage=%v", act, m.Stage)
+	}
+	// If instead reload confirms the SAME block evA, Enter returns to profile selection.
+	s.ApplyWriteLoadResult(WriteLoadResult{
+		OpSeq: m.OpSeq, LoadGen: m.LoadGen, RequestState: "in_progress",
+		Profiles:           []acp.SafeRoleProfileSummary{{Name: "dev-alt", Version: strings.Repeat("b", 64)}},
+		ActiveBlockEventID: evA,
+	})
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone || m.Stage != WriteStageSelect {
+		t.Fatalf("Enter on unchanged block evA must return to WriteStageSelect: act=%+v stage=%v", act, m.Stage)
 	}
 }
 
-func TestKanbanWriteFollowUpStrictDone(t *testing.T) {
+func TestKanbanWriteFollowUpAndSwitchReceiptReconciliation(t *testing.T) {
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	s := newWriteKanbanHotkeyTestState(now)
 
@@ -176,9 +200,124 @@ func TestKanbanWriteFollowUpStrictDone(t *testing.T) {
 	}
 	fm.Note = "Поправь краевой случай"
 	fm.EditingNote = false
+	// Footer rendering MUST NOT mutate FrozenPath before confirmation.
+	footer := formatWriteModalFooter(fm, 100)
+	if !strings.Contains(footer, "Enter") || fm.FrozenPath != "" {
+		t.Fatalf("footer mutated FrozenPath or blank: footer=%q path=%q", footer, fm.FrozenPath)
+	}
 	_ = s.HandleKey(Key{Code: KeyEnter}, 24)
 	fuSub := s.HandleKey(Key{Code: KeyRune, Rune: 'y'}, 24)
-	if fuSub.Kind != ActionSubmitWrite || fm.FrozenNote != "Поправь краевой случай" || fm.FrozenPath != "/acp/v1/requests/"+kanbanReq2+"/follow-up" {
-		t.Fatalf("follow-up submit mismatch: act=%+v fm=%+v", fuSub, fm)
+	if fuSub.Kind != ActionSubmitWrite || fm.FrozenMethod != "ACP" || fm.FrozenPath != "follow-up" || fm.FrozenNote != "Поправь краевой случай" {
+		t.Fatalf("follow-up submit must freeze ACP/follow-up receipt identity: act=%+v fm=%+v", fuSub, fm)
+	}
+	// Lost response -> store-shaped ACP/follow-up receipt confirms success without re-POSTing.
+	s.ApplyWriteSubmitResult(WriteSubmitResult{OpSeq: fm.OpSeq, Err: context.DeadlineExceeded})
+	if fm.Stage != WriteStageUncertain {
+		t.Fatalf("expected WriteStageUncertain on lost response, got %v", fm.Stage)
+	}
+	s.ApplyWriteReceiptResult(WriteReceiptResult{
+		OpSeq: fm.OpSeq,
+		Receipt: store.MutationReceiptStatus{
+			Key: fm.IdempotencyKey, Found: true, Method: "ACP", Path: "follow-up", Status: 201,
+		},
+	})
+	if fm.Stage != WriteStageDone {
+		t.Fatalf("store-shaped ACP/follow-up receipt must reconcile to WriteStageDone, got %v (err=%q)", fm.Stage, fm.ErrorMessage)
+	}
+}
+
+func TestRunnerSwitchBlockLookupAndDiffSurvivesOverviewRefresh(t *testing.T) {
+	c1 := kanbanCard1
+	evA := uuid.NewV4().String()
+	diffGate := make(chan struct{})
+	var diffHits atomic.Int32
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/acp/profiles":
+			_ = json.NewEncoder(w).Encode(app.ACPProfileCatalogResponse{
+				ACPConfigLoaded: true,
+				Profiles:        []acp.SafeRoleProfileSummary{{Name: "dev-alt", Version: strings.Repeat("b", 64)}},
+			})
+		case "/v1/overview":
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:           time.Now().UTC().Format(time.RFC3339Nano),
+				Projects:       []store.OverviewProject{},
+				OpenRequests:   []store.OverviewOpenRequest{},
+				QueuedRequests: []store.OverviewOpenRequest{},
+				DoneRequests:   []store.OverviewDoneRequest{},
+				OpenQuestions:  []store.OverviewQuestion{},
+				Blockers: []store.OverviewBlocker{{
+					ProjectID: kanbanProjA, RequestID: kanbanReq1, Participant: c1,
+					BlockSource: domain.RequestBlockSourceACP,
+				}},
+			})
+		case "/acp/v1/events":
+			_ = json.NewEncoder(w).Encode(store.RequestEventPage{
+				Events: []domain.RequestEvent{{
+					Seq: 1, EventID: evA, RequestID: kanbanReq1, ProjectID: kanbanProjA,
+					Kind: domain.RequestEventWorkBlocked, Participant: c1, BlockSource: domain.RequestBlockSourceACP,
+				}},
+				NextAfter: 1,
+				HasMore:   false,
+			})
+		case "/v1/requests/" + kanbanReq1 + "/diff":
+			diffHits.Add(1)
+			<-diffGate
+			_ = json.NewEncoder(w).Encode(domain.RequestDiffPatch{
+				RequestID: kanbanReq1, ProjectID: kanbanProjA, Scope: "local",
+				Range: "a..b", Available: true, Patch: "+survived overview refresh\n", ChangedFiles: 1,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := NewClientWithOptions(localtest.Daemon(t, srv.URL), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{
+		ctx:      t.Context(),
+		client:   cl,
+		screen:   &recordingScreen{w: 100, h: 24},
+		state:    NewState(srv.URL),
+		detailCh: make(chan detailResult, 4),
+	}
+	r.state.Status = StatusFresh
+	r.state.HasSnapshot = true
+	r.state.WriteEnabled = true
+
+	// 1. Real store.RequestEventPage block lookup resolves evA accurately.
+	res := r.loadFollowUpOrSwitchTarget(t.Context(), 1, 1, WriteModalState{
+		Kind: WriteKindSwitchExecutor, RequestID: kanbanReq1, TargetCardID: c1,
+	}, domain.Request{ID: kanbanReq1, ProjectID: kanbanProjA, State: "in_progress"})
+	if res.Err != nil || res.ActiveBlockEventID != evA {
+		t.Fatalf("runner switch block lookup failed on real RequestEventPage: ev=%q want %q err=%v", res.ActiveBlockEventID, evA, res.Err)
+	}
+
+	// 2. Open ViewRequestDiff -> start fetch -> overview refresh runs -> in-flight diff MUST NOT be cancelled!
+	act := r.state.openRequestDiff(kanbanReq1, 1, "Alpha")
+	r.startDetailFetch(pendingDetailAction{action: act})
+	r.refreshOpenDetail(false) // simulates overview poll completion while diff is in flight
+	close(diffGate)
+	det := <-r.detailCh
+	if err := r.handleDetailResult(det); err != nil {
+		t.Fatalf("handleDetailResult 1: %v", err)
+	}
+	if !r.state.CurrentView().RequestDiff.Loaded || !strings.Contains(r.state.CurrentView().RequestDiff.Patch.Patch, "+survived overview refresh") {
+		t.Fatalf("diff fetch did not survive overview refresh: %+v", r.state.CurrentView().RequestDiff)
+	}
+	if diffHits.Load() != 1 {
+		t.Fatalf("expected exactly 1 diff fetch during non-manual overview refresh, got %d", diffHits.Load())
+	}
+	// Manual refresh 'r' triggers a fresh diff fetch.
+	r.refreshOpenDetail(true)
+	det2 := <-r.detailCh
+	if err := r.handleDetailResult(det2); err != nil {
+		t.Fatalf("handleDetailResult 2: %v", err)
+	}
+	if diffHits.Load() != 2 {
+		t.Fatalf("manual refresh on ViewRequestDiff must re-fetch diff: hits=%d", diffHits.Load())
 	}
 }

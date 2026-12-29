@@ -1,12 +1,12 @@
 package worktree
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -190,15 +190,17 @@ func (m Manager) InspectRevisionRangePatch(
 		return out
 	}
 
-	rawStatus, _, err := gitRun(ctx, defaultGitTimeout, projectRoot, true,
+	rawStatus, statusStderr, err := runBoundedReadOnlyGitNameStatus(ctx, defaultGitTimeout, projectRoot,
 		"-c", "core.quotePath=true",
-		"diff", "--name-status", "-z", "-M", "-C", baseRev+".."+headRev,
+		"-c", "core.fsmonitor=false",
+		"-c", "diff.renameLimit=5000",
+		"diff", "--name-status", "-z", "-M", "-C", "--find-copies-harder", baseRev+".."+headRev,
 	)
-	if err != nil {
+	if err != nil || strings.Contains(strings.ToLower(statusStderr), "inexact rename detection was skipped") {
 		out.UnavailableReason = "diff_unavailable"
 		return out
 	}
-	safePaths, hiddenCount, totalChanged := filterSafeDiffNameStatusPaths(rawStatus)
+	safePaths, hiddenPaths, hiddenCount, totalChanged := filterSafeDiffNameStatusPaths(rawStatus)
 	out.ChangedFiles = totalChanged
 	out.HiddenCount = hiddenCount
 	out.Available = true
@@ -208,26 +210,45 @@ func (m Manager) InspectRevisionRangePatch(
 
 	patchArgs := []string{
 		"-c", "core.quotePath=true",
+		"-c", "core.fsmonitor=false",
 		"-c", "diff.external=",
 		"-c", "diff.mnemonicPrefix=false",
 		"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--patch",
 		baseRev + ".." + headRev, "--",
 	}
-	patchArgs = append(patchArgs, safePaths...)
-	rawPatch, truncated, err := runBoundedReadOnlyGitDiff(ctx, defaultGitTimeout, projectRoot, maxBytes, patchArgs...)
+	for _, p := range safePaths {
+		patchArgs = append(patchArgs, ":(literal)"+p)
+	}
+	for _, h := range hiddenPaths {
+		patchArgs = append(patchArgs, ":(literal,exclude)"+h)
+	}
+	patchText, truncated, err := runBoundedReadOnlyGitDiff(ctx, defaultGitTimeout, projectRoot, maxBytes, patchArgs...)
 	if err != nil {
 		out.Available = false
 		out.UnavailableReason = "diff_unavailable"
 		return out
 	}
-	out.Patch = sanitizeDiffPatchText(rawPatch)
+	out.Patch = patchText
 	out.Truncated = truncated
 	return out
 }
 
-func filterSafeDiffNameStatusPaths(raw []byte) (safe []string, hiddenCount, totalChanged int) {
+func filterSafeDiffNameStatusPaths(raw []byte) (safe, hidden []string, hiddenCount, totalChanged int) {
 	tokens := bytes.Split(raw, []byte{0})
-	seen := make(map[string]bool)
+	seenSafe := make(map[string]bool)
+	seenHidden := make(map[string]bool)
+	addSafe := func(p string) {
+		if !seenSafe[p] {
+			seenSafe[p] = true
+			safe = append(safe, p)
+		}
+	}
+	addHidden := func(p string) {
+		if !seenHidden[p] {
+			seenHidden[p] = true
+			hidden = append(hidden, p)
+		}
+	}
 	for i := 0; i < len(tokens); {
 		if len(tokens[i]) == 0 {
 			i++
@@ -244,14 +265,12 @@ func filterSafeDiffNameStatusPaths(raw []byte) (safe []string, hiddenCount, tota
 			totalChanged++
 			if !isSafeActivityPath(oldP) || !isSafeActivityPath(newP) {
 				hiddenCount++
+				addHidden(oldP)
+				addHidden(newP)
 				continue
 			}
-			for _, p := range []string{oldP, newP} {
-				if !seen[p] {
-					seen[p] = true
-					safe = append(safe, p)
-				}
-			}
+			addSafe(oldP)
+			addSafe(newP)
 			continue
 		}
 		if i >= len(tokens) {
@@ -262,90 +281,152 @@ func filterSafeDiffNameStatusPaths(raw []byte) (safe []string, hiddenCount, tota
 		totalChanged++
 		if !isSafeActivityPath(fileP) {
 			hiddenCount++
+			addHidden(fileP)
 			continue
 		}
-		if !seen[fileP] {
-			seen[fileP] = true
-			safe = append(safe, fileP)
-		}
+		addSafe(fileP)
 	}
-	return safe, hiddenCount, totalChanged
+	return safe, hidden, hiddenCount, totalChanged
 }
 
-func runBoundedReadOnlyGitDiff(ctx context.Context, timeout time.Duration, repoDir string, maxBytes int, args ...string) ([]byte, bool, error) {
+func runBoundedReadOnlyGitNameStatus(ctx context.Context, timeout time.Duration, repoDir string, args ...string) ([]byte, string, error) {
 	gitBin, err := local.ResolveTrustedGitBinary()
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	gCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	fullArgs := append([]string{"-C", repoDir}, args...)
-	// #nosec G204 -- gitBin is resolved via local.ResolveTrustedGitBinary with fixed read-only flags.
-	cmd := exec.CommandContext(gCtx, gitBin, fullArgs...)
-	cmd.Env = []string{
-		"PATH=" + local.TrustedSystemPATH,
-		"HOME=" + os.DevNull,
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_OPTIONAL_LOCKS=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+	cmd := gitCommandWith(gCtx, gitBin, local.TrustedSystemPATH, repoDir, true, args...)
+	cmd.Env = append(cmd.Env,
 		"GIT_EXTERNAL_DIFF=",
 		"GIT_DIFF_OPTS=",
+	)
+	var stdout bytes.Buffer
+	stderrLim := &cappedBuffer{max: 4096}
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderrLim
+	if err := cmd.Run(); err != nil {
+		return nil, stderrLim.buf.String(), err
 	}
+	return stdout.Bytes(), stderrLim.buf.String(), nil
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runBoundedReadOnlyGitDiff(ctx context.Context, timeout time.Duration, repoDir string, maxBytes int, args ...string) (string, bool, error) {
+	gitBin, err := local.ResolveTrustedGitBinary()
+	if err != nil {
+		return "", false, err
+	}
+	gCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := gitCommandWith(gCtx, gitBin, local.TrustedSystemPATH, repoDir, true, args...)
+	cmd.Env = append(cmd.Env,
+		"GIT_EXTERNAL_DIFF=",
+		"GIT_DIFF_OPTS=",
+	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, false, err
+		return "", false, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
-		return nil, false, err
+		return "", false, err
 	}
-	limited := io.LimitReader(stdout, int64(maxBytes)+1)
-	buf, readErr := io.ReadAll(limited)
-	truncated := len(buf) > maxBytes
+	patchText, truncated, readErr := sanitizeAndCapDiffStream(stdout, maxBytes)
 	if truncated {
-		buf = buf[:maxBytes]
-		// Drain remaining output or kill cleanly so Wait does not hang on full pipe.
 		cancel()
+		_ = stdout.Close()
 	}
 	waitErr := cmd.Wait()
 	if readErr != nil {
-		return nil, false, readErr
+		return "", false, readErr
 	}
 	if !truncated && waitErr != nil {
-		return nil, false, waitErr
+		return "", false, waitErr
 	}
-	return trimValidUTF8Suffix(buf), truncated, nil
+	return patchText, truncated, nil
 }
 
-func trimValidUTF8Suffix(b []byte) []byte {
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
-	}
-	return b
-}
-
-func sanitizeDiffPatchText(raw []byte) string {
+func sanitizeAndCapDiffStream(r io.Reader, maxBytes int) (string, bool, error) {
+	br := bufio.NewReaderSize(r, 8192)
 	var b strings.Builder
-	b.Grow(len(raw))
-	for len(raw) > 0 {
-		r, sz := utf8.DecodeRune(raw)
-		raw = raw[sz:]
-		switch {
-		case r == '\n' || r == '\t':
-			b.WriteRune(r)
-		case r == '\r':
-			// Normalize CRLF without leaving raw carriage returns that overwrite terminal lines.
-		case r == 0x1b:
-			b.WriteString(`\x1b`)
-		case r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r):
-			fmt.Fprintf(&b, `\u%04x`, r)
-		default:
-			b.WriteRune(r)
+	var scratch [4]byte
+	for {
+		first, err := br.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return b.String(), false, nil
 		}
+		if err != nil {
+			return "", false, err
+		}
+		piece, rErr := nextSanitizedDiffPiece(br, first, &scratch)
+		if rErr != nil {
+			return "", false, rErr
+		}
+		if len(piece) == 0 {
+			continue
+		}
+		if b.Len()+len(piece) > maxBytes {
+			return b.String(), true, nil
+		}
+		b.WriteString(piece)
 	}
-	return b.String()
+}
+
+func nextSanitizedDiffPiece(br *bufio.Reader, first byte, scratch *[4]byte) (string, error) {
+	if first < utf8.RuneSelf {
+		return sanitizeDiffByte(first), nil
+	}
+	_ = br.UnreadByte()
+	peeked, err := br.Peek(4)
+	if err != nil && !errors.Is(err, io.EOF) && len(peeked) == 0 {
+		return "", err
+	}
+	r, sz := utf8.DecodeRune(peeked)
+	if r == utf8.RuneError && sz == 1 {
+		rawByte, bErr := br.ReadByte()
+		if bErr != nil {
+			return "", bErr
+		}
+		return fmt.Sprintf(`\x%02x`, rawByte), nil
+	}
+	if _, dErr := br.Discard(sz); dErr != nil {
+		return "", dErr
+	}
+	if (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+		return fmt.Sprintf(`\u%04x`, r), nil
+	}
+	n := utf8.EncodeRune(scratch[:], r)
+	return string(scratch[:n]), nil
+}
+
+func sanitizeDiffByte(c byte) string {
+	switch {
+	case c == '\r':
+		return ""
+	case c == '\n' || c == '\t':
+		return string(c)
+	case c == 0x1b:
+		return `\x1b`
+	case c < 0x20 || c == 0x7f:
+		return fmt.Sprintf(`\u%04x`, c)
+	default:
+		return string(c)
+	}
 }

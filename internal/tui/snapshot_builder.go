@@ -526,6 +526,11 @@ func (c *Client) storeDoneRequestDetail(d RequestDetail) {
 	}
 	// Never freeze mutable post-done delivery state in doneRequestCache (#632).
 	d.DeliveryStage = ""
+	if d.Request != nil {
+		rCopy := *d.Request
+		rCopy.DeliveryStage = ""
+		d.Request = &rCopy
+	}
 	c.doneRequestCache[d.RequestID] = d
 }
 
@@ -590,6 +595,12 @@ func (c *Client) FetchRequestDetailWithOptions(ctx context.Context, requestID, p
 		delete(c.doneRequestCache, requestID)
 		c.mu.Unlock()
 	} else if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {
+		if cached.Request != nil && cached.Request.State == "done" {
+			if freshReq, err := c.GetRequest(ctx, requestID); err == nil {
+				redacted := c.redactRequest(freshReq)
+				cached.DeliveryStage = redacted.DeliveryStage
+			}
+		}
 		return cached
 	}
 	detail := RequestDetail{
@@ -604,6 +615,7 @@ func (c *Client) FetchRequestDetailWithOptions(ctx context.Context, requestID, p
 	}
 	redactedReq := c.redactRequest(req)
 	detail.Request = &redactedReq
+	detail.DeliveryStage = redactedReq.DeliveryStage
 
 	c.populateRequestDetailMetrics(ctx, requestID, &detail, opts)
 	if cards, clipped, err := c.ListCardsBounded(ctx, requestID); err == nil {

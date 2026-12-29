@@ -171,6 +171,14 @@ PRAGMA user_version=44;`); err != nil {
 	if err := sbCheck.db.QueryRowContext(ctx, `PRAGMA rolled.user_version`).Scan(&rolledVer); err != nil || rolledVer != 44 {
 		t.Fatalf("expected rolled-back user_version=44, got %d err=%v", rolledVer, err)
 	}
+	var hasClosedAtCol int
+	if err := sbCheck.db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('work_requests', 'rolled') WHERE name='closed_at'`).Scan(&hasClosedAtCol); err != nil || hasClosedAtCol != 0 {
+		t.Fatalf("expected closed_at rolled back from work_requests, got count=%d err=%v", hasClosedAtCol, err)
+	}
+	var hasResTable int
+	if err := sbCheck.db.QueryRowContext(ctx, `SELECT count(*) FROM rolled.sqlite_schema WHERE type='table' AND name='request_block_resolutions'`).Scan(&hasResTable); err != nil || hasResTable != 0 {
+		t.Fatalf("expected request_block_resolutions rolled back, got count=%d err=%v", hasResTable, err)
+	}
 }
 
 func TestV45MigrationBackfillReopenVacuumAndFailureRollback(t *testing.T) {
@@ -516,5 +524,106 @@ func TestV45BlockResolutionsFixFlow583(t *testing.T) {
 	rep, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: req.ID, Period: MetricsPeriod{AsOf: t1010}})
 	if err != nil || rep.Operations.Interventions.OwnerUnblocks != 2 {
 		t.Fatalf("OwnerUnblocks=%d want 2 err=%v", rep.Operations.Interventions.OwnerUnblocks, err)
+	}
+}
+
+func TestKanbanDeliveryStageVerificationAndAttachFixSuperseded(t *testing.T) {
+	ctx := t.Context()
+	revPass := &OverviewReview{State: domain.RequestReviewPassed, GatingCount: 0, Revision: strings.Repeat("a", 40)}
+	baseReq := domain.Request{
+		State:          "done",
+		ReviewRequired: true,
+		Result:         &domain.RequestResult{Revision: strings.Repeat("a", 40)},
+	}
+	// 1. No configured acceptance checks -> MUST stay local, NEVER verified.
+	if got := resolveKanbanDoneDeliveryStage(baseReq, revPass, false); got != domain.KanbanDeliveryStageLocal {
+		t.Fatalf("done without configured acceptance checks got %q, want local", got)
+	}
+	// 2. Waived check -> MUST stay local.
+	waivedReq := baseReq
+	waivedReq.Result = &domain.RequestResult{
+		Revision:         baseReq.Result.Revision,
+		AcceptanceChecks: []domain.AcceptanceCheckOutcome{{CheckID: "test", Status: "waived"}},
+	}
+	if got := resolveKanbanDoneDeliveryStage(waivedReq, revPass, false); got != domain.KanbanDeliveryStageLocal {
+		t.Fatalf("done with waived check got %q, want local", got)
+	}
+	// 3. Configured passing acceptance check + passing revmux -> verified.
+	okReq := baseReq
+	okReq.Result = &domain.RequestResult{
+		Revision:         baseReq.Result.Revision,
+		AcceptanceChecks: []domain.AcceptanceCheckOutcome{{CheckID: "test", Status: string(domain.AcceptanceCheckPassed)}},
+	}
+	if got := resolveKanbanDoneDeliveryStage(okReq, revPass, false); got != domain.KanbanDeliveryStageVerified {
+		t.Fatalf("done with passing revmux + configured passing check got %q, want verified", got)
+	}
+
+	// 4. Store-level merge_train attach-fix: unrelated B replaces A and merges -> B is delivered, superseded A is NOT delivered.
+	s := openTestStoreV44(t)
+	proj := mustCreateProject(t, s, "deliv-stage-mt")
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	s.acpClock = func() time.Time { return now }
+	mkDone := func(goal, rev string) domain.Request {
+		res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{ProjectID: proj.ID, Goal: goal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r domain.Request
+		_ = json.Unmarshal(res.Body, &r)
+		completeCloseAndFollowUpV45(t, s, proj, r, rev, now)
+		return r
+	}
+	reqA := mkDone("superseded A", strings.Repeat("1", 40))
+	reqB := mkDone("replacement B", strings.Repeat("2", 40))
+
+	// Local close alone MUST NOT mark either request delivered (even though flow_units has local_close).
+	kbBefore, err := s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: proj.ID, Closed: "all", Limit: 50, AsOf: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range kbBefore.Tasks {
+		if (it.RequestID == reqA.ID || it.RequestID == reqB.ID) && it.DeliveryStage == domain.KanbanDeliveryStageDelivered {
+			t.Fatalf("local_close request %s falsely labeled delivered: %+v", it.RequestID, it)
+		}
+	}
+
+	// Insert merged merge_train_items where initial_request_id=A, current_request_id=B (unrelated attach-fix),
+	// and merge_train_revisions contains historical A!
+	mtID := uuid.NewV4().String()
+	nowStr := now.Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO merge_train_items(
+		id,project_id,repo_queue_key,target_branch,initial_request_id,current_request_id,
+		delivery_branch,source_request_revision,state,merged_revision,enqueued_at,created_at,updated_at
+	) VALUES(?,?,?,?,?,?,?,?,'merged',?,?,?,?)`,
+		mtID, proj.ID, "repo:key", "main", reqA.ID, reqB.ID, "artel/mr/"+mtID, strings.Repeat("2", 40), strings.Repeat("9", 40), nowStr, nowStr, nowStr,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO merge_train_revisions(
+		item_id,request_id,revision_seq,attached_at
+	) VALUES(?, ?, 1, ?)`,
+		mtID, reqA.ID, nowStr,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	kbAfter, err := s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: proj.ID, Closed: "all", Limit: 50, AsOf: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stageByReq := map[string]string{}
+	for _, it := range kbAfter.Tasks {
+		stageByReq[it.RequestID] = it.DeliveryStage
+	}
+	if stageByReq[reqB.ID] != domain.KanbanDeliveryStageDelivered {
+		t.Fatalf("merged current_request_id B expected delivered, got %q", stageByReq[reqB.ID])
+	}
+	if stageByReq[reqA.ID] == domain.KanbanDeliveryStageDelivered {
+		t.Fatalf("superseded initial_request_id A must NOT be labeled delivered, got %q", stageByReq[reqA.ID])
+	}
+	// Owner ReadRequest(show) also projects live delivery_stage for B and strips it for non-owner.
+	showB, err := s.ReadRequest(ctx, RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqB.ID}, RequestQuery{})
+	if err != nil || showB.(domain.Request).DeliveryStage != domain.KanbanDeliveryStageDelivered {
+		t.Fatalf("ReadRequest(show) owner delivery_stage for B=%q want delivered err=%v", showB.(domain.Request).DeliveryStage, err)
 	}
 }

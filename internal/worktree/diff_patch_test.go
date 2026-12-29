@@ -76,15 +76,80 @@ func TestInspectRevisionRangePatchHidesSensitiveRenamesSanitizesEscAndTruncates(
 		t.Fatalf("expected raw ESC to be escaped in patch:\n%s", res.Patch)
 	}
 
-	// 2. Small byte cap forces truncated=true with valid UTF-8.
+	// 2. Small byte cap forces truncated=true and strictly obeys sanitized output byte limit even with ESC expansion.
 	small := m.InspectRevisionRangePatch(t.Context(), repo, commonDir, baseSHA, headSHA, 120)
-	if !small.Available || !small.Truncated || len(small.Patch) == 0 {
-		t.Fatalf("expected truncated patch under 120B cap, got %+v", small)
+	if !small.Available || !small.Truncated || len(small.Patch) == 0 || len(small.Patch) > 120 {
+		t.Fatalf("expected truncated patch <=120B, got len=%d %+v", len(small.Patch), small)
 	}
 
 	// 3. Repository mismatch rejected cleanly.
 	mismatch := m.InspectRevisionRangePatch(t.Context(), repo, filepath.Join(t.TempDir(), ".git"), baseSHA, headSHA, 0)
 	if mismatch.Available || mismatch.UnavailableReason != "repository_mismatch" {
 		t.Fatalf("expected repository_mismatch, got %+v", mismatch)
+	}
+}
+
+func mustWriteDiffTestFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInspectRevisionRangePatchDefeatsPathspecGlobCopyHarderFileToDirAndLatin1(t *testing.T) {
+	repo := t.TempDir()
+	runTestGitDiffRepo(t, repo, "init", "-b", "main")
+	mustWriteDiffTestFile(t, filepath.Join(repo, ".env"), []byte("UNCHANGED_SECRET=top-secret-42\n"))
+	mustWriteDiffTestFile(t, filepath.Join(repo, "foo"), []byte("old foo file\n"))
+	mustWriteDiffTestFile(t, filepath.Join(repo, "notes.txt"), []byte("header\n"))
+	runTestGitDiffRepo(t, repo, "add", ".")
+	runTestGitDiffRepo(t, repo, "commit", "-m", "base")
+	baseSHA := runTestGitDiffRepo(t, repo, "rev-parse", "HEAD")
+
+	// 1. Copy UNCHANGED .env -> public_copy.txt (tests --find-copies-harder).
+	mustWriteDiffTestFile(t, filepath.Join(repo, "public_copy.txt"), []byte("UNCHANGED_SECRET=top-secret-42\n"))
+	// 2. Literal '*' filename alongside modified '.env.local' (tests :(literal) pathspecs).
+	mustWriteDiffTestFile(t, filepath.Join(repo, "*"), []byte("literal star content\n"))
+	mustWriteDiffTestFile(t, filepath.Join(repo, ".env.local"), []byte("LOCAL_SECRET=must-stay-hidden\n"))
+	// 3. File-to-directory replacement: foo -> foo/.env + foo/ok.txt (tests :(literal,exclude)).
+	if err := os.Remove(filepath.Join(repo, "foo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(repo, "foo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteDiffTestFile(t, filepath.Join(repo, "foo", ".env"), []byte("DIR_SECRET=nested-hidden\n"))
+	mustWriteDiffTestFile(t, filepath.Join(repo, "foo", "ok.txt"), []byte("safe nested ok\n"))
+	// 4. Invalid interior Latin-1 byte followed by valid diff lines + heavy ESC expansion cap check.
+	notesBody := append([]byte("header\n"), append([]byte{0xff, '\n'}, []byte("AFTER_LATIN1_STILL_VISIBLE\n"+strings.Repeat("\x1b", 60)+"\n")...)...)
+	mustWriteDiffTestFile(t, filepath.Join(repo, "notes.txt"), notesBody)
+	runTestGitDiffRepo(t, repo, "add", ".")
+	runTestGitDiffRepo(t, repo, "commit", "-m", "adversarial")
+	headSHA := runTestGitDiffRepo(t, repo, "rev-parse", "HEAD")
+
+	commonDir := runTestGitDiffRepo(t, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if resolved, err := filepath.EvalSymlinks(commonDir); err == nil {
+		commonDir = resolved
+	}
+	m := Manager{}
+	res := m.InspectRevisionRangePatch(t.Context(), repo, commonDir, baseSHA, headSHA, 0)
+	if !res.Available || res.HiddenCount != 3 || res.Truncated {
+		t.Fatalf("unexpected adversarial diff result: avail=%v hidden=%d changed=%d trunc=%v reason=%q",
+			res.Available, res.HiddenCount, res.ChangedFiles, res.Truncated, res.UnavailableReason)
+	}
+	for _, secret := range []string{"top-secret-42", "must-stay-hidden", "nested-hidden", "public_copy.txt"} {
+		if strings.Contains(res.Patch, secret) {
+			t.Fatalf("secret %q leaked into patch:\n%s", secret, res.Patch)
+		}
+	}
+	for _, want := range []string{"literal star content", "safe nested ok", "AFTER_LATIN1_STILL_VISIBLE", `\xff`} {
+		if !strings.Contains(res.Patch, want) {
+			t.Fatalf("expected %q in patch:\n%s", want, res.Patch)
+		}
+	}
+	// Escape-heavy cap: sanitized output MUST strictly stay <= capBytes and set Truncated=true!
+	capped := m.InspectRevisionRangePatch(t.Context(), repo, commonDir, baseSHA, headSHA, 300)
+	if !capped.Available || !capped.Truncated || len(capped.Patch) > 300 {
+		t.Fatalf("sanitized cap violated: len=%d trunc=%v avail=%v", len(capped.Patch), capped.Truncated, capped.Available)
 	}
 }

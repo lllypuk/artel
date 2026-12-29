@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
@@ -287,6 +288,13 @@ func (f *runFixtureServer) handler() http.HandlerFunc {
 			f.keysSeen["attach"] = r.Header.Get("Idempotency-Key")
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"project": app.ProjectSummary{ID: f.projID, Name: "demo", RootPath: f.repoDir}})
+		case r.URL.Path == "/v1/projects/"+f.projID+"/smoke" && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.keysSeen["smoke"] = r.Header.Get("Idempotency-Key")
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(domain.ProjectSmokeReport{
+				ProjectID: f.projID, Role: "developer", OK: true, Diagnosis: domain.SmokeDiagnosisOK, Message: "smoke ok",
+			})
 		case r.URL.Path == "/v1/projects/"+f.projID+"/readiness":
 			_ = json.NewEncoder(w).Encode(app.ProjectReadinessReport{
 				Ready:      true,
@@ -301,13 +309,23 @@ func (f *runFixtureServer) handler() http.HandlerFunc {
 			f.mu.Lock()
 			f.lastStatusQuery = r.URL.RawQuery
 			f.mu.Unlock()
+			longCyrillic := "Очень длинная кириллическая цель задачи для проверки корректного усечения по ширине без разрыва UTF-8 байтов"
+			reqID7 := uuid.NewV4().String()
+			c1, c2 := uuid.NewV4().String(), uuid.NewV4().String()
 			_ = json.NewEncoder(w).Encode(store.KanbanTasksReport{
 				AsOf: time.Now().UTC().Format(time.RFC3339Nano),
-				Tasks: []store.KanbanTaskItem{{
-					ID: "req:1", Kind: "request", ProjectID: f.projID, ProjectName: "demo",
-					RequestID: uuid.NewV4().String(), RequestShortID: 7, RequestGoal: "Add widget",
-					RequestState: "todo", BoardStage: "waiting",
-				}},
+				Tasks: []store.KanbanTaskItem{
+					{
+						ID: "card:" + c1, Kind: "card", ProjectID: f.projID, ProjectName: "demo",
+						RequestID: reqID7, RequestShortID: 7, RequestGoal: longCyrillic,
+						RequestState: "in_progress", CardID: &c1, BoardStage: "development",
+					},
+					{
+						ID: "card:" + c2, Kind: "card", ProjectID: f.projID, ProjectName: "demo",
+						RequestID: reqID7, RequestShortID: 7, RequestGoal: longCyrillic,
+						RequestState: "in_progress", CardID: &c2, BoardStage: "review",
+					},
+				},
 			})
 		default:
 			http.NotFound(w, r)
@@ -344,12 +362,14 @@ func TestArtelRunAttachTeamGuardHeadConflictAndStatus(t *testing.T) {
 	}
 
 	var out, errOut bytes.Buffer
-	rc := runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "Add widget"}, strings.NewReader("y\nn\n"), &out, &errOut)
+	// Pipe TWO affirmative answers ("y\ny\n") to prove single bufio.Reader does not lose the second prompt (smoke)!
+	rc := runTaskCmd([]string{"--root", repoDir, "--token-file", tokFile, "Add widget"}, strings.NewReader("y\ny\n"), &out, &errOut)
 	if rc != 0 || !strings.Contains(out.String(), "#7 Задача принята.") {
-		t.Fatalf("first run attach+create failed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+		t.Fatalf("first run attach+smoke+create failed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 	}
-	if fx.keysSeen["attach"] == "" || fx.keysSeen["create"] == "" || fx.keysSeen["attach"] == fx.keysSeen["create"] {
-		t.Fatalf("attach and create must use distinct idempotency keys: %+v", fx.keysSeen)
+	if fx.keysSeen["attach"] == "" || fx.keysSeen["smoke"] == "" || fx.keysSeen["create"] == "" ||
+		fx.keysSeen["attach"] == fx.keysSeen["create"] || fx.keysSeen["smoke"] == fx.keysSeen["create"] || fx.keysSeen["attach"] == fx.keysSeen["smoke"] {
+		t.Fatalf("attach, smoke, and create must all run with distinct idempotency keys: %+v", fx.keysSeen)
 	}
 
 	out.Reset()
@@ -375,9 +395,11 @@ func TestArtelRunAttachTeamGuardHeadConflictAndStatus(t *testing.T) {
 func assertArtelStatusAndRefLookup(t *testing.T, fx *runFixtureServer, repoDir, tokFile string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	rc := statusCmd([]string{"--root", repoDir, "--token-file", tokFile}, &out, &errOut)
-	if rc != 0 || !strings.Contains(out.String(), "#7") || !strings.Contains(fx.lastStatusQuery, "project_id="+fx.projID) || !strings.Contains(fx.lastStatusQuery, "closed=recent") {
-		t.Fatalf("status scoped failed: rc=%d q=%q out=%q err=%q", rc, fx.lastStatusQuery, out.String(), errOut.String())
+	rc := statusCmd([]string{"--root", repoDir, "--closed", "7d", "--token-file", tokFile}, &out, &errOut)
+	if rc != 0 || !utf8.ValidString(out.String()) || !strings.Contains(out.String(), "задач: 1") ||
+		!strings.Contains(out.String(), "#7") || !strings.Contains(out.String(), "разработка/ревью (2к)") ||
+		!strings.Contains(fx.lastStatusQuery, "project_id="+fx.projID) || !strings.Contains(fx.lastStatusQuery, "closed=recent") {
+		t.Fatalf("status scoped failed: rc=%d validUTF8=%v q=%q out=%q err=%q", rc, utf8.ValidString(out.String()), fx.lastStatusQuery, out.String(), errOut.String())
 	}
 	out.Reset()
 	rc = statusCmd([]string{"--all", "--token-file", tokFile}, &out, &errOut)

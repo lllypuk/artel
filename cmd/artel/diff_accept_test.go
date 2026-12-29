@@ -57,6 +57,7 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 	t.Cleanup(func() { discoverArtelDaemon = origDiscover })
 
 	projID := uuid.NewV4().String()
+	rootReqID := uuid.NewV4().String()
 	reqID := uuid.NewV4().String()
 	var lastDiffScope string
 	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,15 +78,18 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 		case "/acp/v1/requests/" + reqID:
 			_ = json.NewEncoder(w).Encode(domain.Request{
 				ID: reqID, ShortID: 12, ProjectID: projID, State: "done",
+				Continuation: &domain.RequestContinuation{
+					ParentRequestID: rootReqID, RootRequestID: rootReqID, ChainDepth: 1,
+				},
 				Workspace: &domain.RequestWorkspace{BaseRevision: baseSHA, Branch: "artel/request/" + reqID, State: "cleaned"},
 				Result:    &domain.RequestResult{Revision: resultSHA, Summary: "done"},
 			})
 		case "/acp/v1/requests/" + reqID + "/chain":
 			_ = json.NewEncoder(w).Encode(domain.RequestChain{
-				ProjectID: projID, TargetRequestID: reqID,
+				ProjectID: projID, RootRequestID: rootReqID, TargetRequestID: reqID,
 				Nodes: []domain.RequestChainNode{
-					{RequestID: uuid.NewV4().String(), BaseRevision: baseSHA, HeadRevision: baseSHA, State: "done"},
-					{RequestID: reqID, BaseRevision: baseSHA, HeadRevision: resultSHA, State: "done"},
+					{RequestID: rootReqID, BaseRevision: baseSHA, HeadRevision: baseSHA, State: "done"},
+					{RequestID: reqID, ParentRequestID: rootReqID, BaseRevision: baseSHA, HeadRevision: resultSHA, State: "done"},
 				},
 			})
 		default:
@@ -124,9 +128,15 @@ func TestArtelDiffAndAcceptReadOnlyModes(t *testing.T) {
 
 func assertAcceptRejectionsAndDivergence(t *testing.T, repoDir, tokFile, resultSHA string) {
 	t.Helper()
+	// Test positional-first syntax for diff (`artel diff 12 --chain`) and accept (`artel accept 12 --root ...`).
 	var out, errOut bytes.Buffer
+	if rc := diffCmd([]string{"12", "--chain", "--token-file", tokFile}, &out, &errOut); rc != 0 || !strings.Contains(out.String(), "объединённый diff") {
+		t.Fatalf("diff positional-first --chain failed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
 	otherRepo, _ := initTempGitRepoForArtelTest(t)
-	if rc := acceptCmd([]string{"--root", otherRepo, "--token-file", tokFile, "12"}, &out, &errOut); rc != 1 || strings.Contains(out.String(), "git merge") {
+	if rc := acceptCmd([]string{"12", "--root", otherRepo, "--token-file", tokFile}, &out, &errOut); rc != 1 || strings.Contains(out.String(), "git merge") {
 		t.Fatalf("foreign repo must fail without printing command: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 	}
 
