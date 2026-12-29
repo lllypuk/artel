@@ -67,3 +67,28 @@ func TestRequestReviewRejectsEmptyOrWhitespaceReviewScope(t *testing.T) {
 		}, http.StatusBadRequest)
 	}
 }
+
+func TestHTTPTechOpsRejectsEmptyOrCandidateReviewProfile(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	rev := "1111111111111111111111111111111111111111"
+	for _, tc := range []struct {
+		kind    string
+		profile string
+	}{
+		{kind: "candidate_review", profile: ""},
+		{kind: "candidate_review", profile: "unit"},
+		{kind: "candidate_check", profile: ""},
+	} {
+		f.call(f.owner, http.MethodPost, "/acp/v1/requests/"+reqID+"/tech-ops", uuid.NewV4().String(), map[string]any{
+			"card_id":          cardID,
+			"expected_version": 1,
+			"revision":         rev,
+			"kind":             tc.kind,
+			"profile":          tc.profile,
+		}, http.StatusBadRequest)
+	}
+}

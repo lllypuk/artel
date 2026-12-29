@@ -1129,6 +1129,9 @@ func buildMCPRunTechOpBody(args map[string]json.RawMessage) (map[string]any, err
 		if kind != string(domain.TechOpKindCandidateCheck) {
 			return nil, errors.New("profile is only supported for candidate_check")
 		}
+		if profile == "" {
+			return nil, errors.New("profile must be non-empty when provided")
+		}
 		body["profile"] = profile
 	}
 	return body, nil

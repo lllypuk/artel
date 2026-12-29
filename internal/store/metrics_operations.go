@@ -41,6 +41,12 @@ func buildWorkflowOperationsTx(
 	}
 	out.ExecutorSwitches = sw
 	out.Interventions.OwnerUnblocks += switchUnblocks
+
+	accUnblocks, err := loadOwnerAcceptanceBlockResolutionsTx(ctx, tx, reqIDs, w)
+	if err != nil {
+		return WorkflowOperationsMetrics{}, err
+	}
+	out.Interventions.OwnerUnblocks += accUnblocks
 	return out, nil
 }
 
@@ -370,6 +376,37 @@ func loadExecutorSwitchMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []strin
 	}
 	out.ActiveOverrides = len(activeKeys)
 	return out, switchUnblocks, nil
+}
+
+func loadOwnerAcceptanceBlockResolutionsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, w resolvedWindow) (int, error) {
+	hasTbl, err := hasTable(ctx, tx, "request_acceptance_block_resolutions")
+	if err != nil || !hasTbl {
+		return 0, err
+	}
+	inSQL, args := sqlInClause(reqIDs)
+	args = append(args, domain.RequestOwner)
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
+	rows, err := tx.QueryContext(ctx, `SELECT resolved_at FROM request_acceptance_block_resolutions
+ WHERE request_id IN `+inSQL+` AND resolved_by=?`, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	count := 0
+	for rows.Next() {
+		var resolvedRaw string
+		if err := rows.Scan(&resolvedRaw); err != nil {
+			return 0, err
+		}
+		resolvedAt, err := parseRequiredRFC3339(resolvedRaw)
+		if err != nil {
+			return 0, fmt.Errorf("request_acceptance_block_resolutions.resolved_at: %w", err)
+		}
+		if w.containsTime(resolvedAt) {
+			count++
+		}
+	}
+	return count, rows.Err()
 }
 
 type interventionWaitBuckets struct {

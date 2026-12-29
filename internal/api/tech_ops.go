@@ -119,12 +119,23 @@ func handleCreateRequestTechOp(w http.ResponseWriter, r *http.Request, s *store.
 	var in domain.CreateTechOpInput
 	required := []string{"card_id", "expected_version", "revision", "kind"}
 	allowed := []string{"card_id", "expected_version", "revision", "kind", "profile"}
-	if _, ok := decodeResultJSONFields(w, r, &in, allowed, required); !ok {
+	fields, ok := decodeResultJSONFields(w, r, &in, allowed, required)
+	if !ok {
 		return
 	}
 	if !domain.ValidTechOpKind(in.Kind) {
 		publicError(w, domain.Invalid("kind must be candidate_check or candidate_review"))
 		return
+	}
+	if _, hasProfile := fields["profile"]; hasProfile {
+		if in.Kind != domain.TechOpKindCandidateCheck {
+			publicError(w, domain.Invalid("profile is only supported for candidate_check"))
+			return
+		}
+		if in.Profile == "" {
+			publicError(w, domain.Invalid("profile must be non-empty when provided"))
+			return
+		}
 	}
 	policy := techOpPolicyForRequest(r, s, runtime, target.RequestID)
 	opCtx, cancel := techOpWorkspaceContext(w, r)

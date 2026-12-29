@@ -137,6 +137,33 @@ func assertRejectsUnsafeCheckReportsAndBwrapEnv(t *testing.T, headSHA string) {
 			t.Fatalf("boundedCheckTimeout with DeliveryGroupVerifyTimeout(%v) want %v, got %v err=%v", DeliveryGroupVerifyTimeout, want, got, err)
 		}
 	}
+
+	// Changed delivery_checks spec after admission MUST fail closed in prepareCandidateCheckTechOp.
+	projID := uuid.NewV4().String()
+	w := &ACPWorkers{}
+	snap := &ACPRuntimeSnapshot{
+		DeliveryChecks: map[string]ProjectDeliveryChecks{
+			projID: {
+				Default: "unit",
+				Timeout: 30 * time.Second,
+				Checks:  map[string]DeliveryUnitCheckSpec{"unit": {Command: []string{"/usr/bin/true"}, Isolation: acp.DeliveryCheckIsolationExternal}},
+			},
+		},
+	}
+	projCfg := acp.Project{DeliveryChecks: &acp.DeliveryChecksConfig{Default: "unit"}}
+	claimed := &store.ClaimedTechOp{
+		ProjectID: projID,
+		Op: domain.RequestTechOp{
+			ID:             uuid.NewV4().String(),
+			Kind:           domain.TechOpKindCandidateCheck,
+			ProfileName:    "unit",
+			ProfileVersion: strings.Repeat("0", 64),
+		},
+	}
+	prep, earlyFin, err := w.prepareCandidateCheckTechOp(t.Context(), snap, projCfg, claimed, store.TechOpPolicy{})
+	if err != nil || prep != nil || earlyFin == nil || earlyFin.Status != domain.TechOpStatusUnavailable || earlyFin.ErrorCode != "check_profile_changed" {
+		t.Fatalf("expected fail-closed check_profile_changed on admission digest drift, got prep=%+v fin=%+v err=%v", prep, earlyFin, err)
+	}
 }
 
 func TestProjectReadinessLastSmokeReadOnlyAndStaleDetection(t *testing.T) {

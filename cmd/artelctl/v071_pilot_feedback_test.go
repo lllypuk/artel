@@ -66,13 +66,22 @@ func TestMCPCoordinatorToolsExposeReviewScopeAndTechOpProfile(t *testing.T) {
 	if err != nil || chkBody["profile"] != "integration" {
 		t.Fatalf("buildMCPRunTechOpBody(candidate_check, integration): body=%+v err=%v", chkBody, err)
 	}
-	if _, err := buildMCPRunTechOpBody(map[string]json.RawMessage{
-		"card":             raw(cardID),
-		"expected_version": raw(1),
-		"revision":         raw(rev),
-		"kind":             raw("candidate_review"),
-		"profile":          raw("integration"),
-	}); err == nil {
-		t.Fatal("buildMCPRunTechOpBody MUST reject profile for candidate_review")
+	for _, tc := range []struct {
+		kind    string
+		profile string
+	}{
+		{kind: "candidate_review", profile: "integration"},
+		{kind: "candidate_review", profile: ""},
+		{kind: "candidate_check", profile: ""},
+	} {
+		if _, err := buildMCPRunTechOpBody(map[string]json.RawMessage{
+			"card":             raw(cardID),
+			"expected_version": raw(1),
+			"revision":         raw(rev),
+			"kind":             raw(tc.kind),
+			"profile":          raw(tc.profile),
+		}); err == nil {
+			t.Fatalf("buildMCPRunTechOpBody MUST reject kind=%s profile=%q", tc.kind, tc.profile)
+		}
 	}
 }

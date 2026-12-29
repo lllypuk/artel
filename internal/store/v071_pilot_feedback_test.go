@@ -106,18 +106,41 @@ func TestTechOpLogicalScopeClearsOlderAttemptAcrossProfileNames(t *testing.T) {
 	s := openTestStoreV44(t)
 	rev1 := strings.Repeat("e", 40)
 	proj := mustCreateProject(t, s, "techop-scope-clear")
-	req, card := setupSubmittedCardForTechOpTest(t, s, proj, rev1)
+	res, err := s.MutateRequest(ctx, RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: proj.ID, Goal: "direct scope clear", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(res.Body, &req)
+	mustInsertReadyWorkspace(t, s, req.ID, proj.RootPath, strings.Repeat("1", 40))
+	card, _, err := s.StartDirectRequest(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: card.Version})
+	_, _ = s.MutateRequest(ctx, RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: card.Version + 1, Revision: rev1})
+	card.Version += 2
+	card.Revision = rev1
 
-	// 1. Pre-spawn unnamed default candidate_check fails -> newer default check with recorded profile passes -> cleared.
+	// 1. Pre-spawn unnamed default candidate_check fails -> newer default check with recorded profile + pinned digest passes -> cleared.
 	opUnnamed := mustCreateNamedTechOpV071(t, s, req.ID, card.ID, card.Version, rev1, "", TechOpPolicy{})
 	cUnnamed := mustClaimTechOpV44(t, s, proj.ID, opUnnamed.ID, 1)
 	if _, err := s.FinishTechOp(ctx, opUnnamed.ID, cUnnamed.Op.Claim, TechOpFinish{Status: domain.TechOpStatusUnavailable, Summary: "pre-spawn"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=?`, req.ID); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle', directed=0 WHERE request_id=?`, req.ID); err != nil {
 		t.Fatal(err)
 	}
-	opDefPass := mustCreateNamedTechOpV071(t, s, req.ID, card.ID, card.Version, rev1, "default", TechOpPolicy{AllowedCheckProfiles: map[string]bool{"default": true}})
+	pinnedDigest := strings.Repeat("d", 64)
+	opDefPass := mustCreateNamedTechOpV071(t, s, req.ID, card.ID, card.Version, rev1, "default", TechOpPolicy{
+		AllowedCheckProfiles: map[string]bool{"default": true},
+		CheckProfileDigests:  map[string]string{"default": pinnedDigest},
+	})
+	if opDefPass.ProfileVersion != pinnedDigest {
+		t.Fatalf("expected admission to pin profile_version=%s, got %q", pinnedDigest, opDefPass.ProfileVersion)
+	}
 	cDefPass := mustClaimTechOpV44(t, s, proj.ID, opDefPass.ID, 1)
 	if _, err := s.FinishTechOp(ctx, opDefPass.ID, cDefPass.Op.Claim, TechOpFinish{Status: domain.TechOpStatusPassed, Summary: "ok"}); err != nil {
 		t.Fatal(err)
@@ -132,7 +155,7 @@ func TestTechOpLogicalScopeClearsOlderAttemptAcrossProfileNames(t *testing.T) {
 	if _, err := s.FinishTechOp(ctx, opRev1.ID, cRev1.Op.Claim, TechOpFinish{Status: domain.TechOpStatusUnavailable, Summary: "degraded"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=?`, req.ID); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle', directed=0 WHERE request_id=?`, req.ID); err != nil {
 		t.Fatal(err)
 	}
 	opRev2 := mustCreateTechOpV44(t, s, req.ID, card.ID, card.Version, rev1, domain.TechOpKindCandidateReview, TechOpPolicy{})
@@ -153,6 +176,7 @@ func TestTechOpLogicalScopeClearsOlderAttemptAcrossProfileNames(t *testing.T) {
 	if err != nil || unres != nil {
 		t.Fatalf("expected all scopes resolved after newer passing runs, got %+v err=%v", unres, err)
 	}
+	// On an active idle direct-mode request, DirectRestoreTechOpBlock exercises real restoration logic and MUST return false.
 	if restored, err := s.DirectRestoreTechOpBlock(ctx, req.ID, opRev1.ID, card.Version, rev1); err != nil || restored {
 		t.Fatalf("superseded candidate_review must not restore block: restored=%v err=%v", restored, err)
 	}
@@ -628,6 +652,16 @@ func TestMetricsOperationsHistoricalRetryAndOwnerRetryUnblocks(t *testing.T) {
 		t.Fatalf("SwitchRequestExecutor: %v", err)
 	}
 
+	// 3. Owner acceptance-check block resolution at 10:16 MUST increment OwnerUnblocks; coordinator resolution at 10:17 MUST NOT.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_acceptance_block_resolutions(id,request_id,block_event_id,participant,resolved_at,resolved_by,reason) VALUES(?,?,?,?,?,?,?)`,
+		uuid.NewV4().String(), req.ID, uuid.NewV4().String(), domain.Coordinator, t1.Add(6*time.Minute).Format(time.RFC3339Nano), domain.RequestOwner, "owner_waiver"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO request_acceptance_block_resolutions(id,request_id,block_event_id,participant,resolved_at,resolved_by,reason) VALUES(?,?,?,?,?,?,?)`,
+		uuid.NewV4().String(), req.ID, uuid.NewV4().String(), domain.Coordinator, t1.Add(7*time.Minute).Format(time.RFC3339Nano), domain.Coordinator, "coordinator_retry"); err != nil {
+		t.Fatal(err)
+	}
+
 	assertHistoricalRetryImmutabilityAndUnblockV071(t, s, req.ID, beforeRetry, t0, t1, t2, t3)
 }
 
@@ -648,13 +682,13 @@ func assertHistoricalRetryImmutabilityAndUnblockV071(t *testing.T, s *Store, req
 		t.Fatalf("historical window [10:00,10:10) must not leak 10:15 override: %+v", afterRetry.Operations.ExecutorSwitches)
 	}
 
-	// Window [10:10, 10:20) MUST count the owner retry unblock (OwnerUnblocks == 1) and the 10:15 override.
+	// Window [10:10, 10:20) MUST count both owner retry unblock (1) + owner acceptance resolution (1) = 2 (excluding coordinator resolution).
 	win2, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{From: &t1, To: &t2, AsOf: t3}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if win2.Operations.Interventions.OwnerUnblocks != 1 {
-		t.Fatalf("expected OwnerUnblocks=1 from owner tech-op retry clearing block, got %+v", win2.Operations.Interventions)
+	if win2.Operations.Interventions.OwnerUnblocks != 2 {
+		t.Fatalf("expected OwnerUnblocks=2 (tech-op retry + owner acceptance resolution), got %+v", win2.Operations.Interventions)
 	}
 	if win2.Operations.ExecutorSwitches.Applied != 1 || win2.Operations.ExecutorSwitches.ActiveOverrides != 1 {
 		t.Fatalf("expected Applied=1 ActiveOverrides=1 in [10:10,10:20), got %+v", win2.Operations.ExecutorSwitches)
