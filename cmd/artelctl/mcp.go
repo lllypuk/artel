@@ -1075,6 +1075,14 @@ func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any,
 	} else if ok {
 		body["retry_of"] = retryOf
 	}
+	if scope, ok, err := mcpArgString(args, "review_scope", false); err != nil {
+		return nil, err
+	} else if ok {
+		if scope != "request" && scope != "chain" {
+			return nil, errors.New("review_scope must be request or chain")
+		}
+		body["review_scope"] = scope
+	}
 	return body, nil
 }
 
@@ -1109,12 +1117,21 @@ func buildMCPRunTechOpBody(args map[string]json.RawMessage) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	body := map[string]any{
 		"card_id":          card,
 		"expected_version": ver,
 		"revision":         rev,
 		"kind":             kind,
-	}, nil
+	}
+	if profile, ok, err := mcpArgString(args, "profile", false); err != nil {
+		return nil, err
+	} else if ok {
+		if kind != string(domain.TechOpKindCandidateCheck) {
+			return nil, errors.New("profile is only supported for candidate_check")
+		}
+		body["profile"] = profile
+	}
+	return body, nil
 }
 
 func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) {
@@ -1544,9 +1561,10 @@ var mcpToolCatalog = []mcpToolSpec{
 			"verification":    mcpStrProp("Verification summary for the revision"),
 			"card_versions":   mcpStrArrayProp("Optional integrated card versions as CARD_UUID@VERSION"),
 			"retry_of":        mcpStrProp("Optional prior degraded review UUID when retrying"),
+			"review_scope":    mcpStrProp("Optional diff scope: request (default workspace base to head) or chain (continuation root base to head on follow-ups)"),
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "revision", "verification"),
-		AllowedArgs: mcpAllowed("revision", "verification", "card_versions", "retry_of", "idempotency_key"),
+		AllowedArgs: mcpAllowed("revision", "verification", "card_versions", "retry_of", "review_scope", "idempotency_key"),
 	},
 	{
 		Name:        "artel_checks",
@@ -1597,9 +1615,10 @@ var mcpToolCatalog = []mcpToolSpec{
 			"expected_version": mcpIntProp("Current card version for optimistic concurrency"),
 			"revision":         mcpStrProp("Full verified local commit SHA"),
 			"kind":             mcpStrProp("Technical operation kind: candidate_check or candidate_review"),
+			"profile":          mcpStrProp("Optional named delivery_checks profile (only supported for candidate_check)"),
 			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "card", "expected_version", "revision", "kind"),
-		AllowedArgs: mcpAllowed("card", "expected_version", "revision", "kind", "idempotency_key"),
+		AllowedArgs: mcpAllowed("card", "expected_version", "revision", "kind", "profile", "idempotency_key"),
 	},
 	{
 		Name:            "artel_retry_tech_op",

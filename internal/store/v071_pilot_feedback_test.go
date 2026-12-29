@@ -579,3 +579,84 @@ func insertACPBlockFixtureV071(t *testing.T, s *Store, reqID, projID, participan
 	}
 	return tx.Commit()
 }
+
+func TestMetricsOperationsHistoricalRetryAndOwnerRetryUnblocks(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStoreV44(t)
+	rev1 := strings.Repeat("a", 40)
+	proj := mustCreateProject(t, s, "metrics-ops-hist-retry")
+	req, card := setupSubmittedCardForTechOpTest(t, s, proj, rev1)
+
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Minute)
+	t2 := t0.Add(20 * time.Minute)
+	t3 := t0.Add(30 * time.Minute)
+
+	// 1. Candidate check created at 10:01, claimed at 10:02, timed out (unavailable) at 10:05 (blocking participant).
+	s.acpClock = func() time.Time { return t0.Add(time.Minute) }
+	op1 := mustCreateTechOpV44(t, s, req.ID, card.ID, card.Version, rev1, domain.TechOpKindCandidateCheck, TechOpPolicy{})
+	s.acpClock = func() time.Time { return t0.Add(2 * time.Minute) }
+	cOp1 := mustClaimTechOpV44(t, s, proj.ID, op1.ID, 1)
+	s.acpClock = func() time.Time { return t0.Add(5 * time.Minute) }
+	if _, err := s.FinishTechOp(ctx, op1.ID, cOp1.Op.Claim, TechOpFinish{
+		Status: domain.TechOpStatusUnavailable, ErrorCode: "check_timed_out", Summary: "check timed out",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query historical window [10:00, 10:10) BEFORE the later retry at 10:15.
+	beforeRetry, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: req.ID, Period: MetricsPeriod{From: &t0, To: &t1, AsOf: t3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeRetry.Operations.TechOps.Unavailable != 1 || beforeRetry.Operations.TechOps.Active != 0 ||
+		beforeRetry.Operations.TechOps.Superseded != 0 || beforeRetry.Operations.TechOps.AvgDurationMS == nil ||
+		*beforeRetry.Operations.TechOps.AvgDurationMS != int64((3*time.Minute).Milliseconds()) {
+		t.Fatalf("unexpected pre-retry historical tech_ops: %+v", beforeRetry.Operations.TechOps)
+	}
+
+	// 2. At 10:15 owner explicitly retries the timed-out op (superseding op1 & clearing the block) AND switches executor.
+	s.acpClock = func() time.Time { return t1.Add(5 * time.Minute) }
+	if _, err := s.RetryRequestTechOp(ctx, RequestTarget{Actor: domain.RequestOwner, RequestID: req.ID}, uuid.NewV4().String(), op1.ID, TechOpPolicy{}); err != nil {
+		t.Fatalf("RetryRequestTechOp: %v", err)
+	}
+	if _, err := s.SwitchRequestExecutor(ctx, RequestTarget{Action: "switch-executor", Actor: domain.RequestOwner, RequestID: req.ID}, uuid.NewV4().String(), domain.SwitchExecutorInput{
+		Profile: "dev-later", Role: "developer",
+	}, func() (SwitchExecutorResolvedProfile, error) {
+		return SwitchExecutorResolvedProfile{Name: "dev-later", Version: strings.Repeat("c", 64)}, nil
+	}); err != nil {
+		t.Fatalf("SwitchRequestExecutor: %v", err)
+	}
+
+	assertHistoricalRetryImmutabilityAndUnblockV071(t, s, req.ID, beforeRetry, t0, t1, t2, t3)
+}
+
+func assertHistoricalRetryImmutabilityAndUnblockV071(t *testing.T, s *Store, reqID string, beforeRetry RequestMetricsReport, t0, t1, t2, t3 time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	// Repeating the exact same historical query [10:00, 10:10) AFTER the 10:15 retry MUST stay identical!
+	afterRetry, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{From: &t0, To: &t1, AsOf: t3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRetry.Operations.TechOps.Unavailable != 1 || afterRetry.Operations.TechOps.Active != 0 ||
+		afterRetry.Operations.TechOps.Superseded != 0 || afterRetry.Operations.TechOps.AvgDurationMS == nil ||
+		*afterRetry.Operations.TechOps.AvgDurationMS != *beforeRetry.Operations.TechOps.AvgDurationMS {
+		t.Fatalf("historical window [10:00,10:10) mutated after 10:15 retry: before=%+v after=%+v", beforeRetry.Operations.TechOps, afterRetry.Operations.TechOps)
+	}
+	if afterRetry.Operations.ExecutorSwitches.ActiveOverrides != 0 {
+		t.Fatalf("historical window [10:00,10:10) must not leak 10:15 override: %+v", afterRetry.Operations.ExecutorSwitches)
+	}
+
+	// Window [10:10, 10:20) MUST count the owner retry unblock (OwnerUnblocks == 1) and the 10:15 override.
+	win2, err := s.RequestMetrics(ctx, RequestMetricsQuery{RequestID: reqID, Period: MetricsPeriod{From: &t1, To: &t2, AsOf: t3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if win2.Operations.Interventions.OwnerUnblocks != 1 {
+		t.Fatalf("expected OwnerUnblocks=1 from owner tech-op retry clearing block, got %+v", win2.Operations.Interventions)
+	}
+	if win2.Operations.ExecutorSwitches.Applied != 1 || win2.Operations.ExecutorSwitches.ActiveOverrides != 1 {
+		t.Fatalf("expected Applied=1 ActiveOverrides=1 in [10:10,10:20), got %+v", win2.Operations.ExecutorSwitches)
+	}
+}

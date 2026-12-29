@@ -294,6 +294,12 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 	if (route.action == "create" || route.action == "follow-up") && !validateCreateOrFollowUpFields(w, route.action, fields, in) {
 		return false
 	}
+	if route.action == "request-review" {
+		if _, present := fields["review_scope"]; present && in.ReviewScope != "request" && in.ReviewScope != "chain" {
+			publicError(w, domain.Invalid("review_scope must be request or chain"))
+			return false
+		}
+	}
 	if route.action == "message" || route.action == "answer" {
 		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {
 			publicError(w, domain.Invalid("responder_kind must be human, initiator_agent, or unknown"))

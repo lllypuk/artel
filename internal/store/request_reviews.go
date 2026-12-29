@@ -706,6 +706,33 @@ func (t *requestTx) validateDirectOwnerReviewRetryPreconditions(in RequestInput)
 	return nil
 }
 
+func recordOwnerRetryUnblockTx(t *requestTx, participant string, res sql.Result, noticeText string) error {
+	if t.Actor != domain.RequestOwner || participant == "" || res == nil {
+		return nil
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	if hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns"); err != nil {
+		return err
+	} else if hasTurns {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_turns SET unblocked_at=?, recovery_mode='owner_unblock'
+ WHERE request_id=? AND participant=? AND blocked=1 AND unblocked_at IS NULL`, t.now, t.RequestID, participant); err != nil {
+			return err
+		}
+	}
+	note := domain.ChannelMessage{
+		ID:        uuid.NewV4().String(),
+		RequestID: t.RequestID,
+		Author:    "arteld",
+		Recipient: domain.RequestOwner,
+		Text:      noticeText,
+		CreatedAt: t.now,
+	}
+	return t.write("INSERT INTO request_channel(record,id,request_id,released_block) VALUES(?,?,?,1)", note, note.ID, t.RequestID)
+}
+
 func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
 	participant, _, err := reviewBlockParticipantAndDirectTx(t.ctx, t.tx, t.RequestID)
 	if err != nil || participant == "" {
@@ -718,9 +745,12 @@ func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
 	if !origin.Known || origin.BlockSource != domain.RequestBlockSourceReview || origin.ReviewID != retryOf {
 		return nil
 	}
-	_, err = t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
  WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, participant)
-	return err
+	if err != nil {
+		return err
+	}
+	return recordOwnerRetryUnblockTx(t, participant, res, fmt.Sprintf("Owner retried direct-mode review (%s), releasing participant block.", retryOf))
 }
 
 func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {

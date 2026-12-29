@@ -968,20 +968,8 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
 	if err != nil {
 		return domain.RequestTechOp{}, err
 	}
-	if ownedBlockParticipant != "" {
-		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
- WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant); err != nil {
-			return domain.RequestTechOp{}, err
-		}
-		if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.NotificationSupersededBlockCleared); err != nil {
-			return domain.RequestTechOp{}, err
-		}
-		if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.CallbackSupersededBlockCleared); err != nil {
-			return domain.RequestTechOp{}, err
-		}
-		if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.BlockReactionSupersededBlockCleared); err != nil {
-			return domain.RequestTechOp{}, err
-		}
+	if err := t.clearOwnedTechOpBlockTx(ownedBlockParticipant, prev); err != nil {
+		return domain.RequestTechOp{}, err
 	}
 	if t.Actor == domain.Coordinator {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET handed_off=max(handed_off,2) WHERE request_id=? AND participant='coordinator' AND phase='running'`, t.RequestID); err != nil {
@@ -989,6 +977,27 @@ func (t *requestTx) retryTechOpTx(opID string, policy TechOpPolicy) (domain.Requ
 		}
 	}
 	return nextOp, nil
+}
+
+func (t *requestTx) clearOwnedTechOpBlockTx(ownedBlockParticipant string, prev domain.RequestTechOp) error {
+	if ownedBlockParticipant == "" {
+		return nil
+	}
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+ WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, ownedBlockParticipant)
+	if err != nil {
+		return err
+	}
+	if err := recordOwnerRetryUnblockTx(t, ownedBlockParticipant, res, fmt.Sprintf("Owner retried technical operation %s (%s), releasing participant block.", prev.Kind, prev.ID)); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.NotificationSupersededBlockCleared); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.CallbackSupersededBlockCleared); err != nil {
+		return err
+	}
+	return supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, ownedBlockParticipant, t.now, domain.BlockReactionSupersededBlockCleared)
 }
 
 // RetryRequestTechOp supersedes a failed, unavailable, or interrupted tech op

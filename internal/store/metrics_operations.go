@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -28,7 +29,7 @@ func buildWorkflowOperationsTx(
 	}
 	out.CandidateCommits = cc
 
-	to, err := loadTechOpMetricsTx(ctx, tx, reqIDs, w)
+	to, err := loadTechOpMetricsTx(ctx, tx, ds, reqIDs, w)
 	if err != nil {
 		return WorkflowOperationsMetrics{}, err
 	}
@@ -117,15 +118,48 @@ func loadCandidateCommitMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []stri
 }
 
 type techOpMetricRow struct {
-	kind        string
-	status      string
-	createdRaw  string
-	startedRaw  string
-	finishedRaw string
-	updatedRaw  string
+	id           string
+	requestID    string
+	kind         string
+	status       string
+	errorCode    string
+	findingsJSON string
+	createdRaw   string
+	startedRaw   string
+	finishedRaw  string
+	updatedRaw   string
 }
 
-func accumulateTechOpMetricRow(out *TechOpMetrics, durSum *int64, durCount *int, r techOpMetricRow, w resolvedWindow) error {
+func inferPreRetryTechOpStatus(ds metricsDataset, r techOpMetricRow) domain.TechOpStatus {
+	switch r.errorCode {
+	case "daemon_restarted":
+		return domain.TechOpStatusInterrupted
+	case "check_failed", "review_failed", "review_degraded", "review_error":
+		return domain.TechOpStatusFailed
+	}
+	if r.findingsJSON != "" && r.findingsJSON != "[]" {
+		return domain.TechOpStatusFailed
+	}
+	if r.errorCode != "" && r.errorCode != "target_changed" {
+		return domain.TechOpStatusUnavailable
+	}
+	if r.id != "" {
+		for _, m := range ds.messages[r.requestID] {
+			if m.Author != "arteld" || !strings.Contains(m.Text, r.id) {
+				continue
+			}
+			if strings.Contains(m.Text, "stopped (unavailable)") {
+				return domain.TechOpStatusUnavailable
+			}
+			if strings.Contains(m.Text, "stopped (interrupted)") || strings.Contains(m.Text, "interrupted by daemon restart") {
+				return domain.TechOpStatusInterrupted
+			}
+		}
+	}
+	return domain.TechOpStatusFailed
+}
+
+func accumulateTechOpMetricRow(ds metricsDataset, out *TechOpMetrics, durSum *int64, durCount *int, r techOpMetricRow, w resolvedWindow) error {
 	createdAt, err := parseRequiredRFC3339(r.createdRaw)
 	if err != nil {
 		return fmt.Errorf("request_tech_ops.created_at: %w", err)
@@ -152,7 +186,7 @@ func accumulateTechOpMetricRow(out *TechOpMetrics, durSum *int64, durCount *int,
 	case domain.TechOpKindCandidateReview:
 		out.CandidateReviews++
 	}
-	effectiveStatus := effectiveTechOpStatusAtCutoff(domain.TechOpStatus(r.status), finishedAt, hasFinished, updatedAt, hasUpdated, w)
+	effectiveStatus := effectiveTechOpStatusAtCutoff(ds, r, finishedAt, hasFinished, updatedAt, hasUpdated, w)
 	classifyTechOpMetricStatus(out, effectiveStatus)
 	if effectiveStatus != domain.TechOpStatusQueued && effectiveStatus != domain.TechOpStatusRunning &&
 		hasStarted && hasFinished && w.beforeEnd(finishedAt) && !finishedAt.Before(startedAt) {
@@ -162,14 +196,15 @@ func accumulateTechOpMetricRow(out *TechOpMetrics, durSum *int64, durCount *int,
 	return nil
 }
 
-func loadTechOpMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, w resolvedWindow) (TechOpMetrics, error) {
+func loadTechOpMetricsTx(ctx context.Context, tx *sql.Tx, ds metricsDataset, reqIDs []string, w resolvedWindow) (TechOpMetrics, error) {
 	hasTbl, err := hasTable(ctx, tx, "request_tech_ops")
 	if err != nil || !hasTbl {
 		return TechOpMetrics{}, err
 	}
 	inSQL, args := sqlInClause(reqIDs)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-	rows, err := tx.QueryContext(ctx, "SELECT kind, status, created_at, started_at, finished_at, updated_at FROM request_tech_ops WHERE request_id IN "+inSQL, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT id, request_id, kind, status, error_code, findings_json, created_at, started_at, finished_at, updated_at
+ FROM request_tech_ops WHERE request_id IN `+inSQL, args...)
 	if err != nil {
 		return TechOpMetrics{}, err
 	}
@@ -179,10 +214,10 @@ func loadTechOpMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, w res
 	var durCount int
 	for rows.Next() {
 		var r techOpMetricRow
-		if err := rows.Scan(&r.kind, &r.status, &r.createdRaw, &r.startedRaw, &r.finishedRaw, &r.updatedRaw); err != nil {
+		if err := rows.Scan(&r.id, &r.requestID, &r.kind, &r.status, &r.errorCode, &r.findingsJSON, &r.createdRaw, &r.startedRaw, &r.finishedRaw, &r.updatedRaw); err != nil {
 			return TechOpMetrics{}, err
 		}
-		if err := accumulateTechOpMetricRow(&out, &durSum, &durCount, r, w); err != nil {
+		if err := accumulateTechOpMetricRow(ds, &out, &durSum, &durCount, r, w); err != nil {
 			return TechOpMetrics{}, err
 		}
 	}
@@ -197,19 +232,27 @@ func loadTechOpMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, w res
 }
 
 func effectiveTechOpStatusAtCutoff(
-	st domain.TechOpStatus,
+	ds metricsDataset,
+	r techOpMetricRow,
 	finishedAt time.Time,
 	hasFinished bool,
 	updatedAt time.Time,
 	hasUpdated bool,
 	w resolvedWindow,
 ) domain.TechOpStatus {
+	st := domain.TechOpStatus(r.status)
 	if st == domain.TechOpStatusQueued || st == domain.TechOpStatusRunning {
 		return st
 	}
 	if st == domain.TechOpStatusSuperseded {
 		if hasUpdated && w.beforeEnd(updatedAt) {
 			return st
+		}
+		if hasFinished && w.beforeEnd(finishedAt) {
+			// Row had already reached a terminal state before cutoff and was
+			// only superseded later by an explicit retry; preserve its exact
+			// historical outcome so past reports remain immutable.
+			return inferPreRetryTechOpStatus(ds, r)
 		}
 		return domain.TechOpStatusRunning
 	}
@@ -242,19 +285,43 @@ func classifyTechOpMetricStatus(out *TechOpMetrics, st domain.TechOpStatus) {
 	}
 }
 
+func loadOverrideTableKeysBeforeCutoffTx(ctx context.Context, tx *sql.Tx, reqIDs []string, w resolvedWindow, activeKeys map[string]struct{}) error {
+	hasOvr, err := hasTable(ctx, tx, "request_profile_overrides")
+	if err != nil || !hasOvr {
+		return err
+	}
+	inSQL, args := sqlInClause(reqIDs)
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
+	rows, err := tx.QueryContext(ctx, "SELECT request_id, scope_kind, scope_value, updated_at FROM request_profile_overrides WHERE request_id IN "+inSQL, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var reqID, scopeKind, scopeValue, updatedRaw string
+		if err := rows.Scan(&reqID, &scopeKind, &scopeValue, &updatedRaw); err != nil {
+			return err
+		}
+		updatedAt, err := parseRequiredRFC3339(updatedRaw)
+		if err != nil {
+			return fmt.Errorf("request_profile_overrides.updated_at: %w", err)
+		}
+		if w.beforeEnd(updatedAt) {
+			activeKeys[reqID+"\x00"+scopeKind+"\x00"+scopeValue] = struct{}{}
+		}
+	}
+	return rows.Err()
+}
+
 func loadExecutorSwitchMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []string, w resolvedWindow) (ExecutorSwitchMetrics, int, error) {
 	var out ExecutorSwitchMetrics
-	inSQL, args := sqlInClause(reqIDs)
-	if hasOvr, err := hasTable(ctx, tx, "request_profile_overrides"); err != nil {
+	activeKeys := make(map[string]struct{})
+	if err := loadOverrideTableKeysBeforeCutoffTx(ctx, tx, reqIDs, w, activeKeys); err != nil {
 		return ExecutorSwitchMetrics{}, 0, err
-	} else if hasOvr {
-		// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_profile_overrides WHERE request_id IN "+inSQL, args...).Scan(&out.ActiveOverrides); err != nil {
-			return ExecutorSwitchMetrics{}, 0, err
-		}
 	}
 	hasRec, err := hasTable(ctx, tx, "mutation_receipts")
 	if err != nil || !hasRec {
+		out.ActiveOverrides = len(activeKeys)
 		return out, 0, err
 	}
 	reqSet := make(map[string]bool, len(reqIDs))
@@ -263,6 +330,8 @@ func loadExecutorSwitchMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []strin
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT
  coalesce(json_extract(body,'$.override.request_id'),''),
+ coalesce(json_extract(body,'$.override.scope_kind'),''),
+ coalesce(json_extract(body,'$.override.scope_value'),''),
  coalesce(json_extract(body,'$.override.updated_at'),''),
  coalesce(json_array_length(body,'$.unblocked_participants'),0)
  FROM mutation_receipts
@@ -273,9 +342,9 @@ func loadExecutorSwitchMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []strin
 	defer func() { _ = rows.Close() }()
 	switchUnblocks := 0
 	for rows.Next() {
-		var reqID, updatedRaw string
+		var reqID, scopeKind, scopeValue, updatedRaw string
 		var unblockedCount int
-		if err := rows.Scan(&reqID, &updatedRaw, &unblockedCount); err != nil {
+		if err := rows.Scan(&reqID, &scopeKind, &scopeValue, &updatedRaw, &unblockedCount); err != nil {
 			return ExecutorSwitchMetrics{}, 0, err
 		}
 		if !reqSet[reqID] {
@@ -285,6 +354,9 @@ func loadExecutorSwitchMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []strin
 		if err != nil {
 			return ExecutorSwitchMetrics{}, 0, fmt.Errorf("switch-executor receipt updated_at: %w", err)
 		}
+		if w.beforeEnd(updatedAt) && scopeKind != "" && scopeValue != "" {
+			activeKeys[reqID+"\x00"+scopeKind+"\x00"+scopeValue] = struct{}{}
+		}
 		if !w.containsTime(updatedAt) {
 			continue
 		}
@@ -293,7 +365,11 @@ func loadExecutorSwitchMetricsTx(ctx context.Context, tx *sql.Tx, reqIDs []strin
 			switchUnblocks += unblockedCount
 		}
 	}
-	return out, switchUnblocks, rows.Err()
+	if err := rows.Err(); err != nil {
+		return ExecutorSwitchMetrics{}, 0, err
+	}
+	out.ActiveOverrides = len(activeKeys)
+	return out, switchUnblocks, nil
 }
 
 type interventionWaitBuckets struct {
@@ -362,7 +438,7 @@ func buildInterventionBreakdown(ds metricsDataset, reqIDs []string, w resolvedWi
 			appendInterventionDecision(&out, &buckets, d, w, rw, skipWaits)
 		}
 		for _, m := range ds.messages[reqID] {
-			if m.ReleasedBlock && m.Author == domain.RequestOwner && w.containsTime(m.CreatedAt) {
+			if m.ReleasedBlock && (m.Author == domain.RequestOwner || m.Author == "arteld") && w.containsTime(m.CreatedAt) {
 				out.OwnerUnblocks++
 			}
 		}

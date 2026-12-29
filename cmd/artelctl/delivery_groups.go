@@ -20,7 +20,10 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const deliveryGroupClientTimeout = app.WorkspaceTimeout + 10*time.Second
+const (
+	deliveryGroupClientTimeout       = app.WorkspaceTimeout + 10*time.Second
+	deliveryGroupVerifyClientTimeout = app.DeliveryGroupVerifyTimeout + 15*time.Second
+)
 
 const projectDeliveryGroupingPolicyUsage = `Usage: artelctl projects delivery-grouping-policy <show|set> [flags]
 
@@ -921,7 +924,7 @@ func runDeliveryGroupUnitVerify(args []string, out, errOut io.Writer) int {
 	}
 	payload := map[string]any{"expected_version": opts.expectedVersion}
 	var detail domain.DeliveryUnitDetail
-	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/acp/v1/delivery-groups/"+opts.groupID+"/units/"+opts.unitID+"/verify", key, deliveryGroupClientTimeout, payload, &detail)
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/acp/v1/delivery-groups/"+opts.groupID+"/units/"+opts.unitID+"/verify", key, deliveryGroupVerifyClientTimeout, payload, &detail)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, formatProjectError(err, key, false))
 	}
