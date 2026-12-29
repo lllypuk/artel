@@ -491,6 +491,17 @@ func TestClaimSkipsStaleBindingVersionAndCreateRecomputesResearchAfterBindingUpd
 	if created.PlanApproval == nil || created.PlanApproval.Status != domain.PlanApprovalPendingProposal {
 		t.Fatalf("expected pending_proposal after concurrent research enablement, got %+v", created.PlanApproval)
 	}
+	// Caller pinning stale ExpectedBindingVersion=1 when SQLite is at v2 MUST fail closed (409).
+	ws.SetBeforeMutateLockHookForTest(nil)
+	if _, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID:              att.Project.ID,
+		Goal:                   "Stale research pin",
+		RequirePlanApproval:    true,
+		ExpectedHead:           head,
+		ExpectedBindingVersion: 1,
+	}); err == nil || !strings.Contains(err.Error(), "binding changed") {
+		t.Fatalf("expected 409 binding changed on stale pin with RequirePlanApproval, got %v", err)
+	}
 
 	// 2. ClaimProjectWork with stale ExpectedBindingVersion=1 (when SQLite is at v2)
 	//    MUST skip cleanly without claiming or blocking the queued work.

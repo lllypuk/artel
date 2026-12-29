@@ -462,35 +462,73 @@ func (w *RequestWorkspaces) HasActiveNativeResearch(projectID string) bool {
 	return ok && proj.Research != nil && proj.Research.ValidNative()
 }
 
-func (w *RequestWorkspaces) resolveSynchronizedResearchForCreate(ctx context.Context, projectID string) (researchUnavailable bool, observedBindingVer int64) {
+func (w *RequestWorkspaces) resolveSynchronizedResearchForCreate(ctx context.Context, projectID string, callerExpectedBindingVer int64) (researchUnavailable bool, observedBindingVer int64, err error) {
 	if w == nil {
-		return true, 0
+		return true, 0, nil
 	}
 	rt := w.currentRuntime()
 	if rt == nil {
-		return true, 0
+		return true, 0, nil
 	}
 	snap := rt.Snapshot()
 	if snap == nil || !snap.ACPLoaded {
-		return true, 0
+		return true, 0, nil
 	}
-	if w.store != nil {
-		if dbBinding, hasBinding, bErr := w.store.ProjectACPBinding(ctx, projectID); bErr == nil && hasBinding {
-			observedBindingVer = dbBinding.Version
-			snapBinding, inSnap := snap.Resolved.BoundProjects[projectID]
-			if !inSnap || snapBinding.Version != dbBinding.Version {
-				if refreshed, rErr := rt.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout); rErr == nil && refreshed != nil {
-					snap = refreshed
-					if dbBinding2, hasBinding2, bErr2 := w.store.ProjectACPBinding(ctx, projectID); bErr2 == nil && hasBinding2 {
-						observedBindingVer = dbBinding2.Version
-					}
-				}
-			}
-		}
+	if w.store == nil {
+		return snapshotResearchUnavailable(snap, projectID), 0, nil
+	}
+	dbBinding, hasBinding, bErr := w.store.ProjectACPBinding(ctx, projectID)
+	if bErr != nil {
+		return true, 0, bErr
+	}
+	if callerExpectedBindingVer > 0 && (!hasBinding || dbBinding.Version != callerExpectedBindingVer) {
+		return true, 0, domain.Conflict("project ACP binding changed since inspection; re-check readiness and retry")
+	}
+	if !hasBinding {
+		return snapshotResearchUnavailable(snap, projectID), 0, nil
+	}
+	snap, err = refreshSnapshotForResearchBinding(ctx, rt, snap, projectID, dbBinding.Version)
+	if err != nil {
+		return true, 0, err
+	}
+	return evalResearchFromSyncedSnapshot(snap, projectID, dbBinding.Version, callerExpectedBindingVer)
+}
+
+func snapshotResearchUnavailable(snap *ACPRuntimeSnapshot, projectID string) bool {
+	proj, ok := loadedProjectFromSnapshot(snap, projectID)
+	return !ok || proj.Research == nil || !proj.Research.ValidNative()
+}
+
+func refreshSnapshotForResearchBinding(ctx context.Context, rt *ACPRuntime, snap *ACPRuntimeSnapshot, projectID string, dbVer int64) (*ACPRuntimeSnapshot, error) {
+	if snapBinding, inSnap := snap.Resolved.BoundProjects[projectID]; inSnap && snapBinding.Version == dbVer {
+		return snap, nil
+	}
+	refreshed, rErr := rt.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout)
+	if rErr != nil {
+		return nil, rErr
+	}
+	if refreshed == nil || !refreshed.ACPLoaded {
+		return nil, domain.Conflict("project ACP binding snapshot is not yet synchronized; retry request creation")
+	}
+	return refreshed, nil
+}
+
+func evalResearchFromSyncedSnapshot(snap *ACPRuntimeSnapshot, projectID string, dbVer, callerExpectedBindingVer int64) (researchUnavailable bool, observedBindingVer int64, err error) {
+	snapBinding, inSnap := snap.Resolved.BoundProjects[projectID]
+	if !inSnap {
+		// After a fresh RefreshAfterCommit, absence from BoundProjects means
+		// archived or durable_invalid; guard dbVer against concurrent repair.
+		return true, dbVer, nil
+	}
+	if snapBinding.Version < dbVer {
+		return true, 0, domain.Conflict("project ACP binding snapshot is not yet synchronized; retry request creation")
+	}
+	if callerExpectedBindingVer > 0 && snapBinding.Version != callerExpectedBindingVer {
+		return true, 0, domain.Conflict("project ACP binding changed since inspection; re-check readiness and retry")
 	}
 	proj, ok := loadedProjectFromSnapshot(snap, projectID)
 	available := ok && proj.Research != nil && proj.Research.ValidNative()
-	return !available, observedBindingVer
+	return !available, snapBinding.Version, nil
 }
 
 func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
@@ -1226,7 +1264,10 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	}
 	defer unlock()
 	if target.Action == "create" && in.RequirePlanApproval {
-		unavail, observedBindingVer := w.resolveSynchronizedResearchForCreate(ctx, in.ProjectID)
+		unavail, observedBindingVer, rErr := w.resolveSynchronizedResearchForCreate(ctx, in.ProjectID, in.ExpectedBindingVersion)
+		if rErr != nil {
+			return store.Result{}, MapWorkspaceAPIError(rErr)
+		}
 		in.ResearchUnavailable = unavail
 		if !callerPinnedBinding && observedBindingVer > 0 {
 			in.ExpectedBindingVersion = observedBindingVer
