@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.7.0](https://github.com/lllypuk/artel/releases/tag/v0.7.0) - 2026-12-29
+
+### Added
+
+- **Iterative Technical Operations & Direct Execution Mode (Release 2, schema v44):**
+  - **Typed iterative technical operations (`request_tech_ops`, Slice 2A):** Added `GET/POST /acp/v1/requests/{request}/tech-ops`, `POST /acp/v1/requests/{request}/tech-ops/{op}/retry`, and `artelctl requests tech-ops list|run|retry` for `candidate_check` and `candidate_review` running on exact `(card_id, card_version, revision)` over the isolated `exportExactRevisionTreeSnapshot` + `delivery_checks` and `revmuxrun` substrates. Enforces claim-fencing, automatic 1C→2A handoff against post-move `card.Version` without early wakes, shared review round budgets across `candidate_review` and final `request_reviews` (pre-spawn `unavailable` spends 0 rounds; launched `degraded`/`interrupted`/etc. spend 1 round), auto-rework without owner questions within budget, startup recovery (`RecoverTechOps` → `interrupted`), and strict separation from pre-close gates (`candidate_check`/`candidate_review` never satisfy `validateCloseAcceptanceChecks` or `validateCloseReview`).
+  - **Direct execution mode without an LLM coordinator (`execution_mode: direct`, Slice 2B):** Added `--mode direct|coordinator` (`execution_mode`) on `POST /acp/v1/requests` and `artelctl requests create` (defaulting omitted clients to `coordinator` without changing legacy receipt hashes), optional `--coordinator` on `POST /v1/projects/attach` and `artelctl projects attach` (allowing direct-only projects bound with a developer profile alone; `coordinator` requests on direct-only projects fail closed `HTTP 409` before `INSERT`), scoped developer owner-question tool `artel_ask_owner` in MCP (`ask` in `direct` mode only, without granting `accept`/`close`/`start`/`add-card`), and `arteld`'s deterministic Go orchestrator (`StartDirectRequest` → developer work → `candidate_check` → trusted `accept` → mandatory pre-close `acceptance_checks` and `revmux` with rework loops preserving round budgets → single atomic `close` with 0 LLM coordinator turns).
+  - **Honest Kanban projection for `request_tech_ops` and `direct` mode & Artel version in TUI:** Extended `GET /v1/kanban/tasks` (`execution_mode`, `active_tech_op`, `responsible_role: "orchestrator"`) and `arteltui` so active `candidate_check`/`final_check` render in «Проверка» and `candidate_review`/`final_review` in «Ревью», `direct` tasks display `[direct]` and `отв.: система` (never a fictitious coordinator) without duplicating the hidden single card in tree view, and the TUI header and help screen display the running Artel version (`v0.x.y`).
+  - **Upgrade note (schema v43 → v44):** `arteld` advances `PRAGMA user_version` to **44** inside the shared migration transaction by adding `work_requests.execution_mode`, rebuilding `project_acp_bindings` in place (preserving rows, indexes, and FK integrity) so `coordinator_profile`/`coordinator_profile_version` are optional as a pair, and adding `request_tech_ops`. Upgrade `arteld`, `artelctl`, and `arteltui` together; pre-v44 binaries fail closed on v44 databases.
+
 ## [0.6.1](https://github.com/lllypuk/artel/releases/tag/v0.6.1) - 2026-12-29
 
 ### Changed

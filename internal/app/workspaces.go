@@ -1239,7 +1239,10 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		if vErr != nil {
 			return store.Result{}, MapWorkspaceAPIError(vErr)
 		}
+		hasACPDev := plan.HasACPBinding || w.hasConfiguredACPProject(plan.ProjectID)
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
+			ProjectDirectOnly:      w.isProjectDirectOnly(plan.ProjectID),
+			ProjectHasACPDeveloper: &hasACPDev,
 			VerifiedFollowUpParent: &store.VerifiedFollowUpParent{
 				ParentRequestID: target.RequestID,
 				ProjectID:       plan.ProjectID,
@@ -1288,6 +1291,24 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	return result, MapWorkspaceAPIError(err)
 }
 
+func (w *RequestWorkspaces) isProjectDirectOnly(projectID string) bool {
+	rt := w.currentRuntime()
+	if rt == nil {
+		return false
+	}
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return false
+	}
+	if proj, ok := snap.Resolved.Config.Projects[projectID]; ok {
+		return !proj.HasCoordinator()
+	}
+	if proj, ok := snap.BaseConfig.Projects[projectID]; ok {
+		return !proj.HasCoordinator()
+	}
+	return false
+}
+
 func (w *RequestWorkspaces) hasConfiguredACPProject(projectID string) bool {
 	rt := w.currentRuntime()
 	if rt == nil {
@@ -1328,6 +1349,9 @@ func dirLooksLikeGitRepository(dir string) bool {
 }
 
 func (w *RequestWorkspaces) allowUnpinnedManualNonGitCreate(in store.RequestInput, plan store.RequestMutationPlan, vErr error) bool {
+	if in.ExecutionMode == domain.ExecutionModeDirect {
+		return false
+	}
 	if in.ExpectedHead != "" || plan.HasACPBinding || w.hasConfiguredACPProject(plan.ProjectID) {
 		return false
 	}
@@ -1353,10 +1377,14 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 	policy *store.ReviewPolicy,
 	checksPolicy *store.AcceptanceCheckPolicy,
 ) (store.Result, error) {
+	if in.ExecutionMode == domain.ExecutionModeDirect && !plan.HasACPBinding && !w.hasConfiguredACPProject(plan.ProjectID) {
+		return store.Result{}, domain.Conflict("direct execution mode requires a configured ACP developer profile for the project")
+	}
 	baseRev, repoCommonDir, _, vErr := w.currentManager().InspectCreateBase(ctx, plan.ProjectRoot)
 	guard := &store.RequestCommitGuard{
-		ReviewPolicy:     policy,
-		AcceptancePolicy: checksPolicy,
+		ReviewPolicy:      policy,
+		AcceptancePolicy:  checksPolicy,
+		ProjectDirectOnly: w.isProjectDirectOnly(plan.ProjectID),
 	}
 	if vErr != nil {
 		if !w.allowUnpinnedManualNonGitCreate(in, plan, vErr) {
@@ -1378,6 +1406,32 @@ func (w *RequestWorkspaces) executeCreateWithBasePin(
 		}
 	}
 	return w.store.MutateRequestVerified(ctx, target, key, in, guard)
+}
+
+func (w *RequestWorkspaces) VerifyCandidateReviewTip(ctx context.Context, requestID, revision string) error {
+	if w == nil || w.store == nil || !domain.ValidGitRevision(revision) {
+		return nil
+	}
+	ws, ok, err := w.store.RequestWorkspace(ctx, requestID)
+	if err != nil {
+		return err
+	}
+	if !ok || ws.State != store.RequestWorkspaceReady {
+		return nil
+	}
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	verified, err := w.currentManager().Verify(ctx, ws)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	if verified.BranchRevision != revision {
+		return domain.Conflict("candidate_review requires the card revision to match the current worktree branch tip")
+	}
+	return nil
 }
 
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {

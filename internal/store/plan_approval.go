@@ -851,12 +851,18 @@ func (t *requestTx) applyPlanApproveTx(prop domain.RequestProposal) error {
 	t.request.PlanApproval.BlockReasonCode = ""
 	t.request.PlanApproval.BlockID = ""
 	t.request.PlanApproval.ActiveOperationID = ""
-	if _, err := t.tx.ExecContext(t.ctx,
-		`INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,1,0)
+	if t.request.IsDirectMode() {
+		if err := t.handleDirectPlanApproveTx(prop); err != nil {
+			return err
+		}
+	} else {
+		if _, err := t.tx.ExecContext(t.ctx,
+			`INSERT INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,1,0)
  ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`,
-		t.RequestID, domain.Coordinator,
-	); err != nil {
-		return err
+			t.RequestID, domain.Coordinator,
+		); err != nil {
+			return err
+		}
 	}
 	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
 		Kind:            domain.RequestEventPlanApproved,
@@ -865,6 +871,103 @@ func (t *requestTx) applyPlanApproveTx(prop domain.RequestProposal) error {
 		OccurredAt:      t.now,
 		ProposalVersion: prop.Version,
 	})
+}
+
+func (t *requestTx) handleDirectPlanApproveTx(prop domain.RequestProposal) error {
+	if t.request.State != "in_progress" {
+		// Direct todo request will be started cleanly by the Go orchestrator.
+		return nil
+	}
+	cards, err := loadAllRequestCardsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || len(cards) != 1 {
+		return err
+	}
+	card := cards[0]
+	notice := fmt.Sprintf("Owner approved replacement plan proposal v%d; align implementation with the updated plan.", prop.Version)
+	if err := postTechOpChannelNoticeTx(t.ctx, t.tx, t.RequestID, card.ID, notice, t.now); err != nil {
+		return err
+	}
+	// If the direct card was blocked by an obsolete candidate gate (tech-op,
+	// final review, or acceptance check) on the invalidated previous plan,
+	// release that block and supersede its signals cleanly while preserving
+	// unrelated ACP blocks and consumed review round budgets.
+	if err := clearStaleGateBlockForDirectPlanTx(t.ctx, t.tx, t.RequestID, card.ID, t.now, t.Actor); err != nil {
+		return err
+	}
+	if card.State != "planned" && card.State != "development" && card.State != "done" && card.ReviewStatus != domain.CardReviewStatusReworkRequested {
+		reworkTx := requestTx{
+			ctx:             t.ctx,
+			tx:              t.tx,
+			RequestTarget:   RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: t.RequestID, CardID: card.ID},
+			now:             t.now,
+			request:         t.request,
+			callbackClients: t.callbackClients,
+		}
+		in := RequestInput{State: "development", ExpectedVersion: card.Version, Reason: notice}
+		if t.request.UsesReviewFlow() && isReviewFlowSubmissionStage(card.State) {
+			in.State = card.State
+			in.ReviewAction = domain.CardReviewActionRework
+		}
+		if _, err := reworkTx.move(in, nil); err != nil {
+			return err
+		}
+	}
+	_, err = t.tx.ExecContext(t.ctx,
+		`INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`,
+		t.RequestID, card.ID,
+	)
+	return err
+}
+
+func clearStaleGateBlockForDirectPlanTx(ctx context.Context, tx *sql.Tx, requestID, cardID, now, actor string) error {
+	var phase string
+	err := tx.QueryRowContext(ctx, `SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, requestID, cardID).Scan(&phase)
+	if errors.Is(err, sql.ErrNoRows) || phase != "blocked" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	origin, err := lookupLatestParticipantBlockOriginTx(ctx, tx, requestID, cardID)
+	if err != nil || !origin.Known {
+		return err
+	}
+	switch origin.BlockSource {
+	case domain.RequestBlockSourceReview:
+		if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, cardID); err != nil {
+			return err
+		}
+		if err := supersedeReviewBlockNotificationsTx(ctx, tx, requestID, now, domain.NotificationSupersededBlockCleared); err != nil {
+			return err
+		}
+		if err := supersedeReviewBlockCallbacksTx(ctx, tx, requestID, now, domain.CallbackSupersededBlockCleared); err != nil {
+			return err
+		}
+		return supersedeReviewBlockReactionsTx(ctx, tx, requestID, now, domain.BlockReactionSupersededBlockCleared)
+	case domain.RequestBlockSourceAcceptanceCheck:
+		if err := releaseAcceptanceCheckCoordBlockForEventTx(ctx, tx, requestID, origin.EventID, now, actor, "plan_reapproved"); err != nil {
+			return err
+		}
+		return supersedeAcceptanceBlockSignalsTx(ctx, tx, requestID, now, "acceptance_checks_superseded")
+	case domain.RequestBlockSourceACP:
+		ownedByTechOp, err := eventOwnedByTechOpTx(ctx, tx, requestID, origin.EventID)
+		if err != nil || !ownedByTechOp {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, cardID); err != nil {
+			return err
+		}
+		if err := supersedeParticipantBlockNotificationsTx(ctx, tx, requestID, cardID, now, domain.NotificationSupersededBlockCleared); err != nil {
+			return err
+		}
+		if err := supersedeParticipantBlockCallbacksTx(ctx, tx, requestID, cardID, now, domain.CallbackSupersededBlockCleared); err != nil {
+			return err
+		}
+		return supersedeParticipantBlockReactionsTx(ctx, tx, requestID, cardID, now, domain.BlockReactionSupersededBlockCleared)
+	default:
+		return nil
+	}
 }
 
 func (t *requestTx) applyPlanReviseTx(prop domain.RequestProposal, note string) error {
@@ -1118,6 +1221,11 @@ func ensureNoActiveExecutionForPlanChangeTx(ctx context.Context, tx *sql.Tx, req
 		return err
 	} else if open {
 		return domain.Conflict("request has an open candidate commit submission pending finalization")
+	}
+	if activeOp, err := hasActiveTechOpTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if activeOp {
+		return domain.Conflict("request has an active technical operation in progress")
 	}
 	var active bool
 	if err := tx.QueryRowContext(ctx, `SELECT

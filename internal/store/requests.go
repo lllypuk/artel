@@ -79,6 +79,7 @@ type RequestInput struct {
 	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
 	ResponderKind       string                       `json:"responder_kind,omitempty"`
 	RequirePlanApproval bool                         `json:"require_plan_approval,omitempty"`
+	ExecutionMode       string                       `json:"execution_mode,omitempty"`
 	ExpectedHead        string                       `json:"expected_head,omitempty"`
 	ResearchUnavailable bool                         `json:"-"`
 	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
@@ -187,7 +188,41 @@ func (t *requestTx) authorize() error {
 	return t.authorizeAction()
 }
 
+func (t *requestTx) authorizeDirectAction() error {
+	switch t.Action {
+	case "start", "close", "add-card", "approve-card":
+		return requestDenied()
+	case "request-review", "run-checks", "answer", "credential", "waive-check", "reviews", "review":
+		return requireActorEqual(t.Actor, domain.RequestOwner)
+	case "ask":
+		if t.Actor == domain.Coordinator || t.Actor == domain.RequestOwner {
+			return requestDenied()
+		}
+	case "move":
+		return requireActorEqual(t.Actor, t.CardID)
+	case "card", "transitions":
+		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
+			return requestDenied()
+		}
+	case "submit-candidate":
+		if t.Actor != t.CardID || t.Actor == domain.RequestOwner || t.Actor == domain.Coordinator {
+			return requestDenied()
+		}
+	}
+	return nil
+}
+
+func requireActorEqual(actor, want string) error {
+	if actor != want {
+		return requestDenied()
+	}
+	return nil
+}
+
 func (t *requestTx) authorizeAction() error {
+	if t.request.IsDirectMode() {
+		return t.authorizeDirectAction()
+	}
 	switch t.Action {
 	case "start", "close", "request-review", "add-card", "approve-card", "ask":
 		if t.Actor != domain.Coordinator {
@@ -288,6 +323,8 @@ type RequestCommitGuard struct {
 	VerifiedFollowUpParent *VerifiedFollowUpParent
 	VerifiedCreateBase     *VerifiedCreateBase
 	ExpectedUnpinnedRoot   string
+	ProjectDirectOnly      bool
+	ProjectHasACPDeveloper *bool
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -756,6 +793,43 @@ func (t *requestTx) verifyCreateBaseBindingRepo(projectID, repoCommonDir string)
 	return nil
 }
 
+func (t *requestTx) validateCreateExecutionMode(projectID, mode string, guard *RequestCommitGuard) (string, error) {
+	if !domain.ValidExecutionMode(mode) {
+		return "", domain.Invalid("execution_mode must be coordinator or direct")
+	}
+	execMode := domain.NormalizeExecutionMode(mode)
+	if execMode != domain.ExecutionModeCoordinator {
+		return execMode, nil
+	}
+	if guard != nil && guard.ProjectDirectOnly {
+		return "", domain.Conflict("project is configured for direct mode only (no coordinator profile); set execution_mode=direct")
+	}
+	hasBindings, bErr := hasTable(t.ctx, t.tx, "project_acp_bindings")
+	if bErr != nil || !hasBindings {
+		return execMode, bErr
+	}
+	var coordProf string
+	err := t.tx.QueryRowContext(t.ctx, "SELECT coordinator_profile FROM project_acp_bindings WHERE project_id=?", projectID).Scan(&coordProf)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err == nil && strings.TrimSpace(coordProf) == "" {
+		return "", domain.Conflict("project is bound for direct mode only (no coordinator profile); set execution_mode=direct")
+	}
+	return execMode, nil
+}
+
+func (t *requestTx) insertWorkRequestRow(r domain.Request, execMode string) error {
+	hasExecModeCol, err := hasColumn(t.ctx, t.tx, "work_requests", "execution_mode")
+	if err != nil {
+		return err
+	}
+	if hasExecModeCol {
+		return t.write("INSERT INTO work_requests(record,id,project_id,execution_mode) VALUES(?,?,?,?)", r, r.ID, r.ProjectID, execMode)
+	}
+	return t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID)
+}
+
 func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if err := t.validateCreateRequestBasics(in); err != nil {
 		return nil, err
@@ -780,6 +854,10 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 	if err != nil {
 		return nil, err
 	}
+	execMode, err := t.validateCreateExecutionMode(in.ProjectID, in.ExecutionMode, guard)
+	if err != nil {
+		return nil, err
+	}
 	r := domain.Request{
 		ID:              uuid.NewV4().String(),
 		ProjectID:       in.ProjectID,
@@ -792,11 +870,14 @@ func (t *requestTx) createRequest(in RequestInput, guard *RequestCommitGuard) (a
 		ReviewRequired:  mode == domain.ReviewModeRevmux,
 		CreatedAt:       t.now,
 	}
+	if in.ExecutionMode == domain.ExecutionModeDirect {
+		r.ExecutionMode = domain.ExecutionModeDirect
+	}
 	if verifiedBase != nil {
 		r.PinnedBaseRevision = verifiedBase.BaseRevision
 	}
 	researchOpID := initCreateRequestPlanApproval(&r, in)
-	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
+	if err := t.insertWorkRequestRow(r, execMode); err != nil {
 		return nil, err
 	}
 	if verifiedBase != nil {
@@ -934,6 +1015,11 @@ func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommi
 			return nil, err
 		} else if open {
 			return nil, domain.Conflict("request has an open candidate commit submission pending finalization")
+		}
+		if activeOp, err := hasActiveTechOpTx(t.ctx, t.tx, t.RequestID); err != nil {
+			return nil, err
+		} else if activeOp {
+			return nil, domain.Conflict("request has an active technical operation in progress")
 		}
 	}
 	switch t.Action {
@@ -1565,6 +1651,9 @@ func (t *requestTx) move(in RequestInput, guard *RequestCommitGuard) (any, error
 func (t *requestTx) message(in RequestInput) (any, error) {
 	if !validResultText(in.Text, 8192, true) || in.Recipient == t.Actor {
 		return nil, domain.Invalid("message text and distinct recipient required")
+	}
+	if t.request.IsDirectMode() && in.Recipient == domain.Coordinator {
+		return nil, domain.Conflict("coordinator recipient is unavailable in direct execution mode")
 	}
 	var responderKind domain.ExternalAssistanceSource
 	if in.ResponderKind != "" {

@@ -331,7 +331,7 @@ func validateSameRangeRetry(latest domain.RequestReview, retryOf string) (int, e
 	return latest.Cycle, nil
 }
 
-func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.VerifiedCard, history []domain.RequestReview) (int, error) {
+func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.VerifiedCard, history []domain.RequestReview, requireExactCards bool) (int, error) {
 	if len(history) == 0 {
 		if in.RetryOf != "" {
 			return 0, domain.Conflict("no prior review to retry")
@@ -348,6 +348,9 @@ func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.
 		return 0, domain.Conflict("review already passed for current revision and cards")
 	}
 	if sameRange && latest.State != domain.RequestReviewPassed {
+		if requireExactCards && !sameTarget {
+			return 0, domain.Conflict("retry_of requires matching card versions for direct-mode review retry")
+		}
 		return validateSameRangeRetry(latest, in.RetryOf)
 	}
 	if in.RetryOf != "" {
@@ -406,13 +409,6 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	if policy.Unavailable {
 		return domain.Conflict("trusted revmux review worker is not configured for project")
 	}
-	blocked, err := t.isRequestBlocked()
-	if err != nil {
-		return err
-	}
-	if blocked {
-		return domain.Conflict("request is blocked pending owner recovery")
-	}
 	active, err := t.hasActiveReview()
 	if err != nil {
 		return err
@@ -424,6 +420,16 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 		return err
 	} else if activeChk {
 		return domain.Conflict("request acceptance checks are in progress")
+	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner {
+		return t.validateDirectOwnerReviewRetryPreconditions(in)
+	}
+	blocked, err := t.isRequestBlocked()
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return domain.Conflict("request is blocked pending owner recovery")
 	}
 	return nil
 }
@@ -451,11 +457,16 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
-	nextRound := len(history) + 1
-	if nextRound > policy.MaxRounds {
+	candRounds, err := countConsumedCandidateReviewRoundsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if len(history)+candRounds+1 > policy.MaxRounds {
 		return domain.RequestReview{}, domain.Conflict("review round limit reached")
 	}
-	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history)
+	nextRound := len(history) + 1
+	requireExactCards := t.request.IsDirectMode() && t.Actor == domain.RequestOwner
+	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history, requireExactCards)
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
@@ -523,7 +534,76 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 	if err := supersedeReviewBlockCallbacksTx(t.ctx, t.tx, t.RequestID, t.now, domain.CallbackSupersededReviewSuperseded); err != nil {
 		return domain.RequestReview{}, err
 	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner && in.RetryOf != "" {
+		if err := t.releaseDirectReviewBlockForRetryTx(in.RetryOf); err != nil {
+			return domain.RequestReview{}, err
+		}
+	}
 	return rv, nil
+}
+
+func (t *requestTx) validateDirectOwnerReviewRetryPreconditions(in RequestInput) error {
+	if in.RetryOf == "" {
+		return domain.Conflict("direct-mode owner review retry requires explicit retry_of")
+	}
+	var openDecision bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", t.RequestID).Scan(&openDecision); err != nil {
+		return err
+	}
+	if openDecision {
+		return domain.Conflict("request has an open owner decision")
+	}
+	var activeDev bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))", t.RequestID).Scan(&activeDev); err != nil {
+		return err
+	}
+	if activeDev {
+		return domain.Conflict("request has an active assignment turn")
+	}
+	participant, _, err := reviewBlockParticipantAndDirectTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	var otherBlocked bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase='blocked' AND participant!=?)", t.RequestID, participant).Scan(&otherBlocked); err != nil {
+		return err
+	}
+	if otherBlocked {
+		return domain.Conflict("request is blocked pending owner recovery for another assignment")
+	}
+	var cardBlocked bool
+	if participant != "" {
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')", t.RequestID, participant).Scan(&cardBlocked); err != nil {
+			return err
+		}
+	}
+	if cardBlocked {
+		origin, err := lookupLatestParticipantBlockOriginTx(t.ctx, t.tx, t.RequestID, participant)
+		if err != nil {
+			return err
+		}
+		if !origin.Known || origin.BlockSource != domain.RequestBlockSourceReview || origin.ReviewID != in.RetryOf {
+			return domain.Conflict("request is blocked by another workflow stage; cannot retry review")
+		}
+	}
+	return nil
+}
+
+func (t *requestTx) releaseDirectReviewBlockForRetryTx(retryOf string) error {
+	participant, _, err := reviewBlockParticipantAndDirectTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || participant == "" {
+		return err
+	}
+	origin, err := lookupLatestParticipantBlockOriginTx(t.ctx, t.tx, t.RequestID, participant)
+	if err != nil {
+		return err
+	}
+	if !origin.Known || origin.BlockSource != domain.RequestBlockSourceReview || origin.ReviewID != retryOf {
+		return nil
+	}
+	_, err = t.tx.ExecContext(t.ctx, `UPDATE acp_assignments SET phase='idle'
+ WHERE request_id=? AND participant=? AND phase='blocked'`, t.RequestID, participant)
+	return err
 }
 
 func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
@@ -646,12 +726,27 @@ func postReviewOwnerNotice(ctx context.Context, tx *sql.Tx, requestID, now, text
 }
 
 func setCoordinatorReviewAssignment(ctx context.Context, tx *sql.Tx, requestID string, block bool) error {
+	directMode, err := isDirectRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return err
+	}
+	if directMode {
+		if !block {
+			return nil
+		}
+		if cid := directPrimaryCardIDTx(ctx, tx, requestID); cid != "" {
+			_, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
+   ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, requestID, cid)
+			return err
+		}
+		return nil
+	}
 	if block {
 		_, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?, 'coordinator', 0, 'blocked')
    ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, requestID)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?, 'coordinator', 1, 'idle')
+	_, err = tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?, 'coordinator', 1, 'idle')
    ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`, requestID)
 	return err
 }
@@ -745,8 +840,12 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
 	switch {
-	case rv.Round > maxRounds:
+	case rv.Round+candRounds > maxRounds:
 		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
 	case !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision:
 		return ws, nil, "request workspace changed before review execution", nil
@@ -781,10 +880,18 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 		if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
 			return nil, false, err
 		}
-		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)); err != nil {
+		blockParticipant, isDirect, err := reviewBlockParticipantAndDirectTx(ctx, tx, cand.review.RequestID)
+		if err != nil {
 			return nil, false, err
 		}
-		if err := insertReviewBlockedEventTx(ctx, tx, clients, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
+		notice := fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)
+		if isDirect {
+			notice = fmt.Sprintf("Direct-mode review round %d (%s) stopped before execution: %s. Inspect the request before resuming.", cand.review.Round, cand.review.ID, staleReason)
+		}
+		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, notice); err != nil {
+			return nil, false, err
+		}
+		if err := insertReviewBlockedEventTx(ctx, tx, clients, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, blockParticipant); err != nil {
 			return nil, false, err
 		}
 		return nil, true, nil
@@ -794,7 +901,11 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=? AND cycle<?", cand.review.RequestID, cand.review.Cycle).Scan(&priorEarlierCycles); err != nil {
 		return nil, false, err
 	}
-	taskMaxRounds := max(1, maxRounds-priorEarlierCycles)
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, cand.review.RequestID)
+	if err != nil {
+		return nil, false, err
+	}
+	taskMaxRounds := max(1, maxRounds-priorEarlierCycles-candRounds)
 	claim := uuid.NewV4().String()
 	cand.review.State = domain.RequestReviewRunning
 	cand.review.StartedAt = now
@@ -895,24 +1006,56 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 	return true, nil
 }
 
+func isDirectRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return false, err
+	}
+	return req.IsDirectMode(), nil
+}
+
+func directPrimaryCardIDTx(ctx context.Context, tx *sql.Tx, requestID string) string {
+	var cardID string
+	_ = tx.QueryRowContext(ctx, "SELECT id FROM request_cards WHERE request_id=? ORDER BY rowid ASC LIMIT 1", requestID).Scan(&cardID)
+	return cardID
+}
+
 func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, maxRounds int, now string) error {
+	directMode, err := isDirectRequestTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return err
+	}
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return err
+	}
+	effectiveRound := rv.Round + candRounds
 	switch rv.State {
 	case domain.RequestReviewPassed:
+		if directMode {
+			return nil
+		}
 		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
 	case domain.RequestReviewFailed:
-		if rv.Round >= maxRounds {
+		if effectiveRound >= maxRounds {
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached with %d gating finding(s)", maxRounds, rv.GatingCount)
 			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
 		}
+		if directMode {
+			return nil
+		}
 		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
 	case domain.RequestReviewDegraded:
-		if rv.Round >= maxRounds {
+		if effectiveRound >= maxRounds {
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached after incomplete report", maxRounds)
 			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
 		}
 		degraded := "unknown"
 		if rv.Sources != nil && len(rv.Sources.Degraded) > 0 {
 			degraded = strings.Join(rv.Sources.Degraded, ", ")
+		}
+		if directMode {
+			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) returned an incomplete report (degraded sources: %s). Close remains blocked.", rv.Round, rv.ID, degraded), domain.RequestReviewDegraded)
 		}
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) returned an incomplete report (degraded sources: %s). Close remains blocked; coordinator has been woken and may request an explicit retry.", rv.Round, rv.ID, degraded)); err != nil {
 			return err
@@ -925,7 +1068,7 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.
 		if rv.StopReason == "" {
 			rv.StopReason = "revmux review failed"
 		}
-		if rv.Round >= maxRounds && !strings.Contains(rv.StopReason, "limit") {
+		if effectiveRound >= maxRounds && !strings.Contains(rv.StopReason, "limit") {
 			rv.StopReason += fmt.Sprintf(" (review round limit %d reached)", maxRounds)
 		}
 		state := domain.RequestReviewError
@@ -936,14 +1079,32 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.
 	}
 }
 
+func reviewBlockParticipantAndDirectTx(ctx context.Context, tx *sql.Tx, requestID string) (string, bool, error) {
+	directMode, err := isDirectRequestTx(ctx, tx, requestID)
+	if err != nil || !directMode {
+		return domain.Coordinator, false, err
+	}
+	if cid := directPrimaryCardIDTx(ctx, tx, requestID); cid != "" {
+		return cid, true, nil
+	}
+	return "", true, nil
+}
+
 func stopReviewRound(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, now, notice string, eventState domain.RequestReviewState) error {
+	participant, directMode, err := reviewBlockParticipantAndDirectTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return err
+	}
 	if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
 		return err
+	}
+	if directMode {
+		notice = fmt.Sprintf("Direct-mode review round %d (%s) blocked: %s. Inspect the request before resuming.", rv.Round, rv.ID, rv.StopReason)
 	}
 	if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
 		return err
 	}
-	return insertReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", now, rv.ID, eventState, domain.Coordinator)
+	return insertReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", now, rv.ID, eventState, participant)
 }
 
 func normalizeReviewFindings(in []domain.RequestReviewFinding) []domain.RequestReviewFinding {
@@ -1115,10 +1276,18 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
 			return err
 		}
-		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect request and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
+		blockParticipant, isDirect, err := reviewBlockParticipantAndDirectTx(ctx, tx, rv.RequestID)
+		if err != nil {
 			return err
 		}
-		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewInterrupted, domain.Coordinator); err != nil {
+		notice := fmt.Sprintf("Request review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect request and send coordinator an owner message before resuming.", rv.Round, rv.ID)
+		if isDirect {
+			notice = fmt.Sprintf("Direct-mode review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect the request before resuming.", rv.Round, rv.ID)
+		}
+		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
+			return err
+		}
+		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewInterrupted, blockParticipant); err != nil {
 			return err
 		}
 	}
@@ -1193,10 +1362,18 @@ func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects
 		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
 			return err
 		}
-		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
+		blockParticipant, isDirect, err := reviewBlockParticipantAndDirectTx(ctx, tx, rv.RequestID)
+		if err != nil {
 			return err
 		}
-		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
+		notice := fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project and send coordinator an owner message before resuming.", rv.Round, rv.ID)
+		if isDirect {
+			notice = fmt.Sprintf("Direct-mode review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project before resuming.", rv.Round, rv.ID)
+		}
+		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
+			return err
+		}
+		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewError, blockParticipant); err != nil {
 			return err
 		}
 	}

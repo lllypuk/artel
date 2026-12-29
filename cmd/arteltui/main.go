@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	defaultEndpoint   = ""
-	defaultRefresh    = 2 * time.Second
-	minRefresh        = 100 * time.Millisecond
-	maxRefresh        = 60 * time.Second
-	arteltuiVersion   = "arteltui 0.6.1"
-	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] [--write] | --help | --version
+	defaultEndpoint     = ""
+	defaultRefresh      = 2 * time.Second
+	minRefresh          = 100 * time.Millisecond
+	maxRefresh          = 60 * time.Second
+	artelReleaseVersion = "0.7.0"
+	arteltuiVersion     = "arteltui " + artelReleaseVersion
+	arteltuiUsageText   = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] [--write] | --help | --version
 
 Общий TUI-обзор всех проектов одного локального arteld (открывается сразу на доске канбана задач; Esc переводит в общий обзор).
 По умолчанию работает строго в режиме наблюдения (только GET-запросы).
@@ -193,6 +194,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 		RefreshInterval: opts.refresh,
 		WriteEnabled:    opts.write,
 		StartOnKanban:   true,
+		AppVersion:      "v" + artelReleaseVersion,
 	}); err != nil {
 		return failAfterOpen(err.Error())
 	}

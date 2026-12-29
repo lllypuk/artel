@@ -491,3 +491,53 @@ func TestRunnerRechecksDispatchBeforeEachCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestBeforeReviewLaunchRespectsFinalGuardAndPreSpawnFailure(t *testing.T) {
+	orig := runSupervisedCommand
+	t.Cleanup(func() { runSupervisedCommand = orig })
+
+	t.Run("final_before_command_rejection_skips_launch_hook", func(t *testing.T) {
+		mode, cfg, in, _, _ := setupRunnerTestFixture(t)
+		if err := os.WriteFile(mode, []byte("minor_pass"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checks, launches := 0, 0
+		in.BeforeCommand = func(context.Context) error {
+			checks++
+			if checks == 3 {
+				return errors.New("project archived right before spawn")
+			}
+			return nil
+		}
+		in.BeforeReviewLaunch = func(context.Context) error {
+			launches++
+			return nil
+		}
+		res := Run(t.Context(), cfg, in)
+		if res.Outcome != OutcomeError || checks != 3 || launches != 0 {
+			t.Fatalf("expected 0 launch hooks when 3rd BeforeCommand rejects, checks=%d launches=%d res=%+v", checks, launches, res)
+		}
+	})
+
+	t.Run("real_supervisor_missing_binary_on_launch_sets_pre_spawn", func(t *testing.T) {
+		mode, cfg, in, _, _ := setupRunnerTestFixture(t)
+		if err := os.WriteFile(mode, []byte("minor_pass"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		runSupervisedCommand = func(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+			calls++
+			if calls == 3 {
+				// Use the real command supervisor with a missing executable to exercise exit 127.
+				broken := cmd
+				broken.Command = append([]string{filepath.Join(t.TempDir(), "missing-revmux")}, cmd.Command[1:]...)
+				return orig(ctx, broken)
+			}
+			return orig(ctx, cmd)
+		}
+		res := Run(t.Context(), cfg, in)
+		if res.Outcome != OutcomeError || !res.PreSpawnFailed {
+			t.Fatalf("expected real supervisor exit 127 to set PreSpawnFailed=true, res=%+v", res)
+		}
+	})
+}

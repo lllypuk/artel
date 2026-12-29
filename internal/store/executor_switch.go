@@ -313,6 +313,11 @@ func planSwitchExecutorUnblocksTx(
 			}
 			return nil, nil, domain.Conflict("cannot unblock participant blocked by non-ACP gate (" + src + ")")
 		}
+		if isTechOpBlock, tErr := eventOwnedByTechOpTx(ctx, tx, requestID, origin.EventID); tErr != nil {
+			return nil, nil, tErr
+		} else if isTechOpBlock {
+			return nil, nil, domain.Conflict("cannot unblock participant blocked by technical operation; retry the technical operation explicitly")
+		}
 		if expectedBlockEventID == "" {
 			return nil, nil, domain.Conflict("expected_block_event_id required to unblock active ACP block")
 		}

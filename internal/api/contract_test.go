@@ -43,7 +43,7 @@ func TestOpenAPIValid(t *testing.T) {
 	for _, p := range doc.Paths.Map() {
 		count += len(p.Operations())
 	}
-	if count != 162 {
+	if count != 165 {
 		t.Fatalf("operations: %d", count)
 	}
 	for _, check := range []struct{ schema, prop string }{

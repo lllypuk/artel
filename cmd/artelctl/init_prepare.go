@@ -347,6 +347,9 @@ func checkLiveRepeatConflicts(opts initCLIOptions, env *initEnvironment, cur *in
 	if cur.Configured.ResearchMode != nil && *cur.Configured.ResearchMode != acp.ResearchNative {
 		appendUniqueInitIssue(blockers, "existing_research_mode_unsupported", "running project is configured with unsupported legacy research mode; upgrade arteld and migrate to a trusted native research profile")
 	}
+	if opts.directOnly && (cur.Configured.CoordinatorProfileConfigured || cur.Configured.CoordinatorProfile != nil) {
+		appendUniqueInitIssue(blockers, "existing_binding_immutable", "project is already configured with a coordinator profile; --direct-only cannot remove it")
+	}
 	checkLiveProfileRefConflict(opts.coordinator, opts.coordinatorVersion, cur.Configured.CoordinatorProfile, "coordinator", blockers)
 	checkLiveProfileRefConflict(opts.developer, opts.developerVersion, cur.Configured.DeveloperProfile, "developer", blockers)
 	checkLiveProfileRefConflict(opts.review, opts.reviewVersion, cur.Configured.ReviewProfile, "review", blockers)
@@ -437,7 +440,11 @@ func selectDaemonTeam(
 		byName[p.Name] = p
 	}
 	defaultCoord, defaultDev := recommendDaemonRolePair(cat.Profiles)
-	coord, coordOK := resolveDaemonRoleProfile(opts.coordinator, opts.coordinatorVersion, defaultCoord, byName, "coordinator", blockers)
+	var coord acp.SafeRoleProfileSummary
+	var coordOK bool
+	if !opts.directOnly {
+		coord, coordOK = resolveDaemonRoleProfile(opts.coordinator, opts.coordinatorVersion, defaultCoord, byName, "coordinator", blockers)
+	}
 	dev, devOK := resolveDaemonRoleProfile(opts.developer, opts.developerVersion, defaultDev, byName, "developer", blockers)
 	if coordOK {
 		team.Coordinator = initRolePlan{
@@ -461,7 +468,9 @@ func selectDaemonTeam(
 			ModelProvided:   dev.Model != nil && *dev.Model != "",
 		}
 	}
-	if coordOK && devOK {
+	if opts.directOnly && devOK {
+		team.Mode = "direct_only"
+	} else if coordOK && devOK {
 		team.Mode = classifyInitTeamMode(team.Coordinator, team.Developer)
 	}
 
@@ -792,7 +801,11 @@ func appendCommandProfileFlags(args *[]string, role, name, version, explicitVers
 }
 
 func appendLiveAttachRoleFlags(args *[]string, opts initCLIOptions, team initTeamRecommendation, afterPrepare bool) {
-	appendCommandProfileFlags(args, "coordinator", team.Coordinator.ProfileName, team.Coordinator.ProfileVersion, opts.coordinatorVersion, afterPrepare)
+	if opts.directOnly || team.Coordinator.ProfileName == "" {
+		*args = append(*args, "--direct-only")
+	} else {
+		appendCommandProfileFlags(args, "coordinator", team.Coordinator.ProfileName, team.Coordinator.ProfileVersion, opts.coordinatorVersion, afterPrepare)
+	}
 	appendCommandProfileFlags(args, "developer", team.Developer.ProfileName, team.Developer.ProfileVersion, opts.developerVersion, afterPrepare)
 	if team.ReviewMode == string(domain.ReviewModeRevmux) || opts.hasReviewMode {
 		appendCommandFlag(args, "--review-mode", team.ReviewMode)
@@ -930,22 +943,25 @@ func validateExistingOfflineRoleProfile(role, name string, prof acp.Profile, env
 
 func planOfflineExistingTeam(env *initEnvironment, opts initCLIOptions, blockers *[]initIssue) initTeamRecommendation {
 	coordRef, devRef := recommendDaemonRolePair(env.existingCfg.Catalog.Profiles)
-	if coordProf, ok := env.loadedExisting.Profiles[coordRef.Name]; ok {
-		checkExistingOfflineProfileConflict("coordinator", coordRef.Name, coordProf, opts.coordinatorModel, opts.coordinatorLevel, blockers)
-		validateExistingOfflineRoleProfile("coordinator", coordRef.Name, coordProf, env, blockers)
+	var coordPlan initRolePlan
+	if !opts.directOnly {
+		if coordProf, ok := env.loadedExisting.Profiles[coordRef.Name]; ok {
+			checkExistingOfflineProfileConflict("coordinator", coordRef.Name, coordProf, opts.coordinatorModel, opts.coordinatorLevel, blockers)
+			validateExistingOfflineRoleProfile("coordinator", coordRef.Name, coordProf, env, blockers)
+		}
+		coordPlan = initRolePlan{
+			Selection:       coordRef.Name,
+			ProfileName:     coordRef.Name,
+			ProfileVersion:  coordRef.Version,
+			Agent:           derefString(coordRef.Adapter),
+			ReusesExisting:  true,
+			IsolatedSession: true,
+			ModelProvided:   true,
+		}
 	}
 	if devProf, ok := env.loadedExisting.Profiles[devRef.Name]; ok {
 		checkExistingOfflineProfileConflict("developer", devRef.Name, devProf, opts.developerModel, opts.developerLevel, blockers)
 		validateExistingOfflineRoleProfile("developer", devRef.Name, devProf, env, blockers)
-	}
-	coordPlan := initRolePlan{
-		Selection:       coordRef.Name,
-		ProfileName:     coordRef.Name,
-		ProfileVersion:  coordRef.Version,
-		Agent:           derefString(coordRef.Adapter),
-		ReusesExisting:  true,
-		IsolatedSession: true,
-		ModelProvided:   true,
 	}
 	devPlan := initRolePlan{
 		Selection:       devRef.Name,
@@ -956,8 +972,12 @@ func planOfflineExistingTeam(env *initEnvironment, opts initCLIOptions, blockers
 		IsolatedSession: true,
 		ModelProvided:   true,
 	}
+	mode := classifyInitTeamMode(coordPlan, devPlan)
+	if opts.directOnly && devPlan.ProfileName != "" {
+		mode = "direct_only"
+	}
 	return initTeamRecommendation{
-		Mode:                     classifyInitTeamMode(coordPlan, devPlan),
+		Mode:                     mode,
 		Source:                   "existing_config",
 		Coordinator:              coordPlan,
 		Developer:                devPlan,
@@ -998,10 +1018,17 @@ func planOfflineInit(opts initCLIOptions, env *initEnvironment, report *initRepo
 			}
 		}
 		fallbackCoord, fallbackDev := recommendOfflineRoleFallbacks(env, readyAgents, opts.coordinator, opts.developer)
-		coordPlan := resolveOfflineRolePlan(env, "coordinator", opts.coordinator, opts.coordinatorModel, opts.coordinatorLevel, opts.coordinatorVersion, fallbackCoord, &report.Blockers, &report.MissingInputs)
+		var coordPlan initRolePlan
+		if !opts.directOnly {
+			coordPlan = resolveOfflineRolePlan(env, "coordinator", opts.coordinator, opts.coordinatorModel, opts.coordinatorLevel, opts.coordinatorVersion, fallbackCoord, &report.Blockers, &report.MissingInputs)
+		}
 		devPlan := resolveOfflineRolePlan(env, "developer", opts.developer, opts.developerModel, opts.developerLevel, opts.developerVersion, fallbackDev, &report.Blockers, &report.MissingInputs)
+		mode := classifyInitTeamMode(coordPlan, devPlan)
+		if opts.directOnly && devPlan.ProfileName != "" {
+			mode = "direct_only"
+		}
 		team = initTeamRecommendation{
-			Mode:                     classifyInitTeamMode(coordPlan, devPlan),
+			Mode:                     mode,
 			Source:                   "local_agents",
 			Coordinator:              coordPlan,
 			Developer:                devPlan,
@@ -1014,7 +1041,7 @@ func planOfflineInit(opts initCLIOptions, env *initEnvironment, report *initRepo
 			appendUniqueInitIssue(&report.Blockers, "no_acp_ready_agents", "no ACP-ready agent adapter found (need codex+codex-acp, claude-agent-acp, agy, or openma-pi-acp)")
 		}
 	}
-	if team.Coordinator.ProfileName == "" || team.Developer.ProfileName == "" {
+	if (!opts.directOnly && team.Coordinator.ProfileName == "") || team.Developer.ProfileName == "" {
 		appendUniqueInitIssue(&report.Blockers, "incomplete_offline_team", "both coordinator and developer role profiles are required for offline preparation")
 	}
 
@@ -1583,15 +1610,19 @@ func appendOfflinePrepareBinaryFlags(args *[]string, opts initCLIOptions, blocke
 }
 
 func appendOfflinePrepareRoleFlags(args *[]string, opts initCLIOptions, team initTeamRecommendation) {
-	appendCommandFlag(args, "--coordinator", team.Coordinator.Selection)
-	appendCommandFlag(args, "--coordinator-version", opts.coordinatorVersion)
-	switch {
-	case opts.coordinatorModel != "":
-		appendCommandFlag(args, "--coordinator-model", opts.coordinatorModel)
-	case team.Coordinator.ModelRequired:
-		*args = append(*args, "--coordinator-model", "<EXACT_MODEL_ID>")
+	if opts.directOnly || team.Coordinator.ProfileName == "" {
+		*args = append(*args, "--direct-only")
+	} else {
+		appendCommandFlag(args, "--coordinator", team.Coordinator.Selection)
+		appendCommandFlag(args, "--coordinator-version", opts.coordinatorVersion)
+		switch {
+		case opts.coordinatorModel != "":
+			appendCommandFlag(args, "--coordinator-model", opts.coordinatorModel)
+		case team.Coordinator.ModelRequired:
+			*args = append(*args, "--coordinator-model", "<EXACT_MODEL_ID>")
+		}
+		appendCommandFlag(args, "--coordinator-level", opts.coordinatorLevel)
 	}
-	appendCommandFlag(args, "--coordinator-level", opts.coordinatorLevel)
 	appendCommandFlag(args, "--developer", team.Developer.Selection)
 	appendCommandFlag(args, "--developer-version", opts.developerVersion)
 	switch {
@@ -1701,7 +1732,7 @@ func applyInitOfflinePrepare(opts initCLIOptions, env *initEnvironment, report i
 	if len(report.MissingInputs) > 0 {
 		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
 	}
-	if report.Team.Coordinator.ProfileName == "" || report.Team.Developer.ProfileName == "" {
+	if (!opts.directOnly && report.Team.Coordinator.ProfileName == "") || report.Team.Developer.ProfileName == "" {
 		return initFail(errOut, 1, "both coordinator and developer role profiles are required for live project attachment")
 	}
 	if err := validateOfflineDestinationPaths(env); err != nil {
@@ -2740,7 +2771,7 @@ func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initR
 	if len(report.MissingInputs) > 0 {
 		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
 	}
-	if report.Team.Coordinator.ProfileName == "" || report.Team.Developer.ProfileName == "" {
+	if (!opts.directOnly && report.Team.Coordinator.ProfileName == "") || report.Team.Developer.ProfileName == "" {
 		return initFail(errOut, 1, "both coordinator and developer role profiles are required for live project attachment")
 	}
 
@@ -2885,13 +2916,19 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 		profiles = cat.Profiles
 	}
 	var defCoordName, defDevName string
-	if opts.coordinator == "" || opts.developer == "" {
+	if (!opts.directOnly && opts.coordinator == "") || opts.developer == "" {
 		defCoord, defDev := recommendDaemonRolePair(profiles)
-		defCoordName, defDevName = defCoord.Name, defDev.Name
+		if !opts.directOnly {
+			defCoordName = defCoord.Name
+		}
+		defDevName = defDev.Name
 	}
-	coordSel := resolveLiveRoleSelection(opts.coordinator, opts.coordinatorVersion, defCoordName, profiles)
+	var coordSel app.AttachProfileSelection
+	if !opts.directOnly {
+		coordSel = resolveLiveRoleSelection(opts.coordinator, opts.coordinatorVersion, defCoordName, profiles)
+	}
 	devSel := resolveLiveRoleSelection(opts.developer, opts.developerVersion, defDevName, profiles)
-	if coordSel.Name == "" || devSel.Name == "" {
+	if (!opts.directOnly && coordSel.Name == "") || devSel.Name == "" {
 		return app.AttachProjectRequest{}, 1, errors.New("both coordinator and developer role profiles are required for live project attachment")
 	}
 	researchSel, err := resolveLiveOptionalResearch(opts, cat)

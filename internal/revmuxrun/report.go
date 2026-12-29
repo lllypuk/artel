@@ -47,6 +47,7 @@ type RunResult struct {
 	FindingsTruncated bool
 	Telemetry         *domain.RequestReviewTelemetry
 	Reason            string
+	PreSpawnFailed    bool
 	Err               error
 }
 

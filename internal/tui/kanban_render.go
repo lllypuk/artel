@@ -500,7 +500,7 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 		return ansiGreen
 	case item.CardReviewStatus == domain.CardReviewStatusReworkRequested || item.CardReviewStatus == domain.CardReviewStatusReverifyRequired:
 		return ansiYellow
-	case item.ActiveReview != nil || item.BoardStage == "delivery" || item.CardReviewStatus == domain.CardReviewStatusPendingReview || item.CardReviewStatus == domain.CardReviewStatusAccepted:
+	case item.ActiveReview != nil || item.ActiveTechOp != nil || item.BoardStage == "delivery" || item.CardReviewStatus == domain.CardReviewStatusPendingReview || item.CardReviewStatus == domain.CardReviewStatusAccepted:
 		return ansiCyan
 	case item.BoardStage == "done":
 		return ansiDim
@@ -534,8 +534,14 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	if item.ActiveReview != nil {
 		return fmt.Sprintf("Ревью r%d: %s", item.ActiveReview.Round, compactReviewStateRU(item.ActiveReview.State)), ansiCyan
 	}
+	if item.ActiveTechOp != nil && (item.ActiveTechOp.Status == domain.TechOpStatusQueued || item.ActiveTechOp.Status == domain.TechOpStatusRunning) {
+		return fmt.Sprintf("%s a%d: %s", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)), ansiCyan
+	}
 	if item.OpenQuestions > 0 {
 		return fmt.Sprintf("Вопрос владельцу (%d)", item.OpenQuestions), ansiYellow
+	}
+	if item.ActiveTechOp != nil {
+		return fmt.Sprintf("%s a%d: %s", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)), ansiYellow
 	}
 	if item.Queued != nil {
 		return fmt.Sprintf("Очередь (%s) · %s", shortRoleRU(item.Queued.Role), compactQueueReasonRU(item.Queued.QueueReason)), ansiYellow
@@ -652,6 +658,9 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 	}
 	if item.ActiveReview != nil && item.Running != nil {
 		parts = append(parts, fmt.Sprintf("[Ревью r%d]", item.ActiveReview.Round))
+	}
+	if item.ExecutionMode == domain.ExecutionModeDirect {
+		parts = append(parts, "[direct]")
 	}
 	if shouldShowSecondaryCardReviewBadge(item) {
 		parts = append(parts, compactCardReviewStatusRU(item.CardReviewStatus, item.CardReviewRound))
@@ -793,7 +802,13 @@ func formatTaskPreviewIntegratedReview(label string, rv *store.OverviewReview, s
 
 func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Time, secret string) []string {
 	var details []string
+	if item.ExecutionMode == domain.ExecutionModeDirect {
+		details = append(details, "режим: direct (без координатора)")
+	}
 	details = appendTaskPreviewReviewFlowDetails(details, item, secret)
+	if item.ActiveTechOp != nil {
+		details = append(details, fmt.Sprintf("тех. операция: %s a%d (%s)", techOpKindRU(item.ActiveTechOp.Kind), item.ActiveTechOp.AttemptNo, techOpStatusRU(item.ActiveTechOp.Status)))
+	}
 	if item.ActiveReview != nil {
 		details = append(details, formatTaskPreviewIntegratedReview("общее ревью", item.ActiveReview, secret))
 	} else if item.LatestReview != nil {
@@ -897,6 +912,8 @@ func shortRoleRU(role string) string {
 		return "Коорд."
 	case "developer":
 		return "Разраб."
+	case "orchestrator":
+		return "Система"
 	case "researcher":
 		return "Исслед."
 	default:
@@ -904,6 +921,38 @@ func shortRoleRU(role string) string {
 			return "Агент"
 		}
 		return SanitizeInline(role)
+	}
+}
+
+func techOpKindRU(kind domain.TechOpKind) string {
+	switch kind {
+	case domain.TechOpKindCandidateCheck:
+		return "Проверка кандидата"
+	case domain.TechOpKindCandidateReview:
+		return "Ревью кандидата"
+	default:
+		return SanitizeInline(string(kind))
+	}
+}
+
+func techOpStatusRU(st domain.TechOpStatus) string {
+	switch st {
+	case domain.TechOpStatusQueued:
+		return "ожид."
+	case domain.TechOpStatusRunning:
+		return "идёт"
+	case domain.TechOpStatusPassed:
+		return "пройдено"
+	case domain.TechOpStatusFailed:
+		return "ошибка"
+	case domain.TechOpStatusUnavailable:
+		return "недоступно"
+	case domain.TechOpStatusInterrupted:
+		return "прервано"
+	case domain.TechOpStatusSuperseded:
+		return "заменено"
+	default:
+		return SanitizeInline(string(st))
 	}
 }
 
@@ -938,6 +987,14 @@ func stageDetailRU(detail string) string {
 		return "PR"
 	case "release":
 		return "Релиз"
+	case "candidate_check":
+		return "Проверка кандидата"
+	case "candidate_review":
+		return "Ревью кандидата"
+	case "final_review":
+		return "Итоговое ревью"
+	case "final_check":
+		return "Итоговая проверка"
 	case "":
 		return "—"
 	default:

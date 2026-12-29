@@ -334,3 +334,39 @@ func appendApprovedPlanProposal(prompt string, prop domain.RequestProposal) stri
 		prop.ProposalText,
 	)
 }
+
+func (w *ACPWorkers) injectApprovedProposalForTurn(ctx context.Context, a *store.ACPAssignment, turn *acp.Turn) string {
+	if a.Participant != domain.Coordinator && a.ExecutionMode != domain.ExecutionModeDirect {
+		return ""
+	}
+	prop, ok, err := w.Database.ApprovedRequestProposal(ctx, a.RequestID)
+	if err != nil {
+		return "approved plan proposal unavailable for turn"
+	}
+	if !ok {
+		return ""
+	}
+	appendFn := appendApprovedPlanProposal
+	if a.ExecutionMode == domain.ExecutionModeDirect {
+		appendFn = appendDirectApprovedPlanProposal
+	}
+	turn.Prompt = appendFn(turn.Prompt, prop)
+	if turn.MCPPrompt != "" {
+		turn.MCPPrompt = appendFn(turn.MCPPrompt, prop)
+	}
+	return ""
+}
+
+func appendDirectApprovedPlanProposal(prompt string, prop domain.RequestProposal) string {
+	noteSection := ""
+	if strings.TrimSpace(prop.DecisionNote) != "" {
+		noteSection = "\nOwner decision note:\n" + strings.TrimSpace(prop.DecisionNote) + "\n"
+	}
+	return prompt + fmt.Sprintf(
+		"\nOwner-approved plan proposal (version %d, researched at base %s):\n%s\n%s\nFollow this approved outcome and acceptance criteria. If the agreed outcome itself must change, stop and ask the owner via artel_ask_owner / ask.\n",
+		prop.Version,
+		prop.BaseRevision,
+		prop.ProposalText,
+		noteSection,
+	)
+}

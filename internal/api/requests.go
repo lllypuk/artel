@@ -22,7 +22,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
+	{"POST", "", "create", "project_id goal", "execution_mode delivery_limit delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks require_plan_approval expected_head"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/follow-up", "follow-up", "goal", "notes delivery_goal_id flow_target_branch flow_timezone flow_previous_request acceptance_checks"},
@@ -120,6 +120,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestExternalCompletion(mux, s)
 	mountRequestPlans(mux, s, claimActivity)
 	mountRequestPlanApproval(mux, s, workspaces, claimActivity)
+	mountRequestTechOps(mux, s, runtime, workspaces, claimActivity)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			handleWorkRequestRoute(serverCtx, w, r, s, workspaces, readiness, claimActivity, route)
@@ -240,6 +241,10 @@ func handleWorkRequestRoute(
 
 func validateCreateOrFollowUpFields(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
 	if action == "create" {
+		if _, present := fields["execution_mode"]; present && (in.ExecutionMode == "" || !domain.ValidExecutionMode(in.ExecutionMode)) {
+			publicError(w, domain.Invalid("execution_mode must be coordinator or direct"))
+			return false
+		}
 		if _, present := fields["expected_head"]; present && in.ExpectedHead == "" {
 			publicError(w, domain.Invalid("expected_head must be non-empty when provided"))
 			return false

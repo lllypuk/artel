@@ -162,7 +162,8 @@ func assertCLIProfilesSafe(t *testing.T, env *projectCLITestEnv) {
 func assertCLIAttachErrorsAndRetryHint(t *testing.T, env *projectCLITestEnv, projBID, repoA string) {
 	t.Helper()
 	_, _ = env.run(t, 2, "attach", "--project", projBID, "--name", "InvalidBoth", "--coordinator", "coord", "--developer", "dev")
-	_, _ = env.run(t, 2, "attach", "--name", "MissingCoord", "--root", repoA, "--developer", "dev")
+	_, _ = env.run(t, 2, "attach", "--name", "MissingDev", "--root", repoA, "--coordinator", "coord")
+	_, _ = env.run(t, 2, "attach", "--name", "OrphanCoordVer", "--root", repoA, "--developer", "dev", "--coordinator-version", strings.Repeat("a", 64))
 	_, _ = env.run(t, 2, "attach", "--name", "OrphanRevVer", "--root", repoA, "--coordinator", "coord", "--developer", "dev", "--review-version", strings.Repeat("a", 64))
 	_, errBadHead := env.run(t, 1, "attach", "--name", "WrongHead", "--root", repoA, "--expected-head", strings.Repeat("0", 40), "--coordinator", "coord", "--developer", "dev")
 	if !strings.Contains(errBadHead, "expected_head") {

@@ -237,6 +237,7 @@ func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
 	// Hold verify-only Git ref lock on TargetSHA while recording the final
 	// SQLite submission so an external Git ref change between CAS and SQLite
 	// completion never records a stale tip as applied.
+	hasRuntimeChecks := w.requestHasRuntimeDeliveryChecks(ctx, intent.RequestID)
 	var completed domain.CandidateCommitIntent
 	lockErr := applied.Verified.WithLockedTip(ctx, func() error {
 		if cleanErr := applied.Verified.VerifyCleanTree(ctx, worktree.ActivityOptions{
@@ -248,13 +249,29 @@ func (w *RequestWorkspaces) applyAndCompleteCandidateCommit(
 			return candErr
 		}
 		var cErr error
-		completed, cErr = w.store.CompleteCandidateCommitIntent(ctx, intent.ID, finalStatus, obs)
+		completed, cErr = w.store.CompleteCandidateCommitIntentWithVerifier(ctx, intent.ID, finalStatus, obs, hasRuntimeChecks)
 		return cErr
 	})
 	if lockErr != nil {
 		return intent, fmt.Errorf("%w: %w", errCandidateCommitPostCASPending, lockErr)
 	}
 	return completed, nil
+}
+
+func (w *RequestWorkspaces) requestHasRuntimeDeliveryChecks(ctx context.Context, requestID string) bool {
+	if w.runtime == nil || w.store == nil {
+		return false
+	}
+	snap := w.runtime.Snapshot()
+	if snap == nil {
+		return false
+	}
+	projectID, err := w.store.RequestProjectID(ctx, requestID)
+	if err != nil || projectID == "" {
+		return false
+	}
+	proj, ok := snap.Resolved.Config.Projects[projectID]
+	return ok && proj.DeliveryChecks != nil
 }
 
 // RecoverCandidateCommits reconciles every open ('submitted' or 'prepared')

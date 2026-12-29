@@ -169,6 +169,11 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 	} else if activeChecks {
 		return domain.Conflict("request has active acceptance checks")
 	}
+	if activeTechOp, err := hasActiveTechOpTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if activeTechOp {
+		return domain.Conflict("request has an active technical operation")
+	}
 	if hasResearchTbl, err := hasTable(ctx, tx, "request_research_attempts"); err != nil {
 		return err
 	} else if hasResearchTbl {

@@ -76,16 +76,16 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 	if latestID != r.ReviewID || !domain.ValidRequestBlockReviewState(latestState) {
 		return false, nil
 	}
-	if r.Participant != domain.Coordinator {
+	if r.Participant == "" {
 		return latestState == string(domain.RequestReviewDegraded), nil
 	}
 	var blocked bool
 	if err := tx.QueryRowContext(ctx,
 		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
-		r.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+		r.RequestID, r.Participant).Scan(&blocked); err != nil || !blocked {
 		return false, err
 	}
-	origin, err := lookupLatestCoordinatorBlockOriginTx(ctx, tx, r.RequestID)
+	origin, err := lookupLatestParticipantBlockOriginTx(ctx, tx, r.RequestID, r.Participant)
 	if err != nil {
 		return false, err
 	}
@@ -97,10 +97,10 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 }
 
 func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
-	if strings.Contains(rv.StopReason, "review round limit") {
+	if strings.Contains(rv.StopReason, "review round limit") || strings.Contains(rv.StopReason, "round limit") {
 		return true
 	}
-	if participant == domain.Coordinator && (rv.State == domain.RequestReviewFailed || rv.State == domain.RequestReviewDegraded) {
+	if participant != "" && rv.State == domain.RequestReviewFailed {
 		return true
 	}
 	return false
@@ -152,8 +152,8 @@ func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockRe
 	if err := json.Unmarshal(raw, &rv); err != nil {
 		return nil, "", err
 	}
-	var totalRounds int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=?", r.RequestID).Scan(&totalRounds); err != nil {
+	totalRounds, err := countUsedReviewRoundsTx(ctx, tx, r.RequestID)
+	if err != nil {
 		return nil, "", err
 	}
 	limitReached := reviewRoundLimitReached(rv, r.Participant)

@@ -970,6 +970,8 @@ func roleLabelRU(role string) string {
 		return "коорд"
 	case "developer":
 		return "разраб"
+	case "orchestrator":
+		return "система"
 	case domain.RequestOwner:
 		return "владелец"
 	default:

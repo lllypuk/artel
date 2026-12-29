@@ -41,22 +41,27 @@ type Config struct {
 // RunInput defines the per-round parameters for one isolated revmux invocation.
 type RunInput struct {
 	// BeforeCommand rechecks admission and project registration immediately before each revmux subprocess.
-	BeforeCommand  func(context.Context) error
-	RequestID      string
-	Branch         string
-	BaseRevision   string
-	HeadRevision   string
-	RevmuxTask     string
-	RevmuxRun      string
-	Profile        string
-	MaxRounds      int
-	Workdir        string
-	ReviewsRoot    string
-	ProtectedRoots []string
-	Goal           string
-	Verification   string
-	CardTitles     []string
-	CleanupLock    *os.File
+	BeforeCommand func(context.Context) error
+	// BeforeReviewLaunch runs strictly right before launching the actual revmux
+	// review subprocess (after config validation, dir prep, git summary, revmux
+	// new, revmux config, and executable checks succeed), allowing callers to
+	// account review round budgets strictly on actual spawn.
+	BeforeReviewLaunch func(context.Context) error
+	RequestID          string
+	Branch             string
+	BaseRevision       string
+	HeadRevision       string
+	RevmuxTask         string
+	RevmuxRun          string
+	Profile            string
+	MaxRounds          int
+	Workdir            string
+	ReviewsRoot        string
+	ProtectedRoots     []string
+	Goal               string
+	Verification       string
+	CardTitles         []string
+	CleanupLock        *os.File
 }
 
 type newRoundOutput struct {
@@ -657,6 +662,20 @@ func (in RunInput) runCommand(ctx context.Context, cmd acp.SupervisedCommand) (a
 	return runSupervisedCommand(ctx, cmd)
 }
 
+func (in RunInput) runReviewCommand(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+	if in.BeforeCommand != nil {
+		if err := in.BeforeCommand(ctx); err != nil {
+			return acp.SupervisedResult{}, errDispatchChanged
+		}
+	}
+	if in.BeforeReviewLaunch != nil {
+		if err := in.BeforeReviewLaunch(ctx); err != nil {
+			return acp.SupervisedResult{}, err
+		}
+	}
+	return runSupervisedCommand(ctx, cmd)
+}
+
 // Run prepares an isolated revmux round and executes revmux under process-tree
 // supervision, returning a strictly parsed RunResult. Never passes --force.
 func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
@@ -728,7 +747,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
 		return errorResult(-1, err.Error())
 	}
-	res, err := in.runCommand(runCtx, acp.SupervisedCommand{
+	res, err := in.runReviewCommand(runCtx, acp.SupervisedCommand{
 		Command:        args,
 		Dir:            cwd,
 		Env:            env,
@@ -737,7 +756,11 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		CleanupLock:    in.CleanupLock,
 	})
 	if err != nil {
-		return classifyCommandError(err, "revmux")
+		out := classifyCommandError(err, "revmux")
+		if errors.Is(err, acp.ErrSupervisedPreSpawn) {
+			out.PreSpawnFailed = true
+		}
+		return out
 	}
 	if res.Signaled {
 		return errorResult(res.ExitCode, "revmux terminated by signal")

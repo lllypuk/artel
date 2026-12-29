@@ -14,11 +14,12 @@ import (
 // ACP turns receive a claim-bound credential whose Claim must match the active
 // assignment claim in SQLite.
 type RequestCredential struct {
-	RequestID   string              `json:"request_id"`
-	Participant string              `json:"participant"`
-	Claim       string              `json:"claim,omitempty"`
-	Token       string              `json:"token"`
-	Daemon      *local.DaemonRecord `json:"daemon,omitempty"`
+	RequestID     string              `json:"request_id"`
+	Participant   string              `json:"participant"`
+	Claim         string              `json:"claim,omitempty"`
+	ExecutionMode string              `json:"execution_mode,omitempty"`
+	Token         string              `json:"token"`
+	Daemon        *local.DaemonRecord `json:"daemon,omitempty"`
 }
 
 func NewRequestCredential(ownerToken, instanceID, requestID, participant string) RequestCredential {

@@ -697,7 +697,7 @@ func materializeLateCallbackBlocksTx(ctx context.Context, tx *sql.Tx, requestID 
 		}
 	}
 	for _, participant := range blockedList {
-		if participant == domain.Coordinator && (reviewCoversCoord || acceptanceCoversCoord) {
+		if participant == reviewCoversCoord || participant == acceptanceCoversCoord {
 			continue
 		}
 		sourceID, evID, err := resolveACPBlockSourceTx(ctx, tx, requestID, participant)

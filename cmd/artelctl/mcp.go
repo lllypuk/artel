@@ -56,14 +56,15 @@ type mcpRPCResponse struct {
 }
 
 type mcpToolSpec struct {
-	Name            string
-	Description     string
-	Method          string
-	PathSuffix      string
-	CoordinatorOnly bool
-	LongTimeout     bool
-	Schema          map[string]any
-	AllowedArgs     map[string]struct{}
+	Name                string
+	Description         string
+	Method              string
+	PathSuffix          string
+	CoordinatorOnly     bool
+	DirectDeveloperOnly bool
+	LongTimeout         bool
+	Schema              map[string]any
+	AllowedArgs         map[string]struct{}
 }
 
 type mcpToolDef struct {
@@ -523,7 +524,7 @@ func dispatchMCPRequest(client resultOwnerClient, grant app.RequestCredential, r
 		return mcpRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": mcpToolDefsForParticipant(grant.Participant)},
+			Result:  map[string]any{"tools": mcpToolDefsForGrant(grant)},
 		}, false
 	case "tools/call":
 		res, rpcErr, isMutation := handleMCPToolCall(client, grant, req.Params)
@@ -553,11 +554,15 @@ func negotiateMCPProtocolVersion(rawParams json.RawMessage) string {
 	return mcpProtocolVersion
 }
 
-func mcpToolDefsForParticipant(participant string) []mcpToolDef {
-	isCoord := participant == domain.Coordinator
+func mcpToolDefsForGrant(grant app.RequestCredential) []mcpToolDef {
+	isCoord := grant.Participant == domain.Coordinator
+	isDirectDev := !isCoord && grant.ExecutionMode == domain.ExecutionModeDirect
 	defs := make([]mcpToolDef, 0, len(mcpToolCatalog))
 	for _, spec := range mcpToolCatalog {
 		if spec.CoordinatorOnly && !isCoord {
+			continue
+		}
+		if spec.DirectDeveloperOnly && !isDirectDev {
 			continue
 		}
 		defs = append(defs, mcpToolDef{
@@ -570,12 +575,20 @@ func mcpToolDefsForParticipant(participant string) []mcpToolDef {
 }
 
 func lookupMCPTool(name, participant string) (mcpToolSpec, bool) {
+	return lookupMCPToolWithMode(name, participant, "")
+}
+
+func lookupMCPToolWithMode(name, participant, executionMode string) (mcpToolSpec, bool) {
 	isCoord := participant == domain.Coordinator
+	isDirectDev := !isCoord && executionMode == domain.ExecutionModeDirect
 	for _, spec := range mcpToolCatalog {
 		if spec.Name != name {
 			continue
 		}
 		if spec.CoordinatorOnly && !isCoord {
+			return mcpToolSpec{}, false
+		}
+		if spec.DirectDeveloperOnly && !isDirectDev {
 			return mcpToolSpec{}, false
 		}
 		return spec, true
@@ -598,7 +611,7 @@ func handleMCPToolCall(client resultOwnerClient, grant app.RequestCredential, ra
 			return mcpToolCallResult{}, &mcpRPCError{Code: -32602, Message: "Invalid params"}, false
 		}
 	}
-	spec, ok := lookupMCPTool(toolName, grant.Participant)
+	spec, ok := lookupMCPToolWithMode(toolName, grant.Participant, grant.ExecutionMode)
 	if !ok {
 		return mcpToolErrorResult("forbidden", "tool is unavailable for this assignment"), nil, false
 	}
@@ -731,6 +744,16 @@ func buildMCPToolHTTP(spec mcpToolSpec, requestID string, args map[string]json.R
 			return "", "", nil, errors.New("invalid review identifier")
 		}
 		path = strings.ReplaceAll(path, "{review}", review)
+	}
+	if strings.Contains(path, "{op}") {
+		opID, _, err := mcpArgString(args, "op", true)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if !validCanonicalID(opID) {
+			return "", "", nil, errors.New("invalid tech op identifier")
+		}
+		path = strings.ReplaceAll(path, "{op}", opID)
 	}
 	if spec.Method == http.MethodGet {
 		q, err := buildMCPQuery(spec.Name, args)
@@ -866,12 +889,16 @@ func buildMCPPostBody(toolName string, args map[string]json.RawMessage) (map[str
 		return buildMCPApproveCardBody(args)
 	case "artel_save_plan":
 		return buildMCPSavePlanBody(args)
-	case "artel_ask":
+	case "artel_ask", "artel_ask_owner":
 		return buildMCPAskBody(args)
 	case "artel_request_review":
 		return buildMCPRequestReviewBody(args)
 	case "artel_run_checks":
 		return buildMCPRunChecksBody(args)
+	case "artel_run_tech_op":
+		return buildMCPRunTechOpBody(args)
+	case "artel_retry_tech_op":
+		return map[string]any{}, nil
 	case "artel_close":
 		return buildMCPCloseBody(args)
 	default:
@@ -1065,6 +1092,31 @@ func buildMCPRunChecksBody(args map[string]json.RawMessage) (map[string]any, err
 	return body, nil
 }
 
+func buildMCPRunTechOpBody(args map[string]json.RawMessage) (map[string]any, error) {
+	card, _, err := mcpArgString(args, "card", true)
+	if err != nil || !validCanonicalID(card) {
+		return nil, errors.New("valid card UUID required")
+	}
+	ver, _, err := mcpArgInt64(args, "expected_version", true)
+	if err != nil || ver < 1 {
+		return nil, errors.New("positive expected_version required")
+	}
+	rev, _, err := mcpArgString(args, "revision", true)
+	if err != nil {
+		return nil, err
+	}
+	kind, _, err := mcpArgString(args, "kind", true)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"card_id":          card,
+		"expected_version": ver,
+		"revision":         rev,
+		"kind":             kind,
+	}, nil
+}
+
 func buildMCPCloseBody(args map[string]json.RawMessage) (map[string]any, error) {
 	rev, _, err := mcpArgString(args, "revision", true)
 	if err != nil {
@@ -1119,7 +1171,7 @@ func decodeMCPHTTPResult(spec mcpToolSpec, expectedRequestID, key string, status
 	}
 	validSuccess := statusCode == http.StatusOK ||
 		(spec.Method == http.MethodPost && statusCode == http.StatusCreated) ||
-		(spec.Name == "artel_submit_candidate" && statusCode == http.StatusAccepted)
+		((spec.Name == "artel_submit_candidate" || spec.Name == "artel_run_tech_op" || spec.Name == "artel_retry_tech_op") && statusCode == http.StatusAccepted)
 	if validSuccess {
 		if !validMCPSuccessReceipt(spec, expectedRequestID, data) {
 			if spec.Method == http.MethodPost && key != "" {
@@ -1445,6 +1497,21 @@ var mcpToolCatalog = []mcpToolSpec{
 		AllowedArgs: mcpAllowed("question", "scope", "options", "recommendation", "idempotency_key"),
 	},
 	{
+		Name:                "artel_ask_owner",
+		Description:         "Direct-mode developer only: ask the owner a genuine product/policy decision with options and recommendation.",
+		Method:              http.MethodPost,
+		PathSuffix:          "/decisions",
+		DirectDeveloperOnly: true,
+		Schema: mcpSchema(map[string]any{
+			"question":        mcpStrProp("Decision question for the owner"),
+			"scope":           mcpStrProp("Decision scope"),
+			"options":         mcpStrArrayProp("Concise option labels"),
+			"recommendation":  mcpStrProp("Recommended option"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "question", "scope", "options", "recommendation"),
+		AllowedArgs: mcpAllowed("question", "scope", "options", "recommendation", "idempotency_key"),
+	},
+	{
 		Name:            "artel_reviews",
 		Description:     "Coordinator only: list external revmux review rounds on the current request.",
 		Method:          http.MethodGet,
@@ -1508,6 +1575,44 @@ var mcpToolCatalog = []mcpToolSpec{
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "revision"),
 		AllowedArgs: mcpAllowed("revision", "card_versions", "idempotency_key"),
+	},
+	{
+		Name:            "artel_tech_ops",
+		Description:     "Coordinator only: list iterative technical operations (candidate_check, candidate_review) on the current request.",
+		Method:          http.MethodGet,
+		PathSuffix:      "/tech-ops",
+		CoordinatorOnly: true,
+		Schema:          mcpSchema(nil),
+		AllowedArgs:     mcpAllowed(),
+	},
+	{
+		Name:            "artel_run_tech_op",
+		Description:     "Coordinator only: queue an iterative technical operation (candidate_check or candidate_review) for a verified card revision.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/tech-ops",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema: mcpSchema(map[string]any{
+			"card":             mcpStrProp("Canonical card UUID"),
+			"expected_version": mcpIntProp("Current card version for optimistic concurrency"),
+			"revision":         mcpStrProp("Full verified local commit SHA"),
+			"kind":             mcpStrProp("Technical operation kind: candidate_check or candidate_review"),
+			"idempotency_key":  mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "card", "expected_version", "revision", "kind"),
+		AllowedArgs: mcpAllowed("card", "expected_version", "revision", "kind", "idempotency_key"),
+	},
+	{
+		Name:            "artel_retry_tech_op",
+		Description:     "Coordinator only: retry a failed, unavailable, or interrupted technical operation on the same card revision.",
+		Method:          http.MethodPost,
+		PathSuffix:      "/tech-ops/{op}/retry",
+		CoordinatorOnly: true,
+		LongTimeout:     true,
+		Schema: mcpSchema(map[string]any{
+			"op":              mcpStrProp("Canonical technical operation UUID to retry"),
+			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
+		}, "op"),
+		AllowedArgs: mcpAllowed("op", "idempotency_key"),
 	},
 	{
 		Name:            "artel_close",

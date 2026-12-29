@@ -274,6 +274,30 @@ PRAGMA user_version=9;`); err != nil {
 
 // schedule runs in the same transaction as the authenticated action and receipt.
 // Duplicate deliveries therefore neither double-wake nor release another claim.
+func (t *requestTx) enqueueCreatedRequestTx(v domain.Request) (string, error) {
+	t.RequestID = v.ID
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_request_queue(request_id,project_id,workspace,last_turn)
+ SELECT ?,p.id,p.root_path,max(
+  coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0),
+  coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=p.id),0)
+ )
+ FROM projects p WHERE p.id=?`, v.ID, v.ProjectID); err != nil {
+		return "", err
+	}
+	switch {
+	case v.IsDirectMode():
+		return "", nil
+	case v.PlanApproval != nil && v.PlanApproval.Required:
+		_, err := t.tx.ExecContext(t.ctx,
+			"INSERT OR IGNORE INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,0,0)",
+			v.ID, domain.Coordinator,
+		)
+		return "", err
+	default:
+		return domain.Coordinator, nil
+	}
+}
+
 func (t *requestTx) schedule(value any, in RequestInput) error {
 	if message, ok := value.(domain.ChannelMessage); ok {
 		return t.scheduleChannelMessageTx(message)
@@ -284,26 +308,10 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 	switch v := value.(type) {
 	case domain.Request:
 		if t.Action == "create" {
-			t.RequestID = v.ID
-			// New arrivals join behind waiting requests, ahead of the most
-			// recently served request when both have the same turn number.
-			if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_request_queue(request_id,project_id,workspace,last_turn)
- SELECT ?,p.id,p.root_path,max(
-  coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0),
-  coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=p.id),0)
- )
- FROM projects p WHERE p.id=?`, v.ID, v.ProjectID); err != nil {
+			var err error
+			recipient, err = t.enqueueCreatedRequestTx(v)
+			if err != nil {
 				return err
-			}
-			if v.PlanApproval != nil && v.PlanApproval.Required {
-				if _, err := t.tx.ExecContext(t.ctx,
-					"INSERT OR IGNORE INTO acp_assignments(request_id,participant,wake,consumed) VALUES(?,?,0,0)",
-					v.ID, domain.Coordinator,
-				); err != nil {
-					return err
-				}
-			} else {
-				recipient = domain.Coordinator
 			}
 		}
 		handoff = t.Action == "close"
@@ -318,18 +326,20 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
  FROM projects p WHERE p.id=?`, v.Request.ID, v.Request.ProjectID); err != nil {
 			return err
 		}
-		recipient = domain.Coordinator
+		if !v.Request.IsDirectMode() {
+			recipient = domain.Coordinator
+		}
 	case domain.RequestCard:
 		var err error
 		recipient, handoff, completed, err = t.cardSchedule(v, in)
 		if err != nil {
 			return err
 		}
-	case domain.RequestDecision:
-		if t.Action == "answer" {
-			recipient = v.Author
+		if t.request.IsDirectMode() && recipient == domain.Coordinator {
+			recipient = ""
 		}
-		handoff = true
+	case domain.RequestDecision:
+		recipient, handoff, completed = t.decisionSchedule(v)
 	case domain.RequestReview:
 		handoff = true
 		completed = true
@@ -338,7 +348,7 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 		completed = true
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
-		if err := t.wakeRecipient(recipient, messageID); err != nil {
+		if err := t.wakeScheduledRecipient(recipient, messageID); err != nil {
 			return err
 		}
 	}
@@ -349,6 +359,57 @@ func (t *requestTx) schedule(value any, in RequestInput) error {
 	return nil
 }
 
+func (t *requestTx) decisionSchedule(v domain.RequestDecision) (recipient string, handoff, completed bool) {
+	if t.Action == "answer" {
+		recipient = v.Author
+	}
+	return recipient, true, t.Action == "ask" && t.request.IsDirectMode()
+}
+
+func (t *requestTx) wakeScheduledRecipient(recipient, messageID string) error {
+	if t.Action == "answer" && t.request.IsDirectMode() {
+		return t.wakeDirectDecisionRecipient(recipient)
+	}
+	return t.wakeRecipient(recipient, messageID)
+}
+
+func (t *requestTx) directCardInNonRunnableStage(cardID string) (bool, error) {
+	if !observerUUID(cardID) {
+		return false, nil
+	}
+	card, err := t.card(cardID)
+	if err != nil {
+		var dErr *domain.Error
+		if errors.As(err, &dErr) && dErr.Code == "not_found" {
+			return false, nil
+		}
+		return false, err
+	}
+	if card.State == "planned" || card.State == "development" {
+		return false, nil
+	}
+	if card.ReviewStatus == domain.CardReviewStatusReworkRequested {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (t *requestTx) wakeDirectDecisionRecipient(recipient string) error {
+	nonRunnable, err := t.directCardInNonRunnableStage(recipient)
+	if err != nil {
+		return err
+	}
+	if nonRunnable {
+		// On a submitted/accepted card eligibleACP skips normal wakes, so mark
+		// directed=1 so the developer receives the owner's answer and direct
+		// orchestration stays paused until that turn completes.
+		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed,phase) VALUES(?,?,1,1,'idle')
+ ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1, directed=1`, t.RequestID, recipient)
+		return err
+	}
+	return t.wakeRecipient(recipient, "")
+}
+
 // scheduleChannelMessageTx applies the standard addressed-message scheduling in
 // the caller's active transaction: only the recipient is woken (owner messages
 // alone release a blocked assignment) and the author's running turn records a
@@ -357,6 +418,19 @@ func (t *requestTx) scheduleChannelMessageTx(message domain.ChannelMessage) erro
 	if message.Recipient != "" && message.Recipient != domain.RequestOwner {
 		if err := t.wakeRecipient(message.Recipient, message.ID); err != nil {
 			return err
+		}
+	}
+	if t.request.IsDirectMode() && message.Recipient == domain.RequestOwner {
+		// On a submitted/accepted card the developer cannot submit/resubmit, so
+		// an owner-directed reply completes the message-only turn cleanly.
+		// During implementation/rework, informational owner messages never
+		// satisfy handoff.
+		nonRunnable, err := t.directCardInNonRunnableStage(t.Actor)
+		if err != nil {
+			return err
+		}
+		if !nonRunnable {
+			return nil
 		}
 	}
 	_, err := t.tx.ExecContext(t.ctx, "UPDATE acp_assignments SET handed_off=max(handed_off,1+?) WHERE request_id=? AND participant=? AND phase='running'", false, t.RequestID, t.Actor)
@@ -496,7 +570,8 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesReviewFlowSQL+`),
  EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=?1 AND blocked.phase='blocked'),
  (EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running'))
-  OR EXISTS(SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=?1 AND ac.state IN ('queued','running') AND ac.superseded_by='')),
+  OR EXISTS(SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=?1 AND ac.state IN ('queued','running') AND ac.superseded_by='')
+  OR EXISTS(SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=?1 AND to_act.status IN ('queued','running'))),
  EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''),
  EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=?1 AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1),
@@ -700,6 +775,7 @@ type ACPAssignment struct {
 	ClaimedFromOverride                                                      bool
 	AttemptNo                                                                int64
 	ProtocolVersion                                                          string
+	ExecutionMode                                                            string
 	SetupMissingModelRetries                                                 int
 	ClaimedAt, PromptStartedAt                                               time.Time
 }
@@ -807,6 +883,9 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
+ AND NOT EXISTS (SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=r.id AND to_act.status IN ('queued','running'))
+ AND (a.participant!='coordinator' OR coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')!='direct')
+ AND (coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')!='direct' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
  AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator' OR ` + developerWorkRunnable + `)))`
@@ -1286,6 +1365,11 @@ func reconcileACPFinishOutcomeTx(
 
 func applyACPFinishPostWakeTx(ctx context.Context, tx *sql.Tx, requestID string, wakeCoord bool) error {
 	if wakeCoord {
+		if direct, err := isDirectRequestTx(ctx, tx, requestID); err != nil {
+			return err
+		} else if direct {
+			return nil
+		}
 		_, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", requestID)
 		return err
 	}

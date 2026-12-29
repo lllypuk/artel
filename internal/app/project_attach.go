@@ -50,7 +50,7 @@ type AttachProjectRequest struct {
 	ExpectedHead           string                  `json:"expected_head,omitempty"`
 	ExpectedRepoCommonDir  string                  `json:"expected_repo_common_dir,omitempty"`
 	ExpectedObjectFormat   string                  `json:"expected_object_format,omitempty"`
-	Coordinator            AttachProfileSelection  `json:"coordinator"`
+	Coordinator            AttachProfileSelection  `json:"coordinator,omitzero"`
 	Developer              AttachProfileSelection  `json:"developer"`
 	Review                 *AttachProfileSelection `json:"review,omitempty"`
 	Research               *AttachProfileSelection `json:"research,omitempty"`
@@ -430,8 +430,10 @@ func validateAttachExpectationRequest(req AttachProjectRequest) error {
 }
 
 func validateAttachProfileSelections(req AttachProjectRequest) error {
-	if err := validateProfileSelection(req.Coordinator, "coordinator"); err != nil {
-		return err
+	if req.Coordinator.Name != "" || req.Coordinator.Version != "" {
+		if err := validateProfileSelection(req.Coordinator, "coordinator"); err != nil {
+			return err
+		}
 	}
 	if err := validateProfileSelection(req.Developer, "developer"); err != nil {
 		return err
@@ -530,9 +532,13 @@ func resolveAttachProfileBindings(
 	effectiveReviewMode domain.ReviewMode,
 	canonicalRoot string,
 ) (domain.ProjectACPBinding, error) {
-	coordRef, err := pinCatalogProfile(base.Profiles, req.Coordinator, "coordinator")
-	if err != nil {
-		return domain.ProjectACPBinding{}, err
+	var coordRef domain.ProfileRef
+	if req.Coordinator.Name != "" || req.Coordinator.Version != "" {
+		var err error
+		coordRef, err = pinCatalogProfile(base.Profiles, req.Coordinator, "coordinator")
+		if err != nil {
+			return domain.ProjectACPBinding{}, err
+		}
 	}
 	devRef, err := pinCatalogProfile(base.Profiles, req.Developer, "developer")
 	if err != nil {
@@ -633,8 +639,10 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 	if wsInspect.WorktreesRoot != "" && pathOverlapsAnyRoot(wsInspect.WorktreesRoot, repositoryBoundaryRoots(canonicalRoot, wsInspect.RepoCommonDir)) {
 		return domain.Conflict("project repository or linked worktree overlaps a protected Artel path")
 	}
-	if coordCheck := svc.readiness.checkRoleProfileWithRoots(snap, proj.Coordinator, wsInspect.WorktreesRoot, repoRoots, repoRoots); coordCheck.Status != CheckPass {
-		return domain.Conflict("coordinator profile not ready: " + firstIssueMessage(coordCheck.Issues, "profile check failed"))
+	if proj.HasCoordinator() {
+		if coordCheck := svc.readiness.checkRoleProfileWithRoots(snap, proj.Coordinator, wsInspect.WorktreesRoot, repoRoots, repoRoots); coordCheck.Status != CheckPass {
+			return domain.Conflict("coordinator profile not ready: " + firstIssueMessage(coordCheck.Issues, "profile check failed"))
+		}
 	}
 	if devCheck := svc.readiness.checkRoleProfileWithRoots(snap, proj.Developer, wsInspect.WorktreesRoot, repoRoots, repoRoots); devCheck.Status != CheckPass {
 		return domain.Conflict("developer profile not ready: " + firstIssueMessage(devCheck.Issues, "profile check failed"))
