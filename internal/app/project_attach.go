@@ -297,27 +297,8 @@ func (svc *ProjectAttachmentService) attach(ctx context.Context, key, method, pa
 		return store.Result{}, domain.Conflict("arteld is running without --acp-config; manual mode does not support ACP project attachment")
 	}
 
-	attachInput, err := svc.prepareAndVerifyAttach(ctx, snap, normalized)
+	res, replayed, err := svc.commitAttachLocked(ctx, snap, m, normalized)
 	if err != nil {
-		return store.Result{}, err
-	}
-	if err := svc.checkDaemonAdmission(); err != nil {
-		return store.Result{}, err
-	}
-
-	var (
-		res      store.Result
-		replayed bool
-	)
-	commitAttach := func() error {
-		res, replayed, err = svc.store.AttachProject(ctx, m, attachInput)
-		return err
-	}
-	if normalized.ProjectID != "" {
-		if lockErr := svc.store.WithDeliveryPolicyLock(ctx, normalized.ProjectID, commitAttach); lockErr != nil {
-			return store.Result{}, MapWorkspaceAPIError(lockErr)
-		}
-	} else if err := commitAttach(); err != nil {
 		return store.Result{}, err
 	}
 	if !replayed && svc.testHookAfterCommit != nil {
@@ -329,6 +310,43 @@ func (svc *ProjectAttachmentService) attach(ctx context.Context, key, method, pa
 		return store.Result{}, err
 	}
 	return res, nil
+}
+
+func (svc *ProjectAttachmentService) commitAttachLocked(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	m store.Mutation,
+	normalized AttachProjectRequest,
+) (res store.Result, replayed bool, err error) {
+	runAttach := func() error {
+		if existing, found, recErr := svc.store.LookupMutationReceipt(ctx, m); recErr != nil {
+			return recErr
+		} else if found {
+			res = existing
+			replayed = true
+			return nil
+		}
+		attachInput, prepErr := svc.prepareAndVerifyAttach(ctx, snap, normalized)
+		if prepErr != nil {
+			return prepErr
+		}
+		if admErr := svc.checkDaemonAdmission(); admErr != nil {
+			return admErr
+		}
+		var storeErr error
+		res, replayed, storeErr = svc.store.AttachProject(ctx, m, attachInput)
+		return storeErr
+	}
+	if normalized.ProjectID != "" {
+		if lockErr := svc.store.WithDeliveryPolicyLock(ctx, normalized.ProjectID, runAttach); lockErr != nil {
+			return store.Result{}, false, MapWorkspaceAPIError(lockErr)
+		}
+		return res, replayed, nil
+	}
+	if err := runAttach(); err != nil {
+		return store.Result{}, false, err
+	}
+	return res, replayed, nil
 }
 
 func (svc *ProjectAttachmentService) prepareAndVerifyAttach(

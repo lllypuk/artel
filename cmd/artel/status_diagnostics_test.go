@@ -107,12 +107,15 @@ func TestStatusStopReasonDiagnosticsClassification(t *testing.T) {
 		"artelctl requests checks --request " + reqChecks,
 		"открытый вопрос (1)",
 		"artelctl requests decisions --request " + reqOwnerQ,
-		"artel retry #36 --agent <профиль>",
+		"artel retry 36 --agent <профиль>",
 		"artelctl requests show --request " + reqAmbig,
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("status output missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "artel retry #") {
+		t.Fatalf("status retry suggestion must not include shell comment prefix #: %s", text)
 	}
 	// Ensure tech-op and ambiguous blocks NEVER suggest artel retry --agent.
 	for _, line := range strings.Split(text, "\n") {

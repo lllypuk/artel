@@ -136,4 +136,30 @@ func TestProjectsUpdateBindingCLI(t *testing.T) {
 	if !rd.Ready || rd.Configured.BindingVersion == nil || *rd.Configured.BindingVersion != 2 || !rd.Configured.RevmuxConfigured {
 		t.Fatalf("unexpected readiness after update-binding: %+v", rd.Configured)
 	}
+
+	// Verify `projects attach --upgrade-review-mode` validates flags and atomically upgrades unbound coordinator project.
+	repoDir2 := canonicalProjectTempDir(t)
+	headSHA2 := initCLIGitRepo(t, repoDir2)
+	regOut, _ := env.run(t, 0, "register", "--name", "unbound-coord", "--root", repoDir2, "--review-mode", "coordinator")
+	var regProj domain.Project
+	if err := json.Unmarshal([]byte(regOut), &regProj); err != nil {
+		t.Fatal(err)
+	}
+	env.run(t, 2, "attach", "--name", "new-invalid", "--root", repoDir2, "--developer", "dev", "--review-mode", "revmux", "--review", "revmux", "--upgrade-review-mode")
+	env.run(t, 2, "attach", "--project", regProj.ID, "--developer", "dev", "--review-mode", "coordinator", "--upgrade-review-mode")
+	upgOut, errText := env.run(t, 0, "attach",
+		"--project", regProj.ID, "--expected-project-version", "1",
+		"--root", repoDir2, "--expected-head", headSHA2,
+		"--developer", "dev", "--review-mode", "revmux", "--review", "revmux", "--upgrade-review-mode",
+	)
+	if errText != "" {
+		t.Fatalf("unexpected stderr on attach --upgrade-review-mode: %s", errText)
+	}
+	var upgAtt domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal([]byte(upgOut), &upgAtt); err != nil {
+		t.Fatal(err)
+	}
+	if upgAtt.Project.ReviewMode != domain.ReviewModeRevmux || upgAtt.Project.Version != 2 || upgAtt.Binding.Version != 1 {
+		t.Fatalf("unexpected attach --upgrade-review-mode receipt: %+v", upgAtt)
+	}
 }

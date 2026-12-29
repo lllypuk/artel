@@ -553,8 +553,11 @@ func printAttachRecoveryHint(errOut io.Writer, attachKey string, req app.AttachP
 			flags = append(flags, "--coordinator-version", shellQuote(req.Coordinator.Version))
 		}
 	}
-	if req.ReviewMode != nil && *req.ReviewMode != "" && !req.UpgradeReviewMode {
+	if req.ReviewMode != nil && *req.ReviewMode != "" {
 		flags = append(flags, "--review-mode", shellQuote(string(*req.ReviewMode)))
+	}
+	if req.UpgradeReviewMode {
+		flags = append(flags, "--upgrade-review-mode")
 	}
 	if req.Review != nil && req.Review.Name != "" {
 		flags = append(flags, "--review", shellQuote(req.Review.Name))

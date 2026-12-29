@@ -215,4 +215,21 @@ func TestArtelRunMultiReviewFailClosedUpgradeExistingAndBoundConflictGuards(t *t
 	if fxBound.createCalled != 1 || !strings.Contains(errOut.String(), "без обязательного revmux") || !strings.Contains(errOut.String(), "update-binding") {
 		t.Fatalf("expected warning with update-binding hint before create, creates=%d stderr=%s", fxBound.createCalled, errOut.String())
 	}
+
+	// Recovery hint for upgrade_review_mode MUST include BOTH --review-mode revmux and --upgrade-review-mode.
+	var hintBuf bytes.Buffer
+	revMode := domain.ReviewModeRevmux
+	printAttachRecoveryHint(&hintBuf, uuid.NewV4().String(), app.AttachProjectRequest{
+		ProjectID:              projID,
+		ExpectedProjectVersion: 1,
+		RootPath:               repoDir,
+		ReviewMode:             &revMode,
+		UpgradeReviewMode:      true,
+		Developer:              app.AttachProfileSelection{Name: "dev-pi", Version: strings.Repeat("a", 64)},
+		Review:                 &app.AttachProfileSelection{Name: "revmux-default", Version: strings.Repeat("b", 64)},
+	}, "https://127.0.0.1:7331", tokPath)
+	hint := hintBuf.String()
+	if !strings.Contains(hint, "--review-mode 'revmux'") || !strings.Contains(hint, "--upgrade-review-mode") {
+		t.Fatalf("expected recovery hint to preserve both --review-mode revmux and --upgrade-review-mode, got:\n%s", hint)
+	}
 }

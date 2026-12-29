@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"uuid"
 
@@ -142,5 +144,80 @@ func assertDurableInvalidRepairViaUpdateBinding(t *testing.T, st *store.Store, p
 	}
 	if repRepaired.Configured.BindingVersion == nil || *repRepaired.Configured.BindingVersion != 3 {
 		t.Fatalf("expected binding_version=3 after repair, got %+v", repRepaired.Configured.BindingVersion)
+	}
+}
+
+func TestProjectBindingUpdateRejectsRepoIdentityChangeAndHandlesConcurrentIdempotentReplay(t *testing.T) {
+	cat, st, _, _, _, _, svc := setupBindingUpdateTestEnv(t)
+
+	repoA, headA := initCleanGitRepoDir(t, t.TempDir(), "repo-a")
+	repoB, _ := initCleanGitRepoDir(t, t.TempDir(), "repo-b")
+	attRes, err := svc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		Name:         "identity-test",
+		RootPath:     repoA,
+		ExpectedHead: headA,
+		Developer:    app.AttachProfileSelection{Name: "dev", Version: cat.dev.Version()},
+	})
+	if err != nil {
+		t.Fatalf("Attach failed: %v", err)
+	}
+	var att domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(attRes.Body, &att); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent identical PATCH calls with the SAME Idempotency-Key must both
+	// succeed via in-lock receipt replay instead of the second failing with stale version.
+	sameKey := uuid.NewV4().String()
+	maxC := 2
+	req := app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 1,
+		MaxConcurrentRequests:  &maxC,
+	}
+	var (
+		wg   sync.WaitGroup
+		res1 store.Result
+		res2 store.Result
+		err1 error
+		err2 error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		res1, err1 = svc.UpdateBinding(t.Context(), sameKey, http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, req)
+	}()
+	go func() {
+		defer wg.Done()
+		res2, err2 = svc.UpdateBinding(t.Context(), sameKey, http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, req)
+	}()
+	wg.Wait()
+	if err1 != nil || err2 != nil {
+		t.Fatalf("concurrent identical UpdateBinding failed: err1=%v err2=%v", err1, err2)
+	}
+	if string(res1.Body) != string(res2.Body) || res1.Status != http.StatusOK || res2.Status != http.StatusOK {
+		t.Fatalf("concurrent identical UpdateBinding returned divergent receipts: %d/%s vs %d/%s", res1.Status, res1.Body, res2.Status, res2.Body)
+	}
+
+	// If project root_path moves to a different repository, update-binding MUST NOT
+	// silently overwrite CanonicalRoot/RepoCommonDir and re-activate the new repo.
+	if _, err := app.New(st).Execute(t.Context(), uuid.NewV4().String(), http.MethodPatch, "/v1/projects/"+att.Project.ID, app.Command{
+		Action:          app.EditProject,
+		ProjectID:       att.Project.ID,
+		ExpectedVersion: att.Project.Version,
+		RootPath:        &repoB,
+	}); err != nil {
+		t.Fatalf("EditProject root_path to repoB failed: %v", err)
+	}
+	maxC3 := 3
+	_, err = svc.UpdateBinding(t.Context(), uuid.NewV4().String(), http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 2,
+		MaxConcurrentRequests:  &maxC3,
+	})
+	if err == nil || !strings.Contains(err.Error(), "project repository identity changed") {
+		t.Fatalf("expected repo identity change conflict on UpdateBinding, got %v", err)
+	}
+	curBinding, ok, err := st.ProjectACPBinding(t.Context(), att.Project.ID)
+	if err != nil || !ok || curBinding.Version != 2 || curBinding.CanonicalRoot != repoA {
+		t.Fatalf("binding must remain unchanged after repo identity rejection: ok=%v binding=%+v err=%v", ok, curBinding, err)
 	}
 }

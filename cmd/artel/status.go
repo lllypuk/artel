@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -328,7 +329,7 @@ func formatStatusCardStopHint(t store.KanbanTaskItem) string {
 		return ""
 	}
 	if isUnambiguousACPExecutorBlock(t.Blocked) && t.Blocked.Role == "developer" && t.CardShortID > 0 {
-		return fmt.Sprintf("ACP-блок (разработчик: %s) · смена исполнителя: artel retry #%d --agent <профиль>",
+		return fmt.Sprintf("ACP-блок (разработчик: %s) · смена исполнителя: artel retry %d --agent <профиль>",
 			tui.SanitizeInline(t.Blocked.BlockerKind), t.CardShortID)
 	}
 	return ""
@@ -370,6 +371,10 @@ func formatStatusRequestBlockerHint(r statusRequestRow) string {
 	}
 	b := r.requestBlocker
 	if b == nil {
+		if r.responsibleRole != "" {
+			return fmt.Sprintf("остановка (%s): запрос заблокирован · диагностика: artelctl requests show --request %s",
+				formatBlockerRoleRU(r.responsibleRole), r.requestID)
+		}
 		return fmt.Sprintf("остановка: запрос заблокирован · диагностика: artelctl requests show --request %s", r.requestID)
 	}
 	switch b.BlockSource {
@@ -396,7 +401,7 @@ func formatStatusACPBlockerHint(r statusRequestRow, b *store.KanbanBlocker) stri
 	}
 	reqRef := r.requestID
 	if r.shortID > 0 {
-		reqRef = fmt.Sprintf("#%d", r.shortID)
+		reqRef = strconv.FormatInt(r.shortID, 10)
 	}
 	switch b.Role {
 	case "coordinator":
@@ -404,7 +409,7 @@ func formatStatusACPBlockerHint(r statusRequestRow, b *store.KanbanBlocker) stri
 			roleLbl, kind, reqRef)
 	case "developer":
 		if b.CardShortID > 0 {
-			return fmt.Sprintf("ACP-блок (%s: %s) · смена исполнителя: artel retry #%d --agent <профиль>",
+			return fmt.Sprintf("ACP-блок (%s: %s) · смена исполнителя: artel retry %d --agent <профиль>",
 				roleLbl, kind, b.CardShortID)
 		}
 		if r.directMode || r.cardCount <= 1 {

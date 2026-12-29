@@ -44,6 +44,18 @@ func TestInitLiveDefaultsMandatoryRevmuxWhenCatalogHasReviewProfile(t *testing.T
 		t.Fatalf("expected existing project review_mode preserved, got %q", gotExisting)
 	}
 
+	// Explicit --review-mode on replay MUST NOT be silently overridden by a saved receipt's review_mode.
+	savedRevmux := &domain.ProjectAttachmentReceipt{
+		Project: domain.Project{ReviewMode: domain.ReviewModeRevmux},
+	}
+	if got := resolveLiveAttachPayloadReviewMode(initCLIOptions{reviewMode: string(domain.ReviewModeCoordinator), hasReviewMode: true}, cat, nil, savedRevmux); got != domain.ReviewModeCoordinator {
+		t.Fatalf("expected explicit --review-mode coordinator to survive replay check (triggering 409 on mismatch), got %q", got)
+	}
+	// Missing --review-mode on replay restores the saved receipt's review_mode.
+	if got := resolveLiveAttachPayloadReviewMode(initCLIOptions{reviewMode: string(domain.ReviewModeCoordinator), hasReviewMode: false}, emptyCat, nil, savedRevmux); got != domain.ReviewModeRevmux {
+		t.Fatalf("expected omitted --review-mode on replay to restore saved revmux mode, got %q", got)
+	}
+
 	// Verify live CLI preview with running daemon and 1 review profile selects review_mode=revmux.
 	env := newUpdateBindingCLIEnv(t)
 	repoDir := canonicalProjectTempDir(t)

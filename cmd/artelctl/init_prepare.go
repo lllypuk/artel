@@ -2966,10 +2966,13 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 }
 
 func resolveLiveAttachPayloadReviewMode(opts initCLIOptions, cat *app.ACPProfileCatalogResponse, currentProject *initCurrentProjectInfo, saved *domain.ProjectAttachmentReceipt) domain.ReviewMode {
+	if opts.hasReviewMode {
+		return domain.ReviewMode(opts.reviewMode)
+	}
 	if saved != nil {
 		return saved.Project.EffectiveReviewMode()
 	}
-	if !opts.hasReviewMode && opts.projectID != "" && currentProject != nil {
+	if opts.projectID != "" && currentProject != nil {
 		return currentProject.Project.ReviewMode
 	}
 	return resolveDefaultLiveInitReviewMode(opts, cat, currentProject)

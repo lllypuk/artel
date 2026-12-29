@@ -74,6 +74,7 @@ type projectCLIOptions struct {
 	hasDescription            bool
 	reviewMode                string
 	hasReviewMode             bool
+	upgradeReviewMode         bool
 	requestID                 string
 	projectID                 string
 	expectedProjectVersion    int64
@@ -181,7 +182,7 @@ func newProjectsFlagSet(sub string, opts *projectCLIOptions, usageDesc string) *
 
 func isBoolOrOptionalProjectFlag(name string) bool {
 	switch name {
-	case "json", "include-archived", "confirm", "check", "request",
+	case "json", "include-archived", "confirm", "check", "request", "upgrade-review-mode",
 		"clear-coordinator", "clear-review", "clear-research", "clear-delivery-checks", "replay-only":
 		return true
 	default:
@@ -351,6 +352,7 @@ func runProjectsAttach(args []string, out, errOut io.Writer) int {
 	fs.StringVar(&opts.root, "root", "", "canonical absolute local directory path (required when --project is omitted; verified when --project is set)")
 	fs.StringVar(&opts.description, "description", "", "optional project description for new project (up to 16 KiB UTF-8)")
 	fs.StringVar(&opts.reviewMode, "review-mode", "", "autonomous request review mode (coordinator|revmux)")
+	fs.BoolVar(&opts.upgradeReviewMode, "upgrade-review-mode", false, "atomically upgrade an existing unbound coordinator project to review-mode revmux")
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD revision")
 	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory")
 	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256)")
@@ -594,6 +596,7 @@ func buildAttachProjectCLIRequest(opts projectCLIOptions) (app.AttachProjectRequ
 		mode := domain.ReviewMode(opts.reviewMode)
 		req.ReviewMode = &mode
 	}
+	req.UpgradeReviewMode = opts.upgradeReviewMode
 	if err := populateAttachProfileCLIOptions(opts, &req); err != nil {
 		return app.AttachProjectRequest{}, "", err
 	}
@@ -645,6 +648,14 @@ func validateAttachTargetCLIOptions(opts projectCLIOptions) error {
 func validateAttachExpectationCLIOptions(opts projectCLIOptions) error {
 	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return errors.New("invalid --review-mode (expected coordinator or revmux)")
+	}
+	if opts.upgradeReviewMode {
+		if opts.projectID == "" {
+			return errors.New("--upgrade-review-mode requires --project")
+		}
+		if !opts.hasReviewMode || domain.ReviewMode(opts.reviewMode) != domain.ReviewModeRevmux {
+			return errors.New("--upgrade-review-mode requires --review-mode revmux")
+		}
 	}
 	if opts.expectedHead != "" && !domain.ValidGitRevision(opts.expectedHead) {
 		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")

@@ -9,6 +9,7 @@ import (
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 // UpdateProjectBindingRequest is the owner-only input for atomically updating
@@ -89,11 +90,36 @@ func (svc *ProjectAttachmentService) updateBinding(
 		return store.Result{}, domain.Conflict("project is statically configured in --acp-config and cannot be updated via API")
 	}
 
-	var (
-		res      store.Result
-		replayed bool
-	)
+	res, replayed, err := svc.commitUpdateBindingLocked(ctx, snap, m, projectID, req)
+	if err != nil {
+		return store.Result{}, err
+	}
+	if !replayed && svc.testHookAfterCommit != nil {
+		if err := svc.testHookAfterCommit(ctx); err != nil {
+			return store.Result{}, err
+		}
+	}
+	if err := svc.refreshAndVerifyUpdatedBinding(ctx, res, replayed); err != nil {
+		return store.Result{}, err
+	}
+	return res, nil
+}
+
+func (svc *ProjectAttachmentService) commitUpdateBindingLocked(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	m store.Mutation,
+	projectID string,
+	req UpdateProjectBindingRequest,
+) (res store.Result, replayed bool, err error) {
 	if lockErr := svc.store.WithDeliveryPolicyLock(ctx, projectID, func() error {
+		if existing, found, recErr := svc.store.LookupMutationReceipt(ctx, m); recErr != nil {
+			return recErr
+		} else if found {
+			res = existing
+			replayed = true
+			return nil
+		}
 		updateIn, prepErr := svc.prepareAndVerifyUpdateBinding(ctx, snap, projectID, req)
 		if prepErr != nil {
 			return prepErr
@@ -105,17 +131,9 @@ func (svc *ProjectAttachmentService) updateBinding(
 		res, replayed, storeErr = svc.store.UpdateProjectACPBinding(ctx, m, updateIn)
 		return storeErr
 	}); lockErr != nil {
-		return store.Result{}, MapWorkspaceAPIError(lockErr)
+		return store.Result{}, false, MapWorkspaceAPIError(lockErr)
 	}
-	if !replayed && svc.testHookAfterCommit != nil {
-		if err := svc.testHookAfterCommit(ctx); err != nil {
-			return store.Result{}, err
-		}
-	}
-	if err := svc.refreshAndVerifyUpdatedBinding(ctx, res, replayed); err != nil {
-		return store.Result{}, err
-	}
-	return res, nil
+	return res, replayed, nil
 }
 
 func (svc *ProjectAttachmentService) refreshAndVerifyUpdatedBinding(ctx context.Context, res store.Result, replayed bool) error {
@@ -267,8 +285,12 @@ func (svc *ProjectAttachmentService) prepareAndVerifyUpdateBinding(
 	if err != nil {
 		return store.UpdateProjectACPBindingInput{}, err
 	}
-	candidateBinding.RepoCommonDir = wsInspect.RepoCommonDir
-	candidateBinding.ObjectFormat = wsInspect.ObjectFormat
+	if err := verifyUpdateBindingRepoIdentity(curBinding, proj.RootPath, wsInspect); err != nil {
+		return store.UpdateProjectACPBindingInput{}, err
+	}
+	if candidateBinding.ObjectFormat == "" {
+		candidateBinding.ObjectFormat = wsInspect.ObjectFormat
+	}
 
 	candidateProj, issues := acp.ValidateCandidateBinding(snap.BaseConfig, snap.Resolved.Config.Projects, candidateBinding)
 	if len(issues) > 0 {
@@ -292,6 +314,19 @@ func (svc *ProjectAttachmentService) prepareAndVerifyUpdateBinding(
 	}, nil
 }
 
+func verifyUpdateBindingRepoIdentity(cur domain.ProjectACPBinding, projectRoot string, ws worktree.ProjectInspection) error {
+	if cur.CanonicalRoot != "" && projectRoot != cur.CanonicalRoot {
+		return domain.Conflict("project repository identity changed; cannot update ACP binding")
+	}
+	if cur.RepoCommonDir != "" && ws.RepoCommonDir != cur.RepoCommonDir {
+		return domain.Conflict("project repository identity changed; cannot update ACP binding")
+	}
+	if cur.ObjectFormat != "" && ws.ObjectFormat != cur.ObjectFormat {
+		return domain.Conflict("project repository identity changed; cannot update ACP binding")
+	}
+	return nil
+}
+
 func applyUpdateBindingSelections(
 	base acp.Config,
 	cur domain.ProjectACPBinding,
@@ -300,7 +335,9 @@ func applyUpdateBindingSelections(
 	req UpdateProjectBindingRequest,
 ) (domain.ProjectACPBinding, error) {
 	next := cur
-	next.CanonicalRoot = canonicalRoot
+	if next.CanonicalRoot == "" {
+		next.CanonicalRoot = canonicalRoot
+	}
 	if err := applyUpdateRoleProfiles(base, &next, req); err != nil {
 		return domain.ProjectACPBinding{}, err
 	}
