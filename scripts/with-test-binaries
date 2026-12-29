@@ -38,10 +38,44 @@ for name in bins:
 PY
 }
 
+prepare_private_output_dir() {
+    # Create an absent directory at 0700 without modifying permissions of any
+    # pre-existing directory; reject existing symlinks, foreign owners, or non-0700 modes.
+    python3 -B - "$1" <<'PY'
+import errno, os, stat, sys
+
+target = sys.argv[1]
+try:
+    st = os.lstat(target)
+except FileNotFoundError:
+    parent = os.path.dirname(os.path.abspath(target))
+    if not os.path.isdir(parent):
+        sys.stderr.write(f"with-test-binaries: output parent directory does not exist: {parent}\n")
+        sys.exit(1)
+    old_umask = os.umask(0o077)
+    try:
+        os.mkdir(target, 0o700)
+    except FileExistsError:
+        st = os.lstat(target)
+    else:
+        os.umask(old_umask)
+        sys.exit(0)
+    finally:
+        os.umask(old_umask)
+
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+    sys.stderr.write(f"with-test-binaries: output dir must be a private 0700 UID-owned non-symlink directory: {target}\n")
+    sys.exit(1)
+PY
+}
+
 populate_dir() {
-    target=$(CDPATH= cd -- "$1" && pwd -P)
     if test -n "$FROM_CACHE"; then
         verify_cache_dir "$FROM_CACHE"
+    fi
+    prepare_private_output_dir "$1"
+    target=$(CDPATH= cd -- "$1" && pwd -P)
+    if test -n "$FROM_CACHE"; then
         cache_abs=$(CDPATH= cd -- "$FROM_CACHE" && pwd -P)
         for b in $BINS; do
             ln "$cache_abs/$b" "$target/$b" 2>/dev/null || cp "$cache_abs/$b" "$target/$b"
@@ -60,8 +94,7 @@ if test "${1:-}" = "--build-cache"; then
         echo "usage: with-test-binaries --build-cache DIR" >&2
         exit 2
     fi
-    mkdir -p "$2"
-    chmod 0700 "$2"
+    prepare_private_output_dir "$2"
     target=$(CDPATH= cd -- "$2" && pwd -P)
     go build -tags artel_e2e -o "$target/" $PKGS
     exit 0
@@ -72,12 +105,13 @@ if test "${1:-}" = "--build-only"; then
         echo "usage: with-test-binaries [--from-cache DIR] --build-only DIR" >&2
         exit 2
     fi
-    mkdir -p "$2"
-    chmod 0700 "$2"
     populate_dir "$2"
     exit 0
 fi
 
+if test -n "$FROM_CACHE"; then
+    verify_cache_dir "$FROM_CACHE"
+fi
 raw_dir=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-binaries.XXXXXXXX")
 chmod 0700 "$raw_dir"
 ARTEL_TEST_BIN_DIR=$(CDPATH= cd -- "$raw_dir" && pwd -P)

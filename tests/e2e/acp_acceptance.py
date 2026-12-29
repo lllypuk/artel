@@ -1100,6 +1100,8 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 for secret in (str(self.root), str(rec_repo), self.token.read_text().strip(), "developer-timeout-edit"):
                     assert secret not in text, (secret, text)
 
+            if part not in ("all", "retry", "exhaust", "timeouts_a", "timeouts_b"):
+                raise ValueError(f"unknown setup_recovery part: {part!r}")
             run_transient = part in ("all", "retry")
             run_exhaust = part in ("all", "exhaust")
             run_perm = part in ("all", "retry")
@@ -1980,68 +1982,33 @@ PARALLEL_GROUPS = (
     "core",
 )
 
-
-def _clone_bin_dir(src_bin: Path, dst_bin: Path):
-    import shutil
-    dst_bin.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(dst_bin, 0o700)
-    for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
-        src = src_bin / name
-        if src.is_file():
-            dst = dst_bin / name
-            try:
-                os.link(src, dst)
-            except OSError:
-                shutil.copy2(src, dst)
-
-
-def _run_parallel_groups():
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    import shutil
-
-    def run_one(group):
-        bdir = Path(tempfile.mkdtemp(prefix=f"artel-acp-bin-{group}-")).resolve()
-        try:
-            _clone_bin_dir(BIN, bdir)
-            child_env = dict(os.environ, ARTEL_TEST_BIN_DIR=str(bdir))
-            p = subprocess.run(
-                [sys.executable, "-B", __file__, "--group", group],
-                env=child_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=180,
-            )
-            return group, p.returncode, p.stdout
-        finally:
-            shutil.rmtree(bdir, ignore_errors=True)
-
-    results = {}
-    with ThreadPoolExecutor(max_workers=len(PARALLEL_GROUPS)) as pool:
-        futs = [pool.submit(run_one, g) for g in PARALLEL_GROUPS]
-        for fut in as_completed(futs):
-            group, rc, out = fut.result()
-            results[group] = (rc, out)
-    failed = 0
-    for group in PARALLEL_GROUPS:
-        rc, out = results[group]
-        if rc != 0:
-            sys.stderr.write(f"--- FAIL acp_acceptance --group {group} (rc={rc}) ---\n{out}\n")
-            if failed == 0:
-                failed = rc
-    if failed != 0:
-        raise SystemExit(failed)
+VALID_GROUPS = ("all", "setup_recovery", *PARALLEL_GROUPS)
 
 
 if __name__ == "__main__":
-    group = None
-    if "--group" in sys.argv:
-        idx = sys.argv.index("--group")
-        group = sys.argv[idx + 1]
-    if group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
-        _run_parallel_groups()
+    import argparse
+    from parallel_groups import install_child_signal_handlers, run_parallel_groups
+
+    parser = argparse.ArgumentParser(description="Artel ACP CLI end-to-end acceptance suite.")
+    parser.add_argument("--group", choices=VALID_GROUPS, default=None, help="Run a single acceptance group.")
+    parser.add_argument("--workdir", default=None, help="Pre-created private 0700 work directory owned by caller.")
+    cli_args = parser.parse_args()
+
+    if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
+        run_parallel_groups(
+            __file__,
+            BIN,
+            PARALLEL_GROUPS,
+            timeout_s=180.0,
+            label="acp_acceptance",
+            prefix="artel-acp",
+        )
     else:
-        with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
-            os.umask(0o077)
-            Acceptance(Path(directory).resolve()).run(group or "all")
+        install_child_signal_handlers()
+        os.umask(0o077)
+        if cli_args.workdir:
+            Acceptance(Path(cli_args.workdir).resolve()).run(cli_args.group or "all")
+        else:
+            with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
+                Acceptance(Path(directory).resolve()).run(cli_args.group or "all")
     print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, mandatory revmux review, bounded ACP setup retry recovery, and per-project parallel request scheduling)")

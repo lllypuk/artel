@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -242,8 +243,15 @@ func TestFreshDatabaseTemplateMatchesFullMigration(t *testing.T) {
 	defer restore()
 
 	EnableFreshTemplateForTest(tplPath, strings.Repeat("0", 64))
-	if _, err := Open(t.Context(), filepath.Join(dir, "tampered.sqlite")); err == nil {
+	tamperedPath := filepath.Join(dir, "tampered.sqlite")
+	if _, err := Open(t.Context(), tamperedPath); err == nil {
 		t.Fatal("expected sha256 mismatch to fail closed")
+	}
+	if _, err := os.Lstat(tamperedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed template population left behind %s: %v", tamperedPath, err)
+	}
+	if _, err := Open(t.Context(), tamperedPath); err == nil {
+		t.Fatal("retry on failed template path must still fail closed instead of migrating empty file")
 	}
 
 	EnableFreshTemplateForTest(tplPath, digest)

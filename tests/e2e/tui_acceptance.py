@@ -1357,78 +1357,50 @@ def run_kanban_acceptance(root):
 
 
 TUI_GROUPS = ("overview", "research_slot", "kanban")
+VALID_TUI_GROUPS = ("all", *TUI_GROUPS)
 
 
-def _clone_bin_dir(src_bin: Path, dst_bin: Path):
-    import shutil
-    dst_bin.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(dst_bin, 0o700)
-    for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
-        src = src_bin / name
-        if src.is_file():
-            dst = dst_bin / name
-            try:
-                os.link(src, dst)
-            except OSError:
-                shutil.copy2(src, dst)
-
-
-def _run_tui_parallel():
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    import shutil
-
-    def run_one(group):
-        bdir = Path(tempfile.mkdtemp(prefix=f"artel-tui-bin-{group}-")).resolve()
-        try:
-            _clone_bin_dir(BIN, bdir)
-            child_env = dict(os.environ, ARTEL_TEST_BIN_DIR=str(bdir))
-            p = subprocess.run(
-                [sys.executable, "-B", __file__, "--group", group],
-                env=child_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=120,
-            )
-            return group, p.returncode, p.stdout
-        finally:
-            shutil.rmtree(bdir, ignore_errors=True)
-
-    results = {}
-    with ThreadPoolExecutor(max_workers=len(TUI_GROUPS)) as pool:
-        futs = [pool.submit(run_one, g) for g in TUI_GROUPS]
-        for fut in as_completed(futs):
-            group, rc, out = fut.result()
-            results[group] = (rc, out)
-    failed = 0
-    for group in TUI_GROUPS:
-        rc, out = results[group]
-        if rc != 0:
-            sys.stderr.write(f"--- FAIL tui_acceptance --group {group} (rc={rc}) ---\n{out}\n")
-            if failed == 0:
-                failed = rc
-    if failed != 0:
-        raise SystemExit(failed)
+def _run_tui_group(root: Path, group: str):
+    if group in ("all", "overview"):
+        TuiAcceptance(root).run_scenario()
+    if group in ("all", "research_slot"):
+        run_research_slot_replay(root)
+    if group in ("all", "kanban"):
+        run_kanban_acceptance(root)
 
 
 def main():
-    group = None
-    if "--group" in sys.argv:
-        idx = sys.argv.index("--group")
-        group = sys.argv[idx + 1]
-    if group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
-        _run_tui_parallel()
+    import argparse
+    from parallel_groups import install_child_signal_handlers, run_parallel_groups
+
+    parser = argparse.ArgumentParser(description="Artel TUI PTY end-to-end acceptance suite.")
+    parser.add_argument("--group", choices=VALID_TUI_GROUPS, default=None, help="Run a single TUI acceptance group.")
+    parser.add_argument("--workdir", default=None, help="Pre-created private 0700 work directory owned by caller.")
+    cli_args = parser.parse_args()
+
+    if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
+        run_parallel_groups(
+            __file__,
+            BIN,
+            TUI_GROUPS,
+            timeout_s=120.0,
+            label="tui_acceptance",
+            prefix="artel-tui",
+        )
         print("tui acceptance: ok")
         return
-    with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
-        root = Path(directory)
+
+    install_child_signal_handlers()
+    selected = cli_args.group or "all"
+    if cli_args.workdir:
+        root = Path(cli_args.workdir).resolve()
         os.chmod(root, 0o700)
-        if group in (None, "all", "overview"):
-            TuiAcceptance(root).run_scenario()
-        if group in (None, "all", "research_slot"):
-            run_research_slot_replay(root)
-        if group in (None, "all", "kanban"):
-            run_kanban_acceptance(root)
+        _run_tui_group(root, selected)
+    else:
+        with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            _run_tui_group(root, selected)
     print("tui acceptance: ok")
 
 

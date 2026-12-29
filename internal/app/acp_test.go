@@ -23,6 +23,7 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -56,19 +57,6 @@ func acpEventually(t *testing.T, ready func() bool) {
 	}
 }
 
-func linkOrCopyFixtureBinary(src, dst string) error {
-	if err := os.Link(src, dst); err == nil {
-		return nil
-	}
-	// #nosec G304 G703 -- Trusted runner-owned test binary cache path.
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	// #nosec G306 G703 -- Executable fixture CLI binary in private temp dir.
-	return os.WriteFile(dst, data, 0o700)
-}
-
 func buildFixtureCLI(t *testing.T) string {
 	t.Helper()
 	fixtureCLIOnce.Do(func() {
@@ -86,17 +74,14 @@ func buildFixtureCLI(t *testing.T) string {
 		}
 		fixtureCLIDir = dir
 		ctl := filepath.Join(dir, "artelctl")
-		if binCache := os.Getenv("ARTEL_TEST_BIN_CACHE"); binCache != "" && filepath.IsAbs(binCache) {
-			cached := filepath.Join(filepath.Clean(binCache), "artelctl")
-			// #nosec G703 -- Runner-provided absolute test binary cache directory.
-			if info, statErr := os.Stat(cached); statErr == nil && info.Mode().IsRegular() {
-				if err := linkOrCopyFixtureBinary(cached, ctl); err != nil {
-					fixtureCLIErr = err
-					return
-				}
-				fixtureCLIPath = ctl
-				return
-			}
+		reused, reuseErr := localtest.ReuseCachedTestBinary("artelctl", ctl)
+		if reuseErr != nil {
+			fixtureCLIErr = reuseErr
+			return
+		}
+		if reused {
+			fixtureCLIPath = ctl
+			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()

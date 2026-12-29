@@ -15,6 +15,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -355,6 +356,9 @@ class ProcessSupervisor:
     @property
     def cancel_signum(self):
         return self._cancel_signum
+
+    def is_canceled(self):
+        return self._cancel_signum != 0
 
     def is_aborted(self):
         return self._aborted or self._cancel_signum != 0
@@ -729,6 +733,28 @@ def run_testless_packages(no_test, race, timeout_raw, timeout_s, env, supervisor
         sys.stdout.flush()
 
 
+def validate_bin_cache_dir(raw_path):
+    """Fail closed unless --bin-cache is a private 0700 UID-owned non-symlink dir with valid binaries."""
+    cache = Path(raw_path)
+    if not cache.is_absolute():
+        raise ValueError(f"--bin-cache must be an absolute path, got {raw_path!r}")
+    try:
+        st = os.lstat(cache)
+    except OSError as exc:
+        raise ValueError(f"--bin-cache unreadable: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.getuid():
+        raise ValueError(f"--bin-cache must be a private 0700 UID-owned non-symlink directory: {cache}")
+    for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
+        p = cache / name
+        try:
+            pst = os.lstat(p)
+        except OSError as exc:
+            raise ValueError(f"--bin-cache missing binary {name}: {exc}") from exc
+        if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid() or not os.access(p, os.X_OK):
+            raise ValueError(f"--bin-cache invalid binary {p}")
+    return str(cache)
+
+
 def compile_and_list(pkg, idx, temp_dir, race, timeout_s, env, supervisor):
     bin_path = compile_test_binary(pkg, idx, temp_dir, race, timeout_s, env, supervisor)
     tests = list_runnable_tests(bin_path, pkg["dir"], timeout_s, env, supervisor)
@@ -750,9 +776,12 @@ def main(argv=None):
         sys.stderr.write("run-go-tests: --blank-db and --blank-db-sha256 must be provided together\n")
         return 2
 
+    validated_bin_cache = ""
     try:
         workers = resolve_workers(args.workers)
         timeout_s = parse_go_duration(args.timeout)
+        if args.bin_cache:
+            validated_bin_cache = validate_bin_cache_dir(args.bin_cache)
     except ValueError as exc:
         sys.stderr.write(f"run-go-tests: {exc}\n")
         return 2
@@ -813,8 +842,8 @@ def main(argv=None):
         if args.blank_db:
             shard_env["ARTEL_TEST_BLANK_DB"] = args.blank_db
             shard_env["ARTEL_TEST_BLANK_DB_SHA256"] = args.blank_db_sha256
-        if args.bin_cache:
-            shard_env["ARTEL_TEST_BIN_CACHE"] = args.bin_cache
+        if validated_bin_cache:
+            shard_env["ARTEL_TEST_BIN_CACHE"] = validated_bin_cache
 
         root = Path(__file__).resolve().parent.parent
 
@@ -867,6 +896,8 @@ def main(argv=None):
                 _prio, _seq, task, env_snap = work_q.get()
                 if task is None:
                     return
+                if supervisor.is_aborted():
+                    continue
                 try:
                     res = run_shard(task, args.timeout, timeout_s, env_snap, supervisor)
                     results_q.put(("ok", res))
@@ -918,66 +949,74 @@ def main(argv=None):
 
         try:
             with ThreadPoolExecutor(max_workers=compile_workers) as compile_pool:
-                meta_futs = {}
-                if no_test:
-                    meta_futs[compile_pool.submit(
-                        run_testless_packages, no_test, args.race, args.timeout, timeout_s, env, supervisor
-                    )] = ("testless", None)
-                if need_bin_cache:
-                    meta_futs[compile_pool.submit(
-                        build_shared_e2e_bin_cache, root, bin_cache_dir, timeout_s, env, supervisor
-                    )] = ("bin_cache", None)
-                for idx, pkg in enumerate(ordered_testable):
-                    meta_futs[compile_pool.submit(
-                        compile_and_list, pkg, idx, temp_dir, args.race, timeout_s, run_env, supervisor
-                    )] = ("pkg", pkg)
+                try:
+                    meta_futs = {}
+                    if no_test:
+                        meta_futs[compile_pool.submit(
+                            run_testless_packages, no_test, args.race, args.timeout, timeout_s, env, supervisor
+                        )] = ("testless", None)
+                    if need_bin_cache:
+                        meta_futs[compile_pool.submit(
+                            build_shared_e2e_bin_cache, root, bin_cache_dir, timeout_s, env, supervisor
+                        )] = ("bin_cache", None)
+                    for idx, pkg in enumerate(ordered_testable):
+                        meta_futs[compile_pool.submit(
+                            compile_and_list, pkg, idx, temp_dir, args.race, timeout_s, run_env, supervisor
+                        )] = ("pkg", pkg)
 
-                pending_meta = set(meta_futs.keys())
-                while pending_meta:
-                    done_batch = next(as_completed(pending_meta))
-                    pending_meta.remove(done_batch)
-                    kind, payload = meta_futs[done_batch]
-                    if kind == "testless":
-                        done_batch.result()
-                    elif kind == "bin_cache":
-                        built_cache = done_batch.result()
-                        if built_cache:
-                            shard_env["ARTEL_TEST_BIN_CACHE"] = built_cache
-                        bin_cache_ready = True
-                        maybe_submit_ready()
-                    elif kind == "tpl":
-                        digest = done_batch.result()
-                        shard_env["ARTEL_TEST_BLANK_DB"] = str(tpl_path)
-                        shard_env["ARTEL_TEST_BLANK_DB_SHA256"] = digest
-                        blank_db_ready = True
-                        maybe_submit_ready()
-                    elif kind == "pkg":
-                        pkg = payload
-                        bin_path, tests = done_batch.result()
-                        if (
-                            short_pkg_name(pkg["import_path"]) == "internal/store"
-                            and not blank_db_ready
-                        ):
-                            if "TestWriteBlankTemplateForRunner" in tests:
-                                tf = compile_pool.submit(
-                                    generate_blank_db_template,
-                                    bin_path,
-                                    pkg["dir"],
-                                    tpl_path,
-                                    timeout_s,
-                                    env,
-                                    supervisor,
-                                )
-                                meta_futs[tf] = ("tpl", None)
-                                pending_meta.add(tf)
-                            else:
-                                blank_db_ready = True
-                        pending_ready.append((pkg, bin_path, tests))
-                        maybe_submit_ready()
+                    pending_meta = set(meta_futs.keys())
+                    while pending_meta:
+                        done_batch = next(as_completed(pending_meta))
+                        pending_meta.remove(done_batch)
+                        kind, payload = meta_futs[done_batch]
+                        if kind == "testless":
+                            done_batch.result()
+                        elif kind == "bin_cache":
+                            built_cache = done_batch.result()
+                            if built_cache:
+                                shard_env["ARTEL_TEST_BIN_CACHE"] = built_cache
+                            bin_cache_ready = True
+                            maybe_submit_ready()
+                        elif kind == "tpl":
+                            digest = done_batch.result()
+                            shard_env["ARTEL_TEST_BLANK_DB"] = str(tpl_path)
+                            shard_env["ARTEL_TEST_BLANK_DB_SHA256"] = digest
+                            blank_db_ready = True
+                            maybe_submit_ready()
+                        elif kind == "pkg":
+                            pkg = payload
+                            bin_path, tests = done_batch.result()
+                            if (
+                                short_pkg_name(pkg["import_path"]) == "internal/store"
+                                and not blank_db_ready
+                            ):
+                                if "TestWriteBlankTemplateForRunner" in tests:
+                                    tf = compile_pool.submit(
+                                        generate_blank_db_template,
+                                        bin_path,
+                                        pkg["dir"],
+                                        tpl_path,
+                                        timeout_s,
+                                        env,
+                                        supervisor,
+                                    )
+                                    meta_futs[tf] = ("tpl", None)
+                                    pending_meta.add(tf)
+                                else:
+                                    blank_db_ready = True
+                            pending_ready.append((pkg, bin_path, tests))
+                            maybe_submit_ready()
 
-                blank_db_ready = True
-                bin_cache_ready = True
-                maybe_submit_ready()
+                    blank_db_ready = True
+                    bin_cache_ready = True
+                    maybe_submit_ready()
+                except BaseException:
+                    # Abort active compile/vet/shard processes before compile_pool.__exit__
+                    # waits for executor threads to finish.
+                    supervisor.abort_all()
+                    for idx in range(len(worker_threads)):
+                        work_q.put(((-1, -1, 0, 0), idx, None, None))
+                    raise
 
             for _ in range(total_shards_scheduled):
                 kind, payload = results_q.get()
@@ -996,14 +1035,22 @@ def main(argv=None):
                     status = "FAIL" if imp in pkg_failed else "ok  "
                     shard_note = f" ({res['total_shards']} shards, {pkg_executed[imp]} tests)" if res["total_shards"] > 1 else ""
                     print(f"{status}\t{imp}\t{pkg_elapsed[imp]:.3f}s{shard_note}", flush=True)
+        except BaseException:
+            # Abort any in-flight compile/shard subprocesses immediately before
+            # waiting for executor shutdown or joining workers; keep cancel_signum
+            # untouched so external-signal vs internal-error diagnostics stay distinct.
+            supervisor.abort_all()
+            for idx in range(len(worker_threads)):
+                work_q.put(((-1, -1, 0, 0), idx, None, None))
+            raise
         finally:
             for idx in range(len(worker_threads)):
                 work_q.put(((999, 999, 0, 0), idx, None, None))
             for t in worker_threads:
                 t.join(timeout=5.0)
 
-        if supervisor.is_aborted():
-            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+        if supervisor.is_canceled():
+            return 128 + supervisor.cancel_signum
 
         if failures:
             for fail in sorted(failures, key=lambda r: (r["import_path"], r["shard"])):
@@ -1021,8 +1068,8 @@ def main(argv=None):
         )
         return 0
     except RuntimeError as exc:
-        if supervisor.is_aborted():
-            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+        if supervisor.is_canceled():
+            return 128 + supervisor.cancel_signum
         sys.stderr.write(f"run-go-tests error: {exc}\n")
         return 1
     finally:

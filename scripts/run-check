@@ -4,7 +4,8 @@
 Scrubs ambient internal test cache/template variables at entry, builds one
 single-run private `artel_e2e` binary cache and one `@artel/pi-observer` bundle
 before consumers start, overlaps independent lint/build/py_unit/observer/E2E
-branches with bounded concurrency, then runs standard and race Go test suites
+branches with bounded concurrency, and then runs the full race-enabled Go test
+suite once (leaving the standard Go pass to standalone `make test` and CI)
 without CPU-starving E2E PTY timers. Verifies every scheduled step actually
 executed, propagates any step failure, and cleans up all child process groups
 and temporary directories on SIGINT/SIGTERM.
@@ -123,6 +124,9 @@ class ManagedStep:
                     self.proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     pass
+                kill_deadline = time.monotonic() + 1.0
+                while group_alive(self.pgid) and time.monotonic() < kill_deadline:
+                    time.sleep(0.02)
             else:
                 try:
                     self.proc.wait(timeout=5.0)
@@ -400,6 +404,7 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
 
         # Sequential mode when E2E_JOBS=1.
         if e2e_jobs == 1:
+            seq_env = dict(env, E2E_JOBS="1", ARTEL_E2E_KILL_GRACE_S="2.5")
             seq_steps = [
                 *plan["fast"],
                 (bin_cache_name, bin_cache_cmd),
@@ -409,7 +414,7 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
                 *e2e_specs,
             ]
             for name, cmd in seq_steps:
-                step_rc, elapsed = supervisor.run_cmd(cmd, cwd=root, env=env)
+                step_rc, elapsed = supervisor.run_cmd(cmd, cwd=root, env=seq_env)
                 tag = "ok  " if step_rc == 0 else "FAIL"
                 print(f"[check] {tag} {name} ({elapsed:.2f}s)", flush=True)
                 if step_rc != 0:
@@ -435,7 +440,9 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
             obs_check_name,
             *[n for n, _ in e2e_specs],
         ]
-        e2e_env = dict(env, E2E_JOBS=str(min(e2e_jobs, 12)))
+        # Give nested scripts/e2e a strictly shorter SIGTERM grace (2.5s) than
+        # outer run-check (5.0s) so inner supervisors can escalate & clean up first.
+        e2e_env = dict(env, E2E_JOBS=str(min(e2e_jobs, 12)), ARTEL_E2E_KILL_GRACE_S="2.5")
         e2e_sem = threading.Semaphore(e2e_jobs)
         phase1_workers = max(8, min(16, e2e_jobs + 4))
 

@@ -38,7 +38,8 @@ async function terminateAllAndExit(code) {
     }
   }
   const waitAll = Promise.all(entries.map(([, p]) => p));
-  const timer = new Promise((r) => setTimeout(r, 2500));
+  // Strictly longer than pty_probe.py's 1.5s grace and shorter than scripts/run-check's 5s grace.
+  const timer = new Promise((r) => setTimeout(r, 3000));
   await Promise.race([waitAll, timer]);
   for (const [child] of active.entries()) {
     if (!signalGroup(child.pid, "SIGKILL")) {
@@ -102,14 +103,24 @@ async function main() {
     return [await runStep("probe", "python3", ["-B", "tests/pty_probe.py"])];
   };
 
-  const [lintRes, unitRes, bpRes] = await Promise.all([
-    runStep("lint", "npm", ["run", "lint"]),
-    runStep("unit", "npm", ["run", "unit"]),
-    buildAndProbe(),
-  ]);
+  const serial = (process.env.E2E_JOBS || "").trim() === "1";
+  let results;
+  if (serial) {
+    const lintRes = await runStep("lint", "npm", ["run", "lint"]);
+    const unitRes = await runStep("unit", "npm", ["run", "unit"]);
+    const bpRes = await buildAndProbe();
+    results = [lintRes, unitRes, ...bpRes];
+  } else {
+    const [lintRes, unitRes, bpRes] = await Promise.all([
+      runStep("lint", "npm", ["run", "lint"]),
+      runStep("unit", "npm", ["run", "unit"]),
+      buildAndProbe(),
+    ]);
+    results = [lintRes, unitRes, ...bpRes];
+  }
 
   let exitCode = 0;
-  for (const r of [lintRes, unitRes, ...bpRes]) {
+  for (const r of results) {
     if (r.out) {
       (r.code === 0 ? process.stdout : process.stderr).write(r.out);
     }

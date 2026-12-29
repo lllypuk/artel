@@ -79,10 +79,21 @@ class BuildTests(unittest.TestCase):
         import importlib.machinery
         import importlib.util
 
-        loader = importlib.machinery.SourceFileLoader("run_go_tests", str(ROOT / "scripts/run-go-tests"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        timing_vars = (
+            "ARTEL_RUN_GO_TESTS_WAIT_DELAY_S",
+            "ARTEL_RUN_GO_TESTS_KILL_GRACE_S",
+            "ARTEL_RUN_GO_TESTS_TIMEOUT_CUSHION_S",
+        )
+        saved_timing = {k: os.environ.pop(k, None) for k in timing_vars}
+        try:
+            loader = importlib.machinery.SourceFileLoader("run_go_tests", str(ROOT / "scripts/run-go-tests"))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+        finally:
+            for k, v in saved_timing.items():
+                if v is not None:
+                    os.environ[k] = v
 
         tests = [f"TestCase{i}" for i in range(25)] + ["ExampleDemo", "FuzzWire"]
         buckets = mod.partition_tests(tests, 4)
@@ -247,6 +258,11 @@ class BuildTests(unittest.TestCase):
             base_env.pop("ARTEL_TEST_WORKERS", None)
             self.assertEqual(mod.PIPE_WAIT_DELAY_S, 2.0)
             self.assertEqual(mod.KILL_GRACE_S, 2.0)
+            os.environ["_ARTEL_TEST_GOOD_FLOAT"] = "0.75"
+            try:
+                self.assertEqual(mod._positive_finite_float_env("_ARTEL_TEST_GOOD_FLOAT", 2.0), 0.75)
+            finally:
+                os.environ.pop("_ARTEL_TEST_GOOD_FLOAT", None)
             for bad_float in ("inf", "-inf", "nan", "-0.5", "not-a-float"):
                 os.environ["_ARTEL_TEST_BAD_FLOAT"] = bad_float
                 try:
@@ -286,11 +302,46 @@ class BuildTests(unittest.TestCase):
                 trace_lines,
             )
             self.assertTrue(any(line.startswith("test -race -c ") for line in trace_lines), trace_lines)
+            # Independent exact allowlist: ONLY third-party modernc.org transpiled-C SQLite runtime
+            # packages may opt out of -race; Artel packages and stdlib must remain 100% instrumented.
+            allowed_no_race = {
+                "modernc.org/sqlite/lib",
+                "modernc.org/libc",
+                "modernc.org/memory",
+            }
+
+            def assert_exact_race_gcflags(cmd_line):
+                tokens = cmd_line.split()
+                gcflags = [tok[len("-gcflags="):] for tok in tokens if tok.startswith("-gcflags=")]
+                self.assertEqual(len(gcflags), len(allowed_no_race), cmd_line)
+                seen_pkgs = set()
+                for spec in gcflags:
+                    pkg_pat, eq, flag_val = spec.partition("=")
+                    self.assertEqual(eq, "=", cmd_line)
+                    self.assertEqual(flag_val, "-race=false", cmd_line)
+                    self.assertIn(pkg_pat, allowed_no_race, cmd_line)
+                    seen_pkgs.add(pkg_pat)
+                self.assertEqual(seen_pkgs, allowed_no_race, cmd_line)
+
             compile_race_lines = [line for line in trace_lines if line.startswith("test -race -c ")]
-            for flag in mod.MODERNC_NO_RACE_GCFLAGS:
-                self.assertTrue(all(flag in line for line in compile_race_lines), compile_race_lines)
-            self.assertFalse(any("lllypuk/artel" in line and "-race=false" in line.split("lllypuk/artel")[1] for line in compile_race_lines))
+            testless_race_lines = [line for line in trace_lines if line.startswith("test -count=1 ") and "-race" in line]
+            self.assertTrue(compile_race_lines, trace_lines)
+            self.assertTrue(testless_race_lines, trace_lines)
+            for line in [*compile_race_lines, *testless_race_lines]:
+                assert_exact_race_gcflags(line)
             self.assertFalse(any(line.startswith("build ") for line in trace_lines), trace_lines)
+
+            # Single-worker --race fallback must enforce the same exact allowlist.
+            trace.write_text("")
+            res_seq_race = subprocess.run(
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--race", "./..."],
+                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1"),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res_seq_race.returncode, 0, res_seq_race.stdout + res_seq_race.stderr)
+            seq_race_lines = trace.read_text().splitlines()
+            self.assertEqual(len(seq_race_lines), 1, seq_race_lines)
+            assert_exact_race_gcflags(seq_race_lines[0])
 
             # Single-worker fallback enforces sequential `-p=1 -parallel=1`, creates
             # a runner-owned fixture cache, and lets `go test` manage per-package
@@ -306,6 +357,17 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(len(seq_lines), 1, seq_lines)
             self.assertIn("-p=1", seq_lines[0])
             self.assertIn("-parallel=1", seq_lines[0])
+            self.assertNotIn("-gcflags=", seq_lines[0])
+
+            # --bin-cache with non-0700 directory must fail closed with exit code 2.
+            bad_cli_cache = temp / "bad-cli-cache"
+            bad_cli_cache.mkdir(mode=0o755)
+            bad_cli_cache.chmod(0o755)
+            res_bad_bc = subprocess.run(
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--bin-cache", str(bad_cli_cache), "./..."],
+                cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(res_bad_bc.returncode, 2, res_bad_bc.stdout + res_bad_bc.stderr)
 
             # Normal output EOF before process teardown must not kill a healthy shard.
             res_eof = subprocess.run(
@@ -666,7 +728,8 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "outer-sentinel")
 
             build_only = temp / "build-only"
-            build_only.mkdir()
+            build_only.mkdir(mode=0o700)
+            build_only.chmod(0o700)
             res_bo = subprocess.run(
                 [str(ROOT / "scripts/with-test-binaries"), "--build-only", str(build_only)],
                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
@@ -676,15 +739,28 @@ class BuildTests(unittest.TestCase):
             self.assertTrue((build_only / "artelctl").exists())
             self.assertEqual(sentinel.read_text(), "outer-sentinel")
 
+            # Existing non-0700 output dir must be refused without mutating its permissions.
+            shared_out = temp / "shared-out"
+            shared_out.mkdir(mode=0o755)
+            shared_out.chmod(0o755)
+            res_shared = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--build-only", str(shared_out)],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertNotEqual(res_shared.returncode, 0)
+            self.assertEqual(shared_out.stat().st_mode & 0o777, 0o755)
+
             # Ambient ARTEL_TEST_BIN_CACHE must be ignored (only explicit --from-cache reuses binaries).
             stale_cache = temp / "stale-cache"
             stale_cache.mkdir(mode=0o700)
+            stale_cache.chmod(0o700)
             for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
                 p = stale_cache / name
                 p.write_text("stale-poison")
                 p.chmod(0o700)
             fresh_dir = temp / "fresh-dir"
             fresh_dir.mkdir(mode=0o700)
+            fresh_dir.chmod(0o700)
             res_amb = subprocess.run(
                 [str(ROOT / "scripts/with-test-binaries"), "--build-only", str(fresh_dir)],
                 cwd=ROOT, env=dict(env, ARTEL_TEST_BIN_CACHE=str(stale_cache)),
@@ -696,6 +772,7 @@ class BuildTests(unittest.TestCase):
             # Explicit --from-cache hardlinks verified 0700 cache binaries without invoking go build.
             cached_out = temp / "from-cache-dir"
             cached_out.mkdir(mode=0o700)
+            cached_out.chmod(0o700)
             res_fc = subprocess.run(
                 [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(stale_cache), "--build-only", str(cached_out)],
                 cwd=ROOT, env=dict(os.environ, PATH="/usr/bin:/bin", TMPDIR=str(temp)),
@@ -704,7 +781,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(res_fc.returncode, 0, res_fc.stderr)
             self.assertEqual((cached_out / "arteld").read_text(), "stale-poison")
 
-            # Non-0700 cache directory must fail closed.
+            # Non-0700 cache directory must fail closed without creating or modifying output dir.
             bad_cache = temp / "bad-cache"
             bad_cache.mkdir(mode=0o755)
             bad_cache.chmod(0o755)
@@ -712,12 +789,78 @@ class BuildTests(unittest.TestCase):
                 p = bad_cache / name
                 p.write_text("bad")
                 p.chmod(0o700)
+            bad_out = temp / "bad-out"
             res_bad_cache = subprocess.run(
-                [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(bad_cache), "--build-only", str(temp / "bad-out")],
+                [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(bad_cache), "--build-only", str(bad_out)],
                 cwd=ROOT, env=dict(os.environ, PATH="/usr/bin:/bin", TMPDIR=str(temp)),
                 capture_output=True, text=True, timeout=10, check=False,
             )
             self.assertNotEqual(res_bad_cache.returncode, 0)
+            self.assertFalse(bad_out.exists(), "failed --from-cache validation must not create output dir")
+
+            # Unknown acceptance --group / --phase names must fail closed with exit 2.
+            fake_bin_dir = temp / "dummy-e2e-bin"
+            fake_bin_dir.mkdir(mode=0o700)
+            fake_bin_dir.chmod(0o700)
+            for script_rel, bad_args in (
+                ("tests/e2e/acp_acceptance.py", ["--group", "setup_recovery_typo"]),
+                ("tests/e2e/tui_acceptance.py", ["--group", "nonexistent"]),
+                ("tests/e2e/observer_acceptance.py", ["--phase", "nonexistent"]),
+            ):
+                res_bad_grp = subprocess.run(
+                    ["python3", "-B", str(ROOT / script_rel), *bad_args],
+                    cwd=ROOT, env=dict(os.environ, ARTEL_TEST_BIN_DIR=str(fake_bin_dir)),
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(res_bad_grp.returncode, 2, (script_rel, res_bad_grp.stdout, res_bad_grp.stderr))
+
+            # Parallel E2E group runner must terminate descendants and remove both binary and
+            # working directories on timeout and SIGTERM.
+            import sys
+            sys.path.insert(0, str(ROOT / "tests/e2e"))
+            try:
+                import parallel_groups  # noqa: E402
+            finally:
+                sys.path.pop(0)
+            stub_group_script = temp / "stub_group_suite.py"
+            child_pid_file = temp / "group-descendant.pid"
+            stub_group_script.write_text(textwrap.dedent(f"""\
+                import argparse, os, subprocess, sys, time
+                from pathlib import Path
+                p = argparse.ArgumentParser()
+                p.add_argument("--group", required=True)
+                p.add_argument("--workdir", required=True)
+                args = p.parse_args()
+                if args.group == "hang":
+                    c = subprocess.Popen(["sleep", "30"])
+                    Path({str(child_pid_file)!r}).write_text(str(c.pid))
+                    time.sleep(30)
+                time.sleep(30)
+            """))
+            pg_tmp = temp / "pg-tmp"
+            pg_tmp.mkdir(mode=0o700)
+            pg_tmp.chmod(0o700)
+            import contextlib
+            import io
+            prev_tmpdir = os.environ.get("TMPDIR")
+            os.environ["TMPDIR"] = str(pg_tmp)
+            pg_err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(pg_err), self.assertRaises(SystemExit) as cm:
+                    parallel_groups.run_parallel_groups(
+                        stub_group_script, stale_cache, ("hang", "sibling"),
+                        timeout_s=0.6, label="stub", prefix="artel-pg",
+                    )
+                self.assertEqual(cm.exception.code, 124)
+                self.assertIn("stub --group hang timed out", pg_err.getvalue())
+            finally:
+                if prev_tmpdir is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = prev_tmpdir
+            self.assertTrue(child_pid_file.exists())
+            self.assertFalse(_pid_is_live(int(child_pid_file.read_text().strip())), "group descendant outlived timeout")
+            self.assertEqual(list(pg_tmp.iterdir()), [], "parallel_groups leaked temp directories after timeout")
 
     def test_go_ci_runs_full_package_suite_in_both_modes_without_vm(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

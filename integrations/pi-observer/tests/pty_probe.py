@@ -258,8 +258,23 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(root.exists())
 
 
-def _terminate_child_gracefully(proc, grace_s=2.5):
-    """Send SIGTERM first so child finally blocks kill Pi sessions and remove temp dirs, then SIGKILL group."""
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_child_gracefully(proc, grace_s=1.5):
+    """Send SIGTERM first so child finally blocks kill Pi sessions and remove temp dirs, then SIGKILL group.
+
+    Grace period (1.5s) is strictly shorter than run_check.mjs (3.0s) so inner
+    probe workers always escalate and drain before an outer kill arrives.
+    """
+    pgid = proc.pid
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -267,21 +282,30 @@ def _terminate_child_gracefully(proc, grace_s=2.5):
             pass
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.poll() is not None and not _group_alive(pgid):
             break
         time.sleep(0.05)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        pass
+    if proc.poll() is None or _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+        drain_deadline = time.monotonic() + 0.5
+        while _group_alive(pgid) and time.monotonic() < drain_deadline:
+            time.sleep(0.02)
+    else:
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _run_parallel_probes():
@@ -322,7 +346,10 @@ def _run_parallel_probes():
 
         def reader():
             if proc.stdout is not None:
-                out_chunks.append(proc.stdout.read())
+                try:
+                    out_chunks.append(proc.stdout.read())
+                finally:
+                    proc.stdout.close()
 
         rt = threading.Thread(target=reader, daemon=True)
         rt.start()
@@ -383,7 +410,8 @@ def _run_parallel_probes():
 
 if __name__ == '__main__':
     import sys
-    if len(sys.argv) == 1 and os.environ.get('ARTEL_PTY_PROBE_SERIAL') != '1':
+    serial = os.environ.get('ARTEL_PTY_PROBE_SERIAL') == '1' or os.environ.get('E2E_JOBS', '').strip() == '1'
+    if len(sys.argv) == 1 and not serial:
         _run_parallel_probes()
     else:
         def _child_signal(signum, _frame):

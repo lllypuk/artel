@@ -36,18 +36,20 @@ var freshTemplate freshTemplateState
 func EnableFreshTemplateForTest(templatePath, expectedSHA256 string) {
 	freshTemplate.mu.Lock()
 	defer freshTemplate.mu.Unlock()
+	normalizedHash := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	freshTemplate.enabled = true
-	if freshTemplate.srcPath != templatePath || freshTemplate.srcHash != expectedSHA256 {
+	if freshTemplate.srcPath != templatePath || freshTemplate.srcHash != normalizedHash {
 		freshTemplate.srcPath = templatePath
-		freshTemplate.srcHash = strings.ToLower(strings.TrimSpace(expectedSHA256))
+		freshTemplate.srcHash = normalizedHash
 		freshTemplate.loaded = false
 		freshTemplate.bytes = nil
 		freshTemplate.err = nil
 	}
 }
 
-// DisableFreshTemplateForTest disables blank-template cloning and resets any
-// cached template bytes. Intended only for parity and migration tests.
+// DisableFreshTemplateForTest temporarily suspends blank-template cloning
+// without clearing cached template bytes, returning a restore closure.
+// Intended only for parity and migration tests.
 func DisableFreshTemplateForTest() func() {
 	freshTemplate.mu.Lock()
 	prevEnabled := freshTemplate.enabled
@@ -189,15 +191,21 @@ func loadFreshTemplateBytes(ctx context.Context) ([]byte, error) {
 		data, err = buildFreshTemplateBytes(ctx)
 	}
 
+	callerCanceled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	freshTemplate.mu.Lock()
-	if !freshTemplate.loaded && freshTemplate.srcPath == srcPath && freshTemplate.srcHash == srcHash {
+	sameConfig := freshTemplate.srcPath == srcPath && freshTemplate.srcHash == srcHash
+	if !freshTemplate.loaded && sameConfig && !callerCanceled {
 		freshTemplate.bytes = data
 		freshTemplate.err = err
 		freshTemplate.loaded = true
 	}
-	outData, outErr := freshTemplate.bytes, freshTemplate.err
+	if freshTemplate.loaded && sameConfig {
+		outData, outErr := freshTemplate.bytes, freshTemplate.err
+		freshTemplate.mu.Unlock()
+		return outData, outErr
+	}
 	freshTemplate.mu.Unlock()
-	return outData, outErr
+	return data, err
 }
 
 func readTrustedTemplateFile(ctx context.Context, path, expectedSHA256 string) ([]byte, error) {
@@ -259,12 +267,18 @@ func buildFreshTemplateBytes(ctx context.Context) ([]byte, error) {
 
 func finalizeBlankTemplateDB(ctx context.Context, db *sql.DB) error {
 	var mode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil || mode != "delete" {
-		return fmt.Errorf("switch blank template to delete journal mode: %v (%q)", err, mode)
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return fmt.Errorf("switch blank template to delete journal mode: %w", err)
+	}
+	if mode != "delete" {
+		return fmt.Errorf("switch blank template to delete journal mode: got %q", mode)
 	}
 	var check string
-	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
-		return fmt.Errorf("blank template integrity_check failed: %v (%q)", err, check)
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&check); err != nil {
+		return fmt.Errorf("blank template integrity_check: %w", err)
+	}
+	if check != "ok" {
+		return fmt.Errorf("blank template integrity_check failed: %q", check)
 	}
 	fkRows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
@@ -274,19 +288,22 @@ func finalizeBlankTemplateDB(ctx context.Context, db *sql.DB) error {
 	if fkRows.Next() {
 		return errors.New("blank template failed foreign_key_check")
 	}
-	return fkRows.Err()
+	if err := fkRows.Err(); err != nil {
+		return fmt.Errorf("blank template foreign_key_check rows: %w", err)
+	}
+	return nil
 }
 
 func verifyBlankTemplateImage(ctx context.Context, data []byte) error {
 	dir, err := os.MkdirTemp("", "artel-store-tpl-verify-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("create blank template verify dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	verifyPath := filepath.Join(dir, "verify.sqlite")
 	// #nosec G703 -- Private temp directory created by os.MkdirTemp immediately above.
 	if err := os.WriteFile(verifyPath, data, 0600); err != nil {
-		return err
+		return fmt.Errorf("write blank template verify image: %w", err)
 	}
 	uri := url.URL{Scheme: "file", Path: verifyPath}
 	query := uri.Query()
@@ -294,20 +311,29 @@ func verifyBlankTemplateImage(ctx context.Context, data []byte) error {
 	uri.RawQuery = query.Encode()
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
-		return err
+		return fmt.Errorf("open blank template verify image: %w", err)
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	var ver, appID int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
-		return fmt.Errorf("blank template user_version=%d want %d (%v)", ver, schemaVersion, err)
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil {
+		return fmt.Errorf("read blank template user_version: %w", err)
 	}
-	if err := db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil || appID != storeApplicationID {
-		return fmt.Errorf("blank template application_id=%d (%v)", appID, err)
+	if ver != schemaVersion {
+		return fmt.Errorf("blank template user_version=%d want %d", ver, schemaVersion)
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil {
+		return fmt.Errorf("read blank template application_id: %w", err)
+	}
+	if appID != storeApplicationID {
+		return fmt.Errorf("blank template application_id=%d want %d", appID, storeApplicationID)
 	}
 	var check string
-	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
-		return fmt.Errorf("blank template integrity_check=%q (%v)", check, err)
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&check); err != nil {
+		return fmt.Errorf("read blank template integrity_check: %w", err)
+	}
+	if check != "ok" {
+		return fmt.Errorf("blank template integrity_check=%q", check)
 	}
 	return nil
 }
@@ -320,13 +346,13 @@ func (s *Store) initClonedFreshDB(ctx context.Context) error {
 	defer func() { _ = tx.Rollback() }()
 	var ver, appID int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil {
-		return err
+		return fmt.Errorf("read cloned template user_version: %w", err)
 	}
 	if ver != schemaVersion {
 		return fmt.Errorf("unexpected cloned template schema version %d", ver)
 	}
 	if err := tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil {
-		return err
+		return fmt.Errorf("read cloned template application_id: %w", err)
 	}
 	if appID != storeApplicationID {
 		return errors.New("unrecognized cloned database application")
@@ -336,8 +362,14 @@ func (s *Store) initClonedFreshDB(ctx context.Context) error {
 		return fmt.Errorf("rotate fresh database instance_id: %w", err)
 	}
 	affected, err := res.RowsAffected()
-	if err != nil || affected != 1 {
-		return fmt.Errorf("rotate fresh database instance_id affected %d rows: %w", affected, err)
+	if err != nil {
+		return fmt.Errorf("read rotated fresh database rows affected: %w", err)
 	}
-	return tx.Commit()
+	if affected != 1 {
+		return fmt.Errorf("rotate fresh database instance_id affected %d rows, want 1", affected)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit fresh template init: %w", err)
+	}
+	return nil
 }

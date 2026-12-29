@@ -510,6 +510,28 @@ class Acceptance:
         assert error['error'] == 'capacity_exceeded' and error['capacity'] == 'runtime_identities'
         assert self.record()['binding']['runtime_id'] == runtime
         assert self.observer_request('PUT', 'report', {**report, 'report_seq': 100001})['result'] == 'accepted'
+        # Documented recovery from exhausted 1024 lifetime identities: provision replacement
+        # while the exhausted credential is still active, bind explicitly, then revoke old.
+        old_id, old_secret = self.observer_id, self.secret
+        self.provision('fictional-exhausted-replacement')
+        assert not self.record().get('binding'), 'no automatic binding transfer from exhausted observer'
+        replacement_reg = self._make_reg()
+        self.observer_request('POST', 'register', replacement_reg)
+        replacement_id = replacement_reg['runtime_id']
+        assert self.runtime(replacement_id)['disposition'] == 'candidate'
+        self.bind(replacement_id)
+        rep_report = {'runtime_id': replacement_id, 'generation': self.record()['generation'], 'report_seq': 1,
+                      'activity': 'idle', 'tool_count': 0, 'lifecycle': 'running'}
+        assert self.observer_request('PUT', 'report', rep_report)['result'] == 'accepted'
+        self.assert_runtime(replacement_id, disposition='bound', freshness='fresh')
+        new_id, new_secret = self.observer_id, self.secret
+        self.observer_id, self.secret = old_id, old_secret
+        self.close_connections()
+        self.action('revoke')
+        self.assert_runtime(runtime, disposition='revoked')
+        self.observer_request('GET', 'context?runtime_id=' + runtime, status=401)
+        self.observer_id, self.secret = new_id, new_secret
+        self.close_connections()
         assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
         assert Provider.calls == 0
 
@@ -561,23 +583,24 @@ class Acceptance:
             self.swapping_db = False
         self.command('/fixture-wait')
         # Wait until the live bridge reads GET /observer/v1/context from the replacement DB
-        # (200 with the new database_instance_id) and aborts client-side without registering.
+        # (200 with the new database_instance_id) and enters terminal database_mismatch without
+        # sending POST /register or PUT /report.
         replacement_id_bytes = replacement_db_id.encode('ascii')
         self.wait(
             lambda: any(
                 ev[0] == 'GET' and '/observer/v1/context' in ev[1] and ev[2] == 200 and replacement_id_bytes in ev[3]
                 for ev in self.proxy_events[before_pin_events:]
-            ),
-            'bridge fetched replacement-db context through proxy',
+            ) and b'database_mismatch' in self.output,
+            'bridge observed replacement-db database_mismatch through proxy',
             timeout=15,
         )
-        # Allow any erroneous follow-up POST /register to show up if the pin were broken.
+        # Allow any erroneous follow-up POST /register or PUT /report to show up if the pin were broken.
         settle = time.monotonic() + 0.5
         while time.monotonic() < settle:
             self.pump()
         with self.proxy_lock:
             post_swap = list(self.proxy_events[before_pin_events:])
-        assert not any(ev[0] == 'POST' and '/register' in ev[1] for ev in post_swap), post_swap
+        assert not any(ev[0] in ('POST', 'PUT') and ('/register' in ev[1] or '/report' in ev[1]) for ev in post_swap), post_swap
         assert self.record()['runtimes'] == [], 'database pin must prevent registration'
         self.stop(self.pi, True)
         self.stop_daemon()
@@ -587,16 +610,17 @@ class Acceptance:
         # a candidate, not an inherited binding. Revoke while it is live.
         live = self.start_pi()
         assert self.runtime(live)['disposition'] == 'candidate'
+        # Capture proxy event cursor BEFORE revoke so an immediate heartbeat 401 is never missed.
+        with self.proxy_lock:
+            before_revoke_events = len(self.proxy_events)
         self.action('revoke')
         self.assert_runtime(live, disposition='revoked')
         self.observer_request('GET', 'context?runtime_id=' + live, status=401)
         count = len(self.record()['runtimes'])
-        with self.proxy_lock:
-            before_revoke_events = len(self.proxy_events)
         self.command('/fixture-wait')
         # Observe the live bridge hitting the revoked observer endpoint and receiving 401.
         self.wait(
-            lambda: any(ev[2] == 401 for ev in self.proxy_events[before_revoke_events:]),
+            lambda: any(ev[2] == 401 and live in ev[1] for ev in self.proxy_events[before_revoke_events:]),
             'live bridge observed 401 revocation through proxy',
             timeout=15,
         )
@@ -657,11 +681,21 @@ def main():
         if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != int(sys.argv[2]):
             raise SystemExit(125)
         os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
+    import argparse
+    parser = argparse.ArgumentParser(description='Artel observer end-to-end acceptance suite.')
+    parser.add_argument('--negative-probe', action='store_true')
+    parser.add_argument(
+        '--phase',
+        choices=('all', 'lifecycle', 'transitions', 'sigkill-stale', 'quota', 'pin-revoke'),
+        default='all',
+    )
+    cli_args = parser.parse_args()
+
     def interrupted(_signal, _frame):
         raise SystemExit('observer acceptance watchdog interrupted')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    if '--negative-probe' in sys.argv:
+    if cli_args.negative_probe:
         with tempfile.TemporaryDirectory(prefix='artel-observer-negative-') as tmp:
             resources = Path(tmp) / 'resources'
             resources.mkdir()
@@ -678,10 +712,7 @@ def main():
             assert all(not Path('/proc', pid).exists() for pid in pids), 'negative probe leaked a process'
         print('Observer intentional-failure/owned-process cleanup: PASS')
         return
-    phase = 'all'
-    if '--phase' in sys.argv:
-        idx = sys.argv.index('--phase')
-        phase = sys.argv[idx + 1]
+    phase = cli_args.phase
     with tempfile.TemporaryDirectory(prefix='ao-') as tmp:
         fixture = Acceptance(Path(tmp))
         try:

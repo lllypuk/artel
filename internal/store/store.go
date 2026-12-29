@@ -214,8 +214,17 @@ func openSQLiteStore(ctx context.Context, path string, clients *domain.CallbackC
 		return nil, err
 	}
 	usedTemplate := false
+	removeNewDB := func() {
+		if !createdNew {
+			return
+		}
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			_ = os.Remove(absolute + suffix)
+		}
+	}
 	if createdNew && allowFreshTemplate && isFreshTemplateEnabled() {
 		if err := populateFreshTemplateFile(ctx, absolute); err != nil {
+			removeNewDB()
 			return nil, err
 		}
 		usedTemplate = true
@@ -252,6 +261,7 @@ func openSQLiteStore(ctx context.Context, path string, clients *domain.CallbackC
 	if usedTemplate {
 		if err := s.initClonedFreshDB(ctx); err != nil {
 			_ = db.Close()
+			removeNewDB()
 			return nil, err
 		}
 	} else if err := s.migrate(ctx); err != nil {
