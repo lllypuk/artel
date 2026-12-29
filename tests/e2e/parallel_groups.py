@@ -3,14 +3,16 @@
 Launches each group in its own OS session with parent-owned binary and working
 directories, handles SIGINT/SIGTERM and per-group timeouts with bounded SIGTERM
 escalation to SIGKILL plus process-group drain, cancels sibling groups on
-cancellation or timeout, and removes all fixture directories only after the
-entire process group has exited.
+cancellation or timeout without letting canceled siblings mask an initiating
+timeout, and removes all fixture directories only after the entire process
+group has exited.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,22 @@ def install_child_signal_handlers():
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
+
+
+def validate_private_empty_workdir(raw_path: str) -> Path:
+    """Validate a caller-supplied --workdir without mutating permissions or overwriting files."""
+    normalized = os.path.normpath(raw_path)
+    st = os.lstat(normalized)
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != os.getuid()
+        or stat.S_IMODE(st.st_mode) != 0o700
+    ):
+        raise SystemExit(f"workdir must be a pre-created private 0700 UID-owned non-symlink directory: {raw_path}")
+    if os.listdir(normalized):
+        raise SystemExit(f"workdir must be empty: {raw_path}")
+    return Path(normalized).resolve()
 
 
 def group_alive(pgid):
@@ -54,10 +72,12 @@ def clone_bin_dir(src_bin: Path, dst_bin: Path):
 
 def terminate_group(proc, grace_s=DEFAULT_KILL_GRACE_S):
     pgid = proc.pid
-    if proc.poll() is None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
+    if proc.poll() is not None and not group_alive(pgid):
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        if proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
@@ -95,6 +115,7 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
     active_procs = set()
     aborted = threading.Event()
     cancel_sig = [0]
+    timed_out_groups = []
 
     def _on_signal(signum, _frame):
         if cancel_sig[0] == 0:
@@ -115,7 +136,7 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
             child_env = dict(os.environ, ARTEL_TEST_BIN_DIR=str(bdir), TMPDIR=str(workdir))
             with lock:
                 if aborted.is_set():
-                    return group, 128 + (cancel_sig[0] or signal.SIGTERM), ""
+                    return group, 128 + (cancel_sig[0] or signal.SIGTERM), "", False
                 proc = subprocess.Popen(
                     [sys.executable, "-B", str(script_path), "--group", group, "--workdir", str(workdir)],
                     env=child_env,
@@ -145,6 +166,8 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
                     break
                 if time.monotonic() >= deadline:
                     timed_out = True
+                    with lock:
+                        timed_out_groups.append(group)
                     aborted.set()
                     terminate_group(proc)
                     break
@@ -159,7 +182,7 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
             if timed_out:
                 out += f"\n{label} --group {group} timed out after {timeout_s:.0f}s\n"
                 rc = 124
-            return group, rc, out
+            return group, rc, out, timed_out
         finally:
             if proc is not None:
                 with lock:
@@ -174,8 +197,8 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
         with ThreadPoolExecutor(max_workers=len(groups)) as pool:
             futs = [pool.submit(run_one, g) for g in groups]
             for fut in as_completed(futs):
-                group, rc, out = fut.result()
-                results[group] = (rc, out)
+                group, rc, out, timed_out = fut.result()
+                results[group] = (rc, out, timed_out)
     finally:
         with lock:
             remaining = list(active_procs)
@@ -187,9 +210,22 @@ def run_parallel_groups(script_path, src_bin: Path, groups, *, timeout_s: float,
     if cancel_sig[0] != 0:
         raise SystemExit(128 + cancel_sig[0])
 
+    # If any group triggered a timeout, report the initiating timeout(s) and return
+    # exit code 124 rather than letting a canceled earlier-listed sibling mask it.
+    if timed_out_groups:
+        for group in groups:
+            rc, out, timed_out = results[group]
+            if timed_out:
+                sys.stderr.write(f"--- FAIL {label} --group {group} (rc=124) ---\n{out}\n")
+        for group in groups:
+            rc, out, timed_out = results[group]
+            if rc != 0 and not timed_out:
+                sys.stderr.write(f"--- CANCELED {label} --group {group} (rc={rc}) ---\n{out}\n")
+        raise SystemExit(124)
+
     failed = 0
     for group in groups:
-        rc, out = results[group]
+        rc, out, _timed_out = results[group]
         if rc != 0:
             sys.stderr.write(f"--- FAIL {label} --group {group} (rc={rc}) ---\n{out}\n")
             if failed == 0:

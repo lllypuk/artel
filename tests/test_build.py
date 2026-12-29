@@ -240,7 +240,8 @@ class BuildTests(unittest.TestCase):
                         Path(block_file).write_text(str(os.getpid()))
                         time.sleep(30)
                     out_path = Path(args[args.index("-o") + 1])
-                    tests = [f"TestStub{{i}}" for i in range(12)]
+                    test_count = int(os.environ.get("STUB_TEST_COUNT", "12"))
+                    tests = [f"TestStub{{i}}" for i in range(test_count)]
                     stub = {stub_template!r}.replace("__TESTS__", repr(tests))
                     out_path.write_text(stub)
                     out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR)
@@ -312,7 +313,17 @@ class BuildTests(unittest.TestCase):
 
             def assert_exact_race_gcflags(cmd_line):
                 tokens = cmd_line.split()
-                gcflags = [tok[len("-gcflags="):] for tok in tokens if tok.startswith("-gcflags=")]
+                self.assertIn("-race", tokens, cmd_line)
+                gcflags = []
+                idx = 0
+                while idx < len(tokens):
+                    tok = tokens[idx]
+                    if tok.startswith("-gcflags="):
+                        gcflags.append(tok[len("-gcflags="):])
+                    elif tok == "-gcflags" and idx + 1 < len(tokens):
+                        idx += 1
+                        gcflags.append(tokens[idx])
+                    idx += 1
                 self.assertEqual(len(gcflags), len(allowed_no_race), cmd_line)
                 seen_pkgs = set()
                 for spec in gcflags:
@@ -324,7 +335,7 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(seen_pkgs, allowed_no_race, cmd_line)
 
             compile_race_lines = [line for line in trace_lines if line.startswith("test -race -c ")]
-            testless_race_lines = [line for line in trace_lines if line.startswith("test -count=1 ") and "-race" in line]
+            testless_race_lines = [line for line in trace_lines if line.startswith("test -count=1 ") and "-race" in line.split()]
             self.assertTrue(compile_race_lines, trace_lines)
             self.assertTrue(testless_race_lines, trace_lines)
             for line in [*compile_race_lines, *testless_race_lines]:
@@ -440,6 +451,25 @@ class BuildTests(unittest.TestCase):
                     proc.wait(timeout=10)
                     self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
                     self.assertFalse(_pid_is_live(leak_pid), "leaked child survived SIGTERM during WaitDelay")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+            # SIGTERM while additional shards remain queued (4 shards on 2 workers) must exit
+            # promptly with signal status without deadlocking the results collector.
+            queued_pid_file = temp / "queued-shard.pid"
+            with subprocess.Popen(
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "./..."],
+                cwd=ROOT,
+                env=dict(base_env, STUB_MODE="hang", STUB_TEST_COUNT="20", STUB_LEAK_PID=str(queued_pid_file)),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    time.sleep(0.35)
+                    proc.send_signal(signal.SIGTERM)
+                    proc.wait(timeout=10)
+                    self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -781,6 +811,28 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(res_fc.returncode, 0, res_fc.stderr)
             self.assertEqual((cached_out / "arteld").read_text(), "stale-poison")
 
+            # Explicit --from-cache refuses pre-existing destination files without modifying source cache.
+            res_dup = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(stale_cache), "--build-only", str(cached_out)],
+                cwd=ROOT, env=dict(os.environ, PATH="/usr/bin:/bin", TMPDIR=str(temp)),
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertNotEqual(res_dup.returncode, 0)
+
+            # Symlink output dir with trailing slash must still be refused fail-closed.
+            sym_target = temp / "sym-real-target"
+            sym_target.mkdir(mode=0o700)
+            sym_target.chmod(0o700)
+            sym_out = temp / "sym-out-link"
+            sym_out.symlink_to(sym_target)
+            res_sym = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(stale_cache), "--build-only", f"{sym_out}/"],
+                cwd=ROOT, env=dict(os.environ, PATH="/usr/bin:/bin", TMPDIR=str(temp)),
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertEqual(list(sym_target.iterdir()), [])
+
             # Non-0700 cache directory must fail closed without creating or modifying output dir.
             bad_cache = temp / "bad-cache"
             bad_cache.mkdir(mode=0o755)
@@ -815,15 +867,10 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(res_bad_grp.returncode, 2, (script_rel, res_bad_grp.stdout, res_bad_grp.stderr))
 
             # Parallel E2E group runner must terminate descendants and remove both binary and
-            # working directories on timeout and SIGTERM.
-            import sys
-            sys.path.insert(0, str(ROOT / "tests/e2e"))
-            try:
-                import parallel_groups  # noqa: E402
-            finally:
-                sys.path.pop(0)
+            # working directories (genuinely created under TMPDIR) on both timeout AND SIGTERM.
             stub_group_script = temp / "stub_group_suite.py"
             child_pid_file = temp / "group-descendant.pid"
+            seen_workdirs = temp / "seen-workdirs.txt"
             stub_group_script.write_text(textwrap.dedent(f"""\
                 import argparse, os, subprocess, sys, time
                 from pathlib import Path
@@ -831,36 +878,74 @@ class BuildTests(unittest.TestCase):
                 p.add_argument("--group", required=True)
                 p.add_argument("--workdir", required=True)
                 args = p.parse_args()
+                with open({str(seen_workdirs)!r}, "a") as fh:
+                    fh.write(args.workdir + "\\n")
                 if args.group == "hang":
                     c = subprocess.Popen(["sleep", "30"])
                     Path({str(child_pid_file)!r}).write_text(str(c.pid))
                     time.sleep(30)
                 time.sleep(30)
             """))
+
+            # 1) Timeout path in a fresh interpreter with TMPDIR=pg_tmp (so tempfile.tempdir uses pg_tmp).
             pg_tmp = temp / "pg-tmp"
             pg_tmp.mkdir(mode=0o700)
             pg_tmp.chmod(0o700)
-            import contextlib
-            import io
-            prev_tmpdir = os.environ.get("TMPDIR")
-            os.environ["TMPDIR"] = str(pg_tmp)
-            pg_err = io.StringIO()
-            try:
-                with contextlib.redirect_stderr(pg_err), self.assertRaises(SystemExit) as cm:
-                    parallel_groups.run_parallel_groups(
-                        stub_group_script, stale_cache, ("hang", "sibling"),
-                        timeout_s=0.6, label="stub", prefix="artel-pg",
-                    )
-                self.assertEqual(cm.exception.code, 124)
-                self.assertIn("stub --group hang timed out", pg_err.getvalue())
-            finally:
-                if prev_tmpdir is None:
-                    os.environ.pop("TMPDIR", None)
-                else:
-                    os.environ["TMPDIR"] = prev_tmpdir
+            pg_runner_code = (
+                f"import sys; from pathlib import Path; sys.path.insert(0, {str(ROOT / 'tests/e2e')!r}); "
+                f"import parallel_groups; parallel_groups.run_parallel_groups("
+                f"{str(stub_group_script)!r}, Path({str(stale_cache)!r}), ('sibling', 'hang'), "
+                f"timeout_s=0.6, label='stub', prefix='artel-pg')"
+            )
+            res_pg_to = subprocess.run(
+                ["python3", "-B", "-c", pg_runner_code],
+                cwd=ROOT, env=dict(os.environ, TMPDIR=str(pg_tmp)),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res_pg_to.returncode, 124, res_pg_to.stdout + res_pg_to.stderr)
+            self.assertIn("timed out", res_pg_to.stderr)
+            recorded_wds = [Path(ln) for ln in seen_workdirs.read_text().splitlines() if ln.strip()]
+            self.assertTrue(recorded_wds and all(wd.parent == pg_tmp for wd in recorded_wds), recorded_wds)
             self.assertTrue(child_pid_file.exists())
             self.assertFalse(_pid_is_live(int(child_pid_file.read_text().strip())), "group descendant outlived timeout")
             self.assertEqual(list(pg_tmp.iterdir()), [], "parallel_groups leaked temp directories after timeout")
+
+            # 2) External SIGTERM path in a fresh interpreter with TMPDIR=pg_term_tmp.
+            import signal
+            import time
+            pg_term_tmp = temp / "pg-term-tmp"
+            pg_term_tmp.mkdir(mode=0o700)
+            pg_term_tmp.chmod(0o700)
+            child_pid_file.unlink()
+            seen_workdirs.unlink()
+            pg_term_code = (
+                f"import sys; from pathlib import Path; sys.path.insert(0, {str(ROOT / 'tests/e2e')!r}); "
+                f"import parallel_groups; parallel_groups.run_parallel_groups("
+                f"{str(stub_group_script)!r}, Path({str(stale_cache)!r}), ('sibling', 'hang'), "
+                f"timeout_s=30.0, label='stub', prefix='artel-pg-term')"
+            )
+            with subprocess.Popen(
+                ["python3", "-B", "-c", pg_term_code],
+                cwd=ROOT, env=dict(os.environ, TMPDIR=str(pg_term_tmp)),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as pg_proc:
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not child_pid_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(child_pid_file.exists(), "group descendant did not start")
+                    desc_pid = int(child_pid_file.read_text().strip())
+                    pg_proc.send_signal(signal.SIGTERM)
+                    pg_proc.wait(timeout=10)
+                    self.assertEqual(pg_proc.returncode, 128 + signal.SIGTERM)
+                    self.assertFalse(_pid_is_live(desc_pid), "group descendant survived SIGTERM")
+                finally:
+                    if pg_proc.poll() is None:
+                        pg_proc.kill()
+                        pg_proc.wait(timeout=5)
+            term_wds = [Path(ln) for ln in seen_workdirs.read_text().splitlines() if ln.strip()]
+            self.assertTrue(term_wds and all(wd.parent == pg_term_tmp for wd in term_wds), term_wds)
+            self.assertEqual(list(pg_term_tmp.iterdir()), [], "parallel_groups leaked temp directories after SIGTERM")
 
     def test_go_ci_runs_full_package_suite_in_both_modes_without_vm(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

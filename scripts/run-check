@@ -387,9 +387,10 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
     try:
         plan = plan_builder(root, bin_cache, lint_bin)
 
-        # 1. Preflight base + observer toolchains first.
+        # 1. Preflight base + observer toolchains first (strictly sequential when E2E_JOBS=1).
         pre_specs = plan["preflight"]
-        pre_res = run_parallel_steps(supervisor, pre_specs, root, env, log_dir, max_workers=len(pre_specs))
+        pre_workers = 1 if e2e_jobs == 1 else len(pre_specs)
+        pre_res = run_parallel_steps(supervisor, pre_specs, root, env, log_dir, max_workers=pre_workers)
         if supervisor.is_aborted():
             return 128 + (supervisor.cancel_signum or signal.SIGTERM)
         rc = verify_and_flush_results([n for n, _ in pre_specs], pre_res)

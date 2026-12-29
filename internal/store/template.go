@@ -191,7 +191,7 @@ func loadFreshTemplateBytes(ctx context.Context) ([]byte, error) {
 		data, err = buildFreshTemplateBytes(ctx)
 	}
 
-	callerCanceled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	callerCanceled := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	freshTemplate.mu.Lock()
 	sameConfig := freshTemplate.srcPath == srcPath && freshTemplate.srcHash == srcHash
 	if !freshTemplate.loaded && sameConfig && !callerCanceled {

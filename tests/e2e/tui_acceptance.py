@@ -1371,11 +1371,11 @@ def _run_tui_group(root: Path, group: str):
 
 def main():
     import argparse
-    from parallel_groups import install_child_signal_handlers, run_parallel_groups
+    from parallel_groups import install_child_signal_handlers, run_parallel_groups, validate_private_empty_workdir
 
     parser = argparse.ArgumentParser(description="Artel TUI PTY end-to-end acceptance suite.")
     parser.add_argument("--group", choices=VALID_TUI_GROUPS, default=None, help="Run a single TUI acceptance group.")
-    parser.add_argument("--workdir", default=None, help="Pre-created private 0700 work directory owned by caller.")
+    parser.add_argument("--workdir", default=None, help="Pre-created empty private 0700 work directory owned by caller.")
     cli_args = parser.parse_args()
 
     if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
@@ -1393,8 +1393,7 @@ def main():
     install_child_signal_handlers()
     selected = cli_args.group or "all"
     if cli_args.workdir:
-        root = Path(cli_args.workdir).resolve()
-        os.chmod(root, 0o700)
+        root = validate_private_empty_workdir(cli_args.workdir)
         _run_tui_group(root, selected)
     else:
         with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:

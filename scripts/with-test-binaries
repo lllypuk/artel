@@ -23,7 +23,7 @@ verify_cache_dir() {
 import os, stat, sys
 from pathlib import Path
 
-cache = Path(sys.argv[1])
+cache = Path(os.path.normpath(sys.argv[1]))
 bins = sys.argv[2:]
 st = os.lstat(cache)
 if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.getuid():
@@ -40,11 +40,12 @@ PY
 
 prepare_private_output_dir() {
     # Create an absent directory at 0700 without modifying permissions of any
-    # pre-existing directory; reject existing symlinks, foreign owners, or non-0700 modes.
+    # pre-existing directory; strip trailing slashes before lstat so symlinks
+    # with a trailing '/' are rejected fail-closed.
     python3 -B - "$1" <<'PY'
-import errno, os, stat, sys
+import os, stat, sys
 
-target = sys.argv[1]
+target = os.path.normpath(sys.argv[1])
 try:
     st = os.lstat(target)
 except FileNotFoundError:
@@ -58,7 +59,6 @@ except FileNotFoundError:
     except FileExistsError:
         st = os.lstat(target)
     else:
-        os.umask(old_umask)
         sys.exit(0)
     finally:
         os.umask(old_umask)
@@ -66,6 +66,44 @@ except FileNotFoundError:
 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
     sys.stderr.write(f"with-test-binaries: output dir must be a private 0700 UID-owned non-symlink directory: {target}\n")
     sys.exit(1)
+PY
+}
+
+link_or_copy_from_cache() {
+    # Hardlink (or copy into a fresh private temp file + fail-if-exists link)
+    # without ever overwriting pre-existing destination entries or inodes.
+    python3 -B - "$1" "$2" $BINS <<'PY'
+import errno, os, shutil, sys, tempfile
+from pathlib import Path
+
+cache = Path(sys.argv[1])
+target = Path(sys.argv[2])
+bins = sys.argv[3:]
+for name in bins:
+    dst = target / name
+    if os.path.lexists(dst):
+        sys.stderr.write(f"with-test-binaries: destination binary already exists: {dst}\n")
+        sys.exit(1)
+for name in bins:
+    src = cache / name
+    dst = target / name
+    try:
+        os.link(src, dst)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            sys.stderr.write(f"with-test-binaries: destination binary already exists: {dst}\n")
+            sys.exit(1)
+        fd, tmp_name = tempfile.mkstemp(prefix=".artel-bin-", dir=str(target))
+        try:
+            with os.fdopen(fd, "wb") as out_fh, open(src, "rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh)
+            os.chmod(tmp_name, 0o700)
+            os.link(tmp_name, dst)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 PY
 }
 
@@ -77,9 +115,7 @@ populate_dir() {
     target=$(CDPATH= cd -- "$1" && pwd -P)
     if test -n "$FROM_CACHE"; then
         cache_abs=$(CDPATH= cd -- "$FROM_CACHE" && pwd -P)
-        for b in $BINS; do
-            ln "$cache_abs/$b" "$target/$b" 2>/dev/null || cp "$cache_abs/$b" "$target/$b"
-        done
+        link_or_copy_from_cache "$cache_abs" "$target"
         return 0
     fi
     # artel_e2e binaries derive their private ownerLockBase from dirname(os.Executable())

@@ -276,8 +276,18 @@ class Acceptance:
                                 fixture.dropped = True
                                 self.close_connection = True
                                 return  # Server committed; bridge never receives the ACK.
+                        req_runtime_id = ''
+                        if 'runtime_id=' in self.path:
+                            req_runtime_id = self.path.split('runtime_id=', 1)[1].split('&', 1)[0]
+                        elif body:
+                            try:
+                                parsed_req = json.loads(body)
+                                if isinstance(parsed_req, dict) and isinstance(parsed_req.get('runtime_id'), str):
+                                    req_runtime_id = parsed_req['runtime_id']
+                            except (ValueError, UnicodeDecodeError):
+                                pass
                         with fixture.proxy_lock:
-                            fixture.proxy_events.append((self.command, self.path, response.status, payload))
+                            fixture.proxy_events.append((self.command, self.path, response.status, payload, req_runtime_id))
                         self.send_response(response.status)
                         self.end_headers()
                         self.wfile.write(payload)
@@ -618,9 +628,13 @@ class Acceptance:
         self.observer_request('GET', 'context?runtime_id=' + live, status=401)
         count = len(self.record()['runtimes'])
         self.command('/fixture-wait')
-        # Observe the live bridge hitting the revoked observer endpoint and receiving 401.
+        # Observe the live bridge hitting the revoked observer endpoint (either GET /context
+        # or PUT /report carrying live's runtime_id in body) and receiving terminal 401.
         self.wait(
-            lambda: any(ev[2] == 401 and live in ev[1] for ev in self.proxy_events[before_revoke_events:]),
+            lambda: any(
+                ev[2] == 401 and (ev[4] == live or live in ev[1])
+                for ev in self.proxy_events[before_revoke_events:]
+            ),
             'live bridge observed 401 revocation through proxy',
             timeout=15,
         )

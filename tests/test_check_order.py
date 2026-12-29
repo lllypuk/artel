@@ -34,6 +34,16 @@ HEAD_2 = "2222222222222222222222222222222222222222"
 MERGE_1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
+@contextlib.contextmanager
+def _chdir(path: Path):
+    prev = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
+
+
 def run_cli(
     *args: str,
     cwd: Path | None = None,
@@ -44,7 +54,7 @@ def run_cli(
         out_buf = io.StringIO()
         err_buf = io.StringIO()
         rc = 0
-        with contextlib.chdir(cwd or ROOT), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        with _chdir(cwd or ROOT), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             try:
                 rc = int(_CHECK_ORDER_MOD.main(list(args)))
             except SystemExit as exc:

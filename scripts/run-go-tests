@@ -807,6 +807,11 @@ def main(argv=None):
         cache_dir = Path(temp_dir) / "c"
         cache_dir.mkdir(mode=0o700)
         run_env = dict(env, ARTEL_TEST_CACHE_DIR=str(cache_dir))
+        if args.blank_db:
+            run_env["ARTEL_TEST_BLANK_DB"] = args.blank_db
+            run_env["ARTEL_TEST_BLANK_DB_SHA256"] = args.blank_db_sha256
+        if validated_bin_cache:
+            run_env["ARTEL_TEST_BIN_CACHE"] = validated_bin_cache
 
         # Sequential single-worker mode delegates per-package timeouts to `go test`
         # while enforcing serial execution via `-p=1 -parallel=1`.
@@ -839,11 +844,6 @@ def main(argv=None):
             return 0
 
         shard_env = dict(run_env)
-        if args.blank_db:
-            shard_env["ARTEL_TEST_BLANK_DB"] = args.blank_db
-            shard_env["ARTEL_TEST_BLANK_DB_SHA256"] = args.blank_db_sha256
-        if validated_bin_cache:
-            shard_env["ARTEL_TEST_BIN_CACHE"] = validated_bin_cache
 
         root = Path(__file__).resolve().parent.parent
 
@@ -897,6 +897,7 @@ def main(argv=None):
                 if task is None:
                     return
                 if supervisor.is_aborted():
+                    results_q.put(("aborted", task))
                     continue
                 try:
                     res = run_shard(task, args.timeout, timeout_s, env_snap, supervisor)
@@ -1020,6 +1021,8 @@ def main(argv=None):
 
             for _ in range(total_shards_scheduled):
                 kind, payload = results_q.get()
+                if kind == "aborted":
+                    continue
                 if kind == "err":
                     raise payload
                 res = payload

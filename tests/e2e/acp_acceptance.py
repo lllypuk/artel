@@ -1987,11 +1987,11 @@ VALID_GROUPS = ("all", "setup_recovery", *PARALLEL_GROUPS)
 
 if __name__ == "__main__":
     import argparse
-    from parallel_groups import install_child_signal_handlers, run_parallel_groups
+    from parallel_groups import install_child_signal_handlers, run_parallel_groups, validate_private_empty_workdir
 
     parser = argparse.ArgumentParser(description="Artel ACP CLI end-to-end acceptance suite.")
     parser.add_argument("--group", choices=VALID_GROUPS, default=None, help="Run a single acceptance group.")
-    parser.add_argument("--workdir", default=None, help="Pre-created private 0700 work directory owned by caller.")
+    parser.add_argument("--workdir", default=None, help="Pre-created empty private 0700 work directory owned by caller.")
     cli_args = parser.parse_args()
 
     if cli_args.group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
@@ -2007,7 +2007,7 @@ if __name__ == "__main__":
         install_child_signal_handlers()
         os.umask(0o077)
         if cli_args.workdir:
-            Acceptance(Path(cli_args.workdir).resolve()).run(cli_args.group or "all")
+            Acceptance(validate_private_empty_workdir(cli_args.workdir)).run(cli_args.group or "all")
         else:
             with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
                 Acceptance(Path(directory).resolve()).run(cli_args.group or "all")

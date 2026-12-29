@@ -99,13 +99,29 @@ class Lifecycle(unittest.TestCase):
 
     def test_negative_cleanup(self):
         with tempfile.TemporaryDirectory(prefix='artel-pi-negative-') as tmp:
-            result = subprocess.run([shutil.which('python3'), '-B', __file__,
-                                     'Lifecycle.test_pty_lifecycle'],
-                                    env={**os.environ, 'TMPDIR': tmp,
-                                         'ARTEL_FIXTURE_NEGATIVE': '1'},
-                                    capture_output=True, timeout=25)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b'intentional shipping observer assertion', result.stderr)
+            nested = subprocess.Popen(
+                [shutil.which('python3'), '-B', __file__, 'Lifecycle.test_pty_lifecycle'],
+                env={**os.environ, 'TMPDIR': tmp, 'ARTEL_FIXTURE_NEGATIVE': '1'},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                _out, err = nested.communicate(timeout=25)
+            except BaseException:
+                # Signal nested Python with SIGTERM first so test_pty_lifecycle's finally
+                # block kills its detached Pi session and cleans TemporaryDirectory cleanly.
+                _terminate_child_gracefully(nested, grace_s=1.0)
+                raise
+            finally:
+                if nested.poll() is None or _group_alive(nested.pid):
+                    _terminate_child_gracefully(nested, grace_s=1.0)
+                if nested.stdout is not None:
+                    nested.stdout.close()
+                if nested.stderr is not None:
+                    nested.stderr.close()
+            self.assertNotEqual(nested.returncode, 0)
+            self.assertIn(b'intentional shipping observer assertion', err)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_pty_lifecycle(self):
