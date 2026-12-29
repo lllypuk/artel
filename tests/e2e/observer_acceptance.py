@@ -710,8 +710,8 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     if cli_args.negative_probe:
-        with tempfile.TemporaryDirectory(prefix='artel-observer-negative-') as tmp:
-            resources = Path(tmp) / 'resources'
+        with tempfile.TemporaryDirectory(prefix='aon-') as tmp:
+            resources = Path(tmp) / 'r'
             resources.mkdir()
             manifest = Path(tmp) / 'owned-pids'
             env = {**os.environ, 'TMPDIR': str(resources), 'ARTEL_E2E_OBSERVER_NEGATIVE': '1',

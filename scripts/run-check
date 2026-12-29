@@ -377,7 +377,7 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
     lint_bin = env.get("GOLANGCI_LINT", "").strip() or "golangci-lint"
     overall_start = time.monotonic()
     supervisor = CheckSupervisor()
-    run_dir = Path(tempfile.mkdtemp(prefix="artel-check-")).resolve()
+    run_dir = Path(tempfile.mkdtemp(prefix="ac-")).resolve()
     os.chmod(run_dir, 0o700)
     bin_cache = run_dir / "bin-cache"
     bin_cache.mkdir(mode=0o700)
@@ -409,7 +409,9 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
 
         # Sequential mode when E2E_JOBS=1.
         if e2e_jobs == 1:
-            seq_env = dict(env, E2E_JOBS="1", ARTEL_E2E_KILL_GRACE_S="2.5", TMPDIR=str(e2e_tmp))
+            seq_env = dict(env, E2E_JOBS="1", ARTEL_E2E_KILL_GRACE_S="2.5")
+            seq_e2e_env = dict(seq_env, TMPDIR=str(e2e_tmp))
+            e2e_step_names = {n for n, _ in e2e_specs}
             seq_steps = [
                 *plan["fast"],
                 (bin_cache_name, bin_cache_cmd),
@@ -419,7 +421,8 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
                 *e2e_specs,
             ]
             for name, cmd in seq_steps:
-                step_rc, elapsed = supervisor.run_cmd(cmd, cwd=root, env=seq_env)
+                step_env = seq_e2e_env if name in e2e_step_names else seq_env
+                step_rc, elapsed = supervisor.run_cmd(cmd, cwd=root, env=step_env)
                 tag = "ok  " if step_rc == 0 else "FAIL"
                 print(f"[check] {tag} {name} ({elapsed:.2f}s)", flush=True)
                 if step_rc != 0:
