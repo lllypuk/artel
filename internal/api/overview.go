@@ -72,6 +72,11 @@ func applyOverviewQueryParam(q *store.OverviewQuery, name, val string) error {
 			return err
 		}
 		q.QuestionAfter = v
+	case "closed":
+		if val != store.ClosedFilterRecent && val != store.ClosedFilterAll {
+			return domain.Invalid("closed must be recent or all")
+		}
+		q.Closed = val
 	default:
 		return domain.Invalid("unknown overview query parameter")
 	}

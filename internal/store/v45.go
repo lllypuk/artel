@@ -15,7 +15,85 @@ import (
 
 // closedAtUTCFormat is a fixed-width 9-digit fractional UTC timestamp so SQL
 // lexical comparisons on work_requests.closed_at are exact to the nanosecond.
-const closedAtUTCFormat = "2006-01-02T15:04:05.000000000Z"
+const (
+	closedAtUTCFormat  = "2006-01-02T15:04:05.000000000Z"
+	ClosedFilterAll    = "all"
+	ClosedFilterRecent = "recent"
+	RecentClosedWindow = 168 * time.Hour
+)
+
+func normalizeClosedFilter(raw string) (string, error) {
+	switch raw {
+	case "", ClosedFilterAll:
+		return ClosedFilterAll, nil
+	case ClosedFilterRecent:
+		return ClosedFilterRecent, nil
+	default:
+		return "", domain.Invalid("closed filter must be recent or all")
+	}
+}
+
+// recentClosedRequestPredicateTx builds the shared SQL visibility predicate for
+// closed=recent on terminal work_requests (strictly before LIMIT+1, using EXISTS
+// so card joins and cursors never duplicate rows). A terminal request stays
+// visible when:
+//   - closed_at is unknown/empty (”), OR
+//   - closed_at > asOfUTC - 168h (strictly younger than 7 full days), OR
+//   - state = 'done' and it still participates in an unfinished merge train item
+//     or an unfinished delivery group (mirroring domain.ComputeDeliveryGroupStatus).
+func recentClosedRequestPredicateTx(ctx context.Context, tx *sql.Tx, asOf time.Time) (string, []any, error) {
+	hasClosedAt, err := hasColumn(ctx, tx, "work_requests", "closed_at")
+	if err != nil || !hasClosedAt {
+		return "", nil, err
+	}
+	cutoff := asOf.UTC().Add(-RecentClosedWindow).Format(closedAtUTCFormat)
+
+	var activeDeliveryClauses []string
+	if hasMT, err := hasTable(ctx, tx, "merge_train_items"); err != nil {
+		return "", nil, err
+	} else if hasMT {
+		hasMTR, err := hasTable(ctx, tx, "merge_train_revisions")
+		if err != nil {
+			return "", nil, err
+		}
+		mtMatch := `mt.current_request_id = r.id OR mt.initial_request_id = r.id`
+		if hasMTR {
+			mtMatch += ` OR EXISTS (SELECT 1 FROM merge_train_revisions mtr WHERE mtr.item_id = mt.id AND mtr.request_id = r.id)`
+		}
+		activeDeliveryClauses = append(activeDeliveryClauses,
+			`EXISTS (SELECT 1 FROM merge_train_items mt WHERE mt.state NOT IN ('merged','cancelled') AND (`+mtMatch+`))`)
+	}
+	if hasDG, err := hasTable(ctx, tx, "delivery_groups"); err != nil {
+		return "", nil, err
+	} else if hasDG {
+		activeDeliveryClauses = append(activeDeliveryClauses, `EXISTS (
+			SELECT 1 FROM delivery_groups dg
+			WHERE (
+				EXISTS (SELECT 1 FROM delivery_group_members dgm WHERE dgm.group_id = dg.id AND dgm.request_id = r.id)
+				OR EXISTS (SELECT 1 FROM delivery_unit_members dum WHERE dum.group_id = dg.id AND dum.request_id = r.id)
+			)
+			AND (
+				dg.decision_state = 'awaiting_decision'
+				OR NOT EXISTS (SELECT 1 FROM delivery_units du WHERE du.group_id = dg.id)
+				OR EXISTS (SELECT 1 FROM delivery_unit_deliveries dud WHERE dud.group_id = dg.id AND dud.state IN ('in_progress','unknown'))
+				OR EXISTS (
+					SELECT 1 FROM delivery_units du
+					WHERE du.group_id = dg.id
+					  AND NOT EXISTS (
+						SELECT 1 FROM delivery_unit_deliveries dud
+						WHERE dud.unit_id = du.id AND dud.state = 'succeeded'
+					  )
+				)
+			)
+		)`)
+	}
+
+	if len(activeDeliveryClauses) == 0 {
+		return `(r.closed_at = '' OR r.closed_at > ?)`, []any{cutoff}, nil
+	}
+	pred := `(r.closed_at = '' OR r.closed_at > ? OR (coalesce(json_extract(r.record,'$.state'),'') = 'done' AND (` + strings.Join(activeDeliveryClauses, " OR ") + `)))`
+	return pred, []any{cutoff}, nil
+}
 
 var v45SchemaQueries = []string{
 	"SELECT closed_at FROM work_requests LIMIT 0",

@@ -2193,6 +2193,10 @@ paths:
           in: query
           required: false
           schema: {type: integer, format: int64, minimum: 1}
+        - name: closed
+          in: query
+          required: false
+          schema: {type: string, enum: [recent, all]}
       responses:
         '200':
           description: Current-state overview across active projects
@@ -2233,6 +2237,10 @@ paths:
           in: query
           required: false
           schema: {type: string, pattern: '^[12]:[1-9][0-9]*:[0-9]+$'}
+        - name: closed
+          in: query
+          required: false
+          schema: {type: string, enum: [recent, all]}
       responses:
         '200':
           description: Bounded Downstream kanban tasks page

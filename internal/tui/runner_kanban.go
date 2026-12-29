@@ -37,8 +37,9 @@ func (r *runner) launchKanbanTasksFetch(detCtx context.Context, seq uint64, next
 		ProjectID: act.ProjectID,
 		Limit:     act.Limit,
 		After:     act.After,
+		Closed:    act.Closed,
 	}
-	tTmp := KanbanTasksState{ProjectID: act.ProjectID, After: act.After, Limit: act.Limit}
+	tTmp := KanbanTasksState{ProjectID: act.ProjectID, After: act.After, Limit: act.Limit, Closed: act.Closed}
 	qKey := tTmp.queryKey(r.state.KanbanTasksLimit)
 	go func() {
 		rep, err := r.client.GetKanbanTasks(detCtx, params)
@@ -53,6 +54,20 @@ func (r *runner) launchKanbanTasksFetch(detCtx context.Context, seq uint64, next
 		case <-detCtx.Done():
 		}
 	}()
+}
+
+func (r *runner) applyKanbanTasksDetailResult(upd *KanbanTasksUpdate) {
+	if upd.Err == nil {
+		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+	}
+	r.state.ApplyKanbanTasks(*upd)
+	cur := r.state.CurrentView()
+	if cur.Kind == ViewKanbanTasks && cur.KanbanTasks != nil &&
+		upd.Err == nil && !cur.KanbanTasks.queryMatchesLoaded(r.state.KanbanTasksLimit) &&
+		cur.KanbanTasks.LoadError == "" && r.detailPending == nil {
+		act := cur.KanbanTasks.fetchAction(r.state.KanbanTasksLimit)
+		r.detailPending = &pendingDetailAction{action: act, force: true}
+	}
 }
 
 func (r *runner) refreshOpenKanbanTasks(t *KanbanTasksState, manual bool) {

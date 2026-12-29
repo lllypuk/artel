@@ -99,6 +99,7 @@ type Action struct {
 	ProjectID        string
 	After            string
 	Limit            int
+	Closed           string
 	FlowParams       *FlowFetchParams
 	MergeTrainParams *MergeTrainFetchParams
 	WriteOpSeq       uint64
@@ -305,6 +306,7 @@ type State struct {
 	Snapshot         OverviewSnapshot
 	HasSnapshot      bool
 	DoneExpanded     bool
+	ShowAllClosed    bool
 	SelectedKey      string
 	LastMainIndex    int
 	KanbanTasksLimit int
@@ -328,6 +330,20 @@ func (s *State) CurrentView() *ViewFrame {
 		s.Views = []ViewFrame{{Kind: ViewMain}}
 	}
 	return &s.Views[len(s.Views)-1]
+}
+
+func (s *State) closedFilterParam() string {
+	if s.ShowAllClosed {
+		return store.ClosedFilterAll
+	}
+	return store.ClosedFilterRecent
+}
+
+func (s *State) closedFilterLabel() string {
+	if s.ShowAllClosed {
+		return "все"
+	}
+	return "7д"
 }
 
 // SelectableRows returns the ordered selectable rows currently visible on ViewMain.
@@ -1064,6 +1080,10 @@ func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	}
 	if matchRune(k, "iIшШ") {
 		return s.openInboxView()
+	}
+	if matchRune(k, "zZяЯ") {
+		s.ShowAllClosed = !s.ShowAllClosed
+		return Action{Kind: ActionRefresh}
 	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {

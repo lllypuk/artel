@@ -27,6 +27,7 @@ type KanbanTasksQuery struct {
 	ProjectID string
 	Limit     int
 	After     string
+	Closed    string
 	AsOf      time.Time
 	maxBytes  int // test hook; defaults to kanbanPageMaxBytes
 }
@@ -212,19 +213,23 @@ func kanbanAsOf(t time.Time) time.Time {
 	return t.UTC()
 }
 
-func normalizeKanbanTasksQuery(q KanbanTasksQuery) (limit int, cur kanbanTaskCursor, err error) {
+func normalizeKanbanTasksQuery(q KanbanTasksQuery) (limit int, cur kanbanTaskCursor, closed string, err error) {
 	limit = q.Limit
 	if limit == 0 {
 		limit = DefaultKanbanTasksLimit
 	}
 	if limit < 1 || limit > MaxKanbanTasksLimit {
-		return 0, kanbanTaskCursor{}, domain.Invalid("limit must be between 1 and 200")
+		return 0, kanbanTaskCursor{}, "", domain.Invalid("limit must be between 1 and 200")
 	}
 	if q.ProjectID != "" && !observerUUID(q.ProjectID) {
-		return 0, kanbanTaskCursor{}, domain.Invalid("canonical project UUID required")
+		return 0, kanbanTaskCursor{}, "", domain.Invalid("canonical project UUID required")
+	}
+	closed, err = normalizeClosedFilter(q.Closed)
+	if err != nil {
+		return 0, kanbanTaskCursor{}, "", err
 	}
 	cur, err = parseKanbanTaskCursor(q.After)
-	return limit, cur, err
+	return limit, cur, closed, err
 }
 
 func appendKanbanTasksWithinBudget(
@@ -273,7 +278,7 @@ func appendKanbanTasksWithinBudget(
 // (one row per card, or one row for a cardless request) across active projects
 // without N+1 SQL queries.
 func (s *Store) KanbanTasks(ctx context.Context, q KanbanTasksQuery) (KanbanTasksReport, error) {
-	limit, cur, err := normalizeKanbanTasksQuery(q)
+	limit, cur, closed, err := normalizeKanbanTasksQuery(q)
 	if err != nil {
 		return KanbanTasksReport{}, err
 	}
@@ -298,7 +303,7 @@ func (s *Store) KanbanTasks(ctx context.Context, q KanbanTasksQuery) (KanbanTask
 			return report, nil
 		}
 	}
-	picked, hasMore, err := loadKanbanTaskPageRows(ctx, tx, q.ProjectID, cur, limit)
+	picked, hasMore, err := loadKanbanTaskPageRows(ctx, tx, q.ProjectID, cur, closed, asOf, limit)
 	if err != nil || len(picked) == 0 {
 		return report, err
 	}
@@ -357,11 +362,13 @@ func loadKanbanTaskPageRows(
 	tx *sql.Tx,
 	projectID string,
 	cur kanbanTaskCursor,
+	closed string,
+	asOf time.Time,
 	limit int,
 ) ([]kanbanPickedTask, bool, error) {
 	var picked []kanbanPickedTask
 	if !cur.active || cur.tier == 1 {
-		rows, err := queryKanbanTaskTier(ctx, tx, 1, projectID, cur, limit+1)
+		rows, err := queryKanbanTaskTier(ctx, tx, 1, projectID, cur, ClosedFilterAll, asOf, limit+1)
 		if err != nil {
 			return nil, false, err
 		}
@@ -369,7 +376,7 @@ func loadKanbanTaskPageRows(
 	}
 	if len(picked) <= limit && (!cur.active || cur.tier <= 2) {
 		need := (limit + 1) - len(picked)
-		rows, err := queryKanbanTaskTier(ctx, tx, 2, projectID, cur, need)
+		rows, err := queryKanbanTaskTier(ctx, tx, 2, projectID, cur, closed, asOf, need)
 		if err != nil {
 			return nil, false, err
 		}
@@ -388,6 +395,8 @@ func queryKanbanTaskTier(
 	tier int,
 	projectID string,
 	cur kanbanTaskCursor,
+	closed string,
+	asOf time.Time,
 	limit int,
 ) ([]kanbanPickedTask, error) {
 	if limit <= 0 {
@@ -400,6 +409,16 @@ func queryKanbanTaskTier(
 		conds = append(conds, "coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected')")
 	} else {
 		conds = append(conds, "coalesce(json_extract(r.record,'$.state'),'') IN ('done','closed_external','rejected')")
+		if closed == ClosedFilterRecent {
+			pred, predArgs, err := recentClosedRequestPredicateTx(ctx, tx, asOf)
+			if err != nil {
+				return nil, err
+			}
+			if pred != "" {
+				conds = append(conds, pred)
+				args = append(args, predArgs...)
+			}
+		}
 	}
 	if projectID != "" {
 		conds = append(conds, "r.project_id=?")

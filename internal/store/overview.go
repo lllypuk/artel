@@ -48,6 +48,7 @@ type OverviewQuery struct {
 	OmitQuestions bool
 	OpenAfter     string
 	QuestionAfter int64
+	Closed        string
 	AsOf          time.Time
 }
 
@@ -310,6 +311,7 @@ type normalizedOverviewQuery struct {
 	questionLimit int
 	cur           overviewCursor
 	questionAfter int64
+	closed        string
 }
 
 // ValidOverviewCursor reports whether raw is a valid canonical open_after cursor ("<tier>:<rowid>").
@@ -434,7 +436,7 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 	report.QuestionsTruncated = qTrunc
 	report.QuestionNextAfter = qNextAfter
 
-	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, nq.doneLimit)
+	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, nq.doneLimit, nq.closed, asOf)
 	if err != nil {
 		return OverviewReport{}, err
 	}
@@ -484,6 +486,10 @@ func normalizeOverviewQuery(q OverviewQuery) (normalizedOverviewQuery, error) {
 	if err != nil {
 		return normalizedOverviewQuery{}, err
 	}
+	closed, err := normalizeClosedFilter(q.Closed)
+	if err != nil {
+		return normalizedOverviewQuery{}, err
+	}
 	return normalizedOverviewQuery{
 		openLimit:     openLimit,
 		queueLimit:    queueLimit,
@@ -491,6 +497,7 @@ func normalizeOverviewQuery(q OverviewQuery) (normalizedOverviewQuery, error) {
 		questionLimit: questionLimit,
 		cur:           cur,
 		questionAfter: q.QuestionAfter,
+		closed:        closed,
 	}, nil
 }
 
@@ -1064,7 +1071,7 @@ func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPi
 	return out, nil
 }
 
-func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]OverviewDoneRequest, bool, error) {
+func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int, closed string, asOf time.Time) ([]OverviewDoneRequest, bool, error) {
 	if limit == 0 {
 		return []OverviewDoneRequest{}, false, nil
 	}
@@ -1077,16 +1084,31 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		numExpr = "coalesce(rn.short_id, 0)"
 		numJoin = " LEFT JOIN request_numbers rn ON rn.request_id=r.id"
 	}
-	// #nosec G202 -- numExpr and numJoin are fixed constants.
+	conds := []string{
+		"(json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1",
+		"json_extract(r.record,'$.state') IN ('done','closed_external','rejected')",
+		"p.archived=0",
+	}
+	var args []any
+	if closed == ClosedFilterRecent {
+		pred, predArgs, err := recentClosedRequestPredicateTx(ctx, tx, asOf)
+		if err != nil {
+			return nil, false, err
+		}
+		if pred != "" {
+			conds = append(conds, pred)
+			args = append(args, predArgs...)
+		}
+	}
+	args = append(args, limit+1)
+	// #nosec G202 -- numExpr, numJoin, and conds are fixed constants with placeholders.
 	rows, err := tx.QueryContext(ctx, `
 		SELECT r.record, `+numExpr+`
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id`+numJoin+`
-		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external','rejected'))=1
-		  AND json_extract(r.record,'$.state') IN ('done','closed_external','rejected')
-		  AND p.archived=0
+		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY r.rowid DESC
-		LIMIT ?`, limit+1)
+		LIMIT ?`, args...)
 	if err != nil {
 		return nil, false, err
 	}

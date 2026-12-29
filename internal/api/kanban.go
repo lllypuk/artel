@@ -70,6 +70,11 @@ func parseKanbanTasksQuery(r *http.Request) (store.KanbanTasksQuery, error) {
 				return q, domain.Invalid("invalid kanban tasks cursor")
 			}
 			q.After = val
+		case "closed":
+			if val != store.ClosedFilterRecent && val != store.ClosedFilterAll {
+				return q, domain.Invalid("closed must be recent or all")
+			}
+			q.Closed = val
 		default:
 			return q, domain.Invalid("unknown kanban tasks query parameter")
 		}

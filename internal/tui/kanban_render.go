@@ -68,7 +68,7 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 		rCols[ci] = rc
 	}
 	preview := buildTaskSelectionPreview(t, width, now, s.Secret)
-	emptyHint := "Задач по выбранному фильтру нет. Нажмите f для смены проекта или Esc для перехода к обзору."
+	emptyHint := "Задач по выбранному фильтру нет. Нажмите z (закрытые: 7д/все), f (проект) или Esc (обзор)."
 	out := renderKanbanLayout(headerLines, rCols, t.ActiveCol, &t.ColScroll, &t.LastVisCards, preview, width, bodyHeight, len(t.Tasks) == 0, emptyHint)
 	t.recordColumnsState(cols)
 	return out
@@ -148,17 +148,21 @@ func buildKanbanTasksHeader(s *State, t *KanbanTasksState, width, bodyHeight int
 	if t.Truncated {
 		countSuffix += "+"
 	}
-	title := fmt.Sprintf(" КАНБАН ЗАДАЧ · Проект: %s · Стр. %d · Загружено: %s",
-		SanitizeInline(projName), t.pageNumber(), countSuffix)
+	closedLbl := "7д"
+	if t.effectiveClosed() == store.ClosedFilterAll {
+		closedLbl = "все"
+	}
+	title := fmt.Sprintf(" КАНБАН ЗАДАЧ · Проект: %s · Закрытые: %s · Стр. %d · Загружено: %s",
+		SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 	if t.GroupByRequest {
-		title = fmt.Sprintf(" КАНБАН ЗАДАЧ (Запросы → Карточки) · Проект: %s · Стр. %d · Загружено: %s",
-			SanitizeInline(projName), t.pageNumber(), countSuffix)
+		title = fmt.Sprintf(" КАНБАН ЗАДАЧ (Запросы → Карточки) · Проект: %s · Закрытые: %s · Стр. %d · Загружено: %s",
+			SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 	}
 	if width < kanbanMultiColMinWidth {
 		if t.GroupByRequest {
-			title = fmt.Sprintf(" ЗАПР.→КАРТ. · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+			title = fmt.Sprintf(" ЗАПР.→КАРТ. · Пр.: %s · Закр.:%s · Стр.%d (%s)", SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 		} else {
-			title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Стр.%d (%s)", SanitizeInline(projName), t.pageNumber(), countSuffix)
+			title = fmt.Sprintf(" ЗАДАЧИ · Пр.: %s · Закр.:%s · Стр.%d (%s)", SanitizeInline(projName), closedLbl, t.pageNumber(), countSuffix)
 		}
 	}
 	lines := []styledLine{{text: title, style: ansiBoldCyn}}
@@ -1088,19 +1092,23 @@ func formatKanbanTasksFooter(t *KanbanTasksState, writeEnabled bool, width int) 
 	if writeEnabled {
 		writeHint = " · a ответить"
 	}
+	closedHint := "z закр:7д"
+	if t != nil && t.effectiveClosed() == store.ClosedFilterAll {
+		closedHint = "z закр:все"
+	}
 	var candidates []string
 	if t != nil && t.GroupByRequest {
 		candidates = []string{
-			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · i вход. · f проект · [/] стр. · Esc · r · ? · q",
-			" ↑/↓ · ←/→ сверн. · v кол. · Enter · i · f пр. · [/] · Esc · q",
+			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · " + closedHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
+			" ↑/↓ выбор · ←/→ свернуть · v колонки · Enter детали" + writeHint + " · " + closedHint + " · i вход. · f проект · [/] стр. · Esc · r · ? · q",
+			" ↑/↓ · ←/→ · v кол. · Enter · " + closedHint + " · i · f пр. · [/] · Esc · q",
 		}
 	} else {
 		candidates = []string{
-			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали" + writeHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ←/→ колонки · ↑/↓ выбор · v дерево · Enter детали" + writeHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
-			" ←/→ кол. · ↑/↓ · v дерево · Enter детали · i вход. · f проект · [/] стр. · Esc · r · ? · q",
-			" ←/→ · ↑/↓ · v · Enter · i · f пр. · [/] · Esc · q",
+			" ←/→ колонки · ↑/↓ выбор · v запросы→карточки · Enter детали" + writeHint + " · " + closedHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
+			" ←/→ колонки · ↑/↓ выбор · v дерево · Enter детали" + writeHint + " · " + closedHint + " · i входящие · f проект · [/] стр. · Esc обзор · r · ? · q",
+			" ←/→ кол. · ↑/↓ · v дерево · Enter · " + closedHint + " · i вход. · f пр. · [/] · Esc · q",
+			" ←/→ · ↑/↓ · v · Enter · " + closedHint + " · i · f · [/] · Esc · q",
 		}
 	}
 	for _, c := range candidates {
@@ -1137,12 +1145,13 @@ func appendTaskPreviewMergeTrainDetails(details []string, mt *domain.KanbanMerge
 	return details
 }
 
-func formatMainFooter(width int) string {
+func formatMainFooter(closedLabel string, width int) string {
+	zHint := "z закр:" + closedLabel
 	candidates := []string{
-		" ↑/↓ выбор · b/t канбан · i входящие · Enter открыть · c завершённые · r обновить · ? справка · q выход",
-		" ↑/↓ выбор · b/t канбан · i вход. · Enter открыть · c завершённые · r обновить · ? справка · q выход",
-		" ↑/↓ выбор · b/t канбан · i · Enter · c завершённые · r · ? · q",
-		" ↑/↓ · b/t канбан · Enter · c заверш. · r · ? · q",
+		" ↑/↓ выбор · b/t канбан · i входящие · Enter открыть · c завершённые · " + zHint + " · r обновить · ? справка · q выход",
+		" ↑/↓ выбор · b/t канбан · i вход. · Enter открыть · c заверш. · " + zHint + " · r обновить · ? справка · q выход",
+		" ↑/↓ выбор · b/t канбан · i · Enter · c заверш. · " + zHint + " · r · ? · q",
+		" ↑/↓ · b/t канбан · Enter · c · " + zHint + " · r · ? · q",
 	}
 	for _, c := range candidates {
 		if DisplayWidth(c) <= width {

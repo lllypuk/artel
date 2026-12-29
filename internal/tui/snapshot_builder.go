@@ -15,8 +15,14 @@ import (
 // FetchOverview reads independently sampled pages and keeps the first page's
 // timestamp. A later page can reflect work started after that timestamp.
 func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
+	return c.FetchOverviewWithClosed(ctx, "")
+}
+
+// FetchOverviewWithClosed reads independently sampled overview pages with an
+// explicit closed-task filter ("recent" or "all").
+func (c *Client) FetchOverviewWithClosed(ctx context.Context, closed string) (OverviewSnapshot, error) {
 	activityFetchedAt := make(map[string]time.Time)
-	rep, err := c.fetchOverviewPaginated(ctx, activityFetchedAt)
+	rep, err := c.fetchOverviewPaginated(ctx, closed, activityFetchedAt)
 	if err != nil {
 		return OverviewSnapshot{}, err
 	}
@@ -31,7 +37,7 @@ const (
 	maxOverviewQuestionPages  = 32
 )
 
-func (c *Client) fetchOverviewPaginated(ctx context.Context, activityFetchedAt map[string]time.Time) (store.OverviewReport, error) {
+func (c *Client) fetchOverviewPaginated(ctx context.Context, closed string, activityFetchedAt map[string]time.Time) (store.OverviewReport, error) {
 	openLimit := store.DefaultOverviewOpenLimit
 	queueLimit := store.DefaultOverviewQueueLimit
 	doneLimit := store.DefaultOverviewDoneLimit
@@ -52,6 +58,7 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context, activityFetchedAt m
 			DoneLimit:     doneLimit,
 			QuestionLimit: questionLimit,
 			OpenAfter:     openAfter,
+			Closed:        closed,
 		})
 		if errors.Is(err, ErrResponseTooLarge) {
 			nextOpen, nextQueue, nextDone, nextQ, shrunk := shrinkOverviewPageLimits(openLimit, queueLimit, doneLimit, questionLimit)
@@ -105,7 +112,7 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context, activityFetchedAt m
 	}
 
 	if merged.QuestionsTruncated && merged.QuestionNextAfter > 0 {
-		if err := c.fetchOverviewQuestionPages(ctx, &merged, seenQ); err != nil {
+		if err := c.fetchOverviewQuestionPages(ctx, closed, &merged, seenQ); err != nil {
 			return store.OverviewReport{}, err
 		}
 	}
@@ -120,7 +127,7 @@ func recordOverviewActivityReceipts(receipts map[string]time.Time, rows []store.
 	}
 }
 
-func (c *Client) fetchOverviewQuestionPages(ctx context.Context, merged *store.OverviewReport, seenQ map[string]bool) error {
+func (c *Client) fetchOverviewQuestionPages(ctx context.Context, closed string, merged *store.OverviewReport, seenQ map[string]bool) error {
 	qLimit := store.DefaultOverviewQuestionLimit
 	qAfter := merged.QuestionNextAfter
 	for pages := 0; pages < maxOverviewQuestionPages && merged.QuestionsTruncated && qAfter > 0; {
@@ -130,6 +137,7 @@ func (c *Client) fetchOverviewQuestionPages(ctx context.Context, merged *store.O
 			DoneLimit:     0,
 			QuestionLimit: qLimit,
 			QuestionAfter: qAfter,
+			Closed:        closed,
 		})
 		if errors.Is(err, ErrResponseTooLarge) {
 			if qLimit > 1 {

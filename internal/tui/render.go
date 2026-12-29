@@ -328,7 +328,7 @@ func renderFooter(s *State, width int) styledLine {
 	case ViewRequestAcceptance:
 		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
-		return styledLine{text: formatMainFooter(width), style: ansiReverse}
+		return styledLine{text: formatMainFooter(s.closedFilterLabel(), width), style: ansiReverse}
 	}
 }
 
@@ -627,7 +627,7 @@ func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 			style = ansiReverse
 		}
 		all = append(all, styledLine{
-			text:  fmt.Sprintf("%s %s ЗАВЕРШЁННЫЕ (%d) — %s", prefix, marker, len(s.Snapshot.DoneRequests), hint),
+			text:  fmt.Sprintf("%s %s ЗАВЕРШЁННЫЕ (%d) · %s — %s · z: 7д/все", prefix, marker, len(s.Snapshot.DoneRequests), s.closedFilterLabel(), hint),
 			style: style,
 			key:   "toggle:done",
 		})
@@ -1210,6 +1210,7 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  Tab                — переход между блоком внимания и лентой",
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
+		"  z / я              — переключить показ закрытых задач (за 7 дней / все)",
 		"  b / t              — открыть канбан задач",
 		"  i                  — открыть «Входящие» (вопросы, планы, блокировки)",
 		"  f                  — открыть экран «Поток задач»",
