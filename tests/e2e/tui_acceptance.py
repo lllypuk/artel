@@ -40,6 +40,7 @@ from verified_tls import VerifiedHTTPSConnection, fixture_tls
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
+PYTHON_BIN = os.path.realpath(sys.executable)
 
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -315,7 +316,7 @@ class TuiAcceptance:
             stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stub.chmod(0o700)
         script_path = self.root / "bin/fake-revmux"
-        script = f"""#!{sys.executable}
+        script = f"""#!{PYTHON_BIN}
 import json, os, sys
 from pathlib import Path
 
@@ -477,7 +478,7 @@ sys.exit(0)
                 self.projects[slug] = rec["id"]
 
         def profile_pair(mode, with_review=False):
-            cmd = [sys.executable, "-B", str(self.agent_script), mode, str(self.hold_file)]
+            cmd = [PYTHON_BIN, "-B", str(self.agent_script), mode, str(self.hold_file)]
             prof = {
                 "coordinator": {
                     "command": cmd,
@@ -496,7 +497,7 @@ sys.exit(0)
                     "binary": str(self.revmux_bin),
                     "config_dir": str(self.root / "revmux-config"),
                     "home": str(self.root / "revmux-home"),
-                    "path_dirs": [str(self.root / "bin"), str(Path(sys.executable).parent)],
+                    "path_dirs": [str(self.root / "bin"), str(Path(PYTHON_BIN).parent)],
                     "timeout_seconds": 30,
                     "initial_profile": "hybrid",
                     "confirm_profile": "hybrid-final",
@@ -1355,13 +1356,79 @@ def run_kanban_acceptance(root):
             assert arteld_ver.split(" ", 1)[1] == artel_ver.split(" ", 1)[1], (arteld_ver, artel_ver)
 
 
+TUI_GROUPS = ("overview", "research_slot", "kanban")
+
+
+def _clone_bin_dir(src_bin: Path, dst_bin: Path):
+    import shutil
+    dst_bin.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(dst_bin, 0o700)
+    for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
+        src = src_bin / name
+        if src.is_file():
+            dst = dst_bin / name
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+
+
+def _run_tui_parallel():
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import shutil
+
+    def run_one(group):
+        bdir = Path(tempfile.mkdtemp(prefix=f"artel-tui-bin-{group}-")).resolve()
+        try:
+            _clone_bin_dir(BIN, bdir)
+            child_env = dict(os.environ, ARTEL_TEST_BIN_DIR=str(bdir))
+            p = subprocess.run(
+                [sys.executable, "-B", __file__, "--group", group],
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=120,
+            )
+            return group, p.returncode, p.stdout
+        finally:
+            shutil.rmtree(bdir, ignore_errors=True)
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=len(TUI_GROUPS)) as pool:
+        futs = [pool.submit(run_one, g) for g in TUI_GROUPS]
+        for fut in as_completed(futs):
+            group, rc, out = fut.result()
+            results[group] = (rc, out)
+    failed = 0
+    for group in TUI_GROUPS:
+        rc, out = results[group]
+        if rc != 0:
+            sys.stderr.write(f"--- FAIL tui_acceptance --group {group} (rc={rc}) ---\n{out}\n")
+            if failed == 0:
+                failed = rc
+    if failed != 0:
+        raise SystemExit(failed)
+
+
 def main():
+    group = None
+    if "--group" in sys.argv:
+        idx = sys.argv.index("--group")
+        group = sys.argv[idx + 1]
+    if group is None and os.environ.get("E2E_JOBS", "").strip() != "1":
+        _run_tui_parallel()
+        print("tui acceptance: ok")
+        return
     with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
         root = Path(directory)
         os.chmod(root, 0o700)
-        TuiAcceptance(root).run_scenario()
-        run_research_slot_replay(root)
-        run_kanban_acceptance(root)
+        if group in (None, "all", "overview"):
+            TuiAcceptance(root).run_scenario()
+        if group in (None, "all", "research_slot"):
+            run_research_slot_replay(root)
+        if group in (None, "all", "kanban"):
+            run_kanban_acceptance(root)
     print("tui acceptance: ok")
 
 

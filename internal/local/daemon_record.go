@@ -23,7 +23,7 @@ const defaultOwnerLockBase = "/tmp"
 
 var ownerLockBase = defaultOwnerLockBase
 
-func DefaultOwnerDirectory() string { return OwnerDirectory(ownerLockBase) }
+func DefaultOwnerDirectory() string { return OwnerDirectory(effectiveOwnerLockBase()) }
 
 // OwnerDirectory identifies the local owner independently of server settings.
 // base is fixed by the daemon build and can be set for isolated test binaries.

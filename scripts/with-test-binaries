@@ -2,27 +2,88 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
-# Keep the fixture daemon and its lock away from the normal installation.
-if test "${1:-}" = "--build-only"; then
-    if test "$#" -ne 2 || test -z "$2"; then
-        echo "usage: with-test-binaries --build-only DIR" >&2
+
+BINS="arteld artelctl arteltui artel tlsfixture"
+PKGS="./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./tests/e2e/tlsfixture"
+
+# Never inherit an ambient cache path from the outer shell; reuse is opt-in only
+# via explicit --from-cache DIR created within the same trusted check run.
+FROM_CACHE=""
+if test "${1:-}" = "--from-cache"; then
+    if test "$#" -lt 3 || test -z "$2"; then
+        echo "usage: with-test-binaries [--from-cache DIR] (--build-only DIR | CMD...)" >&2
         exit 2
     fi
-    ARTEL_TEST_BIN_DIR=$2
-    export ARTEL_TEST_BIN_DIR
-    scope="-X github.com/lllypuk/artel/internal/local.ownerLockBase=$ARTEL_TEST_BIN_DIR"
-    go build -ldflags "$scope -X main.legacyAddress=127.0.0.1:0" \
-        -o "$ARTEL_TEST_BIN_DIR/arteld" ./cmd/arteld
-    go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./tests/e2e/tlsfixture
+    FROM_CACHE=$2
+    shift 2
+fi
+
+verify_cache_dir() {
+    python3 -B - "$1" $BINS <<'PY'
+import os, stat, sys
+from pathlib import Path
+
+cache = Path(sys.argv[1])
+bins = sys.argv[2:]
+st = os.lstat(cache)
+if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.getuid():
+    sys.stderr.write(f"with-test-binaries: cache dir must be private 0700 owned by current UID: {cache}\n")
+    sys.exit(1)
+for name in bins:
+    p = cache / name
+    pst = os.lstat(p)
+    if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid() or not os.access(p, os.X_OK):
+        sys.stderr.write(f"with-test-binaries: invalid cached fixture binary: {p}\n")
+        sys.exit(1)
+PY
+}
+
+populate_dir() {
+    target=$(CDPATH= cd -- "$1" && pwd -P)
+    if test -n "$FROM_CACHE"; then
+        verify_cache_dir "$FROM_CACHE"
+        cache_abs=$(CDPATH= cd -- "$FROM_CACHE" && pwd -P)
+        for b in $BINS; do
+            ln "$cache_abs/$b" "$target/$b" 2>/dev/null || cp "$cache_abs/$b" "$target/$b"
+        done
+        return 0
+    fi
+    # artel_e2e binaries derive their private ownerLockBase from dirname(os.Executable())
+    # and bind legacyAddress to 127.0.0.1:0, keeping every fixture directory isolated
+    # without touching the host owner lock or requiring per-dir ldflags rebuilds.
+    go build -tags artel_e2e -o "$target/" $PKGS
+}
+
+# Keep the fixture daemon and its lock away from the normal installation.
+if test "${1:-}" = "--build-cache"; then
+    if test -n "$FROM_CACHE" || test "$#" -ne 2 || test -z "$2"; then
+        echo "usage: with-test-binaries --build-cache DIR" >&2
+        exit 2
+    fi
+    mkdir -p "$2"
+    chmod 0700 "$2"
+    target=$(CDPATH= cd -- "$2" && pwd -P)
+    go build -tags artel_e2e -o "$target/" $PKGS
     exit 0
 fi
-ARTEL_TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-binaries.XXXXXXXX")
+
+if test "${1:-}" = "--build-only"; then
+    if test "$#" -ne 2 || test -z "$2"; then
+        echo "usage: with-test-binaries [--from-cache DIR] --build-only DIR" >&2
+        exit 2
+    fi
+    mkdir -p "$2"
+    chmod 0700 "$2"
+    populate_dir "$2"
+    exit 0
+fi
+
+raw_dir=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-binaries.XXXXXXXX")
+chmod 0700 "$raw_dir"
+ARTEL_TEST_BIN_DIR=$(CDPATH= cd -- "$raw_dir" && pwd -P)
 export ARTEL_TEST_BIN_DIR
 trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-scope="-X github.com/lllypuk/artel/internal/local.ownerLockBase=$ARTEL_TEST_BIN_DIR"
-go build -ldflags "$scope -X main.legacyAddress=127.0.0.1:0" \
-    -o "$ARTEL_TEST_BIN_DIR/arteld" ./cmd/arteld
-go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./tests/e2e/tlsfixture
+populate_dir "$ARTEL_TEST_BIN_DIR"
 "$@"

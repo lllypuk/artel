@@ -49,18 +49,31 @@ class BuildTests(unittest.TestCase):
 
     def test_full_check_schedules_required_targets(self):
         result = subprocess.run(
-            ["make", "--dry-run", "--trace", "--no-print-directory", "check"],
+            ["make", "--dry-run", "--no-print-directory", "check"],
             cwd=ROOT, env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        # GNU Make 4.3 can print "target ... does not exist" for phony targets.
-        scheduled = set(re.findall(r"(?m)^[^:\n]+:\d+: (?:update )?target '([^'\n]+)'", result.stdout))
+        self.assertIn("scripts/run-check", result.stdout)
+        dry = subprocess.run(
+            ["python3", "-B", str(ROOT / "scripts/run-check"), "--dry-run"],
+            cwd=ROOT, env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        scheduled = {line.strip() for line in dry.stdout.splitlines() if line.strip()}
         required = {
-            "lint", "test", "test-race", "build", "observer-check",
+            "lint", "build", "py_unit", "test-race", "observer-check",
             "test-e2e", "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e",
             "test-callbacks-e2e", "test-block-reactions-e2e", "test-tui-e2e",
         }
-        self.assertEqual(sorted(required - scheduled), [], result.stdout)
+        self.assertEqual(sorted(required - scheduled), [], dry.stdout)
+        # Standalone `make test` remains standard Go + Python tests for `make lint test`.
+        dry_test = subprocess.run(
+            ["make", "--dry-run", "--no-print-directory", "test"],
+            cwd=ROOT, env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(dry_test.returncode, 0, dry_test.stderr)
+        self.assertIn("unittest discover", dry_test.stdout)
+        self.assertIn("scripts/run-go-tests", dry_test.stdout)
 
     def test_run_go_tests_partition_verification_and_runner_contracts(self):
         import importlib.machinery
@@ -156,6 +169,11 @@ class BuildTests(unittest.TestCase):
                     for t in tests:
                         print(t)
                     sys.exit(0)
+                if os.environ.get("STUB_ASSERT_NO_AMBIENT_CACHE") == "1":
+                    for leaked in ("ARTEL_TEST_BIN_DIR", "ARTEL_TEST_BIN_CACHE", "ARTEL_TEST_BLANK_DB", "ARTEL_TEST_BLANK_DB_SHA256", "ARTEL_GENERATE_BLANK_DB"):
+                        if os.environ.get(leaked):
+                            sys.stderr.write(f"leaked ambient var: {leaked}={os.environ[leaked]}\\n")
+                            sys.exit(1)
                 pat = sys.argv[sys.argv.index("-test.run") + 1]
                 rx = re.compile(pat)
                 matched = [t for t in tests if rx.match(t)]
@@ -219,8 +237,41 @@ class BuildTests(unittest.TestCase):
                 sys.exit(2)
             """))
             fake_go.chmod(0o755)
-            base_env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin")
+            base_env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:/usr/bin:/bin",
+                ARTEL_RUN_GO_TESTS_WAIT_DELAY_S="0.25",
+                ARTEL_RUN_GO_TESTS_KILL_GRACE_S="0.2",
+                ARTEL_RUN_GO_TESTS_TIMEOUT_CUSHION_S="0.2",
+            )
             base_env.pop("ARTEL_TEST_WORKERS", None)
+            self.assertEqual(mod.PIPE_WAIT_DELAY_S, 2.0)
+            self.assertEqual(mod.KILL_GRACE_S, 2.0)
+            for bad_float in ("inf", "-inf", "nan", "-0.5", "not-a-float"):
+                os.environ["_ARTEL_TEST_BAD_FLOAT"] = bad_float
+                try:
+                    self.assertEqual(mod._positive_finite_float_env("_ARTEL_TEST_BAD_FLOAT", 2.0), 2.0, bad_float)
+                finally:
+                    os.environ.pop("_ARTEL_TEST_BAD_FLOAT", None)
+
+            # Ambient cache/template/generator env vars must be scrubbed and never touch sentinel files.
+            gen_sentinel = temp / "generate-sentinel.sqlite"
+            gen_sentinel.write_text("keep-me")
+            res_scrub = subprocess.run(
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "./..."],
+                cwd=ROOT,
+                env=dict(
+                    base_env,
+                    STUB_ASSERT_NO_AMBIENT_CACHE="1",
+                    ARTEL_GENERATE_BLANK_DB=str(gen_sentinel),
+                    ARTEL_TEST_BIN_CACHE=str(temp / "poison-cache"),
+                    ARTEL_TEST_BLANK_DB=str(temp / "poison-blank.sqlite"),
+                    ARTEL_TEST_BLANK_DB_SHA256="0" * 64,
+                ),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res_scrub.returncode, 0, res_scrub.stdout + res_scrub.stderr)
+            self.assertEqual(gen_sentinel.read_text(), "keep-me")
 
             res_ok = subprocess.run(
                 ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--race", "--workers", "2", "./..."],
@@ -235,6 +286,10 @@ class BuildTests(unittest.TestCase):
                 trace_lines,
             )
             self.assertTrue(any(line.startswith("test -race -c ") for line in trace_lines), trace_lines)
+            compile_race_lines = [line for line in trace_lines if line.startswith("test -race -c ")]
+            for flag in mod.MODERNC_NO_RACE_GCFLAGS:
+                self.assertTrue(all(flag in line for line in compile_race_lines), compile_race_lines)
+            self.assertFalse(any("lllypuk/artel" in line and "-race=false" in line.split("lllypuk/artel")[1] for line in compile_race_lines))
             self.assertFalse(any(line.startswith("build ") for line in trace_lines), trace_lines)
 
             # Single-worker fallback enforces sequential `-p=1 -parallel=1`, creates
@@ -243,7 +298,7 @@ class BuildTests(unittest.TestCase):
             trace.write_text("")
             res_seq = subprocess.run(
                 ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--timeout", "100ms", "./..."],
-                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1", STUB_SERIAL_SLEEP="2.3"),
+                cwd=ROOT, env=dict(base_env, ARTEL_TEST_WORKERS="1", STUB_SERIAL_SLEEP="0.45"),
                 capture_output=True, text=True, timeout=15, check=False,
             )
             self.assertEqual(res_seq.returncode, 0, res_seq.stdout + res_seq.stderr)
@@ -287,7 +342,7 @@ class BuildTests(unittest.TestCase):
 
             # External shard deadline kills binaries that ignore -test.timeout.
             res_hang = subprocess.run(
-                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "--timeout", "1s", "./..."],
+                ["python3", "-B", str(ROOT / "scripts/run-go-tests"), "--workers", "2", "--timeout", "200ms", "./..."],
                 cwd=ROOT, env=dict(base_env, STUB_MODE="hang"),
                 capture_output=True, text=True, timeout=15, check=False,
             )
@@ -351,34 +406,100 @@ class BuildTests(unittest.TestCase):
                         proc.wait(timeout=5)
 
     def test_parallel_e2e_runner_failure_and_cancellation(self):
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
         import signal
         import time
 
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
-            # Reuse the real check recipe structure with stubbed E2E targets so
-            # we prove a single failing parallel E2E target fails `make check`.
-            makefile = (ROOT / "Makefile").read_text()
-            e2e_line = next(
-                line for line in makefile.splitlines()
-                if "test-e2e" in line and "test-tui-e2e" in line and "-j$(E2E_JOBS)" in line
-            )
-            stub_mk = temp / "Makefile"
-            stub_mk.write_text(textwrap.dedent("""\
-                .PHONY: check test-e2e test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e
-                E2E_JOBS ?= 4
-                test-e2e test-acp-e2e test-stats-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e:
-                \t@sleep 0.05
-                test-notifications-e2e:
-                \t@echo "intentional parallel e2e failure" >&2; exit 7
-                check:
-            """) + e2e_line + "\n")
-            res = subprocess.run(
-                ["make", "-f", str(stub_mk), "check"],
-                cwd=temp, capture_output=True, text=True, timeout=15, check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("intentional parallel e2e failure", res.stderr)
+            # Exercise the real scripts/run-check parallel orchestrator (execute_check),
+            # missing-step fail-closed guard, non-last E2E failure propagation, env scrubbing,
+            # and non-finite float fallback.
+            loader = importlib.machinery.SourceFileLoader("run_check", str(ROOT / "scripts/run-check"))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            rc_mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(rc_mod)
+            for bad_float in ("inf", "-inf", "nan", "-1"):
+                os.environ["_ARTEL_CHECK_BAD_FLOAT"] = bad_float
+                try:
+                    self.assertEqual(rc_mod._finite_nonneg_float_env("_ARTEL_CHECK_BAD_FLOAT", 5.0), 5.0)
+                finally:
+                    os.environ.pop("_ARTEL_CHECK_BAD_FLOAT", None)
+
+            prev_env = {k: os.environ.get(k) for k in rc_mod.SCRUB_ENV_VARS}
+            try:
+                for k in rc_mod.SCRUB_ENV_VARS:
+                    os.environ[k] = "/poison"
+                cleaned = rc_mod.build_clean_env()
+                for k in rc_mod.SCRUB_ENV_VARS:
+                    self.assertNotIn(k, cleaned)
+            finally:
+                for k, v in prev_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # Missing expected step must fail closed (never silently skipped).
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                missing_rc = rc_mod.verify_and_flush_results(
+                    ["lint", "test-e2e"],
+                    {"lint": (0, 0.01, temp / "nonexistent.log")},
+                )
+            self.assertNotEqual(missing_rc, 0)
+            self.assertIn("test-e2e (not executed)", err_buf.getvalue())
+
+            # Real execute_check() DAG with stubbed commands: verify non-last E2E failure
+            # propagates exit 7, and happy path executes every single planned step.
+            real_plan = rc_mod.build_check_plan(ROOT, temp / "dummy-bc", "golangci-lint")
+            e2e_names = [n for n, _ in real_plan["e2e"]]
+            trace_dir = temp / "check-trace"
+            trace_dir.mkdir(mode=0o700)
+
+            def make_stub_plan(fail_step=None):
+                def _builder(_root, _bc, _lint):
+                    def cmd_for(name):
+                        if name == fail_step:
+                            return ["sh", "-c", f'touch "{trace_dir}/{name}"; echo "intentional fail {name}" >&2; exit 7']
+                        return ["sh", "-c", f'touch "{trace_dir}/{name}"']
+                    return {
+                        "preflight": [(n, cmd_for(n)) for n, _ in real_plan["preflight"]],
+                        "observer_build": (real_plan["observer_build"][0], cmd_for(real_plan["observer_build"][0])),
+                        "bin_cache": (real_plan["bin_cache"][0], cmd_for(real_plan["bin_cache"][0])),
+                        "fast": [(n, cmd_for(n)) for n, _ in real_plan["fast"]],
+                        "observer_check": (real_plan["observer_check"][0], cmd_for(real_plan["observer_check"][0])),
+                        "e2e": [(n, cmd_for(n)) for n in e2e_names],
+                        "go_race": (real_plan["go_race"][0], cmd_for(real_plan["go_race"][0])),
+                    }
+                return _builder
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                fail_rc = rc_mod.execute_check(
+                    temp, dict(os.environ), e2e_jobs=4, plan_builder=make_stub_plan("test-notifications-e2e"),
+                )
+            self.assertEqual(fail_rc, 7, err_buf.getvalue())
+            self.assertIn("intentional fail test-notifications-e2e", err_buf.getvalue())
+            self.assertFalse((trace_dir / "test-race").exists(), "Phase 2 must not start after Phase 1 failure")
+
+            for f in trace_dir.iterdir():
+                f.unlink()
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                ok_rc = rc_mod.execute_check(
+                    temp, dict(os.environ), e2e_jobs=4, plan_builder=make_stub_plan(None),
+                )
+            self.assertEqual(ok_rc, 0, err_buf.getvalue())
+            executed = {p.name for p in trace_dir.iterdir()}
+            expected_all = {
+                "preflight", "preflight-observer", "observer-build", "bin-cache",
+                "lint", "build", "py_unit", "observer-check", "test-race", *e2e_names,
+            }
+            self.assertEqual(sorted(expected_all - executed), [])
 
             # Test the real scripts/e2e runner in an isolated copy with stubbed
             # node, with-test-binaries, preflight, and suite scripts (so base
@@ -446,7 +567,13 @@ class BuildTests(unittest.TestCase):
 
             stub_tmp = temp / "e2e-tmp"
             stub_tmp.mkdir()
-            env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin", TMPDIR=str(stub_tmp), E2E_JOBS="4")
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:/usr/bin:/bin",
+                TMPDIR=str(stub_tmp),
+                E2E_JOBS="4",
+                ARTEL_E2E_KILL_GRACE_S="0.25",
+            )
             env.pop("ARTEL_TEST_BIN_DIR", None)
 
             # Failure in a non-last suite must fail scripts/e2e cleanly and
@@ -507,9 +634,12 @@ class BuildTests(unittest.TestCase):
                 import sys
                 from pathlib import Path
                 args = sys.argv[1:]
-                out = args[args.index("-o") + 1]
+                out_idx = args.index("-o")
+                out = args[out_idx + 1]
+                pkgs = [a for a in args[out_idx + 2:] if a.startswith("./")]
                 if out.endswith("/"):
-                    Path(out, "artelctl").write_text("stub")
+                    for pkg in pkgs:
+                        Path(out, Path(pkg).name).write_text("stub")
                 else:
                     Path(out).write_text("stub")
             """))
@@ -545,6 +675,49 @@ class BuildTests(unittest.TestCase):
             self.assertTrue((build_only / "arteld").exists())
             self.assertTrue((build_only / "artelctl").exists())
             self.assertEqual(sentinel.read_text(), "outer-sentinel")
+
+            # Ambient ARTEL_TEST_BIN_CACHE must be ignored (only explicit --from-cache reuses binaries).
+            stale_cache = temp / "stale-cache"
+            stale_cache.mkdir(mode=0o700)
+            for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
+                p = stale_cache / name
+                p.write_text("stale-poison")
+                p.chmod(0o700)
+            fresh_dir = temp / "fresh-dir"
+            fresh_dir.mkdir(mode=0o700)
+            res_amb = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--build-only", str(fresh_dir)],
+                cwd=ROOT, env=dict(env, ARTEL_TEST_BIN_CACHE=str(stale_cache)),
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(res_amb.returncode, 0, res_amb.stderr)
+            self.assertEqual((fresh_dir / "arteld").read_text(), "stub")
+
+            # Explicit --from-cache hardlinks verified 0700 cache binaries without invoking go build.
+            cached_out = temp / "from-cache-dir"
+            cached_out.mkdir(mode=0o700)
+            res_fc = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(stale_cache), "--build-only", str(cached_out)],
+                cwd=ROOT, env=dict(os.environ, PATH="/usr/bin:/bin", TMPDIR=str(temp)),
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(res_fc.returncode, 0, res_fc.stderr)
+            self.assertEqual((cached_out / "arteld").read_text(), "stale-poison")
+
+            # Non-0700 cache directory must fail closed.
+            bad_cache = temp / "bad-cache"
+            bad_cache.mkdir(mode=0o755)
+            bad_cache.chmod(0o755)
+            for name in ("arteld", "artelctl", "arteltui", "artel", "tlsfixture"):
+                p = bad_cache / name
+                p.write_text("bad")
+                p.chmod(0o700)
+            res_bad_cache = subprocess.run(
+                [str(ROOT / "scripts/with-test-binaries"), "--from-cache", str(bad_cache), "--build-only", str(temp / "bad-out")],
+                cwd=ROOT, env=dict(os.environ, PATH="/usr/bin:/bin", TMPDIR=str(temp)),
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertNotEqual(res_bad_cache.returncode, 0)
 
     def test_go_ci_runs_full_package_suite_in_both_modes_without_vm(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

@@ -938,13 +938,30 @@ func runNoLoadTempFailConfigVsMissingModelDistinctTest(t *testing.T, cli string)
 	assertMainRepoUntouched(t, p2.RootPath, base2)
 }
 
-func TestACPWorkerMissingModelOptionExclusionsAndTempFailBudget(t *testing.T) {
-	cli := buildFixtureCLI(t)
-	t.Run("first_run_blocks_without_retry", func(t *testing.T) { runFirstRunMissingModelBlocksTest(t, cli) })
-	t.Run("changed_profile_blocks_without_retry", func(t *testing.T) { runChangedProfileMissingModelBlocksTest(t, cli) })
-	t.Run("profile_changed_between_missing_model_retry_blocks", func(t *testing.T) { runProfileChangedBetweenMissingModelRetryBlocksTest(t, cli) })
-	t.Run("standalone_tempfail_allows_profile_change", func(t *testing.T) { runStandaloneTempFailAllowsProfileChangeTest(t, cli) })
-	t.Run("no_load_tempfail_config_vs_missing_model_distinct", func(t *testing.T) { runNoLoadTempFailConfigVsMissingModelDistinctTest(t, cli) })
-	t.Run("tempfail_then_missing_model_recovers_in_shared_budget", func(t *testing.T) { runTempFailThenMissingModelRecoversTest(t, cli) })
-	t.Run("tempfail_twice_exhausts_budget_before_missing_model", func(t *testing.T) { runTempFailTwiceExhaustsBeforeMissingModelTest(t, cli) })
+func TestACPWorkerMissingModelFirstRunBlocksWithoutRetry(t *testing.T) {
+	runFirstRunMissingModelBlocksTest(t, buildFixtureCLI(t))
+}
+
+func TestACPWorkerMissingModelChangedProfileBlocksWithoutRetry(t *testing.T) {
+	runChangedProfileMissingModelBlocksTest(t, buildFixtureCLI(t))
+}
+
+func TestACPWorkerMissingModelProfileChangedBetweenRetryBlocks(t *testing.T) {
+	runProfileChangedBetweenMissingModelRetryBlocksTest(t, buildFixtureCLI(t))
+}
+
+func TestACPWorkerMissingModelStandaloneTempFailAllowsProfileChange(t *testing.T) {
+	runStandaloneTempFailAllowsProfileChangeTest(t, buildFixtureCLI(t))
+}
+
+func TestACPWorkerMissingModelNoLoadTempFailConfigDistinct(t *testing.T) {
+	runNoLoadTempFailConfigVsMissingModelDistinctTest(t, buildFixtureCLI(t))
+}
+
+func TestACPWorkerMissingModelTempFailThenMissingModelRecoversInSharedBudget(t *testing.T) {
+	runTempFailThenMissingModelRecoversTest(t, buildFixtureCLI(t))
+}
+
+func TestACPWorkerMissingModelTempFailTwiceExhaustsBudgetBeforeMissingModel(t *testing.T) {
+	runTempFailTwiceExhaustsBeforeMissingModelTest(t, buildFixtureCLI(t))
 }

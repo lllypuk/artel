@@ -45,10 +45,12 @@ func newCLIResultHarness(t *testing.T) *cliResultHarness {
 	t.Cleanup(cancel)
 	root := t.TempDir()
 	binary := filepath.Join(root, "arteld")
-	// #nosec G204 -- Builds the daemon from this source into a test-private path.
-	build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+root+" -X main.legacyAddress=127.0.0.1:0", "-o", binary, "../arteld")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v: %s", err, output)
+	if !reuseCachedTestBinary("arteld", binary, root) {
+		// #nosec G204 -- Builds the daemon from this source into a test-private path.
+		build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+root+" -X main.legacyAddress=127.0.0.1:0", "-o", binary, "../arteld")
+		if output, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build daemon: %v: %s", err, output)
+		}
 	}
 	home := filepath.Join(root, "home")
 	if err := os.Mkdir(home, 0o700); err != nil {

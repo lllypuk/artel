@@ -22,7 +22,7 @@
     "lint": "tsc --noEmit --noUnusedLocals --noUnusedParameters --noFallthroughCasesInSwitch",
     "unit": "node --experimental-strip-types --test tests/*.test.ts",
     "probe": "python3 -B tests/pty_probe.py",
-    "check": "npm run preflight && npm run lint && npm run typecheck && npm run unit && npm run build && npm run probe"
+    "check": "node tests/run_check.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.5.2",

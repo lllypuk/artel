@@ -13,7 +13,6 @@ import (
 	"uuid"
 
 	"github.com/getkin/kin-openapi/openapi3filter"
-	"github.com/getkin/kin-openapi/routers/legacy"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -125,11 +124,7 @@ func checkRequestContract(t *testing.T, r *http.Request) {
 	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
-	router, err := legacy.NewRouter(contract(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	route, params, err := router.FindRoute(r)
+	route, params, err := contractRouter(t).FindRoute(r)
 	if err != nil {
 		t.Fatal(err)
 	}

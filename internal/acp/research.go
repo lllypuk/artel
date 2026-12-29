@@ -515,6 +515,7 @@ func researchSupervisorEntrypoint() {
 		os.Exit(127)
 	}
 	lifetimeTail := io.MultiReader(dec.Buffered(), lifetime)
+	clearSupervisorTestEnv()
 	started := startResearchAdapter(payload.Executable, payload.Command)
 	adapter, exitCode := started.proc, started.exitCode
 	if exitCode != 0 {
@@ -575,7 +576,7 @@ func runSupervisedResearch(ctx context.Context, t ResearchTurn, maxOutput int) (
 	cmd := exec.Command("/proc/self/exe") //nolint:noctx // Close the lifetime writer to cancel; the supervisor must survive to reap children.
 	cmd.Args[0] = researchSupervisorName
 	cmd.Dir = t.Workspace
-	cmd.Env = researchEnvironment(t.HomeDir, t.TempDir)
+	cmd.Env = supervisorChildEnv(researchEnvironment(t.HomeDir, t.TempDir))
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 	cmd.ExtraFiles = []*os.File{reader, statusW}
 	if t.CleanupLock != nil {

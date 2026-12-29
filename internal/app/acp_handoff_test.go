@@ -593,30 +593,86 @@ func finishHandoffManualContinuation(t *testing.T, h handoffWorkerFixture, cardI
 // requests, active reviews, binding changes, missing end_turn and prompt errors
 // could publish a server fact or suppress the single old block; manual owner
 // continuation must remain usable without duplicates.
-func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
+type handoffNegativeCase struct {
+	name     string
+	scenario string
+	pause    bool
+	act      func(t *testing.T, h handoffWorkerFixture) func()
+}
+
+func runHandoffNegativeCases(t *testing.T, cases []handoffNegativeCase) {
+	t.Helper()
 	cli := buildFixtureCLI(t)
-	for _, tc := range []struct {
-		name     string
-		scenario string
-		pause    bool
-		act      func(t *testing.T, h handoffWorkerFixture) func()
-	}{
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupHandoffWorker(t, tc.scenario, cli)
+			startHandoffWorker(t, h.w)
+			var restore func()
+			if tc.pause {
+				waitHandoffFile(t, filepath.Join(h.scenarioDir, "ready"))
+				if tc.act != nil {
+					restore = tc.act(t, h)
+				}
+				touchHandoffFile(t, filepath.Join(h.scenarioDir, "release"))
+			}
+			turns := assertHandoffOldBlock(t, h)
+			if restore != nil {
+				restore()
+			}
+			if tc.scenario == "dirty_start" {
+				if count := handoffDBCount(t, h.f.path, "SELECT count(*) FROM acp_turn_starts WHERE request_id=?", h.reqID); count != 0 {
+					t.Fatalf("dirty start tree must not record a turn start snapshot, got %d", count)
+				}
+			}
+			if tc.scenario == "dirty_tree" {
+				if _, err := os.Stat(filepath.Join(h.wtDir, "dirty-after-commit.txt")); err != nil {
+					t.Fatalf("dirty worktree file was cleaned: %v", err)
+				}
+			}
+			finishHandoffManualContinuation(t, h, *turns[1].CardID)
+			assertHandoffMainRepoUntouched(t, h)
+		})
+	}
+}
+
+func TestHandoffRecoveryWorkerRejectsPermissionAndToolFailures(t *testing.T) {
+	runHandoffNegativeCases(t, []handoffNegativeCase{
 		{name: "permission_denied", scenario: "permission_denied"},
 		{name: "permission_casefold", scenario: "permission_casefold"},
 		{name: "tool_failure", scenario: "tool_failure"},
 		{name: "tool_failure_casefold", scenario: "tool_failure_casefold"},
+	})
+}
+
+func TestHandoffRecoveryWorkerRejectsAdapterExitAndSignals(t *testing.T) {
+	runHandoffNegativeCases(t, []handoffNegativeCase{
 		{name: "adapter_exit_nonzero", scenario: "adapter_exit_nonzero"},
 		{name: "adapter_abort", scenario: "adapter_abort"},
 		{name: "adapter_sigkill", scenario: "adapter_sigkill"},
 		{name: "adapter_sigpipe", scenario: "adapter_sigpipe"},
+	})
+}
+
+func TestHandoffRecoveryWorkerRejectsStopTransitionAndCardMismatch(t *testing.T) {
+	runHandoffNegativeCases(t, []handoffNegativeCase{
 		{name: "ambiguous_stop", scenario: "ambiguous_stop"},
 		{name: "no_transition", scenario: "no_transition"},
 		{name: "foreign_card", scenario: "foreign_card"},
+		{name: "end_turn_missing", scenario: "end_turn_missing"},
+		{name: "prompt_error", scenario: "prompt_error"},
+	})
+}
+
+func TestHandoffRecoveryWorkerRejectsDirtyTreesAndRollback(t *testing.T) {
+	runHandoffNegativeCases(t, []handoffNegativeCase{
 		{name: "dirty_start", scenario: "dirty_start"},
 		{name: "dirty_tree", scenario: "dirty_tree"},
 		{name: "no_commit_rollback", scenario: "no_commit_rollback"},
-		{name: "end_turn_missing", scenario: "end_turn_missing"},
-		{name: "prompt_error", scenario: "prompt_error"},
+	})
+}
+
+func TestHandoffRecoveryWorkerRejectsMidTurnCardFilterAndLockDrift(t *testing.T) {
+	runHandoffNegativeCases(t, []handoffNegativeCase{
 		{name: "card_changed", scenario: "card_changed", pause: true, act: func(t *testing.T, h handoffWorkerFixture) func() {
 			cardID := handoffRunningDeveloper(t, h)
 			handoffDBExec(t, h.f.path, `UPDATE request_cards SET record=json_set(record,'$.version',json_extract(record,'$.version')+1) WHERE request_id=? AND id=?`, h.reqID, cardID)
@@ -650,6 +706,11 @@ func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
 				}
 			}
 		}},
+	})
+}
+
+func TestHandoffRecoveryWorkerRejectsOwnerCloseReviewAndBindingDrift(t *testing.T) {
+	runHandoffNegativeCases(t, []handoffNegativeCase{
 		{name: "owner_during_turn", scenario: "owner_during_turn", pause: true, act: func(t *testing.T, h handoffWorkerFixture) func() {
 			cardID := handoffRunningDeveloper(t, h)
 			if _, err := h.f.s.MutateRequest(t.Context(), store.RequestTarget{
@@ -680,36 +741,7 @@ func TestHandoffRecoveryWorkerRejectsNegativeOutcomes(t *testing.T) {
 				handoffDBExec(t, h.f.path, `UPDATE request_workspaces SET project_root=? WHERE request_id=?`, original, h.reqID)
 			}
 		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := setupHandoffWorker(t, tc.scenario, cli)
-			startHandoffWorker(t, h.w)
-			var restore func()
-			if tc.pause {
-				waitHandoffFile(t, filepath.Join(h.scenarioDir, "ready"))
-				if tc.act != nil {
-					restore = tc.act(t, h)
-				}
-				touchHandoffFile(t, filepath.Join(h.scenarioDir, "release"))
-			}
-			turns := assertHandoffOldBlock(t, h)
-			if restore != nil {
-				restore()
-			}
-			if tc.scenario == "dirty_start" {
-				if count := handoffDBCount(t, h.f.path, "SELECT count(*) FROM acp_turn_starts WHERE request_id=?", h.reqID); count != 0 {
-					t.Fatalf("dirty start tree must not record a turn start snapshot, got %d", count)
-				}
-			}
-			if tc.scenario == "dirty_tree" {
-				if _, err := os.Stat(filepath.Join(h.wtDir, "dirty-after-commit.txt")); err != nil {
-					t.Fatalf("dirty worktree file was cleaned: %v", err)
-				}
-			}
-			finishHandoffManualContinuation(t, h, *turns[1].CardID)
-			assertHandoffMainRepoUntouched(t, h)
-		})
-	}
+	})
 }
 
 func runHandoffRaceScenario(t *testing.T, cli, scenario string, interleave func(t *testing.T, h handoffWorkerFixture)) {

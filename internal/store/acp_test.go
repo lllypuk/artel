@@ -1347,29 +1347,62 @@ func TestReviewFlowDependenciesReadyDenseDAGAndCycles(t *testing.T) {
 
 	// Build a dense 26-card DAG: card i depends on all cards 0..i-1.
 	// With UNION ALL this would enumerate 2^25 - 1 = 33,554,431 paths.
+	// Seed the 25 accepted prerequisite cards in one transaction to avoid 100
+	// setup round-trips while keeping the exact 26-card dense DAG structure.
 	const prereqCount = 25
 	cardIDs := make([]string, 0, prereqCount+1)
-	for i := range prereqCount + 1 {
+	tx, err := b.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range prereqCount {
+		id := uuid.NewV4().String()
+		sha := fmt.Sprintf("%040x", i+1)
 		deps := slices.Clone(cardIDs)
-		id := b.act(req, domain.Coordinator, "", "add-card", RequestInput{
-			Title:     fmt.Sprintf("Dense-%02d", i),
-			DependsOn: deps,
-		})
+		pins := make([]domain.CardDependencyAcceptance, len(deps))
+		for j, depID := range deps {
+			pins[j] = domain.CardDependencyAcceptance{CardID: depID, Version: 4, Revision: fmt.Sprintf("%040x", j+1)}
+		}
+		card := domain.RequestCard{
+			ID:           id,
+			RequestID:    req,
+			Title:        fmt.Sprintf("Dense-%02d", i),
+			Developer:    id,
+			DependsOn:    deps,
+			State:        "review",
+			ReviewStatus: domain.CardReviewStatusAccepted,
+			ReviewRound:  1,
+			Revision:     sha,
+			Version:      4,
+			Acceptance: &domain.CardAcceptance{
+				Version:      4,
+				Revision:     sha,
+				Author:       domain.Coordinator,
+				Reason:       "accepted",
+				AcceptedAt:   "2026-12-24T12:00:00Z",
+				Dependencies: pins,
+			},
+		}
+		raw, err := json.Marshal(card)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(t.Context(), "INSERT INTO request_cards(id,request_id,record,created_at) VALUES(?,?,?,?)", id, req, string(raw), "2026-12-24T12:00:00Z"); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
 		cardIDs = append(cardIDs, id)
 	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	target := b.act(req, domain.Coordinator, "", "add-card", RequestInput{
+		Title:     fmt.Sprintf("Dense-%02d", prereqCount),
+		DependsOn: slices.Clone(cardIDs),
+	})
 	b.end(coord)
 
-	for i := range prereqCount {
-		id := cardIDs[i]
-		sha := fmt.Sprintf("%040x", i+1)
-		b.act(req, id, id, "move", RequestInput{State: "development", ExpectedVersion: 1})
-		b.act(req, id, id, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
-		b.act(req, domain.Coordinator, id, "move", RequestInput{
-			State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
-		})
-	}
-
-	target := cardIDs[prereqCount]
 	start := time.Now()
 	assertDepsReadyParity(t, b.Store, req, target, true, "25-card dense DAG")
 	// 15s allows for pure-Go SQLite under -race CPU contention (~2.6s) while

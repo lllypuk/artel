@@ -7,16 +7,12 @@ import (
 	"uuid"
 
 	"github.com/getkin/kin-openapi/openapi3filter"
-	"github.com/getkin/kin-openapi/routers/legacy"
 
 	"github.com/lllypuk/artel/internal/app"
 )
 
 func TestOpenAPITechOpProfileOnlyAllowedForCandidateCheck(t *testing.T) {
-	router, err := legacy.NewRouter(contract(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := contractRouter(t)
 	reqID := uuid.NewV4().String()
 	cardID := uuid.NewV4().String()
 	rev := "1111111111111111111111111111111111111111"

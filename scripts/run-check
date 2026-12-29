@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Unified check orchestrator for `make check`.
+
+Scrubs ambient internal test cache/template variables at entry, builds one
+single-run private `artel_e2e` binary cache and one `@artel/pi-observer` bundle
+before consumers start, overlaps independent lint/build/py_unit/observer/E2E
+branches with bounded concurrency, then runs standard and race Go test suites
+without CPU-starving E2E PTY timers. Verifies every scheduled step actually
+executed, propagates any step failure, and cleans up all child process groups
+and temporary directories on SIGINT/SIGTERM.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import math
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+SCRUB_ENV_VARS = (
+    "ARTEL_TEST_BIN_DIR",
+    "ARTEL_TEST_BIN_CACHE",
+    "ARTEL_TEST_BLANK_DB",
+    "ARTEL_TEST_BLANK_DB_SHA256",
+    "ARTEL_GENERATE_BLANK_DB",
+)
+
+
+def _finite_nonneg_float_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return val
+
+
+KILL_GRACE_S = _finite_nonneg_float_env("ARTEL_CHECK_KILL_GRACE_S", 5.0)
+
+
+def resolve_e2e_jobs():
+    raw = os.environ.get("E2E_JOBS")
+    if raw is None or raw.strip() == "":
+        cpus = os.cpu_count() or 4
+        return min(max(4, cpus), 12)
+    try:
+        n = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"E2E_JOBS must be a positive integer, got {raw!r}") from exc
+    if n < 1:
+        raise ValueError(f"E2E_JOBS must be >= 1, got {raw!r}")
+    return n
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class ManagedStep:
+    def __init__(self, proc):
+        self.proc = proc
+        self.pgid = proc.pid
+        self._lock = threading.Lock()
+        self._terminating = False
+        self._done = threading.Event()
+
+    def terminate(self, grace_s=KILL_GRACE_S):
+        with self._lock:
+            if self._terminating:
+                owner = False
+            else:
+                self._terminating = True
+                owner = True
+        if not owner:
+            self._done.wait()
+            return
+        try:
+            self.proc.poll()
+            if self.proc.returncode is not None and not group_alive(self.pgid):
+                return
+            try:
+                os.killpg(self.pgid, signal.SIGTERM)
+            except OSError:
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                self.proc.poll()
+                if self.proc.returncode is not None and not group_alive(self.pgid):
+                    break
+                time.sleep(0.05)
+            self.proc.poll()
+            if self.proc.returncode is None or group_alive(self.pgid):
+                try:
+                    os.killpg(self.pgid, signal.SIGKILL)
+                except OSError:
+                    if self.proc.poll() is None:
+                        try:
+                            self.proc.kill()
+                        except OSError:
+                            pass
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            self._done.set()
+
+
+class CheckSupervisor:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs = set()
+        self._aborted = False
+        self._cancel_signum = 0
+        self._closed = False
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._watcher = threading.Thread(target=self._watch_cancel, daemon=True)
+        self._watcher.start()
+        self._prev_int = signal.signal(signal.SIGINT, self._on_signal)
+        self._prev_term = signal.signal(signal.SIGTERM, self._on_signal)
+
+    def _on_signal(self, signum, _frame):
+        if self._cancel_signum == 0:
+            self._cancel_signum = signum
+        try:
+            os.write(self._wake_w, b"x")
+        except OSError:
+            pass
+
+    def _watch_cancel(self):
+        sel = selectors.DefaultSelector()
+        sel.register(self._wake_r, selectors.EVENT_READ)
+        try:
+            while not self._closed:
+                if not sel.select(timeout=0.5):
+                    continue
+                try:
+                    os.read(self._wake_r, 64)
+                except OSError:
+                    pass
+                if self._cancel_signum != 0:
+                    self.abort_all()
+                    return
+        finally:
+            sel.close()
+
+    @property
+    def cancel_signum(self):
+        return self._cancel_signum
+
+    def is_aborted(self):
+        return self._aborted or self._cancel_signum != 0
+
+    def run_cmd(self, cmd, *, cwd, env, log_path=None):
+        t0 = time.monotonic()
+        log_file = open(log_path, "wb") if log_path is not None else None
+        try:
+            with self._lock:
+                if self._aborted or self._cancel_signum != 0:
+                    self._aborted = True
+                    return 128 + (self._cancel_signum or signal.SIGTERM), 0.0
+                stdout = log_file if log_file is not None else None
+                stderr = subprocess.STDOUT if log_file is not None else None
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    env=env,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start_new_session=True,
+                )
+                ms = ManagedStep(proc)
+                self._procs.add(ms)
+            try:
+                while proc.poll() is None:
+                    if self.is_aborted():
+                        ms.terminate()
+                        break
+                    time.sleep(0.05)
+                if self.is_aborted():
+                    ms.terminate()
+                rc = proc.wait()
+                if group_alive(ms.pgid):
+                    ms.terminate(grace_s=0.5)
+            finally:
+                with self._lock:
+                    self._procs.discard(ms)
+            elapsed = time.monotonic() - t0
+            if self.is_aborted():
+                return 128 + (self._cancel_signum or signal.SIGTERM), elapsed
+            return rc, elapsed
+        finally:
+            if log_file is not None:
+                log_file.close()
+
+    def abort_all(self):
+        with self._lock:
+            self._aborted = True
+            procs = list(self._procs)
+        if not procs:
+            return
+        threads = [threading.Thread(target=ms.terminate, daemon=True) for ms in procs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    def close(self):
+        signal.signal(signal.SIGINT, self._prev_int)
+        signal.signal(signal.SIGTERM, self._prev_term)
+        self._closed = True
+        try:
+            os.write(self._wake_w, b"c")
+        except OSError:
+            pass
+        self._watcher.join(timeout=2.0)
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def build_clean_env():
+    env = dict(os.environ)
+    for var in SCRUB_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
+def build_check_plan(root, bin_cache, lint_bin):
+    """Single source of truth for all executable steps in `make check`."""
+    return {
+        "preflight": [
+            ("preflight", [str(root / "scripts/preflight")]),
+            ("preflight-observer", [str(root / "scripts/preflight"), "--observer"]),
+        ],
+        "observer_build": ("observer-build", ["npm", "--prefix", "integrations/pi-observer", "run", "build"]),
+        "bin_cache": ("bin-cache", [str(root / "scripts/with-test-binaries"), "--build-cache", str(bin_cache)]),
+        "fast": [
+            ("lint", [
+                "sh", "-eu", "-c",
+                'bad="$(gofmt -l cmd internal)"; if [ -n "$bad" ]; then printf "%s\\n" "$bad"; exit 1; fi; exec "$1" run ./...',
+                "_", lint_bin,
+            ]),
+            ("build", [
+                "sh", "-eu", "-c",
+                'mkdir -p build/bin && exec go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./cmd/artel-efficiency',
+            ]),
+            ("py_unit", ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]),
+        ],
+        "observer_check": ("observer-check", [
+            "sh", "-eu", "-c",
+            'node integrations/pi-observer/tests/run_check.mjs --prebuilt && '
+            'go test ./internal/api -run "^TestObserverOpenAPI$" -count=1',
+        ]),
+        "e2e": [
+            ("test-e2e", [str(root / "scripts/e2e"), "--from-cache", str(bin_cache)]),
+            ("test-callbacks-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
+                                    "python3", "-B", "tests/e2e/callbacks_acceptance.py"]),
+            ("test-notifications-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
+                                        "python3", "-B", "tests/e2e/notifications_acceptance.py"]),
+            ("test-tui-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
+                              "python3", "-B", "tests/e2e/tui_acceptance.py"]),
+            ("test-acp-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
+                              "python3", "-B", "tests/e2e/acp_acceptance.py"]),
+            ("test-block-reactions-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
+                                          "python3", "-B", "tests/e2e/block_reactions_acceptance.py"]),
+            ("test-stats-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
+                                "python3", "-B", "tests/e2e/stats_acceptance.py"]),
+        ],
+        "go_race": ("test-race", ["python3", "-B", str(root / "scripts/run-go-tests"), "--race", "--timeout", "20m",
+                                  "--bin-cache", str(bin_cache), "./..."]),
+    }
+
+
+def plan_targets(plan):
+    """Derive the ordered public target names directly from the executable plan."""
+    names = [name for name, _ in plan["fast"]]
+    names.append(plan["go_race"][0])
+    names.append(plan["observer_check"][0])
+    for name, _ in plan["e2e"]:
+        names.append(name)
+    return names
+
+
+def _summary_note(name, log_path):
+    if not log_path.exists():
+        return ""
+    lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    if name == "py_unit":
+        ran = next((ln for ln in reversed(lines) if ln.startswith("Ran ")), "")
+        return f" [{ran}]" if ran else ""
+    if name == "lint":
+        return f" [{lines[-1]}]" if lines else ""
+    return ""
+
+
+def run_step_logged(supervisor, name, cmd, cwd, env, log_dir):
+    log_path = log_dir / f"{name}.log"
+    rc, elapsed = supervisor.run_cmd(cmd, cwd=cwd, env=env, log_path=log_path)
+    return name, rc, elapsed, log_path
+
+
+def run_parallel_steps(supervisor, specs, cwd, env, log_dir, max_workers):
+    """Run (name, cmd) steps concurrently; always wait for all and return results dict."""
+    results = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(specs)))) as pool:
+        futs = {
+            pool.submit(run_step_logged, supervisor, name, cmd, cwd, env, log_dir): name
+            for name, cmd in specs
+        }
+        for fut in as_completed(futs):
+            name, rc, elapsed, log_path = fut.result()
+            results[name] = (rc, elapsed, log_path)
+            tag = "ok  " if rc == 0 else "FAIL"
+            print(f"[check] {tag} {name} ({elapsed:.2f}s){_summary_note(name, log_path)}", flush=True)
+    return results
+
+
+def verify_and_flush_results(expected_order, results):
+    """Fail closed if any expected step failed OR was never executed."""
+    failed_rc = 0
+    for name in expected_order:
+        if name not in results:
+            sys.stderr.write(f"\n--- FAIL check step {name} (not executed) ---\n")
+            sys.stderr.flush()
+            if failed_rc == 0:
+                failed_rc = 1
+            continue
+        rc, _elapsed, log_path = results[name]
+        if rc != 0:
+            sys.stderr.write(f"\n--- FAIL check step {name} (rc={rc}) ---\n")
+            if log_path.exists():
+                sys.stderr.write(log_path.read_text(encoding="utf-8", errors="replace"))
+            sys.stderr.flush()
+            if failed_rc == 0:
+                failed_rc = rc
+    return failed_rc
+
+
+def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
+    lint_bin = env.get("GOLANGCI_LINT", "").strip() or "golangci-lint"
+    overall_start = time.monotonic()
+    supervisor = CheckSupervisor()
+    run_dir = Path(tempfile.mkdtemp(prefix="artel-check-")).resolve()
+    os.chmod(run_dir, 0o700)
+    bin_cache = run_dir / "bin-cache"
+    bin_cache.mkdir(mode=0o700)
+    log_dir = run_dir / "logs"
+    log_dir.mkdir(mode=0o700)
+
+    try:
+        plan = plan_builder(root, bin_cache, lint_bin)
+
+        # 1. Preflight base + observer toolchains first.
+        pre_specs = plan["preflight"]
+        pre_res = run_parallel_steps(supervisor, pre_specs, root, env, log_dir, max_workers=len(pre_specs))
+        if supervisor.is_aborted():
+            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+        rc = verify_and_flush_results([n for n, _ in pre_specs], pre_res)
+        if rc != 0:
+            return rc
+
+        obs_build_name, obs_build_cmd = plan["observer_build"]
+        bin_cache_name, bin_cache_cmd = plan["bin_cache"]
+        obs_check_name, obs_check_cmd = plan["observer_check"]
+        e2e_specs = plan["e2e"]
+        go_race_name, go_race_cmd = plan["go_race"]
+
+        # Sequential mode when E2E_JOBS=1.
+        if e2e_jobs == 1:
+            seq_steps = [
+                *plan["fast"],
+                (bin_cache_name, bin_cache_cmd),
+                (go_race_name, go_race_cmd),
+                (obs_build_name, obs_build_cmd),
+                (obs_check_name, obs_check_cmd),
+                *e2e_specs,
+            ]
+            for name, cmd in seq_steps:
+                step_rc, elapsed = supervisor.run_cmd(cmd, cwd=root, env=env)
+                tag = "ok  " if step_rc == 0 else "FAIL"
+                print(f"[check] {tag} {name} ({elapsed:.2f}s)", flush=True)
+                if step_rc != 0:
+                    return step_rc
+            print(f"[check] all checks passed in {time.monotonic() - overall_start:.1f}s", flush=True)
+            return 0
+
+        # Parallel mode:
+        # Prep shared fixtures (observer-build + bin-cache) first without CPU contention
+        # so the 20s-TTL test-e2e critical path starts at ~t=0.7s alongside fast checks.
+        prep_specs = [(obs_build_name, obs_build_cmd), (bin_cache_name, bin_cache_cmd)]
+        prep_res = run_parallel_steps(supervisor, prep_specs, root, env, log_dir, max_workers=2)
+        if supervisor.is_aborted():
+            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+        rc = verify_and_flush_results([n for n, _ in prep_specs], prep_res)
+        if rc != 0:
+            return rc
+
+        # Phase 1: run lint, build, py_unit, observer-check, and all 7 E2E suites concurrently.
+        p1_results = {}
+        p1_order = [
+            *[n for n, _ in plan["fast"]],
+            obs_check_name,
+            *[n for n, _ in e2e_specs],
+        ]
+        e2e_env = dict(env, E2E_JOBS=str(min(e2e_jobs, 12)))
+        e2e_sem = threading.Semaphore(e2e_jobs)
+        phase1_workers = max(8, min(16, e2e_jobs + 4))
+
+        def run_e2e_bounded(name, cmd, step_env):
+            with e2e_sem:
+                return run_step_logged(supervisor, name, cmd, root, step_env, log_dir)
+
+        with ThreadPoolExecutor(max_workers=phase1_workers) as pool:
+            pending = {}
+
+            def submit_step(name, cmd, step_env=env, bounded_e2e=False):
+                if bounded_e2e:
+                    fut = pool.submit(run_e2e_bounded, name, cmd, step_env)
+                else:
+                    fut = pool.submit(run_step_logged, supervisor, name, cmd, root, step_env, log_dir)
+                pending[fut] = name
+
+            # Launch longest-tail test-e2e first so its 20s stale TTL starts immediately.
+            for ename, ecmd in e2e_specs:
+                submit_step(ename, ecmd, step_env=e2e_env, bounded_e2e=True)
+            submit_step(obs_check_name, obs_check_cmd)
+            for fname, fcmd in plan["fast"]:
+                submit_step(fname, fcmd)
+
+            while pending:
+                done = next(as_completed(pending))
+                pending.pop(done)
+                name, step_rc, elapsed, log_path = done.result()
+                p1_results[name] = (step_rc, elapsed, log_path)
+                tag = "ok  " if step_rc == 0 else "FAIL"
+                print(f"[check] {tag} {name} ({elapsed:.2f}s){_summary_note(name, log_path)}", flush=True)
+
+        if supervisor.is_aborted():
+            return 128 + (supervisor.cancel_signum or signal.SIGTERM)
+        rc = verify_and_flush_results(p1_order, p1_results)
+        if rc != 0:
+            return rc
+
+        # Phase 2: Full Go test suite under -race (100% of Artel code + stdlib under -race;
+        # standard `make test` remains available for `make lint test` and CI).
+        step_rc, elapsed = supervisor.run_cmd(go_race_cmd, cwd=root, env=env)
+        tag = "ok  " if step_rc == 0 else "FAIL"
+        print(f"[check] {tag} {go_race_name} ({elapsed:.2f}s)", flush=True)
+        if step_rc != 0:
+            return step_rc
+
+        print(f"[check] all checks passed in {time.monotonic() - overall_start:.1f}s", flush=True)
+        return 0
+    finally:
+        supervisor.abort_all()
+        supervisor.close()
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run full Artel verification suite (`make check`).")
+    parser.add_argument("--dry-run", action="store_true", help="Print scheduled check targets and exit.")
+    args = parser.parse_args(argv)
+
+    root = Path(__file__).resolve().parent.parent
+    env = build_clean_env()
+    if args.dry_run:
+        lint_bin = env.get("GOLANGCI_LINT", "").strip() or "golangci-lint"
+        plan = build_check_plan(root, Path("/nonexistent/bin-cache"), lint_bin)
+        for target in plan_targets(plan):
+            print(target)
+        return 0
+
+    try:
+        e2e_jobs = resolve_e2e_jobs()
+    except ValueError as exc:
+        sys.stderr.write(f"scripts/run-check: {exc}\n")
+        return 2
+
+    os.chdir(root)
+    return execute_check(root, env, e2e_jobs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

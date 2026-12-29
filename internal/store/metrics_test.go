@@ -3982,7 +3982,73 @@ func TestMetricsReviewFlowDenseDAGAndCycleRejection(t *testing.T) {
 		b.act(r, domain.Coordinator, "", "start", RequestInput{})
 		const prereqCount = 25
 		cardIDs := make([]string, 0, prereqCount+1)
-		for i := range prereqCount + 1 {
+		// Seed the first 24 accepted prerequisite cards and their transitions in
+		// one transaction so setup stays fast while preserving the exact 26-card
+		// dense DAG (2^25 paths) and transition timestamps.
+		tx, err := b.db.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range prereqCount - 1 {
+			id := uuid.NewV4().String()
+			sha := fmt.Sprintf("%040x", i+1)
+			deps := slices.Clone(cardIDs)
+			pins := make([]domain.CardDependencyAcceptance, len(deps))
+			for j, depID := range deps {
+				pins[j] = domain.CardDependencyAcceptance{CardID: depID, Version: 4, Revision: fmt.Sprintf("%040x", j+1)}
+			}
+			base := int64(10 + i*3)
+			card := domain.RequestCard{
+				ID:           id,
+				RequestID:    r,
+				Title:        fmt.Sprintf("Dense-%02d", i),
+				Developer:    id,
+				DependsOn:    deps,
+				State:        "review",
+				ReviewStatus: domain.CardReviewStatusAccepted,
+				ReviewRound:  1,
+				Revision:     sha,
+				Version:      4,
+				Acceptance: &domain.CardAcceptance{
+					Version:      4,
+					Revision:     sha,
+					Author:       domain.Coordinator,
+					Reason:       "accepted",
+					AcceptedAt:   tsStr(base + 2),
+					Dependencies: pins,
+				},
+			}
+			raw, err := json.Marshal(card)
+			if err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(t.Context(), "INSERT INTO request_cards(id,request_id,record,created_at) VALUES(?,?,?,?)", id, r, string(raw), tsStr(1)); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			transitions := []domain.CardTransition{
+				{CardID: id, From: "planned", To: "development", Action: domain.CardTransitionActionStart, Author: id, CreatedAt: tsStr(base)},
+				{CardID: id, From: "development", To: "review", Action: domain.CardTransitionActionSubmit, Revision: sha, Author: id, CreatedAt: tsStr(base + 1)},
+				{CardID: id, From: "review", To: "review", Action: domain.CardTransitionActionAccept, Revision: sha, Reason: "accepted", Author: domain.Coordinator, CreatedAt: tsStr(base + 2)},
+			}
+			for _, tr := range transitions {
+				trRaw, err := json.Marshal(tr)
+				if err != nil {
+					_ = tx.Rollback()
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(t.Context(), "INSERT INTO request_transitions(request_id,card_id,record) VALUES(?,?,?)", r, id, string(trRaw)); err != nil {
+					_ = tx.Rollback()
+					t.Fatal(err)
+				}
+			}
+			cardIDs = append(cardIDs, id)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		for i := prereqCount - 1; i < prereqCount+1; i++ {
 			deps := slices.Clone(cardIDs)
 			id := b.act(r, domain.Coordinator, "", "add-card", RequestInput{
 				Title:     fmt.Sprintf("Dense-%02d", i),
@@ -3991,16 +4057,6 @@ func TestMetricsReviewFlowDenseDAGAndCycleRejection(t *testing.T) {
 			cardIDs = append(cardIDs, id)
 		}
 		b.end(c1)
-
-		for i := range prereqCount - 1 {
-			id := cardIDs[i]
-			sha := fmt.Sprintf("%040x", i+1)
-			b.act(r, id, id, "move", RequestInput{State: "development", ExpectedVersion: 1})
-			b.act(r, id, id, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
-			b.act(r, domain.Coordinator, id, "move", RequestInput{
-				State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: 3, Reason: "accepted",
-			})
-		}
 
 		// Card 24 submits, then coordinator claims a turn (consuming prior
 		// submit wakes) and accepts card 24 so card 25 becomes runnable.
@@ -4028,14 +4084,9 @@ func TestMetricsReviewFlowDenseDAGAndCycleRejection(t *testing.T) {
 		b.end(cLast)
 
 		stampRequest(t, b.Store, r, 0, secPtr(1), nil)
-		for _, id := range cardIDs {
-			stampCard(t, b.Store, id, 1)
-		}
+		stampCard(t, b.Store, prevID, 1)
+		stampCard(t, b.Store, lastID, 1)
 		stampTurnTimes(t, b.Store, c1.Claim, 0, secPtr(1), secPtr(2), nil, nil)
-		for i := range prereqCount - 1 {
-			base := int64(10 + i*3)
-			stampTransitions(t, b.Store, cardIDs[i], base, base+1, base+2)
-		}
 		stampTransitions(t, b.Store, prevID, 120, 122, 125)
 		stampTurnTimes(t, b.Store, cMid.Claim, 123, secPtr(124), secPtr(126), nil, nil)
 		stampTurnTimes(t, b.Store, dLast.Claim, 150, secPtr(152), secPtr(160), nil, nil)

@@ -133,3 +133,40 @@ time.sleep(30)
 		}
 	}
 }
+
+func TestSupervisorDoesNotLeakTestGORACEToChildren(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "check_env.py")
+	src := `import os, sys
+if "GORACE" in os.environ:
+    sys.stderr.write("leaked GORACE=" + os.environ["GORACE"] + "\n")
+    sys.exit(9)
+sys.stdout.write("clean:" + os.environ.get("ARTEL_SENTINEL", ""))
+`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	callerEnv := []string{"PATH=/usr/bin:/bin", "ARTEL_SENTINEL=ok"}
+	origLen := len(callerEnv)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := RunSupervisedCommand(ctx, SupervisedCommand{
+		Command: []string{python, script},
+		Dir:     dir,
+		Env:     callerEnv,
+	})
+	if err != nil {
+		t.Fatalf("RunSupervisedCommand failed: %v", err)
+	}
+	if res.ExitCode != 0 || string(res.Stdout) != "clean:ok" || len(res.Stderr) != 0 {
+		t.Fatalf("unexpected command result: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if len(callerEnv) != origLen {
+		t.Fatalf("callerEnv mutated: %v", callerEnv)
+	}
+}

@@ -159,11 +159,15 @@ class DocumentationTests(unittest.TestCase):
         lines = block.group(1).splitlines()
         self.assertEqual(len(lines), 3)
         with tempfile.TemporaryDirectory(prefix="artel-doc-") as directory:
-            root = Path(directory)
-            for command in ("arteld", "artelctl"):
-                flags = ["-ldflags", f"-X github.com/lllypuk/artel/internal/local.ownerLockBase={root} -X main.legacyAddress=127.0.0.1:0"]
-                subprocess.run(["go", "build", *flags, "-o", str(root / command), "./cmd/" + command],
-                               cwd=ROOT, check=True, capture_output=True, timeout=90)
+            root = Path(directory).resolve()
+            flags = [
+                "-ldflags",
+                f"-X github.com/lllypuk/artel/internal/local.ownerLockBase={root} -X main.legacyAddress=127.0.0.1:0",
+            ]
+            subprocess.run(
+                ["go", "build", *flags, "-o", f"{root}/", "./cmd/arteld", "./cmd/artelctl"],
+                cwd=ROOT, check=True, capture_output=True, timeout=90,
+            )
             home = root / "home"
             home.mkdir(mode=0o700)
             empty_path = root / "no-tools"

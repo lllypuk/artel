@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 
-from verified_tls import daemon_http
+from verified_tls import VerifiedHTTPSConnection, daemon_http
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'integrations/pi-observer'
@@ -62,13 +62,20 @@ class Acceptance:
         self.output = bytearray()
         self.dropped = False
         self.duplicates = 0
+        self.proxy_lock = threading.Lock()
+        self.proxy_events = []
+        self.swapping_db = False
+        self.owner_conn = None
+        self.owner_conn_at = 0.0
+        self.observer_conn = None
+        self.observer_conn_at = 0.0
         self.proxy = self.proxy_thread = None
         self.env = {'PATH': str(Path(shutil.which('node')).parent) + ':/usr/bin:/bin',
                     'HOME': str(root), 'XDG_RUNTIME_DIR': str(root / 'runtime'),
                     'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_DATA_HOME': str(root / 'data'),
                     'XDG_CACHE_HOME': str(root / 'cache'), 'PI_CODING_AGENT_DIR': str(root / 'agent'),
                     'PI_OFFLINE': '1', 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8',
-                    'ARTEL_FIXTURE_DELAY': '3000', 'ARTEL_PROBE_TRACE': str(root / 'trace'),
+                    'ARTEL_FIXTURE_DELAY': '1800', 'ARTEL_PROBE_TRACE': str(root / 'trace'),
                     'ARTEL_FIXTURE_SESSION': str(root / 'session')}
         for name in ['runtime', 'agent', 'private', 'work']:
             (root / name).mkdir(mode=0o700)
@@ -115,7 +122,22 @@ class Acceptance:
             if child.stderr:
                 child.stderr.close()
 
+    def close_connections(self):
+        if self.owner_conn is not None:
+            self.owner_conn.close()
+            self.owner_conn = None
+            self.owner_conn_at = 0.0
+        if self.observer_conn is not None:
+            self.observer_conn.close()
+            self.observer_conn = None
+            self.observer_conn_at = 0.0
+
+    def stop_daemon(self, kill=False):
+        self.close_connections()
+        self.stop(self.daemon, kill)
+
     def launch(self, address='127.0.0.1:0', data='db'):
+        self.close_connections()
         self.daemon = self.spawn([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'arteld'), '--listen', address,
                                   '--data-dir', str(self.root / data), '--token-file', str(self.token_path),
                                   '--observer-socket', self.socket], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -130,23 +152,55 @@ class Acceptance:
         headers = {'Authorization': 'Bearer ' + self.owner}
         if body is not None:
             headers.update({'Content-Type': 'application/json', 'Idempotency-Key': uid()})
-        code, payload = daemon_http(self.endpoint, method, path, headers,
-                                    None if body is None else json.dumps(body), timeout=2)
-        assert code == status, (path, code, payload)
-        return payload
+        raw_body = None if body is None else json.dumps(body)
+        # Drop idle keep-alive sockets before sending; only safe GET reads may reconnect once.
+        if self.owner_conn is not None and time.monotonic() - self.owner_conn_at > 1.5:
+            self.owner_conn.close()
+            self.owner_conn = None
+        max_attempts = 2 if method == 'GET' else 1
+        for attempt in range(max_attempts):
+            reused = self.owner_conn is not None
+            if not reused:
+                self.owner_conn = VerifiedHTTPSConnection(self.address, timeout=2)
+            try:
+                self.owner_conn.request(method, path, body=raw_body, headers=headers)
+                response = self.owner_conn.getresponse()
+                payload = response.read()
+                self.owner_conn_at = time.monotonic()
+                break
+            except (http.client.HTTPException, OSError):
+                self.owner_conn.close()
+                self.owner_conn = None
+                if not reused or attempt + 1 >= max_attempts:
+                    raise
+        assert response.status == status, (path, response.status, payload)
+        return json.loads(payload)
 
     def observer_request(self, method, path, body=None, status=200):
-        connection = UnixConnection(self.socket)
-        try:
-            connection.request(method, '/observer/v1/' + path,
-                               body=None if body is None else json.dumps(body),
-                               headers={'Authorization': 'Bearer ' + self.secret, 'Content-Type': 'application/json'})
-            response = connection.getresponse()
-            payload = response.read()
-            assert response.status == status, (path, response.status, payload)
-            return json.loads(payload)
-        finally:
-            connection.close()
+        raw_body = None if body is None else json.dumps(body)
+        headers = {'Authorization': 'Bearer ' + self.secret, 'Content-Type': 'application/json'}
+        # Drop idle keep-alive sockets before sending; only safe GET reads may reconnect once.
+        if self.observer_conn is not None and time.monotonic() - self.observer_conn_at > 1.5:
+            self.observer_conn.close()
+            self.observer_conn = None
+        max_attempts = 2 if method == 'GET' else 1
+        for attempt in range(max_attempts):
+            reused = self.observer_conn is not None
+            if not reused:
+                self.observer_conn = UnixConnection(self.socket)
+            try:
+                self.observer_conn.request(method, '/observer/v1/' + path, body=raw_body, headers=headers)
+                response = self.observer_conn.getresponse()
+                payload = response.read()
+                self.observer_conn_at = time.monotonic()
+                break
+            except (http.client.HTTPException, OSError):
+                self.observer_conn.close()
+                self.observer_conn = None
+                if not reused or attempt + 1 >= max_attempts:
+                    raise
+        assert response.status == status, (path, response.status, payload)
+        return json.loads(payload)
 
     def projection(self):
         return self.owner_request('GET', '/v1/observers')
@@ -201,6 +255,11 @@ class Acceptance:
                     pass
 
                 def forward(self):
+                    if fixture.swapping_db:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"unavailable"}')
+                        return
                     connection = UnixConnection(fixture.socket)
                     try:
                         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -217,6 +276,8 @@ class Acceptance:
                                 fixture.dropped = True
                                 self.close_connection = True
                                 return  # Server committed; bridge never receives the ACK.
+                        with fixture.proxy_lock:
+                            fixture.proxy_events.append((self.command, self.path, response.status, payload))
                         self.send_response(response.status)
                         self.end_headers()
                         self.wfile.write(payload)
@@ -278,7 +339,7 @@ class Acceptance:
                                   if r['registration']['runtime_id'] not in previous],
                          'Pi registration')[-1]['registration']['runtime_id']
 
-    def scenario(self):
+    def _bootstrap_manual_domain(self):
         self.launch()
         self.provision('fictional-one')
         project = self.owner_request('POST', '/v1/projects',
@@ -290,6 +351,10 @@ class Acceptance:
                            {'task_ids': tasks, 'expected_queue_version': 1})
         baseline = self.owner_request('GET', '/v1/snapshot')
         assert baseline['event_seq'] >= 4 and baseline['tasks'] and baseline['queues']
+        return baseline
+
+    def scenario_lifecycle(self):
+        baseline = self._bootstrap_manual_domain()
         runtime = self.start_pi()
         self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'initial heartbeat')
         self.wait(lambda: self.dropped and self.duplicates > 0, 'lost ACK identical retry/dedup')
@@ -311,10 +376,10 @@ class Acceptance:
         self.assert_runtime(runtime, activity='idle')
         calls = Provider.calls
         before = self.projection()
-        self.stop(self.daemon, True)
+        self.stop_daemon(True)
         # Pi keeps running offline; only latest state is retained by the client.
         self.command('/fixture-wait')
-        until = time.monotonic() + 4
+        until = time.monotonic() + 3.5
         while time.monotonic() < until:
             self.pump()
         self.launch(self.address)
@@ -324,6 +389,21 @@ class Acceptance:
         assert len(self.record()['runtimes']) == 1
         assert Provider.calls == calls, 'restart must not prompt'
         self.assert_runtime(runtime, disposition='bound', freshness='fresh')
+        assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
+        assert self.secret.encode() not in self.output
+
+    def scenario_transitions(self):
+        baseline = self._bootstrap_manual_domain()
+        runtime = self.start_pi()
+        self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'initial heartbeat')
+        self.bind(runtime)
+        self.wait(lambda: self.runtime(runtime).get('generation') == 1 and
+                  self.runtime(runtime).get('freshness') == 'fresh', 'bound heartbeat')
+        # Ensure at least one user message exists in the Pi session so /fixture-fork can fork it.
+        self.command('Fictional input')
+        self.wait(lambda: self.runtime(runtime).get('activity') == 'working', 'working')
+        self.wait(lambda: self.runtime(runtime).get('activity') == 'idle', 'settled')
+        calls = Provider.calls
         for command in ['/fixture-fork', '/fixture-new', '/fixture-reload']:
             old_ids = {r['registration']['runtime_id'] for r in self.record()['runtimes']}
             self.command(command)
@@ -337,6 +417,33 @@ class Acceptance:
             runtime = new
             self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'explicit rebind')
         self.assert_runtime(runtime, disposition='bound')
+        assert Provider.calls == calls, 'transitions must not prompt'
+        assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
+        assert self.secret.encode() not in self.output
+
+    def _make_reg(self, runtime_id=None):
+        return {
+            'runtime_id': runtime_id or uid(),
+            'pi_session_id': uid(),
+            'reason': 'startup',
+            'pi_version': '1.5.2',
+            'bridge_version': '0.0.0',
+            'cwd': str(self.root / 'work'),
+        }
+
+    def scenario_sigkill_stale(self):
+        # Exercises the real unmodified 20-second production freshness TTL after Pi SIGKILL,
+        # wire duplicate non-renewal, old generation rejection, and prune/restart retirement.
+        baseline = self._bootstrap_manual_domain()
+        runtime = self.start_pi()
+        self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'initial heartbeat')
+        self.bind(runtime)
+        self.wait(lambda: self.runtime(runtime).get('generation') == 1 and
+                  self.runtime(runtime).get('freshness') == 'fresh', 'bound heartbeat')
+        # Add one candidate runtime so prune has a retired candidate alongside the bound runtime.
+        retired_reg = self._make_reg()
+        self.observer_request('POST', 'register', retired_reg)
+        self.assert_runtime(runtime, disposition='bound', freshness='fresh')
         self.stop(self.pi, True)
         self.wait(lambda: self.runtime(runtime).get('freshness') == 'stale', 'SIGKILL stale', 25)
         self.assert_runtime(runtime, freshness='stale')
@@ -349,31 +456,76 @@ class Acceptance:
         assert self.observer_request('PUT', 'report', report)['result'] == 'duplicate'
         assert self.runtime(runtime)['last_seen'] == seen
         self.observer_request('PUT', 'report', {**report, 'generation': 0}, 409)
-        retired = next(r['registration'] for r in self.record()['runtimes']
-                       if r['registration']['runtime_id'] != runtime)
         self.action('prune')
-        self.stop(self.daemon)
+        self.stop_daemon()
         self.launch(self.address)
-        assert self.observer_request('POST', 'register', retired, 409)['error'] == 'runtime_retired'
+        assert self.observer_request('POST', 'register', retired_reg, 409)['error'] == 'runtime_retired'
+        assert self.record()['binding']['runtime_id'] == runtime
+        assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
+        assert Provider.calls == 0
+
+    def scenario_quota(self):
+        # Exercises the real 8-payload and 1024-identity HTTP quotas while preserving the
+        # active binding and report acceptance after overflow.
+        baseline = self._bootstrap_manual_domain()
+        bound_reg = self._make_reg()
+        self.observer_request('POST', 'register', bound_reg)
+        runtime = bound_reg['runtime_id']
+        self.bind(runtime)
+        report = {'runtime_id': runtime, 'generation': self.record()['generation'], 'report_seq': 1,
+                  'activity': 'idle', 'tool_count': 0, 'lifecycle': 'running'}
+        assert self.observer_request('PUT', 'report', report)['result'] == 'accepted'
+
         # Fill the real payload quota through the public surface, never SQL.
+        batch_ids = []
         for _ in range(7):
-            registration = {**retired, 'runtime_id': uid(), 'pi_session_id': uid()}
-            self.observer_request('POST', 'register', registration)
-        blocked = {**retired, 'runtime_id': uid(), 'pi_session_id': uid()}
+            rid = uid()
+            self.observer_request('POST', 'register', {**bound_reg, 'runtime_id': rid, 'pi_session_id': uid()})
+            batch_ids.append(rid)
+        blocked = {**bound_reg, 'runtime_id': uid(), 'pi_session_id': uid()}
         error = self.observer_request('POST', 'register', blocked, 409)
         assert error['error'] == 'capacity_exceeded' and error['capacity'] == 'runtime_payloads'
-        # Prune releases payloads, never retired identity slots. Exhaust all
-        # 1024 identities through HTTP, preserving the one current binding.
-        self.action('prune')
-        while self.record()['identity_count'] < 1024:
-            for _ in range(min(7, 1024 - self.record()['identity_count'])):
-                self.observer_request('POST', 'register',
-                                      {**retired, 'runtime_id': uid(), 'pi_session_id': uid()})
-            self.action('prune')
+
+        # Prune releases payloads, never retired identity slots. Track confirmed version and
+        # identity count locally between batches so we test real HTTP 1024 enforcement cleanly.
+        rec = self.record()
+        version = rec['version']
+        identities = rec['identity_count']
+        assert identities == 8, identities
+        res = self.owner_request('POST', '/v1/observers/' + self.observer_id + '/prune',
+                                 {'expected_version': version, 'expected_runtime_ids': batch_ids})
+        version = res['version']
+        while identities < 1024:
+            batch_ids = []
+            for _ in range(min(7, 1024 - identities)):
+                rid = uid()
+                self.observer_request('POST', 'register', {**bound_reg, 'runtime_id': rid, 'pi_session_id': uid()})
+                batch_ids.append(rid)
+                identities += 1
+            res = self.owner_request('POST', '/v1/observers/' + self.observer_id + '/prune',
+                                     {'expected_version': version, 'expected_runtime_ids': batch_ids})
+            version = res['version']
+        assert self.record()['identity_count'] == 1024
         error = self.observer_request('POST', 'register', blocked, 409)
         assert error['error'] == 'capacity_exceeded' and error['capacity'] == 'runtime_identities'
         assert self.record()['binding']['runtime_id'] == runtime
         assert self.observer_request('PUT', 'report', {**report, 'report_seq': 100001})['result'] == 'accepted'
+        assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
+        assert Provider.calls == 0
+
+    def scenario_pin_revoke(self):
+        # Exercises replacement observer provisioning (no auto-transfer), old revocation,
+        # database UUID pin rejection across replacement DB with identical verifier, and
+        # live revocation observed through the real forwarding proxy.
+        baseline = self._bootstrap_manual_domain()
+        runtime = self.start_pi()
+        self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'initial heartbeat')
+        self.bind(runtime)
+        self.wait(lambda: self.runtime(runtime).get('generation') == 1 and
+                  self.runtime(runtime).get('freshness') == 'fresh', 'bound heartbeat')
+        self.stop(self.pi, True)
+
+        before = self.projection()
         old_id, old_secret = self.observer_id, self.secret
         self.provision('fictional-replacement')
         assert not self.record().get('binding'), 'no automatic binding transfer'
@@ -384,26 +536,53 @@ class Acceptance:
         self.assert_runtime(replacement, disposition='bound', freshness='fresh')
         new_id, new_secret = self.observer_id, self.secret
         self.observer_id, self.secret = old_id, old_secret
+        self.close_connections()
         self.action('revoke')
         self.assert_runtime(runtime, disposition='revoked')
         self.observer_request('GET', 'context?runtime_id=' + runtime, status=401)
         self.observer_id, self.secret = new_id, new_secret
+        self.close_connections()
         assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
         assert self.secret.encode() not in self.output and old_secret.encode() not in self.output
+
         # Give the new DB the same verifier: this proves the UUID pin, rather
         # than merely testing 401 against an empty principal registry.
-        self.stop(self.daemon)
-        self.launch(self.address, 'replacement-db')
-        assert self.projection()['database_instance_id'] != before['database_instance_id']
-        config = json.loads(Path(self.env['ARTEL_OBSERVER_CONFIG']).read_text())
-        self.owner_request('PUT', '/v1/observers/' + self.observer_id, config['payload'])
-        until = time.monotonic() + 8
-        while time.monotonic() < until:
+        self.swapping_db = True
+        try:
+            self.stop_daemon()
+            self.launch(self.address, 'replacement-db')
+            replacement_db_id = self.projection()['database_instance_id']
+            assert replacement_db_id != before['database_instance_id']
+            config = json.loads(Path(self.env['ARTEL_OBSERVER_CONFIG']).read_text())
+            self.owner_request('PUT', '/v1/observers/' + self.observer_id, config['payload'])
+            with self.proxy_lock:
+                before_pin_events = len(self.proxy_events)
+        finally:
+            self.swapping_db = False
+        self.command('/fixture-wait')
+        # Wait until the live bridge reads GET /observer/v1/context from the replacement DB
+        # (200 with the new database_instance_id) and aborts client-side without registering.
+        replacement_id_bytes = replacement_db_id.encode('ascii')
+        self.wait(
+            lambda: any(
+                ev[0] == 'GET' and '/observer/v1/context' in ev[1] and ev[2] == 200 and replacement_id_bytes in ev[3]
+                for ev in self.proxy_events[before_pin_events:]
+            ),
+            'bridge fetched replacement-db context through proxy',
+            timeout=15,
+        )
+        # Allow any erroneous follow-up POST /register to show up if the pin were broken.
+        settle = time.monotonic() + 0.5
+        while time.monotonic() < settle:
             self.pump()
+        with self.proxy_lock:
+            post_swap = list(self.proxy_events[before_pin_events:])
+        assert not any(ev[0] == 'POST' and '/register' in ev[1] for ev in post_swap), post_swap
         assert self.record()['runtimes'] == [], 'database pin must prevent registration'
         self.stop(self.pi, True)
-        self.stop(self.daemon)
+        self.stop_daemon()
         self.launch(self.address)
+
         # A newly started bridge can use the original DB again, but is still
         # a candidate, not an inherited binding. Revoke while it is live.
         live = self.start_pi()
@@ -412,14 +591,48 @@ class Acceptance:
         self.assert_runtime(live, disposition='revoked')
         self.observer_request('GET', 'context?runtime_id=' + live, status=401)
         count = len(self.record()['runtimes'])
-        until = time.monotonic() + 6
-        while time.monotonic() < until:
-            self.pump()
+        with self.proxy_lock:
+            before_revoke_events = len(self.proxy_events)
+        self.command('/fixture-wait')
+        # Observe the live bridge hitting the revoked observer endpoint and receiving 401.
+        self.wait(
+            lambda: any(ev[2] == 401 for ev in self.proxy_events[before_revoke_events:]),
+            'live bridge observed 401 revocation through proxy',
+            timeout=15,
+        )
         assert len(self.record()['runtimes']) == count
         assert self.owner_request('GET', '/v1/snapshot') == baseline
-        assert Provider.calls == calls
+        assert Provider.calls == 0
+
+    def scenario(self, phase='all'):
+        if phase == 'lifecycle':
+            self.scenario_lifecycle()
+        elif phase == 'transitions':
+            self.scenario_transitions()
+        elif phase == 'sigkill-stale':
+            self.scenario_sigkill_stale()
+        elif phase == 'quota':
+            self.scenario_quota()
+        elif phase == 'pin-revoke':
+            self.scenario_pin_revoke()
+        elif phase == 'all':
+            self.scenario_lifecycle()
+            self.stop(self.pi, True)
+            self.stop_daemon()
+            # Run remaining independent phases in clean subdirectories under self.root.
+            for sub in ('transitions', 'sigkill-stale', 'quota', 'pin-revoke'):
+                sub_dir = self.root / ('sub-' + sub)
+                sub_dir.mkdir(mode=0o700)
+                sub_fix = Acceptance(sub_dir)
+                try:
+                    sub_fix.scenario(sub)
+                finally:
+                    sub_fix.close()
+        else:
+            raise ValueError(f'unknown phase: {phase}')
 
     def close(self):
+        self.close_connections()
         for child in reversed(self.children):
             self.stop(child, True)
             assert child.poll() is not None
@@ -455,7 +668,7 @@ def main():
             manifest = Path(tmp) / 'owned-pids'
             env = {**os.environ, 'TMPDIR': str(resources), 'ARTEL_E2E_OBSERVER_NEGATIVE': '1',
                    'ARTEL_E2E_OBSERVER_PIDS': str(manifest)}
-            result = subprocess.run([sys.executable, '-B', __file__], env=env,
+            result = subprocess.run([sys.executable, '-B', __file__, '--phase', 'lifecycle'], env=env,
                                     capture_output=True, timeout=60)
             assert result.returncode == 1, result.stderr.decode()
             assert b'intentional full-stack observer assertion' in result.stderr
@@ -465,14 +678,18 @@ def main():
             assert all(not Path('/proc', pid).exists() for pid in pids), 'negative probe leaked a process'
         print('Observer intentional-failure/owned-process cleanup: PASS')
         return
+    phase = 'all'
+    if '--phase' in sys.argv:
+        idx = sys.argv.index('--phase')
+        phase = sys.argv[idx + 1]
     with tempfile.TemporaryDirectory(prefix='ao-') as tmp:
         fixture = Acceptance(Path(tmp))
         try:
-            fixture.scenario()
+            fixture.scenario(phase)
         finally:
             fixture.close()
     assert not Path(tmp).exists()
-    print('Full-stack observer Pi/daemon recovery: PASS')
+    print(f'Full-stack observer Pi/daemon recovery ({phase}): PASS')
 
 
 if __name__ == '__main__':

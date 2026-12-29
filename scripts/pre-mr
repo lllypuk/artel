@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 022
 export GIT_NO_REPLACE_OBJECTS=1
+unset ARTEL_TEST_BIN_DIR ARTEL_TEST_BIN_CACHE ARTEL_TEST_BLANK_DB ARTEL_TEST_BLANK_DB_SHA256 ARTEL_GENERATE_BLANK_DB
 
 if [[ "$#" != 1 || "$1" == -* ]]; then
     echo "Usage: bash scripts/pre-mr <main-ref-or-sha>" >&2

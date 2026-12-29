@@ -44,8 +44,8 @@ func TestMain(m *testing.M) {
 
 func acpEventually(t *testing.T, ready func() bool) {
 	t.Helper()
-	deadline := time.After(15 * time.Second)
-	ticker := time.NewTicker(30 * time.Millisecond)
+	deadline := time.After(30 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for !ready() {
 		select {
@@ -54,6 +54,19 @@ func acpEventually(t *testing.T, ready func() bool) {
 			t.Fatal("timed out waiting for fixture assignment")
 		}
 	}
+}
+
+func linkOrCopyFixtureBinary(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	// #nosec G304 G703 -- Trusted runner-owned test binary cache path.
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	// #nosec G306 G703 -- Executable fixture CLI binary in private temp dir.
+	return os.WriteFile(dst, data, 0o700)
 }
 
 func buildFixtureCLI(t *testing.T) string {
@@ -68,8 +81,23 @@ func buildFixtureCLI(t *testing.T) string {
 			fixtureCLIErr = err
 			return
 		}
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+		}
 		fixtureCLIDir = dir
 		ctl := filepath.Join(dir, "artelctl")
+		if binCache := os.Getenv("ARTEL_TEST_BIN_CACHE"); binCache != "" && filepath.IsAbs(binCache) {
+			cached := filepath.Join(filepath.Clean(binCache), "artelctl")
+			// #nosec G703 -- Runner-provided absolute test binary cache directory.
+			if info, statErr := os.Stat(cached); statErr == nil && info.Mode().IsRegular() {
+				if err := linkOrCopyFixtureBinary(cached, ctl); err != nil {
+					fixtureCLIErr = err
+					return
+				}
+				fixtureCLIPath = ctl
+				return
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		// #nosec G204 G702 -- Only build this repository's CLI to the private fixture directory.

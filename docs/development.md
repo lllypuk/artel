@@ -16,23 +16,11 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
-- Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
-  unit/public SDK/PTY, service/CLI recovery, ACP request, stats, notifications, callbacks, block-reactions, and TUI PTY E2E acceptance).
+- Full acceptance: `make check` (`scripts/run-check`: lint, Python tests, `-race` Go tests across all packages, build, observer lint/unit/public SDK/PTY, service/CLI recovery, ACP request, stats, notifications, callbacks, block-reactions, and TUI PTY E2E acceptance).
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
-`make test` includes documentation/CLI smoke tests. Both `make test` and
-`make test-race` run Go packages via `scripts/run-go-tests`, which runs `go test`
-on testless packages (preserving Go's default `vet` checks), compiles each
-testable package once, and shards heavy packages across independent OS processes
-while proving every discovered top-level `Test*`/`Example*`/`Fuzz*` target
-actually ran (set `ARTEL_TEST_WORKERS=1` for sequential `go test -p=1 -parallel=1`).
-Tests build their own daemon and CLI and execute the marked examples below
-against private temporary paths. `make check` runs the seven end-to-end targets
-concurrently (`E2E_JOBS=4` by default), and `scripts/e2e` likewise bounds its
-four independent Pi-observer suites by `E2E_JOBS` (so `E2E_JOBS > 1` runs both
-levels concurrently; set `E2E_JOBS=1` for strictly sequential E2E runs), with
-every concurrent suite isolated behind its own `scripts/with-test-binaries`
-invocation and private `ownerLockBase`.
+`make test` runs Python unit/documentation CLI smoke tests and the standard Go test suite via `scripts/run-go-tests`. Both `make test` and `make test-race` run `go test` on testless packages (preserving Go's default `vet` checks), compile each testable package once, share a single-run private blank SQLite template and `artel_e2e` binary cache, and shard heavy packages across independent OS processes while proving every discovered top-level `Test*`/`Example*`/`Fuzz*` target actually ran (set `ARTEL_TEST_WORKERS=1` for sequential `go test -p=1 -parallel=1`). In `--race` mode, `scripts/run-go-tests` disables `-race` instrumentation only inside the third-party transpiled-C SQLite runtime packages (`modernc.org/sqlite/lib`, `modernc.org/libc`, `modernc.org/memory`) while keeping 100% of Artel packages (`github.com/lllypuk/artel/...`), Go stdlib, and the `modernc.org/sqlite` driver wrapper under `-race`.
+`make check` runs `scripts/run-check`, which scrubs internal test cache env variables, builds one single-run `@artel/pi-observer` bundle and `artel_e2e` binary cache, runs lint, build, Python tests, `observer-check`, and all seven E2E targets concurrently (auto-sizing `E2E_JOBS` to the host CPU up to 16; set `E2E_JOBS=1` for strictly sequential execution), and then runs the full Go suite once via `test-race` without duplicating the standard Go pass (standalone `make test` remains standard for `make lint test` and CI). Every concurrent E2E fixture is isolated behind its own private `0700` binary directory (`ownerLockBase` resolved from the `artel_e2e` binary path).
 `make test-e2e` exercises the service, CLI and pinned observer, including an intentional failure and cleanup probe.
 
 ## GitLab CI
@@ -63,7 +51,7 @@ bash scripts/pre-mr origin/main
 
 The command requires a clean working tree, pins HEAD and the resolved base,
 and checks the tree and HEAD again after verification steps. It runs
-`go mod verify` and `make check` (including lint, unit tests, `-race` tests
+`go mod verify` and `make check` (including lint, Python tests, `-race` tests
 across all Go packages including `internal/acp` and `internal/app`, builds,
 observer checks, and all end-to-end acceptance suites directly on Linux without
 booting research VMs).

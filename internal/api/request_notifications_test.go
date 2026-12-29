@@ -12,7 +12,6 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/getkin/kin-openapi/routers"
-	"github.com/getkin/kin-openapi/routers/legacy"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -398,10 +397,7 @@ func TestRecordNotificationAttemptContractAndValidation(t *testing.T) {
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
 
-	router, err := legacy.NewRouter(contract(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := contractRouter(t)
 	bind, n := setupNotificationAttemptHTTPTarget(t, f, "main")
 	claimed := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n.ID+"/claim", uuid.NewV4().String(), map[string]any{
 		"expected_version": n.Version, "binding_id": bind.ID, "session_id": bind.SessionID,

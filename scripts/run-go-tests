@@ -7,8 +7,10 @@ tests that use t.Setenv, os.Chdir, or package-level test hooks.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import math
 import os
 from pathlib import Path
+import queue
 import re
 import selectors
 import shutil
@@ -22,9 +24,9 @@ import time
 # Default shard caps for packages that dominate wall time. Every discovered
 # top-level test/example/fuzz target is partitioned strictly across its shards.
 PACKAGE_MAX_SHARDS = {
+    "internal/app": 40,
     "internal/store": 16,
-    "internal/app": 16,
-    "internal/api": 6,
+    "internal/api": 8,
     "internal/acp": 6,
     "cmd/artelctl": 6,
     "internal/worktree": 4,
@@ -32,12 +34,68 @@ PACKAGE_MAX_SHARDS = {
     "internal/revmuxrun": 3,
     "internal/notifications": 3,
     "internal/blockreactions": 3,
-    "cmd/arteld": 3,
+    "cmd/arteld": 4,
 }
+
+# Launch priority for heavy packages (lower launches earlier) so longest-tail
+# packages start on idle workers immediately instead of queuing behind faster ones.
+PACKAGE_PRIORITY = {
+    "internal/app": 0,
+    "internal/store": 1,
+    "internal/api": 2,
+    "cmd/artelctl": 3,
+    "internal/worktree": 4,
+    "cmd/arteld": 5,
+    "internal/acp": 6,
+}
+
+# Advisory test-ordering hints only (never excludes or filters any test). Placing
+# known heavy multi-subtest cases first lets round-robin partitioning spread them
+# across distinct shards instead of clumping two heavy tests into the same shard.
+HEAVY_TEST_HINTS = {
+    "TestReviewFlowDependenciesReadyDenseDAGAndCycles",
+    "TestMetricsReviewFlowDenseDAGAndCycleRejection",
+    "TestObserverQuotasAuditAndRetirementBounds",
+    "TestV34ToV35RejectsIncompatibleLegacyEpicDataFailClosed",
+    "TestV35ReopenRejectsTamperedLegacyEpicData",
+    "TestHandoffRecoveryWorkerRejectsStopTransitionAndCardMismatch",
+    "TestHandoffRecoveryWorkerRejectsMidTurnCardFilterAndLockDrift",
+    "TestHandoffRecoveryWorkerMalformedLoadFallback",
+    "TestHandoffRecoveryWorkerRejectsDirtyTreesAndRollback",
+    "TestHandoffRecoveryWorkerRejectsPermissionAndToolFailures",
+    "TestHandoffRecoveryWorkerRejectsAdapterExitAndSignals",
+    "TestHandoffRecoveryWorkerRejectsOwnerCloseReviewAndBindingDrift",
+    "TestHandoffRecoveryWorkerSupervisorTeardownAllowsPositivePath",
+    "TestACPWorkersParallelProjectConcurrencyAndMetrics",
+    "TestACPClaudeCoordinatorCodexDeveloperWithRevmux",
+    "TestACPCodexCoordinatorClaudeDeveloperWithReworkAndClaimScope",
+    "TestReviewFailClosedMissingConfigExit2AndTimeout",
+    "TestACPWorkersDistinctProjectsStillRunInParallel",
+    "TestACPWorkersSnapshotGenerationChangeRaceBeforeClaimEnforcesSharedLimit",
+    "TestACPWorkersLimitOneSerializesACPAndRevmux",
+    "TestACPWorkerInterruptedSubmissionAndUnsupportedProfile",
+    "TestACPWorkersCleanupPendingKeepsSetupClaimFenced",
+    "TestWorktreeCleanupPreviewConfirmSafetyAndPostCleanupFollowUp",
+    "TestDirectModeFullClosedLoopWithMandatoryRevmuxReworkAndRestart",
+    "TestACPClaudeUnsupportedThoughtLevelBlocked",
+    "TestResearchWorktreeVerifyCleanRejectsGitWaitDelay",
+    "TestBlockReactionsCLIAgentStdoutPipeReleasesAttempt",
+}
+
+# Third-party pure-Go transpiled-C SQLite runtime packages whose -race
+# instrumentation dominates test CPU time. All Artel packages
+# (github.com/lllypuk/artel/...), Go stdlib, and the modernc.org/sqlite driver
+# wrapper stay 100% -race instrumented.
+MODERNC_NO_RACE_GCFLAGS = (
+    "-gcflags=modernc.org/sqlite/lib=-race=false",
+    "-gcflags=modernc.org/libc=-race=false",
+    "-gcflags=modernc.org/memory=-race=false",
+)
 
 NO_TESTS_WARNING = "testing: warning: no tests to run"
 TOP_LEVEL_PASS_SKIP_RE = re.compile(r"^--- (PASS|SKIP): ([^\s/]+) \(")
 TOP_LEVEL_FAIL_RE = re.compile(r"^--- FAIL: ([^\s/]+) \(")
+BLANK_DB_SHA_RE = re.compile(r"^ARTEL_BLANK_DB_SHA256=([0-9a-f]{64})$", re.M)
 GO_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)")
 GO_DURATION_UNITS = {
     "ns": 1e-9,
@@ -50,8 +108,22 @@ GO_DURATION_UNITS = {
     "h": 3600.0,
 }
 
-PIPE_WAIT_DELAY_S = 2.0
-KILL_GRACE_S = 2.0
+def _positive_finite_float_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return val
+
+
+PIPE_WAIT_DELAY_S = _positive_finite_float_env("ARTEL_RUN_GO_TESTS_WAIT_DELAY_S", 2.0)
+KILL_GRACE_S = _positive_finite_float_env("ARTEL_RUN_GO_TESTS_KILL_GRACE_S", 2.0)
+SMALL_TIMEOUT_CUSHION_S = _positive_finite_float_env("ARTEL_RUN_GO_TESTS_TIMEOUT_CUSHION_S", 2.0)
 
 
 def parse_go_duration(raw):
@@ -107,24 +179,49 @@ def shard_count_for(import_path, test_count, workers):
     if cap <= 1:
         return 1
     # Keep at least ~5 tests per shard so process startup stays negligible
-    # while tail shards remain small enough to saturate available cores.
+    # while allowing heavy packages to split below 2x workers for smooth tail balancing.
     by_size = max(1, test_count // 5)
-    return max(1, min(cap, workers, by_size))
+    return max(1, min(cap, workers * 2, by_size))
 
 
 def partition_tests(tests, shards):
     if shards <= 1 or len(tests) <= 1:
         return [list(tests)] if tests else []
     shards = min(shards, len(tests))
+    heavy = [name for name in tests if name in HEAVY_TEST_HINTS]
+    light = [name for name in tests if name not in HEAVY_TEST_HINTS]
     buckets = [[] for _ in range(shards)]
-    for idx, name in enumerate(tests):
-        buckets[idx % shards].append(name)
+    # Give heavy tests dedicated head buckets (or spread evenly if more heavy than shards)
+    # and pack light tests into non-heavy buckets first so no heavy test waits behind 15 light ones.
+    if heavy and len(heavy) < shards:
+        for idx, name in enumerate(heavy):
+            buckets[idx].append(name)
+        light_buckets = list(range(len(heavy), shards))
+        for idx, name in enumerate(light):
+            buckets[light_buckets[idx % len(light_buckets)]].append(name)
+    else:
+        ordered = heavy + light
+        for idx, name in enumerate(ordered):
+            buckets[idx % shards].append(name)
     non_empty = [b for b in buckets if b]
     # Invariant: disjoint partition covering every test exactly once.
     flattened = [name for b in non_empty for name in b]
     if len(flattened) != len(tests) or set(flattened) != set(tests):
         raise AssertionError("shard partition invariant violated")
     return non_empty
+
+
+def with_gorace_option(env, key, value):
+    """Add key=value to GORACE without overwriting an explicit caller setting."""
+    out = dict(env)
+    raw = out.get("GORACE", "").strip()
+    tokens = [tok for tok in raw.split() if tok] if raw else []
+    prefix = key + "="
+    if any(tok.startswith(prefix) for tok in tokens):
+        return out
+    tokens.append(f"{key}={value}")
+    out["GORACE"] = " ".join(tokens)
+    return out
 
 
 def build_exact_run_regex(test_names):
@@ -463,10 +560,12 @@ def discover_packages(targets, race, env, supervisor):
 
 def list_runnable_tests(bin_path, pkg_dir, timeout_s, env, supervisor):
     list_timeout = 60.0 if timeout_s is None else min(60.0, max(5.0, timeout_s + 5.0))
+    # Discovery only prints test names and exits immediately; disable race atexit sleep.
+    list_env = with_gorace_option(env, "atexit_sleep_ms", "0")
     rc, out, _ = run_managed(
         [bin_path, "-test.list", "^(Test|Example|Fuzz)"],
         cwd=pkg_dir,
-        env=env,
+        env=list_env,
         timeout_s=list_timeout,
         supervisor=supervisor,
     )
@@ -482,6 +581,41 @@ def list_runnable_tests(bin_path, pkg_dir, timeout_s, env, supervisor):
             seen.add(name)
             names.append(name)
     return names
+
+
+def generate_blank_db_template(store_bin, store_dir, tpl_path, timeout_s, env, supervisor):
+    gen_env = with_gorace_option(env, "atexit_sleep_ms", "0")
+    gen_env["ARTEL_GENERATE_BLANK_DB"] = str(tpl_path)
+    gen_timeout = 60.0 if timeout_s is None else min(60.0, max(10.0, timeout_s))
+    rc, out, _ = run_managed(
+        [store_bin, "-test.count=1", "-test.run", "^TestWriteBlankTemplateForRunner$"],
+        cwd=store_dir,
+        env=gen_env,
+        timeout_s=gen_timeout,
+        supervisor=supervisor,
+    )
+    if rc != 0:
+        raise RuntimeError(f"generate blank DB template failed (rc={rc}):\n{out}")
+    m = BLANK_DB_SHA_RE.search(out)
+    if not m:
+        raise RuntimeError(f"blank DB template producer omitted SHA-256:\n{out}")
+    return m.group(1)
+
+
+def build_shared_e2e_bin_cache(root, cache_dir, timeout_s, env, supervisor):
+    script = root / "scripts/with-test-binaries"
+    if not script.is_file():
+        return None
+    rc, out, _ = run_managed(
+        [str(script), "--build-cache", str(cache_dir)],
+        cwd=root,
+        env=env,
+        timeout_s=compile_budget_timeout(timeout_s),
+        supervisor=supervisor,
+    )
+    if rc != 0:
+        raise RuntimeError(f"build shared fixture binaries failed (rc={rc}):\n{out}")
+    return str(cache_dir)
 
 
 def parse_completed_top_level_tests(output):
@@ -529,7 +663,7 @@ def shard_external_timeout(timeout_s):
         return None
     # Give Go's internal -test.timeout a brief cushion to print stack traces
     # before our external watchdog kills a wedged binary or init/TestMain hang.
-    cushion = 2.0 if timeout_s <= 10.0 else 15.0
+    cushion = SMALL_TIMEOUT_CUSHION_S if timeout_s <= 10.0 else 15.0
     return timeout_s + cushion
 
 
@@ -563,7 +697,10 @@ def compile_test_binary(pkg, idx, temp_dir, race, timeout_s, env, supervisor):
     cmd = ["go", "test"]
     if race:
         cmd.append("-race")
-    cmd.extend(["-c", "-o", bin_path, pkg["import_path"]])
+    cmd.append("-c")
+    if race:
+        cmd.extend(MODERNC_NO_RACE_GCFLAGS)
+    cmd.extend(["-o", bin_path, pkg["import_path"]])
     rc, out, _ = run_managed(cmd, env=env, timeout_s=compile_budget_timeout(timeout_s), supervisor=supervisor)
     if rc != 0:
         raise RuntimeError(f"compile {pkg['import_path']} failed (rc={rc}):\n{out}")
@@ -575,6 +712,7 @@ def run_testless_packages(no_test, race, timeout_raw, timeout_s, env, supervisor
     cmd = ["go", "test", "-count=1", f"-timeout={timeout_raw}"]
     if race:
         cmd.append("-race")
+        cmd.extend(MODERNC_NO_RACE_GCFLAGS)
     cmd.extend(p["import_path"] for p in no_test)
     rc, out, _ = run_managed(
         cmd,
@@ -591,13 +729,26 @@ def run_testless_packages(no_test, race, timeout_raw, timeout_s, env, supervisor
         sys.stdout.flush()
 
 
+def compile_and_list(pkg, idx, temp_dir, race, timeout_s, env, supervisor):
+    bin_path = compile_test_binary(pkg, idx, temp_dir, race, timeout_s, env, supervisor)
+    tests = list_runnable_tests(bin_path, pkg["dir"], timeout_s, env, supervisor)
+    return bin_path, tests
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run Go tests sharded across OS processes.")
     parser.add_argument("--race", action="store_true", help="Enable Go race detector.")
     parser.add_argument("--timeout", default="20m", help="Per-shard Go test timeout.")
     parser.add_argument("--workers", type=int, default=None, help="Max concurrent test processes.")
+    parser.add_argument("--bin-cache", default="", help="Trusted prebuilt artel_e2e cache dir for this run.")
+    parser.add_argument("--blank-db", default="", help="Trusted prebuilt blank SQLite template path for this run.")
+    parser.add_argument("--blank-db-sha256", default="", help="Expected SHA-256 hex digest for --blank-db.")
     parser.add_argument("targets", nargs="*", default=["./..."], help="Go package patterns.")
     args = parser.parse_args(argv)
+
+    if bool(args.blank_db) != bool(args.blank_db_sha256):
+        sys.stderr.write("run-go-tests: --blank-db and --blank-db-sha256 must be provided together\n")
+        return 2
 
     try:
         workers = resolve_workers(args.workers)
@@ -606,14 +757,26 @@ def main(argv=None):
         sys.stderr.write(f"run-go-tests: {exc}\n")
         return 2
 
+    # Never inherit ambient runner-private cache/template/generator variables from
+    # the outer shell; only explicit CLI flags or paths created inside this run apply.
     env = dict(os.environ, LC_ALL="C")
+    for var in (
+        "ARTEL_TEST_BIN_DIR",
+        "ARTEL_TEST_BIN_CACHE",
+        "ARTEL_TEST_BLANK_DB",
+        "ARTEL_TEST_BLANK_DB_SHA256",
+        "ARTEL_GENERATE_BLANK_DB",
+    ):
+        env.pop(var, None)
+
     supervisor = ProcessSupervisor()
     temp_dir = None
     overall_start = time.monotonic()
     try:
         temp_dir = tempfile.mkdtemp(prefix="artel-go-tests-")
+        os.chmod(temp_dir, 0o700)
         cache_dir = Path(temp_dir) / "c"
-        cache_dir.mkdir()
+        cache_dir.mkdir(mode=0o700)
         run_env = dict(env, ARTEL_TEST_CACHE_DIR=str(cache_dir))
 
         # Sequential single-worker mode delegates per-package timeouts to `go test`
@@ -622,6 +785,7 @@ def main(argv=None):
             cmd = ["go", "test", "-p=1", "-parallel=1", "-count=1", f"-timeout={args.timeout}"]
             if args.race:
                 cmd.append("-race")
+                cmd.extend(MODERNC_NO_RACE_GCFLAGS)
             cmd.extend(args.targets)
             rc, _, _ = run_managed(
                 cmd,
@@ -640,48 +804,48 @@ def main(argv=None):
         testable = [p for p in pkgs if p["has_tests"]]
         no_test = [p for p in pkgs if not p["has_tests"]]
 
-        if no_test:
-            run_testless_packages(no_test, args.race, args.timeout, timeout_s, env, supervisor)
-
         if not testable:
+            if no_test:
+                run_testless_packages(no_test, args.race, args.timeout, timeout_s, env, supervisor)
             return 0
 
-        shard_env = run_env
+        shard_env = dict(run_env)
+        if args.blank_db:
+            shard_env["ARTEL_TEST_BLANK_DB"] = args.blank_db
+            shard_env["ARTEL_TEST_BLANK_DB_SHA256"] = args.blank_db_sha256
+        if args.bin_cache:
+            shard_env["ARTEL_TEST_BIN_CACHE"] = args.bin_cache
 
-        # Compile test binaries with bounded concurrency (Go shares its build cache safely).
-        compile_workers = min(workers, 8, max(1, len(testable)))
-        compiled = {}
-        with ThreadPoolExecutor(max_workers=compile_workers) as pool:
-            futs = {
-                pool.submit(compile_test_binary, pkg, idx, temp_dir, args.race, timeout_s, env, supervisor): pkg
-                for idx, pkg in enumerate(testable)
-            }
-            for fut in as_completed(futs):
-                pkg = futs[fut]
-                compiled[pkg["import_path"]] = fut.result()
+        root = Path(__file__).resolve().parent.parent
 
-        tasks = []
-        for pkg in testable:
-            if supervisor.is_aborted():
-                return 128 + (supervisor.cancel_signum or signal.SIGTERM)
-            bin_path = compiled[pkg["import_path"]]
-            tests = list_runnable_tests(bin_path, pkg["dir"], timeout_s, shard_env, supervisor)
-            if not tests:
-                raise RuntimeError(f"package {pkg['import_path']} has test files but listed zero runnable tests")
-            shards = shard_count_for(pkg["import_path"], len(tests), workers)
-            buckets = partition_tests(tests, shards)
-            for shard_idx, bucket in enumerate(buckets):
-                tasks.append({
-                    "import_path": pkg["import_path"],
-                    "dir": pkg["dir"],
-                    "bin": bin_path,
-                    "shard": shard_idx + 1,
-                    "total_shards": len(buckets),
-                    "tests": bucket,
-                })
+        # Compile test binaries and discover tests concurrently; prioritize internal/store
+        # (for blank DB template) and internal/app (longest runtime tail) so heavy shards
+        # begin executing as soon as their binaries and fixture cache are ready.
+        ordered_testable = sorted(
+            testable,
+            key=lambda p: (
+                0 if short_pkg_name(p["import_path"]) == "internal/store" else (
+                    1 if short_pkg_name(p["import_path"]) == "internal/app" else 2
+                ),
+                PACKAGE_PRIORITY.get(short_pkg_name(p["import_path"]), 50),
+                p["import_path"],
+            ),
+        )
+        bin_cache_pkgs = {"internal/app", "cmd/artelctl", "cmd/arteld"}
+        need_bin_cache = (
+            not shard_env.get("ARTEL_TEST_BIN_CACHE")
+            and any(short_pkg_name(p["import_path"]) in bin_cache_pkgs for p in testable)
+        )
+        has_store_pkg = any(short_pkg_name(p["import_path"]) == "internal/store" for p in testable)
+        need_blank_db = not shard_env.get("ARTEL_TEST_BLANK_DB") and has_store_pkg
 
-        # Launch largest/sharded packages first so long tails start immediately.
-        tasks.sort(key=lambda t: (-t["total_shards"], -len(t["tests"]), t["import_path"], t["shard"]))
+        compile_workers = min(
+            workers,
+            16,
+            max(1, len(ordered_testable) + (1 if need_bin_cache else 0) + (1 if no_test else 0)),
+        )
+        tpl_path = Path(temp_dir) / "blank-v45.sqlite"
+        bin_cache_dir = Path(temp_dir) / "bin-cache"
 
         pkg_elapsed = {}
         pkg_shards_done = {}
@@ -689,11 +853,137 @@ def main(argv=None):
         pkg_failed = set()
         failures = []
         total_executed = 0
+        total_shards_scheduled = 0
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(run_shard, task, args.timeout, timeout_s, shard_env, supervisor) for task in tasks]
-            for fut in as_completed(futs):
-                res = fut.result()
+        pending_ready = []  # list of (pkg, bin_path, tests) waiting for blank_db / bin_cache
+        blank_db_ready = not need_blank_db
+        bin_cache_ready = not need_bin_cache
+        work_q = queue.PriorityQueue()
+        results_q = queue.Queue()
+        seq_counter = 0
+
+        def worker_loop():
+            while True:
+                _prio, _seq, task, env_snap = work_q.get()
+                if task is None:
+                    return
+                try:
+                    res = run_shard(task, args.timeout, timeout_s, env_snap, supervisor)
+                    results_q.put(("ok", res))
+                except BaseException as exc:
+                    results_q.put(("err", exc))
+
+        worker_threads = [threading.Thread(target=worker_loop, daemon=True) for _ in range(workers)]
+        for t in worker_threads:
+            t.start()
+
+        def maybe_submit_ready():
+            nonlocal total_shards_scheduled, seq_counter
+            if not blank_db_ready:
+                return
+            remaining = []
+            pending_ready.sort(key=lambda item: (
+                PACKAGE_PRIORITY.get(short_pkg_name(item[0]["import_path"]), 50),
+                item[0]["import_path"],
+            ))
+            for pkg, bin_path, tests in pending_ready:
+                short = short_pkg_name(pkg["import_path"])
+                if short in bin_cache_pkgs and not bin_cache_ready:
+                    remaining.append((pkg, bin_path, tests))
+                    continue
+                if supervisor.is_aborted():
+                    continue
+                if not tests:
+                    raise RuntimeError(f"package {pkg['import_path']} has test files but listed zero runnable tests")
+                shards = shard_count_for(pkg["import_path"], len(tests), workers)
+                buckets = partition_tests(tests, shards)
+                env_snap = dict(shard_env)
+                pkg_prio = PACKAGE_PRIORITY.get(short, 50)
+                for shard_idx, bucket in enumerate(buckets):
+                    has_heavy = any(name in HEAVY_TEST_HINTS for name in bucket)
+                    task = {
+                        "import_path": pkg["import_path"],
+                        "dir": pkg["dir"],
+                        "bin": bin_path,
+                        "shard": shard_idx + 1,
+                        "total_shards": len(buckets),
+                        "tests": bucket,
+                    }
+                    # Priority tuple: heavy shards of priority packages always run first!
+                    prio = (0 if (pkg_prio == 0 and has_heavy) else (1 if has_heavy else 2), pkg_prio, -len(bucket), shard_idx)
+                    seq_counter += 1
+                    total_shards_scheduled += 1
+                    work_q.put((prio, seq_counter, task, env_snap))
+            pending_ready[:] = remaining
+
+        try:
+            with ThreadPoolExecutor(max_workers=compile_workers) as compile_pool:
+                meta_futs = {}
+                if no_test:
+                    meta_futs[compile_pool.submit(
+                        run_testless_packages, no_test, args.race, args.timeout, timeout_s, env, supervisor
+                    )] = ("testless", None)
+                if need_bin_cache:
+                    meta_futs[compile_pool.submit(
+                        build_shared_e2e_bin_cache, root, bin_cache_dir, timeout_s, env, supervisor
+                    )] = ("bin_cache", None)
+                for idx, pkg in enumerate(ordered_testable):
+                    meta_futs[compile_pool.submit(
+                        compile_and_list, pkg, idx, temp_dir, args.race, timeout_s, run_env, supervisor
+                    )] = ("pkg", pkg)
+
+                pending_meta = set(meta_futs.keys())
+                while pending_meta:
+                    done_batch = next(as_completed(pending_meta))
+                    pending_meta.remove(done_batch)
+                    kind, payload = meta_futs[done_batch]
+                    if kind == "testless":
+                        done_batch.result()
+                    elif kind == "bin_cache":
+                        built_cache = done_batch.result()
+                        if built_cache:
+                            shard_env["ARTEL_TEST_BIN_CACHE"] = built_cache
+                        bin_cache_ready = True
+                        maybe_submit_ready()
+                    elif kind == "tpl":
+                        digest = done_batch.result()
+                        shard_env["ARTEL_TEST_BLANK_DB"] = str(tpl_path)
+                        shard_env["ARTEL_TEST_BLANK_DB_SHA256"] = digest
+                        blank_db_ready = True
+                        maybe_submit_ready()
+                    elif kind == "pkg":
+                        pkg = payload
+                        bin_path, tests = done_batch.result()
+                        if (
+                            short_pkg_name(pkg["import_path"]) == "internal/store"
+                            and not blank_db_ready
+                        ):
+                            if "TestWriteBlankTemplateForRunner" in tests:
+                                tf = compile_pool.submit(
+                                    generate_blank_db_template,
+                                    bin_path,
+                                    pkg["dir"],
+                                    tpl_path,
+                                    timeout_s,
+                                    env,
+                                    supervisor,
+                                )
+                                meta_futs[tf] = ("tpl", None)
+                                pending_meta.add(tf)
+                            else:
+                                blank_db_ready = True
+                        pending_ready.append((pkg, bin_path, tests))
+                        maybe_submit_ready()
+
+                blank_db_ready = True
+                bin_cache_ready = True
+                maybe_submit_ready()
+
+            for _ in range(total_shards_scheduled):
+                kind, payload = results_q.get()
+                if kind == "err":
+                    raise payload
+                res = payload
                 imp = res["import_path"]
                 pkg_elapsed[imp] = max(pkg_elapsed.get(imp, 0.0), res["elapsed"])
                 pkg_shards_done[imp] = pkg_shards_done.get(imp, 0) + 1
@@ -706,6 +996,11 @@ def main(argv=None):
                     status = "FAIL" if imp in pkg_failed else "ok  "
                     shard_note = f" ({res['total_shards']} shards, {pkg_executed[imp]} tests)" if res["total_shards"] > 1 else ""
                     print(f"{status}\t{imp}\t{pkg_elapsed[imp]:.3f}s{shard_note}", flush=True)
+        finally:
+            for idx in range(len(worker_threads)):
+                work_q.put(((999, 999, 0, 0), idx, None, None))
+            for t in worker_threads:
+                t.join(timeout=5.0)
 
         if supervisor.is_aborted():
             return 128 + (supervisor.cancel_signum or signal.SIGTERM)
@@ -721,7 +1016,7 @@ def main(argv=None):
         total_elapsed = time.monotonic() - overall_start
         mode = "race" if args.race else "standard"
         print(
-            f"go tests ({mode}, {workers} workers, {len(tasks)} shards, {total_executed} tests): ok in {total_elapsed:.1f}s",
+            f"go tests ({mode}, {workers} workers, {total_shards_scheduled} shards, {total_executed} tests): ok in {total_elapsed:.1f}s",
             flush=True,
         )
         return 0

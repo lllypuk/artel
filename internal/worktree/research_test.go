@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResearchWorktreePrepareVerifyAndScopedCleanup(t *testing.T) {
@@ -248,6 +249,9 @@ func TestResearchWorktreeCleanupRefusesReplacedSymlink(t *testing.T) {
 }
 
 func TestResearchWorktreeVerifyCleanRejectsGitWaitDelay(t *testing.T) {
+	prevWaitDelay := gitCommandWaitDelay
+	gitCommandWaitDelay = 60 * time.Millisecond
+	t.Cleanup(func() { gitCommandWaitDelay = prevWaitDelay })
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)

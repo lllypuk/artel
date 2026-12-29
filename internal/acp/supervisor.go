@@ -169,6 +169,7 @@ func acpSupervisorEntrypoint() {
 		os.Exit(127)
 	}
 	lifetimeTail := io.MultiReader(dec.Buffered(), lifetime)
+	clearSupervisorTestEnv()
 	adapter, err := os.StartProcess(command[0], command, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Sys:   &unix.SysProcAttr{Setpgid: true},
@@ -517,6 +518,7 @@ func commandSupervisorEntrypoint() {
 	if json.NewDecoder(lifetime).Decode(&command) != nil || len(command) == 0 || !absolute(command[0]) {
 		os.Exit(127)
 	}
+	clearSupervisorTestEnv()
 	adapter, err := os.StartProcess(command[0], command, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Sys:   &unix.SysProcAttr{Setpgid: true},
@@ -675,7 +677,7 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 	defer func() { _ = statusR.Close(); _ = statusW.Close() }()
 	cmd := exec.Command("/proc/self/exe") //nolint:noctx // Close the lifetime writer to cancel; the supervisor must survive to reap children.
 	cmd.Args[0] = supervisorName
-	cmd.Dir, cmd.Env = t.Workspace, t.environment()
+	cmd.Dir, cmd.Env = t.Workspace, supervisorChildEnv(t.environment())
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 	cmd.ExtraFiles = []*os.File{reader, statusW}
 	if t.CleanupLock != nil {
@@ -907,7 +909,7 @@ func RunSupervisedCommand(ctx context.Context, cfg SupervisedCommand) (Supervise
 	}
 	cmd := exec.Command("/proc/self/exe") //nolint:noctx // Close the lifetime writer to cancel; the supervisor must survive to reap children.
 	cmd.Args[0] = commandSupervisorName
-	cmd.Dir, cmd.Env = cfg.Dir, cfg.Env
+	cmd.Dir, cmd.Env = cfg.Dir, supervisorChildEnv(cfg.Env)
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 	cmd.Stdout = pipes.outW
 	cmd.Stderr = pipes.errW

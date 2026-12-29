@@ -351,6 +351,9 @@ class Fixture:
             if value:
                 return value
             if self.pi is not None and self.pi.poll() is not None:
+                value = predicate()
+                if value:
+                    return value
                 break
             time.sleep(.02)
         raise AssertionError(f'{label}: terminal={bytes(self.output[-2000:])!r}')
@@ -532,6 +535,8 @@ class Fixture:
 
 def build_base_artifacts(root):
     """Build actual 98484e29 artifacts in tmp without moving the checkout."""
+    from concurrent.futures import ThreadPoolExecutor
+
     archive = subprocess.run(['git', 'archive',
                               '98484e29e69ee5a0b89ac61e1c3a1c5ce5b9b319',
                               'cmd', 'internal', 'go.mod', 'go.sum',
@@ -541,14 +546,10 @@ def build_base_artifacts(root):
     base.mkdir(mode=0o700)
     with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode='r:') as source:
         source.extractall(base, filter='data')
-    daemon = root / 'arteld-base'
+    bin_out = root / 'base-bins'
+    bin_out.mkdir(mode=0o700)
     env = os.environ.copy()
     env['GOTOOLCHAIN'] = 'go1.26.3'
-    subprocess.run(['go', 'build', '-o', str(daemon), './cmd/arteld'], cwd=base,
-                   env=env, check=True, capture_output=True, timeout=180)
-    ctl = root / 'artelctl-base'
-    subprocess.run(['go', 'build', '-o', str(ctl), './cmd/artelctl'], cwd=base,
-                   env=env, check=True, capture_output=True, timeout=180)
     extension = root / 'base-extension'
     extension.mkdir(mode=0o700)
     esbuild = (PACKAGE / 'node_modules/esbuild/lib/main.js').as_uri()
@@ -556,10 +557,23 @@ def build_base_artifacts(root):
 await build({{ entryPoints: [{json.dumps(str(base / 'integrations/pi-observer/src/index.ts'))}],
   outfile: {json.dumps(str(extension / 'index.mjs'))}, bundle: true, platform: 'node', format: 'esm',
   target: 'node22.23.2', external: ['@earendil-works/pi-coding-agent'], legalComments: 'none' }});'''
-    subprocess.run([shutil.which('node'), '--input-type=module', '-e', script],
-                   check=True, capture_output=True, timeout=60)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        go_fut = pool.submit(
+            subprocess.run,
+            ['go', 'build', '-o', str(bin_out) + '/', './cmd/arteld', './cmd/artelctl'],
+            cwd=base, env=env, check=True, capture_output=True, timeout=180,
+        )
+        es_fut = pool.submit(
+            subprocess.run,
+            [shutil.which('node'), '--input-type=module', '-e', script],
+            check=True, capture_output=True, timeout=60,
+        )
+        go_fut.result()
+        es_fut.result()
+
     (extension / 'package.json').write_text(json.dumps({'type': 'module'}) + '\n')
-    return daemon, ctl, extension
+    return bin_out / 'arteld', bin_out / 'artelctl', extension
 
 
 class OwnerQuestions(unittest.TestCase):
@@ -690,7 +704,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.close()
         self.assertFalse(Path(tmp).exists())
 
-    def test_manual_turn_precedes_answer_and_ambiguous_spend_never_repeats(self):
+    def test_manual_turn_precedes_answer(self):
         with tempfile.TemporaryDirectory(prefix='artel-questions-manual-') as tmp:
             fixture = Fixture(Path(tmp), True, spend_proxy=True)
             try:
@@ -730,6 +744,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.close()
         self.assertFalse(Path(tmp).exists())
 
+    def test_ambiguous_spend_never_repeats(self):
         with tempfile.TemporaryDirectory(prefix='artel-questions-spend-ack-') as tmp:
             fixture = Fixture(Path(tmp), True, spend_proxy=True)
             try:

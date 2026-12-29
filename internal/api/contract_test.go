@@ -12,11 +12,13 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/getkin/kin-openapi/routers/legacy"
 )
 
 var contractOnce sync.Once
 var contractDoc *openapi3.T
+var contractRtr routers.Router
 var contractErr error
 
 func contract(t *testing.T) *openapi3.T {
@@ -28,11 +30,20 @@ func contract(t *testing.T) *openapi3.T {
 		if contractErr == nil {
 			contractErr = contractDoc.Validate(context.Background())
 		}
+		if contractErr == nil {
+			contractRtr, contractErr = legacy.NewRouter(contractDoc)
+		}
 	})
 	if contractErr != nil {
 		t.Fatal(contractErr)
 	}
 	return contractDoc
+}
+
+func contractRouter(t *testing.T) routers.Router {
+	t.Helper()
+	_ = contract(t)
+	return contractRtr
 }
 
 func TestOpenAPIValid(t *testing.T) {
@@ -69,11 +80,7 @@ func checkContract(t *testing.T, r *http.Request, w *httptest.ResponseRecorder) 
 	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
-	router, err := legacy.NewRouter(contract(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	route, params, err := router.FindRoute(r)
+	route, params, err := contractRouter(t).FindRoute(r)
 	if err != nil {
 		t.Fatal(err)
 	}

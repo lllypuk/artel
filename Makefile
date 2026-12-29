@@ -2,7 +2,7 @@
 
 GOLANGCI_LINT ?= golangci-lint
 export GOLANGCI_LINT
-E2E_JOBS ?= 4
+E2E_JOBS ?=
 export E2E_JOBS
 
 preflight:
@@ -10,11 +10,7 @@ preflight:
 
 build: preflight
 	mkdir -p build/bin
-	go build -o build/bin/arteld ./cmd/arteld
-	go build -o build/bin/artelctl ./cmd/artelctl
-	go build -o build/bin/arteltui ./cmd/arteltui
-	go build -o build/bin/artel ./cmd/artel
-	go build -o build/bin/artel-efficiency ./cmd/artel-efficiency
+	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./cmd/artel-efficiency
 
 lint: preflight
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
@@ -60,9 +56,4 @@ observer-check:
 	go test ./internal/api -run '^TestObserverOpenAPI$$' -count=1
 
 check:
-	$(MAKE) lint
-	$(MAKE) test
-	$(MAKE) test-race
-	$(MAKE) build
-	$(MAKE) observer-check
-	env -u ARTEL_TEST_BIN_DIR $(MAKE) -j$(E2E_JOBS) test-e2e test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e
+	python3 -B scripts/run-check

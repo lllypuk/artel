@@ -94,6 +94,8 @@ func gitCommand(ctx context.Context, dir string, readOnly bool, args ...string) 
 	return gitCommandWith(ctx, "git", "", dir, readOnly, args...)
 }
 
+var gitCommandWaitDelay = time.Second
+
 func gitCommandWith(ctx context.Context, gitBin, fixedPATH, dir string, readOnly bool, args ...string) *exec.Cmd {
 	var cmdArgs []string
 	if fixedPATH != "" && readOnly {
@@ -112,7 +114,7 @@ func gitCommandWith(ctx context.Context, gitBin, fixedPATH, dir string, readOnly
 		}
 		return err
 	}
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = gitCommandWaitDelay
 	return cmd
 }
 
