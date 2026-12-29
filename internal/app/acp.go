@@ -702,13 +702,20 @@ func profileResolverForProject(snap *ACPRuntimeSnapshot, p acp.Project) func(req
 	}
 }
 
-func buildProjectClaimOptions(snap *ACPRuntimeSnapshot, proj acp.Project) store.ProjectWorkClaimOptions {
+func buildProjectClaimOptions(snap *ACPRuntimeSnapshot, projectID string, proj acp.Project) store.ProjectWorkClaimOptions {
+	var expectedBindingVer int64
+	if snap != nil {
+		if bound, ok := snap.Resolved.BoundProjects[projectID]; ok && bound.Version > 0 {
+			expectedBindingVer = bound.Version
+		}
+	}
 	return store.ProjectWorkClaimOptions{
-		MaxConcurrent:      proj.EffectiveMaxConcurrentRequests(),
-		ProjectLimits:      maps.Clone(snap.ProjectLimits),
-		VerifyRepoSnapshot: true,
-		ReviewMaxRounds:    projectReviewMaxRounds(proj),
-		Profile:            profileResolverForProject(snap, proj),
+		MaxConcurrent:          proj.EffectiveMaxConcurrentRequests(),
+		ProjectLimits:          maps.Clone(snap.ProjectLimits),
+		VerifyRepoSnapshot:     true,
+		ExpectedBindingVersion: expectedBindingVer,
+		ReviewMaxRounds:        projectReviewMaxRounds(proj),
+		Profile:                profileResolverForProject(snap, proj),
 	}
 }
 
@@ -1012,7 +1019,7 @@ func (p *acpWorkerPool) claimAndRunSlotWork(
 		return true, true, nil
 	}
 	expectedGen := liveState.snapGen
-	claimOpts := buildProjectClaimOptions(snap, proj)
+	claimOpts := buildProjectClaimOptions(snap, entry.id, proj)
 	applyLiveClaimRepoState(&claimOpts, liveState, func() bool {
 		cur := p.w.Runtime.Snapshot()
 		return cur != nil && cur.Generation == expectedGen
@@ -1076,7 +1083,7 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 		if !p.stepSlotDirectRequests(ctx, entry, snap, proj) {
 			return
 		}
-		claimOpts := buildProjectClaimOptions(snap, proj)
+		claimOpts := buildProjectClaimOptions(snap, entry.id, proj)
 		snap, liveState, hasOpen, err := p.resolveLiveRepoDirsForClaim(ctx, entry.id, snap, claimOpts)
 		if err != nil {
 			if ctx.Err() == nil {

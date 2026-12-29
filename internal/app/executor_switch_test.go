@@ -137,7 +137,7 @@ func claimWithRuntime(t *testing.T, f executorSwitchFixture) (*store.ClaimedProj
 	if !ok {
 		t.Fatalf("project %s not loaded in runtime snapshot", f.projID)
 	}
-	opts := buildProjectClaimOptions(snap, proj)
+	opts := buildProjectClaimOptions(snap, f.projID, proj)
 	opts.VerifyRepoSnapshot = false
 	work, err := f.db.ClaimProjectWork(t.Context(), f.projID, opts)
 	if err != nil {

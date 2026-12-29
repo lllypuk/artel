@@ -426,3 +426,84 @@ func assertPreflightUsesSynchronizedBindingInPostCommitGap(
 		t.Fatalf("Preflight --check unit during post-commit gap after clearing delivery_checks MUST NOT report ready=true: %+v", gapPreflight)
 	}
 }
+
+func TestClaimSkipsStaleBindingVersionAndCreateRecomputesResearchAfterBindingUpdate(t *testing.T) {
+	cat, nativeRes := makeResearchEnabledRuntimeCatalog(t)
+	dataDir := makePrivateDir(t, t.TempDir(), "artel-data-res")
+	st, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	instance, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: dataDir, TokenFile: filepath.Join(dataDir, "owner.token")}
+	rt, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(st, paths, instance, rt)
+	svc := app.NewProjectAttachmentService(st, rt, readiness, paths, instance, nil)
+
+	repo, head := initCleanGitRepoDir(t, t.TempDir(), "repo-claim-research")
+	attRes, err := svc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		Name:         "claim-research",
+		RootPath:     repo,
+		ExpectedHead: head,
+		Coordinator:  app.AttachProfileSelection{Name: "coord", Version: cat.coord.Version()},
+		Developer:    app.AttachProfileSelection{Name: "dev", Version: cat.dev.Version()},
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	var att domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(attRes.Body, &att); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live UpdateBinding enables native research right before create acquires workspace lock:
+	//    create with RequirePlanApproval=true must recompute ResearchUnavailable=false (NOT stick to research_blocked).
+	ws := app.NewRequestWorkspacesWithRuntime(st, paths.DataDir, rt)
+	ws.SetBeforeMutateLockHookForTest(func(target store.RequestTarget) {
+		if target.Action != "create" {
+			return
+		}
+		_, _ = svc.UpdateBinding(t.Context(), uuid.NewV4().String(), http.MethodPatch, "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, app.UpdateProjectBindingRequest{
+			ExpectedBindingVersion: 1,
+			Research:               &app.AttachProfileSelection{Name: "res-native", Version: nativeRes.Version()},
+		})
+	})
+	resCreate, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID:           att.Project.ID,
+		Goal:                "Plan approval with newly enabled research",
+		RequirePlanApproval: true,
+		ExpectedHead:        head,
+	})
+	if err != nil {
+		t.Fatalf("create with concurrent research enablement failed: %v", err)
+	}
+	var created domain.Request
+	if err := json.Unmarshal(resCreate.Body, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.PlanApproval == nil || created.PlanApproval.Status != domain.PlanApprovalPendingProposal {
+		t.Fatalf("expected pending_proposal after concurrent research enablement, got %+v", created.PlanApproval)
+	}
+
+	// 2. ClaimProjectWork with stale ExpectedBindingVersion=1 (when SQLite is at v2)
+	//    MUST skip cleanly without claiming or blocking the queued work.
+	if w, err := st.ClaimProjectWork(t.Context(), att.Project.ID, store.ProjectWorkClaimOptions{
+		MaxConcurrent:          1,
+		ExpectedBindingVersion: 1,
+	}); err != nil || w != nil {
+		t.Fatalf("stale ExpectedBindingVersion=1 must skip claim cleanly, got w=%+v err=%v", w, err)
+	}
+	if w, err := st.ClaimProjectWork(t.Context(), att.Project.ID, store.ProjectWorkClaimOptions{
+		MaxConcurrent:          1,
+		ExpectedBindingVersion: 2,
+	}); err != nil || w == nil {
+		t.Fatalf("matching ExpectedBindingVersion=2 must claim queued work, got w=%+v err=%v", w, err)
+	}
+}

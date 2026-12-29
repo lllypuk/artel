@@ -2454,6 +2454,10 @@ paths:
                   type: string
                   enum: [developer, coordinator]
                   default: developer
+                expected_binding_version:
+                  type: integer
+                  minimum: 1
+                  description: Optional positive durable ACP binding version confirmed before starting a fresh smoke turn. Returns 409 if the binding changed before reservation; completed receipts still replay cleanly.
       responses:
         '200':
           description: Sanitized live adapter smoke report or idempotent replay of the original run

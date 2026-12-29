@@ -513,6 +513,7 @@ func TestProjectSmokeSyncsDuringPostCommitGapAndReturns409ForArchivedOrInvalidBi
 	if smokedModel != "model-b" {
 		t.Fatalf("expected smoke during post-commit gap to run newly committed model-b, got %q", smokedModel)
 	}
+	assertSmokeBindingVersionPinAndReplay(t, ctx, smokeSvc, att.Project.ID, &smokedModel)
 
 	// Archived project with durable binding MUST return 409 conflict (never 503 daemon_unavailable).
 	attSvc.testHookAfterCommit = nil
@@ -541,6 +542,29 @@ func TestProjectSmokeSyncsDuringPostCommitGapAndReturns409ForArchivedOrInvalidBi
 	smokeBroken := NewProjectSmokeService(db, rtBroken, nil).WithTimeout(5 * time.Second)
 	_, invErr := smokeBroken.Run(ctx, uuid.NewV4().String(), att.Project.ID, "developer")
 	assertConflictError(t, invErr, "durable_invalid smoke must return 409 conflict, not 503")
+}
+
+func assertSmokeBindingVersionPinAndReplay(t *testing.T, ctx context.Context, smokeSvc *ProjectSmokeService, projID string, smokedModel *string) {
+	t.Helper()
+	// Smoke pinning stale expected_binding_version=1 when binding is now v2 MUST return 409
+	// conflict and launch 0 adapter turns (preventing an unconfirmed paid turn).
+	*smokedModel = ""
+	_, staleSmokeErr := smokeSvc.RunWithExpectedBindingVersion(ctx, uuid.NewV4().String(), projID, "developer", 1)
+	assertConflictError(t, staleSmokeErr, "smoke with stale expected_binding_version must return 409")
+	if *smokedModel != "" {
+		t.Fatalf("stale expected_binding_version smoke must not spawn adapter, got model=%q", *smokedModel)
+	}
+	// Fresh smoke with matching expected_binding_version=2 succeeds and replays cleanly even if passed stale version later.
+	okKey := uuid.NewV4().String()
+	okRes, err := smokeSvc.RunWithExpectedBindingVersion(ctx, okKey, projID, "developer", 2)
+	if err != nil || *smokedModel != "model-b" {
+		t.Fatalf("expected matching expected_binding_version=2 smoke to succeed, err=%v model=%q", err, *smokedModel)
+	}
+	*smokedModel = ""
+	replayRes, err := smokeSvc.RunWithExpectedBindingVersion(ctx, okKey, projID, "developer", 1)
+	if err != nil || string(replayRes.Body) != string(okRes.Body) || *smokedModel != "" {
+		t.Fatalf("completed smoke receipt must replay unconditionally without spawning adapter: err=%v model=%q", err, *smokedModel)
+	}
 }
 
 func runGitForSmokeTest(t *testing.T, dir string, args ...string) string {

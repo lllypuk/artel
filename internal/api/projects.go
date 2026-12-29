@@ -499,7 +499,8 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 		return
 	}
 	var body struct {
-		Role string `json:"role,omitempty"`
+		Role                   string `json:"role,omitempty"`
+		ExpectedBindingVersion int64  `json:"expected_binding_version,omitempty"`
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if err != nil {
@@ -513,7 +514,7 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 			return
 		}
 		for k := range fields {
-			if k != "role" {
+			if k != "role" && k != "expected_binding_version" {
 				publicError(w, domain.Invalid("unknown JSON field"))
 				return
 			}
@@ -524,6 +525,10 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 		}
 		if _, hasRole := fields["role"]; hasRole && body.Role == "" {
 			publicError(w, domain.Invalid("role must be non-empty when provided"))
+			return
+		}
+		if _, hasVer := fields["expected_binding_version"]; hasVer && body.ExpectedBindingVersion <= 0 {
+			publicError(w, domain.Invalid("expected_binding_version must be a positive integer"))
 			return
 		}
 	}
@@ -538,7 +543,7 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 	defer cancel()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(projectSmokeTimeout + 5*time.Second))
 
-	res, err := smoke.Run(ctx, m.Key, projectID, body.Role)
+	res, err := smoke.RunWithExpectedBindingVersion(ctx, m.Key, projectID, body.Role, body.ExpectedBindingVersion)
 	if err != nil {
 		publicError(w, err)
 		return

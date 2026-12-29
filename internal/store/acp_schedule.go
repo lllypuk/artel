@@ -56,9 +56,10 @@ type ProjectWorkClaimOptions struct {
 	// advance while waiting on SQLite. Callers must keep this callback
 	// lock-free (e.g. an atomic snapshot pointer load) with no Store calls or
 	// blocking I/O. Returning false aborts with ErrClaimRepoStateStale.
-	CheckSnapshotFresh func() bool
-	ReviewMaxRounds    int
-	Profile            func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile
+	CheckSnapshotFresh     func() bool
+	ExpectedBindingVersion int64
+	ReviewMaxRounds        int
+	Profile                func(requestID, participant, workspace string, override *domain.RequestProfileOverride) ACPTurnProfile
 }
 
 // ClaimedProjectWork holds at most one claimed unit of work (an ACP turn, a
@@ -1363,8 +1364,8 @@ func (s *Store) claimProjectWorkOnce(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
-		return nil, false, ErrClaimRepoStateStale
+	if ok, err := verifyClaimPreconditionsTx(ctx, tx, projectID, opts); err != nil || !ok {
+		return nil, false, err
 	}
 	projectActive, err := countProjectActiveTx(ctx, tx, projectID)
 	if err != nil || projectActive >= limit {
@@ -1400,8 +1401,8 @@ func (s *Store) claimProjectWorkOnce(
 	if !ok {
 		return nil, false, nil
 	}
-	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
-		return nil, false, ErrClaimRepoStateStale
+	if ok, err := verifyClaimPreconditionsTx(ctx, tx, projectID, opts); err != nil || !ok {
+		return nil, false, err
 	}
 	return s.commitSelectedCandidateTx(ctx, tx, projectID, cand, candRepoDir, now, maxRounds, opts.Profile)
 }
@@ -1537,4 +1538,30 @@ func claimSelectedACPTx(
 		profile.AttemptNo = a.AttemptNo
 	}
 	return insertOpenACPTurn(ctx, tx, *a, profile, now.Format(time.RFC3339Nano))
+}
+
+func verifyClaimPreconditionsTx(ctx context.Context, tx *sql.Tx, projectID string, opts ProjectWorkClaimOptions) (bool, error) {
+	if opts.CheckSnapshotFresh != nil && !opts.CheckSnapshotFresh() {
+		return false, ErrClaimRepoStateStale
+	}
+	return claimBindingVersionMatchesTx(ctx, tx, projectID, opts.ExpectedBindingVersion)
+}
+
+func claimBindingVersionMatchesTx(ctx context.Context, tx *sql.Tx, projectID string, expectedVersion int64) (bool, error) {
+	if expectedVersion <= 0 {
+		return true, nil
+	}
+	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil || !hasBindings {
+		return false, err
+	}
+	var curVer int64
+	err = tx.QueryRowContext(ctx, "SELECT version FROM project_acp_bindings WHERE project_id=?", projectID).Scan(&curVer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return curVer == expectedVersion, nil
 }

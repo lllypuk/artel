@@ -462,6 +462,37 @@ func (w *RequestWorkspaces) HasActiveNativeResearch(projectID string) bool {
 	return ok && proj.Research != nil && proj.Research.ValidNative()
 }
 
+func (w *RequestWorkspaces) resolveSynchronizedResearchForCreate(ctx context.Context, projectID string) (researchUnavailable bool, observedBindingVer int64) {
+	if w == nil {
+		return true, 0
+	}
+	rt := w.currentRuntime()
+	if rt == nil {
+		return true, 0
+	}
+	snap := rt.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return true, 0
+	}
+	if w.store != nil {
+		if dbBinding, hasBinding, bErr := w.store.ProjectACPBinding(ctx, projectID); bErr == nil && hasBinding {
+			observedBindingVer = dbBinding.Version
+			snapBinding, inSnap := snap.Resolved.BoundProjects[projectID]
+			if !inSnap || snapBinding.Version != dbBinding.Version {
+				if refreshed, rErr := rt.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout); rErr == nil && refreshed != nil {
+					snap = refreshed
+					if dbBinding2, hasBinding2, bErr2 := w.store.ProjectACPBinding(ctx, projectID); bErr2 == nil && hasBinding2 {
+						observedBindingVer = dbBinding2.Version
+					}
+				}
+			}
+		}
+	}
+	proj, ok := loadedProjectFromSnapshot(snap, projectID)
+	available := ok && proj.Research != nil && proj.Research.ValidNative()
+	return !available, observedBindingVer
+}
+
 func (w *RequestWorkspaces) acceptanceCheckPolicyForProject(projectID string) *store.AcceptanceCheckPolicy {
 	w.policiesMu.RLock()
 	rt := w.runtime
@@ -1174,6 +1205,7 @@ func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, ta
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
+	callerPinnedBinding := in.ExpectedBindingVersion > 0
 	policy, checksPolicy := w.resolveInitialMutatePolicies(ctx, target, &in)
 	plan, err := w.store.PrepareRequestMutationWithPolicies(ctx, target, key, in, policy, checksPolicy)
 	if err != nil {
@@ -1193,8 +1225,12 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	if target.Action == "create" && in.RequirePlanApproval && !w.HasActiveNativeResearch(in.ProjectID) {
-		in.ResearchUnavailable = true
+	if target.Action == "create" && in.RequirePlanApproval {
+		unavail, observedBindingVer := w.resolveSynchronizedResearchForCreate(ctx, in.ProjectID)
+		in.ResearchUnavailable = unavail
+		if !callerPinnedBinding && observedBindingVer > 0 {
+			in.ExpectedBindingVersion = observedBindingVer
+		}
 	}
 	if target.Action == "request-review" {
 		policy = w.reviewPolicyForProject(plan.ProjectID)

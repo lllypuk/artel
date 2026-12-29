@@ -33,6 +33,8 @@ type runRevmuxFixture struct {
 	receipts            map[string]bool
 	readinessBindingVer int64
 	smokeCalled         int
+	smokeConflict       bool
+	lastSmokeBody       map[string]any
 	createCalled        int
 }
 
@@ -55,6 +57,14 @@ func (f *runRevmuxFixture) handler() http.HandlerFunc {
 			f.handleAttach(w, r)
 		case r.URL.Path == "/v1/projects/"+f.projID+"/smoke" && r.Method == http.MethodPost:
 			f.smokeCalled++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.lastSmokeBody = body
+			if f.smokeConflict {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "conflict", "message": "project ACP binding version changed"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(domain.ProjectSmokeReport{OK: true})
 		case r.URL.Path == "/v1/projects/"+f.projID+"/readiness":
 			f.handleReadiness(w)
@@ -200,6 +210,29 @@ func TestArtelRunDefaultsMandatoryRevmuxWhenAvailableAndGuardsDeliveryChecks(t *
 	}
 	if fxDrift.smokeCalled != 0 || fxDrift.createCalled != 0 {
 		t.Fatalf("expected 0 smoke and 0 create POST on attach->readiness binding drift, smoke=%d create=%d", fxDrift.smokeCalled, fxDrift.createCalled)
+	}
+
+	// Regression: interactive smoke sends expected_binding_version=1 and fails closed on 409 (0 create POST).
+	fxSmoke409 := &runRevmuxFixture{
+		projID:        uuid.NewV4().String(),
+		repoDir:       repoDir,
+		bindingSrc:    app.BindingSourceNone,
+		smokeConflict: true,
+		catalog:       fx.catalog,
+	}
+	srvSmoke409 := localtest.NewServer(t, fxSmoke409.handler())
+	t.Cleanup(srvSmoke409.Close)
+	discoverArtelDaemon = func(_ string) (local.DaemonConnection, error) { return localtest.Daemon(t, srvSmoke409.URL), nil }
+	out.Reset()
+	errOut.Reset()
+	if code := runTaskCmd([]string{
+		"--root", repoDir, "--endpoint", srvSmoke409.URL, "--token-file", tokPath, "Smoke conflict goal",
+	}, strings.NewReader("y\ny\n"), &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 on 409 smoke binding drift, got %d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if fxSmoke409.smokeCalled != 1 || fxSmoke409.lastSmokeBody["expected_binding_version"] != float64(1) || fxSmoke409.createCalled != 0 {
+		t.Fatalf("expected smoke POST with expected_binding_version=1 and 0 create POST, smoke=%d body=%+v create=%d",
+			fxSmoke409.smokeCalled, fxSmoke409.lastSmokeBody, fxSmoke409.createCalled)
 	}
 }
 

@@ -538,7 +538,7 @@ func attachUnboundProject(ctx context.Context, client *artelClient, opts runTask
 		return app.ProjectSummary{}, app.ProjectReadinessReport{}, 1
 	}
 	if promptConfirm(reader, out, "Выполнить живую проверку smoke (запустит тестовый ход агента)?", false, opts.nonInteractive) {
-		if rc := runOptionalAttachSmoke(ctx, client, attachResp.Project.ID, reader, opts.nonInteractive, out, errOut); rc != 0 {
+		if rc := runOptionalAttachSmoke(ctx, client, attachResp.Project.ID, attachResp.Binding.Version, reader, opts.nonInteractive, out, errOut); rc != 0 {
 			return app.ProjectSummary{}, app.ProjectReadinessReport{}, rc
 		}
 	}
@@ -617,10 +617,19 @@ func printAttachRecoveryHint(errOut io.Writer, attachKey string, req app.AttachP
 	_, _ = fmt.Fprintf(errOut, "Для безопасного повтора привязки с тем же ключом выполните:\n  artelctl projects attach %s\n", strings.Join(flags, " "))
 }
 
-func runOptionalAttachSmoke(ctx context.Context, client *artelClient, projID string, reader *bufio.Reader, nonInteractive bool, out, errOut io.Writer) int {
+func runOptionalAttachSmoke(ctx context.Context, client *artelClient, projID string, expectedBindingVersion int64, reader *bufio.Reader, nonInteractive bool, out, errOut io.Writer) int {
 	smokeKey := uuid.NewV4().String()
+	smokeBody := map[string]any{}
+	if expectedBindingVersion > 0 {
+		smokeBody["expected_binding_version"] = expectedBindingVersion
+	}
 	var smokeResp domain.ProjectSmokeReport
-	if err := client.postJSONWithTimeout(ctx, artelSmokeHTTPTimeout, "/v1/projects/"+projID+"/smoke", smokeKey, map[string]any{}, &smokeResp); err != nil {
+	if err := client.postJSONWithTimeout(ctx, artelSmokeHTTPTimeout, "/v1/projects/"+projID+"/smoke", smokeKey, smokeBody, &smokeResp); err != nil {
+		var stErr *apiHTTPStatusError
+		if errors.As(err, &stErr) && stErr.Status == http.StatusConflict {
+			_, _ = fmt.Fprintf(errOut, "artel run: привязка проекта изменилась перед smoke (HTTP 409): %s\n", stErr.Message)
+			return 1
+		}
 		_, _ = fmt.Fprintf(errOut, "artel run: ошибка проверки smoke (key=%s): %v\n", smokeKey, err)
 		if !promptConfirm(reader, out, "Продолжить постановку задачи несмотря на ошибку smoke?", false, nonInteractive) {
 			return 1
