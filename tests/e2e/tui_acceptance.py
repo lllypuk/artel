@@ -1101,6 +1101,7 @@ class GetOnlyAuditProxy(ThreadingHTTPServer):
         self.target_port = parsed.port
         self.methods = set()
         self.paths = []
+        self.full_paths = []
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), GetOnlyAuditHandler)
         tls = fixture_tls(self.socket, (self.target_host, self.target_port))
@@ -1117,6 +1118,7 @@ class GetOnlyAuditHandler(BaseHTTPRequestHandler):
             with self.server.lock:
                 self.server.methods.add(self.command)
                 self.server.paths.append(self.path.split("?", 1)[0])
+                self.server.full_paths.append(self.path)
         return parsed
 
     def do_GET(self):
@@ -1219,8 +1221,14 @@ def run_kanban_acceptance(root):
                         assert "Поставка" not in startup_kanban, startup_kanban
 
                         # 2. Move right to Разработка (req_a card) and open Request details via Enter.
+                        assert "Поставлено" not in startup_kanban, (
+                            f"locally closed tasks must not be labeled Поставлено:\n{startup_kanban}"
+                        )
                         screen.send("\x1b[C")
-                        screen.wait_for("req_a card highlighted", lambda f: "▸ Разработка движка" in f)
+                        screen.wait_for(
+                            "req_a card highlighted",
+                            lambda f: bool(re.search(r"▸ #\d+ Разработка движка", f)),
+                        )
                         screen.send("\r")
                         screen.wait_for(
                             "req_a request detail with clean files",
@@ -1256,7 +1264,7 @@ def run_kanban_acceptance(root):
                         screen.send("\x1b")
                         screen.wait_for(
                             "back to Kanban preserving Разработка selection",
-                            lambda f: "КАНБАН ЗАДАЧ" in f and "▸ Разработка движка" in f,
+                            lambda f: "КАНБАН ЗАДАЧ" in f and bool(re.search(r"▸ #\d+ Разработка движка", f)),
                         )
                         screen.send("\x1b")
                         screen.wait_for("back to overview", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
@@ -1298,6 +1306,27 @@ def run_kanban_acceptance(root):
                         screen.send("\x1b")
                         screen.wait_for("back to overview after flow", lambda f: "Artel — обзор всех проектов" in f)
 
+                        # 8. Compact 80x8 PTY z/я closed-task filter toggle (7д <-> все) and zero POSTs.
+                        set_pty_winsize(slave_fd, 8, 80)
+                        os.kill(proc.pid, signal.SIGWINCH)
+                        screen.send("t")
+                        compact_7d = screen.wait_for(
+                            "80x8 kanban with 7д closed filter hint",
+                            lambda f: "Закр.:7д" in f and "z закр:7д" in f,
+                        )
+                        for line in compact_7d.splitlines():
+                            assert len(line.rstrip()) <= 80, f"80x8 kanban line exceeded 80 cols: {line!r}"
+                        screen.send("z")
+                        screen.wait_for(
+                            "80x8 kanban switched to Закрытые: все via z",
+                            lambda f: "Закр.:все" in f and "z закр:все" in f,
+                        )
+                        screen.send("я")
+                        screen.wait_for(
+                            "80x8 kanban switched back to 7д via Cyrillic я",
+                            lambda f: "Закр.:7д" in f and "z закр:7д" in f,
+                        )
+
                         screen.send("q")
                         assert proc.wait(timeout=5) == 0
                     finally:
@@ -1314,8 +1343,16 @@ def run_kanban_acceptance(root):
             assert proxy.methods == {"GET"}, f"non-GET methods observed: {proxy.methods}"
             assert "/v1/kanban/goals" not in proxy.paths, proxy.paths
             assert "/v1/kanban/tasks" in proxy.paths, proxy.paths
+            assert any(p.startswith("/v1/kanban/tasks?") and "closed=recent" in p for p in proxy.full_paths), proxy.full_paths
+            assert any(p.startswith("/v1/kanban/tasks?") and "closed=all" in p for p in proxy.full_paths), proxy.full_paths
             assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
             assert any(p.startswith(f"/v1/stats/projects/{app.projects['alpha']}/flow") for p in proxy.paths), proxy.paths
+
+            # Verify unified `artel` and `arteld` CLI metadata flags match and never touch state.
+            arteld_ver = subprocess.check_output([str(BIN / "arteld"), "--version"], text=True, timeout=5).strip()
+            artel_ver = subprocess.check_output([str(BIN / "artel"), "--version"], text=True, timeout=5).strip()
+            assert arteld_ver.startswith("arteld ") and artel_ver.startswith("artel "), (arteld_ver, artel_ver)
+            assert arteld_ver.split(" ", 1)[1] == artel_ver.split(" ", 1)[1], (arteld_ver, artel_ver)
 
 
 def main():

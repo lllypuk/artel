@@ -966,6 +966,7 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 			JOIN flow_units fu ON fu.current_request_id = r.id
 			WHERE r.id IN `+inSQL+`
 			  AND fu.outcome = 'delivered'
+			  AND fu.delivery_source = 'owner_confirm_done'
 			  AND fu.delivered_revision != ''
 			  AND fu.delivered_revision = coalesce(json_extract(r.record,'$.result.revision'),'')`, args); err != nil {
 			return nil, err

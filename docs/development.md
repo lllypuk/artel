@@ -1726,13 +1726,29 @@ runtime instructions; this stable page remains the entry point.
 
 ### Build and run
 
-Build with `make build`, which produces `build/bin/arteltui` alongside `arteld` and `artelctl`. Launch in any standard interactive terminal (TTY):
+Build with `make build`, which produces `build/bin/artel` (unified owner CLI with embedded TUI) and `build/bin/arteltui` alongside `arteld` and `artelctl`. Launch in any standard interactive terminal (TTY):
 
 ```sh
+# Unified owner CLI (opens Kanban TUI with no arguments, or runs day-to-day commands):
+./build/bin/artel --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+./build/bin/artel run "Add validation for empty config"
+./build/bin/artel status
+./build/bin/artel diff 1
+./build/bin/artel accept 1
+./build/bin/artel rework 1 "Handle missing trailing slash"
+./build/bin/artel retry 1 --agent dev-alt
+# Standalone TUI entrypoint (equivalent to `artel` with no subcommand):
 ./build/bin/arteltui --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 # Explicit owner write mode (opt-in; default remains strictly read-only):
-./build/bin/arteltui --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --write
+./build/bin/artel --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --write
 ```
+
+`arteld --help` / `-h` and `arteld --version` exit `0` immediately before daemon discovery, SQLite open, or socket bind, sharing `internal/version` with `artel`, `artelctl`, `arteltui`, and `artel-efficiency`.
+
+Owner-only HTTP helpers added for `artel` and Kanban hygiene (schema v45):
+- `GET /v1/requests/by-number/{short_id}` resolves a monotonic `#N` (`request_numbers`) short ID to `{short_id, request_id, project_id, state}`.
+- `GET /v1/kanban/tasks?closed=recent|all` and `GET /v1/overview?closed=recent|all` optionally hide terminal requests (`done`, `closed_external`, `rejected`) closed `>= 168h` ago before `LIMIT+1` while keeping `done` requests that participate in unfinished `merge-train` or `delivery-groups` pipelines visible (`all` remains the API default; `arteltui` and `artel` pass `closed=recent` by default and toggle live via `z`/`я`).
+- `GET /v1/requests/{id}/diff?scope=local|chain` returns a bounded (512 KiB), sanitized, read-only unified diff verified against `repo_common_dir` (hiding sensitive paths including both sides of renames/copies, disabling ext-diff/textconv, and working even after worktree cleanup).
 
 Options and defaults:
 - `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or local daemon discovery).
@@ -1832,7 +1848,7 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 
 ## Implementation map and invariants
 
-- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/arteltui` (`internal/tui`) is a standalone Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) that is strictly read-only by default, permits confirmed owner mutation `POST`s only when explicitly started with `--write`, and keeps zero direct SQLite coupling. `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
+- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config (handling standalone `-h`/`--help`/`--version` before daemon discovery/SQLite/listen). `cmd/artel` is the unified owner CLI (`run`, `status`, `diff`, `accept`, `rework`, `retry`) that embeds `internal/tui` directly when invoked without a subcommand. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/arteltui` (`internal/tui`) is a standalone Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) that is strictly read-only by default, permits confirmed owner mutation `POST`s only when explicitly started with `--write`, and keeps zero direct SQLite coupling. `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
 - `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
 - `internal/app/acp.go`, `internal/app/research.go`, `internal/app/request_research.go`, `internal/app/research_policy.go`, `internal/app/project_attach.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree` (including `internal/worktree/research.go` and bounded read-only worktree path observation in `internal/worktree/activity.go`), `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP, `revmux`, acceptance check, and `request_research` claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request, shared root capacity across re-registrations (accounting for active `background_operations` slots and restart/unserviced startup recovery in `internal/store/background_operations.go` and `internal/store/plan_approval.go`), live project attachment (`project_acp_bindings`), serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), run read-only native research via `internal/app/research.go` (only for requests explicitly created with `require_plan_approval: true`; ordinary requests never auto-invoke research) using ephemeral detached worktrees with Linux process supervision and trusted native sandbox policy, verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, `request_reviews`, `project_acp_bindings`, `request_plan_proposals`, `request_research_attempts`, and `background_operations` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
