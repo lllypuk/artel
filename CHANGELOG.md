@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [0.8.2](https://github.com/lllypuk/artel/releases/tag/v0.8.2) - 2026-12-30
+
+### Added
+
+- **Live durable ACP project binding updates (`PATCH /v1/projects/{id}/binding` & `artelctl projects update-binding`, no schema migration — schema remains v46):**
+  - Added owner-only `PATCH /v1/projects/{id}/binding` (`?replay_only=true`) and `artelctl projects update-binding` (`--project`, `--expected-binding-version`, `--developer`, `--coordinator`/`--clear-coordinator`, `--review`/`--clear-review`, `--research`/`--clear-research`, `--delivery-checks`/`--clear-delivery-checks`, `--max-concurrent`, `--review-mode`, `--expected-project-version`, `*-version` digests, `--request-id`, `--replay-only`) to atomically update a project's durable ACP binding (and optionally upgrade/change `review_mode`) live without restarting `arteld`. Enforces optimistic locking on both `binding.version` and `project.version`, blocks updates while any autonomous work is open (`work_requests`, `acp_assignments`, `request_reviews`, `background_operations`, `request_acceptance_runs`, `request_tech_ops`, `candidate_commit_intents`, `project_smoke_runs`, or unfinished `merge_train_items`), verifies `acceptance_checks` compatibility against the updated `delivery_checks` profile, serializes against `projects smoke` and `PATCH /v1/projects/{id}` under `WithDeliveryPolicyLock`, refreshes `ACPRuntime` immediately on commit, and preserves historical `attach` replay verification across later binding updates.
+  - Added `binding_version` to `GET /v1/projects/{id}/readiness` (`configured.binding_version`, populated directly from SQLite for both `durable` and `durable_invalid` bindings) and optional `upgrade_review_mode` on `POST /v1/projects/attach` for unilateral `coordinator → revmux` upgrades during first-time binding of an already registered unbound project.
+- **Stop-reason diagnostics in `artel status`:**
+  - Extended `artel status` to render compact request- and card-level stop-reason diagnostics (`↳ ...`) with the responsible role and a safe read-only next step, explicitly distinguishing stopped `tech-ops` (`candidate_check`/`candidate_review` checked before `BlockSource=acp`), review/acceptance failures, open owner questions, plan approval gates, unambiguous ACP executor blocks (where `artel retry` is safe), and ambiguous blocks (staying read-only with `0 POST`).
+
+### Changed
+
+- **Mandatory `revmux` by default when available in `artel run` and live `artelctl init`:**
+  - When attaching a new project to a running `arteld` whose catalog includes a `review_profiles` entry, both `artel run` and live `artelctl init` now default to `review_mode: "revmux"` (auto-selecting a single review profile, failing closed with an explicit `--review NAME` / `--review-mode coordinator` hint when multiple exist, and falling back to `coordinator` with a clear notice when none are configured). Explicit `--review-mode coordinator` opt-out and explicit `--delivery-checks NAME` opt-in are supported (never auto-attaching unknown check suites); `artel run` warns before `create` when an already-bound project lacks mandatory `revmux` (showing the exact `artelctl projects update-binding` command) and fails closed (`0 POST`) on conflicting attach flags for already-bound projects.
+- **Coordinator ACP prompt guidance for `tech-ops` and safe verifier capabilities:**
+  - Extended coordinator CLI and MCP ACP prompts with explicit guidance for `requests tech-ops list|run|retry` (`artel_tech_ops`, `artel_run_tech_op`, `artel_retry_tech_op`), forbidding routine technical verification/review routing through owner `ask`, warning against spending the last shared review round on intermediate `candidate_review`, and appending strictly privacy-safe verifier profile names (`default`, sorted `checks` names, and `candidate_review` availability — never commands, paths, env, or secrets).
+
 ## [0.8.1](https://github.com/lllypuk/artel/releases/tag/v0.8.1) - 2026-12-30
 
 ### Added

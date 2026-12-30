@@ -1,0 +1,272 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+func strPtr(s string) *string { return &s }
+
+func TestStatusStopReasonDiagnosticsClassification(t *testing.T) {
+	reqTechOp := uuid.NewV4().String()
+	reqReview := uuid.NewV4().String()
+	reqChecks := uuid.NewV4().String()
+	reqOwnerQ := uuid.NewV4().String()
+	reqACPDev := uuid.NewV4().String()
+	reqAmbig := uuid.NewV4().String()
+	cardTech := uuid.NewV4().String()
+	cardDev := uuid.NewV4().String()
+
+	report := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				// Tech-op unavailable recorded with BlockSource=acp on coordinator:
+				// must point to tech-ops list, NEVER artel retry --agent!
+				ID: "card:" + cardTech, Kind: "card", ProjectName: "demo",
+				RequestID: reqTechOp, RequestShortID: 30, RequestGoal: "Check timeout",
+				CardID: &cardTech, CardShortID: 31, Title: "Card A", BoardStage: "testing",
+				RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceACP, BlockerKind: "assignment_blocked",
+				},
+				ActiveTechOp: &domain.KanbanTechOpSummary{
+					ID: uuid.NewV4().String(), Kind: domain.TechOpKindCandidateCheck,
+					Status: domain.TechOpStatusUnavailable, ErrorCode: "check_timed_out",
+				},
+			},
+			{
+				ID: "req:" + reqReview, Kind: "request", ProjectName: "demo",
+				RequestID: reqReview, RequestShortID: 32, RequestGoal: "Revmux failed",
+				BoardStage: "review", RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_degraded",
+				},
+			},
+			{
+				ID: "req:" + reqChecks, Kind: "request", ProjectName: "demo",
+				RequestID: reqChecks, RequestShortID: 33, RequestGoal: "Acceptance failed",
+				BoardStage: "testing", RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceAcceptanceCheck, BlockerKind: "acceptance_check_failed",
+				},
+			},
+			{
+				ID: "req:" + reqOwnerQ, Kind: "request", ProjectName: "demo",
+				RequestID: reqOwnerQ, RequestShortID: 34, RequestGoal: "Need decision",
+				BoardStage: "waiting", OpenQuestions: 1,
+			},
+			{
+				// Unambiguous developer ACP block on card #36 -> artel retry #36 --agent <профиль>
+				ID: "card:" + cardDev, Kind: "card", ProjectName: "demo",
+				RequestID: reqACPDev, RequestShortID: 35, RequestGoal: "Adapter timeout",
+				CardID: &cardDev, CardShortID: 36, Title: "Card Dev", BoardStage: "development",
+				RequestBlocked: true,
+				Blocked: &store.KanbanBlocker{
+					Participant: cardDev, Role: "developer", CardID: &cardDev, CardShortID: 36,
+					BlockSource: domain.RequestBlockSourceACP, BlockerKind: "turn_timeout",
+					FailureKind: strPtr("timeout"), Outcome: strPtr("timed_out"), TurnPhase: strPtr("running"),
+				},
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: cardDev, Role: "developer", CardID: &cardDev, CardShortID: 36,
+					BlockSource: domain.RequestBlockSourceACP, BlockerKind: "turn_timeout",
+					FailureKind: strPtr("timeout"), Outcome: strPtr("timed_out"), TurnPhase: strPtr("running"),
+				},
+			},
+			{
+				// Ambiguous assignment_blocked without turn failure -> read-only show, NEVER retry --agent
+				ID: "req:" + reqAmbig, Kind: "request", ProjectName: "demo",
+				RequestID: reqAmbig, RequestShortID: 37, RequestGoal: "Ambiguous block",
+				BoardStage: "waiting", RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceACP, BlockerKind: "assignment_blocked",
+				},
+			},
+		},
+	}
+
+	var out bytes.Buffer
+	if code := printStatusText(&out, report, "все проекты", store.ClosedFilterRecent); code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"проверка кандидата (unavailable, check_timed_out)",
+		"artelctl requests tech-ops list --request " + reqTechOp,
+		"финальное ревью (review_degraded)",
+		"artelctl requests reviews --request " + reqReview,
+		"приёмочные проверки (acceptance_check_failed)",
+		"artelctl requests checks --request " + reqChecks,
+		"открытый вопрос (1)",
+		"artelctl requests decisions --request " + reqOwnerQ,
+		"artel retry 36 --agent <профиль>",
+		"artelctl requests show --request " + reqAmbig,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "artel retry #") {
+		t.Fatalf("status retry suggestion must not include shell comment prefix #: %s", text)
+	}
+	// Ensure ONLY the explicitly unambiguous developer card #36 gets an artel retry hint.
+	retryLines := 0
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "artel retry") {
+			retryLines++
+			if !strings.Contains(line, "artel retry 36 --agent <профиль>") {
+				t.Fatalf("unexpected retry suggestion for non-36 task: %s", line)
+			}
+		}
+	}
+	if retryLines == 0 {
+		t.Fatalf("expected at least one retry hint for card 36:\n%s", text)
+	}
+}
+
+func TestStatusDirectModeReviewAndAcceptanceBlockersAndConnPropagation(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	repoDir, baseHead := initTempGitRepoForArtelTest(t)
+	ws := app.NewRequestWorkspaces(st, dataDir)
+	name := "direct-diag"
+	revmuxMode := domain.ReviewModeRevmux
+	projRes, err := app.New(st).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &name, RootPath: &repoDir, ReviewMode: &revmuxMode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateProjectACPBinding(t.Context(), store.Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/attach",
+	}, domain.ProjectACPBinding{
+		ProjectID:             proj.ID,
+		Version:               1,
+		CanonicalRoot:         repoDir,
+		RepoCommonDir:         filepath.Join(repoDir, ".git"),
+		ObjectFormat:          "sha1",
+		Developer:             domain.ProfileRef{Name: "dev", Version: strings.Repeat("a", 64)},
+		Review:                &domain.ProfileRef{Name: "revmux", Version: strings.Repeat("b", 64)},
+		MaxConcurrentRequests: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	revReqID := setupDirectBlockedReviewRequest(t, st, ws, proj.ID, repoDir, baseHead)
+	accReqID := setupDirectBlockedAcceptanceRequest(t, st, ws, proj.ID, repoDir, baseHead)
+
+	report, err := st.KanbanTasks(t.Context(), store.KanbanTasksQuery{AsOf: time.Now().UTC(), ProjectID: proj.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	const ep = "https://127.0.0.1:17331"
+	const tok = "/tmp/custom.token"
+	printStatusTextWithConn(&out, report, "direct-diag", store.ClosedFilterRecent, ep, tok)
+	text := out.String()
+	for _, want := range []string{
+		"остановка: финальное ревью (review_degraded)",
+		"artelctl requests reviews --request " + revReqID + " --endpoint '" + ep + "' --token-file '" + tok + "'",
+		"остановка: приёмочные проверки (",
+		"artelctl requests checks --request " + accReqID + " --endpoint '" + ep + "' --token-file '" + tok + "'",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("direct status output missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func setupDirectAcceptedCardForStatusTest(t *testing.T, st *store.Store, ws *app.RequestWorkspaces, repoDir, sha string, in store.RequestInput) (domain.Request, domain.RequestCard) {
+	t.Helper()
+	res, err := ws.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.Prepare(t.Context(), req.ID, repoDir); err != nil {
+		t.Fatal(err)
+	}
+	card, _, err := st.StartDirectRequest(t.Context(), req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{
+		State: "development", ExpectedVersion: card.Version,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MutateRequest(t.Context(), store.RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{
+		State: "review", ExpectedVersion: card.Version + 1, Revision: sha,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.DirectAcceptCard(t.Context(), req.ID, card.ID, card.Version+2, sha, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard: ok=%v err=%v", ok, err)
+	}
+	card.Version += 3
+	return req, card
+}
+
+func setupDirectBlockedReviewRequest(t *testing.T, st *store.Store, ws *app.RequestWorkspaces, projID, repoDir, baseHead string) string {
+	t.Helper()
+	revSHA := strings.Repeat("b", 40)
+	revReq, revCard := setupDirectAcceptedCardForStatusTest(t, st, ws, repoDir, revSHA, store.RequestInput{
+		ProjectID: projID, Goal: "Direct review gate failure", ExecutionMode: domain.ExecutionModeDirect, ExpectedHead: baseHead,
+	})
+	if _, _, err := st.DirectStartFinalReview(t.Context(), revReq.ID, revSHA, []domain.VerifiedCard{{CardID: revCard.ID, Version: revCard.Version, Revision: revSHA}}, store.ReviewPolicy{MaxRounds: 3}, nil); err != nil {
+		t.Fatal(err)
+	}
+	claimedRev, err := st.ClaimReview(t.Context(), projID, 3)
+	if err != nil || claimedRev == nil {
+		t.Fatalf("ClaimReview: %+v err=%v", claimedRev, err)
+	}
+	if _, err := st.FinishReview(t.Context(), claimedRev, store.ReviewFinish{
+		State: domain.RequestReviewDegraded, StopReason: "reviewer_degraded",
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"peer"}},
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DirectBlockRequest(t.Context(), revReq.ID, revCard.ID, revCard.Version, revSHA, domain.RequestBlockSourceReview, "revmux degraded"); err != nil {
+		t.Fatal(err)
+	}
+	return revReq.ID
+}
+
+func setupDirectBlockedAcceptanceRequest(t *testing.T, st *store.Store, ws *app.RequestWorkspaces, projID, repoDir, baseHead string) string {
+	t.Helper()
+	accSHA := strings.Repeat("c", 40)
+	accReq, accCard := setupDirectAcceptedCardForStatusTest(t, st, ws, repoDir, accSHA, store.RequestInput{
+		ProjectID: projID, Goal: "Direct acceptance gate failure", ExecutionMode: domain.ExecutionModeDirect, ExpectedHead: baseHead,
+		AcceptanceChecks: []domain.AcceptanceCheckSpec{{ID: "unit", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "unit"}},
+	})
+	if rec, err := st.DirectRecordPreRunAcceptanceUnavailable(t.Context(), accReq.ID, accCard.ID, accCard.Version, accSHA, "unit", "profile unavailable"); err != nil || !rec {
+		t.Fatalf("DirectRecordPreRunAcceptanceUnavailable: rec=%v err=%v", rec, err)
+	}
+	if err := st.DirectBlockRequest(t.Context(), accReq.ID, accCard.ID, accCard.Version, accSHA, domain.RequestBlockSourceAcceptanceCheck, "unit unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	return accReq.ID
+}

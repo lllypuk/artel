@@ -51,41 +51,43 @@ func migrateRequestTransitionDependsOn(ctx context.Context, tx *sql.Tx, version 
 }
 
 type RequestInput struct {
-	CardVersions        []string                     `json:"card_versions,omitempty"`
-	ProjectID           string                       `json:"project_id,omitempty"`
-	Goal                string                       `json:"goal,omitempty"`
-	Title               string                       `json:"title,omitempty"`
-	DependsOn           []string                     `json:"depends_on,omitempty"`
-	Consultation        bool                         `json:"consultation,omitempty"`
-	State               string                       `json:"state,omitempty"`
-	ReviewAction        string                       `json:"review_action,omitempty"`
-	ExpectedVersion     int64                        `json:"expected_version,omitempty"`
-	Revision            string                       `json:"revision,omitempty"`
-	Verification        string                       `json:"verification,omitempty"`
-	Summary             string                       `json:"summary,omitempty"`
-	RetryOf             string                       `json:"retry_of,omitempty"`
-	ReviewScope         string                       `json:"review_scope,omitempty"`
-	Reason              string                       `json:"reason,omitempty"`
-	Recipient           string                       `json:"recipient,omitempty"`
-	Text                string                       `json:"text,omitempty"`
-	Question            string                       `json:"question,omitempty"`
-	Options             []string                     `json:"options,omitempty"`
-	Recommendation      string                       `json:"recommendation,omitempty"`
-	Scope               string                       `json:"scope,omitempty"`
-	Choice              string                       `json:"choice,omitempty"`
-	DeliveryGoalID      string                       `json:"delivery_goal_id,omitempty"`
-	DeliveryLimit       *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
-	FlowTargetBranch    string                       `json:"flow_target_branch,omitempty"`
-	FlowTimezone        string                       `json:"flow_timezone,omitempty"`
-	FlowPreviousRequest string                       `json:"flow_previous_request,omitempty"`
-	ResponderKind       string                       `json:"responder_kind,omitempty"`
-	RequirePlanApproval bool                         `json:"require_plan_approval,omitempty"`
-	ExecutionMode       string                       `json:"execution_mode,omitempty"`
-	ExpectedHead        string                       `json:"expected_head,omitempty"`
-	ResearchUnavailable bool                         `json:"-"`
-	AcceptanceChecks    []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
-	CriteriaVersion     int64                        `json:"criteria_version,omitempty"`
-	Notes               []string                     `json:"notes,omitempty"`
+	CardVersions           []string                     `json:"card_versions,omitempty"`
+	ProjectID              string                       `json:"project_id,omitempty"`
+	Goal                   string                       `json:"goal,omitempty"`
+	Title                  string                       `json:"title,omitempty"`
+	DependsOn              []string                     `json:"depends_on,omitempty"`
+	Consultation           bool                         `json:"consultation,omitempty"`
+	State                  string                       `json:"state,omitempty"`
+	ReviewAction           string                       `json:"review_action,omitempty"`
+	ExpectedVersion        int64                        `json:"expected_version,omitempty"`
+	Revision               string                       `json:"revision,omitempty"`
+	Verification           string                       `json:"verification,omitempty"`
+	Summary                string                       `json:"summary,omitempty"`
+	RetryOf                string                       `json:"retry_of,omitempty"`
+	ReviewScope            string                       `json:"review_scope,omitempty"`
+	Reason                 string                       `json:"reason,omitempty"`
+	Recipient              string                       `json:"recipient,omitempty"`
+	Text                   string                       `json:"text,omitempty"`
+	Question               string                       `json:"question,omitempty"`
+	Options                []string                     `json:"options,omitempty"`
+	Recommendation         string                       `json:"recommendation,omitempty"`
+	Scope                  string                       `json:"scope,omitempty"`
+	Choice                 string                       `json:"choice,omitempty"`
+	DeliveryGoalID         string                       `json:"delivery_goal_id,omitempty"`
+	DeliveryLimit          *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
+	FlowTargetBranch       string                       `json:"flow_target_branch,omitempty"`
+	FlowTimezone           string                       `json:"flow_timezone,omitempty"`
+	FlowPreviousRequest    string                       `json:"flow_previous_request,omitempty"`
+	ResponderKind          string                       `json:"responder_kind,omitempty"`
+	RequirePlanApproval    bool                         `json:"require_plan_approval,omitempty"`
+	ExecutionMode          string                       `json:"execution_mode,omitempty"`
+	ExpectedHead           string                       `json:"expected_head,omitempty"`
+	ExpectedProjectVersion int64                        `json:"expected_project_version,omitempty"`
+	ExpectedBindingVersion int64                        `json:"expected_binding_version,omitempty"`
+	ResearchUnavailable    bool                         `json:"-"`
+	AcceptanceChecks       []domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
+	CriteriaVersion        int64                        `json:"criteria_version,omitempty"`
+	Notes                  []string                     `json:"notes,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -364,18 +366,26 @@ type RequestCommitGuard struct {
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
+	hashIn := in
+	if target.Action == "create" {
+		// Policy version pins guard fresh creates against concurrent binding/project
+		// updates without altering the semantic request payload or breaking replay
+		// when a caller retries with omitted or refreshed version preconditions.
+		hashIn.ExpectedProjectVersion = 0
+		hashIn.ExpectedBindingVersion = 0
+	}
 	var hash string
-	if target.Action == "approve-card" && in.DependsOn != nil && len(in.DependsOn) == 0 {
+	if target.Action == "approve-card" && hashIn.DependsOn != nil && len(hashIn.DependsOn) == 0 {
 		hash = observerHash(struct {
 			Target         RequestTarget
 			Input          RequestInput
 			ClearDependsOn bool
-		}{target, in, true})
+		}{target, hashIn, true})
 	} else {
 		hash = observerHash(struct {
 			Target RequestTarget
 			Input  RequestInput
-		}{target, in})
+		}{target, hashIn})
 	}
 	return Mutation{
 		Key:    key,
@@ -748,6 +758,9 @@ func (t *requestTx) planCreateAction(in RequestInput) (RequestMutationPlan, erro
 	if in.ExpectedHead != "" && !validRevision(in.ExpectedHead) {
 		return RequestMutationPlan{}, domain.Invalid("expected_head must be a valid full Git revision")
 	}
+	if in.ExpectedProjectVersion < 0 || in.ExpectedBindingVersion < 0 {
+		return RequestMutationPlan{}, domain.Invalid("expected version must be a positive integer")
+	}
 	if err := t.writableProject(in.ProjectID); err != nil {
 		return RequestMutationPlan{}, err
 	}
@@ -811,7 +824,43 @@ func (t *requestTx) validateCreateBaseGuard(in RequestInput, guard *RequestCommi
 	if in.ExpectedHead != "" && (verifiedBase == nil || verifiedBase.BaseRevision != in.ExpectedHead) {
 		return nil, domain.Conflict("repository HEAD does not match expected_head")
 	}
+	if err := t.verifyCreatePolicyVersions(in); err != nil {
+		return nil, err
+	}
 	return verifiedBase, nil
+}
+
+func (t *requestTx) verifyCreatePolicyVersions(in RequestInput) error {
+	if in.ExpectedProjectVersion > 0 {
+		proj, found, err := loadProjectTx(t.ctx, t.tx, in.ProjectID)
+		if err != nil {
+			return err
+		}
+		if !found || proj.Version != in.ExpectedProjectVersion {
+			return domain.Conflict("project policy changed since inspection; re-check readiness and retry")
+		}
+	}
+	if in.ExpectedBindingVersion > 0 {
+		hasBindings, bErr := hasTable(t.ctx, t.tx, "project_acp_bindings")
+		if bErr != nil {
+			return bErr
+		}
+		if !hasBindings {
+			return domain.Conflict("project ACP binding changed since inspection; re-check readiness and retry")
+		}
+		var curBindingVer int64
+		err := t.tx.QueryRowContext(t.ctx, "SELECT version FROM project_acp_bindings WHERE project_id=?", in.ProjectID).Scan(&curBindingVer)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Conflict("project ACP binding changed since inspection; re-check readiness and retry")
+		}
+		if err != nil {
+			return err
+		}
+		if curBindingVer != in.ExpectedBindingVersion {
+			return domain.Conflict("project ACP binding changed since inspection; re-check readiness and retry")
+		}
+	}
+	return nil
 }
 
 func (t *requestTx) verifyCreateBaseBindingRepo(projectID, repoCommonDir string) error {

@@ -34,11 +34,12 @@ const (
 	maxRootPathComponents         = 1024
 )
 
-const projectsUsage = `Usage: artelctl projects <register|attach|profiles|list|readiness|preflight|smoke|worktrees|delivery-policy|delivery-grouping-policy> [flags]
+const projectsUsage = `Usage: artelctl projects <register|attach|update-binding|profiles|list|readiness|preflight|smoke|worktrees|delivery-policy|delivery-grouping-policy> [flags]
 
 Commands:
   register                  Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
   attach                    Atomically register or bind a project to trusted ACP profiles live via POST /v1/projects/attach (--coordinator, --developer, [--project UUID | --name --root], [--review], [--expected-head], [--request-id])
+  update-binding            Atomically update an existing durable project's ACP profiles and optional review_mode live via PATCH /v1/projects/{id}/binding (--project UUID, --expected-binding-version N, ...)
   profiles                  List privacy-safe trusted named ACP profiles loaded in arteld via GET /v1/acp/profiles
   list                      List registered projects via GET /v1/projects without /v1/snapshot ([--name], [--root], [--include-archived])
   readiness                 Inspect non-executing local readiness via GET /v1/projects/{id}/readiness (--project UUID)
@@ -73,25 +74,34 @@ type projectCLIOptions struct {
 	hasDescription            bool
 	reviewMode                string
 	hasReviewMode             bool
+	upgradeReviewMode         bool
 	requestID                 string
 	projectID                 string
 	expectedProjectVersion    int64
 	hasExpectedProjectVersion bool
+	expectedBindingVersion    int64
+	hasExpectedBindingVersion bool
 	includeArchived           bool
 	expectedHead              string
 	expectedRepoCommonDir     string
 	expectedObjectFormat      string
 	coordinator               string
 	coordinatorVersion        string
+	clearCoordinator          bool
 	developer                 string
 	developerVersion          string
 	review                    string
 	reviewVersion             string
+	clearReview               bool
 	research                  string
 	researchVersion           string
+	clearResearch             bool
 	deliveryChecks            string
 	deliveryChecksVersion     string
+	clearDeliveryChecks       bool
 	maxConcurrent             int
+	hasMaxConcurrent          bool
+	replayOnly                bool
 }
 
 type createProjectRequest struct {
@@ -132,6 +142,8 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 		return runProjectsRegister(args[1:], out, errOut)
 	case "attach":
 		return runProjectsAttach(args[1:], out, errOut)
+	case "update-binding":
+		return runProjectsUpdateBinding(args[1:], out, errOut)
 	case "profiles":
 		return runProjectsProfiles(args[1:], out, errOut)
 	case "list":
@@ -168,6 +180,16 @@ func newProjectsFlagSet(sub string, opts *projectCLIOptions, usageDesc string) *
 	return fs
 }
 
+func isBoolOrOptionalProjectFlag(name string) bool {
+	switch name {
+	case "json", "include-archived", "confirm", "check", "request", "upgrade-review-mode",
+		"clear-coordinator", "clear-review", "clear-research", "clear-delivery-checks", "replay-only":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseProjectsFlags(fs *flag.FlagSet, args []string, opts *projectCLIOptions, out io.Writer) (helpShown bool, errMsg string) {
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fs.SetOutput(out)
@@ -178,18 +200,21 @@ func parseProjectsFlags(fs *flag.FlagSet, args []string, opts *projectCLIOptions
 	}
 	var emptyFlag string
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "description" {
+		switch f.Name {
+		case "description":
 			opts.hasDescription = true
 			return
-		}
-		if f.Name == "review-mode" {
+		case "review-mode":
 			opts.hasReviewMode = true
 			return
-		}
-		if f.Name == "expected-project-version" {
+		case "expected-project-version":
 			opts.hasExpectedProjectVersion = true
+		case "expected-binding-version":
+			opts.hasExpectedBindingVersion = true
+		case "max-concurrent":
+			opts.hasMaxConcurrent = true
 		}
-		if f.Name == "json" || f.Name == "include-archived" || f.Name == "confirm" || f.Name == "check" || f.Name == "request" {
+		if isBoolOrOptionalProjectFlag(f.Name) {
 			return
 		}
 		if emptyFlag == "" && f.Value.String() == "" {
@@ -327,6 +352,7 @@ func runProjectsAttach(args []string, out, errOut io.Writer) int {
 	fs.StringVar(&opts.root, "root", "", "canonical absolute local directory path (required when --project is omitted; verified when --project is set)")
 	fs.StringVar(&opts.description, "description", "", "optional project description for new project (up to 16 KiB UTF-8)")
 	fs.StringVar(&opts.reviewMode, "review-mode", "", "autonomous request review mode (coordinator|revmux)")
+	fs.BoolVar(&opts.upgradeReviewMode, "upgrade-review-mode", false, "atomically upgrade an existing unbound coordinator project to review-mode revmux")
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD revision")
 	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory")
 	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256)")
@@ -366,6 +392,188 @@ func runProjectsAttach(args []string, out, errOut io.Writer) int {
 	return printCommittedResult(out, errOut, "projects", strings.TrimSpace(string(raw)), receipt.Project.ID, key)
 }
 
+func runProjectsUpdateBinding(args []string, out, errOut io.Writer) int {
+	opts := projectCLIOptions{}
+	fs := newProjectsFlagSet(
+		"update-binding",
+		&opts,
+		"Owner-only: atomically update an existing durable project's ACP profiles and optional review_mode via PATCH /v1/projects/{id}/binding without restarting arteld.",
+	)
+	fs.StringVar(&opts.projectID, "project", "", "existing durable-bound project UUID (required)")
+	fs.Int64Var(&opts.expectedBindingVersion, "expected-binding-version", 0, "expected current durable ACP binding version (required, >= 1)")
+	fs.Int64Var(&opts.expectedProjectVersion, "expected-project-version", 0, "expected project version (required when setting --review-mode)")
+	fs.StringVar(&opts.reviewMode, "review-mode", "", "updated project review mode (coordinator|revmux)")
+	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD revision")
+	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory")
+	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256)")
+	fs.StringVar(&opts.coordinator, "coordinator", "", "trusted named coordinator profile")
+	fs.StringVar(&opts.coordinatorVersion, "coordinator-version", "", "optional expected 64-hex coordinator profile version")
+	fs.BoolVar(&opts.clearCoordinator, "clear-coordinator", false, "remove coordinator profile (direct-only mode)")
+	fs.StringVar(&opts.developer, "developer", "", "trusted named developer profile")
+	fs.StringVar(&opts.developerVersion, "developer-version", "", "optional expected 64-hex developer profile version")
+	fs.StringVar(&opts.review, "review", "", "trusted named review profile")
+	fs.StringVar(&opts.reviewVersion, "review-version", "", "optional expected 64-hex review profile version")
+	fs.BoolVar(&opts.clearReview, "clear-review", false, "remove review profile (requires review_mode=coordinator)")
+	fs.StringVar(&opts.research, "research", "", "trusted named research profile")
+	fs.StringVar(&opts.researchVersion, "research-version", "", "optional expected 64-hex research profile version")
+	fs.BoolVar(&opts.clearResearch, "clear-research", false, "remove research profile")
+	fs.StringVar(&opts.deliveryChecks, "delivery-checks", "", "trusted named delivery checks profile")
+	fs.StringVar(&opts.deliveryChecksVersion, "delivery-checks-version", "", "optional expected 64-hex delivery checks profile version")
+	fs.BoolVar(&opts.clearDeliveryChecks, "clear-delivery-checks", false, "remove delivery checks profile")
+	fs.IntVar(&opts.maxConcurrent, "max-concurrent", 0, "per-project ACP concurrency limit (1..8)")
+	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for safe retry")
+	fs.BoolVar(&opts.replayOnly, "replay-only", false, "verify an existing committed binding update without mutating state")
+	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return projectsFail(errOut, 2, msg)
+	}
+	payload, key, err := buildUpdateBindingCLIRequest(opts)
+	if err != nil {
+		return projectsFail(errOut, 2, err.Error())
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	endpointPath := "/v1/projects/" + opts.projectID + "/binding"
+	if opts.replayOnly {
+		endpointPath += "?replay_only=true"
+	}
+	var receipt domain.ProjectBindingUpdateReceipt
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPatch, endpointPath, key, projectReadinessClientTimeout, payload, &receipt)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, key, false))
+	}
+	if !validProjectBindingUpdateReceipt(receipt) {
+		return projectsFail(errOut, 1, "invalid mutation receipt; retry with --request-id "+key)
+	}
+	return printCommittedResult(out, errOut, "projects", strings.TrimSpace(string(raw)), receipt.Project.ID, key)
+}
+
+func buildUpdateBindingCLIRequest(opts projectCLIOptions) (app.UpdateProjectBindingRequest, string, error) {
+	if !validCanonicalID(opts.projectID) {
+		return app.UpdateProjectBindingRequest{}, "", errors.New("valid --project UUID required")
+	}
+	if !opts.hasExpectedBindingVersion || opts.expectedBindingVersion < 1 {
+		return app.UpdateProjectBindingRequest{}, "", errors.New("--expected-binding-version must be a positive integer")
+	}
+	if opts.hasExpectedProjectVersion && opts.expectedProjectVersion < 1 {
+		return app.UpdateProjectBindingRequest{}, "", errors.New("--expected-project-version must be a positive integer")
+	}
+	if opts.hasReviewMode {
+		if !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
+			return app.UpdateProjectBindingRequest{}, "", errors.New("invalid --review-mode (expected coordinator or revmux)")
+		}
+		if !opts.hasExpectedProjectVersion || opts.expectedProjectVersion < 1 {
+			return app.UpdateProjectBindingRequest{}, "", errors.New("--expected-project-version is required with --review-mode")
+		}
+	}
+	if err := validateUpdateBindingCLIExpectations(opts); err != nil {
+		return app.UpdateProjectBindingRequest{}, "", err
+	}
+	req := app.UpdateProjectBindingRequest{
+		ExpectedBindingVersion: opts.expectedBindingVersion,
+		ExpectedProjectVersion: opts.expectedProjectVersion,
+		ExpectedHead:           opts.expectedHead,
+		ExpectedRepoCommonDir:  opts.expectedRepoCommonDir,
+		ExpectedObjectFormat:   opts.expectedObjectFormat,
+		ClearCoordinator:       opts.clearCoordinator,
+		ClearReview:            opts.clearReview,
+		ClearResearch:          opts.clearResearch,
+		ClearDeliveryChecks:    opts.clearDeliveryChecks,
+	}
+	if opts.hasReviewMode {
+		mode := domain.ReviewMode(opts.reviewMode)
+		req.ReviewMode = &mode
+	}
+	if opts.hasMaxConcurrent {
+		v := opts.maxConcurrent
+		req.MaxConcurrentRequests = &v
+	}
+	if err := populateUpdateBindingCLIProfiles(opts, &req); err != nil {
+		return app.UpdateProjectBindingRequest{}, "", err
+	}
+	if !hasUpdateBindingCLIChange(req) {
+		return app.UpdateProjectBindingRequest{}, "", errors.New("at least one profile, --review-mode, or --max-concurrent update is required")
+	}
+	if opts.replayOnly && opts.requestID == "" {
+		return app.UpdateProjectBindingRequest{}, "", errors.New("--replay-only requires --request-id")
+	}
+	key, err := resultKey(opts.requestID)
+	if err != nil {
+		return app.UpdateProjectBindingRequest{}, "", err
+	}
+	return req, key, nil
+}
+
+func validateUpdateBindingCLIExpectations(opts projectCLIOptions) error {
+	if opts.expectedHead != "" && !domain.ValidGitRevision(opts.expectedHead) {
+		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")
+	}
+	if opts.expectedRepoCommonDir != "" && (!validProjectPathArg(opts.expectedRepoCommonDir) || !filepath.IsAbs(opts.expectedRepoCommonDir) || filepath.Clean(opts.expectedRepoCommonDir) != opts.expectedRepoCommonDir) {
+		return errors.New("--expected-repo-common-dir must be a clean absolute path")
+	}
+	if opts.expectedObjectFormat != "" && opts.expectedObjectFormat != "sha1" && opts.expectedObjectFormat != "sha256" {
+		return errors.New("--expected-object-format must be sha1 or sha256")
+	}
+	if opts.hasMaxConcurrent && (opts.maxConcurrent < 1 || opts.maxConcurrent > domain.MaxProjectConcurrentRequests) {
+		return errors.New("--max-concurrent must be between 1 and 8")
+	}
+	return nil
+}
+
+func populateUpdateBindingCLIProfiles(opts projectCLIOptions, req *app.UpdateProjectBindingRequest) error {
+	coord, err := parseAttachProfileFlag(opts.coordinator, opts.coordinatorVersion, "coordinator", false)
+	if err != nil {
+		return err
+	}
+	dev, err := parseAttachProfileFlag(opts.developer, opts.developerVersion, "developer", false)
+	if err != nil {
+		return err
+	}
+	rev, err := parseAttachProfileFlag(opts.review, opts.reviewVersion, "review", false)
+	if err != nil {
+		return err
+	}
+	res, err := parseAttachProfileFlag(opts.research, opts.researchVersion, "research", false)
+	if err != nil {
+		return err
+	}
+	chk, err := parseAttachProfileFlag(opts.deliveryChecks, opts.deliveryChecksVersion, "delivery-checks", false)
+	if err != nil {
+		return err
+	}
+	if coord != nil && opts.clearCoordinator {
+		return errors.New("--coordinator and --clear-coordinator are mutually exclusive")
+	}
+	if rev != nil && opts.clearReview {
+		return errors.New("--review and --clear-review are mutually exclusive")
+	}
+	if res != nil && opts.clearResearch {
+		return errors.New("--research and --clear-research are mutually exclusive")
+	}
+	if chk != nil && opts.clearDeliveryChecks {
+		return errors.New("--delivery-checks and --clear-delivery-checks are mutually exclusive")
+	}
+	req.Coordinator = coord
+	req.Developer = dev
+	req.Review = rev
+	req.Research = res
+	req.DeliveryChecks = chk
+	return nil
+}
+
+func hasUpdateBindingCLIChange(req app.UpdateProjectBindingRequest) bool {
+	return req.ReviewMode != nil ||
+		req.Coordinator != nil || req.ClearCoordinator ||
+		req.Developer != nil ||
+		req.Review != nil || req.ClearReview ||
+		req.Research != nil || req.ClearResearch ||
+		req.DeliveryChecks != nil || req.ClearDeliveryChecks ||
+		req.MaxConcurrentRequests != nil
+}
+
 func buildAttachProjectCLIRequest(opts projectCLIOptions) (app.AttachProjectRequest, string, error) {
 	if err := validateAttachTargetCLIOptions(opts); err != nil {
 		return app.AttachProjectRequest{}, "", err
@@ -391,6 +599,7 @@ func buildAttachProjectCLIRequest(opts projectCLIOptions) (app.AttachProjectRequ
 		mode := domain.ReviewMode(opts.reviewMode)
 		req.ReviewMode = &mode
 	}
+	req.UpgradeReviewMode = opts.upgradeReviewMode
 	if err := populateAttachProfileCLIOptions(opts, &req); err != nil {
 		return app.AttachProjectRequest{}, "", err
 	}
@@ -439,9 +648,31 @@ func validateAttachTargetCLIOptions(opts projectCLIOptions) error {
 	return nil
 }
 
+func validateAttachUpgradeReviewModeOptions(opts projectCLIOptions) error {
+	if !opts.upgradeReviewMode {
+		return nil
+	}
+	if opts.projectID == "" {
+		return errors.New("--upgrade-review-mode requires --project")
+	}
+	if !opts.hasExpectedProjectVersion || opts.expectedProjectVersion < 1 {
+		return errors.New("--upgrade-review-mode requires a positive --expected-project-version")
+	}
+	if !opts.hasReviewMode || domain.ReviewMode(opts.reviewMode) != domain.ReviewModeRevmux {
+		return errors.New("--upgrade-review-mode requires --review-mode revmux")
+	}
+	if opts.review == "" {
+		return errors.New("--upgrade-review-mode requires --review")
+	}
+	return nil
+}
+
 func validateAttachExpectationCLIOptions(opts projectCLIOptions) error {
 	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return errors.New("invalid --review-mode (expected coordinator or revmux)")
+	}
+	if err := validateAttachUpgradeReviewModeOptions(opts); err != nil {
+		return err
 	}
 	if opts.expectedHead != "" && !domain.ValidGitRevision(opts.expectedHead) {
 		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")
@@ -641,7 +872,7 @@ func doPinnedProjectRequest(connection local.DaemonConnection, token, method, pa
 }
 
 func decodeProjectResponse(response *http.Response, method, key string, out any) ([]byte, error) {
-	if method == http.MethodPost && key != "" && response.StatusCode >= 500 && response.StatusCode <= 599 {
+	if method != http.MethodGet && method != http.MethodHead && key != "" && response.StatusCode >= 500 && response.StatusCode <= 599 {
 		return nil, fmt.Errorf("API server error; outcome unknown; retry with --request-id %s", key)
 	}
 	validStatus := response.StatusCode == http.StatusOK || (method == http.MethodPost && response.StatusCode == http.StatusCreated)
@@ -894,6 +1125,13 @@ func validProjectAttachmentReceipt(r domain.ProjectAttachmentReceipt) bool {
 		domain.ValidGitRevision(r.HeadRevision)
 }
 
+func validProjectBindingUpdateReceipt(r domain.ProjectBindingUpdateReceipt) bool {
+	return validProjectReceipt(r.Project) &&
+		r.Binding.ProjectID == r.Project.ID &&
+		domain.ValidateProjectACPBinding(r.Binding) == nil &&
+		domain.ValidGitRevision(r.HeadRevision)
+}
+
 func validProjectSummary(p app.ProjectSummary) bool {
 	return validCanonicalID(p.ID) &&
 		p.Name != "" &&
@@ -937,6 +1175,9 @@ func validProjectReadinessReport(expectedID string, report app.ProjectReadinessR
 		return false
 	}
 	if !domain.ValidReviewMode(report.Configured.ReviewMode) || !validBindingSource(report.Configured.BindingSource) {
+		return false
+	}
+	if report.Configured.BindingVersion != nil && *report.Configured.BindingVersion < 1 {
 		return false
 	}
 	if !domain.ValidOptionalProfileRef(report.Configured.CoordinatorProfile) ||

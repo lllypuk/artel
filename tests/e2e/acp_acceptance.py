@@ -58,8 +58,8 @@ class Acceptance:
         return self.git_in(self.repo, *args)
 
     @contextmanager
-    def daemon(self, configured=True):
-        args = [BIN / "arteld", "--listen", "127.0.0.1:0", "--data-dir", self.root / "db",
+    def daemon(self, configured=True, data_dir=None):
+        args = [BIN / "arteld", "--listen", "127.0.0.1:0", "--data-dir", data_dir or (self.root / "db"),
                 "--token-file", self.token]
         if configured:
             args.extend(["--acp-config", self.config])
@@ -285,6 +285,49 @@ if "ParallelSeq " in goal:
     time.sleep(0.15)
     with open({repr(str(self.parallel_timeline))}, "a", encoding="utf-8") as tl:
         tl.write(json.dumps({{"event": "revmux_end", "turn_id": run_id, "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
+
+if "Artel facade E2E:" in goal:
+    feat = subprocess.check_output(["git", "-C", workdir, "show", f"{{head_sha}}:feature.txt"], text=True)
+    if run_name == "01-initial":
+        assert profile == "hybrid" and feat == "v2\\n", (profile, feat)
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+            "findings": [{{
+                "id": "major-facade-1", "file": "feature.txt", "line": 1, "end_line": 1,
+                "severity": "major", "confidence": 95, "title": "Need v3",
+                "body": "feature.txt is still v2", "fix": "Update feature.txt to v3",
+                "verdict": "confirmed", "reason": "verified",
+                "sources": ["reviewer"], "lenses": ["bugs"]
+            }}],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 1,
+        }}))
+        sys.exit(1)
+    assert profile == "hybrid-final" and run_name == "02-after-fix" and feat == "v3\\n", (profile, run_name, feat)
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
+
+if "Follow-up polish" in goal:
+    polish = subprocess.check_output(["git", "-C", workdir, "show", f"{{head_sha}}:polish.txt"], text=True)
+    assert profile == "hybrid" and polish == "polished\\n", (profile, polish)
     print(json.dumps({{
         "scope": {{"task": task, "run": run_name}},
         "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
@@ -1910,6 +1953,319 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
     def run_handoff_recovery(self):
         self.verify_handoff_recovery()
 
+    def write_fake_direct_developer(self):
+        script_path = self.root / "bin/fake-direct-dev"
+        script = f"""#!{sys.executable}
+import json, os, subprocess, sys, uuid
+from pathlib import Path
+
+role = os.environ["ARTEL_ACP_PARTICIPANT"]
+model = "gemini-pro-orchestrator-neon"
+model_value = "other"
+session_id = ""
+
+def send(data):
+    print(json.dumps({{"jsonrpc": "2.0", **data}}), flush=True)
+
+def options():
+    return [{{
+        "id": "model",
+        "type": "select",
+        "currentValue": model_value,
+        "options": [{{
+            "group": "models",
+            "name": "Models",
+            "options": [{{"value": model, "name": model}}, {{"value": "other", "name": "Other"}}],
+        }}],
+    }}]
+
+def cli(command, *args):
+    return json.loads(subprocess.check_output(
+        [os.environ["ARTEL_ACP_CLI"], "requests", command, "--endpoint",
+         os.environ["ARTEL_ACP_ENDPOINT"], *args], text=True, timeout=15))
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    call = json.loads(raw)
+    method = call["method"]
+    params = call.get("params") or {{}}
+    if method == "initialize":
+        send({{"id": call["id"], "result": {{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"loadSession": True}},
+            "agentInfo": {{"name": "fake-direct-dev", "version": "1.0.0"}},
+        }}}})
+    elif method in ("session/new", "session/load"):
+        session_id = params["sessionId"] if method == "session/load" else f"{{role}}-{{uuid.uuid4()}}"
+        res = {{"configOptions": options()}}
+        if method == "session/new":
+            res["sessionId"] = session_id
+        send({{"id": call["id"], "result": res}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model":
+            model_value = params["value"]
+        send({{"id": call["id"], "result": {{"configOptions": options()}}}})
+    elif method == "session/prompt":
+        req = cli("show")
+        card = cli("card", "--card", role)
+        if card["state"] == "planned":
+            moved = cli("move", "--card", role, "--state", "development",
+                        "--expected-version", str(card["version"]))
+            if "Follow-up polish" in req["goal"]:
+                Path("polish.txt").write_text("polished\\n", encoding="utf-8")
+                cli("submit-candidate", "--card", role,
+                    "--expected-version", str(moved["version"]),
+                    "--summary", "Follow-up polish")
+            else:
+                Path("feature.txt").write_text("v1\\n", encoding="utf-8")
+                cli("submit-candidate", "--card", role,
+                    "--expected-version", str(moved["version"]),
+                    "--summary", "Initial v1 candidate")
+        elif card["state"] == "review" and card.get("review_status") == "rework_requested":
+            cur = Path("feature.txt").read_text(encoding="utf-8")
+            if cur == "v1\\n":
+                Path("feature.txt").write_text("v2\\n", encoding="utf-8")
+                cli("submit-candidate", "--card", role,
+                    "--expected-version", str(card["version"]),
+                    "--summary", "Fixed candidate_check v2")
+            elif cur == "v2\\n":
+                Path("feature.txt").write_text("v3\\n", encoding="utf-8")
+                cli("submit-candidate", "--card", role,
+                    "--expected-version", str(card["version"]),
+                    "--summary", "Fixed revmux v3")
+            else:
+                raise AssertionError(f"unexpected feature.txt during rework: {{cur!r}}")
+        else:
+            raise AssertionError(f"unexpected direct card state: {{card}}")
+        send({{"id": call["id"], "result": {{"stopReason": "end_turn"}}}})
+    else:
+        raise ValueError(method)
+"""
+        script_path.write_text(script, encoding="utf-8")
+        script_path.chmod(0o700)
+        return script_path
+
+    def write_fake_delivery_check(self):
+        script_path = self.root / "bin/fake-delivery-check"
+        script = (
+            "#!/bin/sh\n"
+            "if [ -f feature.txt ] && [ \"$(cat feature.txt)\" = \"v1\" ]; then\n"
+            "  printf '{\"version\":1,\"failed_cases\":[{\"name\":\"TestFeature\",\"message\":\"expected v2 or later\"}]}\\n' > \"$ARTEL_CHECK_REPORT_FILE\"\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        script_path.write_text(script, encoding="utf-8")
+        script_path.chmod(0o700)
+        return script_path
+
+    def verify_artel_facade(self):
+        facade_repo = self.root / "facade-repo"
+        facade_repo.mkdir(mode=0o700)
+        self.git_in(facade_repo, "init", "-q")
+        (facade_repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git_in(facade_repo, "add", "README.txt")
+        self.git_in(facade_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid",
+                    "commit", "-qm", "base")
+        facade_base_head = self.git_in(facade_repo, "rev-parse", "HEAD").strip()
+
+        fake_revmux = self.write_fake_revmux()
+        fake_dev = self.write_fake_direct_developer()
+        fake_check = self.write_fake_delivery_check()
+
+        facade_config = self.root / "private/acp-facade.json"
+        facade_config.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 30,
+            "profiles": {
+                "dev-only": {
+                    "command": [str(fake_dev)],
+                    "home": str(self.root / "developer"),
+                    "model": "gemini-pro-orchestrator-neon",
+                },
+            },
+            "review_profiles": {
+                "revmux-default": {
+                    "binary": str(fake_revmux),
+                    "config_dir": str(self.root / "revmux-config"),
+                    "home": str(self.root / "revmux-home"),
+                    "path_dirs": [str(Path(os.path.realpath(sys.executable)).parent)],
+                    "timeout_seconds": 30,
+                    "initial_profile": "hybrid",
+                    "confirm_profile": "hybrid-final",
+                    "max_rounds": 3,
+                },
+            },
+            "delivery_check_profiles": {
+                "go-checks": {
+                    "default": "unit",
+                    "timeout_seconds": 30,
+                    "checks": {
+                        "unit": {
+                            "command": [str(fake_check)],
+                        },
+                    },
+                },
+            },
+        }), encoding="utf-8")
+        facade_config.chmod(0o600)
+
+        def artel_cli(*args, stdin_text=None, expected_code=0, cwd=None):
+            res = subprocess.run(
+                [BIN / "artel", *args],
+                cwd=cwd or facade_repo,
+                env=self.env,
+                input=stdin_text,
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            assert res.returncode == expected_code, (args, res.returncode, res.stdout, res.stderr)
+            return res
+
+        def tech_ops_list(req_id):
+            raw = subprocess.check_output(
+                [BIN / "artelctl", "requests", "tech-ops", "list",
+                 "--endpoint", self.endpoint, "--token-file", str(self.token),
+                 "--request", req_id],
+                env=self.env, text=True, timeout=15,
+            )
+            return json.loads(raw)["items"]
+
+        saved_config = self.config
+        self.config = facade_config
+        try:
+            with self.daemon(configured=True, data_dir=self.root / "facade-db"):
+                # 1. New repo -> artel run auto-attaches with mandatory review_mode=revmux + explicit --delivery-checks.
+                run_res = artel_cli(
+                    "run",
+                    "--root", str(facade_repo),
+                    "--delivery-checks", "go-checks",
+                    "--endpoint", self.endpoint,
+                    "--token-file", str(self.token),
+                    "Artel facade E2E: implement feature",
+                    stdin_text="y\nn\n",
+                )
+                assert "Режим ревью: revmux (профиль revmux-default, обязательное)" in run_res.stdout, run_res.stdout
+                assert "Проверки кандидата: go-checks" in run_res.stdout, run_res.stdout
+                assert "#1" in run_res.stdout, run_res.stdout
+
+                projs = self.projects_cli("list", "--root", str(facade_repo))["items"]
+                assert len(projs) == 1, projs
+                proj_id = projs[0]["id"]
+                assert projs[0]["review_mode"] == "revmux" and projs[0]["version"] == 1, projs[0]
+
+                readiness = self.projects_cli("readiness", "--project", proj_id)
+                assert readiness["ready"] is True, readiness
+                assert readiness["configured"]["binding_version"] == 1, readiness["configured"]
+                assert readiness["configured"]["review_required_for_new_requests"] is True, readiness["configured"]
+                assert readiness["configured"]["revmux_configured"] is True, readiness["configured"]
+
+                reqs = self.cli("list", "--project", proj_id)["items"]
+                assert len(reqs) == 1 and reqs[0]["short_id"] == 1, reqs
+                req1_id = reqs[0]["id"]
+
+                # 2. Full direct closed loop: candidate_check fail -> auto-rework -> pass ->
+                #    revmux round 1 fail (done impossible before revmux pass) -> auto-rework ->
+                #    candidate_check pass -> revmux round 2 pass -> done.
+                self.wait(req1_id, lambda: self.cli("show", "--request", req1_id)["state"] == "done", timeout=45)
+                req1 = self.cli("show", "--request", req1_id)
+                assert req1["state"] == "done", req1
+                assert req1["short_id"] == 1, req1
+                assert req1["execution_mode"] == "direct", req1
+                assert req1["review_required"] is True, req1
+                # candidate_check + revmux pass must NOT falsely promote delivery_stage to "verified"
+                # when no explicit pre-close acceptance_checks were configured.
+                assert req1["delivery_stage"] == "local", req1
+                rev1 = req1["result"]["revision"]
+                assert re.fullmatch(r"[0-9a-f]{40}", rev1), req1["result"]
+                assert self.items("decisions", req1_id) == [], "expected 0 owner questions in direct verification loop"
+
+                ops = tech_ops_list(req1_id)
+                check_ops = [op for op in ops if op["kind"] == "candidate_check"]
+                assert [op["status"] for op in check_ops] == ["failed", "passed", "passed"], check_ops
+                assert "TestFeature" in (check_ops[0].get("summary") or "") or any(
+                    "TestFeature" in json.dumps(fc) for fc in (check_ops[0].get("failed_cases") or [])
+                ), check_ops[0]
+
+                rev_calls = self.revmux_calls(req1_id)
+                assert [c["profile"] for c in rev_calls] == ["hybrid", "hybrid-final"], rev_calls
+                assert [c["run"] for c in rev_calls] == ["01-initial", "02-after-fix"], rev_calls
+                assert rev_calls[-1]["head"] == rev1, (rev_calls, rev1)
+
+                assert self.git_in(facade_repo, "rev-parse", "HEAD").strip() == facade_base_head
+                assert self.git_in(facade_repo, "status", "--porcelain") == ""
+
+                # 3. Real artel status, diff, strictly read-only accept, and rework follow-up.
+                st_res = artel_cli(
+                    "status", "--root", str(facade_repo),
+                    "--endpoint", self.endpoint, "--token-file", str(self.token),
+                )
+                assert "#1" in st_res.stdout and "Artel facade E2E" in st_res.stdout, st_res.stdout
+
+                diff_res = artel_cli(
+                    "diff", "1",
+                    "--endpoint", self.endpoint, "--token-file", str(self.token),
+                )
+                assert "feature.txt" in diff_res.stdout and "+v3" in diff_res.stdout, diff_res.stdout
+
+                acc_res = artel_cli(
+                    "accept", "1", "--root", str(facade_repo),
+                    "--endpoint", self.endpoint, "--token-file", str(self.token),
+                )
+                assert f"merge --ff-only {rev1}" in acc_res.stdout, acc_res.stdout
+                assert self.git_in(facade_repo, "rev-parse", "HEAD").strip() == facade_base_head
+                assert self.git_in(facade_repo, "status", "--porcelain") == ""
+
+                rw_res = artel_cli(
+                    "rework", "1", "Follow-up polish",
+                    "--endpoint", self.endpoint, "--token-file", str(self.token),
+                )
+                assert "#2" in rw_res.stdout, rw_res.stdout
+
+                reqs_after = self.cli("list", "--project", proj_id)["items"]
+                req2_item = next(r for r in reqs_after if r["id"] != req1_id)
+                req2_id = req2_item["id"]
+                assert req2_item["short_id"] == 2, req2_item
+
+                self.wait(req2_id, lambda: self.cli("show", "--request", req2_id)["state"] == "done", timeout=45)
+                req2 = self.cli("show", "--request", req2_id)
+                assert req2["state"] == "done" and req2["review_required"] is True, req2
+                rev2_calls = self.revmux_calls(req2_id)
+                assert len(rev2_calls) == 1 and rev2_calls[0]["profile"] == "hybrid", rev2_calls
+                assert rev2_calls[0]["head"] == req2["result"]["revision"], (rev2_calls, req2["result"])
+
+                chain_diff = artel_cli(
+                    "diff", "2", "--chain",
+                    "--endpoint", self.endpoint, "--token-file", str(self.token),
+                )
+                assert "feature.txt" in chain_diff.stdout and "+v3" in chain_diff.stdout, chain_diff.stdout
+                assert "polish.txt" in chain_diff.stdout and "+polished" in chain_diff.stdout, chain_diff.stdout
+
+                # 4. Live durable binding update without daemon restart once all work is closed.
+                upd = self.projects_cli(
+                    "update-binding",
+                    "--project", proj_id,
+                    "--expected-binding-version", "1",
+                    "--clear-delivery-checks",
+                )
+                assert upd["binding"]["version"] == 2, upd
+                assert "delivery_checks" not in upd["binding"] or not upd["binding"]["delivery_checks"], upd["binding"]
+                assert upd["binding"]["review"]["name"] == "revmux-default", upd["binding"]
+
+                readiness2 = self.projects_cli("readiness", "--project", proj_id)
+                assert readiness2["ready"] is True, readiness2
+                assert readiness2["configured"]["binding_version"] == 2, readiness2["configured"]
+                assert readiness2["configured"]["revmux_configured"] is True, readiness2["configured"]
+        finally:
+            self.config = saved_config
+
+    def run_artel_facade(self):
+        self.verify_artel_facade()
+
     def run_parallel_requests(self):
         self.write_fake_revmux()
         self.verify_parallel_project_requests()
@@ -1931,6 +2287,8 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             self.run_handoff_recovery()
         elif group == "parallel_requests":
             self.run_parallel_requests()
+        elif group == "artel_facade":
+            self.run_artel_facade()
         elif group == "all":
             self.bootstrap()
             with self.daemon() as process:
@@ -1965,6 +2323,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             self.verify_setup_recovery()
             self.verify_handoff_recovery()
             self.verify_parallel_project_requests()
+            self.verify_artel_facade()
         else:
             raise ValueError(f"unknown group: {group}")
 
@@ -1977,6 +2336,7 @@ PARALLEL_GROUPS = (
     "setup_recovery_retry",
     "handoff_recovery",
     "parallel_requests",
+    "artel_facade",
     "worktrees",
     "autonomy",
     "core",

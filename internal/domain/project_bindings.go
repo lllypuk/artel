@@ -52,6 +52,15 @@ type ProjectAttachmentReceipt struct {
 	CreatedProject bool              `json:"created_project"`
 }
 
+// ProjectBindingUpdateReceipt is the durable JSON receipt returned when an owner
+// atomically updates a project's durable ACP profile binding (and optionally
+// its review_mode) live without restarting arteld.
+type ProjectBindingUpdateReceipt struct {
+	Project      Project           `json:"project"`
+	Binding      ProjectACPBinding `json:"binding"`
+	HeadRevision string            `json:"head_revision"`
+}
+
 // ValidProfileName reports whether name is a safe owner-chosen catalog
 // identifier (ASCII alnum start, only [a-zA-Z0-9._-], no "..", 1..64 bytes).
 func ValidProfileName(name string) bool {

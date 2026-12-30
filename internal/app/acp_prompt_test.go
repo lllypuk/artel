@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"os"
@@ -447,5 +448,179 @@ func TestAssignmentPromptReviewFlowProtocolInstructionsAndMixedQueue(t *testing.
 	})
 	if w, err := s.ClaimProjectWork(t.Context(), projID, store.ProjectWorkClaimOptions{MaxConcurrent: 1}); err != nil || w != nil {
 		t.Fatalf("unknown-protocol request must never be claimed, got %+v err=%v", w, err)
+	}
+}
+
+func TestCoordinatorPromptsIncludeTechOpsAndSafeCapabilitiesWithoutSecrets(t *testing.T) {
+	coordAssign := &store.ACPAssignment{
+		RequestID:       "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant:     domain.Coordinator,
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+	}
+	devAssign := &store.ACPAssignment{
+		RequestID:       "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant:     "11111111-1111-4111-8111-111111111111",
+		ProtocolVersion: domain.RequestProtocolReviewFlow,
+	}
+	proj := &acp.Project{
+		Review: &acp.ReviewConfig{Binary: "/secret/path/to/revmux", Home: "/secret/revmux-home"},
+		DeliveryChecks: &acp.DeliveryChecksConfig{
+			Default: "unit",
+			Checks: map[string]acp.DeliveryCheck{
+				"unit":     {Command: []string{"/secret/bin/go-test", "--secret-token=xyz"}},
+				"chromium": {Command: []string{"/secret/bin/playwright"}},
+			},
+		},
+	}
+
+	cliPrompt := appendCoordinatorProjectTechOpsCapabilities(
+		assignmentPromptWithPlanningSkill(coordAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", nil),
+		coordAssign, proj, false,
+	)
+	assertPromptContainsAll(t, "coordinator CLI tech-ops", cliPrompt,
+		"tech-ops list",
+		"tech-ops run --card CARD_ID --expected-version VERSION --revision SHA --kind candidate_check [--profile NAME]",
+		"tech-ops retry --op OP_ID",
+		"Never route routine technical verification",
+		"shares the request review round budget",
+		"default=unit; all=chromium, unit; select via --profile NAME",
+		"candidate_review available",
+	)
+	for _, forbidden := range []string{"/secret/bin/go-test", "--secret-token=xyz", "/secret/path/to/revmux", "/secret/revmux-home"} {
+		if strings.Contains(cliPrompt, forbidden) {
+			t.Fatalf("CLI prompt leaked private verifier detail %q:\n%s", forbidden, cliPrompt)
+		}
+	}
+
+	mcpPrompt := appendCoordinatorProjectTechOpsCapabilities(
+		assignmentMCPPromptWithPlanningSkill(coordAssign, nil),
+		coordAssign, proj, true,
+	)
+	assertPromptContainsAll(t, "coordinator MCP tech-ops", mcpPrompt,
+		"artel_tech_ops",
+		"artel_run_tech_op",
+		"artel_retry_tech_op",
+		"Never route routine technical verification",
+		"shares the request review round budget",
+		"default=unit; all=chromium, unit; select via profile=NAME",
+	)
+	for _, forbidden := range []string{"/secret/bin/go-test", "--secret-token=xyz", "/secret/path/to/revmux"} {
+		if strings.Contains(mcpPrompt, forbidden) {
+			t.Fatalf("MCP prompt leaked private verifier detail %q:\n%s", forbidden, mcpPrompt)
+		}
+	}
+
+	devPrompt := appendCoordinatorProjectTechOpsCapabilities(assignmentMCPPrompt(devAssign), devAssign, proj, true)
+	if strings.Contains(devPrompt, "Configured project technical operations") {
+		t.Fatalf("developer prompt unexpectedly received coordinator tech-ops capabilities:\n%s", devPrompt)
+	}
+}
+
+func TestACPWorkersTurnProductionPromptsIncludeTechOpsAndSafeCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sandbox  bool
+		wantText []string
+	}{
+		{
+			name:    "cli",
+			sandbox: false,
+			wantText: []string{
+				"tech-ops list",
+				"tech-ops run --card CARD_ID --expected-version VERSION --revision SHA --kind candidate_check [--profile NAME]",
+				"default=unit; all=chromium, unit; select via --profile NAME",
+				"candidate_review available",
+			},
+		},
+		{
+			name:    "mcp",
+			sandbox: true,
+			wantText: []string{
+				"artel_tech_ops",
+				"artel_run_tech_op",
+				"default=unit; all=chromium, unit; select via profile=NAME",
+				"candidate_review available",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupSandboxReadinessFixture(t)
+			reqRes, err := fx.store.MutateRequest(t.Context(), store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+				ProjectID: fx.projectID, Goal: "Capture production coordinator prompt",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req domain.Request
+			if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+				t.Fatal(err)
+			}
+			claim, err := fx.store.ClaimACP(t.Context(), fx.projectID)
+			if err != nil || claim == nil {
+				t.Fatalf("claim failed: %+v err=%v", claim, err)
+			}
+			prof := acp.Profile{Command: []string{fx.agyBin, "acp"}, Home: fx.agentHome, Model: "gemini-4-neon"}
+			if tc.sandbox {
+				prof = acp.Profile{Command: acp.SandboxedAgyCommand(fx.agyBin), Home: fx.agentHome, Model: "gemini-4-neon", Options: acp.AgyAutoOptions()}
+			}
+			cfg := acp.Config{
+				Artelctl: fx.artelctlBin,
+				Projects: map[string]acp.Project{
+					fx.projectID: {
+						Coordinator: prof,
+						Developer:   prof,
+						Review:      &acp.ReviewConfig{Binary: "/secret/revmux-bin", Home: "/secret/revmux-home"},
+						DeliveryChecks: &acp.DeliveryChecksConfig{
+							Default: "unit",
+							Checks: map[string]acp.DeliveryCheck{
+								"unit":     {Command: []string{"/secret/go-test", "--secret-token=xyz"}},
+								"chromium": {Command: []string{"/secret/playwright"}},
+							},
+						},
+					},
+				},
+			}
+			ws := NewRequestWorkspaces(fx.store, fx.paths.DataDir)
+			workers := &ACPWorkers{
+				Config:     cfg,
+				Database:   fx.store,
+				Paths:      fx.paths,
+				OwnerToken: fx.ownerToken,
+				Endpoint:   "https://127.0.0.1:7331",
+				Workspaces: ws,
+			}
+			if err := prepareGrantDirectory(workers.grantDirectory(fx.instance)); err != nil {
+				t.Fatal(err)
+			}
+			inspectRepo, _ := currentRepoInspector()
+			repoInfo, err := inspectRepo(t.Context(), claim.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap := &ACPRuntimeSnapshot{Resolved: acp.ResolvedConfig{Config: cfg}}
+
+			origRunACP := runACP
+			t.Cleanup(func() { runACP = origRunACP })
+			var captured acp.Turn
+			runACP = func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+				captured = turn
+				endTurn := "end_turn"
+				return acp.TurnObservation{StopReason: &endTurn}, nil
+			}
+			_, _, _, _, turnErr := workers.turn(t.Context(), fx.instance, snap, claim, prof, repoInfo.CommonDir, nil, ws)
+			if turnErr != nil {
+				t.Fatalf("workers.turn failed: %v", turnErr)
+			}
+			promptText := captured.Prompt
+			if tc.sandbox {
+				promptText = captured.MCPPrompt
+			}
+			assertPromptContainsAll(t, "production "+tc.name, promptText, tc.wantText...)
+			for _, forbidden := range []string{"/secret/revmux-bin", "/secret/revmux-home", "/secret/go-test", "--secret-token=xyz", "/secret/playwright"} {
+				if strings.Contains(promptText, forbidden) {
+					t.Fatalf("production %s prompt leaked private detail %q:\n%s", tc.name, forbidden, promptText)
+				}
+			}
+		})
 	}
 }

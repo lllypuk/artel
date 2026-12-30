@@ -48,7 +48,6 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 		Blockers:       []initIssue{},
 		MissingInputs:  []initMissingInput{},
 		Limitations:    buildInitLimitations(),
-		Unverified:     buildInitUnverified(opts, env),
 		NextSteps:      []string{},
 	}
 
@@ -66,6 +65,7 @@ func buildInitReport(opts initCLIOptions, env *initEnvironment) initReport {
 	default:
 		planOfflineInit(opts, env, &report)
 	}
+	report.Unverified = buildInitUnverified(opts, env, report.Team)
 	if report.Team.Mode == "indeterminate" {
 		report.Limitations = append(report.Limitations, "team adapter mix is indeterminate because at least one selected catalog profile uses an unrecognized adapter command")
 	}
@@ -169,7 +169,7 @@ func buildInitLimitations() []string {
 	}
 }
 
-func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.UnverifiedItem {
+func buildInitUnverified(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) []app.UnverifiedItem {
 	items := []app.UnverifiedItem{
 		{
 			Code:    "adapter_execution_not_run",
@@ -189,6 +189,7 @@ func buildInitUnverified(opts initCLIOptions, env *initEnvironment) []app.Unveri
 		},
 	}
 	if opts.reviewMode == string(domain.ReviewModeRevmux) || opts.review != "" ||
+		team.ReviewMode == string(domain.ReviewModeRevmux) || team.ReviewProfile != "" ||
 		(env.currentProject != nil && env.currentProject.Project.ReviewMode == domain.ReviewModeRevmux) {
 		items = append(items, app.UnverifiedItem{
 			Code:    "revmux_execution_not_run",
@@ -382,7 +383,7 @@ func planLiveUnattachedProject(opts initCLIOptions, env *initEnvironment, report
 	}
 	checkExpectedGitIdentityPins(opts, env.workspace, &report.Blockers)
 
-	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
+	effectiveReviewMode := resolveDefaultLiveInitReviewMode(opts, env.daemon.Catalog, env.currentProject)
 	if env.currentProject != nil && (opts.projectID != "" || !opts.apply) {
 		if opts.hasRoot && env.workspace.GitRoot != env.currentProject.Project.RootPath {
 			appendUniqueInitIssue(&report.Blockers, "project_root_mismatch", "specified --root does not match registered project root")
@@ -2936,10 +2937,7 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 		return app.AttachProjectRequest{}, 1, err
 	}
 
-	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
-	if !opts.hasReviewMode && opts.projectID != "" && env.currentProject != nil {
-		effectiveReviewMode = env.currentProject.Project.ReviewMode
-	}
+	effectiveReviewMode := resolveLiveAttachPayloadReviewMode(opts, cat, env.currentProject, saved)
 	reviewCatalog := cat
 	if saved != nil {
 		// Even an absent reviewer is fixed by the receipt.
@@ -2964,8 +2962,34 @@ func buildNormalizedLiveAttachPayload(opts initCLIOptions, env *initEnvironment,
 			req.ExpectedProjectVersion = env.currentProject.Project.Version
 		}
 	}
-	populateLiveAttachTarget(&req, opts, ws.rootPath)
+	populateLiveAttachTarget(&req, opts, ws.rootPath, effectiveReviewMode)
 	return req, 0, nil
+}
+
+func resolveLiveAttachPayloadReviewMode(opts initCLIOptions, cat *app.ACPProfileCatalogResponse, currentProject *initCurrentProjectInfo, saved *domain.ProjectAttachmentReceipt) domain.ReviewMode {
+	if opts.hasReviewMode {
+		return domain.ReviewMode(opts.reviewMode)
+	}
+	if saved != nil {
+		return saved.Project.EffectiveReviewMode()
+	}
+	if opts.projectID != "" && currentProject != nil {
+		return currentProject.Project.ReviewMode
+	}
+	return resolveDefaultLiveInitReviewMode(opts, cat, currentProject)
+}
+
+func resolveDefaultLiveInitReviewMode(opts initCLIOptions, cat *app.ACPProfileCatalogResponse, currentProject *initCurrentProjectInfo) domain.ReviewMode {
+	if opts.hasReviewMode {
+		return domain.ReviewMode(opts.reviewMode)
+	}
+	if currentProject != nil {
+		return currentProject.Project.ReviewMode
+	}
+	if opts.projectID == "" && cat != nil && len(cat.ReviewProfiles) > 0 {
+		return domain.ReviewModeRevmux
+	}
+	return domain.ReviewMode(opts.reviewMode)
 }
 
 func firstNonEmptyString(primary, fallback string) string {
@@ -2975,7 +2999,7 @@ func firstNonEmptyString(primary, fallback string) string {
 	return fallback
 }
 
-func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions, rootPath string) {
+func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions, rootPath string, effectiveReviewMode domain.ReviewMode) {
 	if opts.projectID != "" {
 		req.ProjectID = opts.projectID
 		if opts.hasReviewMode {
@@ -2993,7 +3017,7 @@ func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions
 		desc := opts.description
 		req.Description = &desc
 	}
-	mode := domain.ReviewMode(opts.reviewMode)
+	mode := effectiveReviewMode
 	req.ReviewMode = &mode
 }
 
@@ -3013,6 +3037,13 @@ func buildTeamFromAttachedReceipt(receipt domain.ProjectAttachmentReceipt, readi
 		MaxConcurrentRequests:    maxConc,
 		CanCustomizeRoles:        false,
 		SeparateSessionsEnforced: true,
+	}
+	// When a superseding durable binding update has occurred since the historical
+	// attach receipt was created, build Team strictly from current readiness so
+	// profiles cleared by update-binding are never echoed from the stale receipt.
+	if readiness.Configured.BindingVersion != nil && *readiness.Configured.BindingVersion > receipt.Binding.Version {
+		populateTeamFromConfigured(&readiness.Configured, &team)
+		return team
 	}
 	if receipt.Binding.Coordinator.Name != "" {
 		team.Coordinator = initRolePlan{

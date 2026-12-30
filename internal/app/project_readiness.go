@@ -79,6 +79,7 @@ type ProjectConfiguredSummary struct {
 	TurnTimeoutSeconds           *int               `json:"turn_timeout_seconds"`
 	ACPProjectConfigured         bool               `json:"acp_project_configured"`
 	BindingSource                BindingSource      `json:"binding_source,omitempty"`
+	BindingVersion               *int64             `json:"binding_version,omitempty"`
 	MaxConcurrentRequests        *int               `json:"max_concurrent_requests,omitempty"`
 	CoordinatorProfileConfigured bool               `json:"coordinator_profile_configured"`
 	DeveloperProfileConfigured   bool               `json:"developer_profile_configured"`
@@ -199,13 +200,14 @@ type ProjectReadinessReport struct {
 // ProjectReadiness inspects a registered project's local readiness against the
 // daemon's loaded configuration without launching adapters, revmux, or worktrees.
 type ProjectReadiness struct {
-	store     *store.Store
-	paths     local.Paths
-	instance  string
-	acpLoaded bool
-	config    acp.Config
-	manager   worktree.Manager
-	runtime   *ACPRuntime
+	store      *store.Store
+	paths      local.Paths
+	instance   string
+	acpLoaded  bool
+	config     acp.Config
+	manager    worktree.Manager
+	runtime    *ACPRuntime
+	staticSnap *ACPRuntimeSnapshot
 }
 
 // NewProjectReadiness constructs a read-only readiness checker using the same
@@ -261,6 +263,9 @@ func (r *ProjectReadiness) snapshot() *ACPRuntimeSnapshot {
 			return snap
 		}
 	}
+	if r.staticSnap != nil {
+		return r.staticSnap
+	}
 	cfg := acp.Config{}
 	if r.acpLoaded {
 		cfg = r.config
@@ -294,18 +299,23 @@ func SummarizeProject(p domain.Project) ProjectSummary {
 // Check evaluates local readiness for projectID without launching external
 // adapters, revmux, or modifying Git/disk state.
 func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (ProjectReadinessReport, error) {
-	p, found, err := r.store.Project(ctx, projectID)
+	rep, _, _, _, _, err := r.checkWithState(ctx, projectID)
+	return rep, err
+}
+
+func (r *ProjectReadiness) checkWithState(ctx context.Context, projectID string) (ProjectReadinessReport, *ACPRuntimeSnapshot, acp.Project, bool, store.ProjectReadinessState, error) {
+	snap, state, found, err := r.syncedStateForProject(ctx, projectID)
 	if err != nil {
-		return ProjectReadinessReport{}, err
+		return ProjectReadinessReport{}, nil, acp.Project{}, false, store.ProjectReadinessState{}, err
 	}
 	if !found {
-		return ProjectReadinessReport{}, &domain.Error{Code: "not_found", Message: "project not found"}
+		return ProjectReadinessReport{}, nil, acp.Project{}, false, store.ProjectReadinessState{}, &domain.Error{Code: "not_found", Message: "project not found"}
 	}
-
-	snap := r.snapshot()
+	p := state.Project
 	summary := SummarizeProject(p)
 	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, p.ID)
 	configured := buildConfiguredFromSnapshot(snap, p.ID, summary.ReviewMode, hasACPProj, acpProj)
+	attachBindingVersion(&configured, state.HasBinding, state.Binding)
 
 	projectCheck := checkProjectActive(p)
 	manager := worktree.Manager{
@@ -327,12 +337,9 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}
 	_, bound := snap.Resolved.BoundProjects[p.ID]
 	acpCheck := r.buildACPCheck(snap, p.ID, bound, hasACPProj, acpProj, p.RootPath, wsInspect, boundaryRoots, rootErr)
+	applyStaleBindingSnapshotCheck(&acpCheck, snap, p.ID, state.HasBinding, state.Binding)
 	reviewCheck := r.buildReviewCheckWithRoots(snap, summary.ReviewMode, bound, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, boundaryRoots, wsInspect.GitRepository, rootErr)
-	reqChecks, reqErr := r.store.ProjectAcceptanceChecks(ctx, p.ID)
-	if reqErr != nil {
-		return ProjectReadinessReport{}, reqErr
-	}
-	verifierCheck, _ := r.buildVerifierPreflight(ctx, snap, p.RootPath, wsInspect.RepoCommonDir, wsInspect.HeadRevision, hasACPProj, acpProj, reqChecks, nil)
+	verifierCheck, _ := r.buildVerifierPreflight(ctx, snap, p.RootPath, wsInspect.RepoCommonDir, wsInspect.HeadRevision, hasACPProj, acpProj, state.AcceptanceChecks, nil)
 
 	ready := projectCheck.Status == CheckPass &&
 		wsCheck.Status == CheckPass &&
@@ -342,11 +349,11 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 
 	lastSmoke, smokeErr := r.buildLastSmokeSummary(ctx, p.ID, configured)
 	if smokeErr != nil {
-		return ProjectReadinessReport{}, smokeErr
+		return ProjectReadinessReport{}, nil, acp.Project{}, false, store.ProjectReadinessState{}, smokeErr
 	}
 	hasSandboxedRole := hasACPProj && ((acpProj.HasCoordinator() && acp.ProfileUsesSandbox(acpProj.Coordinator.Command)) ||
 		acp.ProfileUsesSandbox(acpProj.Developer.Command))
-	return ProjectReadinessReport{
+	rep := ProjectReadinessReport{
 		Ready:      ready,
 		Project:    summary,
 		Configured: configured,
@@ -360,7 +367,56 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		LastSmoke:        lastSmoke,
 		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured, hasSandboxedRole),
 		DeliveryBoundary: localDeliveryBoundary(),
-	}, nil
+	}
+	return rep, snap, acpProj, hasACPProj, state, nil
+}
+
+func (r *ProjectReadiness) syncedStateForProject(ctx context.Context, projectID string) (*ACPRuntimeSnapshot, store.ProjectReadinessState, bool, error) {
+	snap := r.snapshot()
+	state, found, err := r.store.ProjectReadinessState(ctx, projectID)
+	if err != nil || !found {
+		return nil, store.ProjectReadinessState{}, found, err
+	}
+	if state.HasBinding && snap != nil && snap.ACPLoaded && r.runtime != nil && readinessSnapshotNeedsSync(snap, state.Project, state.Binding) {
+		if refreshed, rErr := r.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout); rErr == nil && refreshed != nil {
+			snap = refreshed
+			if reState, reFound, reErr := r.store.ProjectReadinessState(ctx, projectID); reErr != nil || !reFound {
+				return nil, store.ProjectReadinessState{}, reFound, reErr
+			} else {
+				state = reState
+			}
+		}
+	}
+	return snap, state, true, nil
+}
+
+func attachBindingVersion(configured *ProjectConfiguredSummary, hasBinding bool, sqlBinding domain.ProjectACPBinding) {
+	if hasBinding && sqlBinding.Version >= 1 {
+		v := sqlBinding.Version
+		configured.BindingVersion = &v
+	}
+}
+
+func applyStaleBindingSnapshotCheck(acpCheck *ACPReadinessCheck, snap *ACPRuntimeSnapshot, projectID string, hasBinding bool, sqlBinding domain.ProjectACPBinding) {
+	if hasBinding && snap != nil && snap.ACPLoaded && readinessBindingVersionMismatched(snap, projectID, sqlBinding) {
+		acpCheck.Status = CheckFail
+		acpCheck.Issues = append(acpCheck.Issues, ReadinessIssue{
+			Code:    "binding_snapshot_stale",
+			Message: "project ACP binding version is not yet synchronized in runtime snapshot",
+		})
+	}
+}
+
+func readinessSnapshotNeedsSync(snap *ACPRuntimeSnapshot, p domain.Project, sqlBinding domain.ProjectACPBinding) bool {
+	if snapBinding, inSnap := snap.Resolved.BoundProjects[p.ID]; inSnap {
+		return snapBinding.Version != sqlBinding.Version
+	}
+	return !p.Archived && len(snap.Resolved.BindingIssues[p.ID]) == 0
+}
+
+func readinessBindingVersionMismatched(snap *ACPRuntimeSnapshot, projectID string, sqlBinding domain.ProjectACPBinding) bool {
+	snapBinding, inSnap := snap.Resolved.BoundProjects[projectID]
+	return inSnap && snapBinding.Version != sqlBinding.Version
 }
 
 func (r *ProjectReadiness) buildLastSmokeSummary(ctx context.Context, projectID string, configured ProjectConfiguredSummary) (*ProjectLastSmokeSummary, error) {

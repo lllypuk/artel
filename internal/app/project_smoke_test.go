@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -413,4 +414,166 @@ func TestProjectSmokeCleanupPendingKeepsReservationAndTMPDIRDataDirRejected(t *t
 	// Second key MUST fail with 409 because the first reservation is still in_progress!
 	_, err2 := svc.Run(ctx, uuid.NewV4().String(), projID, "developer")
 	assertConflictError(t, err2, "second smoke key blocked while cleanup pending")
+}
+
+func TestProjectSmokeSyncsDuringPostCommitGapAndReturns409ForArchivedOrInvalidBinding(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0o700); err != nil { // #nosec G302 -- private 0700 test data directory
+		t.Fatal(err)
+	}
+	db, err := store.Open(ctx, filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	instance, err := db.RequestInstance(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolsDir := t.TempDir()
+	writeStub := func(name string) string {
+		p := filepath.Join(toolsDir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { // #nosec G306 -- test executable stub
+			t.Fatal(err)
+		}
+		return p
+	}
+	homeA := filepath.Join(toolsDir, "home-a")
+	homeB := filepath.Join(toolsDir, "home-b")
+	for _, d := range []string{homeA, homeB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	artelctlBin := writeStub("artelctl")
+	adapterA := writeStub("adapter-a")
+	adapterB := writeStub("adapter-b")
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 30,
+		Profiles: map[string]acp.Profile{
+			"dev-a": {Command: []string{adapterA}, Home: homeA, Model: "model-a"},
+			"dev-b": {Command: []string{adapterB}, Home: homeB, Model: "model-b"},
+		},
+	}
+	paths := local.Paths{DataDir: dataDir, TokenFile: filepath.Join(dataDir, "owner.token")}
+	rt, err := NewACPRuntime(ctx, db, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := NewProjectReadinessWithRuntime(db, paths, instance, rt)
+	attSvc := NewProjectAttachmentService(db, rt, readiness, paths, instance, nil)
+
+	repoDir := filepath.Join(t.TempDir(), "repo-smoke-gap")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitForSmokeTest(t, repoDir, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitForSmokeTest(t, repoDir, "add", "README.md")
+	runGitForSmokeTest(t, repoDir, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-qm", "init")
+	headSHA := strings.TrimSpace(runGitForSmokeTest(t, repoDir, "rev-parse", "HEAD"))
+
+	attRes, err := attSvc.Attach(ctx, uuid.NewV4().String(), "POST", "/v1/projects/attach", AttachProjectRequest{
+		Name: "smoke-gap", RootPath: repoDir, ExpectedHead: headSHA,
+		Developer: AttachProfileSelection{Name: "dev-a"},
+	})
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	var att domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(attRes.Body, &att); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause UpdateBinding right after SQLite commit and before its RefreshAfterCommit;
+	// trigger Smoke inside that gap and verify ONLY newly committed dev-b executes.
+	var smokedModel string
+	smokeSvc := NewProjectSmokeService(db, rt, nil).WithTimeout(5 * time.Second)
+	smokeSvc.runTurn = func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		smokedModel = turn.Profile.Model
+		endTurn := "end_turn"
+		return acp.TurnObservation{StopReason: &endTurn}, nil
+	}
+	attSvc.testHookAfterCommit = func(hookCtx context.Context) error {
+		if _, sErr := smokeSvc.Run(hookCtx, uuid.NewV4().String(), att.Project.ID, "developer"); sErr != nil {
+			return sErr
+		}
+		return nil
+	}
+	if _, err := attSvc.UpdateBinding(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+att.Project.ID+"/binding", att.Project.ID, UpdateProjectBindingRequest{
+		ExpectedBindingVersion: 1,
+		Developer:              &AttachProfileSelection{Name: "dev-b"},
+	}); err != nil {
+		t.Fatalf("UpdateBinding with smoke in post-commit gap failed: %v", err)
+	}
+	if smokedModel != "model-b" {
+		t.Fatalf("expected smoke during post-commit gap to run newly committed model-b, got %q", smokedModel)
+	}
+	assertSmokeBindingVersionPinAndReplay(t, ctx, smokeSvc, att.Project.ID, &smokedModel)
+
+	// Archived project with durable binding MUST return 409 conflict (never 503 daemon_unavailable).
+	attSvc.testHookAfterCommit = nil
+	archived := true
+	if _, err := NewWithRuntime(db, rt).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+att.Project.ID, Command{
+		Action: EditProject, ProjectID: att.Project.ID, ExpectedVersion: att.Project.Version, Archived: &archived,
+	}); err != nil {
+		t.Fatalf("archive project: %v", err)
+	}
+	_, archErr := smokeSvc.Run(ctx, uuid.NewV4().String(), att.Project.ID, "developer")
+	assertConflictError(t, archErr, "archived project smoke must return 409 conflict, not 503")
+
+	// Unarchive and remove dev-b from catalog -> durable_invalid binding MUST return 409 conflict (never 503).
+	archivedFalse := false
+	if _, err := NewWithRuntime(db, rt).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+att.Project.ID, Command{
+		Action: EditProject, ProjectID: att.Project.ID, ExpectedVersion: att.Project.Version + 1, Archived: &archivedFalse,
+	}); err != nil {
+		t.Fatalf("unarchive project: %v", err)
+	}
+	brokenCfg := acp.CloneConfig(cfg)
+	delete(brokenCfg.Profiles, "dev-b")
+	rtBroken, err := NewACPRuntime(ctx, db, paths, instance, true, brokenCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smokeBroken := NewProjectSmokeService(db, rtBroken, nil).WithTimeout(5 * time.Second)
+	_, invErr := smokeBroken.Run(ctx, uuid.NewV4().String(), att.Project.ID, "developer")
+	assertConflictError(t, invErr, "durable_invalid smoke must return 409 conflict, not 503")
+}
+
+func assertSmokeBindingVersionPinAndReplay(t *testing.T, ctx context.Context, smokeSvc *ProjectSmokeService, projID string, smokedModel *string) {
+	t.Helper()
+	// Smoke pinning stale expected_binding_version=1 when binding is now v2 MUST return 409
+	// conflict and launch 0 adapter turns (preventing an unconfirmed paid turn).
+	*smokedModel = ""
+	_, staleSmokeErr := smokeSvc.RunWithExpectedBindingVersion(ctx, uuid.NewV4().String(), projID, "developer", 1)
+	assertConflictError(t, staleSmokeErr, "smoke with stale expected_binding_version must return 409")
+	if *smokedModel != "" {
+		t.Fatalf("stale expected_binding_version smoke must not spawn adapter, got model=%q", *smokedModel)
+	}
+	// Fresh smoke with matching expected_binding_version=2 succeeds and replays cleanly even if passed stale version later.
+	okKey := uuid.NewV4().String()
+	okRes, err := smokeSvc.RunWithExpectedBindingVersion(ctx, okKey, projID, "developer", 2)
+	if err != nil || *smokedModel != "model-b" {
+		t.Fatalf("expected matching expected_binding_version=2 smoke to succeed, err=%v model=%q", err, *smokedModel)
+	}
+	*smokedModel = ""
+	replayRes, err := smokeSvc.RunWithExpectedBindingVersion(ctx, okKey, projID, "developer", 1)
+	if err != nil || string(replayRes.Body) != string(okRes.Body) || *smokedModel != "" {
+		t.Fatalf("completed smoke receipt must replay unconditionally without spawning adapter: err=%v model=%q", err, *smokedModel)
+	}
+}
+
+func runGitForSmokeTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	// #nosec G204 -- test git fixture helper invoking git with controlled temporary paths.
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return string(out)
 }

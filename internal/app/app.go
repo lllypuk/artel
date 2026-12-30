@@ -100,7 +100,7 @@ func (s *Service) Execute(ctx context.Context, key, method, path string, c Comma
 	}
 	var result store.Result
 	var applyErr error
-	if c.Action == EditProject && (c.Archived != nil || c.RootPath != nil || c.ReviewMode != nil) && c.ProjectID != "" {
+	if c.Action == EditProject && (c.Archived != nil || c.RootPath != nil || c.ReviewMode != nil || c.AcceptanceChecks != nil) && c.ProjectID != "" {
 		if lockErr := s.store.WithDeliveryPolicyLock(ctx, c.ProjectID, func() error {
 			result, applyErr = apply()
 			return nil

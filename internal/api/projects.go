@@ -38,6 +38,9 @@ func mountProjects(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mux.HandleFunc("POST /v1/projects/attach", func(w http.ResponseWriter, r *http.Request) {
 		handleAttachProject(w, r, attachment)
 	})
+	mux.HandleFunc("PATCH /v1/projects/{id}/binding", func(w http.ResponseWriter, r *http.Request) {
+		handleUpdateProjectBinding(w, r, attachment)
+	})
 	mux.HandleFunc("GET /v1/projects/{id}/readiness", func(w http.ResponseWriter, r *http.Request) {
 		handleProjectReadiness(w, r, readiness)
 	})
@@ -157,6 +160,7 @@ func decodeAttachProjectJSON(w http.ResponseWriter, r *http.Request) (app.Attach
 		"root_path",
 		"description",
 		"review_mode",
+		"upgrade_review_mode",
 		"expected_head",
 		"expected_project_version",
 		"expected_repo_common_dir",
@@ -244,6 +248,141 @@ func handleAttachProject(w http.ResponseWriter, r *http.Request, attachment *app
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(readinessCheckTimeout + 5*time.Second))
 
 	res, err := attach(ctx, m.Key, r.Method, r.URL.Path, req)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, res.Status, res.Body)
+}
+
+func validateExplicitUpdateBindingFields(fields map[string]json.RawMessage, versionPresent map[string]bool, out app.UpdateProjectBindingRequest) error {
+	for _, item := range []struct {
+		key string
+		val string
+	}{
+		{"expected_head", out.ExpectedHead},
+		{"expected_repo_common_dir", out.ExpectedRepoCommonDir},
+		{"expected_object_format", out.ExpectedObjectFormat},
+	} {
+		if _, present := fields[item.key]; present && item.val == "" {
+			return domain.Invalid(item.key + " must not be empty")
+		}
+	}
+	if out.ExpectedBindingVersion <= 0 {
+		return domain.Invalid("expected_binding_version must be positive")
+	}
+	if _, present := fields["expected_project_version"]; present && out.ExpectedProjectVersion <= 0 {
+		return domain.Invalid("expected_project_version must be positive")
+	}
+	if out.MaxConcurrentRequests != nil && (*out.MaxConcurrentRequests < 1 || *out.MaxConcurrentRequests > domain.MaxProjectConcurrentRequests) {
+		return domain.Invalid("max_concurrent_requests must be between 1 and 8")
+	}
+	for _, item := range []struct {
+		key string
+		sel *app.AttachProfileSelection
+	}{
+		{"coordinator", out.Coordinator},
+		{"developer", out.Developer},
+		{"review", out.Review},
+		{"research", out.Research},
+		{"delivery_checks", out.DeliveryChecks},
+	} {
+		if versionPresent[item.key] && (item.sel == nil || item.sel.Version == "") {
+			return domain.Invalid(item.key + " profile version must not be empty")
+		}
+	}
+	return nil
+}
+
+func decodeUpdateProjectBindingJSON(w http.ResponseWriter, r *http.Request) (app.UpdateProjectBindingRequest, bool) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
+	if err != nil {
+		Error(w, 413, "body_too_large", "request exceeds limit")
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	if !utf8.Valid(data) {
+		publicError(w, domain.Invalid("JSON must be UTF-8"))
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	fields, err := decodeObject(data)
+	if err != nil {
+		publicError(w, err)
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	allowed := []string{
+		"expected_binding_version",
+		"expected_project_version",
+		"expected_head",
+		"expected_repo_common_dir",
+		"expected_object_format",
+		"review_mode",
+		"coordinator",
+		"clear_coordinator",
+		"developer",
+		"review",
+		"clear_review",
+		"research",
+		"clear_research",
+		"delivery_checks",
+		"clear_delivery_checks",
+		"max_concurrent_requests",
+	}
+	for name := range fields {
+		if !slices.Contains(allowed, name) {
+			publicError(w, domain.Invalid("unknown JSON field"))
+			return app.UpdateProjectBindingRequest{}, false
+		}
+	}
+	if _, ok := fields["expected_binding_version"]; !ok {
+		publicError(w, domain.Invalid("required JSON field missing"))
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	versionPresent, err := validateAttachNestedProfiles(fields)
+	if err != nil {
+		publicError(w, err)
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	var out app.UpdateProjectBindingRequest
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		publicError(w, domain.Invalid("invalid field type"))
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	if err := validateExplicitUpdateBindingFields(fields, versionPresent, out); err != nil {
+		publicError(w, err)
+		return app.UpdateProjectBindingRequest{}, false
+	}
+	return out, true
+}
+
+func handleUpdateProjectBinding(w http.ResponseWriter, r *http.Request, attachment *app.ProjectAttachmentService) {
+	projectID := r.PathValue("id")
+	if !validNonNilUUID(projectID) {
+		publicError(w, domain.Invalid("canonical project UUID required"))
+		return
+	}
+	updateFn := attachment.UpdateBinding
+	if r.URL.RawQuery == "replay_only=true" {
+		updateFn = attachment.ReplayUpdateBinding
+	} else if r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("unknown query parameter"))
+		return
+	}
+	m, ok := resultMutation(r)
+	if !ok {
+		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+		return
+	}
+	req, ok := decodeUpdateProjectBindingJSON(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), readinessCheckTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(readinessCheckTimeout + 5*time.Second))
+
+	res, err := updateFn(ctx, m.Key, r.Method, r.URL.Path, projectID, req)
 	if err != nil {
 		publicError(w, err)
 		return
@@ -360,7 +499,8 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 		return
 	}
 	var body struct {
-		Role string `json:"role,omitempty"`
+		Role                   string `json:"role,omitempty"`
+		ExpectedBindingVersion int64  `json:"expected_binding_version,omitempty"`
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
 	if err != nil {
@@ -374,7 +514,7 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 			return
 		}
 		for k := range fields {
-			if k != "role" {
+			if k != "role" && k != "expected_binding_version" {
 				publicError(w, domain.Invalid("unknown JSON field"))
 				return
 			}
@@ -385,6 +525,10 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 		}
 		if _, hasRole := fields["role"]; hasRole && body.Role == "" {
 			publicError(w, domain.Invalid("role must be non-empty when provided"))
+			return
+		}
+		if _, hasVer := fields["expected_binding_version"]; hasVer && body.ExpectedBindingVersion <= 0 {
+			publicError(w, domain.Invalid("expected_binding_version must be a positive integer"))
 			return
 		}
 	}
@@ -399,7 +543,7 @@ func handleProjectSmoke(serverCtx context.Context, w http.ResponseWriter, r *htt
 	defer cancel()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(projectSmokeTimeout + 5*time.Second))
 
-	res, err := smoke.Run(ctx, m.Key, projectID, body.Role)
+	res, err := smoke.RunWithExpectedBindingVersion(ctx, m.Key, projectID, body.Role, body.ExpectedBindingVersion)
 	if err != nil {
 		publicError(w, err)
 		return

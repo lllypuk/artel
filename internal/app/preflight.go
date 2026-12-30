@@ -104,31 +104,19 @@ type ProjectPreflightReport struct {
 // checks inside the exact effective environments of the project's executor
 // roles and dedicated verifier profiles (optionally filtered to checkProfiles).
 func (r *ProjectReadiness) Preflight(ctx context.Context, projectID string, checkProfiles []string) (ProjectPreflightReport, error) {
-	p, found, err := r.store.Project(ctx, projectID)
-	if err != nil {
-		return ProjectPreflightReport{}, err
-	}
-	if !found {
-		return ProjectPreflightReport{}, &domain.Error{Code: "not_found", Message: "project not found"}
-	}
 	for _, prof := range checkProfiles {
 		if !acp.ValidDeliveryCheckName(prof) {
 			return ProjectPreflightReport{}, domain.Invalid("invalid verifier check profile identifier")
 		}
 	}
 
-	snap := r.snapshot()
-	summary := SummarizeProject(p)
-	acpProj, hasACPProj := loadedProjectFromSnapshot(snap, p.ID)
-	reqChecks, err := r.store.ProjectAcceptanceChecks(ctx, p.ID)
+	readinessRep, snap, acpProj, hasACPProj, state, err := r.checkWithState(ctx, projectID)
 	if err != nil {
 		return ProjectPreflightReport{}, err
 	}
-
-	readinessRep, err := r.Check(ctx, p.ID)
-	if err != nil {
-		return ProjectPreflightReport{}, err
-	}
+	p := state.Project
+	summary := readinessRep.Project
+	reqChecks := state.AcceptanceChecks
 
 	headRev := ""
 	if readinessRep.Checks.Workspace.HeadRevision != nil {

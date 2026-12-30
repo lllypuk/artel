@@ -91,11 +91,22 @@ type resolvedSmokeTarget struct {
 // process so concurrent POSTs, lost responses, and daemon restarts never launch
 // duplicate paid turns.
 func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role string) (store.Result, error) {
+	return s.RunWithExpectedBindingVersion(ctx, key, projectID, role, 0)
+}
+
+// RunWithExpectedBindingVersion executes Run while optionally requiring that
+// the project's durable ACP binding version still matches expectedBindingVersion
+// under WithDeliveryPolicyLock before reserving or launching a fresh smoke turn.
+// Completed receipts for key still replay unconditionally.
+func (s *ProjectSmokeService) RunWithExpectedBindingVersion(ctx context.Context, key, projectID, role string, expectedBindingVersion int64) (store.Result, error) {
 	if role == "" {
 		role = "developer"
 	}
 	if role != "developer" && role != "coordinator" {
 		return store.Result{}, domain.Invalid("role must be developer or coordinator")
+	}
+	if expectedBindingVersion < 0 {
+		return store.Result{}, domain.Invalid("expected_binding_version must be a positive integer")
 	}
 	// Early read-only replay lookup so completed reports still replay cleanly
 	// even if ACP configuration is later disabled or modified.
@@ -104,15 +115,29 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	} else if found && existing.Replay != nil {
 		return *existing.Replay, nil
 	}
-	target, err := s.resolveTarget(ctx, projectID, role)
-	if err != nil {
-		return store.Result{}, err
-	}
-
-	// Atomically re-check replay and reserve single active slot BEFORE spawn.
-	reservation, err := s.store.ReserveProjectSmokeRun(ctx, key, projectID, role)
-	if err != nil {
-		return store.Result{}, err
+	var (
+		target      resolvedSmokeTarget
+		reservation store.SmokeReservation
+	)
+	// Serialize smoke target resolution + SQLite reservation against concurrent
+	// live binding updates so smoke never launches an obsolete profile after a
+	// binding update commits, and release the lock before spawning the adapter.
+	if lockErr := s.store.WithDeliveryPolicyLock(ctx, projectID, func() error {
+		if existing, found, err := s.store.LookupProjectSmokeRun(ctx, key, projectID, role); err != nil {
+			return err
+		} else if found && existing.Replay != nil {
+			reservation = existing
+			return nil
+		}
+		var rErr error
+		target, rErr = s.resolveTarget(ctx, projectID, role, expectedBindingVersion)
+		if rErr != nil {
+			return rErr
+		}
+		reservation, rErr = s.store.ReserveProjectSmokeRun(ctx, key, projectID, role)
+		return rErr
+	}); lockErr != nil {
+		return store.Result{}, MapWorkspaceAPIError(lockErr)
 	}
 	if reservation.Replay != nil {
 		return *reservation.Replay, nil
@@ -136,16 +161,56 @@ func (s *ProjectSmokeService) Run(ctx context.Context, key, projectID, role stri
 	return store.Result{Status: http.StatusOK, Body: body}, nil
 }
 
-func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role string) (resolvedSmokeTarget, error) {
+func (s *ProjectSmokeService) ensureSmokeRuntimeSynchronized(ctx context.Context, projectID string, expectedBindingVersion int64) (*ACPRuntimeSnapshot, error) {
+	snap := s.runtime.Snapshot()
+	if snap == nil || !snap.ACPLoaded {
+		return nil, domain.Conflict("ACP configuration is not loaded on this daemon")
+	}
+	dbBinding, hasDBBinding, bErr := s.store.ProjectACPBinding(ctx, projectID)
+	if bErr != nil {
+		return nil, bErr
+	}
+	if expectedBindingVersion > 0 && (!hasDBBinding || dbBinding.Version != expectedBindingVersion) {
+		return nil, domain.Conflict("project ACP binding version changed since inspection; refresh readiness and retry smoke")
+	}
+	if !hasDBBinding {
+		return snap, nil
+	}
+	if snapBinding, hasSnap := snap.Resolved.BoundProjects[projectID]; hasSnap && snapBinding.Version == dbBinding.Version {
+		return snap, nil
+	}
+	refreshed, rErr := s.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout)
+	if rErr != nil {
+		return nil, rErr
+	}
+	if refreshed == nil || !refreshed.ACPLoaded {
+		return nil, domain.Conflict("ACP configuration is not loaded on this daemon")
+	}
+	if snapBinding, hasSnap := refreshed.Resolved.BoundProjects[projectID]; hasSnap {
+		if snapBinding.Version != dbBinding.Version {
+			return nil, &domain.Error{Code: "daemon_unavailable", Message: "project ACP binding snapshot is not yet synchronized; retry smoke"}
+		}
+		return refreshed, nil
+	}
+	// After a fresh RefreshAfterCommit, absence from BoundProjects means the
+	// project is archived or its durable binding is invalid (never a transient
+	// synchronization lag); let resolveTarget return an explicit 409 conflict.
+	return refreshed, nil
+}
+
+func (s *ProjectSmokeService) resolveTarget(ctx context.Context, projectID, role string, expectedBindingVersion int64) (resolvedSmokeTarget, error) {
 	if s == nil || s.runtime == nil {
 		return resolvedSmokeTarget{}, domain.Conflict("ACP runtime is not enabled on this daemon")
 	}
-	snap := s.runtime.Snapshot()
-	if snap == nil || !snap.ACPLoaded {
-		return resolvedSmokeTarget{}, domain.Conflict("ACP configuration is not loaded on this daemon")
+	snap, err := s.ensureSmokeRuntimeSynchronized(ctx, projectID, expectedBindingVersion)
+	if err != nil {
+		return resolvedSmokeTarget{}, err
 	}
 	proj, ok := snap.Resolved.Config.Projects[projectID]
 	if !ok {
+		if issues := snap.Resolved.BindingIssues[projectID]; len(issues) > 0 {
+			return resolvedSmokeTarget{}, domain.Conflict("project ACP binding is invalid (check readiness and repair with update-binding): " + issues[0].Message)
+		}
 		return resolvedSmokeTarget{}, domain.Conflict("project is not bound to an active ACP configuration")
 	}
 	var prof acp.Profile

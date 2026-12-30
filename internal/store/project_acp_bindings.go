@@ -121,9 +121,10 @@ func lookupMutationReceiptTx(ctx context.Context, tx *sql.Tx, m Mutation) (Resul
 	return existing, true, nil
 }
 
-// A request latches mandatory review, and a durable binding cannot
-// acquire a reviewer later. Check only newly enabled projects so an old
-// invalid binding cannot block unrelated edits or its own downgrade.
+// A request latches mandatory review. An ordinary project edit cannot add a
+// missing reviewer to an existing durable binding (use PATCH /v1/projects/{id}/binding
+// to add the review profile and enable revmux atomically). Check only newly enabled
+// projects so an old invalid binding cannot block unrelated edits or its own downgrade.
 func validateReviewTransitionsTx(ctx context.Context, tx *sql.Tx, priorRevmux map[string]bool, projects []domain.Project) error {
 	for _, p := range projects {
 		if p.EffectiveReviewMode() != domain.ReviewModeRevmux || priorRevmux[p.ID] {
@@ -219,14 +220,29 @@ func (s *Store) LookupMutationReceipt(ctx context.Context, m Mutation) (Result, 
 // Store.AttachProject for either a newly registered project (ExistingProjectID
 // empty) or an already-registered unbound project (ExistingProjectID set).
 type AttachProjectInput struct {
-	ExistingProjectID      string
-	Name                   string
-	Description            string
-	ReviewMode             domain.ReviewMode
-	ExpectedReviewMode     domain.ReviewMode
-	ExpectedProjectVersion int64
-	Binding                domain.ProjectACPBinding
-	HeadRevision           string
+	ExistingProjectID         string
+	Name                      string
+	Description               string
+	ReviewMode                domain.ReviewMode
+	ExpectedReviewMode        domain.ReviewMode
+	UpgradeReviewMode         bool
+	ExpectedProjectVersion    int64
+	Binding                   domain.ProjectACPBinding
+	HeadRevision              string
+	AllowedDeliveryCheckNames map[string]bool
+}
+
+// UpdateProjectACPBindingInput describes the validated fields persisted
+// atomically by Store.UpdateProjectACPBinding for an existing durable-bound
+// project without restarting arteld.
+type UpdateProjectACPBindingInput struct {
+	ProjectID                 string
+	ExpectedBindingVersion    int64
+	ExpectedProjectVersion    int64
+	ReviewMode                *domain.ReviewMode
+	Binding                   domain.ProjectACPBinding
+	HeadRevision              string
+	AllowedDeliveryCheckNames map[string]bool
 }
 
 func insertProjectACPBindingTx(ctx context.Context, tx *sql.Tx, binding domain.ProjectACPBinding) error {
@@ -312,7 +328,36 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
 		{
 			table:   "background_operations",
 			query:   "SELECT count(*) FROM background_operations WHERE project_id=? AND state IN ('queued','setup','running')",
-			message: "project has queued or active background operations; resolve existing queue before attaching ACP profiles",
+			message: "project has queued or active background operations; resolve existing queue before modifying ACP profiles",
+		},
+		{
+			table:   "request_acceptance_runs",
+			query:   "SELECT count(*) FROM request_acceptance_runs WHERE project_id=? AND state IN ('queued','running')",
+			message: "project has queued or running acceptance checks; wait for completion before modifying ACP profiles",
+		},
+		{
+			table: "request_tech_ops",
+			query: `SELECT count(*) FROM request_tech_ops t
+ JOIN work_requests r ON r.id=t.request_id
+ WHERE r.project_id=? AND t.status IN ('queued','running')`,
+			message: "project has queued or running technical operations; wait for completion before modifying ACP profiles",
+		},
+		{
+			table: "candidate_commit_intents",
+			query: `SELECT count(*) FROM candidate_commit_intents c
+ JOIN work_requests r ON r.id=c.request_id
+ WHERE r.project_id=? AND c.status IN ('submitted','prepared')`,
+			message: "project has pending candidate commits; wait for completion before modifying ACP profiles",
+		},
+		{
+			table:   "project_smoke_runs",
+			query:   "SELECT count(*) FROM project_smoke_runs WHERE project_id=? AND state='in_progress'",
+			message: "project has an active smoke check in progress; wait for completion before modifying ACP profiles",
+		},
+		{
+			table:   "merge_train_items",
+			query:   "SELECT count(*) FROM merge_train_items WHERE project_id=? AND state NOT IN ('merged','cancelled')",
+			message: "project has active merge train items; finish or cancel them before modifying ACP profiles",
 		},
 	}
 	for _, chk := range checks {
@@ -426,7 +471,51 @@ func recordProjectCreateEventTx(ctx context.Context, tx *sql.Tx, proj domain.Pro
 	return err
 }
 
-func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachProjectInput) (domain.Project, error) {
+func recordProjectReviewModeEditEventTx(ctx context.Context, tx *sql.Tx, before, after domain.Project, now string) error {
+	changes, err := json.Marshal([]Change{{
+		Object: "project",
+		ID:     after.ID,
+		Before: map[string]any{
+			"review_mode": before.EffectiveReviewMode(),
+			"version":     before.Version,
+			"updated_at":  before.UpdatedAt,
+		},
+		After: map[string]any{
+			"review_mode": after.EffectiveReviewMode(),
+			"version":     after.Version,
+			"updated_at":  after.UpdatedAt,
+		},
+	}})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		"INSERT INTO events(action,project_id,task_id,source,timestamp,changes) VALUES(?,?,NULL,'owner_manual',?,?)",
+		"project.edit", after.ID, now, string(changes))
+	return err
+}
+
+func checkExistingAttachReviewMode(proj domain.Project, in AttachProjectInput) (bool, error) {
+	upgradeToRevmux := false
+	if in.UpgradeReviewMode {
+		if in.ReviewMode != domain.ReviewModeRevmux || in.ExpectedProjectVersion < 1 || in.Binding.Review == nil {
+			return false, domain.Invalid("upgrade_review_mode requires review_mode=revmux, expected_project_version, and a review profile")
+		}
+		upgradeToRevmux = proj.EffectiveReviewMode() == domain.ReviewModeCoordinator
+	} else if in.ExpectedReviewMode != "" && proj.EffectiveReviewMode() != in.ExpectedReviewMode {
+		return false, domain.Conflict("requested review_mode does not match registered project review_mode")
+	}
+	effectiveMode := proj.EffectiveReviewMode()
+	if upgradeToRevmux {
+		effectiveMode = domain.ReviewModeRevmux
+	}
+	if effectiveMode == domain.ReviewModeRevmux && in.Binding.Review == nil {
+		return false, domain.Conflict("project review_mode revmux requires a review profile")
+	}
+	return upgradeToRevmux, nil
+}
+
+func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachProjectInput, now string) (domain.Project, error) {
 	proj, found, err := loadProjectTx(ctx, tx, in.ExistingProjectID)
 	if err != nil {
 		return domain.Project{}, err
@@ -443,11 +532,9 @@ func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachPr
 	if proj.RootPath != in.Binding.CanonicalRoot {
 		return domain.Project{}, domain.Conflict("binding canonical root does not match registered project root")
 	}
-	if in.ExpectedReviewMode != "" && proj.EffectiveReviewMode() != in.ExpectedReviewMode {
-		return domain.Project{}, domain.Conflict("requested review_mode does not match registered project review_mode")
-	}
-	if proj.EffectiveReviewMode() == domain.ReviewModeRevmux && in.Binding.Review == nil {
-		return domain.Project{}, domain.Conflict("project review_mode revmux requires a review profile")
+	upgradeToRevmux, err := checkExistingAttachReviewMode(proj, in)
+	if err != nil {
+		return domain.Project{}, err
 	}
 	var existingBinding int
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM project_acp_bindings WHERE project_id=?", proj.ID).Scan(&existingBinding); err != nil {
@@ -458,6 +545,21 @@ func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachPr
 	}
 	if err := ensureNoOpenAutonomousWorkTx(ctx, tx, proj.ID); err != nil {
 		return domain.Project{}, err
+	}
+	if err := validateUpdateBindingAcceptanceChecks(proj.AcceptanceChecks, in.Binding, in.AllowedDeliveryCheckNames); err != nil {
+		return domain.Project{}, err
+	}
+	if upgradeToRevmux {
+		before := proj
+		proj.ReviewMode = domain.ReviewModeRevmux
+		proj.Version++
+		proj.UpdatedAt = now
+		if err := persistProjects(ctx, tx, []domain.Project{proj}); err != nil {
+			return domain.Project{}, err
+		}
+		if err := recordProjectReviewModeEditEventTx(ctx, tx, before, proj, now); err != nil {
+			return domain.Project{}, err
+		}
 	}
 	return proj, nil
 }
@@ -505,7 +607,7 @@ func (s *Store) AttachProject(ctx context.Context, m Mutation, in AttachProjectI
 		}
 		createdProject = true
 	} else {
-		proj, err = resolveAttachExistingProjectTx(ctx, tx, in)
+		proj, err = resolveAttachExistingProjectTx(ctx, tx, in, now)
 		if err != nil {
 			return Result{}, false, err
 		}
@@ -532,6 +634,209 @@ func (s *Store) AttachProject(ctx context.Context, m Mutation, in AttachProjectI
 		return Result{}, false, err
 	}
 	res := Result{Status: http.StatusCreated, Body: body}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
+		m.Key, m.Method, m.Path, m.Hash, res.Status, res.Body); err != nil {
+		return Result{}, false, err
+	}
+	return res, false, tx.Commit()
+}
+
+func updateProjectACPBindingRowTx(ctx context.Context, tx *sql.Tx, binding domain.ProjectACPBinding, expectedVersion int64) error {
+	revName, revVer := optionalProfileRefColumns(binding.Review)
+	resName, resVer := optionalProfileRefColumns(binding.Research)
+	chkName, chkVer := optionalProfileRefColumns(binding.DeliveryChecks)
+	execRes, err := tx.ExecContext(ctx, `UPDATE project_acp_bindings
+ SET version=?,
+  canonical_root=?,
+  repo_common_dir=?,
+  object_format=?,
+  coordinator_profile=?,
+  coordinator_profile_version=?,
+  developer_profile=?,
+  developer_profile_version=?,
+  review_profile=?,
+  review_profile_version=?,
+  research_profile=?,
+  research_profile_version=?,
+  delivery_check_profile=?,
+  delivery_check_profile_version=?,
+  max_concurrent_requests=?,
+  updated_at=?
+ WHERE project_id=? AND version=?`,
+		binding.Version, binding.CanonicalRoot, binding.RepoCommonDir, binding.ObjectFormat,
+		binding.Coordinator.Name, binding.Coordinator.Version,
+		binding.Developer.Name, binding.Developer.Version,
+		revName, revVer,
+		resName, resVer,
+		chkName, chkVer,
+		binding.MaxConcurrentRequests, binding.UpdatedAt,
+		binding.ProjectID, expectedVersion,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := execRes.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return domain.Conflict("project ACP binding version changed concurrently")
+	}
+	return nil
+}
+
+func validateUpdateBindingAcceptanceChecks(checks []domain.AcceptanceCheckSpec, binding domain.ProjectACPBinding, allowedNames map[string]bool) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	if binding.DeliveryChecks == nil {
+		return domain.Conflict("cannot clear delivery_checks while project has required acceptance_checks")
+	}
+	for _, spec := range checks {
+		if !allowedNames[spec.Profile] {
+			return domain.Conflict("project acceptance_checks require delivery_checks profile " + spec.Profile)
+		}
+	}
+	return nil
+}
+
+func loadProjectAndBindingForUpdateTx(ctx context.Context, tx *sql.Tx, in UpdateProjectACPBindingInput) (domain.Project, domain.ProjectACPBinding, error) {
+	proj, found, err := loadProjectTx(ctx, tx, in.ProjectID)
+	if err != nil {
+		return domain.Project{}, domain.ProjectACPBinding{}, err
+	}
+	if !found {
+		return domain.Project{}, domain.ProjectACPBinding{}, &domain.Error{Code: "not_found", Message: "project not found"}
+	}
+	if proj.Archived {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Conflict("archived project binding cannot be updated")
+	}
+	if in.ReviewMode != nil && in.ExpectedProjectVersion < 1 {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Invalid("expected_project_version is required when updating review_mode")
+	}
+	if in.ExpectedProjectVersion > 0 && proj.Version != in.ExpectedProjectVersion {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Conflict("registered project version changed since inspection")
+	}
+	if proj.RootPath != in.Binding.CanonicalRoot {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Conflict("binding canonical root does not match registered project root")
+	}
+	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil {
+		return domain.Project{}, domain.ProjectACPBinding{}, err
+	}
+	if !hasBindings {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Conflict("project does not have a durable ACP binding")
+	}
+	row := tx.QueryRowContext(ctx, selectProjectACPBindingColumns+" WHERE project_id=?", proj.ID)
+	curBinding, err := scanProjectACPBinding(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Conflict("project does not have a durable ACP binding")
+	}
+	if err != nil {
+		return domain.Project{}, domain.ProjectACPBinding{}, err
+	}
+	if curBinding.Version != in.ExpectedBindingVersion {
+		return domain.Project{}, domain.ProjectACPBinding{}, domain.Conflict("project ACP binding version changed since inspection")
+	}
+	return proj, curBinding, nil
+}
+
+func validateUpdateProjectACPBindingInput(in UpdateProjectACPBindingInput) error {
+	if !domain.ValidGitRevision(in.HeadRevision) {
+		return domain.Invalid("verified HEAD revision required")
+	}
+	if in.ExpectedBindingVersion < 1 {
+		return domain.Invalid("expected_binding_version must be positive")
+	}
+	if in.ReviewMode != nil && !domain.ValidReviewMode(*in.ReviewMode) {
+		return domain.Invalid("invalid project review mode")
+	}
+	return nil
+}
+
+func applyProjectReviewModeChangeTx(ctx context.Context, tx *sql.Tx, proj domain.Project, mode *domain.ReviewMode, now string) (domain.Project, error) {
+	if mode == nil || *mode == proj.EffectiveReviewMode() {
+		return proj, nil
+	}
+	before := proj
+	proj.ReviewMode = *mode
+	proj.Version++
+	proj.UpdatedAt = now
+	if err := persistProjects(ctx, tx, []domain.Project{proj}); err != nil {
+		return domain.Project{}, err
+	}
+	if err := recordProjectReviewModeEditEventTx(ctx, tx, before, proj, now); err != nil {
+		return domain.Project{}, err
+	}
+	return proj, nil
+}
+
+// UpdateProjectACPBinding atomically updates a project's durable ACP binding
+// (and optionally its review_mode) together with its idempotency receipt in a
+// single immediate SQLite transaction. It refuses archived projects, version
+// mismatches, active autonomous work, review_mode=revmux without a review
+// profile, and delivery_checks incompatible with project acceptance_checks.
+func (s *Store) UpdateProjectACPBinding(ctx context.Context, m Mutation, in UpdateProjectACPBindingInput) (Result, bool, error) {
+	if err := validateUpdateProjectACPBindingInput(in); err != nil {
+		return Result{}, false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if existing, found, err := lookupMutationReceiptTx(ctx, tx, m); err != nil {
+		return Result{}, false, err
+	} else if found {
+		return existing, true, tx.Commit()
+	}
+
+	proj, curBinding, err := loadProjectAndBindingForUpdateTx(ctx, tx, in)
+	if err != nil {
+		return Result{}, false, err
+	}
+	if err := ensureNoOpenAutonomousWorkTx(ctx, tx, proj.ID); err != nil {
+		return Result{}, false, err
+	}
+	effectiveMode := proj.EffectiveReviewMode()
+	if in.ReviewMode != nil {
+		effectiveMode = *in.ReviewMode
+	}
+	if effectiveMode == domain.ReviewModeRevmux && in.Binding.Review == nil {
+		return Result{}, false, domain.Conflict("project review_mode revmux requires a review profile")
+	}
+	if err := validateUpdateBindingAcceptanceChecks(proj.AcceptanceChecks, in.Binding, in.AllowedDeliveryCheckNames); err != nil {
+		return Result{}, false, err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	updated := in.Binding
+	updated.ProjectID = proj.ID
+	updated.Version = curBinding.Version + 1
+	updated.CreatedAt = curBinding.CreatedAt
+	updated.UpdatedAt = now
+	if err := domain.ValidateProjectACPBinding(updated); err != nil {
+		return Result{}, false, err
+	}
+	if err := updateProjectACPBindingRowTx(ctx, tx, updated, curBinding.Version); err != nil {
+		return Result{}, false, err
+	}
+	proj, err = applyProjectReviewModeChangeTx(ctx, tx, proj, in.ReviewMode, now)
+	if err != nil {
+		return Result{}, false, err
+	}
+
+	receipt := domain.ProjectBindingUpdateReceipt{
+		Project:      proj,
+		Binding:      updated,
+		HeadRevision: in.HeadRevision,
+	}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		return Result{}, false, err
+	}
+	res := Result{Status: http.StatusOK, Body: body}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
 		m.Key, m.Method, m.Path, m.Hash, res.Status, res.Body); err != nil {
 		return Result{}, false, err
@@ -632,6 +937,14 @@ func (s *Store) projectACPBinding(ctx context.Context, projectID, root string) (
 			return domain.ProjectACPBinding{}, false, ErrACPNoLongerReady
 		}
 	}
+	b, found, err := loadProjectACPBindingTx(ctx, tx, projectID)
+	if err != nil {
+		return domain.ProjectACPBinding{}, false, err
+	}
+	return b, found, tx.Commit()
+}
+
+func loadProjectACPBindingTx(ctx context.Context, tx *sql.Tx, projectID string) (domain.ProjectACPBinding, bool, error) {
 	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
 	if err != nil || !hasBindings {
 		return domain.ProjectACPBinding{}, false, err
@@ -639,12 +952,49 @@ func (s *Store) projectACPBinding(ctx context.Context, projectID, root string) (
 	row := tx.QueryRowContext(ctx, selectProjectACPBindingColumns+" WHERE project_id=?", projectID)
 	b, err := scanProjectACPBinding(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.ProjectACPBinding{}, false, tx.Commit()
+		return domain.ProjectACPBinding{}, false, nil
 	}
 	if err != nil {
 		return domain.ProjectACPBinding{}, false, err
 	}
-	return b, true, tx.Commit()
+	return b, true, nil
+}
+
+// ProjectReadinessState holds a project's policy, optional durable ACP binding,
+// and required acceptance checks read from one consistent SQLite snapshot.
+type ProjectReadinessState struct {
+	Project          domain.Project
+	HasBinding       bool
+	Binding          domain.ProjectACPBinding
+	AcceptanceChecks []domain.AcceptanceCheckSpec
+}
+
+// ProjectReadinessState loads project metadata/policy, optional durable ACP
+// binding, and required acceptance checks in one read-only SQLite transaction.
+func (s *Store) ProjectReadinessState(ctx context.Context, projectID string) (ProjectReadinessState, bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ProjectReadinessState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	proj, found, err := loadProjectTx(ctx, tx, projectID)
+	if err != nil || !found {
+		return ProjectReadinessState{}, false, err
+	}
+	binding, hasBinding, err := loadProjectACPBindingTx(ctx, tx, projectID)
+	if err != nil {
+		return ProjectReadinessState{}, false, err
+	}
+	checks, err := loadProjectAcceptanceChecksTx(ctx, tx, projectID)
+	if err != nil {
+		return ProjectReadinessState{}, false, err
+	}
+	return ProjectReadinessState{
+		Project:          proj,
+		HasBinding:       hasBinding,
+		Binding:          binding,
+		AcceptanceChecks: checks,
+	}, true, tx.Commit()
 }
 
 // ListProjectACPBindings returns all stored project ACP bindings ordered by project ID.
