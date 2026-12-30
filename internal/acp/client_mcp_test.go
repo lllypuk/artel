@@ -738,6 +738,46 @@ while True:
                 {"toolCallId": "mix-2", "kind": "execute", "status": "pending"}, opts)})
             records.append({"perm": "direct_after_corr", "resp": ask_perm(224, active_sess,
                 {"toolCallId": "mix-2", "name": "call_mcp_tool", "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
+        elif mode == "agy_direct_start_and_progress":
+            # 1. Agy-style tool_call + non-execute tool_call_update allows matching direct call_mcp_tool ONCE, denies reuse.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "agy-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "agy-1", "kind": "other",
+                "status": "in_progress", "rawInput": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}}}}})
+            records.append({"perm": "agy_direct_ok", "resp": ask_perm(251, active_sess,
+                {"toolCallId": "agy-1", "name": "call_mcp_tool",
+                 "rawInput": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}},
+                 "args": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}}}, opts)})
+            records.append({"perm": "agy_direct_reuse", "resp": ask_perm(252, active_sess,
+                {"toolCallId": "agy-1", "name": "call_mcp_tool",
+                 "rawInput": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}}}, opts)})
+            # 2. Agy-style tool_call is NEVER eligible for Codex ID-only correlation.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "agy-2", "kind": "execute",
+                "status": "in_progress", "rawInput": {"ServerName": "artel", "ToolName": "artel_card", "Arguments": {}}}}})
+            records.append({"perm": "agy_id_only_denied", "resp": ask_perm(253, active_sess,
+                {"toolCallId": "agy-2", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "update_with_null_id":
+            # Active canonical Codex start followed by session/update carrying explicit id:null must invalidate correlation.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "null-id-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "id": None, "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "null-id-1", "status": "failed"}}})
+            records.append({"perm": "null_id_reply", "resp": json.loads(sys.stdin.readline())})
+            records.append({"perm": "corr_after_null_id", "resp": ask_perm(254, active_sess,
+                {"toolCallId": "null-id-1", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "guardian_completed_denied":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "guardian_assessment:rev-2", "kind": "think",
+                "title": "Guardian Review", "status": "in_progress",
+                "rawInput": {"reviewId": "rev-2", "review": {"status": "inProgress"}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "guardian_assessment:rev-2",
+                "status": "completed", "rawInput": None,
+                "rawOutput": {"reviewId": "rev-2", "review": {"status": "denied"}}}}})
         elif mode == "guardian_timeout":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "guardian_assessment:rev-1", "kind": "think",
@@ -782,6 +822,15 @@ while True:
 	})
 	t.Run("malformed_and_folded_lockout", func(t *testing.T) {
 		assertMalformedStatusAndFoldedFirstStartDenied(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("agy_direct_start_and_progress", func(t *testing.T) {
+		assertAgyDirectStartAndProgress(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("update_with_null_id", func(t *testing.T) {
+		assertUpdateWithNullIDInvalidatesCorrelation(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("guardian_completed_denied", func(t *testing.T) {
+		assertGuardianCompletedDenialMarksHandoffDenied(t, ctx, dir, script, artelctl, workspace, home)
 	})
 }
 
@@ -920,5 +969,67 @@ func assertMalformedStatusAndFoldedFirstStartDenied(t *testing.T, ctx context.Co
 	}
 	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 14 {
 		t.Fatalf("expected 0 approvals and 14 denials on malformed/conflict/ooo/oversized/dup-params/folded lockout, got %+v", obs)
+	}
+}
+
+func assertAgyDirectStartAndProgress(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	logPath := filepath.Join(dir, "agy-direct.json")
+	obs, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "agy_direct_start_and_progress", logPath}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("card-uuid-1"),
+	})
+	if err != nil {
+		t.Fatalf("agy_direct_start_and_progress failed: %v", err)
+	}
+	if obs.PermissionApprovals != 1 || obs.PermissionDenials != 2 {
+		t.Fatalf("expected 1 direct Agy approval + 2 denials (reuse and ID-only), got %+v", obs)
+	}
+}
+
+func assertUpdateWithNullIDInvalidatesCorrelation(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	logPath := filepath.Join(dir, "null-id.json")
+	obs, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "update_with_null_id", logPath}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("coordinator"),
+	})
+	if err != nil {
+		t.Fatalf("update_with_null_id failed: %v", err)
+	}
+	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 1 {
+		t.Fatalf("expected 0 approvals and 1 denial after session/update with id:null, got %+v", obs)
+	}
+}
+
+func assertGuardianCompletedDenialMarksHandoffDenied(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	logPath := filepath.Join(dir, "guardian-completed-denied.json")
+	obs, err := Run(ctx, Turn{
+		Profile:               Profile{Command: []string{script, "guardian_completed_denied", logPath}, Home: home, Model: "gpt-5"},
+		Workspace:             workspace,
+		Artelctl:              artelctl,
+		Prompt:                "cli",
+		HandoffSignalComplete: true,
+	})
+	if err != nil {
+		t.Fatalf("guardian_completed_denied failed: %v", err)
+	}
+	if obs.AdapterPermissionDenials != 1 || obs.HandoffClearance != HandoffClearanceDenied {
+		t.Fatalf("expected AdapterPermissionDenials=1 and HandoffClearance=denied on completed guardian denial, got %+v", obs)
 	}
 }

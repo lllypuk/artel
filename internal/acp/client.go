@@ -32,10 +32,11 @@ func (transportClosedError) Unwrap() error { return errWire }
 var errTransportClosed error = transportClosedError{}
 
 type observedMCPToolCall struct {
-	server   string
-	tool     string
-	active   bool
-	poisoned bool
+	server       string
+	tool         string
+	active       bool
+	correlatable bool
+	poisoned     bool
 }
 
 type observedPromptTool struct {
@@ -214,17 +215,38 @@ func (c *rpc) handleIncomingNotification(f frame) error {
 	return nil
 }
 
+func (c *rpc) validatePromptIncomingEnvelope(f frame) {
+	if c.method != "session/prompt" || c.research != nil {
+		return
+	}
+	fields, strict := handoffStrictFields(c.rawFrame, frameCanonicalKeys)
+	if !strict {
+		c.poisonActiveMCPCorrelations()
+		return
+	}
+	switch f.Method {
+	case "session/update":
+		if _, ok := strictUpdateEnvelopeParams(c.rawFrame); !ok {
+			c.poisonActiveMCPCorrelations()
+		}
+	case "session/request_permission":
+		if _, ok := strictPermissionEnvelopeParams(c.rawFrame); !ok {
+			c.poisonActiveMCPCorrelations()
+		}
+	default:
+		if fields["id"] != nil && !isValidJSONRPCScalarID(fields["id"]) {
+			c.poisonActiveMCPCorrelations()
+		}
+	}
+}
+
 func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) error {
 	if c.research != nil {
 		if err := c.research.checkUpdate(f, c.sessionID); err != nil {
 			return err
 		}
 	}
-	if c.method == "session/prompt" && c.research == nil {
-		if _, strict := handoffStrictFields(c.rawFrame, frameCanonicalKeys); !strict {
-			c.poisonActiveMCPCorrelations()
-		}
-	}
+	c.validatePromptIncomingEnvelope(f)
 	if len(f.ID) == 0 {
 		return c.handleIncomingNotification(f)
 	}
@@ -504,6 +526,7 @@ func (c *rpc) checkAndConsumeTrackedMCPCall(id, server, tool string, consume boo
 		}
 		if consume {
 			entry.active = false
+			entry.correlatable = false
 			c.observedMCPCalls[id] = entry
 		}
 		return true
@@ -612,7 +635,7 @@ func (c *rpc) extractCorrelatedArtelMCPToolCall(rawToolCall json.RawMessage) (se
 		return "", "", "", false
 	}
 	entry, found := c.observedMCPCalls[id]
-	if !found || entry.poisoned || !entry.active || entry.server == "" || entry.tool == "" {
+	if !found || entry.poisoned || !entry.active || !entry.correlatable || entry.server == "" || entry.tool == "" {
 		return "", "", "", false
 	}
 	return entry.server, entry.tool, id, true
@@ -669,6 +692,7 @@ func (c *rpc) recordGuardianDenial(toolCallID, reviewStatus, toolStatus string) 
 	if kind == "" {
 		return
 	}
+	c.handoff.observeDenied()
 	if c.observedGuardianDenials == nil {
 		c.observedGuardianDenials = make(map[string]string)
 	}
@@ -709,6 +733,7 @@ func (c *rpc) poisonActiveMCPCorrelations() {
 	c.mcpCorrelationDisabled = true
 	for id, entry := range c.observedMCPCalls {
 		entry.active = false
+		entry.correlatable = false
 		entry.poisoned = true
 		c.observedMCPCalls[id] = entry
 	}
@@ -726,6 +751,51 @@ func validCorrelatedMCPUpdateKeys(update map[string]json.RawMessage) bool {
 		}
 	}
 	return true
+}
+
+func validDirectMCPUpdateKeys(update map[string]json.RawMessage) bool {
+	if hasAnyFoldedKey(update, "sessionUpdate", "toolCallId", "kind", "status", "rawInput", "title", "name", "args", "command", "server", "tool") {
+		return false
+	}
+	for _, forbidden := range []string{"command", "server", "tool"} {
+		if _, exists := update[forbidden]; exists {
+			return false
+		}
+	}
+	if _, hasName := update["name"]; hasName {
+		name, ok := decodeExactJSONString(update, "name")
+		if !ok || name != "call_mcp_tool" {
+			return false
+		}
+	}
+	return true
+}
+
+func extractStrictDirectMCPUpdateTarget(update map[string]json.RawMessage) (server, tool string, hasInput, ok bool) {
+	if !validDirectMCPUpdateKeys(update) {
+		return "", "", false, false
+	}
+	rawIn := bytes.TrimSpace(update["rawInput"])
+	hasRawIn := len(rawIn) > 0 && !bytes.Equal(rawIn, []byte("null"))
+	rawArgs, hasArgs := update["args"]
+	if !hasRawIn && !hasArgs {
+		return "", "", false, true
+	}
+	if hasRawIn {
+		s, t, inOK := extractStrictMCPPermissionTarget(rawIn)
+		if !inOK {
+			return "", "", true, false
+		}
+		server, tool = s, t
+	}
+	if hasArgs {
+		as, at, argsOK := extractStrictMCPPermissionTarget(rawArgs)
+		if !argsOK || (hasRawIn && (as != server || at != tool)) {
+			return "", "", true, false
+		}
+		server, tool = as, at
+	}
+	return server, tool, true, true
 }
 
 func decodeOptionalStrictMCPToolStatus(update map[string]json.RawMessage) (status string, present, valid bool) {
@@ -760,15 +830,16 @@ func (c *rpc) observePromptMCPToolUpdate(sessionUpdate, toolCallID string, updat
 	status, statusPresent, statusValid := decodeOptionalStrictMCPToolStatus(update)
 	kind, kindPresent, kindValid := decodeOptionalStrictMCPToolKind(update)
 	if sessionUpdate == "tool_call" {
-		c.observePromptMCPToolStart(toolCallID, kind, kindPresent && kindValid, status, statusPresent, statusValid, update)
+		c.observePromptMCPToolStart(toolCallID, kind, kindPresent, kindValid, status, statusPresent, statusValid, update)
 		return
 	}
 	c.observePromptMCPToolProgress(toolCallID, kind, kindPresent, kindValid, status, statusValid, update)
 }
 
-func (c *rpc) observePromptMCPToolStart(toolCallID, kind string, hasValidKind bool, status string, statusPresent, statusValid bool, update map[string]json.RawMessage) {
+func (c *rpc) observePromptMCPToolStart(toolCallID, kind string, kindPresent, kindValid bool, status string, statusPresent, statusValid bool, update map[string]json.RawMessage) {
 	if prev, exists := c.observedMCPCalls[toolCallID]; exists {
 		prev.active = false
+		prev.correlatable = false
 		prev.poisoned = true
 		c.observedMCPCalls[toolCallID] = prev
 		return
@@ -781,19 +852,41 @@ func (c *rpc) observePromptMCPToolStart(toolCallID, kind string, hasValidKind bo
 	// tombstone so a non-MCP or invalid start can never be resurrected by a
 	// conflicting duplicate start with the same ID.
 	c.observedMCPCalls[toolCallID] = observedMCPToolCall{poisoned: true}
-	if c.mcpCorrelationDisabled || c.observedMCPCallsOverflow || !hasValidKind || kind != "execute" || !statusValid || !validCorrelatedMCPUpdateKeys(update) {
-		return
-	}
-	server, tool, ok := extractStrictCodexMCPStartInput(update["rawInput"])
-	if !ok || server != c.mcpServerName {
+	if c.mcpCorrelationDisabled || c.observedMCPCallsOverflow || !kindValid || !statusValid {
 		return
 	}
 	active := !statusPresent || status == "pending" || status == "in_progress"
-	c.observedMCPCalls[toolCallID] = observedMCPToolCall{
-		server: server,
-		tool:   tool,
-		active: active,
+	if kindPresent && kind == "execute" && validCorrelatedMCPUpdateKeys(update) {
+		if server, tool, ok := extractStrictCodexMCPStartInput(update["rawInput"]); ok && server == c.mcpServerName {
+			c.observedMCPCalls[toolCallID] = observedMCPToolCall{
+				server:       server,
+				tool:         tool,
+				active:       active,
+				correlatable: true,
+			}
+			return
+		}
 	}
+	if server, tool, hasIn, ok := extractStrictDirectMCPUpdateTarget(update); ok && hasIn && server == c.mcpServerName {
+		c.observedMCPCalls[toolCallID] = observedMCPToolCall{
+			server:       server,
+			tool:         tool,
+			active:       active,
+			correlatable: false,
+		}
+	}
+}
+
+func matchesCodexProgressUpdate(entry observedMCPToolCall, kind string, kindPresent bool, update map[string]json.RawMessage) bool {
+	if !validCorrelatedMCPUpdateKeys(update) || (kindPresent && kind != "execute") {
+		return false
+	}
+	trimmed := bytes.TrimSpace(update["rawInput"])
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	server, tool, ok := extractStrictCodexMCPStartInput(trimmed)
+	return ok && server == entry.server && tool == entry.tool
 }
 
 func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, kindPresent, kindValid bool, status string, statusValid bool, update map[string]json.RawMessage) {
@@ -808,20 +901,23 @@ func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, kindPresent,
 		c.observedMCPCalls[toolCallID] = observedMCPToolCall{poisoned: true}
 		return
 	}
-	if !validCorrelatedMCPUpdateKeys(update) || !kindValid || (kindPresent && kind != "execute") || !statusValid {
+	if !kindValid || !statusValid {
 		entry.active = false
+		entry.correlatable = false
 		entry.poisoned = true
-	}
-	trimmed := bytes.TrimSpace(update["rawInput"])
-	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		server, tool, ok := extractStrictCodexMCPStartInput(trimmed)
-		if !ok || server != entry.server || tool != entry.tool {
+	} else if !matchesCodexProgressUpdate(entry, kind, kindPresent, update) {
+		server, tool, hasIn, ok := extractStrictDirectMCPUpdateTarget(update)
+		if ok && (!hasIn || (server == entry.server && tool == entry.tool)) {
+			entry.correlatable = false
+		} else {
 			entry.active = false
+			entry.correlatable = false
 			entry.poisoned = true
 		}
 	}
 	if status == "completed" || status == "failed" {
 		entry.active = false
+		entry.correlatable = false
 	}
 	c.observedMCPCalls[toolCallID] = entry
 }
@@ -900,6 +996,7 @@ func (c *rpc) poisonTrackedMCPCallID(id string) {
 	}
 	if entry, found := c.observedMCPCalls[id]; found {
 		entry.active = false
+		entry.correlatable = false
 		entry.poisoned = true
 		c.observedMCPCalls[id] = entry
 		return
