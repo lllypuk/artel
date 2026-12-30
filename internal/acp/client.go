@@ -58,6 +58,7 @@ type rpc struct {
 	mcpAllowedTools          map[string]struct{}
 	observedMCPCalls         map[string]observedMCPToolCall
 	observedMCPCallsOverflow bool
+	mcpCorrelationDisabled   bool
 	observedPromptTools      map[string]observedPromptTool
 	observedGuardianDenials  map[string]string
 	obs                      TurnObservation
@@ -684,6 +685,7 @@ func strictUpdateEnvelopeParams(rawFrame []byte) (json.RawMessage, bool) {
 }
 
 func (c *rpc) poisonActiveMCPCorrelations() {
+	c.mcpCorrelationDisabled = true
 	for id, entry := range c.observedMCPCalls {
 		entry.active = false
 		entry.poisoned = true
@@ -705,6 +707,28 @@ func validCorrelatedMCPUpdateKeys(update map[string]json.RawMessage) bool {
 	return true
 }
 
+func decodeOptionalStrictMCPToolStatus(update map[string]json.RawMessage) (status string, present, valid bool) {
+	if _, exists := update["status"]; !exists {
+		return "", false, true
+	}
+	s, ok := decodeExactJSONString(update, "status")
+	if !ok || !validHandoffToolStatus(s) {
+		return "", true, false
+	}
+	return s, true, true
+}
+
+func decodeOptionalStrictMCPToolKind(update map[string]json.RawMessage) (kind string, present, valid bool) {
+	if _, exists := update["kind"]; !exists {
+		return "", false, true
+	}
+	k, ok := decodeExactJSONString(update, "kind")
+	if !ok {
+		return "", true, false
+	}
+	return k, true, true
+}
+
 func (c *rpc) observePromptMCPToolUpdate(sessionUpdate, toolCallID string, update map[string]json.RawMessage) {
 	if c.research != nil || !c.obs.MCPAttached || c.mcpServerName == "" {
 		return
@@ -712,16 +736,16 @@ func (c *rpc) observePromptMCPToolUpdate(sessionUpdate, toolCallID string, updat
 	if c.observedMCPCalls == nil {
 		c.observedMCPCalls = make(map[string]observedMCPToolCall)
 	}
-	status, _ := decodeExactJSONString(update, "status")
-	kind, hasKind := decodeExactJSONString(update, "kind")
+	status, statusPresent, statusValid := decodeOptionalStrictMCPToolStatus(update)
+	kind, kindPresent, kindValid := decodeOptionalStrictMCPToolKind(update)
 	if sessionUpdate == "tool_call" {
-		c.observePromptMCPToolStart(toolCallID, kind, status, update)
+		c.observePromptMCPToolStart(toolCallID, kind, kindPresent && kindValid, status, statusPresent, statusValid, update)
 		return
 	}
-	c.observePromptMCPToolProgress(toolCallID, kind, hasKind, status, update)
+	c.observePromptMCPToolProgress(toolCallID, kind, kindPresent, kindValid, status, statusValid, update)
 }
 
-func (c *rpc) observePromptMCPToolStart(toolCallID, kind, status string, update map[string]json.RawMessage) {
+func (c *rpc) observePromptMCPToolStart(toolCallID, kind string, hasValidKind bool, status string, statusPresent, statusValid bool, update map[string]json.RawMessage) {
 	if prev, exists := c.observedMCPCalls[toolCallID]; exists {
 		prev.active = false
 		prev.poisoned = true
@@ -736,26 +760,27 @@ func (c *rpc) observePromptMCPToolStart(toolCallID, kind, status string, update 
 	// tombstone so a non-MCP or invalid start can never be resurrected by a
 	// conflicting duplicate start with the same ID.
 	c.observedMCPCalls[toolCallID] = observedMCPToolCall{poisoned: true}
-	if c.observedMCPCallsOverflow || kind != "execute" || !validCorrelatedMCPUpdateKeys(update) {
+	if c.mcpCorrelationDisabled || c.observedMCPCallsOverflow || !hasValidKind || kind != "execute" || !statusValid || !validCorrelatedMCPUpdateKeys(update) {
 		return
 	}
 	server, tool, ok := extractStrictCodexMCPStartInput(update["rawInput"])
 	if !ok || server != c.mcpServerName {
 		return
 	}
+	active := !statusPresent || status == "pending" || status == "in_progress"
 	c.observedMCPCalls[toolCallID] = observedMCPToolCall{
 		server: server,
 		tool:   tool,
-		active: status != "completed" && status != "failed",
+		active: active,
 	}
 }
 
-func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, hasKind bool, status string, update map[string]json.RawMessage) {
+func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, kindPresent, kindValid bool, status string, statusValid bool, update map[string]json.RawMessage) {
 	entry, exists := c.observedMCPCalls[toolCallID]
 	if !exists {
 		return
 	}
-	if !validCorrelatedMCPUpdateKeys(update) || (hasKind && kind != "execute") {
+	if !validCorrelatedMCPUpdateKeys(update) || !kindValid || (kindPresent && kind != "execute") || !statusValid {
 		entry.active = false
 		entry.poisoned = true
 	}

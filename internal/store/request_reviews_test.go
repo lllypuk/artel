@@ -1518,4 +1518,19 @@ func TestStartupReviewReconciliationHonorsRoundBudget(t *testing.T) {
 		}
 		assertStartupReconciledReview(t, mustListRequestReviews(t, b.s, reqID)[0], domain.RequestReviewInterrupted, "inspect_and_retry", 3, false)
 	})
+
+	t.Run("stale_claim_at_max_rounds_1", func(t *testing.T) {
+		b, reqID := seedReviewWithMaxRounds(t, strings.Repeat("1", 40), "Stale final round", 1)
+		b.mutate(reqID, domain.Coordinator, "", "ask", RequestInput{
+			Question: "Hold?", Scope: "review", Options: []string{"yes", "no"}, Recommendation: "yes",
+		})
+		if claimed, err := b.s.ClaimReview(t.Context(), b.projectID, 1); err != nil || claimed != nil {
+			t.Fatalf("expected stale pre-execution stop on final round, got %+v err=%v", claimed, err)
+		}
+		rv := mustListRequestReviews(t, b.s, reqID)[0]
+		assertStartupReconciledReview(t, rv, domain.RequestReviewError, "review_round_limit_reached", 1, true)
+		if !reviewRoundLimitReached(rv, domain.Coordinator) {
+			t.Fatalf("reviewRoundLimitReached must be true for stale final round: %+v", rv)
+		}
+	})
 }

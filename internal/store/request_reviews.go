@@ -1068,89 +1068,100 @@ func reviewBaseMatchesWorkspaceOrChainTx(ctx context.Context, tx *sql.Tx, reques
 	return ok && baseRev == chainRoot, nil
 }
 
-func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, protocolVersion string, maxRounds int) (RequestWorkspace, []string, string, error) {
+func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, protocolVersion string, maxRounds int) (RequestWorkspace, []string, int, string, error) {
 	if !domain.SupportedRequestProtocol(protocolVersion) {
-		return RequestWorkspace{}, nil, "", domain.Conflict("unsupported request protocol version")
+		return RequestWorkspace{}, nil, 0, "", domain.Conflict("unsupported request protocol version")
 	}
 	ws, hasWS, err := loadRequestWorkspace(ctx, tx, rv.RequestID)
 	if err != nil {
-		return RequestWorkspace{}, nil, "", err
+		return RequestWorkspace{}, nil, 0, "", err
 	}
 	cards, titles, ready, err := loadReadyCandidateCardsTx(ctx, tx, rv.RequestID, protocolVersion)
 	if err != nil {
-		return RequestWorkspace{}, nil, "", err
+		return RequestWorkspace{}, nil, 0, "", err
 	}
 	var unresolved bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
-		return RequestWorkspace{}, nil, "", err
+		return RequestWorkspace{}, nil, 0, "", err
 	}
 	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID)
 	if err != nil {
-		return RequestWorkspace{}, nil, "", err
+		return RequestWorkspace{}, nil, 0, "", err
 	}
+	effectiveRound := rv.Round + candRounds
 	baseMatches, err := reviewBaseMatchesWorkspaceOrChainTx(ctx, tx, rv.RequestID, ws, hasWS, rv.BaseRevision)
 	if err != nil {
-		return RequestWorkspace{}, nil, "", err
+		return RequestWorkspace{}, nil, effectiveRound, "", err
 	}
 	switch {
-	case rv.Round+candRounds > maxRounds:
-		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
+	case effectiveRound > maxRounds:
+		return ws, nil, effectiveRound, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
 	case !baseMatches:
-		return ws, nil, "request workspace changed before review execution", nil
+		return ws, nil, effectiveRound, "request workspace changed before review execution", nil
 	case !ready || !slices.Equal(cards, rv.Cards):
-		return ws, nil, "request cards changed before review execution", nil
+		return ws, nil, effectiveRound, "request cards changed before review execution", nil
 	case unresolved:
-		return ws, nil, "unresolved owner decisions block review execution", nil
+		return ws, nil, effectiveRound, "unresolved owner decisions block review execution", nil
 	}
-	return ws, titles, "", nil
+	return ws, titles, effectiveRound, "", nil
+}
+
+func stopStalePendingReviewTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, cand *reviewCandidate, effectiveRound, maxRounds int, staleReason, now string) error {
+	cand.review.State = domain.RequestReviewError
+	cand.review.StopReason = staleReason
+	cand.review.Diagnostic = &domain.RequestReviewDiagnostic{
+		Category:      domain.RequestReviewDiagnosticPreflightFailed,
+		Stage:         "preflight",
+		ReasonCode:    "preflight_error",
+		AppliedLimits: &domain.RequestReviewAppliedLimits{MaxRounds: maxRounds},
+		NextStep:      "fix_config_and_retry",
+	}
+	if strings.Contains(staleReason, "round limit") {
+		cand.review.Diagnostic.ReasonCode = "round_limit_reached"
+	}
+	exhausted := effectiveRound >= maxRounds
+	if exhausted {
+		cand.review.Diagnostic.NextStep = "review_round_limit_reached"
+		cand.review.StopReason = rewriteStopReasonForRoundLimit(cand.review.StopReason, maxRounds, fmt.Sprintf("review round limit (%d) reached", maxRounds))
+	}
+	cand.review.FinishedAt = now
+	rec, err := json.Marshal(cand.review)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), cand.review.ID); err != nil {
+		return err
+	}
+	if err := insertRequestReviewMetricsTx(ctx, tx, cand.review, nil, now); err != nil {
+		return err
+	}
+	if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
+		return err
+	}
+	blockParticipant, isDirect, err := reviewBlockParticipantAndDirectTx(ctx, tx, cand.review.RequestID)
+	if err != nil {
+		return err
+	}
+	notice := fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, cand.review.StopReason)
+	if exhausted {
+		notice = fmt.Sprintf("Request review round %d (%s) stopped before execution: %s.", cand.review.Round, cand.review.ID, cand.review.StopReason)
+	} else if isDirect {
+		notice = fmt.Sprintf("Direct-mode review round %d (%s) stopped before execution: %s. Inspect the request before resuming.", cand.review.Round, cand.review.ID, cand.review.StopReason)
+	}
+	if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, notice); err != nil {
+		return err
+	}
+	return insertReviewBlockedEventTx(ctx, tx, clients, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, blockParticipant)
 }
 
 func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, projectID string, cand *reviewCandidate, maxRounds int) (*ClaimedReview, bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, cand.protocolVersion, maxRounds)
+	ws, titles, effectiveRound, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, cand.protocolVersion, maxRounds)
 	if err != nil {
 		return nil, false, err
 	}
 	if staleReason != "" {
-		cand.review.State = domain.RequestReviewError
-		cand.review.StopReason = staleReason
-		cand.review.Diagnostic = &domain.RequestReviewDiagnostic{
-			Category:      domain.RequestReviewDiagnosticPreflightFailed,
-			Stage:         "preflight",
-			ReasonCode:    "preflight_error",
-			AppliedLimits: &domain.RequestReviewAppliedLimits{MaxRounds: maxRounds},
-			NextStep:      "fix_config_and_retry",
-		}
-		if strings.Contains(staleReason, "round limit") {
-			cand.review.Diagnostic.ReasonCode = "round_limit_reached"
-			cand.review.Diagnostic.NextStep = "review_round_limit_reached"
-		}
-		cand.review.FinishedAt = now
-		rec, err := json.Marshal(cand.review)
-		if err != nil {
-			return nil, false, err
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), cand.review.ID); err != nil {
-			return nil, false, err
-		}
-		if err := insertRequestReviewMetricsTx(ctx, tx, cand.review, nil, now); err != nil {
-			return nil, false, err
-		}
-		if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
-			return nil, false, err
-		}
-		blockParticipant, isDirect, err := reviewBlockParticipantAndDirectTx(ctx, tx, cand.review.RequestID)
-		if err != nil {
-			return nil, false, err
-		}
-		notice := fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)
-		if isDirect {
-			notice = fmt.Sprintf("Direct-mode review round %d (%s) stopped before execution: %s. Inspect the request before resuming.", cand.review.Round, cand.review.ID, staleReason)
-		}
-		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, notice); err != nil {
-			return nil, false, err
-		}
-		if err := insertReviewBlockedEventTx(ctx, tx, clients, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, blockParticipant); err != nil {
+		if err := stopStalePendingReviewTx(ctx, tx, clients, cand, effectiveRound, maxRounds, staleReason, now); err != nil {
 			return nil, false, err
 		}
 		return nil, true, nil

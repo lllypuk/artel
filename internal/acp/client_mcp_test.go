@@ -647,6 +647,35 @@ while True:
                 "sessionUpdate": "tool_call_update", "ToolCallId": "case-inv-1", "status": "failed"}}})
             records.append({"perm": "case_variant_invalidated", "resp": ask_perm(210, active_sess,
                 {"toolCallId": "case-inv-1", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "malformed_and_folded_lockout":
+            # 1. Malformed start statuses (false and "cancelled") must NEVER become active correlations.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "bad-stat-bool", "kind": "execute",
+                "status": False, "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "bad_stat_bool", "resp": ask_perm(231, active_sess,
+                {"toolCallId": "bad-stat-bool", "kind": "execute", "status": "pending"}, opts)})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "bad-stat-unknown", "kind": "execute",
+                "status": "cancelled", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "bad_stat_unknown", "resp": ask_perm(232, active_sess,
+                {"toolCallId": "bad-stat-unknown", "kind": "execute", "status": "pending"}, opts)})
+            # 2. Malformed progress status/kind poisons a live correlation.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "bad-prog-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "bad-prog-1", "status": False}}})
+            records.append({"perm": "bad_prog_status", "resp": ask_perm(233, active_sess,
+                {"toolCallId": "bad-prog-1", "kind": "execute", "status": "pending"}, opts)})
+            # 3. Folded-key first start ("Status") locks out correlation for the prompt so a subsequent canonical start cannot reuse the ID.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "folded-first-1", "kind": "execute",
+                "Status": "in_progress", "rawInput": {"command": "echo hi"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "folded-first-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "folded_first_lockout", "resp": ask_perm(234, active_sess,
+                {"toolCallId": "folded-first-1", "kind": "execute", "status": "pending"}, opts)})
         elif mode == "direct_vs_correlated_reuse":
             # 1. Live start X -> direct call_mcp_tool approval consumes X -> ID-only request for X must DENY
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
@@ -705,6 +734,9 @@ while True:
 	})
 	t.Run("direct_vs_correlated_reuse", func(t *testing.T) {
 		assertDirectAndCorrelatedShareSingleUseTracking(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("malformed_and_folded_lockout", func(t *testing.T) {
+		assertMalformedStatusAndFoldedFirstStartDenied(t, ctx, dir, script, artelctl, workspace, home)
 	})
 }
 
@@ -821,5 +853,27 @@ func assertDirectAndCorrelatedShareSingleUseTracking(t *testing.T, ctx context.C
 	}
 	if obs.PermissionApprovals != 2 || obs.PermissionDenials != 2 {
 		t.Fatalf("expected 2 approvals + 2 denials across direct/correlated reuse orders, got %+v", obs)
+	}
+}
+
+func assertMalformedStatusAndFoldedFirstStartDenied(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	logPath := filepath.Join(dir, "malformed-folded.json")
+	obs, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "malformed_and_folded_lockout", logPath}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("coordinator"),
+	})
+	if err != nil {
+		t.Fatalf("malformed_and_folded_lockout failed: %v", err)
+	}
+	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 4 {
+		t.Fatalf("expected 0 approvals and 4 denials on malformed status / folded lockout, got %+v", obs)
 	}
 }
