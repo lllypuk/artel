@@ -9,12 +9,22 @@ import (
 
 var v47SchemaQueries = []string{
 	"SELECT consumer,event_id,event_seq,request_id,project_id,kind,delivery_ref,confirmed_at FROM request_event_deliveries LIMIT 0",
+	"SELECT max_rounds FROM request_reviews LIMIT 0",
 }
 
 func migrateV47(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 47 {
 		if _, err := tx.ExecContext(ctx, v47Schema); err != nil {
 			return fmt.Errorf("create v47 request_event_deliveries schema: %w", err)
+		}
+		hasMaxRounds, err := hasColumn(ctx, tx, "request_reviews", "max_rounds")
+		if err != nil {
+			return fmt.Errorf("check v47 request_reviews.max_rounds: %w", err)
+		}
+		if !hasMaxRounds {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE request_reviews ADD COLUMN max_rounds INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return fmt.Errorf("add v47 request_reviews.max_rounds: %w", err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=47;"); err != nil {
 			return fmt.Errorf("set schema version 47: %w", err)

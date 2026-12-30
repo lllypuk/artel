@@ -48,25 +48,26 @@ const (
 )
 
 type rpc struct {
-	in                      *json.Encoder
-	out                     *bufio.Scanner
-	sequence                int
-	method                  string
-	sessionID               string
-	loadFallback            bool
-	mcpServerName           string
-	mcpAllowedTools         map[string]struct{}
-	observedMCPCalls        map[string]observedMCPToolCall
-	observedPromptTools     map[string]observedPromptTool
-	observedGuardianDenials map[string]string
-	obs                     TurnObservation
-	captureOutput           bool
-	maxOutputBytes          int
-	outputBuf               bytes.Buffer
-	rawFrame                []byte
-	research                *researchExchange
-	activity                *promptActivity
-	handoff                 *handoffRecoveryObserver
+	in                       *json.Encoder
+	out                      *bufio.Scanner
+	sequence                 int
+	method                   string
+	sessionID                string
+	loadFallback             bool
+	mcpServerName            string
+	mcpAllowedTools          map[string]struct{}
+	observedMCPCalls         map[string]observedMCPToolCall
+	observedMCPCallsOverflow bool
+	observedPromptTools      map[string]observedPromptTool
+	observedGuardianDenials  map[string]string
+	obs                      TurnObservation
+	captureOutput            bool
+	maxOutputBytes           int
+	outputBuf                bytes.Buffer
+	rawFrame                 []byte
+	research                 *researchExchange
+	activity                 *promptActivity
+	handoff                  *handoffRecoveryObserver
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -418,27 +419,33 @@ func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool)
 	return c.allowScopedArtelMCPPermission(fields["params"])
 }
 
-func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool string, ok bool) {
+func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool, toolCallID string, ok bool) {
 	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
-	if !valid || hasFoldedKeyOtherThan(tcFields, "name") || hasFoldedKeyOtherThan(tcFields, "rawInput") ||
-		hasFoldedKeyOtherThan(tcFields, "args") {
-		return "", "", false
+	if !valid || hasAnyFoldedKey(tcFields, "name", "rawInput", "args", "toolCallId") {
+		return "", "", "", false
 	}
 	tcName, nameOK := decodeExactJSONString(tcFields, "name")
 	if !nameOK || tcName != "call_mcp_tool" {
-		return "", "", false
+		return "", "", "", false
+	}
+	if _, hasID := tcFields["toolCallId"]; hasID {
+		id, idOK := decodeExactJSONString(tcFields, "toolCallId")
+		if !idOK {
+			return "", "", "", false
+		}
+		toolCallID = id
 	}
 	server, tool, ok = extractStrictMCPPermissionTarget(tcFields["rawInput"])
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	if rawArgs, hasArgs := tcFields["args"]; hasArgs {
 		argServer, argTool, argOK := extractStrictMCPPermissionTarget(rawArgs)
 		if !argOK || argServer != server || argTool != tool {
-			return "", "", false
+			return "", "", "", false
 		}
 	}
-	return server, tool, true
+	return server, tool, toolCallID, true
 }
 
 func (c *rpc) canApproveArtelMCP() bool {
@@ -465,6 +472,33 @@ func (c *rpc) canApproveArtelMCP() bool {
 //     MCP server and an allowlisted tool, consumed single-use on approval;
 //   - only via an unambiguous single-use "allow_once" option with unique optionId
 //     (never "allow_always" or duplicate optionIds).
+func (c *rpc) checkAndConsumeTrackedMCPCall(id, server, tool string, consume bool) bool {
+	if id == "" {
+		return true
+	}
+	if entry, found := c.observedMCPCalls[id]; found {
+		if entry.poisoned || !entry.active || entry.server != server || entry.tool != tool {
+			return false
+		}
+		if consume {
+			entry.active = false
+			c.observedMCPCalls[id] = entry
+		}
+		return true
+	}
+	if consume {
+		if c.observedMCPCalls == nil {
+			c.observedMCPCalls = make(map[string]observedMCPToolCall)
+		}
+		if len(c.observedMCPCalls) >= maxObservedPromptTools {
+			c.observedMCPCallsOverflow = true
+			return false
+		}
+		c.observedMCPCalls[id] = observedMCPToolCall{server: server, tool: tool, active: false}
+	}
+	return true
+}
+
 func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
 	if !c.canApproveArtelMCP() {
 		return "", false
@@ -477,10 +511,9 @@ func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) 
 	if !sessOK || sessID != c.sessionID {
 		return "", false
 	}
-	var correlatedID string
-	server, tool, ok := extractScopedArtelMCPToolCall(top["toolCall"])
+	server, tool, callID, ok := extractScopedArtelMCPToolCall(top["toolCall"])
 	if !ok {
-		server, tool, correlatedID, ok = c.extractCorrelatedArtelMCPToolCall(top["toolCall"])
+		server, tool, callID, ok = c.extractCorrelatedArtelMCPToolCall(top["toolCall"])
 	}
 	if !ok || server != c.mcpServerName {
 		return "", false
@@ -488,14 +521,12 @@ func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) 
 	if _, allowed := c.mcpAllowedTools[tool]; !allowed {
 		return "", false
 	}
-	optID, selected := selectUnambiguousAllowOnceOption(top["options"])
-	if !selected {
+	if !c.checkAndConsumeTrackedMCPCall(callID, server, tool, false) {
 		return "", false
 	}
-	if correlatedID != "" {
-		entry := c.observedMCPCalls[correlatedID]
-		entry.active = false
-		c.observedMCPCalls[correlatedID] = entry
+	optID, selected := selectUnambiguousAllowOnceOption(top["options"])
+	if !selected || !c.checkAndConsumeTrackedMCPCall(callID, server, tool, true) {
+		return "", false
 	}
 	return optID, true
 }
@@ -697,17 +728,19 @@ func (c *rpc) observePromptMCPToolStart(toolCallID, kind, status string, update 
 		c.observedMCPCalls[toolCallID] = prev
 		return
 	}
-	if len(c.observedMCPCalls) >= maxObservedPromptTools || kind != "execute" {
+	if len(c.observedMCPCalls) >= maxObservedPromptTools {
+		c.observedMCPCallsOverflow = true
 		return
 	}
-	if !validCorrelatedMCPUpdateKeys(update) {
-		if server, _, ok := extractStrictCodexMCPStartInput(update["rawInput"]); ok && server == c.mcpServerName {
-			c.observedMCPCalls[toolCallID] = observedMCPToolCall{poisoned: true}
-		}
+	// Reserve every observed tool_call ID immediately as an inactive poisoned
+	// tombstone so a non-MCP or invalid start can never be resurrected by a
+	// conflicting duplicate start with the same ID.
+	c.observedMCPCalls[toolCallID] = observedMCPToolCall{poisoned: true}
+	if c.observedMCPCallsOverflow || kind != "execute" || !validCorrelatedMCPUpdateKeys(update) {
 		return
 	}
 	server, tool, ok := extractStrictCodexMCPStartInput(update["rawInput"])
-	if !ok {
+	if !ok || server != c.mcpServerName {
 		return
 	}
 	c.observedMCPCalls[toolCallID] = observedMCPToolCall{
@@ -759,7 +792,7 @@ func (c *rpc) observePromptUpdate(rawFrame []byte) {
 		return
 	}
 	update, ok := decodeStrictUniqueJSONObject(top["update"])
-	if !ok {
+	if !ok || hasAnyFoldedKey(update, "sessionUpdate", "toolCallId", "kind", "status", "rawInput", "approved") {
 		c.poisonActiveMCPCorrelations()
 		return
 	}
@@ -814,7 +847,7 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 	}
 	c.obs.PermissionPromptDenials++
 	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
-		if server, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
+		if server, _, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
 			c.obs.PermissionDeniedArtelMCP++
 			return
 		}

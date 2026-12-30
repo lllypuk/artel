@@ -703,10 +703,10 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 		return domain.RequestReview{}, err
 	}
 	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
- id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?)`,
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,max_rounds,record
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?)`,
 		rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
-		rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
+		rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, policy.normalized().MaxRounds, string(recordJSON)); err != nil {
 		return domain.RequestReview{}, err
 	}
 	if err := supersedeReviewBlockNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededReviewSuperseded); err != nil {
@@ -1172,7 +1172,7 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 	if err != nil {
 		return nil, false, err
 	}
-	res, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='running', claim=?, record=? WHERE id=? AND state='pending' AND claim=''", claim, string(rec), cand.review.ID)
+	res, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='running', claim=?, max_rounds=?, record=? WHERE id=? AND state='pending' AND claim=''", claim, maxRounds, string(rec), cand.review.ID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1536,10 +1536,52 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 	return rv, tx.Commit()
 }
 
+type reconciledReviewRow struct {
+	review       domain.RequestReview
+	projectID    string
+	rowMaxRounds int
+}
+
+func resolveReconciledReviewMaxRounds(projectID string, rowMaxRounds int, projectMaxRounds map[string]int) int {
+	if projectMaxRounds != nil && projectMaxRounds[projectID] > 0 {
+		return normalizeReviewMaxRounds(projectMaxRounds[projectID])
+	}
+	if rowMaxRounds > 0 {
+		return normalizeReviewMaxRounds(rowMaxRounds)
+	}
+	return DefaultReviewMaxRounds
+}
+
+func applyStartupReconciledReviewDiagnostic(ctx context.Context, tx *sql.Tx, row reconciledReviewRow, projectMaxRounds map[string]int, diag domain.RequestReviewDiagnostic, baseStopReason string) (domain.RequestReview, bool, error) {
+	rv := row.review
+	maxRounds := resolveReconciledReviewMaxRounds(row.projectID, row.rowMaxRounds, projectMaxRounds)
+	candRounds, err := countConsumedCandidateReviewRoundsTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return rv, false, err
+	}
+	effectiveRound := rv.Round + candRounds
+	diag.AppliedLimits = &domain.RequestReviewAppliedLimits{MaxRounds: maxRounds}
+	rv.StopReason = baseStopReason
+	exhausted := effectiveRound >= maxRounds
+	if exhausted {
+		diag.NextStep = "review_round_limit_reached"
+		rv.StopReason = rewriteStopReasonForRoundLimit(rv.StopReason, maxRounds, fmt.Sprintf("review round limit (%d) reached", maxRounds))
+	}
+	rv.Diagnostic = &diag
+	return rv, exhausted, nil
+}
+
 // RecoverReviews reconciles any review rounds left running across a daemon crash
 // or shutdown, marking them interrupted and blocking coordinator until owner
 // inspection without blind automatic retries.
 func (s *Store) RecoverReviews(ctx context.Context) error {
+	return s.RecoverReviewsWithMaxRounds(ctx, nil)
+}
+
+// RecoverReviewsWithMaxRounds reconciles running review rounds across a daemon
+// restart using live configured per-project max_rounds when available (falling
+// back to each review's persisted max_rounds or DefaultReviewMaxRounds).
+func (s *Store) RecoverReviewsWithMaxRounds(ctx context.Context, projectMaxRounds map[string]int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1549,7 +1591,7 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 	if err != nil || !hasReviews {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT rv.record
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id, rv.max_rounds
  FROM request_reviews rv
  JOIN work_requests r ON r.id = rv.request_id
  WHERE rv.state='running'
@@ -1558,10 +1600,12 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var interrupted []domain.RequestReview
+	var interrupted []reconciledReviewRow
 	for rows.Next() {
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		var projectID string
+		var rowMaxRounds int
+		if err := rows.Scan(&raw, &projectID, &rowMaxRounds); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -1570,7 +1614,7 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 			_ = rows.Close()
 			return err
 		}
-		interrupted = append(interrupted, rv)
+		interrupted = append(interrupted, reconciledReviewRow{review: rv, projectID: projectID, rowMaxRounds: rowMaxRounds})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -1580,16 +1624,18 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	for _, rv := range interrupted {
-		rv.State = domain.RequestReviewInterrupted
-		rv.GatePassed = false
-		rv.StopReason = "review interrupted by daemon restart; outcome unknown"
-		rv.Diagnostic = &domain.RequestReviewDiagnostic{
+	for _, row := range interrupted {
+		rv, exhausted, err := applyStartupReconciledReviewDiagnostic(ctx, tx, row, projectMaxRounds, domain.RequestReviewDiagnostic{
 			Category:   domain.RequestReviewDiagnosticInterrupted,
 			Stage:      "runtime",
 			ReasonCode: "daemon_restart",
 			NextStep:   "inspect_and_retry",
+		}, "review interrupted by daemon restart; outcome unknown")
+		if err != nil {
+			return err
 		}
+		rv.State = domain.RequestReviewInterrupted
+		rv.GatePassed = false
 		rv.FinishedAt = now
 		rec, err := json.Marshal(rv)
 		if err != nil {
@@ -1606,7 +1652,9 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 			return err
 		}
 		notice := fmt.Sprintf("Request review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect request and send coordinator an owner message before resuming.", rv.Round, rv.ID)
-		if isDirect {
+		if exhausted {
+			notice = fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason)
+		} else if isDirect {
 			notice = fmt.Sprintf("Direct-mode review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect the request before resuming.", rv.Round, rv.ID)
 		}
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
@@ -1619,8 +1667,8 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProjects map[string]bool) ([]domain.RequestReview, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id
+func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProjects map[string]bool) ([]reconciledReviewRow, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT rv.record, r.project_id, rv.max_rounds
  FROM request_reviews rv
  JOIN work_requests r ON r.id = rv.request_id
  WHERE rv.state = 'pending'
@@ -1630,11 +1678,12 @@ func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProje
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var unserviced []domain.RequestReview
+	var unserviced []reconciledReviewRow
 	for rows.Next() {
 		var raw []byte
 		var projectID string
-		if err := rows.Scan(&raw, &projectID); err != nil {
+		var rowMaxRounds int
+		if err := rows.Scan(&raw, &projectID, &rowMaxRounds); err != nil {
 			return nil, err
 		}
 		if servicedProjects[projectID] {
@@ -1644,7 +1693,7 @@ func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProje
 		if err := json.Unmarshal(raw, &rv); err != nil {
 			return nil, err
 		}
-		unserviced = append(unserviced, rv)
+		unserviced = append(unserviced, reconciledReviewRow{review: rv, projectID: projectID, rowMaxRounds: rowMaxRounds})
 	}
 	return unserviced, rows.Err()
 }
@@ -1652,6 +1701,12 @@ func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProje
 // ReconcileUnservicedReviews fails closed any saved pending revmux reviews
 // whose projects have no configured trusted revmux worker on daemon startup.
 func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects map[string]bool) error {
+	return s.ReconcileUnservicedReviewsWithMaxRounds(ctx, servicedProjects, nil)
+}
+
+// ReconcileUnservicedReviewsWithMaxRounds reconciles unserviced pending revmux
+// reviews on daemon startup while honoring each project's or review's round limit.
+func (s *Store) ReconcileUnservicedReviewsWithMaxRounds(ctx context.Context, servicedProjects map[string]bool, projectMaxRounds map[string]int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1669,16 +1724,18 @@ func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects
 		return nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	for _, rv := range unserviced {
-		rv.State = domain.RequestReviewError
-		rv.GatePassed = false
-		rv.StopReason = "trusted revmux review worker is not configured for project on daemon startup"
-		rv.Diagnostic = &domain.RequestReviewDiagnostic{
+	for _, row := range unserviced {
+		rv, exhausted, err := applyStartupReconciledReviewDiagnostic(ctx, tx, row, projectMaxRounds, domain.RequestReviewDiagnostic{
 			Category:   domain.RequestReviewDiagnosticPreflightFailed,
 			Stage:      "preflight",
 			ReasonCode: "worker_unconfigured",
 			NextStep:   "fix_config_and_retry",
+		}, "trusted revmux review worker is not configured for project on daemon startup")
+		if err != nil {
+			return err
 		}
+		rv.State = domain.RequestReviewError
+		rv.GatePassed = false
 		rv.FinishedAt = now
 		rec, err := json.Marshal(rv)
 		if err != nil {
@@ -1698,7 +1755,9 @@ func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects
 			return err
 		}
 		notice := fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project and send coordinator an owner message before resuming.", rv.Round, rv.ID)
-		if isDirect {
+		if exhausted {
+			notice = fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: %s.", rv.Round, rv.ID, rv.StopReason)
+		} else if isDirect {
 			notice = fmt.Sprintf("Direct-mode review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project before resuming.", rv.Round, rv.ID)
 		}
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {

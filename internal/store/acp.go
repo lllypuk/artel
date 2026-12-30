@@ -1585,6 +1585,10 @@ func appendConnectDenialDiagnostic(tr acpFinishTransition, obs ACPTurnFinish) ac
 // RecoverACP runs under the daemon's exclusive data lock before its workers.
 // A setup claim could never have received a prompt; it is safe to requeue.
 func (s *Store) RecoverACP(ctx context.Context) error {
+	return s.RecoverACPWithReviewMaxRounds(ctx, nil)
+}
+
+func (s *Store) RecoverACPWithReviewMaxRounds(ctx context.Context, projectReviewMaxRounds map[string]int) error {
 	if err := s.RecoverNotifications(ctx); err != nil {
 		return err
 	}
@@ -1606,7 +1610,7 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 	if err := s.recoverSetupACP(ctx); err != nil {
 		return err
 	}
-	if err := s.RecoverReviews(ctx); err != nil {
+	if err := s.RecoverReviewsWithMaxRounds(ctx, projectReviewMaxRounds); err != nil {
 		return err
 	}
 	if err := s.RecoverAcceptanceChecks(ctx); err != nil {

@@ -165,7 +165,7 @@ func runResolvedDaemon(
 	listener := resources.listener
 	initialSnap := runtime.Snapshot()
 	workspaces := app.NewRequestWorkspacesWithRuntime(database, opts.paths.DataDir, runtime)
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, workspaces, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks, initialSnap.ServicedResearch)
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, workspaces, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedAcceptanceChecks, initialSnap.ServicedResearch, app.ProjectReviewMaxRoundsMap(initialSnap))
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -260,7 +260,7 @@ func runResolvedDaemon(
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, workspaces *app.RequestWorkspaces, keepLock bool, servicedReviews, servicedChecks, servicedResearch map[string]bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, workspaces *app.RequestWorkspaces, keepLock bool, servicedReviews, servicedChecks, servicedResearch map[string]bool, reviewMaxRounds map[string]int) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
@@ -275,7 +275,7 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		_ = cleanupLock.Close()
 		return nil, err
 	}
-	if err = database.RecoverACP(ctx); err != nil {
+	if err = database.RecoverACPWithReviewMaxRounds(ctx, reviewMaxRounds); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}
@@ -283,7 +283,7 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		_ = cleanupLock.Close()
 		return nil, err
 	}
-	if err = database.ReconcileUnservicedReviews(ctx, servicedReviews); err != nil {
+	if err = database.ReconcileUnservicedReviewsWithMaxRounds(ctx, servicedReviews, reviewMaxRounds); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}

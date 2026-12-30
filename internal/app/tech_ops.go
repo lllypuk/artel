@@ -531,17 +531,7 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 		budgetClaimLost  atomic.Bool
 		budgetPersistErr error
 	)
-	res := runRevmux(reviewCtx, revmuxrun.Config{
-		Binary:       prep.cfg.Binary,
-		ConfigDir:    prep.cfg.ConfigDir,
-		Home:         prep.cfg.Home,
-		PathDirs:     prep.cfg.PathDirs,
-		Timeout:      timeout,
-		IdleTimeout:  reviewOptionalDuration(prep.cfg.IdleTimeoutSeconds),
-		HardTimeout:  reviewOptionalDuration(prep.cfg.HardTimeoutSeconds),
-		AgyBin:       prep.cfg.AgyBin,
-		CodexSandbox: prep.cfg.CodexSandbox,
-	}, revmuxrun.RunInput{
+	res := runRevmux(reviewCtx, buildRevmuxRunConfig(prep.cfg, timeout), revmuxrun.RunInput{
 		BeforeCommand: w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		BeforeReviewLaunch: func(launchCtx context.Context) error {
 			if launchCtx.Err() != nil {

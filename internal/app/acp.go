@@ -187,16 +187,17 @@ func (w *ACPWorkers) runResolved(ctx context.Context, instance string) error {
 	}
 	initialSnap := w.Runtime.Snapshot()
 	if w.CleanupLock == nil {
+		reviewMaxRounds := ProjectReviewMaxRoundsMap(initialSnap)
 		if err := workspaces.RecoverCandidateCommits(ctx); err != nil {
 			return err
 		}
 		if err := w.Database.RecoverTechOps(ctx); err != nil {
 			return err
 		}
-		if err := w.Database.RecoverACP(ctx); err != nil {
+		if err := w.Database.RecoverACPWithReviewMaxRounds(ctx, reviewMaxRounds); err != nil {
 			return err
 		}
-		if err := w.Database.ReconcileUnservicedReviews(ctx, initialSnap.ServicedReviews); err != nil {
+		if err := w.Database.ReconcileUnservicedReviewsWithMaxRounds(ctx, initialSnap.ServicedReviews, reviewMaxRounds); err != nil {
 			return err
 		}
 		if err := w.Database.ReconcileUnservicedAcceptanceChecks(ctx, initialSnap.ServicedAcceptanceChecks); err != nil {

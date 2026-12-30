@@ -46,9 +46,10 @@ func seedV46EventFixtureForV47Test(t *testing.T) (dbPath, projectID, reqID, even
 	}
 	eventID = page.Events[0].EventID
 
-	// Downgrade to exact v46 state (no request_event_deliveries table).
+	// Downgrade to exact v46 state (no request_event_deliveries table and no request_reviews.max_rounds column).
 	if _, err := s.db.ExecContext(ctx, `
 DROP TABLE request_event_deliveries;
+ALTER TABLE request_reviews DROP COLUMN max_rounds;
 PRAGMA user_version=46;`); err != nil {
 		t.Fatalf("downgrade to v46: %v", err)
 	}

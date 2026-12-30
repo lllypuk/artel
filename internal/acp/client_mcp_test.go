@@ -630,6 +630,40 @@ while True:
                 "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
             records.append({"perm": "conflict_fields", "resp": ask_perm(208, active_sess,
                 {"toolCallId": "conflict-fields-1", "kind": "execute", "status": "pending"}, opts)})
+            # 8. Non-MCP shell start reserves ID; duplicate Artel MCP start with same ID -> must DENY
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "shell-first-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"command": "rm -rf /tmp/x"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "shell-first-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "shell_then_mcp_dup", "resp": ask_perm(209, active_sess,
+                {"toolCallId": "shell-first-1", "kind": "execute", "status": "pending"}, opts)})
+            # 9. Case-variant update routing key (ToolCallId) invalidates live correlation -> must DENY
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "case-inv-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "ToolCallId": "case-inv-1", "status": "failed"}}})
+            records.append({"perm": "case_variant_invalidated", "resp": ask_perm(210, active_sess,
+                {"toolCallId": "case-inv-1", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "direct_vs_correlated_reuse":
+            # 1. Live start X -> direct call_mcp_tool approval consumes X -> ID-only request for X must DENY
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "mix-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "direct_first", "resp": ask_perm(221, active_sess,
+                {"toolCallId": "mix-1", "name": "call_mcp_tool", "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
+            records.append({"perm": "corr_after_direct", "resp": ask_perm(222, active_sess,
+                {"toolCallId": "mix-1", "kind": "execute", "status": "pending"}, opts)})
+            # 2. Reverse order: live start Y -> ID-only approval consumes Y -> direct call_mcp_tool for Y must DENY
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "mix-2", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "corr_first", "resp": ask_perm(223, active_sess,
+                {"toolCallId": "mix-2", "kind": "execute", "status": "pending"}, opts)})
+            records.append({"perm": "direct_after_corr", "resp": ask_perm(224, active_sess,
+                {"toolCallId": "mix-2", "name": "call_mcp_tool", "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
         elif mode == "guardian_timeout":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "guardian_assessment:rev-1", "kind": "think",
@@ -668,6 +702,9 @@ while True:
 	})
 	t.Run("failed_tool", func(t *testing.T) {
 		assertCodexFailedToolObserved(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("direct_vs_correlated_reuse", func(t *testing.T) {
+		assertDirectAndCorrelatedShareSingleUseTracking(t, ctx, dir, script, artelctl, workspace, home)
 	})
 }
 
@@ -720,8 +757,8 @@ func assertCodexCorrelatedRejectEscalations(t *testing.T, ctx context.Context, d
 	if err != nil {
 		t.Fatalf("reject_escalation failed: %v", err)
 	}
-	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 7 || obs2.PermissionDeniedArtelMCP != 1 ||
-		obs2.PermissionDeniedNonArtel != 6 || obs2.HandoffClearance != HandoffClearanceDenied {
+	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 9 || obs2.PermissionDeniedArtelMCP != 1 ||
+		obs2.PermissionDeniedNonArtel != 8 || obs2.HandoffClearance != HandoffClearanceDenied {
 		t.Fatalf("reject_escalation unexpected obs: %+v", obs2)
 	}
 	// #nosec G304 -- temp test file
@@ -762,5 +799,27 @@ func assertCodexFailedToolObserved(t *testing.T, ctx context.Context, dir, scrip
 	}
 	if obs4.ToolCallsObserved != 1 || obs4.FailedToolCalls != 1 || obs4.AdapterPermissionDenials != 0 || obs4.AdapterPermissionTimeouts != 0 {
 		t.Fatalf("failed_tool unexpected obs: %+v", obs4)
+	}
+}
+
+func assertDirectAndCorrelatedShareSingleUseTracking(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	logPath := filepath.Join(dir, "direct-corr.json")
+	obs, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "direct_vs_correlated_reuse", logPath}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("coordinator"),
+	})
+	if err != nil {
+		t.Fatalf("direct_vs_correlated_reuse failed: %v", err)
+	}
+	if obs.PermissionApprovals != 2 || obs.PermissionDenials != 2 {
+		t.Fatalf("expected 2 approvals + 2 denials across direct/correlated reuse orders, got %+v", obs)
 	}
 }

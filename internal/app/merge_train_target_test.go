@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -82,5 +84,38 @@ func TestMergeTrainFinalReviewGoalPreservesFullContextAndRejectsOverflowOrEmptyP
 	}
 	if out.Passed || out.ReviewRef != "" {
 		t.Fatalf("expected failed outcome without review_ref for empty plan goal, got %+v", out)
+	}
+}
+
+func TestBuildRevmuxRunConfigAndProjectReviewMaxRoundsMap(t *testing.T) {
+	cfg := &acp.ReviewConfig{
+		Binary:             "/usr/local/bin/revmux",
+		ConfigDir:          "/srv/revmux/cfg",
+		Home:               "/srv/revmux/home",
+		PathDirs:           []string{"/usr/local/bin"},
+		TimeoutSeconds:     900,
+		IdleTimeoutSeconds: 360,
+		HardTimeoutSeconds: 800,
+		MaxRounds:          1,
+		AgyBin:             "/usr/local/bin/agy",
+		CodexSandbox:       "read-only",
+	}
+	got := buildRevmuxRunConfig(cfg, 900*time.Second)
+	if got.IdleTimeout != 360*time.Second || got.HardTimeout != 800*time.Second || got.Timeout != 900*time.Second || got.Binary != cfg.Binary {
+		t.Fatalf("buildRevmuxRunConfig dropped timeout overrides: %+v", got)
+	}
+	projID := uuid.NewV4().String()
+	snap := &ACPRuntimeSnapshot{
+		Resolved: acp.ResolvedConfig{
+			Config: acp.Config{
+				Projects: map[string]acp.Project{
+					projID: {Review: cfg},
+				},
+			},
+		},
+	}
+	rounds := ProjectReviewMaxRoundsMap(snap)
+	if rounds[projID] != 1 {
+		t.Fatalf("ProjectReviewMaxRoundsMap = %+v, want %s:1", rounds, projID)
 	}
 }

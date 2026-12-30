@@ -1461,3 +1461,61 @@ func assertRound3DegradedLimitAndSynthesisMetrics(t *testing.T, b *reviewStoreBo
 		t.Fatalf("persisted review diagnostics mismatch across 3 rounds: %+v", listed)
 	}
 }
+
+func seedReviewWithMaxRounds(t *testing.T, head, title string, maxRounds int) (*reviewStoreBoard, string) {
+	t.Helper()
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	card := b.addAcceptedReviewFlowCard(reqID, title, head)
+	cardVer := fmt.Sprintf("%s@%d", card.ID, card.Version)
+	guard := &RequestCommitGuard{ReviewPolicy: &ReviewPolicy{MaxRounds: maxRounds}}
+	if _, err := b.s.MutateRequestVerified(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "request-review"}, uuid.NewV4().String(), RequestInput{
+		Revision: head, Verification: "ok", CardVersions: []string{cardVer},
+	}, guard); err != nil {
+		t.Fatal(err)
+	}
+	return b, reqID
+}
+
+func assertStartupReconciledReview(t *testing.T, rv domain.RequestReview, wantState domain.RequestReviewState, wantNextStep string, wantMaxRounds int, wantLimitPhrase bool) {
+	t.Helper()
+	if rv.State != wantState || rv.Diagnostic == nil || rv.Diagnostic.NextStep != wantNextStep ||
+		rv.Diagnostic.AppliedLimits == nil || rv.Diagnostic.AppliedLimits.MaxRounds != wantMaxRounds {
+		t.Fatalf("unexpected startup reconciled review: %+v (diag=%+v)", rv, rv.Diagnostic)
+	}
+	if wantLimitPhrase && !strings.Contains(rv.StopReason, fmt.Sprintf("review round limit (%d) reached", wantMaxRounds)) {
+		t.Fatalf("expected round limit phrase in StopReason, got %q", rv.StopReason)
+	}
+}
+
+func TestStartupReviewReconciliationHonorsRoundBudget(t *testing.T) {
+	t.Run("interrupted_at_max_rounds_1", func(t *testing.T) {
+		b, reqID := seedReviewWithMaxRounds(t, strings.Repeat("d", 40), "Only round", 1)
+		if _, err := b.s.ClaimReview(t.Context(), b.projectID, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.s.RecoverReviews(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		assertStartupReconciledReview(t, mustListRequestReviews(t, b.s, reqID)[0], domain.RequestReviewInterrupted, "review_round_limit_reached", 1, true)
+	})
+
+	t.Run("unserviced_at_max_rounds_1", func(t *testing.T) {
+		b, reqID := seedReviewWithMaxRounds(t, strings.Repeat("e", 40), "Unserviced", 1)
+		if err := b.s.ReconcileUnservicedReviews(t.Context(), map[string]bool{}); err != nil {
+			t.Fatal(err)
+		}
+		assertStartupReconciledReview(t, mustListRequestReviews(t, b.s, reqID)[0], domain.RequestReviewError, "review_round_limit_reached", 1, true)
+	})
+
+	t.Run("live_config_raise_allows_retry", func(t *testing.T) {
+		b, reqID := seedReviewWithMaxRounds(t, strings.Repeat("f", 40), "Raised cap", 1)
+		if _, err := b.s.ClaimReview(t.Context(), b.projectID, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.s.RecoverReviewsWithMaxRounds(t.Context(), map[string]int{b.projectID: 3}); err != nil {
+			t.Fatal(err)
+		}
+		assertStartupReconciledReview(t, mustListRequestReviews(t, b.s, reqID)[0], domain.RequestReviewInterrupted, "inspect_and_retry", 3, false)
+	})
+}

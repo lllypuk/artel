@@ -47,6 +47,35 @@ func reviewOptionalDuration(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+func buildRevmuxRunConfig(cfg *acp.ReviewConfig, timeout time.Duration) revmuxrun.Config {
+	return revmuxrun.Config{
+		Binary:       cfg.Binary,
+		ConfigDir:    cfg.ConfigDir,
+		Home:         cfg.Home,
+		PathDirs:     cfg.PathDirs,
+		Timeout:      timeout,
+		IdleTimeout:  reviewOptionalDuration(cfg.IdleTimeoutSeconds),
+		HardTimeout:  reviewOptionalDuration(cfg.HardTimeoutSeconds),
+		AgyBin:       cfg.AgyBin,
+		CodexSandbox: cfg.CodexSandbox,
+	}
+}
+
+// ProjectReviewMaxRoundsMap returns the configured revmux max_rounds per
+// project from a resolved ACP runtime snapshot for startup reconciliation.
+func ProjectReviewMaxRoundsMap(snap *ACPRuntimeSnapshot) map[string]int {
+	if snap == nil || len(snap.Resolved.Config.Projects) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(snap.Resolved.Config.Projects))
+	for id, proj := range snap.Resolved.Config.Projects {
+		if proj.Review != nil && proj.Review.MaxRounds > 0 {
+			out[id] = proj.Review.MaxRounds
+		}
+	}
+	return out
+}
+
 func reviewAppliedLimitsFromConfig(cfg *acp.ReviewConfig, maxRounds int) *domain.RequestReviewAppliedLimits {
 	limits := &domain.RequestReviewAppliedLimits{
 		TimeoutSeconds: int(reviewTimeout(cfg) / time.Second),
@@ -322,17 +351,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 	}
 
 	var dispatchErr error
-	res := runRevmux(reviewCtx, revmuxrun.Config{
-		Binary:       cfg.Binary,
-		ConfigDir:    cfg.ConfigDir,
-		Home:         cfg.Home,
-		PathDirs:     cfg.PathDirs,
-		Timeout:      timeout,
-		IdleTimeout:  reviewOptionalDuration(cfg.IdleTimeoutSeconds),
-		HardTimeout:  reviewOptionalDuration(cfg.HardTimeoutSeconds),
-		AgyBin:       cfg.AgyBin,
-		CodexSandbox: cfg.CodexSandbox,
-	}, revmuxrun.RunInput{
+	res := runRevmux(reviewCtx, buildRevmuxRunConfig(cfg, timeout), revmuxrun.RunInput{
 		BeforeCommand:  w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		RequestID:      claimed.Review.RequestID,
 		Branch:         claimed.Workspace.Branch,
