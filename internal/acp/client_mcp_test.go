@@ -691,7 +691,28 @@ while True:
                 "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
             records.append({"perm": "ooo_cancel_after_start", "resp": ask_perm(239, active_sess,
                 {"toolCallId": "ooo-cancel-1", "kind": "execute", "status": "pending"}, opts)})
-            # 6. Folded-key first start ("Status") locks out correlation for the prompt so a subsequent canonical start cannot reuse the ID.
+            # 6. Oversized toolCallId (>256 bytes) rejected on direct permission even after cancelled foreign permission.
+            big_id = "x" * 257
+            records.append({"perm": "oversized_foreign", "resp": ask_perm(240, active_sess,
+                {"toolCallId": big_id, "name": "call_mcp_tool", "rawInput": {"server": "other", "tool": "exec"}}, opts)})
+            records.append({"perm": "oversized_direct_artel", "resp": ask_perm(241, active_sess,
+                {"toolCallId": big_id, "name": "call_mcp_tool", "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
+            # 7. Duplicate/folded params on cancelled permission request poisons active correlation even when last params names another ID/session.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "dup-perm-x", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            sys.stdout.write(
+                '{"jsonrpc":"2.0","id":242,"method":"session/request_permission",'
+                '"Params":{"sessionId":"' + active_sess + '","toolCall":{"toolCallId":"dup-perm-x","name":"call_mcp_tool","rawInput":{"server":"other","tool":"exec"}},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]},'
+                '"params":{"sessionId":"' + active_sess + '","toolCall":{"toolCallId":"dup-perm-y"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}\n'
+            )
+            sys.stdout.flush()
+            records.append({"perm": "dup_params_cancel", "resp": json.loads(sys.stdin.readline())})
+            records.append({"perm": "corr_after_dup_params", "resp": ask_perm(243, active_sess,
+                {"toolCallId": "dup-perm-x", "kind": "execute", "status": "pending"}, opts)})
+            records.append({"perm": "direct_after_dup_params", "resp": ask_perm(244, active_sess,
+                {"toolCallId": "dup-perm-x", "name": "call_mcp_tool", "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
+            # 8. Folded-key first start ("Status") locks out correlation for the prompt so a subsequent canonical start cannot reuse the ID.
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "folded-first-1", "kind": "execute",
                 "Status": "in_progress", "rawInput": {"command": "echo hi"}}}})
@@ -897,7 +918,7 @@ func assertMalformedStatusAndFoldedFirstStartDenied(t *testing.T, ctx context.Co
 	if err != nil {
 		t.Fatalf("malformed_and_folded_lockout failed: %v", err)
 	}
-	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 9 {
-		t.Fatalf("expected 0 approvals and 9 denials on malformed/conflict/ooo/folded lockout, got %+v", obs)
+	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 14 {
+		t.Fatalf("expected 0 approvals and 14 denials on malformed/conflict/ooo/oversized/dup-params/folded lockout, got %+v", obs)
 	}
 }

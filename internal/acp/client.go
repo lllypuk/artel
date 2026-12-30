@@ -181,42 +181,52 @@ func scannerError(out *bufio.Scanner) error {
 	return errWire
 }
 
+func (c *rpc) handleIncomingNotification(f frame) error {
+	if f.Method != "session/update" {
+		return nil
+	}
+	if cost := parseUsageUpdateCost(f.Params, c.sessionID); cost != nil {
+		switch c.method {
+		case "session/load":
+			c.obs.PrePromptSessionCost = cost
+		case "session/prompt":
+			c.obs.SessionCost = cost
+		}
+	}
+	if c.activity != nil && c.method == "session/prompt" {
+		c.activity.observe(c.rawFrame, f.Params, c.sessionID)
+	}
+	if c.method == "session/prompt" {
+		c.observePromptUpdate(c.rawFrame)
+	}
+	if c.captureOutput && c.method == "session/prompt" {
+		chunk, ok, chunkErr := parseAgentMessageChunk(f.Params, c.sessionID)
+		if chunkErr != nil {
+			return chunkErr
+		}
+		if ok {
+			if c.maxOutputBytes > 0 && c.outputBuf.Len()+len(chunk) > c.maxOutputBytes {
+				return ErrOutputTooLarge
+			}
+			c.outputBuf.WriteString(chunk)
+		}
+	}
+	return nil
+}
+
 func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) error {
 	if c.research != nil {
 		if err := c.research.checkUpdate(f, c.sessionID); err != nil {
 			return err
 		}
 	}
-	if len(f.ID) == 0 {
-		if f.Method == "session/update" {
-			if cost := parseUsageUpdateCost(f.Params, c.sessionID); cost != nil {
-				switch c.method {
-				case "session/load":
-					c.obs.PrePromptSessionCost = cost
-				case "session/prompt":
-					c.obs.SessionCost = cost
-				}
-			}
-			if c.activity != nil && c.method == "session/prompt" {
-				c.activity.observe(c.rawFrame, f.Params, c.sessionID)
-			}
-			if c.method == "session/prompt" {
-				c.observePromptUpdate(c.rawFrame)
-			}
-			if c.captureOutput && c.method == "session/prompt" {
-				chunk, ok, chunkErr := parseAgentMessageChunk(f.Params, c.sessionID)
-				if chunkErr != nil {
-					return chunkErr
-				}
-				if ok {
-					if c.maxOutputBytes > 0 && c.outputBuf.Len()+len(chunk) > c.maxOutputBytes {
-						return ErrOutputTooLarge
-					}
-					c.outputBuf.WriteString(chunk)
-				}
-			}
+	if c.method == "session/prompt" && c.research == nil {
+		if _, strict := handoffStrictFields(c.rawFrame, frameCanonicalKeys); !strict {
+			c.poisonActiveMCPCorrelations()
 		}
-		return nil
+	}
+	if len(f.ID) == 0 {
+		return c.handleIncomingNotification(f)
 	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
@@ -224,7 +234,7 @@ func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) e
 			c.obs.PermissionApprovals++
 			reply["result"] = object{"outcome": object{"outcome": "selected", "optionId": approvedOptID}}
 		} else {
-			c.recordCancelledPermission(f.Params)
+			c.recordCancelledPermission(c.rawFrame)
 			reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
 		}
 	} else {
@@ -401,23 +411,31 @@ func isValidJSONRPCScalarID(raw json.RawMessage) bool {
 	}
 }
 
+func strictPermissionEnvelopeParams(rawFrame []byte) (json.RawMessage, bool) {
+	fields, ok := handoffStrictFields(rawFrame, frameCanonicalKeys)
+	if !ok || fields["result"] != nil || fields["error"] != nil || fields["params"] == nil || !isValidJSONRPCScalarID(fields["id"]) {
+		return nil, false
+	}
+	var ver, method string
+	if json.Unmarshal(fields["jsonrpc"], &ver) != nil || ver != "2.0" {
+		return nil, false
+	}
+	if json.Unmarshal(fields["method"], &method) != nil || method != "session/request_permission" {
+		return nil, false
+	}
+	return fields["params"], true
+}
+
 // allowScopedArtelMCPPermissionFrame validates the full raw JSON-RPC envelope
 // (including scalar JSON-RPC id and strict unique keys) before delegating to
 // allowScopedArtelMCPPermission so duplicate/ambiguous envelopes can never
 // approve a request.
 func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool) {
-	fields, ok := handoffStrictFields(rawFrame, frameCanonicalKeys)
-	if !ok || fields["result"] != nil || fields["error"] != nil || fields["params"] == nil || !isValidJSONRPCScalarID(fields["id"]) {
+	rawParams, ok := strictPermissionEnvelopeParams(rawFrame)
+	if !ok {
 		return "", false
 	}
-	var ver, method string
-	if json.Unmarshal(fields["jsonrpc"], &ver) != nil || ver != "2.0" {
-		return "", false
-	}
-	if json.Unmarshal(fields["method"], &method) != nil || method != "session/request_permission" {
-		return "", false
-	}
-	return c.allowScopedArtelMCPPermission(fields["params"])
+	return c.allowScopedArtelMCPPermission(rawParams)
 }
 
 func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool, toolCallID string, ok bool) {
@@ -431,7 +449,7 @@ func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool, t
 	}
 	if _, hasID := tcFields["toolCallId"]; hasID {
 		id, idOK := decodeExactJSONString(tcFields, "toolCallId")
-		if !idOK {
+		if !idOK || len(id) > maxHandoffRecoveryCallIDBytes {
 			return "", "", "", false
 		}
 		toolCallID = id
@@ -476,6 +494,9 @@ func (c *rpc) canApproveArtelMCP() bool {
 func (c *rpc) checkAndConsumeTrackedMCPCall(id, server, tool string, consume bool) bool {
 	if id == "" {
 		return true
+	}
+	if len(id) > maxHandoffRecoveryCallIDBytes || c.mcpCorrelationDisabled || c.observedMCPCallsOverflow {
+		return false
 	}
 	if entry, found := c.observedMCPCalls[id]; found {
 		if entry.poisoned || !entry.active || entry.server != server || entry.tool != tool {
@@ -562,7 +583,7 @@ func validCorrelatedToolCallFields(tcFields map[string]json.RawMessage) (string,
 		}
 	}
 	id, idOK := decodeExactJSONString(tcFields, "toolCallId")
-	if !idOK {
+	if !idOK || len(id) > maxHandoffRecoveryCallIDBytes {
 		return "", false
 	}
 	if _, hasKind := tcFields["kind"]; hasKind {
@@ -914,7 +935,7 @@ func (c *rpc) poisonTrackedMCPCallFromCancelledPermission(raw json.RawMessage) {
 	}
 }
 
-func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
+func (c *rpc) recordCancelledPermission(rawFrame []byte) {
 	c.obs.PermissionDenials++
 	c.handoff.observeDenied()
 	if c.method != "session/prompt" {
@@ -922,8 +943,14 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 		return
 	}
 	c.obs.PermissionPromptDenials++
-	defer c.poisonTrackedMCPCallFromCancelledPermission(raw)
-	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
+	rawParams, strictEnv := strictPermissionEnvelopeParams(rawFrame)
+	if !strictEnv {
+		c.poisonActiveMCPCorrelations()
+		c.obs.PermissionDeniedNonArtel++
+		return
+	}
+	defer c.poisonTrackedMCPCallFromCancelledPermission(rawParams)
+	if top, ok := decodeStrictUniqueJSONObject(rawParams); ok {
 		if server, _, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
 			c.obs.PermissionDeniedArtelMCP++
 			return
