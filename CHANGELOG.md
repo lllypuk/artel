@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.2](https://github.com/lllypuk/artel/releases/tag/v0.8.2) - 2026-12-30
+
 ### Added
 
 - **Live durable ACP project binding updates (`PATCH /v1/projects/{id}/binding` & `artelctl projects update-binding`, no schema migration — schema remains v46):**
