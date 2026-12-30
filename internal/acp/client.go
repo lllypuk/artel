@@ -778,6 +778,13 @@ func (c *rpc) observePromptMCPToolStart(toolCallID, kind string, hasValidKind bo
 func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, kindPresent, kindValid bool, status string, statusValid bool, update map[string]json.RawMessage) {
 	entry, exists := c.observedMCPCalls[toolCallID]
 	if !exists {
+		if len(c.observedMCPCalls) >= maxObservedPromptTools {
+			c.observedMCPCallsOverflow = true
+			return
+		}
+		// Reserve a poisoned tombstone for any out-of-order update on an unseen ID
+		// so a delayed tool_call start can never activate it.
+		c.observedMCPCalls[toolCallID] = observedMCPToolCall{poisoned: true}
 		return
 	}
 	if !validCorrelatedMCPUpdateKeys(update) || !kindValid || (kindPresent && kind != "execute") || !statusValid {
@@ -863,6 +870,50 @@ func (c *rpc) recordObservedPromptTool(toolCallID, status string) {
 	c.observedPromptTools[toolCallID] = st
 }
 
+func (c *rpc) poisonTrackedMCPCallID(id string) {
+	if id == "" || len(id) > maxHandoffRecoveryCallIDBytes {
+		return
+	}
+	if c.observedMCPCalls == nil {
+		c.observedMCPCalls = make(map[string]observedMCPToolCall)
+	}
+	if entry, found := c.observedMCPCalls[id]; found {
+		entry.active = false
+		entry.poisoned = true
+		c.observedMCPCalls[id] = entry
+		return
+	}
+	if len(c.observedMCPCalls) >= maxObservedPromptTools {
+		c.observedMCPCallsOverflow = true
+		return
+	}
+	c.observedMCPCalls[id] = observedMCPToolCall{poisoned: true}
+}
+
+func (c *rpc) poisonTrackedMCPCallFromCancelledPermission(raw json.RawMessage) {
+	top, ok := decodeStrictUniqueJSONObject(raw)
+	if !ok || hasAnyFoldedKey(top, "sessionId", "toolCall") {
+		c.poisonActiveMCPCorrelations()
+		return
+	}
+	sessID, ok := decodeExactJSONString(top, "sessionId")
+	if !ok {
+		c.poisonActiveMCPCorrelations()
+		return
+	}
+	if sessID != c.sessionID {
+		return
+	}
+	tcFields, ok := decodeStrictUniqueJSONObject(top["toolCall"])
+	if !ok || hasFoldedKeyOtherThan(tcFields, "toolCallId") {
+		c.poisonActiveMCPCorrelations()
+		return
+	}
+	if id, ok := decodeExactJSONString(tcFields, "toolCallId"); ok {
+		c.poisonTrackedMCPCallID(id)
+	}
+}
+
 func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 	c.obs.PermissionDenials++
 	c.handoff.observeDenied()
@@ -871,6 +922,7 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 		return
 	}
 	c.obs.PermissionPromptDenials++
+	defer c.poisonTrackedMCPCallFromCancelledPermission(raw)
 	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
 		if server, _, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
 			c.obs.PermissionDeniedArtelMCP++

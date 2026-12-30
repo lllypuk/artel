@@ -780,3 +780,94 @@ func TestWatchConsumerDedupWindowBeyond4096TrafficAndMultiPageConfirmed(t *testi
 		t.Fatalf("expected only unconfirmed seq=4452 event (no confirmed leaks after 4150 SSE frames), got %+v", emitted)
 	}
 }
+
+func TestWatchConsumerDoesNotCacheNegativeConfirmations(t *testing.T) {
+	inst := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+	ev1 := makeConfirmedBlockEvent(inst, reqID, projID, 1)
+	ev2 := makeConfirmedBlockEvent(inst, reqID, projID, 2)
+	ev3 := makeConfirmedBlockEvent(inst, reqID, projID, 3)
+
+	var mu sync.Mutex
+	confirmed := map[int64]domain.RequestEvent{}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/acp/v1/events/deliveries":
+			after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+			mu.Lock()
+			var items []domain.RequestEventDelivery
+			for seq := int64(1); seq <= 3; seq++ {
+				if seq <= after {
+					continue
+				}
+				if ev, ok := confirmed[seq]; ok {
+					ts := "2026-12-30T10:00:01Z"
+					lag := int64(1000)
+					items = append(items, domain.RequestEventDelivery{
+						RequestEvent:  ev,
+						DeliveryKey:   domain.RequestEventDeliveryKey(inst, ev.EventID),
+						Consumer:      "leadmes",
+						DeliveryState: domain.EventDeliveryStateConfirmed,
+						ConfirmedAt:   &ts,
+						DeliveryLagMs: &lag,
+					})
+				}
+			}
+			mu.Unlock()
+			if items == nil {
+				items = []domain.RequestEventDelivery{}
+			}
+			// Always report global high-water mark NextAfter=3 even when empty.
+			_ = json.NewEncoder(w).Encode(store.RequestEventDeliveryPage{
+				InstanceID: inst, Consumer: "leadmes", Deliveries: items, NextAfter: 3, HasMore: false,
+			})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Artel-Instance-ID", inst)
+			_, _ = fmt.Fprint(w, ": connected\n\n")
+			writeSSEEvent(w, ev1)
+			writeSSEEvent(w, ev2)
+			writeSSEEvent(w, ev3)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var emitted []domain.RequestEvent
+	err = client.Watch(ctx, WatchOptions{
+		Consumer: "leadmes",
+		Kinds:    []string{domain.RequestEventWorkBlocked},
+		OnEvent: func(ev domain.RequestEvent) error {
+			emitted = append(emitted, ev)
+			if ev.EventID == ev1.EventID {
+				// External reconciliation confirms ev2 AFTER ev1's empty delivery lookup returned NextAfter=3!
+				mu.Lock()
+				confirmed[2] = ev2
+				mu.Unlock()
+			}
+			if ev.EventID == ev3.EventID {
+				cancel()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Watch failed: %v", err)
+	}
+	if len(emitted) != 2 || emitted[0].EventID != ev1.EventID || emitted[1].EventID != ev3.EventID {
+		t.Fatalf("expected ev2 skipped after concurrent confirmation (emitted [ev1, ev3]), got %+v", emitted)
+	}
+}

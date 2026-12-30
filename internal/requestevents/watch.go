@@ -476,15 +476,14 @@ func validateFetchedPage(page store.RequestEventPage, q store.RequestEventQuery)
 }
 
 type watchState struct {
-	instanceID          string
-	lastSeq             int64
-	lastEventID         string
-	cursorInitialized   bool
-	normKinds           []string
-	kindSet             map[string]struct{}
-	dedup               *eventDedup
-	confirmedKeys       map[string]int64
-	confirmedWindowHigh int64
+	instanceID        string
+	lastSeq           int64
+	lastEventID       string
+	cursorInitialized bool
+	normKinds         []string
+	kindSet           map[string]struct{}
+	dedup             *eventDedup
+	confirmedKeys     map[string]int64
 }
 
 func hasAnyAttentionKind(kinds []string) bool {
@@ -697,7 +696,6 @@ func (c *Client) watchAttempt(ctx context.Context, opts WatchOptions, st *watchS
 		return false, err
 	}
 	if opts.Consumer != "" {
-		st.confirmedWindowHigh = st.lastSeq
 		clear(st.confirmedKeys)
 	}
 	if opts.OnConnect != nil {
@@ -706,64 +704,48 @@ func (c *Client) watchAttempt(ctx context.Context, opts WatchOptions, st *watchS
 	return true, c.readSSEStream(ctx, attemptCtx, resp.Body, idleTimer, opts, st)
 }
 
+// isConfirmedDeliveryKey uses a positive-only cache of confirmed delivery keys.
+// On a cache miss it fetches one bounded page starting at ev.Seq-1 so an event
+// confirmed concurrently after an earlier empty lookup is never missed, while
+// positive confirmations in that page satisfy subsequent backlog frames locally.
 func (c *Client) isConfirmedDeliveryKey(ctx context.Context, opts WatchOptions, st *watchState, ev domain.RequestEvent, dedupKey string) (bool, error) {
 	if opts.Consumer == "" {
 		return false, nil
 	}
-	if ev.Seq > st.confirmedWindowHigh {
-		if err := c.advanceConfirmedWindow(ctx, opts, st, ev.Seq); err != nil {
-			return false, err
-		}
+	if _, confirmed := st.confirmedKeys[dedupKey]; confirmed {
+		return true, nil
 	}
-	_, confirmed := st.confirmedKeys[dedupKey]
-	return confirmed, nil
-}
-
-func (c *Client) advanceConfirmedWindow(ctx context.Context, opts WatchOptions, st *watchState, targetSeq int64) error {
 	if st.confirmedKeys == nil {
 		st.confirmedKeys = make(map[string]int64)
 	}
 	for k, seq := range st.confirmedKeys {
-		if seq < targetSeq {
+		if seq < ev.Seq {
 			delete(st.confirmedKeys, k)
 		}
 	}
-	for st.confirmedWindowHigh < targetSeq {
-		page, err := c.FetchDeliveries(ctx, store.RequestEventDeliveryQuery{
-			Consumer:   opts.Consumer,
-			InstanceID: st.instanceID,
-			RequestID:  opts.RequestID,
-			ProjectID:  opts.ProjectID,
-			Kinds:      st.normKinds,
-			State:      domain.EventDeliveryStateConfirmed,
-			After:      st.confirmedWindowHigh,
-			Limit:      250,
-		})
-		if err != nil {
-			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrResetRequired) || errors.Is(err, ErrRejected) {
-				return terminalError{err}
-			}
-			return err
+	page, err := c.FetchDeliveries(ctx, store.RequestEventDeliveryQuery{
+		Consumer:   opts.Consumer,
+		InstanceID: st.instanceID,
+		RequestID:  opts.RequestID,
+		ProjectID:  opts.ProjectID,
+		Kinds:      st.normKinds,
+		State:      domain.EventDeliveryStateConfirmed,
+		After:      ev.Seq - 1,
+		Limit:      250,
+	})
+	if err != nil {
+		if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrResetRequired) || errors.Is(err, ErrRejected) {
+			return false, terminalError{err}
 		}
-		for _, del := range page.Deliveries {
-			if del.Seq >= targetSeq {
-				st.confirmedKeys[domain.RequestEventDeliveryKey(del.InstanceID, del.EventID)] = del.Seq
-			}
-		}
-		if page.HasMore && page.NextAfter <= st.confirmedWindowHigh {
-			return terminalError{errors.New("event delivery page cursor did not advance")}
-		}
-		if page.NextAfter > st.confirmedWindowHigh {
-			st.confirmedWindowHigh = page.NextAfter
-		}
-		if !page.HasMore {
-			if st.confirmedWindowHigh < targetSeq {
-				st.confirmedWindowHigh = targetSeq
-			}
-			return nil
+		return false, err
+	}
+	for _, del := range page.Deliveries {
+		if del.Seq >= ev.Seq {
+			st.confirmedKeys[domain.RequestEventDeliveryKey(del.InstanceID, del.EventID)] = del.Seq
 		}
 	}
-	return nil
+	_, confirmed := st.confirmedKeys[dedupKey]
+	return confirmed, nil
 }
 
 func bindStreamHeaders(resp *http.Response, opts WatchOptions, st *watchState) error {

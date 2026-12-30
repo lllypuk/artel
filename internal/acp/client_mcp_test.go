@@ -667,7 +667,31 @@ while True:
                 "sessionUpdate": "tool_call_update", "toolCallId": "bad-prog-1", "status": False}}})
             records.append({"perm": "bad_prog_status", "resp": ask_perm(233, active_sess,
                 {"toolCallId": "bad-prog-1", "kind": "execute", "status": "pending"}, opts)})
-            # 3. Folded-key first start ("Status") locks out correlation for the prompt so a subsequent canonical start cannot reuse the ID.
+            # 3. Conflicting direct permission target invalidates tracked correlation so later ID-only request is DENIED.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "conflict-perm-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "conflict_direct", "resp": ask_perm(235, active_sess,
+                {"toolCallId": "conflict-perm-1", "name": "call_mcp_tool", "rawInput": {"server": "other", "tool": "exec"}}, opts)})
+            records.append({"perm": "corr_after_conflict", "resp": ask_perm(236, active_sess,
+                {"toolCallId": "conflict-perm-1", "kind": "execute", "status": "pending"}, opts)})
+            # 4. Out-of-order terminal tool_call_update before start reserves tombstone so delayed start is DENIED.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "ooo-term-1", "status": "failed"}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "ooo-term-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "ooo_terminal_first", "resp": ask_perm(237, active_sess,
+                {"toolCallId": "ooo-term-1", "kind": "execute", "status": "pending"}, opts)})
+            # 5. Cancelled permission before start reserves tombstone so delayed start is DENIED.
+            records.append({"perm": "ooo_cancel_first", "resp": ask_perm(238, active_sess,
+                {"toolCallId": "ooo-cancel-1", "name": "call_mcp_tool", "rawInput": {"server": "other", "tool": "exec"}}, opts)})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "ooo-cancel-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "ooo_cancel_after_start", "resp": ask_perm(239, active_sess,
+                {"toolCallId": "ooo-cancel-1", "kind": "execute", "status": "pending"}, opts)})
+            # 6. Folded-key first start ("Status") locks out correlation for the prompt so a subsequent canonical start cannot reuse the ID.
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "folded-first-1", "kind": "execute",
                 "Status": "in_progress", "rawInput": {"command": "echo hi"}}}})
@@ -873,7 +897,7 @@ func assertMalformedStatusAndFoldedFirstStartDenied(t *testing.T, ctx context.Co
 	if err != nil {
 		t.Fatalf("malformed_and_folded_lockout failed: %v", err)
 	}
-	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 4 {
-		t.Fatalf("expected 0 approvals and 4 denials on malformed status / folded lockout, got %+v", obs)
+	if obs.PermissionApprovals != 0 || obs.PermissionDenials != 9 {
+		t.Fatalf("expected 0 approvals and 9 denials on malformed/conflict/ooo/folded lockout, got %+v", obs)
 	}
 }
