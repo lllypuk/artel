@@ -14,10 +14,11 @@ import (
 )
 
 type CloseExternalRequestInput struct {
-	Reason       string `json:"reason"`
-	Revision     string `json:"revision"`
-	BlockEventID string `json:"block_event_id"`
-	CancelFlow   bool   `json:"cancel_flow,omitempty"`
+	Reason           string `json:"reason"`
+	Revision         string `json:"revision"`
+	BlockEventID     string `json:"block_event_id,omitempty"`
+	ExpectedReviewID string `json:"expected_review_id,omitempty"`
+	CancelFlow       bool   `json:"cancel_flow,omitempty"`
 }
 
 func migrateExternalRequestClosure(ctx context.Context, tx *sql.Tx, version int) error {
@@ -56,15 +57,40 @@ DROP INDEX IF EXISTS work_requests_done_row;
 	return err
 }
 
-// CloseExternalRequest records an owner closure against an observed block.
+// CloseExternalRequest records an owner closure against an observed block or
+// an exhausted, unblocked, idle mandatory review limit.
 // The write transaction fences executor claims and owner wake-ups.
 func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string, in CloseExternalRequestInput) (Result, error) {
-	in.Reason = strings.TrimSpace(in.Reason)
-	if !observerUUID(requestID) || !observerUUID(key) || !observerUUID(in.BlockEventID) {
-		return Result{}, domain.Invalid("canonical request, block event and idempotency UUIDs required")
+	return s.CloseExternalRequestWithPolicy(ctx, requestID, key, in, nil)
+}
+
+func validateCloseExternalInput(requestID, key string, in CloseExternalRequestInput) error {
+	if !observerUUID(requestID) || !observerUUID(key) {
+		return domain.Invalid("canonical request and idempotency UUIDs required")
 	}
 	if !domain.ValidGitRevision(in.Revision) || !validResultText(in.Reason, 8192, true) {
-		return Result{}, domain.Invalid("full Git revision and nonempty reason required")
+		return domain.Invalid("full Git revision and nonempty reason required")
+	}
+	hasBlock := in.BlockEventID != ""
+	hasReview := in.ExpectedReviewID != ""
+	if hasBlock == hasReview {
+		return domain.Invalid("specify exactly one of block_event_id or expected_review_id")
+	}
+	if hasBlock && !observerUUID(in.BlockEventID) {
+		return domain.Invalid("canonical block_event_id UUID required")
+	}
+	if hasReview && !observerUUID(in.ExpectedReviewID) {
+		return domain.Invalid("canonical expected_review_id UUID required")
+	}
+	return nil
+}
+
+// CloseExternalRequestWithPolicy records an owner external closure using the
+// live project review policy when validating review-limit closures.
+func (s *Store) CloseExternalRequestWithPolicy(ctx context.Context, requestID, key string, in CloseExternalRequestInput, policy *ReviewPolicy) (Result, error) {
+	in.Reason = strings.TrimSpace(in.Reason)
+	if err := validateCloseExternalInput(requestID, key, in); err != nil {
+		return Result{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -84,7 +110,7 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 		return Result{}, err
 	}
 	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req}
-	if err := t.validateExternalClosurePreconditions(in); err != nil {
+	if err := t.validateExternalClosurePreconditions(in, policy); err != nil {
 		return Result{}, err
 	}
 	required, err := t.effectiveReviewRequired()
@@ -93,7 +119,8 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 	}
 	t.now = s.acpNow().UTC().Format(time.RFC3339Nano)
 	closure := domain.ExternalRequestClosure{
-		RequestID: requestID, Reason: in.Reason, ClosedAt: t.now, Revision: in.Revision, BlockEventID: in.BlockEventID,
+		RequestID: requestID, Reason: in.Reason, ClosedAt: t.now, Revision: in.Revision,
+		BlockEventID: in.BlockEventID, ReviewID: in.ExpectedReviewID,
 	}
 	if err := applyExternalClosureFlowTx(ctx, tx, requestID, in, t.now, &closure); err != nil {
 		return Result{}, err
@@ -112,7 +139,7 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 	return result, tx.Commit()
 }
 
-func (t *requestTx) validateExternalClosurePreconditions(in CloseExternalRequestInput) error {
+func (t *requestTx) validateExternalClosurePreconditions(in CloseExternalRequestInput, policy *ReviewPolicy) error {
 	if err := t.requireSupportedProtocol(); err != nil {
 		return err
 	}
@@ -129,7 +156,10 @@ func (t *requestTx) validateExternalClosurePreconditions(in CloseExternalRequest
 	if !found || evidence.Claimed.Revision != in.Revision {
 		return domain.Conflict("recorded external completion must match the confirmed revision")
 	}
-	return confirmExternalClosureBlockTx(t.ctx, t.tx, t.RequestID, in.BlockEventID)
+	if in.BlockEventID != "" {
+		return confirmExternalClosureBlockTx(t.ctx, t.tx, t.RequestID, in.BlockEventID)
+	}
+	return t.confirmExternalClosureReviewLimitTx(in.ExpectedReviewID, policy)
 }
 
 func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure, reviewRequired bool) error {
@@ -158,7 +188,7 @@ func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure
 	})
 }
 
-func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) error {
+func confirmExternalClosureNoActiveWorkTx(ctx context.Context, tx *sql.Tx, requestID string) error {
 	if open, err := hasOpenCandidateCommitIntentTx(ctx, tx, requestID); err != nil {
 		return err
 	} else if open {
@@ -195,6 +225,13 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 			return domain.Conflict("request has active plan research")
 		}
 	}
+	return nil
+}
+
+func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) error {
+	if err := confirmExternalClosureNoActiveWorkTx(ctx, tx, requestID); err != nil {
+		return err
+	}
 	block := domain.BlockReaction{RequestID: requestID, EventID: eventID}
 	err := tx.QueryRowContext(ctx, `SELECT
  coalesce(json_extract(record,'$.block_source'),''),
@@ -214,6 +251,101 @@ func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, e
 	}
 	if !current {
 		return domain.Conflict("confirmed block is no longer current")
+	}
+	return nil
+}
+
+func hasPendingScheduledACPWorkTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	hasACP, err := hasTable(ctx, tx, "acp_assignments")
+	if err != nil || !hasACP {
+		return false, err
+	}
+	var pending bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments a
+ JOIN work_requests r ON r.id=a.request_id
+ LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
+ WHERE a.request_id=?
+  AND (a.participant!='coordinator' OR coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')!='direct')
+  AND (
+   a.directed=1
+   OR a.setup_retry_after_ms IS NOT NULL
+   OR (a.wake>a.consumed AND (a.participant='coordinator' OR `+developerWorkRunnable+`))
+  )
+)`, requestID).Scan(&pending)
+	return pending, err
+}
+
+func (t *requestTx) checkIdleForUnblockedExternalClosureTx() error {
+	if err := confirmExternalClosureNoActiveWorkTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	}
+	var blocked bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase='blocked')", t.RequestID).Scan(&blocked); err != nil {
+		return err
+	}
+	if blocked {
+		return domain.Conflict("request has an active blocked assignment; close with block_event_id")
+	}
+	if pending, err := hasPendingScheduledACPWorkTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	} else if pending {
+		return domain.Conflict("request has pending scheduled ACP work")
+	}
+	if t.request.IsDirectMode() {
+		var pendingCard bool
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND coalesce(json_extract(record,'$.review_status'),'')=?)", t.RequestID, domain.CardReviewStatusPendingReview).Scan(&pendingCard); err != nil {
+			return err
+		}
+		if pendingCard {
+			return domain.Conflict("request has a submitted card pending direct orchestration")
+		}
+	}
+	if unresolved, err := t.hasUnresolvedDecisions(); err != nil {
+		return err
+	} else if unresolved {
+		return domain.Conflict("request has open owner decisions")
+	}
+	return nil
+}
+
+func (t *requestTx) confirmExternalClosureReviewLimitTx(expectedReviewID string, policy *ReviewPolicy) error {
+	if err := t.checkIdleForUnblockedExternalClosureTx(); err != nil {
+		return err
+	}
+	required, err := t.effectiveReviewRequired()
+	if err != nil {
+		return err
+	}
+	if !required {
+		return domain.Conflict("revmux review is not enabled for this request")
+	}
+	history, err := t.loadRequestReviews()
+	if err != nil {
+		return err
+	}
+	if len(history) == 0 || history[len(history)-1].ID != expectedReviewID {
+		return domain.Conflict("expected_review_id does not match latest review round")
+	}
+	latest := history[len(history)-1]
+	if latest.State == domain.RequestReviewPassed {
+		return domain.Conflict("latest review round passed; close normally instead of review-limit close-external")
+	}
+	candRounds, err := countConsumedCandidateReviewRoundsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	grantedExtra, err := countReviewGrantRoundsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	baseMax, err := resolveBudgetBaseMaxRoundsTx(t.ctx, t.tx, t.RequestID, policy, grantedExtra)
+	if err != nil {
+		return err
+	}
+	effectiveMax := min(baseMax+grantedExtra, domain.MaxEffectiveReviewMaxRounds)
+	if len(history)+candRounds < effectiveMax {
+		return domain.Conflict("review round budget is not exhausted")
 	}
 	return nil
 }

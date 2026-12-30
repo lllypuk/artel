@@ -38,6 +38,7 @@ type DirectRequestState struct {
 	LatestReview             *domain.RequestReview
 	ReviewsCount             int
 	UsedReviewRounds         int
+	GrantedReviewRounds      int
 	FailedAcceptanceAttempts int
 	ReworkCount              int
 	ReworksSinceLatestReview int
@@ -166,6 +167,11 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request,
 		return DirectRequestState{}, err
 	}
 	st.UsedReviewRounds = usedRounds
+	grantedRounds, err := countReviewGrantRoundsTx(ctx, tx, r.ID)
+	if err != nil {
+		return DirectRequestState{}, err
+	}
+	st.GrantedReviewRounds = grantedRounds
 	failedAccAttempts, err := countFailedAcceptanceAttemptsTx(ctx, tx, r.ID)
 	if err != nil {
 		return DirectRequestState{}, err
@@ -981,6 +987,66 @@ func (s *Store) DirectCloseRequest(ctx context.Context, requestID, revision stri
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// DirectBlockReviewLimit records a fail-closed review-limit block on a direct
+// request's accepted card (including an accepted fix revision after rework when
+// the shared review limit was lowered) so owner review-budget and
+// review-continue recognize it via expected_block_event_id.
+func (s *Store) DirectBlockReviewLimit(ctx context.Context, requestID, cardID string, expectedCardVersion int64, expectedRevision string, effectiveMaxRounds int, reason string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
+	if err != nil {
+		return err
+	}
+	okToBlock, err := directBlockPreconditionsOKTx(ctx, tx, req, cardID, expectedCardVersion, expectedRevision)
+	if err != nil || !okToBlock {
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	used, err := countUsedReviewRoundsTx(ctx, tx, req.ID)
+	if err != nil {
+		return err
+	}
+	if used < effectiveMaxRounds {
+		return tx.Commit()
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	ev, sourceID := buildDirectReviewLimitBlockEvent(req, cardID, now)
+	if err := postReviewOwnerNotice(ctx, tx, req.ID, now, reason); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?,?,0,'blocked')
+ ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, req.ID, cardID); err != nil {
+		return err
+	}
+	if err := insertRequestEventTx(ctx, tx, ev); err != nil {
+		return err
+	}
+	if err := materializeBoundWorkBlockSignalsTx(ctx, tx, s.CallbackClients(), req.ID, now, sourceID, ev); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func buildDirectReviewLimitBlockEvent(req domain.Request, cardID, now string) (domain.RequestEvent, string) {
+	ev := domain.RequestEvent{
+		EventID:     uuid.NewV4().String(),
+		Kind:        domain.RequestEventWorkBlocked,
+		RequestID:   req.ID,
+		ProjectID:   req.ProjectID,
+		OccurredAt:  now,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: cardID,
+		ReasonCode:  domain.RequestBlockReasonReviewRoundLimit,
+	}
+	return ev, "acp:" + ev.EventID
 }
 
 // DirectBlockRequest fails closed on a direct-mode request (blocking its

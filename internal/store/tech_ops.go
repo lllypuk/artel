@@ -116,11 +116,12 @@ func normalizeTechOpPolicy(p TechOpPolicy) TechOpPolicy {
 // ClaimedTechOp carries one claimed queued request_tech_ops row for execution
 // by the isolated daemon runner (delivery checks or revmux).
 type ClaimedTechOp struct {
-	ProjectID        string
-	Op               domain.RequestTechOp
-	Workspace        RequestWorkspace
-	Request          domain.Request
-	UsedReviewRounds int
+	ProjectID                string
+	Op                       domain.RequestTechOp
+	Workspace                RequestWorkspace
+	Request                  domain.Request
+	UsedReviewRounds         int
+	EffectiveMaxReviewRounds int
 }
 
 // TechOpFinish carries the outcome of one isolated candidate_check or
@@ -682,7 +683,11 @@ func validateTechOpPolicyTx(t *requestTx, kind domain.TechOpKind, profileName st
 	if err != nil {
 		return err
 	}
-	if used >= policy.MaxReviewRounds {
+	effectiveMax, err := effectiveReviewMaxRoundsTx(t.ctx, t.tx, t.RequestID, policy.MaxReviewRounds)
+	if err != nil {
+		return err
+	}
+	if used >= effectiveMax {
 		return domain.Conflict("review round limit reached")
 	}
 	return nil
@@ -1300,10 +1305,15 @@ func claimTechOpCandidateTx(
 		return nil, false, err
 	}
 	nowStr := now.UTC().Format(time.RFC3339Nano)
+	effectiveMax := normalizeReviewMaxRounds(maxRounds)
 	if op.Kind == domain.TechOpKindCandidateReview {
-		maxRounds = normalizeReviewMaxRounds(maxRounds)
-		if usedRounds >= maxRounds {
-			summary := fmt.Sprintf("candidate_review stopped before launch: shared review round limit (%d) reached", maxRounds)
+		var effErr error
+		effectiveMax, effErr = effectiveReviewMaxRoundsTx(ctx, tx, reqID, maxRounds)
+		if effErr != nil {
+			return nil, false, effErr
+		}
+		if usedRounds >= effectiveMax {
+			summary := fmt.Sprintf("candidate_review stopped before launch: shared review round limit (%d) reached", effectiveMax)
 			if _, err := tx.ExecContext(ctx, `UPDATE request_tech_ops
  SET status='unavailable', claim='', budget_consumed=0, error_code='review_round_limit_reached', summary=?, finished_at=?, updated_at=?
  WHERE id=? AND status='queued'`, summary, nowStr, nowStr, op.ID); err != nil {
@@ -1339,11 +1349,12 @@ func claimTechOpCandidateTx(
 	op.StartedAt = nowStr
 	op.UpdatedAt = nowStr
 	return &ClaimedTechOp{
-		ProjectID:        projectID,
-		Op:               op,
-		Workspace:        ws,
-		Request:          req,
-		UsedReviewRounds: usedRounds,
+		ProjectID:                projectID,
+		Op:                       op,
+		Workspace:                ws,
+		Request:                  req,
+		UsedReviewRounds:         usedRounds,
+		EffectiveMaxReviewRounds: effectiveMax,
 	}, false, nil
 }
 
@@ -1569,8 +1580,12 @@ func canAutoReworkAfterTechOpTx(
 		if err != nil {
 			return false, "", err
 		}
-		if used >= policy.MaxReviewRounds {
-			return false, fmt.Sprintf("shared review round limit (%d) reached", policy.MaxReviewRounds), nil
+		effectiveMax, err := effectiveReviewMaxRoundsTx(ctx, tx, requestID, policy.MaxReviewRounds)
+		if err != nil {
+			return false, "", err
+		}
+		if used >= effectiveMax {
+			return false, fmt.Sprintf("shared review round limit (%d) reached", effectiveMax), nil
 		}
 	}
 	return true, "", nil

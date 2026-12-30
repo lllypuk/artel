@@ -26,6 +26,7 @@ type participantBlockOrigin struct {
 	BlockSource string
 	ReviewID    string
 	EventID     string
+	ReasonCode  string
 }
 
 func lookupLatestParticipantBlockOriginTx(ctx context.Context, tx *sql.Tx, requestID, participant string) (participantBlockOrigin, error) {
@@ -35,11 +36,11 @@ func lookupLatestParticipantBlockOriginTx(ctx context.Context, tx *sql.Tx, reque
 	}
 	var out participantBlockOrigin
 	err = tx.QueryRowContext(ctx,
-		`SELECT event_id, coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.review_id'),'')
+		`SELECT event_id, coalesce(json_extract(record,'$.block_source'),''), coalesce(json_extract(record,'$.review_id'),''), coalesce(json_extract(record,'$.reason_code'),'')
  FROM request_events
  WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=?
  ORDER BY seq DESC LIMIT 1`,
-		requestID, participant).Scan(&out.EventID, &out.BlockSource, &out.ReviewID)
+		requestID, participant).Scan(&out.EventID, &out.BlockSource, &out.ReviewID, &out.ReasonCode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return participantBlockOrigin{}, nil
 	}
@@ -317,6 +318,9 @@ func planSwitchExecutorUnblocksTx(
 				src = "unknown"
 			}
 			return nil, nil, domain.Conflict("cannot unblock participant blocked by non-ACP gate (" + src + ")")
+		}
+		if origin.ReasonCode == domain.RequestBlockReasonReviewRoundLimit {
+			return nil, nil, domain.Conflict("cannot unblock participant blocked by review round limit; use review-continue or close-external")
 		}
 		if isTechOpBlock, tErr := eventOwnedByTechOpTx(ctx, tx, requestID, origin.EventID); tErr != nil {
 			return nil, nil, tErr

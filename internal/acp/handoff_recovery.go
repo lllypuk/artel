@@ -305,12 +305,51 @@ func (o *handoffRecoveryObserver) observeLenientFailedTool(raw []byte) {
 			continue
 		}
 		for _, update := range handoffRawMemberValues(params, "update") {
+			if handoffUpdateGuardianDenied(update) {
+				o.denied = true
+			}
 			if handoffUpdateFailedTool(update) {
 				o.veto = true
-				return
 			}
 		}
 	}
+}
+
+func handoffUpdateGuardianDenied(raw json.RawMessage) bool {
+	if !handoffUpdateIsToolEvent(raw) {
+		return false
+	}
+	guardian := false
+	for _, id := range handoffRawStringValues(raw, "toolCallId") {
+		if strings.HasPrefix(id, "guardian_assessment:") {
+			guardian = true
+			break
+		}
+	}
+	if !guardian {
+		return false
+	}
+	for _, field := range []string{"rawOutput", "rawInput"} {
+		for _, out := range handoffRawMemberValues(raw, field) {
+			for _, review := range handoffRawMemberValues(out, "review") {
+				for _, status := range handoffRawStringValues(review, "status") {
+					if status == "timedOut" || status == "denied" || status == "aborted" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func handoffUpdateIsToolEvent(raw json.RawMessage) bool {
+	for _, kind := range handoffRawStringValues(raw, "sessionUpdate") {
+		if kind == "tool_call" || kind == "tool_call_update" {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *handoffRecoveryObserver) onlyForeignSessionIDs(params []byte) bool {
@@ -342,14 +381,7 @@ func handoffRawStringValues(raw []byte, name string) []string {
 }
 
 func handoffUpdateFailedTool(raw json.RawMessage) bool {
-	tool := false
-	for _, kind := range handoffRawStringValues(raw, "sessionUpdate") {
-		if kind == "tool_call" || kind == "tool_call_update" {
-			tool = true
-			break
-		}
-	}
-	if !tool {
+	if !handoffUpdateIsToolEvent(raw) {
 		return false
 	}
 	for _, status := range handoffRawStringValues(raw, "status") {

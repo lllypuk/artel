@@ -295,10 +295,13 @@ The config must be an owner-owned 0600 regular file under a 0700 parent, with an
     `session/prompt` активной сессии (никогда при `session/new`/`session/load`,
     никогда в research-режиме и никогда для `allow_always`) ACP-клиент разрешает
     однократный `session/request_permission` (`kind="allow_once"`) **только** для
-    вызова `call_mcp_tool` на подключённом сервере `"artel"` с именем инструмента
-    из ролевого белого списка `artel_*` (проверяя согласованность `rawInput` и
-    `args`). Любые неизвестные, shell- или сторонние запросы разрешений по-прежнему
-    отменяются (fail-closed).
+    подключённого сервера `"artel"` с именем инструмента из ролевого белого
+    списка `artel_*` в одной из двух строго проверяемых форм: (1) прямой вызов
+    `call_mcp_tool` (с проверкой согласованности `rawInput` и `args`), либо
+    (2) корреляция по `toolCallId` с живым, однозначным `session/update`
+    `tool_call` (Codex ACP 2.13.0), расходуемая однократно при выдаче
+    `allow_once`. Любые неизвестные, shell-, дублирующиеся или сторонние запросы
+    разрешений по-прежнему отменяются (fail-closed).
 - `"cli"`: агент обращается к `arteld` напрямую через `artelctl` и файл гранта.
   Для профилей с `--sandbox` этот режим **неподдерживаем**: `projects attach`
   отклоняет привязку (`HTTP 409`, код выхода CLI `1`), `projects readiness` и
@@ -361,6 +364,20 @@ inline-профиля в `projects.<id>` можно обновить `--acp-conf
 `artelctl requests channel` и `git show <SHA>` переходы
 `planned → development → review`, адресное сообщение координатору и
 зафиксированный коммит.
+
+**Ролевой stdio MCP для `codex-acp` (`@agentclientprotocol/codex-acp` 2.13.0) и точная диагностика `no_handoff`:**
+Для координатора на `codex-acp` 2.13.0 явный `artel_transport: "mcp"` подключает
+ограниченный `artelctl mcp` в `session/new` и в продолженных сессиях `session/load`
+без расширения прав: `allow_once` выдаётся строго на живые вызовы `artel_*` из
+ролевого списка `c.mcpAllowedTools` (с корреляцией `toolCallId` из `tool_call`
+`rawInput: {server, tool}`), никогда на shell-команды, чужие MCP-серверы,
+инструменты чужой роли (например `artel_close` для разработчика) или повторы из
+истории `session/load`. При остановке `no_handoff` privacy-safe диагностика
+различает отсутствие вызова (`no_api_call`), сбой инструмента/канала
+(`channel_error`), отмену разрешения в Artel (`permission_denied_tool`) и
+внутренний таймаут/отказ проверки адаптера (`reason=permission_wait_timeout` /
+`reason=adapter_permission_denied`, явно без трактовки как отказ человека и без
+недоказанных утверждений о конкретной отклонённой команде).
 
 **Уже привязанный профиль.** Не меняйте содержимое закреплённого профиля в
 `acp.json` — это изменит его версию. Для одной заявки со старым профилем
@@ -618,11 +635,12 @@ To upgrade an **existing** project that was previously registered in `"coordinat
   jq -e '[.profiles[].name] | (index("hybrid") != null and index("hybrid-final") != null)')
 ```
 
-- `timeout_seconds` defaults to `900` (max `3600`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable. If omitted, Artel explicitly selects `agy` on its review PATH, overriding the revmux configuration file. Before running reviewers, Artel reads the selected roster and stages from `revmux config` and checks their executable paths against protected directories.
+- `timeout_seconds` defaults to `900` (max `3600`), optional `idle_timeout_seconds` and `hard_timeout_seconds` (omitted by default so existing binding digests remain unchanged; forwarded as `--idle-timeout` / `--hard-timeout` when set, bounded by `timeout_seconds` and `idle_timeout_seconds <= hard_timeout_seconds`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable. If omitted, Artel explicitly selects `agy` on its review PATH, overriding the revmux configuration file. Before running reviewers, Artel reads the selected roster, stages, and effective `knobs` (`idle-timeout`, `hard-timeout`) from `revmux config` and checks their executable paths against protected directories.
+- Structured review diagnostics: non-passed `RequestReview` records persist a privacy-safe `diagnostic` (`category`, `stage`, `reason_code`, `applied_limits`, `next_step`) separating `synthesis_failed` (preserving completed `find` source counts such as `4/4` from `stages/1-found.json` while keeping `state: "error"` and `gate_passed: false`), `incomplete_roster` (`degraded`, e.g. `1/2` with degraded finder names and applied `idle-timeout`), `code_findings` (`failed` in `gate`, disallowing same-head retry), `find_failed`, `verify_failed`, `preflight_failed`, `execution_error`, and `interrupted`. `artel status` surfaces the stop reason alongside `artelctl requests reviews --request <UUID>` without bypassing mandatory review or advising `artel retry`.
 - Requirement latching and visibility: `review_required` in `WorkRequest` responses reflects the effective policy (`true` if latched or `project.review_mode == "revmux"`) while open, and the latched value once closed. Starting a request latches `review_required=1` when `review_mode == "revmux"`; downgrading the project or omitting `--acp-config` later never waives the check on `close`.
 - Fail-closed worker boundaries: if a project with mandatory review lacks `projects.<id>.review` in `--acp-config`, `request-review` returns HTTP 409 (`conflict`), startup reconciles any saved `pending` review rounds to `error` with an owner notice, and `close` stays blocked (`409`).
 - Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. After `error` or `interrupted`, inspect the last round and send the coordinator an owner message before an explicit retry. The retry uses a fresh revmux task because the previous task may already have archived a passing report.
-- The total round budget applies across all tasks for a request. An owner message cannot reset it. At exhaustion, another round requires increasing the configured limit and restarting the daemon, then waking the coordinator. At five rounds, stop and inspect the result manually. A failed gate still prevents closure.
+- The total round budget applies across all tasks for a request (configured base `max_rounds` 1–5, default 3). An owner message cannot reset it. At exhaustion, inspect `artelctl requests review-budget --request "$REQ"`; without restarting `arteld`, the owner may grant up to 3 explicit bounded `+1` continuations via `artelctl requests review-continue` (effective per-request ceiling up to 8 rounds) on a newly verified revision or latest incomplete round, or close an externally completed request via `artelctl requests close-external`. A failed gate still prevents normal `close`.
 - Manual Pi observation and `artelctl results submit` / `reviews attach` remain a separate owner workflow outside autonomous `revmux` reviews.
 
 ### Submit, follow and recover a request
@@ -758,6 +776,21 @@ Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add
 - `request-review` and `close` pin the **pre-close accepted card versions** (in the example above, `A@9` and `B@6`). `RequestResult.cards` records that exact verified pre-close `{card_id, version, revision}` snapshot so `revmux` verification, `DeliveryGroup` consumers, and audit records match the reviewed candidate set directly.
 - Inside the same atomic `close` transaction, after all checks pass and `RequestResult` is written, Artel advances every card to `state: "done"` with a new final version (`version + 1`, i.e. `A@10` and `B@7`), appends a `CardTransition` with `action: "close_done"`, and emits one `card_done` event per card before emitting `request_completed`.
 - Before `close`, zero `card_done` events are emitted. On rollback, zero cards become `done`. Repeating `close` with the same `--request-id` replays the stored receipt without duplicating events or transitions. Closing a blocked request externally via `requests close-external` records `closed_external` and leaves cards non-`done`.
+
+**Mandatory review budget and bounded owner continuation (`requests review-budget`, `requests review-continue`, schema v48):**
+
+- When mandatory `revmux` rounds hit the configured limit (including `candidate_review` tech-op rounds or technical `error`/`degraded` rounds), inspect the budget breakdown via `GET /acp/v1/requests/{request}/reviews/budget` (`artelctl requests review-budget --request "$REQ"`; also embedded as `review_budget` on `requests show` for owner and coordinator). The report separates verified `passed`/`failed` verdicts from `technical_error_rounds`, `incomplete_roster_rounds`, `interrupted_rounds`, and `candidate_review_error_rounds` without summing gating counts across different rounds, and lists `available_actions` and `unavailable_reasons`.
+- To re-check a newly verified revision (or explicitly retry the latest incomplete `error`/`degraded`/`interrupted` round) without resetting history, duplicating the request, or weakening the mandatory `revmux` gate, only the **owner** may invoke `POST /acp/v1/requests/{request}/reviews/continue` (passing every `--card-version ID@VERSION` for multi-card integrated requests, just like `request-review` and `close`):
+  ```sh
+  "$ARTELCTL" requests review-continue \
+    --request "$REQ" --revision "$NEW_SHA" \
+    --verification "Verified fixes for remaining findings" \
+    --reason "Previous technical/degraded rounds consumed base budget; re-check new SHA" \
+    --card-version "$CARD_A@10" --card-version "$CARD_B@7" \
+    --expected-review-id "$LATEST_REVIEW_UUID" \
+    --expected-block-event-id "$CURRENT_REVIEW_BLOCK_EVENT_UUID" # required only while review-blocked; omit after owner message lifted block
+  ```
+- Each owner grant atomically adds `+1` round in `request_review_grants` (strictly capped at `3` grants per request, effective max `8`), queues the new `pending` review bound to `--revision`, rejects unchanged failed SHAs, stale block/review IDs, or active turns/checks/tech-ops/research with HTTP `409`, and replays byte-identically under the same `--request-id`. Artel never auto-bypasses review limits.
 
 **Compatibility and schema v36–v38 upgrade boundaries:**
 
@@ -1102,6 +1135,8 @@ To wait for one event in an active session, use both `--request` and `--cursor-f
 - Exit 0 confirms output and cursor persistence. Exit 1 covers cancellation before a match (including SIGINT or SIGTERM), cursor errors and output failures. Invalid flags return 2. Without `--until`, the subscription streams continuously and a normal cancellation returns 0.
 - If stdout succeeds but saving the cursor fails, the same event can appear again. Deduplicate by `(instance_id, event_id)`. Both modes hold a private advisory lock beside the cursor from before loading it until exit. A second watch on that path fails. Leave the lock file in place, even between invocations.
 
+**Initiator delivery confirmation (`request_event_deliveries`, schema v47):** Recording an internal `work_blocked` event in `arteld` does not prove external delivery to the owner (for example to Telegram through an external initiator such as Leadmes). Initiators can filter `requests watch` with `--kind work_blocked` and `--consumer <NAME>` (deduplicating already-confirmed `(instance_id, event_id)` keys across reconnects and parallel projects), reconcile unconfirmed events with `GET /acp/v1/events/deliveries` (`artelctl requests event-deliveries --consumer <NAME> --kind work_blocked --state unconfirmed`), and record idempotent external delivery confirmation separately via `POST /acp/v1/events/{event}/confirm-delivery` (`artelctl requests confirm-event-delivery --consumer <NAME> --event <EVENT_UUID> --instance-id <INSTANCE_UUID> --delivery-ref <REF>`). Repeated blocks after resuming a request receive a new `event_id` and remain `unconfirmed` until confirmed independently.
+
 #### First-run passive `agterm` notify-only setup, detail lookup, and confirmation
 
 The core event model, binding state machine, delivery receiver, and metrics are client-agnostic; `agterm` is the first pluggable passive notification adapter. Run `notifications receive` in the local environment that can reach the target `agterm` control socket (same local OS user, `--agterm-bin` or `PATH`, optional explicit `--agterm-socket`), using the owner `--endpoint`, `--token-file`, and a private `0600` `--cursor-file`, after explicitly binding the request via `notifications bind --client agterm --session <AGTERM_SESSION_UUID>`.
@@ -1330,7 +1365,7 @@ After recording the external completion, use `requests events --request "$REQUES
   --request-id "$CLOSURE_REQUEST_ID"
 ```
 
-The owner-only `PUT /acp/v1/requests/{request}/close-external` validates the evidence and current block in one transaction. It rejects an archived project, a stale or unrelated event, missing or different evidence, ACP in setup or running, pending or running review, unsuperseded queued or running acceptance checks, and active plan research (including queued attempts) with HTTP 409. An event for a degraded round without a blocked participant is insufficient. Supply a nonempty reason up to 8192 UTF-8 bytes after trimming. Pass optional `--cancel-flow` (`"cancel_flow": true`) on a new closure to atomically cancel the linked open flow unit accounting in the same transaction using the trimmed reason (failing closed with HTTP 409 if the request is not linked to a flow unit, is not the latest attempt, or the unit is already delivered or cancelled); without `--cancel-flow`, any linked flow unit keeps its current state (never auto-delivered), the JSON receipt records closure-time `flow_unit_id` and `flow_outcome_at_close` (`open` | `cancelled` | `delivered`), and the CLI prints a one-line note to `stderr` (keeping `stdout` pure JSON) pointing to `artelctl flow confirm --help` / `artelctl flow cancel --help` when the unit was `open` at closure. Repeat an uncertain response with the same idempotency UUID and normalized payload to retrieve the original JSON receipt, including its server timestamp, even after project archival. A different payload after trimming the reason (including changing `cancel_flow`), or a fresh closure after success, returns HTTP 409.
+The owner-only `PUT /acp/v1/requests/{request}/close-external` validates the evidence and either the current block (`--block-event-id`) or—when no block is active and mandatory `revmux` review rounds are exhausted (`consumed >= effective_max`, latest round non-`passed`, zero active/blocked/pending ACP work, and zero open owner decisions)—the latest review round (`--expected-review-id`, mutually exclusive with `--block-event-id`) in one transaction. It rejects an archived project, a stale or unrelated event/review, missing or different evidence, ACP in setup or running, pending or running review, unsuperseded queued or running acceptance checks, active tech-ops, and active plan research (including queued attempts) with HTTP 409. An event for a degraded round without a blocked participant is insufficient. Supply a nonempty reason up to 8192 UTF-8 bytes after trimming. Pass optional `--cancel-flow` (`"cancel_flow": true`) on a new closure to atomically cancel the linked open flow unit accounting in the same transaction using the trimmed reason (failing closed with HTTP 409 if the request is not linked to a flow unit, is not the latest attempt, or the unit is already delivered or cancelled); without `--cancel-flow`, any linked flow unit keeps its current state (never auto-delivered), the JSON receipt records closure-time `flow_unit_id` and `flow_outcome_at_close` (`open` | `cancelled` | `delivered`), and the CLI prints a one-line note to `stderr` (keeping `stdout` pure JSON) pointing to `artelctl flow confirm --help` / `artelctl flow cancel --help` when the unit was `open` at closure. Repeat an uncertain response with the same idempotency UUID and normalized payload to retrieve the original JSON receipt, including its server timestamp, even after project archival. A different payload after trimming the reason (including changing `cancel_flow`), or a fresh closure after success, returns HTTP 409.
 
 The request moves to `closed_external`. `requests show` exposes the closure in `external_closure` and returns `result: null`. The `request_closed_external` event carries only lifecycle identifiers and time. Card, question, review and event history stays readable. Current waits and blocks stop at closure. The request moves into the TUI's read-only completed section with the label «Закрыт владельцем». Normal completion and autonomy counts, review gates, merge status and dependent delivery eligibility still require their existing evidence. The operation launches or interrupts no ACP work or review.
 

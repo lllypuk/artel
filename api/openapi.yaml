@@ -275,6 +275,59 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequestReviewPage'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/reviews/continue:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: continueWorkReview
+      description: >-
+        Owner-only explicit, bounded, audited continuation of mandatory revmux review after the
+        request review round budget is exhausted. Grants +1 extra round (capped at 3 owner grants
+        per request), optionally resolves an active review block via expected_block_event_id CAS,
+        never resets review history, never re-reviews an unchanged failed revision, and preserves
+        full mandatory revmux gate enforcement.
+      security:
+        - {OwnerBearer: []}
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, verification, reason]
+              properties:
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                verification: {type: string, minLength: 1, maxLength: 8192}
+                reason: {type: string, minLength: 1, maxLength: 8192}
+                card_versions: {type: array, uniqueItems: true, items: {type: string}}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+                expected_review_id: {$ref: '#/components/schemas/UUID'}
+                review_scope: {type: string, enum: [request, chain]}
+      responses:
+        '200':
+          description: Audited owner review grant, queued revmux review round, and updated budget
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestReviewContinueResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/reviews/budget:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getWorkReviewBudget
+      description: >-
+        Owner and coordinator read mandatory review budget usage, separation of technical failures
+        and incomplete rosters from verified verdicts, owner continuation grants, and currently
+        available next actions.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      responses:
+        '200':
+          description: Current review budget summary
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestReviewBudget'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/reviews/{review}:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkReviewID'}]
     get:
@@ -414,10 +467,13 @@ paths:
     put:
       operationId: closeExternalRequest
       description: >-
-        Owner-only closure of an in-progress request with a recorded external completion and a
-        current blocked assignment. Confirm the recorded revision and the UUID of its current
-        work_blocked event. An archived project, conflicting state, active ACP, pending or running
-        review, active acceptance checks, or active plan research (including queued attempts)
+        Owner-only closure of an in-progress request with a recorded external completion against
+        either (1) a current blocked assignment (block_event_id) or (2) an exhausted, unblocked,
+        idle mandatory review limit (expected_review_id matching the latest non-passed review round
+        with zero active, blocked, or pending scheduled work and zero open owner decisions).
+        Specify exactly one of block_event_id or expected_review_id alongside the confirmed revision.
+        An archived project, conflicting state, active ACP, pending or running review, active
+        acceptance checks, active tech-ops, or active plan research (including queued attempts)
         returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
         Surrounding whitespace is trimmed from the reason. When cancel_flow is true, the linked
@@ -436,14 +492,23 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [reason, revision, block_event_id]
-              properties:
-                reason: {type: string, minLength: 1, description: The trimmed reason must be nonempty and contain at most 8192 UTF-8 bytes}
-                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
-                block_event_id: {$ref: '#/components/schemas/UUID'}
-                cancel_flow: {type: boolean, description: Optional atomic cancellation of the linked open flow unit accounting using the trimmed reason}
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [reason, revision, block_event_id]
+                  properties:
+                    reason: {type: string, minLength: 1, description: The trimmed reason must be nonempty and contain at most 8192 UTF-8 bytes}
+                    revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                    block_event_id: {$ref: '#/components/schemas/UUID'}
+                    cancel_flow: {type: boolean, description: Optional atomic cancellation of the linked open flow unit accounting using the trimmed reason}
+                - type: object
+                  additionalProperties: false
+                  required: [reason, revision, expected_review_id]
+                  properties:
+                    reason: {type: string, minLength: 1, description: The trimmed reason must be nonempty and contain at most 8192 UTF-8 bytes}
+                    revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                    expected_review_id: {$ref: '#/components/schemas/UUID'}
+                    cancel_flow: {type: boolean, description: Optional atomic cancellation of the linked open flow unit accounting using the trimmed reason}
       responses:
         '200':
           description: Saved closure receipt
@@ -818,8 +883,12 @@ paths:
         release). Coordinator accept confirms the presented revision and current dependencies;
         coordinator rework omits revision, clears the submission and acceptance, invalidates
         accepted dependents to reverify_required, and wakes the developer; developer resubmit
-        supplies a new committed branch tip revision.
-      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+        supplies a new committed branch tip revision. On direct-mode requests whose mandatory
+        review budget is exhausted with a failed or incomplete latest review on the card's accepted
+        revision and remaining owner continuation grants, the owner may invoke review_action=rework
+        with a non-empty reason to release the review block and return the card to developer rework
+        before invoking reviews/continue on the new accepted revision.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -1186,6 +1255,71 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequestEventPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/events/deliveries:
+    get:
+      operationId: listWorkEventDeliveries
+      description: >-
+        Owner-only replay of durable autonomous request events paired with an initiator consumer's
+        explicit external delivery confirmation state, keeping internal arteld event recording
+        strictly separate from external delivery confirmation. Supports filtering by consumer
+        (required), kind (comma-separated event kinds), state (unconfirmed|confirmed|all),
+        project_id, request_id, instance_id, after, and limit. Returns 409 reset_required when
+        instance_id does not match the database or after exceeds the high-water mark.
+      security: [{owner: []}]
+      parameters:
+        - name: consumer
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/EventConsumer'}
+        - name: state
+          in: query
+          schema: {type: string, enum: [unconfirmed, confirmed, all], default: all}
+        - name: kind
+          in: query
+          schema: {type: string, minLength: 1, maxLength: 512}
+        - {name: instance_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of events with per-consumer delivery confirmation state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestEventDeliveryPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/events/{event}/confirm-delivery:
+    parameters:
+      - name: event
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/UUID'}
+    post:
+      operationId: confirmWorkEventDelivery
+      description: >-
+        Owner-only idempotent confirmation that an initiator consumer externally delivered one
+        durable autonomous request event identified by (instance_id, event_id). Repeating the
+        original POST with the same Idempotency-Key and payload replays the stored receipt
+        (already_confirmed=false). Submitting a fresh Idempotency-Key for an already-confirmed
+        (consumer, event_id) preserves the original confirmation timestamp and returns
+        already_confirmed=true, rejects conflicting delivery_ref values with 409 conflict, and
+        rejects mismatched instance_id values with 409 reset_required.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConfirmWorkRequestEventDelivery'}
+      responses:
+        '200':
+          description: Recorded or already-confirmed initiator event delivery receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestEventDeliveryConfirmation'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/stream:
     get:
@@ -4049,6 +4183,7 @@ components:
         state: {type: string, enum: [todo, in_progress, done, closed_external, rejected]}
         coordinator: {type: string, enum: [coordinator]}
         review_required: {type: boolean}
+        review_budget: {$ref: '#/components/schemas/WorkRequestReviewBudget'}
         plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
         acceptance_criteria: {$ref: '#/components/schemas/RequestAcceptanceCriteria'}
         acceptance_status: {type: string, enum: [not_required, awaiting_checks, checks_running, checks_failed, checks_unavailable, checks_passed, checks_waived]}
@@ -4071,18 +4206,31 @@ components:
           description: Read-only owner-only delivery stage projection for done requests (omitted for non-owner callers and non-done requests; never persisted in work_requests).
         created_at: {type: string, format: date-time}
     ExternalRequestClosure:
-      type: object
-      additionalProperties: false
-      required: [request_id, reason, closed_at, revision, block_event_id]
-      properties:
-        request_id: {$ref: '#/components/schemas/UUID'}
-        reason: {type: string, minLength: 1, maxLength: 8192}
-        closed_at: {type: string, format: date-time}
-        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
-        block_event_id: {$ref: '#/components/schemas/UUID'}
-        flow_unit_id: {$ref: '#/components/schemas/UUID'}
-        flow_cancelled: {type: boolean}
-        flow_outcome_at_close: {type: string, enum: [open, cancelled, delivered]}
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [request_id, reason, closed_at, revision, block_event_id]
+          properties:
+            request_id: {$ref: '#/components/schemas/UUID'}
+            reason: {type: string, minLength: 1, maxLength: 8192}
+            closed_at: {type: string, format: date-time}
+            revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+            block_event_id: {$ref: '#/components/schemas/UUID'}
+            flow_unit_id: {$ref: '#/components/schemas/UUID'}
+            flow_cancelled: {type: boolean}
+            flow_outcome_at_close: {type: string, enum: [open, cancelled, delivered]}
+        - type: object
+          additionalProperties: false
+          required: [request_id, reason, closed_at, revision, review_id]
+          properties:
+            request_id: {$ref: '#/components/schemas/UUID'}
+            reason: {type: string, minLength: 1, maxLength: 8192}
+            closed_at: {type: string, format: date-time}
+            revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+            review_id: {$ref: '#/components/schemas/UUID'}
+            flow_unit_id: {$ref: '#/components/schemas/UUID'}
+            flow_cancelled: {type: boolean}
+            flow_outcome_at_close: {type: string, enum: [open, cancelled, delivered]}
     RequestPlanApproval:
       type: object
       additionalProperties: false
@@ -4419,6 +4567,64 @@ components:
         body: {type: string}
         sources: {type: array, items: {type: string}}
         lenses: {type: array, items: {type: string}}
+    WorkRequestReviewAppliedLimits:
+      type: object
+      additionalProperties: false
+      properties:
+        timeout_seconds: {type: integer, minimum: 1}
+        idle_timeout_seconds: {type: integer, minimum: 1}
+        idle_timeout_source: {type: string, enum: [default, config, flag]}
+        hard_timeout_seconds: {type: integer, minimum: 1}
+        hard_timeout_source: {type: string, enum: [default, config, flag]}
+        max_rounds: {type: integer, minimum: 1}
+    WorkRequestReviewDiagnostic:
+      type: object
+      additionalProperties: false
+      required: [category, stage, reason_code, next_step]
+      properties:
+        category:
+          type: string
+          enum:
+            - code_findings
+            - incomplete_roster
+            - synthesis_failed
+            - find_failed
+            - verify_failed
+            - preflight_failed
+            - execution_error
+            - interrupted
+        stage:
+          type: string
+          enum: [preflight, find, synthesis, verify, report, gate, runtime]
+        reason_code:
+          type: string
+          enum:
+            - gating_findings
+            - idle_timeout
+            - hard_timeout
+            - review_timeout
+            - rate_limit
+            - degraded_sources
+            - all_sources_degraded
+            - no_structured_output
+            - invalid_report
+            - process_error
+            - signaled
+            - preflight_error
+            - round_limit_reached
+            - state_changed
+            - worker_unconfigured
+            - daemon_restart
+        applied_limits: {$ref: '#/components/schemas/WorkRequestReviewAppliedLimits'}
+        next_step:
+          type: string
+          enum:
+            - rework_and_new_revision
+            - retry_review
+            - adjust_limits_and_retry
+            - fix_config_and_retry
+            - inspect_and_retry
+            - review_round_limit_reached
     WorkRequestReview:
       type: object
       additionalProperties: false
@@ -4454,10 +4660,73 @@ components:
         findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
         open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
         findings_truncated: {type: boolean}
+        diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
         started_at: {type: string, format: date-time}
         finished_at: {type: string, format: date-time}
+    WorkRequestReviewGrant:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, grant_no, extra_rounds, target_revision, reason, granted_by, granted_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        grant_no: {type: integer, minimum: 1}
+        extra_rounds: {type: integer, enum: [1]}
+        target_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+        expected_review_id: {$ref: '#/components/schemas/UUID'}
+        reason: {type: string, minLength: 1, maxLength: 8192}
+        granted_by: {type: string, enum: [owner]}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        granted_at: {type: string, format: date-time}
+    WorkRequestReviewBudget:
+      type: object
+      additionalProperties: false
+      required: [request_id, review_required, base_max_rounds, owner_granted_rounds, max_owner_grant_rounds, owner_grants_remaining, effective_max_rounds, consumed_rounds, remaining_rounds, request_review_rounds, candidate_review_rounds, verified_passed_rounds, verified_failed_rounds, technical_error_rounds, incomplete_roster_rounds, interrupted_rounds, candidate_review_error_rounds, exhausted, available_actions, grants]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        review_required: {type: boolean}
+        base_max_rounds: {type: integer, minimum: 1, maximum: 5}
+        owner_granted_rounds: {type: integer, minimum: 0, maximum: 3}
+        max_owner_grant_rounds: {type: integer, minimum: 1}
+        owner_grants_remaining: {type: integer, minimum: 0}
+        effective_max_rounds: {type: integer, minimum: 1, maximum: 8}
+        consumed_rounds: {type: integer, minimum: 0}
+        remaining_rounds: {type: integer, minimum: 0}
+        request_review_rounds: {type: integer, minimum: 0}
+        candidate_review_rounds: {type: integer, minimum: 0}
+        active_review_id: {$ref: '#/components/schemas/UUID'}
+        verified_passed_rounds: {type: integer, minimum: 0}
+        verified_failed_rounds: {type: integer, minimum: 0}
+        technical_error_rounds: {type: integer, minimum: 0}
+        incomplete_roster_rounds: {type: integer, minimum: 0}
+        interrupted_rounds: {type: integer, minimum: 0}
+        candidate_review_error_rounds: {type: integer, minimum: 0}
+        latest_round: {type: integer, minimum: 1}
+        latest_review_id: {$ref: '#/components/schemas/UUID'}
+        latest_review_state: {type: string, enum: [pending, running, passed, failed, degraded, error, interrupted]}
+        latest_head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        latest_stop_reason: {type: string}
+        latest_verified_round: {type: integer, minimum: 1}
+        latest_verified_review_id: {$ref: '#/components/schemas/UUID'}
+        latest_verified_state: {type: string, enum: [passed, failed]}
+        latest_verified_head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        latest_verified_gating_count: {type: integer, minimum: 0}
+        exhausted: {type: boolean}
+        current_review_block_event_id: {$ref: '#/components/schemas/UUID'}
+        available_actions: {type: array, items: {type: string}}
+        unavailable_reasons: {type: object, additionalProperties: {type: string}}
+        grants: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewGrant'}}
+    WorkRequestReviewContinueResult:
+      type: object
+      additionalProperties: false
+      required: [grant, review, budget]
+      properties:
+        grant: {$ref: '#/components/schemas/WorkRequestReviewGrant'}
+        review: {$ref: '#/components/schemas/WorkRequestReview'}
+        budget: {$ref: '#/components/schemas/WorkRequestReviewBudget'}
     WorkRequestReviewPage:
       type: object
       additionalProperties: false
@@ -4545,6 +4814,7 @@ components:
         occurred_at: {type: string, format: date-time}
         block_source: {type: string, enum: [acp]}
         participant: {type: string, description: 'coordinator or an assigned card UUID'}
+        reason_code: {type: string, enum: [review_round_limit_reached], description: 'Optional machine-readable reason when direct-mode review round budget exhaustion blocks before starting a new review round'}
     WorkRequestReviewBlockedEvent:
       type: object
       additionalProperties: false
@@ -4644,6 +4914,95 @@ components:
         events: {type: array, items: {$ref: '#/components/schemas/WorkRequestEvent'}}
         next_after: {type: integer, format: int64, minimum: 0}
         has_more: {type: boolean}
+    EventConsumer:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z][a-z0-9._-]{0,63}$'
+    WorkRequestEventDelivery:
+      type: object
+      additionalProperties: false
+      required:
+        - event_id
+        - seq
+        - instance_id
+        - kind
+        - request_id
+        - project_id
+        - occurred_at
+        - delivery_key
+        - consumer
+        - delivery_state
+        - confirmed_at
+        - delivery_lag_ms
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind:
+          type: string
+          enum:
+            - decision_requested
+            - decision_answered
+            - work_blocked
+            - request_completed
+            - request_closed_external
+            - card_done
+            - plan_proposal_ready
+            - plan_approved
+            - plan_revision_requested
+            - plan_rejected
+            - plan_research_blocked
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {type: integer, format: int64, minimum: 1}
+        revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
+        participant:
+          type: string
+          pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+        review_id: {$ref: '#/components/schemas/UUID'}
+        review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+        check_run_id: {$ref: '#/components/schemas/UUID'}
+        check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
+        proposal_version: {type: integer, format: int64, minimum: 1}
+        reason_code: {type: string, minLength: 1, maxLength: 128}
+        delivery_key:
+          type: string
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        consumer: {$ref: '#/components/schemas/EventConsumer'}
+        delivery_state: {type: string, enum: [unconfirmed, confirmed]}
+        confirmed_at: {type: string, format: date-time, nullable: true}
+        delivery_ref: {type: string, maxLength: 128, pattern: '^[!-~]{0,128}$'}
+        delivery_lag_ms: {type: integer, format: int64, minimum: 0, nullable: true}
+    WorkRequestEventDeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, consumer, deliveries, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        consumer: {$ref: '#/components/schemas/EventConsumer'}
+        deliveries: {type: array, items: {$ref: '#/components/schemas/WorkRequestEventDelivery'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
+    ConfirmWorkRequestEventDelivery:
+      type: object
+      additionalProperties: false
+      required: [consumer]
+      properties:
+        consumer: {$ref: '#/components/schemas/EventConsumer'}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        delivery_ref: {type: string, maxLength: 128, pattern: '^[!-~]{0,128}$'}
+    WorkRequestEventDeliveryConfirmation:
+      type: object
+      additionalProperties: false
+      required: [delivery, already_confirmed]
+      properties:
+        delivery: {$ref: '#/components/schemas/WorkRequestEventDelivery'}
+        already_confirmed: {type: boolean}
     PutNotificationBinding:
       type: object
       additionalProperties: false
@@ -6090,7 +6449,10 @@ components:
       additionalProperties: false
       required: [kind, outcome, failure_kind, stop_reason, turn_phase, adapter, profile_key, configured_model]
       properties:
-        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked, acceptance_check_unavailable, acceptance_check_timed_out, acceptance_check_interrupted, acceptance_check_error, acceptance_check_blocked]}
+        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked, acceptance_check_failed, acceptance_check_unavailable, acceptance_check_timed_out, acceptance_check_interrupted, acceptance_check_error, acceptance_check_blocked, review_failed, review_degraded, review_error, review_interrupted, review_blocked]}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
+        event_id: {$ref: '#/components/schemas/UUID'}
+        review_id: {$ref: '#/components/schemas/UUID'}
         outcome: {$ref: '#/components/schemas/NullableString'}
         failure_kind: {$ref: '#/components/schemas/NullableString'}
         stop_reason: {$ref: '#/components/schemas/NullableString'}

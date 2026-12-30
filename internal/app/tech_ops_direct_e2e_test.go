@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -763,5 +764,155 @@ func TestDirectTodoUsesPinnedQueuedWorkspaceAfterProjectRootMove(t *testing.T) {
 	ws, ok, err := h.db.RequestWorkspace(ctx, req.ID)
 	if err != nil || !ok || ws.ProjectRoot != repoX {
 		t.Fatalf("expected request workspace rooted at pinned repoX=%q, got ws=%+v ok=%v err=%v", repoX, ws, ok, err)
+	}
+}
+
+// TestDirectExhaustedOwnerReworkUnchangedResubmitRemainsRecoverable verifies
+// Round-9 revmux finding adversarial-1: in direct mode with max_rounds=1, if
+// revision A fails review, owner invokes direct rework, and the developer
+// mistakenly resubmits unchanged revision A, stepDirectReviewGate emits a
+// review-limit block (acp/review_round_limit_reached) rather than a generic
+// plain ACP block so review-budget still advertises owner rework and the owner
+// can send the card back to rework again.
+func setupDirectExhaustedFailedReviewFixture(t *testing.T) (v44AppHarness, string, domain.Request, domain.RequestCard, string) {
+	t.Helper()
+	ctx := t.Context()
+	h := setupV44AppHarness(t, "", false)
+	repoX, headX, _ := setupTwoCommitRepoForPinTest(t)
+	revMode := domain.ReviewModeRevmux
+	receipt := mustAttachV44(t, h, AttachProjectRequest{
+		Name:         "Direct Unchanged Resubmit",
+		RootPath:     repoX,
+		ExpectedHead: headX,
+		Developer:    AttachProfileSelection{Name: "dev"},
+		Review:       &AttachProfileSelection{Name: "revmux-std"},
+		ReviewMode:   &revMode,
+	})
+	projID := receipt.Project.ID
+	policy1 := store.ReviewPolicy{MaxRounds: 1}
+	h.ws = NewRequestWorkspaces(h.db, h.dataDir)
+	h.ws.SetReviewPolicies(map[string]store.ReviewPolicy{projID: policy1})
+
+	reqRaw, err := h.db.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projID, Goal: "direct exhausted unchanged resubmit recovery", ExecutionMode: domain.ExecutionModeDirect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	_ = json.Unmarshal(reqRaw.Body, &req)
+	reqWS, err := h.ws.Prepare(ctx, req.ID, repoX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, ok, err := h.db.StartDirectRequest(ctx, req.ID)
+	if err != nil || !ok {
+		t.Fatalf("StartDirectRequest: ok=%v err=%v", ok, err)
+	}
+	mustMutateDirectMove := func(actor string, in store.RequestInput) {
+		t.Helper()
+		if _, err := h.ws.MutateRequest(ctx, store.RequestTarget{Action: "move", Actor: actor, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), in); err != nil {
+			t.Fatalf("move(%s): %v", actor, err)
+		}
+	}
+	mustMutateDirectMove(card.ID, store.RequestInput{State: "development", ExpectedVersion: 1})
+	if err := os.WriteFile(filepath.Join(reqWS.Binding.WorktreePath, "a.txt"), []byte("a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runAcceptanceTestGit(t, reqWS.Binding.WorktreePath, "add", "a.txt")
+	runAcceptanceTestGit(t, reqWS.Binding.WorktreePath, "commit", "-m", "commit A")
+	shaA := strings.TrimSpace(runAcceptanceTestGit(t, reqWS.Binding.WorktreePath, "rev-parse", "HEAD"))
+	mustMutateDirectMove(card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: shaA})
+	if ok, err := h.db.DirectAcceptCard(ctx, req.ID, card.ID, 3, shaA, nil); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard 1: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := h.db.DirectStartFinalReview(ctx, req.ID, shaA, []domain.VerifiedCard{{CardID: card.ID, Version: 4, Revision: shaA}}, policy1, nil); err != nil || !ok {
+		t.Fatalf("DirectStartFinalReview: ok=%v err=%v", ok, err)
+	}
+	claimed, err := h.db.ClaimReview(ctx, projID, 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimReview: %+v %v", claimed, err)
+	}
+	exit1 := 1
+	if _, err := h.db.FinishReview(ctx, claimed, store.ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 1,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.DirectBlockRequest(ctx, req.ID, card.ID, 4, shaA, domain.RequestBlockSourceReview, "direct review failed at limit 1"); err != nil {
+		t.Fatal(err)
+	}
+	return h, projID, req, card, shaA
+}
+
+func TestDirectExhaustedOwnerReworkUnchangedResubmitRemainsRecoverable(t *testing.T) {
+	ctx := t.Context()
+	h, projID, req, card, shaA := setupDirectExhaustedFailedReviewFixture(t)
+
+	// Owner invokes direct rework -> developer resubmits the UNCHANGED failed shaA.
+	if _, err := h.ws.MutateRequest(ctx, store.RequestTarget{Action: "move", Actor: domain.RequestOwner, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 4, Reason: "fix revmux finding",
+	}); err != nil {
+		t.Fatalf("owner rework 1: %v", err)
+	}
+	devClaim, err := h.db.ClaimACP(ctx, projID)
+	if err != nil || devClaim == nil || devClaim.Participant != card.ID {
+		t.Fatalf("ClaimACP dev: %+v %v", devClaim, err)
+	}
+	if err := h.db.StartACPPrompt(ctx, devClaim, "sess-unchanged", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ws.MutateRequest(ctx, store.RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), store.RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: 5, Revision: shaA,
+	}); err != nil {
+		t.Fatalf("resubmit unchanged shaA: %v", err)
+	}
+	if err := h.db.FinishACP(ctx, devClaim, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct orchestrator accepts shaA (v7) and hits handleDirectUnchangedPriorReviewRevision at maxRounds=1.
+	snap := h.rt.Snapshot()
+	projCfg := snap.Resolved.Config.Projects[projID]
+	projCfg.Review = &acp.ReviewConfig{MaxRounds: 1}
+	workers := &ACPWorkers{Runtime: h.rt, Database: h.db, Paths: h.paths, Workspaces: h.ws}
+	if progressed, err := workers.stepDirectProjectRequests(ctx, snap, projID, projCfg, h.ws, nil); err != nil || !progressed {
+		t.Fatalf("step 1 (accept unchanged shaA): progressed=%v err=%v", progressed, err)
+	}
+	if progressed, err := workers.stepDirectProjectRequests(ctx, snap, projID, projCfg, h.ws, nil); err != nil || !progressed {
+		t.Fatalf("step 2 (block unchanged shaA at review limit): progressed=%v err=%v", progressed, err)
+	}
+
+	// Resulting block MUST be review_round_limit_reached, review-budget MUST advertise owner rework (not review_continue),
+	// and owner MUST be able to invoke rework again cleanly!
+	assertDirectUnchangedExhaustedBlockRecoverable(t, h, req.ID, card.ID)
+}
+
+func assertDirectUnchangedExhaustedBlockRecoverable(t *testing.T, h v44AppHarness, reqID, cardID string) {
+	t.Helper()
+	ctx := t.Context()
+	evPage, err := h.db.RequestEvents(ctx, store.RequestEventQuery{RequestID: reqID})
+	if err != nil || len(evPage.Events) == 0 {
+		t.Fatalf("RequestEvents: %+v %v", evPage, err)
+	}
+	lastEv := evPage.Events[len(evPage.Events)-1]
+	if lastEv.Kind != domain.RequestEventWorkBlocked || lastEv.BlockSource != domain.RequestBlockSourceACP || lastEv.ReasonCode != domain.RequestBlockReasonReviewRoundLimit {
+		t.Fatalf("expected acp/review_round_limit_reached block on unchanged exhausted resubmit, got %+v", lastEv)
+	}
+	rawBudget, err := h.ws.ReadRequest(ctx, store.RequestTarget{Action: "review-budget", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := rawBudget.(domain.RequestReviewBudget)
+	if !slices.Contains(budget.AvailableActions, "owner_rework_card_before_review_continue") ||
+		slices.Contains(budget.AvailableActions, "owner_review_continue_on_new_revision") ||
+		budget.CurrentReviewBlockEventID != lastEv.EventID {
+		t.Fatalf("unexpected budget after unchanged exhausted resubmit: %+v", budget)
+	}
+	if _, err := h.ws.MutateRequest(ctx, store.RequestTarget{Action: "move", Actor: domain.RequestOwner, RequestID: reqID, CardID: cardID}, uuid.NewV4().String(), store.RequestInput{
+		State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: 7, Reason: "commit a new fix SHA",
+	}); err != nil {
+		t.Fatalf("owner rework 2 after unchanged resubmit must succeed: %v", err)
 	}
 }

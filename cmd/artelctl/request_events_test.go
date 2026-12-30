@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -655,7 +656,7 @@ func assertWatchUntilAttentionErrors(t *testing.T, h *restartableEventHarness, r
 	}
 	h.callCLI(1, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--cursor-file", aheadCursor, "--until", "attention")
 	afterReset, exists, err := requestevents.LoadCursor(aheadCursor)
-	if err != nil || !exists || afterReset != aheadState {
+	if err != nil || !exists || !reflect.DeepEqual(afterReset, aheadState) {
 		t.Fatalf("cursor mutated on reset_required: %+v exists=%v err=%v", afterReset, exists, err)
 	}
 
@@ -895,4 +896,163 @@ func TestRequestsWatchCLIExitsResetRequiredOnDatabaseAndPortChange(t *testing.T)
 	if err := cursorLock.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func createProjectAndStartReqForWatch(t *testing.T, h *restartableEventHarness, name, goal string) (projID, reqID string) {
+	t.Helper()
+	repoDir := filepath.Join(t.TempDir(), name)
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initCLIGitRepo(t, repoDir)
+	projRes, err := app.New(h.store).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &name, RootPath: &repoDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", goal)), &req); err != nil {
+		t.Fatal(err)
+	}
+	coord := filepath.Join(filepath.Dir(h.tokenPath), name+".grant")
+	h.callCLI(0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req.ID, "--participant", "coordinator", "--output", coord)
+	_ = decodeCLIRequest(t, h.callCLI(0, "start", "--endpoint", h.srv.URL, "--agent-file", coord))
+	return proj.ID, req.ID
+}
+
+func emitACPBlockOnStore(t *testing.T, s *store.Store, projectID, reason string) {
+	t.Helper()
+	a, err := s.ClaimACP(t.Context(), projectID)
+	if err != nil || a == nil {
+		t.Fatalf("ClaimACP(%s): %+v %v", projectID, a, err)
+	}
+	if err := s.FinishACP(t.Context(), a, reason); err != nil {
+		t.Fatalf("FinishACP(%s): %v", projectID, err)
+	}
+}
+
+func resumeAndReblockOffline(t *testing.T, h *restartableEventHarness, projA, reqA string) {
+	t.Helper()
+	h.stopStore()
+	offlineStore, err := store.Open(t.Context(), h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := offlineStore.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqA, Actor: domain.RequestOwner, Action: "message",
+	}, uuid.NewV4().String(), store.RequestInput{Recipient: domain.Coordinator, Text: "addressed resume"}); err != nil {
+		t.Fatal(err)
+	}
+	emitACPBlockOnStore(t, offlineStore, projA, "radzu stall 2 after resume")
+	if err := offlineStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.startStore()
+}
+
+func assertConsumerDedupReplayFromZero(t *testing.T, h *restartableEventHarness, wantFirstID, wantSecondID string) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	watchCtx, cancelWatch := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelWatch()
+	var watchErr bytes.Buffer
+	watchDone := make(chan int, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		watchDone <- runRequestWatch(watchCtx, []string{
+			"--endpoint", h.srv.URL,
+			"--token-file", h.tokenPath,
+			"--kind", domain.RequestEventWorkBlocked,
+			"--consumer", "leadmes",
+			"--after", "0",
+		}, pw, &watchErr)
+	}()
+	reader := bufio.NewScanner(pr)
+	replay1 := readCLIEventLine(t, reader)
+	replay2 := readCLIEventLine(t, reader)
+	if replay1.EventID != wantFirstID || replay2.EventID != wantSecondID {
+		t.Fatalf("consumer dedup replay got [%+v, %+v], want [%s, %s]", replay1, replay2, wantFirstID, wantSecondID)
+	}
+	cancelWatch()
+	if code := <-watchDone; code != 0 {
+		t.Fatalf("replay watch exited with %d stderr=%q", code, watchErr.String())
+	}
+	_ = pr.Close()
+}
+
+func TestRequestEventDeliveryWatchReconnectParallelProjectsAndReblock(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h := newRestartableEventHarness(t)
+	projA, reqA := createProjectAndStartReqForWatch(t, h, "radzu", "Radzu #87")
+	projB, reqB := createProjectAndStartReqForWatch(t, h, "inspect", "Inspect #88")
+
+	// Emit non-block events on Project A so --kind work_blocked filtering is exercised.
+	coordA := filepath.Join(filepath.Dir(h.tokenPath), "radzu.grant")
+	var dec domain.RequestDecision
+	if err := json.Unmarshal([]byte(h.callCLI(0, "ask", "--endpoint", h.srv.URL, "--agent-file", coordA, "--question", "Ignore?", "--scope", "radzu", "--option", "a", "--option", "b", "--recommendation", "a")), &dec); err != nil {
+		t.Fatal(err)
+	}
+	h.callCLI(0, "answer", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqA, "--decision", dec.ID, "--choice", "a")
+	emitACPBlockOnStore(t, h.store, projA, "radzu stall 1")
+	emitACPBlockOnStore(t, h.store, projB, "inspect stall 1")
+
+	cursorPath := filepath.Join(t.TempDir(), "leadmes-priv", "cursor.json")
+	pr, pw := io.Pipe()
+	watchCtx, cancelWatch := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelWatch()
+	var watchErr bytes.Buffer
+	watchDone := make(chan int, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		watchDone <- runRequestWatch(watchCtx, []string{
+			"--endpoint", h.srv.URL,
+			"--token-file", h.tokenPath,
+			"--kind", domain.RequestEventWorkBlocked,
+			"--consumer", "leadmes",
+			"--cursor-file", cursorPath,
+		}, pw, &watchErr)
+	}()
+
+	reader := bufio.NewScanner(pr)
+	evA1 := readCLIEventLine(t, reader)
+	evB1 := readCLIEventLine(t, reader)
+	if evA1.Kind != domain.RequestEventWorkBlocked || evA1.ProjectID != projA || evA1.RequestID != reqA ||
+		evB1.Kind != domain.RequestEventWorkBlocked || evB1.ProjectID != projB || evB1.RequestID != reqB {
+		t.Fatalf("unexpected initial parallel work_blocked events: %+v, %+v", evA1, evB1)
+	}
+
+	// Confirm ONLY Project A delivery via CLI; reconciliation query leaves ONLY Project B unconfirmed.
+	confOut := h.callCLI(0, "confirm-event-delivery",
+		"--endpoint", h.srv.URL, "--token-file", h.tokenPath,
+		"--event", evA1.EventID, "--consumer", "leadmes", "--instance-id", evA1.InstanceID, "--delivery-ref", "tg:chat:101")
+	var conf domain.EventDeliveryConfirmation
+	if err := json.Unmarshal([]byte(confOut), &conf); err != nil || conf.AlreadyConfirmed || conf.Delivery.DeliveryState != domain.EventDeliveryStateConfirmed {
+		t.Fatalf("unexpected confirm-event-delivery output: %s (%v)", confOut, err)
+	}
+	unconfOut := h.callCLI(0, "event-deliveries",
+		"--endpoint", h.srv.URL, "--token-file", h.tokenPath,
+		"--consumer", "leadmes", "--kind", domain.RequestEventWorkBlocked, "--state", domain.EventDeliveryStateUnconfirmed)
+	var unconfPage store.RequestEventDeliveryPage
+	if err := json.Unmarshal([]byte(unconfOut), &unconfPage); err != nil || len(unconfPage.Deliveries) != 1 || unconfPage.Deliveries[0].EventID != evB1.EventID {
+		t.Fatalf("expected only projB unconfirmed, got %s (%v)", unconfOut, err)
+	}
+
+	// Restart daemon while Project A resumes and blocks AGAIN -> live watcher reconnects and emits evA2.
+	resumeAndReblockOffline(t, h, projA, reqA)
+	evA2 := readCLIEventLine(t, reader)
+	if evA2.Kind != domain.RequestEventWorkBlocked || evA2.ProjectID != projA || evA2.RequestID != reqA || evA2.EventID == evA1.EventID || evA2.Seq <= evB1.Seq {
+		t.Fatalf("expected distinct re-block event after reconnect, got %+v (first=%+v)", evA2, evA1)
+	}
+	cancelWatch()
+	if code := <-watchDone; code != 0 {
+		t.Fatalf("watch exited with %d stderr=%q", code, watchErr.String())
+	}
+	_ = pr.Close()
+
+	assertConsumerDedupReplayFromZero(t, h, evB1.EventID, evA2.EventID)
 }

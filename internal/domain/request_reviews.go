@@ -65,6 +65,43 @@ type RequestReviewOpenQuestion struct {
 	Lenses   []string `json:"lenses,omitempty"`
 }
 
+// RequestReviewDiagnosticCategory distinguishes code findings from revmux
+// pipeline stage failures, incomplete rosters, preflight errors, and restarts.
+type RequestReviewDiagnosticCategory string
+
+const (
+	RequestReviewDiagnosticCodeFindings     RequestReviewDiagnosticCategory = "code_findings"
+	RequestReviewDiagnosticIncompleteRoster RequestReviewDiagnosticCategory = "incomplete_roster"
+	RequestReviewDiagnosticSynthesisFailed  RequestReviewDiagnosticCategory = "synthesis_failed"
+	RequestReviewDiagnosticFindFailed       RequestReviewDiagnosticCategory = "find_failed"
+	RequestReviewDiagnosticVerifyFailed     RequestReviewDiagnosticCategory = "verify_failed"
+	RequestReviewDiagnosticPreflightFailed  RequestReviewDiagnosticCategory = "preflight_failed"
+	RequestReviewDiagnosticExecutionError   RequestReviewDiagnosticCategory = "execution_error"
+	RequestReviewDiagnosticInterrupted      RequestReviewDiagnosticCategory = "interrupted"
+)
+
+// RequestReviewAppliedLimits records the effective timeout and round limits
+// applied during one revmux review round.
+type RequestReviewAppliedLimits struct {
+	TimeoutSeconds     int    `json:"timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int    `json:"idle_timeout_seconds,omitempty"`
+	IdleTimeoutSource  string `json:"idle_timeout_source,omitempty"`
+	HardTimeoutSeconds int    `json:"hard_timeout_seconds,omitempty"`
+	HardTimeoutSource  string `json:"hard_timeout_source,omitempty"`
+	MaxRounds          int    `json:"max_rounds,omitempty"`
+}
+
+// RequestReviewDiagnostic holds privacy-safe structured diagnostics for a
+// non-passed revmux review round, distinguishing stage, reason, applied limits,
+// and allowed next step without exposing raw stderr or untrusted text.
+type RequestReviewDiagnostic struct {
+	Category      RequestReviewDiagnosticCategory `json:"category"`
+	Stage         string                          `json:"stage"`
+	ReasonCode    string                          `json:"reason_code"`
+	AppliedLimits *RequestReviewAppliedLimits     `json:"applied_limits,omitempty"`
+	NextStep      string                          `json:"next_step"`
+}
+
 // RequestReview records one revmux review round for an autonomous request,
 // bound to its pinned base revision, target tip revision, card versions, and
 // coordinator verification summary.
@@ -90,6 +127,7 @@ type RequestReview struct {
 	Findings          []RequestReviewFinding      `json:"findings"`
 	OpenQuestions     []RequestReviewOpenQuestion `json:"open_questions,omitempty"`
 	FindingsTruncated bool                        `json:"findings_truncated,omitempty"`
+	Diagnostic        *RequestReviewDiagnostic    `json:"diagnostic,omitempty"`
 	StopReason        string                      `json:"stop_reason,omitempty"`
 	CreatedAt         string                      `json:"created_at"`
 	StartedAt         string                      `json:"started_at,omitempty"`
@@ -170,4 +208,78 @@ type RequestReviewMetricsRecord struct {
 	BaseRevision string                 `json:"base_revision"`
 	HeadRevision string                 `json:"head_revision"`
 	Telemetry    RequestReviewTelemetry `json:"telemetry"`
+}
+
+const (
+	// MaxReviewBaseMaxRounds is the maximum project-configured base round budget.
+	MaxReviewBaseMaxRounds = 5
+	// MaxOwnerReviewExtraRounds caps explicit owner-authorized extra review rounds
+	// granted on a single request after exhausting the base review budget.
+	MaxOwnerReviewExtraRounds = 3
+	// MaxEffectiveReviewMaxRounds is the absolute per-request ceiling including
+	// explicit owner continuation grants.
+	MaxEffectiveReviewMaxRounds = MaxReviewBaseMaxRounds + MaxOwnerReviewExtraRounds
+)
+
+// RequestReviewGrant records one explicit, bounded, owner-authorized extra
+// mandatory review round granted for a specific target revision without
+// resetting history or weakening the revmux gate.
+type RequestReviewGrant struct {
+	ID                   string `json:"id"`
+	RequestID            string `json:"request_id"`
+	GrantNo              int    `json:"grant_no"`
+	ExtraRounds          int    `json:"extra_rounds"`
+	TargetRevision       string `json:"target_revision"`
+	ExpectedBlockEventID string `json:"expected_block_event_id,omitempty"`
+	ExpectedReviewID     string `json:"expected_review_id,omitempty"`
+	Reason               string `json:"reason"`
+	GrantedBy            string `json:"granted_by"`
+	ReviewID             string `json:"review_id,omitempty"`
+	GrantedAt            string `json:"granted_at"`
+}
+
+// RequestReviewBudget separates mandatory review budget consumption and
+// technical/incomplete rounds from verified review verdicts without conflating
+// findings counts across rounds, and reports remaining capacity and actions.
+type RequestReviewBudget struct {
+	RequestID                  string               `json:"request_id"`
+	ReviewRequired             bool                 `json:"review_required"`
+	BaseMaxRounds              int                  `json:"base_max_rounds"`
+	OwnerGrantedRounds         int                  `json:"owner_granted_rounds"`
+	MaxOwnerGrantRounds        int                  `json:"max_owner_grant_rounds"`
+	OwnerGrantsRemaining       int                  `json:"owner_grants_remaining"`
+	EffectiveMaxRounds         int                  `json:"effective_max_rounds"`
+	ConsumedRounds             int                  `json:"consumed_rounds"`
+	RemainingRounds            int                  `json:"remaining_rounds"`
+	RequestReviewRounds        int                  `json:"request_review_rounds"`
+	CandidateReviewRounds      int                  `json:"candidate_review_rounds"`
+	ActiveReviewID             string               `json:"active_review_id,omitempty"`
+	VerifiedPassedRounds       int                  `json:"verified_passed_rounds"`
+	VerifiedFailedRounds       int                  `json:"verified_failed_rounds"`
+	TechnicalErrorRounds       int                  `json:"technical_error_rounds"`
+	IncompleteRosterRounds     int                  `json:"incomplete_roster_rounds"`
+	InterruptedRounds          int                  `json:"interrupted_rounds"`
+	CandidateReviewErrorRounds int                  `json:"candidate_review_error_rounds"`
+	LatestRound                int                  `json:"latest_round,omitempty"`
+	LatestReviewID             string               `json:"latest_review_id,omitempty"`
+	LatestReviewState          RequestReviewState   `json:"latest_review_state,omitempty"`
+	LatestHeadRevision         string               `json:"latest_head_revision,omitempty"`
+	LatestStopReason           string               `json:"latest_stop_reason,omitempty"`
+	LatestVerifiedRound        int                  `json:"latest_verified_round,omitempty"`
+	LatestVerifiedReviewID     string               `json:"latest_verified_review_id,omitempty"`
+	LatestVerifiedState        RequestReviewState   `json:"latest_verified_state,omitempty"`
+	LatestVerifiedHeadRevision string               `json:"latest_verified_head_revision,omitempty"`
+	LatestVerifiedGatingCount  *int                 `json:"latest_verified_gating_count,omitempty"`
+	Exhausted                  bool                 `json:"exhausted"`
+	CurrentReviewBlockEventID  string               `json:"current_review_block_event_id,omitempty"`
+	AvailableActions           []string             `json:"available_actions"`
+	UnavailableReasons         map[string]string    `json:"unavailable_reasons,omitempty"`
+	Grants                     []RequestReviewGrant `json:"grants"`
+}
+
+// RequestReviewContinueResult is returned by POST /acp/v1/requests/{id}/reviews/continue.
+type RequestReviewContinueResult struct {
+	Grant  RequestReviewGrant  `json:"grant"`
+	Review RequestReview       `json:"review"`
+	Budget RequestReviewBudget `json:"budget"`
 }

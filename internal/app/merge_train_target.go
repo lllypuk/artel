@@ -416,15 +416,7 @@ func (r *TrustedMergeTrainReviewRunner) RunMergeTrainReview(ctx context.Context,
 		}
 		return c.Err()
 	}
-	res := runRevmux(runCtx, revmuxrun.Config{
-		Binary:       cfg.Binary,
-		ConfigDir:    cfg.ConfigDir,
-		Home:         cfg.Home,
-		PathDirs:     cfg.PathDirs,
-		Timeout:      timeout,
-		AgyBin:       cfg.AgyBin,
-		CodexSandbox: cfg.CodexSandbox,
-	}, revmuxrun.RunInput{
+	res := runRevmux(runCtx, buildRevmuxRunConfig(cfg, timeout), revmuxrun.RunInput{
 		RequestID:      req.RequestID,
 		Branch:         req.DeliveryBranch,
 		BaseRevision:   req.BaseRevision,

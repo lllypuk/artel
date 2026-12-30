@@ -211,30 +211,34 @@ type Usage struct {
 // observed during a single ACP turn execution.
 type TurnObservation struct {
 	SessionInfo
-	StopReason               *string
-	FailureKind              string
-	FailureStage             string
-	RPCCode                  *int
-	RPCErrorCategory         string
-	SetupRetryable           bool
-	SetupMissingModelOption  bool
-	PromptStarted            bool
-	PromptFinished           bool
-	Usage                    Usage
-	PrePromptSessionCost     *Cost
-	SessionCost              *Cost
-	ExplicitTurnCost         bool
-	HandoffClearance         HandoffClearance
-	ArtelTransport           string
-	LoadFallback             bool
-	PermissionApprovals      int
-	PermissionDenials        int
-	PermissionConnectDenials int
-	PermissionPromptDenials  int
-	PermissionDeniedArtelMCP int
-	PermissionDeniedNonArtel int
-	MCPAttached              bool
-	setupTransportClosed     bool
+	StopReason                *string
+	FailureKind               string
+	FailureStage              string
+	RPCCode                   *int
+	RPCErrorCategory          string
+	SetupRetryable            bool
+	SetupMissingModelOption   bool
+	PromptStarted             bool
+	PromptFinished            bool
+	Usage                     Usage
+	PrePromptSessionCost      *Cost
+	SessionCost               *Cost
+	ExplicitTurnCost          bool
+	HandoffClearance          HandoffClearance
+	ArtelTransport            string
+	LoadFallback              bool
+	PermissionApprovals       int
+	PermissionDenials         int
+	PermissionConnectDenials  int
+	PermissionPromptDenials   int
+	PermissionDeniedArtelMCP  int
+	PermissionDeniedNonArtel  int
+	AdapterPermissionDenials  int
+	AdapterPermissionTimeouts int
+	ToolCallsObserved         int
+	FailedToolCalls           int
+	MCPAttached               bool
+	setupTransportClosed      bool
 }
 
 // SafeMeta extracts only privacy-safe profile metadata for persistence.

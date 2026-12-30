@@ -391,3 +391,84 @@ func TestRound4RejectsMissingOrNullUsageWhilePreservingMeasuredZero(t *testing.T
 		t.Fatalf("genuine measured zero returns not preserved: %+v", rep.Totals)
 	}
 }
+
+// TestReviewDiagnosticStrictImportSingleAndPaged verifies that exported
+// domain.RequestReview records carrying structured diagnostic payloads
+// (synthesis_failed, incomplete_roster, code_findings, etc.) decode cleanly
+// under strict DisallowUnknownFields in both single-review and paginated files.
+func TestReviewDiagnosticStrictImportSingleAndPaged(t *testing.T) {
+	reqID := "78787878-1111-4111-8111-111111111111"
+	exitCode := 2
+	synthErr := domain.RequestReview{
+		ID: "78787878-aaaa-4111-8111-111111111111", RequestID: reqID, Round: 1, Cycle: 1,
+		RevmuxTask: "t", RevmuxRun: "r1", Profile: "hybrid", State: domain.RequestReviewError,
+		BaseRevision: "0001", HeadRevision: "0002", Cards: []domain.VerifiedCard{}, Verification: "v",
+		RequestedBy: "coordinator", ExitCode: &exitCode, GatePassed: false, GatingCount: 0,
+		Sources:  &domain.RequestReviewSources{Expected: 4, Reported: 4, Degraded: []string{}},
+		Findings: []domain.RequestReviewFinding{},
+		Diagnostic: &domain.RequestReviewDiagnostic{
+			Category:   domain.RequestReviewDiagnosticSynthesisFailed,
+			Stage:      "synthesis",
+			ReasonCode: "idle_timeout",
+			AppliedLimits: &domain.RequestReviewAppliedLimits{
+				TimeoutSeconds:     900,
+				IdleTimeoutSeconds: 360,
+				IdleTimeoutSource:  "flag",
+				HardTimeoutSeconds: 900,
+				HardTimeoutSource:  "config",
+				MaxRounds:          5,
+			},
+			NextStep: "retry_review_with_higher_idle_timeout",
+		},
+		StopReason: "revmux synthesis failed (idle_timeout)",
+		CreatedAt:  "2026-12-30T10:00:00Z", StartedAt: "2026-12-30T10:00:05Z", FinishedAt: "2026-12-30T10:02:07Z",
+	}
+	degraded := domain.RequestReview{
+		ID: "78787878-bbbb-4111-8111-111111111111", RequestID: reqID, Round: 2, Cycle: 1,
+		RevmuxTask: "t", RevmuxRun: "r2", Profile: "hybrid-final", State: domain.RequestReviewDegraded,
+		BaseRevision: "0001", HeadRevision: "0002", Cards: []domain.VerifiedCard{}, Verification: "v",
+		RequestedBy: "coordinator", GatePassed: false, GatingCount: 0,
+		Sources:  &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"bugs+impl"}},
+		Findings: []domain.RequestReviewFinding{},
+		Diagnostic: &domain.RequestReviewDiagnostic{
+			Category:   domain.RequestReviewDiagnosticIncompleteRoster,
+			Stage:      "find",
+			ReasonCode: "degraded_sources",
+			NextStep:   "retry_review_for_complete_roster",
+		},
+		CreatedAt: "2026-12-30T10:05:00Z", StartedAt: "2026-12-30T10:05:05Z", FinishedAt: "2026-12-30T10:11:05Z",
+	}
+
+	// 1. Single-review JSON export (`artelctl requests review --json`)
+	singleDir := t.TempDir()
+	writeJSONFile(t, filepath.Join(singleDir, "single.json"), synthErr)
+	dsSingle, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{singleDir}})
+	if err != nil {
+		t.Fatalf("single review with diagnostic failed strict import: %v", err)
+	}
+	if len(dsSingle.Artifacts) != 1 || len(dsSingle.Artifacts[0].Reviews) != 1 ||
+		dsSingle.Artifacts[0].Reviews[0].Diagnostic == nil ||
+		dsSingle.Artifacts[0].Reviews[0].Diagnostic.Category != "synthesis_failed" ||
+		dsSingle.Artifacts[0].Reviews[0].Diagnostic.AppliedLimits == nil ||
+		dsSingle.Artifacts[0].Reviews[0].Diagnostic.AppliedLimits.IdleTimeoutSeconds != 360 {
+		t.Fatalf("single review diagnostic not preserved: %+v", dsSingle.Artifacts)
+	}
+
+	// 2. Paginated reviews JSON export (`artelctl requests reviews --json`)
+	raw1, err := json.Marshal(synthErr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := json.Marshal(degraded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageDir := t.TempDir()
+	writeJSONFile(t, filepath.Join(pageDir, "reviews-page.json"), store.RequestPage{
+		Items: []json.RawMessage{raw1, raw2}, NextAfter: 0,
+	})
+	rep := loadAndAnalyzeDir(t, pageDir)
+	if len(rep.Requests) != 1 || rep.Totals.RevmuxRounds == nil || *rep.Totals.RevmuxRounds != 2 {
+		t.Fatalf("paged reviews with diagnostic failed analysis: reqs=%d totals=%+v", len(rep.Requests), rep.Totals)
+	}
+}

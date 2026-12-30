@@ -60,7 +60,8 @@ type ExternalRequestClosure struct {
 	Reason             string `json:"reason"`
 	ClosedAt           string `json:"closed_at"`
 	Revision           string `json:"revision"`
-	BlockEventID       string `json:"block_event_id"`
+	BlockEventID       string `json:"block_event_id,omitempty"`
+	ReviewID           string `json:"review_id,omitempty"`
 	FlowUnitID         string `json:"flow_unit_id,omitempty"`
 	FlowCancelled      bool   `json:"flow_cancelled,omitempty"`
 	FlowOutcomeAtClose string `json:"flow_outcome_at_close,omitempty"`
@@ -133,6 +134,7 @@ type Request struct {
 	State                 string                         `json:"state"`
 	Coordinator           string                         `json:"coordinator"`
 	ReviewRequired        bool                           `json:"review_required"`
+	ReviewBudget          *RequestReviewBudget           `json:"review_budget,omitempty"`
 	PlanApproval          *RequestPlanApproval           `json:"plan_approval,omitempty"`
 	AcceptanceCriteria    *RequestAcceptanceCriteria     `json:"acceptance_criteria,omitempty"`
 	AcceptanceStatus      RequestAcceptanceStatus        `json:"acceptance_status,omitempty"`

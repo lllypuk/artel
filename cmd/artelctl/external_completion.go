@@ -27,6 +27,7 @@ type externalCompletionCLIOptions struct {
 	requestKey       string
 	reason           string
 	blockEventID     string
+	expectedReviewID string
 	cancelFlow       bool
 }
 
@@ -90,7 +91,8 @@ func parseExternalCompletionFlags(command string, args []string, out io.Writer) 
 	fs.StringVar(&opts.revision, "revision", "", "claimed full lowercase hex Git SHA (40 or 64 chars; syntax-checked only)")
 	if command == "close-external" {
 		fs.StringVar(&opts.reason, "reason", "", "owner's reason for closure (required)")
-		fs.StringVar(&opts.blockEventID, "block-event-id", "", "UUID of the current work_blocked event (required)")
+		fs.StringVar(&opts.blockEventID, "block-event-id", "", "UUID of the current work_blocked event (mutually exclusive with --expected-review-id)")
+		fs.StringVar(&opts.expectedReviewID, "expected-review-id", "", "UUID of the latest non-passed review for an unblocked idle request at review round limit (mutually exclusive with --block-event-id)")
 		fs.BoolVar(&opts.cancelFlow, "cancel-flow", false, "atomically cancel the linked open flow unit accounting using --reason")
 	} else {
 		fs.StringVar(&opts.assistanceSource, "assistance-source", "", "claimed assistance source (human|initiator_agent|unknown; defaults to unknown)")
@@ -101,7 +103,7 @@ func parseExternalCompletionFlags(command string, args []string, out io.Writer) 
 		w := fs.Output()
 		_, _ = fmt.Fprintln(w, "Usage: artelctl requests "+command+" [flags]")
 		if command == "close-external" {
-			_, _ = fmt.Fprintln(w, "Owner-only: close a stopped request against its recorded external completion and current block.")
+			_, _ = fmt.Fprintln(w, "Owner-only: close a stopped request against its recorded external completion and either a current block (--block-event-id) or exhausted review limit (--expected-review-id).")
 		} else {
 			_, _ = fmt.Fprintln(w, "Owner-only: record a single attestation that a request was finished outside Artel.")
 			_, _ = fmt.Fprintln(w, "Does not run Git, verify publication, alter request state, lift blocks, wake agents, or change autonomy metrics.")

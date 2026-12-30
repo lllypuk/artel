@@ -97,6 +97,9 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 }
 
 func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
+	if rv.Diagnostic != nil && rv.Diagnostic.NextStep == "review_round_limit_reached" {
+		return true
+	}
 	if strings.Contains(rv.StopReason, "review round limit") || strings.Contains(rv.StopReason, "round limit") {
 		return true
 	}

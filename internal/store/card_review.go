@@ -65,32 +65,40 @@ func moveRequiresTip(req domain.Request, actor, fromState string, in RequestInpu
 	return actor != domain.Coordinator && in.State == "review"
 }
 
-func (t *requestTx) validateReviewFlowMove(c domain.RequestCard, in RequestInput) ([]domain.CardDependencyAcceptance, error) {
+func (t *requestTx) validateReviewFlowMoveWithPolicy(c domain.RequestCard, in RequestInput, policy *ReviewPolicy) ([]domain.CardDependencyAcceptance, string, error) {
 	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := validateReviewFlowStageAndAction(c.State, in); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if !domain.CanPerformReviewFlowMove(c.State, in.State, in.ReviewAction) {
-		return nil, domain.Conflict("card transition unavailable")
+		return nil, "", domain.Conflict("card transition unavailable")
 	}
-	if err := t.validateReviewFlowRoleAndReason(c.State, in); err != nil {
-		return nil, err
+	directBlockEventID := ""
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner {
+		blkID, err := t.validateDirectOwnerReviewReworkTx(c, in, policy)
+		if err != nil {
+			return nil, "", err
+		}
+		directBlockEventID = blkID
+	} else if err := t.validateReviewFlowRoleAndReason(c.State, in); err != nil {
+		return nil, "", err
 	}
 	if c.InConsultation() {
-		return nil, domain.Conflict("card requires coordinator approval after planning consultation")
+		return nil, "", domain.Conflict("card requires coordinator approval after planning consultation")
 	}
 	if err := validateReviewFlowCardStatus(c, in); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := validateReviewFlowRevision(c, in); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if in.ReviewAction == domain.CardReviewActionRework {
-		return nil, nil
+		return nil, directBlockEventID, nil
 	}
-	return t.requireDependenciesAccepted(c.DependsOn)
+	deps, err := t.requireDependenciesAccepted(c.DependsOn)
+	return deps, directBlockEventID, err
 }
 
 func validateReviewFlowStageAndAction(from string, in RequestInput) error {
@@ -291,7 +299,11 @@ func (t *requestTx) requireDependenciesAccepted(dependsOn []string) ([]domain.Ca
 }
 
 func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard *RequestCommitGuard) (domain.RequestCard, error) {
-	deps, err := t.validateReviewFlowMove(c, in)
+	var policy *ReviewPolicy
+	if guard != nil {
+		policy = guard.ReviewPolicy
+	}
+	deps, directBlockEventID, err := t.validateReviewFlowMoveWithPolicy(c, in, policy)
 	if err != nil {
 		return domain.RequestCard{}, err
 	}
@@ -322,6 +334,11 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 	}
 	if in.ReviewAction == domain.CardReviewActionRework && wasAccepted {
 		if err := t.invalidateDependentCardsTx(c.ID); err != nil {
+			return domain.RequestCard{}, err
+		}
+	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner && in.ReviewAction == domain.CardReviewActionRework {
+		if err := t.releaseDirectReviewBlockForOwnerReworkTx(c.ID, directBlockEventID, in.Reason); err != nil {
 			return domain.RequestCard{}, err
 		}
 	}

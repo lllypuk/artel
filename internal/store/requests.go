@@ -65,6 +65,8 @@ type RequestInput struct {
 	Summary                string                       `json:"summary,omitempty"`
 	RetryOf                string                       `json:"retry_of,omitempty"`
 	ReviewScope            string                       `json:"review_scope,omitempty"`
+	ExpectedBlockEventID   string                       `json:"expected_block_event_id,omitempty"`
+	ExpectedReviewID       string                       `json:"expected_review_id,omitempty"`
 	Reason                 string                       `json:"reason,omitempty"`
 	Recipient              string                       `json:"recipient,omitempty"`
 	Text                   string                       `json:"text,omitempty"`
@@ -204,14 +206,16 @@ func (t *requestTx) authorizeDirectAction() error {
 	switch t.Action {
 	case "start", "close", "add-card", "approve-card":
 		return requestDenied()
-	case "request-review", "run-checks", "answer", "credential", "waive-check", "reviews", "review":
+	case "request-review", "review-continue", "review-budget", "run-checks", "answer", "credential", "waive-check", "reviews", "review":
 		return requireActorEqual(t.Actor, domain.RequestOwner)
 	case "ask":
 		if t.Actor == domain.Coordinator || t.Actor == domain.RequestOwner {
 			return requestDenied()
 		}
 	case "move":
-		return requireActorEqual(t.Actor, t.CardID)
+		if t.Actor != t.CardID && t.Actor != domain.RequestOwner {
+			return requestDenied()
+		}
 	case "card", "transitions":
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
@@ -244,7 +248,7 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
-	case "answer", "credential", "waive-check":
+	case "answer", "credential", "waive-check", "review-continue":
 		if t.Actor != domain.RequestOwner {
 			return requestDenied()
 		}
@@ -256,7 +260,7 @@ func (t *requestTx) authorizeAction() error {
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
 		}
-	case "reviews", "review":
+	case "reviews", "review", "review-budget":
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
@@ -438,7 +442,7 @@ func (s *Store) PrepareRequestMutationWithPolicies(
 	if err = t.requireSupportedProtocol(); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "run-checks" && target.Action != "follow-up" {
+	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "review-continue" && target.Action != "run-checks" && target.Action != "follow-up" {
 		return RequestMutationPlan{}, nil
 	}
 	if err = t.writableProject(t.request.ProjectID); err != nil {
@@ -483,7 +487,7 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 			Workspace:         ws,
 			EffectiveRevision: t.request.Result.Revision,
 		}, nil
-	case "start", "move", "close", "request-review", "run-checks":
+	case "start", "move", "close", "request-review", "review-continue", "run-checks":
 		if t.request.PlanApprovalPending() {
 			return RequestMutationPlan{}, domain.Conflict("request plan approval is required before implementation")
 		}
@@ -494,7 +498,7 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 }
 
 func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
-	if t.Action == "move" || t.Action == "close" || t.Action == "request-review" || t.Action == "run-checks" {
+	if t.Action == "move" || t.Action == "close" || t.Action == "request-review" || t.Action == "review-continue" || t.Action == "run-checks" {
 		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return RequestMutationPlan{}, err
 		} else if open {
@@ -519,11 +523,13 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 			Workspace:        ws,
 		}, nil
 	case "move":
-		return t.planMoveAction(in, projectRoot, ws, hasWS)
+		return t.planMoveAction(in, projectRoot, ws, hasWS, policy)
 	case "close":
 		return t.planCloseAction(in, projectRoot, ws, hasWS)
 	case "request-review":
 		return t.planRequestReviewAction(in, projectRoot, ws, hasWS, policy)
+	case "review-continue":
+		return t.planReviewContinueAction(in, projectRoot, ws, hasWS, policy)
 	case "run-checks":
 		return t.planRunChecksAction(in, projectRoot, ws, hasWS, checksPolicy)
 	default:
@@ -531,7 +537,7 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 	}
 }
 
-func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
+func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
 	if t.request.State != "in_progress" {
 		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
 	}
@@ -551,7 +557,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if err := t.validateMove(c, in); err != nil {
+	if err := t.validateMoveWithPolicy(c, in, policy); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	if !moveNeedsWorkspaceVerification(t.request, in) {
@@ -1103,7 +1109,7 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 
 func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	switch t.Action {
-	case "close", "request-review", "run-checks", "approve-card", "move":
+	case "close", "request-review", "review-continue", "run-checks", "approve-card", "move":
 		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return nil, err
 		} else if open {
@@ -1120,6 +1126,8 @@ func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommi
 		return t.close(in, guard)
 	case "request-review":
 		return t.requestReview(in, guard)
+	case "review-continue":
+		return t.continueRequestReview(in, guard)
 	case "run-checks":
 		return t.runChecks(in, guard)
 	case "waive-check":
@@ -1612,8 +1620,12 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 }
 
 func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
+	return t.validateMoveWithPolicy(c, in, nil)
+}
+
+func (t *requestTx) validateMoveWithPolicy(c domain.RequestCard, in RequestInput, policy *ReviewPolicy) error {
 	if t.request.UsesReviewFlow() {
-		_, err := t.validateReviewFlowMove(c, in)
+		_, _, err := t.validateReviewFlowMoveWithPolicy(c, in, policy)
 		return err
 	}
 	if in.ReviewAction != "" {

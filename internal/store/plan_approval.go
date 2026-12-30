@@ -736,7 +736,7 @@ func (s *Store) DecideRequestPlan(ctx context.Context, requestID, key string, in
 		return Result{}, err
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
-	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req, now: now, callbackClients: s.CallbackClients()}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{Actor: domain.RequestOwner, RequestID: requestID}, request: req, now: now, callbackClients: s.CallbackClients()}
 	out, err := t.applyPlanDecisionTx(prop, in)
 	if err != nil {
 		return Result{}, err
@@ -951,23 +951,38 @@ func clearStaleGateBlockForDirectPlanTx(ctx context.Context, tx *sql.Tx, request
 		}
 		return supersedeAcceptanceBlockSignalsTx(ctx, tx, requestID, now, "acceptance_checks_superseded")
 	case domain.RequestBlockSourceACP:
-		ownedByTechOp, err := eventOwnedByTechOpTx(ctx, tx, requestID, origin.EventID)
-		if err != nil || !ownedByTechOp {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, cardID); err != nil {
-			return err
-		}
-		if err := supersedeParticipantBlockNotificationsTx(ctx, tx, requestID, cardID, now, domain.NotificationSupersededBlockCleared); err != nil {
-			return err
-		}
-		if err := supersedeParticipantBlockCallbacksTx(ctx, tx, requestID, cardID, now, domain.CallbackSupersededBlockCleared); err != nil {
-			return err
-		}
-		return supersedeParticipantBlockReactionsTx(ctx, tx, requestID, cardID, now, domain.BlockReactionSupersededBlockCleared)
+		return clearStaleDirectACPBlockForPlanTx(ctx, tx, requestID, cardID, now, actor, origin)
 	default:
 		return nil
 	}
+}
+
+func clearStaleDirectACPBlockForPlanTx(ctx context.Context, tx *sql.Tx, requestID, cardID, now, actor string, origin participantBlockOrigin) error {
+	ownedByTechOp, err := eventOwnedByTechOpTx(ctx, tx, requestID, origin.EventID)
+	if err != nil {
+		return err
+	}
+	if !ownedByTechOp && origin.ReasonCode != domain.RequestBlockReasonReviewRoundLimit {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='idle' WHERE request_id=? AND participant=? AND phase='blocked'`, requestID, cardID); err != nil {
+		return err
+	}
+	if origin.ReasonCode == domain.RequestBlockReasonReviewRoundLimit {
+		if err := recordRequestBlockResolutionTx(ctx, tx, requestID, origin.EventID, cardID, now, actor, "plan_reapproved"); err != nil {
+			return err
+		}
+		if err := clearParticipantBlockBookkeepingTx(ctx, tx, requestID, cardID, now); err != nil {
+			return err
+		}
+	}
+	if err := supersedeParticipantBlockNotificationsTx(ctx, tx, requestID, cardID, now, domain.NotificationSupersededBlockCleared); err != nil {
+		return err
+	}
+	if err := supersedeParticipantBlockCallbacksTx(ctx, tx, requestID, cardID, now, domain.CallbackSupersededBlockCleared); err != nil {
+		return err
+	}
+	return supersedeParticipantBlockReactionsTx(ctx, tx, requestID, cardID, now, domain.BlockReactionSupersededBlockCleared)
 }
 
 func (t *requestTx) applyPlanReviseTx(prop domain.RequestProposal, note string) error {

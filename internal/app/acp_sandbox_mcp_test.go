@@ -133,6 +133,39 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 			wantSubstr: "category=permission_denied_tool, stage=prompt, scope=unknown_or_non_artel_tool, transport=mcp, approvals=1 denials=1 mcp_calls=1 api_calls=1 api_errors=0",
 		},
 		{
+			name: "guardian_permission_wait_timeout_not_human_refusal",
+			obs: store.ACPTurnFinish{
+				ArtelTransport:            acp.ArtelTransportCLI,
+				AdapterPermissionDenials:  1,
+				AdapterPermissionTimeouts: 1,
+				ChannelState:              store.ACPChannelUnreachable,
+			},
+			wantSubstr: "category=permission_denied_tool, stage=prompt, reason=permission_wait_timeout",
+		},
+		{
+			name: "failed_tool_call_distinguished_as_channel_error",
+			obs: store.ACPTurnFinish{
+				ArtelTransport:    acp.ArtelTransportCLI,
+				ToolCallsObserved: 1,
+				FailedToolCalls:   1,
+				ChannelState:      store.ACPChannelUnreachable,
+			},
+			wantSubstr: "category=channel_error, stage=prompt",
+		},
+		{
+			name: "mcp_tool_call_without_api_call_distinguished_as_channel_error",
+			obs: store.ACPTurnFinish{
+				ArtelTransport:    acp.ArtelTransportMCP,
+				MCPAttached:       true,
+				MCPStatusObserved: true,
+				MCPStarted:        true,
+				MCPInitialized:    true,
+				MCPToolCalls:      1,
+				ChannelState:      store.ACPChannelUnreachable,
+			},
+			wantSubstr: "category=channel_error, stage=prompt",
+		},
+		{
 			name: "channel_reached_ordinary_no_handoff",
 			obs: store.ACPTurnFinish{
 				ChannelState: store.ACPChannelReached,
@@ -144,6 +177,16 @@ func TestStalledACPDiagnosticsDistinguishPermissionDenialAndUnreachableChannel(t
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := runStalledDiagnosticCase(t, tc.obs, tc.wantSubstr)
+			if tc.name == "guardian_permission_wait_timeout_not_human_refusal" {
+				if !strings.Contains(got, "not a human refusal") || !strings.Contains(got, "exact rejected command/tool unconfirmed") || strings.Contains(got, "category=no_api_call") {
+					t.Fatalf("guardian permission timeout diagnostic must not attribute to human or no_api_call: %s", got)
+				}
+			}
+			if tc.name == "failed_tool_call_distinguished_as_channel_error" || tc.name == "mcp_tool_call_without_api_call_distinguished_as_channel_error" {
+				if strings.Contains(got, "category=no_api_call") || strings.Contains(got, "category=permission_denied_tool") {
+					t.Fatalf("channel_error case must stay distinct from no_api_call/permission_denied_tool: %s", got)
+				}
+			}
 			if tc.name == "non_artel_permission_denial_after_successful_artel_card_is_not_mcp_unavailable" {
 				for _, bad := range []string{"mcp_not_connected", "no_api_call", "no authenticated Artel API call"} {
 					if strings.Contains(got, bad) {

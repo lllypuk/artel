@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,8 @@ type WatchOptions struct {
 	InstanceID   string
 	RequestID    string
 	ProjectID    string
+	Kinds        []string
+	Consumer     string
 	After        int64
 	HasAfter     bool
 	CursorFile   string
@@ -226,21 +229,9 @@ func (c *Client) FetchPage(ctx context.Context, q store.RequestEventQuery) (stor
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
-	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
-	resp, err := c.pageClient.Do(req)
-	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
-		return page, ErrResetRequired
-	}
+	data, err := c.doBoundedPageRequest(req)
 	if err != nil {
-		return page, fmt.Errorf("local API unavailable: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
-	if err != nil || len(data) > maxPageBytes {
-		return page, errors.New("invalid API response")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return page, unwrapTerminal(mapAPIError(resp.StatusCode, data))
+		return page, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -251,6 +242,214 @@ func (c *Client) FetchPage(ctx context.Context, q store.RequestEventQuery) (stor
 		return page, err
 	}
 	return page, nil
+}
+
+func buildEventDeliveryURL(endpoint string, q store.RequestEventDeliveryQuery) (string, error) {
+	if !domain.ValidEventConsumer(q.Consumer) {
+		return "", errors.New("canonical consumer identifier required")
+	}
+	if q.State != "" && !domain.ValidEventDeliveryState(q.State) {
+		return "", errors.New("invalid delivery state filter")
+	}
+	if err := validateEventFilters(q.InstanceID, q.RequestID, q.ProjectID, q.After); err != nil {
+		return "", err
+	}
+	if q.Limit < 0 || q.Limit > 500 {
+		return "", errors.New("limit must be between 1 and 500")
+	}
+	v := url.Values{}
+	v.Set("consumer", q.Consumer)
+	if q.InstanceID != "" {
+		v.Set("instance_id", q.InstanceID)
+	}
+	if q.RequestID != "" {
+		v.Set("request_id", q.RequestID)
+	}
+	if q.ProjectID != "" {
+		v.Set("project_id", q.ProjectID)
+	}
+	if len(q.Kinds) > 0 {
+		for _, k := range q.Kinds {
+			if !domain.ValidRequestEventKind(k) {
+				return "", errors.New("invalid request event kind filter")
+			}
+		}
+		v.Set("kind", strings.Join(q.Kinds, ","))
+	}
+	if q.State != "" {
+		v.Set("state", q.State)
+	}
+	v.Set("after", strconv.FormatInt(q.After, 10))
+	if q.Limit > 0 {
+		v.Set("limit", strconv.Itoa(q.Limit))
+	}
+	return endpoint + "/acp/v1/events/deliveries?" + v.Encode(), nil
+}
+
+func (c *Client) doBoundedPageRequest(req *http.Request) ([]byte, error) {
+	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
+	resp, err := c.pageClient.Do(req)
+	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return nil, ErrResetRequired
+	}
+	if err != nil {
+		return nil, fmt.Errorf("local API unavailable: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
+	if err != nil || len(data) > maxPageBytes {
+		return nil, errors.New("invalid API response")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, unwrapTerminal(mapAPIError(resp.StatusCode, data))
+	}
+	return data, nil
+}
+
+// FetchDeliveries fetches one bounded page from GET /acp/v1/events/deliveries
+// combining durable request events with consumer's confirmation state.
+func (c *Client) FetchDeliveries(ctx context.Context, q store.RequestEventDeliveryQuery) (store.RequestEventDeliveryPage, error) {
+	var page store.RequestEventDeliveryPage
+	target, err := buildEventDeliveryURL(c.endpoint, q)
+	if err != nil {
+		return page, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return page, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	data, err := c.doBoundedPageRequest(req)
+	if err != nil {
+		return page, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&page); err != nil || dec.Decode(new(any)) != io.EOF {
+		return page, errors.New("invalid event delivery page response")
+	}
+	if err := validateFetchedDeliveryPage(page, q); err != nil {
+		return page, err
+	}
+	return page, nil
+}
+
+func validateFetchedDeliveryPage(page store.RequestEventDeliveryPage, q store.RequestEventDeliveryQuery) error {
+	if !isCanonicalUUID(page.InstanceID) || page.Deliveries == nil || page.NextAfter < q.After || page.Consumer != q.Consumer {
+		return errors.New("invalid event delivery page metadata")
+	}
+	if q.InstanceID != "" && page.InstanceID != q.InstanceID {
+		return ErrResetRequired
+	}
+	var kindSet map[string]struct{}
+	if len(q.Kinds) > 0 {
+		kindSet = make(map[string]struct{}, len(q.Kinds))
+		for _, k := range q.Kinds {
+			kindSet[k] = struct{}{}
+		}
+	}
+	prevSeq := q.After
+	for _, del := range page.Deliveries {
+		if err := validateDeliveryItem(del, page.InstanceID, q, kindSet, prevSeq); err != nil {
+			return err
+		}
+		prevSeq = del.Seq
+	}
+	return nil
+}
+
+func validateDeliveryItem(del domain.RequestEventDelivery, instanceID string, q store.RequestEventDeliveryQuery, kindSet map[string]struct{}, prevSeq int64) error {
+	if err := del.Validate(); err != nil {
+		return err
+	}
+	if del.InstanceID != instanceID || del.Seq <= prevSeq {
+		return errors.New("invalid event sequence in delivery page")
+	}
+	if del.Consumer != q.Consumer || del.DeliveryKey != domain.RequestEventDeliveryKey(del.InstanceID, del.EventID) {
+		return errors.New("invalid delivery identity in page")
+	}
+	if !domain.ValidEventDeliveryState(del.DeliveryState) || del.DeliveryState == domain.EventDeliveryStateAll {
+		return errors.New("invalid delivery state in page")
+	}
+	if (q.RequestID != "" && del.RequestID != q.RequestID) || (q.ProjectID != "" && del.ProjectID != q.ProjectID) {
+		return errors.New("delivery filter mismatch in page")
+	}
+	if len(kindSet) > 0 {
+		if _, ok := kindSet[del.Kind]; !ok {
+			return errors.New("delivery kind filter mismatch in page")
+		}
+	}
+	if q.State != "" && q.State != domain.EventDeliveryStateAll && del.DeliveryState != q.State {
+		return errors.New("delivery state filter mismatch in page")
+	}
+	return nil
+}
+
+func validateConfirmDeliveryArgs(eventID, idempotencyKey string, in store.ConfirmEventDeliveryInput) error {
+	if !isCanonicalUUID(eventID) {
+		return errors.New("canonical event_id UUID required")
+	}
+	if !isCanonicalUUID(idempotencyKey) {
+		return errors.New("canonical idempotency UUID required")
+	}
+	if !domain.ValidEventConsumer(in.Consumer) {
+		return errors.New("canonical consumer identifier required")
+	}
+	if in.InstanceID != "" && !isCanonicalUUID(in.InstanceID) {
+		return errors.New("canonical instance_id UUID required")
+	}
+	if !domain.ValidCallbackClientRef(in.DeliveryRef) {
+		return errors.New("invalid delivery_ref")
+	}
+	return nil
+}
+
+func decodeAndValidateDeliveryConfirmation(data []byte, eventID string, in store.ConfirmEventDeliveryInput) (domain.EventDeliveryConfirmation, error) {
+	var conf domain.EventDeliveryConfirmation
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&conf); err != nil || dec.Decode(new(any)) != io.EOF {
+		return conf, errors.New("invalid event delivery confirmation response")
+	}
+	if err := conf.Delivery.Validate(); err != nil {
+		return conf, errors.New("invalid event delivery confirmation response")
+	}
+	if conf.Delivery.EventID != eventID || conf.Delivery.Consumer != in.Consumer ||
+		conf.Delivery.DeliveryState != domain.EventDeliveryStateConfirmed ||
+		conf.Delivery.DeliveryKey != domain.RequestEventDeliveryKey(conf.Delivery.InstanceID, conf.Delivery.EventID) {
+		return conf, errors.New("event delivery confirmation identity mismatch")
+	}
+	if in.InstanceID != "" && conf.Delivery.InstanceID != in.InstanceID {
+		return conf, ErrResetRequired
+	}
+	return conf, nil
+}
+
+// ConfirmDelivery records an initiator's explicit external delivery confirmation
+// for one durable event identified by (instance_id, event_id).
+func (c *Client) ConfirmDelivery(ctx context.Context, eventID, idempotencyKey string, in store.ConfirmEventDeliveryInput) (domain.EventDeliveryConfirmation, error) {
+	if err := validateConfirmDeliveryArgs(eventID, idempotencyKey, in); err != nil {
+		return domain.EventDeliveryConfirmation{}, err
+	}
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return domain.EventDeliveryConfirmation{}, err
+	}
+	target := c.endpoint + "/acp/v1/events/" + eventID + "/confirm-delivery"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
+	if err != nil {
+		return domain.EventDeliveryConfirmation{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Idempotency-Key", idempotencyKey)
+	data, err := c.doBoundedPageRequest(req)
+	if err != nil {
+		return domain.EventDeliveryConfirmation{}, err
+	}
+	return decodeAndValidateDeliveryConfirmation(data, eventID, in)
 }
 
 func validateFetchedPage(page store.RequestEventPage, q store.RequestEventQuery) error {
@@ -281,12 +480,40 @@ type watchState struct {
 	lastSeq           int64
 	lastEventID       string
 	cursorInitialized bool
+	normKinds         []string
+	kindSet           map[string]struct{}
 	dedup             *eventDedup
+	confirmedKeys     map[string]int64
+}
+
+func hasAnyAttentionKind(kinds []string) bool {
+	for _, k := range kinds {
+		if IsAttentionEventKind(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateWatchOptions(opts WatchOptions) error {
 	if err := validateEventFilters(opts.InstanceID, opts.RequestID, opts.ProjectID, opts.After); err != nil {
 		return err
+	}
+	if opts.Consumer != "" && !domain.ValidEventConsumer(opts.Consumer) {
+		return errors.New("canonical consumer identifier required")
+	}
+	if len(opts.Kinds) > 16 {
+		return errors.New("too many event kind filters")
+	}
+	seenKinds := make(map[string]struct{}, len(opts.Kinds))
+	for _, k := range opts.Kinds {
+		if !domain.ValidRequestEventKind(k) {
+			return errors.New("invalid request event kind filter")
+		}
+		if _, dup := seenKinds[k]; dup {
+			return errors.New("duplicate request event kind filter")
+		}
+		seenKinds[k] = struct{}{}
 	}
 	if opts.OnEvent == nil {
 		return errors.New("OnEvent callback required")
@@ -300,6 +527,9 @@ func validateWatchOptions(opts WatchOptions) error {
 		}
 		if opts.CursorFile == "" {
 			return errors.New("until attention requires cursor file")
+		}
+		if len(opts.Kinds) > 0 && !hasAnyAttentionKind(opts.Kinds) {
+			return errors.New("until attention requires at least one attention event kind")
 		}
 		return nil
 	default:
@@ -328,8 +558,17 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 		opts.IdleTimeout = defaultIdleTimeout
 	}
 	st := watchState{
-		instanceID: opts.InstanceID,
-		lastSeq:    opts.After,
+		instanceID:    opts.InstanceID,
+		lastSeq:       opts.After,
+		confirmedKeys: make(map[string]int64),
+	}
+	if len(opts.Kinds) > 0 {
+		st.normKinds = slices.Clone(opts.Kinds)
+		slices.Sort(st.normKinds)
+		st.kindSet = make(map[string]struct{}, len(st.normKinds))
+		for _, k := range st.normKinds {
+			st.kindSet[k] = struct{}{}
+		}
 	}
 	if opts.CursorFile != "" {
 		saved, exists, err := LoadCursor(opts.CursorFile)
@@ -337,7 +576,8 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 			return watchState{}, err
 		}
 		if exists {
-			if saved.RequestID != opts.RequestID || saved.ProjectID != opts.ProjectID {
+			if saved.RequestID != opts.RequestID || saved.ProjectID != opts.ProjectID ||
+				saved.Consumer != opts.Consumer || !slices.Equal(saved.Kinds, st.normKinds) {
 				return watchState{}, ErrCursorMismatch
 			}
 			if opts.InstanceID != "" && opts.InstanceID != saved.InstanceID {
@@ -352,7 +592,11 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 			st.cursorInitialized = true
 		}
 	}
-	st.dedup = newEventDedup(st.lastEventID)
+	seedKey := ""
+	if st.instanceID != "" && st.lastEventID != "" {
+		seedKey = domain.RequestEventDeliveryKey(st.instanceID, st.lastEventID)
+	}
+	st.dedup = newEventDedup(seedKey)
 	return st, nil
 }
 
@@ -451,10 +695,57 @@ func (c *Client) watchAttempt(ctx context.Context, opts WatchOptions, st *watchS
 	if err := bindStreamHeaders(resp, opts, st); err != nil {
 		return false, err
 	}
+	if opts.Consumer != "" {
+		clear(st.confirmedKeys)
+	}
 	if opts.OnConnect != nil {
 		opts.OnConnect(st.instanceID)
 	}
-	return true, readSSEStream(ctx, attemptCtx, resp.Body, idleTimer, opts, st)
+	return true, c.readSSEStream(ctx, attemptCtx, resp.Body, idleTimer, opts, st)
+}
+
+// isConfirmedDeliveryKey uses a positive-only cache of confirmed delivery keys.
+// On a cache miss it fetches one bounded page starting at ev.Seq-1 so an event
+// confirmed concurrently after an earlier empty lookup is never missed, while
+// positive confirmations in that page satisfy subsequent backlog frames locally.
+func (c *Client) isConfirmedDeliveryKey(ctx context.Context, opts WatchOptions, st *watchState, ev domain.RequestEvent, dedupKey string) (bool, error) {
+	if opts.Consumer == "" {
+		return false, nil
+	}
+	if _, confirmed := st.confirmedKeys[dedupKey]; confirmed {
+		return true, nil
+	}
+	if st.confirmedKeys == nil {
+		st.confirmedKeys = make(map[string]int64)
+	}
+	for k, seq := range st.confirmedKeys {
+		if seq < ev.Seq {
+			delete(st.confirmedKeys, k)
+		}
+	}
+	page, err := c.FetchDeliveries(ctx, store.RequestEventDeliveryQuery{
+		Consumer:   opts.Consumer,
+		InstanceID: st.instanceID,
+		RequestID:  opts.RequestID,
+		ProjectID:  opts.ProjectID,
+		Kinds:      st.normKinds,
+		State:      domain.EventDeliveryStateConfirmed,
+		After:      ev.Seq - 1,
+		Limit:      250,
+	})
+	if err != nil {
+		if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrResetRequired) || errors.Is(err, ErrRejected) {
+			return false, terminalError{err}
+		}
+		return false, err
+	}
+	for _, del := range page.Deliveries {
+		if del.Seq >= ev.Seq {
+			st.confirmedKeys[domain.RequestEventDeliveryKey(del.InstanceID, del.EventID)] = del.Seq
+		}
+	}
+	_, confirmed := st.confirmedKeys[dedupKey]
+	return confirmed, nil
 }
 
 func bindStreamHeaders(resp *http.Response, opts WatchOptions, st *watchState) error {
@@ -485,6 +776,8 @@ func saveWatchCursor(opts WatchOptions, st *watchState) error {
 		InstanceID:  st.instanceID,
 		RequestID:   opts.RequestID,
 		ProjectID:   opts.ProjectID,
+		Consumer:    opts.Consumer,
+		Kinds:       st.normKinds,
 		LastSeq:     st.lastSeq,
 		LastEventID: st.lastEventID,
 		UpdatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
@@ -499,7 +792,7 @@ type sseFrame struct {
 	data     []string
 }
 
-func readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTimer *time.Timer, opts WatchOptions, st *watchState) error {
+func (c *Client) readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTimer *time.Timer, opts WatchOptions, st *watchState) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxSSELineBytes)
 	var frame sseFrame
@@ -511,7 +804,7 @@ func readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTim
 				if outerCtx.Err() != nil {
 					break
 				}
-				if err := dispatchSSEFrame(frame, opts, st); err != nil {
+				if err := c.dispatchSSEFrame(attemptCtx, frame, opts, st); err != nil {
 					return err
 				}
 			}
@@ -578,15 +871,31 @@ func decodeAndValidateSSEEvent(frame sseFrame, opts WatchOptions, st *watchState
 	return ev, nil
 }
 
-func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
+func (c *Client) dispatchSSEFrame(attemptCtx context.Context, frame sseFrame, opts WatchOptions, st *watchState) error {
 	ev, err := decodeAndValidateSSEEvent(frame, opts, st)
 	if err != nil {
 		return err
 	}
-	if ev.Seq <= st.lastSeq || (st.lastEventID != "" && ev.EventID == st.lastEventID) || st.dedup.has(ev.EventID) {
+	dedupKey := domain.RequestEventDeliveryKey(ev.InstanceID, ev.EventID)
+	if ev.Seq <= st.lastSeq || (st.lastEventID != "" && ev.EventID == st.lastEventID) {
 		return nil
 	}
-	emit := opts.Until == "" || IsAttentionEventKind(ev.Kind)
+	emit := !st.dedup.has(dedupKey)
+	if emit && len(st.kindSet) > 0 {
+		_, emit = st.kindSet[ev.Kind]
+	}
+	if emit && opts.Until == WatchUntilAttention {
+		emit = IsAttentionEventKind(ev.Kind)
+	}
+	if emit && opts.Consumer != "" {
+		confirmed, err := c.isConfirmedDeliveryKey(attemptCtx, opts, st, ev, dedupKey)
+		if err != nil {
+			return err
+		}
+		if confirmed {
+			emit = false
+		}
+	}
 	if emit {
 		if err := opts.OnEvent(ev); err != nil {
 			return terminalError{err}
@@ -594,7 +903,8 @@ func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
 	}
 	st.lastSeq = ev.Seq
 	st.lastEventID = ev.EventID
-	st.dedup.add(ev.EventID)
+	st.dedup.add(dedupKey)
+	delete(st.confirmedKeys, dedupKey)
 	if opts.CursorFile != "" {
 		if err := saveWatchCursor(opts, st); err != nil {
 			return terminalError{err}

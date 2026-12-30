@@ -31,6 +31,8 @@ var requestCommands = map[string]requestCommand{
 	"start":            {"POST", "/{request}/start", ""},
 	"close":            {"POST", "/{request}/close", "revision verification summary card_versions"},
 	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of review_scope"},
+	"review-continue":  {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id review_scope"},
+	"review-budget":    {"GET", "/{request}/reviews/budget", ""},
 	"reviews":          {"GET", "/{request}/reviews", "after limit"},
 	"review":           {"GET", "/{request}/reviews/{review}", ""},
 	"checks":           {"GET", "/{request}/checks", "after limit waivers_after waivers_limit revision"},
@@ -53,7 +55,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -146,7 +148,7 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 			return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 		}
 		c.body[field] = value
-	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id":
+	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id":
 		if value == "" {
 			return errors.New("non-empty value required")
 		}
@@ -326,6 +328,26 @@ func (c *requestCLI) validateOptions(command string, fs *flag.FlagSet) error {
 	return nil
 }
 
+var requestSubcommandHandlers = map[string]func([]string, io.Writer, io.Writer) int{
+	"close-external":         runRequestCloseExternal,
+	"external-completion":    runRequestExternalCompletion,
+	"events":                 requestEventsCommand,
+	"watch":                  requestWatchCommand,
+	"event-deliveries":       requestEventDeliveriesCommand,
+	"confirm-event-delivery": requestConfirmEventDeliveryCommand,
+	"delivery-policy":        runRequestsDeliveryPolicy,
+	"deliveries":             runRequestsDeliveries,
+	"delivery":               runRequestsDeliveryShow,
+	"delivery-resolve":       runRequestsDeliveryResolve,
+	"plan":                   runRequestPlan,
+	"save-plan":              runRequestSavePlan,
+	"proposals":              runRequestProposals,
+	"plan-decision":          runRequestPlanDecision,
+	"research-retry":         runRequestResearchRetry,
+	"plan-reapproval":        runRequestPlanReapproval,
+	"tech-ops":               runRequestTechOps,
+}
+
 func requests(args []string, out, errOut io.Writer) int {
 	if len(args) < 1 {
 		return resultFail(errOut, "requests", 2, requestsUsage)
@@ -334,50 +356,8 @@ func requests(args []string, out, errOut io.Writer) int {
 	if command == "--help" || command == "-h" {
 		return printOutput(out, requestsUsage)
 	}
-	if command == "close-external" {
-		return runRequestCloseExternal(args[1:], out, errOut)
-	}
-	if command == "external-completion" {
-		return runRequestExternalCompletion(args[1:], out, errOut)
-	}
-	if command == "events" {
-		return requestEventsCommand(args[1:], out, errOut)
-	}
-	if command == "watch" {
-		return requestWatchCommand(args[1:], out, errOut)
-	}
-	if command == "delivery-policy" {
-		return runRequestsDeliveryPolicy(args[1:], out, errOut)
-	}
-	if command == "deliveries" {
-		return runRequestsDeliveries(args[1:], out, errOut)
-	}
-	if command == "delivery" {
-		return runRequestsDeliveryShow(args[1:], out, errOut)
-	}
-	if command == "delivery-resolve" {
-		return runRequestsDeliveryResolve(args[1:], out, errOut)
-	}
-	if command == "plan" {
-		return runRequestPlan(args[1:], out, errOut)
-	}
-	if command == "save-plan" {
-		return runRequestSavePlan(args[1:], out, errOut)
-	}
-	if command == "proposals" {
-		return runRequestProposals(args[1:], out, errOut)
-	}
-	if command == "plan-decision" {
-		return runRequestPlanDecision(args[1:], out, errOut)
-	}
-	if command == "research-retry" {
-		return runRequestResearchRetry(args[1:], out, errOut)
-	}
-	if command == "plan-reapproval" {
-		return runRequestPlanReapproval(args[1:], out, errOut)
-	}
-	if command == "tech-ops" {
-		return runRequestTechOps(args[1:], out, errOut)
+	if fn, ok := requestSubcommandHandlers[command]; ok {
+		return fn(args[1:], out, errOut)
 	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }
@@ -405,7 +385,7 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		client.allowAccepted = true
 	}
 	switch command {
-	case "create", "start", "move", "close", "request-review", "run-checks", "follow-up", "chain":
+	case "create", "start", "move", "close", "request-review", "review-continue", "run-checks", "follow-up", "chain":
 		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
 	}
 	if err = c.prepare(); err != nil {
@@ -445,6 +425,13 @@ func printRequestPostReceipt(command string, data json.RawMessage, key string, o
 			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 		}
 		return printCommittedResult(out, errOut, "requests", string(data), fu.Request.ID, key)
+	}
+	if command == "review-continue" {
+		var cont domain.RequestReviewContinueResult
+		if err := json.Unmarshal(data, &cont); err != nil || !validCanonicalID(cont.Grant.ID) || !validCanonicalID(cont.Review.ID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), cont.Review.ID, key)
 	}
 	if command == "run-checks" {
 		var runs []struct {

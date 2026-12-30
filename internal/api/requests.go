@@ -30,6 +30,8 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/start", "start", "", ""},
 	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of review_scope"},
+	{"POST", "/{request}/reviews/continue", "review-continue", "revision verification reason", "card_versions expected_block_event_id expected_review_id review_scope"},
+	{"GET", "/{request}/reviews/budget", "review-budget", "", ""},
 	{"GET", "/{request}/reviews", "reviews", "", ""},
 	{"GET", "/{request}/reviews/{review}", "review", "", ""},
 	{"GET", "/{request}/checks", "checks", "", ""},
@@ -94,7 +96,7 @@ func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, 
 
 func needsWorkspaceTimeout(action string) bool {
 	switch action {
-	case "create", "start", "move", "close", "request-review", "run-checks", "follow-up":
+	case "create", "start", "move", "close", "request-review", "review-continue", "run-checks", "follow-up":
 		return true
 	default:
 		return false
@@ -104,6 +106,12 @@ func needsWorkspaceTimeout(action string) bool {
 func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, claimActivity *app.ACPClaimActivityTracker) {
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
+	})
+	mux.HandleFunc("GET /acp/v1/events/deliveries", func(w http.ResponseWriter, r *http.Request) {
+		handleRequestEventDeliveries(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/events/{event}/confirm-delivery", func(w http.ResponseWriter, r *http.Request) {
+		handleConfirmRequestEventDelivery(w, r, s)
 	})
 	mux.HandleFunc("GET /acp/v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestStream(serverCtx, w, r, s)
@@ -117,7 +125,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountRequestNotifications(mux, s)
 	mountRequestCallbacks(mux, s)
 	mountBlockReactions(serverCtx, mux, s)
-	mountRequestExternalCompletion(mux, s)
+	mountRequestExternalCompletion(mux, s, workspaces)
 	mountRequestPlans(mux, s, claimActivity)
 	mountRequestPlanApproval(mux, s, workspaces, claimActivity)
 	mountRequestTechOps(mux, s, runtime, workspaces, claimActivity)
@@ -302,17 +310,32 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 	if (route.action == "create" || route.action == "follow-up") && !validateCreateOrFollowUpFields(w, route.action, fields, in) {
 		return false
 	}
-	if route.action == "request-review" {
+	if route.action == "request-review" || route.action == "review-continue" {
 		if _, present := fields["review_scope"]; present && in.ReviewScope != "request" && in.ReviewScope != "chain" {
 			publicError(w, domain.Invalid("review_scope must be request or chain"))
 			return false
 		}
+	}
+	if route.action == "review-continue" && !validateReviewContinueJSONFields(w, fields, in) {
+		return false
 	}
 	if route.action == "message" || route.action == "answer" {
 		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {
 			publicError(w, domain.Invalid("responder_kind must be human, initiator_agent, or unknown"))
 			return false
 		}
+	}
+	return true
+}
+
+func validateReviewContinueJSONFields(w http.ResponseWriter, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if _, present := fields["expected_block_event_id"]; present && in.ExpectedBlockEventID == "" {
+		publicError(w, domain.Invalid("canonical expected_block_event_id UUID required"))
+		return false
+	}
+	if _, present := fields["expected_review_id"]; present && in.ExpectedReviewID == "" {
+		publicError(w, domain.Invalid("canonical expected_review_id UUID required"))
+		return false
 	}
 	return true
 }

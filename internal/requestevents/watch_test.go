@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -54,7 +56,7 @@ func TestCursorLoadSaveAndValidation(t *testing.T) {
 		t.Fatalf("dir perms=%v err=%v", dirInfo.Mode().Perm(), err)
 	}
 	got, exists, err := LoadCursor(cursorPath)
-	if err != nil || !exists || got != want {
+	if err != nil || !exists || !reflect.DeepEqual(got, want) {
 		t.Fatalf("loaded=%+v exists=%v err=%v", got, exists, err)
 	}
 
@@ -257,7 +259,7 @@ func assertWatchFailResetAndFetchError(t *testing.T, client *Client, inst, reqID
 		t.Fatalf("expected ErrResetRequired, got %v", err)
 	}
 	savedAfterReset, _, err := LoadCursor(cursorPath)
-	if err != nil || savedAfterReset != saved {
+	if err != nil || !reflect.DeepEqual(savedAfterReset, saved) {
 		t.Fatalf("cursor changed on reset_required: %+v", savedAfterReset)
 	}
 
@@ -582,5 +584,290 @@ func assertWatchUntilAttentionErrors(t *testing.T, inst, reqID, projID string, e
 	savedSab, exists, err := LoadCursor(sabCursor)
 	if err != nil || !exists || savedSab.LastSeq != 0 {
 		t.Fatalf("cursor advanced despite save failure: %+v exists=%v err=%v", savedSab, exists, err)
+	}
+}
+
+func TestWatchCursorBindsConsumerKindsAndRejectsImpossibleAttentionFilter(t *testing.T) {
+	inst := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	cursorDir := filepath.Join(t.TempDir(), "priv")
+	cursorPath := filepath.Join(cursorDir, "cursor.json")
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// --until attention with non-attention kind filter fails closed before connecting.
+	err = client.Watch(t.Context(), WatchOptions{
+		RequestID:  reqID,
+		CursorFile: cursorPath,
+		Until:      WatchUntilAttention,
+		Kinds:      []string{domain.RequestEventCardDone},
+		OnEvent:    func(domain.RequestEvent) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "attention") {
+		t.Fatalf("expected impossible attention kind filter error, got %v", err)
+	}
+
+	// Legacy cursor without consumer/kinds must fail closed when resumed with consumer or kinds.
+	legacy := CursorState{
+		Version:    cursorVersion,
+		InstanceID: inst,
+		RequestID:  reqID,
+		LastSeq:    5,
+		UpdatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := SaveCursor(cursorPath, legacy); err != nil {
+		t.Fatal(err)
+	}
+	for name, opts := range map[string]WatchOptions{
+		"legacy-with-consumer": {RequestID: reqID, CursorFile: cursorPath, Consumer: "leadmes", OnEvent: func(domain.RequestEvent) error { return nil }},
+		"legacy-with-kinds":    {RequestID: reqID, CursorFile: cursorPath, Kinds: []string{domain.RequestEventWorkBlocked}, OnEvent: func(domain.RequestEvent) error { return nil }},
+	} {
+		if err := client.Watch(t.Context(), opts); !errors.Is(err, ErrCursorMismatch) {
+			t.Fatalf("%s: expected ErrCursorMismatch, got %v", name, err)
+		}
+	}
+
+	// Cursor bound to consumer+kinds rejects mismatched consumer, mismatched kinds, or omitted filters.
+	scoped := CursorState{
+		Version:    cursorVersion,
+		InstanceID: inst,
+		RequestID:  reqID,
+		Consumer:   "leadmes",
+		Kinds:      []string{domain.RequestEventDecisionRequested, domain.RequestEventWorkBlocked},
+		LastSeq:    5,
+		UpdatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := SaveCursor(cursorPath, scoped); err != nil {
+		t.Fatal(err)
+	}
+	for name, opts := range map[string]WatchOptions{
+		"different-consumer": {RequestID: reqID, CursorFile: cursorPath, Consumer: "other", Kinds: scoped.Kinds, OnEvent: func(domain.RequestEvent) error { return nil }},
+		"different-kinds":    {RequestID: reqID, CursorFile: cursorPath, Consumer: "leadmes", Kinds: []string{domain.RequestEventWorkBlocked}, OnEvent: func(domain.RequestEvent) error { return nil }},
+		"omitted-consumer":   {RequestID: reqID, CursorFile: cursorPath, Kinds: scoped.Kinds, OnEvent: func(domain.RequestEvent) error { return nil }},
+		"omitted-kinds":      {RequestID: reqID, CursorFile: cursorPath, Consumer: "leadmes", OnEvent: func(domain.RequestEvent) error { return nil }},
+	} {
+		if err := client.Watch(t.Context(), opts); !errors.Is(err, ErrCursorMismatch) {
+			t.Fatalf("%s: expected ErrCursorMismatch, got %v", name, err)
+		}
+	}
+}
+
+func makeConfirmedBlockEvent(inst, reqID, projID string, seq int64) domain.RequestEvent {
+	return domain.RequestEvent{
+		EventID:     uuid.NewV4().String(),
+		Seq:         seq,
+		InstanceID:  inst,
+		Kind:        domain.RequestEventWorkBlocked,
+		RequestID:   reqID,
+		ProjectID:   projID,
+		OccurredAt:  "2026-12-30T10:00:00Z",
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: domain.Coordinator,
+	}
+}
+
+func TestWatchConsumerDedupWindowBeyond4096TrafficAndMultiPageConfirmed(t *testing.T) {
+	inst := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+	rev := strings.Repeat("a", 40)
+	cardID := uuid.NewV4().String()
+
+	// Create 300 confirmed work_blocked events (seqs 1..300 -> spans 2 pages of 250),
+	// followed by 4150 card_done SSE noise frames (seqs 301..4450 > dedupCapacity=4096),
+	// followed by confirmed work_blocked at seq 4451 and unconfirmed work_blocked at seq 4452.
+	confirmedEvents := make([]domain.RequestEvent, 0, 301)
+	for seq := int64(1); seq <= 300; seq++ {
+		confirmedEvents = append(confirmedEvents, makeConfirmedBlockEvent(inst, reqID, projID, seq))
+	}
+	lateConfirmed := makeConfirmedBlockEvent(inst, reqID, projID, 4451)
+	confirmedEvents = append(confirmedEvents, lateConfirmed)
+	finalUnconfirmed := makeConfirmedBlockEvent(inst, reqID, projID, 4452)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/acp/v1/events/deliveries":
+			after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if limit <= 0 {
+				limit = 250
+			}
+			var items []domain.RequestEventDelivery
+			hasMore := false
+			for _, ev := range confirmedEvents {
+				if ev.Seq <= after {
+					continue
+				}
+				if len(items) == limit {
+					hasMore = true
+					break
+				}
+				ts := "2026-12-30T10:00:01Z"
+				lag := int64(1000)
+				items = append(items, domain.RequestEventDelivery{
+					RequestEvent:  ev,
+					DeliveryKey:   domain.RequestEventDeliveryKey(inst, ev.EventID),
+					Consumer:      "leadmes",
+					DeliveryState: domain.EventDeliveryStateConfirmed,
+					ConfirmedAt:   &ts,
+					DeliveryLagMs: &lag,
+				})
+			}
+			nextAfter := int64(4452)
+			if hasMore {
+				nextAfter = items[len(items)-1].Seq
+			}
+			if items == nil {
+				items = []domain.RequestEventDelivery{}
+			}
+			_ = json.NewEncoder(w).Encode(store.RequestEventDeliveryPage{
+				InstanceID: inst, Consumer: "leadmes", Deliveries: items, NextAfter: nextAfter, HasMore: hasMore,
+			})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Artel-Instance-ID", inst)
+			_, _ = fmt.Fprint(w, ": connected\n\n")
+			// Send first confirmed block, 4150 noise frames, late confirmed block, and final unconfirmed block.
+			writeSSEEvent(w, confirmedEvents[0])
+			for seq := int64(301); seq <= 4450; seq++ {
+				writeSSEEvent(w, domain.RequestEvent{
+					EventID: uuid.NewV4().String(), Seq: seq, InstanceID: inst,
+					Kind: domain.RequestEventCardDone, RequestID: reqID, ProjectID: projID,
+					OccurredAt: "2026-12-30T10:00:00Z", CardID: cardID, CardVersion: 2, Revision: rev,
+				})
+			}
+			writeSSEEvent(w, lateConfirmed)
+			writeSSEEvent(w, finalUnconfirmed)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var emitted []domain.RequestEvent
+	err = client.Watch(ctx, WatchOptions{
+		Consumer: "leadmes",
+		Kinds:    []string{domain.RequestEventWorkBlocked},
+		OnEvent: func(ev domain.RequestEvent) error {
+			emitted = append(emitted, ev)
+			cancel()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Watch failed: %v", err)
+	}
+	if len(emitted) != 1 || emitted[0].EventID != finalUnconfirmed.EventID {
+		t.Fatalf("expected only unconfirmed seq=4452 event (no confirmed leaks after 4150 SSE frames), got %+v", emitted)
+	}
+}
+
+func TestWatchConsumerDoesNotCacheNegativeConfirmations(t *testing.T) {
+	inst := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+	ev1 := makeConfirmedBlockEvent(inst, reqID, projID, 1)
+	ev2 := makeConfirmedBlockEvent(inst, reqID, projID, 2)
+	ev3 := makeConfirmedBlockEvent(inst, reqID, projID, 3)
+
+	var mu sync.Mutex
+	confirmed := map[int64]domain.RequestEvent{}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/acp/v1/events/deliveries":
+			after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+			mu.Lock()
+			var items []domain.RequestEventDelivery
+			for seq := int64(1); seq <= 3; seq++ {
+				if seq <= after {
+					continue
+				}
+				if ev, ok := confirmed[seq]; ok {
+					ts := "2026-12-30T10:00:01Z"
+					lag := int64(1000)
+					items = append(items, domain.RequestEventDelivery{
+						RequestEvent:  ev,
+						DeliveryKey:   domain.RequestEventDeliveryKey(inst, ev.EventID),
+						Consumer:      "leadmes",
+						DeliveryState: domain.EventDeliveryStateConfirmed,
+						ConfirmedAt:   &ts,
+						DeliveryLagMs: &lag,
+					})
+				}
+			}
+			mu.Unlock()
+			if items == nil {
+				items = []domain.RequestEventDelivery{}
+			}
+			// Always report global high-water mark NextAfter=3 even when empty.
+			_ = json.NewEncoder(w).Encode(store.RequestEventDeliveryPage{
+				InstanceID: inst, Consumer: "leadmes", Deliveries: items, NextAfter: 3, HasMore: false,
+			})
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Artel-Instance-ID", inst)
+			_, _ = fmt.Fprint(w, ": connected\n\n")
+			writeSSEEvent(w, ev1)
+			writeSSEEvent(w, ev2)
+			writeSSEEvent(w, ev3)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var emitted []domain.RequestEvent
+	err = client.Watch(ctx, WatchOptions{
+		Consumer: "leadmes",
+		Kinds:    []string{domain.RequestEventWorkBlocked},
+		OnEvent: func(ev domain.RequestEvent) error {
+			emitted = append(emitted, ev)
+			if ev.EventID == ev1.EventID {
+				// External reconciliation confirms ev2 AFTER ev1's empty delivery lookup returned NextAfter=3!
+				mu.Lock()
+				confirmed[2] = ev2
+				mu.Unlock()
+			}
+			if ev.EventID == ev3.EventID {
+				cancel()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Watch failed: %v", err)
+	}
+	if len(emitted) != 2 || emitted[0].EventID != ev1.EventID || emitted[1].EventID != ev3.EventID {
+		t.Fatalf("expected ev2 skipped after concurrent confirmation (emitted [ev1, ev3]), got %+v", emitted)
 	}
 }

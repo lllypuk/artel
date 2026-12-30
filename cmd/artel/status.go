@@ -381,8 +381,20 @@ func formatStatusRequestBlockerHint(r statusRequestRow, connSuffix string) strin
 	}
 	switch b.BlockSource {
 	case domain.RequestBlockSourceReview:
-		return fmt.Sprintf("остановка: финальное ревью (%s) · диагностика: artelctl requests reviews --request %s%s",
-			tui.SanitizeInline(b.BlockerKind), r.requestID, connSuffix)
+		reasonSuffix := ""
+		limitReached := false
+		if b.StopReason != nil {
+			if sr := strings.TrimSpace(tui.SanitizeInline(*b.StopReason)); sr != "" {
+				reasonSuffix = " — " + tui.Truncate(sr, 180)
+				limitReached = strings.Contains(sr, "review round limit") || strings.Contains(sr, "review_round_limit_reached")
+			}
+		}
+		if limitReached {
+			return fmt.Sprintf("остановка: финальное ревью (%s)%s · бюджет и продолжение: artelctl requests review-budget --request %s%s (новая ревизия: review-continue)",
+				tui.SanitizeInline(b.BlockerKind), reasonSuffix, r.requestID, connSuffix)
+		}
+		return fmt.Sprintf("остановка: финальное ревью (%s)%s · диагностика: artelctl requests reviews --request %s%s",
+			tui.SanitizeInline(b.BlockerKind), reasonSuffix, r.requestID, connSuffix)
 	case domain.RequestBlockSourceAcceptanceCheck:
 		return fmt.Sprintf("остановка: приёмочные проверки (%s) · диагностика: artelctl requests checks --request %s%s",
 			tui.SanitizeInline(b.BlockerKind), r.requestID, connSuffix)

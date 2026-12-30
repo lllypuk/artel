@@ -20,6 +20,7 @@ type RequestQuery struct {
 	ResolvedCandidate  CandidateRevisionHint            `json:"-"`
 	ResolvedCandidates map[string]CandidateRevisionHint `json:"-"`
 	AcceptancePolicy   *AcceptanceCheckPolicy           `json:"-"`
+	ReviewPolicy       *ReviewPolicy                    `json:"-"`
 }
 
 // The CLI reads at most 4 MiB per response. Count encoded bytes, including
@@ -43,7 +44,9 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	}
 	switch t.Action {
 	case "show":
-		return t.readShowRequest(q.ResolvedCandidate, q.AcceptancePolicy)
+		return t.readShowRequest(q.ResolvedCandidate, q.AcceptancePolicy, q.ReviewPolicy)
+	case "review-budget":
+		return t.readRequestReviewBudget(q.ResolvedCandidate, q.ReviewPolicy)
 	case "checks":
 		return t.loadAcceptanceSnapshot(q)
 	case "card":
@@ -72,7 +75,22 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	return t.page(q)
 }
 
-func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *AcceptanceCheckPolicy) (domain.Request, error) {
+func (t *requestTx) attachShowReviewBudget(hint CandidateRevisionHint, reviewPolicy *ReviewPolicy) error {
+	t.request.ReviewBudget = nil
+	if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
+		return nil
+	}
+	budget, err := t.buildRequestReviewBudget(hint, reviewPolicy)
+	if err != nil {
+		return err
+	}
+	if budget.ReviewRequired || budget.ConsumedRounds > 0 || len(budget.Grants) > 0 {
+		t.request.ReviewBudget = &budget
+	}
+	return nil
+}
+
+func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *AcceptanceCheckPolicy, reviewPolicy *ReviewPolicy) (domain.Request, error) {
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.Request{}, err
@@ -83,6 +101,9 @@ func (t *requestTx) readShowRequest(hint CandidateRevisionHint, policy *Acceptan
 	}
 	t.request.Workspace = domainRequestWorkspace(ws, found)
 	t.request.ReviewRequired = reviewRequired
+	if err := t.attachShowReviewBudget(hint, reviewPolicy); err != nil {
+		return domain.Request{}, err
+	}
 	shortID, err := lookupRequestNumberTx(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return domain.Request{}, err

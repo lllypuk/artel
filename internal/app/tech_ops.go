@@ -490,6 +490,9 @@ func mapRevmuxToTechOpFinish(res revmuxrun.RunResult, budgetSpent bool, profileN
 		fin.Status = domain.TechOpStatusFailed
 		fin.Degraded = true
 		fin.ErrorCode = "review_error"
+		if res.Diagnostic != nil && res.Diagnostic.Category == domain.RequestReviewDiagnosticSynthesisFailed {
+			fin.ErrorCode = "review_synthesis_failed"
+		}
 		fin.Summary = strings.TrimSpace(res.Reason)
 		if fin.Summary == "" {
 			fin.Summary = "candidate review execution error"
@@ -528,15 +531,7 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 		budgetClaimLost  atomic.Bool
 		budgetPersistErr error
 	)
-	res := runRevmux(reviewCtx, revmuxrun.Config{
-		Binary:       prep.cfg.Binary,
-		ConfigDir:    prep.cfg.ConfigDir,
-		Home:         prep.cfg.Home,
-		PathDirs:     prep.cfg.PathDirs,
-		Timeout:      timeout,
-		AgyBin:       prep.cfg.AgyBin,
-		CodexSandbox: prep.cfg.CodexSandbox,
-	}, revmuxrun.RunInput{
+	res := runRevmux(reviewCtx, buildRevmuxRunConfig(prep.cfg, timeout), revmuxrun.RunInput{
 		BeforeCommand: w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		BeforeReviewLaunch: func(launchCtx context.Context) error {
 			if launchCtx.Err() != nil {
@@ -561,7 +556,7 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 		RevmuxTask:     prep.taskSlug,
 		RevmuxRun:      fmt.Sprintf("a%02d", claimed.Op.AttemptNo),
 		Profile:        prep.profileName,
-		MaxRounds:      policy.MaxReviewRounds,
+		MaxRounds:      max(policy.MaxReviewRounds, claimed.EffectiveMaxReviewRounds),
 		Workdir:        prep.workdir,
 		ReviewsRoot:    prep.reviewsRoot,
 		ProtectedRoots: prep.protectedRoots,

@@ -55,6 +55,9 @@ type AgentMetricsQuery struct {
 // LiveBlocker identifies structured blocker state without free-text channel or stderr payloads.
 type LiveBlocker struct {
 	Kind            string  `json:"kind"`
+	BlockSource     string  `json:"block_source,omitempty"`
+	EventID         string  `json:"event_id,omitempty"`
+	ReviewID        string  `json:"review_id,omitempty"`
 	Outcome         *string `json:"outcome"`
 	FailureKind     *string `json:"failure_kind"`
 	StopReason      *string `json:"stop_reason"`

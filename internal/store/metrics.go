@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -513,22 +514,6 @@ func buildLiveRunningItem(a loadedAssignment, req loadedRequest, ds metricsDatas
 	return item
 }
 
-func findBlockedTurn(turns []loadedTurn) *loadedTurn {
-	for i := len(turns) - 1; i >= 0; i-- {
-		if turns[i].Blocked && turns[i].UnblockedAt == nil {
-			t := turns[i]
-			return &t
-		}
-	}
-	for i := len(turns) - 1; i >= 0; i-- {
-		if turns[i].Blocked {
-			t := turns[i]
-			return &t
-		}
-	}
-	return nil
-}
-
 func classifyBlockerKind(turn *loadedTurn) string {
 	if turn == nil {
 		return "assignment_blocked"
@@ -571,25 +556,85 @@ func hasMetricsOwnerReleaseAfter(msgs []loadedMessage, participant string, since
 	return false
 }
 
-func latestOpenAcceptanceBlockEvent(reqID string, ds metricsDataset, asOf time.Time) *loadedBlockEvent {
+func hasParticipantTurnClaimedAfter(turns []loadedTurn, since, asOf time.Time) bool {
+	for _, t := range turns {
+		if t.ClaimedAt.After(since) && !t.ClaimedAt.After(asOf) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReviewCreatedAfter(reviews []loadedReview, since, asOf time.Time) bool {
+	for _, r := range reviews {
+		if r.CreatedAt.After(since) && !r.CreatedAt.After(asOf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isParticipantBlockEventResolved(reqID string, ev loadedBlockEvent, ds metricsDataset, turns []loadedTurn, asOf time.Time) bool {
+	if ev.ResolvedAt != nil && !ev.ResolvedAt.After(asOf) {
+		return true
+	}
+	if hasMetricsOwnerReleaseAfter(ds.messages[reqID], ev.Participant, ev.OccurredAt, asOf) {
+		return true
+	}
+	if hasParticipantTurnClaimedAfter(turns, ev.OccurredAt, asOf) {
+		return true
+	}
+	if ev.BlockSource == domain.RequestBlockSourceReview && hasReviewCreatedAfter(ds.reviews[reqID], ev.OccurredAt, asOf) {
+		return true
+	}
+	return false
+}
+
+// latestOpenParticipantBlockEvent returns the most recent unresolved
+// work_blocked event targeting participant at or before asOf. Informational
+// work_blocked events with empty participant are never treated as assignment
+// blocks.
+func latestOpenParticipantBlockEvent(reqID, participant string, ds metricsDataset, turns []loadedTurn, asOf time.Time) *loadedBlockEvent {
+	if participant == "" {
+		return nil
+	}
 	events := ds.blockEvents[reqID]
 	for i := len(events) - 1; i >= 0; i-- {
 		ev := events[i]
-		if ev.Participant != domain.Coordinator || ev.OccurredAt.After(asOf) {
+		if ev.Participant == "" || ev.Participant != participant || ev.OccurredAt.After(asOf) {
 			continue
 		}
-		if ev.BlockSource != domain.RequestBlockSourceAcceptanceCheck {
-			return nil
-		}
-		if ev.ResolvedAt != nil && !ev.ResolvedAt.After(asOf) {
-			return nil
-		}
-		if hasMetricsOwnerReleaseAfter(ds.messages[reqID], domain.Coordinator, ev.OccurredAt, asOf) {
+		if isParticipantBlockEventResolved(reqID, ev, ds, turns, asOf) {
 			return nil
 		}
 		return &ev
 	}
 	return nil
+}
+
+func hasOpenRequestEventBlockAt(reqID string, ds metricsDataset, asOf time.Time) bool {
+	seen := make(map[string]bool)
+	events := ds.blockEvents[reqID]
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Participant == "" || ev.OccurredAt.After(asOf) || seen[ev.Participant] {
+			continue
+		}
+		seen[ev.Participant] = true
+		if ev.BlockSource != domain.RequestBlockSourceAcceptanceCheck && ev.BlockSource != domain.RequestBlockSourceReview {
+			continue
+		}
+		var participantTurns []loadedTurn
+		for _, t := range ds.turns {
+			if t.RequestID == reqID && t.Participant == ev.Participant {
+				participantTurns = append(participantTurns, t)
+			}
+		}
+		if !isParticipantBlockEventResolved(reqID, ev, ds, participantTurns, asOf) {
+			return true
+		}
+	}
+	return false
 }
 
 func findAcceptanceRunSummary(runs []loadedAcceptanceRun, checkRunID string) string {
@@ -604,27 +649,44 @@ func findAcceptanceRunSummary(runs []loadedAcceptanceRun, checkRunID string) str
 	return ""
 }
 
-func liveAcceptanceBlockedItem(a loadedAssignment, req loadedRequest, role string, cardID, cardStage *string, ds metricsDataset, turns []loadedTurn, asOf time.Time) (LiveBlockedItem, bool) {
-	if a.Participant != domain.Coordinator {
-		return LiveBlockedItem{}, false
+func findReviewStopReason(reviews []loadedReview, reviewID string) string {
+	if reviewID == "" {
+		return ""
 	}
-	ev := latestOpenAcceptanceBlockEvent(a.RequestID, ds, asOf)
-	if ev == nil {
-		return LiveBlockedItem{}, false
-	}
-	if openTurn := findOpenBlockedTurn(turns); openTurn != nil {
-		if start := openTurn.blockStartedAt(); start != nil && start.After(ev.OccurredAt) {
-			return LiveBlockedItem{}, false
+	for _, r := range reviews {
+		if r.ID == reviewID {
+			return r.StopReason
 		}
 	}
-	kind := "acceptance_check_blocked"
-	if ev.CheckState != "" {
-		kind = "acceptance_check_" + ev.CheckState
+	return ""
+}
+
+func buildLiveEventBlockedItem(a loadedAssignment, req loadedRequest, role string, cardID, cardStage *string, ds metricsDataset, ev loadedBlockEvent, asOf time.Time) LiveBlockedItem {
+	blocker := LiveBlocker{
+		Kind:        "assignment_blocked",
+		BlockSource: ev.BlockSource,
+		EventID:     ev.EventID,
 	}
-	blocker := LiveBlocker{Kind: kind}
-	if summary := findAcceptanceRunSummary(ds.acceptanceRuns[a.RequestID], ev.CheckRunID); summary != "" {
-		sr := truncateOverviewPreview(summary, overviewQuestionPreviewRunes)
-		blocker.StopReason = &sr
+	switch ev.BlockSource {
+	case domain.RequestBlockSourceAcceptanceCheck:
+		blocker.Kind = "acceptance_check_blocked"
+		if ev.CheckState != "" {
+			blocker.Kind = "acceptance_check_" + ev.CheckState
+		}
+		if summary := findAcceptanceRunSummary(ds.acceptanceRuns[a.RequestID], ev.CheckRunID); summary != "" {
+			sr := truncateOverviewPreview(summary, overviewQuestionPreviewRunes)
+			blocker.StopReason = &sr
+		}
+	case domain.RequestBlockSourceReview:
+		blocker.Kind = "review_blocked"
+		if ev.ReviewState != "" {
+			blocker.Kind = "review_" + ev.ReviewState
+		}
+		blocker.ReviewID = ev.ReviewID
+		if sr := strings.TrimSpace(findReviewStopReason(ds.reviews[a.RequestID], ev.ReviewID)); sr != "" {
+			truncated := truncateOverviewPreview(sr, overviewQuestionPreviewRunes)
+			blocker.StopReason = &truncated
+		}
 	}
 	since := ev.OccurredAt.Format(time.RFC3339Nano)
 	ms := max(int64(0), asOf.Sub(ev.OccurredAt).Milliseconds())
@@ -639,35 +701,32 @@ func liveAcceptanceBlockedItem(a loadedAssignment, req loadedRequest, role strin
 		BlockedSince: &since,
 		ElapsedMS:    &ms,
 		Blocker:      blocker,
-	}, true
+	}
 }
 
-func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDataset, idx assignmentTurnIndex, asOf time.Time) LiveBlockedItem {
-	role, cardID, cardStage := assignmentRoleAndCard(ds, a.Participant)
-	turns := idx.byAssign[a.RequestID+"\x00"+a.Participant]
-	if item, ok := liveAcceptanceBlockedItem(a, req, role, cardID, cardStage, ds, turns, asOf); ok {
-		return item
+func buildLiveTurnBlockedItem(a loadedAssignment, req loadedRequest, role string, cardID, cardStage *string, turn *loadedTurn, ev *loadedBlockEvent, asOf time.Time) LiveBlockedItem {
+	phase := turn.Phase
+	blocker := LiveBlocker{
+		Kind:            classifyBlockerKind(turn),
+		BlockSource:     domain.RequestBlockSourceACP,
+		Outcome:         turn.Outcome,
+		FailureKind:     turn.FailureKind,
+		StopReason:      turn.StopReason,
+		TurnPhase:       &phase,
+		Adapter:         turn.Adapter,
+		ProfileKey:      turn.ProfileKey,
+		ConfiguredModel: turn.ConfiguredModel,
 	}
-	turn := findBlockedTurn(turns)
-	blocker := LiveBlocker{Kind: classifyBlockerKind(turn)}
+	if ev != nil && ev.BlockSource == domain.RequestBlockSourceACP {
+		blocker.EventID = ev.EventID
+	}
 	var blockedSince *string
 	var elapsed *int64
-	if turn != nil {
-		phase := turn.Phase
-		blocker.Outcome = turn.Outcome
-		blocker.FailureKind = turn.FailureKind
-		blocker.StopReason = turn.StopReason
-		blocker.TurnPhase = &phase
-		blocker.Adapter = turn.Adapter
-		blocker.ProfileKey = turn.ProfileKey
-		blocker.ConfiguredModel = turn.ConfiguredModel
-		since := turn.blockStartedAt()
-		if since != nil {
-			s := since.Format(time.RFC3339Nano)
-			blockedSince = &s
-			ms := max(int64(0), asOf.Sub(*since).Milliseconds())
-			elapsed = &ms
-		}
+	if since := turn.blockStartedAt(); since != nil {
+		s := since.Format(time.RFC3339Nano)
+		blockedSince = &s
+		ms := max(int64(0), asOf.Sub(*since).Milliseconds())
+		elapsed = &ms
 	}
 	return LiveBlockedItem{
 		ProjectID:    a.ProjectID,
@@ -680,6 +739,40 @@ func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDatas
 		BlockedSince: blockedSince,
 		ElapsedMS:    elapsed,
 		Blocker:      blocker,
+	}
+}
+
+func buildLiveBlockedItem(a loadedAssignment, req loadedRequest, ds metricsDataset, idx assignmentTurnIndex, asOf time.Time) LiveBlockedItem {
+	role, cardID, cardStage := assignmentRoleAndCard(ds, a.Participant)
+	turns := idx.byAssign[a.RequestID+"\x00"+a.Participant]
+	openTurn := findOpenBlockedTurn(turns)
+	openEv := latestOpenParticipantBlockEvent(a.RequestID, a.Participant, ds, turns, asOf)
+
+	var turnStart *time.Time
+	if openTurn != nil {
+		turnStart = openTurn.blockStartedAt()
+	}
+
+	if openEv != nil && (openEv.BlockSource == domain.RequestBlockSourceAcceptanceCheck || openEv.BlockSource == domain.RequestBlockSourceReview) {
+		if turnStart == nil || !turnStart.After(openEv.OccurredAt) {
+			return buildLiveEventBlockedItem(a, req, role, cardID, cardStage, ds, *openEv, asOf)
+		}
+	}
+	if openTurn != nil && (openEv == nil || turnStart == nil || !openEv.OccurredAt.After(*turnStart)) {
+		return buildLiveTurnBlockedItem(a, req, role, cardID, cardStage, openTurn, openEv, asOf)
+	}
+	if openEv != nil {
+		return buildLiveEventBlockedItem(a, req, role, cardID, cardStage, ds, *openEv, asOf)
+	}
+	return LiveBlockedItem{
+		ProjectID:    a.ProjectID,
+		RequestID:    a.RequestID,
+		CardID:       cardID,
+		Participant:  a.Participant,
+		Role:         role,
+		RequestState: req.State,
+		CardStage:    cardStage,
+		Blocker:      LiveBlocker{Kind: "assignment_blocked"},
 	}
 }
 
@@ -1612,7 +1705,7 @@ func requestBlockedAt(reqID string, ds metricsDataset, at time.Time) bool {
 			return true
 		}
 	}
-	return latestOpenAcceptanceBlockEvent(reqID, ds, at) != nil
+	return hasOpenRequestEventBlockAt(reqID, ds, at)
 }
 
 func collectUnblockFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, []time.Time) {

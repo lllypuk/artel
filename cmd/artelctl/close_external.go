@@ -21,8 +21,19 @@ func runRequestCloseExternal(args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 2, err.Error())
 	}
 	reason := strings.TrimSpace(opts.reason)
-	if !validResultArgumentText(reason, 8192, true) || !validCanonicalID(opts.blockEventID) {
-		return resultFail(errOut, "requests", 2, "nonempty UTF-8 --reason (up to 8192 bytes after trimming) and valid --block-event-id UUID required")
+	if !validResultArgumentText(reason, 8192, true) {
+		return resultFail(errOut, "requests", 2, "nonempty UTF-8 --reason (up to 8192 bytes after trimming) required")
+	}
+	hasBlock := opts.blockEventID != ""
+	hasReview := opts.expectedReviewID != ""
+	if hasBlock == hasReview {
+		return resultFail(errOut, "requests", 2, "specify exactly one of --block-event-id or --expected-review-id")
+	}
+	if hasBlock && !validCanonicalID(opts.blockEventID) {
+		return resultFail(errOut, "requests", 2, "valid --block-event-id UUID required")
+	}
+	if hasReview && !validCanonicalID(opts.expectedReviewID) {
+		return resultFail(errOut, "requests", 2, "valid --expected-review-id UUID required")
 	}
 	key, err := resultKey(opts.requestKey)
 	if err != nil {
@@ -33,10 +44,11 @@ func runRequestCloseExternal(args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 1, err.Error())
 	}
 	in := store.CloseExternalRequestInput{
-		Reason:       reason,
-		Revision:     opts.revision,
-		BlockEventID: opts.blockEventID,
-		CancelFlow:   opts.cancelFlow,
+		Reason:           reason,
+		Revision:         opts.revision,
+		BlockEventID:     opts.blockEventID,
+		ExpectedReviewID: opts.expectedReviewID,
+		CancelFlow:       opts.cancelFlow,
 	}
 	var closure domain.ExternalRequestClosure
 	raw, err := doOwnerRequestPUT(opts.endpoint, token, "/acp/v1/requests/"+opts.requestID+"/close-external", key, in, &closure)
@@ -60,7 +72,8 @@ func runRequestCloseExternal(args []string, out, errOut io.Writer) int {
 
 func validExternalClosureReceipt(opts externalCompletionCLIOptions, reason string, closure domain.ExternalRequestClosure) bool {
 	if closure.RequestID != opts.requestID || closure.Reason != reason || closure.Revision != opts.revision ||
-		closure.BlockEventID != opts.blockEventID || !validStatsTimestamp(closure.ClosedAt) {
+		closure.BlockEventID != opts.blockEventID || closure.ReviewID != opts.expectedReviewID ||
+		!validStatsTimestamp(closure.ClosedAt) {
 		return false
 	}
 	if closure.FlowUnitID == "" {

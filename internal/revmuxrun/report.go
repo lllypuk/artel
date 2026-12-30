@@ -45,6 +45,7 @@ type RunResult struct {
 	Findings          []domain.RequestReviewFinding
 	OpenQuestions     []domain.RequestReviewOpenQuestion
 	FindingsTruncated bool
+	Diagnostic        *domain.RequestReviewDiagnostic
 	Telemetry         *domain.RequestReviewTelemetry
 	Reason            string
 	PreSpawnFailed    bool

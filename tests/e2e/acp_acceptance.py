@@ -1016,9 +1016,11 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert len(deg_reviews) == 2
         d1, d2 = deg_reviews
         assert d1["state"] == "degraded" and d1["sources"] == {"expected": 2, "reported": 1, "degraded": ["peer"]}
+        assert d1["diagnostic"]["category"] == "incomplete_roster" and d1["diagnostic"]["stage"] == "find", d1["diagnostic"]
+        assert d1["diagnostic"]["reason_code"] == "degraded_sources" and d1["diagnostic"]["next_step"] == "retry_review", d1["diagnostic"]
         assert d2["state"] == "passed" and d2["retry_of"] == d1["id"] and d2["head_revision"] == deg_res["revision"]
         deg_notices = [m for m in self.items("channel", deg_req) if m["author"] == "arteld" and m["recipient"] == "owner"]
-        assert len(deg_notices) == 1 and "degraded sources: peer" in deg_notices[0]["text"], deg_notices
+        assert len(deg_notices) == 1 and "incomplete roster" in deg_notices[0]["text"] and "degraded: peer" in deg_notices[0]["text"], deg_notices
         assert str(self.root) not in deg_notices[0]["text"] and self.token.read_text().strip() not in deg_notices[0]["text"]
         assert len(self.revmux_calls(deg_req)) == 2
         assert self.revmux_exec_log.exists() and self.revmux_exec_log.read_text(encoding="utf-8").strip() != ""

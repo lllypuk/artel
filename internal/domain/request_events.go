@@ -23,7 +23,78 @@ const (
 	RequestBlockSourceACP             = "acp"
 	RequestBlockSourceReview          = "review"
 	RequestBlockSourceAcceptanceCheck = "acceptance_check"
+
+	RequestBlockReasonReviewRoundLimit = "review_round_limit_reached"
+
+	EventDeliveryStateUnconfirmed = "unconfirmed"
+	EventDeliveryStateConfirmed   = "confirmed"
+	EventDeliveryStateAll         = "all"
 )
+
+// RequestEventDelivery pairs one durable autonomous request event with an
+// explicit per-consumer external delivery confirmation state, keeping internal
+// event recording strictly separate from initiator-confirmed delivery.
+type RequestEventDelivery struct {
+	RequestEvent
+	DeliveryKey   string  `json:"delivery_key"`
+	Consumer      string  `json:"consumer"`
+	DeliveryState string  `json:"delivery_state"`
+	ConfirmedAt   *string `json:"confirmed_at"`
+	DeliveryRef   string  `json:"delivery_ref,omitempty"`
+	DeliveryLagMs *int64  `json:"delivery_lag_ms"`
+}
+
+// EventDeliveryConfirmation is returned when an initiator confirms external
+// delivery of one durable event identified by (instance_id, event_id).
+type EventDeliveryConfirmation struct {
+	Delivery         RequestEventDelivery `json:"delivery"`
+	AlreadyConfirmed bool                 `json:"already_confirmed"`
+}
+
+// ValidEventConsumer reports whether name is a canonical privacy-safe
+// initiator/consumer identifier (^[a-z][a-z0-9._-]{0,63}$).
+func ValidEventConsumer(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidEventDeliveryState reports whether state is a supported delivery filter.
+func ValidEventDeliveryState(state string) bool {
+	switch state {
+	case EventDeliveryStateUnconfirmed, EventDeliveryStateConfirmed, EventDeliveryStateAll:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequestEventDeliveryKey constructs the canonical deduplication key tying an
+// event to its database instance identity.
+func RequestEventDeliveryKey(instanceID, eventID string) string {
+	return instanceID + ":" + eventID
+}
+
+// ComputeEventDeliveryLagMs returns the non-negative millisecond interval from
+// event recording to initiator delivery confirmation, or nil when unconfirmed.
+func ComputeEventDeliveryLagMs(occurredAt string, confirmedAt *string) *int64 {
+	if confirmedAt == nil {
+		return nil
+	}
+	return elapsedNonNegMs(occurredAt, *confirmedAt)
+}
 
 // RequestEvent represents a durable, replayable, privacy-safe lifecycle event
 // emitted atomically with autonomous work request mutations.
@@ -182,7 +253,7 @@ func (e RequestEvent) validateCompleted() error {
 }
 
 func (e RequestEvent) validateBlocked() error {
-	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 || e.ReasonCode != "" {
+	if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" || e.ProposalVersion != 0 {
 		return Invalid("invalid work_blocked event metadata")
 	}
 	switch e.BlockSource {
@@ -198,6 +269,9 @@ func (e RequestEvent) validateBlocked() error {
 }
 
 func (e RequestEvent) validateBlockedACP() error {
+	if e.ReasonCode != "" && e.ReasonCode != RequestBlockReasonReviewRoundLimit {
+		return Invalid("invalid acp work_blocked event metadata")
+	}
 	if e.ReviewID != "" || e.ReviewState != "" || e.CheckRunID != "" || e.CheckState != "" || (e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
 		return Invalid("invalid acp work_blocked event metadata")
 	}
@@ -205,14 +279,14 @@ func (e RequestEvent) validateBlockedACP() error {
 }
 
 func (e RequestEvent) validateBlockedReview() error {
-	if e.CheckRunID != "" || e.CheckState != "" || !isCanonicalUUID(e.ReviewID) || !ValidRequestBlockReviewState(e.ReviewState) || (e.Participant != "" && e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
+	if e.ReasonCode != "" || e.CheckRunID != "" || e.CheckState != "" || !isCanonicalUUID(e.ReviewID) || !ValidRequestBlockReviewState(e.ReviewState) || (e.Participant != "" && e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
 		return Invalid("invalid review work_blocked event metadata")
 	}
 	return nil
 }
 
 func (e RequestEvent) validateBlockedAcceptanceCheck() error {
-	if e.ReviewID != "" || e.ReviewState != "" || !isCanonicalUUID(e.CheckRunID) || !ValidRequestBlockCheckState(e.CheckState) || (e.Participant != "" && e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
+	if e.ReasonCode != "" || e.ReviewID != "" || e.ReviewState != "" || !isCanonicalUUID(e.CheckRunID) || !ValidRequestBlockCheckState(e.CheckState) || (e.Participant != "" && e.Participant != Coordinator && !isCanonicalUUID(e.Participant)) {
 		return Invalid("invalid acceptance_check work_blocked event metadata")
 	}
 	return nil

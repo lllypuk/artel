@@ -14,6 +14,7 @@ import (
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 func TestMain(m *testing.M) {
@@ -266,6 +267,33 @@ func TestRunnerIsolationAndMinorPass(t *testing.T) {
 	if strings.Contains(argsStr, "--force") || strings.Contains(argsStr, "--markdown") ||
 		!strings.Contains(argsStr, in.BaseRevision) || !strings.Contains(argsStr, in.HeadRevision) || !strings.Contains(argsStr, "--max-rounds=3") {
 		t.Fatalf("unexpected recorded args/scope: %s", argsStr)
+	}
+}
+
+func TestRunnerAcceptsMaxEffectiveReviewRoundsAndRejectsAboveCeiling(t *testing.T) {
+	modeFile, cfg, in, reviewsRoot, reqID := setupRunnerTestFixture(t)
+	if err := os.WriteFile(modeFile, []byte("minor_pass"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in.RevmuxRun = "06-max-effective"
+	in.MaxRounds = domain.MaxEffectiveReviewMaxRounds
+	res := Run(t.Context(), cfg, in)
+	if res.Outcome != OutcomePassed || !res.GatePassed {
+		t.Fatalf("expected MaxRounds=%d to succeed, got %+v", domain.MaxEffectiveReviewMaxRounds, res)
+	}
+	rawArgs, err := os.ReadFile(filepath.Join(reviewsRoot, reqID, "tasks", in.RevmuxTask, in.RevmuxRun, "recorded-args.json")) // #nosec G304 -- Test dir.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawArgs), "--max-rounds=8") {
+		t.Fatalf("expected --max-rounds=8 forwarded to revmux, got: %s", string(rawArgs))
+	}
+
+	in.RevmuxRun = "07-over-ceiling"
+	in.MaxRounds = domain.MaxEffectiveReviewMaxRounds + 1
+	over := Run(t.Context(), cfg, in)
+	if over.Outcome != OutcomeError || !strings.Contains(over.Reason, "invalid revmux max_rounds") {
+		t.Fatalf("expected MaxRounds=%d rejected, got %+v", in.MaxRounds, over)
 	}
 }
 

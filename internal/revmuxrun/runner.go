@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 )
 
@@ -34,6 +35,8 @@ type Config struct {
 	Home         string
 	PathDirs     []string
 	Timeout      time.Duration
+	IdleTimeout  time.Duration
+	HardTimeout  time.Duration
 	AgyBin       string
 	CodexSandbox string
 }
@@ -309,7 +312,7 @@ func validateRunConfigAndInput(cfg Config, in RunInput) (string, error) {
 	if !validCommitSHA(in.BaseRevision) || !validCommitSHA(in.HeadRevision) || in.BaseRevision == in.HeadRevision {
 		return "", errors.New("distinct canonical base and head commits required")
 	}
-	if in.MaxRounds < 1 || in.MaxRounds > acp.MaxReviewMaxRounds {
+	if in.MaxRounds < 1 || in.MaxRounds > domain.MaxEffectiveReviewMaxRounds {
 		return "", errors.New("invalid revmux max_rounds")
 	}
 	if in.ReviewsRoot == "" || !filepath.IsAbs(in.ReviewsRoot) || filepath.Clean(in.ReviewsRoot) != in.ReviewsRoot {
@@ -651,7 +654,14 @@ func reviewCommandArgs(cfg Config, in RunInput, tasksDir, sandbox string) []stri
 	if agy == "" {
 		agy = "agy" // Keep the lookup above authoritative over revmux's own agy-bin setting.
 	}
-	return append(args, "--agy-bin="+agy)
+	args = append(args, "--agy-bin="+agy)
+	if cfg.IdleTimeout > 0 {
+		args = append(args, "--idle-timeout="+cfg.IdleTimeout.String())
+	}
+	if cfg.HardTimeout > 0 {
+		args = append(args, "--hard-timeout="+cfg.HardTimeout.String())
+	}
+	return args
 }
 
 var errDispatchChanged = errors.New("revmux dispatch no longer authorized")
@@ -679,29 +689,27 @@ func (in RunInput) runReviewCommand(ctx context.Context, cmd acp.SupervisedComma
 	return runSupervisedCommand(ctx, cmd)
 }
 
-// Run prepares an isolated revmux round and executes revmux under process-tree
-// supervision, returning a strictly parsed RunResult. Never passes --force.
-func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
-	sandbox, err := validateRunConfigAndInput(cfg, in)
-	if err != nil {
-		return errorResult(-1, err.Error())
+func attachPreflightCommandDiagnostic(out *RunResult, limits *domain.RequestReviewAppliedLimits) {
+	if out.Outcome == OutcomeError {
+		out.Diagnostic = &domain.RequestReviewDiagnostic{
+			Category:      domain.RequestReviewDiagnosticPreflightFailed,
+			Stage:         "preflight",
+			ReasonCode:    "preflight_error",
+			AppliedLimits: limits,
+			NextStep:      "fix_config_and_retry",
+		}
 	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = time.Duration(acp.DefaultReviewTimeoutSeconds) * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+}
 
-	cwd, tasksDir, tmpDir, err := prepareIsolatedDirs(in.ReviewsRoot, in.RequestID)
-	if err != nil {
-		return errorResult(-1, err.Error())
-	}
-	summary, err := collectGitSummary(runCtx, in.Workdir, in.BaseRevision, in.HeadRevision)
-	if err != nil {
-		return errorResult(-1, err.Error())
-	}
-	env := buildRevmuxEnv(cfg, tmpDir)
+func prepareNewRevmuxRound(
+	runCtx context.Context,
+	cfg Config,
+	in RunInput,
+	cwd, tasksDir string,
+	env []string,
+	summary gitRangeSummary,
+	limits *domain.RequestReviewAppliedLimits,
+) (newRoundOutput, *RunResult) {
 	newRes, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command: []string{
 			cfg.Binary,
@@ -719,22 +727,38 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		CleanupLock:    in.CleanupLock,
 	})
 	if err != nil {
-		return classifyCommandError(err, "revmux new")
+		out := classifyCommandError(err, "revmux new")
+		attachPreflightCommandDiagnostic(&out, limits)
+		return newRoundOutput{}, &out
 	}
 	if newRes.ExitCode != 0 || newRes.Signaled || newRes.StdoutTruncated {
-		return errorResult(newRes.ExitCode, "revmux new failed")
+		out := preflightErrorResult(newRes.ExitCode, "revmux new failed", limits)
+		return newRoundOutput{}, &out
 	}
 	paths, err := parseNewRoundOutput(newRes.Stdout, tasksDir)
 	if err != nil {
-		return errorResult(-1, err.Error())
+		out := preflightErrorResult(-1, err.Error(), limits)
+		return newRoundOutput{}, &out
 	}
 	if err := writeRoundInputs(tasksDir, paths, in, summary); err != nil {
-		return errorResult(-1, err.Error())
+		out := preflightErrorResult(-1, err.Error(), limits)
+		return newRoundOutput{}, &out
 	}
+	return paths, nil
+}
 
-	args := reviewCommandArgs(cfg, in, tasksDir, sandbox)
+func inspectRevmuxConfigPreflight(
+	runCtx context.Context,
+	cfg Config,
+	in RunInput,
+	args []string,
+	cwd string,
+	env []string,
+	timeout time.Duration,
+	limits *domain.RequestReviewAppliedLimits,
+) (*domain.RequestReviewAppliedLimits, *RunResult) {
 	catalog, err := in.runCommand(runCtx, acp.SupervisedCommand{
-		Command:        append(args, "config"),
+		Command:        append(slices.Clone(args), "config"),
 		Dir:            cwd,
 		Env:            env,
 		MaxStdoutBytes: MaxReportBytes,
@@ -742,13 +766,54 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		CleanupLock:    in.CleanupLock,
 	})
 	if err != nil {
-		return classifyCommandError(err, "revmux config")
+		out := classifyCommandError(err, "revmux config")
+		attachPreflightCommandDiagnostic(&out, limits)
+		return limits, &out
 	}
 	if catalog.ExitCode != 0 || catalog.Signaled || catalog.StdoutTruncated {
-		return errorResult(catalog.ExitCode, "revmux config failed")
+		out := preflightErrorResult(catalog.ExitCode, "revmux config failed", limits)
+		return limits, &out
 	}
+	resolved := parseConfigAppliedLimits(catalog.Stdout, cfg, timeout, in.MaxRounds)
 	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
-		return errorResult(-1, err.Error())
+		out := preflightErrorResult(-1, err.Error(), resolved)
+		return resolved, &out
+	}
+	return resolved, nil
+}
+
+// Run prepares an isolated revmux round and executes revmux under process-tree
+// supervision, returning a strictly parsed RunResult. Never passes --force.
+func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = time.Duration(acp.DefaultReviewTimeoutSeconds) * time.Second
+	}
+	limits := baseAppliedLimits(cfg, timeout, in.MaxRounds)
+	sandbox, err := validateRunConfigAndInput(cfg, in)
+	if err != nil {
+		return preflightErrorResult(-1, err.Error(), limits)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cwd, tasksDir, tmpDir, err := prepareIsolatedDirs(in.ReviewsRoot, in.RequestID)
+	if err != nil {
+		return preflightErrorResult(-1, err.Error(), limits)
+	}
+	summary, err := collectGitSummary(runCtx, in.Workdir, in.BaseRevision, in.HeadRevision)
+	if err != nil {
+		return preflightErrorResult(-1, err.Error(), limits)
+	}
+	env := buildRevmuxEnv(cfg, tmpDir)
+	paths, failOut := prepareNewRevmuxRound(runCtx, cfg, in, cwd, tasksDir, env, summary, limits)
+	if failOut != nil {
+		return *failOut
+	}
+	args := reviewCommandArgs(cfg, in, tasksDir, sandbox)
+	limits, failOut = inspectRevmuxConfigPreflight(runCtx, cfg, in, args, cwd, env, timeout, limits)
+	if failOut != nil {
+		return *failOut
 	}
 	res, err := in.runReviewCommand(runCtx, acp.SupervisedCommand{
 		Command:        args,
@@ -763,10 +828,15 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		if errors.Is(err, acp.ErrSupervisedPreSpawn) {
 			out.PreSpawnFailed = true
 		}
+		if out.Outcome == OutcomeError {
+			attachRunDiagnostics(&out, limits, tasksDir, paths.RoundDir, res.Stderr, err, false)
+		}
 		return out
 	}
 	if res.Signaled {
-		return errorResult(res.ExitCode, "revmux terminated by signal")
+		out := errorResult(res.ExitCode, "revmux terminated by signal")
+		attachRunDiagnostics(&out, limits, tasksDir, paths.RoundDir, res.Stderr, nil, true)
+		return out
 	}
 	var out RunResult
 	var scopePath string
@@ -777,6 +847,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	} else {
 		out, scopePath, reportTel, hasReportStats = parseReportWithTelemetry(res.Stdout, res.ExitCode, in.RevmuxTask, in.RevmuxRun)
 	}
+	attachRunDiagnostics(&out, limits, tasksDir, paths.RoundDir, res.Stderr, nil, false)
 	manifestTel, hasManifest := readBoundManifest(tasksDir, paths.RoundDir, in.RevmuxTask, in.RevmuxRun, in.Profile)
 	out.Telemetry = buildRunTelemetry(out.Outcome, out.Sources, scopePath, reportTel, hasReportStats, manifestTel, hasManifest)
 	return out

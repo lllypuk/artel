@@ -270,3 +270,71 @@ func setupDirectBlockedAcceptanceRequest(t *testing.T, st *store.Store, ws *app.
 	}
 	return accReq.ID
 }
+
+func TestStatusSurfacesReviewStageLimitDiagnosticWithoutRetryAdvice(t *testing.T) {
+	reqSyn := uuid.NewV4().String()
+	synReason := "revmux synthesis failed (idle_timeout; find sources 4/4; limits: idle=120s[default], timeout=900s, max_rounds=3; next: adjust_limits_and_retry)"
+	report := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "req:" + reqSyn, Kind: "request", ProjectName: "inspect",
+				RequestID: reqSyn, RequestShortID: 88, RequestGoal: "INS-09a",
+				BoardStage: "review", RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_error",
+					StopReason: &synReason,
+				},
+			},
+		},
+	}
+	var out bytes.Buffer
+	printStatusText(&out, report, "inspect", store.ClosedFilterRecent)
+	text := out.String()
+	for _, want := range []string{
+		"остановка: финальное ревью (review_error) — revmux synthesis failed",
+		"idle=120s[default]",
+		"artelctl requests reviews --request " + reqSyn,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "artel retry") {
+		t.Fatalf("review failure must never suggest artel retry --agent:\n%s", text)
+	}
+}
+
+func TestStatusSurfacesReviewLimitBudgetAndContinueHint(t *testing.T) {
+	reqLim := uuid.NewV4().String()
+	limReason := "review round limit (5) reached with 2 gating finding(s); fix findings and review new revision"
+	report := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "req:" + reqLim, Kind: "request", ProjectName: "inspect",
+				RequestID: reqLim, RequestShortID: 88, RequestGoal: "INS-09a",
+				BoardStage: "review", RequestBlocked: true,
+				RequestBlocker: &store.KanbanBlocker{
+					Participant: domain.Coordinator, Role: "coordinator",
+					BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_failed",
+					StopReason: &limReason,
+				},
+			},
+		},
+	}
+	var out bytes.Buffer
+	printStatusText(&out, report, "inspect", store.ClosedFilterRecent)
+	text := out.String()
+	for _, want := range []string{
+		"остановка: финальное ревью (review_failed) — review round limit (5) reached",
+		"artelctl requests review-budget --request " + reqLim,
+		"review-continue",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "artel retry") {
+		t.Fatalf("review limit must never suggest artel retry --agent:\n%s", text)
+	}
+}

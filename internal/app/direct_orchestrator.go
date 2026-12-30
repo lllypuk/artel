@@ -466,7 +466,7 @@ func (w *ACPWorkers) stepDirectReviewGate(
 	verifiedCards []domain.VerifiedCard,
 	workspaces *RequestWorkspaces,
 ) (gateSatisfied, progressed bool, err error) {
-	maxRounds := projectReviewMaxRounds(proj)
+	maxRounds := min(projectReviewMaxRounds(proj)+st.GrantedReviewRounds, domain.MaxEffectiveReviewMaxRounds)
 	rv := st.LatestReview
 	matchesCurrent := rv != nil && rv.HeadRevision == card.Revision && verifiedCardsEqual(rv.Cards, verifiedCards)
 	if matchesCurrent {
@@ -513,9 +513,10 @@ func (w *ACPWorkers) stepDirectReviewGate(
 			"trusted revmux profile is unavailable for direct-mode mandatory review")
 		return false, bErr == nil, bErr
 	}
-	if st.UsedReviewRounds >= policy.MaxRounds {
-		bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
-			fmt.Sprintf("direct-mode shared review round limit (%d) reached before final review", policy.MaxRounds))
+	effectivePolicyMax := min(policy.MaxRounds+st.GrantedReviewRounds, domain.MaxEffectiveReviewMaxRounds)
+	if st.UsedReviewRounds >= effectivePolicyMax {
+		bErr := w.Database.DirectBlockReviewLimit(ctx, st.Request.ID, card.ID, card.Version, card.Revision, effectivePolicyMax,
+			fmt.Sprintf("direct-mode shared review round limit (%d) reached before final review", effectivePolicyMax))
 		return false, bErr == nil, bErr
 	}
 	var started bool
@@ -556,6 +557,11 @@ func (w *ACPWorkers) handleDirectUnchangedPriorReviewRevision(
 		didRework, rErr := w.Database.DirectReworkCard(ctx, st.Request.ID, card.ID, card.Version,
 			fmt.Sprintf("Resubmitted unchanged revision %s which %s.", shortRev, detail))
 		return false, didRework, rErr
+	}
+	if st.UsedReviewRounds >= maxRounds {
+		bErr := w.Database.DirectBlockReviewLimit(ctx, st.Request.ID, card.ID, card.Version, card.Revision, maxRounds,
+			fmt.Sprintf("direct-mode resubmitted unchanged revision %s (%s) with shared review round limit (%d) reached; owner rework required", shortRev, detail, maxRounds))
+		return false, bErr == nil, bErr
 	}
 	bErr := w.Database.DirectBlockRequest(ctx, st.Request.ID, card.ID, card.Version, card.Revision, domain.RequestBlockSourceACP,
 		fmt.Sprintf("direct-mode resubmitted unchanged revision %s (%s); owner intervention required", shortRev, detail))

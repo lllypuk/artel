@@ -1025,9 +1025,11 @@ const stalledACP = "turn ended without a recorded handoff; inspect the card and 
 
 // stalledACPReason returns a privacy-safe diagnostic reason when an ACP turn
 // finishes without a recorded handoff. It distinguishes permission requests
-// during connect vs tool execution, MCP non-connection, unavailable sandboxed
-// CLI, unobserved API traffic, server-refused API calls, and ordinary stalls
-// using only safe categories, stages, adapter version, and numeric counters.
+// during connect vs tool execution (including adapter permission wait timeouts
+// without attributing them as human refusals), MCP non-connection, unavailable
+// sandboxed CLI, tool/channel execution errors, unobserved API traffic,
+// server-refused API calls, and ordinary stalls using only safe categories,
+// stages, adapter version, and numeric counters.
 func stalledACPReason(obs ACPTurnFinish) string {
 	meta := formatSafeTurnDiagnosticMeta(obs)
 	if obs.PermissionConnectDenials > 0 {
@@ -1039,7 +1041,7 @@ func stalledACPReason(obs ACPTurnFinish) string {
 	if obs.PermissionDenials > 0 {
 		return stalledPermissionDenialReason(obs, meta)
 	}
-	if obs.HandoffClearance == HandoffClearanceDenied {
+	if obs.AdapterPermissionDenials > 0 || obs.HandoffClearance == HandoffClearanceDenied {
 		return stalledAdapterClearanceDeniedReason(obs, meta)
 	}
 	if obs.MCPAttached && obs.APICalls == 0 && !obs.MCPStatusObserved && obs.ChannelState == ACPChannelUnreachable {
@@ -1069,14 +1071,24 @@ func stalledPermissionDenialReason(obs ACPTurnFinish, meta string) string {
 }
 
 func stalledAdapterClearanceDeniedReason(obs ACPTurnFinish, meta string) string {
-	if obs.ChannelState == ACPChannelUnreachable {
-		return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt" + meta + ") after an adapter permission or tool approval denial was observed and no authenticated Artel API call reached arteld; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	reason := "adapter_permission_denied"
+	detail := "an adapter permission or tool approval denial was observed (not a human refusal; exact rejected command/tool unconfirmed)"
+	if obs.AdapterPermissionTimeouts > 0 {
+		reason = "permission_wait_timeout"
+		detail = "adapter permission wait timed out or was cancelled (not a human refusal; exact rejected command/tool unconfirmed)"
 	}
-	return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt" + meta + ") after an adapter permission or tool approval denial was observed; inspect adapter sandbox/permission settings, the card and channel before resuming"
+	if obs.ChannelState == ACPChannelUnreachable {
+		return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt, reason=" + reason + meta + ") after " + detail + " and no authenticated Artel API call reached arteld; consider role-scoped artel_transport=mcp and inspect adapter sandbox/permission settings, the card and channel before resuming"
+	}
+	return "turn ended without a recorded handoff (category=permission_denied_tool, stage=prompt, reason=" + reason + meta + ") after " + detail + "; inspect adapter sandbox/permission settings, the card and channel before resuming"
 }
 
 func stalledUnreachableReason(obs ACPTurnFinish, meta string) string {
 	switch {
+	case obs.MCPAttached && obs.MCPToolCalls > 0:
+		return "turn ended without a recorded handoff (category=channel_error, stage=prompt" + meta + "): Artel MCP tool call(s) ran inside the bridge but no authenticated Artel API call reached arteld; inspect loopback endpoint, daemon TLS/auth, the card and channel before resuming"
+	case obs.FailedToolCalls > 0:
+		return "turn ended without a recorded handoff (category=channel_error, stage=prompt" + meta + "): one or more tool calls failed during this turn and no authenticated Artel API call reached arteld (CLI, MCP, or loopback channel failure); inspect adapter transport/environment, the card and channel before resuming"
 	case obs.MCPAttached:
 		return "turn ended without a recorded handoff (category=no_api_call, stage=prompt" + meta + ") and no authenticated Artel API call was observed by arteld (adapter had the Artel stdio MCP bridge configured; inspect adapter MCP support, the card and channel before resuming)"
 	case obs.ProfileSandboxed:
@@ -1104,6 +1116,10 @@ func formatSafeTurnDiagnosticMeta(obs ACPTurnFinish) string {
 	if obs.PermissionApprovals > 0 || obs.PermissionDenials > 0 || obs.MCPToolCalls > 0 || obs.APICalls > 0 || obs.APIErrors > 0 {
 		parts = append(parts, fmt.Sprintf("approvals=%d denials=%d mcp_calls=%d api_calls=%d api_errors=%d",
 			obs.PermissionApprovals, obs.PermissionDenials, obs.MCPToolCalls, obs.APICalls, obs.APIErrors))
+	}
+	if obs.AdapterPermissionDenials > 0 || obs.AdapterPermissionTimeouts > 0 || obs.ToolCallsObserved > 0 || obs.FailedToolCalls > 0 {
+		parts = append(parts, fmt.Sprintf("tool_calls=%d failed_tools=%d adapter_perm_denials=%d adapter_perm_timeouts=%d",
+			obs.ToolCallsObserved, obs.FailedToolCalls, obs.AdapterPermissionDenials, obs.AdapterPermissionTimeouts))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -1569,6 +1585,10 @@ func appendConnectDenialDiagnostic(tr acpFinishTransition, obs ACPTurnFinish) ac
 // RecoverACP runs under the daemon's exclusive data lock before its workers.
 // A setup claim could never have received a prompt; it is safe to requeue.
 func (s *Store) RecoverACP(ctx context.Context) error {
+	return s.RecoverACPWithReviewMaxRounds(ctx, nil)
+}
+
+func (s *Store) RecoverACPWithReviewMaxRounds(ctx context.Context, projectReviewMaxRounds map[string]int) error {
 	if err := s.RecoverNotifications(ctx); err != nil {
 		return err
 	}
@@ -1590,7 +1610,7 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 	if err := s.recoverSetupACP(ctx); err != nil {
 		return err
 	}
-	if err := s.RecoverReviews(ctx); err != nil {
+	if err := s.RecoverReviewsWithMaxRounds(ctx, projectReviewMaxRounds); err != nil {
 		return err
 	}
 	if err := s.RecoverAcceptanceChecks(ctx); err != nil {

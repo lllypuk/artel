@@ -530,3 +530,71 @@ func TestConfigDeliveryChecksValidationAndDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewConfigTimeoutKnobsValidationAndVersionInvariance(t *testing.T) {
+	base := ReviewConfig{
+		Binary:         "/usr/local/bin/revmux",
+		ConfigDir:      "/srv/revmux/cfg",
+		Home:           "/srv/revmux/home",
+		TimeoutSeconds: 900,
+	}
+	if !base.normalizeAndValidate() {
+		t.Fatal("base ReviewConfig should validate")
+	}
+	// Pre-change canonical digest of ReviewConfig without idle/hard timeout fields.
+	preChangePayload := []byte(`{"binary":"/usr/local/bin/revmux","config_dir":"/srv/revmux/cfg","home":"/srv/revmux/home","timeout_seconds":900,"initial_profile":"hybrid","confirm_profile":"hybrid-final","max_rounds":3,"codex_sandbox":"read-only"}`)
+	wantPreChangeDigest := domainTaggedDigest("artel.acp.review.v1\x00", preChangePayload)
+
+	vBase := base.Version()
+	if vBase != wantPreChangeDigest {
+		t.Fatalf("ReviewConfig.Version() drifted from pre-change digest: got %s want %s", vBase, wantPreChangeDigest)
+	}
+
+	// Explicit zeros must hash identically to the pre-change digest so existing
+	// durable project bindings remain valid without rebinding.
+	withZeros := base
+	withZeros.IdleTimeoutSeconds = 0
+	withZeros.HardTimeoutSeconds = 0
+	if got := withZeros.Version(); got != wantPreChangeDigest {
+		t.Fatalf("zero timeout knobs changed ReviewConfig.Version(): got %s want %s", got, wantPreChangeDigest)
+	}
+
+	// Each non-zero timeout knob validates and changes Version() independently.
+	withIdleOnly := base
+	withIdleOnly.IdleTimeoutSeconds = 360
+	if !withIdleOnly.normalizeAndValidate() || withIdleOnly.Version() == vBase {
+		t.Fatal("non-zero idle_timeout_seconds must validate and change Version() independently")
+	}
+	withHardOnly := base
+	withHardOnly.HardTimeoutSeconds = 900
+	if !withHardOnly.normalizeAndValidate() || withHardOnly.Version() == vBase || withHardOnly.Version() == withIdleOnly.Version() {
+		t.Fatal("non-zero hard_timeout_seconds must validate and change Version() independently")
+	}
+	withBoth := base
+	withBoth.IdleTimeoutSeconds = 360
+	withBoth.HardTimeoutSeconds = 900
+	if !withBoth.normalizeAndValidate() || withBoth.Version() == withIdleOnly.Version() || withBoth.Version() == withHardOnly.Version() {
+		t.Fatal("combined idle/hard timeout knobs must produce a distinct valid Version()")
+	}
+
+	// Invalid bounds fail closed.
+	for name, mutate := range map[string]func(*ReviewConfig){
+		"negative-idle":   func(r *ReviewConfig) { r.IdleTimeoutSeconds = -1 },
+		"negative-hard":   func(r *ReviewConfig) { r.HardTimeoutSeconds = -1 },
+		"idle-gt-timeout": func(r *ReviewConfig) { r.IdleTimeoutSeconds = 901 },
+		"hard-gt-timeout": func(r *ReviewConfig) { r.HardTimeoutSeconds = 901 },
+		"idle-gt-hard":    func(r *ReviewConfig) { r.IdleTimeoutSeconds = 400; r.HardTimeoutSeconds = 300 },
+		"idle-gt-max-global": func(r *ReviewConfig) {
+			r.TimeoutSeconds = MaxReviewTimeoutSeconds
+			r.IdleTimeoutSeconds = MaxReviewTimeoutSeconds + 1
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := base
+			mutate(&cfg)
+			if cfg.normalizeAndValidate() {
+				t.Fatalf("invalid ReviewConfig %s was accepted: %+v", name, cfg)
+			}
+		})
+	}
+}

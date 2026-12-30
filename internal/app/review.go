@@ -40,6 +40,70 @@ func reviewTimeout(cfg *acp.ReviewConfig) time.Duration {
 	return time.Duration(acp.DefaultReviewTimeoutSeconds) * time.Second
 }
 
+func reviewOptionalDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func buildRevmuxRunConfig(cfg *acp.ReviewConfig, timeout time.Duration) revmuxrun.Config {
+	return revmuxrun.Config{
+		Binary:       cfg.Binary,
+		ConfigDir:    cfg.ConfigDir,
+		Home:         cfg.Home,
+		PathDirs:     cfg.PathDirs,
+		Timeout:      timeout,
+		IdleTimeout:  reviewOptionalDuration(cfg.IdleTimeoutSeconds),
+		HardTimeout:  reviewOptionalDuration(cfg.HardTimeoutSeconds),
+		AgyBin:       cfg.AgyBin,
+		CodexSandbox: cfg.CodexSandbox,
+	}
+}
+
+// ProjectReviewMaxRoundsMap returns the configured revmux max_rounds per
+// project from a resolved ACP runtime snapshot for startup reconciliation.
+func ProjectReviewMaxRoundsMap(snap *ACPRuntimeSnapshot) map[string]int {
+	if snap == nil || len(snap.Resolved.Config.Projects) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(snap.Resolved.Config.Projects))
+	for id, proj := range snap.Resolved.Config.Projects {
+		if proj.Review != nil && proj.Review.MaxRounds > 0 {
+			out[id] = proj.Review.MaxRounds
+		}
+	}
+	return out
+}
+
+func reviewAppliedLimitsFromConfig(cfg *acp.ReviewConfig, maxRounds int) *domain.RequestReviewAppliedLimits {
+	limits := &domain.RequestReviewAppliedLimits{
+		TimeoutSeconds: int(reviewTimeout(cfg) / time.Second),
+		MaxRounds:      maxRounds,
+	}
+	if cfg != nil {
+		if cfg.IdleTimeoutSeconds > 0 {
+			limits.IdleTimeoutSeconds = cfg.IdleTimeoutSeconds
+			limits.IdleTimeoutSource = "flag"
+		}
+		if cfg.HardTimeoutSeconds > 0 {
+			limits.HardTimeoutSeconds = cfg.HardTimeoutSeconds
+			limits.HardTimeoutSource = "flag"
+		}
+	}
+	return limits
+}
+
+func preflightReviewDiagnostic(cfg *acp.ReviewConfig, maxRounds int) *domain.RequestReviewDiagnostic {
+	return &domain.RequestReviewDiagnostic{
+		Category:      domain.RequestReviewDiagnosticPreflightFailed,
+		Stage:         "preflight",
+		ReasonCode:    "preflight_error",
+		AppliedLimits: reviewAppliedLimitsFromConfig(cfg, maxRounds),
+		NextStep:      "fix_config_and_retry",
+	}
+}
+
 func (w *ACPWorkers) safeReviewsRoot(reviewsRoot string) bool {
 	if reviewsRoot == "" || !filepath.IsAbs(reviewsRoot) || filepath.Clean(reviewsRoot) != reviewsRoot {
 		return false
@@ -74,6 +138,7 @@ func toStoreReviewFinish(res revmuxrun.RunResult) store.ReviewFinish {
 		Findings:          findings,
 		OpenQuestions:     res.OpenQuestions,
 		FindingsTruncated: res.FindingsTruncated,
+		Diagnostic:        res.Diagnostic,
 		Telemetry:         res.Telemetry,
 		StopReason:        res.Reason,
 	}
@@ -248,6 +313,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
+			Diagnostic: preflightReviewDiagnostic(cfg, maxRounds),
 			StopReason: stopReason,
 		}, maxRounds)
 	}
@@ -264,6 +330,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
+			Diagnostic: preflightReviewDiagnostic(cfg, maxRounds),
 			StopReason: SafeWorkspaceReason(err),
 		}, maxRounds)
 	}
@@ -278,20 +345,13 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
+			Diagnostic: preflightReviewDiagnostic(cfg, maxRounds),
 			StopReason: preLaunchReason,
 		}, maxRounds)
 	}
 
 	var dispatchErr error
-	res := runRevmux(reviewCtx, revmuxrun.Config{
-		Binary:       cfg.Binary,
-		ConfigDir:    cfg.ConfigDir,
-		Home:         cfg.Home,
-		PathDirs:     cfg.PathDirs,
-		Timeout:      timeout,
-		AgyBin:       cfg.AgyBin,
-		CodexSandbox: cfg.CodexSandbox,
-	}, revmuxrun.RunInput{
+	res := runRevmux(reviewCtx, buildRevmuxRunConfig(cfg, timeout), revmuxrun.RunInput{
 		BeforeCommand:  w.reviewCommandGuard(snap, claimed.ProjectID, &dispatchErr),
 		RequestID:      claimed.Review.RequestID,
 		Branch:         claimed.Workspace.Branch,

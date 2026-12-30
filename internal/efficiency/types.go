@@ -418,33 +418,53 @@ type RequestReviewFinding struct {
 	Lenses     []string `json:"lenses"`
 }
 
+// RequestReviewAppliedLimits mirrors domain.RequestReviewAppliedLimits.
+type RequestReviewAppliedLimits struct {
+	TimeoutSeconds     int    `json:"timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int    `json:"idle_timeout_seconds,omitempty"`
+	IdleTimeoutSource  string `json:"idle_timeout_source,omitempty"`
+	HardTimeoutSeconds int    `json:"hard_timeout_seconds,omitempty"`
+	HardTimeoutSource  string `json:"hard_timeout_source,omitempty"`
+	MaxRounds          int    `json:"max_rounds,omitempty"`
+}
+
+// RequestReviewDiagnostic mirrors domain.RequestReviewDiagnostic.
+type RequestReviewDiagnostic struct {
+	Category      string                      `json:"category"`
+	Stage         string                      `json:"stage"`
+	ReasonCode    string                      `json:"reason_code"`
+	AppliedLimits *RequestReviewAppliedLimits `json:"applied_limits,omitempty"`
+	NextStep      string                      `json:"next_step"`
+}
+
 // RequestReview mirrors domain.RequestReview.
 type RequestReview struct {
-	ID                string                 `json:"id"`
-	RequestID         string                 `json:"request_id"`
-	Round             int                    `json:"round"`
-	Cycle             int                    `json:"cycle"`
-	RevmuxTask        string                 `json:"revmux_task"`
-	RevmuxRun         string                 `json:"revmux_run"`
-	Profile           string                 `json:"profile"`
-	State             string                 `json:"state"`
-	BaseRevision      string                 `json:"base_revision"`
-	HeadRevision      string                 `json:"head_revision"`
-	Cards             json.RawMessage        `json:"cards"`
-	Verification      string                 `json:"verification"`
-	RequestedBy       string                 `json:"requested_by"`
-	RetryOf           string                 `json:"retry_of,omitempty"`
-	ExitCode          *int                   `json:"exit_code,omitempty"`
-	GatePassed        bool                   `json:"gate_passed"`
-	GatingCount       int                    `json:"gating_count"`
-	Sources           *RequestReviewSources  `json:"sources,omitempty"`
-	Findings          []RequestReviewFinding `json:"findings"`
-	OpenQuestions     json.RawMessage        `json:"open_questions,omitempty"`
-	FindingsTruncated bool                   `json:"findings_truncated,omitempty"`
-	StopReason        string                 `json:"stop_reason,omitempty"`
-	CreatedAt         string                 `json:"created_at"`
-	StartedAt         string                 `json:"started_at,omitempty"`
-	FinishedAt        string                 `json:"finished_at,omitempty"`
+	ID                string                   `json:"id"`
+	RequestID         string                   `json:"request_id"`
+	Round             int                      `json:"round"`
+	Cycle             int                      `json:"cycle"`
+	RevmuxTask        string                   `json:"revmux_task"`
+	RevmuxRun         string                   `json:"revmux_run"`
+	Profile           string                   `json:"profile"`
+	State             string                   `json:"state"`
+	BaseRevision      string                   `json:"base_revision"`
+	HeadRevision      string                   `json:"head_revision"`
+	Cards             json.RawMessage          `json:"cards"`
+	Verification      string                   `json:"verification"`
+	RequestedBy       string                   `json:"requested_by"`
+	RetryOf           string                   `json:"retry_of,omitempty"`
+	ExitCode          *int                     `json:"exit_code,omitempty"`
+	GatePassed        bool                     `json:"gate_passed"`
+	GatingCount       int                      `json:"gating_count"`
+	Sources           *RequestReviewSources    `json:"sources,omitempty"`
+	Findings          []RequestReviewFinding   `json:"findings"`
+	OpenQuestions     json.RawMessage          `json:"open_questions,omitempty"`
+	FindingsTruncated bool                     `json:"findings_truncated,omitempty"`
+	Diagnostic        *RequestReviewDiagnostic `json:"diagnostic,omitempty"`
+	StopReason        string                   `json:"stop_reason,omitempty"`
+	CreatedAt         string                   `json:"created_at"`
+	StartedAt         string                   `json:"started_at,omitempty"`
+	FinishedAt        string                   `json:"finished_at,omitempty"`
 }
 
 // CardTransition mirrors domain.CardTransition.

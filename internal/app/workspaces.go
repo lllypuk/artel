@@ -562,6 +562,21 @@ func (w *RequestWorkspaces) reviewPolicyForProject(projectID string) *store.Revi
 	return &store.ReviewPolicy{Unavailable: true}
 }
 
+// ReviewPolicyForRequest returns the live review policy configured for
+// requestID's project (or a non-nil policy with Unavailable=true when the
+// project has no configured review worker). Returns nil only when workspaces
+// are unset or requestID's project cannot be resolved.
+func (w *RequestWorkspaces) ReviewPolicyForRequest(ctx context.Context, requestID string) *store.ReviewPolicy {
+	if w == nil || w.store == nil || requestID == "" {
+		return nil
+	}
+	projectID, err := w.store.RequestProjectID(ctx, requestID)
+	if err != nil || projectID == "" {
+		return nil
+	}
+	return w.reviewPolicyForProject(projectID)
+}
+
 // ServicedReviewProjectsFromACP returns the set of project IDs that have a
 // trusted revmux worker configuration in cfg.
 func ServicedReviewProjectsFromACP(cfg acp.Config) map[string]bool {
@@ -1172,12 +1187,17 @@ func (w *RequestWorkspaces) VerifyMergeTrainCandidate(
 // and run-checks admission.
 func (w *RequestWorkspaces) ReadRequest(ctx context.Context, target store.RequestTarget, q store.RequestQuery) (any, error) {
 	switch target.Action {
-	case "show", "result", "checks":
+	case "show", "result", "checks", "review-budget":
 		if hint, ok := w.ResolveVerifiedCandidateHint(ctx, target.RequestID); ok {
 			q.ResolvedCandidate = hint
 		}
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil && projectID != "" {
-			q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(projectID)
+			if target.Action != "review-budget" {
+				q.AcceptancePolicy = w.acceptanceCheckPolicyForProject(projectID)
+			}
+			if target.Action == "show" || target.Action == "review-budget" {
+				q.ReviewPolicy = w.reviewPolicyForProject(projectID)
+			}
 		}
 	case "list":
 		if q.ProjectID != "" {
@@ -1222,7 +1242,7 @@ func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, ta
 	}
 	var policy *store.ReviewPolicy
 	var checksPolicy *store.AcceptanceCheckPolicy
-	if target.Action == "request-review" {
+	if target.Action == "request-review" || target.Action == "review-continue" || (target.Action == "move" && target.Actor == domain.RequestOwner) {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
 			policy = w.reviewPolicyForProject(projectID)
 		} else {
@@ -1253,6 +1273,12 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 		return *plan.Replay, nil
 	}
 	if !plan.NeedsWorkspaceOp {
+		if policy != nil || checksPolicy != nil {
+			return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
+				ReviewPolicy:     policy,
+				AcceptancePolicy: checksPolicy,
+			})
+		}
 		return w.store.MutateRequest(ctx, target, key, in)
 	}
 	if w.beforeMutateLockHook != nil {
@@ -1273,7 +1299,7 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 			in.ExpectedBindingVersion = observedBindingVer
 		}
 	}
-	if target.Action == "request-review" {
+	if target.Action == "request-review" || target.Action == "review-continue" {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
 	if target.Action == "run-checks" {
@@ -1333,7 +1359,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
-	case "close", "request-review", "run-checks":
+	case "close", "request-review", "review-continue", "run-checks":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision

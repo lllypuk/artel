@@ -79,45 +79,53 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 		domain.RequestEventPlanResearchBlocked:
 		return sanitizePlanEventPayload(ev)
 	case domain.RequestEventWorkBlocked:
-		switch ev.BlockSource {
-		case domain.RequestBlockSourceACP:
-			return requestEventPayload{
-				BlockSource: domain.RequestBlockSourceACP,
-				Participant: ev.Participant,
-			}, nil
-		case domain.RequestBlockSourceReview:
-			if !domain.ValidRequestBlockReviewState(ev.ReviewState) {
-				return requestEventPayload{}, domain.Invalid("invalid review_state for work_blocked")
-			}
-			participant := ""
-			if ev.Participant == domain.Coordinator || observerUUID(ev.Participant) {
-				participant = ev.Participant
-			}
-			return requestEventPayload{
-				BlockSource: domain.RequestBlockSourceReview,
-				Participant: participant,
-				ReviewID:    ev.ReviewID,
-				ReviewState: ev.ReviewState,
-			}, nil
-		case domain.RequestBlockSourceAcceptanceCheck:
-			if !domain.ValidRequestBlockCheckState(ev.CheckState) {
-				return requestEventPayload{}, domain.Invalid("invalid check_state for work_blocked")
-			}
-			participant := ""
-			if ev.Participant == domain.Coordinator || observerUUID(ev.Participant) {
-				participant = ev.Participant
-			}
-			return requestEventPayload{
-				BlockSource: domain.RequestBlockSourceAcceptanceCheck,
-				Participant: participant,
-				CheckRunID:  ev.CheckRunID,
-				CheckState:  ev.CheckState,
-			}, nil
-		default:
-			return requestEventPayload{}, domain.Invalid("invalid block_source for work_blocked")
-		}
+		return sanitizeWorkBlockedEventPayload(ev)
 	default:
 		return requestEventPayload{}, domain.Invalid("unsupported request event kind")
+	}
+}
+
+func sanitizeWorkBlockedEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
+	switch ev.BlockSource {
+	case domain.RequestBlockSourceACP:
+		if ev.ReasonCode != "" && ev.ReasonCode != domain.RequestBlockReasonReviewRoundLimit {
+			return requestEventPayload{}, domain.Invalid("invalid reason_code for acp work_blocked")
+		}
+		return requestEventPayload{
+			BlockSource: domain.RequestBlockSourceACP,
+			Participant: ev.Participant,
+			ReasonCode:  ev.ReasonCode,
+		}, nil
+	case domain.RequestBlockSourceReview:
+		if !domain.ValidRequestBlockReviewState(ev.ReviewState) {
+			return requestEventPayload{}, domain.Invalid("invalid review_state for work_blocked")
+		}
+		participant := ""
+		if ev.Participant == domain.Coordinator || observerUUID(ev.Participant) {
+			participant = ev.Participant
+		}
+		return requestEventPayload{
+			BlockSource: domain.RequestBlockSourceReview,
+			Participant: participant,
+			ReviewID:    ev.ReviewID,
+			ReviewState: ev.ReviewState,
+		}, nil
+	case domain.RequestBlockSourceAcceptanceCheck:
+		if !domain.ValidRequestBlockCheckState(ev.CheckState) {
+			return requestEventPayload{}, domain.Invalid("invalid check_state for work_blocked")
+		}
+		participant := ""
+		if ev.Participant == domain.Coordinator || observerUUID(ev.Participant) {
+			participant = ev.Participant
+		}
+		return requestEventPayload{
+			BlockSource: domain.RequestBlockSourceAcceptanceCheck,
+			Participant: participant,
+			CheckRunID:  ev.CheckRunID,
+			CheckState:  ev.CheckState,
+		}, nil
+	default:
+		return requestEventPayload{}, domain.Invalid("invalid block_source for work_blocked")
 	}
 }
 
