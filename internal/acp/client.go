@@ -462,8 +462,14 @@ func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool)
 
 func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool, toolCallID string, ok bool) {
 	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
-	if !valid || hasAnyFoldedKey(tcFields, "name", "rawInput", "args", "toolCallId", "approved") || !optionalApprovedTrue(tcFields) {
+	if !valid || hasAnyFoldedKey(tcFields, "name", "rawInput", "args", "toolCallId", "approved", "status") || !optionalApprovedTrue(tcFields) {
 		return "", "", "", false
+	}
+	if _, hasStatus := tcFields["status"]; hasStatus {
+		status, statusOK := decodeExactJSONString(tcFields, "status")
+		if !statusOK || (status != "pending" && status != "in_progress") {
+			return "", "", "", false
+		}
 	}
 	tcName, nameOK := decodeExactJSONString(tcFields, "name")
 	if !nameOK || tcName != "call_mcp_tool" {
@@ -934,6 +940,17 @@ func (c *rpc) observeGuardianUpdate(toolCallID, status string, update map[string
 	c.recordGuardianDenial(toolCallID, revStatus, status)
 }
 
+func (c *rpc) poisonOnExplicitUpdateDenial(update map[string]json.RawMessage) {
+	if optionalApprovedTrue(update) {
+		return
+	}
+	if id, ok := decodeExactJSONString(update, "toolCallId"); ok && len(id) <= maxHandoffRecoveryCallIDBytes {
+		c.poisonTrackedMCPCallID(id)
+		return
+	}
+	c.poisonActiveMCPCorrelations()
+}
+
 func (c *rpc) observePromptUpdate(rawFrame []byte) {
 	if c.sessionID == "" {
 		return
@@ -964,6 +981,7 @@ func (c *rpc) observePromptUpdate(rawFrame []byte) {
 	if rawApproved, hasApproved := update["approved"]; hasApproved && handoffLiteralFalse(rawApproved) {
 		c.obs.AdapterPermissionDenials++
 	}
+	c.poisonOnExplicitUpdateDenial(update)
 	kind, ok := decodeExactJSONString(update, "sessionUpdate")
 	if !ok {
 		c.poisonActiveMCPCorrelations()

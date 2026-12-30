@@ -787,6 +787,21 @@ while True:
             records.append({"perm": "deny_prog_direct", "resp": ask_perm(262, active_sess,
                 {"toolCallId": "deny-prog-1", "name": "call_mcp_tool",
                  "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
+            # 2b. Unrecognized sessionUpdate carrying approved:false for active call X must poison X.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "deny-other-kind-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "permission_denied", "toolCallId": "deny-other-kind-1", "approved": False}}})
+            records.append({"perm": "deny_other_kind_corr", "resp": ask_perm(265, active_sess,
+                {"toolCallId": "deny-other-kind-1", "kind": "execute", "status": "pending"}, opts)})
+            # 2c. Direct permission request with terminal status:"failed" must be denied even on active call.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "direct-term-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "direct_terminal_status", "resp": ask_perm(266, active_sess,
+                {"toolCallId": "direct-term-1", "name": "call_mcp_tool", "status": "failed",
+                 "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
             # 3. Missing sessionId on failed update poisons active correlation.
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "no-sess-1", "kind": "execute",
@@ -1089,8 +1104,8 @@ func assertMissingUpdateIDsAndApprovedFalseDenied(t *testing.T, ctx context.Cont
 	if err != nil {
 		t.Fatalf("missing_update_ids_and_approved_false failed: %v", err)
 	}
-	if obs1.PermissionApprovals != 0 || obs1.PermissionDenials != 3 || obs1.AdapterPermissionDenials != 2 {
-		t.Fatalf("expected 0 approvals, 3 denials, 2 adapter denials, got %+v", obs1)
+	if obs1.PermissionApprovals != 0 || obs1.PermissionDenials != 5 || obs1.AdapterPermissionDenials != 3 {
+		t.Fatalf("expected 0 approvals, 5 denials, 3 adapter denials, got %+v", obs1)
 	}
 
 	log2 := filepath.Join(dir, "missing-tid.json")
