@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.3](https://github.com/lllypuk/artel/releases/tag/v0.8.3) - 2026-12-30
+
 ### Added
 
 - **Codex ACP 2.13.0 role-scoped MCP permissions & accurate `no_handoff` turn diagnostics (`ARTEL-OPS-87-88`):**
