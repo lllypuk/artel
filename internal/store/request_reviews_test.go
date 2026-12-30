@@ -1325,3 +1325,125 @@ func TestStartupReviewRecoveryAndReconciliationSkipUnknownProtocol(t *testing.T)
 		}
 	})
 }
+
+func TestReviewDiagnosticPersistenceCloseBlockedAndNoDuplicateRetry(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startReviewFlowWithReadyWorkspace()
+	head1 := strings.Repeat("a", 40)
+	card := b.addAcceptedReviewFlowCard(reqID, "Feature", head1)
+	cardVer := fmt.Sprintf("%s@%d", card.ID, card.Version)
+
+	// Round 1: synthesis failed after 4/4 finders at idle=120s.
+	rv1 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{
+		Revision: head1, Verification: "tests ok", CardVersions: []string{cardVer},
+	}))
+	claimed1 := mustClaimReview(t, b.s, b.projectID, 3)
+	exit2 := 2
+	synDiag := &domain.RequestReviewDiagnostic{
+		Category:   domain.RequestReviewDiagnosticSynthesisFailed,
+		Stage:      "synthesis",
+		ReasonCode: "idle_timeout",
+		AppliedLimits: &domain.RequestReviewAppliedLimits{
+			TimeoutSeconds:     900,
+			IdleTimeoutSeconds: 120,
+			IdleTimeoutSource:  "default",
+			HardTimeoutSeconds: 1200,
+			HardTimeoutSource:  "default",
+			MaxRounds:          3,
+		},
+		NextStep: "adjust_limits_and_retry",
+	}
+	fin1 := mustFinishReview(t, b.s, claimed1, ReviewFinish{
+		State:      domain.RequestReviewError,
+		ExitCode:   &exit2,
+		GatePassed: false,
+		Sources:    &domain.RequestReviewSources{Expected: 4, Reported: 4, Degraded: []string{}},
+		Diagnostic: synDiag,
+		StopReason: "revmux synthesis failed (idle_timeout; find sources 4/4; limits: idle=120s[default]; next: adjust_limits_and_retry)",
+	}, 3)
+	if fin1.Diagnostic == nil || fin1.Diagnostic.Category != domain.RequestReviewDiagnosticSynthesisFailed || fin1.Diagnostic.AppliedLimits.IdleTimeoutSeconds != 120 {
+		t.Fatalf("diagnostic not persisted on finish: %+v", fin1)
+	}
+
+	// Mandatory review must NEVER be bypassed even though 4/4 finders succeeded!
+	if _, err := b.s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
+		Revision: head1, Verification: "tests ok", Summary: "attempt bypass", CardVersions: []string{cardVer},
+	}); err == nil {
+		t.Fatal("close succeeded despite synthesis_failed review")
+	}
+
+	// Owner resumes coordinator, coordinator requests ONE explicit --retry-of rv1.
+	b.mutate(reqID, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "raised idle-timeout to 6m; retry once"})
+	rv2 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{
+		Revision: head1, Verification: "tests ok", RetryOf: rv1.ID, CardVersions: []string{cardVer},
+	}))
+
+	// Concurrent duplicate request-review while rv2 is pending MUST be rejected.
+	if _, err := b.s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "request-review"}, uuid.NewV4().String(), RequestInput{
+		Revision: head1, Verification: "tests ok", RetryOf: rv1.ID, CardVersions: []string{cardVer},
+	}); err == nil {
+		t.Fatal("duplicate request-review succeeded while round 2 was pending")
+	}
+
+	// Round 2 finishes with code_findings (gating_count=1) -> same-head retry MUST be rejected.
+	claimed2 := mustClaimReview(t, b.s, b.projectID, 3)
+	exit1 := 1
+	fin2 := mustFinishReview(t, b.s, claimed2, ReviewFinish{
+		State:       domain.RequestReviewFailed,
+		ExitCode:    &exit1,
+		GatePassed:  false,
+		GatingCount: 1,
+		Sources:     cleanSources(),
+		Diagnostic: &domain.RequestReviewDiagnostic{
+			Category:   domain.RequestReviewDiagnosticCodeFindings,
+			Stage:      "gate",
+			ReasonCode: "gating_findings",
+			NextStep:   "rework_and_new_revision",
+		},
+	}, 3)
+	if fin2.Diagnostic == nil || fin2.Diagnostic.Category != domain.RequestReviewDiagnosticCodeFindings || fin2.Diagnostic.NextStep != "rework_and_new_revision" {
+		t.Fatalf("unexpected round 2 diagnostic: %+v", fin2)
+	}
+	if _, err := b.s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "request-review"}, uuid.NewV4().String(), RequestInput{
+		Revision: head1, Verification: "tests ok", RetryOf: rv2.ID, CardVersions: []string{cardVer},
+	}); err == nil {
+		t.Fatal("same-head retry succeeded after code_findings review")
+	}
+
+	// Round 3 on new revision hits degraded at maxRounds=3 -> diagnostic next_step becomes review_round_limit_reached.
+	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: card.Version, Reason: "fix finding"})
+	head2 := strings.Repeat("b", 40)
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: card.Version + 1, Revision: head2})
+	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionAccept, ExpectedVersion: card.Version + 2, Reason: "fixed"})
+	cardVer2 := fmt.Sprintf("%s@%d", card.ID, card.Version+3)
+	_ = decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{
+		Revision: head2, Verification: "retested", CardVersions: []string{cardVer2},
+	}))
+	claimed3 := mustClaimReview(t, b.s, b.projectID, 3)
+	exit0 := 0
+	fin3 := mustFinishReview(t, b.s, claimed3, ReviewFinish{
+		State:      domain.RequestReviewDegraded,
+		ExitCode:   &exit0,
+		GatePassed: false,
+		Sources:    &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"bugs+impl"}},
+		Diagnostic: &domain.RequestReviewDiagnostic{
+			Category:   domain.RequestReviewDiagnosticIncompleteRoster,
+			Stage:      "find",
+			ReasonCode: "idle_timeout",
+			AppliedLimits: &domain.RequestReviewAppliedLimits{
+				TimeoutSeconds:     900,
+				IdleTimeoutSeconds: 360,
+				IdleTimeoutSource:  "flag",
+			},
+			NextStep: "adjust_limits_and_retry",
+		},
+		StopReason: "revmux incomplete roster in find (idle_timeout; sources 1/2, degraded: bugs+impl; limits: idle=360s[flag])",
+	}, 3)
+	if fin3.Diagnostic == nil || fin3.Diagnostic.Category != domain.RequestReviewDiagnosticIncompleteRoster || fin3.Diagnostic.NextStep != "review_round_limit_reached" || fin3.Diagnostic.AppliedLimits.MaxRounds != 3 {
+		t.Fatalf("expected round-limit next_step update on round 3 degraded diagnostic, got %+v", fin3.Diagnostic)
+	}
+	listed := mustListRequestReviews(t, b.s, reqID)
+	if len(listed) != 3 || listed[0].Diagnostic.Category != domain.RequestReviewDiagnosticSynthesisFailed || listed[1].Diagnostic.Category != domain.RequestReviewDiagnosticCodeFindings || listed[2].Diagnostic.Category != domain.RequestReviewDiagnosticIncompleteRoster {
+		t.Fatalf("persisted review diagnostics mismatch across 3 rounds: %+v", listed)
+	}
+}

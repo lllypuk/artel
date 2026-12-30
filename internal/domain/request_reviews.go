@@ -65,6 +65,43 @@ type RequestReviewOpenQuestion struct {
 	Lenses   []string `json:"lenses,omitempty"`
 }
 
+// RequestReviewDiagnosticCategory distinguishes code findings from revmux
+// pipeline stage failures, incomplete rosters, preflight errors, and restarts.
+type RequestReviewDiagnosticCategory string
+
+const (
+	RequestReviewDiagnosticCodeFindings     RequestReviewDiagnosticCategory = "code_findings"
+	RequestReviewDiagnosticIncompleteRoster RequestReviewDiagnosticCategory = "incomplete_roster"
+	RequestReviewDiagnosticSynthesisFailed  RequestReviewDiagnosticCategory = "synthesis_failed"
+	RequestReviewDiagnosticFindFailed       RequestReviewDiagnosticCategory = "find_failed"
+	RequestReviewDiagnosticVerifyFailed     RequestReviewDiagnosticCategory = "verify_failed"
+	RequestReviewDiagnosticPreflightFailed  RequestReviewDiagnosticCategory = "preflight_failed"
+	RequestReviewDiagnosticExecutionError   RequestReviewDiagnosticCategory = "execution_error"
+	RequestReviewDiagnosticInterrupted      RequestReviewDiagnosticCategory = "interrupted"
+)
+
+// RequestReviewAppliedLimits records the effective timeout and round limits
+// applied during one revmux review round.
+type RequestReviewAppliedLimits struct {
+	TimeoutSeconds     int    `json:"timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int    `json:"idle_timeout_seconds,omitempty"`
+	IdleTimeoutSource  string `json:"idle_timeout_source,omitempty"`
+	HardTimeoutSeconds int    `json:"hard_timeout_seconds,omitempty"`
+	HardTimeoutSource  string `json:"hard_timeout_source,omitempty"`
+	MaxRounds          int    `json:"max_rounds,omitempty"`
+}
+
+// RequestReviewDiagnostic holds privacy-safe structured diagnostics for a
+// non-passed revmux review round, distinguishing stage, reason, applied limits,
+// and allowed next step without exposing raw stderr or untrusted text.
+type RequestReviewDiagnostic struct {
+	Category      RequestReviewDiagnosticCategory `json:"category"`
+	Stage         string                          `json:"stage"`
+	ReasonCode    string                          `json:"reason_code"`
+	AppliedLimits *RequestReviewAppliedLimits     `json:"applied_limits,omitempty"`
+	NextStep      string                          `json:"next_step"`
+}
+
 // RequestReview records one revmux review round for an autonomous request,
 // bound to its pinned base revision, target tip revision, card versions, and
 // coordinator verification summary.
@@ -90,6 +127,7 @@ type RequestReview struct {
 	Findings          []RequestReviewFinding      `json:"findings"`
 	OpenQuestions     []RequestReviewOpenQuestion `json:"open_questions,omitempty"`
 	FindingsTruncated bool                        `json:"findings_truncated,omitempty"`
+	Diagnostic        *RequestReviewDiagnostic    `json:"diagnostic,omitempty"`
 	StopReason        string                      `json:"stop_reason,omitempty"`
 	CreatedAt         string                      `json:"created_at"`
 	StartedAt         string                      `json:"started_at,omitempty"`

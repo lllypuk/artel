@@ -501,3 +501,247 @@ while True:
 		t.Fatalf("dup_envelope mismatch: obs=%+v raw=%q", obs3, raw3)
 	}
 }
+
+// Observable failure (ARTEL-OPS-87-88 #1): codex-acp 2.13.0 emits McpToolReporter
+// tool_call (rawInput: {server, tool, arguments}) followed by a correlated
+// session/request_permission carrying only toolCall.toolCallId (without
+// call_mcp_tool). Artel must approve ONLY live, non-replayed, role-allowed
+// artel MCP calls on session/new and session/load, reject disallowed/non-artel/
+// replayed/standalone requests without expanding privileges, and observe
+// guardian permission timeouts and failed tool calls distinctly.
+func TestCodexCorrelatedMCPPermissionsAndSessionLoad(t *testing.T) {
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "work")
+	home := filepath.Join(dir, "home")
+	for _, p := range []string{workspace, home} {
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := filepath.Join(dir, "fake-codex-acp")
+	body := `#!/usr/bin/env python3
+import json, sys
+mode = sys.argv[1]
+log_path = sys.argv[2]
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def ask_perm(req_id, sess_id, tool_call, options):
+    send({"jsonrpc": "2.0", "id": req_id, "method": "session/request_permission",
+          "params": {"sessionId": sess_id, "toolCall": tool_call, "options": options,
+                     "_meta": {"permission_prompt": {"version": 1, "title": "Run MCP tool?"}}}})
+    return json.loads(sys.stdin.readline().strip())
+opts = [{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+        {"optionId": "cancel", "name": "Cancel", "kind": "reject_once"}]
+records = []
+active_sess = "codex-sess-1"
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method", "")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1,
+              "agentInfo": {"name": "@agentclientprotocol/codex-acp", "version": "2.13.0"},
+              "agentCapabilities": {"loadSession": True}}})
+    elif m == "session/new":
+        records.append({"method": "session/new", "mcpServers": msg["params"].get("mcpServers", [])})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": active_sess,
+              "configOptions": [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                                 "currentValue": "gpt-5", "options": [{"value": "gpt-5", "name": "gpt-5"}]}]}})
+    elif m == "session/load":
+        active_sess = msg["params"]["sessionId"]
+        records.append({"method": "session/load", "mcpServers": msg["params"].get("mcpServers", [])})
+        # Replay a historical artel_move tool_call during session/load: must NEVER authorize prompt permission!
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "hist-call-1", "kind": "execute",
+            "title": "artel: artel_move", "status": "in_progress",
+            "rawInput": {"server": "artel", "tool": "artel_move", "arguments": {"card": "c1"}}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "configOptions": [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                               "currentValue": "gpt-5", "options": [{"value": "gpt-5", "name": "gpt-5"}]}]}})
+    elif m == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "configOptions": [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                               "currentValue": "gpt-5", "options": [{"value": "gpt-5", "name": "gpt-5"}]}]}})
+    elif m == "session/prompt":
+        if mode == "coord_load_allow":
+            # 1. Live artel_move tool_call + correlated permission -> must APPROVE
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "live-mcp-1", "kind": "execute",
+                "title": "artel: artel_move", "status": "in_progress",
+                "rawInput": {"server": "artel", "tool": "artel_move", "arguments": {"review_action": "accept"}}}}})
+            records.append({"perm": "live_artel_move", "resp": ask_perm(201, active_sess,
+                {"toolCallId": "live-mcp-1", "kind": "execute", "status": "pending"}, opts)})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "live-mcp-1", "status": "completed"}}})
+        elif mode == "reject_escalation":
+            # 1. Replayed session/load toolCallId -> must DENY
+            records.append({"perm": "replayed_hist", "resp": ask_perm(202, active_sess,
+                {"toolCallId": "hist-call-1", "kind": "execute", "status": "pending"}, opts)})
+            # 2. Disallowed coordinator tool artel_close on developer turn -> must DENY (ArtelMCP)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "dev-close-1", "kind": "execute",
+                "title": "artel: artel_close", "status": "in_progress",
+                "rawInput": {"server": "artel", "tool": "artel_close", "arguments": {}}}}})
+            records.append({"perm": "dev_artel_close", "resp": ask_perm(203, active_sess,
+                {"toolCallId": "dev-close-1", "kind": "execute", "status": "pending"}, opts)})
+            # 3. Non-artel MCP server -> must DENY (NonArtel)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "other-mcp-1", "kind": "execute",
+                "title": "other: exec", "status": "in_progress",
+                "rawInput": {"server": "other", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "other_server", "resp": ask_perm(204, active_sess,
+                {"toolCallId": "other-mcp-1", "kind": "execute", "status": "pending"}, opts)})
+            # 4. Standalone form elicitation without correlated toolCall -> must DENY
+            records.append({"perm": "standalone_form", "resp": ask_perm(205, active_sess,
+                {"toolCallId": "elic-1", "kind": "execute", "status": "pending",
+                 "rawInput": {"serverName": "artel", "description": "approve?"}}, opts)})
+            # 5. Completed MCP toolCallId replay -> must DENY
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "done-mcp-1", "kind": "execute",
+                "title": "artel: artel_show", "status": "in_progress",
+                "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "done-mcp-1", "status": "completed"}}})
+            records.append({"perm": "completed_replay", "resp": ask_perm(206, active_sess,
+                {"toolCallId": "done-mcp-1", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "guardian_timeout":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "guardian_assessment:rev-1", "kind": "think",
+                "title": "Guardian Review", "status": "in_progress",
+                "rawInput": {"reviewId": "rev-1", "review": {"status": "inProgress"}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "guardian_assessment:rev-1",
+                "status": "failed", "rawInput": None,
+                "rawOutput": {"reviewId": "rev-1", "review": {"status": "timedOut"}}}}})
+        elif mode == "failed_tool":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "cmd-1", "kind": "execute",
+                "title": "Run shell", "status": "in_progress",
+                "rawInput": {"command": "artelctl requests show"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "cmd-1", "status": "failed"}}})
+        with open(log_path, "w") as f:
+            json.dump(records, f)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+`
+	writeExecutableTestFile(t, script, body)
+	artelctl := filepath.Join(dir, "artelctl")
+	writeExecutableTestFile(t, artelctl, "#!/bin/sh\nexit 0\n")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	t.Run("coord_load_allow", func(t *testing.T) {
+		assertCodexCorrelatedAllowOnSessionLoad(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("reject_escalation", func(t *testing.T) {
+		assertCodexCorrelatedRejectEscalations(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("guardian_timeout", func(t *testing.T) {
+		assertCodexGuardianTimeoutObserved(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("failed_tool", func(t *testing.T) {
+		assertCodexFailedToolObserved(t, ctx, dir, script, artelctl, workspace, home)
+	})
+}
+
+func assertCodexCorrelatedAllowOnSessionLoad(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	log1 := filepath.Join(dir, "allow.json")
+	obs1, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "coord_load_allow", log1}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		PreviousSession:        "codex-sess-prev",
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp", "--agent-file", "/tmp/g2"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("coordinator"),
+		HandoffSignalComplete:  true,
+	})
+	if err != nil {
+		t.Fatalf("coord_load_allow failed: %v", err)
+	}
+	if !obs1.SessionReused || !obs1.MCPAttached || obs1.PermissionApprovals != 1 || obs1.PermissionDenials != 0 ||
+		obs1.HandoffClearance != HandoffClearanceClear || obs1.ToolCallsObserved != 1 || obs1.FailedToolCalls != 0 {
+		t.Fatalf("coord_load_allow unexpected obs: %+v", obs1)
+	}
+	// #nosec G304 -- temp test file
+	raw1, err := os.ReadFile(log1)
+	if err != nil || !strings.Contains(string(raw1), `"outcome": "selected"`) || !strings.Contains(string(raw1), `"optionId": "allow_once"`) {
+		t.Fatalf("expected allow_once selection on resumed session/load, err=%v log=%s", err, raw1)
+	}
+}
+
+func assertCodexCorrelatedRejectEscalations(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	log2 := filepath.Join(dir, "deny.json")
+	obs2, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "reject_escalation", log2}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		PreviousSession:        "codex-sess-prev",
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("card-uuid-1"),
+		HandoffSignalComplete:  true,
+	})
+	if err != nil {
+		t.Fatalf("reject_escalation failed: %v", err)
+	}
+	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 5 || obs2.PermissionDeniedArtelMCP != 1 ||
+		obs2.PermissionDeniedNonArtel != 4 || obs2.HandoffClearance != HandoffClearanceDenied {
+		t.Fatalf("reject_escalation unexpected obs: %+v", obs2)
+	}
+	// #nosec G304 -- temp test file
+	raw2, err := os.ReadFile(log2)
+	if err != nil || strings.Contains(string(raw2), `"selected"`) {
+		t.Fatalf("reject_escalation must never select allow_once: err=%v log=%s", err, raw2)
+	}
+}
+
+func assertCodexGuardianTimeoutObserved(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	log3 := filepath.Join(dir, "guardian.json")
+	obs3, err := Run(ctx, Turn{
+		Profile:   Profile{Command: []string{script, "guardian_timeout", log3}, Home: home, Model: "gpt-5"},
+		Workspace: workspace,
+		Artelctl:  artelctl,
+		Prompt:    "cli",
+	})
+	if err != nil {
+		t.Fatalf("guardian_timeout failed: %v", err)
+	}
+	if obs3.AdapterPermissionDenials != 1 || obs3.AdapterPermissionTimeouts != 1 || obs3.ToolCallsObserved != 0 || obs3.FailedToolCalls != 0 {
+		t.Fatalf("guardian_timeout unexpected obs: %+v", obs3)
+	}
+}
+
+func assertCodexFailedToolObserved(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	log4 := filepath.Join(dir, "failed_tool.json")
+	obs4, err := Run(ctx, Turn{
+		Profile:   Profile{Command: []string{script, "failed_tool", log4}, Home: home, Model: "gpt-5"},
+		Workspace: workspace,
+		Artelctl:  artelctl,
+		Prompt:    "cli",
+	})
+	if err != nil {
+		t.Fatalf("failed_tool failed: %v", err)
+	}
+	if obs4.ToolCallsObserved != 1 || obs4.FailedToolCalls != 1 || obs4.AdapterPermissionDenials != 0 || obs4.AdapterPermissionTimeouts != 0 {
+		t.Fatalf("failed_tool unexpected obs: %+v", obs4)
+	}
+}

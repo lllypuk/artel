@@ -53,7 +53,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -326,6 +326,26 @@ func (c *requestCLI) validateOptions(command string, fs *flag.FlagSet) error {
 	return nil
 }
 
+var requestSubcommandHandlers = map[string]func([]string, io.Writer, io.Writer) int{
+	"close-external":         runRequestCloseExternal,
+	"external-completion":    runRequestExternalCompletion,
+	"events":                 requestEventsCommand,
+	"watch":                  requestWatchCommand,
+	"event-deliveries":       requestEventDeliveriesCommand,
+	"confirm-event-delivery": requestConfirmEventDeliveryCommand,
+	"delivery-policy":        runRequestsDeliveryPolicy,
+	"deliveries":             runRequestsDeliveries,
+	"delivery":               runRequestsDeliveryShow,
+	"delivery-resolve":       runRequestsDeliveryResolve,
+	"plan":                   runRequestPlan,
+	"save-plan":              runRequestSavePlan,
+	"proposals":              runRequestProposals,
+	"plan-decision":          runRequestPlanDecision,
+	"research-retry":         runRequestResearchRetry,
+	"plan-reapproval":        runRequestPlanReapproval,
+	"tech-ops":               runRequestTechOps,
+}
+
 func requests(args []string, out, errOut io.Writer) int {
 	if len(args) < 1 {
 		return resultFail(errOut, "requests", 2, requestsUsage)
@@ -334,50 +354,8 @@ func requests(args []string, out, errOut io.Writer) int {
 	if command == "--help" || command == "-h" {
 		return printOutput(out, requestsUsage)
 	}
-	if command == "close-external" {
-		return runRequestCloseExternal(args[1:], out, errOut)
-	}
-	if command == "external-completion" {
-		return runRequestExternalCompletion(args[1:], out, errOut)
-	}
-	if command == "events" {
-		return requestEventsCommand(args[1:], out, errOut)
-	}
-	if command == "watch" {
-		return requestWatchCommand(args[1:], out, errOut)
-	}
-	if command == "delivery-policy" {
-		return runRequestsDeliveryPolicy(args[1:], out, errOut)
-	}
-	if command == "deliveries" {
-		return runRequestsDeliveries(args[1:], out, errOut)
-	}
-	if command == "delivery" {
-		return runRequestsDeliveryShow(args[1:], out, errOut)
-	}
-	if command == "delivery-resolve" {
-		return runRequestsDeliveryResolve(args[1:], out, errOut)
-	}
-	if command == "plan" {
-		return runRequestPlan(args[1:], out, errOut)
-	}
-	if command == "save-plan" {
-		return runRequestSavePlan(args[1:], out, errOut)
-	}
-	if command == "proposals" {
-		return runRequestProposals(args[1:], out, errOut)
-	}
-	if command == "plan-decision" {
-		return runRequestPlanDecision(args[1:], out, errOut)
-	}
-	if command == "research-retry" {
-		return runRequestResearchRetry(args[1:], out, errOut)
-	}
-	if command == "plan-reapproval" {
-		return runRequestPlanReapproval(args[1:], out, errOut)
-	}
-	if command == "tech-ops" {
-		return runRequestTechOps(args[1:], out, errOut)
+	if fn, ok := requestSubcommandHandlers[command]; ok {
+		return fn(args[1:], out, errOut)
 	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }

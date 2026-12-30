@@ -1187,6 +1187,69 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequestEventPage'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/events/deliveries:
+    get:
+      operationId: listWorkEventDeliveries
+      description: >-
+        Owner-only replay of durable autonomous request events paired with an initiator consumer's
+        explicit external delivery confirmation state, keeping internal arteld event recording
+        strictly separate from external delivery confirmation. Supports filtering by consumer
+        (required), kind (comma-separated event kinds), state (unconfirmed|confirmed|all),
+        project_id, request_id, instance_id, after, and limit. Returns 409 reset_required when
+        instance_id does not match the database or after exceeds the high-water mark.
+      security: [{owner: []}]
+      parameters:
+        - name: consumer
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/EventConsumer'}
+        - name: state
+          in: query
+          schema: {type: string, enum: [unconfirmed, confirmed, all], default: all}
+        - name: kind
+          in: query
+          schema: {type: string, minLength: 1, maxLength: 512}
+        - {name: instance_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of events with per-consumer delivery confirmation state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestEventDeliveryPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/events/{event}/confirm-delivery:
+    parameters:
+      - name: event
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/UUID'}
+    post:
+      operationId: confirmWorkEventDelivery
+      description: >-
+        Owner-only idempotent confirmation that an initiator consumer externally delivered one
+        durable autonomous request event identified by (instance_id, event_id). Preserves the
+        original confirmation timestamp across duplicate confirmations (already_confirmed=true),
+        rejects conflicting delivery_ref values with 409 conflict, and rejects mismatched
+        instance_id values with 409 reset_required.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConfirmWorkRequestEventDelivery'}
+      responses:
+        '200':
+          description: Recorded or already-confirmed initiator event delivery receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestEventDeliveryConfirmation'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/stream:
     get:
       operationId: streamWorkEvents
@@ -4419,6 +4482,64 @@ components:
         body: {type: string}
         sources: {type: array, items: {type: string}}
         lenses: {type: array, items: {type: string}}
+    WorkRequestReviewAppliedLimits:
+      type: object
+      additionalProperties: false
+      properties:
+        timeout_seconds: {type: integer, minimum: 1}
+        idle_timeout_seconds: {type: integer, minimum: 1}
+        idle_timeout_source: {type: string, enum: [default, config, flag]}
+        hard_timeout_seconds: {type: integer, minimum: 1}
+        hard_timeout_source: {type: string, enum: [default, config, flag]}
+        max_rounds: {type: integer, minimum: 1}
+    WorkRequestReviewDiagnostic:
+      type: object
+      additionalProperties: false
+      required: [category, stage, reason_code, next_step]
+      properties:
+        category:
+          type: string
+          enum:
+            - code_findings
+            - incomplete_roster
+            - synthesis_failed
+            - find_failed
+            - verify_failed
+            - preflight_failed
+            - execution_error
+            - interrupted
+        stage:
+          type: string
+          enum: [preflight, find, synthesis, verify, report, gate, runtime]
+        reason_code:
+          type: string
+          enum:
+            - gating_findings
+            - idle_timeout
+            - hard_timeout
+            - review_timeout
+            - rate_limit
+            - degraded_sources
+            - all_sources_degraded
+            - no_structured_output
+            - invalid_report
+            - process_error
+            - signaled
+            - preflight_error
+            - round_limit_reached
+            - state_changed
+            - worker_unconfigured
+            - daemon_restart
+        applied_limits: {$ref: '#/components/schemas/WorkRequestReviewAppliedLimits'}
+        next_step:
+          type: string
+          enum:
+            - rework_and_new_revision
+            - retry_review
+            - adjust_limits_and_retry
+            - fix_config_and_retry
+            - inspect_and_retry
+            - review_round_limit_reached
     WorkRequestReview:
       type: object
       additionalProperties: false
@@ -4454,6 +4575,7 @@ components:
         findings: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewFinding'}}
         open_questions: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewOpenQuestion'}}
         findings_truncated: {type: boolean}
+        diagnostic: {$ref: '#/components/schemas/WorkRequestReviewDiagnostic'}
         stop_reason: {type: string}
         created_at: {type: string, format: date-time}
         started_at: {type: string, format: date-time}
@@ -4644,6 +4766,95 @@ components:
         events: {type: array, items: {$ref: '#/components/schemas/WorkRequestEvent'}}
         next_after: {type: integer, format: int64, minimum: 0}
         has_more: {type: boolean}
+    EventConsumer:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z][a-z0-9._-]{0,63}$'
+    WorkRequestEventDelivery:
+      type: object
+      additionalProperties: false
+      required:
+        - event_id
+        - seq
+        - instance_id
+        - kind
+        - request_id
+        - project_id
+        - occurred_at
+        - delivery_key
+        - consumer
+        - delivery_state
+        - confirmed_at
+        - delivery_lag_ms
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind:
+          type: string
+          enum:
+            - decision_requested
+            - decision_answered
+            - work_blocked
+            - request_completed
+            - request_closed_external
+            - card_done
+            - plan_proposal_ready
+            - plan_approved
+            - plan_revision_requested
+            - plan_rejected
+            - plan_research_blocked
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {type: integer, format: int64, minimum: 1}
+        revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        block_source: {type: string, enum: [acp, review, acceptance_check]}
+        participant:
+          type: string
+          pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+        review_id: {$ref: '#/components/schemas/UUID'}
+        review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+        check_run_id: {$ref: '#/components/schemas/UUID'}
+        check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
+        proposal_version: {type: integer, format: int64, minimum: 1}
+        reason_code: {type: string, minLength: 1, maxLength: 128}
+        delivery_key:
+          type: string
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        consumer: {$ref: '#/components/schemas/EventConsumer'}
+        delivery_state: {type: string, enum: [unconfirmed, confirmed]}
+        confirmed_at: {type: string, format: date-time, nullable: true}
+        delivery_ref: {type: string, maxLength: 128}
+        delivery_lag_ms: {type: integer, format: int64, minimum: 0, nullable: true}
+    WorkRequestEventDeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, consumer, deliveries, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        consumer: {$ref: '#/components/schemas/EventConsumer'}
+        deliveries: {type: array, items: {$ref: '#/components/schemas/WorkRequestEventDelivery'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
+    ConfirmWorkRequestEventDelivery:
+      type: object
+      additionalProperties: false
+      required: [consumer]
+      properties:
+        consumer: {$ref: '#/components/schemas/EventConsumer'}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        delivery_ref: {type: string, maxLength: 128}
+    WorkRequestEventDeliveryConfirmation:
+      type: object
+      additionalProperties: false
+      required: [delivery, already_confirmed]
+      properties:
+        delivery: {$ref: '#/components/schemas/WorkRequestEventDelivery'}
+        already_confirmed: {type: boolean}
     PutNotificationBinding:
       type: object
       additionalProperties: false

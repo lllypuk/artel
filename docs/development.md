@@ -362,6 +362,20 @@ inline-профиля в `projects.<id>` можно обновить `--acp-conf
 `planned → development → review`, адресное сообщение координатору и
 зафиксированный коммит.
 
+**Ролевой stdio MCP для `codex-acp` (`@agentclientprotocol/codex-acp` 2.13.0) и точная диагностика `no_handoff`:**
+Для координатора на `codex-acp` 2.13.0 явный `artel_transport: "mcp"` подключает
+ограниченный `artelctl mcp` в `session/new` и в продолженных сессиях `session/load`
+без расширения прав: `allow_once` выдаётся строго на живые вызовы `artel_*` из
+ролевого списка `c.mcpAllowedTools` (с корреляцией `toolCallId` из `tool_call`
+`rawInput: {server, tool}`), никогда на shell-команды, чужие MCP-серверы,
+инструменты чужой роли (например `artel_close` для разработчика) или повторы из
+истории `session/load`. При остановке `no_handoff` privacy-safe диагностика
+различает отсутствие вызова (`no_api_call`), сбой инструмента/канала
+(`channel_error`), отмену разрешения в Artel (`permission_denied_tool`) и
+внутренний таймаут/отказ проверки адаптера (`reason=permission_wait_timeout` /
+`reason=adapter_permission_denied`, явно без трактовки как отказ человека и без
+недоказанных утверждений о конкретной отклонённой команде).
+
 **Уже привязанный профиль.** Не меняйте содержимое закреплённого профиля в
 `acp.json` — это изменит его версию. Для одной заявки со старым профилем
 добавьте при ручном запуске обновлённого `arteld` параметр
@@ -618,7 +632,8 @@ To upgrade an **existing** project that was previously registered in `"coordinat
   jq -e '[.profiles[].name] | (index("hybrid") != null and index("hybrid-final") != null)')
 ```
 
-- `timeout_seconds` defaults to `900` (max `3600`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable. If omitted, Artel explicitly selects `agy` on its review PATH, overriding the revmux configuration file. Before running reviewers, Artel reads the selected roster and stages from `revmux config` and checks their executable paths against protected directories.
+- `timeout_seconds` defaults to `900` (max `3600`), optional `idle_timeout_seconds` and `hard_timeout_seconds` (omitted by default so existing binding digests remain unchanged; forwarded as `--idle-timeout` / `--hard-timeout` when set, bounded by `timeout_seconds` and `idle_timeout_seconds <= hard_timeout_seconds`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable. If omitted, Artel explicitly selects `agy` on its review PATH, overriding the revmux configuration file. Before running reviewers, Artel reads the selected roster, stages, and effective `knobs` (`idle-timeout`, `hard-timeout`) from `revmux config` and checks their executable paths against protected directories.
+- Structured review diagnostics: non-passed `RequestReview` records persist a privacy-safe `diagnostic` (`category`, `stage`, `reason_code`, `applied_limits`, `next_step`) separating `synthesis_failed` (preserving completed `find` source counts such as `4/4` from `stages/1-found.json` while keeping `state: "error"` and `gate_passed: false`), `incomplete_roster` (`degraded`, e.g. `1/2` with degraded finder names and applied `idle-timeout`), `code_findings` (`failed` in `gate`, disallowing same-head retry), `find_failed`, `verify_failed`, `preflight_failed`, `execution_error`, and `interrupted`. `artel status` surfaces the stop reason alongside `artelctl requests reviews --request <UUID>` without bypassing mandatory review or advising `artel retry`.
 - Requirement latching and visibility: `review_required` in `WorkRequest` responses reflects the effective policy (`true` if latched or `project.review_mode == "revmux"`) while open, and the latched value once closed. Starting a request latches `review_required=1` when `review_mode == "revmux"`; downgrading the project or omitting `--acp-config` later never waives the check on `close`.
 - Fail-closed worker boundaries: if a project with mandatory review lacks `projects.<id>.review` in `--acp-config`, `request-review` returns HTTP 409 (`conflict`), startup reconciles any saved `pending` review rounds to `error` with an owner notice, and `close` stays blocked (`409`).
 - Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. After `error` or `interrupted`, inspect the last round and send the coordinator an owner message before an explicit retry. The retry uses a fresh revmux task because the previous task may already have archived a passing report.
@@ -1101,6 +1116,8 @@ To wait for one event in an active session, use both `--request` and `--cursor-f
 - The command prints one JSON line for the next `decision_requested`, `work_blocked` or `request_completed` event. It advances the cursor past `card_done`, `decision_answered` and `request_closed_external` without printing them. Before acting, read the current decision, channel or result using owner credentials. The command cannot wake an inactive conversation.
 - Exit 0 confirms output and cursor persistence. Exit 1 covers cancellation before a match (including SIGINT or SIGTERM), cursor errors and output failures. Invalid flags return 2. Without `--until`, the subscription streams continuously and a normal cancellation returns 0.
 - If stdout succeeds but saving the cursor fails, the same event can appear again. Deduplicate by `(instance_id, event_id)`. Both modes hold a private advisory lock beside the cursor from before loading it until exit. A second watch on that path fails. Leave the lock file in place, even between invocations.
+
+**Initiator delivery confirmation (`request_event_deliveries`, schema v47):** Recording an internal `work_blocked` event in `arteld` does not prove external delivery to the owner (for example to Telegram through an external initiator such as Leadmes). Initiators can filter `requests watch` with `--kind work_blocked` and `--consumer <NAME>` (deduplicating already-confirmed `(instance_id, event_id)` keys across reconnects and parallel projects), reconcile unconfirmed events with `GET /acp/v1/events/deliveries` (`artelctl requests event-deliveries --consumer <NAME> --kind work_blocked --state unconfirmed`), and record idempotent external delivery confirmation separately via `POST /acp/v1/events/{event}/confirm-delivery` (`artelctl requests confirm-event-delivery --consumer <NAME> --event <EVENT_UUID> --instance-id <INSTANCE_UUID> --delivery-ref <REF>`). Repeated blocks after resuming a request receive a new `event_id` and remain `unconfirmed` until confirmed independently.
 
 #### First-run passive `agterm` notify-only setup, detail lookup, and confirmation
 

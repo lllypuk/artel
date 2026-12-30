@@ -23,7 +23,76 @@ const (
 	RequestBlockSourceACP             = "acp"
 	RequestBlockSourceReview          = "review"
 	RequestBlockSourceAcceptanceCheck = "acceptance_check"
+
+	EventDeliveryStateUnconfirmed = "unconfirmed"
+	EventDeliveryStateConfirmed   = "confirmed"
+	EventDeliveryStateAll         = "all"
 )
+
+// RequestEventDelivery pairs one durable autonomous request event with an
+// explicit per-consumer external delivery confirmation state, keeping internal
+// event recording strictly separate from initiator-confirmed delivery.
+type RequestEventDelivery struct {
+	RequestEvent
+	DeliveryKey   string  `json:"delivery_key"`
+	Consumer      string  `json:"consumer"`
+	DeliveryState string  `json:"delivery_state"`
+	ConfirmedAt   *string `json:"confirmed_at"`
+	DeliveryRef   string  `json:"delivery_ref,omitempty"`
+	DeliveryLagMs *int64  `json:"delivery_lag_ms"`
+}
+
+// EventDeliveryConfirmation is returned when an initiator confirms external
+// delivery of one durable event identified by (instance_id, event_id).
+type EventDeliveryConfirmation struct {
+	Delivery         RequestEventDelivery `json:"delivery"`
+	AlreadyConfirmed bool                 `json:"already_confirmed"`
+}
+
+// ValidEventConsumer reports whether name is a canonical privacy-safe
+// initiator/consumer identifier (^[a-z][a-z0-9._-]{0,63}$).
+func ValidEventConsumer(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidEventDeliveryState reports whether state is a supported delivery filter.
+func ValidEventDeliveryState(state string) bool {
+	switch state {
+	case EventDeliveryStateUnconfirmed, EventDeliveryStateConfirmed, EventDeliveryStateAll:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequestEventDeliveryKey constructs the canonical deduplication key tying an
+// event to its database instance identity.
+func RequestEventDeliveryKey(instanceID, eventID string) string {
+	return instanceID + ":" + eventID
+}
+
+// ComputeEventDeliveryLagMs returns the non-negative millisecond interval from
+// event recording to initiator delivery confirmation, or nil when unconfirmed.
+func ComputeEventDeliveryLagMs(occurredAt string, confirmedAt *string) *int64 {
+	if confirmedAt == nil {
+		return nil
+	}
+	return elapsedNonNegMs(occurredAt, *confirmedAt)
+}
 
 // RequestEvent represents a durable, replayable, privacy-safe lifecycle event
 // emitted atomically with autonomous work request mutations.

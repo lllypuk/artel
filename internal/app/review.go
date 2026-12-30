@@ -40,6 +40,41 @@ func reviewTimeout(cfg *acp.ReviewConfig) time.Duration {
 	return time.Duration(acp.DefaultReviewTimeoutSeconds) * time.Second
 }
 
+func reviewOptionalDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func reviewAppliedLimitsFromConfig(cfg *acp.ReviewConfig, maxRounds int) *domain.RequestReviewAppliedLimits {
+	limits := &domain.RequestReviewAppliedLimits{
+		TimeoutSeconds: int(reviewTimeout(cfg) / time.Second),
+		MaxRounds:      maxRounds,
+	}
+	if cfg != nil {
+		if cfg.IdleTimeoutSeconds > 0 {
+			limits.IdleTimeoutSeconds = cfg.IdleTimeoutSeconds
+			limits.IdleTimeoutSource = "flag"
+		}
+		if cfg.HardTimeoutSeconds > 0 {
+			limits.HardTimeoutSeconds = cfg.HardTimeoutSeconds
+			limits.HardTimeoutSource = "flag"
+		}
+	}
+	return limits
+}
+
+func preflightReviewDiagnostic(cfg *acp.ReviewConfig, maxRounds int) *domain.RequestReviewDiagnostic {
+	return &domain.RequestReviewDiagnostic{
+		Category:      domain.RequestReviewDiagnosticPreflightFailed,
+		Stage:         "preflight",
+		ReasonCode:    "preflight_error",
+		AppliedLimits: reviewAppliedLimitsFromConfig(cfg, maxRounds),
+		NextStep:      "fix_config_and_retry",
+	}
+}
+
 func (w *ACPWorkers) safeReviewsRoot(reviewsRoot string) bool {
 	if reviewsRoot == "" || !filepath.IsAbs(reviewsRoot) || filepath.Clean(reviewsRoot) != reviewsRoot {
 		return false
@@ -74,6 +109,7 @@ func toStoreReviewFinish(res revmuxrun.RunResult) store.ReviewFinish {
 		Findings:          findings,
 		OpenQuestions:     res.OpenQuestions,
 		FindingsTruncated: res.FindingsTruncated,
+		Diagnostic:        res.Diagnostic,
 		Telemetry:         res.Telemetry,
 		StopReason:        res.Reason,
 	}
@@ -248,6 +284,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
+			Diagnostic: preflightReviewDiagnostic(cfg, maxRounds),
 			StopReason: stopReason,
 		}, maxRounds)
 	}
@@ -264,6 +301,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
+			Diagnostic: preflightReviewDiagnostic(cfg, maxRounds),
 			StopReason: SafeWorkspaceReason(err),
 		}, maxRounds)
 	}
@@ -278,6 +316,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
+			Diagnostic: preflightReviewDiagnostic(cfg, maxRounds),
 			StopReason: preLaunchReason,
 		}, maxRounds)
 	}
@@ -289,6 +328,8 @@ func (w *ACPWorkers) runReview(ctx context.Context, snap *ACPRuntimeSnapshot, cl
 		Home:         cfg.Home,
 		PathDirs:     cfg.PathDirs,
 		Timeout:      timeout,
+		IdleTimeout:  reviewOptionalDuration(cfg.IdleTimeoutSeconds),
+		HardTimeout:  reviewOptionalDuration(cfg.HardTimeoutSeconds),
 		AgyBin:       cfg.AgyBin,
 		CodexSandbox: cfg.CodexSandbox,
 	}, revmuxrun.RunInput{

@@ -137,6 +137,110 @@ func handleRequestEvents(w http.ResponseWriter, r *http.Request, s *store.Store)
 	send(w, http.StatusOK, data)
 }
 
+func parseRequestEventDeliveryQuery(r *http.Request) (store.RequestEventDeliveryQuery, error) {
+	var q store.RequestEventDeliveryQuery
+	params, err := parseStrictQueryParams(r)
+	if err != nil {
+		return q, err
+	}
+	for name, values := range params {
+		if err := applyRequestEventDeliveryParam(&q, name, values[0]); err != nil {
+			return q, err
+		}
+	}
+	if !domain.ValidEventConsumer(q.Consumer) {
+		return q, domain.Invalid("canonical consumer identifier required")
+	}
+	return q, nil
+}
+
+func applyRequestEventDeliveryParam(q *store.RequestEventDeliveryQuery, name, val string) error {
+	switch name {
+	case "consumer":
+		if !domain.ValidEventConsumer(val) {
+			return domain.Invalid("canonical consumer identifier required")
+		}
+		q.Consumer = val
+	case "state":
+		if !domain.ValidEventDeliveryState(val) {
+			return domain.Invalid("invalid delivery state filter")
+		}
+		q.State = val
+	case "kind":
+		parts := strings.Split(val, ",")
+		for _, part := range parts {
+			if part == "" || !domain.ValidRequestEventKind(part) {
+				return domain.Invalid("invalid request event kind filter")
+			}
+		}
+		q.Kinds = parts
+	case "instance_id", "request_id", "project_id", "after", "limit":
+		var base store.RequestEventQuery
+		if err := applyRequestEventParam(&base, name, val, false); err != nil {
+			return err
+		}
+		if base.InstanceID != "" {
+			q.InstanceID = base.InstanceID
+		}
+		if base.RequestID != "" {
+			q.RequestID = base.RequestID
+		}
+		if base.ProjectID != "" {
+			q.ProjectID = base.ProjectID
+		}
+		if name == "after" {
+			q.After = base.After
+		}
+		if name == "limit" {
+			q.Limit = base.Limit
+		}
+	default:
+		return domain.Invalid("unknown request event delivery query")
+	}
+	return nil
+}
+
+func handleRequestEventDeliveries(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	if err := requireRequestOwner(r); err != nil {
+		publicError(w, err)
+		return
+	}
+	q, err := parseRequestEventDeliveryQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	page, err := s.ListRequestEventDeliveries(r.Context(), q)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	data, err := json.Marshal(page)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, http.StatusOK, data)
+}
+
+func handleConfirmRequestEventDelivery(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	m, ok := requireOwnerNoQueryMutation(w, r)
+	if !ok {
+		return
+	}
+	eventID := r.PathValue("event")
+	if !validCanonicalNonNilUUID(eventID) {
+		publicError(w, domain.Invalid("canonical event UUID required"))
+		return
+	}
+	var in store.ConfirmEventDeliveryInput
+	if !decodeResultJSON(w, r, &in, []string{"consumer", "instance_id", "delivery_ref"}, []string{"consumer"}) {
+		return
+	}
+	res, err := s.ConfirmRequestEventDelivery(r.Context(), eventID, m.Key, in)
+	sendStoreResult(w, res, err)
+}
+
 func handleRequestStream(serverCtx context.Context, w http.ResponseWriter, r *http.Request, s *store.Store) {
 	if err := requireRequestOwner(r); err != nil {
 		publicError(w, err)

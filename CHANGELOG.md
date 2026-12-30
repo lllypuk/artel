@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- **Codex ACP 2.13.0 role-scoped MCP permissions & accurate `no_handoff` turn diagnostics (`ARTEL-OPS-87-88`):**
+  - Extended `internal/acp` live prompt-scoped MCP permission correlation (`allow_once` strictly within `c.mcpAllowedTools` and `c.mcpServerName`, never during `session/load` history replay or research mode, with zero privilege expansion) to support Codex ACP `2.13.0` (`@agentclientprotocol/codex-acp` `McpToolReporter` + `ElicitationReporter` correlated `toolCallId` payloads) across both `session/new` and resumed `session/load` sessions. Verified end-to-end with real `artelctl mcp` and `arteld` HTTP API that coordinator resubmit (`rework` → `resubmit` → `accept`) advances dependent cards while keeping developer `artel_close` forbidden.
+  - Added privacy-safe numeric turn counters (`AdapterPermissionDenials`, `AdapterPermissionTimeouts`, `ToolCallsObserved`, `FailedToolCalls`) distinguishing `no_api_call`, `channel_error` (failed tool/MCP call without reaching `arteld`), and `permission_denied_tool` (`reason=permission_wait_timeout` / `reason=adapter_permission_denied` from adapter-side checks such as Codex `guardian_assessment:*`), explicitly never attributing adapter permission wait timeouts to a human refusal or claiming an unverified rejected command.
+- **Verifiable initiator event delivery confirmation (schema v47):**
+  - Added additive SQLite schema v47 table `request_event_deliveries` (`PRIMARY KEY(consumer, event_id)`) separating internal `request_events` recording (`work_blocked`, etc.) from explicit per-consumer external delivery confirmation (e.g. Telegram delivery by Leadmes; does not attribute external notifier gaps to `arteld`).
+  - Added owner-only `GET /acp/v1/events/deliveries` (filtering by `consumer`, `kind`, `state=unconfirmed|confirmed|all`, `project_id`, `request_id`, `instance_id`, `after`, `limit` with `409 reset_required` on instance/cursor mismatch) and `POST /acp/v1/events/{event}/confirm-delivery` (idempotent per `(instance_id, consumer, event_id)`, returning `delivery_key`, `delivery_state`, `confirmed_at`, `delivery_lag_ms`, `already_confirmed`, and `409 conflict` on conflicting `delivery_ref`).
+  - Added `artelctl requests event-deliveries`, `artelctl requests confirm-event-delivery`, and `--kind` + `--consumer` flags on `artelctl requests watch` with `(instance_id, event_id)` deduplication across reconnects, parallel projects, and repeated `work_blocked` events after resume.
+  - **Upgrade note (schema v46 → v47):** `arteld` advances `PRAGMA user_version` to **47** inside the shared migration transaction by adding `request_event_deliveries` without altering existing tables or historical payloads. Upgrade `arteld`, `artelctl`, `arteltui`, and `artel` together; pre-v47 binaries fail closed on v47 databases.
+- **Structured `revmux` failure stage diagnostics and optional timeout knobs:**
+  - Added optional `idle_timeout_seconds` and `hard_timeout_seconds` on `ReviewConfig` (omitted when unset to preserve existing `ReviewConfig.Version()` binding digests; forwarded as `--idle-timeout` / `--hard-timeout` when configured).
+  - Added privacy-safe `diagnostic` (`category`, `stage`, `reason_code`, `applied_limits`, `next_step`) on non-passed `RequestReview` records (read safely from `revmux config` `knobs`, bounded non-symlink `stages/1-found.json`, and `events.jsonl`, never persisting raw stderr or prose) distinguishing `synthesis_failed` (preserving `4/4` `find` source counts while keeping `state: "error"`, `gate_passed: false`, and mandatory review strictly enforced), `incomplete_roster` (`degraded`, e.g. `1/2` with `bugs+impl` degraded at `6m`), `code_findings` (`failed` in `gate`, blocking same-head retry), `find_failed`, `verify_failed`, `preflight_failed`, `execution_error`, and `interrupted`, plus `review_synthesis_failed` in `candidate_review` tech-ops and concise stop-reason surfacing in `artel status`. Never bypasses mandatory review and never launches duplicate rounds.
+
 ## [0.8.2](https://github.com/lllypuk/artel/releases/tag/v0.8.2) - 2026-12-30
 
 ### Added

@@ -490,6 +490,9 @@ func mapRevmuxToTechOpFinish(res revmuxrun.RunResult, budgetSpent bool, profileN
 		fin.Status = domain.TechOpStatusFailed
 		fin.Degraded = true
 		fin.ErrorCode = "review_error"
+		if res.Diagnostic != nil && res.Diagnostic.Category == domain.RequestReviewDiagnosticSynthesisFailed {
+			fin.ErrorCode = "review_synthesis_failed"
+		}
 		fin.Summary = strings.TrimSpace(res.Reason)
 		if fin.Summary == "" {
 			fin.Summary = "candidate review execution error"
@@ -534,6 +537,8 @@ func (w *ACPWorkers) runCandidateReviewTechOp(
 		Home:         prep.cfg.Home,
 		PathDirs:     prep.cfg.PathDirs,
 		Timeout:      timeout,
+		IdleTimeout:  reviewOptionalDuration(prep.cfg.IdleTimeoutSeconds),
+		HardTimeout:  reviewOptionalDuration(prep.cfg.HardTimeoutSeconds),
 		AgyBin:       prep.cfg.AgyBin,
 		CodexSandbox: prep.cfg.CodexSandbox,
 	}, revmuxrun.RunInput{

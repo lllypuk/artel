@@ -303,16 +303,18 @@ func (p Profile) EffectiveArtelTransport() (transport, source string) {
 // ReviewConfig configures the trusted local revmux execution environment for a
 // project whose autonomous requests require external review.
 type ReviewConfig struct {
-	Binary         string   `json:"binary"`
-	ConfigDir      string   `json:"config_dir"`
-	Home           string   `json:"home"`
-	PathDirs       []string `json:"path_dirs,omitempty"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
-	InitialProfile string   `json:"initial_profile,omitempty"`
-	ConfirmProfile string   `json:"confirm_profile,omitempty"`
-	MaxRounds      int      `json:"max_rounds,omitempty"`
-	AgyBin         string   `json:"agy_bin,omitempty"`
-	CodexSandbox   string   `json:"codex_sandbox,omitempty"`
+	Binary             string   `json:"binary"`
+	ConfigDir          string   `json:"config_dir"`
+	Home               string   `json:"home"`
+	PathDirs           []string `json:"path_dirs,omitempty"`
+	TimeoutSeconds     int      `json:"timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int      `json:"idle_timeout_seconds,omitempty"`
+	HardTimeoutSeconds int      `json:"hard_timeout_seconds,omitempty"`
+	InitialProfile     string   `json:"initial_profile,omitempty"`
+	ConfirmProfile     string   `json:"confirm_profile,omitempty"`
+	MaxRounds          int      `json:"max_rounds,omitempty"`
+	AgyBin             string   `json:"agy_bin,omitempty"`
+	CodexSandbox       string   `json:"codex_sandbox,omitempty"`
 }
 
 const (
@@ -693,6 +695,19 @@ func (r *ReviewConfig) applyDefaults() {
 	}
 }
 
+func (r *ReviewConfig) validTimeouts() bool {
+	if r.TimeoutSeconds < 1 || r.TimeoutSeconds > MaxReviewTimeoutSeconds {
+		return false
+	}
+	if r.IdleTimeoutSeconds < 0 || r.IdleTimeoutSeconds > r.TimeoutSeconds {
+		return false
+	}
+	if r.HardTimeoutSeconds < 0 || r.HardTimeoutSeconds > r.TimeoutSeconds {
+		return false
+	}
+	return r.IdleTimeoutSeconds == 0 || r.HardTimeoutSeconds == 0 || r.IdleTimeoutSeconds <= r.HardTimeoutSeconds
+}
+
 func (r *ReviewConfig) normalizeAndValidate() bool {
 	if r == nil {
 		return true
@@ -706,9 +721,7 @@ func (r *ReviewConfig) normalizeAndValidate() bool {
 			return false
 		}
 	}
-	if r.TimeoutSeconds < 1 || r.TimeoutSeconds > MaxReviewTimeoutSeconds ||
-		r.MaxRounds < 1 || r.MaxRounds > MaxReviewMaxRounds ||
-		(r.AgyBin != "" && !absolute(r.AgyBin)) {
+	if !r.validTimeouts() || r.MaxRounds < 1 || r.MaxRounds > MaxReviewMaxRounds || (r.AgyBin != "" && !absolute(r.AgyBin)) {
 		return false
 	}
 	return validCodexSandbox(r.CodexSandbox) && validReviewProfileName(r.InitialProfile) && validReviewProfileName(r.ConfirmProfile)

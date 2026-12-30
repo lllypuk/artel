@@ -530,3 +530,57 @@ func TestConfigDeliveryChecksValidationAndDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewConfigTimeoutKnobsValidationAndVersionInvariance(t *testing.T) {
+	base := ReviewConfig{
+		Binary:         "/usr/local/bin/revmux",
+		ConfigDir:      "/srv/revmux/cfg",
+		Home:           "/srv/revmux/home",
+		TimeoutSeconds: 900,
+	}
+	if !base.normalizeAndValidate() {
+		t.Fatal("base ReviewConfig should validate")
+	}
+	vBase := base.Version()
+
+	// Explicit zeros must hash identically to omitted optional timeout knobs so
+	// existing durable project bindings remain valid without rebinding.
+	withZeros := base
+	withZeros.IdleTimeoutSeconds = 0
+	withZeros.HardTimeoutSeconds = 0
+	if got := withZeros.Version(); got != vBase {
+		t.Fatalf("zero timeout knobs changed ReviewConfig.Version(): got %s want %s", got, vBase)
+	}
+
+	// Explicit 6m idle_timeout_seconds and 15m hard_timeout_seconds validate and change digest.
+	withKnobs := base
+	withKnobs.IdleTimeoutSeconds = 360
+	withKnobs.HardTimeoutSeconds = 900
+	if !withKnobs.normalizeAndValidate() {
+		t.Fatal("valid idle/hard timeout knobs rejected")
+	}
+	if got := withKnobs.Version(); got == vBase {
+		t.Fatal("non-zero idle/hard timeout knobs must change ReviewConfig.Version()")
+	}
+
+	// Invalid bounds fail closed.
+	for name, mutate := range map[string]func(*ReviewConfig){
+		"negative-idle":   func(r *ReviewConfig) { r.IdleTimeoutSeconds = -1 },
+		"negative-hard":   func(r *ReviewConfig) { r.HardTimeoutSeconds = -1 },
+		"idle-gt-timeout": func(r *ReviewConfig) { r.IdleTimeoutSeconds = 901 },
+		"hard-gt-timeout": func(r *ReviewConfig) { r.HardTimeoutSeconds = 901 },
+		"idle-gt-hard":    func(r *ReviewConfig) { r.IdleTimeoutSeconds = 400; r.HardTimeoutSeconds = 300 },
+		"idle-gt-max-global": func(r *ReviewConfig) {
+			r.TimeoutSeconds = MaxReviewTimeoutSeconds
+			r.IdleTimeoutSeconds = MaxReviewTimeoutSeconds + 1
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := base
+			mutate(&cfg)
+			if cfg.normalizeAndValidate() {
+				t.Fatalf("invalid ReviewConfig %s was accepted: %+v", name, cfg)
+			}
+		})
+	}
+}

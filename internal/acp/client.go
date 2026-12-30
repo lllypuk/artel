@@ -31,23 +31,42 @@ func (transportClosedError) Unwrap() error { return errWire }
 
 var errTransportClosed error = transportClosedError{}
 
+type observedMCPToolCall struct {
+	server   string
+	tool     string
+	active   bool
+	poisoned bool
+}
+
+type observedPromptTool struct {
+	failed bool
+}
+
+const (
+	maxObservedPromptTools     = 1024
+	maxObservedGuardianDenials = 256
+)
+
 type rpc struct {
-	in              *json.Encoder
-	out             *bufio.Scanner
-	sequence        int
-	method          string
-	sessionID       string
-	loadFallback    bool
-	mcpServerName   string
-	mcpAllowedTools map[string]struct{}
-	obs             TurnObservation
-	captureOutput   bool
-	maxOutputBytes  int
-	outputBuf       bytes.Buffer
-	rawFrame        []byte
-	research        *researchExchange
-	activity        *promptActivity
-	handoff         *handoffRecoveryObserver
+	in                      *json.Encoder
+	out                     *bufio.Scanner
+	sequence                int
+	method                  string
+	sessionID               string
+	loadFallback            bool
+	mcpServerName           string
+	mcpAllowedTools         map[string]struct{}
+	observedMCPCalls        map[string]observedMCPToolCall
+	observedPromptTools     map[string]observedPromptTool
+	observedGuardianDenials map[string]string
+	obs                     TurnObservation
+	captureOutput           bool
+	maxOutputBytes          int
+	outputBuf               bytes.Buffer
+	rawFrame                []byte
+	research                *researchExchange
+	activity                *promptActivity
+	handoff                 *handoffRecoveryObserver
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -178,6 +197,9 @@ func (c *rpc) incoming(f frame, approvedOptID string, permissionApproved bool) e
 			}
 			if c.activity != nil && c.method == "session/prompt" {
 				c.activity.observe(c.rawFrame, f.Params, c.sessionID)
+			}
+			if c.method == "session/prompt" {
+				c.observePromptUpdate(f.Params)
 			}
 			if c.captureOutput && c.method == "session/prompt" {
 				chunk, ok, chunkErr := parseAgentMessageChunk(f.Params, c.sessionID)
@@ -433,27 +455,30 @@ func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool st
 //     exact "args" and decode unambiguously to the same server and tool as rawInput;
 //   - only via an unambiguous single-use "allow_once" option with unique optionId
 //     (never "allow_always" or duplicate optionIds).
+func (c *rpc) canApproveArtelMCP() bool {
+	return c.research == nil && c.method == "session/prompt" && c.obs.MCPAttached &&
+		c.mcpServerName != "" && len(c.mcpAllowedTools) > 0 && c.sessionID != ""
+}
+
 func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) {
-	if c.research != nil || c.method != "session/prompt" || !c.obs.MCPAttached ||
-		c.mcpServerName == "" || len(c.mcpAllowedTools) == 0 || c.sessionID == "" {
+	if !c.canApproveArtelMCP() {
 		return "", false
 	}
 	top, ok := decodeStrictUniqueJSONObject(raw)
-	if !ok || hasFoldedKeyOtherThan(top, "sessionId") || hasFoldedKeyOtherThan(top, "toolCall") ||
-		hasFoldedKeyOtherThan(top, "options") || hasFoldedKeyOtherThan(top, "approved") {
+	if !ok || hasAnyFoldedKey(top, "sessionId", "toolCall", "options", "approved") {
 		return "", false
 	}
-	if rawApproved, hasApproved := top["approved"]; hasApproved {
-		var approved bool
-		if json.Unmarshal(rawApproved, &approved) != nil || !approved {
-			return "", false
-		}
+	if !optionalApprovedTrue(top) {
+		return "", false
 	}
 	sessID, sessOK := decodeExactJSONString(top, "sessionId")
 	if !sessOK || sessID != c.sessionID {
 		return "", false
 	}
 	server, tool, ok := extractScopedArtelMCPToolCall(top["toolCall"])
+	if !ok {
+		server, tool, ok = c.extractCorrelatedArtelMCPToolCall(top["toolCall"])
+	}
 	if !ok || server != c.mcpServerName {
 		return "", false
 	}
@@ -461,6 +486,261 @@ func (c *rpc) allowScopedArtelMCPPermission(raw json.RawMessage) (string, bool) 
 		return "", false
 	}
 	return selectUnambiguousAllowOnceOption(top["options"])
+}
+
+func hasAnyFoldedKey(obj map[string]json.RawMessage, keys ...string) bool {
+	for _, k := range keys {
+		if hasFoldedKeyOtherThan(obj, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func optionalApprovedTrue(top map[string]json.RawMessage) bool {
+	rawApproved, hasApproved := top["approved"]
+	if !hasApproved {
+		return true
+	}
+	var approved bool
+	return json.Unmarshal(rawApproved, &approved) == nil && approved
+}
+
+func validCorrelatedToolCallFields(tcFields map[string]json.RawMessage) (string, bool) {
+	if hasAnyFoldedKey(tcFields, "toolCallId", "kind", "status") {
+		return "", false
+	}
+	for k := range tcFields {
+		switch k {
+		case "toolCallId", "kind", "status", "title", "locations", "content", "_meta":
+		default:
+			return "", false
+		}
+	}
+	id, idOK := decodeExactJSONString(tcFields, "toolCallId")
+	if !idOK {
+		return "", false
+	}
+	if _, hasKind := tcFields["kind"]; hasKind {
+		if kind, ok := decodeExactJSONString(tcFields, "kind"); !ok || kind != "execute" {
+			return "", false
+		}
+	}
+	if _, hasStatus := tcFields["status"]; hasStatus {
+		if status, ok := decodeExactJSONString(tcFields, "status"); !ok || (status != "pending" && status != "in_progress") {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+func (c *rpc) extractCorrelatedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool string, ok bool) {
+	if len(c.observedMCPCalls) == 0 {
+		return "", "", false
+	}
+	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
+	if !valid {
+		return "", "", false
+	}
+	id, ok := validCorrelatedToolCallFields(tcFields)
+	if !ok {
+		return "", "", false
+	}
+	entry, found := c.observedMCPCalls[id]
+	if !found || entry.poisoned || !entry.active || entry.server == "" || entry.tool == "" {
+		return "", "", false
+	}
+	return entry.server, entry.tool, true
+}
+
+func extractStrictCodexMCPStartInput(raw json.RawMessage) (server, tool string, ok bool) {
+	fields, valid := decodeStrictUniqueJSONObject(raw)
+	if !valid {
+		return "", "", false
+	}
+	for k := range fields {
+		switch k {
+		case "server", "tool", "arguments":
+		default:
+			return "", "", false
+		}
+	}
+	server, sOK := decodeExactJSONString(fields, "server")
+	tool, tOK := decodeExactJSONString(fields, "tool")
+	return server, tool, sOK && tOK
+}
+
+func extractGuardianReviewStatus(rawOutput json.RawMessage) string {
+	if len(bytes.TrimSpace(rawOutput)) == 0 {
+		return ""
+	}
+	outFields, ok := decodeStrictUniqueJSONObject(rawOutput)
+	if !ok {
+		return ""
+	}
+	reviewFields, ok := decodeStrictUniqueJSONObject(outFields["review"])
+	if !ok {
+		return ""
+	}
+	status, ok := decodeExactJSONString(reviewFields, "status")
+	if !ok {
+		return ""
+	}
+	return status
+}
+
+func (c *rpc) recordGuardianDenial(toolCallID, reviewStatus, toolStatus string) {
+	kind := ""
+	switch reviewStatus {
+	case "timedOut":
+		kind = "timedOut"
+	case "denied", "aborted":
+		kind = "denied"
+	default:
+		if toolStatus == "failed" {
+			kind = "denied"
+		}
+	}
+	if kind == "" {
+		return
+	}
+	if c.observedGuardianDenials == nil {
+		c.observedGuardianDenials = make(map[string]string)
+	}
+	prev, seen := c.observedGuardianDenials[toolCallID]
+	if !seen {
+		if len(c.observedGuardianDenials) >= maxObservedGuardianDenials {
+			return
+		}
+		c.observedGuardianDenials[toolCallID] = kind
+		c.obs.AdapterPermissionDenials++
+		if kind == "timedOut" {
+			c.obs.AdapterPermissionTimeouts++
+		}
+		return
+	}
+	if prev != "timedOut" && kind == "timedOut" {
+		c.observedGuardianDenials[toolCallID] = kind
+		c.obs.AdapterPermissionTimeouts++
+	}
+}
+
+func (c *rpc) observePromptMCPToolUpdate(sessionUpdate, toolCallID string, update map[string]json.RawMessage) {
+	if c.research != nil || !c.obs.MCPAttached || c.mcpServerName == "" {
+		return
+	}
+	if c.observedMCPCalls == nil {
+		c.observedMCPCalls = make(map[string]observedMCPToolCall)
+	}
+	status, _ := decodeExactJSONString(update, "status")
+	kind, hasKind := decodeExactJSONString(update, "kind")
+	if sessionUpdate == "tool_call" {
+		c.observePromptMCPToolStart(toolCallID, kind, status, update["rawInput"])
+		return
+	}
+	c.observePromptMCPToolProgress(toolCallID, kind, hasKind, status, update["rawInput"])
+}
+
+func (c *rpc) observePromptMCPToolStart(toolCallID, kind, status string, rawInput json.RawMessage) {
+	if prev, exists := c.observedMCPCalls[toolCallID]; exists {
+		prev.active = false
+		prev.poisoned = true
+		c.observedMCPCalls[toolCallID] = prev
+		return
+	}
+	if len(c.observedMCPCalls) >= maxObservedPromptTools || kind != "execute" {
+		return
+	}
+	server, tool, ok := extractStrictCodexMCPStartInput(rawInput)
+	if !ok {
+		return
+	}
+	c.observedMCPCalls[toolCallID] = observedMCPToolCall{
+		server: server,
+		tool:   tool,
+		active: status != "completed" && status != "failed",
+	}
+}
+
+func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, hasKind bool, status string, rawInput json.RawMessage) {
+	entry, exists := c.observedMCPCalls[toolCallID]
+	if !exists {
+		return
+	}
+	if hasKind && kind != "execute" {
+		entry.active = false
+		entry.poisoned = true
+	}
+	trimmed := bytes.TrimSpace(rawInput)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		server, tool, ok := extractStrictCodexMCPStartInput(trimmed)
+		if !ok || server != entry.server || tool != entry.tool {
+			entry.active = false
+			entry.poisoned = true
+		}
+	}
+	if status == "completed" || status == "failed" {
+		entry.active = false
+	}
+	c.observedMCPCalls[toolCallID] = entry
+}
+
+func (c *rpc) observePromptUpdate(rawParams json.RawMessage) {
+	if c.sessionID == "" {
+		return
+	}
+	top, ok := decodeStrictUniqueJSONObject(rawParams)
+	if !ok {
+		return
+	}
+	sessID, sessOK := decodeExactJSONString(top, "sessionId")
+	if !sessOK || sessID != c.sessionID {
+		return
+	}
+	update, ok := decodeStrictUniqueJSONObject(top["update"])
+	if !ok {
+		return
+	}
+	if rawApproved, hasApproved := update["approved"]; hasApproved && handoffLiteralFalse(rawApproved) {
+		c.obs.AdapterPermissionDenials++
+	}
+	kind, ok := decodeExactJSONString(update, "sessionUpdate")
+	if !ok || (kind != "tool_call" && kind != "tool_call_update") {
+		return
+	}
+	toolCallID, ok := decodeExactJSONString(update, "toolCallId")
+	if !ok || len(toolCallID) > maxHandoffRecoveryCallIDBytes {
+		return
+	}
+	status, _ := decodeExactJSONString(update, "status")
+	if strings.HasPrefix(toolCallID, "guardian_assessment:") {
+		revStatus := extractGuardianReviewStatus(update["rawOutput"])
+		if revStatus == "" {
+			revStatus = extractGuardianReviewStatus(update["rawInput"])
+		}
+		c.recordGuardianDenial(toolCallID, revStatus, status)
+		return
+	}
+	c.recordObservedPromptTool(toolCallID, status)
+	c.observePromptMCPToolUpdate(kind, toolCallID, update)
+}
+
+func (c *rpc) recordObservedPromptTool(toolCallID, status string) {
+	if c.observedPromptTools == nil {
+		c.observedPromptTools = make(map[string]observedPromptTool)
+	}
+	st, seen := c.observedPromptTools[toolCallID]
+	if !seen {
+		if len(c.observedPromptTools) >= maxObservedPromptTools {
+			return
+		}
+		c.obs.ToolCallsObserved++
+	}
+	if status == "failed" && !st.failed {
+		st.failed = true
+		c.obs.FailedToolCalls++
+	}
+	c.observedPromptTools[toolCallID] = st
 }
 
 func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
@@ -473,6 +753,10 @@ func (c *rpc) recordCancelledPermission(raw json.RawMessage) {
 	c.obs.PermissionPromptDenials++
 	if top, ok := decodeStrictUniqueJSONObject(raw); ok {
 		if server, _, tOK := extractScopedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
+			c.obs.PermissionDeniedArtelMCP++
+			return
+		}
+		if server, _, tOK := c.extractCorrelatedArtelMCPToolCall(top["toolCall"]); tOK && server == c.mcpServerName && c.mcpServerName != "" {
 			c.obs.PermissionDeniedArtelMCP++
 			return
 		}
@@ -923,6 +1207,9 @@ func (c *rpc) prompt(text, sessionID string) (TurnObservation, error) {
 		return c.obs, err
 	}
 	c.obs.PromptFinished = true
+	if handoffResultApprovedFalse(c.rawFrame) {
+		c.obs.AdapterPermissionDenials++
+	}
 	c.obs.StopReason = SafeStopReason(response.Stop)
 	c.obs.Usage, c.obs.ExplicitTurnCost = parsePromptUsage(response.Usage, response.Cost)
 	if response.Stop != "end_turn" {

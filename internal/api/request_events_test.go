@@ -319,3 +319,91 @@ func readOneSSEEvent(t *testing.T, scanner *bufio.Scanner) domain.RequestEvent {
 	t.Fatalf("SSE stream ended before event: %v", scanner.Err())
 	return domain.RequestEvent{}
 }
+
+func TestRequestEventDeliveriesHTTPAuthValidationAndContract(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+
+	reqID, coord, dev, _, rev := seedRequestEventsFixture(t, &f, "Delivery HTTP contract")
+	f.call(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{"revision": rev, "verification": "ok", "summary": "closed"}, 200)
+	inst, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	evPage := workDecode[store.RequestEventPage](t, f.call(f.owner, "GET", "/acp/v1/events?request_id="+reqID+"&after=0", "", nil, 200))
+	if len(evPage.Events) < 2 {
+		t.Fatalf("expected events, got %+v", evPage)
+	}
+	targetEv := evPage.Events[1]
+
+	// Owner-only auth enforcement.
+	for _, cred := range []app.RequestCredential{{}, {Token: "wrong"}, coord, dev, {Token: f.owner.Token, Participant: "coordinator"}} {
+		f.call(cred, "GET", "/acp/v1/events/deliveries?consumer=leadmes", "", nil, 401)
+		f.call(cred, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "leadmes"}, 401)
+	}
+
+	// Query and payload validation -> 400.
+	for _, p := range []string{
+		"/acp/v1/events/deliveries",
+		"/acp/v1/events/deliveries?consumer=BAD_NAME",
+		"/acp/v1/events/deliveries?consumer=leadmes&state=bogus",
+		"/acp/v1/events/deliveries?consumer=leadmes&kind=unknown_kind",
+		"/acp/v1/events/deliveries?consumer=leadmes&kind=work_blocked,work_blocked",
+		"/acp/v1/events/deliveries?consumer=leadmes&unknown=1",
+	} {
+		f.call(f.owner, "GET", p, "", nil, 400)
+	}
+	f.call(f.owner, "POST", "/acp/v1/events/not-a-uuid/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "leadmes"}, 400)
+	f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "BAD"}, 400)
+	f.call(f.owner, "POST", "/acp/v1/events/"+uuid.NewV4().String()+"/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "leadmes"}, 404)
+
+	// Instance mismatch -> 409 reset_required.
+	bodyReset := f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
+		"consumer":    "leadmes",
+		"instance_id": uuid.NewV4().String(),
+	}, 409)
+	if !strings.Contains(string(bodyReset), `"code":"reset_required"`) {
+		t.Fatalf("expected reset_required, got %s", bodyReset)
+	}
+
+	// List unconfirmed -> OpenAPI validated.
+	delPage := workDecode[store.RequestEventDeliveryPage](t, f.call(f.owner, "GET", "/acp/v1/events/deliveries?consumer=leadmes&kind=request_completed&state=unconfirmed&after=0", "", nil, 200))
+	if delPage.InstanceID != inst || len(delPage.Deliveries) != 1 || delPage.Deliveries[0].EventID != targetEv.EventID || delPage.Deliveries[0].DeliveryState != domain.EventDeliveryStateUnconfirmed {
+		t.Fatalf("unexpected delivery page: %+v", delPage)
+	}
+
+	// Confirm delivery -> OpenAPI validated, idempotent duplicate, 409 conflict on ref mismatch.
+	conf := workDecode[domain.EventDeliveryConfirmation](t, f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
+		"consumer":     "leadmes",
+		"instance_id":  inst,
+		"delivery_ref": "tg:42",
+	}, 200))
+	if conf.AlreadyConfirmed || conf.Delivery.DeliveryState != domain.EventDeliveryStateConfirmed || conf.Delivery.DeliveryRef != "tg:42" {
+		t.Fatalf("unexpected confirmation: %+v", conf)
+	}
+	confDup := workDecode[domain.EventDeliveryConfirmation](t, f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
+		"consumer":     "leadmes",
+		"instance_id":  inst,
+		"delivery_ref": "tg:42",
+	}, 200))
+	if !confDup.AlreadyConfirmed {
+		t.Fatalf("expected already_confirmed=true, got %+v", confDup)
+	}
+	f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
+		"consumer":     "leadmes",
+		"instance_id":  inst,
+		"delivery_ref": "tg:99",
+	}, 409)
+
+	// Confirmed list now returns the event; unconfirmed list returns 0.
+	unconfAfter := workDecode[store.RequestEventDeliveryPage](t, f.call(f.owner, "GET", "/acp/v1/events/deliveries?consumer=leadmes&kind=request_completed&state=unconfirmed&after=0", "", nil, 200))
+	if len(unconfAfter.Deliveries) != 0 {
+		t.Fatalf("expected 0 unconfirmed deliveries, got %+v", unconfAfter)
+	}
+	confAfter := workDecode[store.RequestEventDeliveryPage](t, f.call(f.owner, "GET", "/acp/v1/events/deliveries?consumer=leadmes&kind=request_completed&state=confirmed&after=0", "", nil, 200))
+	if len(confAfter.Deliveries) != 1 || confAfter.Deliveries[0].EventID != targetEv.EventID {
+		t.Fatalf("expected 1 confirmed delivery, got %+v", confAfter)
+	}
+}

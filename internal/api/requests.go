@@ -105,6 +105,12 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestEvents(w, r, s)
 	})
+	mux.HandleFunc("GET /acp/v1/events/deliveries", func(w http.ResponseWriter, r *http.Request) {
+		handleRequestEventDeliveries(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/events/{event}/confirm-delivery", func(w http.ResponseWriter, r *http.Request) {
+		handleConfirmRequestEventDelivery(w, r, s)
+	})
 	mux.HandleFunc("GET /acp/v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestStream(serverCtx, w, r, s)
 	})
