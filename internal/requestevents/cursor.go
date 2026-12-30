@@ -11,6 +11,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 )
 
@@ -19,13 +20,15 @@ const cursorVersion = 1
 // CursorState persists the watcher's stream identity, filter binding, and last
 // processed event sequence in a private 0600 JSON file.
 type CursorState struct {
-	Version     int    `json:"version"`
-	InstanceID  string `json:"instance_id"`
-	RequestID   string `json:"request_id,omitempty"`
-	ProjectID   string `json:"project_id,omitempty"`
-	LastSeq     int64  `json:"last_seq"`
-	LastEventID string `json:"last_event_id,omitempty"`
-	UpdatedAt   string `json:"updated_at"`
+	Version     int      `json:"version"`
+	InstanceID  string   `json:"instance_id"`
+	RequestID   string   `json:"request_id,omitempty"`
+	ProjectID   string   `json:"project_id,omitempty"`
+	Consumer    string   `json:"consumer,omitempty"`
+	Kinds       []string `json:"kinds,omitempty"`
+	LastSeq     int64    `json:"last_seq"`
+	LastEventID string   `json:"last_event_id,omitempty"`
+	UpdatedAt   string   `json:"updated_at"`
 }
 
 func isCanonicalUUID(s string) bool {
@@ -47,6 +50,20 @@ func (c CursorState) Validate() error {
 	}
 	if c.ProjectID != "" && !isCanonicalUUID(c.ProjectID) {
 		return errors.New("invalid cursor project_id")
+	}
+	if c.Consumer != "" && !domain.ValidEventConsumer(c.Consumer) {
+		return errors.New("invalid cursor consumer")
+	}
+	if len(c.Kinds) > 16 {
+		return errors.New("too many cursor event kinds")
+	}
+	for i, k := range c.Kinds {
+		if !domain.ValidRequestEventKind(k) {
+			return errors.New("invalid cursor event kind")
+		}
+		if i > 0 && k <= c.Kinds[i-1] {
+			return errors.New("cursor event kinds must be sorted and unique")
+		}
 	}
 	if c.LastSeq < 0 {
 		return errors.New("invalid cursor last_seq")

@@ -1231,10 +1231,12 @@ paths:
       operationId: confirmWorkEventDelivery
       description: >-
         Owner-only idempotent confirmation that an initiator consumer externally delivered one
-        durable autonomous request event identified by (instance_id, event_id). Preserves the
-        original confirmation timestamp across duplicate confirmations (already_confirmed=true),
-        rejects conflicting delivery_ref values with 409 conflict, and rejects mismatched
-        instance_id values with 409 reset_required.
+        durable autonomous request event identified by (instance_id, event_id). Repeating the
+        original POST with the same Idempotency-Key and payload replays the stored receipt
+        (already_confirmed=false). Submitting a fresh Idempotency-Key for an already-confirmed
+        (consumer, event_id) preserves the original confirmation timestamp and returns
+        already_confirmed=true, rejects conflicting delivery_ref values with 409 conflict, and
+        rejects mismatched instance_id values with 409 reset_required.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -4828,7 +4830,7 @@ components:
         consumer: {$ref: '#/components/schemas/EventConsumer'}
         delivery_state: {type: string, enum: [unconfirmed, confirmed]}
         confirmed_at: {type: string, format: date-time, nullable: true}
-        delivery_ref: {type: string, maxLength: 128}
+        delivery_ref: {type: string, maxLength: 128, pattern: '^[!-~]{0,128}$'}
         delivery_lag_ms: {type: integer, format: int64, minimum: 0, nullable: true}
     WorkRequestEventDeliveryPage:
       type: object
@@ -4847,7 +4849,7 @@ components:
       properties:
         consumer: {$ref: '#/components/schemas/EventConsumer'}
         instance_id: {$ref: '#/components/schemas/UUID'}
-        delivery_ref: {type: string, maxLength: 128}
+        delivery_ref: {type: string, maxLength: 128, pattern: '^[!-~]{0,128}$'}
     WorkRequestEventDeliveryConfirmation:
       type: object
       additionalProperties: false

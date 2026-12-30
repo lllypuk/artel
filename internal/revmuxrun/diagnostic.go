@@ -179,6 +179,31 @@ func validRevmuxStage(stage string) string {
 	}
 }
 
+func isASCIIWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsWholeWord(text, word string) bool {
+	if word == "" || len(word) > len(text) {
+		return false
+	}
+	for start := 0; start <= len(text)-len(word); {
+		idx := strings.Index(text[start:], word)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		leftOK := pos == 0 || !isASCIIWordChar(text[pos-1])
+		rightPos := pos + len(word)
+		rightOK := rightPos == len(text) || !isASCIIWordChar(text[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
 func classifyTextFault(text string) string {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
@@ -189,7 +214,7 @@ func classifyTextFault(text string) string {
 		return "all_sources_degraded"
 	case strings.Contains(lower, "hard timeout") || strings.Contains(lower, "context deadline exceeded"):
 		return "hard_timeout"
-	case strings.Contains(lower, "idle timeout") || strings.Contains(lower, "stalled"):
+	case strings.Contains(lower, "idle timeout") || containsWholeWord(lower, "stalled"):
 		return "idle_timeout"
 	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "429") || strings.Contains(lower, "529") || strings.Contains(lower, "throttl"):
 		return "rate_limit"
@@ -400,6 +425,13 @@ func classifyDegradedReason(sources *domain.RequestReviewSources, evSummary roun
 }
 
 func inferFailureStage(evSummary roundEventSummary, stderrText string, exitCode int, cmdErr error, signaled bool) string {
+	// Normal exit codes (0 or 1) that still reached OutcomeError represent stdout
+	// report truncation or validation failures after the pipeline completed. Give
+	// stage="report" precedence so an earlier synthesis/verify event cannot mask
+	// or overwrite the actual report error.
+	if cmdErr == nil && !signaled && (exitCode == 0 || exitCode == 1) {
+		return "report"
+	}
 	if evSummary.lastStage != "" {
 		return evSummary.lastStage
 	}
@@ -411,8 +443,6 @@ func inferFailureStage(evSummary roundEventSummary, stderrText string, exitCode 
 		return "verify"
 	case strings.Contains(lower, "all sources degraded"):
 		return "find"
-	case cmdErr == nil && !signaled && (exitCode == 0 || exitCode == 1):
-		return "report"
 	default:
 		return "runtime"
 	}
@@ -505,7 +535,7 @@ func attachRunDiagnostics(out *RunResult, limits *domain.RequestReviewAppliedLim
 			NextStep:      nextStep,
 		}
 		if stage == "synthesis" || stage == "find" || stage == "verify" || reasonCode == "review_timeout" {
-			out.Reason = formatStageErrorReason(category, stage, reasonCode, out.Sources, limits, nextStep)
+			out.Reason = formatStageErrorReason(stage, reasonCode, out.Sources, limits, nextStep)
 		}
 	}
 }
@@ -525,12 +555,10 @@ func formatDegradedReason(sources *domain.RequestReviewSources, reasonCode strin
 	return "revmux incomplete roster in find (" + strings.Join(parts, "; ") + ")"
 }
 
-func formatStageErrorReason(category domain.RequestReviewDiagnosticCategory, stage, reasonCode string, sources *domain.RequestReviewSources, limits *domain.RequestReviewAppliedLimits, nextStep string) string {
+func formatStageErrorReason(stage, reasonCode string, sources *domain.RequestReviewSources, limits *domain.RequestReviewAppliedLimits, nextStep string) string {
 	label := "revmux " + stage + " failed"
 	if reasonCode == "review_timeout" {
 		label = "revmux timed out in " + stage
-	} else if category == domain.RequestReviewDiagnosticSynthesisFailed {
-		label = "revmux synthesis failed"
 	}
 	parts := []string{reasonCode}
 	if sources != nil {

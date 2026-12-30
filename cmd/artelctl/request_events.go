@@ -69,7 +69,7 @@ func configureRequestEventFlags(command string, opts *requestEventCLIOptions) *f
 	case "confirm-event-delivery":
 		fs.StringVar(&opts.eventID, "event", "", "event UUID to confirm (required)")
 		fs.StringVar(&opts.consumer, "consumer", "", "initiator consumer identifier (required)")
-		fs.StringVar(&opts.deliveryRef, "delivery-ref", "", "optional external delivery receipt reference")
+		fs.StringVar(&opts.deliveryRef, "delivery-ref", "", "optional external delivery receipt reference (printable non-whitespace ASCII, max 128 chars)")
 		fs.StringVar(&opts.idempKey, "request-id", "", "idempotency UUID for this confirmation")
 	}
 	fs.Usage = func() {
@@ -230,6 +230,18 @@ func validateWatchModeOptions(opts requestEventCLIOptions) error {
 	}
 	if opts.cursorFile == "" {
 		return errors.New("--until attention requires --cursor-file")
+	}
+	if len(opts.kinds) > 0 {
+		hasAttention := false
+		for _, k := range opts.kinds {
+			if requestevents.IsAttentionEventKind(k) {
+				hasAttention = true
+				break
+			}
+		}
+		if !hasAttention {
+			return errors.New("--until attention requires at least one attention event kind in --kind")
+		}
 	}
 	return nil
 }

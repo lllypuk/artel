@@ -1280,16 +1280,37 @@ func directPrimaryCardIDTx(ctx context.Context, tx *sql.Tx, requestID string) st
 	return cardID
 }
 
+func rewriteStopReasonForRoundLimit(reason string, maxRounds int, defaultReason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return defaultReason
+	}
+	if idx := strings.Index(reason, "next: "); idx >= 0 {
+		prefix := reason[:idx]
+		rest := reason[idx+len("next: "):]
+		end := strings.IndexAny(rest, ");")
+		if end >= 0 {
+			reason = prefix + "next: review_round_limit_reached" + rest[end:]
+		} else {
+			reason = prefix + "next: review_round_limit_reached"
+		}
+	}
+	if strings.Contains(reason, "review round limit") {
+		return reason
+	}
+	return fmt.Sprintf("review round limit (%d) reached: %s", maxRounds, reason)
+}
+
 func applyDegradedReviewOutcome(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, diag *domain.RequestReviewDiagnostic, directMode bool, effectiveRound, maxRounds int, now string) error {
 	if effectiveRound >= maxRounds {
 		if diag != nil {
 			diag.NextStep = "review_round_limit_reached"
 		}
-		if rv.StopReason == "" {
-			rv.StopReason = fmt.Sprintf("review round limit (%d) reached after incomplete report", maxRounds)
-		} else if !strings.Contains(rv.StopReason, "limit") {
-			rv.StopReason = fmt.Sprintf("review round limit (%d) reached: %s", maxRounds, rv.StopReason)
-		}
+		rv.StopReason = rewriteStopReasonForRoundLimit(
+			rv.StopReason,
+			maxRounds,
+			fmt.Sprintf("review round limit (%d) reached after incomplete report", maxRounds),
+		)
 		return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
 	}
 	degraded := "unknown"
@@ -1320,9 +1341,11 @@ func applyErrorReviewOutcome(ctx context.Context, tx *sql.Tx, clients *domain.Ca
 		if diag != nil {
 			diag.NextStep = "review_round_limit_reached"
 		}
-		if !strings.Contains(rv.StopReason, "limit") {
-			rv.StopReason += fmt.Sprintf(" (review round limit %d reached)", maxRounds)
-		}
+		rv.StopReason = rewriteStopReasonForRoundLimit(
+			rv.StopReason,
+			maxRounds,
+			fmt.Sprintf("revmux review failed (review round limit (%d) reached)", maxRounds),
+		)
 	}
 	state := domain.RequestReviewError
 	if rv.State == domain.RequestReviewInterrupted {

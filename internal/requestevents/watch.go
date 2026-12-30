@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -228,21 +229,9 @@ func (c *Client) FetchPage(ctx context.Context, q store.RequestEventQuery) (stor
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
-	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
-	resp, err := c.pageClient.Do(req)
-	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
-		return page, ErrResetRequired
-	}
+	data, err := c.doBoundedPageRequest(req)
 	if err != nil {
-		return page, fmt.Errorf("local API unavailable: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
-	if err != nil || len(data) > maxPageBytes {
-		return page, errors.New("invalid API response")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return page, unwrapTerminal(mapAPIError(resp.StatusCode, data))
+		return page, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -487,12 +476,24 @@ func validateFetchedPage(page store.RequestEventPage, q store.RequestEventQuery)
 }
 
 type watchState struct {
-	instanceID        string
-	lastSeq           int64
-	lastEventID       string
-	cursorInitialized bool
-	kindSet           map[string]struct{}
-	dedup             *eventDedup
+	instanceID          string
+	lastSeq             int64
+	lastEventID         string
+	cursorInitialized   bool
+	normKinds           []string
+	kindSet             map[string]struct{}
+	dedup               *eventDedup
+	confirmedKeys       map[string]int64
+	confirmedWindowHigh int64
+}
+
+func hasAnyAttentionKind(kinds []string) bool {
+	for _, k := range kinds {
+		if IsAttentionEventKind(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateWatchOptions(opts WatchOptions) error {
@@ -528,6 +529,9 @@ func validateWatchOptions(opts WatchOptions) error {
 		if opts.CursorFile == "" {
 			return errors.New("until attention requires cursor file")
 		}
+		if len(opts.Kinds) > 0 && !hasAnyAttentionKind(opts.Kinds) {
+			return errors.New("until attention requires at least one attention event kind")
+		}
 		return nil
 	default:
 		return errors.New("unsupported watch until mode")
@@ -555,8 +559,17 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 		opts.IdleTimeout = defaultIdleTimeout
 	}
 	st := watchState{
-		instanceID: opts.InstanceID,
-		lastSeq:    opts.After,
+		instanceID:    opts.InstanceID,
+		lastSeq:       opts.After,
+		confirmedKeys: make(map[string]int64),
+	}
+	if len(opts.Kinds) > 0 {
+		st.normKinds = slices.Clone(opts.Kinds)
+		slices.Sort(st.normKinds)
+		st.kindSet = make(map[string]struct{}, len(st.normKinds))
+		for _, k := range st.normKinds {
+			st.kindSet[k] = struct{}{}
+		}
 	}
 	if opts.CursorFile != "" {
 		saved, exists, err := LoadCursor(opts.CursorFile)
@@ -564,7 +577,8 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 			return watchState{}, err
 		}
 		if exists {
-			if saved.RequestID != opts.RequestID || saved.ProjectID != opts.ProjectID {
+			if saved.RequestID != opts.RequestID || saved.ProjectID != opts.ProjectID ||
+				saved.Consumer != opts.Consumer || !slices.Equal(saved.Kinds, st.normKinds) {
 				return watchState{}, ErrCursorMismatch
 			}
 			if opts.InstanceID != "" && opts.InstanceID != saved.InstanceID {
@@ -577,12 +591,6 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 			st.lastSeq = saved.LastSeq
 			st.lastEventID = saved.LastEventID
 			st.cursorInitialized = true
-		}
-	}
-	if len(opts.Kinds) > 0 {
-		st.kindSet = make(map[string]struct{}, len(opts.Kinds))
-		for _, k := range opts.Kinds {
-			st.kindSet[k] = struct{}{}
 		}
 	}
 	seedKey := ""
@@ -689,27 +697,46 @@ func (c *Client) watchAttempt(ctx context.Context, opts WatchOptions, st *watchS
 		return false, err
 	}
 	if opts.Consumer != "" {
-		if err := c.hydrateConfirmedDeliveryKeys(attemptCtx, opts, st); err != nil {
-			return false, err
-		}
+		st.confirmedWindowHigh = st.lastSeq
+		clear(st.confirmedKeys)
 	}
 	if opts.OnConnect != nil {
 		opts.OnConnect(st.instanceID)
 	}
-	return true, readSSEStream(ctx, attemptCtx, resp.Body, idleTimer, opts, st)
+	return true, c.readSSEStream(ctx, attemptCtx, resp.Body, idleTimer, opts, st)
 }
 
-func (c *Client) hydrateConfirmedDeliveryKeys(ctx context.Context, opts WatchOptions, st *watchState) error {
-	after := st.lastSeq
-	for range 16 {
+func (c *Client) isConfirmedDeliveryKey(ctx context.Context, opts WatchOptions, st *watchState, ev domain.RequestEvent, dedupKey string) (bool, error) {
+	if opts.Consumer == "" {
+		return false, nil
+	}
+	if ev.Seq > st.confirmedWindowHigh {
+		if err := c.advanceConfirmedWindow(ctx, opts, st, ev.Seq); err != nil {
+			return false, err
+		}
+	}
+	_, confirmed := st.confirmedKeys[dedupKey]
+	return confirmed, nil
+}
+
+func (c *Client) advanceConfirmedWindow(ctx context.Context, opts WatchOptions, st *watchState, targetSeq int64) error {
+	if st.confirmedKeys == nil {
+		st.confirmedKeys = make(map[string]int64)
+	}
+	for k, seq := range st.confirmedKeys {
+		if seq < targetSeq {
+			delete(st.confirmedKeys, k)
+		}
+	}
+	for st.confirmedWindowHigh < targetSeq {
 		page, err := c.FetchDeliveries(ctx, store.RequestEventDeliveryQuery{
 			Consumer:   opts.Consumer,
 			InstanceID: st.instanceID,
 			RequestID:  opts.RequestID,
 			ProjectID:  opts.ProjectID,
-			Kinds:      opts.Kinds,
+			Kinds:      st.normKinds,
 			State:      domain.EventDeliveryStateConfirmed,
-			After:      after,
+			After:      st.confirmedWindowHigh,
 			Limit:      250,
 		})
 		if err != nil {
@@ -719,12 +746,22 @@ func (c *Client) hydrateConfirmedDeliveryKeys(ctx context.Context, opts WatchOpt
 			return err
 		}
 		for _, del := range page.Deliveries {
-			st.dedup.add(domain.RequestEventDeliveryKey(del.InstanceID, del.EventID))
+			if del.Seq >= targetSeq {
+				st.confirmedKeys[domain.RequestEventDeliveryKey(del.InstanceID, del.EventID)] = del.Seq
+			}
 		}
-		if !page.HasMore || page.NextAfter <= after {
+		if page.HasMore && page.NextAfter <= st.confirmedWindowHigh {
+			return terminalError{errors.New("event delivery page cursor did not advance")}
+		}
+		if page.NextAfter > st.confirmedWindowHigh {
+			st.confirmedWindowHigh = page.NextAfter
+		}
+		if !page.HasMore {
+			if st.confirmedWindowHigh < targetSeq {
+				st.confirmedWindowHigh = targetSeq
+			}
 			return nil
 		}
-		after = page.NextAfter
 	}
 	return nil
 }
@@ -757,6 +794,8 @@ func saveWatchCursor(opts WatchOptions, st *watchState) error {
 		InstanceID:  st.instanceID,
 		RequestID:   opts.RequestID,
 		ProjectID:   opts.ProjectID,
+		Consumer:    opts.Consumer,
+		Kinds:       st.normKinds,
 		LastSeq:     st.lastSeq,
 		LastEventID: st.lastEventID,
 		UpdatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
@@ -771,7 +810,7 @@ type sseFrame struct {
 	data     []string
 }
 
-func readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTimer *time.Timer, opts WatchOptions, st *watchState) error {
+func (c *Client) readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTimer *time.Timer, opts WatchOptions, st *watchState) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxSSELineBytes)
 	var frame sseFrame
@@ -783,7 +822,7 @@ func readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTim
 				if outerCtx.Err() != nil {
 					break
 				}
-				if err := dispatchSSEFrame(frame, opts, st); err != nil {
+				if err := c.dispatchSSEFrame(attemptCtx, frame, opts, st); err != nil {
 					return err
 				}
 			}
@@ -850,7 +889,7 @@ func decodeAndValidateSSEEvent(frame sseFrame, opts WatchOptions, st *watchState
 	return ev, nil
 }
 
-func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
+func (c *Client) dispatchSSEFrame(attemptCtx context.Context, frame sseFrame, opts WatchOptions, st *watchState) error {
 	ev, err := decodeAndValidateSSEEvent(frame, opts, st)
 	if err != nil {
 		return err
@@ -859,13 +898,21 @@ func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
 	if ev.Seq <= st.lastSeq || (st.lastEventID != "" && ev.EventID == st.lastEventID) {
 		return nil
 	}
-	alreadySeen := st.dedup.has(dedupKey)
-	emit := !alreadySeen
+	emit := !st.dedup.has(dedupKey)
 	if emit && len(st.kindSet) > 0 {
 		_, emit = st.kindSet[ev.Kind]
 	}
 	if emit && opts.Until == WatchUntilAttention {
 		emit = IsAttentionEventKind(ev.Kind)
+	}
+	if emit && opts.Consumer != "" {
+		confirmed, err := c.isConfirmedDeliveryKey(attemptCtx, opts, st, ev, dedupKey)
+		if err != nil {
+			return err
+		}
+		if confirmed {
+			emit = false
+		}
 	}
 	if emit {
 		if err := opts.OnEvent(ev); err != nil {
@@ -875,6 +922,7 @@ func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
 	st.lastSeq = ev.Seq
 	st.lastEventID = ev.EventID
 	st.dedup.add(dedupKey)
+	delete(st.confirmedKeys, dedupKey)
 	if opts.CursorFile != "" {
 		if err := saveWatchCursor(opts, st); err != nil {
 			return terminalError{err}

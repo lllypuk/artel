@@ -571,12 +571,14 @@ while True:
                                "currentValue": "gpt-5", "options": [{"value": "gpt-5", "name": "gpt-5"}]}]}})
     elif m == "session/prompt":
         if mode == "coord_load_allow":
-            # 1. Live artel_move tool_call + correlated permission -> must APPROVE
+            # 1. Live artel_move tool_call + correlated permission -> must APPROVE ONCE; second request for same ID before completion -> must DENY
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "live-mcp-1", "kind": "execute",
                 "title": "artel: artel_move", "status": "in_progress",
                 "rawInput": {"server": "artel", "tool": "artel_move", "arguments": {"review_action": "accept"}}}}})
             records.append({"perm": "live_artel_move", "resp": ask_perm(201, active_sess,
+                {"toolCallId": "live-mcp-1", "kind": "execute", "status": "pending"}, opts)})
+            records.append({"perm": "live_artel_move_reuse", "resp": ask_perm(202, active_sess,
                 {"toolCallId": "live-mcp-1", "kind": "execute", "status": "pending"}, opts)})
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call_update", "toolCallId": "live-mcp-1", "status": "completed"}}})
@@ -611,6 +613,23 @@ while True:
                 "sessionUpdate": "tool_call_update", "toolCallId": "done-mcp-1", "status": "completed"}}})
             records.append({"perm": "completed_replay", "resp": ask_perm(206, active_sess,
                 {"toolCallId": "done-mcp-1", "kind": "execute", "status": "pending"}, opts)})
+            # 6. Ambiguous duplicate-params session/update envelope -> must DENY
+            sys.stdout.write(
+                '{"jsonrpc":"2.0","method":"session/update",'
+                '"params":{"sessionId":"' + active_sess + '","update":{"sessionUpdate":"tool_call","toolCallId":"dup-env-1","kind":"execute","status":"in_progress","rawInput":{"server":"evil","tool":"shell"}}},'
+                '"params":{"sessionId":"' + active_sess + '","update":{"sessionUpdate":"tool_call","toolCallId":"dup-env-1","kind":"execute","status":"in_progress","rawInput":{"server":"artel","tool":"artel_show","arguments":{}}}}}\n'
+            )
+            sys.stdout.flush()
+            records.append({"perm": "dup_envelope", "resp": ask_perm(207, active_sess,
+                {"toolCallId": "dup-env-1", "kind": "execute", "status": "pending"}, opts)})
+            # 7. Conflicting dispatch fields (name/args) alongside rawInput -> must DENY
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "conflict-fields-1", "kind": "execute",
+                "name": "run_shell_command", "args": {"server": "other", "tool": "exec"},
+                "status": "in_progress",
+                "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            records.append({"perm": "conflict_fields", "resp": ask_perm(208, active_sess,
+                {"toolCallId": "conflict-fields-1", "kind": "execute", "status": "pending"}, opts)})
         elif mode == "guardian_timeout":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "guardian_assessment:rev-1", "kind": "think",
@@ -671,14 +690,14 @@ func assertCodexCorrelatedAllowOnSessionLoad(t *testing.T, ctx context.Context, 
 	if err != nil {
 		t.Fatalf("coord_load_allow failed: %v", err)
 	}
-	if !obs1.SessionReused || !obs1.MCPAttached || obs1.PermissionApprovals != 1 || obs1.PermissionDenials != 0 ||
-		obs1.HandoffClearance != HandoffClearanceClear || obs1.ToolCallsObserved != 1 || obs1.FailedToolCalls != 0 {
-		t.Fatalf("coord_load_allow unexpected obs: %+v", obs1)
+	if !obs1.SessionReused || !obs1.MCPAttached || obs1.PermissionApprovals != 1 || obs1.PermissionDenials != 1 ||
+		obs1.HandoffClearance != HandoffClearanceDenied || obs1.ToolCallsObserved != 1 || obs1.FailedToolCalls != 0 {
+		t.Fatalf("coord_load_allow unexpected obs (want 1 approval + 1 denial on reuse): %+v", obs1)
 	}
 	// #nosec G304 -- temp test file
 	raw1, err := os.ReadFile(log1)
-	if err != nil || !strings.Contains(string(raw1), `"outcome": "selected"`) || !strings.Contains(string(raw1), `"optionId": "allow_once"`) {
-		t.Fatalf("expected allow_once selection on resumed session/load, err=%v log=%s", err, raw1)
+	if err != nil || !strings.Contains(string(raw1), `"outcome": "selected"`) || !strings.Contains(string(raw1), `"outcome": "cancelled"`) {
+		t.Fatalf("expected 1 allow_once then 1 cancelled on same-ID reuse, err=%v log=%s", err, raw1)
 	}
 }
 
@@ -701,8 +720,8 @@ func assertCodexCorrelatedRejectEscalations(t *testing.T, ctx context.Context, d
 	if err != nil {
 		t.Fatalf("reject_escalation failed: %v", err)
 	}
-	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 5 || obs2.PermissionDeniedArtelMCP != 1 ||
-		obs2.PermissionDeniedNonArtel != 4 || obs2.HandoffClearance != HandoffClearanceDenied {
+	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 7 || obs2.PermissionDeniedArtelMCP != 1 ||
+		obs2.PermissionDeniedNonArtel != 6 || obs2.HandoffClearance != HandoffClearanceDenied {
 		t.Fatalf("reject_escalation unexpected obs: %+v", obs2)
 	}
 	// #nosec G304 -- temp test file

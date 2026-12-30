@@ -190,11 +190,57 @@ if mode == "code_findings":
     sys.exit(1)
 
 if mode == "symlink_trap":
-    secret = os.path.join(tasks_dir, "outside-secret.json")
-    open(secret, "w").write('{"sources":{"expected":9,"reported":9,"degraded":[],"agents":[]}}')
-    os.symlink(secret, os.path.join(stages_dir, "1-found.json"))
-    os.symlink(secret, os.path.join(round_dir, "events.jsonl"))
+    found_secret = os.path.join(tasks_dir, "outside-found.json")
+    open(found_secret, "w").write(json.dumps({
+        "sources": {
+            "expected": 2,
+            "reported": 2,
+            "degraded": [],
+            "agents": [
+                {"name": "bugs", "degraded": False},
+                {"name": "peer", "degraded": False},
+            ],
+        }
+    }))
+    events_secret = os.path.join(tasks_dir, "outside-events.jsonl")
+    open(events_secret, "w").write(json.dumps({"kind": "stage", "stage": "synthesis", "at": "2026-12-30T10:02:00Z"}) + "\n")
+    os.symlink(found_secret, os.path.join(stages_dir, "1-found.json"))
+    os.symlink(events_secret, os.path.join(round_dir, "events.jsonl"))
     sys.exit(2)
+
+if mode == "invalid_report_after_synthesis":
+    with open(os.path.join(round_dir, "events.jsonl"), "w") as f:
+        for ev in [
+            {"kind": "stage", "stage": "synthesis", "at": "2026-12-30T10:02:00Z"},
+            {"kind": "agent_retried", "agent": "synthesis", "text": "synthesis exited -1", "at": "2026-12-30T10:04:05Z"},
+        ]:
+            f.write(json.dumps(ev) + "\n")
+    sys.stdout.write("{invalid-json")
+    sys.exit(0)
+
+if mode == "not_installed_degraded":
+    with open(os.path.join(round_dir, "events.jsonl"), "w") as f:
+        for ev in [
+            {"kind": "stage", "stage": "find", "at": "2026-12-30T10:00:00Z"},
+            {"kind": "agent_degraded", "agent": "bugs+impl", "text": "executor pi not installed", "at": "2026-12-30T10:00:01Z"},
+        ]:
+            f.write(json.dumps(ev) + "\n")
+    print(json.dumps({
+        "scope": {"task": task, "run": run_name},
+        "sources": {
+            "expected": 2,
+            "reported": 1,
+            "degraded": ["bugs+impl"],
+            "agents": [
+                {"name": "bugs+impl", "degraded": True},
+                {"name": "peer", "degraded": False},
+            ],
+        },
+        "findings": [],
+        "gate_passed": False,
+        "gating_count": 0,
+    }))
+    sys.exit(0)
 
 sys.exit(2)
 `
@@ -282,8 +328,37 @@ func assertCodeFindingsAndSymlinkDiagnostics(t *testing.T, baseCfg, cfg6m Config
 	if err := os.WriteFile(modeFile, []byte("symlink_trap"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if symRes := Run(t.Context(), baseCfg, makeIn("hybrid", "05-symlink")); symRes.Outcome != OutcomeError || symRes.Sources != nil {
-		t.Fatalf("symlinked stages/1-found.json must not be followed: %+v", symRes)
+	symRes := Run(t.Context(), baseCfg, makeIn("hybrid", "05-symlink"))
+	if symRes.Outcome != OutcomeError || symRes.Sources != nil || (symRes.Diagnostic != nil && symRes.Diagnostic.Stage == "synthesis") {
+		t.Fatalf("symlinked stages/1-found.json or events.jsonl must not be followed: %+v (diag=%+v)", symRes, symRes.Diagnostic)
+	}
+	assertReportAndNotInstalledDiagnostics(t, baseCfg, modeFile, makeIn)
+}
+
+func assertReportAndNotInstalledDiagnostics(t *testing.T, baseCfg Config, modeFile string, makeIn func(string, string) RunInput) {
+	t.Helper()
+	// Normal exit 0 with invalid stdout after synthesis must stay stage=report, never synthesis_failed.
+	if err := os.WriteFile(modeFile, []byte("invalid_report_after_synthesis"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repRes := Run(t.Context(), baseCfg, makeIn("hybrid", "06-bad-report"))
+	if repRes.Outcome != OutcomeError || repRes.Diagnostic == nil ||
+		repRes.Diagnostic.Category != domain.RequestReviewDiagnosticExecutionError ||
+		repRes.Diagnostic.Stage != "report" || repRes.Diagnostic.ReasonCode != "invalid_report" {
+		t.Fatalf("expected stage=report invalid_report diagnostic, got %+v (diag=%+v)", repRes, repRes.Diagnostic)
+	}
+	if !strings.Contains(repRes.Reason, "invalid revmux JSON report") {
+		t.Fatalf("expected original report parse error preserved, got %q", repRes.Reason)
+	}
+
+	// "not installed" contains substring "stalled" — must classify as degraded_sources, never idle_timeout.
+	if err := os.WriteFile(modeFile, []byte("not_installed_degraded"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	niRes := Run(t.Context(), baseCfg, makeIn("hybrid-final", "07-not-installed"))
+	if niRes.Outcome != OutcomeDegraded || niRes.Diagnostic == nil ||
+		niRes.Diagnostic.ReasonCode != "degraded_sources" || niRes.Diagnostic.NextStep != "retry_review" {
+		t.Fatalf("not installed must classify as degraded_sources/retry_review, got %+v (diag=%+v)", niRes, niRes.Diagnostic)
 	}
 }
 

@@ -1411,6 +1411,11 @@ func TestReviewDiagnosticPersistenceCloseBlockedAndNoDuplicateRetry(t *testing.T
 	}
 
 	// Round 3 on new revision hits degraded at maxRounds=3 -> diagnostic next_step becomes review_round_limit_reached.
+	assertRound3DegradedLimitAndSynthesisMetrics(t, b, reqID, card)
+}
+
+func assertRound3DegradedLimitAndSynthesisMetrics(t *testing.T, b *reviewStoreBoard, reqID string, card domain.RequestCard) {
+	t.Helper()
 	b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionRework, ExpectedVersion: card.Version, Reason: "fix finding"})
 	head2 := strings.Repeat("b", 40)
 	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ReviewAction: domain.CardReviewActionResubmit, ExpectedVersion: card.Version + 1, Revision: head2})
@@ -1437,10 +1442,19 @@ func TestReviewDiagnosticPersistenceCloseBlockedAndNoDuplicateRetry(t *testing.T
 			},
 			NextStep: "adjust_limits_and_retry",
 		},
-		StopReason: "revmux incomplete roster in find (idle_timeout; sources 1/2, degraded: bugs+impl; limits: idle=360s[flag])",
+		StopReason: "revmux incomplete roster in find (idle_timeout; sources 1/2, degraded: bugs+impl; limits: idle=360s[flag]; next: adjust_limits_and_retry)",
 	}, 3)
 	if fin3.Diagnostic == nil || fin3.Diagnostic.Category != domain.RequestReviewDiagnosticIncompleteRoster || fin3.Diagnostic.NextStep != "review_round_limit_reached" || fin3.Diagnostic.AppliedLimits.MaxRounds != 3 {
 		t.Fatalf("expected round-limit next_step update on round 3 degraded diagnostic, got %+v", fin3.Diagnostic)
+	}
+	if !strings.Contains(fin3.StopReason, "review round limit (3) reached") || !strings.Contains(fin3.StopReason, "next: review_round_limit_reached") || strings.Contains(fin3.StopReason, "adjust_limits_and_retry") {
+		t.Fatalf("final-round StopReason must record round exhaustion and clear stale retry advice, got %q", fin3.StopReason)
+	}
+	if !reviewRoundLimitReached(fin3, domain.Coordinator) || classifyReviewBlockCause(fin3, true) != domain.BlockCauseReviewRoundLimitDegraded {
+		t.Fatalf("block classifier must recognize round exhaustion from diagnostic/reason: %+v", fin3)
+	}
+	if got := inferPreRetryTechOpStatus(metricsDataset{}, techOpMetricRow{errorCode: "review_synthesis_failed"}); got != domain.TechOpStatusFailed {
+		t.Fatalf("inferPreRetryTechOpStatus(review_synthesis_failed) = %q, want %q", got, domain.TechOpStatusFailed)
 	}
 	listed := mustListRequestReviews(t, b.s, reqID)
 	if len(listed) != 3 || listed[0].Diagnostic.Category != domain.RequestReviewDiagnosticSynthesisFailed || listed[1].Diagnostic.Category != domain.RequestReviewDiagnosticCodeFindings || listed[2].Diagnostic.Category != domain.RequestReviewDiagnosticIncompleteRoster {

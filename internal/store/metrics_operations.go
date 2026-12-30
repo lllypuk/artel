@@ -140,7 +140,7 @@ func inferPreRetryTechOpStatus(ds metricsDataset, r techOpMetricRow) domain.Tech
 	switch r.errorCode {
 	case "daemon_restarted":
 		return domain.TechOpStatusInterrupted
-	case "check_failed", "review_failed", "review_degraded", "review_error":
+	case "check_failed", "review_failed", "review_degraded", "review_synthesis_failed", "review_error":
 		return domain.TechOpStatusFailed
 	}
 	if r.findingsJSON != "" && r.findingsJSON != "[]" {

@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -655,7 +656,7 @@ func assertWatchUntilAttentionErrors(t *testing.T, h *restartableEventHarness, r
 	}
 	h.callCLI(1, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--cursor-file", aheadCursor, "--until", "attention")
 	afterReset, exists, err := requestevents.LoadCursor(aheadCursor)
-	if err != nil || !exists || afterReset != aheadState {
+	if err != nil || !exists || !reflect.DeepEqual(afterReset, aheadState) {
 		t.Fatalf("cursor mutated on reset_required: %+v exists=%v err=%v", afterReset, exists, err)
 	}
 

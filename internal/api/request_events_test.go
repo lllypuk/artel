@@ -357,6 +357,7 @@ func TestRequestEventDeliveriesHTTPAuthValidationAndContract(t *testing.T) {
 	}
 	f.call(f.owner, "POST", "/acp/v1/events/not-a-uuid/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "leadmes"}, 400)
 	f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "BAD"}, 400)
+	f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "leadmes", "delivery_ref": "message 42"}, 400)
 	f.call(f.owner, "POST", "/acp/v1/events/"+uuid.NewV4().String()+"/confirm-delivery", uuid.NewV4().String(), map[string]any{"consumer": "leadmes"}, 404)
 
 	// Instance mismatch -> 409 reset_required.
@@ -374,8 +375,10 @@ func TestRequestEventDeliveriesHTTPAuthValidationAndContract(t *testing.T) {
 		t.Fatalf("unexpected delivery page: %+v", delPage)
 	}
 
-	// Confirm delivery -> OpenAPI validated, idempotent duplicate, 409 conflict on ref mismatch.
-	conf := workDecode[domain.EventDeliveryConfirmation](t, f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
+	// Confirm delivery -> OpenAPI validated; same-key receipt replay returns already_confirmed=false;
+	// fresh-key duplicate returns already_confirmed=true; ref mismatch returns 409 conflict.
+	firstKey := uuid.NewV4().String()
+	conf := workDecode[domain.EventDeliveryConfirmation](t, f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", firstKey, map[string]any{
 		"consumer":     "leadmes",
 		"instance_id":  inst,
 		"delivery_ref": "tg:42",
@@ -383,13 +386,21 @@ func TestRequestEventDeliveriesHTTPAuthValidationAndContract(t *testing.T) {
 	if conf.AlreadyConfirmed || conf.Delivery.DeliveryState != domain.EventDeliveryStateConfirmed || conf.Delivery.DeliveryRef != "tg:42" {
 		t.Fatalf("unexpected confirmation: %+v", conf)
 	}
+	confReplay := workDecode[domain.EventDeliveryConfirmation](t, f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", firstKey, map[string]any{
+		"consumer":     "leadmes",
+		"instance_id":  inst,
+		"delivery_ref": "tg:42",
+	}, 200))
+	if confReplay.AlreadyConfirmed || *confReplay.Delivery.ConfirmedAt != *conf.Delivery.ConfirmedAt {
+		t.Fatalf("same-key receipt replay must preserve already_confirmed=false and timestamp: %+v", confReplay)
+	}
 	confDup := workDecode[domain.EventDeliveryConfirmation](t, f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
 		"consumer":     "leadmes",
 		"instance_id":  inst,
 		"delivery_ref": "tg:42",
 	}, 200))
 	if !confDup.AlreadyConfirmed {
-		t.Fatalf("expected already_confirmed=true, got %+v", confDup)
+		t.Fatalf("expected already_confirmed=true on fresh-key duplicate, got %+v", confDup)
 	}
 	f.call(f.owner, "POST", "/acp/v1/events/"+targetEv.EventID+"/confirm-delivery", uuid.NewV4().String(), map[string]any{
 		"consumer":     "leadmes",

@@ -295,10 +295,13 @@ The config must be an owner-owned 0600 regular file under a 0700 parent, with an
     `session/prompt` активной сессии (никогда при `session/new`/`session/load`,
     никогда в research-режиме и никогда для `allow_always`) ACP-клиент разрешает
     однократный `session/request_permission` (`kind="allow_once"`) **только** для
-    вызова `call_mcp_tool` на подключённом сервере `"artel"` с именем инструмента
-    из ролевого белого списка `artel_*` (проверяя согласованность `rawInput` и
-    `args`). Любые неизвестные, shell- или сторонние запросы разрешений по-прежнему
-    отменяются (fail-closed).
+    подключённого сервера `"artel"` с именем инструмента из ролевого белого
+    списка `artel_*` в одной из двух строго проверяемых форм: (1) прямой вызов
+    `call_mcp_tool` (с проверкой согласованности `rawInput` и `args`), либо
+    (2) корреляция по `toolCallId` с живым, однозначным `session/update`
+    `tool_call` (Codex ACP 2.13.0), расходуемая однократно при выдаче
+    `allow_once`. Любые неизвестные, shell-, дублирующиеся или сторонние запросы
+    разрешений по-прежнему отменяются (fail-closed).
 - `"cli"`: агент обращается к `arteld` напрямую через `artelctl` и файл гранта.
   Для профилей с `--sandbox` этот режим **неподдерживаем**: `projects attach`
   отклоняет привязку (`HTTP 409`, код выхода CLI `1`), `projects readiness` и
