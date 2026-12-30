@@ -462,7 +462,7 @@ func (c *rpc) allowScopedArtelMCPPermissionFrame(rawFrame []byte) (string, bool)
 
 func extractScopedArtelMCPToolCall(rawToolCall json.RawMessage) (server, tool, toolCallID string, ok bool) {
 	tcFields, valid := decodeStrictUniqueJSONObject(rawToolCall)
-	if !valid || hasAnyFoldedKey(tcFields, "name", "rawInput", "args", "toolCallId") {
+	if !valid || hasAnyFoldedKey(tcFields, "name", "rawInput", "args", "toolCallId", "approved") || !optionalApprovedTrue(tcFields) {
 		return "", "", "", false
 	}
 	tcName, nameOK := decodeExactJSONString(tcFields, "name")
@@ -740,7 +740,7 @@ func (c *rpc) poisonActiveMCPCorrelations() {
 }
 
 func validCorrelatedMCPUpdateKeys(update map[string]json.RawMessage) bool {
-	if hasAnyFoldedKey(update, "sessionUpdate", "toolCallId", "kind", "status", "rawInput", "title", "name", "args", "command", "server", "tool") {
+	if hasAnyFoldedKey(update, "sessionUpdate", "toolCallId", "kind", "status", "rawInput", "title", "name", "args", "command", "server", "tool", "approved") {
 		return false
 	}
 	for k := range update {
@@ -754,7 +754,10 @@ func validCorrelatedMCPUpdateKeys(update map[string]json.RawMessage) bool {
 }
 
 func validDirectMCPUpdateKeys(update map[string]json.RawMessage) bool {
-	if hasAnyFoldedKey(update, "sessionUpdate", "toolCallId", "kind", "status", "rawInput", "title", "name", "args", "command", "server", "tool") {
+	if hasAnyFoldedKey(update, "sessionUpdate", "toolCallId", "kind", "status", "rawInput", "title", "name", "args", "command", "server", "tool", "approved") {
+		return false
+	}
+	if !optionalApprovedTrue(update) {
 		return false
 	}
 	for _, forbidden := range []string{"command", "server", "tool"} {
@@ -922,6 +925,15 @@ func (c *rpc) observePromptMCPToolProgress(toolCallID, kind string, kindPresent,
 	c.observedMCPCalls[toolCallID] = entry
 }
 
+func (c *rpc) observeGuardianUpdate(toolCallID, status string, update map[string]json.RawMessage) {
+	c.poisonTrackedMCPCallID(toolCallID)
+	revStatus := extractGuardianReviewStatus(update["rawOutput"])
+	if revStatus == "" {
+		revStatus = extractGuardianReviewStatus(update["rawInput"])
+	}
+	c.recordGuardianDenial(toolCallID, revStatus, status)
+}
+
 func (c *rpc) observePromptUpdate(rawFrame []byte) {
 	if c.sessionID == "" {
 		return
@@ -937,7 +949,11 @@ func (c *rpc) observePromptUpdate(rawFrame []byte) {
 		return
 	}
 	sessID, sessOK := decodeExactJSONString(top, "sessionId")
-	if !sessOK || sessID != c.sessionID {
+	if !sessOK {
+		c.poisonActiveMCPCorrelations()
+		return
+	}
+	if sessID != c.sessionID {
 		return
 	}
 	update, ok := decodeStrictUniqueJSONObject(top["update"])
@@ -949,20 +965,21 @@ func (c *rpc) observePromptUpdate(rawFrame []byte) {
 		c.obs.AdapterPermissionDenials++
 	}
 	kind, ok := decodeExactJSONString(update, "sessionUpdate")
-	if !ok || (kind != "tool_call" && kind != "tool_call_update") {
+	if !ok {
+		c.poisonActiveMCPCorrelations()
+		return
+	}
+	if kind != "tool_call" && kind != "tool_call_update" {
 		return
 	}
 	toolCallID, ok := decodeExactJSONString(update, "toolCallId")
 	if !ok || len(toolCallID) > maxHandoffRecoveryCallIDBytes {
+		c.poisonActiveMCPCorrelations()
 		return
 	}
 	status, _ := decodeExactJSONString(update, "status")
 	if strings.HasPrefix(toolCallID, "guardian_assessment:") {
-		revStatus := extractGuardianReviewStatus(update["rawOutput"])
-		if revStatus == "" {
-			revStatus = extractGuardianReviewStatus(update["rawInput"])
-		}
-		c.recordGuardianDenial(toolCallID, revStatus, status)
+		c.observeGuardianUpdate(toolCallID, status, update)
 		return
 	}
 	c.recordObservedPromptTool(toolCallID, status)
@@ -1027,7 +1044,12 @@ func (c *rpc) poisonTrackedMCPCallFromCancelledPermission(raw json.RawMessage) {
 		c.poisonActiveMCPCorrelations()
 		return
 	}
-	if id, ok := decodeExactJSONString(tcFields, "toolCallId"); ok {
+	if _, hasID := tcFields["toolCallId"]; hasID {
+		id, ok := decodeExactJSONString(tcFields, "toolCallId")
+		if !ok || len(id) > maxHandoffRecoveryCallIDBytes {
+			c.poisonActiveMCPCorrelations()
+			return
+		}
 		c.poisonTrackedMCPCallID(id)
 	}
 }

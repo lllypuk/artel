@@ -769,6 +769,41 @@ while True:
             records.append({"perm": "null_id_reply", "resp": json.loads(sys.stdin.readline())})
             records.append({"perm": "corr_after_null_id", "resp": ask_perm(254, active_sess,
                 {"toolCallId": "null-id-1", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "missing_update_ids_and_approved_false":
+            # 1. Agy direct start with approved:false must stay poisoned and deny direct allow_once.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "deny-start-1", "kind": "execute",
+                "status": "in_progress", "approved": False,
+                "rawInput": {"ServerName": "artel", "ToolName": "artel_show", "Arguments": {}}}}})
+            records.append({"perm": "deny_start_direct", "resp": ask_perm(261, active_sess,
+                {"toolCallId": "deny-start-1", "name": "call_mcp_tool",
+                 "rawInput": {"ServerName": "artel", "ToolName": "artel_show", "Arguments": {}}}, opts)})
+            # 2. Active start followed by approved:false tool_call_update must poison and deny direct allow_once.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "deny-prog-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "deny-prog-1", "approved": False}}})
+            records.append({"perm": "deny_prog_direct", "resp": ask_perm(262, active_sess,
+                {"toolCallId": "deny-prog-1", "name": "call_mcp_tool",
+                 "rawInput": {"server": "artel", "tool": "artel_show"}}, opts)})
+            # 3. Missing sessionId on failed update poisons active correlation.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "no-sess-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "no-sess-1", "status": "failed"}}})
+            records.append({"perm": "after_missing_sess", "resp": ask_perm(263, active_sess,
+                {"toolCallId": "no-sess-1", "kind": "execute", "status": "pending"}, opts)})
+        elif mode == "missing_tool_call_id_update":
+            # Missing toolCallId on same-session failed tool_call_update poisons active correlation.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "no-tid-1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"server": "artel", "tool": "artel_show", "arguments": {}}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
+                "sessionUpdate": "tool_call_update", "status": "failed"}}})
+            records.append({"perm": "after_missing_tid", "resp": ask_perm(264, active_sess,
+                {"toolCallId": "no-tid-1", "kind": "execute", "status": "pending"}, opts)})
         elif mode == "guardian_completed_denied":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": active_sess, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "guardian_assessment:rev-2", "kind": "think",
@@ -831,6 +866,9 @@ while True:
 	})
 	t.Run("guardian_completed_denied", func(t *testing.T) {
 		assertGuardianCompletedDenialMarksHandoffDenied(t, ctx, dir, script, artelctl, workspace, home)
+	})
+	t.Run("missing_update_ids_and_approved_false", func(t *testing.T) {
+		assertMissingUpdateIDsAndApprovedFalseDenied(t, ctx, dir, script, artelctl, workspace, home)
 	})
 }
 
@@ -1031,5 +1069,46 @@ func assertGuardianCompletedDenialMarksHandoffDenied(t *testing.T, ctx context.C
 	}
 	if obs.AdapterPermissionDenials != 1 || obs.HandoffClearance != HandoffClearanceDenied {
 		t.Fatalf("expected AdapterPermissionDenials=1 and HandoffClearance=denied on completed guardian denial, got %+v", obs)
+	}
+}
+
+func assertMissingUpdateIDsAndApprovedFalseDenied(t *testing.T, ctx context.Context, dir, script, artelctl, workspace, home string) {
+	t.Helper()
+	log1 := filepath.Join(dir, "missing-sess-approved-false.json")
+	obs1, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "missing_update_ids_and_approved_false", log1}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("coordinator"),
+	})
+	if err != nil {
+		t.Fatalf("missing_update_ids_and_approved_false failed: %v", err)
+	}
+	if obs1.PermissionApprovals != 0 || obs1.PermissionDenials != 3 || obs1.AdapterPermissionDenials != 2 {
+		t.Fatalf("expected 0 approvals, 3 denials, 2 adapter denials, got %+v", obs1)
+	}
+
+	log2 := filepath.Join(dir, "missing-tid.json")
+	obs2, err := Run(ctx, Turn{
+		Profile:                Profile{Command: []string{script, "missing_tool_call_id_update", log2}, Home: home, Model: "gpt-5"},
+		Workspace:              workspace,
+		Artelctl:               artelctl,
+		Prompt:                 "cli",
+		MCPPrompt:              "mcp",
+		MCPServer:              &MCPStdioServer{Name: "artel", Command: artelctl, Args: []string{"mcp"}},
+		MCPRequired:            true,
+		MCPAllowUnknownAdapter: true,
+		MCPAllowedTools:        ArtelMCPToolsForParticipant("coordinator"),
+	})
+	if err != nil {
+		t.Fatalf("missing_tool_call_id_update failed: %v", err)
+	}
+	if obs2.PermissionApprovals != 0 || obs2.PermissionDenials != 1 {
+		t.Fatalf("expected 0 approvals and 1 denial after missing toolCallId update, got %+v", obs2)
 	}
 }
