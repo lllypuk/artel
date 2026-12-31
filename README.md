@@ -13,6 +13,15 @@ make build                         # standalone daemon, CLIs, and TUI
 make check
 ```
 
+For end-user or agent-driven installation, setup, upgrade, and rollback without `sudo` (installing `artel`, `arteld`, `artelctl`, `arteltui` into `~/.local/bin` with mandatory `SHA256SUMS` verification, automatic backups, optional `--skill-dir`, and opt-in owner-approved `--restart`), use [install.sh](install.sh) together with [skills/artel/SKILL.md](skills/artel/SKILL.md):
+
+```sh
+./install.sh status --check-latest --json
+./install.sh install --json
+./install.sh setup -- --json --root /abs/path/to/repo
+./install.sh upgrade --json
+```
+
 Run `./build/bin/arteld` in the foreground on the laptop or VM. Use `./build/bin/artel` or `./build/bin/artelctl` from a second shell on the same host.
 
 ```sh

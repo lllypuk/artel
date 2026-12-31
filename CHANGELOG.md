@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.8.7](https://github.com/lllypuk/artel/releases/tag/v0.8.7) - 2027-01-01
+
+### Added
+
+- **Standalone `install.sh` helper & refreshed portable operator skill (`skills/artel/SKILL.md`):**
+  - Added standalone user-local [install.sh](install.sh) (`status`, `install`, `upgrade`, `setup`, `install-skill`, `rollback`, with `--json` output, no `sudo`) installing the 4 pure-Go binaries (`artel`, `arteld`, `artelctl`, `arteltui`) from GitHub Releases with strict pre-extract `SHA256SUMS` verification and archive path/symlink guards (plus `--from-tarball` and `--from-source`), automatic timestamped backups and rollback, fail-closed `exit 3` when `arteld` is running by default, opt-in owner-confirmed `--restart` preserving original daemon flags (while stripping legacy `--observer-socket`) and verifying post-restart `instance_id` with automatic rollback on startup failure, `setup` delegation to `artelctl init`, and explicit `--skill-dir` skill installation.
+  - Refreshed [skills/artel/SKILL.md](skills/artel/SKILL.md) for `v0.8.6+` (pure-Go 4-binary workflow, `install.sh`, `artel` facade, live `projects update-binding`, `review-budget`/`review-continue`/`review-pause`/`review-resume`, `event-deliveries`/`confirm-event-delivery`, and `close-external --expected-review-id`).
+
 ## [0.8.6](https://github.com/lllypuk/artel/releases/tag/v0.8.6) - 2026-12-31
 
 ### Removed
