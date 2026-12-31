@@ -1,6 +1,6 @@
 # Аналитика эффективности агентов Artel — отчёт по четырём запросам пилота (эпик 12, этап 1)
 
-Этот отчёт воспроизводится офлайн из сохранённой таблицы агрегатов [pilot-four-requests.psv](pilot-four-requests.psv) с помощью отдельной утилиты [`artel-efficiency`](../../../cmd/artel-efficiency/main.go) без подключения к демону `arteld`, SQLite, сети, секретам, живым профилям, моделям или `revmux`. Та же утилита и тот же формат анализа работают с полными и неполными JSON-выгрузками `artelctl stats project|request|task|agents` и `artelctl requests reviews|review|transitions`.
+Этот исторический отчёт воспроизводился офлайн из сохранённой таблицы агрегатов [pilot-four-requests.psv](pilot-four-requests.psv) с помощью отдельной утилиты `artel-efficiency` (удалена в `v0.8.6`; замещена `artelctl stats`) без подключения к демону `arteld`, SQLite, сети, секретам, живым профилям, моделям или `revmux`. Та же модель анализа соответствует JSON-выгрузкам `artelctl stats project|request|task|agents` и `artelctl requests reviews|review|transitions`.
 
 [Следующая серия из восьми запросов](20261215/README.md) содержит данные по отдельным раундам revmux и по работе агентов между ними.
 

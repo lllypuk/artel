@@ -25,7 +25,6 @@ const (
 	httpRequestTimeout   = 8 * time.Second
 	pageSize             = 50
 	maxCardPages         = 8
-	maxTransitionPages   = 8
 	maxDecisionPages     = 8
 	maxChannelPages      = 5
 	maxReviewPages       = 5
@@ -60,16 +59,11 @@ type Client struct {
 	http         *http.Client
 	events       *requestevents.Client
 
-	mu                    sync.Mutex
-	decisionPageAfter     map[string]int64
-	decisionScanAfter     map[string]int64
-	channelTails          map[string]*channelTailState
-	doneRequestCache      map[string]RequestDetail
-	doneReportCache       map[string]RequestReportDetail
-	doneCardCompareCache  map[string]CardCompareDetail
-	doneCardHistoryCache  map[string]CardHistoryDetail
-	doneAgentCompareCache map[string]AgentCompareDetail
-	doneAcceptanceCache   map[string]RequestAcceptanceDetail
+	mu                sync.Mutex
+	decisionPageAfter map[string]int64
+	decisionScanAfter map[string]int64
+	channelTails      map[string]*channelTailState
+	doneRequestCache  map[string]RequestDetail
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -79,19 +73,14 @@ func NewClient(connection local.DaemonConnection, token string) (*Client, error)
 		return nil, err
 	}
 	return &Client{
-		endpoint:              connection.Endpoint(),
-		token:                 token,
-		http:                  connection.HTTPClient(httpRequestTimeout),
-		events:                evClient,
-		decisionPageAfter:     make(map[string]int64),
-		decisionScanAfter:     make(map[string]int64),
-		channelTails:          make(map[string]*channelTailState),
-		doneRequestCache:      make(map[string]RequestDetail),
-		doneReportCache:       make(map[string]RequestReportDetail),
-		doneCardCompareCache:  make(map[string]CardCompareDetail),
-		doneCardHistoryCache:  make(map[string]CardHistoryDetail),
-		doneAgentCompareCache: make(map[string]AgentCompareDetail),
-		doneAcceptanceCache:   make(map[string]RequestAcceptanceDetail),
+		endpoint:          connection.Endpoint(),
+		token:             token,
+		http:              connection.HTTPClient(httpRequestTimeout),
+		events:            evClient,
+		decisionPageAfter: make(map[string]int64),
+		decisionScanAfter: make(map[string]int64),
+		channelTails:      make(map[string]*channelTailState),
+		doneRequestCache:  make(map[string]RequestDetail),
 	}, nil
 }
 
@@ -276,111 +265,6 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 	return rep, nil
 }
 
-type requestMetricsFetchResult struct {
-	rep           store.RequestMetricsReport
-	cardsErr      error
-	acceptanceErr error
-	agentsErr     error
-}
-
-// RequestMetricsForReport fetches GET /v1/stats/requests/{id} and validates
-// that required envelope and numeric sections are present and non-null so
-// partial or empty responses never synthesize false zeros in the report view.
-func (c *Client) RequestMetricsForReport(ctx context.Context, requestID string) (store.RequestMetricsReport, error) {
-	res, err := c.requestMetricsForReportInternal(ctx, requestID)
-	return res.rep, err
-}
-
-func (c *Client) requestMetricsForReportInternal(ctx context.Context, requestID string) (requestMetricsFetchResult, error) {
-	var res requestMetricsFetchResult
-	if !isCanonicalUUID(requestID) {
-		return res, fmt.Errorf("%w: invalid request id", ErrUnavailable)
-	}
-	var raw json.RawMessage
-	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &raw); err != nil {
-		return res, err
-	}
-	if err := validateRequestMetricsRaw(raw); err != nil {
-		return res, err
-	}
-	if err := json.Unmarshal(raw, &res.rep); err != nil {
-		return requestMetricsFetchResult{}, fmt.Errorf("%w: malformed metrics JSON", ErrUnavailable)
-	}
-	if err := validateRequestMetricsForReport(requestID, res.rep); err != nil {
-		return requestMetricsFetchResult{}, err
-	}
-	res.cardsErr = validateRequestMetricsCardsRaw(raw)
-	res.acceptanceErr = validateRequestMetricsAcceptanceRaw(raw, requestID)
-	res.agentsErr = validateRequestMetricsAgentsRaw(raw)
-	return res, nil
-}
-
-// CardMetrics fetches GET /v1/stats/tasks/{card}?request_id={request} for one
-// opened card and validates required envelope and numeric sections so empty or
-// truncated payloads never synthesize false zeros.
-func (c *Client) CardMetrics(ctx context.Context, requestID, cardID string) (store.CardMetricsReport, error) {
-	var rep store.CardMetricsReport
-	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) {
-		return rep, fmt.Errorf("%w: invalid card metrics id", ErrUnavailable)
-	}
-	path := "/v1/stats/tasks/" + cardID + "?request_id=" + requestID
-	var raw json.RawMessage
-	if err := c.getJSON(ctx, path, &raw); err != nil {
-		return rep, err
-	}
-	if err := validateCardMetricsRaw(raw); err != nil {
-		return rep, err
-	}
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		return store.CardMetricsReport{}, fmt.Errorf("%w: malformed card metrics JSON", ErrUnavailable)
-	}
-	if err := validateCardMetricsReport(requestID, cardID, rep); err != nil {
-		return store.CardMetricsReport{}, err
-	}
-	return rep, nil
-}
-
-// RequestReviewsMetrics fetches per-round revmux telemetry and non-overlapping
-// ACP intervals for one request via GET /v1/stats/requests/{id}/reviews,
-// rejecting missing or null required sections to prevent false zeros.
-func (c *Client) RequestReviewsMetrics(ctx context.Context, requestID string) (store.RequestReviewsMetricsReport, error) {
-	var rep store.RequestReviewsMetricsReport
-	if !isCanonicalUUID(requestID) {
-		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
-	}
-	var raw json.RawMessage
-	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID+"/reviews", &raw); err != nil {
-		return store.RequestReviewsMetricsReport{}, err
-	}
-	if err := validateRequestReviewsRaw(raw); err != nil {
-		return store.RequestReviewsMetricsReport{}, err
-	}
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: malformed reviews JSON", ErrUnavailable)
-	}
-	if _, err := time.Parse(time.RFC3339Nano, rep.Window.AsOf); err != nil {
-		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews timestamp", ErrUnavailable)
-	}
-	if rep.Rounds == nil || rep.ACP.Intervals == nil {
-		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews report", ErrUnavailable)
-	}
-	if rep.RequestID != requestID || !isCanonicalUUID(rep.ProjectID) {
-		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews identity", ErrUnavailable)
-	}
-	switch rep.RequestState {
-	case "todo", "in_progress", "done", domain.RequestClosedExternal, domain.RequestPlanRejected:
-	default:
-		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews request state", ErrUnavailable)
-	}
-	sec := c.secret()
-	for i := range rep.Rounds {
-		rep.Rounds[i].Profile = RedactSecret(rep.Rounds[i].Profile, sec)
-		rep.Rounds[i].RevmuxTask = RedactSecret(rep.Rounds[i].RevmuxTask, sec)
-		rep.Rounds[i].RevmuxRun = RedactSecret(rep.Rounds[i].RevmuxRun, sec)
-	}
-	return rep, nil
-}
-
 // GetRequest fetches one work request record by ID.
 func (c *Client) GetRequest(ctx context.Context, requestID string) (domain.Request, error) {
 	var req domain.Request
@@ -471,44 +355,6 @@ func (c *Client) ListCardsBounded(ctx context.Context, requestID string) ([]doma
 			return all, true, nil
 		}
 		after = page.NextAfter
-	}
-	return all, true, nil
-}
-
-// ListCardTransitionsBounded fetches up to maxTransitionPages pages of
-// transitions for one opened card via GET /acp/v1/requests/{id}/cards/{card}/transitions,
-// rejecting missing/null items and reporting clipped=true when history exceeds the window.
-func (c *Client) ListCardTransitionsBounded(ctx context.Context, requestID, cardID string) ([]domain.CardTransition, bool, error) {
-	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) {
-		return nil, false, fmt.Errorf("%w: invalid card transition id", ErrUnavailable)
-	}
-	var all []domain.CardTransition
-	var after int64
-	for pageNum := 0; pageNum < maxTransitionPages; pageNum++ {
-		var raw json.RawMessage
-		err := c.getPagedWithBackoff(ctx, func(limit int) string {
-			v := url.Values{}
-			v.Set("limit", strconv.Itoa(limit))
-			if after > 0 {
-				v.Set("after", strconv.FormatInt(after, 10))
-			}
-			return "/acp/v1/requests/" + requestID + "/cards/" + cardID + "/transitions?" + v.Encode()
-		}, &raw)
-		if err != nil {
-			return nil, false, err
-		}
-		items, nextAfter, err := decodeCardTransitionPage(raw, requestID, cardID)
-		if err != nil {
-			return nil, false, err
-		}
-		all = append(all, items...)
-		if nextAfter <= 0 {
-			return all, false, nil
-		}
-		if nextAfter <= after {
-			return all, true, nil
-		}
-		after = nextAfter
 	}
 	return all, true, nil
 }
@@ -964,110 +810,6 @@ func (c *Client) GetRequestFiles(ctx context.Context, requestID string) (Request
 		return RequestFilesSnapshot{}, err
 	}
 	return page.snapshot(requestID)
-}
-
-// ErrFlowStaleSnapshot reports HTTP 409 stale_snapshot when paginated flow data changed.
-var ErrFlowStaleSnapshot = errors.New("flow snapshot stale")
-
-// FlowFetchParams configures GET /v1/stats/projects/{project}/flow.
-type FlowFetchParams struct {
-	ProjectID  string
-	From       string
-	To         string
-	Bucket     string
-	List       string
-	UnitID     string
-	SnapshotID string
-	After      string
-	Limit      int
-}
-
-func buildProjectFlowPath(p FlowFetchParams) (string, error) {
-	if !isCanonicalUUID(p.ProjectID) {
-		return "", fmt.Errorf("%w: invalid project id", ErrUnavailable)
-	}
-	if p.UnitID != "" && !isCanonicalUUID(p.UnitID) {
-		return "", fmt.Errorf("%w: invalid unit id", ErrUnavailable)
-	}
-	v := url.Values{}
-	for k, val := range map[string]string{
-		"from":     p.From,
-		"to":       p.To,
-		"bucket":   p.Bucket,
-		"list":     p.List,
-		"unit":     p.UnitID,
-		"snapshot": p.SnapshotID,
-		"after":    p.After,
-	} {
-		if val != "" {
-			v.Set(k, val)
-		}
-	}
-	if p.Limit > 0 {
-		v.Set("limit", strconv.Itoa(p.Limit))
-	}
-	path := "/v1/stats/projects/" + p.ProjectID + "/flow"
-	if encoded := v.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return path, nil
-}
-
-// GetProjectFlow fetches one single-snapshot flow report (summary, optional list
-// page, or optional unit history) within the 4 MiB response cap.
-func (c *Client) GetProjectFlow(ctx context.Context, p FlowFetchParams) (store.ProjectFlowMetricsReport, error) {
-	path, err := buildProjectFlowPath(p)
-	if err != nil {
-		return store.ProjectFlowMetricsReport{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+path, nil)
-	if err != nil {
-		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
-	// #nosec G704 -- Numeric IPv4 loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
-	resp, err := c.http.Do(req)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return store.ProjectFlowMetricsReport{}, context.Canceled
-		}
-		return store.ProjectFlowMetricsReport{}, ErrUnavailable
-	}
-	defer func() { _ = resp.Body.Close() }()
-	const flowMaxBytes = 4 * 1024 * 1024
-	data, err := io.ReadAll(io.LimitReader(resp.Body, flowMaxBytes+1))
-	if err != nil {
-		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: read failed", ErrUnavailable)
-	}
-	if len(data) > flowMaxBytes {
-		return store.ProjectFlowMetricsReport{}, ErrResponseTooLarge
-	}
-	return decodeProjectFlowResponse(resp.StatusCode, data, p.ProjectID)
-}
-
-func decodeProjectFlowResponse(status int, data []byte, expectedProjectID string) (store.ProjectFlowMetricsReport, error) {
-	if status == http.StatusConflict {
-		var apiErr struct {
-			Code string `json:"code"`
-		}
-		if json.Unmarshal(data, &apiErr) == nil && apiErr.Code == "stale_snapshot" {
-			return store.ProjectFlowMetricsReport{}, ErrFlowStaleSnapshot
-		}
-	}
-	if status != http.StatusOK {
-		return store.ProjectFlowMetricsReport{}, classifyHTTPStatus(status)
-	}
-	var rep store.ProjectFlowMetricsReport
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&rep); err != nil || dec.Decode(new(any)) != io.EOF {
-		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: malformed flow JSON", ErrUnavailable)
-	}
-	if rep.ProjectID != expectedProjectID || rep.SnapshotID == "" || rep.Series == nil {
-		return store.ProjectFlowMetricsReport{}, fmt.Errorf("%w: incomplete flow report", ErrUnavailable)
-	}
-	return rep, nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

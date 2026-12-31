@@ -392,41 +392,13 @@ func TestSnapshotExportRejectsSymlinkGraphEscapeAndLoops(t *testing.T) {
 }
 
 // Observable failure: delivery-groups verify must fail closed when a shared
-// delivery_checks profile requires isolation="bwrap" instead of executing it on host.
-func TestDeliveryUnitVerifyRejectsBwrapIsolationProfile(t *testing.T) {
+// Static-project config drift dispatch guard: if a static profile changes
+// command/isolation after queuing, executeClaimedAcceptanceCheck must return
+// unavailable WITHOUT executing the replacement verifier.
+func TestAcceptanceCheckConfigDriftDispatchGuard(t *testing.T) {
 	verifierDir := t.TempDir()
-	marker := filepath.Join(verifierDir, "ran-on-host")
-	script := writeExecScript(t, verifierDir, "bwrap-only.sh", "#!/bin/sh\ntouch "+marker+"\nexit 0\n")
+	script := writeExecScript(t, verifierDir, "orig.sh", "#!/bin/sh\nexit 0\n")
 	projID := "11111111-1111-4111-8111-111111111111"
-	cfg := acp.Config{
-		Projects: map[string]acp.Project{
-			projID: {
-				DeliveryChecks: &acp.DeliveryChecksConfig{
-					Default:        "bwrap_check",
-					TimeoutSeconds: 10,
-					Checks: map[string]acp.DeliveryCheck{
-						"bwrap_check": {Command: []string{script}, Isolation: acp.DeliveryCheckIsolationBwrap},
-					},
-				},
-			},
-		},
-	}
-	runner := NewDeliveryUnitCheckRunnerFromACP(cfg)
-	_, err := runner.RunNamedCheck(t.Context(), DeliveryUnitVerifyRequest{
-		ProjectID:         projID,
-		ProjectRoot:       t.TempDir(),
-		Workdir:           t.TempDir(),
-		AssembledRevision: "0123456789abcdef0123456789abcdef01234567",
-	}, "bwrap_check")
-	if err == nil || !strings.Contains(err.Error(), `isolation="bwrap"`) {
-		t.Fatalf("expected conflict rejecting bwrap profile in delivery-groups verify, got %v", err)
-	}
-	if _, statErr := os.Stat(marker); statErr == nil {
-		t.Fatal("bwrap-designated verifier must never execute on host via delivery-groups verify")
-	}
-	// Static-project config drift dispatch guard: if a static profile changes
-	// command/isolation after queuing, executeClaimedAcceptanceCheck must return
-	// unavailable WITHOUT executing the replacement verifier.
 	replacementMarker := filepath.Join(verifierDir, "replacement-ran")
 	replacementScript := writeExecScript(t, verifierDir, "replacement.sh", "#!/bin/sh\ntouch "+replacementMarker+"\nexit 0\n")
 	origDigest := acceptanceCheckConfigDigest(DeliveryUnitCheckSpec{Command: []string{script}, Isolation: acp.DeliveryCheckIsolationExternal}, 10*time.Second)

@@ -166,14 +166,16 @@ func TestListProjectsOwnerOnlyAndLightweight(t *testing.T) {
 	pA := createTestProject(t, h, "Alpha", repoA, domain.ReviewModeCoordinator)
 	pB := createTestProject(t, h, "Beta", repoB, domain.ReviewModeRevmux)
 
-	// Seed large tasks exceeding MaxSnapshot so /v1/snapshot fails with 413,
-	// proving GET /v1/projects does not load tasks or queues.
+	// Seed large projects exceeding MaxSnapshot so /v1/snapshot fails with 413,
+	// proving GET /v1/projects returns bounded summaries without failing.
 	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String(), Method: "fixture", Path: "fixture", Hash: "fixture"}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		for range 520 {
-			snap.Tasks = append(snap.Tasks, domain.Task{
-				ID: uuid.NewV4().String(), ProjectID: pA.ID, Title: "Large",
-				Description: strings.Repeat("x", 65536), State: domain.Backlog, Version: 1, CreatedAt: now, UpdatedAt: now,
+		desc := strings.Repeat("x", 16384)
+		for range 2100 {
+			id := uuid.NewV4().String()
+			snap.Projects = append(snap.Projects, domain.Project{
+				ID: id, Name: "Archived filler", RootPath: "/filler/" + id, Description: desc,
+				ReviewMode: domain.ReviewModeCoordinator, Version: 1, QueueVersion: 1, Archived: true, CreatedAt: now, UpdatedAt: now,
 			})
 		}
 		return store.Result{Status: 200, Body: []byte(`{}`)}, &store.Event{Action: "fixture", ProjectID: pA.ID, Source: "owner_manual", Timestamp: now, Changes: []store.Change{}}, nil
@@ -184,10 +186,13 @@ func TestListProjectsOwnerOnlyAndLightweight(t *testing.T) {
 	request(t, h, "GET", "/v1/snapshot", "", "", 413)
 
 	body := request(t, h, "GET", "/v1/projects", "", "", 200)
-	if err := json.Unmarshal(body, &list); err != nil || len(list.Items) != 2 {
-		t.Fatalf("expected 2 projects, got %s %v", string(body), err)
+	if err := json.Unmarshal(body, &list); err != nil || len(list.Items) != 2102 {
+		t.Fatalf("expected 2102 projects, got %d %v", len(list.Items), err)
 	}
-	byID := map[string]app.ProjectSummary{list.Items[0].ID: list.Items[0], list.Items[1].ID: list.Items[1]}
+	byID := make(map[string]app.ProjectSummary, len(list.Items))
+	for _, item := range list.Items {
+		byID[item.ID] = item
+	}
 	if byID[pA.ID].Name != "Alpha" || byID[pA.ID].ReviewMode != domain.ReviewModeCoordinator || byID[pA.ID].RootPath != repoA {
 		t.Fatalf("unexpected project A summary: %+v", byID[pA.ID])
 	}

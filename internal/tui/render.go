@@ -156,10 +156,6 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 		return renderHelpBody(s, cur, width, bodyHeight)
 	case ViewKanbanTasks:
 		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
-	case ViewFlow:
-		return renderFlowBody(s, cur, width, bodyHeight)
-	case ViewMergeTrain:
-		return renderMergeTrainBody(s, cur, width, bodyHeight)
 	case ViewInbox:
 		return renderInboxBody(s, cur, width, bodyHeight)
 	case ViewConfirmWrite:
@@ -170,16 +166,6 @@ func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Ti
 		return renderRequestDetailBody(s, cur, width, bodyHeight, now)
 	case ViewRequestDiff:
 		return renderRequestDiffBody(s, cur, width, bodyHeight)
-	case ViewRequestReport:
-		return renderRequestReportBody(s, cur, width, bodyHeight)
-	case ViewCardCompare:
-		return renderCardCompareBody(s, cur, width, bodyHeight)
-	case ViewCardHistory:
-		return renderCardHistoryBody(s, cur, width, bodyHeight)
-	case ViewAgentCompare:
-		return renderAgentCompareBody(s, cur, width, bodyHeight)
-	case ViewRequestAcceptance:
-		return renderRequestAcceptanceBody(s, cur, width, bodyHeight)
 	default:
 		return renderMainBody(s, width, bodyHeight)
 	}
@@ -284,22 +270,6 @@ func headerStatusBadge(s *State, now time.Time) (string, string) {
 	}
 }
 
-func formatReportFooter(width int) string {
-	candidates := []string{
-		" ↑/↓ прокрутка · c/Enter сравнение карточек · a агенты · p приёмка и помощь · Esc назад · r обновить · ? справка · q выход",
-		" ↑/↓ прокрутка · c/Enter сравнение карточек · a агенты · p приёмка и помощь · Esc назад · r · ? · q",
-		" c/Enter карточки · a агенты · p приёмка · Esc назад · r · ? · q",
-		" c/Enter карт. · a агенты · p приёмка · Esc · r · q",
-		" c/Enter карт. · a агенты · p приёмка",
-	}
-	for _, c := range candidates {
-		if DisplayWidth(c) <= width {
-			return c
-		}
-	}
-	return candidates[len(candidates)-1]
-}
-
 func renderFooter(s *State, width int) styledLine {
 	cur := s.CurrentView()
 	switch cur.Kind {
@@ -307,10 +277,6 @@ func renderFooter(s *State, width int) styledLine {
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
 	case ViewKanbanTasks:
 		return styledLine{text: formatKanbanTasksFooter(cur.KanbanTasks, s.WriteEnabled, width), style: ansiReverse}
-	case ViewFlow:
-		return styledLine{text: formatFlowFooter(cur.Flow, width), style: ansiReverse}
-	case ViewMergeTrain:
-		return styledLine{text: formatMergeTrainFooter(cur.MergeTrain, width), style: ansiReverse}
 	case ViewInbox:
 		return styledLine{text: formatInboxFooter(s.WriteEnabled, width), style: ansiReverse}
 	case ViewConfirmWrite:
@@ -321,16 +287,6 @@ func renderFooter(s *State, width int) styledLine {
 		return formatRequestFooter(s, cur, width)
 	case ViewRequestDiff:
 		return styledLine{text: formatRequestDiffFooter(cur.RequestDiff, width), style: ansiReverse}
-	case ViewRequestReport:
-		return styledLine{text: formatReportFooter(width), style: ansiReverse}
-	case ViewCardCompare:
-		return styledLine{text: " ↑/↓ выбор · Enter история карточки · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
-	case ViewCardHistory:
-		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
-	case ViewAgentCompare:
-		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
-	case ViewRequestAcceptance:
-		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
 		return styledLine{text: formatMainFooter(s.closedFilterLabel(), width), style: ansiReverse}
 	}
@@ -353,7 +309,7 @@ func formatRequestFooter(s *State, cur *ViewFrame, width int) styledLine {
 			extra += " · a ответить"
 		}
 	}
-	return styledLine{text: Truncate(" ↑/↓ прокрутка · d diff · t/Enter время и ревью"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
+	return styledLine{text: Truncate(" ↑/↓ прокрутка · d diff"+extra+" · Esc назад · r обновить · q выход", width), style: ansiReverse}
 }
 
 func renderMainBody(s *State, width, bodyHeight int) []styledLine {
@@ -1109,7 +1065,6 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, 
 	summary := fmt.Sprintf("Время: %s · Активно ACP: %s · Ходы ACP: %d · Токены: %s",
 		FormatReportDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
 	lines = appendWrappedSection(lines, "Метрики:", summary, width, "", secret)
-	lines = append(lines, styledLine{text: "  Отчёт «Время и ревью»: нажмите t или Enter", style: ansiCyan})
 	if len(d.Reviews) > 0 {
 		rv := d.Reviews[len(d.Reviews)-1]
 		if rv.State != domain.RequestReviewPending && rv.State != domain.RequestReviewRunning {
@@ -1254,19 +1209,13 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  z / я              — переключить показ закрытых задач (за 7 дней / все)",
 		"  b / t              — открыть канбан задач",
 		"  i                  — открыть «Входящие» (вопросы, планы, блокировки)",
-		"  f                  — открыть экран «Поток задач»",
-		"  m                  — открыть экран «Очередь MR» (только наблюдение)",
 		"",
-		"В деталях, «Время и ревью», «Приёмка и помощь», агентах, сравнении и истории карточки:",
-		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
-		"  PgUp / PgDn        — прокрутка по страницам / переход по карточкам",
+		"В деталях запроса, вопроса, блокировки и diff:",
+		"  ↑ / ↓, j / k       — прокрутка содержимого",
+		"  PgUp / PgDn        — прокрутка по страницам",
 		"  Home/g и End/G     — в начало или в самый конец экрана",
-		"  Enter или d        — из вопроса/блокировки открыть детали запроса",
-		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
-		"  p                  — из «Время и ревью» открыть экран «Приёмка и помощь»",
-		"  a                  — из «Время и ревью» сравнение агентов; в режиме --write (из Входящих/вопроса/запроса/канбана) — ответить/решить с подтверждением",
-		"  c или Enter        — из «Время и ревью» открыть сравнение карточек",
-		"  Enter              — из сравнения карточек открыть историю выбранной карточки",
+		"  Enter или d        — из вопроса/блокировки открыть детали запроса; из деталей — unified diff (d / в)",
+		"  a                  — в режиме --write (из Входящих/вопроса/запроса/канбана) — ответить/решить с подтверждением",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",
@@ -1281,7 +1230,6 @@ func renderHelpBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLin
 		"  w / s / a          — только с --write: follow-up (done) / сменить агента / ответить",
 		"  f                  — переключить фильтр проекта",
 		"  i                  — открыть «Входящие»",
-		"  m                  — открыть экран «Очередь MR»",
 		"  [ / p и ] / n      — предыдущая и следующая страница доски",
 		"  Esc или Backspace  — перейти в общий обзор проектов (или вернуться назад)",
 		"",

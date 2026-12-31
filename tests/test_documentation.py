@@ -66,16 +66,13 @@ class DocumentationTests(unittest.TestCase):
             "docs/architecture/20261215-callback-client-adapters.md",
             "docs/architecture/20261215-initiator-callback-receiver.md",
             "docs/architecture/delivery-boundaries.md",
-            "docs/architecture/delivery-groups.md",
             "docs/architecture/epic-research.md",
             "docs/architecture/project-onboarding.md",
-            "docs/architecture/task-merge-train.md",
             "docs/webui/README.md",
             "docs/experiments/acp-first-request/README.md",
             "docs/experiments/agent-efficiency/README.md",
             "docs/experiments/agent-efficiency/check-order/README.md",
             "docs/experiments/agent-efficiency/token-utility/README.md",
-            "integrations/pi-observer/README.md",
             "tests/e2e/README.md",
             "skills/artel/SKILL.md",
         ):
@@ -175,9 +172,7 @@ class DocumentationTests(unittest.TestCase):
             env = dict(os.environ, PATH=str(empty_path), HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
                        XDG_DATA_HOME=str(home / "data"))
             variables = dict(ARTELD=str(root / "arteld"), ARTELCTL=str(root / "artelctl"),
-                             ARTEL_DATA=str(root / "data"), ARTEL_TOKEN=str(root / "private/owner.token"),
-                             ARTEL_SOCKET=str(root / 'observer/observer.sock'),
-                             ARTEL_CONFIG=str(root / 'observer/config.json'))
+                             ARTEL_DATA=str(root / "data"), ARTEL_TOKEN=str(root / "private/owner.token"))
 
             def args(line):
                 return shlex.split(Template(line).substitute(variables))
@@ -201,21 +196,7 @@ class DocumentationTests(unittest.TestCase):
                     else:
                         self.assertTrue(data["instance_id"])
                         self.assertEqual(data["event_seq"], 0)
-                        for key in ("projects", "tasks", "queues"):
-                            self.assertEqual(data[key], [])
-                observer_block = re.search(r'<!-- smoke:observer-cli -->\n```sh\n(.*?)\n```', text, re.S)
-                self.assertIsNotNone(observer_block)
-                for line in observer_block.group(1).splitlines():
-                    result = subprocess.run(args(line), env=env, capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stderr, '')
-                    public = json.loads(result.stdout)
-                    self.assertTrue(public)
-                    config = json.loads(Path(variables['ARTEL_CONFIG']).read_text())
-                    self.assertEqual(config['status'], 'confirmed')
-                    secret = Path(config['token_file']).read_text().strip()
-                    self.assertNotIn(secret, result.stdout + result.stderr)
-                self.assertEqual(len(public['observers']), 1)
+                        self.assertEqual(data["projects"], [])
                 stats_block = re.search(r"<!-- smoke:stats-cli -->\n```sh\n(.*?)\n```", text, re.S)
                 self.assertIsNotNone(stats_block)
                 stats_lines = stats_block.group(1).splitlines()

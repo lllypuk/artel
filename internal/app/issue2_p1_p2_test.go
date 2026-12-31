@@ -959,8 +959,7 @@ func TestPreflightConfiguredVerifierAndDanglingSymlink(t *testing.T) {
 //   - Interrupted acceptance check maps to environment_unavailable (not checks_failed).
 //   - Updating project baseline check profile does NOT block follow-up creation.
 //   - Project root drift rejects follow-up creation.
-//   - Delivery group creation rejects cleaned worktree members.
-func TestRevmux01ProgressFollowUpAndDeliveryGroupHardening(t *testing.T) {
+func TestRevmux01ProgressAndFollowUpHardening(t *testing.T) {
 	repoDir, _ := initAcceptanceCheckGitRepo(t)
 	otherRepoDir, _ := initAcceptanceCheckGitRepo(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
@@ -996,8 +995,8 @@ func TestRevmux01ProgressFollowUpAndDeliveryGroupHardening(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// [21], [22], [23]: Baseline update, cleaned delivery group rejection, and project root drift.
-	assertFollowUpBaselineDriftAndDeliveryGroup(t, s, ws, proj, repoDir, otherRepoDir, created.ID, headSHA)
+	// [21], [23]: Baseline update, cleaned worktree, and project root drift.
+	assertFollowUpBaselineDrift(t, s, ws, proj, repoDir, otherRepoDir, created.ID, headSHA)
 }
 
 func assertProgressDecisionAndInterrupted(t *testing.T, s *store.Store, ws *RequestWorkspaces, projID, reqID, cardID, headSHA string) {
@@ -1039,7 +1038,7 @@ func assertProgressDecisionAndInterrupted(t *testing.T, s *store.Store, ws *Requ
 	}
 }
 
-func assertFollowUpBaselineDriftAndDeliveryGroup(t *testing.T, s *store.Store, ws *RequestWorkspaces, proj domain.Project, repoDir, otherRepoDir, reqID, headSHA string) {
+func assertFollowUpBaselineDrift(t *testing.T, s *store.Store, ws *RequestWorkspaces, proj domain.Project, repoDir, otherRepoDir, reqID, headSHA string) {
 	t.Helper()
 	updatedChecks := []domain.AcceptanceCheckSpec{
 		{ID: "chk_a", Kind: domain.AcceptanceCheckKindArtifact, Source: domain.AcceptanceCheckSourceTrustedVerifier, Profile: "p_v2"},
@@ -1068,15 +1067,6 @@ func assertFollowUpBaselineDriftAndDeliveryGroup(t *testing.T, s *store.Store, w
 		TargetBranch: "main", PreviewDigest: prev.PreviewDigest, Confirm: true,
 	}); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), store.CreateDeliveryGroupInput{
-		Actor:         domain.RequestOwner,
-		ProjectID:     proj.ID,
-		SelectionKind: domain.DeliveryGroupSelectionRequestList,
-		TargetBranch:  "main",
-		Members:       []domain.DeliveryGroupMemberSpec{{RequestID: reqID}},
-	}); err == nil {
-		t.Fatal("delivery group must reject cleaned request workspace")
 	}
 	if _, err := New(s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+proj.ID, Command{
 		Action: EditProject, ProjectID: proj.ID, ExpectedVersion: proj.Version + 1, RootPath: &otherRepoDir,

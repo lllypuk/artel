@@ -1440,8 +1440,8 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             assert res.returncode == 1, (cmd_args, res.returncode, res.stderr)
 
         snap = self.snapshot_cli()
-        assert snap["tasks"] == [], snap
-        assert snap["queues"] == [{"project_id": self.project, "queue_version": 1, "task_ids": []}], snap
+        assert "tasks" not in snap and "queues" not in snap, snap
+        assert len(snap["projects"]) == 1 and snap["projects"][0]["id"] == self.project, snap
         assert snap["event_seq"] == 1, snap
         assert self.git("rev-parse", "HEAD").strip() == self.base_head
         assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch

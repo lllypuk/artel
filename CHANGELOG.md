@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## [0.8.6](https://github.com/lllypuk/artel/releases/tag/v0.8.6) - 2026-12-31
+
+### Removed
+
+- **Pruned unused legacy contours without changing SQLite schema version (remains schema v49, zero `DROP TABLE` migrations):**
+  - **Manual Pi observer, stage 4a delivery, and manual questions:** removed `integrations/pi-observer` (Node/TS package and `make observer-*` targets; all Artel binaries build purely in Go with zero Node/Pi dependencies), `internal/observerapi`, `api/observer-openapi.yaml`, manual `observer` / stage 4a `delivery` / manual `questions` HTTP routes and `artelctl` subcommands, `scripts/e2e`, and `tests/e2e/observer_acceptance.py` (autonomous Pi remains supported via the unified ACP profile path alongside Codex, Claude Code, and agy).
+  - **Manual `domain.Task` CRUD, task `results`/`reviews`, `revmuximport`, and legacy global event stream:** removed `/v1/tasks/*`, `/v1/projects/{id}/tasks`, `/v1/projects/{id}/queue`, `/v1/events`, `/v1/stream`, `internal/revmuximport`, and the corresponding `artelctl` subcommands. Slimmed `GET /v1/snapshot` (`artelctl snapshot --json`) to `{instance_id, event_seq, projects}` (omitting legacy `tasks` and `queues`).
+  - **Task Merge Train (`merge-train`) and Delivery Groups (`delivery-groups`):** removed `/v1/merge-train*`, `/acp/v1/merge-train*`, `/acp/v1/delivery-groups*`, `/v1/projects/{id}/delivery-grouping-policy`, `artelctl merge-train`, `artelctl delivery-groups`, `artelctl projects delivery-grouping-policy`, background merge-train/delivery-groups workers, and TUI `ViewMergeTrain` (`m`), while keeping `projects.<id>.delivery_checks` (used by `candidate_check` and `acceptance_checks`), `DeliveryPolicy` / `RevisionDeliveryService`, `flow_units` (`artelctl flow` / `artelctl stats flow`), and `api/openapi.yaml` pruned to the active 119 operations.
+  - **Unused TUI report/flow views and offline `artel-efficiency` CLI:** removed `ViewRequestReport`, `ViewCardCompare`, `ViewCardHistory`, `ViewAgentCompare`, `ViewRequestAcceptance`, and `ViewFlow` from `arteltui`/`artel`, and removed `cmd/artel-efficiency` / `internal/efficiency`. Preserved Kanban (`ViewKanbanTasks`), Overview (`ViewMain`), Inbox (`ViewInbox`), Attention (`ViewAttention`), Request details (`ViewRequest` with compact `RequestMetrics` and active/shared files), Diff (`ViewRequestDiff`, `d`/`в`), `--write` confirmation (`ViewConfirmWrite`), Help (`ViewHelp`), and **all** server/CLI `artelctl stats` (`project`, `flow`, `request`, `reviews`, `task`, `agents`) and `artelctl flow` commands.
+- **Upgrade notes (non-destructive v49 compatibility):**
+  - Existing v49 SQLite databases open cleanly without `DROP TABLE` migrations and without mutating existing v49 historical rows on reopen (`tasks`, `observers`, `delivery_bindings`, `merge_train_*`, `delivery_groups_*`, etc. remain non-destructively preserved on disk).
+  - Unstarted legacy `todo` requests that still reference an uncancelled `merge_train_items` row with non-empty `depends_on_json` remain fail-closed on `start`, `PinRequestWorkspace`, `StartDirectRequest`, and `ClaimACP` (never starting against the wrong base commit), are excluded from `ready_for_slot` / `Queued` in `Overview`, `KanbanTasks`, and `RequestMetrics`, and do not deadlock `HasOpenAutonomousWork` / `projects update-binding`, consume `max_concurrent` slots, or spin `direct_orchestrator`.
+  - Remove the removed `--observer-socket` flag from any existing `arteld` startup commands before upgrading.
+  - `delivery_stage: "delivered"` on Kanban now relies strictly on confirmed `flow_units` (`owner_confirm_done` via `artelctl flow confirm`).
+  - Callers parsing `GET /v1/snapshot` should read `{instance_id, event_seq, projects}` (note: `tasks` and `queues` are no longer emitted). Upgrade `arteld`, `artelctl`, `arteltui`, and `artel` together.
+
 ## [0.8.5](https://github.com/lllypuk/artel/releases/tag/v0.8.5) - 2026-12-31
 
 ### Added

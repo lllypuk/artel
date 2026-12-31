@@ -1,15 +1,10 @@
-"""Isolated PTY end-to-end acceptance for arteltui (Epic 9, steps 1 and 2a).
+"""Isolated PTY end-to-end acceptance for arteltui.
 
 Observed failures protected by this acceptance check (not observable via CLI tests):
 - Owner misses an open question or blocker in one project while another project is actively
   developing, or cannot see empty active projects alongside active/queued/collapsed-done work.
 - Owner loses their selected request in the feed when an external CLI answer removes an
-  attention item above it, or when opening/closing the "Время и ревью" report.
-- Rendered "Время и ревью" metrics diverge from artelctl stats request / stats reviews on
-  multi-round revmux requests, requests without reviews, or active ongoing requests.
-- "Время и ревью" shows only the summed decision wait, so the owner cannot see when a
-  question was asked, which one is still open, or how long it has been waiting; or the
-  question timeline renders question/option text instead of identifiers and times.
+  attention item above it, or when opening/closing ViewRequest details.
 - Control/escape sequences in untrusted request/question text leak raw ANSI/OSC to the PTY,
   or owner credentials leak into terminal output.
 - Exiting arteltui fails to restore raw TTY termios / alternate screen or interferes with
@@ -654,10 +649,13 @@ sys.exit(0)
                     screen.send("\x1b")
                     screen.wait_for("return to main from blocker", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
 
-                    # 4. Expand completed requests -> inspect both "Время и ревью" reports (2-round revmux + no-review) against CLI -> return & collapse.
+                    # 4. Expand completed requests -> verify ViewRequest summary & CLI stats -> return & collapse.
                     cli_done_req = self.cli("stats", "request", "--request", self.done_req)
                     cli_done_rev_req = self.cli("stats", "request", "--request", self.done_rev_req)
                     cli_done_rev_reviews = self.cli("stats", "reviews", "--request", self.done_rev_req)
+                    assert cli_done_req["usage"]["total_tokens"]["total"] > 0, cli_done_req
+                    assert cli_done_rev_req["usage"]["total_tokens"]["total"] > 0, cli_done_rev_req
+                    assert cli_done_rev_reviews["revmux"]["tokens"]["total"] > 0, cli_done_rev_reviews
 
                     screen.send("c")
                     screen.wait_for("expanded completed section", lambda f: "▾ ЗАВЕРШЁННЫЕ (2)" in f and "Подготовить базовый модуль" in f and "Проверить отчёт с ревью" in f)
@@ -672,51 +670,14 @@ sys.exit(0)
                             and "только локальная поставка" in f
                         ),
                     )
-                    # Open "Время и ревью" for no-review completed request via 't' and verify CLI parity.
-                    # The request has no decisions, so the question timeline states their absence.
-                    want_no_rev_acp_tok = cli_done_req["usage"]["total_tokens"]["total"]
-                    screen.send("t")
-                    screen.wait_for(
-                        "no-review Время и ревью report matching CLI",
-                        lambda f: (
-                            "ВРЕМЯ И РЕВЬЮ" in f
-                            and f"Токены ACP: {want_no_rev_acp_tok}" in f
-                            and "Токены revmux (отдельно): — (0 раундов)" in f
-                            and "Внешнее ревью: не требуется · раундов: 0" in f
-                            and "Работа ACP (без ревью):" in f
-                            and "Вопросов владельцу в этом запросе не задавали." in f
-                            and "• Вопрос" not in f
-                        ),
-                    )
-                    screen.send("\x1b")
-                    screen.wait_for("return from no-review report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Готов базовый модуль" in f)
                     screen.send("\x1b")
                     screen.wait_for("back to main preserving no-review done selection", lambda f: "> [Альфа] Подготовить базовый модуль" in f)
 
-                    # Move up to 2-round revmux completed request, open ViewRequest -> 't' -> verify full single-screen CLI parity.
+                    # Move up to 2-round revmux completed request, open ViewRequest -> verify summary & return.
                     screen.send("\x1b[A")
                     screen.wait_for("revmux completed request selected", lambda f: "> [Бета] Проверить отчёт с ревью" in f)
                     screen.send("\r")
                     screen.wait_for("revmux request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Готов модуль с ревью" in f)
-                    want_rev_acp_tok = cli_done_rev_req["usage"]["total_tokens"]["total"]
-                    want_rev_revmux_tok = cli_done_rev_reviews["revmux"]["tokens"]["total"]
-                    want_rework = cli_done_rev_req["quality"]["rework_returns"]
-                    screen.send("t")
-                    screen.wait_for(
-                        "2-round revmux Время и ревью single-screen CLI parity",
-                        lambda f: (
-                            "ВРЕМЯ И РЕВЬЮ" in f
-                            and f"Токены ACP: {want_rev_acp_tok}" in f
-                            and f"Токены revmux (отдельно): {want_rev_revmux_tok} (2/2 раунд.)" in f
-                            and f"всего возвратов в разработку {want_rework}" in f
-                            and "Раунд 1 (hybrid): есть замечания · блок. замечаний: 1" in f
-                            and "Между раундами 1 и 2 (ACP):" in f
-                            and "Раунд 2 (hybrid-final): пройдено · блок. замечаний: 0" in f
-                            and "После раунда 2 (ACP):" in f
-                        ),
-                    )
-                    screen.send("\x1b")
-                    screen.wait_for("return from revmux report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Готов модуль с ревью" in f)
                     screen.send("\x1b")
                     screen.wait_for("back to main preserving revmux done selection", lambda f: "> [Бета] Проверить отчёт с ревью" in f)
                     screen.send("c")
@@ -746,11 +707,7 @@ sys.exit(0)
                     screen.send("\t")
                     screen.wait_for("feed focused", lambda f: "> [" in f and "АКТИВНЫЕ" in f)
 
-                    # Project Beta's active request is waiting for an owner decision. Its
-                    # «Время и ревью» report must mark that question by identifier as an
-                    # ask without an answer, name it as open with its wait up to the
-                    # snapshot, and not render the question text, which carries an
-                    # injected OSC escape.
+                    # Project Beta's active request is waiting for an owner decision.
                     for _ in range(8):
                         if "> [Бета] Выбрать формат отчёта Беты" in screen.latest_frame_plain():
                             break
@@ -763,24 +720,6 @@ sys.exit(0)
                                     "Вопрос владельцу (коорд)" in f and "Какой формат отчёта использовать?" in f)
                     beta_dec = self.cli("requests", "decisions", "--request", self.beta_ask)["items"][0]
                     assert beta_dec_id == beta_dec["id"] and not beta_dec.get("answered_at"), beta_dec
-                    screen.send("t")
-                    beta_report = screen.wait_for(
-                        "beta Время и ревью with open question",
-                        lambda f: (
-                            "ВРЕМЯ И РЕВЬЮ" in f
-                            and f"Вопрос {beta_dec_id[:8]}: запрошен" in f
-                            and "· ответа нет" in f
-                            and "Вопросы владельцу: 1 · с ответом 0 · открыто 1" in f
-                            and re.search(r"Открыты на снимок \d\d:\d\d:\d\d: " + re.escape(beta_dec_id[:8]) + r" \(ожидание ", f)
-                        ),
-                    )
-                    # One dated event only: the ask. An unanswered question has no answer mark.
-                    assert beta_report.count(f"Вопрос {beta_dec_id[:8]}:") == 1, beta_report
-                    assert f"Вопрос {beta_dec_id[:8]}: ответ" not in beta_report, beta_report
-                    assert "Какой формат отчёта использовать" not in beta_report, "question text leaked into report"
-                    assert "Компактный JSON" not in beta_report, "option text leaked into report"
-                    screen.send("\x1b")
-                    screen.wait_for("back from beta report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Выбрать формат отчёта Беты" in f)
                     screen.send("\x1b")
                     screen.wait_for("back to main preserving beta selection", lambda f: "> [Бета] Выбрать формат отчёта Беты" in f)
                     screen.send("g")
@@ -797,22 +736,10 @@ sys.exit(0)
                         screen.pump(0.05)
                     screen.wait_for("alpha active request selected", lambda f: "> [Альфа] Реализовать движок обработки" in f)
 
-                    # Also verify opening "Время и ревью" on an active ongoing request and returning without losing selection.
+                    # Verify opening ViewRequest on an active ongoing request and returning without losing selection.
                     screen.send("\r")
                     screen.wait_for("alpha active request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and
                                     "разраб" in f and "ход запущен" in f and "Нет подробностей от адаптера" in f)
-                    screen.send("t")
-                    screen.wait_for(
-                        "active ongoing request Время и ревью",
-                        lambda f: (
-                            "ВРЕМЯ И РЕВЬЮ" in f
-                            and "выполняется" in f
-                            and "Внешнее ревью: не требуется · раундов: 0" in f
-                            and "Вопросов владельцу в этом запросе не задавали." in f
-                        ),
-                    )
-                    screen.send("\x1b")
-                    screen.wait_for("back from active report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Реализовать движок обработки" in f)
                     screen.send("\x1b")
                     screen.wait_for("back from active ViewRequest preserving alpha selection", lambda f: "> [Альфа] Реализовать движок обработки" in f)
 
@@ -1257,11 +1184,7 @@ def run_kanban_acceptance(root):
                             lambda f: "Изменений относительно базы нет" in f and "kanban_live_probe.txt" not in f,
                         )
 
-                        # 5. Existing report 't' works from Kanban-opened ViewRequest, and Esc restores everything.
-                        screen.send("t")
-                        screen.wait_for("report accessible from kanban detail", lambda f: "ВРЕМЯ И РЕВЬЮ" in f)
-                        screen.send("\x1b")
-                        screen.wait_for("back to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f)
+                        # 5. Esc from Kanban-opened ViewRequest restores Kanban selection, then Esc returns to overview.
                         screen.send("\x1b")
                         screen.wait_for(
                             "back to Kanban preserving Разработка selection",
@@ -1285,27 +1208,13 @@ def run_kanban_acceptance(root):
                         for line in narrow.splitlines():
                             assert len(line.rstrip()) <= 58, f"narrow kanban exceeded 58 cols: {line!r}"
 
-                        # 7. Flow metrics screen (f -> summary -> Enter list -> Enter unit -> Esc back).
+                        # 7. CLI stats flow remains active after removing ViewFlow from TUI; return to overview before step 8.
                         set_pty_winsize(slave_fd, 28, 110)
                         os.kill(proc.pid, signal.SIGWINCH)
                         screen.send("\x1b")
-                        screen.wait_for("back to overview before flow", lambda f: "Artel — обзор всех проектов" in f)
+                        screen.wait_for("back to overview", lambda f: "Artel — обзор всех проектов" in f)
                         cli_flow = app.cli("stats", "flow", "--project", app.projects["alpha"])
-                        screen.send("f")
-                        screen.wait_for(
-                            "flow summary rendered matching CLI WIP",
-                            lambda f: "Поток ·" in f and f"WIP: {cli_flow['summary']['wip']}" in f,
-                        )
-                        screen.send("\r")
-                        screen.wait_for("flow WIP list rendered", lambda f: "Список: wip" in f)
-                        screen.send("\r")
-                        screen.wait_for("flow unit history rendered", lambda f: "Задача " in f and "Попытки" in f)
-                        screen.send("\x1b")
-                        screen.wait_for("back to flow WIP list", lambda f: "Список: wip" in f)
-                        screen.send("\x1b")
-                        screen.wait_for("back to flow summary", lambda f: "Поток ·" in f)
-                        screen.send("\x1b")
-                        screen.wait_for("back to overview after flow", lambda f: "Artel — обзор всех проектов" in f)
+                        assert cli_flow["summary"]["wip"] >= 1, cli_flow
 
                         # 8. Compact 80x8 PTY z/я closed-task filter toggle (7д <-> все) and zero POSTs.
                         set_pty_winsize(slave_fd, 8, 80)
@@ -1347,7 +1256,6 @@ def run_kanban_acceptance(root):
             assert any(p.startswith("/v1/kanban/tasks?") and "closed=recent" in p for p in proxy.full_paths), proxy.full_paths
             assert any(p.startswith("/v1/kanban/tasks?") and "closed=all" in p for p in proxy.full_paths), proxy.full_paths
             assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
-            assert any(p.startswith(f"/v1/stats/projects/{app.projects['alpha']}/flow") for p in proxy.paths), proxy.paths
 
             # Verify unified `artel` and `arteld` CLI metadata flags match and never touch state.
             arteld_ver = subprocess.check_output([str(BIN / "arteld"), "--version"], text=True, timeout=5).strip()

@@ -46,8 +46,9 @@ type DirectRequestState struct {
 	FailedReviewRevisions    map[string]bool
 }
 
-// ListDirectRequests returns all open ('todo' or 'in_progress') direct-mode
-// requests for projectID ordered by queue insertion order.
+// ListDirectRequests returns orchestrator-eligible open ('todo' or 'in_progress')
+// direct-mode requests for projectID ordered by queue insertion order,
+// excluding permanently frozen legacy merge-train todo requests.
 func (s *Store) ListDirectRequests(ctx context.Context, projectID string) ([]DirectRequestState, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -58,12 +59,22 @@ func (s *Store) ListDirectRequests(ctx context.Context, projectID string) ([]Dir
 	if err != nil || !hasMode {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT r.id, r.record FROM work_requests r
+	hasMT, err := hasTable(ctx, tx, "merge_train_items")
+	if err != nil {
+		return nil, err
+	}
+	directQuery := `SELECT r.id, r.record FROM work_requests r
  JOIN projects p ON p.id=r.project_id
  WHERE r.project_id=? AND p.archived=0
   AND r.execution_mode='direct'
-  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
- ORDER BY r.rowid ASC`, projectID)
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')`
+	if hasMT {
+		directQuery += `
+  AND NOT ` + legacyFrozenMergeTrainTodoSQL
+	}
+	directQuery += `
+ ORDER BY r.rowid ASC`
+	rows, err := tx.QueryContext(ctx, directQuery, projectID)
 	if err != nil {
 		return nil, err
 	}

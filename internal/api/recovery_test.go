@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 	"uuid"
-
-	"github.com/lllypuk/artel/internal/store"
 )
 
 func TestHTTPResponseLostAfterCommit(t *testing.T) {
@@ -107,12 +105,11 @@ func TestHTTPConcurrentEdits(t *testing.T) {
 	if err != nil || snap.EventSeq != 2 {
 		t.Fatalf("partial mutation: %+v %v", snap, err)
 	}
-	var page store.HistoryPage
-	body := request(t, h, "GET", "/v1/events?instance_id="+snap.InstanceID+"&after=0", "", "", 200)
-	if err = json.Unmarshal(body, &page); err != nil {
+	events, err := s.Events(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Events) != 2 {
+	if len(events) != 2 {
 		t.Fatal("duplicate audit")
 	}
 }

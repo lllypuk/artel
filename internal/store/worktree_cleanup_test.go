@@ -53,59 +53,9 @@ func TestWorktreeCleanupDeliveryBlockersAndProgressSummaryEdgeCases(t *testing.T
 	if _, err := s.db.ExecContext(ctx, "UPDATE request_deliveries SET state='succeeded' WHERE id=?", delID); err != nil {
 		t.Fatal(err)
 	}
-
-	// 2. Delivery group with publish_branch='succeeded' (NOT merged) MUST block cleanup.
-	groupID := uuid.NewV4().String()
-	unitID := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_groups(
- id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,
- source_project_root,source_repo_common_dir,decision_state,resolved_strategy,
- version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		groupID, projID, "request_list", "", "g", "single_pr", "main",
-		"/tmp/repo", "/tmp/repo/.git", "fixed", "single_pr", 1, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_group_members(group_id,request_id,position,depends_on_json,review_required) VALUES(?,?,?,?,0)`,
-		groupID, reqID, 0, "[]"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_units(
- id,group_id,project_id,unit_key,merge_order,depends_on_units_json,target_branch,
- delivery_branch,base_revision,assembled_revision,assembly_state,assembly_kind,
- version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		unitID, groupID, projID, "u1", 1, "[]", "main", "artel/delivery/"+groupID+"/u1",
-		shaA, shaB, "assembled", "direct_request", 1, now, now); err != nil {
-		t.Fatal(err)
-	}
-	pubUnitDelID := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_unit_deliveries(
- id,group_id,unit_id,project_id,idempotency_key,request_path,request_hash,action,
- target_branch,delivery_branch,base_revision,assembled_revision,state,version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		pubUnitDelID, groupID, unitID, projID, uuid.NewV4().String(), "/dg", "h2", "publish_branch",
-		"main", "artel/delivery/"+groupID+"/u1", shaA, shaB, "succeeded", 1, now, now); err != nil {
-		t.Fatal(err)
-	}
-	cands, _, err = s.ListProjectWorkspacesForCleanup(ctx, projID, []string{reqID})
-	if err != nil || len(cands) != 1 || !slices.Contains(cands[0].StoreReasons, "referenced_by_delivery_group") {
-		t.Fatalf("publish_branch alone must still block cleanup, got %+v err=%v", cands, err)
-	}
-
-	// Once merge_target_branch succeeds (and nothing is in_progress/unknown), cleanup is unblocked!
-	mergeUnitDelID := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_unit_deliveries(
- id,group_id,unit_id,project_id,idempotency_key,request_path,request_hash,action,
- target_branch,delivery_branch,base_revision,assembled_revision,state,version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		mergeUnitDelID, groupID, unitID, projID, uuid.NewV4().String(), "/dg", "h3", "merge_target_branch",
-		"main", "artel/delivery/"+groupID+"/u1", shaA, shaB, "succeeded", 1, now, now); err != nil {
-		t.Fatal(err)
-	}
 	cands, _, err = s.ListProjectWorkspacesForCleanup(ctx, projID, []string{reqID})
 	if err != nil || len(cands) != 1 || len(cands[0].StoreReasons) != 0 {
-		t.Fatalf("merged delivery group must unblock cleanup, got %+v err=%v", cands, err)
+		t.Fatalf("succeeded request_delivery must unblock cleanup, got %+v err=%v", cands, err)
 	}
 }
 

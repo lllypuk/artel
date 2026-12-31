@@ -33,146 +33,16 @@ func normalizeClosedFilter(raw string) (string, error) {
 	}
 }
 
-// collectActiveDeliveryRequestIDsTx gathers request IDs participating in any
-// unfinished merge train item or unfinished delivery group using uncorrelated
-// queries so closed=recent avoids per-row correlated table scans (#634).
-func collectActiveDeliveryRequestIDsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
-	seen := make(map[string]bool)
-	addRows := func(query string) error {
-		rows, err := tx.QueryContext(ctx, query)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				return err
-			}
-			if id != "" {
-				seen[id] = true
-			}
-		}
-		return rows.Err()
-	}
-
-	if hasMT, err := hasTable(ctx, tx, "merge_train_items"); err != nil {
-		return nil, err
-	} else if hasMT {
-		q := `SELECT current_request_id FROM merge_train_items WHERE state NOT IN ('merged','cancelled')
-			UNION SELECT initial_request_id FROM merge_train_items WHERE state NOT IN ('merged','cancelled')`
-		if hasMTR, err := hasTable(ctx, tx, "merge_train_revisions"); err != nil {
-			return nil, err
-		} else if hasMTR {
-			q += ` UNION SELECT mtr.request_id FROM merge_train_items mt JOIN merge_train_revisions mtr ON mtr.item_id=mt.id WHERE mt.state NOT IN ('merged','cancelled')`
-		}
-		if err := addRows(q); err != nil {
-			return nil, err
-		}
-		if err := addActiveMergeTrainContributorsTx(ctx, tx, seen); err != nil {
-			return nil, err
-		}
-	}
-
-	if hasDG, err := hasTable(ctx, tx, "delivery_groups"); err != nil {
-		return nil, err
-	} else if hasDG {
-		const activeGroupsCTE = `WITH active_groups(id) AS (
-			SELECT dg.id FROM delivery_groups dg
-			WHERE dg.decision_state = 'awaiting_decision'
-			   OR NOT EXISTS (SELECT 1 FROM delivery_units du WHERE du.group_id = dg.id)
-			   OR EXISTS (SELECT 1 FROM delivery_unit_deliveries dud WHERE dud.group_id = dg.id AND dud.state IN ('in_progress','unknown'))
-			   OR EXISTS (
-				SELECT 1 FROM delivery_units du
-				WHERE du.group_id = dg.id
-				  AND NOT EXISTS (
-					SELECT 1 FROM delivery_unit_deliveries dud
-					WHERE dud.unit_id = du.id AND dud.state = 'succeeded'
-				  )
-			   )
-		)
-		SELECT dgm.request_id FROM delivery_group_members dgm JOIN active_groups ag ON ag.id = dgm.group_id
-		UNION
-		SELECT dum.request_id FROM delivery_unit_members dum JOIN active_groups ag ON ag.id = dum.group_id`
-		if err := addRows(activeGroupsCTE); err != nil {
-			return nil, err
-		}
-	}
-
-	if len(seen) == 0 {
-		return nil, nil
-	}
-	out := make([]string, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
-	}
-	return out, nil
-}
-
-func addActiveMergeTrainContributorsTx(ctx context.Context, tx *sql.Tx, seen map[string]bool) error {
-	mtRows, err := tx.QueryContext(ctx, `SELECT id, current_request_id FROM merge_train_items WHERE state NOT IN ('merged','cancelled')`)
-	if err != nil {
-		return err
-	}
-	type activeMT struct{ id, cur string }
-	var activeItems []activeMT
-	for mtRows.Next() {
-		var it activeMT
-		if err := mtRows.Scan(&it.id, &it.cur); err != nil {
-			_ = mtRows.Close()
-			return err
-		}
-		activeItems = append(activeItems, it)
-	}
-	if err := mtRows.Err(); err != nil {
-		_ = mtRows.Close()
-		return err
-	}
-	_ = mtRows.Close()
-	for _, it := range activeItems {
-		_, _, contrib, err := resolveMergeTrainContinuationRangeTx(ctx, tx, it.id, it.cur)
-		if err != nil {
-			return err
-		}
-		for _, cid := range contrib {
-			if cid != "" {
-				seen[cid] = true
-			}
-		}
-	}
-	return nil
-}
-
 // recentClosedRequestPredicateTx builds the shared SQL visibility predicate for
 // closed=recent on terminal work_requests (strictly before LIMIT+1, without
-// joins that duplicate rows; uses an uncorrelated IN(...) list up to
-// kanbanInChunkSize=500 active delivery requests and falls back to EXISTS above
-// that threshold to stay below SQLite's bind-parameter limit).
+// joins that duplicate rows).
 func recentClosedRequestPredicateTx(ctx context.Context, tx *sql.Tx, asOf time.Time) (string, []any, error) {
 	hasClosedAt, err := hasColumn(ctx, tx, "work_requests", "closed_at")
 	if err != nil || !hasClosedAt {
 		return "", nil, err
 	}
 	cutoff := asOf.UTC().Add(-RecentClosedWindow).Format(closedAtUTCFormat)
-	activeIDs, err := collectActiveDeliveryRequestIDsTx(ctx, tx)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(activeIDs) == 0 {
-		return `(r.closed_at = '' OR r.closed_at > ?)`, []any{cutoff}, nil
-	}
-	if len(activeIDs) <= kanbanInChunkSize {
-		inSQL, idArgs := sqlInClause(activeIDs)
-		args := make([]any, 0, 1+len(idArgs))
-		args = append(args, cutoff)
-		args = append(args, idArgs...)
-		return `(r.closed_at = '' OR r.closed_at > ? OR (coalesce(json_extract(r.record,'$.state'),'') = 'done' AND r.id IN ` + inSQL + `))`, args, nil
-	}
-	// Fallback for >500 simultaneously active delivery requests to stay under SQLite parameter caps.
-	return `(r.closed_at = '' OR r.closed_at > ? OR (coalesce(json_extract(r.record,'$.state'),'') = 'done' AND (
-		EXISTS (SELECT 1 FROM merge_train_items mt WHERE mt.state NOT IN ('merged','cancelled') AND (mt.current_request_id=r.id OR mt.initial_request_id=r.id OR EXISTS (SELECT 1 FROM merge_train_revisions mtr WHERE mtr.item_id=mt.id AND mtr.request_id=r.id)))
-		OR EXISTS (SELECT 1 FROM delivery_groups dg WHERE (EXISTS (SELECT 1 FROM delivery_group_members dgm WHERE dgm.group_id=dg.id AND dgm.request_id=r.id) OR EXISTS (SELECT 1 FROM delivery_unit_members dum WHERE dum.group_id=dg.id AND dum.request_id=r.id)) AND (dg.decision_state='awaiting_decision' OR NOT EXISTS (SELECT 1 FROM delivery_units du WHERE du.group_id=dg.id) OR EXISTS (SELECT 1 FROM delivery_unit_deliveries dud WHERE dud.group_id=dg.id AND dud.state IN ('in_progress','unknown')) OR EXISTS (SELECT 1 FROM delivery_units du WHERE du.group_id=dg.id AND NOT EXISTS (SELECT 1 FROM delivery_unit_deliveries dud WHERE dud.unit_id=du.id AND dud.state='succeeded'))))
-	)))`, []any{cutoff}, nil
+	return `(r.closed_at = '' OR r.closed_at > ?)`, []any{cutoff}, nil
 }
 
 var v45SchemaQueries = []string{

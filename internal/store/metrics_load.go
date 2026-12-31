@@ -288,6 +288,7 @@ type metricsDataset struct {
 	blockEvents         map[string][]loadedBlockEvent           // keyed by requestID
 	externalCompletions map[string]loadedExternalCompletion     // keyed by requestID
 	hardPaused          map[string]bool                         // requestID -> active mode='paused' review pause
+	frozenMT            map[string]bool                         // requestID -> frozen legacy merge-train todo request
 	assignments         []loadedAssignment
 	turns               []loadedTurn
 }
@@ -308,6 +309,7 @@ func newMetricsDataset() metricsDataset {
 		blockEvents:         make(map[string][]loadedBlockEvent),
 		externalCompletions: make(map[string]loadedExternalCompletion),
 		hardPaused:          make(map[string]bool),
+		frozenMT:            make(map[string]bool),
 	}
 }
 
@@ -986,13 +988,21 @@ func loadMetricsAuxScopes(ctx context.Context, tx *sql.Tx, projectID, requestID 
 	if err != nil {
 		return err
 	}
-	reqIDs := make([]string, 0, len(ds.requests))
+	inProgressIDs := make([]string, 0, len(ds.requests))
+	todoIDs := make([]string, 0, len(ds.requests))
 	for _, r := range ds.requests {
-		if r.State == "in_progress" {
-			reqIDs = append(reqIDs, r.ID)
+		switch r.State {
+		case "in_progress":
+			inProgressIDs = append(inProgressIDs, r.ID)
+		case "todo":
+			todoIDs = append(todoIDs, r.ID)
 		}
 	}
-	ds.hardPaused, err = loadHardPausedRequestIDsTx(ctx, tx, reqIDs)
+	ds.hardPaused, err = loadHardPausedRequestIDsTx(ctx, tx, inProgressIDs)
+	if err != nil {
+		return err
+	}
+	ds.frozenMT, err = loadFrozenMergeTrainRequestIDsTx(ctx, tx, todoIDs)
 	return err
 }
 

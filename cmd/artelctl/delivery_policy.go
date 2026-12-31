@@ -24,7 +24,7 @@ Commands:
 Notes:
   - Owner-only: requires --token-file; agent credentials are rejected.
   - All four permissions default to false (local-only).
-  - Separate from manual Pi delivery (artelctl delivery enable|revoke) and card stages.`
+  - Separate from card stages and local Git verification.`
 
 const requestDeliveryPolicyUsage = `Usage: artelctl requests delivery-policy <show|set> [flags]
 

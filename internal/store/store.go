@@ -146,12 +146,6 @@ const schemaVersion = 49
 type Store struct {
 	db                  *sql.DB
 	dataDir             string
-	observerMu          sync.Mutex
-	observerClock       func() time.Time
-	observerSeen        map[string]time.Time
-	deliveryMu          sync.Mutex
-	deliveryReadyMu     sync.Mutex
-	deliveryReady       map[string]time.Time
 	acpMu               sync.Mutex
 	acpClock            func() time.Time
 	acpRetryPolicy      ACPSetupRetryPolicy
@@ -164,19 +158,9 @@ type Store struct {
 }
 
 type Snapshot struct {
-	InstanceID string              `json:"instance_id"`
-	EventSeq   int64               `json:"event_seq"`
-	Projects   []domain.Project    `json:"projects"`
-	Tasks      []domain.Task       `json:"tasks"`
-	Queues     map[string][]string `json:"queues"`
-	// currentResults is transactional input for transition CAS only. It is not
-	// part of the public snapshot and ordinary task persistence cannot edit it.
-	currentResults map[string]string
-}
-
-func (s Snapshot) CurrentResultID(taskID string) (string, bool) {
-	id, ok := s.currentResults[taskID]
-	return id, ok
+	InstanceID string           `json:"instance_id"`
+	EventSeq   int64            `json:"event_seq"`
+	Projects   []domain.Project `json:"projects"`
 }
 
 type Change struct {
@@ -261,9 +245,6 @@ func openSQLiteStore(ctx context.Context, path string, clients *domain.CallbackC
 	s := &Store{
 		db:                  db,
 		dataDir:             filepath.Dir(absolute),
-		observerClock:       time.Now,
-		observerSeen:        make(map[string]time.Time),
-		deliveryReady:       make(map[string]time.Time),
 		acpClock:            time.Now,
 		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
 		deliveryPolicyLocks: make(map[string]chan struct{}),
@@ -686,7 +667,7 @@ func (s *Store) Project(ctx context.Context, id string) (domain.Project, bool, e
 }
 
 func load(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
-	snap := Snapshot{Projects: []domain.Project{}, Tasks: []domain.Task{}, Queues: map[string][]string{}, currentResults: map[string]string{}}
+	snap := Snapshot{Projects: []domain.Project{}}
 	if err := tx.QueryRowContext(ctx, "SELECT instance_id FROM metadata WHERE id=1").Scan(&snap.InstanceID); err != nil {
 		return snap, err
 	}
@@ -700,50 +681,7 @@ func load(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
 	if err := loadProjects(ctx, tx, hasReviewMode, &snap.Projects); err != nil {
 		return snap, err
 	}
-	if err := readRecords(ctx, tx, "SELECT record FROM tasks ORDER BY id", &snap.Tasks); err != nil {
-		return snap, err
-	}
-	var resultTables int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name='current_task_results'").Scan(&resultTables); err != nil {
-		return snap, err
-	}
-	if resultTables != 0 {
-		rows, err := tx.QueryContext(ctx, "SELECT task_id,result_id FROM current_task_results")
-		if err != nil {
-			return snap, err
-		}
-		for rows.Next() {
-			var taskID, resultID string
-			if err := rows.Scan(&taskID, &resultID); err != nil {
-				_ = rows.Close()
-				return snap, err
-			}
-			snap.currentResults[taskID] = resultID
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return snap, err
-		}
-		if err := rows.Close(); err != nil {
-			return snap, err
-		}
-	}
-	for _, p := range snap.Projects {
-		snap.Queues[p.ID] = []string{}
-	}
-	rows, err := tx.QueryContext(ctx, "SELECT project_id,task_id FROM queue_entries ORDER BY project_id,position")
-	if err != nil {
-		return snap, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var p, t string
-		if err := rows.Scan(&p, &t); err != nil {
-			return snap, err
-		}
-		snap.Queues[p] = append(snap.Queues[p], t)
-	}
-	return snap, rows.Err()
+	return snap, nil
 }
 
 func loadProjects(ctx context.Context, tx *sql.Tx, hasReviewMode bool, out *[]domain.Project) error {
@@ -912,59 +850,7 @@ func persist(ctx context.Context, tx *sql.Tx, snap Snapshot, now string) error {
 	if err := persistProjects(ctx, tx, snap.Projects); err != nil {
 		return err
 	}
-	if err := failStaleQueuedBackgroundOperationsTx(ctx, tx, now); err != nil {
-		return err
-	}
-	// Release the unique in_progress index before applying a possible state swap.
-	// Other connections cannot observe this temporary state inside the transaction.
-	if _, err := tx.ExecContext(ctx, "UPDATE tasks SET state='backlog' WHERE state='in_progress'"); err != nil {
-		return err
-	}
-	for _, t := range snap.Tasks {
-		data, err := json.Marshal(t)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO tasks(id,project_id,state,record) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,record=excluded.record", t.ID, t.ProjectID, t.State, string(data)); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM queue_entries"); err != nil {
-		return err
-	}
-	// In this domain transaction, close/archive permanently blocks undelivered
-	// commissions and answers and closes unanswered questions. Observed answers
-	// are left alone. Legacy fixtures may lack the v3/v4 tables.
-	var deliveryTables int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name='delivery_messages'").Scan(&deliveryTables); err != nil {
-		return err
-	}
-	if deliveryTables != 0 {
-		if _, err := tx.ExecContext(ctx, "UPDATE delivery_messages SET blocked=1,block_reason='task_closed' WHERE blocked=0 AND NOT (COALESCE(json_extract(record,'$.kind'),'')='answer' AND json_extract(record,'$.status')='observed') AND task_id IN (SELECT id FROM tasks WHERE state IN ('done','cancelled'))"); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE delivery_messages SET blocked=1,block_reason='project_archived' WHERE blocked=0 AND NOT (COALESCE(json_extract(record,'$.kind'),'')='answer' AND json_extract(record,'$.status')='observed') AND task_id IN (SELECT id FROM tasks WHERE project_id IN (SELECT id FROM projects WHERE archived=1))"); err != nil {
-			return err
-		}
-	}
-	var questionTables int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name='owner_questions'").Scan(&questionTables); err != nil {
-		return err
-	}
-	if questionTables != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE owner_questions SET status='closed',record=json_set(record,'$.status','closed')
-			WHERE status='open' AND task_id IN (SELECT id FROM tasks WHERE state IN ('done','cancelled') OR project_id IN (SELECT id FROM projects WHERE archived=1))`); err != nil {
-			return err
-		}
-	}
-	for project, queue := range snap.Queues {
-		for pos, task := range queue {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO queue_entries(project_id,position,task_id) VALUES(?,?,?)", project, pos, task); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return failStaleQueuedBackgroundOperationsTx(ctx, tx, now)
 }
 
 func (s *Store) Events(ctx context.Context) ([]Event, error) {

@@ -517,8 +517,6 @@ func (s *State) handleKanbanTasksActionKey(t *KanbanTasksState, k Key) (Action, 
 		return Action{Kind: ActionNone}, true
 	case matchRune(k, "iIшШ"):
 		return s.openInboxView(), true
-	case matchRune(k, "mMьЬ"):
-		return s.openMergeTrainView(t.ProjectID), true
 	case matchRune(k, "dDвВ"):
 		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
 			if task, _, ok := t.selectedKanbanActionTarget(); ok {

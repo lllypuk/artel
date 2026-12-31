@@ -913,15 +913,25 @@ func loadOverviewQueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, tier1Se
 	if need <= 0 {
 		return nil, nil
 	}
-	rows, err := tx.QueryContext(ctx, `
+	hasMT, err := hasTable(ctx, tx, "merge_train_items")
+	if err != nil {
+		return nil, err
+	}
+	query := `
 		SELECT r.rowid
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id
 		WHERE (json_extract(r.record,'$.state') IN ('todo','in_progress'))=1
 		  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
 		  AND json_extract(r.record,'$.state')!='in_progress'
-		  AND p.archived=0
-		ORDER BY r.rowid DESC`)
+		  AND p.archived=0`
+	if hasMT {
+		query += `
+		  AND NOT ` + legacyFrozenMergeTrainTodoSQL
+	}
+	query += `
+		ORDER BY r.rowid DESC`
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1229,7 +1239,7 @@ func enrichOverviewSections(
 		latestRevByReq       map[string]*OverviewReview
 		activeChecksByReq    map[string]bool
 		coordCheckBlockByReq map[string]*ovAcceptanceBlock
-		hardPausedByReq      map[string]bool
+		queueSuppressedByReq map[string]bool
 		turnsByReq           map[string][]ovTurn
 		err                  error
 	)
@@ -1250,7 +1260,7 @@ func enrichOverviewSections(
 		if err != nil {
 			return err
 		}
-		hardPausedByReq, err = loadHardPausedRequestIDsTx(ctx, tx, reqIDs)
+		queueSuppressedByReq, err = loadOverviewQueueSuppressedTx(ctx, tx, reqIDs)
 		if err != nil {
 			return err
 		}
@@ -1264,12 +1274,12 @@ func enrichOverviewSections(
 
 	for _, req := range openReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], hardPausedByReq[req.ID], report)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], queueSuppressedByReq[req.ID], report)
 		report.OpenRequests = append(report.OpenRequests, or)
 	}
 	for _, req := range queuedReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], hardPausedByReq[req.ID], nil)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], queueSuppressedByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
 	shortIDByReq, err := collectOverviewQuestionShortIDs(ctx, tx, openReqs, queuedReqs, rawQuestions)
@@ -1295,6 +1305,23 @@ func enrichOverviewSections(
 		})
 	}
 	return nil
+}
+
+func loadOverviewQueueSuppressedTx(ctx context.Context, tx *sql.Tx, ids []string) (map[string]bool, error) {
+	out, err := loadHardPausedRequestIDsTx(ctx, tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	frozen, err := loadFrozenMergeTrainRequestIDsTx(ctx, tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for rid, ok := range frozen {
+		if ok {
+			out[rid] = true
+		}
+	}
+	return out, nil
 }
 
 func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[string]map[string]ovCardInfo, map[string]int, map[string]int, error) {

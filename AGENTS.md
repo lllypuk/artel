@@ -1,6 +1,6 @@
 # Artel v3
 
-Local request and task service with a Go 1.27.5 daemon, CLI and SQLite. The core binaries build independently of Pi and Node. ACP role profiles select separately installed agent adapters. The optional manual Pi extension has its own build.
+Local request and task service with a Go 1.27.5 daemon, CLI, TUI and SQLite. All binaries build purely in Go with zero Pi or Node dependencies. ACP role profiles select separately installed agent adapters.
 
 ## Product stage and audience
 
@@ -26,14 +26,14 @@ Before opening a GitLab MR, run `bash scripts/pre-mr <main-ref-or-sha>` on the c
 ## Boundaries
 
 - The stable implemented contract, validation gates and isolated examples are in `docs/development.md`. Follow the current approved task; do not rerun completed plans. The current architecture is in `docs/architecture/README.md`. Archived proposals and experiment reports provide historical context.
-- Autonomous agents, including Codex, agy and Pi, use the same ACP execution path in the application core for both coordinator and developer roles. Adapter-specific commands, models and options belong in the project profile. Preserve manual Pi observation and explicit delivery as a separate opt-in mode.
-- `arteld` owns SQLite. The CLI uses HTTP.
-- Manual state changes do not run agents, verify MRs or deploy anything. Opt-in Pi observation is telemetry only, never delivery, writer assignment or task completion. Keep observer auth/store/polling/mutations separate from owner manual state/drafts; do not collect dialogue/tool payloads. Do not add slash commands or bot tools. The separate opt-in delivery mode (stage 4a) sends one owner's task message to the explicitly bound Pi session only after `artelctl delivery enable`; it never auto-resends unknown outcomes, never prompts busy sessions and never activates from observer config alone.
+- Autonomous agents, including Codex, agy and Pi, use the same ACP execution path in the application core for both coordinator and developer roles (`execution_mode: direct | coordinator`). Adapter-specific commands, models and options belong in the project profile.
+- `arteld` owns SQLite. The CLI (`artel`, `artelctl`) and TUI (`arteltui`) use HTTP.
+- Manual state changes do not run agents, verify MRs or deploy anything. Keep existing SQLite databases readable without destructive `DROP TABLE` migrations on historical tables (`tasks`, `observers`, `delivery_bindings`, `merge_train_*`, `delivery_groups_*`, etc.).
 - Preserve Git history, v3 architecture, v3 experiments and completed v3 plans.
 - Tests use temporary paths, private HOME and ephemeral ports; never production data/services or real credentials. Do not change desktop settings.
 - Ordinary pushes, including to `main`, are allowed to Sasha’s own GitLab and GitHub repositories. Verify the destination and follow the parent directory’s approval rules and all required checks. This permission does not cover force-pushes.
-- No deployment, package installation or service activation. No global Pi/agterm/Omarchy changes; standalone observer artifact is explicitly loaded, never auto-discovered.
+- No deployment, package installation or service activation. No global Pi/agterm/Omarchy changes.
 
 ## Layout
 
-`cmd/arteld`, `cmd/artelctl`, `internal/api`, `internal/domain`, `internal/store`, `internal/app`, `scripts`. The daemon owns `artel.sqlite` under its private locked data directory; domain mutations run in immediate transactions with events/receipts. HTTP exposes authenticated domain CRUD, snapshot/history and replayable SSE alongside public `/healthz`.
+`cmd/arteld`, `cmd/artelctl`, `cmd/arteltui`, `cmd/artel`, `internal/api`, `internal/domain`, `internal/store`, `internal/app`, `internal/tui`, `internal/acp`, `internal/worktree`, `scripts`. The daemon owns `artel.sqlite` under its private locked data directory; domain mutations run in immediate transactions with events/receipts. HTTP exposes authenticated project/request/Kanban/stats/flow APIs and replayable ACP SSE alongside public `/healthz`.

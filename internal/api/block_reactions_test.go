@@ -81,12 +81,7 @@ func TestBlockReactionsHTTPAuthIsolationAndValidation(t *testing.T) {
 		"review_mode": "revmux", "expected_version": 1,
 	}, 200)
 
-	obsToken := strings.Repeat("b", 64)
-	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
-		ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Obs", Verifier: local.TokenVerifier(obsToken),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	foreignToken := strings.Repeat("b", 64)
 
 	reqID, coord, dev, card, _, _ := seedBlockedReviewRequest(t, &f, "Auth isolation test")
 	handlerToken := local.BlockReactionTokenPrefix + strings.Repeat("c", 64)
@@ -132,7 +127,7 @@ func TestBlockReactionsHTTPAuthIsolationAndValidation(t *testing.T) {
 		{"POST", "/acp/v1/block-reactions/" + r1.ID + "/resolve"},
 	}
 	badOwnerCreds := []app.RequestCredential{
-		{}, {Token: "wrong"}, {Token: obsToken}, coord, dev, handler1Cred, {Token: f.owner.Token, Participant: "coordinator"},
+		{}, {Token: "wrong"}, {Token: foreignToken}, coord, dev, handler1Cred, {Token: f.owner.Token, Participant: "coordinator"},
 	}
 	for _, rt := range ownerRoutes {
 		for _, cred := range badOwnerCreds {
@@ -152,7 +147,7 @@ func TestBlockReactionsHTTPAuthIsolationAndValidation(t *testing.T) {
 		{"POST", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions/" + r1.ID + "/attempts/" + uuid.NewV4().String()},
 	}
 	badScopedCreds := []app.RequestCredential{
-		{}, {Token: "wrong"}, f.owner, {Token: obsToken}, coord, dev, handler2Cred, {Token: handlerToken, Participant: "coordinator"},
+		{}, {Token: "wrong"}, f.owner, {Token: foreignToken}, coord, dev, handler2Cred, {Token: handlerToken, Participant: "coordinator"},
 	}
 	for _, rt := range scopedRoutes {
 		for _, cred := range badScopedCreds {
@@ -160,11 +155,10 @@ func TestBlockReactionsHTTPAuthIsolationAndValidation(t *testing.T) {
 		}
 	}
 
-	// 3. Scoped handler token MUST NEVER grant access to owner, ACP request/mutation, notification, stats, or observer routes!
+	// 3. Scoped handler token MUST NEVER grant access to owner, ACP request/mutation, notification, or stats routes!
 	forbiddenForHandler := []struct{ method, path string }{
 		{"GET", "/v1/snapshot"},
 		{"GET", "/v1/projects"},
-		{"GET", "/v1/observers"},
 		{"GET", "/acp/v1/events"},
 		{"GET", "/acp/v1/stream"},
 		{"GET", "/acp/v1/notifications"},
@@ -588,9 +582,8 @@ func TestBlockReactionsRejectsRegisteredACPGrantAndBareTokens(t *testing.T) {
 		{Token: local.BlockReactionTokenPrefix + bareToken},
 	})
 
-	// Reverse isolation: valid prefixed block-reaction token MUST fail with 401 on ACP, owner, observer, and delivery routes.
+	// Reverse isolation: valid prefixed block-reaction token MUST fail with 401 on ACP and owner routes.
 	validCred := app.RequestCredential{Token: validToken}
-	deliveryStatusPath := "/v1/observers/" + uuid.NewV4().String() + "/delivery/" + uuid.NewV4().String()
 	for _, cred := range []app.RequestCredential{
 		validCred,
 		{Token: validToken, Participant: domain.Coordinator},
@@ -600,8 +593,7 @@ func TestBlockReactionsRejectsRegisteredACPGrantAndBareTokens(t *testing.T) {
 		callOwnerRaw(t, f.handler, cred, "GET", "/acp/v1/requests/"+reqID, "", "", 401)
 		callOwnerRaw(t, f.handler, cred, "GET", "/acp/v1/requests/"+reqID+"/cards", "", "", 401)
 		callOwnerRaw(t, f.handler, cred, "GET", "/v1/snapshot", "", "", 401)
-		callOwnerRaw(t, f.handler, cred, "GET", "/v1/observers", "", "", 401)
-		callOwnerRaw(t, f.handler, cred, "GET", deliveryStatusPath, "", "", 401)
+		callOwnerRaw(t, f.handler, cred, "GET", "/v1/projects", "", "", 401)
 	}
 
 	// Normal ACP grants remain intact and valid prefixed binding works until revoked.

@@ -61,8 +61,8 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(dry.returncode, 0, dry.stderr)
         scheduled = {line.strip() for line in dry.stdout.splitlines() if line.strip()}
         required = {
-            "lint", "build", "py_unit", "test-race", "observer-check",
-            "test-e2e", "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e",
+            "lint", "build", "py_unit", "test-race",
+            "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e",
             "test-callbacks-e2e", "test-block-reactions-e2e", "test-tui-e2e",
         }
         self.assertEqual(sorted(required - scheduled), [], dry.stdout)
@@ -591,44 +591,56 @@ class BuildTests(unittest.TestCase):
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
                 missing_rc = rc_mod.verify_and_flush_results(
-                    ["lint", "test-e2e"],
+                    ["lint", "test-acp-e2e"],
                     {"lint": (0, 0.01, temp / "nonexistent.log")},
                 )
             self.assertNotEqual(missing_rc, 0)
-            self.assertIn("test-e2e (not executed)", err_buf.getvalue())
+            self.assertIn("test-acp-e2e (not executed)", err_buf.getvalue())
 
             # Real execute_check() DAG with stubbed commands: verify non-last E2E failure
-            # propagates exit 7, and happy path executes every single planned step.
+            # propagates exit 7, terminates surviving process-group descendants, and happy
+            # path executes every single planned step.
             real_plan = rc_mod.build_check_plan(ROOT, temp / "dummy-bc", "golangci-lint")
             e2e_names = [n for n, _ in real_plan["e2e"]]
             trace_dir = temp / "check-trace"
             trace_dir.mkdir(mode=0o700)
 
-            def make_stub_plan(fail_step=None):
+            def make_stub_plan(fail_step=None, orphan_step=None, orphan_pid_file=None):
                 def _builder(_root, _bc, _lint):
                     def cmd_for(name):
+                        if name == orphan_step and orphan_pid_file is not None:
+                            return [
+                                "python3", "-B", "-c",
+                                f"import subprocess, sys; from pathlib import Path; "
+                                f"Path({str(trace_dir / name)!r}).touch(); "
+                                f"c = subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                                f"Path({str(orphan_pid_file)!r}).write_text(str(c.pid)); "
+                                f"sys.stderr.write('intentional fail {name}\\n'); sys.exit(7)",
+                            ]
                         if name == fail_step:
                             return ["sh", "-c", f'touch "{trace_dir}/{name}"; echo "intentional fail {name}" >&2; exit 7']
                         return ["sh", "-c", f'touch "{trace_dir}/{name}"']
                     return {
                         "preflight": [(n, cmd_for(n)) for n, _ in real_plan["preflight"]],
-                        "observer_build": (real_plan["observer_build"][0], cmd_for(real_plan["observer_build"][0])),
                         "bin_cache": (real_plan["bin_cache"][0], cmd_for(real_plan["bin_cache"][0])),
                         "fast": [(n, cmd_for(n)) for n, _ in real_plan["fast"]],
-                        "observer_check": (real_plan["observer_check"][0], cmd_for(real_plan["observer_check"][0])),
                         "e2e": [(n, cmd_for(n)) for n in e2e_names],
                         "go_race": (real_plan["go_race"][0], cmd_for(real_plan["go_race"][0])),
                     }
                 return _builder
 
+            orphan_pid_file = temp / "e2e-orphan.pid"
             out_buf, err_buf = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                 fail_rc = rc_mod.execute_check(
-                    temp, dict(os.environ), e2e_jobs=4, plan_builder=make_stub_plan("test-notifications-e2e"),
+                    temp, dict(os.environ), e2e_jobs=4,
+                    plan_builder=make_stub_plan(orphan_step="test-notifications-e2e", orphan_pid_file=orphan_pid_file),
                 )
             self.assertEqual(fail_rc, 7, err_buf.getvalue())
             self.assertIn("intentional fail test-notifications-e2e", err_buf.getvalue())
             self.assertFalse((trace_dir / "test-race").exists(), "Phase 2 must not start after Phase 1 failure")
+            orphan_pid = int(orphan_pid_file.read_text().strip())
+            self.assertFalse(_pid_is_live(orphan_pid), "surviving suite descendant outlived failed E2E step")
 
             for f in trace_dir.iterdir():
                 f.unlink()
@@ -640,128 +652,98 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(ok_rc, 0, err_buf.getvalue())
             executed = {p.name for p in trace_dir.iterdir()}
             expected_all = {
-                "preflight", "preflight-observer", "observer-build", "bin-cache",
-                "lint", "build", "py_unit", "observer-check", "test-race", *e2e_names,
+                "preflight", "bin-cache", "lint", "build", "py_unit", "test-race", *e2e_names,
             }
             self.assertEqual(sorted(expected_all - executed), [])
 
-            # Test the real scripts/e2e runner in an isolated copy with stubbed
-            # node, with-test-binaries, preflight, and suite scripts (so base
-            # toolchain and Node-less GitLab CI containers run this test cleanly).
+            # SIGTERM to scripts/run-check in parallel and sequential (E2E_JOBS=1,
+            # TERM-resistant step) modes must escalate, terminate child process groups,
+            # and clean up supervisor-owned temporary directories.
             fake_root = temp / "repo"
-            fake_bin = temp / "fake-bin"
-            fake_bin.mkdir()
-            fake_node = fake_bin / "node"
-            fake_node.write_text("#!/bin/sh\nexit 0\n")
-            fake_node.chmod(0o755)
             (fake_root / "scripts").mkdir(parents=True)
-            (fake_root / "integrations/pi-observer/tests").mkdir(parents=True)
             (fake_root / "tests/e2e").mkdir(parents=True)
-
-            e2e_copy = fake_root / "scripts/e2e"
-            e2e_copy.write_text((ROOT / "scripts/e2e").read_text())
-            e2e_copy.chmod(0o755)
-
-            with_bin = fake_root / "scripts/with-test-binaries"
-            with_bin.write_text(textwrap.dedent("""\
+            (fake_root / "tests/test_stub.py").write_text(
+                "import unittest\nclass StubTest(unittest.TestCase):\n    def test_ok(self): pass\n"
+            )
+            run_check_copy = fake_root / "scripts/run-check"
+            run_check_copy.write_text((ROOT / "scripts/run-check").read_text())
+            run_check_copy.chmod(0o755)
+            (fake_root / "scripts/preflight").write_text("#!/bin/sh\nexit 0\n")
+            (fake_root / "scripts/preflight").chmod(0o755)
+            (fake_root / "scripts/with-test-binaries").write_text(textwrap.dedent("""\
                 #!/bin/sh
                 set -eu
-                if test "${1:-}" = "--build-only"; then
+                if test "${1:-}" = "--build-cache"; then
+                    mkdir -p "$2"
+                    chmod 0700 "$2"
                     touch "$2/arteld"
                     exit 0
                 fi
-                ARTEL_TEST_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/artel-e2e-stub.XXXXXXXX")
-                export ARTEL_TEST_BIN_DIR
-                trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
-                touch "$ARTEL_TEST_BIN_DIR/arteld"
-                "$@"
+                if test "${1:-}" = "--from-cache"; then
+                    shift 2
+                fi
+                exec "$@"
             """))
-            with_bin.chmod(0o755)
-            (fake_root / "integrations/pi-observer/tests/preflight.mjs").write_text("process.exit(0);\n")
-            (fake_root / "integrations/pi-observer/tests/result_pty.py").write_text("print('result_pty ok')\n")
-            (fake_root / "integrations/pi-observer/tests/questions_pty.py").write_text("print('questions_pty ok')\n")
-            (fake_root / "tests/e2e/observer_acceptance.py").write_text(textwrap.dedent("""\
-                import os, signal, subprocess, sys, time
-                from pathlib import Path
-                if "--negative-probe" in sys.argv:
-                    print("observer_negative ok")
-                    sys.exit(0)
-                if os.environ.get("STUB_E2E_IGNORE_TERM") == "1":
-                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                bin_file = os.environ.get("STUB_E2E_BIN_DIR_FILE")
-                if bin_file:
-                    Path(bin_file).write_text(os.environ.get("ARTEL_TEST_BIN_DIR", ""))
-                orphan_file = os.environ.get("STUB_E2E_ORPHAN_PID")
-                if orphan_file:
-                    child = subprocess.Popen(
-                        ["sleep", "30"],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
-                    Path(orphan_file).write_text(str(child.pid))
-                    sys.exit(9)
-                pid_file = os.environ.get("STUB_E2E_BLOCK_PID")
-                if pid_file:
-                    Path(pid_file).write_text(str(os.getpid()))
-                    time.sleep(30)
-                if os.environ.get("STUB_E2E_FAIL_OBSERVER") == "1":
-                    print("observer_acceptance intentional fail", file=sys.stderr)
-                    sys.exit(9)
-                print("observer_acceptance ok")
-            """))
-
-            stub_tmp = temp / "e2e-tmp"
+            (fake_root / "scripts/with-test-binaries").chmod(0o755)
+            (fake_root / "scripts/run-go-tests").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+            (fake_root / "scripts/run-go-tests").chmod(0o755)
+            for suite in (
+                "callbacks_acceptance.py", "notifications_acceptance.py", "tui_acceptance.py",
+                "acp_acceptance.py", "block_reactions_acceptance.py", "stats_acceptance.py",
+            ):
+                if suite == "acp_acceptance.py":
+                    (fake_root / "tests/e2e" / suite).write_text(textwrap.dedent("""\
+                        import os, signal, time
+                        from pathlib import Path
+                        if os.environ.get("STUB_CHECK_IGNORE_TERM") == "1":
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                        Path(os.environ["STUB_CHECK_PID_FILE"]).write_text(str(os.getpid()))
+                        Path(os.environ["STUB_CHECK_TMP_FILE"]).write_text(os.environ.get("TMPDIR", ""))
+                        time.sleep(30)
+                    """))
+                else:
+                    (fake_root / "tests/e2e" / suite).write_text("print('ok')\n")
+            fake_bin = temp / "fake-bin"
+            fake_bin.mkdir()
+            for tool in ("gofmt", "golangci-lint", "go"):
+                p = fake_bin / tool
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            stub_tmp = temp / "check-tmp"
             stub_tmp.mkdir()
-            env = dict(
-                os.environ,
-                PATH=f"{fake_bin}:/usr/bin:/bin",
-                TMPDIR=str(stub_tmp),
-                E2E_JOBS="4",
-                ARTEL_E2E_KILL_GRACE_S="0.25",
-            )
-            env.pop("ARTEL_TEST_BIN_DIR", None)
-
-            # Failure in a non-last suite must fail scripts/e2e cleanly and
-            # terminate any surviving descendants in that suite's process group.
-            orphan_pid_file = temp / "e2e-orphan.pid"
-            res_fail = subprocess.run(
-                [str(e2e_copy)],
-                cwd=fake_root,
-                env=dict(env, STUB_E2E_FAIL_OBSERVER="1", STUB_E2E_ORPHAN_PID=str(orphan_pid_file)),
-                capture_output=True, text=True, timeout=15, check=False,
-            )
-            self.assertNotEqual(res_fail.returncode, 0)
-            self.assertIn("observer_acceptance failed", res_fail.stderr)
-            self.assertIn("questions_pty ok", res_fail.stdout)
-            orphan_pid = int(orphan_pid_file.read_text().strip())
-            self.assertFalse(_pid_is_live(orphan_pid), "surviving suite descendant outlived failed suite")
-
-            # SIGTERM to scripts/e2e in parallel and sequential (E2E_JOBS=1,
-            # TERM-resistant suite) modes must escalate, terminate child suites,
-            # and remove supervisor-owned fixture binary directories.
             for mode_jobs, ignore_term in (("4", "0"), ("1", "1")):
                 with self.subTest(e2e_jobs=mode_jobs, ignore_term=ignore_term):
-                    pid_file = temp / f"e2e-child-{mode_jobs}.pid"
-                    bin_file = temp / f"e2e-bindir-{mode_jobs}.txt"
+                    pid_file = temp / f"check-child-{mode_jobs}.pid"
+                    tmp_file = temp / f"check-tmpdir-{mode_jobs}.txt"
+                    env = dict(
+                        os.environ,
+                        PATH=f"{fake_bin}:/usr/bin:/bin",
+                        GOLANGCI_LINT=str(fake_bin / "golangci-lint"),
+                        TMPDIR=str(stub_tmp),
+                        E2E_JOBS=mode_jobs,
+                        ARTEL_CHECK_KILL_GRACE_S="0.25",
+                        STUB_CHECK_PID_FILE=str(pid_file),
+                        STUB_CHECK_TMP_FILE=str(tmp_file),
+                        STUB_CHECK_IGNORE_TERM=ignore_term,
+                    )
                     with subprocess.Popen(
-                        [str(e2e_copy)],
-                        cwd=fake_root,
-                        env=dict(env, E2E_JOBS=mode_jobs, STUB_E2E_BLOCK_PID=str(pid_file),
-                                 STUB_E2E_BIN_DIR_FILE=str(bin_file), STUB_E2E_IGNORE_TERM=ignore_term),
+                        ["python3", "-B", str(run_check_copy)],
+                        cwd=fake_root, env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     ) as proc:
                         try:
                             deadline = time.monotonic() + 10.0
                             while not pid_file.exists() and time.monotonic() < deadline:
                                 time.sleep(0.05)
-                            self.assertTrue(pid_file.exists(), "blocking e2e child did not start")
+                            self.assertTrue(pid_file.exists(), "blocking E2E child did not start")
                             child_pid = int(pid_file.read_text().strip())
-                            recorded_bin_dir = bin_file.read_text().strip()
-                            self.assertTrue(recorded_bin_dir, "fixture binary dir was not recorded")
+                            recorded_tmp = tmp_file.read_text().strip()
+                            self.assertTrue(recorded_tmp, "supervisor temp dir was not recorded")
                             proc.send_signal(signal.SIGTERM)
                             proc.wait(timeout=15)
                             self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
-                            self.assertFalse(_pid_is_live(child_pid), "e2e child survived SIGTERM")
-                            self.assertFalse(Path(recorded_bin_dir).exists(), "fixture binary dir leaked after SIGTERM")
+                            self.assertFalse(_pid_is_live(child_pid), "E2E child survived SIGTERM")
+                            self.assertFalse(Path(recorded_tmp).exists(), "supervisor temp dir leaked after SIGTERM")
                         finally:
                             if proc.poll() is None:
                                 proc.kill()
@@ -909,8 +891,8 @@ class BuildTests(unittest.TestCase):
             for script_rel, bad_args in (
                 ("tests/e2e/acp_acceptance.py", ["--group", "setup_recovery_typo"]),
                 ("tests/e2e/tui_acceptance.py", ["--group", "nonexistent"]),
-                ("tests/e2e/observer_acceptance.py", ["--phase", "nonexistent"]),
             ):
+                self.assertTrue((ROOT / script_rel).is_file(), f"missing acceptance script {script_rel}")
                 res_bad_grp = subprocess.run(
                     ["python3", "-B", str(ROOT / script_rel), *bad_args],
                     cwd=ROOT, env=dict(os.environ, ARTEL_TEST_BIN_DIR=str(fake_bin_dir)),

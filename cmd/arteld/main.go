@@ -23,7 +23,6 @@ import (
 	"github.com/lllypuk/artel/internal/callbacks"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
-	"github.com/lllypuk/artel/internal/observerapi"
 	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/version"
 )
@@ -38,14 +37,13 @@ Flags:
   --listen ADDR             numeric loopback listen address (default: 127.0.0.1:7331)
   --acp-config PATH         opt-in private project ACP profiles configuration
   --agy-auto-request UUID   opt in to sandboxed agy auto mode for one legacy request UUID
-  --observer-socket PATH    opt-in private observer Unix socket
   --help, -h                show this help and exit
   --version                 show version and exit`
 
 type daemonOptions struct {
-	paths                          local.Paths
-	agyAutoRequest                 string
-	address, acpPath, observerPath string
+	paths            local.Paths
+	agyAutoRequest   string
+	address, acpPath string
 }
 
 func parseDaemonOptions(args []string, out, errOut io.Writer) (opts daemonOptions, handled bool, code int) {
@@ -66,7 +64,6 @@ func parseDaemonOptions(args []string, out, errOut io.Writer) (opts daemonOption
 	address := flags.String("listen", "127.0.0.1:7331", "numeric loopback address")
 	acpPath := flags.String("acp-config", "", "opt-in private project ACP profiles")
 	agyAuto := flags.String("agy-auto-request", "", "opt in to sandboxed agy auto mode for one legacy request UUID")
-	observerPath := flags.String("observer-socket", "", "opt-in private observer Unix socket")
 	if err := flags.Parse(args); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: invalid arguments")
 		return daemonOptions{}, true, 2
@@ -90,7 +87,7 @@ func parseDaemonOptions(args []string, out, errOut io.Writer) (opts daemonOption
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
 		return daemonOptions{}, true, 1
 	}
-	return daemonOptions{paths: paths, agyAutoRequest: *agyAuto, address: *address, acpPath: *acpPath, observerPath: *observerPath}, false, 0
+	return daemonOptions{paths: paths, agyAutoRequest: *agyAuto, address: *address, acpPath: *acpPath}, false, 0
 }
 
 func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, scope daemonScope, callbackClients *domain.CallbackClientRegistry) int {
@@ -201,49 +198,11 @@ func runResolvedDaemon(
 		workers := app.ACPWorkers{AgyAutoRequest: opts.agyAutoRequest, Runtime: runtime, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, ClaimActivity: claimActivity, CheckAdmission: checkLocks}
 		go func() { e := workers.Run(ctx); done <- e; cancel(e) }()
 	}
-	var deliveryGroupOpts []app.DeliveryGroupServiceOption
-	var mergeTrainOpts []app.MergeTrainServiceOption
-	mergeTrainOpts = append(mergeTrainOpts, app.WithMergeTrainCheckAdmission(checkLocks))
-	if opts.acpPath != "" {
-		checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(database, runtime).WithCleanupLock(cleanupLock)
-		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(checkRunner))
-		mergeTrainOpts = append(mergeTrainOpts,
-			app.WithMergeTrainRuntime(runtime),
-			app.WithMergeTrainCheckRunner(checkRunner),
-			app.WithMergeTrainReviewRunner(app.NewTrustedMergeTrainReviewRunner(database, runtime, opts.paths, cleanupLock, checkLocks)),
-		)
-	}
-	deliveryGroups := app.NewDeliveryGroupService(database, workspaces, deliveryGroupOpts...)
-	mergeTrain := app.NewMergeTrainService(database, workspaces, mergeTrainOpts...)
-	var mtDone chan error
-	startAllWorkers := func() {
-		startWorkers()
-		if opts.acpPath == "" {
-			return
-		}
-		mtDone = make(chan error, 1)
-		go func() {
-			e := mergeTrain.Run(ctx)
-			mtDone <- e
-			if e != nil {
-				cancel(e)
-			}
-		}()
-	}
-	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, projectSmoke, deliveryGroups, mergeTrain, claimActivity, token, opts.observerPath, out, checkLocks, publish, startAllWorkers)
+	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, projectSmoke, claimActivity, token, out, checkLocks, publish, startWorkers)
 	cancel(nil)
 	var workerErr error
 	if done != nil {
 		workerErr = <-done
-	}
-	if mtDone != nil {
-		if mtErr := <-mtDone; mtErr != nil {
-			if errors.Is(mtErr, acp.ErrCleanupPending) {
-				workerErr = mtErr
-			} else if !errors.Is(mtErr, context.Canceled) && workerErr == nil {
-				workerErr = mtErr
-			}
-		}
 	}
 	if errors.Is(context.Cause(ctx), errDaemonLockLost) {
 		_, _ = fmt.Fprintln(errOut, "arteld:", errDaemonLockLost)
@@ -254,7 +213,7 @@ func runResolvedDaemon(
 		return 1
 	}
 	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteld: local API, discovery or observer socket unavailable")
+		_, _ = fmt.Fprintln(errOut, "arteld: local API or discovery unavailable")
 		return 1
 	}
 	return 0
@@ -325,39 +284,13 @@ func guardAdmission(check func() error, next http.Handler) http.Handler {
 	})
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, projectSmoke *app.ProjectSmokeService, deliveryGroups *app.DeliveryGroupService, mergeTrain *app.MergeTrainService, claimActivity *app.ACPClaimActivityTracker, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, projectSmoke *app.ProjectSmokeService, claimActivity *app.ACPClaimActivityTracker, token string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
 	var err error
-	var observerServer *http.Server
-	var observerListener *local.ObserverSocket
 	baseContext := func(net.Listener) context.Context { return ctx }
-	if observerPath != "" {
-		observerListener, err = local.ListenObserver(observerPath)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = observerListener.Close() }()
-		observerServer = &http.Server{BaseContext: baseContext, Handler: guardAdmission(checkLocks, observerapi.New(database)), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16 * 1024}
-	}
-	if deliveryGroups == nil {
-		deliveryGroups = app.NewDeliveryGroupService(database, workspaces)
-	}
-	if mergeTrain == nil {
-		mergeTrain = app.NewMergeTrainService(database, workspaces)
-	}
-	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithProjectSmoke(projectSmoke), api.WithDeliveryGroups(deliveryGroups), api.WithMergeTrain(mergeTrain), api.WithClaimActivity(claimActivity)), record)
+	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithProjectSmoke(projectSmoke), api.WithClaimActivity(claimActivity)), record)
 	server := &http.Server{BaseContext: baseContext, TLSConfig: tlsConfig, Handler: guardAdmission(checkLocks, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	if err = publish(); err != nil {
 		return err
-	}
-	observerDone := make(chan error, 1)
-	if observerServer != nil {
-		go func() {
-			e := observerServer.Serve(observerListener)
-			observerDone <- e
-			if e != nil && !errors.Is(e, http.ErrServerClosed) {
-				_ = server.Close()
-			}
-		}()
 	}
 	done := make(chan struct{})
 	stopped := make(chan struct{})
@@ -367,11 +300,6 @@ func serveListeners(ctx context.Context, listener net.Listener, record local.Dae
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if observerServer != nil {
-				if e := observerServer.Shutdown(shutdown); e != nil {
-					_ = observerServer.Close()
-				}
-			}
 			if shutdownErr := server.Shutdown(shutdown); shutdownErr != nil {
 				_ = server.Close()
 			}
@@ -383,13 +311,6 @@ func serveListeners(ctx context.Context, listener net.Listener, record local.Dae
 	err = server.ServeTLS(listener, "", "")
 	close(done)
 	<-stopped
-	if observerServer != nil {
-		_ = observerServer.Close()
-		e := <-observerDone
-		if e != nil && !errors.Is(e, http.ErrServerClosed) {
-			err = e
-		}
-	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

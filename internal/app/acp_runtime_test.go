@@ -164,21 +164,6 @@ func setProjectReviewMode(t *testing.T, s *store.Store, projID string, mode doma
 	}
 }
 
-func createDetachCheckoutForCheck(t *testing.T, repoRoot, sha string) string {
-	t.Helper()
-	wt := filepath.Join(t.TempDir(), "detached-check")
-	runGitInDir(t, repoRoot, "worktree", "add", "--detach", wt, sha)
-	resolved, err := filepath.EvalSymlinks(wt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		// #nosec G204 -- Fixed local git worktree cleanup in test-owned directory.
-		_ = exec.CommandContext(context.Background(), "git", "-C", repoRoot, "worktree", "remove", "--force", resolved).Run()
-	})
-	return resolved
-}
-
 func startAndAskCoordinator(ctx context.Context, s *store.Store, reqID, question string) error {
 	_, _ = s.MutateRequest(ctx, store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), store.RequestInput{})
 	_, err := s.MutateRequest(ctx, store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "ask"}, uuid.NewV4().String(), store.RequestInput{
@@ -210,17 +195,16 @@ func assertDynamicAttachBeforeAndAfterFirstRefresh(
 	f *fixture,
 	runtime *app.ACPRuntime,
 	readiness *app.ProjectReadiness,
-	checkRunner *app.TrustedDeliveryUnitCheckRunner,
 	cat runtimeTestCatalog,
 ) domain.Project {
 	t.Helper()
-	projA, shaA := createBoundTestProject(t, f, "dyn-proj-a")
+	projA, _ := createBoundTestProject(t, f, "dyn-proj-a")
 	setProjectReviewMode(t, f.s, projA.ID, domain.ReviewModeRevmux)
 
 	if rep, err := readiness.Check(t.Context(), projA.ID); err != nil || rep.Ready {
 		t.Fatalf("expected unbound projA not ready, got %+v err=%v", rep, err)
 	}
-	if checkRunner.HasProjectCheck(projA.ID) {
+	if _, ok := runtime.Snapshot().DeliveryChecks[projA.ID]; ok {
 		t.Fatal("expected unbound projA to have no delivery check before refresh")
 	}
 
@@ -232,15 +216,8 @@ func assertDynamicAttachBeforeAndAfterFirstRefresh(
 	if rep, err := readiness.Check(t.Context(), projA.ID); err != nil || !rep.Ready || !rep.Configured.RevmuxConfigured {
 		t.Fatalf("expected projA ready with revmux after refresh, got %+v err=%v", rep, err)
 	}
-	if !checkRunner.HasProjectCheck(projA.ID) {
+	if _, ok := runtime.Snapshot().DeliveryChecks[projA.ID]; !ok {
 		t.Fatal("expected projA delivery check enabled after refresh")
-	}
-	checkoutA := createDetachCheckoutForCheck(t, projA.RootPath, shaA)
-	outA, err := checkRunner.RunChecks(t.Context(), app.DeliveryUnitVerifyRequest{
-		ProjectID: projA.ID, ProjectRoot: projA.RootPath, Workdir: checkoutA, AssembledRevision: shaA,
-	})
-	if err != nil || !outA.Passed {
-		t.Fatalf("expected projA delivery check to pass after refresh, got %+v err=%v", outA, err)
 	}
 	return projA
 }
@@ -316,7 +293,6 @@ func TestACPRuntimeZeroToDynamicAttachAndActiveTurnContinuity(t *testing.T) {
 	}
 	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
 	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, runtime)
-	checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(f.s, runtime)
 
 	enteredA := make(chan struct{})
 	releaseA := make(chan struct{})
@@ -355,7 +331,7 @@ func TestACPRuntimeZeroToDynamicAttachAndActiveTurnContinuity(t *testing.T) {
 		Runtime: runtime, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
 	})
 
-	projA := assertDynamicAttachBeforeAndAfterFirstRefresh(t, f, runtime, readiness, checkRunner, cat)
+	projA := assertDynamicAttachBeforeAndAfterFirstRefresh(t, f, runtime, readiness, cat)
 	reqA := decode[domain.Request](t, mustMutateReq(t, f.s, projA.ID, "Active Turn A")).ID
 	waitFenceSignal(t, enteredA, "enteredA")
 
@@ -503,7 +479,7 @@ func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T
 
 	projA, _ := createBoundTestProject(t, f, "repo-ok-a")
 	projB, _ := createBoundTestProject(t, f, "repo-swap-b")
-	projC, shaC := createBoundTestProject(t, f, "repo-predispatch-c")
+	projC, _ := createBoundTestProject(t, f, "repo-predispatch-c")
 	projD, _ := createBoundTestProject(t, f, "repo-predispatch-rev-d")
 	setProjectReviewMode(t, f.s, projC.ID, domain.ReviewModeRevmux)
 	setProjectReviewMode(t, f.s, projD.ID, domain.ReviewModeRevmux)
@@ -519,9 +495,7 @@ func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T
 		t.Fatal(err)
 	}
 	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, runtime)
-	checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(f.s, runtime)
 	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
-	checkoutC := createDetachCheckoutForCheck(t, projC.RootPath, shaC)
 
 	reqDRev, cardDRev, headDRev := prepareRequestForManualReviewOnProject(t, f, workspaces, projD)
 	if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
@@ -543,11 +517,6 @@ func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T
 	rawRepC, _ := json.Marshal(repC)
 	if !strings.Contains(string(rawRepC), string(acp.BindingIssueObjectFormatMismatch)) {
 		t.Fatalf("expected object format mismatch code in readiness report, got %s", rawRepC)
-	}
-	if _, err := checkRunner.RunChecks(t.Context(), app.DeliveryUnitVerifyRequest{
-		ProjectID: projC.ID, ProjectRoot: projC.RootPath, Workdir: checkoutC, AssembledRevision: shaC,
-	}); err == nil {
-		t.Fatal("expected delivery check runner to reject projC after live repo identity swap")
 	}
 
 	assertPreDispatchBlocksSwappedRepos(t, f, paths, runtime, workspaces, projC, projD, reqDRev)

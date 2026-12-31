@@ -254,6 +254,25 @@ func TestRequestEventsReplayAndStreamGaplessHandoff(t *testing.T) {
 	}
 }
 
+type slowWriter struct {
+	header   http.Header
+	deadline time.Time
+	writes   int
+}
+
+func (w *slowWriter) Header() http.Header                { return w.header }
+func (*slowWriter) WriteHeader(int)                      {}
+func (w *slowWriter) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+func (w *slowWriter) FlushError() error                  { return nil }
+func (w *slowWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == 1 {
+		return len(p), nil
+	}
+	time.Sleep(time.Until(w.deadline))
+	return 0, context.DeadlineExceeded
+}
+
 func TestRequestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 	s, h := fixture(t)
 	ownerToken := "test-owner"

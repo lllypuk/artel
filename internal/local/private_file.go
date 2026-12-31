@@ -1,13 +1,68 @@
 package local
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// TokenVerifier computes the canonical lowercase SHA-256 hex digest of a secret token.
+func TokenVerifier(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func readPrivate(path string) ([]byte, error) {
+	return readPrivateWithLinks(path, false)
+}
+
+func readPrivateWithLinks(path string, requireSingleLink bool) ([]byte, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, errors.New("private path must be absolute")
+	}
+	if err := noSymlinks(path); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	if err = privateInfo(info, true); err != nil {
+		return nil, err
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.New("private file unavailable")
+	}
+	// #nosec G115 -- Successful syscall.Open returns a nonnegative descriptor.
+	f := os.NewFile(uintptr(fd), "private file")
+	defer func() { _ = f.Close() }()
+	info, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err = privateInfo(info, false); err != nil {
+		return nil, err
+	}
+	if requireSingleLink {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Nlink != 1 {
+			return nil, errors.New("private file must have exactly one link")
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 16385))
+	if err != nil || len(b) > 16384 {
+		return nil, errors.New("invalid private file")
+	}
+	return b, nil
+}
 
 var (
 	privateFileHooksMu       sync.RWMutex

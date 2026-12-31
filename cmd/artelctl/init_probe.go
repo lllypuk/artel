@@ -913,7 +913,7 @@ func probePiAgent(opts initCLIOptions, artelctlPath string, deps initDependencie
 		notes = append(notes, "--pi-package-dir is missing, not a directory, or overlaps repository or protected paths")
 	}
 	if cliOK && !adapterOK {
-		notes = append(notes, "plain pi CLI supports opt-in manual observer/delivery only; install @openma/pi-acp for ACP execution")
+		notes = append(notes, "plain pi CLI is not an ACP adapter; install @openma/pi-acp for ACP execution")
 	}
 	launchOK := false
 	if adapterOK && !explicitPkgInvalid {

@@ -1,4 +1,4 @@
-.PHONY: preflight build lint test test-race test-e2e test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e observer-build observer-check check
+.PHONY: preflight build lint test test-race test-acp-e2e test-stats-e2e test-notifications-e2e test-callbacks-e2e test-block-reactions-e2e test-tui-e2e check
 
 GOLANGCI_LINT ?= golangci-lint
 export GOLANGCI_LINT
@@ -10,7 +10,7 @@ preflight:
 
 build: preflight
 	mkdir -p build/bin
-	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./cmd/artel-efficiency
+	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel
 
 lint: preflight
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
@@ -22,9 +22,6 @@ test: preflight
 
 test-race: preflight
 	python3 -B scripts/run-go-tests --race --timeout 20m ./...
-
-test-e2e: preflight observer-build
-	./scripts/e2e
 
 test-acp-e2e: preflight
 	./scripts/with-test-binaries python3 -B tests/e2e/acp_acceptance.py
@@ -43,17 +40,6 @@ test-block-reactions-e2e: preflight
 
 test-tui-e2e: preflight
 	./scripts/with-test-binaries python3 -B tests/e2e/tui_acceptance.py
-
-# Dependencies are installed explicitly in this private workspace with npm ci
-# --ignore-scripts; never install tools or alter global Pi configuration here.
-observer-build:
-	./scripts/preflight --observer
-	npm --prefix integrations/pi-observer run build
-
-observer-check:
-	./scripts/preflight --observer
-	npm --prefix integrations/pi-observer run check
-	go test ./internal/api -run '^TestObserverOpenAPI$$' -count=1
 
 check:
 	python3 -B scripts/run-check

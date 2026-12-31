@@ -7,8 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
-	"strings"
 	"unicode/utf8"
 	"uuid"
 
@@ -16,7 +14,6 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
-	"github.com/lllypuk/artel/internal/observerapi"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -38,8 +35,6 @@ type serverConfig struct {
 	projectAttachment *app.ProjectAttachmentService
 	projectSmoke      *app.ProjectSmokeService
 	revisionDelivery  *app.RevisionDeliveryService
-	deliveryGroups    *app.DeliveryGroupService
-	mergeTrain        *app.MergeTrainService
 	claimActivity     *app.ACPClaimActivityTracker
 }
 
@@ -124,18 +119,8 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.revisionDelivery == nil {
 		cfg.revisionDelivery = app.NewRevisionDeliveryService(s, cfg.workspaces, nil)
 	}
-	if cfg.deliveryGroups == nil {
-		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
-	}
-	if cfg.mergeTrain == nil {
-		cfg.mergeTrain = app.NewMergeTrainService(s, cfg.workspaces)
-	}
 	a := &server{ctx: ctx, store: s, app: app.NewWithRuntime(s, cfg.runtime)}
 	mux := http.NewServeMux()
-	observerapi.MountOwner(mux, s)
-	MountDeliveryOwner(mux, s)
-	mountOwnerQuestions(mux, s)
-	mountTaskResults(mux, s)
 	mountRequests(ctx, mux, s, cfg.runtime, cfg.workspaces, cfg.readiness, cfg.claimActivity)
 	mountStats(mux, s)
 	mountFlow(mux, s)
@@ -143,19 +128,11 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountKanban(mux, s, cfg.workspaces)
 	mountProjects(ctx, mux, s, cfg.readiness, cfg.projectAttachment, cfg.projectSmoke, cfg.workspaces)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
-	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountMergeTrain(mux, cfg.mergeTrain)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
-	mux.HandleFunc("GET /v1/events", a.history)
-	mux.HandleFunc("GET /v1/stream", a.stream)
 	for pattern, action := range map[string]string{
-		"POST /v1/projects":              app.CreateProject,
-		"PATCH /v1/projects/{id}":        app.EditProject,
-		"POST /v1/projects/{id}/tasks":   app.CreateTask,
-		"PATCH /v1/tasks/{id}":           app.EditTask,
-		"POST /v1/tasks/{id}/transition": app.Transition,
-		"PUT /v1/projects/{id}/queue":    app.ReplaceQueue,
+		"POST /v1/projects":       app.CreateProject,
+		"PATCH /v1/projects/{id}": app.EditProject,
 	} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { a.mutate(w, r, action) })
 	}
@@ -282,14 +259,6 @@ func commandFields(c *app.Command) map[string]any {
 		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "acceptance_checks": &c.AcceptanceChecks}
 	case app.EditProject:
 		allowed = map[string]any{"name": &c.Name, "root_path": &c.RootPath, "description": &c.Description, "review_mode": &c.ReviewMode, "acceptance_checks": &c.AcceptanceChecks, "archived": &c.Archived, "expected_version": &c.ExpectedVersion}
-	case app.CreateTask:
-		allowed = map[string]any{"title": &c.Title, "description": &c.Description, "acceptance_criteria": &c.AcceptanceCriteria}
-	case app.EditTask:
-		allowed = map[string]any{"title": &c.Title, "description": &c.Description, "acceptance_criteria": &c.AcceptanceCriteria, "expected_version": &c.ExpectedVersion}
-	case app.Transition:
-		allowed = map[string]any{"state": &c.State, "expected_version": &c.ExpectedVersion, "expected_queue_version": &c.ExpectedQueueVersion, "expected_result_id": &c.ExpectedResultID}
-	case app.ReplaceQueue:
-		allowed = map[string]any{"task_ids": &c.TaskIDs, "expected_queue_version": &c.ExpectedQueueVersion}
 	}
 	return allowed
 }
@@ -336,31 +305,8 @@ func validateCommand(c app.Command, fields map[string]json.RawMessage) error {
 			return err
 		}
 	}
-	if (c.Action == app.EditProject || c.Action == app.EditTask || c.Action == app.Transition) && c.ExpectedVersion < 1 {
+	if c.Action == app.EditProject && c.ExpectedVersion < 1 {
 		return domain.Invalid("expected_version required")
-	}
-	if _, ok := fields["expected_queue_version"]; ok && c.ExpectedQueueVersion < 1 {
-		return domain.Invalid("invalid expected_queue_version")
-	}
-	if c.Action == app.ReplaceQueue && (c.ExpectedQueueVersion < 1 || c.TaskIDs == nil) {
-		return domain.Invalid("task_ids and expected_queue_version required")
-	}
-	if c.Action == app.Transition {
-		return validateTransitionCommand(c)
-	}
-	for _, id := range c.TaskIDs {
-		if !validUUID(id) {
-			return domain.Invalid("invalid task UUID")
-		}
-	}
-	return nil
-}
-func validateTransitionCommand(c app.Command) error {
-	if c.State != domain.Backlog && c.State != domain.InProgress && c.State != domain.Done && c.State != domain.Cancelled {
-		return domain.Invalid("invalid target state")
-	}
-	if c.ExpectedResultID != nil && *c.ExpectedResultID != "" && !validUUID(*c.ExpectedResultID) {
-		return domain.Invalid("invalid expected_result_id")
 	}
 	return nil
 }
@@ -382,11 +328,7 @@ func (a *server) mutate(w http.ResponseWriter, r *http.Request, action string) {
 			publicError(w, domain.Invalid("invalid object UUID"))
 			return
 		}
-		if action == app.EditTask || action == app.Transition {
-			c.TaskID = id
-		} else {
-			c.ProjectID = id
-		}
+		c.ProjectID = id
 	}
 	if len(r.Header.Values("Idempotency-Key")) != 1 {
 		publicError(w, domain.Invalid("one Idempotency-Key required"))
@@ -398,67 +340,4 @@ func (a *server) mutate(w http.ResponseWriter, r *http.Request, action string) {
 		return
 	}
 	send(w, result.Status, result.Body)
-}
-
-type cursor struct {
-	instance      string
-	after         int64
-	limit         int
-	project, task string
-}
-
-func parseCursor(r *http.Request, stream bool) (cursor, error) {
-	c := cursor{limit: 100}
-	q := r.URL.Query()
-	allowed := map[string]bool{"instance_id": true, "after": true}
-	if !stream {
-		allowed["limit"] = true
-		allowed["project_id"] = true
-		allowed["task_id"] = true
-	}
-	for k, v := range q {
-		if !allowed[k] || len(v) != 1 {
-			return c, domain.Invalid("invalid query parameter")
-		}
-	}
-	c.instance = q.Get("instance_id")
-	c.project = q.Get("project_id")
-	c.task = q.Get("task_id")
-	if !validUUID(c.instance) || (c.project != "" && !validUUID(c.project)) || (c.task != "" && !validUUID(c.task)) {
-		return c, domain.Invalid("invalid instance or filter UUID")
-	}
-	var err error
-	c.after, err = strconv.ParseInt(q.Get("after"), 10, 64)
-	if err != nil || c.after < 0 {
-		return c, domain.Invalid("invalid event cursor")
-	}
-	if v := q.Get("limit"); v != "" {
-		c.limit, err = strconv.Atoi(v)
-		if err != nil || c.limit < 1 || c.limit > 500 {
-			return c, domain.Invalid("invalid event limit")
-		}
-	}
-	// Never accept credentials in query parameters; SSE uses Bearer headers.
-	if strings.Contains(r.URL.RawQuery, ";") {
-		return c, domain.Invalid("invalid query")
-	}
-	return c, nil
-}
-func (a *server) history(w http.ResponseWriter, r *http.Request) {
-	c, err := parseCursor(r, false)
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	page, err := a.store.History(r.Context(), c.instance, c.after, c.limit, c.project, c.task)
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	data, err := json.Marshal(wireHistory(page))
-	if err != nil {
-		publicError(w, err)
-		return
-	}
-	send(w, 200, data)
 }

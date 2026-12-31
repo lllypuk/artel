@@ -25,23 +25,17 @@ var subcommands = map[string]func([]string, io.Writer, io.Writer) int{
 	"requests":        requests,
 	"mcp":             runMCP,
 	"flow":            flowCmd,
-	"delivery-groups": deliveryGroupsCmd,
-	"merge-train":     mergeTrainCmd,
 	"notifications":   notificationsCmd,
 	"callbacks":       callbacksCmd,
 	"block-reactions": blockReactionsCmd,
 	"stats":           stats,
-	"observer":        observer,
-	"delivery":        delivery,
-	"results":         results,
-	"reviews":         reviews,
 }
 
 func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | mcp --help | flow --help | delivery-groups --help | merge-train --help | notifications --help | callbacks --help | block-reactions --help | stats project|flow|request|reviews|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | init --help | status|snapshot --json | projects --help | requests --help | mcp --help | flow --help | notifications --help | callbacks --help | block-reactions --help | stats project|flow|request|reviews|task|agents [flags]")
 		case "--version":
 			return printOutput(out, "artelctl "+version.Release)
 		}
@@ -54,8 +48,13 @@ func run(args []string, out, errOut io.Writer) int {
 			return diagnostic(args, out, errOut)
 		}
 	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, init, status, snapshot, observer, delivery, results, reviews, projects, requests, mcp, flow, delivery-groups, merge-train, notifications, callbacks, block-reactions or stats")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, init, status, snapshot, projects, requests, mcp, flow, notifications, callbacks, block-reactions or stats")
 	return 2
+}
+
+func validCanonicalID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && u != uuid.Nil() && u.String() == id
 }
 
 func hasEmptyEndpointFlag(fs *flag.FlagSet) bool {
@@ -145,14 +144,12 @@ func validResponse(command string, body []byte) bool {
 		InstanceID string            `json:"instance_id"`
 		EventSeq   *int64            `json:"event_seq"`
 		Projects   []json.RawMessage `json:"projects"`
-		Tasks      []json.RawMessage `json:"tasks"`
-		Queues     []json.RawMessage `json:"queues"`
 	}
 	if json.Unmarshal(body, &snapshot) != nil {
 		return false
 	}
 	id, err := uuid.Parse(snapshot.InstanceID)
-	return err == nil && id.String() == snapshot.InstanceID && snapshot.EventSeq != nil && *snapshot.EventSeq >= 0 && snapshot.Projects != nil && snapshot.Tasks != nil && snapshot.Queues != nil
+	return err == nil && id.String() == snapshot.InstanceID && snapshot.EventSeq != nil && *snapshot.EventSeq >= 0 && snapshot.Projects != nil
 }
 
 func printOutput(out io.Writer, text string) int {

@@ -27,25 +27,26 @@ func openTest(t *testing.T) *Store {
 	})
 	return s
 }
-func seed(t *testing.T, s *Store) (domain.Project, domain.Task) {
+func seed(t *testing.T, s *Store) (domain.Project, string) {
 	t.Helper()
 	p := domain.Project{ID: uuid.NewV4().String(), RootPath: "/test", Name: "test", Version: 1, QueueVersion: 1}
-	task := domain.Task{ID: uuid.NewV4().String(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
 	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
-		snap.Tasks = append(snap.Tasks, task)
-		snap.Queues[p.ID] = []string{}
-		return Result{Status: 201, Body: []byte(`{}`)}, &Event{Action: "seed", ProjectID: p.ID, TaskID: task.ID, Timestamp: "2026-11-17T00:00:00Z", Changes: []Change{}}, nil
+		return Result{Status: 201, Body: []byte(`{}`)}, &Event{Action: "seed", ProjectID: p.ID, Timestamp: "2026-11-17T00:00:00Z", Changes: []Change{}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p, task
+	return p, ""
 }
 
 func TestSQLitePragmasAndConstraints(t *testing.T) {
 	s := openTest(t)
-	p, task := seed(t, s)
+	p, _ := seed(t, s)
+	taskID := uuid.NewV4().String()
+	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO tasks(id,project_id,state,record) VALUES(?,?,'backlog','{}')", taskID, p.ID); err != nil {
+		t.Fatal(err)
+	}
 	for _, pair := range []struct {
 		name string
 		want int
@@ -68,9 +69,9 @@ func TestSQLitePragmasAndConstraints(t *testing.T) {
 	}{
 		{"INSERT INTO projects(id,root_path,archived,record) VALUES('duplicate','/test',0,'{}')", nil},
 		{"INSERT INTO tasks(id,project_id,state,record) VALUES('orphan','missing','backlog','{}')", nil},
-		{"INSERT INTO queue_entries(project_id,position,task_id) VALUES(?,-1,?)", []any{p.ID, task.ID}},
+		{"INSERT INTO queue_entries(project_id,position,task_id) VALUES(?,-1,?)", []any{p.ID, taskID}},
 		{"INSERT INTO queue_entries(project_id,position,task_id) VALUES(?,0,'missing')", []any{p.ID}},
-		{"UPDATE tasks SET state='invalid' WHERE id=?", []any{task.ID}},
+		{"UPDATE tasks SET state='invalid' WHERE id=?", []any{taskID}},
 		{"DELETE FROM projects WHERE id=?", []any{p.ID}},
 		{"INSERT INTO events(action,project_id,source,timestamp,changes) VALUES('bad',?,'agent','now','[]')", []any{p.ID}},
 	}
@@ -79,7 +80,7 @@ func TestSQLitePragmasAndConstraints(t *testing.T) {
 			t.Fatalf("constraint missing: %s", q.query)
 		}
 	}
-	if _, err := s.db.ExecContext(t.Context(), "UPDATE tasks SET state='in_progress' WHERE id=?", task.ID); err != nil {
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE tasks SET state='in_progress' WHERE id=?", taskID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO tasks(id,project_id,state,record) VALUES('second',?,'in_progress','{}')", p.ID); err == nil {
@@ -89,7 +90,7 @@ func TestSQLitePragmasAndConstraints(t *testing.T) {
 	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO projects(id,root_path,archived,record) VALUES('other','/other',0,'{}')"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO queue_entries(project_id,position,task_id) VALUES('other',0,?)", task.ID); err == nil {
+	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO queue_entries(project_id,position,task_id) VALUES('other',0,?)", taskID); err == nil {
 		t.Fatal("cross-project queue FK missing")
 	}
 }
@@ -119,7 +120,7 @@ func TestRollbackAtEveryMutationStage(t *testing.T) {
 				case "callback":
 					return Result{}, nil, errors.New("injected callback failure")
 				case "persist":
-					snap.Tasks = append(snap.Tasks, domain.Task{ID: "bad", ProjectID: "missing", State: domain.Backlog})
+					snap.Projects = append(snap.Projects, domain.Project{ID: uuid.NewV4().String(), RootPath: p.RootPath, Name: "dup root"})
 				case "event":
 					e.TaskID = "missing"
 				}

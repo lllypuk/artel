@@ -127,7 +127,6 @@ type KanbanTaskItem struct {
 	ActiveTechOp     *domain.KanbanTechOpSummary       `json:"active_tech_op,omitempty"`
 	OpenQuestions    int                               `json:"open_questions"`
 	PlanApproval     *domain.RequestPlanApproval       `json:"plan_approval,omitempty"`
-	MergeTrain       *domain.KanbanMergeTrainSummary   `json:"merge_train,omitempty"`
 	CreatedAt        string                            `json:"created_at"`
 }
 
@@ -174,9 +173,9 @@ type kanbanReqEnrich struct {
 	activeChecks map[string]bool
 	accBlock     map[string]*ovAcceptanceBlock
 	openQuestion map[string]int
-	mergeTrain   map[string]*domain.KanbanMergeTrainSummary
 	techOps      map[string]kanbanTechOpEntry
 	delivered    map[string]bool
+	frozenMT     map[string]bool
 }
 
 // ValidKanbanTaskCursor reports whether raw is a canonical "<tier>:<req_rowid>:<card_rowid>" cursor.
@@ -567,9 +566,9 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string, reqsB
 		activeChecks: make(map[string]bool),
 		accBlock:     make(map[string]*ovAcceptanceBlock),
 		openQuestion: make(map[string]int),
-		mergeTrain:   make(map[string]*domain.KanbanMergeTrainSummary),
 		techOps:      make(map[string]kanbanTechOpEntry),
 		delivered:    make(map[string]bool),
+		frozenMT:     make(map[string]bool),
 	}
 	if len(reqIDs) == 0 {
 		return e, nil
@@ -628,13 +627,6 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string, reqsB
 }
 
 func enrichKanbanDeliveryAndTechOpsChunkTx(ctx context.Context, tx *sql.Tx, chunk []string, e *kanbanReqEnrich) error {
-	mt, err := loadMergeTrainKanbanSummariesTx(ctx, tx, chunk)
-	if err != nil {
-		return err
-	}
-	for rid, summary := range mt {
-		e.mergeTrain[rid] = summary
-	}
 	delivMap, err := loadKanbanDeliveredRequestMapTx(ctx, tx, chunk)
 	if err != nil {
 		return err
@@ -650,6 +642,15 @@ func enrichKanbanDeliveryAndTechOpsChunkTx(ctx context.Context, tx *sql.Tx, chun
 	}
 	for cid, op := range ops {
 		e.techOps[cid] = op
+	}
+	frozen, err := loadFrozenMergeTrainRequestIDsTx(ctx, tx, chunk)
+	if err != nil {
+		return err
+	}
+	for rid, ok := range frozen {
+		if ok {
+			e.frozenMT[rid] = true
+		}
 	}
 	return nil
 }
@@ -847,7 +848,6 @@ func buildKanbanTaskItem(
 		LatestReview:     latestRev,
 		ReviewBudget:     enrich.reviewBudget[req.ID],
 		OpenQuestions:    openQ,
-		MergeTrain:       enrich.mergeTrain[req.ID],
 		CreatedAt:        req.CreatedAt,
 	}
 	if !terminal && p.cardID != "" {
@@ -893,9 +893,9 @@ func buildKanbanTaskItem(
 	}
 
 	if p.cardID != "" {
-		populateKanbanCardTask(&item, p.cardID, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, coordAssign, asOf)
+		populateKanbanCardTask(&item, p.cardID, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, coordAssign, enrich.frozenMT[req.ID], asOf)
 	} else {
-		populateKanbanCardlessTask(&item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, asOf)
+		populateKanbanCardlessTask(&item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, enrich.frozenMT[req.ID], asOf)
 	}
 	item.DeliveryStage = resolveKanbanDoneDeliveryStage(req, latestRev, enrich.delivered[req.ID])
 	return item
@@ -943,90 +943,9 @@ func isKanbanRequestIndependentlyVerified(req domain.Request, latestRev *Overvie
 	return true
 }
 
-// loadKanbanDeliveredRequestMapTx confirms post-done delivery strictly for each
-// markMergeTrainDeliveredRequestsTx marks only requests in doneReqIDs that
-// fall inside a merged merge_train_item's contributing range as resolved by
-// resolveMergeTrainContinuationRangeTx (excluding attach-fix superseded
-// requests and continuation ancestors outside the merged contributing range).
-// Queries only merged items referencing doneReqIDs or their continuation
-// descendants so read cost stays bounded to the requested page.
-func markMergeTrainDeliveredRequestsTx(ctx context.Context, tx *sql.Tx, doneReqIDs []string, out map[string]bool) error {
-	if len(doneReqIDs) == 0 {
-		return nil
-	}
-	reqSet := make(map[string]bool, len(doneReqIDs))
-	for _, id := range doneReqIDs {
-		reqSet[id] = true
-	}
-	inSQL, args := sqlInClause(doneReqIDs)
-	hasCont, err := hasTable(ctx, tx, "request_continuations")
-	if err != nil {
-		return err
-	}
-	// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-	query := `SELECT mt.id, mt.current_request_id
-		FROM merge_train_items mt
-		JOIN work_requests mr ON mr.id = mt.current_request_id
-		WHERE mt.state='merged' AND mt.merged_revision != ''
-		  AND mt.current_request_id IN ` + inSQL + `
-		  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))`
-	if hasCont {
-		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-		query = `WITH RECURSIVE candidate_desc(req_id) AS (
-			SELECT id FROM work_requests WHERE id IN ` + inSQL + `
-			UNION
-			SELECT rc.request_id FROM request_continuations rc
-			JOIN candidate_desc cd ON cd.req_id = rc.parent_request_id
-		)
-		SELECT mt.id, mt.current_request_id
-		FROM merge_train_items mt
-		JOIN work_requests mr ON mr.id = mt.current_request_id
-		WHERE mt.state='merged' AND mt.merged_revision != ''
-		  AND mt.current_request_id IN (SELECT req_id FROM candidate_desc)
-		  AND (mt.source_request_revision = '' OR mt.source_request_revision = coalesce(json_extract(mr.record,'$.result.revision'),''))`
-	}
-	// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	type mergedItem struct {
-		itemID string
-		curReq string
-	}
-	var merged []mergedItem
-	for rows.Next() {
-		var m mergedItem
-		if err := rows.Scan(&m.itemID, &m.curReq); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		merged = append(merged, m)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-
-	for _, m := range merged {
-		_, _, contrib, err := resolveMergeTrainContinuationRangeTx(ctx, tx, m.itemID, m.curReq)
-		if err != nil {
-			return err
-		}
-		for _, cid := range contrib {
-			if reqSet[cid] {
-				out[cid] = true
-			}
-		}
-	}
-	return nil
-}
-
 // loadKanbanDeliveredRequestMapTx checks confirmed delivery for completed
-// requests matching the request's exact result revision (merged merge-train
-// contributor, flow_units owner_confirm_done, or succeeded merge/release
-// delivery unit — never local_close, PR creation, or another attempt's delivery).
+// requests matching the request's exact result revision via flow_units
+// owner_confirm_done (never local_close, plain done, or another revision).
 func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []string) (map[string]bool, error) {
 	out := make(map[string]bool)
 	if len(reqIDs) == 0 {
@@ -1034,7 +953,7 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 	}
 	rawInSQL, rawArgs := sqlInClause(reqIDs)
 	// Restrict to done requests with a recorded result revision so pages of open
-	// requests skip all delivery tables completely.
+	// requests skip flow_units completely.
 	// #nosec G202 -- rawInSQL consists strictly of parameter placeholders.
 	doneRows, err := tx.QueryContext(ctx,
 		`SELECT id FROM work_requests
@@ -1062,56 +981,29 @@ func loadKanbanDeliveredRequestMapTx(ctx context.Context, tx *sql.Tx, reqIDs []s
 		return out, nil
 	}
 	inSQL, args := sqlInClause(doneIDs)
-	reqIDs = doneIDs
-	scanIDs := func(query string, qArgs []any) error {
-		rows, err := tx.QueryContext(ctx, query, qArgs...)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				return err
-			}
-			out[id] = true
-		}
-		return rows.Err()
-	}
-
-	if hasMT, err := hasTable(ctx, tx, "merge_train_items"); err != nil {
-		return nil, err
-	} else if hasMT {
-		if err := markMergeTrainDeliveredRequestsTx(ctx, tx, reqIDs, out); err != nil {
-			return nil, err
-		}
-	}
-
 	if hasFlow, err := hasTable(ctx, tx, "flow_units"); err != nil {
 		return nil, err
 	} else if hasFlow {
 		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-		if err := scanIDs(`SELECT r.id FROM work_requests r
+		rows, err := tx.QueryContext(ctx, `SELECT r.id FROM work_requests r
 			JOIN flow_units fu ON fu.current_request_id = r.id
 			WHERE r.id IN `+inSQL+`
 			  AND fu.outcome = 'delivered'
 			  AND fu.delivery_source = 'owner_confirm_done'
 			  AND fu.delivered_revision != ''
-			  AND fu.delivered_revision = coalesce(json_extract(r.record,'$.result.revision'),'')`, args); err != nil {
+			  AND fu.delivered_revision = coalesce(json_extract(r.record,'$.result.revision'),'')`, args...)
+		if err != nil {
 			return nil, err
 		}
-	}
-
-	if hasDG, err := hasTable(ctx, tx, "delivery_unit_deliveries"); err != nil {
-		return nil, err
-	} else if hasDG {
-		// #nosec G202 -- inSQL consists strictly of parameter placeholders.
-		if err := scanIDs(`SELECT DISTINCT dum.request_id
-			FROM delivery_unit_members dum
-			JOIN delivery_unit_deliveries dud ON dud.unit_id = dum.unit_id
-			WHERE dum.request_id IN `+inSQL+`
-			  AND dud.state = 'succeeded'
-			  AND dud.action IN ('merge_target_branch','release')`, args); err != nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
+			}
+			out[id] = true
+		}
+		if err := rows.Err(); err != nil {
 			return nil, err
 		}
 	}
@@ -1219,6 +1111,7 @@ func applyKanbanTargetAssignment(
 	accBlock *ovAcceptanceBlock,
 	openByClaim map[string]ovTurn,
 	targetAssign *ovAssignment,
+	frozenMT bool,
 	asOf time.Time,
 ) {
 	if targetAssign == nil {
@@ -1236,7 +1129,7 @@ func applyKanbanTargetAssignment(
 		}
 	case "idle":
 		hardPaused := item.ReviewBudget != nil && item.ReviewBudget.PauseMode == domain.ReviewPauseModePaused
-		if !terminal && !hardPaused && !item.RequestBlocked && item.ActiveReview == nil && !activeChecks &&
+		if !terminal && !hardPaused && !frozenMT && !item.RequestBlocked && item.ActiveReview == nil && !activeChecks &&
 			isOverviewQueued(*targetAssign, req, cards, item.OpenQuestions) {
 			item.Queued = buildKanbanQueuedForParticipant(*targetAssign, cards, asOf)
 		}
@@ -1281,6 +1174,7 @@ func populateKanbanCardTask(
 	accBlock *ovAcceptanceBlock,
 	openByClaim map[string]ovTurn,
 	targetAssign, coordAssign *ovAssignment,
+	frozenMT bool,
 	asOf time.Time,
 ) {
 	c := cards[cardID]
@@ -1318,7 +1212,7 @@ func populateKanbanCardTask(
 		(!domain.IsRequestClosed(req.State) || req.State == "done") {
 		item.RequestRunning = buildKanbanRunning(*coordAssign, openByClaim, cards, asOf)
 	}
-	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, asOf)
+	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, targetAssign, frozenMT, asOf)
 	if !domain.IsRequestClosed(req.State) && c.state != "done" && item.Running == nil && item.Blocked == nil {
 		item.WaitReason = resolveKanbanCardWaitReason(req, c, item.InConsultation, hasUnsatisfiedCardDep, item.Queued)
 	}
@@ -1360,6 +1254,7 @@ func populateKanbanCardlessTask(
 	accBlock *ovAcceptanceBlock,
 	openByClaim map[string]ovTurn,
 	coordAssign *ovAssignment,
+	frozenMT bool,
 	asOf time.Time,
 ) {
 	item.ID = "req:" + req.ID
@@ -1368,7 +1263,7 @@ func populateKanbanCardlessTask(
 	item.ResponsibleRole, item.ResponsibleActor = resolveKanbanResponsible(req, nil)
 	item.BoardStage, item.StageDetail, item.ClosedExternal, item.UnknownStage = mapKanbanRequestStage(req.State, item.ActiveReview)
 
-	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, coordAssign, asOf)
+	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, activeChecks, accBlock, openByClaim, coordAssign, frozenMT, asOf)
 	if !domain.IsRequestClosed(req.State) && item.Running == nil && item.Blocked == nil && item.ActiveReview == nil {
 		switch {
 		case !req.HasSupportedProtocol():

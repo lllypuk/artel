@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"time"
 	"unicode/utf8"
 	"uuid"
@@ -21,31 +20,20 @@ import (
 const (
 	CreateProject = "project.create"
 	EditProject   = "project.edit"
-	CreateTask    = "task.create"
-	EditTask      = "task.edit"
-	Transition    = "task.transition"
-	ReplaceQueue  = "queue.replace"
 )
 
 // Command is a typed canonical payload; pointers distinguish omission from empty
 // text. The HTTP adapter must reject unknown fields and select the action/IDs.
 type Command struct {
-	Action               string                        `json:"action"`
-	ProjectID            string                        `json:"project_id,omitempty"`
-	TaskID               string                        `json:"task_id,omitempty"`
-	Name                 *string                       `json:"name,omitempty"`
-	RootPath             *string                       `json:"root_path,omitempty"`
-	Description          *string                       `json:"description,omitempty"`
-	ReviewMode           *domain.ReviewMode            `json:"review_mode,omitempty"`
-	AcceptanceChecks     *[]domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
-	Title                *string                       `json:"title,omitempty"`
-	AcceptanceCriteria   *string                       `json:"acceptance_criteria,omitempty"`
-	Archived             *bool                         `json:"archived,omitempty"`
-	State                domain.State                  `json:"state,omitempty"`
-	TaskIDs              []string                      `json:"task_ids,omitempty"`
-	ExpectedVersion      int64                         `json:"expected_version,omitempty"`
-	ExpectedQueueVersion int64                         `json:"expected_queue_version,omitempty"`
-	ExpectedResultID     *string                       `json:"expected_result_id,omitempty"`
+	Action           string                        `json:"action"`
+	ProjectID        string                        `json:"project_id,omitempty"`
+	Name             *string                       `json:"name,omitempty"`
+	RootPath         *string                       `json:"root_path,omitempty"`
+	Description      *string                       `json:"description,omitempty"`
+	ReviewMode       *domain.ReviewMode            `json:"review_mode,omitempty"`
+	AcceptanceChecks *[]domain.AcceptanceCheckSpec `json:"acceptance_checks,omitempty"`
+	Archived         *bool                         `json:"archived,omitempty"`
+	ExpectedVersion  int64                         `json:"expected_version,omitempty"`
 }
 
 type Service struct {
@@ -123,7 +111,7 @@ func (s *Service) Execute(ctx context.Context, key, method, path string, c Comma
 
 func execute(snap *store.Snapshot, c Command) (store.Result, *store.Event, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	event := &store.Event{Action: c.Action, ProjectID: c.ProjectID, TaskID: c.TaskID, Source: "owner_manual", Timestamp: now, Changes: []store.Change{}}
+	event := &store.Event{Action: c.Action, ProjectID: c.ProjectID, Source: "owner_manual", Timestamp: now, Changes: []store.Change{}}
 	var value any
 	var err error
 	status := 200
@@ -133,13 +121,6 @@ func execute(snap *store.Snapshot, c Command) (store.Result, *store.Event, error
 		status = 201
 	case EditProject:
 		value, err = editProject(snap, c, now, event)
-	case CreateTask:
-		value, err = createTask(snap, c, now, event)
-		status = 201
-	case EditTask, Transition:
-		value, err = changeTask(snap, c, now, event)
-	case ReplaceQueue:
-		value, err = replaceQueue(snap, c, now, event)
 	default:
 		err = domain.Invalid("unknown action")
 	}
@@ -192,15 +173,6 @@ func longText(s string, limit int) error {
 	}
 	return nil
 }
-func validateTask(t domain.Task) error {
-	if err := domain.ValidateText(t.Title, 1, 200); err != nil {
-		return err
-	}
-	if err := longText(t.Description, 64*1024); err != nil {
-		return err
-	}
-	return longText(t.AcceptanceCriteria, 64*1024)
-}
 
 func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) (any, error) {
 	if c.Name == nil || c.RootPath == nil {
@@ -234,7 +206,6 @@ func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) 
 		return nil, err
 	}
 	snap.Projects = append(snap.Projects, p)
-	snap.Queues[p.ID] = []string{}
 	e.ProjectID = p.ID
 	addChange(e, "project", p.ID, nil, p)
 	return p, nil
@@ -247,20 +218,6 @@ func project(snap *store.Snapshot, id string) (*domain.Project, error) {
 		}
 	}
 	return nil, &domain.Error{Code: "not_found", Message: "project not found"}
-}
-func task(snap *store.Snapshot, id string) (*domain.Task, error) {
-	for i := range snap.Tasks {
-		if snap.Tasks[i].ID == id {
-			return &snap.Tasks[i], nil
-		}
-	}
-	return nil, &domain.Error{Code: "not_found", Message: "task not found"}
-}
-func writable(p *domain.Project) error {
-	if p.Archived {
-		return domain.Conflict("project is archived")
-	}
-	return nil
 }
 
 func applyProjectFields(p *domain.Project, c Command) error {
@@ -330,11 +287,6 @@ func editProject(snap *store.Snapshot, c Command, now string, e *store.Event) (a
 
 func checkArchive(snap *store.Snapshot, p *domain.Project, wasArchived bool) error {
 	if p.Archived {
-		for _, t := range snap.Tasks {
-			if t.ProjectID == p.ID && (t.State == domain.Queued || t.State == domain.InProgress) {
-				return domain.Conflict("project has queued or current tasks")
-			}
-		}
 		return nil
 	}
 	if wasArchived {
@@ -345,186 +297,6 @@ func checkArchive(snap *store.Snapshot, p *domain.Project, wasArchived bool) err
 		p.RootPath = root
 	}
 	return uniqueRoot(snap, *p)
-}
-
-func createTask(snap *store.Snapshot, c Command, now string, e *store.Event) (any, error) {
-	p, err := project(snap, c.ProjectID)
-	if err != nil {
-		return nil, err
-	}
-	if err := writable(p); err != nil {
-		return nil, err
-	}
-	if c.Title == nil {
-		return nil, domain.Invalid("title is required")
-	}
-	t := domain.Task{ID: uuid.NewV4().String(), ProjectID: p.ID, Title: *c.Title, State: domain.Backlog, Version: 1, CreatedAt: now, UpdatedAt: now}
-	if c.Description != nil {
-		t.Description = *c.Description
-	}
-	if c.AcceptanceCriteria != nil {
-		t.AcceptanceCriteria = *c.AcceptanceCriteria
-	}
-	if err := validateTask(t); err != nil {
-		return nil, err
-	}
-	snap.Tasks = append(snap.Tasks, t)
-	e.TaskID = t.ID
-	addChange(e, "task", t.ID, nil, t)
-	return t, nil
-}
-
-func changeTask(snap *store.Snapshot, c Command, now string, e *store.Event) (any, error) {
-	t, err := task(snap, c.TaskID)
-	if err != nil {
-		return nil, err
-	}
-	p, err := project(snap, t.ProjectID)
-	if err != nil {
-		return nil, err
-	}
-	if err := writable(p); err != nil {
-		return nil, err
-	}
-	if c.Action == Transition {
-		current, submitted := snap.CurrentResultID(t.ID)
-		expected := ""
-		if c.ExpectedResultID != nil {
-			expected = *c.ExpectedResultID
-		}
-		if (submitted && (c.ExpectedResultID == nil || *c.ExpectedResultID != current)) || (!submitted && expected != "") {
-			return nil, domain.Conflict("current task result changed")
-		}
-	}
-	if err := domain.CheckVersion(c.ExpectedVersion, t.Version); err != nil {
-		return nil, err
-	}
-	before := *t
-	e.ProjectID = p.ID
-	if c.Action == EditTask {
-		if c.Title != nil {
-			t.Title = *c.Title
-		}
-		if c.Description != nil {
-			t.Description = *c.Description
-		}
-		if c.AcceptanceCriteria != nil {
-			t.AcceptanceCriteria = *c.AcceptanceCriteria
-		}
-		if err := validateTask(*t); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := transition(snap, p, t, c, now, e); err != nil {
-			return nil, err
-		}
-	}
-	if *t != before {
-		t.Version++
-		t.UpdatedAt = now
-		addChange(e, "task", t.ID, before, *t)
-	}
-	return *t, nil
-}
-
-func transition(snap *store.Snapshot, p *domain.Project, t *domain.Task, c Command, now string, e *store.Event) error {
-	// An already achieved state is a no-op, but still requires current versions.
-	if t.State == domain.Queued {
-		if err := domain.CheckVersion(c.ExpectedQueueVersion, p.QueueVersion); err != nil {
-			return err
-		}
-	}
-	if t.State == c.State {
-		return nil
-	}
-	if !domain.CanTransition(t.State, c.State) {
-		return domain.Conflict("invalid manual transition")
-	}
-	if c.State == domain.InProgress {
-		queue := snap.Queues[p.ID]
-		if len(queue) == 0 || queue[0] != t.ID {
-			return domain.Conflict("only the queue head can start")
-		}
-		for _, other := range snap.Tasks {
-			if other.ProjectID == p.ID && other.State == domain.InProgress {
-				return domain.Conflict("project already has a current task")
-			}
-		}
-	}
-	if t.State == domain.Queued {
-		oldQueue := slices.Clone(snap.Queues[p.ID])
-		queue := snap.Queues[p.ID]
-		index := slices.Index(queue, t.ID)
-		if index < 0 {
-			return domain.Conflict("queued task is missing from queue")
-		}
-		snap.Queues[p.ID] = append(queue[:index:index], queue[index+1:]...)
-		bumpQueue(p, now, e, oldQueue, snap.Queues[p.ID])
-	}
-	t.State = c.State
-	return nil
-}
-
-func replaceQueue(snap *store.Snapshot, c Command, now string, e *store.Event) (any, error) {
-	p, err := project(snap, c.ProjectID)
-	if err != nil {
-		return nil, err
-	}
-	if err := writable(p); err != nil {
-		return nil, err
-	}
-	if err := domain.CheckVersion(c.ExpectedQueueVersion, p.QueueVersion); err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	for _, id := range c.TaskIDs {
-		if seen[id] {
-			return nil, domain.Invalid("duplicate queue task")
-		}
-		seen[id] = true
-		t, err := task(snap, id)
-		if err != nil {
-			return nil, err
-		}
-		if t.ProjectID != p.ID || (t.State != domain.Backlog && t.State != domain.Queued) {
-			return nil, domain.Conflict("queue contains an ineligible task")
-		}
-	}
-	oldQueue := snap.Queues[p.ID]
-	if !slices.Equal(oldQueue, c.TaskIDs) {
-		for i := range snap.Tasks {
-			t := &snap.Tasks[i]
-			if t.ProjectID != p.ID {
-				continue
-			}
-			before := *t
-			if seen[t.ID] {
-				t.State = domain.Queued
-			} else if t.State == domain.Queued {
-				t.State = domain.Backlog
-			}
-			if *t != before {
-				t.Version++
-				t.UpdatedAt = now
-				addChange(e, "task", t.ID, before, *t)
-			}
-		}
-		snap.Queues[p.ID] = append([]string{}, c.TaskIDs...)
-		bumpQueue(p, now, e, oldQueue, snap.Queues[p.ID])
-	}
-	return struct {
-		ProjectID    string   `json:"project_id"`
-		QueueVersion int64    `json:"queue_version"`
-		TaskIDs      []string `json:"task_ids"`
-	}{p.ID, p.QueueVersion, snap.Queues[p.ID]}, nil
-}
-
-func bumpQueue(p *domain.Project, now string, e *store.Event, before, after []string) {
-	old := *p
-	p.QueueVersion++
-	p.UpdatedAt = now
-	addChange(e, "project", p.ID, old, *p)
-	addChange(e, "queue", p.ID, map[string]any{"task_ids": before}, map[string]any{"task_ids": after})
 }
 
 // Audit only changed fields (including versions), never filesystem content.

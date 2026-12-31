@@ -381,9 +381,6 @@ func assertChainProgressAndPostCloseValidatorsV071(t *testing.T, s *Store, reqID
 	if err := validateClosedRequestReviewTx(ctx, tx, reqID, wsBaseRev, rev, cards); err != nil {
 		t.Fatalf("delivery_policy validator MUST accept closed chain review: %v", err)
 	}
-	if _, err := loadPassingClosedRequestReviewTx(ctx, tx, reqID, wsBaseRev, rev, cards); err != nil {
-		t.Fatalf("delivery_groups validator MUST accept closed chain review: %v", err)
-	}
 }
 
 func mustFinishReviewV071(t *testing.T, s *Store, projID, reviewID string, fin ReviewFinish) {

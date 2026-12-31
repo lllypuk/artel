@@ -223,7 +223,6 @@ func seedV34DaemonCompatibilityFixture(t *testing.T, dbPath, repoDir string) (st
 	}
 	if _, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects", Hash: proj.ID}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, proj)
-		snap.Queues[proj.ID] = []string{}
 		return store.Result{Status: 200, Body: []byte(`{}`)}, &store.Event{Action: "project.create", ProjectID: proj.ID, Timestamp: proj.CreatedAt, Changes: []store.Change{}}, nil
 	}); err != nil {
 		t.Fatal(err)

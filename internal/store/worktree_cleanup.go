@@ -138,20 +138,6 @@ func evaluateWorkspaceStoreCleanupBlockersTx(
 	if activeExec {
 		reasons = append(reasons, "active_execution")
 	}
-	inDeliveryGroup, err := requestReferencedByOpenDeliveryGroupTx(ctx, tx, requestID)
-	if err != nil {
-		return nil, err
-	}
-	if inDeliveryGroup {
-		reasons = append(reasons, "referenced_by_delivery_group")
-	}
-	inMergeTrain, err := requestReferencedByActiveMergeTrainTx(ctx, tx, requestID)
-	if err != nil {
-		return nil, err
-	}
-	if inMergeTrain {
-		reasons = append(reasons, "referenced_by_merge_train")
-	}
 	slices.Sort(reasons)
 	return slices.Compact(reasons), nil
 }
@@ -183,62 +169,6 @@ func requestHasActiveExecutionForCleanupTx(ctx context.Context, tx *sql.Tx, requ
 		}
 	}
 	return false, nil
-}
-
-func requestReferencedByActiveMergeTrainTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
-	exists, err := hasTable(ctx, tx, "merge_train_items")
-	if err != nil || !exists {
-		return false, err
-	}
-	var busy bool
-	err = tx.QueryRowContext(ctx,
-		`SELECT EXISTS(
-			SELECT 1 FROM merge_train_items m
-			WHERE m.state NOT IN ('merged','cancelled')
-			  AND (m.current_request_id=?
-			       OR EXISTS(SELECT 1 FROM merge_train_revisions r WHERE r.item_id=m.id AND r.request_id=?))
-		)`,
-		requestID, requestID,
-	).Scan(&busy)
-	return busy, err
-}
-
-func requestReferencedByOpenDeliveryGroupTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
-	exists, err := hasTable(ctx, tx, "delivery_group_members")
-	if err != nil || !exists {
-		return false, err
-	}
-	var count int
-	// A delivery unit is settled only when merge_target_branch succeeded AND no
-	// delivery action on that unit remains in_progress or unknown.
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_group_members m
- JOIN delivery_groups g ON g.id=m.group_id
- WHERE m.request_id=?
- AND EXISTS(
-  SELECT 1 FROM delivery_units u WHERE u.group_id=g.id
-  AND (
-   NOT EXISTS(
-    SELECT 1 FROM delivery_unit_deliveries d
-    WHERE d.unit_id=u.id AND d.action='merge_target_branch' AND d.state='succeeded'
-   )
-   OR EXISTS(
-    SELECT 1 FROM delivery_unit_deliveries d
-    WHERE d.unit_id=u.id AND d.state IN ('in_progress','unknown')
-   )
-  )
- )`, requestID).Scan(&count)
-	if err != nil {
-		return false, err
-	}
-	if count > 0 {
-		return true, nil
-	}
-	// Also treat a group that has not yet been partitioned into units as active.
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_group_members m
- JOIN delivery_groups g ON g.id=m.group_id
- WHERE m.request_id=?
- AND NOT EXISTS(SELECT 1 FROM delivery_units u WHERE u.group_id=g.id)`, requestID).Scan(&count)
-	return count > 0, err
 }
 
 // BeginWorktreeCleanup durably marks a ready worktree as 'cleaning' bound to

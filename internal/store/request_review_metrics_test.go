@@ -26,7 +26,6 @@ func openMetricsReviewBoard(t *testing.T, path string) *reviewStoreBoard {
 	}
 	_, err = s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
-		snap.Queues[p.ID] = []string{}
 		return Result{Status: 201, Body: []byte(`{}`)}, &Event{Action: "seed", ProjectID: p.ID, Timestamp: "2026-12-15T00:00:00Z", Changes: []Change{}}, nil
 	})
 	if err != nil {

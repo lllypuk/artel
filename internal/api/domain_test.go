@@ -13,9 +13,26 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
+
+func eventProject(t *testing.T, s *store.Store) string {
+	t.Helper()
+	name, root := "Project", t.TempDir()
+	result, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{Action: app.CreateProject, Name: &name, RootPath: &root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		ID string `json:"id"`
+	}
+	if err = json.Unmarshal(result.Body, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.ID
+}
 
 func fixture(t *testing.T) (*store.Store, http.Handler) {
 	t.Helper()
@@ -43,7 +60,7 @@ func request(t *testing.T, h http.Handler, method, path, body, key string, statu
 	return w.Body.Bytes()
 }
 
-func TestManualWorkflow(t *testing.T) {
+func TestProjectWorkflow(t *testing.T) {
 	s, h := fixture(t)
 	body, _ := json.Marshal(map[string]any{"name": "Проект", "root_path": t.TempDir()})
 	key := uuid.NewV4().String()
@@ -56,30 +73,18 @@ func TestManualWorkflow(t *testing.T) {
 	}
 	_ = json.Unmarshal(pbody, &p)
 	request(t, h, "POST", "/v1/projects", `{}`, key, 409)
-	tdata := request(t, h, "POST", "/v1/projects/"+p.ID+"/tasks", `{"title":"Task"}`, uuid.NewV4().String(), 201)
-	var task struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(tdata, &task)
-	request(t, h, "PATCH", "/v1/tasks/"+task.ID, `{"title":"Edited","expected_version":1}`, uuid.NewV4().String(), 200)
-	request(t, h, "PATCH", "/v1/tasks/"+task.ID, `{"title":"Stale","expected_version":1}`, uuid.NewV4().String(), 409)
-	q := `/v1/projects/` + p.ID + `/queue`
-	request(t, h, "PUT", q, `{"task_ids":["`+task.ID+`"],"expected_queue_version":1}`, uuid.NewV4().String(), 200)
-	request(t, h, "POST", "/v1/tasks/"+task.ID+"/transition", `{"state":"in_progress","expected_version":3,"expected_queue_version":2}`, uuid.NewV4().String(), 200)
-	request(t, h, "POST", "/v1/tasks/"+task.ID+"/transition", `{"state":"done","expected_version":4}`, uuid.NewV4().String(), 200)
-	request(t, h, "PATCH", "/v1/projects/"+p.ID, `{"archived":true,"expected_version":1}`, uuid.NewV4().String(), 200)
-	request(t, h, "POST", "/v1/projects/"+p.ID+"/tasks", `{"title":"Denied"}`, uuid.NewV4().String(), 409)
+	request(t, h, "PATCH", "/v1/projects/"+p.ID, `{"name":"Edited","expected_version":1}`, uuid.NewV4().String(), 200)
+	request(t, h, "PATCH", "/v1/projects/"+p.ID, `{"name":"Stale","expected_version":1}`, uuid.NewV4().String(), 409)
+	request(t, h, "PATCH", "/v1/projects/"+p.ID, `{"archived":true,"expected_version":2}`, uuid.NewV4().String(), 200)
+	request(t, h, "PATCH", "/v1/projects/"+p.ID, `{"name":"Denied","expected_version":3}`, uuid.NewV4().String(), 409)
 	snap, err := s.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.EventSeq != 7 {
+	if snap.EventSeq != 3 {
 		t.Fatalf("seq %d", snap.EventSeq)
 	}
 	request(t, h, "GET", "/v1/snapshot", "", "", 200)
-	request(t, h, "GET", "/v1/events?instance_id="+snap.InstanceID+"&after=0&limit=1", "", "", 200)
-	request(t, h, "GET", "/v1/events?instance_id="+uuid.NewV4().String()+"&after=0", "", "", 409)
-	request(t, h, "GET", "/v1/events?instance_id="+snap.InstanceID+"&after=999", "", "", 409)
 }
 
 func TestInvalidMutations(t *testing.T) {
@@ -88,9 +93,7 @@ func TestInvalidMutations(t *testing.T) {
 		t.Run(body, func(t *testing.T) { request(t, h, "POST", "/v1/projects", body, uuid.NewV4().String(), 400) })
 	}
 	request(t, h, "POST", "/v1/projects", `{"name":"x","root_path":"/"}`, "", 400)
-	request(t, h, "PATCH", "/v1/tasks/"+uuid.NewV4().String(), `{"title":"x"}`, uuid.NewV4().String(), 400)
-	request(t, h, "PUT", "/v1/projects/"+uuid.NewV4().String()+"/queue", `{"expected_queue_version":1}`, uuid.NewV4().String(), 400)
-	request(t, h, "GET", "/v1/events?after=-1", "", "", 400)
+	request(t, h, "PATCH", "/v1/projects/"+uuid.NewV4().String(), `{"name":"x"}`, uuid.NewV4().String(), 400)
 }
 
 func TestProjectReviewModeHTTPAndSnapshot(t *testing.T) {

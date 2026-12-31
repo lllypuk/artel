@@ -324,7 +324,6 @@ func seedUniqueAttachProject(t *testing.T, s *Store) domain.Project {
 	}
 	if _, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String(), Method: "fixture", Path: "fixture", Hash: p.ID}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
-		snap.Queues[p.ID] = []string{}
 		return Result{Status: 201, Body: []byte(`{}`)}, &Event{Action: "project.create", ProjectID: p.ID, Timestamp: now, Changes: []Change{}}, nil
 	}); err != nil {
 		t.Fatal(err)

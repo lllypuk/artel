@@ -9,18 +9,3 @@ Run `make test-notifications-e2e` for the owner event stream and passive `agterm
 Run `make test-callbacks-e2e` for the Epic 4b post-turn initiator callback receiver (`artelctl callbacks`) against an isolated daemon, loopback SSE proxy, and fake Codex App Server over Unix WebSocket (no real Codex or live chats). It verifies connect-time support diagnostics (exit `3` on unsupported client, non-WebSocket socket, or missing `thread/read`), active-turn `session_busy` deferral until turn end, `thread/resume(excludeTurns:true)` + `turn/start` with zero permission overrides and zero canary/secret/path leakage, strict separation of `accepted_at` / `processing_confirmed_at` / `replied_at` with computed `timing`, lost-confirmation idempotent replay and duplicate rejection, SSE disconnect + receiver restart deduplication, client close/disconnect and reconnect during `request_completed` (`callbacks details --format text` matching `requests result --format text`), post-`turn/start` drop (`unknown`/`transport_disconnected`) and daemon `SIGKILL` (`unknown`/`daemon_restart`) without blind auto-retries, auth boundaries, and untouched passive `agterm` `notify_only` bindings. [Architecture and closed-pilot guide](../../docs/architecture/20261215-initiator-callback-receiver.md).
 
 Run `make test-tui-e2e` for the Epic 9 step 1 read-only multi-project TUI (`arteltui`) running in a real Linux PTY against an isolated `arteld` and deterministic fixture ACP agents. It verifies simultaneous cross-project visibility (active development in one project, owner question with options and recommendation in a second, empty active project, blocked setup in a fourth, visible queue, and default-collapsed completed requests), keyboard navigation into questions/blockers/linked request details/cards/summary and context-preserving return, live resize handling (`SIGWINCH`), automatic live refresh after an external `artelctl requests answer` without losing the selected request in the feed, neutralization of injected terminal escape sequences and zero secret leakage, and clean exit restoring TTY `termios` and alternate screen without affecting the running daemon queue. [Build, run, and controls](../../docs/development.md#read-only-multi-project-tui-arteltui).
-
-Run `make test-e2e` with the pinned observer dependencies installed. The runner builds the daemon and CLI and exercises them through verified HTTPS and a real Pi PTY with a deterministic local provider. Fixtures own their processes, use private temporary directories and have bounded deadlines. The negative observer run checks cleanup after an intentional failure.
-
-The independent owner HTTP oracle checks candidate/bound identities and activity,
-working/overlapping tools/UI wait/settled, daemon SIGKILL/restart, offline latest-state
-catch-up, same-runtime reconnect, fork/new/reload without inherited binding, explicit
-rebind, Pi SIGKILL to stale, old-generation rejection, prune/restart retirement,
-revocation and database replacement with the same credential verifier. A private
-Unix forwarding fixture loses an accepted report ACK; the real bridge's identical
-retry is observed as duplicate. A second wire-level duplicate preserves last_seen.
-The real 8-payload and 1024-identity quotas are exhausted via HTTP, then CLI
-provisions a new credential for an explicit bind and revocation of the old one.
-A populated manual snapshot (tasks, queue, versions, event cursor) is unchanged.
-
-The delivery and owner-question scenarios use the same headless interfaces. The result scenario commissions one task, submits local Git candidates with the CLI and attaches a synthetic review.

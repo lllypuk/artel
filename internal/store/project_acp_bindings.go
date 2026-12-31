@@ -296,6 +296,42 @@ func loadProjectTx(ctx context.Context, tx *sql.Tx, projectID string) (domain.Pr
 }
 
 func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID string) error {
+	hasMT, err := hasTable(ctx, tx, "merge_train_items")
+	if err != nil {
+		return err
+	}
+	hasResearchAttempts, err := hasTable(ctx, tx, "request_research_attempts")
+	if err != nil {
+		return err
+	}
+	hasWorkRequests, err := hasTable(ctx, tx, "work_requests")
+	if err != nil {
+		return err
+	}
+	workRequestsQuery := "SELECT count(*) FROM work_requests r WHERE r.project_id=? AND coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected')"
+	acpPendingCond := "coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected') AND (a.wake > a.consumed OR a.directed != 0)"
+	bgOpsQuery := "SELECT count(*) FROM background_operations WHERE project_id=? AND state IN ('queued','setup','running')"
+	if hasMT {
+		workRequestsQuery += " AND NOT " + legacyFrozenMergeTrainTodoSQL
+		acpPendingCond = "coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected') AND NOT " + legacyFrozenMergeTrainTodoSQL + " AND (a.wake > a.consumed OR a.directed != 0)"
+		if hasResearchAttempts && hasWorkRequests {
+			bgOpsQuery = `SELECT count(*) FROM background_operations bo
+ WHERE bo.project_id=?
+  AND (
+   bo.state IN ('setup','running')
+   OR (
+    bo.state='queued'
+    AND NOT EXISTS (
+     SELECT 1 FROM request_research_attempts ra
+     JOIN work_requests r ON r.id=ra.request_id
+     WHERE ra.operation_id=bo.id
+      AND bo.kind='request_research'
+      AND ` + legacyFrozenMergeTrainTodoSQL + `
+    )
+   )
+  )`
+		}
+	}
 	checks := []struct {
 		table   string
 		query   string
@@ -303,7 +339,7 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
 	}{
 		{
 			table:   "work_requests",
-			query:   "SELECT count(*) FROM work_requests WHERE project_id=? AND coalesce(json_extract(record,'$.state'),'') NOT IN ('done','closed_external','rejected')",
+			query:   workRequestsQuery,
 			message: "project has open work requests; finish or close existing autonomous queue before attaching ACP profiles",
 		},
 		{
@@ -313,10 +349,7 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
  WHERE r.project_id=?
   AND (
    a.phase IN ('setup','running')
-   OR (
-    coalesce(json_extract(r.record,'$.state'),'') NOT IN ('done','closed_external','rejected')
-    AND (a.wake > a.consumed OR a.directed != 0)
-   )
+   OR (` + acpPendingCond + `)
   )`,
 			message: "project has pending or active ACP assignments; resolve existing queue before attaching ACP profiles",
 		},
@@ -327,7 +360,7 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
 		},
 		{
 			table:   "background_operations",
-			query:   "SELECT count(*) FROM background_operations WHERE project_id=? AND state IN ('queued','setup','running')",
+			query:   bgOpsQuery,
 			message: "project has queued or active background operations; resolve existing queue before modifying ACP profiles",
 		},
 		{
@@ -353,11 +386,6 @@ func ensureNoOpenAutonomousWorkTx(ctx context.Context, tx *sql.Tx, projectID str
 			table:   "project_smoke_runs",
 			query:   "SELECT count(*) FROM project_smoke_runs WHERE project_id=? AND state='in_progress'",
 			message: "project has an active smoke check in progress; wait for completion before modifying ACP profiles",
-		},
-		{
-			table:   "merge_train_items",
-			query:   "SELECT count(*) FROM merge_train_items WHERE project_id=? AND state NOT IN ('merged','cancelled')",
-			message: "project has active merge train items; finish or cancel them before modifying ACP profiles",
 		},
 	}
 	for _, chk := range checks {

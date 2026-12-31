@@ -8,7 +8,6 @@ import (
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
-	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -18,12 +17,7 @@ func TestRequestCallbacksAPILifecycleAndAuthBoundaries(t *testing.T) {
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
 
-	obsToken := strings.Repeat("b", 64)
-	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
-		ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Obs", Verifier: local.TokenVerifier(obsToken),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	foreignToken := strings.Repeat("b", 64)
 	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
 		"project_id": f.project, "goal": "Callback API lifecycle",
 	}, 200))
@@ -48,7 +42,7 @@ func TestRequestCallbacksAPILifecycleAndAuthBoundaries(t *testing.T) {
 	badCreds := []app.RequestCredential{
 		{},
 		{Token: "wrong"},
-		{Token: obsToken},
+		{Token: foreignToken},
 		coord,
 		dev,
 		{Token: f.owner.Token, Participant: "coordinator"},

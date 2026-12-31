@@ -56,7 +56,6 @@ PACKAGE_PRIORITY = {
 HEAVY_TEST_HINTS = {
     "TestReviewFlowDependenciesReadyDenseDAGAndCycles",
     "TestMetricsReviewFlowDenseDAGAndCycleRejection",
-    "TestObserverQuotasAuditAndRetirementBounds",
     "TestV34ToV35RejectsIncompatibleLegacyEpicDataFailClosed",
     "TestV35ReopenRejectsTamperedLegacyEpicData",
     "TestHandoffRecoveryWorkerRejectsStopTransitionAndCardMismatch",

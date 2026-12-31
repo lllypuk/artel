@@ -240,7 +240,6 @@ func TestProjectAttachmentServiceZeroToActiveAndMidTurnWithoutRestart(t *testing
 	}
 	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
 	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, runtime)
-	checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(f.s, runtime)
 	attachSvc := app.NewProjectAttachmentService(f.s, runtime, readiness, paths, instance, nil)
 
 	probes := installAttachMidTurnFakeACP(t, f.s)
@@ -270,8 +269,9 @@ func TestProjectAttachmentServiceZeroToActiveAndMidTurnWithoutRestart(t *testing
 		DeliveryChecks:        &app.AttachProfileSelection{Name: "checks", Version: cat.checks.Version()},
 		MaxConcurrentRequests: 1,
 	})
-	if !receiptA.CreatedProject || receiptA.HeadRevision != shaA || !checkRunner.HasProjectCheck(receiptA.Project.ID) {
-		t.Fatalf("unexpected receiptA: %+v", receiptA)
+	_, hasChecksA := runtime.Snapshot().DeliveryChecks[receiptA.Project.ID]
+	if !receiptA.CreatedProject || receiptA.HeadRevision != shaA || !hasChecksA {
+		t.Fatalf("unexpected receiptA: %+v hasChecks=%v", receiptA, hasChecksA)
 	}
 	if repA, err := readiness.Check(t.Context(), receiptA.Project.ID); err != nil || !repA.Ready || !repA.Configured.RevmuxConfigured {
 		t.Fatalf("expected A ready immediately after attach, got %+v err=%v", repA, err)

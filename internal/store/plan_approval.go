@@ -119,6 +119,11 @@ func enqueueRequestResearchWithIDTx(
 	expectedVersion int64,
 	revisionNote, now string,
 ) error {
+	if frozen, err := isFrozenLegacyMergeTrainTodoTx(ctx, tx, requestID); err != nil {
+		return err
+	} else if frozen {
+		return domain.Conflict(legacyFrozenMergeTrainConflictMessage)
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO background_operations(
  id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at
 ) VALUES(?,?,?,?,'queued','','',`+nextProjectQueueTurnSQL+`,?,?)`,
@@ -141,6 +146,11 @@ func claimRequestResearchCandidateTx(
 	projectID, opID, requestID string,
 	now time.Time,
 ) (*ClaimedRequestResearch, error) {
+	if frozen, err := isFrozenLegacyMergeTrainTodoTx(ctx, tx, requestID); err != nil {
+		return nil, err
+	} else if frozen {
+		return nil, nil
+	}
 	nowStr := now.UTC().Format(time.RFC3339Nano)
 	claim := uuid.NewV4().String()
 	res, err := tx.ExecContext(ctx, `UPDATE background_operations

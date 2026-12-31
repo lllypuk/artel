@@ -833,7 +833,7 @@ func isAssignmentQueued(
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || req.PlanApprovalPending() || reqBlocked[a.RequestID] || ds.hardPaused[a.RequestID] {
+	if !req.HasSupportedProtocol() || domain.IsRequestClosed(req.State) || req.PlanApprovalPending() || reqBlocked[a.RequestID] || ds.hardPaused[a.RequestID] || ds.frozenMT[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {

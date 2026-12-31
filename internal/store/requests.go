@@ -539,7 +539,7 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 		if waitingDep, err := hasUnmergedMergeTrainDependenciesTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return RequestMutationPlan{}, err
 		} else if waitingDep {
-			return RequestMutationPlan{}, domain.Conflict("request waits for predecessor merge train item to merge into target branch")
+			return RequestMutationPlan{}, domain.Conflict(legacyFrozenMergeTrainConflictMessage)
 		}
 		return RequestMutationPlan{
 			NeedsWorkspaceOp: true,
@@ -1128,7 +1128,7 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		if waitingDep, err := hasUnmergedMergeTrainDependenciesTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return nil, err
 		} else if waitingDep {
-			return nil, domain.Conflict("request waits for predecessor merge train item to merge into target branch")
+			return nil, domain.Conflict(legacyFrozenMergeTrainConflictMessage)
 		}
 		ws, err := t.loadOptionalWorkspace()
 		if err != nil {
@@ -1336,9 +1336,6 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 		return nil, err
 	}
 	if err := t.recordFlowLocalClose(in.Revision); err != nil {
-		return nil, err
-	}
-	if err := syncMergeTrainOnRequestClosedTx(t.ctx, t.tx, t.RequestID, in.Revision, t.now); err != nil {
 		return nil, err
 	}
 	shortID, err := lookupRequestNumberTx(t.ctx, t.tx, t.RequestID)

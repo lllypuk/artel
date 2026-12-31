@@ -2,26 +2,6 @@ package domain
 
 import "testing"
 
-func TestTransitionTable(t *testing.T) {
-	states := []State{Backlog, Queued, InProgress, Done, Cancelled}
-	allowed := map[[2]State]bool{
-		{Queued, InProgress}: true, {InProgress, Done}: true,
-		{InProgress, Backlog}: true, {Backlog, Cancelled}: true,
-		{Queued, Cancelled}: true, {InProgress, Cancelled}: true,
-		{Done, Backlog}: true, {Cancelled, Backlog}: true,
-	}
-	for _, from := range states {
-		for _, to := range states {
-			if got := CanTransition(from, to); got != allowed[[2]State{from, to}] {
-				t.Errorf("%s -> %s = %v", from, to, got)
-			}
-		}
-	}
-	if CanTransition(State("invalid"), Backlog) {
-		t.Fatal("invalid state accepted")
-	}
-}
-
 func TestCardTransitionMatrix(t *testing.T) {
 	stages := []string{"planned", "development", "review", "testing", "pull_request", "release", "done"}
 	devAllowed := map[[2]string]bool{

@@ -53,6 +53,14 @@ func buildV12Database(t *testing.T, path string) Snapshot {
 func TestRequestReviewsMigrationV12ToV13AndRollback(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v12.sqlite")
 	before := buildV12Database(t, path)
+	preDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeLegacy := legacyTaskQueueDump(t, preDB)
+	if err := preDB.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	orig := requestReviewsSchema
 	requestReviewsSchema = orig + "\nTHIS IS AN INJECTED REVIEW UPGRADE ERROR;"
@@ -74,6 +82,9 @@ func TestRequestReviewsMigrationV12ToV13AndRollback(t *testing.T) {
 	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name='request_reviews'").Scan(&hasTable); err != nil || hasTable != 0 {
 		t.Fatalf("partial request_reviews table left behind: count=%d err=%v", hasTable, err)
 	}
+	if afterRollback := legacyTaskQueueDump(t, db); string(beforeLegacy) != string(afterRollback) {
+		t.Fatalf("legacy tasks/queue mutated on rollback:\nbefore=%s\nafter=%s", beforeLegacy, afterRollback)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +97,9 @@ func TestRequestReviewsMigrationV12ToV13AndRollback(t *testing.T) {
 	after, err := upgraded.Snapshot(t.Context())
 	if err != nil || len(after.Projects) != len(before.Projects) || after.Projects[0].EffectiveReviewMode() != domain.ReviewModeCoordinator {
 		t.Fatalf("unexpected migrated snapshot: %+v %v", after, err)
+	}
+	if afterUpgrade := legacyTaskQueueDump(t, upgraded.db); string(beforeLegacy) != string(afterUpgrade) {
+		t.Fatalf("legacy tasks/queue mutated on upgrade:\nbefore=%s\nafter=%s", beforeLegacy, afterUpgrade)
 	}
 	mode, err := upgraded.ProjectReviewMode(t.Context(), before.Projects[0].ID)
 	if err != nil || mode != domain.ReviewModeCoordinator {
@@ -113,7 +127,6 @@ func newReviewStoreBoard(t *testing.T, mode domain.ReviewMode) *reviewStoreBoard
 	}
 	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
-		snap.Queues[p.ID] = []string{}
 		return Result{Status: 201, Body: []byte(`{}`)}, &Event{Action: "seed", ProjectID: p.ID, Timestamp: "2026-12-13T00:00:00Z", Changes: []Change{}}, nil
 	})
 	if err != nil {

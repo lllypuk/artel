@@ -23,6 +23,7 @@ func TestResultsV4UpgradePreservesDomainAndRollsBackFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	beforeLegacy := legacyTaskQueueDump(t, db)
 	for _, migration := range []string{observerSchema, deliverySchema, questionsSchema} {
 		if _, err := db.ExecContext(t.Context(), migration); err != nil {
 			t.Fatal(err)
@@ -52,6 +53,7 @@ func TestResultsV4UpgradePreservesDomainAndRollsBackFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	afterLegacy := legacyTaskQueueDump(t, db)
 	var version, tables int
 	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
@@ -59,16 +61,16 @@ func TestResultsV4UpgradePreservesDomainAndRollsBackFailure(t *testing.T) {
 	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name IN ('task_results','current_task_results','task_reviews')").Scan(&tables); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 || tables != 0 || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(events, afterEvents) || string(receipts) != string(receiptDump(t, old)) {
+	if version != 4 || tables != 0 || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(events, afterEvents) || string(receipts) != string(receiptDump(t, old)) || string(beforeLegacy) != string(afterLegacy) {
 		t.Fatal("partial results migration committed")
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertResultsV4Recovery(t, path, before)
+	assertResultsV4Recovery(t, path, before, beforeLegacy)
 }
 
-func assertResultsV4Recovery(t *testing.T, path string, before Snapshot) {
+func assertResultsV4Recovery(t *testing.T, path string, before Snapshot, beforeLegacy []byte) {
 	t.Helper()
 	s, err := Open(t.Context(), path)
 	if err != nil {
@@ -78,6 +80,9 @@ func assertResultsV4Recovery(t *testing.T, path string, before Snapshot) {
 	migrated, err := s.Snapshot(t.Context())
 	if err != nil || !reflect.DeepEqual(before, migrated) {
 		t.Fatalf("v4 domain changed: %v", err)
+	}
+	if afterLegacy := legacyTaskQueueDump(t, s.db); string(beforeLegacy) != string(afterLegacy) {
+		t.Fatalf("legacy tasks/queue mutated on upgrade:\nbefore=%s\nafter=%s", beforeLegacy, afterLegacy)
 	}
 	var version int
 	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
@@ -99,9 +104,22 @@ func TestCurrentReviewIndexUpgradesV5(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	_, task := seed(t, s)
-	result := mustSubmitResult(t, s, task.ID, resultMutation("/v5-submit"), submitInput(resultRepoA, resultHeadA, ""))
-	review := mustAttachReview(t, s, task.ID, result.ID, resultMutation("/v5-review"), reviewInput(result, "v5"))
+	p, _ := seed(t, s)
+	taskID := uuid.NewV4().String()
+	resultID := uuid.NewV4().String()
+	reviewID := uuid.NewV4().String()
+	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO tasks(id,project_id,state,record) VALUES(?,?,'backlog','{}')", taskID, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO task_results(id,task_id,repo,base_sha,head_sha,record) VALUES(?,?,'/repo',?,?,'{}')", resultID, taskID, strings.Repeat("a", 40), strings.Repeat("b", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO current_task_results(task_id,result_id) VALUES(?,?)", taskID, resultID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO task_reviews(id,task_id,result_id,repo,revmux_task,run,payload_hash,record) VALUES(?,?,?,'/repo','t','r1','h1','{}')", reviewID, taskID, resultID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.db.ExecContext(t.Context(), "DROP INDEX task_reviews_current_candidate; DROP TABLE legacy_request_epic_keys; PRAGMA user_version=5;"); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +136,7 @@ func TestCurrentReviewIndexUpgradesV5(t *testing.T) {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	rows, err := reopened.db.QueryContext(t.Context(), `EXPLAIN QUERY PLAN SELECT id FROM task_reviews
-		WHERE task_id=? AND result_id=? AND rowid>? ORDER BY rowid LIMIT ?`, task.ID, result.ID, 0, 21)
+		WHERE task_id=? AND result_id=? AND rowid>? ORDER BY rowid LIMIT ?`, taskID, resultID, 0, 21)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,11 +153,10 @@ func TestCurrentReviewIndexUpgradesV5(t *testing.T) {
 	if err := rows.Err(); err != nil || len(plans) != 1 || !strings.Contains(plans[0], "USING INDEX task_reviews_current_candidate") {
 		t.Fatalf("expected ordered candidate index search, got %v: %v", plans, err)
 	}
-	page, err := reopened.CurrentTaskReviews(t.Context(), task.ID, "", 20)
-	if err != nil {
-		t.Fatal(err)
+	var gotReviewID string
+	if err := reopened.db.QueryRowContext(t.Context(), "SELECT id FROM task_reviews WHERE task_id=? AND result_id=?", taskID, resultID).Scan(&gotReviewID); err != nil || gotReviewID != reviewID {
+		t.Fatalf("expected preserved legacy task_reviews row %s, got %s err=%v", reviewID, gotReviewID, err)
 	}
-	requireCurrentReviewPage(t, page, result.ID, review.ID, false)
 }
 
 func TestFailedMigrationRollsBackDDL(t *testing.T) {

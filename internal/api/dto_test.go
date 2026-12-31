@@ -6,27 +6,21 @@ import (
 	"uuid"
 )
 
-func TestWireSnapshotAndAuditDoNotLeakStorageShapes(t *testing.T) {
+func TestWireSnapshotDoesNotLeakStorageShapes(t *testing.T) {
 	s, h := fixture(t)
 	p := eventProject(t, s)
 	var snap snapshotDTO
 	if err := json.Unmarshal(request(t, h, "GET", "/v1/snapshot", "", "", 200), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Queues) != 1 || snap.Queues[0].ProjectID != p || snap.Queues[0].QueueVersion != 1 || snap.Queues[0].TaskIDs == nil {
-		t.Fatalf("queue DTO: %+v", snap.Queues)
+	if snap.InstanceID == "" || snap.EventSeq != 1 || len(snap.Projects) != 1 || snap.Projects[0].ID != p {
+		t.Fatalf("snapshot DTO: %+v", snap)
 	}
 	request(t, h, "PATCH", "/v1/projects/"+p, `{"name":"Next name","expected_version":1}`, uuid.NewV4().String(), 200)
-	var page historyDTO
-	if err := json.Unmarshal(request(t, h, "GET", "/v1/events?instance_id="+snap.InstanceID+"&after=1", "", "", 200), &page); err != nil {
+	if err := json.Unmarshal(request(t, h, "GET", "/v1/snapshot", "", "", 200), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Events) != 1 {
-		t.Fatal("missing audit")
-	}
-	e := page.Events[0]
-	key := "project:" + p
-	if e.Before[key]["name"] != "Project" || e.After[key]["name"] != "Next name" || e.Before[key]["version"] != float64(1) || e.After[key]["version"] != float64(2) {
-		t.Fatalf("wrong audit DTO: %+v", e)
+	if snap.EventSeq != 2 || len(snap.Projects) != 1 || snap.Projects[0].Name != "Next name" || snap.Projects[0].Version != 2 {
+		t.Fatalf("updated snapshot DTO: %+v", snap)
 	}
 }

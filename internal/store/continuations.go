@@ -128,8 +128,9 @@ ALTER TABLE request_workspaces_v40_new RENAME TO request_workspaces;
 }
 
 // RequestPinnedBase returns the pinned base revision and canonical Git common
-// directory for a follow-up request so worktree preparation branches strictly
-// from the parent's verified result.revision instead of current project HEAD.
+// directory for requestID in precedence order: continuation parent pin,
+// already-bound request_workspaces base (preserving predecessor-aware bases on
+// started requests during plan reapproval), and creation-time pinned base.
 func (s *Store) RequestPinnedBase(ctx context.Context, requestID string) (baseRev, repoCommonDir string, pinned bool, err error) {
 	if !observerUUID(requestID) {
 		return "", "", false, domain.Invalid("canonical request UUID required")
@@ -151,23 +152,17 @@ func (s *Store) RequestPinnedBase(ctx context.Context, requestID string) (baseRe
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, err
 	}
-	// Fallback 1: if this request is queued on a task merge train with
-	// confirmed merged predecessors, never override predecessor ancestry with a
-	// create-time pin. Single predecessor returns directly; multiple distinct
-	// predecessors return pinned=false so callers resolve the containing base
-	// commit via RequestMergeTrainPredecessors.
-	revs, _, err := mergeTrainPredecessorRevisionsTx(ctx, tx, requestID)
-	if err != nil {
-		return "", "", false, err
+	// If the request already has a bound implementation workspace (for example
+	// an in_progress legacy dependent request whose workspace started from a
+	// merged predecessor commit newer than its creation-time pin), use that
+	// persisted workspace base so plan reapproval matches the live worktree.
+	if ws, foundWS, wsErr := loadRequestWorkspace(ctx, tx, requestID); wsErr != nil {
+		return "", "", false, wsErr
+	} else if foundWS && ws.BaseRevision != "" {
+		return ws.BaseRevision, ws.RepoCommonDir, true, tx.Commit()
 	}
-	if len(revs) == 1 {
-		return revs[0], "", true, tx.Commit()
-	}
-	if len(revs) > 1 {
-		return "", "", false, tx.Commit()
-	}
-	// Fallback 2: ordinary request base revision pinned at creation time
-	// (only when no continuation and no merged merge-train predecessors exist).
+	// Fallback: ordinary request base revision pinned at creation time
+	// (when no continuation parent or bound workspace exists).
 	pinnedRev, pinnedCommonDir, found, err := loadRequestPinnedBaseTx(ctx, tx, requestID)
 	if err != nil {
 		return "", "", false, err
@@ -176,79 +171,6 @@ func (s *Store) RequestPinnedBase(ctx context.Context, requestID string) (baseRe
 		return pinnedRev, pinnedCommonDir, true, tx.Commit()
 	}
 	return "", "", false, tx.Commit()
-}
-
-// RequestMergeTrainPredecessorRevisions returns every distinct confirmed merged
-// predecessor revision for a merge-train dependent request (empty when the
-// request has a continuation parent or no merged merge-train dependencies).
-func (s *Store) RequestMergeTrainPredecessorRevisions(ctx context.Context, requestID string) ([]string, error) {
-	revs, _, err := s.RequestMergeTrainPredecessors(ctx, requestID)
-	return revs, err
-}
-
-// RequestMergeTrainPredecessors returns every distinct confirmed merged
-// predecessor revision and the queued merge-train target branch for a
-// merge-train dependent request.
-func (s *Store) RequestMergeTrainPredecessors(ctx context.Context, requestID string) ([]string, string, error) {
-	if !observerUUID(requestID) {
-		return nil, "", domain.Invalid("canonical request UUID required")
-	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = tx.Rollback() }()
-	cont, _, err := loadRequestContinuationTx(ctx, tx, requestID)
-	if err != nil {
-		return nil, "", err
-	}
-	if cont != nil {
-		return nil, "", tx.Commit()
-	}
-	revs, targetBranch, err := mergeTrainPredecessorRevisionsTx(ctx, tx, requestID)
-	if err != nil {
-		return nil, "", err
-	}
-	return revs, targetBranch, tx.Commit()
-}
-
-func mergeTrainPredecessorRevisionsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]string, string, error) {
-	hasMT, err := hasTable(ctx, tx, "merge_train_items")
-	if err != nil || !hasMT {
-		return nil, "", err
-	}
-	var targetBranch, depsJSON string
-	err = tx.QueryRowContext(ctx,
-		"SELECT target_branch, depends_on_json FROM merge_train_items WHERE current_request_id=? AND state!='cancelled' ORDER BY seq DESC LIMIT 1",
-		requestID,
-	).Scan(&targetBranch, &depsJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", nil
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	var deps []string
-	if err := json.Unmarshal([]byte(depsJSON), &deps); err != nil || len(deps) == 0 {
-		return nil, "", nil
-	}
-	revs := make([]string, 0, len(deps))
-	for _, depID := range deps {
-		var depState, mergedRev string
-		if qErr := tx.QueryRowContext(ctx,
-			"SELECT state, merged_revision FROM merge_train_items WHERE id=?",
-			depID,
-		).Scan(&depState, &mergedRev); qErr != nil {
-			return nil, "", qErr
-		}
-		if depState != string(domain.MergeTrainStateMerged) || !validRevision(mergedRev) {
-			return nil, "", nil
-		}
-		if !slices.Contains(revs, mergedRev) {
-			revs = append(revs, mergedRev)
-		}
-	}
-	return revs, targetBranch, nil
 }
 
 // LoadFollowUpParent reads the durable parent request and its workspace binding

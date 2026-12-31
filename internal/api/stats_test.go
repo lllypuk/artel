@@ -13,7 +13,6 @@ import (
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
-	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -38,20 +37,11 @@ func setupStatsFixture(t *testing.T) statsFixture {
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
 
-	obsToken := strings.Repeat("e", 64)
-	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
-		ObserverID: uuid.NewV4().String(),
-		Key:        uuid.NewV4().String(),
-		Action:     "provision",
-		Label:      "Fictional observer",
-		Verifier:   local.TokenVerifier(obsToken),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	foreignToken := strings.Repeat("e", 64)
 
 	sf := statsFixture{
 		workAPI:         f,
-		observerCred:    app.RequestCredential{Token: obsToken},
+		observerCred:    app.RequestCredential{Token: foreignToken},
 		coordProfileKey: "coord-prof-codex-01",
 	}
 	sf.seedCompletedRequest(t)

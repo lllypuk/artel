@@ -444,7 +444,7 @@ python3 -B tests/e2e/notifications_acceptance.py
 
 ## Offline Efficiency Analysis (`artel-efficiency`)
 
-To analyze saved `artelctl stats` JSON reports and `artelctl requests reviews|transitions` histories offline across one or more requests (without connecting to `arteld` or SQLite, while preserving all `null`/`0`/`overflow`, currency, scope, and window invariants above), use the standalone `artel-efficiency` CLI documented in [Offline agent efficiency analysis (Epic 12)](development.md#offline-agent-efficiency-analysis-epic-12) and the [Epic 12 pilot report](experiments/agent-efficiency/README.md).
+Historical note: the standalone offline `artel-efficiency` CLI was removed after the v0.8 private pilot (see [Offline agent efficiency analysis (Epic 12)](development.md#offline-agent-efficiency-analysis-epic-12) and the [Epic 12 pilot report](experiments/agent-efficiency/README.md)); live and historical metrics remain served directly by `artelctl stats project|flow|request|reviews|task|agents`. The section below documents the historical model-attribution semantics referenced by completed pilot reports.
 
 ### Model Spend and Request Outcomes
 

@@ -70,7 +70,6 @@ func (f *gitFixture) registerProject(root string) string {
 	p := domain.Project{ID: uuid.NewV4().String(), RootPath: root, Name: "test", Version: 1, QueueVersion: 1}
 	_, err := f.store.Apply(f.t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, p)
-		snap.Queues[p.ID] = []string{}
 		return store.Result{Status: 201, Body: []byte(`{}`)}, &store.Event{Action: "seed", ProjectID: p.ID, Timestamp: "2026-12-12T00:00:00Z", Changes: []store.Change{}}, nil
 	})
 	if err != nil {

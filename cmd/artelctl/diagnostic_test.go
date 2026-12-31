@@ -115,17 +115,23 @@ func TestExplicitEmptyEndpointRejectedAndOmittedUsesDiscovery(t *testing.T) {
 	t.Setenv("ARTEL_ENDPOINT", server.URL)
 	cases := [][]string{
 		{"status", "--json", "--endpoint", ""},
+		{"snapshot", "--json", "--endpoint", ""},
 		{"requests", "create", "--endpoint", "", "--token-file", tokenPath, "--project", id, "--goal", "test"},
-		{"observer", "list", "--endpoint", "", "--token-file", tokenPath},
-		{"delivery", "revoke", "--endpoint", "", "--token-file", tokenPath, "--observer", id},
-		{"results", "submit", "--endpoint", "", "--token-file", tokenPath, "--task", id, "--summary", "ok"},
-		{"reviews", "attach", "--endpoint", "", "--token-file", tokenPath, "--task", id, "--provider", "gitlab", "--ref", "!1", "--url", "https://example.invalid/1"},
+		{"projects", "list", "--endpoint", "", "--token-file", tokenPath},
 		{"projects", "delivery-policy", "show", "--endpoint", "", "--token-file", tokenPath, "--project", id},
+		{"flow", "confirm", "--endpoint", "", "--token-file", tokenPath, "--unit", id, "--request", id, "--revision", strings.Repeat("a", 40), "--delivered-at", "2026-12-31T00:00:00Z"},
+		{"notifications", "list", "--endpoint", "", "--token-file", tokenPath, "--request", id},
+		{"callbacks", "list", "--endpoint", "", "--token-file", tokenPath, "--request", id},
+		{"block-reactions", "list", "--endpoint", "", "--token-file", tokenPath, "--request", id},
+		{"stats", "project", "--endpoint", "", "--token-file", tokenPath, "--project", id},
 	}
 	for _, args := range cases {
 		var out, errOut bytes.Buffer
 		if code := run(args, &out, &errOut); code != 2 {
 			t.Fatalf("%v: expected exit 2, got %d (out=%q err=%q)", args, code, out.String(), errOut.String())
+		}
+		if strings.Contains(errOut.String(), "expected --help") {
+			t.Fatalf("%v: rejected as unknown command instead of empty --endpoint: %q", args, errOut.String())
 		}
 	}
 	if discoverCalls.Load() != 0 {

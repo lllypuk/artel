@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 	"uuid"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
-	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -25,12 +23,7 @@ func TestRequestNotificationsHTTPAuthAndValidation(t *testing.T) {
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
 
-	obsToken := strings.Repeat("b", 64)
-	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
-		ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Obs", Verifier: local.TokenVerifier(obsToken),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	foreignToken := strings.Repeat("b", 64)
 	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
 		"project_id": f.project, "goal": "Auth validation",
 	}, 200))
@@ -54,7 +47,7 @@ func TestRequestNotificationsHTTPAuthAndValidation(t *testing.T) {
 	badCreds := []app.RequestCredential{
 		{},
 		{Token: "wrong"},
-		{Token: obsToken},
+		{Token: foreignToken},
 		coord,
 		dev,
 		{Token: f.owner.Token, Participant: "coordinator"},
@@ -97,17 +90,6 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 	f.reopen()
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
-
-	// Verify manual Pi /v1/observers remains isolated.
-	obsID := uuid.NewV4().String()
-	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
-		ObserverID: obsID, Key: uuid.NewV4().String(), Action: "provision", Label: "Manual Pi", Verifier: local.TokenVerifier(strings.Repeat("d", 64)),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	obsBefore := workDecode[struct {
-		Observers []any `json:"observers"`
-	}](t, f.call(f.owner, "GET", "/v1/observers", "", nil, 200))
 
 	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
 		"project_id": f.project, "goal": "Notification E2E",
@@ -202,11 +184,11 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 	}
 
 	_ = confirmed
-	assertClosedLateBindAndObserverIsolation(t, f, req.ID, rev, obsBefore.Observers)
+	assertClosedLateBind(t, f, req.ID, rev)
 	assertHTTPCrossRebindResolvePending(t, f)
 }
 
-func assertClosedLateBindAndObserverIsolation(t *testing.T, f workAPI, reqID, rev string, obsBefore []any) {
+func assertClosedLateBind(t *testing.T, f workAPI, reqID, rev string) {
 	t.Helper()
 	// DELETE binding with empty body + expected_version, then late-bind closed request -> request_completed materialized.
 	delBody := callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+reqID+"/notification-binding?expected_version=1", "", uuid.NewV4().String(), 200)
@@ -221,12 +203,6 @@ func assertClosedLateBindAndObserverIsolation(t *testing.T, f workAPI, reqID, re
 	latePage := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+lateBind.ID, "", nil, 200))
 	if len(latePage.Notifications) != 1 || latePage.Notifications[0].Kind != domain.NotificationKindRequestCompleted || latePage.Notifications[0].Revision != rev {
 		t.Fatalf("expected request_completed on closed late-bind: %+v", latePage.Notifications)
-	}
-	obsAfter := workDecode[struct {
-		Observers []any `json:"observers"`
-	}](t, f.call(f.owner, "GET", "/v1/observers", "", nil, 200))
-	if !reflect.DeepEqual(obsBefore, obsAfter.Observers) {
-		t.Fatalf("manual Pi observers mutated by ACP notification operations:\nbefore=%+v\nafter=%+v", obsBefore, obsAfter.Observers)
 	}
 }
 

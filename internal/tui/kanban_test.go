@@ -254,10 +254,6 @@ func verifyTasksPage2DetailRoundTrip(t *testing.T, s *State) {
 	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionFetchDetail || act.View != ViewRequest || act.RequestID != kanbanReq3 {
 		t.Fatalf("expected ViewRequest for %s, got %+v", kanbanReq3, act)
 	}
-	if act := s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24); act.Kind != ActionFetchDetail || act.View != ViewRequestReport || act.RequestID != kanbanReq3 {
-		t.Fatalf("expected ViewRequestReport, got %+v", act)
-	}
-	s.HandleKey(Key{Code: KeyEsc}, 24)
 	backAct := s.HandleKey(Key{Code: KeyEsc}, 24)
 	if backAct.Kind != ActionFetchDetail || backAct.View != ViewKanbanTasks || backAct.After != "2:10:0" {
 		t.Fatalf("Esc did not restore page 2 query: %+v", backAct)

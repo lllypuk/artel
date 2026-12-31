@@ -1,27 +1,21 @@
 # Developing Artel
 
-Artel v3 runs autonomous requests for its owner through a local daemon and CLI. Use the [isolated CLI example](#isolated-cli-example) to start the service, then [configure ACP and submit a request](#autonomous-requests-through-acp). Manual projects and tasks, Pi observation and owner-enabled delivery to an existing Pi session are also available. This stable development contract and the [project instructions](../AGENTS.md) describe the current implementation.
+Artel v3 runs autonomous requests for its owner through a local daemon, CLI and TUI. Use the [isolated CLI example](#isolated-cli-example) to start the service, then [configure ACP and submit a request](#autonomous-requests-through-acp). This stable development contract and the [project instructions](../AGENTS.md) describe the current implementation.
 
 ## Toolchain and gates
 
 Use Go 1.27.5, golangci-lint 2.16.0, make and Python 3.
 `make preflight` checks the toolchain. Set `GOLANGCI_LINT` to a private pinned
-binary and `GOTOOLCHAIN=go1.27.5` when using a newer host Go.
-Observer development additionally requires Node >=22.23.2, npm, pinned Pi 1.5.2
-and Linux Python PTY support. Install dependencies only in this workspace:
-`npm --prefix integrations/pi-observer ci --ignore-scripts`. The lockfile pins
-Pi, TypeScript, esbuild and transitive dependencies. `make observer-build` checks
-versions and bundles Artel code, leaving only Node built-ins and the public Pi
-API external. No runtime Pi/Node dependency is added to daemon/CLI.
+binary and `GOTOOLCHAIN=go1.27.5` when using a newer host Go. All Artel
+binaries build purely in Go without Pi or Node dependencies.
 
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
-- Full acceptance: `make check` (`scripts/run-check`: lint, Python tests, `-race` Go tests across all packages, build, observer lint/unit/public SDK/PTY, service/CLI recovery, ACP request, stats, notifications, callbacks, block-reactions, and TUI PTY E2E acceptance).
+- Full acceptance: `make check` (`scripts/run-check`: lint, Python tests, `-race` Go tests across all packages, build, ACP request, stats, notifications, callbacks, block-reactions, and TUI PTY E2E acceptance).
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
 `make test` runs Python unit/documentation CLI smoke tests and the standard Go test suite via `scripts/run-go-tests`. Both `make test` and `make test-race` run `go test` on testless packages (preserving Go's default `vet` checks), compile each testable package once, share a single-run private blank SQLite template and `artel_e2e` binary cache, and shard heavy packages across independent OS processes while proving every discovered top-level `Test*`/`Example*`/`Fuzz*` target actually ran (set `ARTEL_TEST_WORKERS=1` for sequential `go test -p=1 -parallel=1`). In `--race` mode, `scripts/run-go-tests` disables `-race` instrumentation only inside the third-party transpiled-C SQLite runtime packages (`modernc.org/sqlite/lib`, `modernc.org/libc`, `modernc.org/memory`) while keeping 100% of Artel packages (`github.com/lllypuk/artel/...`), Go stdlib, and the `modernc.org/sqlite` driver wrapper under `-race`.
-`make check` runs `scripts/run-check`, which scrubs internal test cache env variables, builds one single-run `@artel/pi-observer` bundle and `artel_e2e` binary cache, runs lint, build, Python tests, `observer-check`, and all seven E2E targets concurrently (auto-sizing `E2E_JOBS` to the host CPU up to 12 in `make check` and up to 16 in standalone `scripts/e2e`; set `E2E_JOBS=1` for strictly sequential execution across check steps, observer checks, and E2E suites), and then runs the full Go suite once via `test-race` without duplicating the standard Go pass (standalone `make test` remains standard for `make lint test` and CI). Every concurrent E2E fixture is isolated behind its own private `0700` binary directory (`ownerLockBase` resolved from the `artel_e2e` binary path).
-`make test-e2e` exercises the service, CLI and pinned observer, including an intentional failure and cleanup probe.
+`make check` runs `scripts/run-check`, which scrubs internal test cache env variables, builds one single-run `artel_e2e` binary cache, runs lint, build, Python tests, and all six E2E targets concurrently (auto-sizing `E2E_JOBS` to the host CPU up to 12; set `E2E_JOBS=1` for strictly sequential execution), and then runs the full Go suite once via `test-race` without duplicating the standard Go pass (standalone `make test` remains standard for `make lint test` and CI). Every concurrent E2E fixture is isolated behind its own private `0700` binary directory (`ownerLockBase` resolved from the `artel_e2e` binary path).
 
 ## GitLab CI
 
@@ -53,7 +47,7 @@ The command requires a clean working tree, pins HEAD and the resolved base,
 and checks the tree and HEAD again after verification steps. It runs
 `go mod verify` and `make check` (including lint, Python tests, `-race` tests
 across all Go packages including `internal/acp` and `internal/app`, builds,
-observer checks, and all end-to-end acceptance suites directly on Linux without
+and all end-to-end acceptance suites directly on Linux without
 booting research VMs).
 
 ## Single local daemon and upgrades
@@ -77,11 +71,9 @@ reconnects to a restarted daemon at the same address when discovery confirms
 the same database.
 
 ACP grants carry the daemon identity, so isolated role homes have no dependency
-on the owner's token or configuration. Previously issued manual grants and
+on the owner's token or configuration. Previously issued grants and
 existing scoped binding tokens work with the same database and owner token
 after the upgrade when the client can use the owner's local discovery.
-Issue a fresh manual grant for use without access to discovery. The Pi
-observer and delivery connection continues over its private Unix socket.
 
 For upgrades from a binary without the owner lock, startup checks the selected
 data directory, the XDG and home-relative default data directories when present,
@@ -137,7 +129,7 @@ ephemeral port automatically.
 ```
 
 Expected status: `{"status":"ok"}`. A fresh snapshot contains an `instance_id`,
-`event_seq: 0` and empty `projects`, `tasks`, `queues` arrays. The CLI reads the
+`event_seq: 0` and an empty `projects` array. The CLI reads the
 credential itself; never use token contents in arguments, logs or URLs. Missing
 credentials make snapshot fail nonzero; public status still works. Unsupported
 arguments exit 2; transport/auth/protocol failures exit 1.
@@ -439,7 +431,7 @@ Optional attach flags include `--project <UUID>` (mutually exclusive with `--nam
 Current boundaries and limitations:
 - **Owner-only and non-executing pre-write checks:** agent grants are rejected (HTTP `401`); commands, paths, or permissions cannot be injected from a repository or API payload. Before writing to SQLite, `arteld` verifies the canonical root, Git repository identity (`repo_common_dir`, `object_format`), committed `HEAD`, and a unified multi-root repository boundary set (canonical root, Git common directory, main checkout, and all linked worktrees, including configured/resolved paths and symlink hops) across daemon/worktree/reviews/grant paths, ordinary role `HOME`s, planning skill files, launch dependencies (`VerifyRoleLaunch`), `revmux` review paths (`binary`, `config_dir`, `home`, `path_dirs`, `agy_bin`, `reviews` root), `native` research (`HOME`, `policy_file`, and `ValidateResearchLaunch` with `BlockedLaunchPaths` separate from research `DeniedPaths`), delivery checks (`resolveVerifiedCheckExecutable`), and—when `--research` is explicitly selected—host Linux research supervision. `projects readiness` and final pre-grant/pre-launch checks re-verify the live worktree boundary set directly before issuing credentials or launching roles, `revmux` (passing live boundary roots in `ProtectedRoots`), `native` research, or delivery checks; statically configured legacy `--acp-config` role-binary contracts remain unchanged. After SQLite commit, `attach` confirms the exact binding is active in the published runtime snapshot and returns a retryable HTTP `503` (preserving the idempotency receipt for `--request-id` retry) instead of a false `201` if the checkout disappears or changes before activation.
 - **Fail-closed bindings and isolation:** SQLite persists only versioned profile references and Git identity (no commands or secrets). On restart or pre-dispatch, a missing or modified catalog profile or changed Git repository identity fails closed for that project without silent substitution and without stopping healthy neighbors.
-- **Live durable binding updates (`artelctl projects update-binding`):** already-bound projects cannot be rebound via `attach`, but owners can atomically update their durable ACP binding (for example adding `--review` + `--review-mode revmux`, adding or clearing `--delivery-checks`, switching `--developer`/`--coordinator`, or adjusting `--max-concurrent`) live without restarting `arteld` using `PATCH /v1/projects/{id}/binding` (`artelctl projects update-binding --project "$PROJECT" --expected-binding-version "$BINDING_VER" ...`, reading `binding_version` from `GET /v1/projects/{id}/readiness`). Both `attach` (for an existing unbound project) and `update-binding` fail closed (`HTTP 409`) whenever any autonomous work is open on the project (open requests, pending/active assignments, reviews, acceptance check runs, tech-ops, candidate commit intents, smoke runs, active merge train items, or background operations); finished `done`/`closed_external`/`rejected` history is permitted and is never woken. Static `--acp-config` `projects.<id>` entries remain immutable at runtime.
+- **Live durable binding updates (`artelctl projects update-binding`):** already-bound projects cannot be rebound via `attach`, but owners can atomically update their durable ACP binding (for example adding `--review` + `--review-mode revmux`, adding or clearing `--delivery-checks`, switching `--developer`/`--coordinator`, or adjusting `--max-concurrent`) live without restarting `arteld` using `PATCH /v1/projects/{id}/binding` (`artelctl projects update-binding --project "$PROJECT" --expected-binding-version "$BINDING_VER" ...`, reading `binding_version` from `GET /v1/projects/{id}/readiness`). Both `attach` (for an existing unbound project) and `update-binding` fail closed (`HTTP 409`) whenever any autonomous work is open on the project (open requests, pending/active assignments, reviews, acceptance check runs, tech-ops, candidate commit intents, smoke runs, or background operations); finished `done`/`closed_external`/`rejected` history and permanently frozen legacy merge-train `todo` requests do not deadlock binding updates and are never woken. Static `--acp-config` `projects.<id>` entries remain immutable at runtime.
 - **Shared limits and optional research profile:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background operations. Research supervision is checked when `--research` is configured for the preserved `native` research executor (ordinary requests never auto-invoke research); failure of optional research configuration does not block ordinary ACP requests on the project.
 - **Live project updates:** `POST /v1/projects`, `PATCH /v1/projects/{id}` (when changing `root_path` or `archived`), and `PATCH /v1/projects/{id}/binding` refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`. (`PATCH /v1/projects/{id}` edits of `review_mode` or `acceptance_checks` alone are serialized under the delivery-policy lock and read directly from SQLite.)
 - **Guided CLI setup (`artelctl init`) and unified entry (`artel`):** `artelctl init` wraps read-only environment inspection, offline private config preparation, and live attachment (`POST /v1/projects/attach` + `GET /v1/projects/{id}/readiness`) without starting or restarting `arteld`. When the running `arteld` catalog contains a `review_profiles` entry, both live `artelctl init` and `artel run` default new projects to mandatory `review_mode: "revmux"` (auto-selecting a single review profile, requiring `--review NAME` or explicit `--review-mode coordinator` when multiple exist); `--delivery-checks NAME` stays explicit opt-in. Multiple projects share one daemon queue through `artel run`, `artelctl requests create`, and the shared Kanban board (`artel` / `arteltui`).
@@ -641,7 +633,6 @@ To upgrade an **existing** project that was previously registered in `"coordinat
 - Fail-closed worker boundaries: if a project with mandatory review lacks `projects.<id>.review` in `--acp-config`, `request-review` returns HTTP 409 (`conflict`), startup reconciles any saved `pending` review rounds to `error` with an owner notice, and `close` stays blocked (`409`).
 - Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. After `error` or `interrupted`, inspect the last round and send the coordinator an owner message before an explicit retry. The retry uses a fresh revmux task because the previous task may already have archived a passing report.
 - The total round budget applies across all tasks for a request (configured base `max_rounds` 1–5, default 3). An owner message cannot reset it. At exhaustion, inspect `artelctl requests review-budget --request "$REQ"`; without restarting `arteld`, the owner may grant up to 3 explicit bounded `+1` continuations via `artelctl requests review-continue` (effective per-request ceiling up to 8 rounds) on a newly verified revision or latest incomplete round, or close an externally completed request via `artelctl requests close-external`. A failed gate still prevents normal `close`.
-- Manual Pi observation and `artelctl results submit` / `reviews attach` remain a separate owner workflow outside autonomous `revmux` reviews.
 
 ### Submit, follow and recover a request
 
@@ -671,7 +662,7 @@ On direct `start` (even when no ACP workers are configured) or before the first 
 
 An owner decision identifies the question, scope, options and recommendation. Set `DECISION` to its ID and `CHOICE` to an exact proposed option. The recorded answer wakes its author in that request. To inspect a review return or an external `revmux` round, set `CARD` or `REVIEW` to its UUID and inspect transitions or review details. When closing a request, the coordinator must provide a non-empty owner `--summary` (valid UTF-8, up to 8192 UTF-8 bytes, without duplicating the structured SHA, path, or local-delivery status; `request-review` does not take `--summary`), which is stored atomically alongside the coordinator's verification, exact Git revision and card versions. `show` and `result` retain `workspace` alongside `result`, leaving the local branch and worktree available for inspection (`git diff "$BASE..$REV"`, `git log "$BASE..$REV"`) without modifying the main checkout. `requests result` outputs structured JSON by default (`--format json`, preserving `summary`, `verification`, `cards`, `revision`, and `workspace` for agents and scripts); pass `--format text` for a human-readable summary showing the stored `summary`, full verified SHA, branch and worktree path when present, and an explicit note that delivery is local and unpublished. Text mode sanitizes ANSI/control sequences only at display time while preserving UTF-8 and line breaks, omits card lists and raw `verification` when `summary` is present (falling back to `verification` with an explicit note on legacy results without `summary`, or reporting that no result is recorded yet without assuming request state), and can be re-read after a daemon restart without invoking any model.
 
-Autonomous role and workflow guidance in `internal/app/acp.go` is shared across Codex, agy, Pi, and Claude Code (manual Pi observation/delivery stays separate), while the Artel transport instructions match the session channel: turns with the attached stdio MCP bridge (whether selected explicitly via `artel_transport: "mcp"` or automatically for sandboxed `agy`) receive `artel_*` MCP tool instructions (including `artel_save_plan` with `card_ids` and `idempotency_key`), whereas CLI-transport turns retain the `artelctl requests` CLI prompt. Developers are no longer instructed to take a mandatory clarification turn before implementing clear work—they may move `planned -> development -> review` in a single turn while keeping real addressed clarifications available via `requests message --recipient coordinator`, and when a card has `consultation: "pending"` they inspect the codebase and return a grounded planning proposal without modifying files or moving the card. Assignment credentials remain strictly scoped to the single request: `artelctl requests decisions` returns only the current request's decisions and gives agents **no automatic access** to decisions, channels, or history of other requests (even within the same project). To carry a still-valid prior owner decision into a new request, state the confirmed choice and its scope explicitly in the new request's `--goal` or maintain it in active project documentation inside the repository. The core (`arteld`/SQLite/HTTP) enforces request-scoped authorization, direct developer submission without a required message, durable card consultation gating (`add-card --consultation`, `HTTP 409` on `move` while `consultation: "pending"`, coordinator-only `approve-card` requiring a recorded ordered `coordinator -> card -> coordinator` channel exchange and no active/unfinished consultation turn before approval, version CAS, cycle-checked `--depends-on`, `planned -> planned` audit transition, and restart-safe wake/handoff), dependency checks (`--depends-on`), non-blocking owner decision waits and blocking `close` while an open owner decision remains unanswered (never treating silence as consent), mandatory close `--summary`, the boolean `ready` field in HTTP `GET /v1/projects/{id}/readiness` (mapped by `artelctl projects readiness` to CLI exit codes `3` for `ready=false` and `0` for `ready=true`), and unchanged `revmux`/delivery/role boundaries; deciding when to consult a developer vs create a direct card, formulating the consultation prompt, staying read-only in the worktree during consultation, choosing decomposition, reversible technical details, semantic/scope applicability of prior confirmed decisions, recording rationale on a ready card without ending a turn on an informational message to `owner`, and when a real clarification or owner `ask` is warranted is model guidance rather than a server-enforced constraint (unit tests verify only that each role's guidance block is wired into `assignmentPrompt`, not live model adherence).
+Autonomous role and workflow guidance in `internal/app/acp.go` is shared across Codex, agy, Pi, and Claude Code, while the Artel transport instructions match the session channel: turns with the attached stdio MCP bridge (whether selected explicitly via `artel_transport: "mcp"` or automatically for sandboxed `agy`) receive `artel_*` MCP tool instructions (including `artel_save_plan` with `card_ids` and `idempotency_key`), whereas CLI-transport turns retain the `artelctl requests` CLI prompt. Developers are no longer instructed to take a mandatory clarification turn before implementing clear work—they may move `planned -> development -> review` in a single turn while keeping real addressed clarifications available via `requests message --recipient coordinator`, and when a card has `consultation: "pending"` they inspect the codebase and return a grounded planning proposal without modifying files or moving the card. Assignment credentials remain strictly scoped to the single request: `artelctl requests decisions` returns only the current request's decisions and gives agents **no automatic access** to decisions, channels, or history of other requests (even within the same project). To carry a still-valid prior owner decision into a new request, state the confirmed choice and its scope explicitly in the new request's `--goal` or maintain it in active project documentation inside the repository. The core (`arteld`/SQLite/HTTP) enforces request-scoped authorization, direct developer submission without a required message, durable card consultation gating (`add-card --consultation`, `HTTP 409` on `move` while `consultation: "pending"`, coordinator-only `approve-card` requiring a recorded ordered `coordinator -> card -> coordinator` channel exchange and no active/unfinished consultation turn before approval, version CAS, cycle-checked `--depends-on`, `planned -> planned` audit transition, and restart-safe wake/handoff), dependency checks (`--depends-on`), non-blocking owner decision waits and blocking `close` while an open owner decision remains unanswered (never treating silence as consent), mandatory close `--summary`, the boolean `ready` field in HTTP `GET /v1/projects/{id}/readiness` (mapped by `artelctl projects readiness` to CLI exit codes `3` for `ready=false` and `0` for `ready=true`), and unchanged `revmux`/delivery/role boundaries; deciding when to consult a developer vs create a direct card, formulating the consultation prompt, staying read-only in the worktree during consultation, choosing decomposition, reversible technical details, semantic/scope applicability of prior confirmed decisions, recording rationale on a ready card without ending a turn on an informational message to `owner`, and when a real clarification or owner `ask` is warranted is model guidance rather than a server-enforced constraint (unit tests verify only that each role's guidance block is wired into `assignmentPrompt`, not live model adherence).
 
 ```sh
 requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"
@@ -1022,7 +1013,7 @@ Boundaries and invariants:
 Projects and requests can pin structural pre-close verification criteria (`version`, unique check `id`, `kind` in `artifact | integration | browser`, allowed evidence `source: "trusted_verifier"`, and named `profile` ID referencing owner-configured `projects.<id>.delivery_checks`) so `requests close` cannot record `done`, `close_done`, or `request_completed` when mandatory checks were skipped, failed, unavailable, or ran on a stale revision:
 
 - **Policy and pinning:** Set baseline checks on a project (`acceptance_checks` in `POST /v1/projects` / `PATCH /v1/projects/{id}`) and/or add per-request checks at creation (`artelctl requests create ... --check ID:KIND:PROFILE`). The server enforces project baseline checks and rejects attempts to weaken them; autonomous agents cannot edit criteria or grant waivers. Requests without assigned criteria continue closing normally under existing rules without rewriting historical records.
-- **External trusted verifier & optional `bwrap` isolation:** Before queuing checks, the project must have an active ACP worker (`arteld --acp-config ...`) and configured `delivery_checks` verifier profile(s) matching every required check profile (otherwise `run-checks` fails closed with `HTTP 409` before queuing). Once cards are ready, the coordinator or owner runs `artelctl requests run-checks --request UUID --revision SHA` (passing `--card-version ID@V` for every card on multi-card requests; or MCP `artel_run_checks`) and releases the turn. `arteld` pins a configuration digest of each resolved verifier at admission, exports an exact raw Git tree snapshot via streaming `git --no-replace-objects ls-tree -r -z` and `cat-file --batch` (immune to `.gitattributes` `export-ignore`/`export-subst`, smudge filters, and replace refs; without `.git`, rejecting duplicate/conflicting paths, submodules/gitlinks, dangling symlinks, and any symlink chain resolving outside the snapshot before installing any symlinks), enforces mandatory `prlimit` CPU/memory/file/FD limits fail-closed with a dedicated `execve` launch-status helper (distinguishing wrapper/exec setup failures as `unavailable` from genuine verifier exit codes), prepares private ephemeral `HOME`, `TMPDIR`, and `ARTEL_CHECK_TMPDB_DIR` directories with a stripped token-free environment (never running arbitrary agent shell strings and never copying raw stdout/stderr into channel/outcomes), and invokes the owner-configured profile binary by ID. By default (`"isolation": "external"` or omitted, per owner preference for autonomous external verifiers), `arteld` delegates host filesystem/network isolation to the owner-pinned external verifier (so it can drive real browsers, databases, or containers autonomously); setting `"isolation": "bwrap"` on a check profile adds an `arteld`-enforced empty-root Linux `bwrap --unshare-all` sandbox (minimal read-only runtime allowlist, private in-sandbox loopback, zero external routes, no host sockets/Docker socket, fail-closed `unavailable` without host fallback; `delivery-groups verify` rejects `"isolation": "bwrap"` profiles fail-closed rather than running them on the host). Missing or drifted profiles always fail closed as `unavailable` (never `passed`).
+- **External trusted verifier & optional `bwrap` isolation:** Before queuing checks, the project must have an active ACP worker (`arteld --acp-config ...`) and configured `delivery_checks` verifier profile(s) matching every required check profile (otherwise `run-checks` fails closed with `HTTP 409` before queuing). Once cards are ready, the coordinator or owner runs `artelctl requests run-checks --request UUID --revision SHA` (passing `--card-version ID@V` for every card on multi-card requests; or MCP `artel_run_checks`) and releases the turn. `arteld` pins a configuration digest of each resolved verifier at admission, exports an exact raw Git tree snapshot via streaming `git --no-replace-objects ls-tree -r -z` and `cat-file --batch` (immune to `.gitattributes` `export-ignore`/`export-subst`, smudge filters, and replace refs; without `.git`, rejecting duplicate/conflicting paths, submodules/gitlinks, dangling symlinks, and any symlink chain resolving outside the snapshot before installing any symlinks), enforces mandatory `prlimit` CPU/memory/file/FD limits fail-closed with a dedicated `execve` launch-status helper (distinguishing wrapper/exec setup failures as `unavailable` from genuine verifier exit codes), prepares private ephemeral `HOME`, `TMPDIR`, and `ARTEL_CHECK_TMPDB_DIR` directories with a stripped token-free environment (never running arbitrary agent shell strings and never copying raw stdout/stderr into channel/outcomes), and invokes the owner-configured profile binary by ID. By default (`"isolation": "external"` or omitted, per owner preference for autonomous external verifiers), `arteld` delegates host filesystem/network isolation to the owner-pinned external verifier (so it can drive real browsers, databases, or containers autonomously); setting `"isolation": "bwrap"` on a check profile adds an `arteld`-enforced empty-root Linux `bwrap --unshare-all` sandbox (minimal read-only runtime allowlist, private in-sandbox loopback, zero external routes, no host sockets/Docker socket, fail-closed `unavailable` without host fallback). Missing or drifted profiles always fail closed as `unavailable` (never `passed`).
 - **Invalidation, recovery, pagination, and explicit owner waivers:** Submitting a new SHA invalidates prior check runs and waivers (`stale_revision`); starting a new attempt supersedes earlier runs and pending acceptance notifications/callbacks/reactions (even on the same SHA) with claim fencing against late completions. On daemon restart, `RecoverAcceptanceChecks` records any in-flight `running` check as `interrupted` immediately (never `passed`, blocking close unless covered by a matching owner waiver), and once no sibling checks in the group remain queued or running, evaluates effective unwaived outcomes and emits a deduplicated `work_blocked` (`block_source: "acceptance_check"`) event/notification/callback/reaction if an unwaived failure remains. `requests checks` / `artel_checks` returns bounded current outcomes plus independently paginated run history (`--after`, `--limit`, cursor `runs_next_after`) and waiver history (`--waivers-after`, `--waivers-limit`, cursor `waivers_next_after`), optional `--revision`, and filters `runs[].cards` to the caller's own card for developer credentials. The owner alone may record an audited exception via `artelctl requests waive-check --request UUID --check ID --criteria-version N --revision SHA --scope TEXT --reason TEXT`; waivers apply only to that exact `(criteria_version, check_id, revision)` and are always reported as `waived` / `checks_waived`, never as `passed`.
 - **Separated progress statuses (`progress`):** `requests show`, `list`, `result`, `checks`, `chain`, `--format text`, and `arteltui` expose a single canonical `progress` projection separating `cards_acceptance` (`no_cards | in_progress | all_accepted`), `verification_readiness` (`not_required | not_ready_for_checks | ready_for_checks | checks_running | checks_failed | environment_unavailable | checks_satisfied`), `environment_status` (`available | unavailable`), and `result_readiness` (`not_ready | awaiting_verification | environment_unavailable | ready_to_close | ready | closed_external`).
 
@@ -1050,86 +1041,33 @@ By default `artelctl requests create` keeps full autonomy without stopping for p
 ### Non-executing preflight and confirmed merged-worktree cleanup (`projects preflight`, `projects worktrees`)
 
 - `artelctl projects preflight --project UUID [--check PROFILE]...` (`GET /v1/projects/{id}/preflight`, owner-only; exit `0` when `ready=true`, `3` when `ready=false`): checks executor role `required_tools` inside `RoleLaunchPATH`, trusted verifier `delivery_checks` executables, `prlimit`/`bwrap`, `required_tools` (inside `TrustedSystemPATH` for `external` or `/usr/bin:/bin` + mounted roots for `bwrap`), `required_paths` inside the project root, and coverage of project `acceptance_checks` without invoking models, `--version` commands, or mutating host state. `projects readiness` also includes `checks.verifier`.
-- `artelctl projects worktrees cleanup-preview --project UUID --target-branch BRANCH [--request UUID]...` (`GET /v1/projects/{id}/worktrees/cleanup-preview`) and `artelctl projects worktrees cleanup --project UUID --target-branch BRANCH --preview-digest DIGEST --confirm [--request UUID]... [--request-id UUID]` (`POST /v1/projects/{id}/worktrees/cleanup`, owner-only): previews and removes **only** clean, unused `done` worktree directories proven merged into local `refs/heads/<target_branch>` (`merge-base --is-ancestor`, rejecting dirty, untracked, ignored files, locked worktrees, active executions/reviews/checks/delivery groups, or `HEAD != result.revision`), re-verifies the `preview_digest` under the per-project lock before deleting without `--force`, transitions `request_workspaces.state` via `cleaning → cleaned`, and **preserves** the local branch `artel/request/<id>` so history, follow-ups, and chain diffs remain intact.
+- `artelctl projects worktrees cleanup-preview --project UUID --target-branch BRANCH [--request UUID]...` (`GET /v1/projects/{id}/worktrees/cleanup-preview`) and `artelctl projects worktrees cleanup --project UUID --target-branch BRANCH --preview-digest DIGEST --confirm [--request UUID]... [--request-id UUID]` (`POST /v1/projects/{id}/worktrees/cleanup`, owner-only): previews and removes **only** clean, unused `done` worktree directories proven merged into local `refs/heads/<target_branch>` (`merge-base --is-ancestor`, rejecting dirty, untracked, ignored files, locked worktrees, active executions/reviews/checks, or `HEAD != result.revision`), re-verifies the `preview_digest` under the per-project lock before deleting without `--force`, transitions `request_workspaces.state` via `cleaning → cleaned`, and **preserves** the local branch `artel/request/<id>` so history, follow-ups, and chain diffs remain intact.
 
-### Task Merge Train (`merge-train`, schema v42)
+### Trusted local verifier checks (`projects.<id>.delivery_checks`)
 
-Epic 23 adds a sequential per-`(repo_queue_key, target_branch)` MR queue for individual tasks (`1 Request = 1 MR`) with automatic re-assembly and full re-verification when the target base shifts (never carrying over verdicts by `patch-id`). All merge train HTTP endpoints and `artelctl merge-train` subcommands are strictly **owner-only** (`--token-file`; agent grants are rejected with `HTTP 401`).
-
-- **Default production boundary and prerequisites:** `arteld` keeps external delivery disabled by default (`target == nil`, `runtime_external_delivery_enabled: false`, `runtime_delivery_scope: "local_verified_git_revision"`). Start `arteld` with `--acp-config` and configure a trusted project `delivery_checks` profile (see [Trusted local checks for assembled delivery groups](#trusted-local-checks-for-assembled-delivery-groups-delivery-groups-verify)) so the background merge-train worker runs and executes local verification; without `--acp-config` the worker does not start, and without `delivery_checks` verification fails closed with `check_unavailable`. When a queued task passes local verification on `artel/mr/<item-id>`, it settles in `awaiting_manual_merge` (`wait_reason: "external_delivery_disabled"`) without pushing or mutating the owner's local `main` branch or dirty working tree. External target execution (including atomic CAS merge rejection on mid-merge base drift `A → B` and crash reconciliation) runs through the `app.MergeTrainTarget` interface and is verified end-to-end against temporary local bare Git remotes in automated tests.
-- **CLI subcommands (`artelctl merge-train`):**
-  - `artelctl merge-train enqueue --project UUID --request UUID [--target-branch main] [--depends-on ITEM_UUID]... [--final-check-profile NAME] [--approval-version N] [--request-id UUID]`
-  - `artelctl merge-train enqueue --project UUID --group GROUP_UUID [--final-check-profile NAME] [--approval-version N] [--request-id UUID]` (enqueues every unit of a `separate_prs` `DeliveryGroup` using the group's target branch and unit dependency order, with cross-task final check + interaction `revmux` on the last task; `--target-branch` and `--depends-on` are rejected with `--group`)
-  - `artelctl merge-train list [--project UUID] [--target-branch BRANCH] [--format json|text]`
-  - `artelctl merge-train show --item UUID [--format json|text]`
-  - `artelctl merge-train attach-fix --item UUID --request UUID --expected-version N [--request-id UUID]` (attaches a fix request to the **same** MR identity and clears prior verdicts)
-  - `artelctl merge-train decide --item UUID --action reopen_mr|cancel --expected-version N --reason TEXT [--request-id UUID]`
-  - `artelctl merge-train approval --item UUID --expected-version N --approval-version N [--reason TEXT] [--request-id UUID]` (invalidates current candidate on approval-version bump)
-  - `artelctl merge-train reconcile --item UUID [--request-id UUID]` / `artelctl merge-train resolve --item UUID --intent UUID --expected-version N --resolution confirm_succeeded|confirm_not_applied --reason TEXT [--merged-revision SHA] [--mr-id ID] [--mr-iid IID] [--mr-url URL] [--external-ref REF] [--request-id UUID]`
-  - `artelctl merge-train cancel --item UUID --expected-version N --reason TEXT [--request-id UUID]`
-
-### Trusted local checks for assembled delivery groups (`delivery-groups verify`)
-
-To run a short owner-defined verification command against an already prepared `single_pr` (or other assembled) delivery unit via `artelctl delivery-groups verify`, add an optional `delivery_checks` block under `projects.<project-id>` in the private `0600` `--acp-config` file outside the checked repository:
+To configure owner-defined local verification commands for `candidate_check` (`requests tech-ops run`) and pre-close `acceptance_checks` (`requests checks` / `run-checks`), add an optional `delivery_checks` block under `projects.<project-id>` or a named catalog entry under `delivery_check_profiles` in the private `0600` `--acp-config` file outside the checked repository:
 
 ```json
-"delivery_checks": {
-  "default": "smoke",
-  "timeout_seconds": 30,
-  "checks": {
-    "smoke": {
-      "command": ["/abs/path/outside/repo/smoke.sh"]
+"delivery_check_profiles": {
+  "smoke-suite": {
+    "default": "smoke",
+    "timeout_seconds": 30,
+    "checks": {
+      "smoke": {
+        "command": ["/abs/path/outside/repo/smoke.sh"]
+      }
     }
   }
 }
 ```
 
-- **ACP config requirements and effect:** `delivery_checks` lives inside the existing private `--acp-config` file (owner-owned `0600` regular file in a `0700` directory without symlinks). All existing ACP requirements still apply: `artelctl` and valid `coordinator` / `developer` profiles remain required for each declared project, and starting `arteld` with `--acp-config` starts the ACP worker loop for any ready requests in configured projects. Without `--acp-config` (or when a project omits `delivery_checks`), `artelctl delivery-groups verify` keeps its fail-closed `HTTP 409 conflict` behavior and launches nothing; external delivery (`deliver`) remains disabled (`HTTP 409`/`403`).
-- **Isolated execution and integrity checks:** `arteld` executes the verified, symlink-resolved path of `checks[default].command[0]` directly (no shell, no process-dependent `/proc` or `/dev/fd` magic links, no caller-supplied arguments or client success flags) under a subreaper supervisor in an ephemeral detached checkout of `assembled_revision`, using fresh absolute private `0700` `HOME` and `TMPDIR` directories and a fixed minimal `PATH` (`/usr/local/bin:/usr/bin:/bin`) with no owner environment variables or credentials. The executable (and any symlink target) must reside outside the checked repository, its `git-common-dir`, linked worktrees, and the detached verification checkout. Projects without a configured check fail closed (`HTTP 409`) before Git verification or checkout creation. Trusted read-only `git` verifies that `HEAD` is detached and matches `assembled_revision` both before and after execution; switching `HEAD` (even to `base_revision` with exit `0`) fails closed (`HTTP 409`). Raw `stdout`/`stderr` is discarded and never stored in `checks_summary`.
-- **Duration limit and outcomes:** `timeout_seconds` applies to the whole block and defaults to `30` (allowed range `1..600`; synchronous `delivery-groups verify` scales its request budget via `DeliveryGroupVerifyTimeout` = `690s`, while asynchronous `candidate_check` and `acceptance_checks` run in background slots). When the check exceeds its timeout, the supervisor terminates and reaps the process tree and `arteld` returns `HTTP 504` (`timeout`, unknown outcome—never recorded as passing). On client cancellation or disconnect, the supervisor likewise stops the process tree and never records a passing check, while an HTTP response is not guaranteed; if descendant termination/reaping exceeds the bounded supervisor wait (`ErrCleanupPending`) or the client disconnects early, descendant cleanup may continue in the background after the response. Normal exit `0` saves `checks_passed: true` for the exact `(base_revision, assembled_revision)` pair; normal nonzero exit saves `checks_passed: false` (`HTTP 200`) and prevents acceptance; launch errors, external signals, or config/integrity rejections fail without recording a passing check. To replay a committed receipt without re-running the command (including if `delivery_checks` is later removed), repeat `verify` with the original `--group`, `--unit`, `--expected-version`, and `--request-id` (reusing `--request-id` with changed inputs returns `HTTP 409`).
-- **Check pass vs. final acceptance:** Passing `delivery-groups verify` records `checks_passed: true` only. The absence of a delivery-unit `reviewRunner` blocks readiness (`awaiting_verification`, `verification.satisfied: false`) **only** when mandatory review applies (`review_required: true`), in which case `review_passed` remains `false` and the unit cannot be accepted or delivered; for projects with `review_required: false`, a passing check satisfies verification (`verification.satisfied: true`, `readiness_state: "ready"`).
-
-Isolated owner invocation against a prepared `single_pr` unit (using `ARTEL_TMP`, `ARTELCTL`, `ARTEL_TOKEN`, `ARTEL_ENDPOINT`, `ACP_CONFIG`, `PROJECT`, `REQ_A`, and `REQ_B` from a disposable temporary instance where `$ACP_CONFIG` already contains valid `coordinator` and `developer` profiles):
-
-```sh
-# 1. Place the trusted check executable outside the checked repository
-mkdir -m 700 "$ARTEL_TMP/checks"
-cat <<'EOF' > "$ARTEL_TMP/checks/smoke.sh"
-#!/bin/sh
-set -eu
-git rev-parse --verify HEAD >/dev/null
-EOF
-chmod 700 "$ARTEL_TMP/checks/smoke.sh"
-
-# 2. Wire the exact smoke.sh path into projects.<PROJECT>.delivery_checks while preserving
-#    existing ACP profiles and 0600 file permissions on $ACP_CONFIG
-(
-  umask 077
-  jq --arg project "$PROJECT" --arg script "$ARTEL_TMP/checks/smoke.sh" \
-    '.projects[$project].delivery_checks = {default: "smoke", timeout_seconds: 30, checks: {smoke: {command: [$script]}}}' \
-    "$ACP_CONFIG" > "$ACP_CONFIG.tmp" && mv "$ACP_CONFIG.tmp" "$ACP_CONFIG"
-)
-
-# 3. Stop Shell 1 arteld, restart it with --listen 127.0.0.1:0 --acp-config "$ACP_CONFIG",
-#    and update ARTEL_ENDPOINT in Shell 2 to the newly printed ephemeral port:
-#    export ARTEL_ENDPOINT="http://127.0.0.1:<NEW_PORT>"
-
-# 4. Create, prepare, and verify the assembled single_pr unit (no client success flags)
-GROUP=$("$ARTELCTL" delivery-groups create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --project "$PROJECT" --selection request_list --mode single_pr \
-  --request "$REQ_A" --request "$REQ_B" | jq -r .group.id)
-PREP=$("$ARTELCTL" delivery-groups prepare --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --group "$GROUP")
-UNIT=$(printf '%s\n' "$PREP" | jq -r '.group.units[0].unit.id')
-VER=$(printf '%s\n' "$PREP" | jq -r '.group.units[0].unit.version')
-"$ARTELCTL" delivery-groups verify --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --group "$GROUP" --unit "$UNIT" --expected-version "$VER" | \
-  jq '{readiness: .readiness_state, review_required, verification}'
-```
+- **ACP config requirements and effect:** `delivery_checks` (per-project) and `delivery_check_profiles` (reusable named catalog entries attached via `--delivery-checks <NAME>`) live inside the existing private `--acp-config` file (owner-owned `0600` regular file in a `0700` directory without symlinks). Without a configured `delivery_checks` profile, `candidate_check` and `acceptance_checks` fail closed rather than executing repository scripts.
+- **Isolated execution and integrity checks:** `arteld` exports an exact raw Git tree snapshot of the candidate/final revision (without `.git`, immune to `.gitattributes` `export-ignore`/`export-subst` and smudge filters) under a dedicated snapshot-export budget, then executes the verified, symlink-resolved path of `checks[name].command[0]` directly (no shell, no process-dependent `/proc` or `/dev/fd` magic links, no caller-supplied arguments or client success flags) under `prlimit` and a subreaper supervisor in that exported snapshot directory, using fresh absolute private `0700` `HOME`, `TMPDIR`, and `ARTEL_CHECK_TMPDB_DIR` directories, a fixed minimal `PATH`, and `ARTEL_CHECK_REVISION` set to the verified commit SHA (because the exported snapshot has no `.git` directory, verifier scripts should read `ARTEL_CHECK_REVISION` rather than running `git rev-parse HEAD`). The executable (and any symlink target) must reside outside the checked repository, its `git-common-dir`, linked worktrees, and the exported snapshot. `timeout_seconds` applies to verifier execution after snapshot export completes (default `30`, allowed range `1..600`). Raw `stdout`/`stderr` is never persisted in summaries (structured check failures may optionally use the isolated `ARTEL_CHECK_REPORT_FILE` JSON contract).
+- **Historical note (`merge-train` / `delivery-groups`):** The runtime, HTTP API, and CLI for `artelctl merge-train` and `artelctl delivery-groups` were pruned after the v0.8 private pilot while preserving historical `merge_train_*` and `delivery_groups_*` SQLite tables without `DROP TABLE` migrations (and keeping unstarted legacy merge-train dependent `todo` requests fail-closed). See [historical merge-train architecture](architecture/task-merge-train.md) and [historical delivery-groups architecture](architecture/delivery-groups.md).
 
 ### Request events, SSE watch, and external notifications (`agterm`)
 
-Owner-only event streaming and external notify-only alerts allow the request initiator to close a local overlay and still receive passive alerts for owner decisions, work blocks, and completion without polling request state or injecting input into any AI session. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored, and manual Pi observation and delivery (`artelctl observer`, `artelctl delivery`) remain separate.
+Owner-only event streaming and external notify-only alerts allow the request initiator to close a local overlay and still receive passive alerts for owner decisions, work blocks, and completion without polling request state or injecting input into any AI session. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored.
 
 #### Event replay and live SSE (`requests events`, `requests watch`)
 
@@ -1391,382 +1329,15 @@ The request moves to `closed_external`. `requests show` exposes the closure in `
 
 ### Offline agent efficiency analysis (Epic 12)
 
-`artel-efficiency` (`build/bin/artel-efficiency`, built by `make build`) is a standalone, strictly offline, read-only CLI utility for owners and calling agents to analyze saved `artelctl stats` JSON reports, `artelctl requests reviews|review|transitions` histories, JSON bundle manifests (`artel_efficiency_bundle_v1`), and pipe-delimited summary tables (`.psv`). It never connects to `arteld`, never opens SQLite, never reads credentials/env/dialogue, never launches models or `revmux`, and never mutates Artel state.
+Historical note: the standalone offline `artel-efficiency` CLI (`cmd/artel-efficiency`, `internal/efficiency`) was removed after the v0.8 private pilot. Live and historical metrics remain served by `artelctl stats project|flow|request|reviews|task|agents` (see [metrics semantics](metrics.md) and [Business metrics and live monitoring](#business-metrics-and-live-monitoring)); historical pilot analyses remain archived in [Epic 12 pilot reports](experiments/agent-efficiency/README.md).
 
-```sh
-# 1. Build binaries (includes build/bin/artel-efficiency)
-make build
-
-# 2. Reproduce the Russian report over the four pilot request aggregates
-./build/bin/artel-efficiency \
-  --summary-table docs/experiments/agent-efficiency/pilot-four-requests.psv \
-  --format text
-
-# 3. Run on isolated synthetic examples (complete vs incomplete telemetry)
-./build/bin/artel-efficiency --input docs/experiments/agent-efficiency/examples/full-telemetry --format text
-./build/bin/artel-efficiency --input docs/experiments/agent-efficiency/examples/incomplete-telemetry --format markdown
-
-# 4. Machine-readable JSON output for calling agents or saved report files
-./build/bin/artel-efficiency \
-  --input docs/experiments/agent-efficiency/examples/full-telemetry \
-  --format json --output /tmp/artel-efficiency-sample.json
-```
-
-To analyze saved reports from an isolated Artel daemon run, export the JSON outputs to a private directory and run `artel-efficiency --input <DIR>` offline:
-
-```sh
-# Optional capture from an isolated daemon (using ARTELCTL, ARTEL_ENDPOINT, ARTEL_TOKEN, REQUEST)
-mkdir -p "$ARTEL_TMP/reports/$REQUEST"
-"$ARTELCTL" stats request --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  > "$ARTEL_TMP/reports/$REQUEST/stats-request.json"
-"$ARTELCTL" stats agents --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  > "$ARTEL_TMP/reports/$REQUEST/stats-agents.json"
-"$ARTELCTL" requests reviews --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  > "$ARTEL_TMP/reports/$REQUEST/reviews.json"
-# When revmux had >1 round, also capture a bounded rework slice starting at round 1 finished_at:
-# "$ARTELCTL" stats request --request "$REQUEST" --from "$ROUND1_FINISHED_AT" ... > stats-request-after-r1.json
-
-./build/bin/artel-efficiency --input "$ARTEL_TMP/reports/$REQUEST" --format text
-```
-
-Flags and exit codes:
-- `--input PATH` (repeatable): saved JSON report, `artel_efficiency_bundle_v1` manifest, `.psv`/`.txt` summary table, or directory (when a directory contains `bundle.json`, the manifest is loaded directly without double-reading referenced files).
-- `--summary-table PATH` (repeatable): explicit pipe-delimited summary table.
-- `--format text|markdown|json` (default `text`), `--title TEXT`, `--output PATH`, `--version`, `--help`.
-- Exit codes: `0` success, `1` file I/O or JSON/schema validation error, `2` invalid flags or arguments.
-- Semantics: never sums overlapping token counters or overlapping scopes (`project` / `request` / `task` / `agents` / overlapping windows), preserves `null` vs explicit `0` vs `overflow`, keeps `cost.by_currency` strictly per currency, excludes `revmux` model usage from `artelctl stats`, flags role-model confounding and incomplete `next_after` pagination, and separates verified observations from hypotheses, attribution gaps, and experiment criteria. See the [Epic 12 pilot report](experiments/agent-efficiency/README.md).
-
-Each bundle request entry must reference a single request UUID across metrics, reviews and transitions. Conflicts report both source paths and IDs. Only the selected snapshot supplies the outcome hint. Conflicting hints for the same window and observation time produce `conflicting_outcome_hints` and the exported state takes precedence.
-
-In request rollups, `roles[].claims_known_requests` counts requests contributing to the role's ACP turn count. `usage_known_requests` measures coverage of the role's usage breakdown separately. A task export covers only the supplied developer cards. Each cohort reports `coordinator_usage_known_requests` and `developer_usage_known_requests`. A role average requires coverage of every request in that cohort and a total token count for each turn.
-
-Bundle summaries in `summary_rows` and `requests[].summary` require explicit nonnegative `revmux_rounds`, `card_returns`, `coordinator.acp_turns` and `developer.acp_turns`. A table row matching a UUID-linked summary by label and measurements counts once. If several distinct UUIDs match, each UUID counts once and the unlinked copy produces an `ambiguous_summary_input` warning.
-
-In JSON, `review_summary.detailed_round_count` counts exported rounds. When `details_complete` is false, outcome totals such as `failed_rounds` are null. The optional `observed_outcomes` covers only exported details. Across disjoint request windows only transition counts are additive. Completion cohorts and lifetime quality figures remain available per window and are null in the combined quality object. Known gaps in cached reads suppress the derived share and remainder even if other rows lack per-turn coverage.
-
-A terminal empty review page bound to a request confirms zero rounds. The terminal list must cover the last observed detail. A larger replacement page may close an earlier partial page. The `notes` array from a bundle is included in the output.
-
-For requests assembled from separate periods, the last chronological period defines the end of the combined window. A newer export covering the lifetime through the original snapshot’s exact end can refresh claims in that period. Nested attribution windows do not contribute twice. A gap after the refreshed period preserves both disjoint totals and emits `window_gap`. If an earlier export still had an open claim, refresh that export to obtain the outcome and usage. Until then `stale_open_claims` marks the request, `usage_complete` is false, and `reliability.open_turns` is null with `outcomes_incomplete` set. The latest snapshot supplies the count of unresolved blocks. Project fallback uses `per_request_totals` for aggregate waits and preserves the wall-clock union in the project view.
-
-Role claim counts may be known from effort even when the groups omit usage. Check `usage_known` before using role counters and `usage_complete` before comparing roles. Task-only reports cannot prove complete developer coverage. When card windows differ, the request has no single window and the report sets `mixed_windows`.
-
-## Opt-in observer operations
-
-Keep the isolated variables above. Provisioning may precede listener activation.
-To accept reports, restart only your temporary daemon with the same arguments plus
-`--observer-socket "$ARTEL_SOCKET"`. Use an absolute socket path in a private 0700
-directory (socket 0600); a short path avoids Unix path-length limits.
-Set `ARTEL_SOCKET="$ARTEL_TMP/observer/observer.sock"` and
-`ARTEL_CONFIG="$ARTEL_TMP/observer/config.json"`.
-
-<!-- smoke:observer-cli -->
-```sh
-"$ARTELCTL" observer provision --name "Fictional observer" --observer-socket "$ARTEL_SOCKET" --output "$ARTEL_CONFIG" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-"$ARTELCTL" observer provision --resume "$ARTEL_CONFIG" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-"$ARTELCTL" observer list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-```
-
-Provision persists a private pending config/token before owner PUT. A lost response
-or interrupted confirmation is recovered by `--resume` with the saved payload/key;
-never regenerate a credential to retry. Only confirmed config is usable. Never
-print its token or put it in argv, prompts, provider settings or screenshots.
-JSON output is public IDs/results only; syntax errors exit 2, API/auth errors 1.
-
-From the repository root, build the manual extension with `make observer-build` and load it in Pi with
-`ARTEL_OBSERVER_CONFIG="$ARTEL_CONFIG" pi -e "$PWD/integrations/pi-observer/dist/index.mjs"`.
-You can also copy the three dist files together and load the copied `index.mjs` by absolute path.
-Do not place it in `.pi/extensions` or global settings. No config means inert;
-missing observation capabilities, unsupported Node or unsafe/pending config disables observation. The pinned Pi SDK version is a test dependency, not an exact runtime version requirement.
-
-Use the list JSON to select full observer/runtime/project UUIDs and current observer
-version. `artelctl observer bind --id UUID --runtime-id UUID --project-id UUID
---expected-version N` selects a candidate; repeat with another candidate/project
-for explicit rebind. `unbind` and `revoke` take `--id UUID --expected-version N`.
-All accept the owner endpoint/token-file options above and `--idempotency-key UUID`;
-retain the same key/body for uncertain mutation retries. A conflict requires fresh
-list/version and an explicit decision.
-
-For prune, inspect `artelctl observer list --json`. In the target observer, review
-all `runtimes` with `prune_eligible: true` and confirm each `registration.runtime_id`.
-Run `artelctl observer prune --id OBSERVER_UUID --expected-version N --runtime-id
-RUNTIME_UUID`, repeating `--runtime-id` once for every additional confirmed ID.
-The CLI never fetches or approves IDs on your behalf. The owner `POST
-/v1/observers/{observer_id}/prune` JSON body must contain `expected_version` and
-`expected_runtime_ids` (1–8 unique canonical non-nil UUIDs, in any order). With the original key, version and equivalent set, replay returns the original
-result even after retirement. A changed version or set under a recorded key
-returns `409 idempotency_conflict`. With a new key, a stale version or exact set
-returns `409 version_conflict` without retiring anything, including when a new
-candidate registers without a version bump. Refresh the registry and reconfirm.
-When listing against an older daemon, absent `prune_eligible` means unknown, not
-ineligible.
-
-Upgrade the daemon and CLI together; the old version-only request now
-returns 400 and the updated clients do not fall back. There is no data migration.
-
-## Opt-in delivery (owner commission to one bound Pi session)
-
-Delivery is off by default and separate from observation: the same Unix listener
-serves `/delivery/v1/*` under a dedicated delivery credential, and the existing
-observer token can never read commissions. One installation holds at most one
-non-revoked binding; enable stays `pending` until a writer with the exact bound
-runtime/project/session/generation and original journal ID attaches.
-
-Select the exact observer/runtime/project/session UUIDs from
-`artelctl observer list --json`, then:
-
-```sh
-"$ARTELCTL" delivery enable --id OBSERVER_UUID --runtime-id RUNTIME_UUID \
-  --project-id PROJECT_UUID --pi-session-id SESSION_UUID \
-  --observer-socket "$ARTEL_SOCKET" \
-  --output "$(dirname "$ARTEL_CONFIG")/delivery.json" \
-  --expected-version N --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-"$ARTELCTL" delivery revoke --id OBSERVER_UUID --binding-id BINDING_UUID \
-  --output "$(dirname "$ARTEL_CONFIG")/delivery.json" \
-  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-```
-
-Enable persists a private pending record (original request, retry key, and a
-reference to the delivery token it writes next to the config directory) before
-the first HTTP request; a lost response is recovered with
-`delivery enable --resume PENDING_PATH` using the original key — never regenerate
-a credential to retry. The confirmed writer config and the delivery token land
-in the same private directory as the observer config (the writer discovers
-`delivery.json` next to its `ARTEL_OBSERVER_CONFIG`) only after server
-confirmation; the extension picks them up without restarting the bound runtime.
-JSON output is public IDs/paths only.
-
-The owner sends a commission with `POST /v1/tasks/{id}/messages`, supplying
-the assignment's delivery binding, instance ID and text. Pi includes this text in its provider context.
-Statuses are `stored` → «Сохранено»,
-`unknown` → «Исход неизвестен», `observed` → «Pi начал подготовку хода».
-`observed` only means the exact `before_agent_start` observation; an unknown
-outcome never triggers an automatic resend, and the same request with the same
-key returns the original record. Closing the task or archiving the project
-permanently blocks undelivered commissions; reopening does not resume them.
-
-Isolated end-to-end proof: `python3 -B integrations/pi-observer/tests/delivery_pty.py`
-with a real temporary daemon and pinned Pi.
-Reusing a legacy prune key with an exact-set body returns an idempotency conflict.
-If a legacy prune outcome is uncertain, inspect the current registry and any
-available prior result rather than blindly submitting another prune.
-
-## Submitted Git candidates and imported revmux reviews
-
-A submitted result is an immutable owner assertion about one exact `base`/`head`
-pair. The repository identity is the canonical absolute Git common-dir, not the
-project root or current worktree `HEAD`. Importing a review changes neither task
-state nor queue/assignment. `range_source: operator` records the provenance of
-the SHA claim; it is not independent Git or CI verification. Report references
-are selectable display data only: Artel never opens a path/URI or copies raw
-findings into SQLite.
-
-For an isolated manual cycle, keep the temporary daemon and private variables
-from the first example. Create a project and task through the owner API and read the task UUID from the response. From source, run `make observer-build`, then launch Pi in a
-**separate ordinary terminal**, without agterm:
-
-```sh
-ARTEL_OBSERVER_CONFIG="$ARTEL_CONFIG" pi -e "$PWD/integrations/pi-observer/dist/index.mjs"
-```
-
-Wait until the observer registry shows the runtime and Pi session UUIDs, then
-configure the explicitly opted-in delivery binding above with those values.
-Only after the binding is active, send one commission containing that exact
-task UUID through the owner API. Pi runs only in that terminal; Artel does not launch
-it or infer a commit/result from activity. After the owner has literal full commit SHAs, create a private pre-run
-binding and submit the selected candidate (all placeholders must be replaced
-with values from this disposable instance):
-
-```sh
-mkdir -m 700 "$ARTEL_TMP/review"
-SUBMIT_JSON=$("$ARTELCTL" results submit --task-id "$TASK_ID" --repo "$REPO" \
-  --base "$BASE" --head "$HEAD" --summary "Ready for owner review" \
-  --expected-result-id "" --binding "$ARTEL_TMP/review/first.binding.json" \
-  --revmux-task "$REVMUX_TASK" --run "$RUN_ID" --request-id "$SUBMIT_REQUEST_ID" \
-  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN")
-RESULT_ID=$(printf '%s\n' "$SUBMIT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-```
-
-Before the external run, the binding fixes repo/task/run/base/head. Run revmux
-yourself outside Artel in a clean worktree with both SHAs as literals, then put
-its completed `manifest.json` and `findings.json` in one local directory. Import
-only normalized evidence, naming every required `name=executor` pair explicitly:
-
-```sh
-ATTACH_JSON=$("$ARTELCTL" reviews attach --task-id "$TASK_ID" --result-id "$RESULT_ID" \
-  --binding "$ARTEL_TMP/review/first.binding.json" --report-dir "$REPORT_DIR" \
-  --required-source reviewer=pi --request-id "$ATTACH_REQUEST_ID" \
-  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN")
-```
-
-Repeat the **same command with the same request ID** after an uncertain response;
-the diagnostic prints the effective ID when the outcome is unknown (including
-mutation 5xx responses) or writing a committed receipt to stdout returns an error.
-Exact receipt replay requires the same normalized payload hash. When the current
-roster includes manifest-only rows or a counted item has no source attribution,
-the CLI first POSTs to `…/reviews/legacy-receipt` with the old payload derived
-from the actual `findings.json` roster and counts. The lookup returns only the
-exact original legacy receipt and never writes. On a miss, the CLI submits the
-current normalization only if every counted item has source attribution. A
-legacy hash conflict is not retried as a fresh attachment.
-
-For a fresh attachment, `manifest.finished_at` must contain a non-whitespace
-character, and two non-empty `scope_path` values in manifest/findings must
-match literally. Neither path is opened. Missing optional scope metadata stays
-compatible. If a pair fails only these newer rules, the CLI preserves the
-original stage-5a normalized payload for recovery: it uses the legacy lookup
-first when its payload differs, then the read-only `…/reviews/receipt` lookup.
-The latter accepts either legacy or current exact receipt bytes by original
-method/path, key and payload hash, without filtering the stored body format.
-A miss returns the artifact validation error without a writing POST; an older
-daemon's 404 is not a fallback to attach. Valid attachments add no recovery
-request. Recovery must leave reviews, events and receipts unchanged.
-
-Artifact files must be regular files even during receipt recovery. If an old
-archive used symlinked `manifest.json` or `findings.json`, replace the links
-with regular copies of the unchanged target files in the same report directory
-before retrying. Changing the canonical report directory changes the payload.
-
-Exact replays retain original bytes and counters, whereas fresh writes are
-limited to 128 source rows and safe-integer counters, and GET projections
-saturate out-of-range legacy counters and flag inconsistent evidence. An
-identical already-attached repo/task/run with a fresh request ID returns the
-original review without another event only if the payload passes current
-validation and the project is not archived.
-Exact receipt replay with the original request ID remains available after
-archival. Read the candidate with `GET /v1/tasks/{task_id}/results/current` and
-its evidence with `GET /v1/tasks/{task_id}/results/current/reviews`. History includes prior candidates and reviews.
-
-After a new commit, submit its full SHA with `--expected-result-id "$RESULT_ID"`,
-a new binding path/run and a new request ID. Capture the returned new result ID
-for subsequent decisions. The old review remains attached to the old candidate
-and is visible in history; it does not review the new SHA. A late identical
-`reviews attach` for the old result is still historical. To accept or return a candidate, send the current result ID in the manual task transition. The contract is in the [owner API](../api/openapi.yaml).
-
-`make test-e2e` uses a real bound Pi PTY and a temporary daemon. The fixture sends a commission over HTTP, submits Git candidates with `artelctl results submit`, and attaches a synthetic manifest and findings with `artelctl reviews attach`.
-
-## Owner questions and asynchronous answers (stage 4b)
-
-This is a local code slice for one owner and one delivery grant, not a global
-inbox, installation or pilot. It is disabled unless the owner creates a **new**
-grant with the explicit option; an existing grant cannot be upgraded in place:
-
-```sh
-"$ARTELCTL" delivery enable --id OBSERVER_UUID --runtime-id RUNTIME_UUID \
-  --project-id PROJECT_UUID --pi-session-id SESSION_UUID \
-  --observer-socket "$ARTEL_SOCKET" --allow-owner-questions \
-  --output "$(dirname "$ARTEL_CONFIG")/delivery.json" \
-  --expected-version N --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-```
-
-The confirmed config records `allow_owner_questions: true`, and attach fixes
-capability `owner_questions_v1` to the accepted writer. `delivery enable
---resume PENDING_PATH` replays the original option and key; it cannot add or
-change the option. Revoke the old grant and explicitly enable a new one to
-change this choice. Observation config alone grants neither questions nor
-delivery, and the owner credential is never given to Pi.
-
-The owner snapshot lists task UUIDs. The owner supplies
-that exact UUID to Pi in a stage-4a commission or manually. Only then can the
-opted-in extension's `artel_ask_owner` tool be called with `task_id` and `text`;
-it does not search tasks. The tool waits only for question storage and returns
-its question ID and `stored`, never the owner's answer. An unconfirmed ACK means
-storage is unconfirmed, not successful. A new tool call is a new question; there
-is no text deduplication or automatic retry after restart.
-
-The owner answers once through the task question endpoint. The immutable answer and its row in
-the existing delivery queue commit atomically. Writer readiness is not required
-to save an answer while the question, task/project and original grant remain
-eligible. The answer later enters the **same Pi session** as custom message
-`artel-owner-answer`, with separate JSON `question` and `answer` fields in the
-conversation context, only
-when that session is idle. It does not replace manual input or follow a changed
-assignment. Question state `open` / `answered` / `closed` is separate from answer
-delivery state `stored` / `unknown` / `observed` and its block reason. An answer
-POST replay confirms the original stored answer, not current delivery status.
-`observed` means only the matching custom `before_agent_start` receipt for the
-question/message/attempt/session; it does not prove provider receipt, agent
-completion or task completion. An unknown outcome never auto-resends. Restart
-may republish an already saved receipt without another Pi call, but cannot
-recover a missing journal or turn an uncertain spend into a safe retry.
-
-Closing the task, archiving the project, revoking the grant or confirming an
-assignment change closes unanswered questions and permanently blocks affected
-undelivered answers with `task_closed`, `project_archived` or
-`delivery_revoked`. Saved question/answer history and an already recorded
-`observed` remain readable. Reopen/unarchive or a new grant does not reopen the
-old queue. Stopping Pi alone does not close a question: an answer can be saved
-offline, but a replacement runtime cannot inherit the grant even with the same
-Pi-session UUID. Close/archive/revoke before verify prevents a new authorized
-Pi call; after verify it cannot promise to cancel that call. A matching receipt
-can still be accepted after close/archive under the unchanged grant; after
-revoke or assignment change a first receipt is rejected and existing `observed`
-is not downgraded. A revoked delivery credential cannot read old history.
-
-Question and answer text is sent to the provider configured in Pi as part of the
-conversation context. An observation does not confirm delivery
-to that provider or completion of the Pi turn. Artel does not execute the text,
-grant permissions, run agents or change task state; the new Pi turn retains the
-ordinary capabilities and risks of its own runtime.
-
-Each question and answer is non-empty valid UTF-8 without NUL and at most 4 KiB;
-question/answer POST bodies are at most 32 KiB. Owner question pages contain at
-most five rows and 320 KiB.
-The delivery `next` response remains bounded to
-64 KiB. Text is absent from observer telemetry, domain events/SSE and logs.
-There is no editing, TTL, broadcast, remote access, blocking wait in Pi or
-automatic task transition.
-
-Compatibility and SQLite rollback are deliberately one-way. Opening a v3
-database atomically migrates it through v4 and v5 to v6 and retains existing
-commissions, attempts, receipts and identity while adding submitted results and
-reviews. The v6 migration adds the current-candidate review index, including for
-existing v5 databases. A failed migration leaves the previous version intact.
-Older binaries refuse the v6 database without changing its data or identity:
-in-place downgrade is unsupported.
-Absent/false `allow_owner_questions` preserves the v3 enable/revoke wire and
-receipt hashes and ordinary stage-4a delivery. The base extension can continue
-ordinary commissions but cannot ask questions or receive answer text. Opted-in
-writer requests pin the database in every step, and a receipt replay checks
-the current writer and assignment. A new
-opted-in CLI request to an old daemon is rejected without a server grant or
-confirmed writer config.
-
-Contract: [owner and delivery API](../api/openapi.yaml). The isolated real-Pi /
-daemon / owner HTTP oracle is
-`./scripts/with-test-binaries python3 -B integrations/pi-observer/tests/questions_pty.py`.
-
-Identity separates database UUID, credential-scoped observer UUID, Pi session UUID,
-fresh runtime UUID and server generation. New/reload/resume/fork requires a new
-explicit binding; daemon reconnect retains runtime. Reports never assign writers,
-complete tasks, send messages, verify MRs or deliver work. The owner can read the registry over HTTP. Reports heartbeat every 5 seconds, coalesce
-at least 250 ms, one in-flight/latest pending, request deadline 2 seconds and
-reconnect backoff 1–30 seconds. Freshness expires at 20 seconds; daemon restart is
-stale until a new report. Activity is not business completion or crash detection
-without delay. Observer state has no domain event/SSE cursor effects.
-
-Credentials are per-observer SHA-256 verifiers server-side; observer tokens cannot
-access owner/task APIs. Scoped token is not a sandbox against arbitrary same-UID
-code reading files. Metadata is limited to IDs, cwd, versions, provider/model,
-activity/tool count and typed terminal UUID hints; no prompt/response, tool names/
-arguments/output, UI prompt text, history, environment or provider credentials.
-Database replacement, auth, retired runtime and capacity failures stop transmission
-for owner action, never automatic provisioning or binding.
-
-Limits: 256 observers including revoked, 8 full runtimes and 1024 lifetime identities
-per credential, 256 audit entries per observer. Prune removes only eligible unbound/
-superseded/stopped payloads, never the bound runtime/manual history; permanent
-retirement markers prevent resurrection and still consume the identity quota.
-At identity exhaustion explicitly provision/connect/bind a new observer then revoke
-the old one; no binding transfer or automatic GC. At 256 observers stop for owner
-decision. Revocation immediately blocks all observer requests.
-
-Contracts: [owner API](../api/openapi.yaml), [observer API](../api/observer-openapi.yaml).
+Contracts: [owner API](../api/openapi.yaml).
 Completed v3 plans in `docs/plans/completed/` are historical evidence, not active
 runtime instructions; this stable page remains the entry point.
 
 ## Read-only multi-project TUI (`arteltui`)
 
-`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, steps 1 and 2a, plus read-only activity, live downstream tasks Kanban observation, two-level `Request → RequestCard` view, shared-file overlap, and Inbox). It is strictly read-only by default (refusing all `POST` calls unless started with `--write`), never opens SQLite directly, and has no `agterm` or external terminal dependency. It reads bounded current-state snapshots via owner-only `GET /v1/overview` (using partial SQLite indexes without scanning closed request history, separating attention—including open owner questions, blockers, and actionable `awaiting_approval`/`research_blocked` plan approvals—live executors (`setup`/`running` ACP turns and `pending`/`running` `revmux` reviews), and other `in_progress` requests from an independent reserved `queued_requests` slice (`queue_limit`, `queued_truncated`) and compact independently paginated `open_questions` (`question_limit`, `question_after`, `questions_truncated`, `total_open_questions`), with `attention_truncated`/`active_truncated` continuation flags, `open_after` cursor pagination, and response-size backoff), owner-only tasks board pages via `GET /v1/kanban/tasks` (without `/v1/kanban/goals` or `goal_id`), on-demand changed-path and sibling shared-file snapshots for one open active request via `GET /v1/kanban/requests/{id}/files`, on-demand detail `GET` endpoints (loading full options/scope/recommendation from the bounded `GET /acp/v1/requests/{id}/decisions` history of the request details, historical `RequestMetrics`, and—only when opening the «Время и ревью» report for one selected request—`GET /v1/stats/requests/{id}/reviews` plus the same bounded decisions read reduced to identifiers and timestamps, while updating live timers from compact overview ticks without overwriting de-overlapped ACP effort and caching settled completed details/reports; with boundary-aware preview secret redaction, source/participant/timestamp-matched blocker notices, unambiguous display quoting, and Bash-safe `--choice=...` literals), and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). Starting with explicit `--write` unlocks confirmed owner answers (`answer`), plan-approval decisions (`plan-decision`), fenced research retries (`research-retry`), `done` follow-up creation (`w`), and per-card executor switching (`s`), while fresh request creation, unblock messages, card/project management, and delivery controls stay in `artelctl` (or `artel run`/`rework`/`retry`).
+`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (live downstream tasks Kanban observation, two-level `Request → RequestCard` view, multi-project overview, Inbox, request details with compact `RequestMetrics` and changed/shared-file overlap, and read-only unified diff). It is strictly read-only by default (refusing all `POST` calls unless started with `--write`), never opens SQLite directly, and has no `agterm` or external terminal dependency. It reads bounded current-state snapshots via owner-only `GET /v1/overview` (using partial SQLite indexes without scanning closed request history, separating attention—including open owner questions, blockers, and actionable `awaiting_approval`/`research_blocked` plan approvals—live executors (`setup`/`running` ACP turns and `pending`/`running` `revmux` reviews), and other `in_progress` requests from an independent reserved `queued_requests` slice (`queue_limit`, `queued_truncated`) and compact independently paginated `open_questions` (`question_limit`, `question_after`, `questions_truncated`, `total_open_questions`), with `attention_truncated`/`active_truncated` continuation flags, `open_after` cursor pagination, and response-size backoff), owner-only tasks board pages via `GET /v1/kanban/tasks` (without `/v1/kanban/goals` or `goal_id`), on-demand changed-path and sibling shared-file snapshots for one open active request via `GET /v1/kanban/requests/{id}/files`, on-demand unified diff via `GET /v1/requests/{id}/diff`, on-demand detail `GET` endpoints (loading full options/scope/recommendation from bounded `GET /acp/v1/requests/{id}/decisions` and compact `GET /v1/stats/requests/{id}` `RequestMetrics` inside `ViewRequest`, while updating live timers from compact overview ticks without overwriting de-overlapped ACP effort and caching settled completed details; with boundary-aware preview secret redaction, source/participant/timestamp-matched blocker notices, unambiguous display quoting, and Bash-safe `--choice=...` literals), and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). Detailed analytical reports (`artelctl stats project|flow|request|reviews|task|agents` and `artelctl flow`) are served through `artelctl`. Starting with explicit `--write` unlocks confirmed owner answers (`answer`), plan-approval decisions (`plan-decision`), fenced research retries (`research-retry`), `done` follow-up creation (`w`), and per-card executor switching (`s`), while fresh request creation, unblock messages, card/project management, and review controls stay in `artelctl` (or `artel run`/`rework`/`retry`).
 
 ### Build and run
 
@@ -1789,11 +1360,11 @@ export ARTEL_TOKEN_FILE="$ARTEL_TOKEN"
 "$ARTEL" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --write
 ```
 
-`arteld --help` / `-h` and `arteld --version` exit `0` immediately before daemon discovery, SQLite open, or socket bind, sharing `internal/version` with `artel`, `artelctl`, `arteltui`, and `artel-efficiency`.
+`arteld --help` / `-h` and `arteld --version` exit `0` immediately before daemon discovery, SQLite open, or socket bind, sharing `internal/version` with `artel`, `artelctl`, and `arteltui`.
 
 Owner-only HTTP helpers added for `artel` and Kanban hygiene (schema v45–v46):
 - `GET /v1/requests/by-number/{short_id}` resolves a monotonic `#N` (`request_numbers`, unified across work requests and coordinator cards in schema v46; hidden 1:1 `direct`-mode cards share their parent request `#N`) to `{short_id, kind, request_id, request_short_id, project_id, state}` (plus `card_id`, `card_title`, `card_stage` when `kind: "card"`). In `artel` CLI, `artel retry <card-#N> --agent PROFILE` targets that exact card directly without `--card UUID` (rejecting conflicting `--card`/`--role` with exit `2`), `artel diff <card-#N>` prints the parent request's unified diff with an explicit card/request header (pure JSON with `--json`), `artel accept <card-#N>` and `artel rework <card-#N>` fail closed (`0 POST`) directing the owner to the parent request `#N` (or `artel retry <card-#N>` for open tasks), and `artel status` shows compact indented `#N` sub-lines for numbered cards under their parent request without duplicating `direct`-mode tasks.
-- `GET /v1/kanban/tasks?closed=recent|all` and `GET /v1/overview?closed=recent|all` optionally hide terminal requests (`done`, `closed_external`, `rejected`) closed `>= 168h` ago before `LIMIT+1` while keeping `done` requests that participate in unfinished `merge-train` or `delivery-groups` pipelines visible (`all` remains the API default; `arteltui` and `artel` pass `closed=recent` by default and toggle live via `z`/`я`).
+- `GET /v1/kanban/tasks?closed=recent|all` and `GET /v1/overview?closed=recent|all` optionally hide terminal requests (`done`, `closed_external`, `rejected`) closed `>= 168h` ago before `LIMIT+1` (`all` remains the API default; `arteltui` and `artel` pass `closed=recent` by default and toggle live via `z`/`я`).
 - `GET /v1/requests/{id}/diff?scope=local|chain` returns a bounded (512 KiB sanitized output cap), read-only unified diff verified against `repo_common_dir` (hiding sensitive paths including both sides of renames and copies via `--find-copies-harder` and literal/exclude pathspecs, disabling ext-diff/textconv/lazy-fetch, and working even after worktree cleanup). Path filtering and terminal escape sanitization do not scan arbitrary source file contents for secrets; the endpoint stays strictly owner-only.
 
 Options and defaults:
@@ -1819,74 +1390,20 @@ The main screen stays anchored to one compact cross-project layout:
 - **Unified request feed**: active, review-in-progress (`Ревью: выполняется` / `Ревью: в очереди`), waiting, and blocked requests at the top (showing project name, current task, verified current agent/model or `revmux` / `н/д`, state, elapsed time, and tokens with explicit completeness/missing indicators), queued `todo` requests below, and recent completed requests collapsed by default (`▸ ЗАВЕРШЁННЫЕ (N)`).
 
 Keyboard shortcuts:
-- Main screen (`ViewMain`): `↑`/`↓` or `j`/`k` (move selection), `PgUp`/`PgDn` (page), `Home`/`g` and `End`/`G` (top/bottom), `Tab` (switch between attention block and feed), `Enter` or `Space` (open question, blocker, request details, or toggle completed header), `c` (expand/collapse completed requests), `b` or `t` (open Downstream tasks Kanban `ViewKanbanTasks`).
-- Downstream tasks Kanban (`ViewKanbanTasks`): `←`/`→` or `h`/`l` (switch columns), `↑`/`↓` or `j`/`k`/`PgUp`/`PgDn`/`Home`/`g`/`End`/`G` (move selection in active column), `Tab` (jump to next non-empty column), `Enter` (open `ViewRequest` for selected task), `f` (cycle project filter), `[`/`p` and `]`/`n` (previous/next page), `Esc` or `Backspace` (leave the board and return to `ViewMain`; reopening with `b`/`t` starts fresh with an empty project filter and page 1).
+- Main screen (`ViewMain`): `↑`/`↓` or `j`/`k` (move selection), `PgUp`/`PgDn` (page), `Home`/`g` and `End`/`G` (top/bottom), `Tab` (switch between attention block and feed), `Enter` or `Space` (open question, blocker, request details, or toggle completed header), `c` (expand/collapse completed requests), `z`/`я` (toggle 7-day vs all closed tasks), `i` (open Inbox `ViewInbox`), `b` or `t` (open Downstream tasks Kanban `ViewKanbanTasks`).
+- Downstream tasks Kanban (`ViewKanbanTasks`): `v` (toggle flat columns vs `Request → RequestCard` tree), `←`/`→` or `h`/`l` (switch columns or collapse/expand tree request), `↑`/`↓` or `j`/`k`/`PgUp`/`PgDn`/`Home`/`g`/`End`/`G` (move selection in active column or tree), `Tab` (jump to next non-empty column), `Enter` (open `ViewRequest` for selected task), `d`/`в` (open read-only unified diff `ViewRequestDiff`), `z`/`я` (toggle 7-day vs all closed tasks), `f` (cycle project filter), `i` (open Inbox), `[`/`p` and `]`/`n` (previous/next page), `Esc` or `Backspace` (leave the board and return to `ViewMain`; reopening with `b`/`t` starts fresh with an empty project filter and page 1). With `--write`: `a` (answer/plan-decision/research-retry), `w`/`ц` (`done` follow-up), `s`/`ы` (per-card `switch-executor`).
 - Question / blocker detail (`ViewAttention`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `Enter` or `d` (open linked request details), `Esc` or `Backspace` (return to previous view).
-- Request detail (`ViewRequest`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `t` or `Enter` (open «Время и ревью» report), `o` (open active question or blocker when available), `Esc` or `Backspace` (return to previous view; returning to `ViewKanbanTasks` preserves selected ID, project filter, page, column, and scroll).
-- «Время и ревью» report (`ViewRequestReport`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `p` (open «Приёмка и помощь» for card acceptance, final review, owner-credential records, recoveries, and `external_completion`), `a` (open «Сравнение агентов» for time and token shares), `c` or `Enter` (open «Сравнение карточек»), `Esc` or `Backspace` (return to request details preserving scroll).
-- «Приёмка и помощь» (`ViewRequestAcceptance`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `Esc` or `Backspace` (return to «Время и ревью» preserving scroll).
-- «Сравнение агентов» (`ViewAgentCompare`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `Esc` or `Backspace` (return to «Время и ревью» preserving scroll).
-- «Сравнение карточек» (`ViewCardCompare`): `↑`/`↓` or `j`/`k` and `PgUp`/`PgDn` (scroll within a tall selected card or at list boundaries before moving selection by `card_id`), `Home`/`g` (first card / top), `End`/`G` (last card / bottom), `Enter` (open «История карточки» for the selected card, including single-card requests), `Esc` or `Backspace` (return to «Время и ревью»).
-- «История карточки» (`ViewCardHistory`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g` (top), `End`/`G` (bottom of full history), `Esc` or `Backspace` (return to «Сравнение карточек» preserving selected `card_id` and scroll offset).
+- Request detail (`ViewRequest`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `d`/`в` (open read-only unified diff `ViewRequestDiff`, `c`/`с` toggles `local ↔ chain`), `o` (open active question or blocker when available), `Esc` or `Backspace` (return to previous view; returning to `ViewKanbanTasks` preserves selected ID, project filter, page, column, and scroll).
 - Help (`ViewHelp`, opened with `?`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll on narrow/short terminals), `Esc`/`Backspace`/`Enter`/`?`/`h` (close help preserving underlying view selection and scroll).
-- Global: `r` (force refresh, invalidating settled completed detail/report/acceptance/agent-comparison/card-comparison/card-history caches and resetting automatic retry budgets), `?` (toggle in-app keybinding help), `q` or `Ctrl+C` (exit cleanly, restoring alternate screen, cursor visibility, and full TTY `termios` without affecting the daemon queue or running agents).
+- Global: `r` (force refresh, invalidating settled completed detail caches and resetting automatic retry budgets), `?` (toggle in-app keybinding help), `q` or `Ctrl+C` (exit cleanly, restoring alternate screen, cursor visibility, and full TTY `termios` without affecting the daemon queue or running agents).
 
 ### Live tasks Kanban board and active workspace files (read-only)
 
-`arteltui` starts directly on strictly read-only downstream tasks Kanban observation (`Esc` returns to the multi-project overview; `v` toggles the flat column view—5 permanent columns plus optional `Поставка` and `Неизв. стадия` when non-empty—vs two-level `Request → RequestCard` tree view), Inbox inspection (`i`), and on-demand changed + shared worktree path snapshots (`GET /v1/kanban/requests/{id}/files` including observational `shared_files` overlap across active sibling requests in the same repository; the 50-path limit applies per worktree observation, and sibling inspection runs under its own shared 3-second budget after the primary observation). Passing `--write` explicitly enables confirmed owner answers (`answer`), plan approval decisions (`plan-decision`), fenced research retries (`research-retry` with `expected_version` + `expected_block_id`), `done` follow-up creation (`w`), and card-scoped executor switching (`s`) with `409` draft preservation and read-only receipt reconciliation via `GET /acp/v1/receipts/{key}`. Without `--write`, `tui.Client` physically refuses all `POST` mutations. Separate Agents/Machines views and WebUI remain deferred.
+`arteltui` starts directly on strictly read-only downstream tasks Kanban observation (`Esc` returns to the multi-project overview; `v` toggles the flat column view—5 permanent columns plus optional `Поставка` and `Неизв. стадия` when non-empty—vs two-level `Request → RequestCard` tree view), Inbox inspection (`i`), read-only unified diff (`d`/`в`), and on-demand changed + shared worktree path snapshots (`GET /v1/kanban/requests/{id}/files` including observational `shared_files` overlap across active sibling requests in the same repository; the 50-path limit applies per worktree observation, and sibling inspection runs under its own shared 3-second budget after the primary observation). Passing `--write` explicitly enables confirmed owner answers (`answer`), plan approval decisions (`plan-decision`), fenced research retries (`research-retry` with `expected_version` + `expected_block_id`), `done` follow-up creation (`w`), and card-scoped executor switching (`s`) with `409` draft preservation and read-only receipt reconciliation via `GET /acp/v1/receipts/{key}`. Without `--write`, `tui.Client` physically refuses all `POST` mutations. Separate Agents/Machines views and WebUI remain deferred.
 
-- **Downstream tasks (`GET /v1/kanban/tasks`)** returns one bounded page of cards and cardless requests across active non-archived projects (`project_id` filter applied before limit, `limit` 1..200 with default 100, `after` cursor, 4 MiB cap). Columns map `planned` to `Ожидание`, `development` to `Разработка`, `review` to `Ревью`, `testing` to `Проверка`, `pull_request`/`release` to `Поставка` (with stage detail), `done`/`closed_external` (with explicit external-closure marker) to `Готово`, and unknown stages to a dedicated `Неизв. стадия` column. Cards prioritize title, role, confirmed 3A action and age from matching `acp_turns` (`activity_kind`, `activity_status`, `activity_observed_at`), and wait/question/blocker/review state. For `review_flow_v1` cards, items also surface `card_review_status` (`pending_review`, `rework_requested`, `accepted`, `reverify_required`), `card_review_round`, `responsible_role`/`responsible_actor` (kept distinct from observed ACP activity), `card_revision` separately from integrated `revmux` review SHA (`active_review.revision` / `latest_review.revision`), intermediate-acceptance dependency satisfaction (`card_dependencies`), and fail-closed `unknown_protocol` warnings.
+- **Downstream tasks (`GET /v1/kanban/tasks`)** returns one bounded page of cards and cardless requests across active non-archived projects (`project_id` filter applied before limit, `limit` 1..200 with default 100, `after` cursor, 4 MiB cap). Columns map `planned` to `Ожидание`, `development` to `Разработка`, `review` to `Ревью`, `testing` to `Проверка`, `pull_request`/`release` to `Поставка` (with stage detail), `done`/`closed_external` (with explicit external-closure marker) to `Готово`, and unknown stages to a dedicated `Неизв. стадия` column. Cards prioritize `#N`, title, role, confirmed 3A action and age from matching `acp_turns` (`activity_kind`, `activity_status`, `activity_observed_at`), and wait/question/blocker/review/review-budget state. For `review_flow_v1` cards, items also surface `card_review_status` (`pending_review`, `rework_requested`, `accepted`, `reverify_required`), `card_review_round`, `responsible_role`/`responsible_actor` (kept distinct from observed ACP activity), `card_revision` separately from integrated `revmux` review SHA (`active_review.revision` / `latest_review.revision`), intermediate-acceptance dependency satisfaction (`card_dependencies`), and fail-closed `unknown_protocol` warnings.
 - **Narrow layout, pagination, and fault isolation** switch below 84 columns to one active column with neighbor hints and counters. Truncated pages and pages beyond page 1 state that counts apply to loaded data only. Live refreshes follow the selected ID across stage transitions and mark prior data stale on disconnect. A board error keeps `Esc` return to the overview working.
 - **Active request workspace files (`GET /v1/kanban/requests/{id}/files`)** run only while `ViewRequest` is open on an active `in_progress` request with fresh daemon connectivity, rate-limited (5s default) with at most one request in flight and without relying on `(HEAD, index mtime)` alone for uncommitted edits. The server verifies the ready worktree binding before and after reading Git within a 3s per-observation timeout (plus a separate shared 3s budget for sibling overlap inspection across active requests in the same repository) and 512 KiB stream cap using `GIT_OPTIONAL_LOCKS=0` with disabled `fsmonitor`, external filters, and global config. Each worktree observation returns up to 50 sanitized repository-relative paths without file contents or author attribution (with intersecting sibling paths surfaced separately in `shared_files`), hides `.git`, unsafe, control/BiDi, and sensitive names (`.env*`, keys, tokens, `secret`, `credential`), sets `incomplete=true` whenever paths are hidden or truncated, distinguishes unavailability from zero changes, and clears cached files immediately on disconnect, request closure, version/attempt/selection drift, or late responses.
-
-### Request «Время и ревью» report (read-only)
-
-Open **«Время и ревью»** from any active or completed request's detail view (`ViewRequest`) with `t` or `Enter`, and press `Esc` or `Backspace` to return to request details (and again to the main overview without losing feed selection). The report queries only the existing authenticated owner endpoints `GET /v1/stats/requests/{id}` (`artelctl stats request`), `GET /v1/stats/requests/{id}/reviews` (`artelctl stats reviews`), and bounded `GET /acp/v1/requests/{id}/decisions` (`artelctl requests decisions`) on demand for that single request, never across the main feed:
-
-- **Time summary (non-additive categories)**: displays total duration (`flow.lead_time_ms` for completed requests, `flow.open_elapsed_ms` with `выполняется` for `in_progress`, `в очереди` for `todo`, or `состояние неизв.` for `unknown`), queue time (`Очередь до старта` or `В очереди` for `todo` from `flow.queue_time_total_ms` / `flow.queue_time_in_period_ms`), de-overlapped active ACP wall-clock time (`effort.total.wall_clock_active_ms`—also used in `ViewRequest`'s compact `Активно ACP` summary instead of summed parallel turns, with `effort.total.total_ms` shown separately as `сумма ходов` only when turns overlap), coordinator/developer role wall-clock split (explicitly marked as non-additive), and waits (`waits.owner_decision_wait_ms`, `waits.blocked_ms`, deduplicated union `waits.combined_human_wait_ms`, and `waits.overlap_ms` when decision waits and blocks overlap). Overlapping categories are never added together, and live overview ticks never mutate a frozen report snapshot's elapsed time independently of its server-computed waits/effort.
-- **Tokens (strictly separate ACP vs `revmux`)**: shows exact integer `usage.total_tokens` with turn coverage (`reported/total ход.`) separately from `revmux.tokens` with round coverage (`reported/total раунд.`).
-- **Card returns and owner-role records (request level)**: shows `quality.review_submissions` (`submit`/`resubmit` in `review_flow_v1`, `to = review` in legacy), `quality.review_returns` (`rework` from `review` in `review_flow_v1`, `review -> development` in legacy), and `quality.rework_returns` (`rework` from `review|testing|pull_request|release` in `review_flow_v1`, or `review|testing|pull_request|release|done -> development` in legacy) at request level (press `c` or `Enter` to open the dedicated per-card comparison screen), alongside request-level owner-role counts separating request decisions (`request_decisions`: `owner_decisions_asked`, `owner_decisions_answered` recorded via owner-authenticated `requests answer`, and `owner_decisions_open_at_end`) from owner-authored channel messages (`request_channel` with `author = owner`: `owner_messages`, `confirmed_operational_recoveries` where `released_block = 1`, and `other_owner_contact_messages`, plus automatic setup recoveries when nonzero). These counts never infer that a human was behind an answer.
-- **Chronological review rounds and ACP intervals**: interleaves `acp.intervals` (`До раунда 1`, `Между раундами A и B`, `После раунда N`, active `Во время раунда N`, or `Работа ACP (без ревью)` when `total_rounds == 0`) with ordered `rounds[]` (profile, cycle/retry markers, outcome, numeric `gating_count`, `revmux` and daemon duration, and `revmux` tokens). Intervals are strictly chronological and never attribute all work between or after rounds to review fixes.
-- **Question events in the shared timeline**: the bounded decision history (up to 8 pages of 50 with page-size backoff; a clipped history is announced as incomplete) is reduced to an identifier plus the recorded ask and answer times before it reaches the report. Question, scope, options, recommendation, choice, and the answering participant are never retained or rendered, and an answer is never attributed to a person or to a review round. Every dated event is its own mark carrying the same short identifier: `Вопрос <id>: запрошен <время>` when the decision was requested and `Вопрос <id>: ответ <время> · ожидание <длительность>` when it was answered; an open question has the ask mark only, extended with `ответа нет`. Marks are interleaved with the existing intervals and rounds by the time of each event without reordering them: a mark is placed before the first interval or round that starts at or after that moment, so it follows the interval containing the event, and overlapping questions keep the order in which the answers were given even when it is the reverse of the ask order. The same timeline serves requests without mandatory revmux, where marks follow `Работа ACP (без ревью)`. When any interval or round lacks a start time, the timeline keeps its order and marks are listed after it in time order with an explicit note; the note is only shown when there are dated marks, a history of nothing but undated events gives it no meaning. When one event of a question has no usable time, the other one still takes its place by its own time and the unknown event is listed explicitly outside the sorting (`События без времени (вне хронологии)`), never given a made-up position. Times of day carry the calendar date when they fall on another day than the snapshot.
-- **Per-question waits versus the reported total**: `waits.owner_decision_wait_ms` stays the de-overlapped union shown in `Ожидание: решения`. The wait of a question is shown exactly once—on its answer mark for an answered question, in the list of open questions (`Открыты на снимок`) for an open one—and is never summed into the total; each question contributes once to the summed waits, whichever of its events are shown. The wait of an open question is measured to the snapshot the questions were read with, never from the wall clock. The union of the waits is compared in the daemon's arithmetic: truncated to milliseconds once as a whole, exactly like `store.unionDurationMS`, so separate waits keep their fractions of a millisecond (two disjoint waits of 1000.6 ms are 2001 ms). A positive overlap shorter than a millisecond is shown as `<1 мс`. The report states how the waits relate to the total only when the loaded history is complete, the questions and the summary belong to one and the same known snapshot, no ask and no answer lies after that snapshot, the counts match `autonomy.owner_decisions_asked`, `owner_decisions_answered`, and `owner_decisions_open_at_end`, and the union reproduces the total exactly: either `перекрытий нет, сумма равна общему ожиданию решений`, or the summed waits together with the overlap that is counted once. The ask and the answer of a question are each checked against the snapshot, as the daemon counts them: an answer given after the snapshot leaves the question answered on screen, but the summary of that snapshot still counts it as open. Otherwise nothing is reconciled and summed waits are not shown: a clipped history is announced explicitly, and the report says that the questions are newer than the summary's snapshot (with both sets of counts and the hint to refresh), that the questions disagree with the summary, that the summary is unavailable, that the snapshot of the questions is unknown, or that the two snapshots differ. Questions asked after the snapshot are listed separately as not yet known to the summary. A request without decisions states `Вопросов владельцу в этом запросе не задавали.`, which is distinct from a section that is still loading or failed to load.
-- **Questions without an ask time and older question snapshots**: a question whose recorded ask time is missing or unusable takes part in the status counts of the loaded records (`с ответом` / `открыто`, with `без времени запроса: N`) and, while unanswered, in the list of open questions with `ожидание н/д`; its answer, when it has a usable time, is still placed in the timeline. Such a question is never bound to the snapshot and never reconciled with the summary. An answer without a usable time, including one recorded before its question, yields an unknown wait instead of an estimate. The questions are read together with the summary and bound to the snapshot of `stats request` that preceded the read. Only that snapshot may date an open question: `stats reviews` is read after the decisions, so its snapshot is never used, and without a preceding snapshot the wait of an open question stays `н/д`. When the summary moves on while the questions stay behind—typically after a failed `requests decisions` refresh—the retained list may already be outdated, so the wait of an open question is left at the snapshot of the questions and is not extended to the newer one; the report names both snapshots, shows the count divergence when the statuses disagree, and says that the answer may already have been given.
-- **Zero vs missing vs incomplete vs overflow**: exact zeros (`0`, `0с`) are distinct from missing/unknown data (`н/д`, e.g., reconciled turns, legacy pre-v21 rounds, `pending`/`running`/`error`/`interrupted` `gating_count`, missing `started_at`, or `unknown_block_intervals > 0`), partial/degraded coverage (`неполн.` with `reported/total` or `status: partial`), and `int64` overflow (`переполн.`). Positive sub-second durations render in milliseconds (`мс`) rather than collapsing to `0с`.
-- **Independent failure isolation and long-session safety**: if `stats reviews` fails, the main `stats request` summary stays visible and only the review section reports an error (and vice versa, including rejecting empty `{}` or missing/null required numeric sections without synthesizing zeros); transient refresh errors retain previously loaded data with a stale warning. A failed `requests decisions` read is isolated the same way: the summary and the review timeline stay visible, the question section reports its own error under its own retry budget (never bypassed by another section's live polling), and a completed report whose questions are not loaded, failed, stale, or bound to another snapshot than the summary is never cached as settled, so reopening reads it again. Error retries are tracked independently per failed section and capped at 3 total automatic attempts (initial read plus 2 backed-off retries) per unchanged request state, with `r` retrying immediately. Separately from error retries, while the report is visible for an unfinished request or a `done` request with open turns or active review rounds—and likewise while `ViewRequest` is visible with an open ACP turn or settling `done` metrics (querying only `stats request`, never `stats reviews` or overview's summed `ActiveMS`)—healthy time-dependent sections refresh on a bounded periodic cadence (`10s` by default) without consuming error retry budget or bypassing an exhausted section's error cap, pausing when hidden or closed and stopping once settled (`done` with zero open/running turns and zero active rounds) with bounded caching across ticks and reopens. Questions follow that cadence while the request is unfinished, since decisions can no longer be asked or answered once it is `done`, and while a `done` request still settles (a closing ACP turn keeps moving its `stats request` snapshot), read together with `stats request` so they never lag a tick behind the summary; once the report has settled they are re-read only until they belong to the same snapshot as `stats request`.
-
-### Per-card comparison (read-only)
-
-Open **«Сравнение карточек»** from **«Время и ревью»** (`ViewRequestReport`) with `c` or `Enter`, and press `Esc` or `Backspace` to return to «Время и ревью» preserving scroll position. The comparison uses only request-level aggregates from `GET /v1/stats/requests/{id}` (`cards[]`, reusing settled done report cache) and bounded card titles from `GET /acp/v1/requests/{id}/cards`—it never polls per-card detail endpoints (`stats task` or `transitions`) in the background:
-
-- **Per-card metrics and non-attribution**: displays each card's sanitized title (or `карточка <ShortID>` if titles are unavailable or bounded out), Russian stage, dependency wait (`dependency_wait_in_period` with dependency count when non-empty), queue wait (`queue_time_in_period`), developer active wall-clock time (`developer_effort.wall_clock_active_ms`, plus summed/open-turn indicators when applicable), card review-stage duration (`stage_time.review`, explicitly labeled `Ревью карточки` and kept separate from request-level `revmux`), returns (`quality.rework_returns` total and `quality.review_returns` from review), and developer tokens (`usage.total_tokens` with turn coverage). Coordinator effort and final `revmux` rounds stay at the request level and are never distributed across cards.
-- **Separate developer leaders with coverage awareness**: highlights the developer active-time leader (`[макс. время]`) and developer token leader (`[макс. токены]`) independently, qualifying leaders (`*` / coverage note) whenever any card has partial, unknown, unavailable, or overflow data rather than fabricating an unconditional maximum.
-- **Zero vs incomplete vs unknown vs unavailable**: distinguishes exact zeros (`0с`, `0 (1/1 ход.)`, `— (0 ход.)`, `всего 0 (с ревью 0)`), partial coverage (`неполн.`), unknown intervals/turns (`неизв.`), unavailable sections (`н/д`, rejecting missing/null `cards` rather than showing an empty list), and `int64` token overflow (`переполн.`).
-- **Selection, scroll, and resilience**: preserves the selected card by `card_id` and scroll offset across refreshes (and scrolls within tall cards on narrow/short terminals before advancing selection so all metrics remain reachable by keyboard), isolates `/cards` title failures from `stats request` metrics (each capped at 3 total automatic attempts—initial read plus 2 backed-off retries—per unchanged request state, resetting on manual `r` or reopening the view), drops stale/out-of-order responses, pauses live polling when hidden behind `?` help, caches settled completed requests, and wraps cleanly on narrow terminals while redacting owner secrets and terminal escapes.
-
-### Per-card history (read-only)
-
-Open **«История карточки»** from **«Сравнение карточек»** (`ViewCardCompare`) by pressing `Enter` on any selected card (including in a single-card request), and press `Esc` or `Backspace` to return to card comparison with the selected `card_id` and scroll offset preserved. Per-card details are fetched strictly on demand for the currently opened card via existing authenticated owner endpoints `GET /v1/stats/tasks/{card}?request_id={request}` (`artelctl stats task`) and bounded paginated `GET /acp/v1/requests/{id}/cards/{card}/transitions` (`artelctl requests transitions`, up to 8 pages of 50 transitions with page-size backoff on oversized responses and an explicit clipping banner when history exceeds the window):
-
-- **Stages, durations, returns, reopens, and unfinished intervals**: displays card lifecycle duration (`lead_time_ms` or ongoing `open_elapsed_ms` marked as an unfinished interval), dependencies, queue and dependency wait, developer active effort and tokens (keeping coordinator and final `revmux` strictly at request level), per-stage totals (`stage_time` with `Ревью карточки` separated from `revmux` and active stages marked `идёт сейчас`, continuous across in-stage `review_flow_v1` actions), review submissions, rework/review returns, legacy reopens from `done` (`done -> development`), and the chronological transition list with structured `action` tags (`submit`, `resubmit`, `accept`, `rework`, `dependency_invalidated`, `stage_advance`, `approve_consultation`, `close_done`) and per-interval durations (including the initial stage when `created_at` is known, and the current ongoing stage interval up to `window.as_of` when not clipped).
-- **Verified revisions without speculation**: lists only revisions recorded on transitions that accepted or advanced the card (`action` in `accept`/`close_done` in `review_flow_v1`, or entering `testing`/`pull_request`/`release`/`done` in legacy), marking earlier verified revisions when later returned, invalidated (`dependency_invalidated`), or reopened; candidate revisions submitted via `submit`/`resubmit` (or legacy `to = review`) stay labeled `(кандидат)` on the transition entry and are never reported as verified revisions. Post-close comparison handles the expected difference between pre-close `Result.cards[].version` and the final `done` `Card.version` without reporting false snapshot disagreement.
-- **Independent errors, live refresh, and safety**: isolates `stats task` and `transitions` failures (rejecting empty/partial JSON rather than synthesizing zeros, retaining prior data with stale warnings, and capping automatic reads independently at 3 total attempts—initial read plus 2 backed-off retries—per unchanged state, resetting on manual `r` or reopening the view), refreshes unfinished or settling cards on the bounded live cadence while pausing behind `?` help, caches settled completed cards only when both the request and card are settled `done` without clipping, drops stale/out-of-order responses when switching cards, wraps cleanly on narrow terminals, and redacts owner secrets and terminal escapes.
-
-### Agent time and token comparison (read-only)
-
-Open **«Сравнение агентов»** from **«Время и ревью»** (`ViewRequestReport`) with `a`, refresh manually with `r`, and press `Esc` or `Backspace` to return to «Время и ревью» with scroll position and context preserved (leaving `c`/`Enter` card comparison and per-card history unchanged). The view is strictly read-only and queries existing authenticated owner endpoints on demand for that single selected request only—never per overview row—combining `GET /v1/stats/agents?request_id={id}` (`artelctl stats agents --request`), `GET /v1/stats/requests/{id}` (`artelctl stats request`), and `GET /v1/stats/requests/{id}/reviews` (`artelctl stats reviews`, reusing settled completed report caches when not forced):
-
-- **Separated timing, phases, token types, and `revmux`**: separates request elapsed duration (`flow.lead_time_ms` / `flow.open_elapsed_ms`) from active ACP agent wall-clock duration (`totals.effort.wall_clock_active_ms`) and summed ACP turn duration (`totals.effort.total_ms`, used as the additive denominator for time shares), prompted work vs setup (`prompt_ms` / `setup_ms` and `prompted_turns` vs `setup_only_attempts`), ACP turns vs adapter-reported `model_calls` (never substituting `acp_turns` for `model_calls`), token kinds (`total`, `input`, `output`, `cached_read`, `cached_write`, and `thought` when reported), adapter-reported `cost` by currency (never fabricating cost from tokens), and external `revmux` duration/tokens (kept strictly outside ACP agent shares).
-- **Role and profile/model shares with explicit completeness**: shows coordinator and developer role shares alongside every `(role, adapter, profile_key, configured_model, configured_level)` slice from `stats agents --request`. Unknown durations, missing token counters, and `int64` overflows are never rendered as `0` or `0%`; whenever any turn lacks duration or token data, shares explicitly state that they are calculated over known/reported turns only (`по изв.` / `от учт.` with `reported/total ход.`) alongside a completeness basis line.
-- **Reliably attributed retries and recoveries**: displays turn-attributed automatic setup retries (`automatic_setup_retries`), automatic setup requeues (`automatic_setup_requeues`), confirmed owner turn unblocks (`confirmed_owner_unblocks`), and post-failure follow-up turns per role and per profile/model slice, while keeping request-level owner channel recoveries and owner decisions (`autonomy`) explicitly at the request level.
-- **Failure isolation, staleness, and narrow screens**: validates raw JSON against empty/partial responses so missing sections never synthesize zeros, isolates `stats agents`, `stats request`, and `stats reviews` failures (retaining prior data with stale warnings on refresh failures and capping automatic retries independently at 3 attempts per unchanged request state, reset by `r` or reopening), pauses live polling behind `?` help, stops polling and caches once settled `done` with coherent snapshots, drops stale/out-of-order responses, wraps all lines cleanly on narrow terminals, and redacts owner secrets and terminal escape sequences.
-
-### Acceptance and assistance overview (read-only)
-
-Open **«Приёмка и помощь»** from **«Время и ревью»** (`ViewRequestReport`) with `p`, refresh manually with `r`, and press `Esc` or `Backspace` to return to «Время и ревью» with scroll position and context preserved (leaving `c`/`Enter` card comparison, per-card history, and `a` agent comparison unchanged). The screen is strictly read-only and queries existing published authenticated owner endpoints on demand for that single selected request only—never per overview row: `GET /v1/stats/requests/{id}` (`artelctl stats request`), `GET /v1/stats/requests/{id}/reviews` (`artelctl stats reviews`), and bounded request history only when needed against fresh usable metrics (`GET /acp/v1/requests/{id}/cards` for card titles when cards or active blockers exist, `GET /acp/v1/requests/{id}/cards/{card}/transitions` only for cards whose `rework_returns` exceed `review_returns`, `GET /acp/v1/requests/{id}/decisions` only when owner decisions exist, and `GET /acp/v1/requests/{id}/reviews` only when the coordinator is actively blocked to resolve review `stop_reason` and latest review details):
-
-- **Separate card acceptance vs final review (`revmux` and `coordinator` modes)**: shows first-pass accepted cards (`first_pass_accepted_cards / reviewed_completed_cards` with rate when reviewed completed cards exist, plus unreviewed completed and open card counts), review submissions, review returns (`rework` from `review` or legacy `review -> development`), total rework returns, exact reopens from `done` (`done -> development`, kept distinct from `testing|pull_request|release` post-review rework via bounded transitions, or marked `н/д` with any confirmed lower bound when transitions fail, clip, disagree with `stats request`, or hit the read cap), and the named cards that were returned or reopened. Final request review is displayed in its own section from `stats reviews`, explicitly distinguishing `coordinator` mode (`review_required = false`, where `revmux` is not required) from mandatory `revmux` mode (`passed` with confirmed `gate_passed`, `failed`, `degraded`, `error`, `interrupted`, `pending`/`running`, or `0` rounds). Before request closure or whenever `stats request` and `stats reviews` disagree on request state, a `passed` round is shown as the latest recorded round without final approval (handling state disagreement before outdatedness and requiring `stats request`'s `window.as_of` to be strictly after the round anchor before treating open cards as proof that the round became outdated, reporting unconfirmed chronology otherwise, while still marking proven post-round open cards, completions, or transitions as outdated); once both snapshots agree on `done` with no active review round, the confirmed `passed` final review verdict is shown even while the coordinator's closing ACP turn is still settling (keeping settling warnings, autonomy caveats, live polling, and cache deferral active until `OpenTurns` reaches `0`); incomplete or duplicate round lists never produce a confident verdict.
-- **Owner-credential records vs proven human participation**: displays request-level `autonomy` completion flags (`completed_without_recorded_owner_help`, `decision_free`, `confirmed_recovery_free`, distinguishing `done` requests with a missing flag from unfinished requests), owner-authenticated decisions (`request_decisions`, with bounded decision summaries and `live.waiting_for_owner` fallback when detailed history is unloaded or unavailable), and owner-authored channel messages (`owner_messages`, `confirmed_operational_recoveries`, `other_owner_contact_messages`) alongside confirmed ACP turn unblocks (`confirmed_owner_unblocks`, `follow_up_after_owner_unblock`) while explicitly stating that owner credentials alone do not prove human participation. Automatic daemon setup retries (`automatic_setup_retries`) and daemon-restart requeues (`automatic_setup_requeues`) are shown separately from owner recoveries, together with per-role/profile recovery locations from `stats request`'s `agents[]` (rejecting missing per-agent recovery counters without synthesizing zeros while keeping the request-level summary intact).
-- **Simultaneous blockers and `external_completion` without delivery claims**: active blockers (`live.blocked`) remain prominently visible alongside any recorded `external_completion` (full claimed Git SHA wrapped cleanly on narrow terminals, declared `assistance_source`, server `observed.recorded_at`, and `observed.recorded_by_credential: "owner"`). For a blocked coordinator, the screen resolves whether a newer blocking `revmux` round superseded an older unblocked ACP turn fallback (using `resolveBlockerTarget` with latest review metadata and timestamps from bounded `/reviews` or `stats reviews` without inventing `stop_reason` from round numbers), suppressing stale ACP diagnostics/start time/duration when review blocking is confirmed while preserving reverse-order ACP blocks, developer blockers, and explicit caveats when review data is incomplete or stale. A recorded `external_completion` never clears a blocker, never closes the request, and is never presented as proof of delivery or autonomous acceptance; conversely, its absence is reported as `не зарегистрирована` without claiming proof that no external help occurred.
-- **Cache policy, staleness, failure isolation, and narrow screens**: validates raw JSON so empty `{}` payloads, omitted or malformed `external_completion`, or missing `live.blocked`/`autonomy`/`reliability` fields are rejected instead of rendering zeros or "no help"; marks unfinished requests as preliminary (`н/д (запрос не завершён)`); qualifies stale or disagreeing snapshots so they never look like confirmed autonomous acceptance; preserves previously loaded history and metadata with stale markers when `stats request` fails on `r` and skips dependent history reads until metrics recover; isolates `stats request`, `stats reviews`, and bounded history failures with independent retry budgets (up to 3 total attempts per unchanged state—never bypassed by live metrics polling—reset by state changes, `r`, or reopening); pauses live polling behind `?` help and stops polling once settled `done`; caches settled `done` views, reusing settled `reviews` and consistent history on reopen while re-reading `stats request` whenever no immutable `external_completion` was cached yet so a post-closure `external_completion` appears on reopen without pressing `r`; wraps cleanly on narrow terminals (`40`–`80` cols), and redacts owner secrets and terminal escapes.
 
 Untrusted text from daemon responses is sanitized against ANSI CSI/OSC/DCS/ESC, C0/C1 control, and BiDi override sequences before rendering; decision options and recommendations that differ only by whitespace or control characters are displayed in unambiguous quoted form with an explicit `[рекомендовано]` marker. Request, card, decision, channel, transition, and review reads use bounded pages with advancing cursors and automatic page-size backoff on oversized responses.
 
@@ -1894,28 +1411,20 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 
 ## Implementation map and invariants
 
-- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config (handling standalone `-h`/`--help`/`--version` before daemon discovery/SQLite/listen). `cmd/artel` is the unified owner CLI (`run`, `status`, `diff`, `accept`, `rework`, `retry`) that embeds `internal/tui` directly when invoked without a subcommand. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/arteltui` (`internal/tui`) is a standalone Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) that is strictly read-only by default, permits confirmed owner mutation `POST`s only when explicitly started with `--write`, and keeps zero direct SQLite coupling. `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
+- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config (handling standalone `-h`/`--help`/`--version` before daemon discovery/SQLite/listen). `cmd/artel` is the unified owner CLI (`run`, `status`, `diff`, `accept`, `rework`, `retry`) that embeds `internal/tui` directly when invoked without a subcommand. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness|preflight|smoke|worktrees|attach|update-binding` (`cmd/artelctl/projects.go`), `requests`, `flow`, `stats`, `notifications`, `callbacks`, and `block-reactions`. `cmd/arteltui` (`internal/tui`) is a standalone Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) that is strictly read-only by default, permits confirmed owner mutation `POST`s only when explicitly started with `--write`, and keeps zero direct SQLite coupling.
 - `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
-- `internal/app/acp.go`, `internal/app/research.go`, `internal/app/request_research.go`, `internal/app/research_policy.go`, `internal/app/project_attach.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree` (including `internal/worktree/research.go` and bounded read-only worktree path observation in `internal/worktree/activity.go`), `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP, `revmux`, acceptance check, and `request_research` claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request, shared root capacity across re-registrations (accounting for active `background_operations` slots and restart/unserviced startup recovery in `internal/store/background_operations.go` and `internal/store/plan_approval.go`), live project attachment (`project_acp_bindings`), serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), run read-only native research via `internal/app/research.go` (only for requests explicitly created with `require_plan_approval: true`; ordinary requests never auto-invoke research) using ephemeral detached worktrees with Linux process supervision and trusted native sandbox policy, verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, `request_reviews`, `project_acp_bindings`, `request_plan_proposals`, `request_research_attempts`, and `background_operations` records in `internal/store` persist across adapter processes.
+- `internal/app/acp.go`, `internal/app/direct_orchestrator.go`, `internal/app/research.go`, `internal/app/request_research.go`, `internal/app/research_policy.go`, `internal/app/project_attach.go`, `internal/app/project_binding_update.go`, `internal/app/review.go`, `internal/app/trusted_checks.go`, `internal/app/workspaces.go`, `internal/worktree` (including `internal/worktree/research.go` and bounded read-only worktree path observation in `internal/worktree/activity.go`), `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP, `revmux`, acceptance check, iterative `request_tech_ops`, and `request_research` claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request, shared root capacity across re-registrations (accounting for active `background_operations` slots and restart/unserviced startup recovery in `internal/store/background_operations.go` and `internal/store/plan_approval.go`), live project attachment and binding updates (`project_acp_bindings`), serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), run read-only native research via `internal/app/research.go` (only for requests explicitly created with `require_plan_approval: true`; ordinary requests never auto-invoke research) using ephemeral detached worktrees with Linux process supervision and trusted native sandbox policy, verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, `request_reviews`, `request_review_grants`, `request_review_pauses`, `request_tech_ops`, `project_acp_bindings`, `request_plan_proposals`, `request_research_attempts`, and `background_operations` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/callbacks`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v42, adding additive `merge_train_items`, `merge_train_attempts`, `merge_train_intents`, `merge_train_revisions`, and `merge_train_ref_intents` with partial unique queue/intent fencing in `migrateMergeTrainV42` after schema v41 `migrateRequestPlanApprovalV41` adding `request_plan_proposals`, `request_research_attempts`, `plan_*` `request_events`, and `'rejected'` index coverage, schema v40 `migrateContinuationsAndCleanupV40` adding `request_continuations`, `worktree_cleanup_receipts`, `worktree_cleanup_intents`, and FK-safe `request_workspaces` cleanup states, schema v39 `migrateAcceptanceChecksV39` adding `request_acceptance_criteria`/`request_acceptance_runs`/`request_acceptance_waivers`/`request_acceptance_block_resolutions` and FK-safe `block_reactions` rebuild, schema v38 `migrateACPHandoffV38` adding `acp_claim_receipts`/`acp_turn_starts`/`acp_handoff_fact_messages`, schema v37 `migrateFlowV37` adding empty `flow_project_calendars`/`flow_units`/`flow_attempts`/`flow_checks` without historical backfill, schema v36 `migrateReviewFlowV36` for `review_flow_v1` in-stage review actions and intermediate card acceptance, and the strict fail-closed v34 → v35 legacy epic compatibility gate `ErrIncompatibleLegacyEpicData` in `internal/store/legacy_epic_migrations.go` archiving eligible unlinked `(request_id, project_id, epic_key)` values once into `legacy_request_epic_keys` over v33 `project_acp_bindings` and v32 `acp_turns` activity columns `activity_kind`/`activity_status`/`activity_observed_at`, with overview, flow metrics, and downstream tasks kanban read projections in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`, overview indexes, per-round review metrics, delivery groups, shared `background_operations`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual `domain.Task` store state). Immediate transactions commit mutation, event and receipt
-  together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
-  WAL/FULL and versioned migrations preserve confirmed state across restarts;
-  incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
-- `internal/api` (including owner-only read-only kanban handlers in `internal/api/kanban.go`), `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
+  SQLite ownership (schema v49; historical tables `tasks`, `observers`, `delivery_bindings`, `delivery_groups_*`, `merge_train_*` remain non-destructively readable without `DROP TABLE` migrations, with migrations v35..v49 covering the strict v34→v35 legacy epic gate, `review_flow_v1`, `flow_*`, `no_handoff`, `acceptance_checks`, `continuations`/worktree cleanup, `plan_approval`, historical `merge_train_*`, `pinned_bases`/`smoke`/`candidate_commits`/`profile_overrides`, `request_tech_ops`/`execution_mode`, `request_numbers`/`closed_at`/`request_block_resolutions`, unified card+request `#N` numbering, `request_event_deliveries`, `request_review_grants`, and `request_review_pauses`/`review_candidate_ready`). Overview, flow metrics, and downstream tasks kanban read projections live in `internal/store/overview.go`, `internal/store/flow_metrics.go`, and `internal/store/kanban.go`. Immediate transactions commit mutation, event and receipt together. CAS protects project/binding/card/notification/reaction versions; no-op does not append events. WAL/FULL and versioned migrations preserve confirmed state across restarts; incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
+- `internal/api` (including owner-only read-only kanban handlers in `internal/api/kanban.go`), `api/openapi.yaml`: authenticated CRUD/snapshot/requests/stats/flow/SSE endpoints (119 validated operations).
   Browser Origins, unsafe Hosts, unknown fields and oversized payloads are rejected.
   Pinned kin-openapi tests check all operations. Database identity scopes cursors.
-- `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP, temporary Pi processes and deterministic ACP adapters.
+- `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP, TUI PTY, and deterministic ACP adapters.
 
-The manual task queue is separate from ACP scheduling. Its replacement is atomic and only contains queued/backlog tasks of one active
-project. Only the first queued task can start; at most one task is in progress.
-Archive requires no queued/in-progress tasks; archived objects are read-only.
-Root paths are canonical and unique among active projects; no Git/scanning runs.
-Manual completion means only the owner marked it complete, never verified work.
-
-For an uncertain mutation, retry with its original idempotency key and payload. After a version conflict, reread the resource before issuing another edit. See the README for wire limits and audit pagination.
+Root paths are canonical and unique among active projects; no Git/scanning runs on plain registration.
+For an uncertain mutation, retry with its original idempotency key and payload. After a version conflict, reread the resource before issuing another edit. See the README for wire limits and SSE cursors.
 
 ### Flow metrics and delivery accounting (v37, isolated CLI)
 
@@ -1937,7 +1446,7 @@ Owner-only flow accounting uses `artelctl flow` and `artelctl stats flow` withou
 
 ## Delivery and remaining acceptance
 
-For the private pilot, build from the checkout with `make build`. Run `build/bin/arteld` in the foreground and use `build/bin/artelctl` from a second shell. Manual Pi observation requires the separately built extension and a compatible Pi. An ACP role uses the adapter configured for that project.
+For the private pilot, build from the checkout with `make build`. Run `build/bin/arteld` in the foreground and use `build/bin/artel` or `build/bin/artelctl` from a second shell. An ACP role uses the adapter configured for that project.
 
 Run `make check` locally for full acceptance. The Go CI job checks formatting, lint, tests, races and compilation. Publication, installation and deployment require the owner's separate decision.
 The ACP pilot schedules local request assignments. External passive notifications currently target `agterm` strictly in local `notify_only` mode via `artelctl notifications receive` (opaque signals via `agtermctl notify --target`, zero sensitive text in argv/banners/logs, exit `0` records `queued` rather than seen/confirmed, and live-session pilot evaluation remains separate). Terminal-independent block reaction (Epic 4a) runs opt-in scoped external agents via `artelctl block-reactions bind|agent|list|show|resolve|revoke` using deterministic advisory analysis over typed cause metadata (`make test-block-reactions-e2e`), without mutating underlying request work or bypassing `revmux` limits; live-pilot evaluation remains separate. Remote access, automatic MR verification and deployment remain outside the implemented contract.

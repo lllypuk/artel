@@ -14,8 +14,8 @@
 | Сохранить план запроса и посмотреть изменения | [Права ролей, версии и примеры CLI](development.md#versioned-shared-request-plan-epic-14) |
 | Слушать события и получать пассивные уведомления (`agterm`) | [SSE-события (`requests events\|watch`)](development.md#event-replay-and-live-sse-requests-events-requests-watch) · [Пассивные уведомления `agterm` (`notify_only`) и `notifications details`](development.md#first-run-passive-agterm-notify-only-setup-detail-lookup-and-confirmation) |
 | Смотреть метрики, поток задач и статистику агентов | [Бизнес-метрики и `stats flow`](metrics.md) · [Примеры `artelctl stats`](development.md#business-metrics-and-live-monitoring) · [Учёт потока (`artelctl flow`)](development.md#flow-metrics-and-delivery-accounting-v37-isolated-cli) |
-| Провести офлайн-анализ эффективности и пилотов | [Офлайн-утилита `artel-efficiency`](development.md#offline-agent-efficiency-analysis-epic-12) · [Протокол `check-order`](experiments/agent-efficiency/check-order/README.md) · [Протокол `token-utility`](experiments/agent-efficiency/token-utility/README.md) |
-| Подключить ранее запущенный Pi вручную | [Настройка наблюдения](development.md#opt-in-observer-operations) · [Доставка сообщений](development.md#opt-in-delivery-owner-commission-to-one-bound-pi-session) |
+| Провести эксперименты по эффективности и пилоты | [Протокол `check-order`](experiments/agent-efficiency/check-order/README.md) · [Протокол `token-utility`](experiments/agent-efficiency/token-utility/README.md) · [Метрики CLI (`artelctl stats`)](development.md#business-metrics-and-live-monitoring) |
+| Подключить проект и профиль ACP | [Настройка ACP](development.md#autonomous-requests-through-acp) |
 | Найти реализацию или проверить контракт | [Компоненты и инварианты](development.md#implementation-map-and-invariants) · [HTTP API владельца](../api/openapi.yaml) |
 | Посмотреть будущие планы и архив завершённых этапов v3 | [Дорожная карта](roadmap.md) · [Открытые направления](plans/README.md) · [Завершённые планы v3](plans/completed/README.md) |
 

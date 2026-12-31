@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"slices"
-
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -79,31 +77,4 @@ func cardWorkStageRunnable(protocolVersion string, c domain.RequestCard) bool {
 	return protocolVersion == domain.RequestProtocolReviewFlow &&
 		domain.CardReviewStage(c.State) &&
 		c.ReviewStatus == domain.CardReviewStatusReworkRequested
-}
-
-func cloneRequestCard(src domain.RequestCard) domain.RequestCard {
-	cp := src
-	cp.DependsOn = slices.Clone(src.DependsOn)
-	cp.UnsatisfiedDependencies = slices.Clone(src.UnsatisfiedDependencies)
-	if src.DependenciesReady != nil {
-		v := *src.DependenciesReady
-		cp.DependenciesReady = &v
-	}
-	if src.Acceptance != nil {
-		acc := *src.Acceptance
-		acc.Dependencies = slices.Clone(src.Acceptance.Dependencies)
-		cp.Acceptance = &acc
-	}
-	return cp
-}
-
-func cloneRequestCardsMap(src map[string]domain.RequestCard) map[string]domain.RequestCard {
-	if len(src) == 0 {
-		return nil
-	}
-	cp := make(map[string]domain.RequestCard, len(src))
-	for k, v := range src {
-		cp[k] = cloneRequestCard(v)
-	}
-	return cp
 }

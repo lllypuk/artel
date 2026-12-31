@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -15,6 +16,14 @@ import (
 func TestRequestMigrationNeverEnrollsManualWork(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "upgrade.sqlite")
 	before, _, _ := populatedV1(t, path)
+	preDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeLegacy := legacyTaskQueueDump(t, preDB)
+	if err := preDB.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s, err := Open(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -23,6 +32,9 @@ func TestRequestMigrationNeverEnrollsManualWork(t *testing.T) {
 	after, err := s.Snapshot(t.Context())
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatalf("manual queue changed: %v", err)
+	}
+	if afterLegacy := legacyTaskQueueDump(t, s.db); string(beforeLegacy) != string(afterLegacy) {
+		t.Fatalf("legacy tasks/queue mutated on upgrade:\nbefore=%s\nafter=%s", beforeLegacy, afterLegacy)
 	}
 	var total int
 	if err := s.db.QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM work_requests)+(SELECT count(*) FROM request_cards)").Scan(&total); err != nil || total != 0 {

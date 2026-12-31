@@ -10,6 +10,11 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
+const testQuestionA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+
+func ptrInt64(v int64) *int64 { return &v }
+func strPtr(v string) *string { return &v }
+
 // TestSanitizeAndWrap protects against terminal escape injection (CSI/OSC/DCS/
 // stray ESC/BiDi) and row-width overflow on Cyrillic and long unbreakable tokens.
 func TestSanitizeAndWrap(t *testing.T) {

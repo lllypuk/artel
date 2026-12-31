@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -128,14 +127,6 @@ func assertRejectsUnsafeCheckReportsAndBwrapEnv(t *testing.T, headSHA string) {
 	)
 	if !slices.Contains(bwrapArgs, "/.artel-report") || !slices.Contains(bwrapArgs, "ARTEL_CHECK_REPORT_FILE") || !slices.Contains(bwrapArgs, "/.artel-report/report.json") {
 		t.Fatalf("bwrap args missing isolated report mount/env: %v", bwrapArgs)
-	}
-	verifyCtx, cancel := context.WithTimeout(t.Context(), DeliveryGroupVerifyTimeout)
-	defer cancel()
-	for _, want := range []time.Duration{180 * time.Second, 600 * time.Second} {
-		got, err := boundedCheckTimeout(verifyCtx, want)
-		if err != nil || got != want {
-			t.Fatalf("boundedCheckTimeout with DeliveryGroupVerifyTimeout(%v) want %v, got %v err=%v", DeliveryGroupVerifyTimeout, want, got, err)
-		}
 	}
 
 	// Changed delivery_checks spec after admission MUST fail closed in prepareCandidateCheckTechOp.

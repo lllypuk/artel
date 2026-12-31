@@ -267,6 +267,19 @@ func mustStatsJSON(t *testing.T, v any) []byte {
 	return data
 }
 
+func seedStatsProject(t *testing.T, s *store.Store) domain.Project {
+	t.Helper()
+	p := domain.Project{ID: uuid.NewV4().String(), RootPath: "/stats/" + uuid.NewV4().String(), Name: "test", Version: 1, QueueVersion: 1}
+	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		snap.Projects = append(snap.Projects, p)
+		return store.Result{Status: 201, Body: []byte(`{}`)}, &store.Event{Action: "seed", ProjectID: p.ID, Timestamp: "2026-11-19T00:00:00Z"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func seedStatsValidationBaselines(t *testing.T) statsValidationBaselines {
 	t.Helper()
 	s, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "db.sqlite"))
@@ -275,7 +288,7 @@ func seedStatsValidationBaselines(t *testing.T) statsValidationBaselines {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	proj, _ := seedDeliveryProject(t, s)
+	proj := seedStatsProject(t, s)
 	createRes, err := s.MutateRequest(t.Context(), store.RequestTarget{
 		Action: "create", Actor: domain.RequestOwner,
 	}, uuid.NewV4().String(), store.RequestInput{

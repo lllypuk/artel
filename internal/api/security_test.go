@@ -59,8 +59,6 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 	for _, route := range []struct{ method, path string }{
 		{"GET", "/v1/snapshot"}, {"GET", "/v1/projects"}, {"POST", "/v1/projects"}, {"PATCH", "/v1/projects/id"},
 		{"GET", "/v1/projects/id/readiness"},
-		{"POST", "/v1/projects/id/tasks"}, {"PATCH", "/v1/tasks/id"}, {"POST", "/v1/tasks/id/transition"},
-		{"PUT", "/v1/projects/id/queue"}, {"GET", "/v1/events"}, {"GET", "/v1/stream"},
 		{"GET", "/v1/stats/projects/id"}, {"GET", "/v1/stats/requests/id"},
 		{"GET", "/v1/stats/requests/id/reviews"},
 		{"GET", "/v1/stats/tasks/id"}, {"GET", "/v1/stats/agents"},

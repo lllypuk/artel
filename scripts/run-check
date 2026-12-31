@@ -2,13 +2,12 @@
 """Unified check orchestrator for `make check`.
 
 Scrubs ambient internal test cache/template variables at entry, builds one
-single-run private `artel_e2e` binary cache and one `@artel/pi-observer` bundle
-before consumers start, overlaps independent lint/build/py_unit/observer/E2E
-branches with bounded concurrency, and then runs the full race-enabled Go test
-suite once (leaving the standard Go pass to standalone `make test` and CI)
-without CPU-starving E2E PTY timers. Verifies every scheduled step actually
-executed, propagates any step failure, and cleans up all child process groups
-and temporary directories on SIGINT/SIGTERM.
+single-run private `artel_e2e` binary cache before consumers start, overlaps
+independent lint/build/py_unit/E2E branches with bounded concurrency, and then
+runs the full race-enabled Go test suite once (leaving the standard Go pass to
+standalone `make test` and CI) without CPU-starving E2E PTY timers. Verifies
+every scheduled step actually executed, propagates any step failure, and cleans
+up all child process groups and temporary directories on SIGINT/SIGTERM.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -265,9 +264,7 @@ def build_check_plan(root, bin_cache, lint_bin):
     return {
         "preflight": [
             ("preflight", [str(root / "scripts/preflight")]),
-            ("preflight-observer", [str(root / "scripts/preflight"), "--observer"]),
         ],
-        "observer_build": ("observer-build", ["npm", "--prefix", "integrations/pi-observer", "run", "build"]),
         "bin_cache": ("bin-cache", [str(root / "scripts/with-test-binaries"), "--build-cache", str(bin_cache)]),
         "fast": [
             ("lint", [
@@ -277,17 +274,11 @@ def build_check_plan(root, bin_cache, lint_bin):
             ]),
             ("build", [
                 "sh", "-eu", "-c",
-                'mkdir -p build/bin && exec go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel ./cmd/artel-efficiency',
+                'mkdir -p build/bin && exec go build -o build/bin/ ./cmd/arteld ./cmd/artelctl ./cmd/arteltui ./cmd/artel',
             ]),
             ("py_unit", ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]),
         ],
-        "observer_check": ("observer-check", [
-            "sh", "-eu", "-c",
-            'node integrations/pi-observer/tests/run_check.mjs --prebuilt && '
-            'go test ./internal/api -run "^TestObserverOpenAPI$" -count=1',
-        ]),
         "e2e": [
-            ("test-e2e", [str(root / "scripts/e2e"), "--from-cache", str(bin_cache)]),
             ("test-callbacks-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
                                     "python3", "-B", "tests/e2e/callbacks_acceptance.py"]),
             ("test-notifications-e2e", [str(root / "scripts/with-test-binaries"), "--from-cache", str(bin_cache),
@@ -310,7 +301,6 @@ def plan_targets(plan):
     """Derive the ordered public target names directly from the executable plan."""
     names = [name for name, _ in plan["fast"]]
     names.append(plan["go_race"][0])
-    names.append(plan["observer_check"][0])
     for name, _ in plan["e2e"]:
         names.append(name)
     return names
@@ -391,7 +381,7 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
     try:
         plan = plan_builder(root, bin_cache, lint_bin)
 
-        # 1. Preflight base + observer toolchains first (strictly sequential when E2E_JOBS=1).
+        # 1. Preflight base toolchain first.
         pre_specs = plan["preflight"]
         pre_workers = 1 if e2e_jobs == 1 else len(pre_specs)
         pre_res = run_parallel_steps(supervisor, pre_specs, root, env, log_dir, max_workers=pre_workers)
@@ -401,9 +391,7 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
         if rc != 0:
             return rc
 
-        obs_build_name, obs_build_cmd = plan["observer_build"]
         bin_cache_name, bin_cache_cmd = plan["bin_cache"]
-        obs_check_name, obs_check_cmd = plan["observer_check"]
         e2e_specs = plan["e2e"]
         go_race_name, go_race_cmd = plan["go_race"]
 
@@ -416,8 +404,6 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
                 *plan["fast"],
                 (bin_cache_name, bin_cache_cmd),
                 (go_race_name, go_race_cmd),
-                (obs_build_name, obs_build_cmd),
-                (obs_check_name, obs_check_cmd),
                 *e2e_specs,
             ]
             for name, cmd in seq_steps:
@@ -431,24 +417,22 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
             return 0
 
         # Parallel mode:
-        # Prep shared fixtures (observer-build + bin-cache) first without CPU contention
-        # so the 20s-TTL test-e2e critical path starts at ~t=0.7s alongside fast checks.
-        prep_specs = [(obs_build_name, obs_build_cmd), (bin_cache_name, bin_cache_cmd)]
-        prep_res = run_parallel_steps(supervisor, prep_specs, root, env, log_dir, max_workers=2)
+        # Prep shared fixture bin-cache first without CPU contention.
+        prep_specs = [(bin_cache_name, bin_cache_cmd)]
+        prep_res = run_parallel_steps(supervisor, prep_specs, root, env, log_dir, max_workers=1)
         if supervisor.is_aborted():
             return 128 + (supervisor.cancel_signum or signal.SIGTERM)
         rc = verify_and_flush_results([n for n, _ in prep_specs], prep_res)
         if rc != 0:
             return rc
 
-        # Phase 1: run lint, build, py_unit, observer-check, and all 7 E2E suites concurrently.
+        # Phase 1: run lint, build, py_unit, and all 6 E2E suites concurrently.
         p1_results = {}
         p1_order = [
             *[n for n, _ in plan["fast"]],
-            obs_check_name,
             *[n for n, _ in e2e_specs],
         ]
-        # Give nested scripts/e2e a strictly shorter SIGTERM grace (2.5s) than
+        # Give child E2E supervisors a strictly shorter SIGTERM grace (2.5s) than
         # outer run-check (5.0s) so inner supervisors can escalate & clean up first,
         # and contain all suite temporary directories inside run_dir/t.
         e2e_env = dict(env, E2E_JOBS=str(min(e2e_jobs, 12)), ARTEL_E2E_KILL_GRACE_S="2.5", TMPDIR=str(e2e_tmp))
@@ -469,10 +453,8 @@ def execute_check(root, env, e2e_jobs, plan_builder=build_check_plan):
                     fut = pool.submit(run_step_logged, supervisor, name, cmd, root, step_env, log_dir)
                 pending[fut] = name
 
-            # Launch longest-tail test-e2e first so its 20s stale TTL starts immediately.
             for ename, ecmd in e2e_specs:
                 submit_step(ename, ecmd, step_env=e2e_env, bounded_e2e=True)
-            submit_step(obs_check_name, obs_check_cmd)
             for fname, fcmd in plan["fast"]:
                 submit_step(fname, fcmd)
 

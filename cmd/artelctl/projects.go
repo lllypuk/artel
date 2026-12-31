@@ -34,7 +34,7 @@ const (
 	maxRootPathComponents         = 1024
 )
 
-const projectsUsage = `Usage: artelctl projects <register|attach|update-binding|profiles|list|readiness|preflight|smoke|worktrees|delivery-policy|delivery-grouping-policy> [flags]
+const projectsUsage = `Usage: artelctl projects <register|attach|update-binding|profiles|list|readiness|preflight|smoke|worktrees|delivery-policy> [flags]
 
 Commands:
   register                  Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
@@ -47,7 +47,6 @@ Commands:
   smoke                     Run an explicit opt-in live adapter smoke turn via POST /v1/projects/{id}/smoke (--project UUID, [--role developer|coordinator], [--request-id UUID])
   worktrees                 Preview or execute confirmed merged worktree cleanup (cleanup-preview|cleanup)
   delivery-policy           Inspect or update owner delivery boundary permissions via /v1/projects/{id}/delivery-policy (show|set)
-  delivery-grouping-policy  Inspect or update owner PR grouping mode bounds via /v1/projects/{id}/delivery-grouping-policy (show|set)
 
 Notes:
   - Owner-only: requires the private owner token (--token-file); agent grants are not accepted.
@@ -158,8 +157,6 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 		return runProjectsWorktrees(args[1:], out, errOut)
 	case "delivery-policy":
 		return runProjectsDeliveryPolicy(args[1:], out, errOut)
-	case "delivery-grouping-policy":
-		return runProjectsDeliveryGroupingPolicy(args[1:], out, errOut)
 	default:
 		return projectsFail(errOut, 2, projectsUsage)
 	}

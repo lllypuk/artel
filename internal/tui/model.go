@@ -31,21 +31,14 @@ const (
 type ViewKind string
 
 const (
-	ViewMain              ViewKind = "main"
-	ViewKanbanTasks       ViewKind = "kanban_tasks"
-	ViewFlow              ViewKind = "flow"
-	ViewMergeTrain        ViewKind = "merge_train"
-	ViewInbox             ViewKind = "inbox"
-	ViewConfirmWrite      ViewKind = "confirm_write"
-	ViewAttention         ViewKind = "attention"
-	ViewRequest           ViewKind = "request"
-	ViewRequestDiff       ViewKind = "request_diff"
-	ViewRequestReport     ViewKind = "request_report"
-	ViewCardCompare       ViewKind = "card_compare"
-	ViewCardHistory       ViewKind = "card_history"
-	ViewAgentCompare      ViewKind = "agent_compare"
-	ViewRequestAcceptance ViewKind = "request_acceptance"
-	ViewHelp              ViewKind = "help"
+	ViewMain         ViewKind = "main"
+	ViewKanbanTasks  ViewKind = "kanban_tasks"
+	ViewInbox        ViewKind = "inbox"
+	ViewConfirmWrite ViewKind = "confirm_write"
+	ViewAttention    ViewKind = "attention"
+	ViewRequest      ViewKind = "request"
+	ViewRequestDiff  ViewKind = "request_diff"
+	ViewHelp         ViewKind = "help"
 )
 
 // KeyCode represents a decoded terminal key press.
@@ -92,20 +85,17 @@ const (
 
 // Action describes the requested runner operation resulting from user input.
 type Action struct {
-	Kind             ActionKind
-	View             ViewKind
-	Attention        *AttentionItem
-	RequestID        string
-	CardID           string
-	ProjectID        string
-	After            string
-	Limit            int
-	Closed           string
-	DiffScope        string
-	FlowParams       *FlowFetchParams
-	MergeTrainParams *MergeTrainFetchParams
-	WriteOpSeq       uint64
-	WriteLoadGen     uint64
+	Kind         ActionKind
+	View         ViewKind
+	Attention    *AttentionItem
+	RequestID    string
+	ProjectID    string
+	After        string
+	Limit        int
+	Closed       string
+	DiffScope    string
+	WriteOpSeq   uint64
+	WriteLoadGen uint64
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -275,22 +265,15 @@ type RequestDetail struct {
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
 type ViewFrame struct {
-	Kind         ViewKind
-	Scroll       int
-	scrollToEnd  bool
-	KanbanTasks  *KanbanTasksState
-	Flow         *FlowViewState
-	MergeTrain   *MergeTrainViewState
-	Inbox        *InboxState
-	WriteModal   *WriteModalState
-	Attention    *AttentionDetail
-	Request      *RequestDetail
-	RequestDiff  *RequestDiffDetail
-	Report       *RequestReportDetail
-	CardCompare  *CardCompareDetail
-	CardHistory  *CardHistoryDetail
-	AgentCompare *AgentCompareDetail
-	Acceptance   *RequestAcceptanceDetail
+	Kind        ViewKind
+	Scroll      int
+	scrollToEnd bool
+	KanbanTasks *KanbanTasksState
+	Inbox       *InboxState
+	WriteModal  *WriteModalState
+	Attention   *AttentionDetail
+	Request     *RequestDetail
+	RequestDiff *RequestDiffDetail
 }
 
 // SelectableRow maps a visible cursor position in ViewMain to a stable identity.
@@ -452,9 +435,6 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 			if t := s.Views[i].KanbanTasks; t != nil && t.Loaded {
 				t.Stale = true
 			}
-			if mt := s.Views[i].MergeTrain; mt != nil && (mt.Queue != nil || mt.Detail != nil) {
-				mt.Stale = true
-			}
 		}
 		if err == ErrUnauthorized || strings.Contains(err.Error(), ErrUnauthorized.Error()) {
 			s.Status = StatusAuthError
@@ -471,19 +451,6 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	s.LastError = ""
 	s.ReconcileSelection()
 	s.syncOpenDetailsWithSnapshot()
-}
-
-func (s *State) syncRequestContextFromSnapshot(requestID string, projectName, goal *string) {
-	if row, ok := s.findRequestRow(requestID); ok {
-		if row.ProjectName != "" {
-			*projectName = row.ProjectName
-		}
-		if goal != nil && *goal == "" && row.Goal != "" {
-			*goal = row.Goal
-		}
-	} else if pname := s.findProjectNameByRequest(requestID); pname != "" {
-		*projectName = pname
-	}
 }
 
 func (s *State) syncOpenAttentionFrame(att *AttentionDetail) {
@@ -535,21 +502,6 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			s.syncOpenAttentionFrame(frame.Attention)
 		case frame.Kind == ViewRequest && frame.Request != nil:
 			s.syncOpenRequestFrame(frame.Request)
-		case frame.Kind == ViewRequestReport && frame.Report != nil:
-			s.syncRequestContextFromSnapshot(frame.Report.RequestID, &frame.Report.ProjectName, &frame.Report.RequestGoal)
-		case frame.Kind == ViewCardCompare && frame.CardCompare != nil:
-			s.syncRequestContextFromSnapshot(frame.CardCompare.RequestID, &frame.CardCompare.ProjectName, &frame.CardCompare.RequestGoal)
-		case frame.Kind == ViewCardHistory && frame.CardHistory != nil:
-			s.syncRequestContextFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.ProjectName, &frame.CardHistory.RequestGoal)
-			if frame.CardHistory.RequestState != domain.RequestClosedExternal && frame.CardHistory.RequestState != domain.RequestPlanRejected {
-				s.syncRequestStateFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.RequestState)
-			}
-		case frame.Kind == ViewAgentCompare && frame.AgentCompare != nil:
-			s.syncRequestContextFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.ProjectName, &frame.AgentCompare.RequestGoal)
-			s.syncRequestStateFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.RequestState)
-		case frame.Kind == ViewRequestAcceptance && frame.Acceptance != nil:
-			s.syncRequestContextFromSnapshot(frame.Acceptance.RequestID, &frame.Acceptance.ProjectName, &frame.Acceptance.RequestGoal)
-			s.syncRequestStateFromSnapshot(frame.Acceptance.RequestID, &frame.Acceptance.RequestState)
 		}
 	}
 }
@@ -865,70 +817,6 @@ func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.Reque
 	return updated
 }
 
-// ApplyRequestReport updates any matching open ViewRequestReport frame in place,
-// preserving stats request and stats reviews independently on partial errors.
-func (s *State) ApplyRequestReport(detail RequestReportDetail) {
-	for i := range s.Views {
-		frame := &s.Views[i]
-		if frame.Kind != ViewRequestReport || frame.Report == nil || frame.Report.RequestID != detail.RequestID {
-			continue
-		}
-		frame.Report = mergeRequestReportFrame(frame.Report, detail)
-	}
-}
-
-// ApplyCardCompare updates any matching open ViewCardCompare frame in place,
-// preserving metrics, card titles, selection by CardID, and scroll on partial errors.
-func (s *State) ApplyCardCompare(detail CardCompareDetail) {
-	for i := range s.Views {
-		frame := &s.Views[i]
-		if frame.Kind != ViewCardCompare || frame.CardCompare == nil || frame.CardCompare.RequestID != detail.RequestID {
-			continue
-		}
-		frame.CardCompare = mergeCardCompareFrame(frame.CardCompare, detail)
-	}
-}
-
-// ApplyCardHistory updates any matching open ViewCardHistory frame in place,
-// matching both RequestID and CardID so stale responses from another card are
-// ignored and task metrics/transitions stay isolated on partial errors.
-func (s *State) ApplyCardHistory(detail CardHistoryDetail) {
-	for i := range s.Views {
-		frame := &s.Views[i]
-		if frame.Kind != ViewCardHistory || frame.CardHistory == nil ||
-			frame.CardHistory.RequestID != detail.RequestID || frame.CardHistory.CardID != detail.CardID {
-			continue
-		}
-		frame.CardHistory = mergeCardHistoryFrame(frame.CardHistory, detail)
-	}
-}
-
-// ApplyAgentCompare updates any matching open ViewAgentCompare frame in place,
-// preserving stats agents, stats request, and stats reviews independently on
-// partial errors while ignoring responses for other requests.
-func (s *State) ApplyAgentCompare(detail AgentCompareDetail) {
-	for i := range s.Views {
-		frame := &s.Views[i]
-		if frame.Kind != ViewAgentCompare || frame.AgentCompare == nil || frame.AgentCompare.RequestID != detail.RequestID {
-			continue
-		}
-		frame.AgentCompare = mergeAgentCompareFrame(frame.AgentCompare, detail)
-	}
-}
-
-// ApplyRequestAcceptance updates any matching open ViewRequestAcceptance frame
-// in place, preserving stats request, stats reviews, and bounded history
-// independently on partial errors while ignoring responses for other requests.
-func (s *State) ApplyRequestAcceptance(detail RequestAcceptanceDetail) {
-	for i := range s.Views {
-		frame := &s.Views[i]
-		if frame.Kind != ViewRequestAcceptance || frame.Acceptance == nil || frame.Acceptance.RequestID != detail.RequestID {
-			continue
-		}
-		frame.Acceptance = mergeRequestAcceptanceFrame(frame.Acceptance, detail)
-	}
-}
-
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
@@ -1058,10 +946,6 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleMainKey(k, pageHeight)
 	case ViewKanbanTasks:
 		return s.handleKanbanTasksKey(k, pageHeight)
-	case ViewFlow:
-		return s.handleFlowKey(k, pageHeight)
-	case ViewMergeTrain:
-		return s.handleMergeTrainKey(k, pageHeight)
 	case ViewInbox:
 		return s.handleInboxKey(k, pageHeight)
 	case ViewAttention:
@@ -1070,16 +954,6 @@ func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
 		return s.handleRequestKey(k, pageHeight)
 	case ViewRequestDiff:
 		return s.handleRequestDiffKey(k, pageHeight)
-	case ViewRequestReport:
-		return s.handleRequestReportKey(k, pageHeight)
-	case ViewCardCompare:
-		return s.handleCardCompareKey(k, pageHeight)
-	case ViewCardHistory:
-		return s.handleCardHistoryKey(k, pageHeight)
-	case ViewAgentCompare:
-		return s.handleAgentCompareKey(k, pageHeight)
-	case ViewRequestAcceptance:
-		return s.handleRequestAcceptanceKey(k, pageHeight)
 	default:
 		return Action{Kind: ActionNone}
 	}
@@ -1094,12 +968,6 @@ func (s *State) popView() {
 func (s *State) handleMainKey(k Key, pageHeight int) Action {
 	if matchRune(k, "bBиИtTеЕ") {
 		return s.openKanbanTasks("")
-	}
-	if matchRune(k, "fFаА") {
-		return s.openFlowView()
-	}
-	if matchRune(k, "mMьЬ") {
-		return s.openMergeTrainView("")
 	}
 	if matchRune(k, "iIшШ") {
 		return s.openInboxView()
@@ -1225,27 +1093,8 @@ func (s *State) activateMainRow(row SelectableRow) Action {
 }
 
 func requestIDForViewFrame(cur *ViewFrame) string {
-	switch cur.Kind {
-	case ViewRequest:
-		if cur.Request != nil {
-			return cur.Request.RequestID
-		}
-	case ViewRequestReport:
-		if cur.Report != nil {
-			return cur.Report.RequestID
-		}
-	case ViewCardCompare:
-		if cur.CardCompare != nil {
-			return cur.CardCompare.RequestID
-		}
-	case ViewAgentCompare:
-		if cur.AgentCompare != nil {
-			return cur.AgentCompare.RequestID
-		}
-	case ViewRequestAcceptance:
-		if cur.Acceptance != nil {
-			return cur.Acceptance.RequestID
-		}
+	if cur.Kind == ViewRequest && cur.Request != nil {
+		return cur.Request.RequestID
 	}
 	return ""
 }
@@ -1257,34 +1106,10 @@ func (s *State) refreshActionForCurrentView() Action {
 		if cur.KanbanTasks != nil {
 			return cur.KanbanTasks.fetchAction(s.KanbanTasksLimit)
 		}
-	case ViewFlow:
-		if cur.Flow != nil && cur.Flow.ProjectID != "" {
-			if cur.Flow.Stale {
-				return Action{Kind: ActionNone}
-			}
-			cur.Flow.Loading = true
-			cur.Flow.ActiveQuery = cur.Flow.queryKey()
-			return cur.Flow.fetchAction()
-		}
-	case ViewMergeTrain:
-		if cur.MergeTrain != nil {
-			cur.MergeTrain.Loading = true
-			cur.MergeTrain.ActiveQuery = cur.MergeTrain.queryKey()
-			return cur.MergeTrain.fetchAction()
-		}
 	case ViewAttention:
 		if cur.Attention != nil {
 			item := cur.Attention.Item
 			return Action{Kind: ActionFetchDetail, View: ViewAttention, Attention: &item}
-		}
-	case ViewCardHistory:
-		if cur.CardHistory != nil && cur.CardHistory.RequestID != "" && cur.CardHistory.CardID != "" {
-			return Action{
-				Kind:      ActionFetchDetail,
-				View:      ViewCardHistory,
-				RequestID: cur.CardHistory.RequestID,
-				CardID:    cur.CardHistory.CardID,
-			}
 		}
 	default:
 		if reqID := requestIDForViewFrame(cur); reqID != "" {
@@ -1348,9 +1173,6 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	if applyDetailScrollKey(cur, k, pageHeight) {
 		return Action{Kind: ActionNone}
 	}
-	if k.Code == KeyEnter || matchRune(k, "tTеЕ") {
-		return s.openRequestReport(cur)
-	}
 	if matchRune(k, "dDвВ") && cur.Request != nil {
 		var shortID int64
 		if cur.Request.Request != nil {
@@ -1370,333 +1192,6 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 		}
 		return s.openWriteModalForRequest(cur.Request.RequestID, cur.Request.ProjectName, goal, pa)
 	}
-	return Action{Kind: ActionNone}
-}
-
-func (s *State) openRequestReport(cur *ViewFrame) Action {
-	if cur.Request == nil || cur.Request.RequestID == "" {
-		return Action{Kind: ActionNone}
-	}
-	reqID := cur.Request.RequestID
-	goal := ""
-	if cur.Request.Request != nil {
-		goal = cur.Request.Request.Goal
-	} else if row, ok := s.findRequestRow(reqID); ok {
-		goal = row.Goal
-	}
-	s.Views = append(s.Views, ViewFrame{
-		Kind: ViewRequestReport,
-		Report: &RequestReportDetail{
-			RequestID:   reqID,
-			ProjectName: cur.Request.ProjectName,
-			RequestGoal: goal,
-		},
-	})
-	return Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: reqID}
-}
-
-func (s *State) handleRequestReportKey(k Key, pageHeight int) Action {
-	cur := s.CurrentView()
-	if isBackKey(k) {
-		s.popView()
-		return s.refreshActionForCurrentView()
-	}
-	if applyDetailScrollKey(cur, k, pageHeight) {
-		return Action{Kind: ActionNone}
-	}
-	if k.Code == KeyEnter || matchRune(k, "cCсС") {
-		return s.openCardCompareFromReport(cur)
-	}
-	if matchRune(k, "aAфФ") {
-		return s.openAgentCompareFromReport(cur)
-	}
-	if matchRune(k, "pPзЗ") {
-		return s.openRequestAcceptanceFromReport(cur)
-	}
-	return Action{Kind: ActionNone}
-}
-
-func (s *State) openRequestAcceptanceFromReport(cur *ViewFrame) Action {
-	if cur.Report == nil || cur.Report.RequestID == "" {
-		return Action{Kind: ActionNone}
-	}
-	rep := cur.Report
-	reqState := ""
-	if row, ok := s.findRequestRow(rep.RequestID); ok && row.State != "" {
-		reqState = row.State
-	}
-	proto, completedAt, reqLoaded := s.seededRequestMetaFromStack(rep.RequestID)
-	acc := &RequestAcceptanceDetail{
-		RequestID:          rep.RequestID,
-		ProjectName:        rep.ProjectName,
-		RequestGoal:        rep.RequestGoal,
-		RequestState:       reqState,
-		ProtocolVersion:    proto,
-		RequestCompletedAt: completedAt,
-		RequestLoaded:      reqLoaded,
-		CardTitles:         s.seededCardTitlesFromStack(rep.RequestID),
-	}
-	if rep.Loaded {
-		if rep.Metrics != nil && rep.MetricsAcceptanceError == "" {
-			acc.Metrics = cloneMetricsReport(rep.Metrics)
-			acc.MetricsCardsError = rep.MetricsCardsError
-			acc.MetricsAgentsError = rep.MetricsAgentsError
-			acc.MetricsStale = rep.MetricsStale
-			acc.MetricsError = rep.MetricsError
-		}
-		if rep.Reviews != nil {
-			acc.Reviews = cloneReviewsReport(rep.Reviews)
-			acc.ReviewsStale = rep.ReviewsStale
-			acc.ReviewsError = rep.ReviewsError
-		}
-	}
-	s.Views = append(s.Views, ViewFrame{
-		Kind:       ViewRequestAcceptance,
-		Acceptance: acc,
-	})
-	return Action{Kind: ActionFetchDetail, View: ViewRequestAcceptance, RequestID: rep.RequestID}
-}
-
-func (s *State) handleRequestAcceptanceKey(k Key, pageHeight int) Action {
-	cur := s.CurrentView()
-	if isBackKey(k) {
-		s.popView()
-		return s.refreshActionForCurrentView()
-	}
-	applyDetailScrollKey(cur, k, pageHeight)
-	return Action{Kind: ActionNone}
-}
-
-func (s *State) openAgentCompareFromReport(cur *ViewFrame) Action {
-	if cur.Report == nil || cur.Report.RequestID == "" {
-		return Action{Kind: ActionNone}
-	}
-	rep := cur.Report
-	reqState := ""
-	if row, ok := s.findRequestRow(rep.RequestID); ok && row.State != "" {
-		reqState = row.State
-	}
-	ac := &AgentCompareDetail{
-		RequestID:    rep.RequestID,
-		ProjectName:  rep.ProjectName,
-		RequestGoal:  rep.RequestGoal,
-		RequestState: reqState,
-	}
-	if rep.Loaded {
-		if rep.Metrics != nil {
-			ac.Metrics = cloneMetricsReport(rep.Metrics)
-			ac.MetricsStale = rep.MetricsStale
-			ac.MetricsError = rep.MetricsError
-		}
-		if rep.Reviews != nil {
-			ac.Reviews = cloneReviewsReport(rep.Reviews)
-			ac.ReviewsStale = rep.ReviewsStale
-			ac.ReviewsError = rep.ReviewsError
-		}
-	}
-	s.Views = append(s.Views, ViewFrame{
-		Kind:         ViewAgentCompare,
-		AgentCompare: ac,
-	})
-	return Action{Kind: ActionFetchDetail, View: ViewAgentCompare, RequestID: rep.RequestID}
-}
-
-func (s *State) handleAgentCompareKey(k Key, pageHeight int) Action {
-	cur := s.CurrentView()
-	if isBackKey(k) {
-		s.popView()
-		return s.refreshActionForCurrentView()
-	}
-	applyDetailScrollKey(cur, k, pageHeight)
-	return Action{Kind: ActionNone}
-}
-
-func (s *State) seededRequestMetaFromStack(requestID string) (protocolVersion, completedAt string, loaded bool) {
-	for i := len(s.Views) - 1; i >= 0; i-- {
-		frame := s.Views[i]
-		if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID && frame.Request.Request != nil {
-			req := frame.Request.Request
-			if req.State == "done" && req.Result != nil && req.Result.CreatedAt != "" {
-				completedAt = req.Result.CreatedAt
-			}
-			return req.ProtocolVersion, completedAt, true
-		}
-	}
-	return "", "", false
-}
-
-func (s *State) seededCardTitlesFromStack(requestID string) map[string]string {
-	for i := len(s.Views) - 1; i >= 0; i-- {
-		frame := s.Views[i]
-		if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID && len(frame.Request.Cards) > 0 {
-			titles := make(map[string]string, len(frame.Request.Cards))
-			for _, card := range frame.Request.Cards {
-				titles[card.ID] = SanitizeInline(RedactSecret(card.Title, s.Secret))
-			}
-			return titles
-		}
-	}
-	return nil
-}
-
-func (s *State) openCardCompareFromReport(cur *ViewFrame) Action {
-	if cur.Report == nil || cur.Report.RequestID == "" {
-		return Action{Kind: ActionNone}
-	}
-	rep := cur.Report
-	cc := &CardCompareDetail{
-		RequestID:   rep.RequestID,
-		ProjectName: rep.ProjectName,
-		RequestGoal: rep.RequestGoal,
-		CardTitles:  s.seededCardTitlesFromStack(rep.RequestID),
-	}
-	if rep.Loaded && rep.Metrics != nil && rep.MetricsCardsError == "" {
-		cc.Metrics = cloneMetricsReport(rep.Metrics)
-		cc.MetricsStale = rep.MetricsStale
-		cc.MetricsError = rep.MetricsError
-		cc.Loaded = true
-		reconcileCardCompareSelection(cc)
-	}
-	s.Views = append(s.Views, ViewFrame{
-		Kind:        ViewCardCompare,
-		CardCompare: cc,
-	})
-	return Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: rep.RequestID}
-}
-
-func (s *State) handleCardCompareKey(k Key, pageHeight int) Action {
-	cur := s.CurrentView()
-	if isBackKey(k) {
-		s.popView()
-		return s.refreshActionForCurrentView()
-	}
-	cc := cur.CardCompare
-	if k.Code == KeyEnter {
-		if cc != nil && cc.hasUsableMetrics() && len(cc.Metrics.Cards) > 0 {
-			return s.openCardHistoryFromCompare(cur)
-		}
-		return Action{Kind: ActionNone}
-	}
-	if cc == nil || !cc.hasUsableMetrics() || len(cc.Metrics.Cards) <= 1 {
-		applyDetailScrollKey(cur, k, pageHeight)
-		return Action{Kind: ActionNone}
-	}
-	moveCardCompareSelection(cur, cc, k, pageHeight)
-	return Action{Kind: ActionNone}
-}
-
-func selectCardCompareIndex(cur *ViewFrame, cc *CardCompareDetail, nextIdx int) {
-	cc.SelectedCardID = cc.Metrics.Cards[nextIdx].CardID
-	cc.LastSelectedIndex = nextIdx
-	cc.ensureSelectedVisible = true
-	cc.hasSelBounds = false
-	cur.scrollToEnd = false
-}
-
-func stepCardCompareUp(cur *ViewFrame, cc *CardCompareDetail, k Key, idx, scrollDelta, cardDelta, pageHeight int) {
-	switch {
-	case cc.hasSelBounds && cur.Scroll > cc.selFirstLine:
-		cur.scrollToEnd = false
-		cur.Scroll = max(cc.selFirstLine, cur.Scroll-scrollDelta)
-	case idx > 0:
-		selectCardCompareIndex(cur, cc, max(0, idx-cardDelta))
-	default:
-		applyDetailScrollKey(cur, k, pageHeight)
-	}
-}
-
-func stepCardCompareDown(cur *ViewFrame, cc *CardCompareDetail, k Key, idx, total, bodyH, scrollDelta, cardDelta, pageHeight int) {
-	switch {
-	case cc.hasSelBounds && cc.selLastLine >= cur.Scroll+bodyH:
-		cur.scrollToEnd = false
-		maxSelTop := max(0, cc.selLastLine-bodyH+1)
-		cur.Scroll = min(maxSelTop, cur.Scroll+scrollDelta)
-	case idx < total-1:
-		selectCardCompareIndex(cur, cc, min(total-1, idx+cardDelta))
-	default:
-		applyDetailScrollKey(cur, k, pageHeight)
-	}
-}
-
-func moveCardCompareSelection(cur *ViewFrame, cc *CardCompareDetail, k Key, pageHeight int) {
-	cards := cc.Metrics.Cards
-	idx := cc.selectedCardIndex()
-	bodyH := cc.lastBodyHeight
-	if bodyH < 1 {
-		bodyH = max(1, pageHeight-3)
-	}
-	pageScrollStep := max(1, bodyH/2)
-	cardStep := max(1, pageHeight/4)
-	switch {
-	case k.Code == KeyUp || matchRune(k, "k"):
-		stepCardCompareUp(cur, cc, k, idx, 1, 1, pageHeight)
-	case k.Code == KeyDown || matchRune(k, "j"):
-		stepCardCompareDown(cur, cc, k, idx, len(cards), bodyH, 1, 1, pageHeight)
-	case k.Code == KeyPageUp:
-		stepCardCompareUp(cur, cc, k, idx, pageScrollStep, cardStep, pageHeight)
-	case k.Code == KeyPageDown:
-		stepCardCompareDown(cur, cc, k, idx, len(cards), bodyH, pageScrollStep, cardStep, pageHeight)
-	case k.Code == KeyHome || matchRune(k, "g"):
-		cc.SelectedCardID = cards[0].CardID
-		cc.LastSelectedIndex = 0
-		cur.Scroll = 0
-		cur.scrollToEnd = false
-		cc.ensureSelectedVisible = false
-		cc.hasSelBounds = false
-	case k.Code == KeyEnd || matchRune(k, "G"):
-		cc.SelectedCardID = cards[len(cards)-1].CardID
-		cc.LastSelectedIndex = len(cards) - 1
-		cur.scrollToEnd = true
-		cc.ensureSelectedVisible = false
-		cc.hasSelBounds = false
-	}
-}
-
-func (s *State) openCardHistoryFromCompare(cur *ViewFrame) Action {
-	cc := cur.CardCompare
-	if cc == nil || !cc.hasUsableMetrics() || len(cc.Metrics.Cards) == 0 {
-		return Action{Kind: ActionNone}
-	}
-	idx := cc.selectedCardIndex()
-	if idx < 0 || idx >= len(cc.Metrics.Cards) {
-		return Action{Kind: ActionNone}
-	}
-	card := cc.Metrics.Cards[idx]
-	cardTitle := ""
-	if cc.CardTitles != nil {
-		cardTitle = cc.CardTitles[card.CardID]
-	}
-	reqState := cc.Metrics.Flow.State
-	if row, ok := s.findRequestRow(cc.RequestID); ok && row.State != "" {
-		reqState = row.State
-	}
-	s.Views = append(s.Views, ViewFrame{
-		Kind: ViewCardHistory,
-		CardHistory: &CardHistoryDetail{
-			RequestID:    cc.RequestID,
-			CardID:       card.CardID,
-			CardTitle:    cardTitle,
-			ProjectName:  cc.ProjectName,
-			RequestGoal:  cc.RequestGoal,
-			RequestState: reqState,
-			CardTitles:   cloneCardTitles(cc.CardTitles),
-		},
-	})
-	return Action{
-		Kind:      ActionFetchDetail,
-		View:      ViewCardHistory,
-		RequestID: cc.RequestID,
-		CardID:    card.CardID,
-	}
-}
-
-func (s *State) handleCardHistoryKey(k Key, pageHeight int) Action {
-	cur := s.CurrentView()
-	if isBackKey(k) {
-		s.popView()
-		return s.refreshActionForCurrentView()
-	}
-	applyDetailScrollKey(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
 }
 

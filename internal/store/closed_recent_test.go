@@ -188,98 +188,14 @@ func assertVisibleInKanbanAndOverview(t *testing.T, s *Store, projID, reqID stri
 	}
 }
 
-func TestClosedRecentKeepsActiveMergeTrainAndDeliveryGroupRequests(t *testing.T) {
+func TestClosedRecentQueryPlanNotCorrelated(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStoreV44(t)
-	proj := mustCreateProject(t, s, "closed-recent-delivery")
+	proj := mustCreateProject(t, s, "closed-recent-plan")
 	asOf := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	oldTS := asOf.Add(-10 * 24 * time.Hour).Format(time.RFC3339Nano)
-
-	// 1. Old done request attached as ancestor in merge_train_revisions after attach-fix.
-	idOldAncestor := insertClosedRequestFixture(t, s, proj.ID, "done", "old-mt-ancestor", oldTS, oldTS)
-	idOldFix := insertClosedRequestFixture(t, s, proj.ID, "done", "old-mt-fix", oldTS, oldTS)
-	mtID := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO merge_train_items(
- id,project_id,repo_queue_key,target_branch,initial_request_id,current_request_id,revision_seq,state,delivery_branch,enqueued_at,created_at,updated_at
-) VALUES(?,?,?,?,?,?,2,'needs_decision','artel/mt/1',?,?,?)`,
-		mtID, proj.ID, "repo-1", "main", idOldAncestor, idOldFix, oldTS, oldTS, oldTS); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO merge_train_revisions(item_id,request_id,revision_seq,attached_at) VALUES(?,?,1,?),(?,?,2,?)`,
-		mtID, idOldAncestor, oldTS, mtID, idOldFix, oldTS); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idOldAncestor, asOf, true, "merge-train ancestor while needs_decision")
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idOldFix, asOf, true, "merge-train current while needs_decision")
-
-	// Transition merge_train item to merged -> both old requests disappear immediately without re-closing Request.
-	if _, err := s.db.ExecContext(ctx, `UPDATE merge_train_items SET state='merged' WHERE id=?`, mtID); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idOldAncestor, asOf, false, "merge-train ancestor after merged")
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idOldFix, asOf, false, "merge-train current after merged")
-
-	// 2. Old done request in delivery_groups: awaiting_decision (no units yet) -> pending unit -> unknown alongside succeeded -> completed.
-	idDG := insertClosedRequestFixture(t, s, proj.ID, "done", "old-dg-member", oldTS, oldTS)
-	dgID := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_groups(
- id,project_id,selection_kind,requested_mode,target_branch,decision_state,created_at,updated_at
-) VALUES(?,?,'request_list','auto','main','awaiting_decision',?,?)`, dgID, proj.ID, oldTS, oldTS); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_group_members(group_id,request_id,position) VALUES(?,?,0)`, dgID, idDG); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idDG, asOf, true, "delivery group awaiting_decision without units")
-
-	// Decide group + add 2 units: u1 has publish_branch succeeded + create_pull_request unknown; u2 has no delivery yet.
-	u1, u2 := uuid.NewV4().String(), uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `UPDATE delivery_groups SET decision_state='decided', resolved_strategy='partitioned' WHERE id=?`, dgID); err != nil {
-		t.Fatal(err)
-	}
-	for idx, uid := range []string{u1, u2} {
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_units(id,group_id,project_id,unit_key,merge_order,target_branch,created_at,updated_at) VALUES(?,?,?,?,?,'main',?,?)`,
-			uid, dgID, proj.ID, "u"+string(rune('1'+idx)), idx+1, oldTS, oldTS); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_unit_deliveries(
- id,group_id,unit_id,project_id,idempotency_key,request_path,request_hash,action,target_branch,delivery_branch,base_revision,assembled_revision,state,version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?),(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
-		uuid.NewV4().String(), dgID, u1, proj.ID, uuid.NewV4().String(), "/d1", "h1", "publish_branch", "main", "b1", strings.Repeat("1", 40), strings.Repeat("2", 40), "succeeded", oldTS, oldTS,
-		uuid.NewV4().String(), dgID, u1, proj.ID, uuid.NewV4().String(), "/d2", "h2", "create_pull_request", "main", "b1", strings.Repeat("1", 40), strings.Repeat("2", 40), "unknown", oldTS, oldTS,
-	); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idDG, asOf, true, "delivery group with u1 unknown and u2 pending")
-
-	// Mark u2 succeeded while u1 still has unknown -> MUST stay visible!
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_unit_deliveries(
- id,group_id,unit_id,project_id,idempotency_key,request_path,request_hash,action,target_branch,delivery_branch,base_revision,assembled_revision,state,version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
-		uuid.NewV4().String(), dgID, u2, proj.ID, uuid.NewV4().String(), "/d3", "h3", "publish_branch", "main", "b2", strings.Repeat("1", 40), strings.Repeat("3", 40), "succeeded", oldTS, oldTS,
-	); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idDG, asOf, true, "delivery group u1 unknown must not be masked by succeeded action")
-
-	// Resolve u1 unknown -> not_applied (all units now have succeeded and none unknown/in_progress) -> hidden!
-	if _, err := s.db.ExecContext(ctx, `UPDATE delivery_unit_deliveries SET state='not_applied' WHERE unit_id=? AND state='unknown'`, u1); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idDG, asOf, false, "delivery group fully completed")
-
-	// Second active group on the same request keeps it visible even when the first group is completed.
-	dg2 := uuid.NewV4().String()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_groups(
- id,project_id,selection_kind,requested_mode,target_branch,decision_state,created_at,updated_at
-) VALUES(?,?,'request_list','single_pr','main','fixed',?,?)`, dg2, proj.ID, oldTS, oldTS); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO delivery_group_members(group_id,request_id,position) VALUES(?,?,0)`, dg2, idDG); err != nil {
-		t.Fatal(err)
-	}
-	assertVisibleInKanbanAndOverview(t, s, proj.ID, idDG, asOf, true, "second active delivery group keeps done request visible")
+	idOld := insertClosedRequestFixture(t, s, proj.ID, "done", "old-done", oldTS, oldTS)
+	assertVisibleInKanbanAndOverview(t, s, proj.ID, idOld, asOf, false, "old done request hidden under closed=recent")
 
 	// Verify EXPLAIN QUERY PLAN for closed=recent Overview has no CORRELATED SCALAR SUBQUERY (#634).
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})

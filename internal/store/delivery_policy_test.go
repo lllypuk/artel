@@ -347,7 +347,6 @@ func seedSecondProject(t *testing.T, s *Store) string {
 			UpdatedAt:    "2026-12-15T00:00:00Z",
 		}
 		snap.Projects = append(snap.Projects, p)
-		snap.Queues[projID] = []string{}
 		body, marshalErr := json.Marshal(p)
 		return Result{Status: 201, Body: body}, &Event{Action: "project.create", ProjectID: projID, Timestamp: p.CreatedAt, Changes: []Change{}}, marshalErr
 	})

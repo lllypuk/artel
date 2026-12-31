@@ -25,7 +25,6 @@ func mustCreateProject(t *testing.T, s *Store, name string) domain.Project {
 	}
 	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects", Hash: name}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
-		snap.Queues[p.ID] = []string{}
 		return Result{Status: 200, Body: []byte(`{}`)}, &Event{Action: "project.create", ProjectID: p.ID, Timestamp: p.CreatedAt, Changes: []Change{}}, nil
 	})
 	if err != nil {

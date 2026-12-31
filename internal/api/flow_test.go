@@ -10,7 +10,6 @@ import (
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
-	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -24,18 +23,7 @@ func setupFlowAPIFixture(t *testing.T) (workAPI, app.RequestCredential) {
 	f.reopen()
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project, _, _ = gitEventProject(t, f.store)
-
-	obsToken := strings.Repeat("e", 64)
-	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
-		ObserverID: uuid.NewV4().String(),
-		Key:        uuid.NewV4().String(),
-		Action:     "provision",
-		Label:      "flow-observer",
-		Verifier:   local.TokenVerifier(obsToken),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return f, app.RequestCredential{Token: obsToken}
+	return f, app.RequestCredential{Token: strings.Repeat("e", 64)}
 }
 
 // Observable failure: flow HTTP routes could bypass owner auth, leak free-text

@@ -29,15 +29,12 @@ func TestLimitsArchivedObjectsAndLostResponse(t *testing.T) {
 	if p.RootPath != root {
 		t.Fatal("root was not canonicalized")
 	}
-	task := decode[domain.Task](t, f.run(app.Command{Action: app.CreateTask, ProjectID: p.ID, Title: ptr(strings.Repeat("я", 200)), Description: ptr(strings.Repeat("x", 64*1024)), AcceptanceCriteria: ptr(strings.Repeat("x", 64*1024))}))
 	files, err := os.ReadDir(root)
 	if err != nil || len(files) != 0 {
 		t.Fatal("project directory was modified")
 	}
 	f.run(app.Command{Action: app.EditProject, ProjectID: p.ID, Archived: ptr(true), ExpectedVersion: 1})
-	f.reject(app.Command{Action: app.EditTask, TaskID: task.ID, Title: ptr("blocked"), ExpectedVersion: 1}, "conflict")
-	f.reject(app.Command{Action: app.Transition, TaskID: task.ID, State: domain.Cancelled, ExpectedVersion: 1}, "conflict")
-	f.reject(app.Command{Action: app.ReplaceQueue, ProjectID: p.ID, TaskIDs: []string{task.ID}, ExpectedQueueVersion: 1}, "conflict")
+	f.reject(app.Command{Action: app.EditProject, ProjectID: p.ID, Name: ptr("blocked"), ExpectedVersion: 2}, "conflict")
 	if err := os.Remove(root); err != nil {
 		t.Fatal(err)
 	}
