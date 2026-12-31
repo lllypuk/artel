@@ -1047,12 +1047,18 @@ func buildMCPAskBody(args map[string]json.RawMessage) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	body := map[string]any{
 		"question":       question,
 		"scope":          scope,
 		"options":        options,
 		"recommendation": rec,
-	}, nil
+	}
+	if reviewID, ok, err := mcpArgString(args, "review_id", false); err != nil {
+		return nil, err
+	} else if ok {
+		body["review_id"] = reviewID
+	}
+	return body, nil
 }
 
 func buildMCPRequestReviewBody(args map[string]json.RawMessage) (map[string]any, error) {
@@ -1512,9 +1518,10 @@ var mcpToolCatalog = []mcpToolSpec{
 			"scope":           mcpStrProp("Decision scope"),
 			"options":         mcpStrArrayProp("Concise option labels"),
 			"recommendation":  mcpStrProp("Recommended option"),
+			"review_id":       mcpStrProp("Optional canonical review UUID binding a review-continuation decision to the latest exhausted review"),
 			"idempotency_key": mcpStrProp("Optional canonical UUID idempotency key"),
 		}, "question", "scope", "options", "recommendation"),
-		AllowedArgs: mcpAllowed("question", "scope", "options", "recommendation", "idempotency_key"),
+		AllowedArgs: mcpAllowed("question", "scope", "options", "recommendation", "review_id", "idempotency_key"),
 	},
 	{
 		Name:                "artel_ask_owner",

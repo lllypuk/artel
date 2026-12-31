@@ -528,6 +528,7 @@ type handoffState struct {
 	requestInProgress    bool
 	hasBlocked           bool
 	hasActiveReview      bool
+	hasReviewPause       bool
 	hasOpenDecision      bool
 	coordHasWake         bool
 	hasCards             bool
@@ -549,6 +550,9 @@ func (s handoffState) needsDoneWake() bool {
 	if s.reviewFlow && s.hasReviewStageCard {
 		return true
 	}
+	if s.hasReviewPause {
+		return false
+	}
 	if s.hasBlocked {
 		return false
 	}
@@ -563,8 +567,21 @@ func (s handoffState) isStalledHandoff() bool {
 }
 
 func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (handoffState, error) {
+	hasPauseTbl, err := hasTable(ctx, tx, "request_review_pauses")
+	if err != nil {
+		return handoffState{}, err
+	}
+	pauseExpr := "0"
+	if hasPauseTbl {
+		pauseExpr = `EXISTS(
+  SELECT 1 FROM request_review_pauses rp
+  WHERE rp.request_id=?1
+   AND rp.review_id=(SELECT rv.id FROM request_reviews rv WHERE rv.request_id=?1 ORDER BY rv.round DESC LIMIT 1)
+   AND coalesce((SELECT rv.state FROM request_reviews rv WHERE rv.request_id=?1 ORDER BY rv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+ )`
+	}
 	var fs handoffState
-	err := tx.QueryRowContext(ctx, `SELECT
+	err = tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND json_extract(r.record,'$.state')='in_progress'),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=?1 AND `+requestUsesReviewFlowSQL+`),
@@ -572,6 +589,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
  (EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=?1 AND rv.state IN ('pending','running'))
   OR EXISTS(SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=?1 AND ac.state IN ('queued','running') AND ac.superseded_by='')
   OR EXISTS(SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=?1 AND to_act.status IN ('queued','running'))),
+ `+pauseExpr+`,
  EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=?1 AND json_extract(d.record,'$.choice')=''),
  EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=?1 AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?1),
@@ -620,6 +638,7 @@ func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (h
 		&fs.reviewFlow,
 		&fs.hasBlocked,
 		&fs.hasActiveReview,
+		&fs.hasReviewPause,
 		&fs.hasOpenDecision,
 		&fs.coordHasWake,
 		&fs.hasCards,
@@ -882,6 +901,12 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  )
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
+ AND NOT EXISTS (
+  SELECT 1 FROM request_review_pauses rp
+  WHERE rp.request_id=r.id AND rp.mode='paused'
+   AND rp.review_id=(SELECT rv.id FROM request_reviews rv WHERE rv.request_id=r.id ORDER BY rv.round DESC LIMIT 1)
+   AND coalesce((SELECT rv.state FROM request_reviews rv WHERE rv.request_id=r.id ORDER BY rv.round DESC LIMIT 1),'') NOT IN ('passed','pending','running')
+ )
  AND NOT EXISTS (SELECT 1 FROM request_acceptance_runs ac WHERE ac.request_id=r.id AND ac.state IN ('queued','running') AND ac.superseded_by='')
  AND NOT EXISTS (SELECT 1 FROM request_tech_ops to_act WHERE to_act.request_id=r.id AND to_act.status IN ('queued','running'))
  AND (a.participant!='coordinator' OR coalesce(json_extract(r.record,'$.execution_mode'),'coordinator')!='direct')
@@ -1325,6 +1350,49 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 	}
 }
 
+func canCompleteCoordinatorTurnIdleUnderLocalReworkTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID)
+	if err != nil || !paused || mode != domain.ReviewPauseModeLocalRework {
+		return false, err
+	}
+	fs, err := inspectHandoffStateTx(ctx, tx, requestID)
+	if err != nil {
+		return false, err
+	}
+	if !fs.requestInProgress || !fs.hasCards || fs.hasBlocked || fs.hasActiveReview || fs.hasOpenDecision ||
+		fs.hasReviewStageCard || fs.hasUnfinishedPending || fs.hasDeferredDependent || fs.hasRunnableDeveloper || fs.hasDirectedDeveloper {
+		return false, nil
+	}
+	var proto string
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.protocol_version'),'') FROM work_requests WHERE id=?", requestID).Scan(&proto); err != nil {
+		return false, err
+	}
+	cards, _, allReady, err := loadReadyCandidateCardsTx(ctx, tx, requestID, proto)
+	return err == nil && allReady && len(cards) > 0, err
+}
+
+func maybeCompleteCoordinatorLocalReworkIdleTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	a *ACPAssignment,
+	row acpAssignmentFinishRow,
+	setupReason string,
+	obs ACPTurnFinish,
+	tr *acpFinishTransition,
+) (bool, error) {
+	if row.phase != "running" || tr.next != "blocked" || row.handedOff != 0 ||
+		setupReason != "" || obs.IsRecovery || a.Participant != domain.Coordinator {
+		return false, nil
+	}
+	ok, err := canCompleteCoordinatorTurnIdleUnderLocalReworkTx(ctx, tx, a.RequestID)
+	if err != nil || !ok {
+		return false, err
+	}
+	tr.next = "idle"
+	tr.reason = ""
+	return true, nil
+}
+
 func reconcileACPFinishOutcomeTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1334,6 +1402,9 @@ func reconcileACPFinishOutcomeTx(
 	obs ACPTurnFinish,
 	tr *acpFinishTransition,
 ) (wakeCoordinator bool, err error) {
+	if completed, err := maybeCompleteCoordinatorLocalReworkIdleTx(ctx, tx, a, row, setupReason, obs, tr); err != nil || completed {
+		return false, err
+	}
 	if row.phase != "running" || tr.next != "idle" {
 		return false, nil
 	}

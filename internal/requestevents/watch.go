@@ -31,7 +31,7 @@ const (
 
 	// WatchUntilAttention stops Watch after writing and persisting the cursor
 	// for the first attention-requiring event (decision_requested, work_blocked,
-	// or request_completed).
+	// review_candidate_ready, or request_completed).
 	WatchUntilAttention = "attention"
 )
 
@@ -41,6 +41,7 @@ func IsAttentionEventKind(kind string) bool {
 	switch kind {
 	case domain.RequestEventDecisionRequested,
 		domain.RequestEventWorkBlocked,
+		domain.RequestEventReviewCandidateReady,
 		domain.RequestEventRequestCompleted:
 		return true
 	default:

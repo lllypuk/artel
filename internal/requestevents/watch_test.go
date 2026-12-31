@@ -871,3 +871,63 @@ func TestWatchConsumerDoesNotCacheNegativeConfirmations(t *testing.T) {
 		t.Fatalf("expected ev2 skipped after concurrent confirmation (emitted [ev1, ev3]), got %+v", emitted)
 	}
 }
+
+func TestWatchUntilAttentionStopsOnReviewCandidateReady(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	instID := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+	revID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	sha := strings.Repeat("b", 40)
+	ev := domain.RequestEvent{
+		EventID: uuid.NewV4().String(), Seq: 5, InstanceID: instID,
+		Kind: domain.RequestEventReviewCandidateReady, RequestID: reqID, ProjectID: projID,
+		OccurredAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Revision:   sha, CardVersions: []string{cardID + "@7"}, ReviewID: revID,
+		ConsumedRounds: 6, EffectiveMaxRounds: 6,
+	}
+	if !IsAttentionEventKind(ev.Kind) {
+		t.Fatal("review_candidate_ready must be an attention event kind")
+	}
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Artel-Instance-ID", instID)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		writeSSEEvent(w, ev)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	cursorPath := filepath.Join(t.TempDir(), "priv", "cursor.json")
+	var got []domain.RequestEvent
+	if err := client.Watch(ctx, WatchOptions{
+		RequestID:  reqID,
+		CursorFile: cursorPath,
+		Until:      WatchUntilAttention,
+		OnEvent: func(e domain.RequestEvent) error {
+			got = append(got, e)
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("Watch until attention failed: %v", err)
+	}
+	if len(got) != 1 || got[0].EventID != ev.EventID || got[0].Revision != sha || len(got[0].CardVersions) != 1 {
+		t.Fatalf("expected review_candidate_ready event, got %+v", got)
+	}
+	saved, exists, err := LoadCursor(cursorPath)
+	if err != nil || !exists || saved.LastSeq != 5 || saved.LastEventID != ev.EventID {
+		t.Fatalf("unexpected saved cursor: %+v exists=%v err=%v", saved, exists, err)
+	}
+}

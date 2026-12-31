@@ -338,3 +338,81 @@ func TestStatusSurfacesReviewLimitBudgetAndContinueHint(t *testing.T) {
 		t.Fatalf("review limit must never suggest artel retry --agent:\n%s", text)
 	}
 }
+
+func TestStatusPrintsReviewBudgetPauseAndExhaustedWithoutBlock(t *testing.T) {
+	reqPaused := uuid.NewV4().String()
+	reqLocal := uuid.NewV4().String()
+	reqExhausted := uuid.NewV4().String()
+	reqRunningFinal := uuid.NewV4().String()
+	reqPassedFinal := uuid.NewV4().String()
+	report := store.KanbanTasksReport{
+		Tasks: []store.KanbanTaskItem{
+			{
+				ID: "req:" + reqPaused, Kind: "request", ProjectName: "inspect",
+				RequestID: reqPaused, RequestShortID: 96, RequestGoal: "Paused review",
+				BoardStage: "review", RequestBlocked: false,
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 6, EffectiveMaxRounds: 6, OwnerGrantsRemaining: 2,
+					Exhausted: true, PauseMode: domain.ReviewPauseModePaused,
+				},
+			},
+			{
+				ID: "req:" + reqLocal, Kind: "request", ProjectName: "inspect",
+				RequestID: reqLocal, RequestShortID: 97, RequestGoal: "Local rework review",
+				BoardStage: "review", RequestBlocked: false,
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 6, EffectiveMaxRounds: 6, OwnerGrantsRemaining: 2,
+					Exhausted: true, PauseMode: domain.ReviewPauseModeLocalRework,
+				},
+			},
+			{
+				ID: "req:" + reqExhausted, Kind: "request", ProjectName: "inspect",
+				RequestID: reqExhausted, RequestShortID: 98, RequestGoal: "Unblocked exhausted",
+				BoardStage: "review", RequestBlocked: false,
+				LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewFailed},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+					Exhausted: true,
+				},
+			},
+			{
+				ID: "req:" + reqRunningFinal, Kind: "request", ProjectName: "inspect",
+				RequestID: reqRunningFinal, RequestShortID: 99, RequestGoal: "Final round running",
+				BoardStage: "review", RequestBlocked: false,
+				ActiveReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewRunning},
+				LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewRunning},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+					Exhausted: true,
+				},
+			},
+			{
+				ID: "req:" + reqPassedFinal, Kind: "request", ProjectName: "inspect",
+				RequestID: reqPassedFinal, RequestShortID: 100, RequestGoal: "Final round passed awaiting close",
+				BoardStage: "review", RequestBlocked: false,
+				LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewPassed},
+				ReviewBudget: &domain.KanbanReviewBudgetSummary{
+					ConsumedRounds: 5, EffectiveMaxRounds: 5, OwnerGrantsRemaining: 3,
+					Exhausted: true,
+				},
+			},
+		},
+	}
+	var out bytes.Buffer
+	printStatusText(&out, report, "inspect", store.ClosedFilterRecent)
+	text := out.String()
+	for _, want := range []string{
+		"ревью 6/6 · на паузе · осталось грантов: 2 · ждёт владельца · бюджет: artelctl requests review-budget --request " + reqPaused,
+		"ревью 6/6 · локальная доработка · осталось грантов: 2 · бюджет: artelctl requests review-budget --request " + reqLocal,
+		"ревью 5/5 · лимит исчерпан · осталось грантов: 3 · бюджет и продолжение: artelctl requests review-budget --request " + reqExhausted,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status output missing %q:\n%s", want, text)
+		}
+	}
+	for _, forbidden := range []string{reqRunningFinal, reqPassedFinal} {
+		if strings.Contains(text, "лимит исчерпан") && strings.Contains(text, forbidden) {
+			t.Fatalf("status output must NOT print exhausted stop warning for active or passed final review %s:\n%s", forbidden, text)
+		}
+	}
+}

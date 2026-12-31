@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -30,7 +31,9 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/start", "start", "", ""},
 	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of review_scope"},
-	{"POST", "/{request}/reviews/continue", "review-continue", "revision verification reason", "card_versions expected_block_event_id expected_review_id review_scope"},
+	{"POST", "/{request}/reviews/continue", "review-continue", "revision verification reason", "card_versions expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
+	{"POST", "/{request}/reviews/pause", "review-pause", "mode expected_review_id reason", "expected_block_event_id expected_pause_id decision_id choice responder_kind"},
+	{"DELETE", "/{request}/reviews/pause", "review-pause-clear", "", ""},
 	{"GET", "/{request}/reviews/budget", "review-budget", "", ""},
 	{"GET", "/{request}/reviews", "reviews", "", ""},
 	{"GET", "/{request}/reviews/{review}", "review", "", ""},
@@ -48,7 +51,7 @@ var requestRoutes = []requestRoute{
 	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
 	{"POST", "/{request}/channel", "message", "recipient text", "responder_kind"},
 	{"GET", "/{request}/channel", "channel", "", ""},
-	{"POST", "/{request}/decisions", "ask", "question scope options recommendation", ""},
+	{"POST", "/{request}/decisions", "ask", "question scope options recommendation", "review_id"},
 	{"GET", "/{request}/decisions", "decisions", "", ""},
 	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", "responder_kind"},
 }
@@ -96,7 +99,7 @@ func enrichFollowUpResult(ctx context.Context, readiness *app.ProjectReadiness, 
 
 func needsWorkspaceTimeout(action string) bool {
 	switch action {
-	case "create", "start", "move", "close", "request-review", "review-continue", "run-checks", "follow-up":
+	case "create", "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up":
 		return true
 	default:
 		return false
@@ -202,17 +205,27 @@ func handleWorkRequestRoute(
 		readWorkRequest(w, r, s, workspaces, target, credential)
 		return
 	}
-	if r.URL.RawQuery != "" {
-		publicError(w, domain.Invalid("unknown request query"))
-		return
+	var in store.RequestInput
+	if route.method == "DELETE" {
+		if target.Actor != domain.RequestOwner {
+			publicError(w, &domain.Error{Code: "forbidden", Message: "operation outside assignment"})
+			return
+		}
+		if !decodeDeleteReviewPauseInput(w, r, &in) {
+			return
+		}
+	} else {
+		if r.URL.RawQuery != "" {
+			publicError(w, domain.Invalid("unknown request query"))
+			return
+		}
+		if !decodeWorkRequestInput(w, r, route, &in) {
+			return
+		}
 	}
 	m, ok := resultMutation(r)
 	if !ok {
 		publicError(w, domain.Invalid("canonical Idempotency-Key required"))
-		return
-	}
-	var in store.RequestInput
-	if !decodeWorkRequestInput(w, r, route, &in) {
 		return
 	}
 	ctx := r.Context()
@@ -301,29 +314,55 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 	if !ok {
 		return false
 	}
-	if route.action == "move" {
-		if _, present := fields["review_action"]; present && !domain.CardReviewAction(in.ReviewAction) {
-			publicError(w, domain.Invalid("review_action must be accept, rework, or resubmit"))
-			return false
-		}
-	}
-	if (route.action == "create" || route.action == "follow-up") && !validateCreateOrFollowUpFields(w, route.action, fields, in) {
+	if !validateWorkRequestActionFields(w, route.action, fields, in) {
 		return false
 	}
-	if route.action == "request-review" || route.action == "review-continue" {
-		if _, present := fields["review_scope"]; present && in.ReviewScope != "request" && in.ReviewScope != "chain" {
-			publicError(w, domain.Invalid("review_scope must be request or chain"))
-			return false
-		}
-	}
-	if route.action == "review-continue" && !validateReviewContinueJSONFields(w, fields, in) {
-		return false
-	}
-	if route.action == "message" || route.action == "answer" {
+	if actionAcceptsResponderKind(route.action) {
 		if _, present := fields["responder_kind"]; present && !domain.ValidExternalAssistanceSource(domain.ExternalAssistanceSource(in.ResponderKind)) {
 			publicError(w, domain.Invalid("responder_kind must be human, initiator_agent, or unknown"))
 			return false
 		}
+	}
+	return true
+}
+
+func actionAcceptsResponderKind(action string) bool {
+	switch action {
+	case "message", "answer", "review-continue", "review-pause":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateWorkRequestActionFields(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	switch action {
+	case "move":
+		if _, present := fields["review_action"]; present && !domain.CardReviewAction(in.ReviewAction) {
+			publicError(w, domain.Invalid("review_action must be accept, rework, or resubmit"))
+			return false
+		}
+	case "create", "follow-up":
+		return validateCreateOrFollowUpFields(w, action, fields, in)
+	case "request-review":
+		return validateReviewScopeField(w, fields, in)
+	case "review-continue":
+		return validateReviewScopeField(w, fields, in) && validateReviewContinueJSONFields(w, fields, in)
+	case "review-pause", "review-pause-clear":
+		return validateReviewPauseJSONFields(w, action, fields, in)
+	case "ask":
+		if _, present := fields["review_id"]; present && in.ReviewID == "" {
+			publicError(w, domain.Invalid("canonical review_id UUID required"))
+			return false
+		}
+	}
+	return true
+}
+
+func validateReviewScopeField(w http.ResponseWriter, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if _, present := fields["review_scope"]; present && in.ReviewScope != "request" && in.ReviewScope != "chain" {
+		publicError(w, domain.Invalid("review_scope must be request or chain"))
+		return false
 	}
 	return true
 }
@@ -335,6 +374,76 @@ func validateReviewContinueJSONFields(w http.ResponseWriter, fields map[string]j
 	}
 	if _, present := fields["expected_review_id"]; present && in.ExpectedReviewID == "" {
 		publicError(w, domain.Invalid("canonical expected_review_id UUID required"))
+		return false
+	}
+	if _, present := fields["expected_pause_id"]; present && in.ExpectedPauseID == "" {
+		publicError(w, domain.Invalid("canonical expected_pause_id UUID required"))
+		return false
+	}
+	return validateOptionalAtomicDecisionJSONFields(w, fields, in)
+}
+
+func decodeDeleteReviewPauseInput(w http.ResponseWriter, r *http.Request, in *store.RequestInput) bool {
+	params, err := parseStrictQueryParams(r)
+	if err != nil {
+		publicError(w, err)
+		return false
+	}
+	for name, values := range params {
+		if name != "expected_pause_id" {
+			publicError(w, domain.Invalid("unknown request query"))
+			return false
+		}
+		in.ExpectedPauseID = values[0]
+	}
+	if in.ExpectedPauseID == "" {
+		publicError(w, domain.Invalid("canonical expected_pause_id UUID required"))
+		return false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
+	if err != nil || len(body) != 0 {
+		publicError(w, domain.Invalid("request body must be empty"))
+		return false
+	}
+	return true
+}
+
+func validateReviewPauseJSONFields(w http.ResponseWriter, action string, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	if _, present := fields["expected_pause_id"]; present && in.ExpectedPauseID == "" {
+		publicError(w, domain.Invalid("canonical expected_pause_id UUID required"))
+		return false
+	}
+	if action == "review-pause-clear" {
+		return true
+	}
+	if !domain.ValidReviewPauseMode(in.Mode) {
+		publicError(w, domain.Invalid("mode must be local_rework or paused"))
+		return false
+	}
+	if _, present := fields["expected_block_event_id"]; present && in.ExpectedBlockEventID == "" {
+		publicError(w, domain.Invalid("canonical expected_block_event_id UUID required"))
+		return false
+	}
+	if in.ExpectedReviewID == "" {
+		publicError(w, domain.Invalid("canonical expected_review_id UUID required"))
+		return false
+	}
+	return validateOptionalAtomicDecisionJSONFields(w, fields, in)
+}
+
+func validateOptionalAtomicDecisionJSONFields(w http.ResponseWriter, fields map[string]json.RawMessage, in *store.RequestInput) bool {
+	_, hasDec := fields["decision_id"]
+	_, hasChoice := fields["choice"]
+	if hasDec && in.DecisionID == "" {
+		publicError(w, domain.Invalid("canonical decision_id UUID required"))
+		return false
+	}
+	if hasChoice && strings.TrimSpace(in.Choice) == "" {
+		publicError(w, domain.Invalid("choice must be non-empty when provided"))
+		return false
+	}
+	if hasDec != hasChoice {
+		publicError(w, domain.Invalid("both decision_id and choice are required together"))
 		return false
 	}
 	return true

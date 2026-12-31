@@ -3,7 +3,7 @@ package store
 import (
 	"bytes"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -228,7 +228,7 @@ PRAGMA user_version=28;`, high); err != nil {
 		t.Fatal(err)
 	}
 	after, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID, InstanceID: before.InstanceID})
-	if err != nil || len(after.Events) != len(before.Events)+1 || !slices.Equal(after.Events[:len(before.Events)], before.Events) ||
+	if err != nil || len(after.Events) != len(before.Events)+1 || !reflect.DeepEqual(after.Events[:len(before.Events)], before.Events) ||
 		after.NextAfter != high+1 || after.Events[len(before.Events)].Kind != domain.RequestEventClosedExternal {
 		t.Fatalf("event history after migration: %+v, %v", after, err)
 	}

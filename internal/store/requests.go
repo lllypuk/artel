@@ -67,6 +67,10 @@ type RequestInput struct {
 	ReviewScope            string                       `json:"review_scope,omitempty"`
 	ExpectedBlockEventID   string                       `json:"expected_block_event_id,omitempty"`
 	ExpectedReviewID       string                       `json:"expected_review_id,omitempty"`
+	ExpectedPauseID        string                       `json:"expected_pause_id,omitempty"`
+	Mode                   string                       `json:"mode,omitempty"`
+	DecisionID             string                       `json:"decision_id,omitempty"`
+	ReviewID               string                       `json:"review_id,omitempty"`
 	Reason                 string                       `json:"reason,omitempty"`
 	Recipient              string                       `json:"recipient,omitempty"`
 	Text                   string                       `json:"text,omitempty"`
@@ -347,26 +351,30 @@ type RequestMutationPlan struct {
 	BoundRepoCommonDir string
 	Workspace          RequestWorkspace
 
-	RequireTip        bool
-	EffectiveRevision string
-	CloseCards        []domain.VerifiedCard
+	RequireTip         bool
+	VerifyCandidateTip bool
+	EffectiveRevision  string
+	CloseCards         []domain.VerifiedCard
 }
 
 // RequestCommitGuard rechecks the persisted workspace and close-card snapshots
 // inside the SQLite write transaction. Live Git validation precedes that
 // transaction.
 type RequestCommitGuard struct {
-	RequireReadyWorkspace  bool
-	ExpectedWorkspace      *RequestWorkspace
-	ExpectedMoveRevision   string
-	ExpectedCloseCards     []domain.VerifiedCard
-	ReviewPolicy           *ReviewPolicy
-	AcceptancePolicy       *AcceptanceCheckPolicy
-	VerifiedFollowUpParent *VerifiedFollowUpParent
-	VerifiedCreateBase     *VerifiedCreateBase
-	ExpectedUnpinnedRoot   string
-	ProjectDirectOnly      bool
-	ProjectHasACPDeveloper *bool
+	RequireReadyWorkspace        bool
+	ExpectedWorkspace            *RequestWorkspace
+	ExpectedMoveRevision         string
+	ExpectedCloseCards           []domain.VerifiedCard
+	VerifiedCandidateHead        string
+	VerifiedCandidateHeadInvalid bool
+	ExpectedAcceptedCards        []domain.VerifiedCard
+	ReviewPolicy                 *ReviewPolicy
+	AcceptancePolicy             *AcceptanceCheckPolicy
+	VerifiedFollowUpParent       *VerifiedFollowUpParent
+	VerifiedCreateBase           *VerifiedCreateBase
+	ExpectedUnpinnedRoot         string
+	ProjectDirectOnly            bool
+	ProjectHasACPDeveloper       *bool
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -442,7 +450,7 @@ func (s *Store) PrepareRequestMutationWithPolicies(
 	if err = t.requireSupportedProtocol(); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" && target.Action != "review-continue" && target.Action != "run-checks" && target.Action != "follow-up" {
+	if !actionNeedsWorkspacePlan(target.Action) {
 		return RequestMutationPlan{}, nil
 	}
 	if err = t.writableProject(t.request.ProjectID); err != nil {
@@ -487,7 +495,7 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 			Workspace:         ws,
 			EffectiveRevision: t.request.Result.Revision,
 		}, nil
-	case "start", "move", "close", "request-review", "review-continue", "run-checks":
+	case "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks":
 		if t.request.PlanApprovalPending() {
 			return RequestMutationPlan{}, domain.Conflict("request plan approval is required before implementation")
 		}
@@ -497,8 +505,26 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 	}
 }
 
+func actionNeedsWorkspacePlan(action string) bool {
+	switch action {
+	case "start", "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "follow-up":
+		return true
+	default:
+		return false
+	}
+}
+
+func actionRequiresCleanCandidateCommit(action string) bool {
+	switch action {
+	case "move", "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks":
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy, checksPolicy *AcceptanceCheckPolicy) (RequestMutationPlan, error) {
-	if t.Action == "move" || t.Action == "close" || t.Action == "request-review" || t.Action == "review-continue" || t.Action == "run-checks" {
+	if actionRequiresCleanCandidateCommit(t.Action) {
 		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return RequestMutationPlan{}, err
 		} else if open {
@@ -530,6 +556,10 @@ func (t *requestTx) planImplementationWorkspaceAction(in RequestInput, projectRo
 		return t.planRequestReviewAction(in, projectRoot, ws, hasWS, policy)
 	case "review-continue":
 		return t.planReviewContinueAction(in, projectRoot, ws, hasWS, policy)
+	case "review-pause":
+		return t.planReviewPauseAction(in, projectRoot, ws, hasWS, policy)
+	case "review-pause-clear":
+		return t.planReviewPauseClearAction(in, projectRoot, ws, hasWS)
 	case "run-checks":
 		return t.planRunChecksAction(in, projectRoot, ws, hasWS, checksPolicy)
 	default:
@@ -570,7 +600,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if effective == "" {
 		effective = c.Revision
 	}
-	return RequestMutationPlan{
+	plan := RequestMutationPlan{
 		NeedsWorkspaceOp: true,
 		Action:           "move",
 		ProjectID:        t.request.ProjectID,
@@ -579,7 +609,16 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 
 		RequireTip:        moveRequiresTip(t.request, t.Actor, c.State, in),
 		EffectiveRevision: effective,
-	}, nil
+	}
+	if t.request.UsesReviewFlow() && in.ReviewAction == domain.CardReviewActionAccept {
+		verifyTip, expectedCards, err := t.planAcceptCandidateTipVerificationTx(c)
+		if err != nil {
+			return RequestMutationPlan{}, err
+		}
+		plan.VerifyCandidateTip = verifyTip
+		plan.CloseCards = expectedCards
+	}
+	return plan, nil
 }
 
 func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
@@ -1109,7 +1148,7 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 
 func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	switch t.Action {
-	case "close", "request-review", "review-continue", "run-checks", "approve-card", "move":
+	case "close", "request-review", "review-continue", "review-pause", "review-pause-clear", "run-checks", "approve-card", "move":
 		if open, err := hasOpenCandidateCommitIntentTx(t.ctx, t.tx, t.RequestID); err != nil {
 			return nil, err
 		} else if open {
@@ -1128,6 +1167,10 @@ func (t *requestTx) mutateInProgressRequest(in RequestInput, guard *RequestCommi
 		return t.requestReview(in, guard)
 	case "review-continue":
 		return t.continueRequestReview(in, guard)
+	case "review-pause":
+		return t.pauseRequestReview(in, guard)
+	case "review-pause-clear":
+		return t.clearReviewPause(in, guard)
 	case "run-checks":
 		return t.runChecks(in, guard)
 	case "waive-check":
@@ -1327,6 +1370,9 @@ func (t *requestTx) recordCloseSideEffects(eventID, revision string) error {
 }
 
 func (t *requestTx) supersedeRequestSignals() error {
+	if err := clearRequestReviewPauseTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	}
 	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
 		return err
 	}
@@ -1787,6 +1833,11 @@ func (t *requestTx) message(in RequestInput) (any, error) {
 	if t.request.IsDirectMode() && in.Recipient == domain.Coordinator {
 		return nil, domain.Conflict("coordinator recipient is unavailable in direct execution mode")
 	}
+	if paused, mode, err := hasActiveReviewPauseTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return nil, err
+	} else if paused && mode == domain.ReviewPauseModePaused {
+		return nil, domain.Conflict("request review is paused; switch to local_rework or clear pause before messaging")
+	}
 	var responderKind domain.ExternalAssistanceSource
 	if in.ResponderKind != "" {
 		if t.Actor != domain.RequestOwner {
@@ -1837,7 +1888,11 @@ func (t *requestTx) ask(in RequestInput) (any, error) {
 		}
 		seen[option] = true
 	}
-	d := domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: domain.RequestOwner, Question: in.Question, Scope: in.Scope, Options: in.Options, Recommendation: in.Recommendation, CreatedAt: t.now}
+	reviewID, err := t.validateAskReviewIDTx(in.ReviewID)
+	if err != nil {
+		return nil, err
+	}
+	d := domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: domain.RequestOwner, Question: in.Question, Scope: in.Scope, ReviewID: reviewID, Options: in.Options, Recommendation: in.Recommendation, CreatedAt: t.now}
 	if err := t.write("INSERT INTO request_decisions(record,id,request_id) VALUES(?,?,?)", d, d.ID, t.RequestID); err != nil {
 		return nil, err
 	}

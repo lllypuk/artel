@@ -704,9 +704,7 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 		parts = append(parts, fmt.Sprintf("[Вопр:%d]", item.OpenQuestions))
 		setWarn(ansiYellow)
 	}
-	if item.ActiveReview != nil && item.Running != nil {
-		parts = append(parts, fmt.Sprintf("[Ревью r%d]", item.ActiveReview.Round))
-	}
+	parts = appendTaskSecondaryReviewBadge(item, parts, setWarn)
 	if item.ExecutionMode == domain.ExecutionModeDirect {
 		parts = append(parts, "[direct]")
 	}
@@ -738,6 +736,29 @@ func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (strin
 		return "Запрос " + ShortID(item.RequestID), ansiDim
 	}
 	return strings.Join(parts, " · "), style
+}
+
+func appendTaskSecondaryReviewBadge(item store.KanbanTaskItem, parts []string, setWarn func(string)) []string {
+	if item.ActiveReview != nil && item.Running != nil {
+		return append(parts, fmt.Sprintf("[Ревью r%d]", item.ActiveReview.Round))
+	}
+	rb := item.ReviewBudget
+	if rb == nil || (!rb.Exhausted && rb.PauseMode == "") {
+		return parts
+	}
+	switch rb.PauseMode {
+	case domain.ReviewPauseModePaused:
+		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · пауза]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
+	case domain.ReviewPauseModeLocalRework:
+		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · лок.]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
+	default:
+		if item.ActiveReview != nil || (item.LatestReview != nil && item.LatestReview.State == domain.RequestReviewPassed) {
+			return parts
+		}
+		parts = append(parts, fmt.Sprintf("[Ревью %d/%d · лимит]", rb.ConsumedRounds, rb.EffectiveMaxRounds))
+	}
+	setWarn(ansiYellow)
+	return parts
 }
 
 func appendTaskSecondaryMergeTrain(item store.KanbanTaskItem, parts []string, setWarn func(string)) []string {

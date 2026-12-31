@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -186,6 +187,9 @@ type statusRequestRow struct {
 	cards           []statusCardRow
 	openQuestions   int
 	planApproval    *domain.RequestPlanApproval
+	activeReview    *store.OverviewReview
+	latestReview    *store.OverviewReview
+	reviewBudget    *domain.KanbanReviewBudgetSummary
 	requestBlocked  bool
 	requestBlocker  *store.KanbanBlocker
 	blockedTechOp   *domain.KanbanTechOpSummary
@@ -218,23 +222,7 @@ func aggregateStatusRequests(tasks []store.KanbanTaskItem, connSuffix string) []
 
 func mergeStatusTaskIntoRequestRow(r *statusRequestRow, t store.KanbanTaskItem, connSuffix string) {
 	st := statusStageLabelRU(t)
-	if t.OpenQuestions > r.openQuestions {
-		r.openQuestions = t.OpenQuestions
-	}
-	if t.PlanApproval != nil && r.planApproval == nil {
-		r.planApproval = t.PlanApproval
-	}
-	if t.RequestBlocked {
-		r.requestBlocked = true
-	}
-	if t.RequestBlocker != nil && r.requestBlocker == nil {
-		r.requestBlocker = t.RequestBlocker
-	} else if t.Blocked != nil && r.requestBlocker == nil {
-		r.requestBlocker = t.Blocked
-	}
-	if isStoppedTechOp(t.ActiveTechOp) && r.blockedTechOp == nil {
-		r.blockedTechOp = t.ActiveTechOp
-	}
+	mergeStatusTaskReviewAndBlockerState(r, t)
 	if t.Kind == "card" {
 		r.cardCount++
 		if t.CardShortID > 0 {
@@ -250,15 +238,40 @@ func mergeStatusTaskIntoRequestRow(r *statusRequestRow, t store.KanbanTaskItem, 
 			})
 		}
 	}
-	seenStage := false
-	for _, existing := range r.stages {
-		if existing == st {
-			seenStage = true
-			break
-		}
-	}
-	if !seenStage {
+	if !slices.Contains(r.stages, st) {
 		r.stages = append(r.stages, st)
+	}
+}
+
+func mergeStatusTaskReviewAndBlockerState(r *statusRequestRow, t store.KanbanTaskItem) {
+	if t.OpenQuestions > r.openQuestions {
+		r.openQuestions = t.OpenQuestions
+	}
+	if t.PlanApproval != nil && r.planApproval == nil {
+		r.planApproval = t.PlanApproval
+	}
+	if t.ActiveReview != nil && r.activeReview == nil {
+		ar := *t.ActiveReview
+		r.activeReview = &ar
+	}
+	if t.LatestReview != nil && r.latestReview == nil {
+		lr := *t.LatestReview
+		r.latestReview = &lr
+	}
+	if t.ReviewBudget != nil && r.reviewBudget == nil {
+		rb := *t.ReviewBudget
+		r.reviewBudget = &rb
+	}
+	if t.RequestBlocked {
+		r.requestBlocked = true
+	}
+	if t.RequestBlocker != nil && r.requestBlocker == nil {
+		r.requestBlocker = t.RequestBlocker
+	} else if t.Blocked != nil && r.requestBlocker == nil {
+		r.requestBlocker = t.Blocked
+	}
+	if isStoppedTechOp(t.ActiveTechOp) && r.blockedTechOp == nil {
+		r.blockedTechOp = t.ActiveTechOp
 	}
 }
 
@@ -354,7 +367,40 @@ func formatStatusRequestStopHints(r statusRequestRow, connSuffix string) []strin
 	if blkHint := formatStatusRequestBlockerHint(r, connSuffix); blkHint != "" {
 		hints = append(hints, blkHint)
 	}
+	if rbHint := formatStatusReviewBudgetHint(r, connSuffix); rbHint != "" {
+		hints = append(hints, rbHint)
+	}
 	return hints
+}
+
+func formatStatusReviewBudgetHint(r statusRequestRow, connSuffix string) string {
+	rb := r.reviewBudget
+	if rb == nil || (!rb.Exhausted && rb.PauseMode == "") {
+		return ""
+	}
+	if rb.PauseMode == "" {
+		if r.activeReview != nil || (r.latestReview != nil && r.latestReview.State == domain.RequestReviewPassed) {
+			return ""
+		}
+		// When an active review-limit block is already displayed above and no pause
+		// mode is active, avoid repeating the same review-budget pointer twice.
+		if r.requestBlocker != nil && r.requestBlocker.BlockSource == domain.RequestBlockSourceReview &&
+			r.requestBlocker.StopReason != nil &&
+			(strings.Contains(*r.requestBlocker.StopReason, "review round limit") || strings.Contains(*r.requestBlocker.StopReason, "review_round_limit_reached")) {
+			return ""
+		}
+	}
+	switch rb.PauseMode {
+	case domain.ReviewPauseModePaused:
+		return fmt.Sprintf("ревью %d/%d · на паузе · осталось грантов: %d · ждёт владельца · бюджет: artelctl requests review-budget --request %s%s",
+			rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
+	case domain.ReviewPauseModeLocalRework:
+		return fmt.Sprintf("ревью %d/%d · локальная доработка · осталось грантов: %d · бюджет: artelctl requests review-budget --request %s%s",
+			rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
+	default:
+		return fmt.Sprintf("ревью %d/%d · лимит исчерпан · осталось грантов: %d · бюджет и продолжение: artelctl requests review-budget --request %s%s",
+			rb.ConsumedRounds, rb.EffectiveMaxRounds, rb.OwnerGrantsRemaining, r.requestID, connSuffix)
+	}
 }
 
 func formatStatusRequestBlockerHint(r statusRequestRow, connSuffix string) string {

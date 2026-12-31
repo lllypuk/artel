@@ -238,6 +238,55 @@ type RequestReviewGrant struct {
 	GrantedAt            string `json:"granted_at"`
 }
 
+const (
+	ReviewPauseModeLocalRework = "local_rework"
+	ReviewPauseModePaused      = "paused"
+)
+
+// ValidReviewPauseMode reports whether mode is a supported owner review pause mode.
+func ValidReviewPauseMode(mode string) bool {
+	return mode == ReviewPauseModeLocalRework || mode == ReviewPauseModePaused
+}
+
+// RequestReviewPause records an explicit owner-authored pause state on a
+// request whose mandatory review budget is exhausted, pinned to a concrete
+// latest non-passed review round and rotated pause_id for CAS updates/clears.
+type RequestReviewPause struct {
+	PauseID   string `json:"pause_id"`
+	RequestID string `json:"request_id"`
+	ReviewID  string `json:"review_id"`
+	Mode      string `json:"mode"`
+	Reason    string `json:"reason"`
+	PausedBy  string `json:"paused_by"`
+	PausedAt  string `json:"paused_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// RequestReviewPauseResult is returned by POST /acp/v1/requests/{id}/reviews/pause.
+type RequestReviewPauseResult struct {
+	Pause    RequestReviewPause  `json:"pause"`
+	Budget   RequestReviewBudget `json:"budget"`
+	Decision *RequestDecision    `json:"decision,omitempty"`
+}
+
+// RequestReviewPauseClearResult is returned by DELETE /acp/v1/requests/{id}/reviews/pause.
+type RequestReviewPauseClearResult struct {
+	Cleared bool                `json:"cleared"`
+	PauseID string              `json:"pause_id"`
+	Budget  RequestReviewBudget `json:"budget"`
+}
+
+// KanbanReviewBudgetSummary is a compact read-only projection attached to open
+// Kanban rows when mandatory review budget is exhausted or owner-paused.
+type KanbanReviewBudgetSummary struct {
+	ConsumedRounds       int    `json:"consumed_rounds"`
+	EffectiveMaxRounds   int    `json:"effective_max_rounds"`
+	OwnerGrantsRemaining int    `json:"owner_grants_remaining"`
+	Exhausted            bool   `json:"exhausted"`
+	PauseMode            string `json:"pause_mode,omitempty"`
+	PausedReviewID       string `json:"paused_review_id,omitempty"`
+}
+
 // RequestReviewBudget separates mandatory review budget consumption and
 // technical/incomplete rounds from verified review verdicts without conflating
 // findings counts across rounds, and reports remaining capacity and actions.
@@ -270,16 +319,24 @@ type RequestReviewBudget struct {
 	LatestVerifiedState        RequestReviewState   `json:"latest_verified_state,omitempty"`
 	LatestVerifiedHeadRevision string               `json:"latest_verified_head_revision,omitempty"`
 	LatestVerifiedGatingCount  *int                 `json:"latest_verified_gating_count,omitempty"`
+	CandidateRevision          string               `json:"candidate_revision,omitempty"`
+	CandidateCardVersions      []string             `json:"candidate_card_versions,omitempty"`
+	ReviewBaseRevision         string               `json:"review_base_revision,omitempty"`
+	ReviewRange                string               `json:"review_range,omitempty"`
 	Exhausted                  bool                 `json:"exhausted"`
+	Pause                      *RequestReviewPause  `json:"pause,omitempty"`
+	ActiveTurn                 bool                 `json:"active_turn,omitempty"`
 	CurrentReviewBlockEventID  string               `json:"current_review_block_event_id,omitempty"`
 	AvailableActions           []string             `json:"available_actions"`
+	AvailableActionsAfterTurn  []string             `json:"available_actions_after_turn,omitempty"`
 	UnavailableReasons         map[string]string    `json:"unavailable_reasons,omitempty"`
 	Grants                     []RequestReviewGrant `json:"grants"`
 }
 
 // RequestReviewContinueResult is returned by POST /acp/v1/requests/{id}/reviews/continue.
 type RequestReviewContinueResult struct {
-	Grant  RequestReviewGrant  `json:"grant"`
-	Review RequestReview       `json:"review"`
-	Budget RequestReviewBudget `json:"budget"`
+	Grant    RequestReviewGrant  `json:"grant"`
+	Review   RequestReview       `json:"review"`
+	Budget   RequestReviewBudget `json:"budget"`
+	Decision *RequestDecision    `json:"decision,omitempty"`
 }

@@ -1201,6 +1201,11 @@ func (s *Store) ReopenRequestPlanApproval(ctx context.Context, requestID, key st
 	if in.ResearchUnavailable {
 		return Result{}, domain.Conflict("trusted native research profile is not configured for project")
 	}
+	if paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID); err != nil {
+		return Result{}, err
+	} else if paused && mode == domain.ReviewPauseModePaused {
+		return Result{}, domain.Conflict("request review is paused (mode=paused); resume or switch to local_rework before reopening plan approval")
+	}
 	req, workspace, err := loadPlanTransitionRequestTx(ctx, tx, requestID, domain.PlanApprovalApproved, "request is not in approved plan state")
 	if err != nil {
 		return Result{}, err

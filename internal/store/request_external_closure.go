@@ -189,17 +189,28 @@ func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure
 }
 
 func confirmExternalClosureNoActiveWorkTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	return confirmExternalClosureNoActiveWorkWithOptTx(ctx, tx, requestID, false)
+}
+
+func confirmExternalClosureNoActiveWorkWithOptTx(ctx context.Context, tx *sql.Tx, requestID string, ignoreActiveTurn bool) error {
 	if open, err := hasOpenCandidateCommitIntentTx(ctx, tx, requestID); err != nil {
 		return err
 	} else if open {
 		return domain.Conflict("request has an open candidate commit submission pending finalization")
 	}
 	var active bool
-	if err := tx.QueryRowContext(ctx, `SELECT
+	if ignoreActiveTurn {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))`,
+			requestID).Scan(&active); err != nil {
+			return err
+		}
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))
  OR EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))`,
-		requestID, requestID).Scan(&active); err != nil {
-		return err
+			requestID, requestID).Scan(&active); err != nil {
+			return err
+		}
 	}
 	if active {
 		return domain.Conflict("request has active ACP work or a pending or running review")
@@ -277,7 +288,11 @@ func hasPendingScheduledACPWorkTx(ctx context.Context, tx *sql.Tx, requestID str
 }
 
 func (t *requestTx) checkIdleForUnblockedExternalClosureTx() error {
-	if err := confirmExternalClosureNoActiveWorkTx(t.ctx, t.tx, t.RequestID); err != nil {
+	return t.checkIdleForUnblockedExternalClosureWithOptTx(false)
+}
+
+func (t *requestTx) checkIdleForUnblockedExternalClosureWithOptTx(ignoreActiveTurn bool) error {
+	if err := confirmExternalClosureNoActiveWorkWithOptTx(t.ctx, t.tx, t.RequestID, ignoreActiveTurn); err != nil {
 		return err
 	}
 	var blocked bool

@@ -24,12 +24,13 @@ const (
 
 // KanbanTasksQuery bounds the read-only owner Kanban tasks page.
 type KanbanTasksQuery struct {
-	ProjectID string
-	Limit     int
-	After     string
-	Closed    string
-	AsOf      time.Time
-	maxBytes  int // test hook; defaults to kanbanPageMaxBytes
+	ProjectID              string
+	Limit                  int
+	After                  string
+	Closed                 string
+	AsOf                   time.Time
+	ProjectReviewMaxRounds map[string]int
+	maxBytes               int // test hook; defaults to kanbanPageMaxBytes
 }
 
 // KanbanProject is a compact active-project entry for board filters.
@@ -84,49 +85,50 @@ type KanbanBlocker struct {
 
 // KanbanTaskItem is one Kanban task row on GET /v1/kanban/tasks (either a card or a cardless request).
 type KanbanTaskItem struct {
-	ID               string                          `json:"id"`
-	Kind             string                          `json:"kind"`
-	ProjectID        string                          `json:"project_id"`
-	ProjectName      string                          `json:"project_name"`
-	RequestID        string                          `json:"request_id"`
-	RequestShortID   int64                           `json:"request_short_id,omitempty"`
-	RequestGoal      string                          `json:"request_goal"`
-	RequestState     string                          `json:"request_state"`
-	ProtocolVersion  string                          `json:"protocol_version,omitempty"`
-	ExecutionMode    string                          `json:"execution_mode,omitempty"`
-	UnknownProtocol  bool                            `json:"unknown_protocol,omitempty"`
-	CardID           *string                         `json:"card_id"`
-	CardShortID      int64                           `json:"card_short_id,omitempty"`
-	CardTitle        *string                         `json:"card_title"`
-	CardStage        *string                         `json:"card_stage"`
-	CardVersion      int64                           `json:"card_version"`
-	CardReviewStatus string                          `json:"card_review_status,omitempty"`
-	CardReviewRound  int                             `json:"card_review_round,omitempty"`
-	CardRevision     string                          `json:"card_revision,omitempty"`
-	ResponsibleRole  string                          `json:"responsible_role,omitempty"`
-	ResponsibleActor string                          `json:"responsible_actor,omitempty"`
-	Title            string                          `json:"title"`
-	BoardStage       string                          `json:"board_stage"`
-	StageDetail      string                          `json:"stage_detail"`
-	ClosedExternal   bool                            `json:"closed_external"`
-	DeliveryStage    string                          `json:"delivery_stage,omitempty"`
-	UnknownStage     bool                            `json:"unknown_stage"`
-	InConsultation   bool                            `json:"in_consultation"`
-	WaitReason       string                          `json:"wait_reason,omitempty"`
-	CardDependencies []KanbanCardDependency          `json:"card_dependencies"`
-	Running          *OverviewRunning                `json:"running"`
-	RequestRunning   *OverviewRunning                `json:"request_running,omitempty"`
-	Queued           *KanbanQueued                   `json:"queued"`
-	Blocked          *KanbanBlocker                  `json:"blocked"`
-	RequestBlocked   bool                            `json:"request_blocked"`
-	RequestBlocker   *KanbanBlocker                  `json:"request_blocker,omitempty"`
-	ActiveReview     *OverviewReview                 `json:"active_review"`
-	LatestReview     *OverviewReview                 `json:"latest_review"`
-	ActiveTechOp     *domain.KanbanTechOpSummary     `json:"active_tech_op,omitempty"`
-	OpenQuestions    int                             `json:"open_questions"`
-	PlanApproval     *domain.RequestPlanApproval     `json:"plan_approval,omitempty"`
-	MergeTrain       *domain.KanbanMergeTrainSummary `json:"merge_train,omitempty"`
-	CreatedAt        string                          `json:"created_at"`
+	ID               string                            `json:"id"`
+	Kind             string                            `json:"kind"`
+	ProjectID        string                            `json:"project_id"`
+	ProjectName      string                            `json:"project_name"`
+	RequestID        string                            `json:"request_id"`
+	RequestShortID   int64                             `json:"request_short_id,omitempty"`
+	RequestGoal      string                            `json:"request_goal"`
+	RequestState     string                            `json:"request_state"`
+	ProtocolVersion  string                            `json:"protocol_version,omitempty"`
+	ExecutionMode    string                            `json:"execution_mode,omitempty"`
+	UnknownProtocol  bool                              `json:"unknown_protocol,omitempty"`
+	CardID           *string                           `json:"card_id"`
+	CardShortID      int64                             `json:"card_short_id,omitempty"`
+	CardTitle        *string                           `json:"card_title"`
+	CardStage        *string                           `json:"card_stage"`
+	CardVersion      int64                             `json:"card_version"`
+	CardReviewStatus string                            `json:"card_review_status,omitempty"`
+	CardReviewRound  int                               `json:"card_review_round,omitempty"`
+	CardRevision     string                            `json:"card_revision,omitempty"`
+	ResponsibleRole  string                            `json:"responsible_role,omitempty"`
+	ResponsibleActor string                            `json:"responsible_actor,omitempty"`
+	Title            string                            `json:"title"`
+	BoardStage       string                            `json:"board_stage"`
+	StageDetail      string                            `json:"stage_detail"`
+	ClosedExternal   bool                              `json:"closed_external"`
+	DeliveryStage    string                            `json:"delivery_stage,omitempty"`
+	UnknownStage     bool                              `json:"unknown_stage"`
+	InConsultation   bool                              `json:"in_consultation"`
+	WaitReason       string                            `json:"wait_reason,omitempty"`
+	CardDependencies []KanbanCardDependency            `json:"card_dependencies"`
+	Running          *OverviewRunning                  `json:"running"`
+	RequestRunning   *OverviewRunning                  `json:"request_running,omitempty"`
+	Queued           *KanbanQueued                     `json:"queued"`
+	Blocked          *KanbanBlocker                    `json:"blocked"`
+	RequestBlocked   bool                              `json:"request_blocked"`
+	RequestBlocker   *KanbanBlocker                    `json:"request_blocker,omitempty"`
+	ActiveReview     *OverviewReview                   `json:"active_review"`
+	LatestReview     *OverviewReview                   `json:"latest_review"`
+	ReviewBudget     *domain.KanbanReviewBudgetSummary `json:"review_budget,omitempty"`
+	ActiveTechOp     *domain.KanbanTechOpSummary       `json:"active_tech_op,omitempty"`
+	OpenQuestions    int                               `json:"open_questions"`
+	PlanApproval     *domain.RequestPlanApproval       `json:"plan_approval,omitempty"`
+	MergeTrain       *domain.KanbanMergeTrainSummary   `json:"merge_train,omitempty"`
+	CreatedAt        string                            `json:"created_at"`
 }
 
 // DisplayShortID returns the card's unique monotonic short_id when present,
@@ -168,6 +170,7 @@ type kanbanReqEnrich struct {
 	turns        map[string][]ovTurn
 	activeRev    map[string]*OverviewReview
 	latestRev    map[string]*OverviewReview
+	reviewBudget map[string]*domain.KanbanReviewBudgetSummary
 	activeChecks map[string]bool
 	accBlock     map[string]*ovAcceptanceBlock
 	openQuestion map[string]int
@@ -327,7 +330,7 @@ func (s *Store) KanbanTasks(ctx context.Context, q KanbanTasksQuery) (KanbanTask
 	if err != nil {
 		return KanbanTasksReport{}, err
 	}
-	enrich, err := loadKanbanReqEnrich(ctx, tx, reqIDs)
+	enrich, err := loadKanbanReqEnrich(ctx, tx, reqIDs, reqsByID, q.ProjectReviewMaxRounds)
 	if err != nil {
 		return KanbanTasksReport{}, err
 	}
@@ -553,13 +556,14 @@ func loadKanbanRequestsByIDs(ctx context.Context, tx *sql.Tx, ids []string) (map
 	return out, err
 }
 
-func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanbanReqEnrich, error) {
+func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string, reqsByID map[string]domain.Request, projectMaxRounds map[string]int) (kanbanReqEnrich, error) {
 	e := kanbanReqEnrich{
 		cards:        make(map[string]map[string]ovCardInfo),
 		assigns:      make(map[string][]ovAssignment),
 		turns:        make(map[string][]ovTurn),
 		activeRev:    make(map[string]*OverviewReview),
 		latestRev:    make(map[string]*OverviewReview),
+		reviewBudget: make(map[string]*domain.KanbanReviewBudgetSummary),
 		activeChecks: make(map[string]bool),
 		accBlock:     make(map[string]*ovAcceptanceBlock),
 		openQuestion: make(map[string]int),
@@ -613,6 +617,9 @@ func loadKanbanReqEnrich(ctx context.Context, tx *sql.Tx, reqIDs []string) (kanb
 			e.accBlock[rid] = blk
 		}
 		if err := loadKanbanOpenQuestionCountsChunk(ctx, tx, chunk, e.openQuestion); err != nil {
+			return err
+		}
+		if err := loadKanbanReviewBudgetChunkTx(ctx, tx, chunk, reqsByID, projectMaxRounds, e.reviewBudget); err != nil {
 			return err
 		}
 		return enrichKanbanDeliveryAndTechOpsChunkTx(ctx, tx, chunk, &e)
@@ -838,6 +845,7 @@ func buildKanbanTaskItem(
 		CardDependencies: []KanbanCardDependency{},
 		ActiveReview:     activeRev,
 		LatestReview:     latestRev,
+		ReviewBudget:     enrich.reviewBudget[req.ID],
 		OpenQuestions:    openQ,
 		MergeTrain:       enrich.mergeTrain[req.ID],
 		CreatedAt:        req.CreatedAt,
@@ -1227,7 +1235,8 @@ func applyKanbanTargetAssignment(
 			item.Blocked = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, *targetAssign, turns, cards, latestRev, accBlock, asOf))
 		}
 	case "idle":
-		if !terminal && !item.RequestBlocked && item.ActiveReview == nil && !activeChecks &&
+		hardPaused := item.ReviewBudget != nil && item.ReviewBudget.PauseMode == domain.ReviewPauseModePaused
+		if !terminal && !hardPaused && !item.RequestBlocked && item.ActiveReview == nil && !activeChecks &&
 			isOverviewQueued(*targetAssign, req, cards, item.OpenQuestions) {
 			item.Queued = buildKanbanQueuedForParticipant(*targetAssign, cards, asOf)
 		}

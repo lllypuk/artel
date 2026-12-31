@@ -182,6 +182,7 @@ func TestRequestsCLIThroughDaemon(t *testing.T) {
 
 type cliReviewHarness struct {
 	s         *store.Store
+	ws        *app.RequestWorkspaces
 	proj      domain.Project
 	baseSHA   string
 	priv      string
@@ -238,7 +239,7 @@ func newCLIReviewHarness(t *testing.T) *cliReviewHarness {
 		t.Fatal(err)
 	}
 	ws.SetReviewPolicies(map[string]store.ReviewPolicy{proj.ID: {MaxRounds: 3}})
-	return &cliReviewHarness{s: s, proj: proj, baseSHA: baseSHA, priv: priv, endpoint: srv.URL, tokenPath: tokenPath}
+	return &cliReviewHarness{s: s, ws: ws, proj: proj, baseSHA: baseSHA, priv: priv, endpoint: srv.URL, tokenPath: tokenPath}
 }
 
 func (h *cliReviewHarness) runOwner(t *testing.T, want int, args ...string) string {

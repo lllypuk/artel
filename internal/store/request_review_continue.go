@@ -241,22 +241,26 @@ func populateBudgetReviewCounters(b *domain.RequestReviewBudget, history []domai
 }
 
 type budgetCloseExternalState struct {
-	projectArchived              bool
-	hasNonReviewBlock            bool
-	hasExternalCompletion        bool
-	hasUnresolvedDecisions       bool
-	workspaceReady               bool
-	activeBackgroundWorkErr      string
-	activeTurnErr                string
-	directUnresolvedTechOp       bool
-	blockedExternalClosureReason string
-	idleUnblockedReason          string
-	coordinatorRequestReviewErr  string
-	targetAlreadyPassedReview    bool
-	canCloseWithPassedReview     bool
-	canRetrySameRevision         bool
-	candidateTipInvalid          bool
-	directCardState              directBudgetCardState
+	projectArchived                       bool
+	hasNonReviewBlock                     bool
+	hasExternalCompletion                 bool
+	hasUnresolvedDecisions                bool
+	hasNonReviewDecisions                 bool
+	workspaceReady                        bool
+	activeBackgroundWorkErr               string
+	activeTurnErr                         string
+	anyActiveTurn                         bool
+	directUnresolvedTechOp                bool
+	blockedExternalClosureReason          string
+	blockedExternalClosureReasonAfterTurn string
+	idleUnblockedReason                   string
+	idleUnblockedReasonAfterTurn          string
+	coordinatorRequestReviewErr           string
+	targetAlreadyPassedReview             bool
+	canCloseWithPassedReview              bool
+	canRetrySameRevision                  bool
+	candidateTipInvalid                   bool
+	directCardState                       directBudgetCardState
 }
 
 type directBudgetCardState int
@@ -284,6 +288,7 @@ func populateBudgetActions(b *domain.RequestReviewBudget, req domain.Request, po
 		}
 		unavailable["request_review"] = "request is closed"
 		unavailable["review_continue"] = "request is closed"
+		unavailable["review_pause"] = "request is closed"
 		unavailable["close_external"] = "request is closed"
 		b.AvailableActions = actions
 		b.UnavailableReasons = unavailable
@@ -297,6 +302,23 @@ func populateBudgetActions(b *domain.RequestReviewBudget, req domain.Request, po
 	if len(unavailable) > 0 {
 		b.UnavailableReasons = unavailable
 	}
+	if b.ActiveTurn && req.State == "in_progress" {
+		b.AvailableActionsAfterTurn = computeAfterTurnBudgetActions(b, req, policy, ext)
+	}
+}
+
+func computeAfterTurnBudgetActions(b *domain.RequestReviewBudget, req domain.Request, policy *ReviewPolicy, ext budgetCloseExternalState) []string {
+	afterExt := ext
+	afterExt.activeTurnErr = ""
+	afterExt.blockedExternalClosureReason = ext.blockedExternalClosureReasonAfterTurn
+	afterExt.idleUnblockedReason = ext.idleUnblockedReasonAfterTurn
+	shadow := *b
+	shadow.ActiveTurn = false
+	shadow.AvailableActions = nil
+	shadow.AvailableActionsAfterTurn = nil
+	shadow.UnavailableReasons = nil
+	populateBudgetActions(&shadow, req, policy, afterExt)
+	return shadow.AvailableActions
 }
 
 func appendCloseExternalBudgetAction(
@@ -356,11 +378,13 @@ func populateOpenBudgetReviewActions(
 	if req.State != "in_progress" {
 		unavailable["request_review"] = "request must be in_progress"
 		unavailable["review_continue"] = "request must be in_progress"
+		unavailable["review_pause"] = "request must be in_progress"
 		return actions
 	}
 	if ext.projectArchived {
 		unavailable["request_review"] = "project is archived"
 		unavailable["review_continue"] = "project is archived"
+		unavailable["review_pause"] = "project is archived"
 		return actions
 	}
 	if ext.canCloseWithPassedReview {
@@ -370,30 +394,77 @@ func populateOpenBudgetReviewActions(
 	case req.PlanApprovalPending():
 		unavailable["request_review"] = "request plan approval is required before implementation"
 		unavailable["review_continue"] = "request plan approval is required before implementation"
+		unavailable["review_pause"] = "request plan approval is required before implementation"
 	case !b.ReviewRequired:
 		unavailable["request_review"] = "revmux review is not enabled for this request"
 		unavailable["review_continue"] = "revmux review is not enabled for this request"
+		unavailable["review_pause"] = "revmux review is not enabled for this request"
 	case b.ActiveReviewID != "":
 		unavailable["request_review"] = "request review is already pending or running"
 		unavailable["review_continue"] = "request review is already pending or running"
+		unavailable["review_pause"] = "request review is already pending or running"
 	case !ext.workspaceReady:
 		unavailable["request_review"] = "request workspace is not ready"
 		unavailable["review_continue"] = "request workspace is not ready"
+		actions = appendReviewPauseBudgetActions(b, ext, actions, unavailable)
 	case policy != nil && policy.Unavailable:
 		unavailable["request_review"] = "trusted revmux review worker is not configured for project"
 		unavailable["review_continue"] = "trusted revmux review worker is not configured for project"
+		actions = appendReviewPauseBudgetActions(b, ext, actions, unavailable)
 	case !b.Exhausted:
 		actions = appendNonExhaustedRequestReviewAction(b, req, ext, actions, unavailable)
 		unavailable["review_continue"] = "review round budget is not exhausted"
+		if b.Pause != nil {
+			actions = appendReviewPauseBudgetActions(b, ext, actions, unavailable)
+		} else {
+			unavailable["review_pause"] = "review round budget is not exhausted"
+		}
 	default:
 		unavailable["request_review"] = fmt.Sprintf("review round limit (%d) reached", b.EffectiveMaxRounds)
 		actions = appendExhaustedReviewContinueActions(b, req, ext, actions, unavailable)
+		actions = appendReviewPauseBudgetActions(b, ext, actions, unavailable)
+	}
+	return actions
+}
+
+func appendReviewPauseBudgetActions(b *domain.RequestReviewBudget, ext budgetCloseExternalState, actions []string, unavailable map[string]string) []string {
+	if b.Pause != nil {
+		switch {
+		case ext.activeBackgroundWorkErr != "":
+			unavailable["review_pause"] = ext.activeBackgroundWorkErr
+		case ext.activeTurnErr != "":
+			unavailable["review_pause"] = ext.activeTurnErr
+		default:
+			actions = append(actions, "owner_review_resume")
+			if b.Exhausted && !ext.hasNonReviewBlock && !ext.hasNonReviewDecisions {
+				actions = append(actions, "owner_review_pause")
+			}
+		}
+		return actions
+	}
+	switch {
+	case !b.Exhausted:
+		unavailable["review_pause"] = "review round budget is not exhausted"
+	case b.LatestReviewID == "" || b.LatestReviewState == domain.RequestReviewPassed:
+		unavailable["review_pause"] = "no non-passed latest review round to pause"
+	case ext.hasNonReviewBlock:
+		unavailable["review_pause"] = "request is blocked for a non-review reason"
+	case ext.hasNonReviewDecisions:
+		unavailable["review_pause"] = "owner decisions must be answered"
+	case ext.activeBackgroundWorkErr != "":
+		unavailable["review_pause"] = ext.activeBackgroundWorkErr
+	case ext.activeTurnErr != "":
+		unavailable["review_pause"] = ext.activeTurnErr
+	default:
+		actions = append(actions, "owner_review_pause")
 	}
 	return actions
 }
 
 func appendNonExhaustedRequestReviewAction(b *domain.RequestReviewBudget, req domain.Request, ext budgetCloseExternalState, actions []string, unavailable map[string]string) []string {
 	switch {
+	case b.Pause != nil:
+		unavailable["request_review"] = "request review is paused; resume review pause before requesting a new review"
 	case ext.targetAlreadyPassedReview:
 		unavailable["request_review"] = "review already passed for current revision and cards"
 	case ext.hasUnresolvedDecisions:
@@ -431,7 +502,7 @@ func appendExhaustedReviewContinueActions(b *domain.RequestReviewBudget, req dom
 	switch {
 	case ext.hasNonReviewBlock:
 		unavailable["review_continue"] = "request is blocked for a non-review reason"
-	case ext.hasUnresolvedDecisions:
+	case ext.hasNonReviewDecisions:
 		unavailable["review_continue"] = "owner decisions must be answered"
 	case ext.activeBackgroundWorkErr != "":
 		unavailable["review_continue"] = ext.activeBackgroundWorkErr
@@ -454,6 +525,7 @@ func appendExhaustedReviewContinueActions(b *domain.RequestReviewBudget, req dom
 }
 
 func appendDirectExhaustedReviewContinueActions(b *domain.RequestReviewBudget, ext budgetCloseExternalState, actions []string, unavailable map[string]string) []string {
+	hardPaused := b.Pause != nil && b.Pause.Mode == domain.ReviewPauseModePaused
 	switch ext.directCardState {
 	case directBudgetCardAwaitingResubmit:
 		unavailable["review_continue"] = "waiting for direct-mode card to be accepted on a new revision"
@@ -461,15 +533,24 @@ func appendDirectExhaustedReviewContinueActions(b *domain.RequestReviewBudget, e
 		unavailable["review_continue"] = "latest review already passed on the card's current accepted revision"
 	case directBudgetCardAcceptedAtFailedRev:
 		if ext.canRetrySameRevision && !ext.directUnresolvedTechOp {
+			if hardPaused {
+				return append(actions, "owner_review_continue_retry_same_revision")
+			}
 			return append(actions, "owner_review_continue_retry_same_revision", "owner_rework_card_before_review_continue")
 		}
 		switch {
 		case ext.directUnresolvedTechOp:
 			unavailable["review_continue"] = "request has an unresolved technical operation on the current card snapshot"
+		case hardPaused:
+			unavailable["review_continue"] = "request review is paused (mode=paused); resume or switch to local_rework before reworking the direct-mode card"
+			return actions
 		case isRetryableIncompleteReviewState(b.LatestReviewState):
 			unavailable["review_continue"] = "bound branch tip no longer matches the incomplete review revision; run owner rework (requests move --review-action rework) before review-continue"
 		default:
 			unavailable["review_continue"] = "direct-mode card is still accepted at failed revision; run owner rework (requests move --review-action rework) so the developer commits a new SHA before review-continue"
+		}
+		if hardPaused {
+			return actions
 		}
 		return append(actions, "owner_rework_card_before_review_continue")
 	default:
@@ -524,6 +605,10 @@ func (t *requestTx) buildRequestReviewBudget(hint CandidateRevisionHint, policy 
 	if err != nil {
 		return domain.RequestReviewBudget{}, err
 	}
+	activePause, err := loadActiveRequestReviewPauseTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestReviewBudget{}, err
+	}
 
 	budget := domain.RequestReviewBudget{
 		RequestID:                  t.RequestID,
@@ -539,16 +624,59 @@ func (t *requestTx) buildRequestReviewBudget(hint CandidateRevisionHint, policy 
 		CandidateReviewRounds:      candRounds,
 		CandidateReviewErrorRounds: candErrRounds,
 		Exhausted:                  consumed >= effectiveMax,
+		Pause:                      activePause,
 		CurrentReviewBlockEventID:  activeBlockEventID,
 		Grants:                     grants,
 	}
 	populateBudgetReviewCounters(&budget, history)
+	if err := t.populateBudgetCandidateAndRangeTx(&budget, history, hint); err != nil {
+		return domain.RequestReviewBudget{}, err
+	}
 	extState, err := t.resolveBudgetCloseExternalState(budget, history, activeBlockEventID, hasNonReviewBlock, hint)
 	if err != nil {
 		return domain.RequestReviewBudget{}, err
 	}
+	budget.ActiveTurn = extState.anyActiveTurn
 	populateBudgetActions(&budget, t.request, policy, extState)
 	return budget, nil
+}
+
+func (t *requestTx) populateBudgetCandidateAndRangeTx(b *domain.RequestReviewBudget, history []domain.RequestReview, hint CandidateRevisionHint) error {
+	ws, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if hasWS && ws.BaseRevision != "" {
+		baseRev := ws.BaseRevision
+		for _, rv := range history {
+			if rv.BaseRevision != "" && rv.BaseRevision != ws.BaseRevision {
+				baseRev = rv.BaseRevision
+			}
+		}
+		b.ReviewBaseRevision = baseRev
+	}
+	if t.request.State == "in_progress" {
+		cards, _, allReady, err := loadReadyCandidateCardsTx(t.ctx, t.tx, t.RequestID, t.request.ProtocolVersion)
+		if err != nil {
+			return ignoreDomainErr(err)
+		}
+		if allReady && len(cards) > 0 {
+			b.CandidateCardVersions = formatSortedCardVersionRefs(cards)
+			if validRevision(hint.Revision) && !hint.Invalid {
+				b.CandidateRevision = hint.Revision
+			}
+		}
+	}
+	if b.ReviewBaseRevision != "" {
+		target := b.CandidateRevision
+		if target == "" {
+			target = b.LatestHeadRevision
+		}
+		if target != "" {
+			b.ReviewRange = b.ReviewBaseRevision + ".." + target
+		}
+	}
+	return nil
 }
 
 func (t *requestTx) resolveBudgetCloseExternalState(budget domain.RequestReviewBudget, history []domain.RequestReview, activeBlockEventID string, hasNonReviewBlock bool, hint CandidateRevisionHint) (budgetCloseExternalState, error) {
@@ -567,7 +695,7 @@ func (t *requestTx) resolveBudgetCloseExternalState(budget domain.RequestReviewB
 	if t.request.State != "in_progress" {
 		return extState, nil
 	}
-	if err := t.populateBudgetRuntimePrerequisitesTx(&extState); err != nil {
+	if err := t.populateBudgetRuntimePrerequisitesTx(&extState, budget.LatestReviewID); err != nil {
 		return budgetCloseExternalState{}, err
 	}
 	ws, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
@@ -608,7 +736,7 @@ func (t *requestTx) resolveBudgetCloseExternalState(budget domain.RequestReviewB
 	return extState, nil
 }
 
-func (t *requestTx) populateBudgetRuntimePrerequisitesTx(extState *budgetCloseExternalState) error {
+func (t *requestTx) populateBudgetRuntimePrerequisitesTx(extState *budgetCloseExternalState, latestReviewID string) error {
 	_, hasExt, err := loadExternalCompletionRowTx(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return err
@@ -619,11 +747,23 @@ func (t *requestTx) populateBudgetRuntimePrerequisitesTx(extState *budgetCloseEx
 		return err
 	}
 	extState.hasUnresolvedDecisions = unresolved
+	if unresolved {
+		hasNonReview, err := t.hasOpenNonReviewDecisionsTx(latestReviewID)
+		if err != nil {
+			return err
+		}
+		extState.hasNonReviewDecisions = hasNonReview
+	}
 	bgErr, err := t.budgetActiveBackgroundWorkErrTx()
 	if err != nil {
 		return err
 	}
 	extState.activeBackgroundWorkErr = bgErr
+	var anyTurn bool
+	if err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))", t.RequestID).Scan(&anyTurn); err != nil {
+		return err
+	}
+	extState.anyActiveTurn = anyTurn
 	turnErr, err := t.budgetActiveTurnErrTx()
 	if err != nil {
 		return err
@@ -637,6 +777,26 @@ func (t *requestTx) populateBudgetRuntimePrerequisitesTx(extState *budgetCloseEx
 		extState.directUnresolvedTechOp = unresolvedOp
 	}
 	return nil
+}
+
+func (t *requestTx) hasOpenNonReviewDecisionsTx(latestReviewID string) (bool, error) {
+	if !observerUUID(latestReviewID) {
+		return t.hasUnresolvedDecisions()
+	}
+	var totalOpen, matchingReviewOpen int
+	err := t.tx.QueryRowContext(t.ctx, `SELECT
+ count(*),
+ coalesce(sum(CASE WHEN coalesce(json_extract(record,'$.author'),'')='coordinator'
+  AND coalesce(json_extract(record,'$.review_id'),'')=? THEN 1 ELSE 0 END), 0)
+ FROM request_decisions
+ WHERE request_id=? AND json_extract(record,'$.choice')=''`, latestReviewID, t.RequestID).Scan(&totalOpen, &matchingReviewOpen)
+	if err != nil {
+		return false, err
+	}
+	// Atomic review-pause / review-continue can resolve at most one pending
+	// coordinator decision bound to latestReviewID. Any non-review decision or
+	// more than one open review-bound decision blocks atomic resolution.
+	return totalOpen > matchingReviewOpen || matchingReviewOpen > 1, nil
 }
 
 func (t *requestTx) budgetActiveBackgroundWorkErrTx() (string, error) {
@@ -688,13 +848,17 @@ func (t *requestTx) budgetActiveTurnErrTx() (string, error) {
 
 func (t *requestTx) populateBudgetExternalClosureReasonsTx(extState *budgetCloseExternalState, budget domain.RequestReviewBudget, activeBlockEventID string, hasNonReviewBlock bool) error {
 	if activeBlockEventID != "" || hasNonReviewBlock {
-		if activeErr := confirmExternalClosureNoActiveWorkTx(t.ctx, t.tx, t.RequestID); activeErr != nil {
-			var dErr *domain.Error
-			if errors.As(activeErr, &dErr) {
-				extState.blockedExternalClosureReason = dErr.Message
-				return nil
+		msg, err := budgetDomainErrMsg(confirmExternalClosureNoActiveWorkTx(t.ctx, t.tx, t.RequestID))
+		if err != nil {
+			return err
+		}
+		extState.blockedExternalClosureReason = msg
+		if extState.anyActiveTurn {
+			afterMsg, err := budgetDomainErrMsg(confirmExternalClosureNoActiveWorkWithOptTx(t.ctx, t.tx, t.RequestID, true))
+			if err != nil {
+				return err
 			}
-			return activeErr
+			extState.blockedExternalClosureReasonAfterTurn = afterMsg
 		}
 		return nil
 	}
@@ -706,15 +870,30 @@ func (t *requestTx) populateBudgetExternalClosureReasonsTx(extState *budgetClose
 	if !canCheckUnblocked {
 		return nil
 	}
-	if idleErr := t.checkIdleForUnblockedExternalClosureTx(); idleErr != nil {
-		var dErr *domain.Error
-		if errors.As(idleErr, &dErr) {
-			extState.idleUnblockedReason = dErr.Message
-			return nil
+	msg, err := budgetDomainErrMsg(t.checkIdleForUnblockedExternalClosureTx())
+	if err != nil {
+		return err
+	}
+	extState.idleUnblockedReason = msg
+	if extState.anyActiveTurn {
+		afterMsg, err := budgetDomainErrMsg(t.checkIdleForUnblockedExternalClosureWithOptTx(true))
+		if err != nil {
+			return err
 		}
-		return idleErr
+		extState.idleUnblockedReasonAfterTurn = afterMsg
 	}
 	return nil
+}
+
+func budgetDomainErrMsg(err error) (string, error) {
+	if err == nil {
+		return "", nil
+	}
+	var dErr *domain.Error
+	if errors.As(err, &dErr) {
+		return dErr.Message, nil
+	}
+	return "", err
 }
 
 func (t *requestTx) coordinatorRequestReviewCandidateErrTx(history []domain.RequestReview, hint CandidateRevisionHint) (string, error) {
@@ -897,6 +1076,30 @@ func (t *requestTx) validateDirectOwnerReviewReworkTx(c domain.RequestCard, in R
 	return activeBlockID, nil
 }
 
+func (t *requestTx) validateDirectOwnerReworkPauseAndTargetTx(history []domain.RequestReview, cardRevision string) (bool, error) {
+	if len(history) == 0 {
+		return false, domain.Conflict("no failed review round exists for direct-mode owner rework")
+	}
+	activePause, err := loadActiveRequestReviewPauseTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return false, err
+	}
+	if activePause != nil && activePause.Mode == domain.ReviewPauseModePaused {
+		return false, domain.Conflict("request review is paused; switch to local_rework or clear pause before requesting rework")
+	}
+	latest := history[len(history)-1]
+	canReworkInLocalPause := activePause != nil &&
+		activePause.Mode == domain.ReviewPauseModeLocalRework &&
+		latest.State != domain.RequestReviewPassed
+	canReworkCard := hasFailedReviewForHead(history, cardRevision) ||
+		(isRetryableIncompleteReviewState(latest.State) && latest.HeadRevision == cardRevision) ||
+		canReworkInLocalPause
+	if !canReworkCard {
+		return false, domain.Conflict("direct-mode owner rework is only available when the card's current accepted revision failed a review, stopped incomplete on the latest review, or review pause mode is local_rework")
+	}
+	return canReworkInLocalPause, nil
+}
+
 func (t *requestTx) validateDirectOwnerReworkReviewBudgetTx(cardRevision string, policy *ReviewPolicy) error {
 	required, err := t.effectiveReviewRequired()
 	if err != nil {
@@ -909,14 +1112,9 @@ func (t *requestTx) validateDirectOwnerReworkReviewBudgetTx(cardRevision string,
 	if err != nil {
 		return err
 	}
-	if len(history) == 0 {
-		return domain.Conflict("no failed review round exists for direct-mode owner rework")
-	}
-	latest := history[len(history)-1]
-	canReworkCard := hasFailedReviewForHead(history, cardRevision) ||
-		(isRetryableIncompleteReviewState(latest.State) && latest.HeadRevision == cardRevision)
-	if !canReworkCard {
-		return domain.Conflict("direct-mode owner rework is only available when the card's current accepted revision failed a review or stopped incomplete on the latest review")
+	inLocalRework, err := t.validateDirectOwnerReworkPauseAndTargetTx(history, cardRevision)
+	if err != nil {
+		return err
 	}
 	candRounds, err := countConsumedCandidateReviewRoundsTx(t.ctx, t.tx, t.RequestID)
 	if err != nil {
@@ -935,11 +1133,13 @@ func (t *requestTx) validateDirectOwnerReworkReviewBudgetTx(cardRevision string,
 	if consumed < effectiveMax {
 		return domain.Conflict("review round budget is not exhausted")
 	}
-	if consumed > effectiveMax {
-		return domain.Conflict("consumed review rounds exceed effective limit; raise project max_rounds to continue")
-	}
-	if grantedExtra >= domain.MaxOwnerReviewExtraRounds || effectiveMax >= domain.MaxEffectiveReviewMaxRounds {
-		return domain.Conflict("owner review continuation grant limit reached")
+	if !inLocalRework {
+		if consumed > effectiveMax {
+			return domain.Conflict("consumed review rounds exceed effective limit; raise project max_rounds to continue")
+		}
+		if grantedExtra >= domain.MaxOwnerReviewExtraRounds || effectiveMax >= domain.MaxEffectiveReviewMaxRounds {
+			return domain.Conflict("owner review continuation grant limit reached")
+		}
 	}
 	return nil
 }
@@ -983,6 +1183,8 @@ type validatedReviewContinue struct {
 	effectiveMaxAfter int
 	blockParticipant  string
 	blockEventID      string
+	activePauseID     string
+	decisionAnswer    *validatedAtomicDecisionAnswer
 }
 
 func (t *requestTx) checkNoActiveWorkForReviewContinue() error {
@@ -1052,6 +1254,9 @@ func (t *requestTx) validateReviewContinueInputs(in RequestInput, policy ReviewP
 	}
 	if in.ExpectedReviewID != "" && !observerUUID(in.ExpectedReviewID) {
 		return domain.Invalid("canonical expected_review_id UUID required")
+	}
+	if in.ExpectedPauseID != "" && !observerUUID(in.ExpectedPauseID) {
+		return domain.Invalid("canonical expected_pause_id UUID required")
 	}
 	if policy.Unavailable {
 		return domain.Conflict("trusted revmux review worker is not configured for project")
@@ -1158,13 +1363,6 @@ func (t *requestTx) validateReviewContinue(in RequestInput, ws RequestWorkspace,
 	if err != nil {
 		return validatedReviewContinue{}, err
 	}
-	unresolved, err := t.hasUnresolvedDecisions()
-	if err != nil {
-		return validatedReviewContinue{}, err
-	}
-	if unresolved {
-		return validatedReviewContinue{}, domain.Conflict("owner decisions must be answered")
-	}
 	if !hasWS || ws.State != RequestWorkspaceReady {
 		return validatedReviewContinue{}, domain.Conflict("request workspace is not ready")
 	}
@@ -1172,9 +1370,32 @@ func (t *requestTx) validateReviewContinue(in RequestInput, ws RequestWorkspace,
 	if err != nil {
 		return validatedReviewContinue{}, err
 	}
+	activePauseID, err := t.validateReviewContinuePauseCAS(in.ExpectedPauseID)
+	if err != nil {
+		return validatedReviewContinue{}, err
+	}
 	chk, err := t.validateReviewContinueBudgetAndTarget(in, policy)
 	if err != nil {
 		return validatedReviewContinue{}, err
+	}
+	latestRevID := ""
+	if len(chk.history) > 0 {
+		latestRevID = chk.history[len(chk.history)-1].ID
+	}
+	decAns, err := t.validateAtomicReviewDecisionAnswerTx(in.DecisionID, in.Choice, in.ResponderKind, latestRevID)
+	if err != nil {
+		return validatedReviewContinue{}, err
+	}
+	excludeDecID := ""
+	if decAns != nil {
+		excludeDecID = decAns.decision.ID
+	}
+	unresolved, err := t.hasOtherUnresolvedDecisionsTx(excludeDecID)
+	if err != nil {
+		return validatedReviewContinue{}, err
+	}
+	if unresolved {
+		return validatedReviewContinue{}, domain.Conflict("owner decisions must be answered")
 	}
 	baseRev, err := resolveReviewBaseRevisionTx(t.ctx, t.tx, t.RequestID, ws, chk.effectiveIn, chk.history)
 	if err != nil {
@@ -1223,7 +1444,29 @@ func (t *requestTx) validateReviewContinue(in RequestInput, ws RequestWorkspace,
 		effectiveMaxAfter: chk.effectiveMax + 1,
 		blockParticipant:  blockParticipant,
 		blockEventID:      activeBlockID,
+		activePauseID:     activePauseID,
+		decisionAnswer:    decAns,
 	}, nil
+}
+
+func (t *requestTx) validateReviewContinuePauseCAS(expectedPauseID string) (string, error) {
+	activePause, err := loadActiveRequestReviewPauseTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return "", err
+	}
+	if activePause != nil {
+		if expectedPauseID == "" {
+			return "", domain.Conflict("expected_pause_id required while request review pause is active")
+		}
+		if expectedPauseID != activePause.PauseID {
+			return "", domain.Conflict("expected_pause_id does not match current review pause")
+		}
+		return activePause.PauseID, nil
+	}
+	if expectedPauseID != "" {
+		return "", domain.Conflict("expected_pause_id is stale or no active review pause exists")
+	}
+	return "", nil
 }
 
 func (t *requestTx) planReviewContinueAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
@@ -1345,10 +1588,20 @@ func (t *requestTx) continueRequestReview(in RequestInput, guard *RequestCommitG
 	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(v.review.Cards, guard.ExpectedCloseCards) {
 		return domain.RequestReviewContinueResult{}, domain.Conflict("request cards changed during revision verification")
 	}
+	var answeredDec *domain.RequestDecision
+	if v.decisionAnswer != nil {
+		answeredDec, err = t.applyAtomicReviewDecisionAnswerTx(v.decisionAnswer)
+		if err != nil {
+			return domain.RequestReviewContinueResult{}, err
+		}
+	}
 	if v.blockEventID != "" && v.blockParticipant != "" {
 		if err := t.releaseReviewBlockForContinueTx(v.blockParticipant, v.blockEventID); err != nil {
 			return domain.RequestReviewContinueResult{}, err
 		}
+	}
+	if err := t.clearExpectedReviewPauseTx(v.activePauseID); err != nil {
+		return domain.RequestReviewContinueResult{}, err
 	}
 	if err := t.persistReviewGrantAndRound(v); err != nil {
 		return domain.RequestReviewContinueResult{}, err
@@ -1369,8 +1622,9 @@ func (t *requestTx) continueRequestReview(in RequestInput, guard *RequestCommitG
 		return domain.RequestReviewContinueResult{}, err
 	}
 	return domain.RequestReviewContinueResult{
-		Grant:  v.grant,
-		Review: v.review,
-		Budget: budget,
+		Grant:    v.grant,
+		Review:   v.review,
+		Budget:   budget,
+		Decision: answeredDec,
 	}, nil
 }

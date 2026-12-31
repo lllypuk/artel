@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -298,10 +299,98 @@ func (t *requestTx) requireDependenciesAccepted(dependsOn []string) ([]domain.Ca
 	return accepted, nil
 }
 
+func (t *requestTx) planAcceptCandidateTipVerificationTx(target domain.RequestCard) (bool, []domain.VerifiedCard, error) {
+	paused, mode, err := hasActiveReviewPauseTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || !paused || mode != domain.ReviewPauseModeLocalRework {
+		return false, nil, err
+	}
+	cards, err := loadAllRequestCardsTx(t.ctx, t.tx, t.RequestID)
+	if err != nil || len(cards) == 0 {
+		return false, nil, err
+	}
+	byID := make(map[string]domain.RequestCard, len(cards))
+	for i := range cards {
+		c := cards[i]
+		if c.ID == target.ID {
+			c.Version++
+			c.ReviewStatus = domain.CardReviewStatusAccepted
+			c.Acceptance = &domain.CardAcceptance{
+				Version:  c.Version,
+				Revision: c.Revision,
+				Author:   t.Actor,
+			}
+			for _, depID := range c.DependsOn {
+				for _, other := range cards {
+					if other.ID == depID && other.Acceptance != nil {
+						c.Acceptance.Dependencies = append(c.Acceptance.Dependencies, domain.CardDependencyAcceptance{
+							CardID:   other.ID,
+							Version:  other.Acceptance.Version,
+							Revision: other.Acceptance.Revision,
+						})
+					}
+				}
+			}
+		}
+		byID[c.ID] = c
+	}
+	memo := make(map[string]bool, len(cards))
+	visiting := make(map[string]bool, len(cards))
+	projected := make([]domain.VerifiedCard, 0, len(cards))
+	for _, c := range cards {
+		cur := byID[c.ID]
+		if !cardAcceptanceValid(cur.ID, byID, memo, visiting) {
+			return false, nil, nil
+		}
+		projected = append(projected, domain.VerifiedCard{
+			CardID:   cur.ID,
+			Version:  cur.Version,
+			Revision: cur.Revision,
+		})
+	}
+	slices.SortFunc(projected, func(a, b domain.VerifiedCard) int {
+		return strings.Compare(a.CardID, b.CardID)
+	})
+	return true, projected, nil
+}
+
+func (t *requestTx) rejectPausedReviewReworkTx(in RequestInput) error {
+	if in.ReviewAction != domain.CardReviewActionRework {
+		return nil
+	}
+	paused, mode, err := hasActiveReviewPauseTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if paused && mode == domain.ReviewPauseModePaused {
+		return domain.Conflict("request review is paused; switch to local_rework or clear pause before requesting rework")
+	}
+	return nil
+}
+
+func (t *requestTx) applyMoveReviewFlowPostEffectsTx(c domain.RequestCard, in RequestInput, action string, wasAccepted bool, directBlockEventID string, guard *RequestCommitGuard, policy *ReviewPolicy) error {
+	if in.ReviewAction == domain.CardReviewActionRework && wasAccepted {
+		if err := t.invalidateDependentCardsTx(c.ID); err != nil {
+			return err
+		}
+	}
+	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner && in.ReviewAction == domain.CardReviewActionRework {
+		if err := t.releaseDirectReviewBlockForOwnerReworkTx(c.ID, directBlockEventID, in.Reason); err != nil {
+			return err
+		}
+	}
+	if action == domain.CardTransitionActionAccept && guard != nil && guard.VerifiedCandidateHead != "" && len(guard.ExpectedAcceptedCards) > 0 {
+		return t.maybeEmitReviewCandidateReadyTx(guard.VerifiedCandidateHead, guard.ExpectedAcceptedCards, policy)
+	}
+	return nil
+}
+
 func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard *RequestCommitGuard) (domain.RequestCard, error) {
 	var policy *ReviewPolicy
 	if guard != nil {
 		policy = guard.ReviewPolicy
+	}
+	if err := t.rejectPausedReviewReworkTx(in); err != nil {
+		return domain.RequestCard{}, err
 	}
 	deps, directBlockEventID, err := t.validateReviewFlowMoveWithPolicy(c, in, policy)
 	if err != nil {
@@ -332,15 +421,8 @@ func (t *requestTx) moveReviewFlow(c domain.RequestCard, in RequestInput, guard 
 	if err := t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID); err != nil {
 		return domain.RequestCard{}, err
 	}
-	if in.ReviewAction == domain.CardReviewActionRework && wasAccepted {
-		if err := t.invalidateDependentCardsTx(c.ID); err != nil {
-			return domain.RequestCard{}, err
-		}
-	}
-	if t.request.IsDirectMode() && t.Actor == domain.RequestOwner && in.ReviewAction == domain.CardReviewActionRework {
-		if err := t.releaseDirectReviewBlockForOwnerReworkTx(c.ID, directBlockEventID, in.Reason); err != nil {
-			return domain.RequestCard{}, err
-		}
+	if err := t.applyMoveReviewFlowPostEffectsTx(c, in, action, wasAccepted, directBlockEventID, guard, policy); err != nil {
+		return domain.RequestCard{}, err
 	}
 	return c, nil
 }

@@ -1229,6 +1229,7 @@ func enrichOverviewSections(
 		latestRevByReq       map[string]*OverviewReview
 		activeChecksByReq    map[string]bool
 		coordCheckBlockByReq map[string]*ovAcceptanceBlock
+		hardPausedByReq      map[string]bool
 		turnsByReq           map[string][]ovTurn
 		err                  error
 	)
@@ -1249,6 +1250,10 @@ func enrichOverviewSections(
 		if err != nil {
 			return err
 		}
+		hardPausedByReq, err = loadHardPausedRequestIDsTx(ctx, tx, reqIDs)
+		if err != nil {
+			return err
+		}
 	}
 	if len(turnIDs) > 0 {
 		turnsByReq, err = loadOverviewTurns(ctx, tx, turnIDs)
@@ -1259,12 +1264,12 @@ func enrichOverviewSections(
 
 	for _, req := range openReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], report)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], hardPausedByReq[req.ID], report)
 		report.OpenRequests = append(report.OpenRequests, or)
 	}
 	for _, req := range queuedReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], nil)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], activeChecksByReq[req.ID], coordCheckBlockByReq[req.ID], openQByReq[req.ID], hardPausedByReq[req.ID], nil)
 		report.QueuedRequests = append(report.QueuedRequests, or)
 	}
 	shortIDByReq, err := collectOverviewQuestionShortIDs(ctx, tx, openReqs, queuedReqs, rawQuestions)
@@ -1521,6 +1526,7 @@ func buildOverviewOpenRequest(
 	activeChecks bool,
 	accBlock *ovAcceptanceBlock,
 	openDecCount int,
+	hardPaused bool,
 	report *OverviewReport,
 ) OverviewOpenRequest {
 	or := OverviewOpenRequest{
@@ -1573,7 +1579,7 @@ func buildOverviewOpenRequest(
 			}
 		}
 	}
-	if !hasBlocked && or.Running == nil && activeRev == nil && !activeChecks {
+	if !hasBlocked && !hardPaused && or.Running == nil && activeRev == nil && !activeChecks {
 		or.Queued = selectOverviewQueued(assigns, req, cards, openDecCount, asOf)
 	}
 	return or

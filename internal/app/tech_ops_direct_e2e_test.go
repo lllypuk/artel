@@ -587,6 +587,135 @@ func TestDirectSetupBackoffReleasesConcurrencyAdmission(t *testing.T) {
 	}
 }
 
+func TestDirectReviewPauseReleasesConcurrencyAdmissionAndStartsNextTodo(t *testing.T) {
+	// 1. Hard pause (mode=paused) and owner-waiting local_rework (card accepted) release
+	//    the direct concurrency slot, while active developer rework keeps it occupied.
+	reqPaused := store.DirectRequestState{
+		Request:     domain.Request{ID: "r-paused", State: "in_progress"},
+		Cards:       []domain.RequestCard{{ID: "c1", State: "review", ReviewStatus: domain.CardReviewStatusAccepted}},
+		ReviewPause: &domain.RequestReviewPause{PauseID: "p1", Mode: domain.ReviewPauseModePaused},
+	}
+	if got := countRunnableDirectRequests([]store.DirectRequestState{reqPaused}); got != 0 {
+		t.Fatalf("hard-paused direct request must not consume concurrency slot, got %d", got)
+	}
+	reqLocalIdle := store.DirectRequestState{
+		Request:     domain.Request{ID: "r-local-idle", State: "in_progress"},
+		Cards:       []domain.RequestCard{{ID: "c2", State: "review", ReviewStatus: domain.CardReviewStatusAccepted}},
+		ReviewPause: &domain.RequestReviewPause{PauseID: "p2", Mode: domain.ReviewPauseModeLocalRework},
+	}
+	if got := countRunnableDirectRequests([]store.DirectRequestState{reqLocalIdle}); got != 0 {
+		t.Fatalf("owner-waiting local_rework direct request must not consume concurrency slot, got %d", got)
+	}
+	reqLocalWorking := store.DirectRequestState{
+		Request:     domain.Request{ID: "r-local-work", State: "in_progress"},
+		Cards:       []domain.RequestCard{{ID: "c3", State: "review", ReviewStatus: domain.CardReviewStatusReworkRequested}},
+		ReviewPause: &domain.RequestReviewPause{PauseID: "p3", Mode: domain.ReviewPauseModeLocalRework},
+	}
+	if got := countRunnableDirectRequests([]store.DirectRequestState{reqLocalWorking}); got != 1 {
+		t.Fatalf("active developer rework under local_rework must count toward concurrency slot, got %d", got)
+	}
+
+	// 2. Real stepDirectProjectRequests at max_concurrent_requests=1 starts a queued todo
+	//    direct request while request #1 is paused in local_rework (card accepted).
+	assertDirectPauseStartsQueuedTodoAtMaxConcurrentOne(t)
+}
+
+func assertDirectPauseStartsQueuedTodoAtMaxConcurrentOne(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	h := setupV44AppHarness(t, "", false)
+	repoDir, headSHA, _ := setupTwoCommitRepoForPinTest(t)
+	modeRevmux := domain.ReviewModeRevmux
+	receipt := mustAttachV44(t, h, AttachProjectRequest{
+		Name:         "Direct Pause Admission",
+		RootPath:     repoDir,
+		ExpectedHead: headSHA,
+		ReviewMode:   &modeRevmux,
+		Developer:    AttachProfileSelection{Name: "dev"},
+		Review:       &AttachProfileSelection{Name: "revmux-std"},
+	})
+	projID := receipt.Project.ID
+	h.ws.SetReviewPolicies(map[string]store.ReviewPolicy{projID: {MaxRounds: 1}})
+
+	createDirect := func(goal string) domain.Request {
+		t.Helper()
+		raw, err := h.db.MutateRequest(ctx, store.RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), store.RequestInput{
+			ProjectID: projID, Goal: goal, ExecutionMode: domain.ExecutionModeDirect,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var req domain.Request
+		if err := json.Unmarshal(raw.Body, &req); err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	req1 := createDirect("Paused direct request 1")
+	req2 := createDirect("Queued direct request 2")
+	setupPausedDirectExhaustedRequest(t, h, projID, repoDir, req1.ID)
+
+	snap := h.rt.Snapshot()
+	projCfg := snap.Resolved.Config.Projects[projID]
+	projCfg.MaxConcurrentRequests = 1
+	workers := &ACPWorkers{Runtime: h.rt, Database: h.db, Paths: h.paths, Workspaces: h.ws}
+	progressed, err := workers.stepDirectProjectRequests(ctx, snap, projID, projCfg, h.ws, map[string]time.Time{})
+	if err != nil || !progressed {
+		t.Fatalf("expected stepDirectProjectRequests to advance queued req2 while req1 is paused, progressed=%v err=%v", progressed, err)
+	}
+	show2, err := h.db.ReadRequest(ctx, store.RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: req2.ID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2 := show2.(domain.Request); r2.State != "in_progress" {
+		t.Fatalf("expected req2 to start (in_progress) despite req1 paused at max_concurrent=1, got %+v", r2)
+	}
+}
+
+func setupPausedDirectExhaustedRequest(t *testing.T, h v44AppHarness, projID, repoDir, reqID string) {
+	t.Helper()
+	ctx := t.Context()
+	ws1, err := h.ws.Prepare(ctx, reqID, repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card1, _, err := h.db.StartDirectRequest(ctx, reqID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card1 = mustSubmitDirectCandidateV44(t, h, projID, reqID, card1, ws1.Binding.WorktreePath, ws1.Binding.Branch, ws1.Binding.BaseRevision)
+	if ok, err := h.db.DirectAcceptCard(ctx, reqID, card1.ID, card1.Version, card1.Revision, &ws1.Binding); err != nil || !ok {
+		t.Fatalf("DirectAcceptCard: ok=%v err=%v", ok, err)
+	}
+	card1.Version++
+	policy := store.ReviewPolicy{MaxRounds: 1}
+	rv1, ok, err := h.db.DirectStartFinalReview(ctx, reqID, card1.Revision, []domain.VerifiedCard{{CardID: card1.ID, Version: card1.Version, Revision: card1.Revision}}, policy, &ws1.Binding)
+	if err != nil || !ok {
+		t.Fatalf("DirectStartFinalReview: ok=%v err=%v", ok, err)
+	}
+	claimedRev, err := h.db.ClaimReview(ctx, projID, 1)
+	if err != nil || claimedRev == nil {
+		t.Fatalf("ClaimReview: %+v %v", claimedRev, err)
+	}
+	exit1 := 1
+	if _, err := h.db.FinishReview(ctx, claimedRev, store.ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 1,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+	bVal, err := h.db.ReadRequest(ctx, store.RequestTarget{Action: "review-budget", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{ReviewPolicy: &policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b0 := bVal.(domain.RequestReviewBudget)
+	if _, err := h.db.MutateRequestVerified(ctx, store.RequestTarget{Action: "review-pause", Actor: domain.RequestOwner, RequestID: reqID}, uuid.NewV4().String(), store.RequestInput{
+		Mode: domain.ReviewPauseModeLocalRework, ExpectedReviewID: rv1.ID, ExpectedBlockEventID: b0.CurrentReviewBlockEventID, Reason: "waiting on owner",
+	}, &store.RequestCommitGuard{ReviewPolicy: &policy}); err != nil {
+		t.Fatalf("review-pause req1: %v", err)
+	}
+}
+
 func TestDirectAcceptedCardRestoresUnresolvedTechOpWithoutClosing(t *testing.T) {
 	ctx := t.Context()
 	h := setupV44AppHarness(t, "", false)

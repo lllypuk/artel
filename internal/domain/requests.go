@@ -283,6 +283,7 @@ type RequestDecision struct {
 	Options        []string                 `json:"options"`
 	Recommendation string                   `json:"recommendation"`
 	Scope          string                   `json:"scope"`
+	ReviewID       string                   `json:"review_id,omitempty"`
 	Choice         string                   `json:"choice"`
 	AnsweredBy     string                   `json:"answered_by"`
 	AnsweredAt     string                   `json:"answered_at"`

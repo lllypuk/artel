@@ -553,6 +553,11 @@ func checkTechOpActiveWorkflowFencesTx(t *requestTx, allowOwnedBlockParticipant 
 	} else if activeChk {
 		return domain.Conflict("request acceptance checks are in progress")
 	}
+	if paused, mode, err := hasActiveReviewPauseTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	} else if paused && mode == domain.ReviewPauseModePaused {
+		return domain.Conflict("request review is paused (mode=paused); resume or switch to local_rework before queuing technical operations")
+	}
 	return checkTechOpAssignmentFencesTx(t, allowOwnedBlockParticipant)
 }
 
@@ -1567,6 +1572,11 @@ func canAutoReworkAfterTechOpTx(
 	kind domain.TechOpKind,
 	policy TechOpPolicy,
 ) (bool, string, error) {
+	if paused, mode, err := hasActiveReviewPauseTx(ctx, tx, requestID); err != nil {
+		return false, "", err
+	} else if paused && mode == domain.ReviewPauseModePaused {
+		return false, "request review is paused (mode=paused)", nil
+	}
 	var failedCount int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM request_tech_ops
  WHERE request_id=? AND card_id=? AND kind=? AND status='failed'`, requestID, cardID, string(kind)).Scan(&failedCount); err != nil {

@@ -1236,13 +1236,24 @@ func (w *RequestWorkspaces) ResolveVerifiedCandidateHint(ctx context.Context, re
 	return store.CandidateRevisionHint{Revision: tip}, true
 }
 
+func needsReviewPolicyForMutation(target store.RequestTarget, in store.RequestInput) bool {
+	switch target.Action {
+	case "request-review", "review-continue", "review-pause", "review-pause-clear":
+		return true
+	case "move":
+		return target.Actor == domain.RequestOwner || in.ReviewAction == domain.CardReviewActionAccept
+	default:
+		return false
+	}
+}
+
 func (w *RequestWorkspaces) resolveInitialMutatePolicies(ctx context.Context, target store.RequestTarget, in *store.RequestInput) (*store.ReviewPolicy, *store.AcceptanceCheckPolicy) {
 	if target.Action == "create" && in.RequirePlanApproval && !w.HasActiveNativeResearch(in.ProjectID) {
 		in.ResearchUnavailable = true
 	}
 	var policy *store.ReviewPolicy
 	var checksPolicy *store.AcceptanceCheckPolicy
-	if target.Action == "request-review" || target.Action == "review-continue" || (target.Action == "move" && target.Actor == domain.RequestOwner) {
+	if needsReviewPolicyForMutation(target, *in) {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
 			policy = w.reviewPolicyForProject(projectID)
 		} else {
@@ -1299,7 +1310,7 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 			in.ExpectedBindingVersion = observedBindingVer
 		}
 	}
-	if target.Action == "request-review" || target.Action == "review-continue" {
+	if needsReviewPolicyForMutation(target, in) {
 		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
 	if target.Action == "run-checks" {
@@ -1359,6 +1370,8 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
+	case "review-pause", "review-pause-clear":
+		return w.executeReviewPauseWorkspaceMutation(ctx, target, key, in, plan, policy, checksPolicy)
 	case "close", "request-review", "review-continue", "run-checks":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
@@ -1387,11 +1400,104 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	}
 	var result store.Result
 	err = verified.WithLockedTip(ctx, func() error {
+		if plan.Action == "move" && plan.VerifyCandidateTip && len(plan.CloseCards) > 0 {
+			cardRevs := make([]string, len(plan.CloseCards))
+			for i, c := range plan.CloseCards {
+				cardRevs[i] = c.Revision
+			}
+			tip, tipErr := w.currentManager().VerifyCandidateTipForCards(ctx, verified.Binding, cardRevs)
+			if tipErr != nil {
+				return tipErr
+			}
+			if tip == "" {
+				return worktree.ErrWorkspaceNotReady
+			}
+			guard.VerifiedCandidateHead = tip
+			guard.ExpectedAcceptedCards = plan.CloseCards
+		}
 		var writeErr error
 		result, writeErr = w.store.MutateRequestVerified(ctx, target, key, in, guard)
 		return writeErr
 	})
 	return result, MapWorkspaceAPIError(err)
+}
+
+func (w *RequestWorkspaces) executeReviewPauseWorkspaceMutation(
+	ctx context.Context,
+	target store.RequestTarget,
+	key string,
+	in store.RequestInput,
+	plan store.RequestMutationPlan,
+	policy *store.ReviewPolicy,
+	checksPolicy *store.AcceptanceCheckPolicy,
+) (store.Result, error) {
+	guard := &store.RequestCommitGuard{
+		ReviewPolicy:     policy,
+		AcceptancePolicy: checksPolicy,
+	}
+	verified, err := w.currentManager().Verify(ctx, plan.Workspace)
+	if err != nil {
+		guard.VerifiedCandidateHeadInvalid = true
+		res, mErr := w.store.MutateRequestVerified(ctx, target, key, in, guard)
+		return res, MapWorkspaceAPIError(mErr)
+	}
+	var result store.Result
+	err = verified.WithLockedTip(ctx, func() error {
+		if plan.VerifyCandidateTip {
+			liveCards, allReady, cErr := w.store.ReadyCandidateCardsForPause(ctx, target.RequestID)
+			if cErr != nil {
+				return cErr
+			}
+			if allReady && len(liveCards) > 0 {
+				cardRevs := make([]string, len(liveCards))
+				for i, c := range liveCards {
+					cardRevs[i] = c.Revision
+				}
+				if tip, tipErr := w.currentManager().VerifyCandidateTipForCards(ctx, verified.Binding, cardRevs); tipErr == nil && tip != "" {
+					guard.VerifiedCandidateHead = tip
+					guard.ExpectedAcceptedCards = liveCards
+				} else {
+					guard.VerifiedCandidateHeadInvalid = true
+				}
+			}
+		}
+		var writeErr error
+		result, writeErr = w.store.MutateRequestVerified(ctx, target, key, in, guard)
+		return writeErr
+	})
+	return result, MapWorkspaceAPIError(err)
+}
+
+// ProjectReviewMaxRounds returns a read-only map of configured revmux max_rounds
+// by project ID for compact Kanban budget projections without Git calls,
+// matching reviewPolicy's runtime snapshot and SetReviewPolicies precedence.
+func (w *RequestWorkspaces) ProjectReviewMaxRounds() map[string]int {
+	if w == nil {
+		return nil
+	}
+	w.policiesMu.RLock()
+	rt := w.runtime
+	policies := w.reviewPolicies
+	w.policiesMu.RUnlock()
+	var src map[string]store.ReviewPolicy
+	if rt != nil {
+		if snap := rt.Snapshot(); snap != nil {
+			src = snap.ReviewPolicies
+		}
+	}
+	if src == nil {
+		src = policies
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(src))
+	for projID, p := range src {
+		if p.MaxRounds > 0 {
+			out[projID] = p.MaxRounds
+		}
+	}
+	return out
 }
 
 func (w *RequestWorkspaces) isProjectDirectOnly(projectID string) bool {

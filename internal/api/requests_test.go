@@ -129,9 +129,13 @@ func (f *workAPI) reopen() {
 
 func (f *workAPI) call(who app.RequestCredential, method, path, key string, body any, status int) []byte {
 	f.t.Helper()
-	data, err := json.Marshal(body)
-	if err != nil {
-		f.t.Fatal(err)
+	var rawBody string
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		rawBody = string(data)
 	}
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Host = "127.0.0.1:7331"
@@ -144,7 +148,7 @@ func (f *workAPI) call(who app.RequestCredential, method, path, key string, body
 		}
 		f.handler.ServeHTTP(w, r)
 	})
-	return request(f.t, h, method, path, string(data), key, status)
+	return request(f.t, h, method, path, rawBody, key, status)
 }
 
 func workDecode[T any](t *testing.T, data []byte) T {

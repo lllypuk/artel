@@ -406,7 +406,7 @@ func classifyACPTurnOutcome(phase string, handedOff int, setupReason, next strin
 		if next == "blocked" {
 			return "stalled", "no_handoff"
 		}
-		if handedOff >= 1 {
+		if handedOff >= 1 || next == "idle" {
 			return "completed", ""
 		}
 		return "stalled", "no_handoff"

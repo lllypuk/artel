@@ -57,7 +57,7 @@ func configureRequestEventFlags(command string, opts *requestEventCLIOptions) *f
 		fs.StringVar(&opts.kindsRaw, "kind", "", "comma-separated request event kinds filter (e.g. work_blocked,decision_requested)")
 		fs.StringVar(&opts.consumer, "consumer", "", "optional initiator consumer name to skip already-confirmed deliveries on reconnect")
 		fs.StringVar(&opts.cursorFile, "cursor-file", "", "private cursor file for resume")
-		fs.StringVar(&opts.until, "until", "", "attention requires --request and --cursor-file and stops after decision_requested, work_blocked or request_completed")
+		fs.StringVar(&opts.until, "until", "", "attention requires --request and --cursor-file and stops after decision_requested, work_blocked, review_candidate_ready or request_completed")
 	case "event-deliveries":
 		fs.StringVar(&opts.consumer, "consumer", "", "initiator consumer identifier (required)")
 		fs.StringVar(&opts.kindsRaw, "kind", "", "comma-separated request event kinds filter")

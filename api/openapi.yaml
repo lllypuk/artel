@@ -304,13 +304,75 @@ paths:
                 card_versions: {type: array, uniqueItems: true, items: {type: string}}
                 expected_block_event_id: {$ref: '#/components/schemas/UUID'}
                 expected_review_id: {$ref: '#/components/schemas/UUID'}
+                expected_pause_id: {$ref: '#/components/schemas/UUID'}
                 review_scope: {type: string, enum: [request, chain]}
+                decision_id: {$ref: '#/components/schemas/UUID'}
+                choice: {type: string, minLength: 1, maxLength: 1024}
+                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
       responses:
         '200':
           description: Audited owner review grant, queued revmux review round, and updated budget
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkRequestReviewContinueResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/reviews/pause:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: pauseWorkReview
+      description: >-
+        Owner-only durable pause/local-rework mode after mandatory review budget exhaustion.
+        Pinned to expected_review_id (and rotated expected_pause_id on updates), optionally
+        resolves an active review block via expected_block_event_id CAS and optionally answers
+        a coordinator review-continuation decision bound to expected_review_id without waking
+        the coordinator.
+      security:
+        - {OwnerBearer: []}
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode, expected_review_id, reason]
+              properties:
+                mode: {type: string, enum: [local_rework, paused]}
+                expected_review_id: {$ref: '#/components/schemas/UUID'}
+                expected_block_event_id: {$ref: '#/components/schemas/UUID'}
+                expected_pause_id: {$ref: '#/components/schemas/UUID'}
+                reason: {type: string, minLength: 1, maxLength: 4096}
+                decision_id: {$ref: '#/components/schemas/UUID'}
+                choice: {type: string, minLength: 1, maxLength: 1024}
+                responder_kind: {type: string, enum: [human, initiator_agent, unknown]}
+      responses:
+        '200':
+          description: Durable review pause state, optional answered review decision, and updated budget
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestReviewPauseResult'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: clearWorkReviewPause
+      description: >-
+        Owner-only explicit clear of an active mandatory review pause, CAS-pinned via
+        expected_pause_id without launching an unsolicited review or turn.
+      security:
+        - {OwnerBearer: []}
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - name: expected_pause_id
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Cleared review pause receipt and updated budget
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestReviewPauseClearResult'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/reviews/budget:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -1188,6 +1250,7 @@ paths:
                 scope: {type: string}
                 options: {type: array, minItems: 2, maxItems: 32, uniqueItems: true, items: {type: string}}
                 recommendation: {type: string}
+                review_id: {$ref: '#/components/schemas/UUID'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -4460,6 +4523,7 @@ components:
         recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         question: {type: string}
         scope: {type: string}
+        review_id: {$ref: '#/components/schemas/UUID'}
         options: {type: array, minItems: 2, maxItems: 32, uniqueItems: true, items: {type: string}}
         recommendation: {type: string}
         choice: {type: string}
@@ -4681,6 +4745,35 @@ components:
         granted_by: {type: string, enum: [owner]}
         review_id: {$ref: '#/components/schemas/UUID'}
         granted_at: {type: string, format: date-time}
+    WorkRequestReviewPause:
+      type: object
+      additionalProperties: false
+      required: [pause_id, request_id, review_id, mode, reason, paused_by, paused_at, updated_at]
+      properties:
+        pause_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        mode: {type: string, enum: [local_rework, paused]}
+        reason: {type: string, minLength: 1, maxLength: 4096}
+        paused_by: {type: string, enum: [owner]}
+        paused_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    WorkRequestReviewPauseResult:
+      type: object
+      additionalProperties: false
+      required: [pause, budget]
+      properties:
+        pause: {$ref: '#/components/schemas/WorkRequestReviewPause'}
+        budget: {$ref: '#/components/schemas/WorkRequestReviewBudget'}
+        decision: {$ref: '#/components/schemas/WorkDecision'}
+    WorkRequestReviewPauseClearResult:
+      type: object
+      additionalProperties: false
+      required: [cleared, pause_id, budget]
+      properties:
+        cleared: {type: boolean}
+        pause_id: {$ref: '#/components/schemas/UUID'}
+        budget: {$ref: '#/components/schemas/WorkRequestReviewBudget'}
     WorkRequestReviewBudget:
       type: object
       additionalProperties: false
@@ -4714,9 +4807,16 @@ components:
         latest_verified_state: {type: string, enum: [passed, failed]}
         latest_verified_head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         latest_verified_gating_count: {type: integer, minimum: 0}
+        candidate_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        candidate_card_versions: {type: array, items: {type: string}}
+        review_base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        review_range: {type: string}
         exhausted: {type: boolean}
+        pause: {$ref: '#/components/schemas/WorkRequestReviewPause'}
+        active_turn: {type: boolean}
         current_review_block_event_id: {$ref: '#/components/schemas/UUID'}
         available_actions: {type: array, items: {type: string}}
+        available_actions_after_turn: {type: array, items: {type: string}}
         unavailable_reasons: {type: object, additionalProperties: {type: string}}
         grants: {type: array, items: {$ref: '#/components/schemas/WorkRequestReviewGrant'}}
     WorkRequestReviewContinueResult:
@@ -4727,6 +4827,7 @@ components:
         grant: {$ref: '#/components/schemas/WorkRequestReviewGrant'}
         review: {$ref: '#/components/schemas/WorkRequestReview'}
         budget: {$ref: '#/components/schemas/WorkRequestReviewBudget'}
+        decision: {$ref: '#/components/schemas/WorkDecision'}
     WorkRequestReviewPage:
       type: object
       additionalProperties: false
@@ -4892,6 +4993,23 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         reason_code: {type: string, minLength: 1, maxLength: 128}
+    WorkRequestReviewCandidateReadyEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, revision, card_versions, review_id, consumed_rounds, effective_max_rounds]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [review_candidate_ready]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        card_versions: {type: array, minItems: 1, items: {type: string}}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        consumed_rounds: {type: integer, minimum: 1}
+        effective_max_rounds: {type: integer, minimum: 1}
     WorkRequestEvent:
       oneOf:
         - {$ref: '#/components/schemas/WorkRequestDecisionRequestedEvent'}
@@ -4905,6 +5023,7 @@ components:
         - {$ref: '#/components/schemas/WorkRequestACPBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestAcceptanceCheckBlockedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestReviewCandidateReadyEvent'}
     WorkRequestEventPage:
       type: object
       additionalProperties: false
@@ -4953,12 +5072,14 @@ components:
             - plan_revision_requested
             - plan_rejected
             - plan_research_blocked
+            - review_candidate_ready
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         decision_id: {$ref: '#/components/schemas/UUID'}
         card_id: {$ref: '#/components/schemas/UUID'}
         card_version: {type: integer, format: int64, minimum: 1}
+        card_versions: {type: array, items: {type: string}}
         revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
         block_source: {type: string, enum: [acp, review, acceptance_check]}
         participant:
@@ -4966,6 +5087,8 @@ components:
           pattern: '^(coordinator|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
         review_id: {$ref: '#/components/schemas/UUID'}
         review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+        consumed_rounds: {type: integer, minimum: 1}
+        effective_max_rounds: {type: integer, minimum: 1}
         check_run_id: {$ref: '#/components/schemas/UUID'}
         check_state: {type: string, enum: [failed, unavailable, timed_out, error, interrupted]}
         proposal_version: {type: integer, format: int64, minimum: 1}
@@ -8646,6 +8769,17 @@ components:
         budget_consumed: {type: boolean}
         summary: {type: string}
         error_code: {type: string}
+    KanbanReviewBudgetSummary:
+      type: object
+      additionalProperties: false
+      required: [consumed_rounds, effective_max_rounds, owner_grants_remaining, exhausted]
+      properties:
+        consumed_rounds: {type: integer, minimum: 0}
+        effective_max_rounds: {type: integer, minimum: 1, maximum: 8}
+        owner_grants_remaining: {type: integer, minimum: 0}
+        exhausted: {type: boolean}
+        pause_mode: {type: string, enum: [local_rework, paused]}
+        paused_review_id: {$ref: '#/components/schemas/UUID'}
     KanbanTaskItem:
       type: object
       additionalProperties: false
@@ -8692,6 +8826,7 @@ components:
         active_tech_op: {$ref: '#/components/schemas/KanbanTechOpSummary'}
         active_review: {$ref: '#/components/schemas/OverviewReview'}
         latest_review: {$ref: '#/components/schemas/OverviewReview'}
+        review_budget: {$ref: '#/components/schemas/KanbanReviewBudgetSummary'}
         open_questions: {type: integer, minimum: 0}
         plan_approval: {$ref: '#/components/schemas/RequestPlanApproval'}
         merge_train: {$ref: '#/components/schemas/KanbanMergeTrainSummary'}

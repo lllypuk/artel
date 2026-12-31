@@ -777,10 +777,30 @@ Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add
 - Inside the same atomic `close` transaction, after all checks pass and `RequestResult` is written, Artel advances every card to `state: "done"` with a new final version (`version + 1`, i.e. `A@10` and `B@7`), appends a `CardTransition` with `action: "close_done"`, and emits one `card_done` event per card before emitting `request_completed`.
 - Before `close`, zero `card_done` events are emitted. On rollback, zero cards become `done`. Repeating `close` with the same `--request-id` replays the stored receipt without duplicating events or transitions. Closing a blocked request externally via `requests close-external` records `closed_external` and leaves cards non-`done`.
 
-**Mandatory review budget and bounded owner continuation (`requests review-budget`, `requests review-continue`, schema v48):**
+**Mandatory review budget, owner pause mode, and bounded continuation (`requests review-budget`, `requests review-pause|review-resume`, `requests review-continue`, schema v48–v49):**
 
-- When mandatory `revmux` rounds hit the configured limit (including `candidate_review` tech-op rounds or technical `error`/`degraded` rounds), inspect the budget breakdown via `GET /acp/v1/requests/{request}/reviews/budget` (`artelctl requests review-budget --request "$REQ"`; also embedded as `review_budget` on `requests show` for owner and coordinator). The report separates verified `passed`/`failed` verdicts from `technical_error_rounds`, `incomplete_roster_rounds`, `interrupted_rounds`, and `candidate_review_error_rounds` without summing gating counts across different rounds, and lists `available_actions` and `unavailable_reasons`.
-- To re-check a newly verified revision (or explicitly retry the latest incomplete `error`/`degraded`/`interrupted` round) without resetting history, duplicating the request, or weakening the mandatory `revmux` gate, only the **owner** may invoke `POST /acp/v1/requests/{request}/reviews/continue` (passing every `--card-version ID@VERSION` for multi-card integrated requests, just like `request-review` and `close`):
+- When mandatory `revmux` rounds hit the configured limit (including `candidate_review` tech-op rounds or technical `error`/`degraded` rounds), inspect the budget breakdown via `GET /acp/v1/requests/{request}/reviews/budget` (`artelctl requests review-budget --request "$REQ"`; also embedded as `review_budget` on `requests show` for owner and coordinator). The report separates verified `passed`/`failed` verdicts from `technical_error_rounds`, `incomplete_roster_rounds`, `interrupted_rounds`, and `candidate_review_error_rounds` without summing gating counts across different rounds, displays the active `pause` state, `candidate_revision`, `candidate_card_versions`, `review_base_revision`, `review_range`, `active_turn`, `available_actions` (and `available_actions_after_turn` while a turn is running), and `unavailable_reasons`.
+- To iterate locally on fixes without spending another server review grant or triggering repeated coordinator `ask` prompts (or to freeze all orchestration until ready), the **owner** can enter a durable review pause via `POST /acp/v1/requests/{request}/reviews/pause` (`--mode local_rework|paused`) and later clear it via `DELETE /acp/v1/requests/{request}/reviews/pause?expected_pause_id=$PAUSE_ID` (`artelctl requests review-resume --request "$REQ" --expected-pause-id "$PAUSE_ID"`). Pass `--expected-block-event-id` **strictly while a review block is active** (`review_budget.current_review_block_event_id` is non-empty); **omit** `--expected-block-event-id` once the block has already been cleared (for example, when atomically answering a pending coordinator decision created with `ask --review-id` without waking the coordinator):
+  ```sh
+  # Case A: request is currently review-blocked (expected_block_event_id required)
+  "$ARTELCTL" requests review-pause \
+    --request "$REQ" --mode local_rework \
+    --expected-review-id "$LATEST_REVIEW_UUID" \
+    --expected-block-event-id "$CURRENT_REVIEW_BLOCK_EVENT_UUID" \
+    --reason "Run local verification cycles before spending next server grant"
+
+  # Case B: review block already cleared and coordinator asked a review-bound decision (omit expected_block_event_id)
+  "$ARTELCTL" requests review-pause \
+    --request "$REQ" --mode local_rework \
+    --expected-review-id "$LATEST_REVIEW_UUID" \
+    --decision-id "$REVIEW_DECISION_UUID" --choice "Local rework" --responder-kind initiator_agent \
+    --reason "Run local verification cycles before spending next server grant"
+
+  # Clear pause when ready (CAS-pinned to pause_id)
+  "$ARTELCTL" requests review-resume --request "$REQ" --expected-pause-id "$PAUSE_ID"
+  ```
+  While `mode=local_rework` is active, each newly accepted candidate HEAD emits a deduplicated durable `review_candidate_ready` event (visible via `requests events`, `requests watch --until attention`, and `--kind review_candidate_ready --consumer ...` / `event-deliveries`). While `mode=paused` is active, orchestration is frozen and `requests message` / rework transitions return HTTP `409`.
+- To re-check a newly verified revision (or explicitly retry the latest incomplete `error`/`degraded`/`interrupted` round) without resetting history, duplicating the request, or weakening the mandatory `revmux` gate, only the **owner** may invoke `POST /acp/v1/requests/{request}/reviews/continue` (passing every `--card-version ID@VERSION` for multi-card integrated requests, `--expected-pause-id "$PAUSE_ID"` whenever a review pause is active, and optionally answering a pending review-bound decision via `--decision-id` + `--choice`):
   ```sh
   "$ARTELCTL" requests review-continue \
     --request "$REQ" --revision "$NEW_SHA" \
@@ -790,7 +810,7 @@ Assume card `A` (`$CARD_A`) and dependent card `B` (`$CARD_B`, created with `add
     --expected-review-id "$LATEST_REVIEW_UUID" \
     --expected-block-event-id "$CURRENT_REVIEW_BLOCK_EVENT_UUID" # required only while review-blocked; omit after owner message lifted block
   ```
-- Each owner grant atomically adds `+1` round in `request_review_grants` (strictly capped at `3` grants per request, effective max `8`), queues the new `pending` review bound to `--revision`, rejects unchanged failed SHAs, stale block/review IDs, or active turns/checks/tech-ops/research with HTTP `409`, and replays byte-identically under the same `--request-id`. Artel never auto-bypasses review limits.
+- Each owner grant atomically adds `+1` round in `request_review_grants` (strictly capped at `3` grants per request, effective max `8`), clears any active `request_review_pauses` row, queues the new `pending` review bound to `--revision`, rejects unchanged failed SHAs, stale block/review IDs, or active turns/checks/tech-ops/research with HTTP `409`, and replays byte-identically under the same `--request-id`. Artel never auto-bypasses review limits.
 
 **Compatibility and schema v36–v38 upgrade boundaries:**
 
@@ -1113,7 +1133,7 @@ Owner-only event streaming and external notify-only alerts allow the request ini
 
 #### Event replay and live SSE (`requests events`, `requests watch`)
 
-`GET /acp/v1/events` and `GET /acp/v1/stream` emit durable, privacy-safe lifecycle events (`decision_requested`, `decision_answered`, `work_blocked`, `request_completed`, `request_closed_external`, `card_done`) scoped by the daemon's `instance_id`. Payloads carry only typed identifiers and state metadata (never question prose, options, channel dialogue, secrets, or tool output); fetch details separately with owner credentials via `requests decisions`, `requests review`, `requests result`, `requests channel`, or `notifications details`.
+`GET /acp/v1/events` and `GET /acp/v1/stream` emit durable, privacy-safe lifecycle events (`decision_requested`, `decision_answered`, `work_blocked`, `review_candidate_ready`, `request_completed`, `request_closed_external`, `card_done`) scoped by the daemon's `instance_id`. Payloads carry only typed identifiers and state metadata (never question prose, options, channel dialogue, secrets, or tool output); fetch details separately with owner credentials via `requests decisions`, `requests review`, `requests review-budget`, `requests result`, `requests channel`, or `notifications details`.
 
 ```sh
 requests events --request "$REQUEST" --after 0 --limit 100
@@ -1131,7 +1151,7 @@ To wait for one event in an active session, use both `--request` and `--cursor-f
   --cursor-file "$ARTEL_TMP/private/attention-$REQUEST.json"
 ```
 
-- The command prints one JSON line for the next `decision_requested`, `work_blocked` or `request_completed` event. It advances the cursor past `card_done`, `decision_answered` and `request_closed_external` without printing them. Before acting, read the current decision, channel or result using owner credentials. The command cannot wake an inactive conversation.
+- The command prints one JSON line for the next `decision_requested`, `work_blocked`, `review_candidate_ready`, or `request_completed` event. It advances the cursor past `card_done`, `decision_answered` and `request_closed_external` without printing them. Before acting, read the current decision, `requests review-budget`, channel, or result using owner credentials. The command cannot wake an inactive conversation.
 - Exit 0 confirms output and cursor persistence. Exit 1 covers cancellation before a match (including SIGINT or SIGTERM), cursor errors and output failures. Invalid flags return 2. Without `--until`, the subscription streams continuously and a normal cancellation returns 0.
 - If stdout succeeds but saving the cursor fails, the same event can appear again. Deduplicate by `(instance_id, event_id)`. Both modes hold a private advisory lock beside the cursor from before loading it until exit. A second watch on that path fails. Leave the lock file in place, even between invocations.
 

@@ -880,3 +880,210 @@ func assertFailedHeadAndReworkSuppressRequestReview(t *testing.T, f workAPI) {
 	}
 	f.call(coord, "POST", basePath+"/reviews", uuid.NewV4().String(), map[string]any{"revision": sha2, "verification": "v2"}, 200)
 }
+
+// TestReviewPauseHTTPRealGitMultiCardAndBudgetAfterTurn verifies POST/DELETE
+// /reviews/pause auth & OpenAPI contract, real Git multi-card candidate tip
+// verification for review_candidate_ready (never guessing by last card),
+// enriched review-budget fields including active_turn / available_actions_after_turn,
+// and Kanban review_budget surfacing after the block is cleared.
+func TestReviewPauseHTTPRealGitMultiCardAndBudgetAfterTurn(t *testing.T) {
+	f, baseSHA, sha2, req, started, coord, c1, c2, dev1, dev2, r1 := setupReviewPauseMultiCardHTTPFixture(t)
+	basePath := "/acp/v1/requests/" + req.ID
+
+	bBlocked := workDecode[domain.RequestReviewBudget](t, f.call(f.owner, "GET", basePath+"/reviews/budget", "", nil, 200))
+	if bBlocked.CurrentReviewBlockEventID == "" || bBlocked.ReviewBaseRevision != baseSHA || bBlocked.CandidateRevision != sha2 ||
+		bBlocked.ReviewRange != baseSHA+".."+sha2 || !slices.Contains(bBlocked.AvailableActions, "owner_review_pause") {
+		t.Fatalf("unexpected blocked review-budget: %+v", bBlocked)
+	}
+
+	// Auth check: coordinator & developer are forbidden on POST/DELETE /reviews/pause.
+	f.call(coord, "POST", basePath+"/reviews/pause", uuid.NewV4().String(), map[string]any{
+		"mode": "local_rework", "expected_review_id": r1.ID, "expected_block_event_id": bBlocked.CurrentReviewBlockEventID, "reason": "coord forbidden",
+	}, 403)
+	f.call(dev1, "DELETE", basePath+"/reviews/pause?expected_pause_id="+uuid.NewV4().String(), uuid.NewV4().String(), nil, 403)
+	// DELETE /reviews/pause validates strict query param + empty body (RFC 7231 / OpenAPI 3.0.3).
+	f.call(f.owner, "DELETE", basePath+"/reviews/pause", uuid.NewV4().String(), nil, 400)
+	f.call(f.owner, "DELETE", basePath+"/reviews/pause?expected_pause_id="+uuid.NewV4().String()+"&extra=1", uuid.NewV4().String(), nil, 400)
+	f.call(f.owner, "DELETE", basePath+"/reviews/pause?expected_pause_id="+uuid.NewV4().String(), uuid.NewV4().String(), map[string]any{"expected_pause_id": uuid.NewV4().String()}, 400)
+
+	// Owner enters local_rework pause -> clears block; sha2 already failed so NO review_candidate_ready yet.
+	paused := workDecode[domain.RequestReviewPauseResult](t, f.call(f.owner, "POST", basePath+"/reviews/pause", uuid.NewV4().String(), map[string]any{
+		"mode": "local_rework", "expected_review_id": r1.ID, "expected_block_event_id": bBlocked.CurrentReviewBlockEventID, "reason": "local C2 rework",
+	}, 200))
+	if paused.Pause.Mode != domain.ReviewPauseModeLocalRework || paused.Budget.Pause == nil || !slices.Contains(paused.Budget.AvailableActions, "owner_review_resume") {
+		t.Fatalf("unexpected pause result: %+v", paused)
+	}
+
+	sha3 := assertReviewPauseKanbanAndMultiCardCandidateReady(t, f, req.ID, basePath, started.Workspace.Path, coord, c2.ID, dev2, r1.ID)
+	assertReviewPauseActiveTurnBudgetAndAtomicContinue(t, f, basePath, coord, c1.ID, c2.ID, r1.ID, paused.Pause.PauseID, sha3)
+}
+
+func setupReviewPauseMultiCardHTTPFixture(t *testing.T) (
+	*workAPI, string, string, domain.Request, domain.Request, app.RequestCredential,
+	domain.RequestCard, domain.RequestCard, app.RequestCredential, app.RequestCredential, domain.RequestReview,
+) {
+	t.Helper()
+	ctx := t.Context()
+	f := &workAPI{
+		t:     t,
+		path:  filepath.Join(t.TempDir(), "artel.sqlite"),
+		owner: app.RequestCredential{Token: "owner-secret"},
+	}
+	var err error
+	f.store, err = store.Open(ctx, f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.store.Close() })
+	ws := app.NewRequestWorkspaces(f.store, filepath.Dir(f.path))
+	f.handler = protectWorkFixture(t, f.store, f.owner.Token, "127.0.0.1:7331", New(ctx, f.store, WithRequestWorkspaces(ws)))
+
+	var baseSHA string
+	f.project, _, baseSHA = gitEventProject(t, f.store)
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "review_mode": domain.ReviewModeRevmux,
+	}, 200)
+	ws.SetReviewPolicies(map[string]store.ReviewPolicy{f.project: {MaxRounds: 1}})
+
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]any{
+		"project_id": f.project, "goal": "Multi-card review-pause & candidate-ready",
+	}, 200))
+	basePath := "/acp/v1/requests/" + req.ID
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", basePath+"/credentials/coordinator", "", nil, 200))
+	started := workDecode[domain.Request](t, f.call(coord, "POST", basePath+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	c1 := workDecode[domain.RequestCard](t, f.call(coord, "POST", basePath+"/cards", uuid.NewV4().String(), map[string]string{"title": "C1"}, 200))
+	c2 := workDecode[domain.RequestCard](t, f.call(coord, "POST", basePath+"/cards", uuid.NewV4().String(), map[string]string{"title": "C2"}, 200))
+	dev1 := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", basePath+"/credentials/"+c1.ID, "", nil, 200))
+	dev2 := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", basePath+"/credentials/"+c2.ID, "", nil, 200))
+
+	f.call(dev1, "POST", basePath+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	sha1 := commitWorktreeFile(t, started.Workspace.Path, "c1.txt", "1\n", "c1 v1")
+	f.call(dev1, "POST", basePath+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha1}, 200)
+	f.call(coord, "POST", basePath+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ok c1"}, 200)
+
+	f.call(dev2, "POST", basePath+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	sha2 := commitWorktreeFile(t, started.Workspace.Path, "c2.txt", "1\n", "c2 v1")
+	f.call(dev2, "POST", basePath+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha2}, 200)
+	f.call(coord, "POST", basePath+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 3, "reason": "ok c2"}, 200)
+
+	r1 := workDecode[domain.RequestReview](t, f.call(coord, "POST", basePath+"/reviews", uuid.NewV4().String(), map[string]any{
+		"revision": sha2, "verification": "r1", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
+	}, 200))
+	claimed, err := f.store.ClaimReview(ctx, f.project, 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimReview: %+v %v", claimed, err)
+	}
+	exit1 := 1
+	if _, err := f.store.FinishReview(ctx, claimed, store.ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 2,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+	return f, baseSHA, sha2, req, started, coord, c1, c2, dev1, dev2, r1
+}
+
+func assertReviewPauseKanbanAndMultiCardCandidateReady(
+	t *testing.T, f *workAPI, reqID, basePath, worktreePath string,
+	coord app.RequestCredential, card2ID string, dev2 app.RequestCredential, reviewID string,
+) string {
+	t.Helper()
+	// Kanban must still surface review_budget (exhausted + pause_mode=local_rework) even though block is cleared!
+	kb := workDecode[store.KanbanTasksReport](t, f.call(f.owner, "GET", "/v1/kanban/tasks?project_id="+f.project, "", nil, 200))
+	if len(kb.Tasks) == 0 || kb.Tasks[0].ReviewBudget == nil || kb.Tasks[0].ReviewBudget.PauseMode != domain.ReviewPauseModeLocalRework ||
+		!kb.Tasks[0].ReviewBudget.Exhausted || kb.Tasks[0].ReviewBudget.ConsumedRounds != 1 || kb.Tasks[0].ReviewBudget.EffectiveMaxRounds != 1 {
+		t.Fatalf("expected Kanban review_budget after block cleared, got %+v", kb.Tasks)
+	}
+
+	// Rework ONLY C2 on sha3 (C1 stays on sha1, so card revisions differ!), then add
+	// an integration commit sha4 on top of sha3 so HEAD (sha4) != C2.Revision (sha3)!
+	// First verify rejection when tip contains C2 (sha3) on a branch history excluding C1 (sha1).
+	f.call(coord, "POST", basePath+"/cards/"+card2ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "rework", "expected_version": 4, "reason": "fix c2"}, 200)
+	sha3 := commitWorktreeFile(t, worktreePath, "c2.txt", "2\n", "c2 v2")
+	f.call(dev2, "POST", basePath+"/cards/"+card2ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "resubmit", "expected_version": 5, "revision": sha3}, 200)
+	// Create an integration commit sha4 above sha3 so verified HEAD != last submitted card revision.
+	sha4 := commitWorktreeFile(t, worktreePath, "integration.txt", "integrated\n", "integrate c1+c2")
+	// Roll HEAD back behind sha3 -> must fail closed (409) instead of silently accepting without event.
+	runAPIGit(t, worktreePath, "reset", "--hard", "HEAD~2")
+	f.call(coord, "POST", basePath+"/cards/"+card2ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 6, "reason": "should fail rolled back tip"}, 409)
+	runAPIGit(t, worktreePath, "reset", "--hard", sha4)
+	// Clean verified worktree tip accept succeeds under WithLockedTip and emits exactly ONE
+	// review_candidate_ready with integrated HEAD sha4 (not card revision sha3!) and both card versions.
+	f.call(coord, "POST", basePath+"/cards/"+card2ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "review_action": "accept", "expected_version": 6, "reason": "accepted c2 v2"}, 200)
+
+	evPage := workDecode[store.RequestEventPage](t, f.call(f.owner, "GET", "/acp/v1/events?request_id="+reqID, "", nil, 200))
+	var readyEvents []domain.RequestEvent
+	for i := range evPage.Events {
+		if evPage.Events[i].Kind == domain.RequestEventReviewCandidateReady {
+			readyEvents = append(readyEvents, evPage.Events[i])
+		}
+	}
+	if len(readyEvents) != 1 || readyEvents[0].Revision != sha4 || readyEvents[0].ReviewID != reviewID || len(readyEvents[0].CardVersions) != 2 {
+		t.Fatalf("expected exactly 1 multi-card review_candidate_ready with integrated HEAD %s (distinct from c2 %s), got %+v", sha4, sha3, readyEvents)
+	}
+	return sha4
+}
+
+func assertReviewPauseActiveTurnBudgetAndAtomicContinue(
+	t *testing.T, f *workAPI, basePath string,
+	coord app.RequestCredential, card1ID, card2ID, reviewID, pauseID, sha3 string,
+) {
+	t.Helper()
+	ctx := t.Context()
+	// Simulate an active coordinator ACP turn -> GET /reviews/budget reports active_turn=true and available_actions_after_turn!
+	f.call(f.owner, "POST", basePath+"/channel", uuid.NewV4().String(), map[string]any{"recipient": domain.Coordinator, "text": "active check"}, 200)
+	turn, err := f.store.ClaimACP(ctx, f.project)
+	if err != nil || turn == nil {
+		t.Fatalf("ClaimACP: %+v %v", turn, err)
+	}
+	if err := f.store.StartACPPrompt(ctx, turn, "sess-active-turn", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	bDuringTurn := workDecode[domain.RequestReviewBudget](t, f.call(f.owner, "GET", basePath+"/reviews/budget", "", nil, 200))
+	if !bDuringTurn.ActiveTurn || slices.Contains(bDuringTurn.AvailableActions, "owner_review_continue_on_new_revision") ||
+		!slices.Contains(bDuringTurn.AvailableActionsAfterTurn, "owner_review_continue_on_new_revision") ||
+		!slices.Contains(bDuringTurn.AvailableActionsAfterTurn, "owner_review_resume") {
+		t.Fatalf("expected active_turn=true + available_actions_after_turn, got %+v", bDuringTurn)
+	}
+	// While review pause is active, server MUST reject repeated review-bound ask with 409!
+	f.call(coord, "POST", basePath+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Repeat review ask while paused?", "scope": "request", "review_id": reviewID, "options": []string{"Continue", "Pause"}, "recommendation": "Continue",
+	}, 409)
+	if err := f.store.FinishACPWithObservation(ctx, turn, "", store.ACPTurnFinish{PromptFinished: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Stale review-continue omitting expected_pause_id while paused must fail with 409!
+	f.call(f.owner, "POST", basePath+"/reviews/continue", uuid.NewV4().String(), map[string]any{
+		"revision": sha3, "verification": "v2 verified", "reason": "missing pause CAS",
+		"card_versions": []string{card1ID + "@4", card2ID + "@7"}, "expected_review_id": reviewID,
+	}, 409)
+	// Resume pause via query param + empty body, let coordinator ask a review-bound decision, then resolve it atomically via review-continue!
+	f.call(f.owner, "DELETE", basePath+"/reviews/pause?expected_pause_id="+pauseID, uuid.NewV4().String(), nil, 200)
+	f.call(f.owner, "POST", basePath+"/channel", uuid.NewV4().String(), map[string]any{"recipient": domain.Coordinator, "text": "confirm continue"}, 200)
+	turn2, err := f.store.ClaimACP(ctx, f.project)
+	if err != nil || turn2 == nil {
+		t.Fatalf("ClaimACP turn2: %+v %v", turn2, err)
+	}
+	if err := f.store.StartACPPrompt(ctx, turn2, "sess-active-turn-2", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	dec := workDecode[domain.RequestDecision](t, f.call(coord, "POST", basePath+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Continue on sha3?", "scope": "request", "review_id": reviewID, "options": []string{"Continue", "Pause"}, "recommendation": "Continue",
+	}, 200))
+	if err := f.store.FinishACPWithObservation(ctx, turn2, "", store.ACPTurnFinish{PromptFinished: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Stale expected_pause_id when unpaused must fail with 409.
+	f.call(f.owner, "POST", basePath+"/reviews/continue", uuid.NewV4().String(), map[string]any{
+		"revision": sha3, "verification": "v2 verified", "reason": "stale pause CAS",
+		"card_versions": []string{card1ID + "@4", card2ID + "@7"}, "expected_review_id": reviewID, "expected_pause_id": pauseID,
+	}, 409)
+	cont := workDecode[domain.RequestReviewContinueResult](t, f.call(f.owner, "POST", basePath+"/reviews/continue", uuid.NewV4().String(), map[string]any{
+		"revision": sha3, "verification": "v2 verified", "reason": "grant +1 with atomic answer",
+		"card_versions": []string{card1ID + "@4", card2ID + "@7"}, "expected_review_id": reviewID,
+		"decision_id": dec.ID, "choice": "Continue", "responder_kind": "initiator_agent",
+	}, 200))
+	if cont.Decision == nil || cont.Decision.ID != dec.ID || cont.Decision.Choice != "Continue" || cont.Budget.Pause != nil || cont.Review.Round != 2 {
+		t.Fatalf("unexpected atomic review-continue result: %+v", cont)
+	}
+}

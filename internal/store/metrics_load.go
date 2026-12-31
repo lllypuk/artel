@@ -287,6 +287,7 @@ type metricsDataset struct {
 	acceptanceWaivers   map[string][]loadedAcceptanceWaiver     // keyed by requestID
 	blockEvents         map[string][]loadedBlockEvent           // keyed by requestID
 	externalCompletions map[string]loadedExternalCompletion     // keyed by requestID
+	hardPaused          map[string]bool                         // requestID -> active mode='paused' review pause
 	assignments         []loadedAssignment
 	turns               []loadedTurn
 }
@@ -306,6 +307,7 @@ func newMetricsDataset() metricsDataset {
 		acceptanceWaivers:   make(map[string][]loadedAcceptanceWaiver),
 		blockEvents:         make(map[string][]loadedBlockEvent),
 		externalCompletions: make(map[string]loadedExternalCompletion),
+		hardPaused:          make(map[string]bool),
 	}
 }
 
@@ -981,6 +983,16 @@ func loadMetricsAuxScopes(ctx context.Context, tx *sql.Tx, projectID, requestID 
 		return err
 	}
 	ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID)
+	if err != nil {
+		return err
+	}
+	reqIDs := make([]string, 0, len(ds.requests))
+	for _, r := range ds.requests {
+		if r.State == "in_progress" {
+			reqIDs = append(reqIDs, r.ID)
+		}
+	}
+	ds.hardPaused, err = loadHardPausedRequestIDsTx(ctx, tx, reqIDs)
 	return err
 }
 

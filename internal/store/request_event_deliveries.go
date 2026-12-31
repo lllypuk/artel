@@ -145,11 +145,14 @@ func decodeRequestEventFromRow(instanceID string, ev *domain.RequestEvent, rawRe
 	ev.DecisionID = payload.DecisionID
 	ev.CardID = payload.CardID
 	ev.CardVersion = payload.CardVersion
+	ev.CardVersions = payload.CardVersions
 	ev.Revision = payload.Revision
 	ev.BlockSource = payload.BlockSource
 	ev.Participant = payload.Participant
 	ev.ReviewID = payload.ReviewID
 	ev.ReviewState = payload.ReviewState
+	ev.ConsumedRounds = payload.ConsumedRounds
+	ev.EffectiveMaxRounds = payload.EffectiveMaxRounds
 	ev.CheckRunID = payload.CheckRunID
 	ev.CheckState = payload.CheckState
 	ev.ProposalVersion = payload.ProposalVersion

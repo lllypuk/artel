@@ -18,7 +18,7 @@ const maxKanbanResponseBytes = 4 * 1024 * 1024
 
 func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
 	mux.HandleFunc("GET /v1/kanban/tasks", func(w http.ResponseWriter, r *http.Request) {
-		handleKanbanTasks(w, r, s)
+		handleKanbanTasks(w, r, s, workspaces)
 	})
 	mux.HandleFunc("GET /v1/kanban/requests/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanRequestFiles(w, r, workspaces)
@@ -93,11 +93,14 @@ func parseKanbanTasksQuery(r *http.Request) (store.KanbanTasksQuery, error) {
 	return q, nil
 }
 
-func handleKanbanTasks(w http.ResponseWriter, r *http.Request, s *store.Store) {
+func handleKanbanTasks(w http.ResponseWriter, r *http.Request, s *store.Store, workspaces *app.RequestWorkspaces) {
 	q, err := parseKanbanTasksQuery(r)
 	if err != nil {
 		publicError(w, err)
 		return
+	}
+	if workspaces != nil {
+		q.ProjectReviewMaxRounds = workspaces.ProjectReviewMaxRounds()
 	}
 	report, err := s.KanbanTasks(r.Context(), q)
 	if err != nil {

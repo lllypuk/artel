@@ -127,6 +127,138 @@ func TestRequestsCLIReviewBudgetAndContinue(t *testing.T) {
 	}
 }
 
+func TestReviewPauseResumeAndAtomicDecisionCLI(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	h := newCLIReviewHarness(t)
+	h.ws.SetReviewPolicies(map[string]store.ReviewPolicy{h.proj.ID: {MaxRounds: 1}})
+
+	var req domain.Request
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI review-pause test")), &req); err != nil {
+		t.Fatal(err)
+	}
+	coordFile := filepath.Join(h.priv, "coord-pause.grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", "coordinator", "--output", coordFile)
+	var started domain.Request
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "start")), &started); err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "add-card", "--title", "C1")), &card); err != nil {
+		t.Fatal(err)
+	}
+	devFile := filepath.Join(h.priv, "dev-pause.grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", card.ID, "--output", devFile)
+	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "development", "--expected-version", "1")
+	commitRev := func(name, content string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(started.Workspace.Path, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCLIGit(t, started.Workspace.Path, "add", name)
+		runCLIGit(t, started.Workspace.Path, "-c", "user.name=CLI", "-c", "user.email=cli@example.invalid", "commit", "-qm", name)
+		return runCLIGit(t, started.Workspace.Path, "rev-parse", "HEAD")
+	}
+	sha1 := commitRev("p1.txt", "1\n")
+	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", sha1)
+	h.runAgent(t, coordFile, 0, "move", "--card", card.ID, "--state", "review", "--review-action", "accept", "--expected-version", "3", "--reason", "ok")
+	var r1 domain.RequestReview
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "request-review", "--revision", sha1, "--verification", "v1")), &r1); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := h.s.ClaimReview(t.Context(), h.proj.ID, 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimReview: %+v %v", claimed, err)
+	}
+	exit1 := 1
+	if _, err := h.s.FinishReview(t.Context(), claimed, store.ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &exit1, GatingCount: 2,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	var b0 domain.RequestReviewBudget
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "review-budget", "--request", req.ID)), &b0); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid mode rejected with exit 2.
+	h.runOwner(t, 2, "review-pause", "--request", req.ID, "--mode", "bogus", "--expected-review-id", r1.ID, "--reason", "bad")
+
+	// Owner pauses in local_rework with idempotent replay.
+	pKey := uuid.NewV4().String()
+	pJSON := h.runOwner(t, 0, "review-pause",
+		"--request", req.ID, "--request-id", pKey,
+		"--mode", "local_rework", "--expected-review-id", r1.ID,
+		"--expected-block-event-id", b0.CurrentReviewBlockEventID,
+		"--reason", "cli local rework",
+	)
+	if replay := h.runOwner(t, 0, "review-pause",
+		"--request", req.ID, "--request-id", pKey,
+		"--mode", "local_rework", "--expected-review-id", r1.ID,
+		"--expected-block-event-id", b0.CurrentReviewBlockEventID,
+		"--reason", "cli local rework",
+	); replay != pJSON {
+		t.Fatalf("CLI review-pause replay mismatch")
+	}
+	var paused domain.RequestReviewPauseResult
+	if err := json.Unmarshal([]byte(pJSON), &paused); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner clears pause via review-resume (DELETE /reviews/pause?expected_pause_id=...) with CAS.
+	rKey := uuid.NewV4().String()
+	rJSON := h.runOwner(t, 0, "review-resume", "--request", req.ID, "--request-id", rKey, "--expected-pause-id", paused.Pause.PauseID)
+	if replay := h.runOwner(t, 0, "review-resume", "--request", req.ID, "--request-id", rKey, "--expected-pause-id", paused.Pause.PauseID); replay != rJSON {
+		t.Fatalf("CLI review-resume replay mismatch")
+	}
+	var resumed domain.RequestReviewPauseClearResult
+	if err := json.Unmarshal([]byte(rJSON), &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if !resumed.Cleared || resumed.PauseID != paused.Pause.PauseID || resumed.Budget.Pause != nil {
+		t.Fatalf("unexpected CLI review-resume result: %+v", resumed)
+	}
+
+	assertCLIAtomicReviewDecisionPause(t, h, req.ID, coordFile, r1.ID)
+}
+
+func assertCLIAtomicReviewDecisionPause(t *testing.T, h *cliReviewHarness, reqID, coordFile, reviewID string) {
+	t.Helper()
+	var dec domain.RequestDecision
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "ask",
+		"--question", "Local rework or +1?",
+		"--scope", "request",
+		"--review-id", reviewID,
+		"--option", "Local rework",
+		"--option", "Pause",
+		"--recommendation", "Local rework",
+	)), &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec.ReviewID != reviewID {
+		t.Fatalf("expected CLI ask --review-id %s, got %+v", reviewID, dec)
+	}
+	var atomicPaused domain.RequestReviewPauseResult
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "review-pause",
+		"--request", reqID,
+		"--mode", "local_rework",
+		"--expected-review-id", reviewID,
+		"--decision-id", dec.ID,
+		"--choice", "Local rework",
+		"--responder-kind", "initiator_agent",
+		"--reason", "cli atomic decision pause",
+	)), &atomicPaused); err != nil {
+		t.Fatal(err)
+	}
+	if atomicPaused.Decision == nil || atomicPaused.Decision.ID != dec.ID ||
+		atomicPaused.Decision.Choice != "Local rework" ||
+		atomicPaused.Decision.ResponderKind != domain.ExternalAssistanceInitiatorAgent {
+		t.Fatalf("expected CLI atomic decision answer on review-pause, got %+v", atomicPaused)
+	}
+}
+
 func TestCloseExternalCLIExpectedReviewIDValidationAndEndToEnd(t *testing.T) {
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	t.Setenv("ARTEL_ENDPOINT", "")

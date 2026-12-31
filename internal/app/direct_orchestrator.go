@@ -75,11 +75,31 @@ func countRunnableDirectRequests(states []store.DirectRequestState) int {
 			!st.HasOpenDecision &&
 			!st.HasBlocked &&
 			!st.Request.PlanApprovalPending() &&
-			!directWaitingOnlyForSetupBackoff(st) {
+			!directWaitingOnlyForSetupBackoff(st) &&
+			!directWaitingOnlyOnReviewPause(st) {
 			n++
 		}
 	}
 	return n
+}
+
+func directWaitingOnlyOnReviewPause(st store.DirectRequestState) bool {
+	if st.ReviewPause == nil {
+		return false
+	}
+	if st.HasActiveExecutor || st.HasOpenCandidate || st.HasActiveTechOp || st.HasActiveReview || st.HasActiveAcceptance {
+		return false
+	}
+	if st.ReviewPause.Mode == domain.ReviewPauseModePaused {
+		return true
+	}
+	if st.HasDirectedDeveloper {
+		return false
+	}
+	if st.LatestReview != nil && st.LatestReview.State == domain.RequestReviewPassed {
+		return false
+	}
+	return len(st.Cards) == 1 && st.Cards[0].State == "review" && st.Cards[0].ReviewStatus == domain.CardReviewStatusAccepted
 }
 
 func directWaitingOnlyForSetupBackoff(st store.DirectRequestState) bool {
@@ -102,7 +122,8 @@ func directWaitingOnlyForSetupBackoff(st store.DirectRequestState) bool {
 func directRequestBusyOrPaused(st store.DirectRequestState) bool {
 	return st.HasOpenDecision || st.HasBlocked || st.HasActiveExecutor ||
 		st.HasOpenCandidate || st.HasActiveTechOp || st.HasActiveReview ||
-		st.HasActiveAcceptance || st.HasDirectedDeveloper || st.Request.PlanApprovalPending()
+		st.HasActiveAcceptance || st.HasDirectedDeveloper || st.Request.PlanApprovalPending() ||
+		(st.ReviewPause != nil && st.ReviewPause.Mode == domain.ReviewPauseModePaused)
 }
 
 func (w *ACPWorkers) stepSingleDirectRequest(
@@ -296,9 +317,10 @@ func (w *ACPWorkers) stepDirectCandidateAcceptance(
 		Revision: card.Revision,
 	}}
 	var accepted bool
+	reviewPolicy := workspaces.reviewPolicy(projectID)
 	lockErr := workspaces.WithVerifiedDeliveryTarget(ctx, *st.Workspace, card.Revision, verifiedCards, func(verified worktree.VerifiedWorkspace) error {
 		var aErr error
-		accepted, aErr = w.Database.DirectAcceptCard(ctx, st.Request.ID, card.ID, card.Version, card.Revision, &verified.Binding)
+		accepted, aErr = w.Database.DirectAcceptCardWithPolicy(ctx, st.Request.ID, card.ID, card.Version, card.Revision, &verified.Binding, reviewPolicy)
 		return aErr
 	})
 	if lockErr != nil {
@@ -469,6 +491,9 @@ func (w *ACPWorkers) stepDirectReviewGate(
 	maxRounds := min(projectReviewMaxRounds(proj)+st.GrantedReviewRounds, domain.MaxEffectiveReviewMaxRounds)
 	rv := st.LatestReview
 	matchesCurrent := rv != nil && rv.HeadRevision == card.Revision && verifiedCardsEqual(rv.Cards, verifiedCards)
+	if st.ReviewPause != nil && (!matchesCurrent || rv.State != domain.RequestReviewPassed) {
+		return false, false, nil
+	}
 	if matchesCurrent {
 		switch rv.State {
 		case domain.RequestReviewPassed:

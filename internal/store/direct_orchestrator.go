@@ -36,6 +36,7 @@ type DirectRequestState struct {
 	UnresolvedTechOp         *domain.RequestTechOp
 	PassedCheckDigests       map[string]string
 	LatestReview             *domain.RequestReview
+	ReviewPause              *domain.RequestReviewPause
 	ReviewsCount             int
 	UsedReviewRounds         int
 	GrantedReviewRounds      int
@@ -172,6 +173,11 @@ func loadDirectRequestStateTx(ctx context.Context, tx *sql.Tx, r domain.Request,
 		return DirectRequestState{}, err
 	}
 	st.GrantedReviewRounds = grantedRounds
+	reviewPause, err := loadActiveRequestReviewPauseTx(ctx, tx, r.ID)
+	if err != nil {
+		return DirectRequestState{}, err
+	}
+	st.ReviewPause = reviewPause
 	failedAccAttempts, err := countFailedAcceptanceAttemptsTx(ctx, tx, r.ID)
 	if err != nil {
 		return DirectRequestState{}, err
@@ -275,6 +281,11 @@ func countCardReworkTransitionsTx(ctx context.Context, tx *sql.Tx, requestID, ca
 
 func directOrchestrationPausedTx(ctx context.Context, tx *sql.Tx, req domain.Request) (bool, error) {
 	if !req.IsDirectMode() || req.State != "in_progress" || req.PlanApprovalPending() {
+		return true, nil
+	}
+	if paused, mode, err := hasActiveReviewPauseTx(ctx, tx, req.ID); err != nil {
+		return false, err
+	} else if paused && mode == domain.ReviewPauseModePaused {
 		return true, nil
 	}
 	var busy bool
@@ -452,6 +463,13 @@ func cardReadyForDirectAccept(req domain.Request, card domain.RequestCard, expec
 // DirectAcceptCard performs trusted intermediate acceptance of a direct
 // request's internal card on its exact current version and candidate revision.
 func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, expectedVersion int64, expectedRevision string, expectedWS *RequestWorkspace) (bool, error) {
+	return s.DirectAcceptCardWithPolicy(ctx, requestID, cardID, expectedVersion, expectedRevision, expectedWS, nil)
+}
+
+// DirectAcceptCardWithPolicy performs trusted intermediate acceptance of a
+// direct request's internal card using the live project review policy so
+// review_candidate_ready emission reflects current project max_rounds.
+func (s *Store) DirectAcceptCardWithPolicy(ctx context.Context, requestID, cardID string, expectedVersion int64, expectedRevision string, expectedWS *RequestWorkspace, policy *ReviewPolicy) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -484,6 +502,15 @@ func (s *Store) DirectAcceptCard(ctx context.Context, requestID, cardID string, 
 		RequireReadyWorkspace: expectedWS != nil,
 		ExpectedWorkspace:     expectedWS,
 		ExpectedMoveRevision:  expectedRevision,
+		ReviewPolicy:          policy,
+	}
+	if expectedWS != nil && validRevision(expectedRevision) {
+		guard.VerifiedCandidateHead = expectedRevision
+		guard.ExpectedAcceptedCards = []domain.VerifiedCard{{
+			CardID:   cardID,
+			Version:  expectedVersion + 1,
+			Revision: expectedRevision,
+		}}
 	}
 	if err := t.checkDirectWriteWorkspace(req.ProjectID, guard); err != nil {
 		var dErr *domain.Error
@@ -782,6 +809,11 @@ func (s *Store) DirectStartFinalReview(ctx context.Context, requestID, revision 
 	} else if paused {
 		return domain.RequestReview{}, false, tx.Commit()
 	}
+	if revPaused, _, pErr := hasActiveReviewPauseTx(ctx, tx, req.ID); pErr != nil {
+		return domain.RequestReview{}, false, pErr
+	} else if revPaused {
+		return domain.RequestReview{}, false, tx.Commit()
+	}
 	if unresolved, uErr := hasUnresolvedTechOpForDirectRequestTx(ctx, tx, req.ID); uErr != nil {
 		return domain.RequestReview{}, false, uErr
 	} else if unresolved {
@@ -1010,6 +1042,11 @@ func (s *Store) DirectBlockReviewLimit(ctx context.Context, requestID, cardID st
 		}
 		return tx.Commit()
 	}
+	if revPaused, _, pErr := hasActiveReviewPauseTx(ctx, tx, req.ID); pErr != nil {
+		return pErr
+	} else if revPaused {
+		return tx.Commit()
+	}
 	used, err := countUsedReviewRoundsTx(ctx, tx, req.ID)
 	if err != nil {
 		return err
@@ -1071,6 +1108,13 @@ func (s *Store) DirectBlockRequest(ctx context.Context, requestID, cardID string
 			return err
 		}
 		return tx.Commit()
+	}
+	if blockSource == domain.RequestBlockSourceReview {
+		if revPaused, _, pErr := hasActiveReviewPauseTx(ctx, tx, req.ID); pErr != nil {
+			return pErr
+		} else if revPaused {
+			return tx.Commit()
+		}
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
 	ev, sourceID, stillEffective, err := buildDirectBlockEventTx(ctx, tx, req, cardID, expectedRevision, blockSource, now)

@@ -186,3 +186,36 @@ func TestKanbanRendersTechOpsAndDirectModeWithoutFictitiousCoordinator(t *testin
 		t.Fatalf("expected v toggle from 2nd direct card to select req:%s, got %q", directReq2, kt2.TreeSelectedKey)
 	}
 }
+
+func TestKanbanReviewBudgetBadgeHidesExhaustedWhenActiveOrPassed(t *testing.T) {
+	noop := func(string) {}
+	activeItem := store.KanbanTaskItem{
+		ActiveReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewRunning},
+		LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewRunning},
+		ReviewBudget: &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true},
+	}
+	if got := appendTaskSecondaryReviewBadge(activeItem, nil, noop); len(got) != 0 {
+		t.Fatalf("standalone active final review must not show exhausted limit badge, got %v", got)
+	}
+	passedItem := store.KanbanTaskItem{
+		LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewPassed},
+		ReviewBudget: &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true},
+	}
+	if got := appendTaskSecondaryReviewBadge(passedItem, nil, noop); len(got) != 0 {
+		t.Fatalf("passed final review awaiting close must not show exhausted limit badge, got %v", got)
+	}
+	failedItem := store.KanbanTaskItem{
+		LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewFailed},
+		ReviewBudget: &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true},
+	}
+	if got := appendTaskSecondaryReviewBadge(failedItem, nil, noop); len(got) != 1 || got[0] != "[Ревью 5/5 · лимит]" {
+		t.Fatalf("exhausted failed review should show limit badge, got %v", got)
+	}
+	pausedItem := store.KanbanTaskItem{
+		LatestReview: &store.OverviewReview{Round: 5, State: domain.RequestReviewFailed},
+		ReviewBudget: &domain.KanbanReviewBudgetSummary{ConsumedRounds: 5, EffectiveMaxRounds: 5, Exhausted: true, PauseMode: domain.ReviewPauseModePaused},
+	}
+	if got := appendTaskSecondaryReviewBadge(pausedItem, nil, noop); len(got) != 1 || got[0] != "[Ревью 5/5 · пауза]" {
+		t.Fatalf("paused review should show pause badge, got %v", got)
+	}
+}

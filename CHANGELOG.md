@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [0.8.5](https://github.com/lllypuk/artel/releases/tag/v0.8.5) - 2026-12-31
+
+### Added
+
+- **Durable owner review pause mode, `review_candidate_ready` events & enriched review-budget/status context (schema v49):**
+  - Added SQLite schema v49 table `request_review_pauses` (`PRIMARY KEY(request_id)`, unique rotated `pause_id`, `mode IN ('local_rework','paused')`, FKs to `work_requests(id)` and `request_reviews(id)`) and rebuilt `request_events` in place to allow `kind = 'review_candidate_ready'` while preserving existing rows, `sqlite_sequence` high-water marks, confirmed `request_event_deliveries`, and foreign keys.
+  - Added owner-only `POST /acp/v1/requests/{request}/reviews/pause` (`artelctl requests review-pause --mode local_rework|paused --expected-review-id <UUID> --reason <TEXT> [--expected-pause-id <UUID>] [--expected-block-event-id <UUID>] [--decision-id <UUID> --choice <TEXT> [--responder-kind <KIND>]]`) and `DELETE /acp/v1/requests/{request}/reviews/pause?expected_pause_id=<UUID>` (`artelctl requests review-resume --request <UUID> --expected-pause-id <UUID>`).
+    - `local_rework` pauses automatic server review escalation on exhausted requests while allowing owner-directed rework iterations without repeated coordinator `ask` prompts, unsolicited re-wakes, or false `no_handoff` blocks; in `direct` mode it also permits repeated owner `move --review-action rework` iterations without re-triggering review-limit blocks.
+    - `paused` freezes all ACP/direct orchestration (`eligibleACP` / `directOrchestrationPausedTx`) and rejects `requests message` and rework moves with HTTP `409` until explicitly resumed, continued, or externally closed.
+    - Both `review-pause` and `review-continue` support optional atomic answering of a pending review-bound owner decision (`decision_id` + `choice`, strictly pinned to coordinator `ask --review-id <LATEST_REVIEW_ID>` / `artel_ask.review_id` so orthogonal product decisions are never swallowed, and without waking the coordinator). Repeated review-bound `ask --review-id` is rejected server-side with HTTP `409` while a pause is active. `review-continue` enforces CAS via `expected_pause_id` (`--expected-pause-id`) when a review pause is active and clears it atomically (`close`, `close-external`, and plan `reject` also clear active pauses).
+  - Added durable event `review_candidate_ready` (included in `watch --until attention` and `--kind review_candidate_ready --consumer ...` / `event-deliveries` / `confirm-event-delivery`), emitted strictly in `local_rework` mode on exhausted `review_required=true` requests once all cards are accepted with a Git-verified candidate HEAD (`revision`, `card_versions`, `review_id`, `consumed_rounds`, `effective_max_rounds`; coordinator `accept` verifies workspace binding, HEAD commit identity, and card ancestry and fails closed rather than dropping the event) and deduplicated per `(request_id, review_id, revision, card_versions)`.
+  - Enriched `GET /acp/v1/requests/{request}/reviews/budget` (`review-budget`) with `pause`, `candidate_revision`, `candidate_card_versions`, `review_base_revision`, `review_range`, `active_turn`, `available_actions_after_turn` (when `active_turn` is true), and `owner_review_pause` / `owner_review_resume` actions.
+  - Added compact batch-loaded `review_budget` summary on `GET /v1/kanban/tasks` (zero Git calls), surfaced exhausted/paused review budget status in `artel status` even after assignment blocks are cleared, and added a compact `[Ревью X/Y · пауза|лок.|лимит]` badge in Kanban TUI cards.
+  - **Upgrade note (schema v48 → v49):** `arteld` advances `PRAGMA user_version` to **49** inside the shared migration transaction by adding `request_review_pauses` and rebuilding `request_events` in place to accept `review_candidate_ready` (preserving all rows, `sqlite_sequence` high-water marks, and `request_event_deliveries`). Upgrade `arteld`, `artelctl`, `arteltui`, and `artel` together; pre-v49 binaries fail closed on v49 databases.
+
 ## [0.8.4](https://github.com/lllypuk/artel/releases/tag/v0.8.4) - 2026-12-31
 
 ### Added

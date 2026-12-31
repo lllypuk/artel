@@ -31,7 +31,9 @@ var requestCommands = map[string]requestCommand{
 	"start":            {"POST", "/{request}/start", ""},
 	"close":            {"POST", "/{request}/close", "revision verification summary card_versions"},
 	"request-review":   {"POST", "/{request}/reviews", "revision verification card_versions retry_of review_scope"},
-	"review-continue":  {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id review_scope"},
+	"review-continue":  {"POST", "/{request}/reviews/continue", "revision verification reason card_versions expected_block_event_id expected_review_id expected_pause_id review_scope decision_id choice responder_kind"},
+	"review-pause":     {"POST", "/{request}/reviews/pause", "mode expected_review_id reason expected_block_event_id expected_pause_id decision_id choice responder_kind"},
+	"review-resume":    {"DELETE", "/{request}/reviews/pause", "expected_pause_id"},
 	"review-budget":    {"GET", "/{request}/reviews/budget", ""},
 	"reviews":          {"GET", "/{request}/reviews", "after limit"},
 	"review":           {"GET", "/{request}/reviews/{review}", ""},
@@ -50,12 +52,12 @@ var requestCommands = map[string]requestCommand{
 	"transitions":      {"GET", "/{request}/cards/{card}/transitions", "after limit"},
 	"message":          {"POST", "/{request}/channel", "recipient text responder_kind"},
 	"channel":          {"GET", "/{request}/channel", "after limit"},
-	"ask":              {"POST", "/{request}/decisions", "question scope options recommendation"},
+	"ask":              {"POST", "/{request}/decisions", "question scope options recommendation review_id"},
 	"decisions":        {"GET", "/{request}/decisions", "after limit"},
 	"answer":           {"POST", "/{request}/decisions/{decision}/answer", "choice responder_kind"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|follow-up|chain|start|close|request-review|review-continue|review-pause|review-resume|review-budget|reviews|review|checks|run-checks|waive-check|tech-ops|result|external-completion|close-external|credential|add-card|cards|card|approve-card|move|submit-candidate|switch-executor|transitions|message|channel|plan|save-plan|proposals|plan-decision|research-retry|plan-reapproval|ask|decisions|answer|events|watch|event-deliveries|confirm-event-delivery|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -104,7 +106,10 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 		return
 	}
 	fs.Func(name, field, func(value string) error {
-		if c.method == "GET" {
+		if c.method == "GET" || c.method == "DELETE" {
+			if value == "" {
+				return errors.New("non-empty value required")
+			}
 			c.query.Set(field, value)
 			return nil
 		}
@@ -148,7 +153,12 @@ func (c *requestCLI) setPostFieldValue(field, value string) error {
 			return errors.New("invalid responder-kind (expected human, initiator_agent or unknown)")
 		}
 		c.body[field] = value
-	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id":
+	case "mode":
+		if !domain.ValidReviewPauseMode(value) {
+			return errors.New("invalid mode (expected local_rework or paused)")
+		}
+		c.body[field] = value
+	case "flow_target_branch", "flow_timezone", "flow_previous_request", "expected_head", "profile", "version", "role", "card_id", "expected_block_event_id", "expected_review_id", "expected_pause_id", "decision_id", "review_id":
 		if value == "" {
 			return errors.New("non-empty value required")
 		}
@@ -166,7 +176,7 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	fs.StringVar(&c.endpoint, "endpoint", "", "local daemon URL (owner mode defaults to ARTEL_ENDPOINT or local discovery)")
 	fs.StringVar(&c.token, "token-file", "", "private owner credential (owner mode defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.StringVar(&c.agentFile, "agent-file", "", "private assignment credential (defaults to ARTEL_REQUEST_CREDENTIAL_FILE)")
-	if c.method == "POST" {
+	if c.method == "POST" || c.method == "DELETE" {
 		fs.StringVar(&c.key, "request-id", "", "idempotency UUID for this mutation")
 	}
 	if command == "credential" {
@@ -253,10 +263,12 @@ func (c *requestCLI) prepare() error {
 		}
 		c.path = strings.ReplaceAll(c.path, "{"+id+"}", *value)
 	}
-	if c.method == "POST" {
+	if c.method == "POST" || c.method == "DELETE" {
 		key, err := resultKey(c.key)
+		if err != nil {
+			return err
+		}
 		c.key = key
-		return err
 	}
 	if len(c.query) > 0 {
 		c.path += "?" + c.query.Encode()
@@ -385,7 +397,7 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		client.allowAccepted = true
 	}
 	switch command {
-	case "create", "start", "move", "close", "request-review", "review-continue", "run-checks", "follow-up", "chain":
+	case "create", "start", "move", "close", "request-review", "review-continue", "review-pause", "review-resume", "run-checks", "follow-up", "chain":
 		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
 	}
 	if err = c.prepare(); err != nil {
@@ -409,7 +421,7 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 		}
 		return printOutput(out, "assignment credential written")
 	}
-	if c.method == "POST" {
+	if c.method == "POST" || c.method == "DELETE" {
 		return printRequestPostReceipt(command, data, c.key, out, errOut)
 	}
 	if c.format == outputFormatText {
@@ -419,19 +431,15 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 }
 
 func printRequestPostReceipt(command string, data json.RawMessage, key string, out, errOut io.Writer) int {
+	if code, handled := printReviewMutationReceipt(command, data, key, out, errOut); handled {
+		return code
+	}
 	if command == "follow-up" {
 		var fu domain.FollowUpCreateResult
 		if err := json.Unmarshal(data, &fu); err != nil || !validCanonicalID(fu.Request.ID) {
 			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 		}
 		return printCommittedResult(out, errOut, "requests", string(data), fu.Request.ID, key)
-	}
-	if command == "review-continue" {
-		var cont domain.RequestReviewContinueResult
-		if err := json.Unmarshal(data, &cont); err != nil || !validCanonicalID(cont.Grant.ID) || !validCanonicalID(cont.Review.ID) {
-			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
-		}
-		return printCommittedResult(out, errOut, "requests", string(data), cont.Review.ID, key)
 	}
 	if command == "run-checks" {
 		var runs []struct {
@@ -453,6 +461,31 @@ func printRequestPostReceipt(command string, data json.RawMessage, key string, o
 		return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 	}
 	return printCommittedResult(out, errOut, "requests", string(data), record.ID, key)
+}
+
+func printReviewMutationReceipt(command string, data json.RawMessage, key string, out, errOut io.Writer) (int, bool) {
+	switch command {
+	case "review-continue":
+		var cont domain.RequestReviewContinueResult
+		if err := json.Unmarshal(data, &cont); err != nil || !validCanonicalID(cont.Grant.ID) || !validCanonicalID(cont.Review.ID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key), true
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), cont.Review.ID, key), true
+	case "review-pause":
+		var paused domain.RequestReviewPauseResult
+		if err := json.Unmarshal(data, &paused); err != nil || !validCanonicalID(paused.Pause.PauseID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key), true
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), paused.Pause.PauseID, key), true
+	case "review-resume":
+		var cleared domain.RequestReviewPauseClearResult
+		if err := json.Unmarshal(data, &cleared); err != nil || !cleared.Cleared || !validCanonicalID(cleared.PauseID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key), true
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), cleared.PauseID, key), true
+	default:
+		return 0, false
+	}
 }
 
 func parseCLIAcceptanceCheckSpec(raw string) (domain.AcceptanceCheckSpec, error) {

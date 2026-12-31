@@ -492,6 +492,11 @@ func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy R
 	if policy.Unavailable {
 		return domain.Conflict("trusted revmux review worker is not configured for project")
 	}
+	if activePause, err := loadActiveRequestReviewPauseTx(t.ctx, t.tx, t.RequestID); err != nil {
+		return err
+	} else if activePause != nil {
+		return domain.Conflict("request review is paused; resume review pause or use review-continue with expected_pause_id")
+	}
 	active, err := t.hasActiveReview()
 	if err != nil {
 		return err

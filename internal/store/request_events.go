@@ -30,18 +30,21 @@ type RequestEventPage struct {
 }
 
 type requestEventPayload struct {
-	DecisionID      string `json:"decision_id,omitempty"`
-	CardID          string `json:"card_id,omitempty"`
-	CardVersion     int64  `json:"card_version,omitempty"`
-	Revision        string `json:"revision,omitempty"`
-	BlockSource     string `json:"block_source,omitempty"`
-	Participant     string `json:"participant,omitempty"`
-	ReviewID        string `json:"review_id,omitempty"`
-	ReviewState     string `json:"review_state,omitempty"`
-	CheckRunID      string `json:"check_run_id,omitempty"`
-	CheckState      string `json:"check_state,omitempty"`
-	ProposalVersion int64  `json:"proposal_version,omitempty"`
-	ReasonCode      string `json:"reason_code,omitempty"`
+	DecisionID         string   `json:"decision_id,omitempty"`
+	CardID             string   `json:"card_id,omitempty"`
+	CardVersion        int64    `json:"card_version,omitempty"`
+	CardVersions       []string `json:"card_versions,omitempty"`
+	Revision           string   `json:"revision,omitempty"`
+	BlockSource        string   `json:"block_source,omitempty"`
+	Participant        string   `json:"participant,omitempty"`
+	ReviewID           string   `json:"review_id,omitempty"`
+	ReviewState        string   `json:"review_state,omitempty"`
+	ConsumedRounds     int      `json:"consumed_rounds,omitempty"`
+	EffectiveMaxRounds int      `json:"effective_max_rounds,omitempty"`
+	CheckRunID         string   `json:"check_run_id,omitempty"`
+	CheckState         string   `json:"check_state,omitempty"`
+	ProposalVersion    int64    `json:"proposal_version,omitempty"`
+	ReasonCode         string   `json:"reason_code,omitempty"`
 }
 
 func migrateRequestEvents(ctx context.Context, tx *sql.Tx, version int) error {
@@ -80,9 +83,27 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 		return sanitizePlanEventPayload(ev)
 	case domain.RequestEventWorkBlocked:
 		return sanitizeWorkBlockedEventPayload(ev)
+	case domain.RequestEventReviewCandidateReady:
+		return sanitizeReviewCandidateReadyEventPayload(ev)
 	default:
 		return requestEventPayload{}, domain.Invalid("unsupported request event kind")
 	}
+}
+
+func sanitizeReviewCandidateReadyEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
+	if !validRevision(ev.Revision) || len(ev.CardVersions) == 0 || !observerUUID(ev.ReviewID) ||
+		ev.ConsumedRounds < 1 || ev.EffectiveMaxRounds < 1 {
+		return requestEventPayload{}, domain.Invalid("invalid review_candidate_ready event metadata")
+	}
+	cardVersions := make([]string, len(ev.CardVersions))
+	copy(cardVersions, ev.CardVersions)
+	return requestEventPayload{
+		Revision:           ev.Revision,
+		CardVersions:       cardVersions,
+		ReviewID:           ev.ReviewID,
+		ConsumedRounds:     ev.ConsumedRounds,
+		EffectiveMaxRounds: ev.EffectiveMaxRounds,
+	}, nil
 }
 
 func sanitizeWorkBlockedEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
@@ -254,23 +275,9 @@ func (s *Store) RequestEvents(ctx context.Context, q RequestEventQuery) (Request
 		if err = rows.Scan(&ev.Seq, &ev.EventID, &ev.RequestID, &ev.ProjectID, &ev.Kind, &ev.OccurredAt, &raw); err != nil {
 			return page, err
 		}
-		var payload requestEventPayload
-		if err = json.Unmarshal([]byte(raw), &payload); err != nil {
+		if err = decodeRequestEventFromRow(page.InstanceID, &ev, raw); err != nil {
 			return page, err
 		}
-		ev.InstanceID = page.InstanceID
-		ev.DecisionID = payload.DecisionID
-		ev.CardID = payload.CardID
-		ev.CardVersion = payload.CardVersion
-		ev.Revision = payload.Revision
-		ev.BlockSource = payload.BlockSource
-		ev.Participant = payload.Participant
-		ev.ReviewID = payload.ReviewID
-		ev.ReviewState = payload.ReviewState
-		ev.CheckRunID = payload.CheckRunID
-		ev.CheckState = payload.CheckState
-		ev.ProposalVersion = payload.ProposalVersion
-		ev.ReasonCode = payload.ReasonCode
 		page.Events = append(page.Events, ev)
 	}
 	if err = rows.Err(); err != nil {
