@@ -927,7 +927,12 @@ start_restarted_arteld() {
     i=$((i + 1))
   done
 
-  # Launch in a subshell with SIGHUP ignored (no external nohup binary dependency),
+  # Resolve setsid before restoring captured PATH so restarted arteld runs in its own session/PGID
+  # (surviving agent tool runners that clean up their own process group on command exit).
+  local setsid_bin=""
+  setsid_bin="$(command -v setsid 2>/dev/null || true)"
+
+  # Launch in a subshell with SIGHUP ignored, detached session (when setsid is available),
   # closed install lock FD (8>&-), and exact captured non-secret path env vars.
   (
     trap '' HUP
@@ -940,6 +945,9 @@ start_restarted_arteld() {
         unset "$k"
       fi
     done
+    if [[ -n "$setsid_bin" && -x "$setsid_bin" ]]; then
+      exec "$setsid_bin" "${launch_args[@]}"
+    fi
     exec "${launch_args[@]}"
   ) >> "$log_file" 2>&1 </dev/null 8>&- &
   local child_pid=$!

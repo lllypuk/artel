@@ -697,6 +697,11 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(up["version"], "0.8.6")
         self.assertEqual(up["instance_id"], "11111111-1111-4111-8111-111111111111")
         self.assertEqual((self.owner_dir / "running_version.txt").read_text().strip(), "0.8.6")
+        if Path("/usr/bin/setsid").exists() or Path("/usr/sbin/setsid").exists():
+            st_after = json.loads(self._run("status", "--json").stdout)
+            new_pid = int(st_after["daemon"]["pid"])
+            self.assertEqual(os.getsid(new_pid), new_pid, "restarted arteld should be detached in its own session")
+            self.assertEqual(os.getpgid(new_pid), new_pid, "restarted arteld should be in its own process group")
         restarted_args = (self.owner_dir / "last_args.txt").read_text().splitlines()
         self.assertEqual(
             restarted_args,
