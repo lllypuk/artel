@@ -63,7 +63,7 @@ Enforce these rules without exception:
 
 - **Current pure-Go release (`v0.8.6+`, SQLite schema v49):** installs 4 pure-Go binaries
   (`artel`, `arteld`, `artelctl`, `arteltui`) with zero Node/Pi build dependencies.
-  - All 4 binaries report matching `--version` (e.g. `artelctl 0.8.7`).
+  - All 4 binaries report matching `--version` (e.g. `artelctl 0.8.8`).
   - Existing v49 SQLite databases remain non-destructively readable without `DROP TABLE`.
   - If upgrading from pre-v0.8.6, remove any legacy `--observer-socket` flag from `arteld` startup
     commands (`install.sh --restart` strips it automatically).
@@ -108,7 +108,7 @@ expected `--version`, backs up existing binaries into `${XDG_DATA_HOME:-$HOME/.l
 and swaps binaries atomically without `sudo`.
 
 ```sh
-# Install latest published GitHub release (or pin --version v0.8.7):
+# Install latest published GitHub release (or pin --version v0.8.8):
 ./install.sh install --json
 
 # Upgrade when arteld is stopped (fail-closed exit 3 if arteld is running):
@@ -119,7 +119,7 @@ and swaps binaries atomically without `sudo`.
 ./install.sh upgrade --restart --yes --json
 
 # Offline / local alternatives:
-./install.sh install --from-tarball /path/to/artel-0.8.7-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
+./install.sh install --from-tarball /path/to/artel-0.8.8-linux-amd64.tar.gz --sha256sums /path/to/SHA256SUMS --json
 ./install.sh install --from-source /abs/path/to/artel-checkout --json
 ```
 
@@ -143,10 +143,18 @@ and swaps binaries atomically without `sudo`.
   (Manual `rollback` restores the latest complete 4-binary backup matching `--bin-dir` without
   overwriting post-upgrade SQLite data; if rolling back across a SQLite schema bump, stop `arteld`
   and restore a matching pre-upgrade `--data-dir` backup alongside the older binaries.)
-- **Optional agent skill update (only when the owner asks and specifies the target skill dir):**
+- **Optional agent skill inspection & per-client update (explicit owner approval required per `--skill-dir`):**
+  Different agent clients keep separate skill copies (for example `~/.gemini/skills/artel`,
+  `~/.codex/skills/artel`, `~/.claude/skills/artel`, or a Pi skill directory). Updating one client
+  never updates the others, and an agent must **never** update other clients' skill directories
+  automatically. Check each existing directory read-only first (`./install.sh status --skill-dir <DIR> --json`
+  and compare `<DIR>/SKILL.md` against the current release/checkout), report which client copies are
+  stale, and update each explicit `--skill-dir` separately **only** after the owner approves that path:
   ```sh
   ./install.sh install-skill --skill-dir "$HOME/.gemini/skills/artel" --json
-  # Or combined with install/upgrade via --skill-dir "$HOME/.codex/skills/artel"
+  ./install.sh install-skill --skill-dir "$HOME/.codex/skills/artel" --json
+  ./install.sh install-skill --skill-dir "$HOME/.claude/skills/artel" --json
+  # Or combine with install/upgrade via --skill-dir <APPROVED_DIR>
   ```
 
 ## Workflow 2 — Inspect, Configure, and Attach Projects (`artelctl init`)
@@ -336,10 +344,16 @@ artelctl stats flow --project <PROJECT_UUID> --bucket day
     either `--block-event-id` or `--expected-review-id`):
     `artelctl requests close-external --request <UUID> --revision <FULL_SHA> (--block-event-id <EVT> | --expected-review-id <REV>) --reason "<TEXT>"` (records `closed_external` with `result: null`, never `done`; confirm delivery separately via `artelctl flow confirm` if applicable).
 - **Verifiable initiator event stream & durable delivery ACK (v0.8.3+):** `--until attention`
-  requires `--request <REQUEST_UUID>`, a dedicated private `--cursor-file`, and a single
-  comma-separated `--kind` flag:
+  requires `--request <REQUEST_UUID>` and a dedicated private `--cursor-file`. Omit `--kind`
+  for all four attention events: `decision_requested`, `work_blocked`, `review_candidate_ready`,
+  and `request_completed`. A single comma-separated `--kind` filter is optional; the cursor can
+  advance past excluded events. Use a separate cursor for each subscription. Reconcile open
+  decisions and request state before resuming after a filter change. `request_closed_external`
+  is not an attention event; check `requests show` or `requests events` separately.
+  The watch stops at the first matching event. After handling it, resume with the same cursor
+  unless the request is terminal. Confirm delivery only after verifying actual receipt:
   ```sh
-  artelctl requests watch --request <REQUEST_UUID> --until attention --kind work_blocked,review_candidate_ready --consumer <CONSUMER> --cursor-file /private/dir/cursor.json
+  artelctl requests watch --request <REQUEST_UUID> --until attention --consumer <CONSUMER> --cursor-file /private/dir/cursor.json
   artelctl requests event-deliveries --consumer <CONSUMER> --state unconfirmed
   artelctl requests confirm-event-delivery --event <EVENT_UUID> --consumer <CONSUMER> --delivery-ref <REF>
   ```
@@ -365,6 +379,10 @@ artelctl stats flow --project <PROJECT_UUID> --bucket day
    executors via `artel retry` / `artelctl requests switch-executor`.
 
 ## References
+
+These relative links assume the source checkout layout. A standalone `install-skill` copy
+only includes `SKILL.md`. In that case resolve the paths below from `skills/artel/` in a
+trusted Artel checkout matching the running version, not from the client skill directory.
 
 - Standalone install/setup/upgrade helper: [install.sh](../../install.sh)
 - Repository entry point: [README.md](../../README.md)

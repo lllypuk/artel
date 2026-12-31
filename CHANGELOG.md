@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.8.8](https://github.com/lllypuk/artel/releases/tag/v0.8.8) - 2027-01-01
+
+### Fixed
+
+- **`install.sh` daemon restart detachment (`setsid`):** launch restarted `arteld` via `setsid` (when available) so it runs in its own session and process group and survives exit of agent tool shells that clean up their process group.
+- **Operator skill clarifications ([skills/artel/SKILL.md](skills/artel/SKILL.md)):**
+  - Updated `requests watch --until attention` guidance to omit `--kind` by default so all four attention events (`decision_requested`, `work_blocked`, `review_candidate_ready`, `request_completed`) are observed without advancing the cursor past excluded events, and clarified checking `request_closed_external` separately via `requests show`/`requests events`.
+  - Documented that relative `References` links assume a source checkout and should be resolved from `skills/artel/` in a matching checkout when reading a standalone `install-skill` copy.
+  - Documented inspecting multiple client skill copies (Gemini/agy, Codex, Claude Code, Pi) and updating each explicit `--skill-dir` separately only with explicit owner approval (never automatically).
+
 ## [0.8.7](https://github.com/lllypuk/artel/releases/tag/v0.8.7) - 2027-01-01
 
 ### Added
